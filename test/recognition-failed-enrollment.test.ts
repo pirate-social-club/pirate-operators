@@ -13,6 +13,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { localCanonicalCommunity } from "../packages/recognition/canonical-community.ts";
+import { RecognitionStore } from "../packages/recognition/store.ts";
 import { ReservationStore } from "../packages/recognition/reservation-store.ts";
 import type { CommunityFeed } from "../packages/community/application-api.ts";
 import { communityQueue } from "../services/community-application.ts";
@@ -91,11 +92,18 @@ for (const [name, reason, deletes, fail] of [
 // adoption of a title alone, or a song stuck even after its file is identified.
 // Retry preparation can forget the first send. On a repost, an incomplete
 // marker can make the current file look like one from an earlier enrollment.
+// A refusal answers only its own request. A prior Worker can also have stopped
+// in pending before the retry. Neither clears the earlier unanswered send.
 for (const [name, retry, repost, partial, restored] of [
   ["lost upload with a title alone after restart: the same file reaches the feed", null, false, null, true],
   ["lost upload with a title alone after restart: the author learns it is unresolved", null, false, null, false],
   ["a title appears after the retry cannot read audio", "audio", false, null, true],
   ["a title appears after a pre-send release of the retry", "release", false, null, true],
+  ["a title appears after a retry receives 429", "refused", false, null, true],
+  ["a title appears after restarting with the retry's saved 429", "saved", false, null, true],
+  ["a title appears after the previous Worker left a retry pending", "legacy", false, null, true],
+  ["a repost with the preceding end event as enrollment", null, true, "end", true],
+  ["a repost with another recording's deletion as enrollment", null, true, "other", true],
   ["a missing enrollment cannot identify even the first upload", null, false, "missing", true],
   ["a repost with a missing enrollment", null, true, "missing", true],
   ["a repost with a malformed enrollment", null, true, "malformed", true],
@@ -110,13 +118,21 @@ for (const [name, retry, repost, partial, restored] of [
   } : {}) });
   t.after(() => s.f.dispose());
   const app = s.f.apps[0]!, db = app.f.community.db;
-  let previous: Song | undefined;
+  let previous: Song | undefined, other: Song | undefined;
+  if (partial === "other") {
+    s.upload.push(html(422));
+    other = await s.song(0, "distinct");
+    await ended(s, other);
+    assert.equal((await recording(s)).state, "deleted");
+    s.f.wakes.length = 0;
+  }
+  const current = async () => (await s.read("recordings")).at(-1)!;
   if (repost) {
     s.upload.push(html(422));
     previous = await s.song();
     await ended(s, previous);
     await removal(s);
-    assert.equal((await recording(s)).state, "deleted");
+    assert.equal((await current()).state, "deleted");
     s.f.wakes.length = 0;
   }
   const priorUploads = s.sent.uploads, priorCharges = await s.read("quota_charges");
@@ -142,6 +158,14 @@ for (const [name, retry, repost, partial, restored] of [
     if (wakes.length) await deliver();
   };
   const song = await submit(s.f);
+  const history = await s.read("events");
+  const deleted = history.findLast(e => e.kind === "deleted");
+  const unrelated = partial === "other" ? history.find(e => e.kind === "deleted")
+    : history.find(e => e.kind === "recovery:enrollment_failed");
+  if (partial === "end" || partial === "other") {
+    assert.ok(unrelated && deleted && Number(unrelated.event_id) < Number(deleted.event_id));
+    assert.equal(unrelated.recording_id === deleted.recording_id, partial === "end");
+  }
   let marker: Row | undefined;
   s.upload.push(lands(s, [file => {
     marker = file.user_defined as Row;
@@ -149,6 +173,7 @@ for (const [name, retry, repost, partial, restored] of [
     else {
       const listed = { ...marker };
       if (partial === "missing") delete listed.enrollment;
+      else if (partial === "end" || partial === "other") listed.enrollment = unrelated!.event_id;
       else listed.enrollment = partial === "malformed" ? "invalid" : Number(marker.enrollment) + 1;
       file.user_defined = listed;
     }
@@ -156,14 +181,14 @@ for (const [name, retry, repost, partial, restored] of [
   await deliver();
   await s.f.deliverShared();
   await s.f.deliverShared();
-  const original = await recording(s), [file] = s.f.files.values();
+  const original = await current(), [file] = s.f.files.values();
   assert.ok(file && marker);
-  const deleted = (await s.read("events")).find(e => e.kind === "deleted");
+  if (previous) assert.equal(deleted!.recording_id, original.recording_id);
   assert.equal(marker.enrollment, previous ? deleted!.event_id : 0);
   if (previous) assert.ok(Number(marker.enrollment) > 0);
   assert.deepEqual([original.state, s.sent.uploads - priorUploads, s.f.files.size], ["upload_unknown", 1, 1]);
   const charges = await s.read("quota_charges");
-  const currentJobs = async () => (await rows(db, "publication_jobs")).filter(j => j.job_id !== previous?.jobId);
+  const currentJobs = async () => (await rows(db, "publication_jobs")).filter(j => j.job_id !== previous?.jobId && j.job_id !== other?.jobId);
   const counts = async () => {
     const quota = (await s.read("quota_charges")).slice(priorCharges.length), jobs = await currentJobs();
     const feed = await app.call("/api/feed");
@@ -184,22 +209,59 @@ for (const [name, retry, repost, partial, restored] of [
     for (let i = 0; i < 6 && s.f.wakes.length && s.f.counts.lookups === before; i++) await s.f.deliverShared();
     assert.equal(s.f.counts.lookups - before, 1);
   };
-  if (retry) {
-    // The provider received the file, but its listing is still empty. Stop
-    // either at the audio read or after the retry commits, before transport.
+  const refused = retry === "refused" || retry === "saved";
+  if (refused) {
+    s.f.files.clear();
+    s.upload.push(() => {
+      // Expire the claim. The receipt still commits, but the state change cannot.
+      if (retry === "saved") s.clock.offset += minutes(3);
+      return html(429);
+    });
+    await firstListing();
+    const answers = (await s.read("events")).filter(e => e.kind === "receipt:upload");
+    assert.deepEqual(answers.map(e => JSON.parse(String(e.evidence_json)).receipt.status), [429]);
+    assert.equal(s.sent.uploads, 2);
+    const lookups = s.f.counts.lookups;
+    if (retry === "saved") {
+      assert.equal((await current()).state, "upload_unknown");
+      s.f.wakes.length = 0;
+      s.f.restart();
+      await s.f.recoverShared();
+      for (let i = 0; i < 6 && s.f.wakes.length && (await current()).state !== "pending"; i++) await s.f.deliverShared();
+    }
+    assert.equal((await current()).state, "pending");
+    s.clock.offset += minutes(1);
+    await s.f.recoverShared();
+    for (let i = 0; i < 6 && s.f.wakes.length; i++) await s.f.deliverShared();
+    assert.deepEqual([s.f.counts.lookups, s.sent.uploads], [lookups, 2], "service pause");
+    s.f.files.set("visible", file);
+    s.f.wakes.length = 0;
+    s.clock.offset += minutes(2);
+  } else if (retry) {
+    // The provider received the file, but its listing is still empty.
     s.f.files.clear();
     const community = app.f.configuration.communityId;
     let reads = 0;
-    if (retry === "audio") {
+    if (retry === "audio" || retry === "legacy") {
       const { beginAttempt, ...ports } = localCanonicalCommunity(app.f.canonicalPorts);
       s.f.communityOverrides.set(community, { ...ports, async audio() {
         reads++;
+        if (retry === "legacy") {
+          // Reproduce the transition main committed immediately before this read.
+          const store = new RecognitionStore(s.f.db, s.f.profile.namespace, s.now);
+          const claimed = await store.get(String(original.recording_id));
+          await store.transition(claimed!, "pending", { reason: "catalog_upload_repeated" });
+        }
         throw Error("simulated audio outage");
       } });
     } else release = true;
     await firstListing();
     const released = (await s.read("events")).filter(e => e.kind === "upload_released");
     assert.deepEqual([reads, released.length, s.sent.uploads], [release ? 0 : 1, release ? 1 : 0, 1]);
+    if (retry === "legacy") {
+      assert.equal((await current()).state, "pending");
+      assert.equal((await s.read("events")).filter(e => e.kind === "upload_unknown").length, 1);
+    }
     s.f.communityOverrides.delete(community);
     release = false;
     s.f.files.set("visible", file);
@@ -211,12 +273,13 @@ for (const [name, retry, repost, partial, restored] of [
   await firstListing();
   await recoverCommunityJobs(db, app.env.JOBS, s.now());
   await deliver();
-  const pending = { uploads: 1, operations: 2, charges: 4, jobs: 1, posts: 0, broadcasts: 0 };
+  const uploads = refused ? 2 : 1;
+  const pending = { uploads, operations: 2, charges: 4, jobs: 1, posts: 0, broadcasts: 0 };
   assert.deepEqual((await counts()).result, pending);
   assert.deepEqual(await s.read("quota_charges"), charges);
-  const waiting = await recording(s);
-  assert.equal((await s.read("reservations")).length, previous ? 2 : 1);
-  assert.deepEqual([waiting.state, waiting.provider_file_id, waiting.recording_id], ["upload_unknown", null, original.recording_id]);
+  const waiting = await current();
+  assert.equal((await s.read("reservations")).length, other ? 3 : previous ? 2 : 1);
+  assert.deepEqual([waiting.state, waiting.provider_file_id, waiting.recording_id], [refused || retry === "legacy" ? "pending" : "upload_unknown", null, original.recording_id]);
   if (restored) {
     file.user_defined = previous ? { ...marker, enrollment: String(marker.enrollment) } : marker;
     s.hear(String(file.acr_id));
@@ -235,10 +298,10 @@ for (const [name, retry, repost, partial, restored] of [
   const { result, posts, phase } = await counts();
   assert.equal(s.sent.deletes, 0);
   if (restored) {
-    const ready = await recording(s);
+    const ready = await current();
     assert.deepEqual([ready.recording_id, ready.provider_file_id, ready.state], [original.recording_id, "71", "ready"]);
     assert.equal(phase, "published");
-    assert.deepEqual(result, { uploads: 1, operations: 3, charges: 6, jobs: 1, posts: 1, broadcasts: 1 });
+    assert.deepEqual(result, { uploads, operations: 3, charges: 6, jobs: 1, posts: 1, broadcasts: 1 });
     assert.equal(posts[0]!.manifest.postId, song.intent.postId);
   } else {
     assert.deepEqual(result, pending);

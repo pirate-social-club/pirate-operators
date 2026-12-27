@@ -47,6 +47,8 @@ async function gate(t: TestContext, options: {
   keeps?: number;
   /** The provider returns the marker's numbers as text. */
   asText?: boolean;
+  /** The recording was deleted twice. The first deletion is a valid old marker. */
+  repostAgain?: boolean;
   quotas?: { service: number; community: number };
 } = {}) {
   const db = openSqliteD1(":memory:");
@@ -71,6 +73,9 @@ async function gate(t: TestContext, options: {
     .bind(reservationId(intent), NAMESPACE, intent.communityId, intent.jobId, canonical(intent), hashJson(intent), RECORDING).run();
   // An earlier song of the same audio has ended, so this one has a number.
   await db.prepare("INSERT INTO shared_recognition_events(recording_id,kind,evidence_json,created_at) VALUES(?,'deleted','{}',0)").bind(RECORDING).run();
+
+  if (options.repostAgain)
+    await db.prepare("INSERT INTO shared_recognition_events(recording_id,kind,evidence_json,created_at) VALUES(?,'deleted','{}',0)").bind(RECORDING).run();
 
   const store = new RecognitionStore(d1, NAMESPACE, () => now);
   const transport = { async request(request: Request): Promise<Response> {
@@ -279,6 +284,15 @@ for (const enrollment of [0, "0"]) test(`an earlier enrollment (zero as ${typeof
   const s = await gate(t, {
     upload: during(1, lost), keeps: 1,
     listing: () => listed(file => file.id === 1 ? { ...file, user_defined: { ...(file.user_defined as Row), enrollment } } : file),
+  });
+  await s.until(12);
+  assert.deepEqual([await s.state(), s.sent.uploads, await s.charged()], ["ready", [0, 10], 2]);
+});
+
+test("a prior deletion of this recording leaves the current upload absent", async t => {
+  const s = await gate(t, {
+    repostAgain: true, upload: during(1, lost), keeps: 1,
+    listing: () => listed(file => file.id === 1 ? { ...file, user_defined: { ...(file.user_defined as Row), enrollment: "1" } } : file),
   });
   await s.until(12);
   assert.deepEqual([await s.state(), s.sent.uploads, await s.charged()], ["ready", [0, 10], 2]);
