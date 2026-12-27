@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, request, type Server } from "node:http";
 import { createServer as listen, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -60,6 +60,37 @@ function installation(runtime: string, uid: number) {
 function prepare(input: ReturnType<typeof installation>) {
   return preparePrivateLiveService(input as unknown as Parameters<typeof preparePrivateLiveService>[0]);
 }
+
+test("the supervised reader selector and private boot address change together", () => {
+  const plan = prepare(installation("/run/fixture", 1000));
+  const identity = { ...JSON.parse(plan.config).identity, bootId: "9".repeat(64) };
+  const { graph, bootId, privateLive } = plan.reader(JSON.stringify(identity));
+  function render(extra: object) {
+    const config = renderFullNativeConfig(graph, "serve", bootId, "/fixture/original",
+      "/run/fixture/boot-123456/serve.sock", false, false, false, false, undefined, undefined,
+      { ...privateLive, ...extra });
+    const value = /name="NATIVE_LIVE_WRITER_JSON",text=("(?:\\.|[^"\\])*")/.exec(config);
+    const address = /name="community-live-writer",external=\(address="unix:([^"]+)"/.exec(config);
+    assert(value && address);
+    return { address: address[1], binding: JSON.parse(JSON.parse(value[1]!)) };
+  }
+  for (const name of ["community-live-writer", "community-live-author"]) {
+    const service = name === "community-live-author" ? "COMMUNITY_LIVE_AUTHOR_SERVICE" : "COMMUNITY_LIVE_WRITER_SERVICE";
+    for (const binding of [{ name: service, text: "alias" }, { name: "ALIAS", service: name },
+      { name: "ALIAS", durable: { service: name, className: "Alias" } }]) {
+      const changed = structuredClone(graph);
+      changed.applicationBindings.push(binding);
+      assert.throws(() => renderFullNativeConfig(changed, "initialize"), /reserved_private_live_binding/);
+    }
+    const changed = structuredClone(graph);
+    changed.secretBindings.push({ name: service, path: "/fixture/secret" });
+    assert.throws(() => renderFullNativeConfig(changed, "initialize"), /reserved_private_live_binding/);
+  }
+  assert.deepEqual(render({}), { address: "/run/fixture/private-live/community-live-writer.sock", binding: identity });
+  assert.deepEqual(render({ bootLocal: true }), { address: "/run/fixture/boot-123456/live.sock",
+    binding: { ...identity, bootLocal: true } });
+  for (const bootLocal of [false, null, undefined, 1, "true", {}]) assert.throws(() => render({ bootLocal }));
+});
 
 test("only matching installed authority yields an uninstalled peer unit for the private child", () => {
   const fixture = () => installation("/run/fixture", 1000);
@@ -230,7 +261,7 @@ test("the program binds one fresh reader to the local writer and frees all stall
   const source = join(parent, "source");
   mkdirSync(source, { mode: 0o700 });
   function start(isolate = true, privatePids = true, control?: Socket) {
-    const actual = readFileSync(auth, "utf8");
+    const actual = existsSync(auth) ? readFileSync(auth, "utf8") : undefined;
     const env = { ...process.env, RUNTIME_DIRECTORY: directory };
     const args = [program, config, plan.digest, ...(control ? ["--paired"] : [])];
     const stdio: (Socket | "pipe")[] = [control ?? "pipe", "pipe", "pipe"];
@@ -247,7 +278,7 @@ test("the program binds one fresh reader to the local writer and frees all stall
     for (const pipe of [child.stdout, child.stderr]) pipe!.on("data", bytes => { log += bytes; });
     const done = once(child, "close").then(([code]) => {
       children.delete(child);
-      assert(!log.includes(token) && !log.includes(actual) && !log.includes(writerToken));
+      assert(!log.includes(token) && (!actual || !log.includes(actual)) && !log.includes(writerToken));
       return code;
     });
     function signal(name: NodeJS.Signals) {
@@ -397,6 +428,20 @@ test("the program binds one fresh reader to the local writer and frees all stall
   await until(() => !active);
   await assert.rejects(open(hash(bytes), { ...expected, generation: 2 }));
   await until(() => !active);
+  // An interrupted handoff leaves only the original private file. Never
+  // fall back to writer auth or reuse the preceding reader's evidence.
+  const held = join(parent, "held");
+  const inode = statSync(auth).ino;
+  renameSync(auth, held);
+  await assert.rejects(open());
+  await until(() => !active);
+  assert(!existsSync(auth) && !existsSync(ready));
+  writeFileSync(auth, writerToken, { mode: 0o600, flag: "wx" });
+  await assert.rejects(open());
+  await until(() => !active);
+  assert(!existsSync(ready) && hash(readFileSync(auth)) === hash(writerToken));
+  rmSync(auth);
+  renameSync(held, auth);
   const session = await open();
   assert.equal(session.bootId, plan.reader(readFileSync(ready, "utf8")).bootId);
   await session.check();
@@ -404,9 +449,44 @@ test("the program binds one fresh reader to the local writer and frees all stall
   await session.lost;
   await assert.rejects(session.check());
   await until(() => !active);
+  renameSync(auth, held);
+  await assert.rejects(open());
+  await until(() => !active);
+  assert(!existsSync(ready) && !existsSync(auth));
+  renameSync(held, auth);
   const recovered = await open();
+  assert.equal(statSync(auth).ino, inode);
+  assert.equal(hash(readFileSync(auth)), input.admission.playbackHash);
   assert.notEqual(recovered.bootId, session.bootId);
   await recovered.close();
   await until(() => !active);
   assert(!existsSync(join(directory, "community-live-writer.sock")));
+});
+
+test("the writer right must stay the same private regular file even with identical bytes", async t => {
+  const folder = mkdtempSync(join(tmpdir(), "author-"));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const source = "../deploy/bee-writer/private-live-author.ts";
+  const { writerRight } = await import(source);
+  const { linkSync, symlinkSync } = await import("node:fs");
+  const file = join(folder, "right"), other = join(folder, "other");
+  const right = (uid = process.getuid!()) => writerRight(file, uid, hash(writerToken));
+  await assert.rejects(right()());
+  writeFileSync(file, token, { mode: 0o600 });
+  await assert.rejects(right()());
+  writeFileSync(file, writerToken);
+  await assert.rejects(right(process.getuid!() + 1)());
+  linkSync(file, other);
+  await assert.rejects(right()());
+  rmSync(other);
+  const check = right();
+  await check();
+  renameSync(file, other);
+  symlinkSync(other, file);
+  await assert.rejects(right()());
+  rmSync(file);
+  writeFileSync(file, writerToken, { mode: 0o600 });
+  await assert.rejects(check());
+  chmodSync(file, 0o644);
+  await assert.rejects(right()());
 });

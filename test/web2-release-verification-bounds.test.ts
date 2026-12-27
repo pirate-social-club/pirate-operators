@@ -723,8 +723,14 @@ test(
   },
 );
 
-for (const scenario of ["authorization", "registration"] as const) test(
-  "runWeb2Native performs 1 inventory scan per native launch and restart with " + scenario,
+for (const scenario of ["authorization", "registration", "playback", "replacement", "custody", "during", 56, 67, 68] as const) test(
+  scenario === "playback" ? "private playback outage closes only Live across application startup, reader loss and restart" :
+  scenario === "authorization" || scenario === "registration" ?
+    "runWeb2Native performs 1 inventory scan per native launch and restart with " + scenario :
+    "private playback outage protects " + (typeof scenario === "number" ? scenario + " runtime bytes" : {
+      replacement: "reader continuity across release and feed reads",
+      custody: "custody after a successful probe", during: "custody during a media response",
+    }[scenario]),
   { timeout: 60000 },
   async (t) => {
     // An authorization may be safe while the registration is still absent.
@@ -748,7 +754,12 @@ for (const scenario of ["authorization", "registration"] as const) test(
     const stateBase = join(sandbox, "state");
     const maintenanceDir = join(sandbox, "maintenance");
     const admissionDir = join(sandbox, "admission");
-    const privateRunDir = await mkdtemp(join(runParentDir(), "pw2-launch-bounds-"));
+    const ordinary = scenario === "authorization" || scenario === "registration";
+    const length = typeof scenario === "number" ? scenario : 55;
+    const prefix = join(runParentDir(), length >= 67 ? "pw2-界-" : "pw2-");
+    const privateRunDir = await mkdtemp(ordinary ? join(runParentDir(), "pw2-launch-bounds-") :
+      prefix + "x".repeat(length - 6 - Buffer.byteLength(prefix)));
+    if (!ordinary) assert.equal(Buffer.byteLength(privateRunDir), length);
     await chmod(privateRunDir, 0o700);
     t.after(async () => {
       await rm(privateRunDir, { recursive: true, force: true });
@@ -781,6 +792,10 @@ const match = capnpText.match(/name="BOOT_ID",text="([a-f0-9]{64})"/);
 const bootId = match ? match[1] : "";
 const server = createServer((req, res) => {
   res.writeHead(200, { "content-type": "application/json" });
+  if (req.url === "/fixture-binding") {
+    const address = capnpText.split('name="community-live-writer",external=(address="unix:')[1]?.split('"')[0];
+    return res.end(JSON.stringify({ bootId, address }));
+  }
   res.end(JSON.stringify({ initialized: true, bootId, releaseSha256: "0".repeat(64) }));
 });
 server.listen(socketPath);
@@ -876,6 +891,11 @@ process.on("SIGINT", shutdown);
     await writeFile(launchConfigPath, JSON.stringify(launchConfig) + "\n", {
       mode: 0o600,
     });
+
+    if (!ordinary) {
+      const { playbackOutage } = await import("./fixtures/web2-playback-outage.ts");
+      return playbackOutage(t, launchConfigPath, launchConfig, f.sign, scenario);
+    }
 
     const capture = captureVerificationEvents();
     t.after(capture.restore);

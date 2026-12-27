@@ -16,13 +16,14 @@ test("Web2 release entrypoints import without invoking the CLIs under the Wizard
   // Exercise installed paths using checkout dependencies without building an image.
   await mkdir(join(release, "source/deploy/linux"), { recursive: true });
   await mkdir(join(release, "source/deploy/bee-writer"));
-  for (const file of ["private-live-peer.ts", "private-live-service.ts"])
+  for (const file of ["private-live-author.ts", "private-live-peer.ts", "private-live-service.ts"])
     assert(isShippedSource("deploy/bee-writer/" + file), file);
   const loader = "toolchain/loader.mjs";
   await symlink(join(root, "apps/community-wizard/node_modules/tsx/dist"), join(release, "toolchain"));
 
   const entries = installationEntryPoints("web2-first-song/1");
   assert.deepEqual(entries.map(e => e.source).sort(), [
+    "deploy/bee-writer/private-live-author.ts",
     "deploy/bee-writer/private-live-service.ts",
     "deploy/linux/docker-image-identity.ts",
     "deploy/linux/web2-community-copy-cli.ts",

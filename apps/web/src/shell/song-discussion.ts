@@ -7,11 +7,13 @@ import {
   type Acknowledgement, type Action, type Command, type SongVote, type Thread, type Vote,
 } from "./song-discussion-client.ts";
 
+type Readback = "saved" | "refused" | { commentId: string; recovered: boolean };
+
 interface Drafts {
   target: string | null;
   text: Map<string | null, string>;
   uncertain?: Command[];
-  readback?: Acknowledgement | "refused";
+  readback?: Readback;
   pages?: number;
 }
 // Survives route changes only in this tab. No session credentials go into drafts.
@@ -19,6 +21,7 @@ const drafts = new Map<string, Drafts>();
 type Intent = { kind: "compose"; parentId: string | null } | Omit<Extract<Action, { kind: "vote" }>, "version">;
 const storageFailure = "Couldn’t save the request in this tab. This attempt wasn’t sent.";
 const savedNotice = "Change saved.";
+const recoveredNotice = "Original request received.";
 const refused = "Couldn’t save this change.";
 const unavailable = "Couldn’t load comments. Please try again.";
 
@@ -111,7 +114,9 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   // include draft text or offer a write on the strength of an old viewer.
   const readFailure = (optional = false) => {
     if (joining) joining.interrupted = true;
-    if (draft().readback) return (draft().readback === "refused" ? refused + " " : "Change saved. ") + unavailable;
+    const receipt = draft().readback;
+    if (receipt) return (receipt === "refused" ? refused
+      : typeof receipt === "object" && receipt.recovered ? recoveredNotice : savedNotice) + " " + unavailable;
     if (draft().uncertain?.length) return "Couldn’t confirm your change. " + unavailable;
     return optional && !joining ? "" : unavailable;
   };
@@ -192,12 +197,13 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       if (saved.readback || superseded.size || target !== saved.target)
         save({ ...saved, target, uncertain, readback: undefined });
       setData(voteOnly ?? result);
-      // The receipt confirms the write even when its row is beyond the loaded pages.
+      // A recovered retry cannot distinguish a removed row from one beyond the loaded pages.
       const receipt = saved.readback;
       const offPage = typeof receipt === "object" && !result?.comments.some(row => row.id === receipt.commentId);
       const warning = cleanupFailed ? " Couldn’t clear the request in this tab." : "";
+      const confirmed = typeof receipt === "object" && receipt.recovered && offPage ? recoveredNotice : savedNotice;
       if (receipt === "refused") setNotice(refused + warning);
-      else if (receipt && (offPage || voteOnly || cleanupFailed)) setNotice(savedNotice + warning, offPage);
+      else if (receipt && (offPage || voteOnly || cleanupFailed)) setNotice(confirmed + warning, offPage);
       else if (superseded.size) setNotice("Your vote has changed since this request.");
       else setNotice("");
       return voteOnly ?? result;
@@ -284,7 +290,10 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       saved.text.delete(command.parentId);
       saved.target = null;
     }
-    save({ ...saved, readback: accepted || "refused" });
+    const readback: Readback = !accepted ? "refused"
+      : accepted === "saved" ? "saved"
+      : { commentId: accepted.commentId, recovered: retrying };
+    save({ ...saved, readback });
     const fresh = await read(scope, "refresh", !cleared);
     if (fresh && thread() && accepted && command.kind === "comment") focus();
   }

@@ -4,6 +4,7 @@ import { lowPortNamespace } from "./fixtures/low-port-namespace.ts";
 import { firstInstall } from "./fixtures/web2-first-install.ts";
 
 for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["primary", "base"], ["closed", "live"],
+  ["playback-authority", "live"],
   ["member", "live"], ["member-fresh", "live"], ["member-unconfirmed", "live"], ["member-conflict", "live"],
   ["member-approved", "live"], ["member-local", "live"], ["member-pause", "live"], ["member-key", "live"],
   ["member-visits", "live"], ["member-pointer", "live"], ["member-reentry", "live"], ["member-resume", "live"],

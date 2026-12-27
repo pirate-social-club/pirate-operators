@@ -9,7 +9,7 @@ import { hash, installationReference } from "./backend-state.ts";
 import type { NativeGraph } from "./full-native-config.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
 import { systemdRuntimeDirectoryName } from "./web2-host-provision.ts";
-import { requireLiveGraph, selectsPaidLive } from "./web2-live-release.ts";
+import { authorPaths, authorStore, requirePrivateMounts, requireLiveGraph, selectsPaidLive } from "./web2-live-release.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { writerIngressFrom } from "./writer-ingress.ts";
@@ -64,7 +64,7 @@ export function preparePrivateLiveService(input: VerifiedInstallation, generatio
   assert(nativeDigest(JSON.parse(graph.directoryRuntimeBinding)) === nativeDigest(activePlan.draft.deployment));
 
   requireLiveGraph(policy, graph);
-  assert(selectsPaidLive(live) && live.nodeAuthTokenFile);
+  assert(selectsPaidLive(live) && (live.privateWriter || live.nodeAuthTokenFile));
   const writer = live.privateWriter ? {
     siteIpv4: live.privateWriter.serviceIP, writerHost: new URL(live.swarmNodeUrl).host,
     gatewayHost: new URL(live.swarmGatewayUrl).host,
@@ -76,11 +76,11 @@ export function preparePrivateLiveService(input: VerifiedInstallation, generatio
   }
   const { serviceIP, serviceHash, playbackHash } = admission;
   const { playbackTokenFile } = input;
-  const writerInputs = dirname(live.nodeAuthTokenFile);
+  const writerInputs = dirname(live.feedKeyFile);
   assert(typeof playbackHash === "string" && /^(?!0{64}$)[a-f0-9]{64}$/.test(playbackHash) && playbackHash !== serviceHash);
-  for (const path of [live.nodeAuthTokenFile, live.feedKeyFile, playbackTokenFile])
+  for (const path of [live.nodeAuthTokenFile ?? live.feedKeyFile, live.feedKeyFile, playbackTokenFile])
     assert(typeof path === "string" && /^\/[a-zA-Z0-9_./-]+$/.test(path) && resolve(path) === path);
-  assert(writerInputs !== "/" && dirname(live.feedKeyFile) === writerInputs &&
+  assert(writerInputs !== "/" && (!live.nodeAuthTokenFile || dirname(live.nodeAuthTokenFile) === writerInputs) &&
     playbackTokenFile !== writerInputs && !playbackTokenFile.startsWith(writerInputs + "/") &&
     !graph.secretBindings.some(b => b.path === playbackTokenFile));
   assert(live.swarmNodeUrl === "https://" + writer.writerHost && live.swarmGatewayUrl === "https://" + writer.gatewayHost &&
@@ -126,11 +126,11 @@ interface Program { node: string; program: string; configPath: string }
  * The first setup release stays on disk when the upgrade command retires copies. */
 export function playbackUnits(policy: Web2RuntimeBindingPolicy, digest: string) {
   const { nativeRuntimeDirectory: runtime, target, live, graph } = policy;
-  assert(selectsPaidLive(live) && live.privateWriter && live.nodeAuthTokenFile && /^[a-f0-9]{64}$/.test(digest));
+  assert(selectsPaidLive(live) && live.privateWriter && !live.nodeAuthTokenFile && /^[a-f0-9]{64}$/.test(digest));
   const paths = { node: join(graph.releaseRoot, "toolchain/node"),
     program: join(graph.releaseRoot, "source/deploy/bee-writer/private-live-service.ts"),
     configPath: join(target.stateRoot, "private-playback/private-live.json") };
-  const inputs = dirname(live.nodeAuthTokenFile);
+  const inputs = dirname(live.feedKeyFile);
   assert(inputs === join(target.stateRoot, "inputs"));
   const socket = ["[Unit]", "Description=Private Live playback connection", "",
     "[Socket]", "ListenStream=" + join(runtime, "private-live.sock"), "SocketUser=1000", "SocketMode=0600",
@@ -152,7 +152,9 @@ function playbackUnit(paths: Program, runtime: string, writerInputs: string, uid
     "",
     "[Service]",
     "User=" + uid,
-    ...(paired ? ["StandardInput=socket",
+    ...(paired ? ["StandardInput=socket", "TemporaryFileSystem=" + runtime + ":ro",
+      "BindPaths=" + join(runtime, "private-live"),
+      "InaccessiblePaths=/run/pirate-live-author /var/lib/pirate-live-author",
       "LoadCredential=started:/var/lib/pirate-writer-setup/started-pirate-writer-proxy.json"] : []),
     "RuntimeDirectory=" + systemdRuntimeDirectoryName(runtime) + "/private-live",
     "RuntimeDirectoryMode=0700",
@@ -178,4 +180,68 @@ function playbackUnit(paths: Program, runtime: string, writerInputs: string, uid
     "Restart=no",
     "",
   ].join("\n");
+}
+
+// Reserved for a dedicated system account. No account or unit is installed here.
+export const authorUid = 986;
+// The receiver's ordinary tree belongs to the launcher. Verify a different,
+// root-owned copy with the system interpreter BEFORE executing even Node.
+// Only the reviewed unit supplies the config digest. No application imports.
+const preflight = String.raw`import hashlib,json,os,pathlib,pwd,stat,sys
+root,config=map(pathlib.Path,sys.argv[1:3])
+def require(ok):
+    if not ok: sys.exit(1)
+def trusted(p,directory):
+    s=p.lstat()
+    require(s.st_uid==0 and not s.st_mode&0o022 and p.resolve(strict=True)==p)
+    require(stat.S_ISDIR(s.st_mode) if directory else stat.S_ISREG(s.st_mode) and s.st_nlink==1)
+def digest(p):
+    trusted(p,False)
+    with p.open('rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
+require(os.geteuid()==986 and pwd.getpwuid(986).pw_shell in ('/usr/sbin/nologin','/bin/false'))
+for p in (*root.parents,*config.parents,root):
+    trusted(p,True)
+    require(not os.path.lexists(p/'node_modules'))
+require(digest(config)==sys.argv[3])
+files=json.loads(config.read_bytes())['bootstrap']['files']
+seen=set()
+def fail(error): sys.exit(1)
+for folder,dirs,names in os.walk(root,onerror=fail):
+    for name in dirs: trusted(pathlib.Path(folder,name),True)
+    for name in names:
+        p=pathlib.Path(folder,name)
+        key=str(p.relative_to(root))
+        require(digest(p)==files[key])
+        seen.add(key)
+require(seen==files.keys() and 'toolchain/node' in seen and 'source/deploy/bee-writer/private-live-author.ts' in seen)`;
+
+export function authorUnits(policy: Web2RuntimeBindingPolicy, digest: string) {
+  const { installationId, live, nativeRuntimeDirectory, target } = policy;
+  const { root, config, control, socket } = authorPaths(installationId);
+  requirePrivateMounts(policy);
+  const apps = target.containers.filter(c => c.key === "application");
+  assert(apps.length === 1 && apps[0]!.user === "1000:1000" &&
+    apps[0]!.mounts?.some(m => m.source === control && m.target === control && m.readOnly));
+  assert(selectsPaidLive(live) && live.privateWriter && !live.nodeAuthTokenFile && /^[a-f0-9]{64}$/.test(digest));
+  for (const path of [nativeRuntimeDirectory, target.stateRoot, policy.graph.releaseRoot])
+    assert(/^\/[a-zA-Z0-9_./-]+$/.test(path) && resolve(path) === path && !root.startsWith(path + "/") && root !== path);
+  const args = [config, digest].join(" ");
+  return {
+    socket: ["[Unit]", "Description=Private Live author connection", "", "[Socket]",
+      "ListenStream=" + socket, "SocketUser=1000", "SocketMode=0600", "DirectoryMode=0755",
+      "Accept=yes", "MaxConnections=1", "RemoveOnStop=yes", ""].join("\n"),
+    service: ["[Unit]", "Description=Private Live author", "After=pirate-writer-proxy.service",
+      "BindsTo=pirate-writer-proxy.service", "", "[Service]", "User=" + authorUid, "Group=" + authorUid,
+      "StandardInput=socket", "Restart=no", "UMask=0077", "LimitCORE=0", "PrivatePIDs=yes", "PrivateTmp=yes",
+      "ProtectSystem=strict", "ProtectHome=yes", "RestrictNamespaces=yes", "CapabilityBoundingSet=", "NoNewPrivileges=yes",
+      "InaccessiblePaths=" + target.stateRoot + " " + nativeRuntimeDirectory + " " + policy.graph.releaseRoot,
+      "InaccessiblePaths=-/var/lib/pirate-web2-keys -/var/lib/pirate-web2-setup -/run/docker.sock",
+      "ReadOnlyPaths=" + authorStore + " " + root,
+      "LoadCredential=started:/var/lib/pirate-writer-setup/started-pirate-writer-proxy.json",
+      "RestrictAddressFamilies=AF_UNIX AF_INET", "IPAddressDeny=any", "IPAddressAllow=127.0.0.1/32",
+      "UnsetEnvironment=NODE_DEBUG NODE_DEBUG_NATIVE NODE_OPTIONS NODE_PATH NODE_V8_COVERAGE NODE_COMPILE_CACHE LD_PRELOAD LD_LIBRARY_PATH",
+      "ExecStartPre=/usr/bin/python3 -I -B -c " + JSON.stringify(preflight) + " " + root + " " + args,
+      "ExecStart=" + root + "/toolchain/node " + root + "/source/deploy/bee-writer/private-live-author.ts " + args + " --installed",
+      "StandardOutput=null", "StandardError=null", ""].join("\n"),
+  };
 }

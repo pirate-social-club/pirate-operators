@@ -5,15 +5,77 @@ import { readFile, readdir, rename } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import type { ReturnedSite } from "../deploy/linux/community-return-finish.ts";
-import "./fixtures/primary-service-key.ts";
+import { issue } from "./fixtures/primary-service-key.ts";
+import { hash } from "../deploy/linux/backend-state.ts";
 
-const { closedCopy } = await import("./fixtures/closed-name-return.ts");
+const { closedCopy, freshPrimary } = await import("./fixtures/closed-name-return.ts");
 const { placeHostReturn } = await import("../deploy/linux/web2-host-return.ts");
 const { composeHost, composeHostIngress, measuredHostFingerprint } = await import("../deploy/linux/web2-host-compose.ts");
-const { primaryAdmission } = await import("../deploy/linux/primary-admission.ts");
+const { RETURN_GUARD } = await import("../deploy/linux/maintenance-guard.ts");
+const { primaryAdmission, acceptPrimaryApproval } = await import("../deploy/linux/primary-admission.ts");
 
-test("only an intact guarded move can prepare unsigned inputs with the prior decision", async t => {
-  const f = await closedCopy(t);
+test("fresh private Live refuses the legacy direct token", async t => {
+  const { fresh } = await freshPrimary(t, "legacy");
+  assert(fresh.facts.playback && !Object.hasOwn(fresh.facts, "returning"));
+  assert.equal(hash(await readFile(join(fresh.facts.paths.state, "inputs/swarm-auth.txt"))), fresh.identities.swarmTokenSha256);
+  await assert.rejects(composeHost(fresh), { message: "private_live_direct_token" });
+});
+
+test("strict ingress checks the writer independently of the playback return refusal", async t => {
+  const { fresh } = await closedCopy(t, true);
+  const { facts, identities } = fresh;
+  const verified = { identities, hostFingerprint: await measuredHostFingerprint(facts) };
+  const playback = facts.playback!;
+  const wrong = { ...playback, privateWriter: { ...playback.privateWriter, serviceHash: "7".repeat(64) } };
+  assert.notEqual(wrong.privateWriter.serviceHash, identities.swarmTokenSha256);
+  await composeHostIngress(facts, identities, verified);
+  await assert.rejects(composeHostIngress({ ...facts, playback: wrong }, identities, verified),
+    { message: "hns_primary_live_refused" });
+  for (const candidate of [playback, wrong])
+    await assert.rejects(composeHost({ ...fresh, firstSetup: false, facts: { ...facts, returning: true, playback: candidate } }),
+      { message: "private_live_return_refused" });
+});
+
+// Isolate the guard with a simulated receipt. Private placement itself must refuse.
+test("a signed private policy cannot become ordinary before or after new approval", async t => {
+  const f = await closedCopy(t, true);
+  const { opened, keys, state, copySha256, serverIpv4 } = f.request;
+  const backend = "state/service/service-secrets/backend.json";
+  const identities = { ...f.original, swarmTokenSha256: "8".repeat(64) };
+  const tls = { ...f.leaf, tlsKeyFile: join(keys, "redirect/leaf.key"), tlsCertFile: join(keys, "redirect/leaf.pem") };
+  await f.put(tls.tlsKeyFile, await readFile(f.leaf.tlsKeyFile));
+  await f.put(tls.tlsCertFile, await readFile(f.leaf.tlsCertFile));
+  for (const file of await readdir(join(opened, "state/wizard")))
+    await f.put(join(state, "wizard", file), await readFile(join(opened, "state/wizard", file)));
+  await f.put(join(state, "returned", backend), await readFile(join(opened, backend)));
+  await f.put(join(state, "returned/placed.json"), { copySha256, placed: 1, kept: [backend],
+    identitiesSha256: hash(JSON.stringify(identities) + "\n") });
+  const guard = join(state, "maintenance/maintenance-guard.json");
+  await f.put(guard, { schema: RETURN_GUARD, copySha256 });
+  const moved = f.replacement(tls, identities);
+  const { live, ...services } = moved.services;
+  const { playback, ...ordinary } = moved.facts;
+  assert(live && playback && f.policy.live?.enabled);
+  await assert.rejects(composeHost({ ...moved, facts: { ...moved.facts, returning: undefined } }),
+    { message: "hns_primary_approval_mismatch" });
+  const refuseDowngrade = async () => {
+    await assert.rejects(composeHost({ ...moved, services, facts: { ...ordinary, features: [] } }),
+      { message: "hns_primary_live_refused" });
+    assert.deepEqual(JSON.parse(await readFile(guard, "utf8")), { schema: RETURN_GUARD, copySha256 });
+    assert.deepEqual(await readdir(join(state, "plans")), []);
+  };
+  const placement = { ipv4: serverIpv4, ipv6: null, hostFingerprint: await measuredHostFingerprint(moved.facts) };
+  const ingress = { ...f.policy.ingress, configurationFile: join(state, "Caddyfile"),
+    tls: { kind: "hns-primary" as const, entrance: tls, placement } };
+  assert.equal(await primaryAdmission(ingress, f.ids, true), "hns_primary_approval_mismatch");
+  await refuseDowngrade();
+  await acceptPrimaryApproval(ingress, f.ids, issue({ ...f.approval, ...placement, sequence: 5 }));
+  assert.equal(await primaryAdmission(ingress, f.ids, true), null);
+  await refuseDowngrade();
+});
+
+test("only an intact guarded move without Live can prepare unsigned inputs with the prior decision", async t => {
+  const f = await closedCopy(t, false);
   const { state, oldServer, serverIpv4 } = f.request;
   await new Promise<void>(resolve => f.prior.close(() => resolve()));
   const placed = await placeHostReturn({ ...f.request, hostnameMode: "hns-primary" }, f.look);
@@ -47,13 +109,10 @@ test("only an intact guarded move can prepare unsigned inputs with the prior dec
     assert.deepEqual(await readdir(at("plans")), []);
   });
 
-  await t.test("first setup, a different installation, writer or extra leaf pin cannot use the exception", async () => {
+  await t.test("an unverified return, a different installation or extra leaf pin cannot use the exception", async () => {
     const change = (patch: Partial<typeof facts>) => composeHost({ ...moved, facts: { ...facts, ...patch } });
-    await assert.rejects(change({ returning: undefined }), /hns_primary_approval_mismatch/);
     await assert.rejects(change({ installationId: "other-host" }), /community_return_other_community/);
-    const playback = facts.playback!;
-    await assert.rejects(change({ playback: { ...playback, privateWriter: {
-      ...playback.privateWriter, serviceHash: "7".repeat(64) } } }), /hns_primary_live_refused/);
+    await assert.rejects(composeHostIngress(facts, identities), /hns_primary_placement_invalid/);
     await assert.rejects(change({ primary: { ...tls, allowedSpkiSha256: [...tls.allowedSpkiSha256, "8".repeat(64)] } }),
       /community_return_primary_changed/);
   });
@@ -88,6 +147,7 @@ test("only an intact guarded move can prepare unsigned inputs with the prior dec
     await refuse(site, row => ({ ...row, old: [serverIpv4] }), reason);
     await refuse(site, row => ({ ...row, own: [serverIpv4, oldServer] }), reason);
     await refuse<ReturnedSite>(site, row => ({ ...row, accounts: { ...row.accounts, operator: row.accounts.publisher } }), reason);
+    await refuse<ReturnedSite>(site, row => ({ ...row, accounts: { ...row.accounts, "live-feed": row.accounts.publisher } }), reason);
   });
   await t.test("a changed policy, enrollment or committed digest cannot explain a placement mismatch", async () => {
     const backend = "returned/state/service/service-secrets/backend.json";
