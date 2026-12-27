@@ -26,3 +26,12 @@ test("a broken publication journal preserves the approved primary and paired own
   assert.deepEqual(await run(80, join(import.meta.dirname, "fixtures/member-registration.ts"), "restart"),
     ["closed", "pinned", "prepared", "reopened", "approved", "primary and paired owner", "missing page refused"]);
 });
+
+test("installed member Publish and renewal read the approved primary over loopback HTTPS", async t => {
+  const run = await lowPortNamespace(t, 120000, true);
+  if (!run) return t.skip("this host does not allow a private network namespace");
+  const results = await run(80, join(import.meta.dirname, "fixtures/member-registration.ts"), "publish");
+  assert.deepEqual(results, ["closed", "pinned", "prepared", "reopened", "approved",
+    "ordinary CA", "published", "changed leaf refused", "wrong installation refused", "missing approval refused", "renewed"]);
+  t.diagnostic(JSON.stringify(results));
+});

@@ -33,11 +33,12 @@ const cleanup: (() => Promise<void>)[] = [];
 const t = { after(fn: () => Promise<void>) { cleanup.push(fn); } };
 const f = await ingressFixture();
 const results: string[] = [];
-try {
+async function run() {
   const hostname = "upstream.test", origin = "https://" + hostname;
   const primaryChoice = { hostnameMode: "hns-primary" as const, hostname };
   const entrance = await sharedLeaf(f.root, "DNS:" + hostname, hostname);
-  const recovery = process.argv[2] === "restart";
+  const publication = process.argv[2] === "publish";
+  const recovery = publication || process.argv[2] === "restart";
   const publicKey = recovery ? await createPhoneKey(f.ingress.dataDirectory) : dashKey;
   const phone = { ipv4, publicKey, revision: 2, origins: [pageOrigin] };
   const primaryIngress = publicIngressFrom({ ...f.ingress, origin, httpPort: 80, httpsPort: 443, phone,
@@ -73,8 +74,7 @@ try {
   const issuer = await readFile(join(installer.selected.issuerDir, "issuer-ed25519.pkcs8.der"));
   const mirrorInputs = { admissionFile, trust: installer.trust, installationId,
     wizardDirectory: join(f.root, "config"), lease: f.lease,
-    canonicalIngress: { port: 443, caFile: entrance.tlsCertFile },
-    clientBootstrapTransport: async () => new Response(null, { status: 503 }) };
+    canonicalIngress: { port: 443, caFile: join(f.root, "ingress-ca.pem") } };
   const unlisted = { ...bindingPolicy, graph: { ...bindingPolicy.graph, applicationBindings: [] } };
   await assert.rejects(openProductionWeb2EnsMirror({ ...mirrorInputs,
     signedPolicy: signRecord(unlisted, installer.trust, issuer) }), /web2_ens_mirror_admission_pin_mismatch/);
@@ -138,9 +138,15 @@ try {
     const resume = () => startPublicIngress(primaryIngress, f.lease, () => f.lease.assertHeld(),
       communityId, { kind: "client", identity: ids });
     const first = await resume();
-    try { await inspectCommunityIngress(primaryIngress, communityId, true); }
-    finally { await first.stop(); }
-    results.push("approved");
+    try {
+      await inspectCommunityIngress(primaryIngress, communityId, true);
+      results.push("approved");
+      if (publication) {
+        const { checkPublication } = await import("./member-publication.ts");
+        results.push(...await checkPublication(f, installer, bindingPolicy, admissionFile, ids));
+        return;
+      }
+    } finally { await first.stop(); }
 
     const journal = join(mirrorInputs.wizardDirectory, "ens-mirror", "web2-ens-mirror-original.json");
     await writeFile(journal, "{", { mode: 0o600 });
@@ -201,7 +207,8 @@ try {
     assert.deepEqual(await setup.read(), plan);
     results.push("missing page refused");
   }
-} finally {
+}
+try { await run(); } finally {
   await f.close();
   for (const remove of cleanup) await remove();
 }
