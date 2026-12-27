@@ -401,8 +401,8 @@ export class RecognitionStore {
       .bind(r.recording_id).first<{ n: number; at: number | null }>();
     return !!row?.at && this.now() - row.at < servicePause(row.n);
   }
-  /** A refusal answers only its own dispatch. Keep both the last send (to
-   * resume an interrupted response) and the last one that may have landed. */
+  /** A refusal answers only its own dispatch. Retry timing uses the last
+   * possible send, while cleanup must account for every one of them. */
   async uploadHistory(r: Recording) {
     const { results } = await this.database.withSession("first-primary")
       .prepare(`WITH ${RecognitionStore.own} SELECT kind,created_at,evidence_json FROM own
@@ -419,10 +419,8 @@ export class RecognitionStore {
       }
     }
     const attempts = [...sends.values()];
-    return {
-      last: attempts.at(-1),
-      outstanding: attempts.findLast(send => !send.receipt || providerAnswer("upload", send.receipt).stored),
-    };
+    const possible = attempts.filter(send => !send.receipt || providerAnswer("upload", send.receipt).stored);
+    return { last: attempts.at(-1), outstanding: possible.at(-1), possibleUploads: possible.length };
   }
   /** Remember confirmed copies across selection and acknowledged removals
    * across restarts. An ID in this history alone never authorizes a new removal. */

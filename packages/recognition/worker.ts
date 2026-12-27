@@ -297,15 +297,23 @@ export async function advanceEnrollment(
         r = await store.transition(r!, "deleted", { reason: FILE_LEFT, reservationId: ended.reservationId });
         return "deleted" as const;
       };
-      if (store.now() - ended.at >= REMOVAL_GIVEN_UP_AFTER_MS) return await leave();
+      const expired = () => store.now() - ended.at >= REMOVAL_GIVEN_UP_AFTER_MS;
+      if (expired()) return await leave();
 
       const { missing, removed } = await store.cleanupFiles(r);
-      const primary = r.provider_file_id;
-      if (primary && !removed.has(primary)) {
-        if (await deps.catalog.remove(r, signal, beforeSend("delete")) !== "deleted") return "waiting";
-        removed.add(primary);
-        missing.delete(primary);
-      }
+      // A failed response leaves just this ID open. Each additional file
+      // still needs its own current marker, authorization and live claim.
+      const primary = r.provider_file_id, attempted = new Set<string>();
+      const remove = async (fileId: string) => {
+        if (removed.has(fileId) || attempted.has(fileId)) return;
+        attempted.add(fileId);
+        missing.add(fileId);
+        if (await deps.catalog.remove({ ...r!, provider_file_id: fileId }, signal, beforeSend("delete")) === "deleted") {
+          removed.add(fileId);
+          missing.delete(fileId);
+        }
+      };
+      if (primary) await remove(primary);
       // Look past the selected ID. Save every newly marked copy before
       // removing any of them, even on the confirmation page.
       const list = async () => {
@@ -320,18 +328,19 @@ export async function advanceEnrollment(
       };
       const { found, files } = await list();
       for (const file of files) {
-        if (removed.has(file.fileId)) return "waiting";
-        if (await deps.catalog.remove({ ...r, provider_file_id: file.fileId }, signal, beforeSend("delete")) !== "deleted")
-          return "waiting";
-        missing.delete(file.fileId);
-        removed.add(file.fileId);
+        if (expired()) {
+          await store.requireClaim(r);
+          return await leave();
+        }
+        await remove(file.fileId);
       }
       const rest = files.length ? (await list()).found : found;
       if (rest.outcome !== "none" || missing.size) return "waiting";
       // A conflict or an hour of unproven answers already ended the song.
       // For a fresh cancellation give an unanswered upload its full window.
       if (!primary && ended.reason === "catalog_unclear") return await leave();
-      if (rest.unproven || (!removed.size && (await store.uploadHistory(r)).outstanding))
+      // Distinct acknowledged IDs each cover at most one possible upload.
+      if (rest.unproven || removed.size < (await store.uploadHistory(r)).possibleUploads)
         return ended.reason === "withdrawn" || removed.size ? "waiting" : await leave();
       r = await store.transition(r, "deleted", { fileId: primary });
       return "deleted";
