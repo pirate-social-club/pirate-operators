@@ -1209,3 +1209,192 @@ test(`a later copy gets a turn after ${loss ? "transport loss" : "six slow failu
   assert.deepEqual([notices(s), await savedNotices(s)], [[song.id], [song.id]]);
   assert.deepEqual(await s.read("quota_charges"), charges);
 });
+
+// The original lookup and the upload each reserve two scopes. Retries must
+// keep the first upload operation even when their dispatch attempts differ.
+async function checkSends(s: StallFixture, charges: Row[], count: number) {
+  const sends = (await s.read("events")).filter(e => e.kind === "upload_unknown").map(e => JSON.parse(String(e.evidence_json)));
+  assert.deepEqual([s.sent.uploads, sends.length, new Set(sends.map(e => e.attempt)).size], [count, count, count]);
+  assert.equal(new Set(sends.map(e => e.operationId)).size, 1);
+  assert.deepEqual([charges.length, charges.filter(q => q.operation_id === sends[0].operationId).length], [4, 2]);
+  assert.deepEqual(await s.read("quota_charges"), charges);
+}
+
+async function finishCleanup(s: StallFixture, id: string, warnings: string[]) {
+  s.f.restart();
+  await s.f.runRecording(id);
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, notices(s), await savedNotices(s)], ["deleted", warnings, warnings]);
+}
+
+const page = (...data: Row[]) => Response.json({ data, next_page_url: null });
+
+// A saved answer names a copy the next listing omits. Remember it without
+// using its old marker as permission to remove a secondary file.
+for (const visible of [true, false])
+test(`saved upload before selection, hidden file ${visible ? "returns" : "stays hidden"}`, { timeout: 180_000 }, async t => {
+  let fault: ReturnType<typeof journalFault> | undefined;
+  const s = await stallFixture({ windowSeconds: DAYS, serviceDatabase(db) {
+    fault ??= journalFault(db, (_, values) => values.includes("receipt:upload"));
+    return fault.database;
+  } });
+  t.after(() => s.f.dispose());
+  s.upload.push(lands(s, [() => {}, () => {}], row => Response.json({ data: row })));
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  const charges = await s.read("quota_charges"), [first, second] = s.f.files.values();
+  assert.ok(fault?.fired() && first && second);
+  assert.deepEqual([(await recording(s)).state, (await recording(s)).provider_file_id], ["upload_unknown", null]);
+  const answer = (await s.read("events")).find(e => e.kind === "receipt:upload")!;
+  assert.equal(JSON.parse(JSON.parse(String(answer.evidence_json)).receipt.body).data.id, 71);
+  s.f.restart();
+  s.lookup.push(page(second), page(), page());
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, (await recording(s)).provider_file_id], ["processing", "72"]);
+  await cancel(s, song);
+  s.clock.offset += minutes(8);
+  s.f.restart();
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, remaining(s), await removals(s), notices(s)], ["deleting", [71], [["72", 204]], []]);
+  s.clock.offset += minutes(1);
+  if (!visible) s.lookup.push(page());
+  await s.f.runRecording(id);
+  assert.equal((await recording(s)).state, visible ? "deleted" : "deleting");
+  s.clock.offset += minutes(2);
+  await finishCleanup(s, id, visible ? [] : [song.id]);
+  assert.deepEqual([remaining(s), s.sent.deletes, await removals(s)], visible
+    ? [[], 2, [["72", 204], ["71", 204]]] : [[71], 1, [["72", 204]]]);
+  await checkSends(s, charges, 1);
+});
+
+// The retry is selected and removed before a listing ever names it. An old
+// answer or one contradicting its own dispatch cannot settle both sends.
+for (const marker of ["matching", "legacy", "contradictory"] as const)
+test(`directly selected retry removed before listing with ${marker} attempt`, { timeout: 180_000 }, async t => {
+  const s = await stallFixture({ windowSeconds: DAYS, second: marker === "matching" });
+  t.after(() => s.f.dispose());
+  s.upload.push(lands(s, [() => {}], lost));
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  const charges = await s.read("quota_charges"), [first] = s.f.files.values();
+  s.f.files.clear();
+  s.f.files.set("first", first!);
+  s.lookup.push(page());
+  s.upload.push(lands(s, [row => {
+    row.id = 72;
+    row.acr_id = "custom-72";
+    row.state = -1;
+    const meta = row.user_defined as Row;
+    if (marker === "legacy") delete meta.upload_attempt;
+    if (marker === "contradictory") {
+      const previous = first!.user_defined as Row;
+      [meta.upload_attempt, previous.upload_attempt] = [previous.upload_attempt, meta.upload_attempt];
+    }
+  }], row => Response.json({ data: row })));
+  s.clock.offset += minutes(11);
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, (await recording(s)).provider_file_id, remaining(s)], ["failed", "72", [71, 72]]);
+  await s.f.runShared(song.id);
+  s.f.restart();
+  await s.f.runRecording(id);
+  assert.deepEqual([remaining(s), await removals(s)], [[], [["72", 204], ["71", 204]]]);
+  const proven = marker === "matching";
+  assert.deepEqual([(await recording(s)).state, notices(s)], [proven ? "deleted" : "deleting", []]);
+  if (!proven) s.clock.offset += minutes(11);
+  await finishCleanup(s, id, proven ? [] : [song.id]);
+  assert.equal(s.sent.deletes, 2);
+  await checkSends(s, charges, 2);
+  if (proven) assert.equal((await drive(s.f, (await s.song(1, "distinct")).jobId, 1)).phase, "published");
+});
+
+// The trying entry survives a stop before transport. A failed GET cannot
+// prove absence or confer authority after the claim or installation is lost.
+for (const failure of ["transport", "malformed", "503", "lease", "installation", "deadline"] as const)
+test(`retry selected removal after interrupted turn and lookup failure: ${failure}`, { timeout: 180_000 }, async t => {
+  let fault: ReturnType<typeof journalFault> | undefined;
+  const s = await stallFixture({ windowSeconds: DAYS, serviceDatabase(db) {
+    fault ??= journalFault(db, (_, values) => values.includes(JSON.stringify({ trying: "71" })));
+    return fault.database;
+  } });
+  t.after(() => s.f.dispose());
+  s.upload.push(lands(s, [() => {}], row => Response.json({ data: row })));
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  const charges = await s.read("quota_charges");
+  await cancel(s, song);
+  assert.ok(fault?.fired());
+  assert.deepEqual([(await recording(s)).state, s.sent.deletes, remaining(s)], ["deleting", 0, [71]]);
+  s.clock.offset += minutes(failure === "lease" ? 6 : 9);
+  s.f.restart();
+  s.lookup.push(async () => {
+    if (failure === "503") return html(503);
+    if (failure === "malformed") return Response.json({ data: {} });
+    if (failure === "lease") s.clock.offset += minutes(3);
+    if (failure === "deadline") s.clock.offset += minutes(1);
+    if (failure === "installation") await s.f.db.prepare("UPDATE shared_recognition_installation SET profile_sha256=?")
+      .bind(`0x${"0".repeat(64)}`).run();
+    throw Error("simulated listing loss");
+  });
+  if (failure === "503") s.lookup.push(html(503));
+  await s.f.runRecording(id);
+  assert.equal(s.lookup.length, 0);
+  const authorized = failure === "transport" || failure === "malformed" || failure === "503";
+  assert.deepEqual([s.sent.deletes, remaining(s), await removals(s)], authorized ? [1, [], [["71", 204]]] : [0, [71], []]);
+  if (failure === "installation") await s.f.db.prepare("UPDATE shared_recognition_installation SET profile_sha256=?").bind(s.f.profile.sha256).run();
+  if (authorized) assert.deepEqual([(await recording(s)).state, notices(s)], ["deleting", []]);
+  else s.clock.offset += minutes(2);
+  await finishCleanup(s, id, authorized ? [] : [song.id]);
+  assert.equal(s.sent.deletes, authorized ? 1 : 0);
+  await checkSends(s, charges, 1);
+});
+
+// A definite refusal accounts for its own request only. Even two removed
+// copies of the second send leave the first open until the original deadline.
+for (const count of [1, 2]) for (const late of [true, false])
+test(`422 after ${count} unanswered sends, first file ${late ? "appears late" : "stays hidden"}`, { timeout: 180_000 }, async t => {
+  const s = await stallFixture({ windowSeconds: DAYS, second: count === 2 && late });
+  t.after(() => s.f.dispose());
+  s.upload.push(lands(s, [() => {}], lost));
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  const charges = await s.read("quota_charges"), [first] = s.f.files.values();
+  s.f.files.clear();
+  s.f.files.set("first", first!);
+  if (count === 2) s.upload.push(lands(s, [72, 73].map(id => row => {
+    row.id = id;
+    row.acr_id = `custom-${id}`;
+  }), lost));
+  s.upload.push(html(422));
+  for (let i = 0; i < count; i++) {
+    s.lookup.push(page());
+    s.clock.offset += minutes(11);
+    s.f.restart();
+    await s.f.runRecording(id);
+  }
+  assert.deepEqual([(await recording(s)).state, s.sent.uploads], ["failed", count + 1]);
+  s.clock.offset += minutes(61);
+  await s.f.runShared(song.id);
+  assert.deepEqual(await resolved(s), [["catalog_unclear", "service"]]);
+  const copies = [...s.f.files.values()].slice(1);
+  s.lookup.push(page(...copies));
+  if (count === 2) s.lookup.push(page());
+  await s.f.runRecording(id);
+  const prior = count === 2 ? [["72", 204], ["73", 204]] : [];
+  assert.deepEqual([remaining(s), await removals(s)], [[71], prior]);
+  const other = count === 2 && late ? await s.song(1, "distinct") : null;
+  if (other) {
+    await s.f.runShared(other.id);
+    assert.equal(await s.call(other.id), undefined);
+  }
+  s.clock.offset += minutes(8);
+  s.f.restart();
+  s.lookup.push(page());
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, notices(s), await savedNotices(s)], ["deleting", [], []]);
+  s.clock.offset += minutes(1);
+  if (!late) s.lookup.push(page());
+  await s.f.runRecording(id);
+  assert.equal((await recording(s)).state, late ? "deleted" : "deleting");
+  s.clock.offset += minutes(2);
+  await finishCleanup(s, id, late ? [] : [song.id]);
+  assert.deepEqual([remaining(s), await removals(s), s.sent.deletes], late
+    ? [[], [...prior, ["71", 204]], prior.length + 1] : [[71], prior, prior.length]);
+  await checkSends(s, charges, count + 1);
+  if (other) assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
+});
