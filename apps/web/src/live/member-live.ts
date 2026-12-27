@@ -1,6 +1,6 @@
 import { actionPrefix, chatCursor, memberAction } from "../../../../packages/community/member-actions.ts";
 import { recheckSessionOn401 as refreshSession } from "./session-recheck.ts";
-import { liveMetadata, phoneRead } from "../../../../packages/community/member-reads.ts";
+import { liveMetadata, phoneRead } from "../../../../packages/community/phone-reads.ts";
 import { memberFetch, memberGeneration, namedChatLease, namedGrant, publicService } from "./member-service.ts";
 
 // Separate from member login and from the wallet's payment recovery data.

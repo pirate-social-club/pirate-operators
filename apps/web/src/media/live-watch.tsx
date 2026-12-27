@@ -1,6 +1,6 @@
 import { liveFetch } from "../live/member-live.ts";
 import { publicService } from "../live/member-service.ts";
-import { phoneRead } from "../../../../packages/community/member-reads.ts";
+import { phoneRead } from "../../../../packages/community/phone-reads.ts";
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import Hls from "hls.js";
 import { createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch } from "solid-js";

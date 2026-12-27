@@ -1,5 +1,5 @@
 import { createEffect, createSignal } from "solid-js";
-import { phoneRead } from "../../../../packages/community/member-reads.ts";
+import { phoneImage } from "../../../../packages/community/member-reads.ts";
 import { publicService } from "./member-service.ts";
 
 // An <img> follows redirects automatically. Fetch the pinned path under the
@@ -11,7 +11,7 @@ export function createMemberPicture(source: () => string | undefined) {
   const [picture, setPicture] = createSignal<string>();
   createEffect(source, path => {
     setPicture(undefined);
-    if (!path || phoneRead(path) !== "image") return;
+    if (!path || !phoneImage(path)) return;
     const controller = new AbortController();
     const signal = controller.signal;
     let url: string | undefined;
