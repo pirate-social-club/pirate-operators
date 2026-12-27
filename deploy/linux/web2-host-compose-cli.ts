@@ -258,7 +258,8 @@ export async function runHostCompose(action: string, requestFile: string): Promi
     // still rechecks the installation and remaining lifetimes after recognition.
     try { canonicalPublicKeyIdentity(files.provision.managedInputsTrust); }
     catch { throw Error("host_setup_trust_invalid"); }
-    const { windows } = await evaluateProvisioningLifetimes(files.lifetimes);
+    const { windows, maxSafeBlockAge } = await evaluateProvisioningLifetimes(files.lifetimes);
+    assert(maxSafeBlockAge.status === "PASS", "host_setup_block_age_mismatch");
     assert(windows.some(row => row.name === "owner_publishing_grant" && row.status === "PASS") &&
       !windows.some(row => row.name === "dance_owner_window" && row.status !== "PASS"), "host_setup_publishing_window_invalid");
     return { identities, servicesSha256: request.servicesSha256 };

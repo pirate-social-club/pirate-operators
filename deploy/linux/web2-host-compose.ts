@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { readdir, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { canonical, exact, hashJson, hashText, insist, object } from "../../packages/community/common.ts";
+import { bytes32, canonical, exact, hashJson, hashText, insist, object } from "../../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument } from "../../packages/community/hosted-enrollment.ts";
 import { CATALOG_OWNER_POLICY_HASH, CATALOG_OWNER_POLICY_VERSION } from "../../packages/community/owner-policy.ts";
 import { DANCE_PRIVATE_MEDIA_POLICY } from "../../packages/dance/contracts.ts";
@@ -154,6 +154,9 @@ export function hostServices(input: unknown, features: readonly Feature[]) {
     ["live", has("live")], ["rewards", has("rewards")]] as const)
     insist(Object.hasOwn(row, section) === selected, `host_setup_${section}_selection_mismatch`);
   const signing = fields(row.signing, ["origin", "closureSha256"]);
+  let closure: string;
+  try { closure = bytes32(signing.closureSha256); }
+  catch { throw Error("host_setup_closure_invalid"); }
   const trust = fields(row.managedInputsTrust, ["keyId", "spki"]);
   const enrollment = fields(row.enrollment, ["notice", "policy"]);
   const policy = policyDocument(parsePolicyDocument(enrollment.policy));
@@ -172,7 +175,7 @@ export function hostServices(input: unknown, features: readonly Feature[]) {
     row, policy, notice, deployment, window, publisherMinimumWei: least(funding.publisherMinimumWei),
     drawingMinimumWei: funding.drawingMinimumWei === undefined ? undefined : least(funding.drawingMinimumWei),
     rpcUrl: (endpoint(row.chainRpcUrl), row.chainRpcUrl as string),
-    signing: { origin: endpoint(signing.origin).origin, closure: word(signing.closureSha256, "host_setup_closure_invalid") },
+    signing: { origin: endpoint(signing.origin).origin, closure },
     trust: { keyId: word(trust.keyId, "host_setup_trust_invalid"), spki: word(trust.spki, "host_setup_trust_invalid") },
     recognition: recognitionProfile(row.recognition),
     mirrors: row.mirrors === undefined ? undefined : hostMirrors(row.mirrors),
