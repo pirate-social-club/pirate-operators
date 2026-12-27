@@ -16,6 +16,7 @@ import { ingressFixture } from "./linux-web2-installation.ts";
 import { sharedLeaf } from "./shared-ingress.ts";
 import { FILES, policyFiles } from "../../deploy/linux/community-copy-files.ts";
 import { placeCommunityReturn } from "../../deploy/linux/community-return-files.ts";
+import { phoneReads } from "./phone-reads.ts";
 import { phoneIssuer } from "./phone-issuer.ts";
 
 const ip = "192.0.2.1", page = "https://page.example", name = "upstream.test";
@@ -76,9 +77,9 @@ try {
   issuer.ca = ca.directory;
   automation.renew_interval = "2s";
   const namedCa = await readFile(entrance.tlsCertFile);
-  function read(path = api, fields: Record<string, string | string[] | undefined> = headers, method = "GET", host = ip, sni = "") {
+  function read(path = api, fields: Record<string, string | string[] | undefined> = headers, method = "GET", host = ip, sni = "", localAddress?: string) {
     return new Promise<{ status: number; body: string; headers: IncomingHttpHeaders; serial: string }>((resolve, reject) => {
-      request({ hostname: "127.0.0.1", servername: sni, port: 443, path, method, agent: false,
+      request({ hostname: "127.0.0.1", servername: sni, port: 443, path, method, agent: false, localAddress,
         ca: sni ? namedCa : ca.ca, checkServerIdentity: (_, peer) => checkServerIdentity(sni || ip, peer),
         headers: { Host: host, ...fields }, signal: AbortSignal.timeout(4000) }, res => {
         const socket = res.socket as TLSSocket;
@@ -254,7 +255,9 @@ try {
           assert.equal(response.headers[key], undefined);
         assert(!JSON.stringify(response).includes(ip));
       }
-      for (const kind of ["redirect", "page", "leak"]) {
+      // Literal addresses are legitimate member content. The fixture below
+      // compares whole posts from the primary and the phone entrance.
+      for (const kind of ["redirect", "page"]) {
         const blocked = await read("/api/media/feed?video=" + kind);
         assert.equal(blocked.status, 502);
         assert(!JSON.stringify(blocked).includes(ip));
@@ -278,6 +281,7 @@ try {
       assert.equal((await read()).serial, renewed);
       assert.equal(ca.state.issued, 2);
       assert.equal(ca.state.challenges, 2);
+      await phoneReads(f, read, ca.ca, namedCa);
     });
     process.stdout.write(JSON.stringify({ issued: ca.state.issued, challenges: ca.state.challenges, persisted: true }));
   } finally { ca.close(); }

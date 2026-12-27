@@ -104,8 +104,8 @@ function sendRange(res: ServerResponse, body: Buffer, range: string) {
 
 async function forward(p: PublicIngress, ca: Buffer, req: IncomingMessage, res: ServerResponse,
   path: string, kind: string) {
-  const binary = kind === "segment" || kind === "audio" || kind === "video";
-  const range = binary && req.headers.range;
+  const binary = kind === "image" || kind === "segment" || kind === "audio" || kind === "video";
+  const range = binary && kind !== "image" && req.headers.range;
   const controller = new AbortController();
   res.once("close", () => controller.abort());
   const upstream = request(p.upstream, {
@@ -133,6 +133,7 @@ async function forward(p: PublicIngress, ca: Buffer, req: IncomingMessage, res: 
     const type = h["content-type"]?.split(";")[0].trim().toLowerCase();
     assert(type && (kind === "json" ? type === "application/json" :
       kind === "playlist" ? type === "application/vnd.apple.mpegurl" :
+      kind === "image" ? (type === "image/jpeg" || path.endsWith("/artwork") && ["image/png", "image/webp"].includes(type)) :
       kind === "audio" ? /^audio\/[a-z0-9.+-]+$/.test(type) : type === "video/mp4"));
     const ip = p.phone!.ipv4;
     if (!binary) {
@@ -144,7 +145,7 @@ async function forward(p: PublicIngress, ca: Buffer, req: IncomingMessage, res: 
       return void res.end(body);
     }
     res.setHeader("Content-Type", type);
-    res.setHeader("Accept-Ranges", "bytes");
+    if (kind !== "image") res.setHeader("Accept-Ranges", "bytes");
     if (h.etag && !h.etag.includes(ip)) res.setHeader("ETag", h.etag);
     if (status === 206) {
       assert(h["content-range"] && /^bytes \d+-\d+\/\d+$/.test(h["content-range"]));
@@ -165,7 +166,8 @@ async function serve(p: PublicIngress, ca: Buffer, communityId: string, req: Inc
   const origin = h.origin;
   if (!kind || !origin || !phone.origins.includes(origin) ||
       (h["sec-fetch-mode"] !== undefined && h["sec-fetch-mode"] !== "cors") ||
-      (h["sec-fetch-dest"] !== undefined && !["empty", "audio", "video"].includes(String(h["sec-fetch-dest"]))))
+      (h["sec-fetch-dest"] !== undefined && !["empty", "audio", "video"].includes(String(h["sec-fetch-dest"])) &&
+        !(kind === "image" && h["sec-fetch-dest"] === "image")))
     return refuse(res, 403);
   if (h.cookie !== undefined || h.authorization !== undefined || h["proxy-authorization"] !== undefined ||
       h["transfer-encoding"] || Number(h["content-length"] ?? 0) !== 0)
