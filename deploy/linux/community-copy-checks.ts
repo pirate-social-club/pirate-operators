@@ -40,7 +40,8 @@ export interface CopiedSite {
 const WIZARD = "state/wizard/", ORIGINAL = "web2-wizard-original.json", INITIALIZED = "web2-wizard-initialized.json",
   ACTIVATION = "web2-activation-sidecar.json", SELECTION = "web2-signing-selection.json";
 const SIGNING = ["web2-signing-initialized.json", "web2-signing-accepted.json", "web2-signing-sidecar.json"];
-const AUTHORITY = "state/inputs/upstream-ca.crt", CERTIFICATE = "state/inputs/server.crt", KEY = "state/inputs/server.key";
+export const AUTHORITY = "state/inputs/upstream-ca.crt";
+const CERTIFICATE = "state/inputs/server.crt", KEY = "state/inputs/server.key";
 const CREDENTIAL = NEEDED_TO_POST[0]!;
 export const IDENTITIES = "setup/public/identities.json", ISSUER_PUBLIC = "keys/issuer/issuer-public.json";
 const PHONE_KEY = "state/phone/address-ed25519.pkcs8.der";
@@ -118,17 +119,16 @@ export function installationProblems(db: DatabaseSync, original: Web2NativeOrigi
   return problems;
 }
 
-const authorityWhole = (body: Buffer, { upstreamCaSha256 }: HostIdentities) => createHash("sha256").update(body).digest("hex") === upstreamCaSha256;
+export const authorityWhole = (body: Buffer, { upstreamCaSha256 }: HostIdentities) => createHash("sha256").update(body).digest("hex") === upstreamCaSha256;
 
 /** Each by itself, and how a return, setup or the first start reads it. */
-export const READ_ALONE: [name: RegExp, read: (body: Buffer, identities: HostIdentities) => unknown][] = [
+export const READ_ALONE: [name: RegExp, read: (body: Buffer) => unknown][] = [
   [/^state\/wizard\/web2-signing-sidecar\.json$/, body => returnedPublishing(body.toString("utf8"))],
   [/^state\/wizard\/web2-activation-sidecar\.json$/, body => returnedActivation(body.toString("utf8"))],
   [/^state\/wizard\/ens-mirror\/web2-ens-mirror-original\.json$/, body => savedEnsMirror(json(body))],
   [/^state\/wizard\/telegram-bot\/state\.json$/, body => savedTelegramState(body.toString("utf8"))],
   [/^setup\/public\/host-[a-f0-9]{16}\/provision\.json$/, body => returnedHost(body.toString("utf8"))],
   [/^keys\/roles\/service-auth\.txt$/, body => requireServiceCredential(body)],
-  [/^state\/inputs\/upstream-ca\.crt$/, (body, identities) => assert(authorityWhole(body, identities))],
 ];
 
 /** Lays files in a private folder and lets the site's own reader open it there. A full disk or a
@@ -161,15 +161,15 @@ async function opens<T>(work: string, files: [name: string, body: string | Buffe
  * checked. `files` holds their bytes as they went into the copy. `work` is a private folder of this copy: the
  * Wizard's own readers take a folder, so its records are laid there. No key is. */
 export async function damagedTogether(files: ReadonlyMap<string | undefined, Buffer>, work: string,
-  identities: HostIdentities, site: CopiedSite | undefined, renewed: boolean, primaryChoice?: PrimaryChoice) {
+  identities: HostIdentities | undefined, site: CopiedSite | undefined, renewed: boolean, primaryChoice?: PrimaryChoice) {
   const damaged = new Set<string>(), unchecked = new Set<string>();
   /** The signed file of the .eth name, if a return would not find it whole. */
   let nameless: string | undefined;
   const certificate = files.get(CERTIFICATE), key = files.get(KEY), authority = files.get(AUTHORITY);
   // A damaged authority is named above, and says nothing about the certificate.
-  if (certificate && authority && authorityWhole(authority, identities) && !reads(() => requireServerCertificate(certificate, authority, identities.hostname))) damaged.add(CERTIFICATE);
+  if (certificate && authority && identities && authorityWhole(authority, identities) && !reads(() => requireServerCertificate(certificate, authority, identities.hostname))) damaged.add(CERTIFICATE);
   else if (certificate && key && !certificateFits(key, certificate)) damaged.add(KEY);
-  if (site && !reads(() => requireHostIdentities(identities, new URL(site.origin).hostname))) damaged.add(IDENTITIES);
+  if (site && (!identities || !reads(() => requireHostIdentities(identities, new URL(site.origin).hostname)))) damaged.add(IDENTITIES);
 
   /** As the first start finds them: the return has changed some. */
   async function starts(names: string[], open: (directory: string) => Promise<unknown>) {

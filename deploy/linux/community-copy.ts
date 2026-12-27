@@ -12,7 +12,7 @@ import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
 import { primaryFolder, type policyFiles, AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
-import { BACKEND, damagedTogether, ENS_ADMISSION, IDENTITIES, installationProblems, ISSUER_PUBLIC, READ_ALONE, reads, TOGETHER, type CopiedInstallation, type CopiedSite } from "./community-copy-checks.ts";
+import { AUTHORITY, authorityWhole, BACKEND, damagedTogether, ENS_ADMISSION, IDENTITIES, installationProblems, ISSUER_PUBLIC, READ_ALONE, reads, TOGETHER, type CopiedInstallation, type CopiedSite } from "./community-copy-checks.ts";
 import { agrees, measureBlob, type AcceptedMedia, type CopiedBlob, type IndexedBlob } from "./community-copy-media.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { sqliteD1 } from "./d1-sqlite.ts";
@@ -132,15 +132,14 @@ function finishSnapshot(name: string, target: string) {
  * unfinished uploads, old videos and old recordings, and keeps the rows of some of
  * them. It marks an old video once the owner's storage has confirmed that it has it. It removes the original of a video while it posts it, before the row says so. */
 const STORED: [tables: string[], query: string][] = [
-  [["media_submissions"], "SELECT object_key AS key, object_key AS object, 'audio' AS kind, audio_bytes, object_etag FROM media_submissions WHERE upload_state IN ('uploaded','sealed')"],
+  [["media_submissions"], "SELECT object_key AS key, object_key AS object, 'audio' AS kind, audio_bytes, object_etag, audio_sha256 AS sha256 FROM media_submissions WHERE upload_state IN ('uploaded','sealed')"],
   [["media_stems"], `SELECT object_key AS key, object_key AS object, 'Karaoke stem' AS kind,
     byte_length, object_etag, sha256, duration_ms FROM media_stems WHERE state='sealed'`],
   [["publication_jobs", "media_submissions"], `SELECT key, key AS object, 'song cover' AS kind, sha256 FROM (
     SELECT json_extract(j.authority_json,'$.artwork.sha256') AS sha256,
       'song-artwork/'||json_extract(j.authority_json,'$.communityId')||'/'||s.post_id||'/'||json_extract(j.authority_json,'$.artwork.version') AS key
     FROM publication_jobs j JOIN media_submissions s ON s.submission_id=j.submission_id
-    WHERE s.upload_state='sealed' AND json_extract(j.authority_json,'$.artwork.version') IS NOT NULL)
-    WHERE key IS NOT NULL`],
+    WHERE s.upload_state='sealed' AND json_extract(j.authority_json,'$.artwork') IS NOT NULL)`],
   [["community_profiles"], `SELECT 'profile-media/'||community_id||ref AS key, 'profile-media/'||community_id||ref AS object, 'profile image' AS kind, ref FROM (
     SELECT community_id, avatar_ref AS ref FROM community_profiles WHERE avatar_ref LIKE '/api/public/authors/%'
     UNION ALL
@@ -152,8 +151,7 @@ const STORED: [tables: string[], query: string][] = [
       json_extract(body,CASE WHEN state IN ('queued','processing') THEN '$.recordingSha256' ELSE '$.rendition.sha256' END) AS sha256
     FROM community_media WHERE state IN ('queued','processing','publishing') OR state='ready' AND expires_at>:now AND
       (purpose='private-review' OR ready_at>:now-${PUBLIC_RETENTION_MS} OR json_extract(body,'$.danceIntent')='new_choreography' OR
-        json_extract(body,'$.renditionTrimmed') IS NULL))
-    WHERE key IS NOT NULL OR kind='video source'`],
+        json_extract(body,'$.renditionTrimmed') IS NULL))`],
   // One broadcast has thousands of files, so the answer names it once.
   [["live_broadcasts", "live_swarm_publication_events"], `SELECT folder||'/swarm-version/'||printf('%08d',sequence)||'/'||path AS key, folder AS object FROM (
     SELECT 'live/'||community_id||'/broadcast/'||broadcast_id AS folder, sequence, path
@@ -424,7 +422,7 @@ export async function writeCommunityCopy(input: {
   }
   await scan();
   await room();
-  const identities = primaryHost ?? await hostIdentities(setup), { addresses } = identities;
+  const { addresses } = primaryHost ?? await hostIdentities(setup);
 
   const writer = copyWriter(input.out, input.site, input.publicKey);
   let count = 0;
@@ -480,7 +478,7 @@ export async function writeCommunityCopy(input: {
       if (!body.length && attempt < 5 && name.startsWith("state/wizard/")) { await pause(250); continue; }
       if (key && !keyWhole(name, key, body)) throw new CopyRefused("copy_key_damaged", { path: name });
       for (const id of [name, path]) if (compared.has(id) || ENS_ADMISSION.test(id)) bytes.set(id, body);
-      if (READ_ALONE.some(([pattern, read]) => pattern.test(name) && !reads(() => read(body, identities)))) unread.add(name);
+      if (READ_ALONE.some(([pattern, read]) => pattern.test(name) && !reads(() => read(body)))) unread.add(name);
       if (AGENT.test(name)) attended ||= asksForApproval(body);
       await writer.file(name, body.length, [body]);
       count++;
@@ -550,11 +548,14 @@ export async function writeCommunityCopy(input: {
       for (const row of files) await addFile(row.name, row.path);
       // Each account file was checked against the first read. The record
       // that actually entered the archive must still name those same accounts.
+      let identities: HostIdentities | undefined;
       const sameAccounts = reads(() => {
-        const saved = JSON.parse(bytes.get(IDENTITIES)!.toString("utf8")) as HostIdentities;
+        identities = JSON.parse(bytes.get(IDENTITIES)!.toString("utf8")) as HostIdentities;
         for (const account of ["publisher", "operator", "live-feed"] as const)
-          assert(saved.addresses[account] === addresses[account]);
+          assert(identities.addresses[account] === addresses[account]);
       });
+      const authority = bytes.get(AUTHORITY);
+      if (!authority || identities && !authorityWhole(authority, identities)) unread.add(AUTHORITY);
       const issuer = checkIssuer(bytes.get(ISSUER_KEY), bytes.get(ISSUER_PUBLIC));
       if (!issuer) unread.add(ISSUER_PUBLIC);
       const installation = await installationRecord(appCopy, { database: application[0]![1].name, files: bytes,

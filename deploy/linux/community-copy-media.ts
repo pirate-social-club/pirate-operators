@@ -45,7 +45,8 @@ export function agrees(row: AcceptedMedia, index: IndexedBlob, sent: CopiedBlob)
   const { size, md5 } = index;
   if (size <= 0 || sent.size !== size || sent.md5 !== md5) return false;
   switch (row.kind) {
-    case "audio": return size === row.audio_bytes && md5 === row.object_etag;
+    case "audio": return size === row.audio_bytes && md5 === row.object_etag &&
+      sent.sha256 !== undefined && index.sha256 === row.sha256 && "0x" + sent.sha256 === row.sha256;
     case "Karaoke stem": return size === row.byte_length && md5 === row.object_etag &&
       Number.isSafeInteger(row.duration_ms) && Number(row.duration_ms) > 0 &&
       index.sha256 === row.sha256 && "0x" + sent.sha256 === row.sha256;
