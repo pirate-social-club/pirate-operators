@@ -68,6 +68,9 @@ export async function visitMember(visit: Visit) {
     ignoreHTTPSErrors: true, serviceWorkers: "block" });
   page.setDefaultTimeout(20000);
   const posts = { songs: 0, videos: 0 };
+  const transfers = new Set<string>();
+  const audioParts: [number, number][] = [];
+  let seals = 0;
   let proofs = 0, refusals = 0;
   // The closed entrance responds before CORS. Chrome can hide that 503
   // from the page while still reporting the HTTP status on the wire.
@@ -87,6 +90,12 @@ export async function visitMember(visit: Visit) {
     if (origin !== service) return;
     const method = response.request().method();
     events.push(method + " " + pathname + " " + response.status());
+    if (method === "PUT" && pathname.endsWith("/audio") && response.ok()) {
+      const [transfer, offset] = (response.request().headers()["x-pirate-upload"] ?? "").split(" ");
+      transfers.add(transfer);
+      audioParts.push([Number(offset), response.status()]);
+    }
+    if (method === "POST" && pathname.endsWith("/seal")) seals++;
     if (pathname === "/.well-known/pirate-address.json" && response.ok()) proofs++;
     if (method === "POST" && pathname === "/api/named/actions/uploads") posts.songs++;
     if (method === "POST" && pathname === "/api/named/actions/media") posts.videos++;
@@ -125,7 +134,13 @@ export async function visitMember(visit: Visit) {
     expect(submissionId).toBeTruthy();
     expect(postId).toBeTruthy();
     const sealed = post("/api/named/actions/uploads/" + submissionId + "/seal", 90000);
-    const { jobId } = await (await sealed).json();
+    const seal = await sealed;
+    expect(seal.status()).toBe(202);
+    expect(seals).toBe(1);
+    expect(posts.songs).toBe(1);
+    expect(transfers.size).toBe(1);
+    expect(audioParts).toEqual([[0, 204], [2 * 1024 * 1024, 200]]);
+    const { jobId } = await seal.json();
     expect(jobId).toBeTruthy();
     const outageMs = await visit.outage;
     await visit.publishSong(jobId, submissionId);
@@ -177,9 +192,9 @@ export async function visitMember(visit: Visit) {
     await page.reload();
     await button("Sign in").waitFor();
     expect(new URL(page.url()).origin).toBe(pageOrigin);
-    return { proofs, refusals, posts, outageMs, audio: played, video, signedOut: true };
+    return { proofs, refusals, posts, seals, audioParts, outageMs, audio: played, video, signedOut: true };
   } catch (error) {
-    console.error(events.slice(-35), await page.locator("body").innerText({ timeout: 1000 }).catch(() => ""));
+    console.error({ audioParts, transfers: transfers.size, seals, posts }, events.slice(-35), await page.locator("body").innerText({ timeout: 1000 }).catch(() => ""));
     throw error;
   } finally { await browser.close(); }
 }
