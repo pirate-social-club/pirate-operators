@@ -37,12 +37,19 @@ try {
   const communityId = directoryInstanceId(6343, preassignedCommunityKey);
   const inputs = { hostedOrigin: undefined, primaryChoice, primaryIngress, preassignedCommunityKey };
   const setup = await hostedOriginFixture(t);
+  // Simulate the absent directory entry before the first registration.
+  setup.inputs.checkCommunityUnregistered = async id => {
+    assert.equal(id, communityId);
+    assert.equal(setup.pins.length, 0);
+  };
   const prepare = async (page: Awaited<ReturnType<typeof setup.open>>) => {
     const saved = await page.send("identity-save", { revision: page.snapshot().revision, name: "Studio" });
     return page.send("prepare", { revision: saved.revision, ...roles, ...primaryChoice });
   };
-  await assert.rejects(async () => prepare(await setup.open({ ...inputs, memberOrigins: [pageOrigin] })),
-    /named_member_page_required/);
+  await assert.rejects(async () => {
+    await prepare(await setup.open({ ...inputs, memberOrigins: [pageOrigin] }));
+    assert.fail("unapproved registration proceeded with " + JSON.stringify(JSON.parse(setup.preparations[0]).config.app));
+  }, /named_member_page_required/);
   assert.deepEqual([setup.attempts, setup.pins, setup.preparations], [[], [], []]);
   results.push("closed");
 
