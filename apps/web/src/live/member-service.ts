@@ -1,5 +1,6 @@
 import { namedHost } from "../../../../packages/community/named-host.ts";
 import type { CommunityClientConfig } from "../api-contract.ts";
+import { client, identity, publicRead } from "../../../../packages/community/member-reads.ts";
 import type { EarlyReads } from "./early-read.ts";
 
 declare global {
@@ -226,22 +227,6 @@ export function keepNamedSession(remaining: number, renew: () => Promise<unknown
   };
   let next = setTimeout(ask, Math.max(30_000, remaining / 2));
   return close;
-}
-
-const client = "/.well-known/pirate-client.json";
-const identity = "/.well-known/pirate-community.json";
-const publicReads = new Set([
-  client, identity, "/api/public/community", "/api/capabilities/opening", "/api/capabilities",
-  "/api/feed", "/api/media/feed",
-]);
-
-function publicRead(path: string) {
-  return publicReads.has(path) ||
-    /^\/api\/public\/posts\/0x[0-9a-f]{64}(?:\/proof)?$/.test(path) ||
-    /^\/api\/public\/authors\?ids=0x[0-9a-f]{64}(?:,0x[0-9a-f]{64}){0,31}$/.test(path) ||
-    /^\/api\/public\/songs\?after=0x[0-9a-f]{64}$/.test(path) ||
-    /^\/api\/media\/feed\?author=0x[0-9a-f]{64}(?:&cursor=[^&#?]+)?$/.test(path) ||
-    /^\/api\/media\/feed\?(?:cursor|video)=[^&#?]+$/.test(path);
 }
 
 /** Only member service calls enter here. Never rewrite navigation, code,

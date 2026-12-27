@@ -145,6 +145,8 @@ function earlyReads(): Plugin {
     // would make its first requests wait for another module to arrive.
     resolveId(source, importer) {
       if (importer === id && source === "./member-service.ts") return service;
+      if (importer === service && source === "../../../../packages/community/member-reads.ts")
+        return fileURLToPath(new URL("../../packages/community/member-reads.ts", import.meta.url)) + "?early";
       if (importer === service && source === "../../../../packages/community/named-host.ts")
         return fileURLToPath(new URL("../../packages/community/named-host.ts", import.meta.url)) + "?early";
     },
