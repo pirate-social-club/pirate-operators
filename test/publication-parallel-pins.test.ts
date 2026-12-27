@@ -89,8 +89,19 @@ test("audio, lyrics and the manifest that names them are added at the same time"
     }
     await h.until("published");
     assert.equal(h.adds.length, 3, "audio, lyrics and one manifest");
-    const order = await h.f.community.db.prepare("SELECT step FROM external_operations WHERE job_id=? ORDER BY rowid").bind(h.jobId).all<{ step: string }>();
-    assert.deepEqual(order.results.map(r => r.step), ["admission", "pin_audio", "pin_lyrics", "pin_manifest", "publication"]);
+    const { results } = await h.f.community.db.prepare("SELECT step, status, request_json FROM external_operations WHERE job_id=? ORDER BY rowid")
+      .bind(h.jobId).all<Pick<ExternalOperation, "step" | "status" | "request_json">>();
+    const steps = results.map(row => row.step);
+    assert.deepEqual(steps.slice(0, 2), ["admission", "pin_audio"]);
+    // Both companions start after audio is planned, but either can be recorded first.
+    assert.deepEqual(steps.slice(2, 4).sort(), ["pin_lyrics", "pin_manifest"]);
+    assert.deepEqual(steps.slice(4), ["publication"]);
+    for (const row of results) {
+      assert.equal(row.status, "confirmed", row.step);
+      const { context } = JSON.parse(row.request_json);
+      assert.equal(context.jobId, h.jobId);
+      assert.equal(context.recipient.toLowerCase(), h.f.session.wallet.toLowerCase());
+    }
   } finally { await h.dispose(); }
 });
 

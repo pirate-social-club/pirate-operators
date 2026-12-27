@@ -12,14 +12,13 @@ import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
 import { primaryFolder, type policyFiles, AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
-import { damagedTogether, ENS_ADMISSION, READ_ALONE, reads, runtimePolicyFits, TOGETHER, type CopiedSite } from "./community-copy-checks.ts";
+import { BACKEND, damagedTogether, ENS_ADMISSION, IDENTITIES, installationProblems, ISSUER_PUBLIC, READ_ALONE, reads, TOGETHER, type CopiedInstallation, type CopiedSite } from "./community-copy-checks.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { recordCompleteCopy } from "./community-copy-status.ts";
 import { sqliteD1 } from "./d1-sqlite.ts";
-import { madeByRelease, type ReturnMigrationPlan } from "./community-return-plan.ts";
+import { madeByRelease, readReturnedPlan, type ReturnMigrationPlan } from "./community-return-plan.ts";
 import { returnedJournal } from "./community-return-files.ts";
 import { hash, privateDirectory } from "./backend-state.ts";
-import { canonicalPublicKeyIdentity } from "./installed-records.ts";
 import { web2HostIssuerPublic } from "./web2-host-issuer.ts";
 import { verifiedPrimaryIdentity } from "./shared-ingress.ts";
 import { accountAddress, certificateFits, type HostIdentities } from "./web2-host-keys.ts";
@@ -162,7 +161,6 @@ const STORED: [tables: string[], query: string][] = [
       b.setup_id=o.setup_id AND b.admission_state<>'unpublished'))`],
 ];
 
-const IDENTITIES = "setup/public/identities.json";
 type Account = keyof HostIdentities["addresses"];
 /** Setup makes these keys once and checks them so again when a copy comes back: the
  * length, and that an account's key gives the address that the identities name. */
@@ -186,7 +184,7 @@ async function hostIdentities(setup: string) {
     return identities;
   } catch { throw new CopyRefused("copy_record_damaged", { path: IDENTITIES }); }
 }
-const ISSUER_KEY = "keys/issuer/issuer-ed25519.pkcs8.der", ISSUER_PUBLIC = "keys/issuer/issuer-public.json";
+const ISSUER_KEY = "keys/issuer/issuer-ed25519.pkcs8.der";
 /** A return stops when the issuer's key does not give the public key in its record. */
 function checkIssuer(key: Buffer | undefined, record: Buffer | undefined) {
   let raw: { trust?: { spki?: unknown } } | undefined, derived: string | undefined;
@@ -200,7 +198,6 @@ function checkIssuer(key: Buffer | undefined, record: Buffer | undefined) {
   // A readable pair with a damaged public record still goes into the recovery copy.
   try { if (record && record.length <= 65536) return web2HostIssuerPublic(raw); } catch { /* Reported below. */ }
 }
-const BACKEND = "state/service/service-secrets/backend.json";
 const REGISTRATION = "state/wizard/web2-wizard-original.json";
 /** By the reading of the return itself. */
 const registrationReads = (record: Buffer | undefined) => reads(() => returnedJournal(record!.toString("utf8")));
@@ -230,17 +227,17 @@ type InstalledPlan = () => Promise<ReturnMigrationPlan>;
 
 /** Check the snapshot before counting a complete copy: the signed installation record,
  * the community identity, any active upgrade, the release, schema, bindings, triggers and foreign keys. */
-async function installationRecord(application: string, migrationPlan?: InstalledPlan) {
+async function installationRecord(application: string, copy: CopiedInstallation, migrationPlan?: InstalledPlan) {
   const damaged = "the record of the installation is missing or damaged, and a return stops without it";
   const db = new DatabaseSync(application, { readOnly: true });
   try {
     const has = (type: string, name: string) =>
       db.prepare("SELECT 1 FROM sqlite_schema WHERE type=? AND name=?").get(type, name) !== undefined;
-    const original = db.prepare("SELECT original_digest,original_json FROM native_application_original WHERE singleton=1")
-      .get() as { original_digest?: unknown; original_json?: unknown } | undefined;
-    if (typeof original?.original_digest !== "string" || typeof original.original_json !== "string") return damaged;
-    const parsed = await web2NativeOriginal(original.original_json);
-    if (original.original_digest !== nativeDigest(parsed) || original.original_json !== nativeCanonical(parsed)) return damaged;
+    const d1 = sqliteD1(db) as unknown as D1Database;
+    const { original, digest, upgrade } = await readReturnedPlan(d1);
+    if (typeof digest !== "string" || typeof original !== "string") return damaged;
+    const parsed = await web2NativeOriginal(original);
+    if (digest !== nativeDigest(parsed) || original !== nativeCanonical(parsed)) return damaged;
     // Read the snapshot without initializing a missing row or changing the recovery copy.
     const { draft } = parsed.record.body;
     const unavailable = "the community identity is missing or unreadable";
@@ -251,27 +248,27 @@ async function installationRecord(application: string, migrationPlan?: Installed
       if (identity.community_origin !== draft.origin) return "the community origin differs from the signed installation";
     } catch { return unavailable; }
     if (has("table", "_pirate_web2_active_release")) {
-      const active = db.prepare("SELECT original_digest,generation,upgrade_digest,release_sha256,upgrade_json FROM _pirate_web2_active_release WHERE singleton=1")
-        .get() as { original_digest?: unknown; generation?: unknown; upgrade_digest?: unknown; release_sha256?: unknown; upgrade_json?: unknown } | undefined;
-      if (active?.original_digest !== original.original_digest || typeof active.upgrade_json !== "string") return damaged;
-      const upgraded = await web2NativeUpgrade(active.upgrade_json, original.original_json);
+      const active = db.prepare("SELECT original_digest,generation,upgrade_digest,release_sha256 FROM _pirate_web2_active_release WHERE singleton=1")
+        .get() as { original_digest?: unknown; generation?: unknown; upgrade_digest?: unknown; release_sha256?: unknown } | undefined;
+      if (active?.original_digest !== digest || typeof upgrade !== "string") return damaged;
+      const upgraded = await web2NativeUpgrade(upgrade, original);
       if (active.generation !== upgraded.upgrade.record.body.generation ||
         active.upgrade_digest !== upgraded.upgradeDigest ||
         active.release_sha256 !== upgraded.upgrade.releaseSha256 ||
-        active.upgrade_json !== nativeCanonical(upgraded.upgrade)) return damaged;
+        upgrade !== nativeCanonical(upgraded.upgrade)) return damaged;
     }
     if (!has("table", "_pirate_linux_migrations") || !has("table", "_pirate_web2_schema")) return damaged;
     // Check the snapshot a return would receive. An unreadable release still leaves a recovery copy.
     const plan = await migrationPlan?.();
-    if (!plan?.migrations.length || !await madeByRelease(sqliteD1(db) as unknown as D1Database, plan)) return damaged;
+    if (!plan?.migrations.length || !await madeByRelease(d1, plan)) return damaged;
     if (!["native_original_no_update", "native_business_no_update"].every(name => has("trigger", name))) return damaged;
     // Compare every object. Unlike the return transaction, this read has no temporary guard to exclude.
     const whole = db.prepare(`SELECT 1 FROM _pirate_web2_schema WHERE singleton=1 AND schema_json=(
       SELECT json_group_array(json_array(type,name,tbl_name,sql))
       FROM (SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name,tbl_name))`).get() !== undefined &&
-      db.prepare("SELECT 1 FROM native_business_bindings WHERE original_digest IS NOT ?").get(original.original_digest) === undefined &&
+      db.prepare("SELECT 1 FROM native_business_bindings WHERE original_digest IS NOT ?").get(digest) === undefined &&
       db.prepare("PRAGMA foreign_key_check").get() === undefined;
-    return whole ? { installationId: parsed.record.body.installationId, issuerDigest: canonicalPublicKeyIdentity(parsed.trust) } : damaged;
+    return whole ? installationProblems(db, parsed, copy) : damaged;
   } catch { return damaged; } finally { db.close(); }
 }
 
@@ -503,13 +500,14 @@ export async function writeCommunityCopy(input: {
       // Without the disk of the media the store makes a new index at the first request, and
       // the site soon fills it again. Only the community's own rows say what was in the old one.
       const unnamed = notIndexed(appCopy, stored, Date.now());
-      const installation = await installationRecord(appCopy, input.migrationPlan);
       const indexGone = !databases.some(row => row.name.startsWith(`state/${OBJECTS}/`)) && (blobFolders.length > 0 || unnamed.length > 0);
 
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;
       for (const row of files) await addFile(row.name, row.path);
       const issuer = checkIssuer(bytes.get(ISSUER_KEY), bytes.get(ISSUER_PUBLIC));
       if (!issuer) unread.add(ISSUER_PUBLIC);
+      const installation = await installationRecord(appCopy, { database: application[0]![1].name, files: bytes,
+        issuer, currentDigest: input.about?.runtimePolicyDigest }, input.migrationPlan);
       if (primary) {
         // These bytes can change after the first check. Never finish a copy with a different pair.
         const pem = bytes.get(primary.tlsCertFile);
@@ -540,10 +538,7 @@ export async function writeCommunityCopy(input: {
       if (attended && there(APPROVED_INPUTS) || there(NEEDED_TO_POST[2]!)) for (const object of [APPROVED_INPUTS, ...NEEDED_TO_POST]) if (!there(object))
         notComplete.push({ object, reason: "it is missing on the server, and nobody can post without it" });
       if (typeof installation === "string") notComplete.push({ object: application[0]![1].name, reason: installation });
-      else if (issuer && issuer.issuerDigest !== installation.issuerDigest)
-        notComplete.push({ object: ISSUER_PUBLIC, reason: "the issuer differs from the signed installation" });
-      else if (issuer && !runtimePolicyFits(bytes.get(BACKEND), issuer.trust, installation.installationId, input.about?.runtimePolicyDigest))
-        notComplete.push({ object: BACKEND, reason: "the current runtime policy is missing or cannot be verified with the copied issuer" });
+      else notComplete.push(...installation);
       if (!registrationReads(bytes.get(REGISTRATION)))
         notComplete.push({ object: REGISTRATION, reason: "it is damaged or names no finished registration, and a return stops without one" });
       for (const object of unread) notComplete.push({ object, reason: "it is damaged, and a return stops with it" });

@@ -116,6 +116,8 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
         # These decide every path and key, so a second value needs a new host.
         fixed = {k: self.c[k] for k in ("hostname", "serverIpv4", "features", "drawingSender", "serviceUser", "ports")}
         fixed.update(shipment=self.c["shipment"]["sha256"], communityKey=self.c.get("communityKey"))
+        if "hostnameMode" in self.c:
+            fixed["hostnameMode"] = self.c["hostnameMode"]
         if "hnsHostname" in self.c and "returning" not in self.c:
             fixed["hnsHostname"] = self.c["hnsHostname"]
         if "returning" in self.c:
