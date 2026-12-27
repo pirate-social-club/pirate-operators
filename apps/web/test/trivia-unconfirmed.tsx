@@ -155,7 +155,7 @@ function OwnerCheck(props: { owner: PendingCheck; page: Page; current: () => boo
       </Modal>
     </Show>
     <Show when={message()}>
-      <div class="fixed inset-x-4 bottom-4 z-40 mx-auto flex max-w-md items-center gap-3 rounded-xl border border-border-soft bg-card p-4 shadow-lg">
+      <div class="fixed inset-x-4 bottom-[calc(8rem+env(safe-area-inset-bottom))] md:bottom-4 z-40 mx-auto flex max-w-md items-center gap-3 rounded-xl border border-border-soft bg-card p-4 shadow-lg">
         <Show when={phase() === "running"} fallback={
           <span aria-hidden="true" class={"size-2 shrink-0 rounded-full " + (phase() === "failed" ? "bg-destructive" : "bg-muted-foreground")} />
         }><Spinner decorative class="size-5 shrink-0 text-muted-foreground" /></Show>

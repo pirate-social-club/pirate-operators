@@ -30,7 +30,7 @@ const run = () => {};
 function Example(props: { kind: PendingCheck["kind"] }) {
   const owner: PendingCheck = {
     post: post.id, viewer: "controller", revision: "1".repeat(64), request: "2".repeat(32),
-    kind: props.kind, uncertain: props.kind === "result",
+    kind: props.kind, notify: true, uncertain: props.kind === "result",
     async read(_, command) {
       await new Promise(resolve => window.setTimeout(resolve, 1100));
       return { status: 200, ...command, state: props.kind === "result" ? "uncertain" : "prepared" };
@@ -51,6 +51,14 @@ function Example(props: { kind: PendingCheck["kind"] }) {
 async function exercise(canvasElement: HTMLElement, title: string, explanation: string) {
     const page = within(canvasElement.ownerDocument.body);
     await expect(page.queryByRole("dialog")).toBeNull();
+    const dismiss = await page.findByRole("button", { name: "Dismiss trivia message" });
+    await expect(page.getByText(title)).toBeVisible();
+    if (window.matchMedia("(max-width: 767px)").matches) {
+      const field = page.getByRole("textbox", { name: "Add a comment" });
+      await expect(dismiss.parentElement!.getBoundingClientRect().bottom).toBeLessThan(field.getBoundingClientRect().top);
+    }
+    await userEvent.click(dismiss);
+    await expect(page.queryByText(title)).toBeNull();
     const open = async () => {
       await userEvent.click(await page.findByRole("button", { name: "Post options" }));
       await expect(page.queryByRole("menuitem", { name: /Add trivia|Refresh trivia|Generating trivia/ })).toBeNull();
