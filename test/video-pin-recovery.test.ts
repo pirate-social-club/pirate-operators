@@ -9,6 +9,9 @@ import { backup, DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { canonical, CommunityError, hashJson, hashText } from "../packages/community/common.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
+import { signServiceRequest } from "../packages/moderation/pairing.ts";
+import { OWNER_PIN_REMOVE_PATH, pinOperationId } from "../packages/release/artifacts.ts";
+import { ownerReleaseKey } from "../packages/release/owner-release.ts";
 import {
   CATALOG_OWNER_POLICY_HASH,
   CATALOG_OWNER_POLICY_VERSION,
@@ -515,10 +518,11 @@ test("a running site with stored files refuses another bucket with nothing writt
 });
 
 test("the word of the owner does not count if the token sees the files of the lost site", async (t) => {
-  const f = await setup(t);
+  const key = returnedKey("original", "media-files");
+  const f = await setup(t, bytes, key);
   assert.equal((await f.run()).status, 200);
   const { vault, run } = await comeBack(t, f, false);
-  assert.deepEqual(await save(vault, "offline-fixture", null, true), { state: "saved", generation: 1, recovered: false });
+  assert.deepEqual(await save(vault, key, null, true), { state: "saved", generation: 1, recovered: false });
   assert.deepEqual(await (await run(true)).json(), { removed: true });
   assert.equal(f.provider.removals, 1);
 });
@@ -1153,6 +1157,52 @@ test("whether the storage has a video is answered without the chain, to the publ
   assert.deepEqual(await ask(), [200, { storage: "missing" }]);
   assert.deepEqual([provider.adds, provider.removals], [1, 1]);
 });
+
+// A normal update predates bucket names on just the older of two
+// purchases. Either removal can get stuck, or remove the other owner's file.
+for (const kind of ["song", "video"])
+  for (const olderFirst of [true, false])
+    test(`without a return, shared ${kind} survives an update and releases the ${olderFirst ? "older" : "newer"} reference first`, async t => {
+      const f = await setup(t, bytes, returnedKey("active", "media-files"));
+      const add = async (id: string) => {
+        if (kind === "video") return assert.equal((await f.run(id)).status, 200);
+        const sha256 = ownerReleaseKey(f.grant, id);
+        const result = await f.pins.pin(pinOperationId(sha256, "audio"), { sha256, period: "2026-12", maximumAdds: 3 },
+          await preparePin(bytes, "audio/mpeg"), bytes, "execute");
+        assert.equal(result.state, "confirmed");
+      };
+      const remove = async (id: string) => {
+        if (kind === "video") return f.run(id, true);
+        const { communityId, configurationRevision, communityKey, installationId, directory, controller } = config;
+        const origin = config.app.origin, issuedAt = Math.floor(Date.now() / 1000);
+        const signed = await signServiceRequest(publisher, {
+          action: "release_pin_remove", serviceOrigin: origin, communityOrigin: origin, communityId, configurationRevision,
+          nonce: hashText(crypto.randomUUID()), issuedAt, expiresAt: issuedAt + 120,
+        }, { jobId: id, role: "audio" });
+        return f.pins.remove(new Request(origin + OWNER_PIN_REMOVE_PATH, {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(signed),
+        }), {
+          origin, ownerGrant: f.grant, currentConfiguration: async () => config,
+          pairings: [{ schema: "pirate.managed-pairing/2", chainId: 6343, communityKey, installationId, communityId,
+            directory, controller, communityOrigin: origin, serviceOrigin: origin, enabled: true, budgetPeriod: "test", requestCap: 10 }],
+        });
+      };
+      await add(post);
+      await f.pins.close();
+      const old = new DatabaseSync(f.journalPath);
+      try { old.exec("DROP TABLE pin_storage_buckets"); } finally { old.close(); }
+      await f.restart();
+      await add(second);
+      const before = f.provider.lookups;
+      assert.deepEqual(await (await remove(olderFirst ? post : second)).json(), { removed: true });
+      assert.deepEqual([f.provider.lookups, f.provider.removals, f.provider.retained], [before, 0, true]);
+      await f.restart();
+      assert.deepEqual(await (await remove(olderFirst ? second : post)).json(), { removed: true });
+      assert.deepEqual([f.provider.removals, f.provider.retained], [1, false]);
+      const journal = new DatabaseSync(f.journalPath, { readOnly: true });
+      try { assert.equal(journal.prepare("SELECT count(*) n FROM pin_returned_doubt").get()?.n, 0); }
+      finally { journal.close(); }
+    });
 
 test("a failed add cannot be charged to another owner or exclude a live shared reference", async (t) => {
   const f = await setup(t);
