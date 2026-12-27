@@ -256,3 +256,27 @@ test("a settings read spanning a replacement cannot authorize admission", async 
   assert.equal((await x.request()).state, "prepared");
   assert.deepEqual(x.ledger(), { jobs: 0, cents: 0 });
 });
+
+test("a wake during a pending completion does not lose a later admission", { timeout: 30_000 }, async t => {
+  const x = await privateFixture(t);
+  const complete = x.installation.simulation.complete;
+  const waiting = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  x.installation.simulation.complete = async request => {
+    waiting.resolve();
+    await release.promise;
+    return complete(request);
+  };
+  const first = await x.prepare();
+  await x.request({ op: "admit", ...first });
+  const running = x.host().wake();
+  let second: Promise<unknown>;
+  try {
+    await waiting.promise;
+    const next = await x.prepare("second");
+    assert.equal((await x.request({ op: "admit", ...next }, "second")).state, "running");
+    second = x.host().wake();
+  } finally { release.resolve(); }
+  await Promise.all([running, second]);
+  assert.equal(x.state.calls, 6);
+  assert.deepEqual(x.ledger(), { jobs: 2, cents: 68 });
+});

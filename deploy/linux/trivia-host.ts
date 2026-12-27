@@ -191,11 +191,14 @@ export async function openTriviaHost(input: TriviaInstallation) {
       });
     }
 
-    let running: Promise<void> | undefined;
+    // A later wake needs a fresh queue snapshot, even if the previous batch
+    // is still running. Each explicit wake owns at most 32 claims.
+    let tail: Promise<unknown> = Promise.resolve();
     function wake() {
-      live();
-      if (running) return running;
+      const prior = tail;
       const task = track(async () => {
+        await prior;
+        live();
         for (const id of requests.queued()) {
           let version: number | undefined;
           try { version = await refresh(); } catch { snapshot = undefined; }
@@ -213,9 +216,10 @@ export async function openTriviaHost(input: TriviaInstallation) {
           })));
           if (outcome._tag === "Failure" && ["storage", "corrupt"].includes(outcome.failure.code)) throw outcome.failure;
         }
+        return { more: requests.queued().length > 0 };
       });
-      running = task.finally(() => { running = undefined; });
-      return running;
+      tail = task.catch(() => {});
+      return task;
     }
     return { close, settings, command, wake };
   } catch (error) {
