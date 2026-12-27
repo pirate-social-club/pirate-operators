@@ -8,6 +8,7 @@ import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts
 import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
 import { DATABASES, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { keepMissingVideoPins, PIN_JOURNAL } from "./community-copy-video.ts";
+import { videoHold } from "./community-video-pins.ts";
 import { RETURNED_TOKENS, type ReturnedTokens } from "./community-media-storage.ts";
 import { RETURN_GUARD } from "./maintenance-guard.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
@@ -126,11 +127,14 @@ function storedRoots(state: string, names: string[]) {
         const liveBucket = filterGone
           ? " AND operation_id NOT IN (SELECT operation_id FROM pin_credentials WHERE generation <= ?)"
           : "";
-        const baseParams = filterGone ? [gone] : [];
+        const held = hasTable(db, "pin_returned_doubt")
+          ? " AND NOT EXISTS (SELECT 1 FROM pin_returned_doubt d WHERE d.operation_id=? || funded_pins.operation_id)"
+          : "";
+        const baseParams = [...(filterGone ? [gone] : []), ...(held ? [videoHold.purchase] : [])];
         const pick = (extra: string, order: "ASC" | "DESC", limit: number, extraParams: (string | number)[] = []) =>
           (db
             .prepare(
-              `SELECT json_extract(intent_json,'$.uri') AS uri FROM funded_pins WHERE state='confirmed'${kept}${liveBucket}${extra} ORDER BY created_at ${order}, rowid ${order} LIMIT ?`,
+              `SELECT json_extract(intent_json,'$.uri') AS uri FROM funded_pins WHERE state='confirmed'${kept}${liveBucket}${held}${extra} ORDER BY created_at ${order}, rowid ${order} LIMIT ?`,
             )
             .all(...baseParams, ...extraParams, limit) as Array<{ uri: unknown }>)
             .map((row) => cid(row.uri))
@@ -365,7 +369,9 @@ export async function placeCommunityReturn(input: {
   if (journal) written.state.push(journal);
   // With only one token ever, the first one of this server has its number already.
   const highest = lastToken(join(opened, "state"), names.state), last = highest > 1 ? highest : 0;
-  const roots = storedRoots(join(opened, "state"), names.state);
+  // Keep the generation high-water mark, but never sample a disputed
+  // purchase as evidence that the first new token names the same bucket.
+  const roots = storedRoots(input.state, names.state);
   if (last || roots.length) {
     const target = join(input.state, "wizard/community-media-vault", RETURNED_TOKENS);
     await write(target, { text: JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last, roots } satisfies ReturnedTokens) });

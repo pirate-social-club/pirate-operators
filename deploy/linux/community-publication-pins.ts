@@ -852,7 +852,7 @@ export async function openCommunityPinExecutor(
       pinFor,
       refreshUnavailableStorage,
     ),
-    held: (request, config) => videoHeld(input, send, request, config),
+    held: (request, config) => videoHeld(input, send, request, config, d1),
     pin: pinFor(),
     async release(request, authority, beforePurchase) {
       await input.lease.assertHeld();

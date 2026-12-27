@@ -2,6 +2,7 @@ import { verifyMessage, type Hex } from "viem";
 import {
   bytes32,
   canonical,
+  CommunityError,
   hashJson,
   insist,
   object,
@@ -69,6 +70,18 @@ CREATE TABLE IF NOT EXISTS pin_removals_impossible(
 CREATE TABLE IF NOT EXISTS video_pin_removals_unconfirmed(
   operation_id TEXT PRIMARY KEY, since INTEGER NOT NULL
 );`;
+
+/** Bare operation IDs in pin_returned_doubt also cover unpublished work.
+ * These separate keys are written only from the posted application record.
+ * The root protects other withdrawals even when the funded row is absent. */
+export const videoHold = {
+  purchase: "published-video:",
+  intent: (id: string, intent: unknown) => "published-intent:" + hashJson({ id, intent }),
+  root: (uri: string) => "published-root:" + uri,
+};
+
+const hasDoubt = async (db: D1Database, key: string) =>
+  !!await db.prepare("SELECT 1 FROM pin_returned_doubt WHERE operation_id=?").bind(key).first();
 
 /** The highest token number whose bucket the owner has given up, or 0. The vault
  * is in no copy, so this journal keeps it for a later return. `here`: it was given
@@ -168,6 +181,9 @@ export async function removeRoot(
   send: IpfsTransport,
   now: () => number = Date.now,
 ) {
+  // Song withdrawals also reach this function. Never delete a root that
+  // a posted video still owns, even if its funded row was lost.
+  if (await hasDoubt(db, videoHold.root("ipfs://" + cid))) return;
   const ask = (verb: "ls" | "rm") =>
     send(
       new Request(
@@ -326,10 +342,13 @@ export async function videoHeld(
   send: IpfsTransport,
   request: Request,
   config: VideoPinSite,
+  db: D1Database,
 ) {
   await input.lease.assertHeld();
-  const { message, intent, role, bytes } = await signedVideoRequest(request, config, VIDEO_HELD_PATH);
+  const { message, scope, intent, role, bytes } = await signedVideoRequest(request, config, VIDEO_HELD_PATH);
   insist(message.action === "held" && !bytes.length && role === "video", "video_held_invalid");
+  if (await hasDoubt(db, videoHold.purchase + hashJson(scope)))
+    return Response.json({ storage: "unavailable" });
   const root = ipfsUri(intent.uri).slice(7),
     limit = AbortSignal.any([request.signal, AbortSignal.timeout(HELD_MS)]);
   // Without a number this is the token in use now, so a file that is only in an
@@ -385,11 +404,8 @@ export function videoPins(
         result_json: string | null;
         generation: number | null;
       }>();
-    // Placement found a post that required this purchase. An absent row
-    // cannot settle its withdrawal or authorize a replacement purchase.
-    const missingPurchase = async () => !row && !!await db
-      .prepare("SELECT 1 FROM pin_returned_doubt WHERE operation_id=?")
-      .bind(id).first();
+    // Copies placed by an older version kept just the missing ID.
+    const missingPurchase = async () => !row && await hasDoubt(db, id);
     if (message.action === "remove") {
       insist(!bytes.length && role !== "hidden", "video_remove_invalid");
       insist(
@@ -421,7 +437,7 @@ export function videoPins(
           )
           .bind(id, uri)
           .all<{ provider_receipt_json: string | null; result_json: string | null }>();
-        const shared = others.some(
+        const shared = await hasDoubt(db, videoHold.root(uri)) || others.some(
           (other) =>
             other.result_json !== null ||
             pinRefusalStatus(other.provider_receipt_json) === null,
@@ -737,12 +753,21 @@ export function videoPins(
   ) => {
     await input.lease.assertHeld();
     const parsed = await signedVideoRequest(request, config, VIDEO_PIN_PATH);
+    const id = hashJson(parsed.scope);
+    // Placement runs offline. A published hold cannot change under this
+    // lease. Stop before even the outage probe or a lookup of the stale row.
+    const held = parsed.role !== "hidden" && await hasDoubt(db, videoHold.purchase + id);
     if (parsed.message.action === "remove") {
       insist(
         !parsed.bytes.length && parsed.role !== "hidden",
         "video_remove_invalid",
       );
-      const id = hashJson(parsed.scope);
+      if (held) {
+        insist(await hasDoubt(db, videoHold.intent(id, parsed.intent)), "video_remove_changed", 409);
+        await db.prepare(`INSERT INTO video_pin_removals(operation_id) VALUES(?)
+          ON CONFLICT(operation_id) DO UPDATE SET completed=0 WHERE completed<>0`).bind(id).run();
+        throw new CommunityError("video_unpin_pending", 503);
+      }
       const existing = await db
         .prepare("SELECT intent_json FROM funded_pins WHERE operation_id=?")
         .bind(id)
@@ -760,10 +785,15 @@ export function videoPins(
         .bind(id)
         .run();
     } else if (parsed.message.action === "pin") {
+      if (held) {
+        const pending = await db.prepare("SELECT 1 FROM video_pin_removals WHERE operation_id=? AND completed=0").bind(id).first();
+        insist(!pending, "video_pin_withdrawn", 409);
+        throw new CommunityError("video_pin_outcome_unknown", 503);
+      }
       // Probe an "unavailable" observation outside the serialization tail so a
       // slow Filebase outage check never stalls removals or other video requests.
       await beforePin?.(
-        parsed.role === "hidden" ? undefined : hashJson(parsed.scope),
+        parsed.role === "hidden" ? undefined : id,
       );
     }
     const work = tail.then(() => run(parsed, config, grant, beforePurchase));
