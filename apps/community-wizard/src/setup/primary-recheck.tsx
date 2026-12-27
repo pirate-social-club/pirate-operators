@@ -15,6 +15,16 @@ const lines = {
   opening: "Opening your community. This server is approved. We’ll keep checking until members can get in.",
 };
 
+export function PrimaryOpeningPage(props: { awaitingApproval: boolean; onSettings: () => void }) {
+  return (
+    <SetupShell>
+      <SetupHeading title={props.awaitingApproval ? "Waiting for approval" : "Opening your community"}
+        line="We’ll keep checking until members can get in." statusLine />
+      <Button onClick={props.onSettings} size="lg" type="button" variant="outline">Settings</Button>
+    </SetupShell>
+  );
+}
+
 export function PrimaryRecheckPage(props: {
   hostname: string;
   ipv4: string;
@@ -22,6 +32,7 @@ export function PrimaryRecheckPage(props: {
   disabled?: boolean;
   error?: string;
   onApprove?: () => void;
+  onSettings?: () => void;
 }) {
   return (
     <SetupShell>
@@ -40,6 +51,9 @@ export function PrimaryRecheckPage(props: {
         <Button disabled={props.disabled} onClick={() => props.onApprove?.()} size="lg" type="button">
           Approve this server
         </Button>
+      </Show>
+      <Show when={props.onSettings}>
+        <Button onClick={() => props.onSettings?.()} size="lg" type="button" variant="outline">Settings</Button>
       </Show>
     </SetupShell>
   );

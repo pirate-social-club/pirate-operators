@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, within } from "storybook/test";
-import { PrimaryRecheckPage } from "./primary-recheck.tsx";
+import { PrimaryOpeningPage, PrimaryRecheckPage } from "./primary-recheck.tsx";
 
 const meta = { title: "Wizard/Screens/Handshake server approval", tags: ["screen"] } satisfies Meta;
 export default meta;
@@ -49,4 +49,11 @@ export const WrongWallet: Story = {
 };
 export const NewerApproval: Story = {
   render: () => <PrimaryRecheckPage {...destination} state="outdated" onApprove={approve} />,
+};
+
+export const FirstOpening: Story = {
+  render: () => <PrimaryOpeningPage awaitingApproval={false} onSettings={() => {}} />,
+};
+export const WaitingForApproval: Story = {
+  render: () => <PrimaryOpeningPage awaitingApproval onSettings={() => {}} />,
 };

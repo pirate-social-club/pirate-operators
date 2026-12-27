@@ -14,7 +14,7 @@ type Waiting = "waiting" | "unavailable" | "refused" | "checking";
 type Saved = {
   binding: string;
   sequence: number;
-  state: Waiting | Prompt;
+  state: Waiting | Prompt | "unsent";
   request: PrimaryRecheckRequest | null;
   retryAt: number;
   newest: number;
@@ -69,7 +69,7 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
     const sequence = integer(row.sequence, 1, Number.MAX_SAFE_INTEGER);
     if (row.binding === binding && sequence >= floor) {
       const pending = row.request !== null;
-      const states = pending ? ["waiting", "unavailable", "refused", "checking"] : ["required", "expired", "unauthorized", "outdated"];
+      const states = pending ? ["unsent", "waiting", "unavailable", "refused", "checking"] : ["required", "expired", "unauthorized", "outdated"];
       insist(typeof row.state === "string" && states.includes(row.state), "invalid_primary_recheck");
       integer(row.retryAt, 0, Number.MAX_SAFE_INTEGER);
       integer(row.newest, 0, Number.MAX_SAFE_INTEGER);
@@ -88,9 +88,10 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
   }
 
   // A status can supply the right approval before there is a signed request.
-  // Keep the queue until the running listener actually admits members.
+  // Preserve its sequence while the returned installation is still starting.
   if (saved !== loaded) await file.write(saved);
   let verified = false;
+  let supersededNonce: string | undefined;
   let challenge: ReturnType<typeof typed> | null = null;
   async function save(next: Saved) {
     await file.write(next);
@@ -98,7 +99,7 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
     challenge = null;
   }
   function view(): PrimaryRecheckView {
-    if (!saved.request && !verified) return { ipv4, state: "checking", challenge: null };
+    if (saved.state === "unsent" || (!saved.request && !verified)) return { ipv4, state: "checking", challenge: null };
     if (!saved.request && (!challenge || Number(challenge.message.validUntil) <= now())) {
       challenge = typed(profile, { ...fixed, previousSequence: String(saved.sequence),
         nonce: publicId(), validUntil: String(now() + 30 * 86400) });
@@ -115,28 +116,36 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
   async function submit(body: Record<string, unknown>) {
     const request = checkSubmission(body);
     // Use the disk order on the very first send as well as after a restart.
-    await save({ ...saved, request: JSON.parse(canonical(request)), state: "waiting", retryAt: 0 });
+    await save({ ...saved, request: JSON.parse(canonical(request)), state: "unsent", retryAt: 0 });
+    verified = false;
   }
-  async function mismatch(sequence: number) {
+  async function prepareDispatch() {
+    // A missing, invalid or stale status leaves an unsent request on disk.
+    // Once dispatch is possible, a crash must be treated as a lost reply.
+    if (saved.state === "unsent" && verified) await save({ ...saved, state: "waiting" });
+  }
+  async function mismatch(sequence: number, eligible: boolean) {
     // A status read cannot cancel an unanswered POST. Only a confirmed
     // conflict can retire that request and ask for a new signature.
     if (sequence < Math.max(saved.sequence, saved.newest)) return;
-    if (saved.request && saved.state !== "checking") {
+    if (saved.request && saved.state !== "checking" && saved.state !== "unsent") {
       if (sequence > Math.max(saved.sequence, saved.newest)) await save({ ...saved, newest: sequence });
       return;
     }
-    if (saved.request && sequence === saved.sequence) return;
+    if (saved.state === "checking" && sequence === saved.sequence) return;
     if (sequence > saved.sequence) {
       verified = false;
       challenge = null;
-      await save({ ...saved, state: saved.request ? "outdated" : "required",
+      const unsent = saved.state === "unsent" ? saved.request : null;
+      await save({ ...saved, state: saved.request && !unsent ? "outdated" : "required",
         sequence, request: null, retryAt: 0, newest: 0 });
+      if (unsent) supersededNonce = unsent.message.nonce;
     }
-    verified = true;
+    verified = eligible;
   }
   async function deliver(client: ReturnType<typeof createHostedEnrollmentClient>, status: () => Promise<unknown>) {
     const { request } = saved;
-    if (!request) return;
+    if (!request || saved.state === "unsent") return;
     if (saved.retryAt > Date.now()) return;
     if (saved.state !== "checking") {
       const reply = await client.recheck(request);
@@ -165,7 +174,9 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
     await status();
   }
   return {
-    floor, view, checkSubmission, submit, deliver, mismatch,
+    floor, view, submit, prepareDispatch, deliver, mismatch,
+    unsent: () => saved.state === "unsent",
+    superseded: (nonce: unknown) => nonce === supersededNonce,
     checkStatus(approval: unknown) {
       const sequence = primarySequence(p, ids, approval);
       insist(sequence >= Math.max(saved.sequence, saved.newest), "hns_primary_approval_older");

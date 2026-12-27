@@ -12,7 +12,7 @@ import {
   type CommunityAddress,
   type NameKind,
 } from "./setup/community-address.tsx";
-import { PrimaryRecheckPage } from "./setup/primary-recheck.tsx";
+import { PrimaryOpeningPage, PrimaryRecheckPage } from "./setup/primary-recheck.tsx";
 import { Spinner } from "./design-system.ts";
 import { createWeb2SigningWindow } from "./web2-signing-window.ts";
 import {
@@ -418,6 +418,13 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     window.scrollTo(0, 0);
   }
   const installRunning = () => view()?.observation?.state === "running";
+  const waitingForMembers = () => Boolean(view()?.primaryChoice && !view()?.primaryReady);
+  // Keep the remaining setup steps and Settings usable while access is closed.
+  const shownRecheck = () => {
+    const request = view()?.primaryRecheck;
+    if (request && installRunning() && (!isLive() || settingsShown() || storageNeedsReturn())) return undefined;
+    return request;
+  };
   const operations = (kind: "registration" | "topup") =>
     view()?.enrollment?.operations.filter((op) => op.kind === kind) ?? [];
   const registrationConsumed = () => operations("registration")[0]?.state === "consumed";
@@ -621,7 +628,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   createEffect(
     () => {
       const f = failure();
-      if (view()?.primaryRecheck) return !busy() && f?.kind !== "session-ended" && f?.kind !== "connection-lost";
+      if (view()?.primaryRecheck || (waitingForMembers() && isLive())) return !busy() && f?.kind !== "session-ended" && f?.kind !== "connection-lost";
       return shouldPollWeb2State({
         viewBusy: Boolean(view()?.busy),
         localBusy: busy(),
@@ -2317,7 +2324,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   // attempt so the stage can run again.
   createEffect(
     () => {
-      if (view()?.primaryRecheck || !snapshot() || !continuation() || storageDetour() || speechDetour() || speechNeedsRepair() || busy() || failure()) return undefined;
+      if (shownRecheck() || !snapshot() || !continuation() || storageDetour() || speechDetour() || speechNeedsRepair() || busy() || failure()) return undefined;
       const s = stage();
       return s.page === "wait" ? s.auto : undefined;
     },
@@ -2573,7 +2580,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
           <Match when={!snapshot()}>
             <WaitPage kind="resuming" />
           </Match>
-          <Match when={view()?.primaryRecheck}>
+          <Match when={shownRecheck()}>
             {request => (
               <PrimaryRecheckPage
                 hostname={view()!.primaryChoice!.hostname}
@@ -2584,6 +2591,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                 error={request().challenge ? signingPreflight() === "unavailable" || signingPreflight() === "missing"
                   ? "Signing is unavailable. Check the signing window and try again." : recheckError() : undefined}
                 onApprove={request().challenge ? approveServer : undefined}
+                onSettings={isLive() ? () => setSettingsOpen(true) : undefined}
               />
             )}
           </Match>
@@ -2928,12 +2936,16 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                   <Show
                     when={settingsShown()}
                     fallback={
-                      <StatusPage
-                        domain={new URL(s().origin).host}
-                        href={s().origin}
-                        kind="live"
-                        onSettings={() => setSettingsOpen(true)}
-                      />
+                      <Show when={!waitingForMembers()} fallback={
+                        <PrimaryOpeningPage awaitingApproval={Boolean(view()?.primaryApproval)} onSettings={() => setSettingsOpen(true)} />
+                      }>
+                        <StatusPage
+                          domain={new URL(s().origin).host}
+                          href={s().origin}
+                          kind="live"
+                          onSettings={() => setSettingsOpen(true)}
+                        />
+                      </Show>
                     }
                   >
                     <SettingsPage onBack={closeSettings}>

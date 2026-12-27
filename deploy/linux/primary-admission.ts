@@ -90,6 +90,9 @@ export function primarySequence(p: PublicIngress, ids: PrimaryIdentity, value: u
   assert(body.origin === p.origin && body.communityId === ids.communityId &&
     body.installationId === ids.installationId && body.enrollmentId === ids.enrollmentId,
     "hns_primary_approval_mismatch");
+  const { ipv4, ipv6, hostFingerprint, spkiSha256 } = body;
+  primaryPlacement({ ipv4, ipv6, hostFingerprint });
+  assert(typeof spkiSha256 === "string" && rawDigest(spkiSha256), "hns_primary_approval_invalid");
   return body.sequence;
 }
 
