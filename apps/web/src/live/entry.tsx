@@ -8,6 +8,8 @@ import { createOpenDraws, LOTTERY } from "../shell/open-draws.ts";
 import { FeedWithLivestream } from "../shell/your-livestream.tsx";
 import { createSavedStudyHistory } from "../study/saved-history.ts";
 import { createSavedKaraokeHistory } from "../karaoke/saved-history.ts";
+import { songSimulations } from "./song-entry.ts";
+import { createSongLeaderboard } from "./song-leaderboard.tsx";
 import { createSongVerification, type SongVerificationFixture } from "../shell/song-verification.tsx";
 import { createCommunityProfileIntegration } from "../shell/profiles/integration.ts";
 import {
@@ -138,6 +140,7 @@ import { createHandleDisplayNameSync } from "../shell/profiles/handle-display-na
 import type {
   ShellFeatureContext,
   ShellIntegrations,
+  SongLeaderboardSource,
   ShellPublicVideo,
 } from "../shell/interfaces.ts";
 import { DancePageLoading, danceLoadingKind } from "../dance/dance-page.tsx";
@@ -247,7 +250,12 @@ function studyAvailable(
   return Boolean(caps?.study === true && songOffersStudy(song));
 }
 
-export function App(props: { integrations?: ShellIntegrations; songVerification?: SongVerificationFixture } = {}) {
+interface CommunityIntegrations {
+  integrations?: ShellIntegrations;
+  songLeaderboardSource?: SongLeaderboardSource;
+}
+
+export function App(props: CommunityIntegrations & { songVerification?: SongVerificationFixture } = {}) {
   const slug = /^\/posts\/([a-z0-9][a-z0-9-]{1,80})\/?$/.exec(location.pathname)?.[1];
   if (slug) {
     if (publicService && !memberGeneration) return <UnavailablePage title={liveUnavailable} />;
@@ -274,16 +282,16 @@ export function App(props: { integrations?: ShellIntegrations; songVerification?
       </Show>
     </>;
   }
-  // Only an injected simulation supplies a song verifier. The normal entry leaves it absent.
-  if (!props.songVerification) return <CommunityPage integrations={props.integrations} />;
+  if (!props.songVerification) return <CommunityPage integrations={props.integrations} songLeaderboardSource={props.songLeaderboardSource} />;
   const verification = createSongVerification(props.songVerification);
   return <>
-    <CommunityPage integrations={{ ...props.integrations, version: 1, verifySongEngagement: verification.verify }} />
+    <CommunityPage songLeaderboardSource={props.songLeaderboardSource}
+      integrations={{ ...props.integrations, version: 1, verifySongEngagement: verification.verify }} />
     <verification.Sheet />
   </>;
 }
 
-function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (auth: ChatAuth) => void }) {
+function CommunityPage(props: CommunityIntegrations & { onChatAuth?: (auth: ChatAuth) => void }) {
   const walletPage = isWalletPage(location.pathname);
   const initialPractice = activityRoute(new URL(location.href));
   const initialDance = danceRoute(new URL(location.href));
@@ -1097,7 +1105,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
   }
   /** Where Back went while a broadcast held this page. */
   let heldAt: string | undefined;
+  let songBoard: ReturnType<typeof createSongLeaderboard> | undefined;
   const syncLocation = () => {
+    songBoard?.syncLocation();
     clearPendingLearning();
     // A fragment history traversal emits both events. Reconcile it once so a
     // resumed capture never mounts twice for one browser action.
@@ -3556,6 +3566,23 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
     shown: () => !walletPage && !practiceOpen() &&
       (view() === "community" || (view() === "home" && !fullScreenHome())),
   });
+  if (props.songLeaderboardSource) {
+    songBoard = createSongLeaderboard(scope => props.songLeaderboardSource?.(scope), () => {
+      if (view() !== "song" || walletPage || practiceOpen() || paymentPage() || !showsPage() ||
+          routeNotice() || liveWatchPostId() || !boot() || notOpen()) return;
+      return {
+        fragment: fragment(), communityId: boot()!.communityId, feed: feed(),
+        session: session(), sessionGeneration: historyGeneration(),
+        pending: !!songLookup() || !!publicLinkedSong() || bootPending() || publicRefreshing() ||
+          settling() || sessionStatus() === "pending" || isCheckingAccountRestricted(),
+        unavailable: sessionStatus() === "unavailable" || accountInDoubt() || error() ||
+          isAccountRestricted() || (!!publicService && !namedReady()),
+      };
+    }, {
+      depth: () => navDepth, setDepth: value => { navDepth = value; },
+      signIn: () => void startFreshSignIn(),
+    });
+  }
   const appShell = () => (
     <CommunityAppShell
       storeComingSoon
@@ -3923,6 +3950,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
                 danceNavigation: danceNavigation(),
                 danceSongSwitch: danceSongSwitch(),
                 songOperator: songOperator(),
+                songLeaderboard: songBoard?.navigation,
                 useSong: videoPublishing() ? (postId) => openVideoComposer(postId) : undefined,
                 communityMembership: shellMembership(),
                 ...(videoPublishing() &&
@@ -4178,7 +4206,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
     <Show when={!notOpen()} fallback={
       <NotOpenYet slow={notOpenSlow()} checking={publicRefreshing()} onCheck={() => void refresh()} />
     }>
-      {appShell()}
+      {songBoard ? <songBoard.Surfaces>{appShell()}</songBoard.Surfaces> : appShell()}
     </Show>
   );
   return publicService ? (
@@ -4192,4 +4220,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations; onChatAuth?: (
 const install = document.querySelector<HTMLTemplateElement>("template#community-install");
 if (install && !publicService) install.replaceWith(install.content);
 
-export const disposeApplication = render(() => <App />, document.getElementById("app")!);
+const root = document.getElementById("app")!;
+const songs = songSimulations.get(root);
+songSimulations.delete(root);
+export const disposeApplication = render(() => (
+  <App songVerification={songs?.songVerification} songLeaderboardSource={songs?.songLeaderboardSource} />
+), root);

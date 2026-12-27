@@ -353,6 +353,7 @@ test("mid-session block on Dance and Dance queue shows the restricted sentence w
 test("failed video notice states the video failed because the account was restricted at the time, and restores the post link once unblocked", async () => {
   vi.stubGlobal("fetch", async () =>
     Response.json({
+      communityId, viewerAuthorId: authorId,
       items: [
         {
           kind: "video_failed",

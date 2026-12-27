@@ -3,6 +3,9 @@ import { createEffect, createSignal, onCleanup } from "solid-js";
 import type { CommunityNotification, CommunityNotifications } from "../api-contract.ts";
 import { get } from "./api.ts";
 
+export const matchesNotificationViewer = (list: CommunityNotifications, communityId: string, authorId: string) =>
+  list?.communityId === communityId && list.viewerAuthorId === authorId;
+
 export const notificationMark = (item: CommunityNotification) => `${item.kind}:${item.id}`;
 
 const DANCES = "dances_waiting:";
@@ -61,12 +64,13 @@ export function createUnreadNotifications(input: {
     left = new AbortController();
     readAt = Date.now();
     try {
-      const { items } = await get<CommunityNotifications>("/api/notifications", {
+      const list = await get<CommunityNotifications>("/api/notifications", {
         timeoutMs: 15_000,
         signal: left.signal,
       });
-      if (mine === current)
-        setUnread(unseenNotifications(communityId, authorId, items).size > 0);
+      if (mine !== current || communityId !== input.communityId() || authorId !== input.authorId()) return;
+      setUnread(matchesNotificationViewer(list, communityId, authorId) &&
+        unseenNotifications(communityId, authorId, list.items).size > 0);
     } catch { /* The next return asks again. */ }
   };
   /** A member is known, and the first read waits for the bell to show. */
@@ -104,6 +108,7 @@ export function createUnreadNotifications(input: {
   document.addEventListener("visibilitychange", back);
   const timer = setInterval(back, READ_EVERY_MS);
   onCleanup(() => {
+    current++;
     clearInterval(timer);
     document.removeEventListener("visibilitychange", back);
     left?.abort();

@@ -207,6 +207,7 @@ export async function communityNotificationsApi(
   const value: CommunityNotifications = {
     schema: "pirate.community-notifications/1",
     communityId: context.communityId,
+    viewerAuthorId: session.author_id,
     items,
   };
   return Response.json(value);
