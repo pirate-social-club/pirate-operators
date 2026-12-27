@@ -111,6 +111,9 @@ class Names:
             if page == "previous":
                 require(choice.get("previous"), "ens_previous_page_missing")
                 return {"ensPageChange": {"action": page, "file": choice["previous"]["file"], "sha256": choice["previous"]["sha256"]}}
+            require(not choice["full"], "web2_upgrade_ens_mirrors_full",
+                    next="All 16 mirror slots are in use. Repeat without --update-ens-page to keep renewing the current page, "
+                         "or use --previous-ens-page to review a listed previous page if available.")
         if "ens" in names or page:
             name = choice["ensName"] if page else names["ens"]
             key = {"ensKey": choice["ensKey"], "ensRpcUrl": choice["ensRpcUrl"]} if page else {}

@@ -74,6 +74,8 @@ An ordinary upgrade keeps renewing the published page. To prepare the new releas
 
 Compare the ENS name, IPNS key, both roots and both admission digests on the owner approval page. Approval installs the choice. The published page keeps renewing until the owner chooses Publish in Settings. Both roots stay listed. If a reply is lost, check the target in Settings before confirming the same page again. A different key or an unexpected target needs investigation. Keep both archives and the publication record.
 
+The site lists up to 16 different roots. A new root needs a free slot. If the list is full, repeat without `--update-ens-page` to keep the published page renewing. A reviewed return to the previous listed page still works at the limit. No selection is removed. Publish is available only when the running site lists the page.
+
 ## Raise the speech units
 
 ```sh

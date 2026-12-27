@@ -142,7 +142,7 @@ export function ensPageState(view: Web2EnsMirrorView | null | undefined): EnsPag
   const outcome = view.check?.outcome;
   const blocked: EnsBlocked | undefined = !page
     ? "page-missing"
-    : view.mirrorAdmission === "pending"
+    : view.mirrorAdmission !== "admitted"
       ? "update-pending"
       : !view.storageReady
         ? "storage-missing"
@@ -195,6 +195,7 @@ export function ensRefusal(code?: string | null): EnsBlocked | undefined {
     case "media_storage_unavailable":
     case "media_storage_credential_missing":
       return "storage-missing";
+    case "ens_mirror_admission_required":
     case "ens_mirror_list_both_pages":
       return "update-pending";
     case "ens_mirror_verify_published_admission":

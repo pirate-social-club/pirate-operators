@@ -3,7 +3,7 @@ import { lstat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { savedEnsMirror } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
-import { mergePreservedMirrors } from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
+import { MAX_MIRRORS, mergePreservedMirrors } from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
 import { CommunityError, exact, insist, object } from "../../packages/community/common.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { hostEnsFolder } from "./web2-host-ens-setup.ts";
@@ -158,6 +158,7 @@ export async function ensPageChoice(input: InstalledPage) {
   const { ens, keyLabel, ipns, rpcUrl } = await publishedPage(input);
   const previous = input.prior.target.ensPageChange?.from;
   return { ensName: ens, ensKey: { label: keyLabel, ipns }, ensRpcUrl: rpcUrl,
+    full: extractConfiguredMirrors(input.prior.graph).length >= MAX_MIRRORS,
     ...(previous && { previous: { file: previous.file, sha256: previous.sha256 } }) };
 }
 
@@ -182,6 +183,7 @@ export async function reviewEnsPageChange(input: InstalledPage, request: EnsPage
     insist(action === "replace" && config.expectedIpns === ipns && !config.allowCreate &&
       !listed.includes(to.rootCid) && to.sourceCommit === release.sourceHead &&
       release.files["listener/inventory.json"] && release.files["listener/pack-listener.mjs"], changed, 409);
+    insist(listed.length < MAX_MIRRORS, "web2_upgrade_ens_mirrors_full", 409);
     const folder = join(dirname(dirname(file)), hostEnsFolder(config, prior.origin, expectedCommunity, release));
     insist(file === join(folder, "admission.json") && admission.carFile === join(folder, "page/car/site.car"), changed, 409);
   }

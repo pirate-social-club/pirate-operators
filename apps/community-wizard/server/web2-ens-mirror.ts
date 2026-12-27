@@ -1014,10 +1014,6 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
           409,
         );
         insist(!blocked(receipt.rootCid), UNCONFIRMED, 409);
-        if (state.targetConflict || (state.transition && !state.transition.pending)) {
-          await observeTarget();
-          insist(state.targetConflict ? targetIssue === "destination" : !targetIssue, UNCONFIRMED, 409);
-        }
         await assertCurrent();
         if (input.verifyAdmission) {
           await input.verifyAdmission();
@@ -1032,14 +1028,6 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         const pin = await verifyPages(needsBoth, repair).catch(() => {
           throw new CommunityError(INVALID_POLICY, 409);
         });
-        if (switching || state.targetConflict) {
-          const source = needsBoth ? transition?.from ?? previous.rootCid : receipt.rootCid;
-          const site = await readAdmission(verifiedSelection, source);
-          insist(site.state === "admitted" && site.activeMirrors?.includes(source) &&
-            site.activeMirrors.includes(receipt.rootCid),
-            "ens_mirror_list_both_pages", 409);
-        }
-
         const persistedIpns =
           state.published?.ipns ?? state.createdIpns ?? undefined;
         const pinnedIpns = persistedIpns ?? ensConfig.expectedIpns;
@@ -1052,6 +1040,26 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
             state: "unavailable",
             errorCode: "ens_mirror_ipns_key_custody_conflict",
           };
+        }
+
+        // No token use, including a target observation, before the running
+        // site admits the page. Check again after the archive import.
+        const requireAdmission = async () => {
+          if (!switching && !state.targetConflict) {
+            const site = await readAdmission(verifiedSelection);
+            insist(site.state === "admitted", "ens_mirror_admission_required", 409);
+            return;
+          }
+          const source = needsBoth ? transition?.from ?? previous.rootCid : receipt.rootCid;
+          const site = await readAdmission(verifiedSelection, source);
+          insist(site.state === "admitted" && site.activeMirrors?.includes(source) &&
+            site.activeMirrors.includes(receipt.rootCid),
+            "ens_mirror_list_both_pages", 409);
+        };
+        await requireAdmission();
+        if (state.targetConflict || (state.transition && !state.transition.pending)) {
+          await observeTarget();
+          insist(state.targetConflict ? targetIssue === "destination" : !targetIssue, UNCONFIRMED, 409);
         }
 
         const car = await input.checkedListener.loadCar();
@@ -1098,10 +1106,15 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
               expectedCurrentRootCid: guard ? undefined : needsBoth ? transition?.from ?? previous.rootCid :
                 pin || state.targetConflict || priorWrite ? previous?.rootCid ?? priorWrite?.rootCid : undefined,
               allowCurrentDestination: needsBoth && !!transition,
-              beforePublish: guard ? async ipns => {
-                await guard(ipns);
-                await assertCurrent();
-              } : pin ? reserve(receipt.rootCid, switching ? pin(previous.ipns) : undefined) : assertCurrent,
+              beforePublish: async ipns => {
+                await requireAdmission();
+                if (guard) {
+                  await guard(ipns);
+                  await assertCurrent();
+                } else if (pin) {
+                  await reserve(receipt.rootCid, switching ? pin(previous.ipns) : undefined)(ipns);
+                } else await assertCurrent();
+              },
               onKeyCreated: async (rawIpns) => {
                 let createdIpns: string;
                 try {
