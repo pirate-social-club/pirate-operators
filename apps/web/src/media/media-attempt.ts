@@ -151,6 +151,10 @@ export function mediaMaySendAgain(record: MediaAttempt | null): boolean {
 const missingPublicSource = (record: MediaAttempt, status = record.status) =>
   record.intent.publicationConsent === VIDEO_CONSENT && status?.error === "media_source_missing";
 
+const unansweredPublicSend = (record: MediaAttempt) =>
+  record.intent.publicationConsent === VIDEO_CONSENT && record.commandDispatched !== false &&
+  (record.pending === "upload" || record.pending === "retry");
+
 /** Only a recording known to be unposted can go under a new reservation. */
 export function mediaMaySendAnew(record: MediaAttempt | null): boolean {
   return Boolean(
@@ -378,7 +382,7 @@ export class MediaAttemptController {
       complete();
     }
   }
-  private async accept(status: MediaStatus, active: OperationFence) {
+  private async accept(status: MediaStatus, active: OperationFence, source: "reply" | "poll" = "reply") {
     const record = this.require();
     if (
       !status ||
@@ -440,15 +444,17 @@ export class MediaAttemptController {
         stopped,
         ...accepted
       } = current!;
-      // A same-ID replay may itself be refused. An open reservation
-      // cannot erase the unanswered PUT that preceded it.
-      const replay = accepted.pending === "upload" && accepted.commandDispatched !== false &&
-        accepted.intent.publicationConsent === VIDEO_CONSENT && status.state === "uploading";
+      // A restored queue can describe an earlier point in the same upload.
+      // Show its progress, but only a direct reply acknowledges the command.
+      const unanswered = unansweredPublicSend(accepted) && (
+        (accepted.pending === "upload" && status.state === "uploading") ||
+        (source === "poll" && held(status) && !(status.state === "ready" && status.ready))
+      );
       const pending =
         (this.withdrawing(accepted) || accepted.pending === "withdraw") &&
         !terminal(status)
           ? "withdraw"
-          : replay ? "upload" : null;
+          : unanswered ? accepted.pending : null;
       return {
         ...accepted,
         status,
@@ -690,8 +696,7 @@ export class MediaAttemptController {
       if (record.missing && !(status.state === "ready" && status.ready))
         return this.hold(active);
       if (status.state === "failed" && (
-        this.apart || record.status.state === "ready" ||
-        ((pending === "upload" || pending === "retry") && record.commandDispatched !== false)
+        this.apart || record.status.state === "ready" || unansweredPublicSend(record)
       )) return this.hold(active);
     }
     // A restored reservation describes the host before the bytes arrived.
@@ -719,7 +724,7 @@ export class MediaAttemptController {
         return this.finishWithdrawal(active);
       }
     }
-    await this.accept(status, active);
+    await this.accept(status, active, "poll");
     active.assert();
     if (
       pending === "upload" &&
@@ -1051,11 +1056,11 @@ export class MediaAttemptController {
       // A stale reservation may now be a dispatched upload. Keep the lock
       // from reading that copy through deciding whether to withdraw it.
       const latest = this.require();
-      if (startOver && !latest.missing && latest.intent.publicationConsent === VIDEO_CONSENT &&
-          (latest.pending === "upload" || latest.pending === "retry") && latest.commandDispatched !== false)
+      if (startOver && !latest.missing && unansweredPublicSend(latest))
         await this.reconcile(active);
       const record = this.require();
-      if (record.missing) throw new ShownError(videoPostText("unconfirmed"));
+      if (record.missing || (startOver && unansweredPublicSend(record)))
+        throw new ShownError(videoPostText("unconfirmed"));
       if (startOver && mediaHeldByHost(record)) {
         // Leave the post alone. Replacement checks it again.
         if (record.status?.steps?.length) this.forget(active);
