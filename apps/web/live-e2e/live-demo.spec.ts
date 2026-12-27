@@ -1587,7 +1587,7 @@ test("Live chat connects host, guest and member across two broadcasts", async ({
         await playing(guest);
         await expect(log(guest)).toHaveCount(0);
         await expect(button(guest, "Sign in to chat")).toHaveCount(0);
-        await button(host, "Close").click();
+        await button(host, "Close live setup").click();
         await host.goto(origin + "/#/community");
       }
     }
