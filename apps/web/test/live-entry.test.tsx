@@ -86,6 +86,10 @@ async function open(set: Partial<typeof server> = {}, path = "/#/publish") {
   host = document.body.appendChild(document.createElement("div"));
   host.id = "app";
   vi.resetModules();
+  if (path.startsWith("/posts/")) {
+    vi.stubGlobal("pirateEarlyReads", undefined);
+    await import("../src/live/early-reads.ts");
+  }
   const app = await import("../src/live/entry.tsx");
   dispose = app.disposeApplication;
 }

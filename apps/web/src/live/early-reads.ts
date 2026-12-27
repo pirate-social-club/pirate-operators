@@ -31,8 +31,9 @@ function fetchCode(
 }
 
 const page = globalThis as { pirateEarlyReads?: EarlyReads };
-// The application was quicker, and has asked for itself.
-if (!page.pirateEarlyReads) {
+// Shared Live links need only public player metadata until someone taps to
+// chat. Elsewhere, skip these reads if the application has already asked.
+if (!page.pirateEarlyReads && !location.pathname.startsWith("/posts/")) {
   const reads: EarlyReads = (page.pirateEarlyReads = new Map());
   // Keep the origin and community together even if the markup changes.
   Object.defineProperties(reads, {
