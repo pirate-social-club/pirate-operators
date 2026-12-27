@@ -127,6 +127,14 @@ test("a wrong name and an ENS name that is unread or has a key are refused, and 
   assert.deepEqual(await saved(), before);
 });
 
+test("an ENS-only upgrade still checks the name before saving", async t => {
+  const { served, saved } = await page(t, { upgrade: true, offer: ["ens"] }, async ({ ensName }) =>
+    ({ state: "rpc_unavailable" as const, ensName, reason: "ens_rpc_unavailable" }));
+  const { send } = await owner(served.accessFile);
+  assert.deepEqual(await send("save", { hns: null, ens: "site.eth" }), { status: 503, code: "host_names_ens_unread" });
+  assert.equal(await saved(), null);
+});
+
 test("a name that the choices file holds is not offered, and an unfinished visit is shown again but not finished", async t => {
   const first = await page(t, { offer: ["hns"] });
   const one = await owner(first.served.accessFile);

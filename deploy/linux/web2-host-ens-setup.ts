@@ -21,8 +21,7 @@ import { readWeb2HostIssuerPublic } from "./web2-host-issuer.ts";
 export interface HostEnsRequest extends HostEnsNameRequest {
   hostname: string;
   communityId: string;
-  /** Both fields are absent for ordinary listener installs. No live setup
-   * command issues a member selection. */
+  /** Both fields are absent for ordinary listener installs. */
   hostnameMode?: "hns-primary";
   member?: SignedRecord<unknown>;
   /** A member retry may only read this admission, never replace it. */
@@ -68,17 +67,12 @@ export async function readSetupMember(directory: string, state: string, ipv4: st
   return { signed, digest };
 }
 
-export async function checkHostEnsInputs(request: HostEnsRequest) {
+export async function checkHostEnsRelease(request: Pick<HostEnsRequest, "bootstrap" | "release">, kind: "member" | "listener") {
   const bootstrap = await readPrivateJSON<Web2BootstrapRelease>(request.bootstrap, 16 * 1024 ** 2);
-  const { installationId, communityId, issuerDir } = request;
-  const origin = "https://" + request.hostname;
-  const named = Object.hasOwn(request, "hostnameMode") || Object.hasOwn(request, "member");
-  const kind = named ? "member" : "listener";
   const inventoryPath = kind + "/inventory.json", packerPath = kind + "/pack-" + kind + ".mjs";
   const inventorySha256 = bootstrap.files[inventoryPath], packerSha256 = bootstrap.files[packerPath];
   insist(inventorySha256 && packerSha256, "host_setup_ens_page_not_in_release");
   insist(bootstrap.root === request.release, "host_setup_ens_page_changed");
-  const issuer = named ? await readWeb2HostIssuerPublic(issuerDir) : undefined;
   const bundle = join(request.release, kind), packer = join(request.release, packerPath);
   async function checkRelease() {
     const inventory = join(request.release, inventoryPath);
@@ -90,10 +84,20 @@ export async function checkHostEnsInputs(request: HostEnsRequest) {
     const listed = object(JSON.parse(bytes.toString("utf8")));
     const version = listed.version;
     insist(typeof version === "string" && version.length > 0, "host_setup_ens_page_changed");
-    if (named) insist(listed.schema === "pirate.member-bundle/1" && listed.sourceCommit === bootstrap.sourceHead &&
+    if (kind === "member") insist(listed.schema === "pirate.member-bundle/1" && listed.sourceCommit === bootstrap.sourceHead &&
       listed.sourceTreeDirty === false, "host_setup_ens_page_changed");
     return version;
   }
+  return { bootstrap, checkRelease, bundle, packer, inventorySha256, packerSha256 };
+}
+
+export async function checkHostEnsInputs(request: HostEnsRequest) {
+  const { installationId, communityId, issuerDir } = request;
+  const origin = "https://" + request.hostname;
+  const named = Object.hasOwn(request, "hostnameMode") || Object.hasOwn(request, "member");
+  const { bootstrap, checkRelease, bundle, packer, inventorySha256, packerSha256 } =
+    await checkHostEnsRelease(request, named ? "member" : "listener");
+  const issuer = named ? await readWeb2HostIssuerPublic(issuerDir) : undefined;
   let member: ReturnType<typeof parseMemberInstall> | undefined;
   if (issuer) {
     insist(request.hostnameMode === "hns-primary" && request.member &&

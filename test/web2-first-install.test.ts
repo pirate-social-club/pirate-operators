@@ -95,7 +95,10 @@ async function prepare(path: string) {
 }
 
 for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["primary", "base"], ["closed", "live"],
-  ["member", "live"], ["member-pause", "live"], ["member-key", "live"],
+  ["member", "live"], ["member-fresh", "live"], ["member-unconfirmed", "live"], ["member-conflict", "live"],
+  ["member-approved", "live"], ["member-local", "live"], ["member-pause", "live"], ["member-key", "live"],
+  ["member-visits", "live"], ["member-pointer", "live"], ["member-reentry", "live"], ["member-resume", "live"],
+  ["member-resolver", "live"], ["member-preset", "live"],
   ["member-visible", "live"], ["member-empty", "live"],
   ...["first", "retry"].flatMap(stage => ["self", "dot", "dots", "ipns", "rpc"].map(field =>
     [`member-${stage}-${field}`, "live"])),
@@ -120,9 +123,49 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
     const lines = createInterface({ input: child.stdout });
     let firstValidation = true;
     let hasKey = false;
-    let lookups = 0;
+    let lookups = 0, pageLookups = 0;
     for await (const line of lines) {
-      const { request, root, hostname, provision, evidence, interruptPlan, validate, ens, action, observedKey } = JSON.parse(line);
+      const { request, root, hostname, provision, evidence, interruptPlan, validate, ens, action, observedKey,
+        review, decision } = JSON.parse(line);
+      if (review) {
+        const { createHostNames, readNamesConfiguration } = await import("../deploy/linux/web2-host-names.ts");
+        const cfg = await readNamesConfiguration(review);
+        lookups = 0;
+        const page = await createHostNames(cfg, mode === "member-visits" ? async ({ ensName }) => {
+          lookups++;
+          return { state: "rpc_unavailable" as const, ensName, reason: "ens_rpc_unavailable" };
+        } : undefined);
+        if (!cfg.member) {
+          assert.deepEqual(cfg.offer, ["ens"]);
+          const names = { hns: null, ens: decision === "replace" ? "other.eth" : "site.eth" };
+          assert.equal((await page.save(names)).state, "saved");
+          assert.equal((await page.finish(names)).state, "done");
+          await page.done;
+          pageLookups += lookups;
+          t.diagnostic(JSON.stringify({ visit: "names", lookups }));
+          child.stdin.write(JSON.stringify({ status: "done" }) + "\n");
+          continue;
+        }
+        const native = "https://site.eth", gateway = native + ".limo";
+        await assert.rejects(page.save({ origins: [] }));
+        await assert.rejects(page.save({ origins: [gateway] }));
+        await assert.rejects(page.save({ origins: [native, "https://other.eth"] }));
+        const first = await page.save({ origins: [native] });
+        const prior = JSON.parse(JSON.stringify(first)).member;
+        const origins = mode === "member-approved" ? [native, gateway] : [native];
+        const current = JSON.parse(JSON.stringify(await page.save({ origins }))).member;
+        assert.deepEqual(current.origins, origins);
+        await assert.rejects(page.finish({ digest: origins.length === 2 ? prior.digest : "0".repeat(64) }));
+        assert.equal(lookups, 0);
+        if (decision === "cancel") {
+          child.stdin.write(JSON.stringify({ status: "closed" }) + "\n");
+          continue;
+        }
+        assert.equal((await page.finish({ digest: current.digest })).state, "done");
+        await page.done;
+        child.stdin.write(JSON.stringify({ status: "done", origins, digest: current.digest }) + "\n");
+        continue;
+      }
       hasKey = observedKey === true;
       lookups = 0;
       if (interruptPlan) {
@@ -144,8 +187,9 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
       if (root && mode.startsWith("member")) {
         const base = await layout(root, hostname);
         const { memberLayout } = await import("./fixtures/member-launcher.ts");
-        const member = await memberLayout(t, root, hostname, base.services.communityId, () => {
+        const member = await memberLayout(t, root, hostname, base.services.communityId, url => {
           lookups++;
+          if (mode === "member-resolver" && url !== "https://rpc.example/") throw Error("fixture_offline");
           return hasKey;
         });
         const { redirectRecords } = await import("../deploy/linux/web2-host-keys.ts");
@@ -177,9 +221,13 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
         : evidence ? await runHostCompose("playback-attempt", evidence).catch(error => ({ error: hostComposeError(error) }))
         : provision ? await prepare(provision) : root ? await layout(root, hostname)
         : await compose(request, !["ordinary", "primary"].includes(mode)).catch(error => ({ error: hostComposeError(error) }));
-      if (ens && action === "validate-member") assert.equal(lookups, 0);
+      if (ens && action !== "ens") assert.equal(lookups, 0);
+      if (action === "ens" && ["member-visits", "member-pointer", "member-resolver"].includes(mode)) assert(lookups > 0);
+      if (mode === "member-fresh" && action === "validate-member" && reply && typeof reply === "object" && "error" in reply)
+        t.diagnostic(JSON.stringify({ action, error: reply.error, lookups }));
       child.stdin.write(JSON.stringify(reply) + "\n");
     }
     assert.deepEqual(await closed, [0, null], errors);
+    assert.equal(pageLookups, 0);
   });
 }

@@ -348,7 +348,7 @@ class ComposeSteps(WriterSteps):
         for this installation can only be verified and reused."""
         chosen = self.ens_choice()
         if chosen is None:
-            require("member" not in self.done, "inputs_changed_after_prepare")
+            require(not {"member", "member_input"} & self.done.keys(), "inputs_changed_after_prepare")
             require("prepare" not in self.done or "ens" not in self.done, "inputs_changed_after_prepare")
             if self.done.pop("ens", None):
                 self.write(self.root / "steps.json", json.dumps(self.done))
@@ -376,7 +376,20 @@ class ComposeSteps(WriterSteps):
                                  "--request", self.request("ens", request), installed=True)
 
             cached = "member" in self.done
-            member = self.step("member", validate_member)
+            if not cached:
+                self.member_review(request)
+            elif "member_input" in self.done:
+                require(self.done["member_input"].get("approved") == self.done["member"]["digest"],
+                        "host_setup_ens_member_changed")
+            try:
+                member = self.step("member", validate_member)
+            except Stop as stop:
+                if stop.report.get("reason", str(stop)) == "host_setup_ens_member_required":
+                    held = self.done.get("member_input")
+                    stop.report["next"] = ("Run setup with --names for the owner to review member addresses."
+                                           if held is None or "proposal" in held else
+                                           "Recover the original approved member record. Setup cannot replace it.")
+                raise
             request["selection"]["digest"] = member["digest"]
             if previous is not None:
                 request["existingAdmission"] = previous["admissionFile"]

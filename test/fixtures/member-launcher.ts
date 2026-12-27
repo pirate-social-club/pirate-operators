@@ -11,7 +11,7 @@ import { encodeIpnsContenthash } from "../../apps/community-wizard/server/ens-co
 import { encodeAbiParameters } from "viem";
 import { dashKey, memberInstall } from "./member-install.ts";
 
-export async function memberLayout(t: TestContext, root: string, hostname: string, communityId: string, hasKey: () => boolean) {
+export async function memberLayout(t: TestContext, root: string, hostname: string, communityId: string, hasKey: (url: string) => boolean) {
   const vector = JSON.parse(await readFile(join(import.meta.dirname, "phone-address.json"), "utf8"));
   const f = await memberInstall(t, communityId, vector.publicKey);
   const phone = { ...f.phone, origins: ["https://site.eth", ...f.phone.origins] };
@@ -31,7 +31,7 @@ export async function memberLayout(t: TestContext, root: string, hostname: strin
   t.mock.method(globalThis, "fetch", async (request: Request) => {
     const { method, id } = await request.json() as { id: number; method: string };
     assert.equal(method, ["eth_chainId", "eth_getBlockByNumber", "eth_call"][id - 1]);
-    const content = hasKey() ? encodeIpnsContenthash(ipns) : "0x";
+    const content = hasKey(request.url) ? encodeIpnsContenthash(ipns) : "0x";
     const result = id === 1 ? "0x1" : id === 2 ? { number: "0x1", hash: "0x" + "b".repeat(64) }
       : encodeAbiParameters([{ type: "bytes" }, { type: "address" }],
         [encodeAbiParameters([{ type: "bytes" }], [content]), "0x1111111111111111111111111111111111111111"]);

@@ -89,7 +89,7 @@ class Record:
             if owned:
                 self.h.own(temporary)
             os.replace(temporary, path)
-            if path == self.root / "steps.json" and ("playback_intent" in self.done or "member" in self.done):
+            if path == self.root / "steps.json" and self.done.keys() & {"playback_intent", "member", "member_input"}:
                 # The next command can publish its own durable evidence.
                 directory = os.open(self.root, os.O_DIRECTORY | os.O_RDONLY)
                 try:

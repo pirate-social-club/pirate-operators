@@ -20,6 +20,10 @@ class Host:
         self.setup = self.keys = self.library = self.runtime = self.system = self.writer_etc = root
         self.docker = self.socket = str(root / "unused")
 
+    @property
+    def updates(self): return self
+    def on(self, hold): return contextlib.nullcontext()
+    def hold_updates(self): pass
     def account(self, *args): pass
     def own(self, path): pass
     def identity(self): return {}
@@ -39,15 +43,23 @@ class Order(setup.Setup):
             "swarmNodeUrl": "https://writer.example", "swarmGatewayUrl": "https://gateway.example",
             "paidOwner": "0x" + "7" * 40}}
 
-    def node(self, script, flag, action, request_flag, request, installed=False):
+    def node(self, script, flag, action, request_flag, request, installed=False, **options):
+        if script == "web2-host-names-cli.ts":
+            assert installed and action == "serve" and options["allow"] == (0, 2)
+            self.trace.append("review" if "member" in json.loads(Path(request).read_bytes()) else "names")
+            print(json.dumps(dict(review=request, decision=self.interrupt)), file=sys.__stdout__, flush=True)
+            answer = json.loads(input())
+            return (2 if answer["status"] == "closed" else 0), json.dumps(answer)
         assert script == "web2-host-compose-cli.ts" and (flag, request_flag) == ("--action", "--request")
-        if action in ("ens", "validate-member"):
+        if action in ("ens", "validate-member", "member-proposal", "issue-member"):
             assert installed
             self.trace.append(action)
             print(json.dumps(dict(ens=request, action=action, observedKey=self.observed_key)), file=sys.__stdout__, flush=True)
             reply = json.loads(input())
             if "error" in reply:
                 raise setup.Stop(reply["error"])
+            if (action, self.interrupt) in (("member-proposal", "unconfirmed"), ("issue-member", "issued")):
+                raise setup.Stop("fixture_interrupted")
             if action == "ens" and self.interrupt == "archive":
                 raise setup.Stop("fixture_after_archive")
             return reply
@@ -125,7 +137,7 @@ class Order(setup.Setup):
 
 def witness(root, primary, live, mode):
     full = mode not in ("primary", "ordinary")
-    hostname = "club.77c" if full else "site.example"
+    hostname = "club.eth" if mode == "member-preset" else "club.77c" if full else "site.example"
     ip = "192.0.2.1"
     host = Host(root)
     services = root / "services"
@@ -142,7 +154,8 @@ def witness(root, primary, live, mode):
     if primary:
         choices["hostnameMode"] = "hns-primary"
     if mode.startswith("member"):
-        choices["ensName"] = "site.eth"
+        if mode not in ("member-visits", "member-pointer", "member-resolver"):
+            choices["ensName"] = "site.eth"
         member = layout["member"]
         layout["bootstrap"]["files"].update(member["files"])
         layout["bootstrap"]["sourceHead"] = member["sourceHead"]
@@ -196,21 +209,24 @@ def witness(root, primary, live, mode):
         initial.done.update(verify=dict(plans=str(state / "plans"), release=str(root / "release")),
                             issuer=dict(issuerDigest="4" * 64, trust=dict(keyId="host", spki="fixture")),
                             identities=dict(identities=ids, redirect=dict(tls=layout["tls"])))
+    fresh = mode in ("member-visits", "member-pointer", "member-resolver", "member-preset", "member-reentry", "member-resume",
+                     "member-fresh", "member-unconfirmed", "member-conflict", "member-approved", "member-local")
     if mode.startswith("member"):
         initial.done["identities"]["redirect"]["records"] = layout["records"]
         shutil.copytree(member["issuer"], initial.keys / "issuer")
         initial.done["issuer"] = json.loads((initial.keys / "issuer/issuer-public.json").read_bytes())
-        (state / "phone").mkdir(mode=0o700)
-        (root / "phone-fixture").rename(state / "phone/address-ed25519.pkcs8.der")
+        if not fresh:
+            (state / "phone").mkdir(mode=0o700)
+            (root / "phone-fixture").rename(state / "phone/address-ed25519.pkcs8.der")
     initial.done["install"] = True
     # Use the actual fixed choices and persisted selection on each subsequent invocation.
     initial.save("choices", initial.fixed)
     journal = initial.root / "steps.json"
     request = initial.root / "requests/compose.json"
 
-    def run(expected, trace, approve=None, interrupt=False, observed_key=False, **changes):
+    def run(expected, trace, approve=None, interrupt=False, observed_key=False, asking=False, **changes):
         current = Order(host, {**setup.load_choices(path), **changes}, approve)
-        current.trace, current.interrupt = [], interrupt
+        current.trace, current.interrupt, current.asking = [], interrupt, asking
         current.observed_key = observed_key
         result = "returned"
         try:
@@ -231,6 +247,179 @@ def witness(root, primary, live, mode):
 
     if mode.startswith("member"):
         selection = initial.keys / "ens/member.json"
+        if fresh:
+            # Neither paired names nor delivery of services authorizes phone access.
+            key = state / "phone/address-ed25519.pkcs8.der"
+            review = ["member-proposal", "review"]
+            def refuse_choices(data, error):
+                before = journal.read_bytes()
+                path.write_text(json.dumps(data))
+                try:
+                    setup.load_choices(path)
+                except setup.Stop as stop:
+                    assert str(stop) == error, str(stop)
+                else:
+                    raise AssertionError("accepted invalid choices: " + error)
+                assert journal.read_bytes() == before
+
+            if mode == "member-preset":
+                refuse_choices({**choices, "ensName": hostname}, "choices_ens_name_invalid")
+                assert not key.parent.exists() and not (initial.keys / "names/names.json").exists()
+                path.write_text(json.dumps({k: v for k, v in choices.items() if k != "services"}))
+                paused = run("awaiting_services", [*review, "issue-member", "validate-member", "ens"], asking=True)
+                assert paused.done["ens"]["chosen"]["ensName"] == "site.eth" and key.exists()
+                return
+            if mode in ("member-visits", "member-pointer", "member-resolver"):
+                empty = {k: v for k, v in choices.items() if k != "services"}
+                path.write_text(json.dumps(empty))
+                cancelled = run("awaiting_names", ["names", *review], asking=True, interrupt="cancel")
+                assert cancelled.done["names"]["ens"] == "site.eth" and not list(selection.parent.iterdir())
+                original = setup.sha256(key)
+                run("host_setup_ens_member_required", [])
+                assert not list(selection.parent.iterdir())
+                trace = [*review, "issue-member", "validate-member", "ens"]
+                if mode == "member-visits":
+                    paused = run("awaiting_services", trace, asking=True)
+                elif mode == "member-resolver":
+                    stopped = run("ens_name_unread", trace, asking=True)
+                    assert stopped.report["reason"] == "ens_rpc_unavailable"
+                    assert list(selection.parent.iterdir()) == [selection] and "ens" not in stopped.done
+                    assert stopped.done["member"] == {"digest": stopped.done["member_input"]["approved"]}
+                    signed = selection.read_bytes()
+                    retry = {**empty, "ensName": "site.eth", "ensRpcUrl": "https://rpc.example/"}
+                    refuse_choices({**retry, "ensMirrorAdmissionFile": str(root / "external")}, "hns_primary_selection_invalid")
+                    path.write_text(json.dumps({**retry, "ensName": "other.eth"}))
+                    run("names_chosen_twice", [])
+                    path.write_text(json.dumps(retry))
+                    initial.write(selection, json.dumps(member["selected"]))
+                    run("host_setup_ens_member_changed", ["validate-member"])
+                    assert list(selection.parent.iterdir()) == [selection]
+                    initial.write(selection, signed)
+                    paused = run("awaiting_services", ["validate-member", "ens"])
+                    assert paused.done["member_input"] == stopped.done["member_input"] and selection.read_bytes() == signed
+                    body = json.loads(Path(paused.done["ens"]["admissionFile"]).read_bytes())["body"]
+                    assert body["receipt"]["member"] == json.loads(signed)["body"]
+                    assert body["ensConfig"]["rpcUrl"] == retry["ensRpcUrl"] and body["ensConfig"]["allowCreate"] is True
+                    assert len(list(selection.parent.glob("*/admission.json"))) == 1
+                else:
+                    pointer = member["ensKey"]
+                    stopped = run("ens_key_not_named", trace, asking=True, observed_key=True)
+                    assert stopped.report["ipns"] == pointer["ipns"]
+                    signed = selection.read_bytes()
+                    keyed = {**empty, "ensName": "site.eth", "ensKey": pointer}
+                    path.write_text(json.dumps({**keyed, "ensName": "other.eth"}))
+                    run("names_chosen_twice", [], observed_key=True)
+                    wrong = pointer["ipns"][:-1] + ("0" if pointer["ipns"][-1] != "0" else "1")
+                    path.write_text(json.dumps({**keyed, "ensKey": {**pointer, "ipns": wrong}}))
+                    run("ens_key_differs", ["validate-member", "ens"], observed_key=True)
+                    assert list(selection.parent.iterdir()) == [selection] and selection.read_bytes() == signed
+                    path.write_text(json.dumps(keyed))
+                    paused = run("awaiting_services", ["validate-member", "ens"], observed_key=True)
+                    assert selection.read_bytes() == signed
+                    config = json.loads(Path(paused.done["ens"]["admissionFile"]).read_bytes())["body"]["ensConfig"]
+                    assert config["expectedIpns"] == pointer["ipns"] and config["allowCreate"] is False
+                assert setup.sha256(key) == original
+                assert json.loads(selection.read_bytes())["body"]["phone"]["origins"] == ["https://site.eth"]
+                admission = Path(paused.done["ens"]["admissionFile"])
+                saved = admission.stat().st_ctime_ns
+                assert run("awaiting_services", ["ens"], observed_key=mode == "member-pointer").done == paused.done
+                assert admission.stat().st_ctime_ns == saved and setup.sha256(key) == original
+                return
+
+            before = journal.read_bytes()
+            for supplied in (True, False):
+                path.write_text(json.dumps({k: v for k, v in choices.items() if supplied or k != "services"}))
+                absent = run("host_setup_ens_member_required", ["validate-member"])
+                assert journal.read_bytes() == before and not list(selection.parent.iterdir())
+                assert not key.parent.exists() and not (state / "provision").exists()
+            if mode == "member-fresh":
+                assert "--names" in absent.report.get("next", ""), str(absent.report.get("error"))
+            if mode == "member-local":
+                # Local ENS validation precedes creation. A definite refusal must
+                # still allow a corrected choice on this same installation.
+                invalid = {**member["ensKey"], "label": "self"}
+                run("ens_mirror_config_invalid", ["member-proposal"], asking=True, ensKey=invalid)
+                assert not key.parent.exists() and not selection.exists()
+                run("awaiting_names", ["member-proposal", "review"], asking=True, interrupt="cancel")
+                assert key.is_file() and not selection.exists()
+                run("host_setup_ens_member_required", [])
+                assert not list(selection.parent.iterdir())
+                return
+            if mode == "member-conflict":
+                key.parent.mkdir(mode=0o700)
+                (root / "phone-fixture").rename(key)
+                original = setup.sha256(key)
+                run("host_setup_ens_phone_changed", [], asking=True)
+                assert setup.sha256(key) == original and not selection.exists() and journal.read_bytes() == before
+                return
+            if mode == "member-unconfirmed":
+                run("fixture_interrupted", ["member-proposal"], asking=True, interrupt="unconfirmed")
+                original = setup.sha256(key)
+                run("host_setup_ens_phone_changed", [], asking=True)
+                assert setup.sha256(key) == original and not selection.exists()
+                key.unlink()
+                run("host_setup_ens_phone_changed", [], asking=True)
+                assert not key.exists()
+                return
+
+            run("awaiting_names", review, asking=True, interrupt="cancel")
+            saved = journal.read_bytes()
+            assert not selection.exists() and not list(selection.parent.iterdir())
+            original = setup.sha256(key)
+            def replace_name(approved):
+                preset = path.read_bytes()
+                path.write_text(json.dumps({k: v for k, v in choices.items() if k not in ("ensName", "services")}))
+                if approved:
+                    run("host_setup_ens_member_changed", ["names"], asking=True, interrupt="replace")
+                else:
+                    run("host_setup_ens_phone_changed", ["names", "member-proposal"], asking=True, interrupt="replace")
+                path.write_bytes(preset)
+
+            if mode == "member-reentry":
+                replace_name(False)
+                assert not selection.exists() and setup.sha256(key) == original
+                run("awaiting_names", review, asking=True, interrupt="cancel")
+                assert journal.read_bytes() == saved
+            run("choices_changed", [], asking=True, serverIpv4="192.0.2.2")
+            key.rename(root / "original")
+            (root / "phone-fixture").rename(key)
+            run("host_setup_ens_phone_changed", ["member-proposal"], asking=True)
+            assert not selection.exists() and journal.read_bytes() == saved
+            (root / "original").replace(key)
+            run("host_setup_ens_phone_changed", ["member-proposal"], asking=True, ensName="other.eth")
+            assert journal.read_bytes() == saved
+            if mode == "member-approved":
+                run("fixture_interrupted", [*review, "issue-member"], asking=True, interrupt="issued")
+                saved = journal.read_bytes()
+                selection.rename(root / "held")
+                run("host_setup_ens_member_required", ["validate-member"])
+                assert journal.read_bytes() == saved and not selection.exists()
+                initial.write(selection, json.dumps(member["selected"]))
+                run("host_setup_ens_member_changed", ["validate-member"])
+                (root / "held").replace(selection)
+                trace = []
+            else:
+                trace = [*review, "issue-member"]
+            paused = run("awaiting_services", [*trace, "validate-member", "ens"], asking=bool(trace))
+            approved = json.loads(selection.read_bytes())["body"]
+            origins = ["https://site.eth"] + (["https://site.eth.limo"] if mode == "member-approved" else [])
+            assert approved["phone"]["origins"] == origins and setup.sha256(key) == original
+            assert approved["phone"]["publicKey"].encode() not in journal.read_bytes()
+            admission = Path(paused.done["ens"]["admissionFile"])
+            assert json.loads(admission.read_bytes())["body"]["receipt"]["member"] == approved
+            def unchanged():
+                return [(f.stat().st_ino, f.stat().st_ctime_ns, setup.sha256(f)) for f in (selection, key, admission)]
+            snapshot = unchanged()
+            if mode == "member-resume":
+                replace_name(True)
+            assert run("awaiting_services", ["ens"]).done == paused.done and unchanged() == snapshot
+            path.write_text(json.dumps(choices))
+            first = run("awaiting_recognition_check", ["ens", "compose"])
+            assert json.loads((first.host / "provision.json").read_bytes())["bindingPolicyBody"]["ingress"]["phone"] == approved["phone"]
+            first.save("recognition", {"checkedSha256": first.saved["files"]["provision.json"]})
+            prepared = run("awaiting_review", ["ens", "compose", "check", "preflight", "setup-1"])
+            assert prepared.done["attempts"] == 1 and unchanged() == snapshot
+            return
         if mode != "member":
             initial.directory(selection.parent)
             initial.write(selection, json.dumps(member["selected"]))
