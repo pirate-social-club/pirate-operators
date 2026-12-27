@@ -21,6 +21,7 @@ export type PinJournalStatus = { providerPresenceChecked: false } & (
       running: number;
       uncertain: number;
       confirmed: number;
+      protectedRemovals?: number;
       pendingRemovals: number;
       completedRemovals: number;
       reservedHolds: number;
@@ -49,6 +50,22 @@ async function hasSidecars(file: string) {
   );
 }
 
+/** A kept file is neither pending nor confirmed removed. */
+export function removalCounts(db: DatabaseSync, hasRemovals: boolean) {
+  if (!hasRemovals) return { pendingRemovals: 0, completedRemovals: 0 };
+  const kept = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pin_removals_impossible'").get()
+    ? "operation_id IN (SELECT operation_id FROM pin_removals_impossible)" : "0";
+  const row = db.prepare(`SELECT count(*) FILTER (WHERE ${kept}) protected,
+    count(*) FILTER (WHERE NOT (${kept}) AND completed=0) pending,
+    count(*) FILTER (WHERE NOT (${kept}) AND completed=1) completed,
+    count(*) FILTER (WHERE completed NOT IN (0,1)) invalid FROM video_pin_removals`).get()!;
+  assert(row.invalid === 0);
+  return {
+    pendingRemovals: Number(row.pending), completedRemovals: Number(row.completed),
+    ...(row.protected ? { protectedRemovals: Number(row.protected) } : {}),
+  };
+}
+
 function counts(db: DatabaseSync, installationId: string): PinJournalStatus {
   db.exec("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON");
   assert.equal(
@@ -71,18 +88,7 @@ function counts(db: DatabaseSync, installationId: string): PinJournalStatus {
     )
     .all();
   assert(tables.length === 0 || tables.length === 2);
-  const removals =
-    tables.length === 0
-      ? { pending: 0, completed: 0, invalid: 0 }
-      : db
-          .prepare(
-            `
-        SELECT count(*) FILTER (WHERE completed=0) pending,
-               count(*) FILTER (WHERE completed=1) completed,
-               count(*) FILTER (WHERE completed NOT IN (0,1)) invalid
-        FROM video_pin_removals`,
-          )
-          .get()!;
+  const removals = removalCounts(db, tables.length !== 0);
   // Completed removals leave the original purchase row intact. Validate
   // every row, but exclude completed removals from the four active counts.
   const removed =
@@ -112,7 +118,7 @@ function counts(db: DatabaseSync, installationId: string): PinJournalStatus {
     FROM spending_reservations`,
     )
     .get()!;
-  assert(pins.invalid === 0 && removals.invalid === 0 && holds.invalid === 0);
+  assert(pins.invalid === 0 && holds.invalid === 0);
   return {
     available: true,
     providerPresenceChecked: false,
@@ -120,8 +126,7 @@ function counts(db: DatabaseSync, installationId: string): PinJournalStatus {
     running: Number(pins.running),
     uncertain: Number(pins.uncertain),
     confirmed: Number(pins.confirmed),
-    pendingRemovals: Number(removals.pending),
-    completedRemovals: Number(removals.completed),
+    ...removals,
     reservedHolds: Number(holds.n),
   };
 }

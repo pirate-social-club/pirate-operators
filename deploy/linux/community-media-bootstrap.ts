@@ -18,8 +18,13 @@ function openRemovals(root: string) {
   const db = new DatabaseSync(file, { readOnly: true });
   try {
     if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='video_pin_removals'").get()) return [];
+    const kept = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='view' AND name='kept_storage'").get()
+      ? `UNION SELECT uri FROM kept_storage k WHERE role<>'purchase' OR NOT EXISTS
+        (SELECT 1 FROM kept_storage a WHERE a.operation_id=k.operation_id AND a.role<>'purchase')` : "";
     return db.prepare(`SELECT DISTINCT json_extract(f.intent_json,'$.uri') AS uri FROM video_pin_removals r
-      JOIN funded_pins f ON f.operation_id=r.operation_id WHERE r.completed=0 AND f.state<>'prepared' LIMIT 100`).all().map((row) => String(row.uri));
+      JOIN funded_pins f ON f.operation_id=r.operation_id WHERE r.completed=0 AND f.state<>'prepared'
+      ${kept} LIMIT 100`).all()
+      .map(row => String(row.uri));
   } finally { db.close(); }
 }
 

@@ -25,6 +25,19 @@ import { renewalFixture } from "./fixtures/web2-publishing-renewal.ts";
 import { placeHostReturn } from "../deploy/linux/web2-host-return.ts";
 import { requireCanonicalTrust } from "../deploy/linux/shared-ingress.ts";
 import { policyFiles } from "../deploy/linux/community-copy-files.ts";
+import { openCommunityPinExecutor } from "../deploy/linux/community-publication-pins.ts";
+import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstrap.ts";
+import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
+import { settlePinJournal } from "../deploy/linux/community-return-settle.ts";
+import { videoPinRequest, videoPinScope } from "../packages/community-media/video-pin.ts";
+import { signServiceRequest } from "../packages/moderation/pairing.ts";
+import { OWNER_PIN_REMOVE_PATH, pinOperationId } from "../packages/release/artifacts.ts";
+import { ownerReleaseKey } from "../packages/release/owner-release.ts";
+import { inspectPinJournal } from "../deploy/linux/web2-pin-status.ts";
+import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
+import { preparePin, publicGateways } from "../packages/community/ipfs.ts";
+import { communityStorageHost } from "./fixtures/community-storage-host.ts";
+import { publisher } from "./fixtures/release-admission.ts";
 import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import { renderFullNativeConfig } from "../deploy/linux/full-native-config.ts";
 import { copyPlan, copyRelease, manifest, copyChecks, recordSchema } from "./fixtures/community-copy-plan.ts";
@@ -190,7 +203,7 @@ const INSTALLATION = await (async () => {
     ...copyPlan.migrations.map(({ name, sha256 }, i) => `INSERT INTO _pirate_linux_migrations VALUES(${i + 1},'${name}','${sha256}')`),
     `INSERT INTO _pirate_web2_schema VALUES(1,'${manifest}','[]')`, recordSchema,
   ];
-  return { originalDigest, originalJson, upgradeDigest, upgradeJson, releaseSha256, communityId, origin, identity, sql };
+  return { config, originalDigest, originalJson, upgradeDigest, upgradeJson, releaseSha256, communityId, origin, identity, sql };
 })();
 
 async function put(folder: string, files: Record<string, string | Buffer>) {
@@ -1130,6 +1143,1255 @@ test("a pull from an older site needs no second command", async t => {
   const saved = await run();
   const opened = await openCopy({ copy: String(saved.copy), privateKeyFile: privateKey, folder: join(place, "opened") });
   assert.deepEqual(opened.notComplete, []);
+});
+
+// A posted video needs both of its own purchases. Another post can own the same
+// bytes. The publication intent alone predates even the first storage request.
+const videoJournal = "state/wizard/community-pin-journal/pin-journal.sqlite";
+const published = {
+  postId: h("6"), transactionHash: h("7"), operation: { retryAt: 1 },
+  video: await preparePin(Buffer.from("fixture video"), "video/mp4"),
+  manifest: await preparePin(Buffer.from("fixture page"), "application/json"),
+};
+const videoId = (role: "video" | "manifest", postId = published.postId) =>
+  hashJson(videoPinScope(INSTALLATION.config, postId, role));
+
+function videoRows(db: DatabaseSync, state: string, videoPost: object) {
+  db.exec(`CREATE TABLE community_media(state TEXT,purpose TEXT,expires_at INTEGER,ready_at INTEGER,body TEXT); ${recordSchema}`);
+  db.prepare("INSERT INTO community_media VALUES(?,'public-feed',9000000000000,1,?)")
+    .run(state, JSON.stringify({ publicationConsent: "pirate.public-video/1", videoPost, renditionTrimmed: true }));
+}
+
+async function storedVideo(folder: string, fault: string, role: "video" | "manifest" = "video") {
+  if (fault === "no journal") return;
+  await mkdir(join(folder, videoJournal, ".."), { recursive: true, mode: 0o700 });
+  const pins = new DatabaseSync(join(folder, videoJournal));
+  try {
+    pins.exec(`CREATE TABLE pin_installation(id INTEGER PRIMARY KEY,installation_id TEXT);
+      CREATE TABLE funded_pins(operation_id TEXT PRIMARY KEY,request_hash TEXT,grant_hash TEXT,intent_json TEXT,
+        state TEXT,provider_receipt_json TEXT,result_json TEXT,created_at INTEGER);
+      CREATE TABLE pin_credentials(operation_id TEXT PRIMARY KEY,generation INTEGER);
+      CREATE TABLE video_pin_removals(operation_id TEXT PRIMARY KEY,completed INTEGER NOT NULL DEFAULT 0)`);
+    pins.prepare("INSERT INTO pin_installation VALUES(1,?)").run(fault === "other installation" ? "other" : SITE);
+    if (fault === "empty replacement") return;
+    for (const postId of [published.postId, h("8")]) for (const role of ["video", "manifest"] as const) {
+      const id = videoId(role, postId);
+      const intent = published[role], sha256 = hashJson({ ...videoPinScope(INSTALLATION.config, postId, role), role: "video-post" });
+      const request = hashJson({ grant: { sha256, period: "1-2", maximumAdds: 3 }, intent });
+      const result = canonical({ ...intent, retained: true, verifiedAt: 1, gateway: publicGateways[0] });
+      pins.prepare("INSERT INTO funded_pins VALUES(?,?,?,?,'confirmed',NULL,?,1)").run(id, request, sha256, canonical(intent), result);
+      pins.prepare("INSERT INTO pin_credentials VALUES(?,1)").run(id);
+    }
+    const id = videoId(role);
+    if (fault === "prepared" || fault === "refused") {
+      const refused = fault === "refused";
+      pins.prepare("UPDATE funded_pins SET state=?,provider_receipt_json=?,result_json=NULL WHERE operation_id=?")
+        .run(refused ? "uncertain" : "prepared", refused ? canonical({ status: 400, bodySha256: hashText("refused") }) : null, id);
+      if (!refused) pins.prepare("DELETE FROM pin_credentials WHERE operation_id=?").run(id);
+    }
+    if (fault === "old completion") {
+      pins.prepare("DELETE FROM funded_pins WHERE operation_id=?").run(id);
+      pins.prepare("INSERT INTO video_pin_removals VALUES(?,1)").run(id);
+    }
+    if (fault === "wrong grant") pins.prepare("UPDATE funded_pins SET grant_hash=? WHERE operation_id=?").run(h("4"), id);
+    if (fault === "wrong result") pins.prepare("UPDATE funded_pins SET result_json='{}' WHERE operation_id=?").run(id);
+    if (fault === "missing video" || fault === "missing manifest")
+      pins.prepare("DELETE FROM funded_pins WHERE operation_id=?").run(videoId(fault === "missing video" ? "video" : "manifest"));
+    if (fault === "other intent")
+      pins.prepare("UPDATE funded_pins SET intent_json=? WHERE operation_id=?").run(canonical(published.manifest), videoId("video"));
+    if (fault === "missing generation")
+      pins.prepare("DELETE FROM pin_credentials WHERE operation_id=?").run(videoId("video"));
+  } finally { pins.close(); }
+}
+
+for (const fault of ["no journal", "empty replacement", "missing video", "missing manifest", "other intent", "other installation", "missing generation"])
+  test(`published video copy keeps the last complete time with ${fault}`, async t => {
+    await checkCopies(t, false, [["unused site", ""], [fault, async (folder, db) => {
+      videoRows(db, "ready", published);
+      await storedVideo(folder, fault);
+      return videoJournal;
+    }]], /video/);
+  });
+
+test("published video copy with both operations and shared content opens complete", async t => {
+  await checkCopies(t, true, [["complete", async (folder, db) => {
+    videoRows(db, "ready", published);
+    await storedVideo(folder, "complete");
+    return undefined;
+  }]]);
+});
+
+test("published video copy needs no pins for a never dispatched intent or a finished withdrawal", async t => {
+  await checkCopies(t, false, [["no outstanding files", async (_, db) => {
+    videoRows(db, "withdrawn", { ...published, hide: { retryAt: 2 }, removed: true });
+    db.prepare("INSERT INTO community_media VALUES('withdrawn','public-feed',1,1,?)")
+      .run(JSON.stringify({ videoPost: { ...published, postId: h("9"), operation: undefined, transactionHash: undefined } }));
+    return undefined;
+  }]]);
+});
+
+// A stale refusal or preparation can hide a later successful upload. Conversely,
+// settlement also marks genuinely unfinished uploads which need no deletion.
+const returnConfig = { ...INSTALLATION.config, publisher: publisher.address.toLowerCase() as typeof publisher.address };
+const returnGrant = {
+  schema: "pirate.owner-publishing-grant/1" as const, sha256: h("1"), communityId: returnConfig.communityId,
+  communityOrigin: returnConfig.app.origin, ownerWallet: returnConfig.controller, policy: returnConfig.policies.admission,
+  destination: returnConfig, validFrom: 1, expiresAt: 2,
+  limits: { songs: 1, pinAdds: 3, pinBytes: "2000", recognitionRequests: 1, postFeeWei: "1" },
+};
+
+async function returnedVideo(t: TestContext, opened: string, cut = false, transport?: (request: Request) => Promise<Response>) {
+  const host = await communityStorageHost(SITE);
+  t.after(host.close);
+  const at = (path: string) => join(host.root, path);
+  for (const path of ["state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "setup/public"])
+    await mkdir(at(path), { recursive: true, mode: 0o700 });
+  const target = { opened, copySha256: "a".repeat(64), state: at("state"), keys: at("keys"), setup: at("setup") };
+  if (cut) {
+    // Interrupt on each side of the inventory transaction, then after identities.
+    for (const path of ["keys/roles/channel.bin", "state/wizard/community-media-vault/returned-tokens.json", "state/returned/placed.json"]) {
+      await mkdir(at(path), { recursive: true, mode: 0o700 });
+      await assert.rejects(placeCommunityReturn(target), { code: "EISDIR" });
+      await rm(at(path), { recursive: true });
+      assert(existsSync(at("state/maintenance/maintenance-guard.json")));
+    }
+  }
+  const placed = await placeCommunityReturn(target);
+  if (cut) assert.deepEqual(await placeCommunityReturn(target), placed);
+  settlePinJournal(at(videoJournal));
+  const stateRoot = at("state/wizard"), installationId = SITE, { lease, channel } = host;
+  let calls = 0;
+  let replacing = false;
+  const send = async (request: Request) => {
+    if (transport) return transport(request);
+    if (replacing && new URL(request.url).pathname.endsWith("/pin/ls")) return filebasePinLs(new URL(request.url), []);
+    calls++;
+    throw Error("unexpected storage request");
+  };
+  const vault = await openCommunityMediaVault({ stateRoot, installationId, lease, channel, keyRef: "community-media", keyGeneration: 1, send });
+  const config = returnConfig, grant = returnGrant;
+  const probes = t.mock.method(vault, "recheckIfUnavailable");
+  const generation = t.mock.method(vault, "removalGeneration");
+  const token = t.mock.method(vault, "useToken");
+  const file = at(videoJournal);
+  const start = async () => {
+    const pins = await openCommunityPinExecutor({ stateRoot, lease, vault, installationId, send });
+    const request = async (postId: string, role: "video" | "manifest", bytes?: Buffer) =>
+      pins.video(await videoPinRequest(config, publisher, postId, role, published[role], bytes),
+        config, grant, async () => assert.fail("unexpected purchase"));
+    const removeSong = async (role = "audio") => {
+      const { communityId, configurationRevision, communityKey, installationId, directory, controller } = config;
+      const origin = config.app.origin, issuedAt = Math.floor(Date.now() / 1000);
+      const signed = await signServiceRequest(publisher, {
+        action: "release_pin_remove", serviceOrigin: origin, communityOrigin: origin, communityId, configurationRevision,
+        nonce: hashText(randomUUID()), issuedAt, expiresAt: issuedAt + 120,
+      }, { jobId: songJob, role });
+      return pins.remove(new Request(origin + OWNER_PIN_REMOVE_PATH, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(signed),
+      }), {
+        origin, ownerGrant: grant, currentConfiguration: async () => config,
+        pairings: [{ schema: "pirate.managed-pairing/2", chainId: 6343, communityKey, installationId, communityId,
+          directory, controller, communityOrigin: origin, serviceOrigin: origin, enabled: true, budgetPeriod: "test", requestCap: 10 }],
+      });
+    };
+    return { pins, request, removeSong };
+  };
+  const replace = async () => {
+    replacing = true;
+    try { return await vault.checkAndSave({ requestId: "b".repeat(32), token: "replacement", baseGeneration: null, oldStorageGone: true }); }
+    finally { replacing = false; }
+  };
+  return { start, file, stateRoot, vault, lease, placed, application: at(mediaDb), replace, checkIdle() {
+    assert.deepEqual([calls, probes.mock.callCount(), generation.mock.callCount(), token.mock.callCount()], [0, 0, 0, 0]);
+  } };
+}
+
+const kept = async (response: Promise<Response>) =>
+  assert.deepEqual(await (await response).json(), { kept: "community_return" });
+
+for (const role of ["video", "manifest"] as const)
+  for (const fault of role === "video"
+    ? ["no journal", "empty replacement", "missing video", "prepared", "refused", "wrong grant", "wrong result", "missing generation", "old completion", "other intent"]
+    : ["missing manifest", "prepared", "refused"])
+    test(`published video withdrawal ends kept after return with ${fault} for ${role}`, async t => {
+      const { folder } = await smallSite(t);
+      const db = new DatabaseSync(join(folder, "state/data/db/one.sqlite"));
+      try { videoRows(db, "ready", published); } finally { db.close(); }
+      await storedVideo(folder, fault, role);
+      const { opened, done } = await copyAndOpen(folder, roomy);
+      assert.deepEqual(done.notComplete.map(row => row.object), [videoJournal]);
+      const returned = await returnedVideo(t, opened);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const { pins, request } = await returned.start();
+        try {
+          const before = await pins.journal(videoId(role));
+          const retry = () => request(published.postId, role, Buffer.from(role === "video" ? "fixture video" : "fixture page"));
+          const [add] = await Promise.allSettled([retry()]);
+          await kept(request(published.postId, role));
+          assert.equal(add.status, "rejected");
+          if (add.status === "rejected") assert.match(add.reason.message, attempt || fault === "old completion" ? /video_pin_withdrawn/ : /video_pin_outcome_unknown/);
+          await assert.rejects(retry(), /video_pin_withdrawn/);
+          assert.deepEqual(await pins.journal(videoId(role)), before);
+          await kept(request(h("9"), role)); // Even a later request names the saved address.
+        } finally { await pins.close(); }
+        const journal = new DatabaseSync(returned.file, { readOnly: true });
+        try {
+          assert.equal(journal.prepare("SELECT completed FROM video_pin_removals WHERE operation_id=?").get(videoId(role))?.completed, 1);
+          assert.equal(journal.prepare("SELECT count(*) AS n FROM spending_reservations").get()?.n, 0);
+        } finally { journal.close(); }
+        returned.checkIdle();
+      }
+    });
+
+for (const fault of ["prepared", "refused"])
+  test(`published video controls allow withdrawal of an unposted ${fault} operation after settlement`, async t => {
+    const { folder } = await smallSite(t);
+    const db = new DatabaseSync(join(folder, "state/data/db/one.sqlite"));
+    try { videoRows(db, "withdrawn", { ...published, operation: undefined, transactionHash: undefined }); } finally { db.close(); }
+    await storedVideo(folder, fault);
+    const { opened, done } = await copyAndOpen(folder, roomy);
+    assert.deepEqual(done.notComplete, []);
+    const returned = await returnedVideo(t, opened);
+    const { pins, request } = await returned.start();
+    try {
+      await kept(request(published.postId, "video"));
+    } finally { await pins.close(); }
+    returned.checkIdle();
+  });
+
+// The intact post must be able to let go without deleting the missing owner's
+// file. A later journal that looks whole cannot undo an earlier return hold.
+for (const fault of ["missing video", "prepared", "refused", "complete"])
+  test(`published video protects shared bytes across a second copy with ${fault}`, async t => {
+    const { folder } = await smallSite(t);
+    const db = new DatabaseSync(join(folder, "state/data/db/one.sqlite"));
+    try {
+      videoRows(db, "ready", published);
+      db.prepare("INSERT INTO community_media SELECT state,purpose,expires_at,ready_at,json_set(body,'$.videoPost.postId',?) FROM community_media")
+        .run(h("8"));
+    } finally { db.close(); }
+    await storedVideo(folder, fault);
+    if (fault === "complete") {
+      // An ordinary returned doubt can outlive successful reconciliation.
+      const pins = new DatabaseSync(join(folder, videoJournal));
+      try {
+        pins.exec("CREATE TABLE pin_returned_doubt(operation_id TEXT PRIMARY KEY)");
+        pins.prepare("INSERT INTO pin_returned_doubt VALUES(?)").run(videoId("video"));
+      } finally { pins.close(); }
+    }
+    const first = await returnedVideo(t, (await copyAndOpen(folder, roomy)).opened);
+    const { pins, request } = await first.start();
+    try {
+      for (const role of ["video", "manifest"] as const)
+        await kept(request(h("8"), role));
+    } finally { await pins.close(); }
+    first.checkIdle();
+    const journal = new DatabaseSync(first.file);
+    try {
+      if (fault === "prepared" || fault === "refused") {
+        journal.prepare("UPDATE funded_pins SET state='confirmed',provider_receipt_json=NULL,result_json=? WHERE operation_id=?")
+          .run(canonical({ ...published.video, retained: true, verifiedAt: 1, gateway: publicGateways[0] }), videoId("video"));
+        journal.prepare("INSERT OR IGNORE INTO pin_credentials VALUES(?,1)").run(videoId("video"));
+      }
+    } finally { journal.close(); }
+    // This control copies the second post after its withdrawal started.
+    changeDb(join(folder, mediaDb), db => db.prepare("UPDATE community_media SET state='withdrawn' WHERE json_extract(body,'$.videoPost.postId')=?").run(h("8")));
+    await put(folder, { [videoJournal]: await readFile(first.file) });
+    const { opened, done } = await copyAndOpen(folder, roomy, { keys: [], tokens: [] }, await mkdtemp(join(folder, "next-")));
+    assert.deepEqual(done.notComplete, []);
+    assert.equal(Reflect.get(done, "carriedVideoHolds") ?? 0, fault === "complete" ? 0 : 1);
+    if (fault === "complete") return;
+    const again = await returnedVideo(t, opened);
+    const second = await again.start();
+    try {
+      await kept(second.request(published.postId, "video"));
+    } finally { await second.pins.close(); }
+    again.checkIdle();
+  });
+
+// A previous hold can mask the next loss, a stale row can masquerade as a
+// second owner, and a completed tombstone can hide an outstanding withdrawal.
+// Exercise placement, the signed requests and offline inspection on the same files.
+const mediaDb = "state/data/db/one.sqlite";
+const songJob = "early-song";
+const songKey = ownerReleaseKey(returnGrant, songJob);
+const otherAudio = await preparePin(Buffer.from("other recording"), "audio/mpeg");
+const songId = pinOperationId(songKey, "audio");
+
+function changeDb(file: string, change: (db: DatabaseSync) => void) {
+  const db = new DatabaseSync(file);
+  try { change(db); } finally { db.close(); }
+}
+
+// A signed withdrawal can reach the storage journal ahead of the copy
+// of the site. Only a post already being withdrawn may have that mark.
+for (const completed of [0, 1]) {
+  test(`published video still visible with removal completed=${completed} remains an owner`, async t => {
+    const { folder } = await smallSite(t);
+    const copy = async () => copyAndOpen(folder, roomy, { keys: [], tokens: [] }, await mkdtemp(join(folder, "copy-")));
+    await copy();
+    const marker = join(folder, "state", LAST_COMPLETE_COPY), before = await readFile(marker);
+    changeDb(join(folder, mediaDb), db => {
+      videoRows(db, "ready", published);
+      db.prepare("INSERT INTO community_media SELECT state,purpose,expires_at,ready_at,json_set(body,'$.videoPost.postId',?) FROM community_media")
+        .run(h("8"));
+    });
+    await storedVideo(folder, "complete");
+    changeDb(join(folder, videoJournal), db => {
+      db.exec(`CREATE TABLE pin_storage_buckets(operation_id TEXT PRIMARY KEY,bucket TEXT);
+        INSERT INTO pin_storage_buckets SELECT operation_id,'media-files' FROM funded_pins`);
+      db.prepare("INSERT INTO video_pin_removals VALUES(?,?)").run(videoId("video"), completed);
+    });
+    const { done, opened } = await copy();
+    const site = await returnedVideo(t, opened);
+    const { pins, request } = await site.start();
+    try {
+      await kept(request(h("8"), "video"));
+      await kept(request(published.postId, "video"));
+    } finally { await pins.close(); }
+    site.checkIdle();
+    assert.deepEqual(done.notComplete.map(row => row.object), [videoJournal]);
+    assert.match(done.notComplete[0].reason, new RegExp("new losses: 1.*" + videoId("video")));
+    assert.deepEqual(await readFile(marker), before);
+  });
+}
+
+test("published video half withdrawn can have a completed role", async t => {
+  await checkCopies(t, false, [["one role left", async (folder, db) => {
+    videoRows(db, "withdrawn", published);
+    await storedVideo(folder, "complete");
+    changeDb(join(folder, videoJournal), pins => pins.prepare("INSERT INTO video_pin_removals VALUES(?,1)").run(videoId("video")));
+    return undefined;
+  }]]);
+});
+
+const postedJob = "posted-song", postedKey = ownerReleaseKey(returnGrant, postedJob);
+const songFiles = {
+  audio: otherAudio,
+  lyrics: await preparePin(Buffer.from("shared lyrics"), "application/json"),
+  post_manifest: await preparePin(Buffer.from("posted manifest"), "application/json"),
+};
+function retainedSongFile(role: keyof typeof songFiles) {
+  return { ...songFiles[role], retained: true, verifiedAt: 1, gateway: publicGateways[0] };
+}
+function songPurchase(db: DatabaseSync, key: string, role: keyof typeof songFiles) {
+  const id = pinOperationId(key, role), intent = songFiles[role];
+  const request = hashJson({ grant: { sha256: key, period: "1-2", maximumAdds: 5 }, intent });
+  db.prepare("INSERT INTO funded_pins VALUES(?,?,?,?,'confirmed',NULL,?,1)")
+    .run(id, request, key, canonical(intent), canonical(retainedSongFile(role)));
+  db.prepare("INSERT INTO pin_credentials VALUES(?,1)").run(id);
+}
+async function postedSong(folder: string, db: DatabaseSync, fault: string) {
+  db.exec(`CREATE TABLE publication_jobs(job_id TEXT,phase TEXT,authority_json TEXT,progress_json TEXT);
+    CREATE TABLE external_operations(job_id TEXT,step TEXT,status TEXT); ${recordSchema}`);
+  const execution = { ownerScope: `owner:${returnGrant.communityId}:${returnGrant.ownerWallet}:${returnGrant.policy.version}`,
+    ownerWindow: "1-2", pinOrigin: returnConfig.app.origin };
+  const progress = { pin_audio: { pin: retainedSongFile("audio") }, pin_lyrics: { pin: retainedSongFile("lyrics") },
+    pin_manifest: { pin: retainedSongFile("post_manifest") } };
+  const confirming = fault === "post_manifest";
+  db.prepare("INSERT INTO publication_jobs VALUES(?,?,?,?)")
+    .run(postedJob, confirming ? "catalog_confirm" : "published", canonical({ execution }), canonical(progress));
+  if (confirming) db.prepare("INSERT INTO external_operations VALUES(?,'publication','confirmed')").run(postedJob);
+  if (fault === "no journal") return;
+  await storedVideo(folder, "empty replacement");
+  changeDb(join(folder, videoJournal), pins => {
+    for (const role of ["audio", "lyrics", "post_manifest"] as const)
+      if (role !== fault) songPurchase(pins, postedKey, role);
+    const id = pinOperationId(postedKey, "lyrics");
+    if (fault === "no generation") pins.prepare("DELETE FROM pin_credentials WHERE operation_id=?").run(id);
+    if (fault === "removed") pins.prepare("INSERT INTO video_pin_removals VALUES(?,1)").run(id);
+  });
+}
+
+for (const fault of ["complete", "audio", "lyrics", "post_manifest", "no generation", "removed", "no journal"])
+  test(`posted song copy checks every purchase with ${fault}`, async t => {
+    await checkCopies(t, false, [["empty", ""], [fault, async (folder, db) => {
+      await postedSong(folder, db, fault);
+      return fault === "complete" ? undefined : videoJournal;
+    }]], new RegExp("new losses: " + (fault === "no journal" ? 3 : 1) + ".*" +
+      pinOperationId(postedKey, fault === "audio" || fault === "post_manifest" ? fault : "lyrics")));
+  });
+
+for (const missing of [false, true])
+  test(`posted song protects shared lyrics after return with ${missing ? "no journal" : "one purchase missing"}`, async t => {
+    const { folder } = await smallSite(t);
+    const db = new DatabaseSync(join(folder, mediaDb));
+    try {
+      await postedSong(folder, db, missing ? "no journal" : "lyrics");
+      db.prepare("INSERT INTO publication_jobs SELECT ?,'failed',authority_json,progress_json FROM publication_jobs").run(songJob);
+    }
+    finally { db.close(); }
+    if (!missing) changeDb(join(folder, videoJournal), pins => songPurchase(pins, songKey, "lyrics"));
+    const site = await returnedVideo(t, (await copyAndOpen(folder, roomy)).opened);
+    const id = pinOperationId(songKey, "lyrics");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { pins, removeSong } = await site.start();
+      try {
+        await kept(removeSong("lyrics"));
+      } finally { await pins.close(); }
+      site.checkIdle();
+      changeDb(site.file, db => assert.equal(db.prepare("SELECT completed FROM video_pin_removals WHERE operation_id=?").get(id)?.completed, 1));
+    }
+  });
+
+// A receipt can precede progress, and posting can precede its receipt.
+for (const phase of ["catalog_reserve", "publication"])
+  test(`song copy checks purchases during ${phase} before local confirmation`, async t => {
+    await checkCopies(t, false, [["empty", ""], [phase, async (folder, db) => {
+      await postedSong(folder, db, "audio");
+      db.prepare("UPDATE publication_jobs SET phase=?").run(phase);
+      db.exec(`ALTER TABLE external_operations ADD COLUMN result_json TEXT; ${recordSchema}`);
+      if (phase === "catalog_reserve") {
+        db.exec("UPDATE publication_jobs SET progress_json='{}'");
+        db.prepare("INSERT INTO external_operations VALUES(?,'pin_audio','confirmed',?)")
+          .run(postedJob, canonical({ pin: retainedSongFile("audio") }));
+      } else db.prepare("INSERT INTO external_operations VALUES(?,'publication','uncertain',NULL)").run(postedJob);
+      return videoJournal;
+    }]], new RegExp("song audio purchase " + pinOperationId(postedKey, "audio")));
+  });
+
+for (const signed of [true, false])
+  test(`publishing video needs its purchases before confirmation, signed=${signed}`, async t => {
+    await checkCopies(t, false, [["empty", ""], ["publishing", async (folder, db) => {
+      videoRows(db, "publishing", { ...published, operation: signed ? published.operation : undefined, transactionHash: undefined });
+      await storedVideo(folder, signed ? "complete" : "missing video");
+      if (signed) changeDb(join(folder, videoJournal), pins =>
+        pins.prepare("INSERT INTO video_pin_removals VALUES(?,0)").run(videoId("video")));
+      return videoJournal;
+    }]], new RegExp("video purchase " + videoId("video")));
+  });
+
+async function disputedPost(t: TestContext, fault: string, song = false) {
+  const { folder } = await smallSite(t);
+  const copy = async () => copyAndOpen(folder, roomy, { keys: [], tokens: [] }, await mkdtemp(join(folder, "copy-")));
+  await copy();
+  const marker = join(folder, "state", LAST_COMPLETE_COPY), before = await readFile(marker);
+  changeDb(join(folder, mediaDb), db => videoRows(db, "ready", published));
+  await storedVideo(folder, fault);
+  changeDb(join(folder, videoJournal), db => {
+    // No unrelated backup owner of either file.
+    for (const role of ["manifest", "video"] as const)
+      db.prepare("DELETE FROM funded_pins WHERE operation_id=?").run(videoId(role, h("8")));
+    if (song) {
+      const intent = fault === "other intent" ? otherAudio : { ...published.video, mediaType: "audio/mpeg" };
+      const result = { ...intent, retained: true, verifiedAt: 1, gateway: publicGateways[0] };
+      db.prepare("INSERT INTO funded_pins VALUES(?,?,?,?,'confirmed',NULL,?,1)")
+        .run(songId, hashJson({ grant: { sha256: songKey, period: "1-2", maximumAdds: 3 }, intent }), songKey, canonical(intent), canonical(result));
+      db.prepare("INSERT INTO pin_credentials VALUES(?,1)").run(songId);
+      if (fault === "other intent") {
+        // The disputed row points at the song, not at its posted file.
+        db.prepare("UPDATE funded_pins SET intent_json=?,result_json=? WHERE operation_id=?")
+          .run(canonical(intent), canonical(result), videoId("video"));
+      }
+    }
+  });
+  const first = await returnedVideo(t, (await copy()).opened);
+  const next = async (loss = true) => {
+    await put(folder, { [mediaDb]: await readFile(first.application), [videoJournal]: await readFile(first.file) });
+    const result = await copy();
+    if (loss) assert.deepEqual(await readFile(marker), before);
+    else {
+      assert.notDeepEqual(await readFile(marker), before);
+      assert.equal(JSON.parse(await readFile(marker, "utf8")).createdAt, result.done.createdAt);
+    }
+    return result;
+  };
+  return { first, next };
+}
+
+for (const loss of [false, true])
+  test(`published video counts one carried hold and ${Number(loss)} new losses behind it`, async t => {
+    const { first, next } = await disputedPost(t, "prepared");
+    changeDb(first.application, db => db.exec("INSERT INTO community_media SELECT * FROM community_media"));
+    if (loss) changeDb(first.file, db => db.prepare("DELETE FROM funded_pins WHERE operation_id=?").run(videoId("manifest")));
+    const { done } = await next(loss);
+    assert.deepEqual(done.notComplete.map(row => row.object), loss ? [videoJournal] : []);
+    assert.equal(Reflect.get(done, "carriedVideoHolds"), 1);
+    if (loss) {
+      assert.match(done.notComplete[0].reason, /new losses: 1\b/);
+      assert.match(done.notComplete[0].reason, new RegExp("manifest.*" + videoId("manifest")));
+    }
+  });
+
+for (const scheduled of [false, true])
+  test(`published video ${scheduled ? "scheduled" : "manual"} copy separates a carried hold from a later lost manifest`, async t => {
+    const { first } = await disputedPost(t, "missing video");
+    await checkCopies(t, scheduled, [
+      ["carried", async (folder, db) => {
+        videoRows(db, "ready", published);
+        await put(folder, { [videoJournal]: await readFile(first.file) });
+        return undefined;
+      }, 1],
+      ["new loss", async (folder, db) => {
+        videoRows(db, "ready", published);
+        changeDb(join(folder, videoJournal), pins => pins.prepare("DELETE FROM funded_pins WHERE operation_id=?").run(videoId("manifest")));
+        return videoJournal;
+      }, 1],
+    ], new RegExp("manifest.*" + videoId("manifest")));
+  });
+
+async function offlineRemovals(site: Awaited<ReturnType<typeof returnedVideo>>) {
+  const runtimeProfileFile = join(site.stateRoot, "profile.json"), entry = join(site.stateRoot, "service.json");
+  await put(site.stateRoot, {
+    "profile.json": JSON.stringify({ installationId: SITE, wizardDirectory: site.stateRoot, backendConfigurationFile: entry,
+      pairingNonceDirectory: site.stateRoot, frontPort: 12340, innerPort: 12341 }),
+    "service.json": JSON.stringify({ schema: "pirate.web2-local-installation/1", runtimeProfileFile, trust: TRUST }),
+  });
+  const status = await inspectPinJournal(entry, SITE, TRUST);
+  assert(status.available);
+  assert.equal(status.providerPresenceChecked, false);
+  return ["protectedRemovals", "pendingRemovals", "completedRemovals"].map(key => Reflect.get(status, key));
+}
+
+test("published video offline inspection separates protected, ordinary pending and completed withdrawals", async t => {
+  const { first } = await disputedPost(t, "old completion");
+  const { pins, request } = await first.start();
+  try {
+    await kept(request(h("9"), "video"));
+    await kept(request(published.postId, "manifest"));
+  } finally { await pins.close(); }
+  changeDb(first.file, db => db.exec("INSERT INTO video_pin_removals VALUES('unrelated',0),('done',1)"));
+  assert.deepEqual(await offlineRemovals(first), [3, 1, 1], "even before retry of the old completion");
+  const retry = await first.start();
+  try { await kept(retry.request(published.postId, "video")); }
+  finally { await retry.pins.close(); }
+  assert.deepEqual(await offlineRemovals(first), [3, 1, 1]);
+});
+
+for (const videoFirst of [true, false]) {
+  const order = videoFirst ? "video first" : "song first";
+  test(`published video and song keep both references without a token, ${order}`, async t => {
+    const { first } = await disputedPost(t, "missing video", true);
+    for (const video of [videoFirst, !videoFirst, videoFirst, !videoFirst]) {
+      const { pins, request, removeSong } = await first.start();
+      try {
+        if (video) await kept(request(published.postId, "video"));
+        else await kept(removeSong());
+      } finally { await pins.close(); }
+      first.checkIdle();
+    }
+    assert.deepEqual(await offlineRemovals(first), [2, 0, 0]);
+  });
+
+  for (const song of [false, true])
+    test(`published video stale and posted addresses both protect the ${song ? "song" : "manifest"} owner, disputed row ${videoFirst ? "first" : "last"}`, async t => {
+      const { first } = await disputedPost(t, "other intent", song);
+      for (const disputed of [videoFirst, !videoFirst, false]) {
+        const { pins, request, removeSong } = await first.start();
+        try {
+          if (disputed) await kept(request(published.postId, "video"));
+          else await kept(song ? removeSong() : request(published.postId, "manifest"));
+        } finally { await pins.close(); }
+      }
+      assert.deepEqual(await offlineRemovals(first), [2, 0, 0]);
+    });
+}
+
+test("published video holds survive a second return with a newer withdrawal and no outstanding purchase", async t => {
+  const { first, next } = await disputedPost(t, "refused");
+  changeDb(first.application, db => db.exec("UPDATE community_media SET state='withdrawn',body=json_set(body,'$.videoPost.removed',json('false'))"));
+  const one = await first.start();
+  try { await kept(one.request(published.postId, "video")); }
+  finally { await one.pins.close(); }
+  changeDb(first.file, db => {
+    db.prepare("DELETE FROM funded_pins WHERE operation_id=?").run(videoId("manifest"));
+    db.prepare("UPDATE funded_pins SET state='confirmed',provider_receipt_json=NULL,result_json=? WHERE operation_id=?")
+      .run(canonical({ ...published.video, retained: true, verifiedAt: 1, gateway: publicGateways[0] }), videoId("video"));
+  });
+  const second = await returnedVideo(t, (await next(false)).opened, true);
+  changeDb(second.application, db => assert.equal(db.prepare("SELECT state FROM community_media").get()?.state, "withdrawn"));
+  const two = await second.start();
+  try {
+    for (const role of ["video", "manifest"] as const)
+      await kept(two.request(published.postId, role));
+  } finally { await two.pins.close(); }
+  second.checkIdle();
+  assert.deepEqual(await offlineRemovals(second), [2, 0, 0]);
+  changeDb(second.file, db => {
+    const files = db.prepare("SELECT uri,source,withdrawn FROM kept_storage ORDER BY uri").all();
+    assert.deepEqual(files.map(row => [row.uri, row.source, row.withdrawn]),
+      [published.video.uri, published.manifest.uri].sort().map(uri => [uri, published.postId, 1]));
+  });
+});
+
+type AddReply = "lost" | "ack" | "newline" | "wrong root" | "nonfinal" | "extra field";
+
+// Compare the dispatch and all three holds with the original journal. Replaying
+// a confirmation must transfer the reserved amounts to spent only once.
+function interruptedPurchase(file: string, id: string, cid: string, reply: AddReply, bytes: number) {
+  const read = (path: string, placed: boolean) => {
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      const sent = db.prepare(`SELECT operation_id,request_hash,generation,bucket,sent_at,provider_receipt_json
+        FROM funded_pins JOIN pin_credentials USING(operation_id) JOIN pin_storage_buckets USING(operation_id)
+        JOIN pin_adds_sent USING(operation_id) WHERE operation_id=?`).get(id);
+      assert(sent);
+      if (placed) assert.deepEqual(db.prepare("SELECT * FROM pin_returned_readbacks WHERE operation_id=?").get(id), sent);
+      const purchase = db.prepare("SELECT state,result_json,intent_json,grant_hash FROM funded_pins WHERE operation_id=?").get(id)!;
+      const holds = db.prepare(`SELECT r.*,b.reserved,b.spent FROM spending_reservations r
+        JOIN spending_budgets b USING(scope,period,asset) WHERE reservation_id IN (?,?,?) ORDER BY asset`)
+        .all(id, id + ":adds", id + ":bytes").map(row => ({ ...row }));
+      return { sent, purchase, holds };
+    } finally { db.close(); }
+  };
+  const original = read(file, false);
+  const body = reply === "extra field" ? JSON.stringify({ Hash: cid, Name: "content" }) :
+    JSON.stringify({ Hash: reply === "wrong root" ? otherAudio.uri.slice(7) : cid }) + (reply === "newline" ? "\n" : "");
+  assert.equal(original.sent.provider_receipt_json, reply === "lost" ? null :
+    canonical({ status: reply === "nonfinal" ? 202 : 200, bodySha256: hashText(body) }));
+  assert.equal(original.purchase.state, "uncertain");
+  assert.equal(original.purchase.result_json, null);
+  assert.deepEqual(original.holds.map(r => [r.status, r.actual, r.amount]),
+    ["1", "1", String(bytes)].map(amount => ["reserved", null, amount]));
+  return (path: string, settled = false, placed = true) => {
+    const current = read(path, placed);
+    if (!settled) return assert.deepEqual(current, original);
+    assert.deepEqual(current.sent, original.sent);
+    assert.equal(current.purchase.state, "confirmed");
+    assert.equal(current.purchase.intent_json, original.purchase.intent_json);
+    assert.equal(current.purchase.grant_hash, original.purchase.grant_hash);
+    const result = JSON.parse(String(current.purchase.result_json));
+    assert.equal(result.uri, "ipfs://" + cid);
+    assert.equal(result.retained, true);
+    assert.deepEqual(current.holds, original.holds.map(r => ({ ...r, status: "settled", actual: r.amount,
+      reserved: String(Number(r.reserved) - Number(r.amount)), spent: String(Number(r.spent) + Number(r.amount)) })));
+  };
+}
+
+async function publishingSite(t: TestContext, cut: "video" | "manifest" | "hide" | "refusal", reply: AddReply = "lost") {
+  const { ownerSongFixture } = await import("./fixtures/owner-song-job.ts");
+  const { ownerPostsFixture } = await import("./fixtures/owner-posts.ts");
+  const { fixture, actor } = await import("./community-media-fixture.ts");
+  const { songKeyOf } = await import("../packages/protocol/records.ts");
+  const { ownerGrantDigest } = await import("../packages/release/owner-grant.ts");
+  const owner = await ownerSongFixture();
+  t.after(owner.dispose);
+  const config = returnConfig, { communityId, postsContract } = config;
+  const posts = ownerPostsFixture(publisher, config);
+  const grant = { ...owner.grant, communityId };
+  grant.sha256 = ownerGrantDigest(grant);
+  const posting = { ...owner.ports.posting, config, currentConfiguration: async () => config,
+    ownerGrant: grant, client: posts.client, profile: posts.profile };
+  const media = await fixture(t, { communityId,
+    songKey: songKeyOf({ communityId, chainId: 6343, posts: postsContract, postId: h("2") }),
+    publication: { postId: h("2"), manifestSha256: h("3") } });
+  await media.db.prepare("INSERT INTO community_accounts VALUES(?,?,?)").bind(actor.accountId, owner.session.author_id, Date.now()).run();
+  media.allowPublic();
+
+  const objects = new Map<string, Uint8Array>();
+  const uploads: string[] = [];
+  const faults = { damaged: "", retrieved: new Set<string>() };
+  const removed: string[] = [];
+  const send = async (request: Request) => {
+    const url = new URL(request.url);
+    if (url.pathname === "/api/v0/pin/ls") return filebasePinLs(url, objects.keys());
+    if (url.pathname === "/api/v0/add") {
+      const file = (await request.formData()).get("file") as File;
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const cid = (await preparePin(bytes, "application/json")).uri.slice(7);
+      uploads.push(cid);
+      if (cut === "video" && uploads.length === 1) throw Error("add never reached storage");
+      if (cut === "refusal" && uploads.length === 1) return new Response("full", { status: 402 });
+      objects.set(cid, bytes);
+      if ((cut === "refusal" || cut === "manifest") && uploads.length === 2) {
+        if (reply === "lost") throw Error("lost add reply");
+        // Let the executor save the actual add answer, then fail retrieval.
+        faults.damaged = cid;
+        if (reply === "newline") return new Response(JSON.stringify({ Hash: cid }) + "\n");
+        if (reply === "wrong root") return Response.json({ Hash: otherAudio.uri.slice(7) });
+        if (reply === "nonfinal") return Response.json({ Hash: cid }, { status: 202 });
+        if (reply === "extra field") return Response.json({ Hash: cid, Name: "content" });
+      }
+      return Response.json({ Hash: cid });
+    }
+    if (cut === "hide" && url.pathname === "/api/v0/pin/rm") {
+      const cid = url.searchParams.get("arg")!;
+      removed.push(cid);
+      objects.delete(cid);
+      return Response.json({ Pins: [cid] });
+    }
+    assert.equal(request.method, "GET");
+    const cid = url.pathname.slice(6), bytes = objects.get(cid)!;
+    if (cid !== faults.damaged) faults.retrieved.add(cid);
+    return new Response(cid === faults.damaged ? new Uint8Array(bytes.length) : Uint8Array.from(bytes));
+  };
+  const token = Buffer.from("fixture:offline:media-files").toString("base64");
+  const connect = async (vault: Awaited<ReturnType<typeof openCommunityMediaVault>>) =>
+    assert.equal((await vault.checkAndSave({ token, baseGeneration: null, requestId: randomUUID().replaceAll("-", "") })).state, "saved");
+  const host = await communityStorageHost(SITE);
+  t.after(host.close);
+  const stateRoot = join(host.root, "pins"), installationId = SITE;
+  const vault = await openCommunityMediaVault({ ...host, stateRoot, installationId, send, keyGeneration: 1, keyRef: "community-media" });
+  await connect(vault);
+  const open = () => openCommunityPinExecutor({ stateRoot, lease: host.lease, vault, installationId, send });
+  const original = await open();
+  media.service.ports.video = { posting: () => posting, currentConfiguration: posting.currentConfiguration,
+    reads: { client: posts.client, profile: posts.profile, transport: send },
+    pin: req => original.video(req, config, grant, async () => {}) };
+  const journal = join(stateRoot, "community-pin-journal/pin-journal.sqlite");
+  return { actor, config, media, posts, grant, original, open, vault, lease: host.lease, journal, objects, uploads, removed, send, connect, faults };
+}
+
+for (const reason of ["withdrawn", "revoked", "expired"])
+for (const path of [
+  "restart worker", "restart operator", "returned worker", "returned operator",
+  ...(reason === "withdrawn" ? ["worker", "operator", "conflicting inventory", "missing purchase",
+    "second conflict worker", "second conflict operator", "newline worker", "newline operator",
+    "wrong root", "nonfinal", "extra field"] : []),
+])
+  test(`same video bytes after a ${reason} refusal and a return: ${path}`, async t => {
+    const { ownerBudgetKey } = await import("../packages/release/owner-grant.ts");
+    const { reconcileVideoPurchase } = await import("../deploy/linux/reconcile-video-purchase.ts");
+    const restart = path.startsWith("restart");
+    const conflict = path.startsWith("second conflict");
+    const reply: AddReply = path.startsWith("returned") || conflict ? "ack" : path.startsWith("newline") ? "newline" :
+      path === "wrong root" || path === "nonfinal" || path === "extra field" ? path : "lost";
+    const pending = !restart && reply !== "ack" && reply !== "newline";
+    const { actor, config, media, posts, grant, original, journal, objects, uploads, send, connect, faults, open, vault, lease } =
+      await publishingSite(t, "refusal", reply);
+    const consent = { purpose: "public-feed", publicConsent: true, publicationConsent: "pirate.public-video/1" } as const;
+    const refused = await media.ready(consent);
+    assert.equal(objects.size, 0);
+    if (reason === "withdrawn") await media.service.withdraw(refused.id, actor);
+    else if (reason === "revoked") await media.service.revoke(refused.id, (await import("./community-media-fixture.ts")).reviewer);
+    else {
+      const video = media.service.ports.video!, posting = video.posting;
+      const next = { ...config, configurationRevision: config.configurationRevision + 1 };
+      video.posting = () => ({ ...posting(), config: next });
+      try { await media.service.process(refused.id); }
+      finally { video.posting = posting; }
+      await media.service.erase(await media.repository.get(refused.id));
+    }
+    const closed = await media.repository.get(refused.id);
+    assert.equal(closed.state, reason);
+    const prior = closed.videoPost!;
+    assert.equal(prior.removed, true);
+    const old = videoId("video", prior.postId);
+    const earlier = await original.journal(old);
+    const item = await media.ready({ ...consent, requestId: "request_0002" });
+    faults.damaged = "";
+    await original.close();
+    const post = item.videoPost!, cid = post.video.uri.slice(7);
+    assert.deepEqual(post.video, prior.video);
+    assert.notEqual(post.postId, prior.postId);
+    assert.deepEqual(uploads, [cid, cid]);
+    const { folder } = await smallSite(t);
+    changeDb(join(folder, mediaDb), db => {
+      videoRows(db, reason, prior);
+      db.prepare("INSERT INTO community_media VALUES('publishing','public-feed',9000000000000,1,?)").run(JSON.stringify(item));
+    });
+    const place = async (file: string) => {
+      await put(folder, { [videoJournal]: await readFile(file) });
+      const site = await returnedVideo(t, (await copyAndOpen(folder, roomy, undefined, await mkdtemp(join(folder, "copy-")))).opened, false, send);
+      await connect(site.vault);
+      return site;
+    };
+    let site = restart ? { file: journal, vault, lease, start: async () => ({ pins: await open() }) } : await place(journal);
+    const scope = videoPinScope(config, post.postId, "video"), id = hashJson(scope);
+    const disputed = conflict || path === "conflicting inventory" || path === "missing purchase";
+    if (!restart) changeDb(site.file, db => {
+      const saved = db.prepare(`SELECT a.intent,f.provider_receipt_json FROM pin_returned_files a
+        JOIN funded_pins f USING(operation_id) WHERE a.operation_id=? AND a.uri=? AND a.withdrawn=?`).get(old, post.video.uri, Number(reason === "withdrawn"));
+      assert.equal(saved?.intent, canonical(post.video));
+      assert.equal(JSON.parse(String(saved?.provider_receipt_json)).status, 402);
+      if (conflict || path === "conflicting inventory") db.prepare("UPDATE pin_returned_files SET intent=? WHERE operation_id=?")
+        .run(canonical({ ...post.video, sha256: h("8") }), old);
+      if (path === "missing purchase") db.prepare("DELETE FROM funded_pins WHERE operation_id=?").run(old);
+    });
+    const check = interruptedPurchase(journal, id, cid, reply, post.video.byteLength);
+    assert(!faults.retrieved.has(cid));
+    check(site.file, false, !restart);
+    if (conflict || reply === "newline") {
+      site = await place(site.file);
+      check(site.file);
+    }
+    if (!path.endsWith("worker")) {
+      const db = openSqliteD1(site.file);
+      try {
+        assert.deepEqual(await reconcileVideoPurchase(db as unknown as D1Database, scope,
+          ownerBudgetKey(grant, "pin_adds").scope, site.vault, site.lease, send), { state: disputed ? "shared_root" : pending ? "pending" : "confirmed" });
+      } finally { db.close(); }
+    }
+    const { pins } = await site.start();
+    try {
+      const retry = async () => pins.video(await videoPinRequest(config, publisher, post.postId, "video", post.video, objects.get(cid)!),
+        config, grant, async () => assert.fail("another purchase"));
+      if (disputed) await assert.rejects(retry(), /video_pin_outcome_unknown/);
+      else if (pending) {
+        assert.deepEqual(await (await retry()).json(), { state: "uncertain" });
+        check(site.file);
+        media.service.ports.video!.pin = req => pins.video(req, config, grant, async () => assert.fail("another purchase"));
+        await media.service.process(item.id);
+      } else {
+        assert.deepEqual(await (await retry()).json(), { retained: post.video });
+        assert(faults.retrieved.has(cid));
+        check(site.file, true, !restart);
+        assert.deepEqual(await (await retry()).json(), { retained: post.video });
+      }
+      check(site.file, !disputed && !pending, !restart);
+      assert.equal((await pins.journal(id))?.state, disputed || pending ? "uncertain" : "confirmed");
+      if (path !== "missing purchase") assert.deepEqual(await pins.journal(old), earlier);
+      assert.equal(await pins.journal(videoId("manifest", post.postId)), null);
+      assert.equal((await media.repository.get(item.id)).state, "publishing");
+      assert.equal(posts.broadcasts(), 0);
+      changeDb(site.file, db => {
+        const holds = db.prepare("SELECT status,actual FROM spending_reservations WHERE reservation_id IN (?,?,?)");
+        assert.deepEqual(holds.all(old, old + ":adds", old + ":bytes").map(r => [r.status, r.actual]), Array(3).fill(["reserved", null]));
+        assert.deepEqual(holds.all(id, id + ":adds", id + ":bytes").map(r => r.status),
+          Array(3).fill(disputed || pending ? "reserved" : "settled"));
+      });
+      if (!restart) await kept(pins.video(await videoPinRequest(config, publisher, h("9"), "video", post.video), config, grant, async () => {}));
+      assert.deepEqual(uploads, [cid, cid]);
+      assert.equal(objects.size, 1);
+    } finally { await pins.close(); }
+  });
+
+for (const path of ["saved intent", "later operator", "later worker"])
+test(`same video bytes bought after the copy cannot settle an earlier interrupted add: ${path}`, async t => {
+  const { config, media, posts, grant, original, open, journal, objects, uploads, send, connect } = await publishingSite(t, "video");
+  const { ownerBudgetKey } = await import("../packages/release/owner-grant.ts");
+  const { reconcileVideoPurchase } = await import("../deploy/linux/reconcile-video-purchase.ts");
+  const consent = { purpose: "public-feed", publicConsent: true, publicationConsent: "pirate.public-video/1" } as const;
+  const item = await media.ready(consent);
+  const post = item.videoPost!;
+  const scope = videoPinScope(config, post.postId, "video"), id = hashJson(scope);
+  assert.equal((await original.journal(id))?.state, "uncertain");
+  await original.close();
+  // A second post can be in transit at copy time, or created entirely afterwards.
+  const { folder } = await smallSite(t);
+  changeDb(join(folder, mediaDb), db => videoRows(db, "publishing", post));
+  await put(folder, { [videoJournal]: await readFile(journal) });
+  const snapshot = path === "saved intent" ? undefined : await copyAndOpen(folder, roomy);
+  const pending: Request[] = [];
+  media.service.ports.video!.pin = async req => { pending.push(req); return new Response(null, { status: 503 }); };
+  const other = await media.ready({ ...consent, requestId: "request_0002" });
+  assert.equal(pending.length, 1);
+  assert.deepEqual(other.videoPost!.video, post.video);
+  assert.notEqual(other.videoPost!.manifest.uri, post.manifest.uri);
+  assert.equal(objects.size, 0);
+  if (!snapshot) changeDb(join(folder, mediaDb), db => {
+    db.prepare("INSERT INTO community_media VALUES('publishing','public-feed',9000000000000,1,?)").run(JSON.stringify(other));
+  });
+  const { opened } = snapshot ?? await copyAndOpen(folder, roomy);
+  const later = await open();
+  try {
+    assert.equal((await later.video(pending[0], config, grant, async () => {})).status, 200);
+  } finally { await later.close(); }
+  assert.equal(objects.size, 1);
+  const site = await returnedVideo(t, opened, false, send);
+  await connect(site.vault);
+  changeDb(site.file, db => {
+    const captured = db.prepare("SELECT provider_receipt_json FROM pin_returned_readbacks WHERE operation_id=?").get(id);
+    assert.equal(captured?.provider_receipt_json, null);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM pin_returned_files WHERE uri=?").get(post.video.uri)?.n,
+      snapshot ? 1 : 2);
+  });
+  let result;
+  if (path !== "later worker") {
+    const db = openSqliteD1(site.file);
+    try {
+      result = await reconcileVideoPurchase(db as unknown as D1Database, scope,
+        ownerBudgetKey(grant, "pin_adds").scope, site.vault, site.lease, send);
+    } finally { db.close(); }
+  }
+  const { pins } = await site.start();
+  try {
+    media.service.ports.video!.pin = req => pins.video(req, config, grant, async () => assert.fail("another purchase"));
+    await media.service.process(item.id);
+    const purchase = await pins.journal(id);
+    changeDb(site.file, db => {
+      const holds = db.prepare("SELECT status,actual FROM spending_reservations WHERE reservation_id IN (?,?,?)")
+        .all(id, id + ":adds", id + ":bytes");
+      assert.deepEqual(holds.map(r => [r.status, r.actual]), Array(3).fill(["reserved", null]));
+    });
+    if (path !== "later worker") assert.deepEqual(result, { state: snapshot ? "pending" : "shared_root" });
+    assert.equal((await media.repository.get(item.id)).state, "publishing");
+    assert.equal(await pins.journal(videoId("manifest", post.postId)), null);
+    assert.equal(purchase?.state, "uncertain");
+    assert.equal(posts.broadcasts(), 0);
+    assert.deepEqual(uploads, [post.video.uri.slice(7), post.video.uri.slice(7)]);
+  } finally { await pins.close(); }
+});
+
+test("pending hide retries completed removals after placement without listing deleted files", async t => {
+  const { actor, config, media, posts, grant, original, journal, objects, removed } = await publishingSite(t, "hide");
+  const item = await media.ready({ purpose: "public-feed", publicConsent: true, publicationConsent: "pirate.public-video/1" });
+  posts.mine();
+  await media.service.process(item.id);
+  assert.equal((await media.repository.get(item.id)).state, "ready");
+  const sweep = async (pins: typeof original, action: () => Promise<unknown>) => {
+    const outcomes: unknown[] = [];
+    media.service.ports.video!.pin = async req => {
+      if (outcomes.length === 2) return new Response(null, { status: 503 });
+      const reply = await pins.video(req, config, grant, async () => assert.fail("unexpected purchase"));
+      outcomes.push(await reply.clone().json());
+      return reply;
+    };
+    await action();
+    return outcomes;
+  };
+  try {
+    assert.deepEqual(await sweep(original, () => media.service.withdraw(item.id, actor)), [{ removed: true }, { removed: true }]);
+  } finally { await original.close(); }
+  const pending = await media.repository.get(item.id);
+  assert.equal(pending.erasePending, true);
+  assert.equal(pending.videoPost!.removed, undefined);
+  assert.equal(removed.length, 2);
+  assert.equal(objects.size, 0);
+  const { folder } = await smallSite(t);
+  changeDb(join(folder, mediaDb), db => videoRows(db, "withdrawn", pending.videoPost!));
+  await put(folder, { [videoJournal]: await readFile(journal) });
+  const site = await returnedVideo(t, (await copyAndOpen(folder, roomy)).opened);
+  const inventory = () => changeDb(site.file, db => assert.equal(db.prepare("SELECT files FROM kept_storage_count").get()?.files, 0));
+  inventory();
+  const { pins } = await site.start();
+  try {
+    const replay = await sweep(pins, () => media.service.recover());
+    inventory();
+    assert.deepEqual(replay, [{ removed: true }, { removed: true }]);
+  } finally { await pins.close(); }
+  site.checkIdle();
+  assert.equal(posts.broadcasts(), 1);
+});
+
+for (const [operator, orphan] of [[false, ""], [true, ""], [false, "unrelated"], [true, "shared"], [true, "lost row"]] as const)
+for (const reply of ["lost", operator ? "newline" : "ack"] as const)
+  test(`publishing after a lost manifest reply or interrupted read and a return, operator readback=${operator}${orphan && ", damaged orphan=" + orphan}, response=${reply}`, async t => {
+    const { ownerBudgetKey } = await import("../packages/release/owner-grant.ts");
+    const { reconcileVideoPurchase } = await import("../deploy/linux/reconcile-video-purchase.ts");
+    const { config, media, posts, grant, original, journal, objects, uploads, send, connect, faults } = await publishingSite(t, "manifest", reply);
+    const item = await media.ready({ purpose: "public-feed", publicConsent: true, publicationConsent: "pirate.public-video/1" });
+    const video = videoId("video", item.videoPost!.postId);
+    const preceding = await original.journal(video);
+    assert.equal(preceding?.state, "confirmed");
+    faults.damaged = "";
+    await original.close();
+    assert.equal(item.state, "publishing");
+    const post = item.videoPost!;
+    assert.equal(post.operation, undefined);
+    const expected = [post.video.uri.slice(7), post.manifest.uri.slice(7)];
+    assert.deepEqual(uploads, expected);
+    const { folder } = await smallSite(t);
+    changeDb(join(folder, mediaDb), db => videoRows(db, "publishing", post));
+    const copy = async (file: string) => {
+      await put(folder, { [videoJournal]: await readFile(file) });
+      return copyAndOpen(folder, roomy, undefined, await mkdtemp(join(folder, "copy-")));
+    };
+    if (orphan) changeDb(journal, db => {
+      const file = orphan === "unrelated" ? otherAudio : post.manifest;
+      db.prepare("INSERT INTO funded_pins VALUES('broken','r','g','{','confirmed',NULL,?,2)")
+        .run(canonical({ ...file, retained: true, verifiedAt: 1, gateway: publicGateways[0] }));
+      db.prepare("INSERT INTO funded_pins VALUES('broken-result','r','g',?,'confirmed',NULL,'{',2)")
+        .run(canonical(otherAudio));
+    });
+    const first = await copy(journal);
+    assert.deepEqual(first.done.notComplete.map(row => row.object), [videoJournal]);
+    assert.match(first.done.notComplete[0].reason, /manifest/);
+    let site = await returnedVideo(t, first.opened, false, send);
+    if (orphan) assert.match(site.placed.storageWarning ?? "", /unknown.*deletion disabled/i);
+    await connect(site.vault);
+    const scope = videoPinScope(config, post.postId, "manifest"), id = hashJson(scope);
+    const shared = orphan === "shared" || orphan === "lost row";
+    const pending = shared || reply === "lost";
+    const check = interruptedPurchase(journal, id, expected[1]!, reply, post.manifest.byteLength);
+    assert(!faults.retrieved.has(expected[1]!));
+    check(site.file);
+    if (operator) {
+      const db = openSqliteD1(site.file);
+      try {
+        assert.deepEqual(await reconcileVideoPurchase(db as unknown as D1Database, scope,
+          ownerBudgetKey(grant, "pin_adds").scope, site.vault, site.lease, send), { state: shared ? "shared_root" : pending ? "pending" : "confirmed" });
+      } finally { db.close(); }
+      check(site.file, !pending);
+      if (!pending) assert(faults.retrieved.has(expected[1]!));
+      if (orphan === "lost row") changeDb(site.file, db =>
+        assert.equal(db.prepare("DELETE FROM funded_pins WHERE operation_id='broken'").run().changes, 1));
+      site = await returnedVideo(t, (await copy(site.file)).opened, false, send);
+      await connect(site.vault);
+    } else {
+      const opened = (await copy(site.file)).opened;
+      for (const sql of [
+        "DELETE FROM pin_credentials WHERE operation_id=?",
+        "UPDATE pin_storage_buckets SET bucket='different-files' WHERE operation_id=?",
+        "UPDATE funded_pins SET request_hash='changed' WHERE operation_id=?",
+        "DELETE FROM funded_pins WHERE operation_id=?",
+      ]) {
+        const changed = await returnedVideo(t, opened);
+        changeDb(changed.file, db => db.prepare(sql).run(id));
+        const { pins } = await changed.start();
+        try {
+          const req = await videoPinRequest(config, publisher, post.postId, "manifest", post.manifest, objects.get(expected[1]!)!);
+          await assert.rejects(pins.video(req, config, grant, async () => assert.fail("another purchase")), /video_pin_outcome_unknown/);
+        } finally { await pins.close(); }
+        changed.checkIdle();
+      }
+      site = await returnedVideo(t, opened, false, send);
+      await connect(site.vault);
+    }
+    check(site.file, operator && !pending);
+    const { pins } = await site.start();
+    try {
+      media.service.ports.video!.pin = req => pins.video(req, config, grant, async () => assert.fail("another purchase"));
+      if (!operator) {
+        faults.damaged = expected[1]!;
+        await media.service.process(item.id);
+        assert.equal(posts.broadcasts(), 0);
+        assert.equal((await pins.journal(id))?.state, "uncertain");
+        check(site.file);
+        faults.damaged = "";
+      }
+      if (pending) {
+        for (let replay = 0; replay < 2; replay++) {
+          await media.service.process(item.id);
+          check(site.file);
+          assert.equal(posts.broadcasts(), 0);
+          assert.equal((await pins.journal(id))?.state, "uncertain");
+          assert.deepEqual(await pins.journal(video), preceding);
+          const saved = await media.repository.get(item.id);
+          assert.equal(saved.state, "publishing");
+          assert.equal(saved.videoPost?.operation, undefined);
+          assert.deepEqual(uploads, expected);
+          assert.equal(objects.size, 2);
+        }
+        return;
+      }
+      await media.service.process(item.id);
+      assert(faults.retrieved.has(expected[1]!));
+      check(site.file, true);
+      assert.equal(posts.broadcasts(), 1);
+      posts.mine();
+      await media.service.process(item.id);
+      assert.equal((await media.repository.get(item.id)).state, "ready");
+      assert.equal(posts.broadcasts(), 1);
+      assert.deepEqual(await pins.journal(video), preceding);
+      check(site.file, true);
+      assert.equal((await pins.journal(id))?.state, "confirmed");
+      await kept(pins.video(await videoPinRequest(config, publisher, post.postId, "manifest", post.manifest), config, grant, async () => {}));
+      assert.deepEqual(uploads, expected);
+      assert.equal(objects.size, 2);
+    } finally { await pins.close(); }
+  });
+
+for (const loss of ["none", "legacy", "video marker"])
+test(`a second return after a mixed withdrawal, loss=${loss}`, async t => {
+  const { folder } = await smallSite(t);
+  changeDb(join(folder, mediaDb), db => videoRows(db, "ready", published));
+  await storedVideo(folder, "complete");
+  const postId = h("9"), video = Buffer.from("fixture video"), page = Buffer.from("another page");
+  const post = { ...published, postId, manifest: await preparePin(page, "application/json") };
+  const roots = new Set([published.video.uri.slice(7), published.manifest.uri.slice(7)]);
+  const removed: string[] = [];
+  const first = await returnedVideo(t, (await copyAndOpen(folder, roomy)).opened, false, async request => {
+    const url = new URL(request.url);
+    if (url.pathname === "/api/v0/pin/ls") return filebasePinLs(url, roots);
+    if (url.pathname === "/api/v0/pin/rm") {
+      const cid = url.searchParams.get("arg")!;
+      removed.push(cid);
+      roots.delete(cid);
+      return Response.json({ Pins: [cid] });
+    }
+    if (url.pathname === "/api/v0/add") {
+      const file = (await request.formData()).get("file") as File;
+      const cid = (await preparePin(new Uint8Array(await file.arrayBuffer()), "application/json")).uri.slice(7);
+      roots.add(cid);
+      return Response.json({ Hash: cid });
+    }
+    assert.equal(request.method, "GET");
+    return new Response(Uint8Array.from(url.pathname.endsWith(post.video.uri.slice(7)) ? video : page));
+  });
+  const token = Buffer.from("fixture:offline:media-files").toString("base64");
+  assert.equal((await first.vault.checkAndSave({ token, baseGeneration: null, requestId: "a".repeat(32) })).state, "saved");
+  const { pins, request } = await first.start();
+  const now = Math.floor(Date.now() / 1000), grant = { ...returnGrant, validFrom: now - 60, expiresAt: now + 3600 };
+  try {
+    for (const role of ["video", "manifest"] as const) {
+      const req = await videoPinRequest(returnConfig, publisher, postId, role, post[role], role === "video" ? video : page);
+      assert.deepEqual(await (await pins.video(req, returnConfig, grant, async () => {})).json(), { retained: post[role] });
+    }
+    await kept(request(postId, "video"));
+    const remove = await videoPinRequest(returnConfig, publisher, postId, "manifest", post.manifest);
+    assert.deepEqual(await (await pins.video(remove, returnConfig, grant, async () => {})).json(), { removed: true });
+    assert.deepEqual(removed, [post.manifest.uri.slice(7)]);
+  } finally { await pins.close(); }
+  changeDb(join(folder, mediaDb), db => db.prepare("INSERT INTO community_media VALUES('withdrawn','public-feed',1,1,?)")
+    .run(JSON.stringify({ videoPost: { ...post, kept: "community_return", hiddenBefore: 1 } })));
+  if (loss === "legacy") changeDb(first.file, db => db.exec("DROP TABLE IF EXISTS video_pin_removed"));
+  if (loss === "video marker") changeDb(first.file, db => {
+    assert.equal(db.prepare("DELETE FROM pin_removals_impossible WHERE operation_id=?").run(videoId("video", postId)).changes, 1);
+    assert.equal(db.prepare("SELECT intent FROM video_pin_removed WHERE operation_id=?").get(videoId("manifest", postId))?.intent,
+      canonical(post.manifest));
+  });
+  await put(folder, { [videoJournal]: await readFile(first.file), "state/returned/placed.json": JSON.stringify(first.placed) });
+  const next = await copyAndOpen(folder, roomy, undefined, await mkdtemp(join(folder, "second-")));
+  const site = await returnedVideo(t, next.opened);
+  if (loss === "legacy") {
+    changeDb(site.file, db => {
+      assert.equal(db.prepare("SELECT files FROM kept_storage_count").get()?.files, "unknown");
+      assert.deepEqual(db.prepare("SELECT uri FROM kept_storage ORDER BY uri").all().map(r => r.uri),
+        [post.video.uri, post.manifest.uri].sort());
+    });
+    assert.match(site.placed.storageWarning ?? "", /deletion disabled/i);
+    site.checkIdle();
+    return;
+  }
+  if (loss === "video marker") assert.match(site.placed.storageWarning ?? "", /unknown.*deletion disabled/i);
+  else assert.equal(site.placed.storageWarning, undefined);
+  changeDb(site.file, db => {
+    assert.deepEqual(db.prepare("SELECT source,uri,withdrawn FROM kept_storage").all().map(r => [r.source,r.uri,r.withdrawn]),
+      [[postId, post.video.uri, 1]]);
+    assert.equal(db.prepare("SELECT files FROM kept_storage_count").get()?.files, loss === "video marker" ? "unknown" : 1);
+  });
+  assert.deepEqual(await offlineRemovals(site), [1, 0, 1]);
+  const replay = await site.start();
+  try {
+    await kept(replay.request(postId, "video"));
+    const remove = await videoPinRequest(returnConfig, publisher, postId, "manifest", post.manifest);
+    assert.deepEqual(await (await replay.pins.video(remove, returnConfig, grant, async () => {})).json(), { removed: true });
+    if (loss === "video marker") {
+      const unrelated = await videoPinRequest(returnConfig, publisher, h("7"), "video", otherAudio);
+      await kept(replay.pins.video(unrelated, returnConfig, grant, async () => {}));
+    }
+  } finally { await replay.pins.close(); }
+  site.checkIdle();
+});
+
+for (const loss of ["journal", "kept table", "kept rows", "single marker"])
+  test(`finished withdrawals are listed immediately after losing the ${loss}`, async t => {
+    const { folder } = await smallSite(t);
+    changeDb(join(folder, mediaDb), db => videoRows(db, "ready", published));
+    await storedVideo(folder, "complete");
+    const first = await returnedVideo(t, (await copyAndOpen(folder, roomy)).opened);
+    const { request, pins } = await first.start();
+    try {
+      for (const role of ["video", "manifest"] as const) await kept(request(published.postId, role));
+    } finally { await pins.close(); }
+    changeDb(join(folder, mediaDb), db => {
+      db.exec(`UPDATE community_media SET state='withdrawn',body=json_set(body,'$.videoPost.kept','community_return','$.videoPost.hiddenBefore',1)`);
+      if (loss === "single marker") return;
+      const add = db.prepare("INSERT INTO community_media VALUES(?,'public-feed',1,1,?)");
+      add.run("expired", JSON.stringify({ videoPost: { ...published, postId: h("8"), kept: "community_return" } }));
+      add.run("withdrawn", JSON.stringify({ videoPost: { ...published, postId: h("9"), removed: true } }));
+    });
+    await put(folder, { "state/returned/placed.json": JSON.stringify(first.placed) });
+    if (loss === "journal") await rm(join(folder, videoJournal));
+    else {
+      if (loss === "single marker") changeDb(first.file, db =>
+        assert.equal(db.prepare("DELETE FROM pin_removals_impossible WHERE operation_id=?").run(videoId("manifest")).changes, 1));
+      else changeDb(first.file, db => db.exec(loss === "kept table" ? "DROP TABLE pin_removals_impossible" : "DELETE FROM pin_removals_impossible"));
+      await put(folder, { [videoJournal]: await readFile(first.file) });
+    }
+    const next = await copyAndOpen(folder, roomy, undefined, await mkdtemp(join(folder, "second-")));
+    const site = await returnedVideo(t, next.opened);
+    changeDb(site.file, db => {
+      assert.deepEqual(db.prepare("SELECT source,uri,withdrawn FROM kept_storage").all().map(r => [r.source,r.uri,r.withdrawn]),
+        (loss === "single marker" ? [published.postId] : [published.postId, h("8")]).flatMap(source => [published.manifest.uri, published.video.uri].sort()
+          .map(uri => [source, uri, Number(source === published.postId)])));
+      assert.equal(db.prepare("SELECT files FROM kept_storage_count").get()?.files, "unknown");
+    });
+    assert.match(site.placed.storageWarning ?? "", /deletion disabled/i);
+    site.checkIdle();
+  });
+
+for (const prior of [true, false])
+  test(`damaged confirmed orphan is excluded from storage evidence, prior complete copy=${prior}`, async t => {
+    const { folder } = await smallSite(t);
+    changeDb(join(folder, mediaDb), db => videoRows(db, "ready", published));
+    await storedVideo(folder, "complete");
+    const damage = (root: string) => changeDb(join(root, videoJournal), db => {
+      db.exec(`CREATE TABLE pin_storage_buckets(operation_id TEXT PRIMARY KEY,bucket TEXT);
+        INSERT INTO pin_storage_buckets SELECT operation_id,'media-files' FROM funded_pins;
+        INSERT INTO pin_storage_buckets VALUES('broken','wrong-files');
+        INSERT INTO pin_credentials VALUES('broken',2)`);
+      db.prepare("INSERT INTO funded_pins VALUES('broken','r','g','{','confirmed',NULL,?,2)")
+        .run(canonical({ ...otherAudio, retained: true, verifiedAt: 1, gateway: publicGateways[0] }));
+    });
+    if (!prior) damage(folder);
+    const { opened, done } = await copyAndOpen(folder, roomy);
+    if (prior) {
+      assert.deepEqual(done.notComplete, []);
+      damage(opened);
+    } else {
+      assert.deepEqual(done.notComplete.map(row => row.object), [videoJournal]);
+      assert(!existsSync(join(folder, "state", LAST_COMPLETE_COPY)));
+    }
+    const site = await returnedVideo(t, opened);
+    assert.match(site.placed.storageWarning ?? "", /incomplete.*unknown.*deletion disabled/i);
+    const tokens = JSON.parse(await readFile(join(site.stateRoot, "community-media-vault/returned-tokens.json"), "utf8"));
+    assert.equal(tokens.bucket, "media-files");
+    assert.deepEqual(tokens.roots.sort(), [published.video.uri.slice(7), published.manifest.uri.slice(7)].sort());
+    changeDb(site.file, db => {
+      assert.equal(db.prepare("SELECT files FROM kept_storage_count").get()?.files, "unknown");
+      assert(db.prepare("SELECT 1 FROM pin_returned_files WHERE uri=?").get(otherAudio.uri));
+    });
+    const { request, pins } = await site.start();
+    try { await kept(request(h("9"), "video")); } finally { await pins.close(); }
+    site.checkIdle();
+  });
+
+test("an unreadable purchase keeps even unknown addresses and reports an incomplete inventory", async t => {
+  const { folder } = await smallSite(t);
+  changeDb(join(folder, mediaDb), db => videoRows(db, "ready", published));
+  await storedVideo(folder, "complete");
+  changeDb(join(folder, videoJournal), db => db.exec("INSERT INTO funded_pins VALUES('broken','r','g','{}','prepared',NULL,NULL,1)"));
+  const site = await returnedVideo(t, (await copyAndOpen(folder, roomy)).opened);
+  assert.match(site.placed.storageWarning ?? "", /incomplete.*unknown.*deletion disabled/i);
+  const { pins } = await site.start();
+  try {
+    const request = await videoPinRequest(returnConfig, publisher, h("9"), "video", otherAudio);
+    await kept(pins.video(request, returnConfig, returnGrant, async () => {}));
+  } finally { await pins.close(); }
+  site.checkIdle();
+  changeDb(site.file, db => assert.equal(db.prepare("SELECT files FROM kept_storage_count").get()?.files, "unknown"));
+});
+
+test("a return remembers a video before it has any purchase or intent and a song before progress", async t => {
+  const { folder } = await smallSite(t);
+  const mediaId = "waiting";
+  const postId = hashJson({ schema: "pirate.video-id/1", communityId: returnConfig.communityId, mediaId });
+  changeDb(join(folder, mediaDb), db => {
+    videoRows(db, "queued", {});
+    db.prepare("UPDATE community_media SET body=?").run(canonical({ id: mediaId, communityId: returnConfig.communityId }));
+    db.exec("CREATE TABLE publication_jobs(job_id TEXT,phase TEXT,authority_json TEXT,progress_json TEXT)");
+    const ownerScope = `owner:${returnGrant.communityId}:${returnGrant.ownerWallet}:${returnGrant.policy.version}`;
+    db.prepare("INSERT INTO publication_jobs VALUES(?,'catalog_reserve',?,'{}')")
+      .run(songJob, canonical({ execution: { pinOrigin: returnConfig.app.origin, ownerScope } }));
+  });
+  await storedVideo(folder, "empty replacement");
+  const site = await returnedVideo(t, (await copyAndOpen(folder, roomy)).opened);
+  changeDb(site.file, db => songPurchase(db, songKey, "audio"));
+  const { pins, request, removeSong } = await site.start();
+  try {
+    await kept(request(postId, "video"));
+    await kept(removeSong());
+  } finally { await pins.close(); }
+  site.checkIdle();
+  changeDb(site.file, db => assert.deepEqual(db.prepare("SELECT DISTINCT uri FROM kept_storage ORDER BY uri").all().map(r => r.uri),
+    [published.video.uri, otherAudio.uri].sort()));
+});
+
+test("published video protection survives losing all purchase doubts", async t => {
+  const { first } = await disputedPost(t, "missing video", true);
+  changeDb(first.file, db => db.exec("DELETE FROM pin_returned_doubt"));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { pins, removeSong } = await first.start();
+    try { await kept(removeSong()); }
+    finally { await pins.close(); }
+    first.checkIdle();
+  }
+  changeDb(first.file, db => assert.equal(db.prepare("SELECT completed FROM video_pin_removals WHERE operation_id=?").get(songId)?.completed, 1));
+});
+
+test("published video withdrawal reports the original address even when a replacement bucket answers", async t => {
+  const { first } = await disputedPost(t, "other intent");
+  const { pins, request } = await first.start();
+  try {
+    await kept(request(published.postId, "video"));
+    const saved = await first.replace();
+    await kept(request(published.postId, "video"));
+    assert.equal(saved.state, "saved");
+    assert.deepEqual(saved.notRemoved, [published.video.uri]);
+  } finally { await pins.close(); }
+  assert.deepEqual(await offlineRemovals(first), [1, 0, 0]);
 });
 
 // Way to fail: the site wrote into its new index by itself, so the index is not empty
@@ -2728,9 +3990,12 @@ for (const scheduled of [false, true]) {
         failed("video/expired", { expiresAt: Date.now() - 1 });
         failed("video/dropped", { filesDropped: true });
         failed("video/exhausted", { attempts: 3, error: "media_video_invalid" });
-        failed("video/signed", { videoPost: { operation: "used" } });
+        // Signing rules out Retry and requires both purchases, even if the
+        // post never made it onto the chain. Only the local original is absent.
+        failed("video/signed", { videoPost: { ...published, transactionHash: undefined, operation: { retryAt: null } } });
         failed("");
         if (!loss) {
+          await storedVideo(folder, "complete");
           await put(folder, { "state/data/objects/media/blobs/0a": "video", "state/data/objects/media/blobs/0b": "{}" });
           await mkdir(join(folder, index, ".."), { recursive: true });
         }
@@ -2786,7 +4051,7 @@ test(`${scheduled ? "scheduled" : "manual"} copy flags a saved ${primary ? "ordi
 });
 
 type CopyFixture = (folder: string, db: DatabaseSync) => Promise<string | undefined>;
-type CopyChanges = readonly (readonly [string, string | CopyFixture, ((opened: string) => Promise<void>)?])[];
+type CopyChanges = readonly (readonly [string, string | CopyFixture, (number | ((opened: string) => Promise<void>))?])[];
 async function checkCopies(t: TestContext, scheduled: boolean, changes: CopyChanges, reason?: RegExp, upgraded = false) {
   return checkSiteCopies((await smallSite(t)).folder, scheduled, changes, reason, upgraded);
 }
@@ -2801,7 +4066,7 @@ set -- \${@: -1}
 exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${folder}" "$6" "$7"${wizardSite ? ' "" wizard' : ""}
 `, { mode: 0o700 });
   let good = "", goodBytes: Buffer;
-  for (const [label, prepare, verify] of changes) {
+  for (const [label, prepare, check] of changes) {
     await writeFile(path, original);
     const db = new DatabaseSync(path);
     let change: string | undefined;
@@ -2834,6 +4099,10 @@ exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${f
     const opened = join(place, "opened");
     const report = await openCopy({ copy: result.copy, privateKeyFile: privateKey, folder: opened });
     assert.deepEqual(report.notComplete, result.notComplete, label);
+    if (typeof check === "number") {
+      assert.equal(result.carriedVideoHolds, check, label);
+      assert.equal(Reflect.get(report, "carriedVideoHolds"), check, label);
+    }
     for (const name of [ISSUER_PUBLIC, ISSUER_KEY, BACKEND, identitiesFile, "state/wizard/web2-wizard-original.json"]) {
       if (existsSync(join(folder, name))) assert.deepEqual(await readFile(join(opened, name)), await readFile(join(folder, name)), label);
       else assert(!existsSync(join(opened, name)), label);
@@ -2851,7 +4120,7 @@ exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${f
           assert.deepEqual(retained.prepare(query).all(), source.prepare(query).all(), label);
       } finally { source.close(); }
     } finally { retained.close(); }
-    await verify?.(opened);
+    if (typeof check === "function") await check(opened);
     if (change) {
       assert.deepEqual(await readFile(marker), prior, label);
       assert(existsSync(good), label);

@@ -136,14 +136,16 @@ async function changePin(
   const body = (await response.json()) as {
     retained?: PinIntent;
     removed?: boolean;
+    kept?: "community_return";
   };
   insist(
     bytes
       ? body.retained && canonical(body.retained) === canonical(intent)
-      : body.removed === true,
+      : body.removed === true || body.kept === "community_return",
     "video_pin_unverified",
     503,
   );
+  return body.kept;
 }
 
 /** Whether the owner's storage that is in use now has the file of a posted video. */
@@ -611,19 +613,19 @@ export function videoRemoved({ videoPost: journal }: MediaRecord) {
   if (!journal) return true;
   const create: DispatchOperation | undefined = journal.operation,
     mayHaveSent = create && create.retryAt !== null;
-  return !!journal.removed && (!mayHaveSent || !!journal.hide || !!journal.hiddenBefore || !!create.revertedHash);
+  return !!(journal.removed || journal.kept) && (!mayHaveSent || !!journal.hide || !!journal.hiddenBefore || !!create.revertedHash);
 }
 
 export async function removeVideo(
   service: CommunityMedia,
   record: MediaRecord,
 ) {
-  const files = { removed: false };
+  const files: FileOutcome = {};
   try {
     return await hideVideo(service, record, files);
   } catch (error) {
     if (!(error instanceof CommunityError && error.code === "video_already_hidden")) throw error;
-    insist(files.removed, "video_unpin_pending", 503);
+    insist(files.done, "video_unpin_pending", 503);
   }
   // The removal went out from another copy of this site. Once a safe block has
   // it, nothing more is signed.
@@ -636,11 +638,13 @@ export async function removeVideo(
     });
   insist(terminal(current) && revision >= 2n, "video_transaction_pending", 503);
   return service.ports.repository.save(current, {
-    videoPost: { ...journal, removed: true, hiddenBefore: true },
+    videoPost: { ...journal, ...files.done, hiddenBefore: true },
   });
 }
 
-async function hideVideo(service: CommunityMedia, record: MediaRecord, files: { removed: boolean }) {
+type FileOutcome = { done?: { removed: true } | { kept: "community_return" } };
+
+async function hideVideo(service: CommunityMedia, record: MediaRecord, files: FileOutcome) {
   const { repository, video } = service.ports;
   let journal = record.videoPost;
   if (!journal) return record;
@@ -658,7 +662,9 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord, files: { 
     changePin(service, posting, journal, "video", journal.video),
     changePin(service, posting, journal, "manifest", journal.manifest),
   ]);
-  files.removed = removals.every((result) => result.status === "fulfilled");
+  if (removals.every(result => result.status === "fulfilled"))
+    files.done = removals.some(result => result.status === "fulfilled" && result.value === "community_return")
+      ? { kept: "community_return" } : { removed: true };
   await finishCreateReplacement(record, posting);
   if (!journal.transactionHash && create) {
     const op = operation(create);
@@ -711,14 +717,13 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord, files: { 
         record,
         operation(record.videoPost!.hide!),
         posting,
-        (hidden, bytes) =>
-          changePin(service, posting, record.videoPost!, "hidden", hidden, bytes),
+        async (hidden, bytes) => { await changePin(service, posting, record.videoPost!, "hidden", hidden, bytes); },
       );
       record = replaced.record;
       if (replaced.transactionHash) {
-        insist(files.removed, "video_unpin_pending", 503);
+        insist(files.done, "video_unpin_pending", 503);
         const { hideOutdated: _, ...finished } = record.videoPost!;
-        return repository.save(record, { videoPost: { ...finished, removed: true } });
+        return repository.save(record, { videoPost: { ...finished, ...files.done } });
       }
       mayReplace = false;
       await finishHideRetirement(record, posting);
@@ -744,8 +749,8 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord, files: { 
     }
     journal = record.videoPost!;
   }
-  insist(files.removed, "video_unpin_pending", 503);
-  return repository.save(record, { videoPost: { ...journal, removed: true } });
+  insist(files.done, "video_unpin_pending", 503);
+  return repository.save(record, { videoPost: { ...journal, ...files.done } });
 }
 
 /** When a video that was just restored or not confirmed may be tried again. */

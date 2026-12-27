@@ -14,6 +14,7 @@ import type { D1Database } from "@cloudflare/workers-types";
 import { primaryFolder, type policyFiles, AGENT, APPROVED_INPUTS, postingRole, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { AUTHORITY, authorityWhole, BACKEND, damagedTogether, ENS_ADMISSION, IDENTITIES, installationProblems, ISSUER_PUBLIC, READ_ALONE, reads, TOGETHER, type CopiedInstallation, type CopiedSite } from "./community-copy-checks.ts";
 import { agrees, measureBlob, playable, replayEvent, type AcceptedMedia, type CopiedBlob, type IndexedBlob, type Replay } from "./community-copy-media.ts";
+import { PIN_JOURNAL, publishedPinReport } from "./community-copy-video.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { sqliteD1 } from "./d1-sqlite.ts";
 import { madeByRelease, readReturnedPlan, type ReturnMigrationPlan } from "./community-return-plan.ts";
@@ -308,7 +309,8 @@ async function installationRecord(application: string, copy: CopiedInstallation,
       FROM (SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name,tbl_name))`).get() !== undefined &&
       db.prepare("SELECT 1 FROM native_business_bindings WHERE original_digest IS NOT ?").get(digest) === undefined &&
       db.prepare("PRAGMA foreign_key_check").get() === undefined;
-    return whole ? installationProblems(db, parsed, copy) : damaged;
+    return whole ? { problems: installationProblems(db, parsed, copy),
+      config: draft.configuration, installationId: parsed.record.body.installationId } : damaged;
   } catch { return damaged; } finally { db.close(); }
 }
 
@@ -594,6 +596,9 @@ export async function writeCommunityCopy(input: {
       if (!issuer) unread.add(ISSUER_PUBLIC);
       const installation = await installationRecord(appCopy, { database: application[0]![1].name, files: bytes,
         issuer, currentDigest: input.about?.runtimePolicyDigest }, input.migrationPlan);
+      const journal = databases.findIndex(row => row.name === "state/" + PIN_JOURNAL);
+      const pins = typeof installation === "string" ? undefined : publishedPinReport(appCopy,
+        journal < 0 ? undefined : join(work, String(journal)), installation.installationId, installation.config, ANSWERED);
       if (primary) {
         // These bytes can change after the first check. Never finish a copy with a different pair.
         const pem = bytes.get(primary.tlsCertFile);
@@ -639,6 +644,7 @@ export async function writeCommunityCopy(input: {
       for (const object of orders.keys()) if (!notComplete.some(row => row.object === object))
         notComplete.push({ object, reason: "the Live setup is unreadable or does not match its paid order" });
       const media = notComplete.length;
+      if (pins?.problem) notComplete.push({ object: "state/" + PIN_JOURNAL, reason: pins.problem });
       const renewed = files.some(row => row.name.startsWith("state/") && RENEWED.test(row.name.slice("state/".length)));
       if (renewed)
         notComplete.push({ object: "publishing permission", reason: "it was renewed, and a return cannot bring such a site back yet" });
@@ -666,7 +672,7 @@ export async function writeCommunityCopy(input: {
           notComplete.push({ object, reason: "it is missing on the server, and nobody can post without it" });
       }
       if (typeof installation === "string") notComplete.push({ object: application[0]![1].name, reason: installation });
-      else notComplete.push(...installation);
+      else notComplete.push(...installation.problems);
       if (!sameAccounts) notComplete.push({ object: IDENTITIES, reason: "the copied account addresses do not match the copied keys" });
       if (!registrationReads(bytes.get(REGISTRATION)))
         notComplete.push({ object: REGISTRATION, reason: "it is damaged or names no finished registration, and a return stops without one" });
@@ -689,13 +695,18 @@ export async function writeCommunityCopy(input: {
           notComplete.push({ object: named(handshake.key), reason: `the key of the Handshake name ${handshake.name} does not fit its certificate` });
       }
       // Also in the copy itself, because nobody may have read the answer of this run.
-      const report = { notComplete, leftOut: [...leftOut, ...removed] }, text = Buffer.from(JSON.stringify(report));
+      const holds = {
+        ...(pins?.carried ? { carriedVideoHolds: pins.carried } : {}),
+        ...(pins?.carriedSongs ? { carriedSongHolds: pins.carriedSongs } : {}),
+      };
+      const report = { notComplete, leftOut: [...leftOut, ...removed] }, text = Buffer.from(JSON.stringify({ ...report, ...holds }));
       await writer.file(REPORT, text.length, [text]); count++;
       // The machine that pulls reads a short answer, in which no list of media hides a file
       // that the site needs. The copy has the whole lists.
+      if (pins?.short) notComplete[media]!.reason = pins.short;
       const first = notComplete.length > ANSWERED ? [...notComplete.slice(media), ...notComplete.slice(0, media)] : notComplete;
       const more = Object.fromEntries(Object.entries(report).filter(([, rows]) => rows.length > ANSWERED).map(([list, rows]) => [list, rows.length]));
-      return await writer.finish({ files: count, databases: databases.length, objects: copied.size,
+      return await writer.finish({ ...holds, files: count, databases: databases.length, objects: copied.size,
         notComplete: first.slice(0, ANSWERED), leftOut: report.leftOut.slice(0, ANSWERED), ...(Object.keys(more).length ? { all: more } : {}) });
     }
   } finally {

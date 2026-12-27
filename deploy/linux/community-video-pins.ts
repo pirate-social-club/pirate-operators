@@ -35,6 +35,7 @@ import {
   requireOwnerGrantTime,
   type OwnerBudgetGrant,
 } from "../../packages/release/owner-grant.ts";
+import { competingVideoPurchase, reconcileVideoPurchase } from "./reconcile-video-purchase.ts";
 import { pinRefusalStatus } from "./pin-refusal.ts";
 import type {
   CommunityPinExecutorInputs,
@@ -54,21 +55,46 @@ export const DOUBT_WAIT_MS = LATE_ADD_MS + REFUSAL_PAUSE_MS;
 /** The site does not wait longer for the answer. */
 const HELD_MS = 5_000;
 
-export const videoPinSchema = `CREATE TABLE IF NOT EXISTS video_pin_removals(
+// Empty URI reserves an operation before its job has a file. "!" marks
+// placement, even for an empty inventory. "*" protects every address.
+export const returnedFilesSchema = `CREATE TABLE IF NOT EXISTS pin_returned_files(
+  operation_id TEXT NOT NULL, uri TEXT NOT NULL, source TEXT NOT NULL, role TEXT NOT NULL,
+  intent TEXT, lost INTEGER NOT NULL DEFAULT 0, withdrawn INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(operation_id,uri)
+);
+CREATE INDEX IF NOT EXISTS returned_uri ON pin_returned_files(uri);
+CREATE TABLE IF NOT EXISTS pin_returned_readbacks(
+  operation_id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, generation INTEGER NOT NULL,
+  bucket TEXT NOT NULL, sent_at INTEGER NOT NULL, provider_receipt_json TEXT
+);
+CREATE TABLE IF NOT EXISTS pin_removals_impossible(operation_id TEXT PRIMARY KEY);
+CREATE VIEW IF NOT EXISTS kept_storage AS
+  SELECT uri,source,role,withdrawn,operation_id FROM pin_returned_files
+  JOIN pin_removals_impossible USING(operation_id) WHERE uri<>''
+  ORDER BY withdrawn DESC,uri,source;
+CREATE VIEW IF NOT EXISTS kept_storage_count AS SELECT CASE
+  WHEN EXISTS(SELECT 1 FROM pin_returned_files WHERE operation_id='*') THEN 'unknown'
+  ELSE count(DISTINCT uri) END AS files FROM kept_storage;
+CREATE TABLE IF NOT EXISTS video_pin_removals(
   operation_id TEXT PRIMARY KEY, completed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS video_pin_removed(
+  operation_id TEXT PRIMARY KEY, intent TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS video_pin_removal_attempts(
   operation_id TEXT PRIMARY KEY
-);
+);`;
+
+export const videoPinSchema = `${returnedFilesSchema}
 CREATE TABLE IF NOT EXISTS pin_removals_unanswered(
   operation_id TEXT PRIMARY KEY, sent_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS pin_removals_impossible(
-  operation_id TEXT PRIMARY KEY
 );
 CREATE TABLE IF NOT EXISTS video_pin_removals_unconfirmed(
   operation_id TEXT PRIMARY KEY, since INTEGER NOT NULL
 );`;
+
+const hasDoubt = async (db: D1Database, key: string) =>
+  !!await db.prepare("SELECT 1 FROM pin_returned_doubt WHERE operation_id=?").bind(key).first();
 
 /** The highest token number whose bucket the owner has given up, or 0. The vault
  * is in no copy, so this journal keeps it for a later return. `here`: it was given
@@ -158,6 +184,31 @@ export async function freeRefusedPin(
   return updated!.meta.changes === 1;
 }
 
+/** A returned address stays even when another post buys it in a new
+ * bucket. Bind its later uses too, before reporting the terminal outcome. */
+export async function keepReturned(db: D1Database, id: string, uri: string | null, source: string, role: string) {
+  if (!await db.prepare(`SELECT 1 FROM pin_returned_files
+      WHERE operation_id IN (?, '*') OR uri=? LIMIT 1`).bind(id, uri).first()) return;
+  await db.batch([
+    db.prepare(`INSERT INTO pin_returned_files(operation_id,uri,source,role) VALUES(?,?,?,?)
+      ON CONFLICT(operation_id,uri) DO UPDATE SET source=excluded.source,role=excluded.role WHERE role='purchase'`)
+      .bind(id, uri ?? "", source, role),
+    db.prepare("INSERT OR IGNORE INTO pin_removals_impossible VALUES(?)").bind(id),
+    db.prepare(`INSERT INTO video_pin_removals(operation_id,completed) VALUES(?,1)
+      ON CONFLICT(operation_id) DO UPDATE SET completed=1`).bind(id),
+  ]);
+  return Response.json({ kept: "community_return" }, { headers: { "cache-control": "no-store" } });
+}
+
+export async function sharedRoot(db: D1Database, id: string, uri: string) {
+  const { results } = await db.prepare(
+    `SELECT f.provider_receipt_json,f.result_json FROM funded_pins f
+     WHERE f.operation_id<>? AND f.state<>'prepared' AND json_extract(f.intent_json,'$.uri')=?
+       AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=f.operation_id)`,
+  ).bind(id, uri).all<{ provider_receipt_json: string | null; result_json: string | null }>();
+  return results.some(row => row.result_json !== null || pinRefusalStatus(row.provider_receipt_json) === null);
+}
+
 /** Also removes the files of songs, under the same records. */
 export async function removeRoot(
   db: D1Database,
@@ -168,6 +219,8 @@ export async function removeRoot(
   send: IpfsTransport,
   now: () => number = Date.now,
 ) {
+  insist(!await db.prepare("SELECT 1 FROM pin_returned_files WHERE operation_id IN (?, '*') OR uri=?")
+    .bind(id, "ipfs://" + cid).first(), "video_unpin_pending", 503);
   const ask = (verb: "ls" | "rm") =>
     send(
       new Request(
@@ -326,10 +379,13 @@ export async function videoHeld(
   send: IpfsTransport,
   request: Request,
   config: VideoPinSite,
+  db: D1Database,
 ) {
   await input.lease.assertHeld();
-  const { message, intent, role, bytes } = await signedVideoRequest(request, config, VIDEO_HELD_PATH);
+  const { message, scope, intent, role, bytes } = await signedVideoRequest(request, config, VIDEO_HELD_PATH);
   insist(message.action === "held" && !bytes.length && role === "video", "video_held_invalid");
+  if (await db.prepare("SELECT 1 FROM pin_returned_files WHERE operation_id=? AND lost=1").bind(hashJson(scope)).first())
+    return Response.json({ storage: "unavailable" });
   const root = ipfsUri(intent.uri).slice(7),
     limit = AbortSignal.any([request.signal, AbortSignal.timeout(HELD_MS)]);
   // Without a number this is the token in use now, so a file that is only in an
@@ -356,6 +412,7 @@ export function videoPins(
     config: CommunityConfig,
     grant: OwnerBudgetGrant,
     beforePurchase: () => Promise<void>,
+    readbackOnly: boolean,
   ) {
     await input.lease.assertHeld();
     const { message, scope, intent, role, bytes } = parsed;
@@ -385,6 +442,8 @@ export function videoPins(
         result_json: string | null;
         generation: number | null;
       }>();
+    // Copies placed by an older version kept just the missing ID.
+    const missingPurchase = async () => !row && await hasDoubt(db, id);
     if (message.action === "remove") {
       insist(!bytes.length && role !== "hidden", "video_remove_invalid");
       insist(
@@ -398,6 +457,9 @@ export function videoPins(
         )
         .bind(id)
         .run();
+      // Fence late adds first. Keep the tombstone pending without asking
+      // the vault for a token, even if another post owns the same bytes.
+      insist(!await missingPurchase(), "video_unpin_pending", 503);
       if ((await removed())?.completed) return Response.json({ removed: true });
       const definitelyUnstored =
         row !== null &&
@@ -405,20 +467,7 @@ export function videoPins(
         pinRefusalStatus(row.provider_receipt_json) !== null;
       if (row && row.state !== "prepared" && !definitelyUnstored) {
         const uri = ipfsUri(intent.uri);
-        const { results: others } = await db
-          .prepare(
-            `SELECT f.provider_receipt_json,f.result_json FROM funded_pins f
-          WHERE f.operation_id<>? AND f.state<>'prepared' AND json_extract(f.intent_json,'$.uri')=?
-          AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=f.operation_id)`,
-          )
-          .bind(id, uri)
-          .all<{ provider_receipt_json: string | null; result_json: string | null }>();
-        const shared = others.some(
-          (other) =>
-            other.result_json !== null ||
-            pinRefusalStatus(other.provider_receipt_json) === null,
-        );
-        if (!shared) {
+        if (!await sharedRoot(db, id, uri)) {
           insist(row.generation, "community_pin_generation_unknown", 409);
           let settled = row.state === "confirmed";
           if (!settled) {
@@ -447,12 +496,14 @@ export function videoPins(
           );
         }
       }
-      await db
-        .prepare(
-          "UPDATE video_pin_removals SET completed=1 WHERE operation_id=?",
-        )
-        .bind(id)
-        .run();
+      // Both kept and removed operations are completed. Record a positive
+      // removal outcome atomically so losing a kept marker cannot imply one.
+      await db.batch([
+        db.prepare("UPDATE video_pin_removals SET completed=1 WHERE operation_id=?").bind(id),
+        db.prepare(`INSERT INTO video_pin_removed(operation_id,intent)
+          SELECT ?,? WHERE NOT EXISTS(SELECT 1 FROM pin_removals_impossible WHERE operation_id=?)`)
+          .bind(id, canonical(intent), id),
+      ]);
       return Response.json({ removed: true });
     }
     insist(
@@ -460,6 +511,7 @@ export function videoPins(
       "video_pin_withdrawn",
       409,
     );
+    insist(!await missingPurchase(), "video_pin_outcome_unknown", 503);
     const expiresAt = message.expiresAt as number;
     insist(expiresAt > Date.now(), "video_pin_unauthorized", 403);
     const expected = await preparePin(
@@ -472,6 +524,17 @@ export function videoPins(
       "video_pin_changed",
       409,
     );
+    if (readbackOnly) {
+      // Keep this inside the serialization tail. This path has no upload
+      // payload, reservation creation or reset, even after another return.
+      const result = await reconcileVideoPurchase(db, videoPinScope(config, bytes32(scope.postId), role),
+        ownerBudgetKey(grant, "pin_adds").scope, input.vault, input.lease, send, canonical(expected));
+      if (result.state === "pending") return Response.json({ state: "uncertain" }, { status: 202 });
+      insist(result.state === "confirmed", "video_pin_outcome_unknown", 503);
+      return Response.json({ retained: expected });
+    }
+    if (later) await db.prepare(`INSERT OR IGNORE INTO pin_returned_files(operation_id,uri,source,role)
+      SELECT ?,?,source,role FROM pin_returned_files WHERE operation_id=?`).bind(id, expected.uri, first).run();
     const reservation = hashJson({ scope, intent });
     const owner = ownerBudgetKey(grant, "pin_adds");
     const pinGrant = {
@@ -671,6 +734,9 @@ export function videoPins(
           return Response.json({ state: "refused" }, { status: 503 });
       }
     }
+    if (reconcile && row.result_json === null && pinRefusalStatus(row.provider_receipt_json) === null &&
+      await competingVideoPurchase(db, id, scope, expected))
+      return Response.json({ state: "uncertain" }, { status: 202 });
     if (!reconcile) await prepareExecute();
     const nowSec = Math.floor(Date.now() / 1000);
     const liveWindow = nowSec >= grant.validFrom && nowSec < grant.expiresAt;
@@ -728,21 +794,34 @@ export function videoPins(
   ) => {
     await input.lease.assertHeld();
     const parsed = await signedVideoRequest(request, config, VIDEO_PIN_PATH);
+    const id = hashJson(parsed.scope);
+    const saved = parsed.role !== "hidden" && await db.prepare(
+      "SELECT intent,lost FROM pin_returned_files WHERE operation_id=? AND intent IS NOT NULL",
+    ).bind(id).first<{ intent: string; lost: number }>();
+    const readbackOnly = !!(saved && saved.lost);
     if (parsed.message.action === "remove") {
       insist(
         !parsed.bytes.length && parsed.role !== "hidden",
         "video_remove_invalid",
       );
-      const id = hashJson(parsed.scope);
       const existing = await db
         .prepare("SELECT intent_json FROM funded_pins WHERE operation_id=?")
         .bind(id)
         .first<{ intent_json: string }>();
       insist(
-        !existing || existing.intent_json === canonical(parsed.intent),
+        saved ? saved.intent === canonical(parsed.intent) : !existing || existing.intent_json === canonical(parsed.intent),
         "video_remove_changed",
         409,
       );
+      const uri = ipfsUri(parsed.intent.uri);
+      // A pending hide can retry after placement has inventoried both files.
+      // An explicit hold or a disputed purchase still takes precedence.
+      if (!readbackOnly && await db.prepare(`SELECT 1 FROM video_pin_removed d
+          JOIN video_pin_removals r USING(operation_id) LEFT JOIN pin_removals_impossible k USING(operation_id)
+          WHERE d.operation_id=? AND d.intent=? AND r.completed=1 AND k.operation_id IS NULL`)
+        .bind(id, canonical(parsed.intent)).first()) return Response.json({ removed: true });
+      const kept = await keepReturned(db, id, uri, String(parsed.scope.postId), parsed.role);
+      if (kept) return kept;
       // Record removal intent durably before waiting behind an in-flight lookup.
       await db
         .prepare(
@@ -750,14 +829,14 @@ export function videoPins(
         )
         .bind(id)
         .run();
-    } else if (parsed.message.action === "pin") {
+    } else if (parsed.message.action === "pin" && !readbackOnly) {
       // Probe an "unavailable" observation outside the serialization tail so a
       // slow Filebase outage check never stalls removals or other video requests.
       await beforePin?.(
-        parsed.role === "hidden" ? undefined : hashJson(parsed.scope),
+        parsed.role === "hidden" ? undefined : id,
       );
     }
-    const work = tail.then(() => run(parsed, config, grant, beforePurchase));
+    const work = tail.then(() => run(parsed, config, grant, beforePurchase, readbackOnly));
     tail = work.then(
       () => {},
       () => {},

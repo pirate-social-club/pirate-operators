@@ -117,7 +117,7 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
   if (!saved) await createJSON(returned, "site", site);
   const hns = names.hns?.primary ? await returnedPrimary(input.keys, names.hns)
     : names.hns && await returnedRedirect(input.keys, names.hns, input.serverIpv4);
-  return { placed: placed.placed, kept: placed.kept.length, accounts: site.accounts, names: { hns, ens: names.ens },
+  return { ...(placed.storageWarning ? { storageWarning: placed.storageWarning } : {}), placed: placed.placed, kept: placed.kept.length, accounts: site.accounts, names: { hns, ens: names.ens },
     ...(Object.keys(speechUnits).length ? { speechUnits } : {}), ...(learning ? { learning } : {}),
     ...(release.warning ? { releaseWarning: release.warning } : {}) };
 }
