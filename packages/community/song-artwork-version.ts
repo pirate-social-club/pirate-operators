@@ -23,6 +23,11 @@ export const artworkKey = (
 const parsed = (value: string | null | undefined) =>
   value ? (JSON.parse(value) as StoredArtwork) : undefined;
 
+// Both optional choices advance the same revision on the upload. The seal
+// compares the entire metadata row, so an intervening artist edit counts too.
+export const sameSongRevision = `(? IS NULL OR
+  COALESCE(json_extract(metadata_json,'$.draftChoices.revision'),'initial')=?)`;
+
 /** Names the cover a song will be sealed with, or none. Refused once the song
  * is sealed. `replaced` is the cover no longer named. */
 export async function chooseArtwork(
@@ -30,7 +35,9 @@ export async function chooseArtwork(
   accountId: string,
   submissionId: string,
   artwork: StoredArtwork | null,
-): Promise<{ accepted: boolean; replaced?: StoredArtwork }> {
+  expected: string | null = null,
+) {
+  const revision = crypto.randomUUID();
   const open = "WHERE submission_id=? AND account_id=? AND upload_state<>'sealed'";
   const [before, update] = await db.batch<{ draft: string | null }>([
     db
@@ -38,19 +45,16 @@ export async function chooseArtwork(
         `SELECT json_extract(metadata_json,'$.draftArtwork') AS draft FROM media_submissions ${open}`,
       )
       .bind(submissionId, accountId),
-    artwork
-      ? db
-          .prepare(
-            `UPDATE media_submissions SET metadata_json=json_set(metadata_json,'$.draftArtwork',json(?)) ${open}`,
-          )
-          .bind(JSON.stringify(artwork), submissionId, accountId)
-      : db
-          .prepare(
-            `UPDATE media_submissions SET metadata_json=json_remove(metadata_json,'$.draftArtwork') ${open}`,
-          )
-          .bind(submissionId, accountId),
+    db.prepare(
+      `UPDATE media_submissions SET metadata_json=json_set(
+        ${artwork ? "json_set(metadata_json,'$.draftArtwork',json(?))" : "json_remove(metadata_json,'$.draftArtwork')"},
+        '$.draftChoices.revision',?,'$.draftChoices.artworkRemoved',?)
+        ${open} AND ${sameSongRevision}`,
+    ).bind(...(artwork ? [JSON.stringify(artwork)] : []), revision, artwork ? 0 : 1,
+      submissionId, accountId, expected, expected),
   ]);
   return {
+    revision,
     accepted: update!.meta.changes === 1,
     replaced: parsed(before!.results[0]?.draft),
   };

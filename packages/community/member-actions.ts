@@ -13,6 +13,8 @@ export const temporaryUploadStatus = (status: number) => status === 408 || statu
 
 const uuid = new RegExp("^" + id + "$");
 export const chatCursor = new RegExp("^(?:start|" + id + "\\." + id + ")$");
+const songRevision = "x-pirate-song-revision";
+const draftRevision = /^(?:initial|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/;
 const account = { "x-media-account": uuid };
 const json = { "content-type": /^application\/json$/ };
 const audio = { "content-type": /^audio\/mpeg$/ };
@@ -25,6 +27,7 @@ interface Options {
   connection?: "http" | { upload: string };
   login?: "public" | "session" | "payerLogin";
   evenBlocked?: true;
+  songEdit?: true;
   danceRequest?: Record<string, RegExp>;
 }
 function rule(method: string, path: string, options: Options = {}) {
@@ -32,7 +35,7 @@ function rule(method: string, path: string, options: Options = {}) {
   const request: Record<string, RegExp> = { ...options.request };
   if (login !== "public" && login !== "payerLogin") request.authorization = /^Bearer [a-f0-9]{64}$/;
   return { method, path: new RegExp("^" + (login && login !== "payerLogin" ? "/api/named/" : actionPrefix) + path + query + "$"),
-    request, limit, answer, connection, evenBlocked: options.evenBlocked, danceRequest: options.danceRequest };
+    request, limit, answer, connection, evenBlocked: options.evenBlocked, songEdit: options.songEdit, danceRequest: options.danceRequest };
 }
 const write = { request: json, limit: 65536 };
 const setup = "live/setup/" + id, broadcast = "live/broadcast/" + id;
@@ -117,14 +120,14 @@ const routes = [
   rule("POST", "uploads", { request: { ...json, "idempotency-key": uuid }, limit: 65536 }),
   rule("GET", upload),
   rule("PUT", upload + "/audio", { request: audio, limit: 25 * mib, connection: { upload: "uploads/*/audio" } }),
-  rule("PUT", upload + "/artist", write),
-  rule("PUT", upload + "/artwork", { request: { "content-type": /^image\/jpeg$/ }, limit: 2 * mib,
+  rule("PUT", upload + "/artist", { ...write, songEdit: true }),
+  rule("PUT", upload + "/artwork", { songEdit: true, request: { "content-type": /^image\/jpeg$/ }, limit: 2 * mib,
     connection: { upload: "uploads/*/artwork" } }),
-  rule("DELETE", upload + "/artwork"),
+  rule("DELETE", upload + "/artwork", { songEdit: true }),
   rule("GET", upload + "/stems"),
   rule("POST", stem, write),
   rule("PUT", stem, { request: audio, limit: 25 * mib, connection: { upload: "uploads/*/stems/*" } }),
-  rule("POST", upload + "/seal", write),
+  rule("POST", upload + "/seal", { ...write, songEdit: true }),
   rule("GET", "jobs/publication%3A" + id, { request: { "x-pirate-posting-steps": /^1$/ } }),
   rule("POST", "jobs/publication%3A" + id + "/resume", write),
   rule("GET", "media", { query: "(?:\\?cursor=(?:[a-zA-Z0-9]|%2B|%2F|%3D){1,255})?", request: account }),
@@ -152,7 +155,10 @@ export function memberAction(path: string, method: string, headers: Headers, ent
   const requested = headers.get("access-control-request-headers")?.toLowerCase().split(",").map(n => n.trim());
   const forDance = preflight ? requested?.includes("x-dance-account") : headers.has("x-dance-account");
   const request: Record<string, RegExp> = forDance && route.danceRequest && !path.includes("?")
-    ? { ...route.danceRequest, authorization: route.request.authorization } : route.request;
+    ? { ...route.danceRequest, authorization: route.request.authorization }
+    : route.songEdit && (preflight ? requested?.includes(songRevision) : headers.has(songRevision))
+      ? { ...route.request, [songRevision]: draftRevision }
+      : route.request;
   const fields = Object.keys(request), upload = route.connection !== "http";
   // Only these application fields travel. Platform and proxy metadata are
   // discarded before dispatch and never become application authority.

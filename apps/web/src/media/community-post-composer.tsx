@@ -26,7 +26,7 @@ import type {
   SongFlowRuntime,
 } from "./reference/src/features/posts/post-composer/types.ts";
 import { SONG_NOT_POSTED } from "./reference/src/features/posts/song-submission/song-failure.ts";
-import { PostedSong } from "./reference/src/features/posts/song-submission/posted-song.tsx";
+import { PostedSong, type PostedSongProps } from "./reference/src/features/posts/song-submission/posted-song.tsx";
 import type {
   SongSubmissionHandover,
   SongSubmissionStore,
@@ -45,8 +45,8 @@ export interface SongComposerPort {
   };
   /** Actual coordinator submit/reconciliation; never an optimistic receipt. */
   readonly publish: () => Promise<SongSubmissionHandover>;
-  /** How to clear a finished song's saved copy, when that is possible. */
-  readonly startAgain?: (submissionId: string) => (() => void) | undefined;
+  readonly savedSongs?: () => JSX.Element;
+  readonly actions?: (submissionId: string) => PostedSongProps["actions"];
   readonly chooseFile: (file: File) => void;
   /** A song is already begun or sent, so Song returns to it. */
   readonly hasSong?: () => boolean;
@@ -254,6 +254,7 @@ function ComposerSession(props: CommunityPostComposerProps) {
           );
   return (
     <PostKindsContext value={kinds}>
+      <Show when={kind() === "song"}>{props.song?.savedSongs?.()}</Show>
       <Show
         when={postedSong()}
         fallback={
@@ -344,7 +345,7 @@ function ComposerSession(props: CommunityPostComposerProps) {
             item={item()}
             onClose={close}
             onCheck={props.song!.owner.check}
-            onStartAgain={props.song?.startAgain?.(item().submissionId)}
+            actions={props.song?.actions?.(item().submissionId)}
             onBindOriginal={props.song!.owner.bindOriginal}
             onRetryOriginal={props.song!.owner.retryOriginal}
             onDismiss={(id) => {

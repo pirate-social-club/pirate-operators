@@ -30,7 +30,7 @@ export async function until(check: () => unknown, what = "condition") {
 export function tab(
   server: ReturnType<typeof service>,
   store: ReturnType<typeof browser>,
-  options: { video?: boolean; liveHost?: boolean; observeIntervalMs?: number } = {},
+  options: { video?: boolean; liveHost?: boolean; observeIntervalMs?: number; refreshFeed?: () => Promise<void> } = {},
 ) {
   const host = document.createElement("div");
   document.body.append(host);
@@ -44,7 +44,7 @@ export function tab(
   const dispose = render(() => {
     scope = createCommunityComposerScope({
       current: context,
-      refreshFeed: async () => {},
+      refreshFeed: options.refreshFeed ?? (async () => {}),
       transport: server.transport,
       platform: store.platform,
       observeIntervalMs: options.observeIntervalMs ?? 60_000,
@@ -101,9 +101,9 @@ export function tab(
       await until(() => button(name) && !button(name)!.disabled, `${name} to be usable`);
       self.press(name);
     },
-    async fill(title = "Fixture song") {
+    async fill(title = "Fixture song", recording = "master") {
       await until(() => input("Upload audio"), "the form");
-      choose("Upload audio", mp3("master"));
+      choose("Upload audio", mp3(recording));
       await until(() => self.title(), "the title from the file");
       type("song-track-title", title);
       type("song-lyrics", "Fixture lyrics");

@@ -105,6 +105,35 @@ export async function visitMember(visit: Visit) {
     r.url() === service + path && r.request().method() === "POST", { timeout });
   try {
     await wallet(page, visit);
+    // Exercise a separate cover edit before the composer reads the new
+    // reservation. All requests and receipts pass through the real entrance.
+    await page.addInitScript(service => {
+      const send = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const reply = await send(input, init);
+        if (init?.method !== "POST" || reply.url !== service + "/api/named/actions/uploads" || !reply.ok) return reply;
+        const { submissionId } = await reply.clone().json();
+        const url = reply.url + "/" + submissionId;
+        const authorization = new Headers(init.headers).get("authorization")!;
+        const canvas = document.createElement("canvas");
+        const body = await new Promise<Blob>(resolve => canvas.toBlob(blob => resolve(blob!), "image/jpeg"));
+        const part = crypto.randomUUID() + " 0 " + body.size;
+        const write = (revision: string, remove = false) => send(url + "/artwork", {
+          method: remove ? "DELETE" : "PUT", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
+          headers: { authorization, "x-pirate-song-revision": revision,
+            ...(!remove && { "content-type": body.type, "x-pirate-upload": part }) },
+          body: remove ? undefined : body,
+        });
+        // Discard the first receipt. A different revision cannot borrow it.
+        await (await write("initial")).arrayBuffer();
+        const replay = await (await write("initial")).json();
+        const stale = await write(crypto.randomUUID());
+        const same = await (await write(replay.revision)).json();
+        const removed = await (await write(replay.revision, true)).json();
+        document.documentElement.dataset.coverChanges = JSON.stringify({ replay, stale: stale.status, same, removed });
+        return reply;
+      };
+    }, service);
     await page.goto(pageOrigin);
     await page.locator('[data-video-feed="ready"]').waitFor();
     expect(events[0]).toBe("GET /.well-known/pirate-address.json 200");
@@ -128,14 +157,27 @@ export async function visitMember(visit: Visit) {
     await page.locator("#song-stem-vocals").setInputFiles({ ...file, name: "vocals.mp3" });
     await page.locator("#song-track-title").fill(title);
     await page.locator("#song-lyrics").fill("Across the water");
+    await page.getByLabel("Artist", { exact: true }).fill("Fixture group");
+    const artistSaved = page.waitForResponse(r => r.url().endsWith("/artist") && r.request().method() === "PUT");
     const reserved = post("/api/named/actions/uploads");
     await button("Post").tap();
     const { submissionId, postId } = await (await reserved).json();
     expect(submissionId).toBeTruthy();
     expect(postId).toBeTruthy();
-    const sealed = post("/api/named/actions/uploads/" + submissionId + "/seal", 90000);
-    const seal = await sealed;
+    const artist = await artistSaved;
+    const seal = await post("/api/named/actions/uploads/" + submissionId + "/seal", 90000);
     expect(seal.status()).toBe(202);
+    const changes = JSON.parse((await page.locator("html").getAttribute("data-cover-changes"))!);
+    expect(changes.replay.artwork.sha256).toMatch(/^0x[0-9a-f]{64}$/);
+    expect(changes.stale).toBe(409);
+    expect(changes.same).toEqual(changes.replay);
+    expect(changes.removed.artwork).toBeNull();
+    expect(changes.removed.revision).not.toBe(changes.replay.revision);
+    expect(artist.request().headers()["x-pirate-song-revision"]).toBe(changes.removed.revision);
+    const choice = await artist.json();
+    expect(choice.artist).toBe("Fixture group");
+    expect(choice.revision).toBeTruthy();
+    expect(seal.request().headers()["x-pirate-song-revision"]).toBe(choice.revision);
     expect(seals).toBe(1);
     expect(posts.songs).toBe(1);
     expect(transfers.size).toBe(1);

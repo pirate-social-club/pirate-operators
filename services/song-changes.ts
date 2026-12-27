@@ -15,6 +15,7 @@ import {
   object,
   text,
 } from "../packages/community/common.ts";
+import { sameSongRevision } from "../packages/community/song-artwork-version.ts";
 import { ownedSubmission } from "../packages/community/submissions.ts";
 import type { DanceFence } from "../packages/dance/contracts.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
@@ -69,22 +70,30 @@ export async function saveUploadArtist(
   accountId: string,
   submissionId: string,
   input: unknown,
+  expected: string | null = null,
 ) {
   const body = object(input);
   exact(body, ["artist"]);
   const artist = text(body.artist, 200).trim(),
     { post_id: postId } = await ownedSubmission(db, submissionId, accountId),
-    { meta } = await db
-      .prepare(
-        `INSERT INTO karaoke_state(key,value) SELECT ?,?
-         WHERE EXISTS (SELECT 1 FROM media_submissions
-           WHERE submission_id=? AND account_id=? AND upload_state!='sealed')
-         ON CONFLICT(key) DO UPDATE SET value=json_patch(karaoke_state.value,excluded.value)`,
-      )
-      .bind(prefix(communityId) + postId, JSON.stringify({ artist: artist || null }), submissionId, accountId)
-      .run();
-  insist(meta.changes, "artist_already_final", 409);
-  return { artist };
+    revision = crypto.randomUUID();
+  // Only this batch can have written this revision. A stale or sealed row
+  // changes neither the upload nor the public display override.
+  const [, write] = await db.batch([
+    db.prepare(
+      `UPDATE media_submissions SET metadata_json=json_set(metadata_json,
+        '$.draftChoices.revision',?,'$.draftChoices.artistRemoved',?)
+       WHERE submission_id=? AND account_id=? AND upload_state!='sealed' AND ${sameSongRevision}`,
+    ).bind(revision, artist ? 0 : 1, submissionId, accountId, expected, expected),
+    db.prepare(
+      `INSERT INTO karaoke_state(key,value) SELECT ?,?
+       WHERE EXISTS (SELECT 1 FROM media_submissions
+         WHERE submission_id=? AND account_id=? AND json_extract(metadata_json,'$.draftChoices.revision')=?)
+       ON CONFLICT(key) DO UPDATE SET value=json_patch(karaoke_state.value,excluded.value)`,
+    ).bind(prefix(communityId) + postId, JSON.stringify({ artist: artist || null }), submissionId, accountId, revision),
+  ]);
+  insist(write!.meta.changes, expected === null ? "artist_already_final" : "song_choices_changed", 409);
+  return { artist, ...(expected !== null ? { revision } : {}) };
 }
 
 /** Holds while this song is not withdrawn. */

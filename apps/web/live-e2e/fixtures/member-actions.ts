@@ -65,7 +65,8 @@ export async function posting(page: Page, host: string, origin: string, canonica
       return reply;
     };
   });
-  const coverParts: string[] = [];
+  const coverParts: string[] = [], audioParts: string[] = [];
+  let revision = "initial", coverRequest = "";
   const calls: string[] = [], stems = new Map<string, { state: string }>();
   const transactionHash = "0x" + "5".repeat(64), durationSamples = 3800 * 48;
   const manifest = { schema: "pirate.community-post/3", postId, authorId, title, language: "en", rating: "general",
@@ -130,10 +131,16 @@ export async function posting(page: Page, host: string, origin: string, canonica
       expectedAudio = req.postDataJSON().audioSha256;
       return json({ submissionId: id, postId, state: "reserved" }, 201);
     }
-    if (action === "uploads/" + id) return json({ submissionId: id, postId, state: uploaded ? "uploaded" : "reserved" });
+    if (action === "uploads/" + id) return json({
+      submissionId: id, postId, state: uploaded ? "uploaded" : "reserved",
+      choices: { artist: artist || null, artwork: cover ? "0x" + digest(cover) : null,
+        artworkMissing: false, artistRemoved: false, artworkRemoved: false, revision },
+    });
     if (action.endsWith("/audio")) {
       const part = h["x-pirate-upload"];
       expect(part).toBeTruthy();
+      audioParts.push(part!);
+      expect(h["x-pirate-song-revision"]).toBeUndefined();
       attempt++;
       if (attempt === 1) return json({ error: "member_upload_busy" }, 429);
       if (attempt === 2) return json({ error: "service_busy" }, 503);
@@ -144,16 +151,23 @@ export async function posting(page: Page, host: string, origin: string, canonica
       return json({ uploaded: true });
     }
     if (action.endsWith("/artist")) {
+      expect(h["x-pirate-song-revision"]).toBe(revision);
       artist = req.postDataJSON().artist;
-      return json({ artist });
+      revision = randomUUID();
+      return json({ artist, revision });
     }
     if (action.endsWith("/artwork")) {
+      if (!coverParts.length) coverRequest = revision;
+      expect(h["x-pirate-song-revision"]).toBe(coverRequest);
       coverParts.push(h["x-pirate-upload"]!);
       if (coverParts.length === 1) return json({ error: "media_capacity_full" }, 429);
       if (coverParts.length === 2) return json({ error: "temporary" }, 500);
       if (cover) expect(req.postDataBuffer()!.equals(cover)).toBe(true);
-      else cover = req.postDataBuffer()!;
-      return json({ artwork: { sha256: "0x" + digest(cover), byteLength: cover.length } });
+      else {
+        cover = req.postDataBuffer()!;
+        revision = randomUUID();
+      }
+      return json({ revision, artwork: { sha256: "0x" + digest(cover), byteLength: cover.length } });
     }
     if (action.endsWith("/stems")) return json({ stems: [...stems.values()] });
     if (action.includes("/stems/")) {
@@ -166,6 +180,7 @@ export async function posting(page: Page, host: string, origin: string, canonica
       return json({ sealed: true });
     }
     if (action.endsWith("/seal")) {
+      expect(h["x-pirate-song-revision"]).toBe(revision);
       expect(uploaded).toBe(true);
       expect([...stems.values()].map(s => s.state)).toEqual(["sealed", "sealed"]);
       return json({ jobId, postId }, 202);
@@ -193,5 +208,5 @@ export async function posting(page: Page, host: string, origin: string, canonica
     } else expect(["media", "media/" + id]).toContain(action);
     return json({ id, purpose: "public-feed", expiresAt: Date.now() + 3600000, state: movie ? "queued" : "uploading" });
   });
-  return { calls, coverParts, posted: () => video ? !!movie : published };
+  return { calls, coverParts, audioParts, posted: () => video ? !!movie : published };
 }
