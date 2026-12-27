@@ -3531,7 +3531,10 @@ describe("Web2 owner upgrade approval", () => {
     assert.equal(await act(capacity.fx.priorPolicyBody, a, "renew"), "renewed");
     assert.deepEqual(extractConfiguredMirrors(capacity.fx.priorPolicyBody.graph), [a.rootCid, ...selections]);
     await s.sync();
-    const chosen = await s.command("--update-ens-page", plain.planDigest);
+    const chosen = await s.command("--update-ens-page");
+    await t.test("a plain predecessor check hands the same release a fresh page choice", async () => {
+      assert.deepEqual(await s.command("--update-ens-page", plain.planDigest), proposal);
+    });
     assert.deepEqual(chosen, proposal);
     const next = await s.approve(chosen, plain.planDigest);
     assert.notEqual(next.request.targetDigest, unchanged.targetDigest);

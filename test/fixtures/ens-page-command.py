@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 linux = Path("deploy/linux").resolve()
 node, data, option = sys.argv[1:]
@@ -148,9 +149,11 @@ class Command(owner.Approved):
 h = Fixture()
 if site.get("handoff"):
     approvals = []
-    h.done.update(facts={**h.facts, "stateRoot": str(folder), "priorExpiresAt": 2**52,
+    start = int(time.time()) * 1000
+    end = start + 86_400_000
+    h.done.update(facts={**h.facts, "stateRoot": str(folder), "priorExpiresAt": end,
                          "nextGeneration": 3, "telegram": None},
-                  window={"issuedAt": 1000, "expiresAt": 2**52}, measure=[], verify={"imageId": "fixture"})
+                  window={"issuedAt": start, "expiresAt": end}, measure=[], verify={"imageId": "fixture"})
     h.release = argv[1]
     h.stage = lambda: "ready"
     h.open = h.unlock = h.clear_copies = lambda: None
