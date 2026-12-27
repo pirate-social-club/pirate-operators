@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { Response as WorkerResponse, type Request as WorkerRequest } from "miniflare";
 import { verifyRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
 import { encodeFunctionData, keccak256, type Hex } from "viem";
@@ -13,7 +13,12 @@ import { hostedFixture, lower } from "./fixtures/hosted-community-enrollment.ts"
 
 // Exercise the packaged Worker, actual D1 migrations, signatures and Directory.
 // Simulate only the private service here. The entrance suite exercises the TLS peer.
-test("a private registration survives lost signing, controller rechecks and overlapping moves", async t => {
+test("a private registration survives lost signing, controller rechecks and overlapping moves",
+  t => exerciseRegistration(t, false));
+test("status recovers the first approval after private practice during a signing outage",
+  t => exerciseRegistration(t, true));
+
+async function exerciseRegistration(t: TestContext, practiceFirst: boolean) {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const trust = { keyId: "current", spki: publicKey.export({ type: "spki", format: "der" }).toString("base64") };
   const route = { origin: "https://community.example", endpoint: "https://verifier.invalid/check",
@@ -43,17 +48,19 @@ test("a private registration survives lost signing, controller rechecks and over
   t.after(() => f.close());
   readSite = f.runtime.readInstallation!;
   const worker = f.worker!;
-  const pkg = worker.pkg;
-  console.log("Primary package", pkg.profile.bundleSha256, pkg.profileHash, hashJson(pkg.profile.sourceHashes));
-  assert.deepEqual(pkg.profile.configuration.primary, configuration);
-  const profile = await worker.collectProfile(false);
-  assert.equal(profile.exit, 0);
-  assert.deepEqual(profile.resources.flatMap(r => r.secretNames), ["HOSTED_PRIMARY_KEYS"]);
-  for (const routes of [[route, route], [route, { ...route, origin: "https://other.example/" }],
-    [{ ...route, endpoint: "http://other.example/check" }], [{ ...route, binding: "DB" }],
-    [{ ...route, serviceId: "bad" }]]) {
-    assert.throws(() => hostedCommunityConfiguration({ ...pkg.profile.configuration,
-      primary: { ...configuration, routes } }));
+  if (!practiceFirst) {
+    const pkg = worker.pkg;
+    console.log("Primary package", pkg.profile.bundleSha256, pkg.profileHash, hashJson(pkg.profile.sourceHashes));
+    assert.deepEqual(pkg.profile.configuration.primary, configuration);
+    const profile = await worker.collectProfile(false);
+    assert.equal(profile.exit, 0);
+    assert.deepEqual(profile.resources.flatMap(r => r.secretNames), ["HOSTED_PRIMARY_KEYS"]);
+    for (const routes of [[route, route], [route, { ...route, origin: "https://other.example/" }],
+      [{ ...route, endpoint: "http://other.example/check" }], [{ ...route, binding: "DB" }],
+      [{ ...route, serviceId: "bad" }]]) {
+      assert.throws(() => hostedCommunityConfiguration({ ...pkg.profile.configuration,
+        primary: { ...configuration, routes } }));
+    }
   }
 
   const artifact = f.compiled.MockAccount!;
@@ -70,28 +77,108 @@ test("a private registration survives lost signing, controller rechecks and over
   const status = () => f.post("/status", auth);
   const redeem = () => f.post("/redeem", registrationAuth);
   const body = (record: unknown) => verifyRecord(record as SignedRecord<Record<string, unknown>>, trust);
-  assert.equal((await status()).body.primaryApproval, undefined);
-  await worker.restart({ primaryKeys: null });
-  const unavailable = await redeem();
-  assert.deepEqual(unavailable, { status: 503, body: { error: "hns_verifier_unavailable" } });
-  assert.deepEqual(f.state.directReads, []);
-  assert.equal(f.state.sendCount, 0);
-  await worker.restart();
-  fault = "tamper";
-  assert.equal((await redeem()).status, 503);
-  assert.equal(f.state.sendCount, 0);
-  fault = "";
-  f.state.installationProofInvalid = true;
-  assert.equal((await redeem()).status, 409);
-  assert.equal(f.state.sendCount, 0);
-  f.state.installationProofInvalid = false;
+  async function preparePractice() {
+    // Private practice changes exactly two fields. The controller account on
+    // the disposable chain submits the same directory call as activation.
+    const learning = f.compiled.LearningResultsV5!;
+    const creation = await f.wallet.deployContract({ abi: learning.abi, bytecode: learning.bytecode,
+      args: [f.directory, e.plan.profile.directoryCodeHash, ids.communityId] });
+    const learningRecords = lower((await f.local.waitForTransactionReceipt({ hash: creation })).contractAddress!);
+    const practice = { learningRecords, learningRecordsRuntimeHash: keccak256((await f.local.getCode({ address: learningRecords }))!) };
+    const pinned = { ...configuration, routes: [{ ...route, practice }] };
+    const current = { ...e.plan.config, configurationRevision: 2, learningRecords };
+    const publish = async (config: typeof current) => {
+      const bytes = new TextEncoder().encode(canonical(config));
+      const pin = await preparePin(bytes, "application/json");
+      f.pins.set(pin.uri, bytes);
+      const data = encodeFunctionData({ abi: directoryV3Abi, functionName: "configureHostedCommunity",
+        args: [ids.communityId, BigInt(config.configurationRevision - 1), { controller, publisher: config.publisher,
+          operatorPayments: config.operatorPayments, learningRecords, sha256Digest: pin.sha256, uri: pin.uri },
+          hashText(config.app.origin)] });
+      await f.rpc("anvil_impersonateAccount", [controller]);
+      const hash = await f.rpc("eth_sendTransaction", [{ from: controller, to: f.directory, data, gas: "0x180000" }]) as Hex;
+      await f.rpc("anvil_stopImpersonatingAccount", [controller]);
+      assert.equal((await f.local.waitForTransactionReceipt({ hash })).status, "success");
+      await f.mine();
+    };
+    await f.rpc("anvil_setBalance", [controller, "0x3635c9adc5dea00000"]);
+    return { practice, pinned, current, publish };
+  }
+
+  if (!practiceFirst) {
+    assert.equal((await status()).body.primaryApproval, undefined);
+    await worker.restart({ primaryKeys: null });
+    const unavailable = await redeem();
+    assert.deepEqual(unavailable, { status: 503, body: { error: "hns_verifier_unavailable" } });
+    assert.deepEqual(f.state.directReads, []);
+    assert.equal(f.state.sendCount, 0);
+    await worker.restart();
+    fault = "tamper";
+    assert.equal((await redeem()).status, 503);
+    assert.equal(f.state.sendCount, 0);
+    fault = "";
+    f.state.installationProofInvalid = true;
+    assert.equal((await redeem()).status, 409);
+    assert.equal(f.state.sendCount, 0);
+    f.state.installationProofInvalid = false;
+  }
   // A signing failure after a successful registration must not lose its commitment.
-  await worker.restart({ primaryKeys: JSON.stringify({ ...keys, privateKey: "missing" }) });
+  const primaryKeys = JSON.stringify({ ...keys, privateKey: "missing" });
+  await worker.restart({ primaryKeys });
   const sent = await redeem();
   assert.equal(sent.status, 200, JSON.stringify(sent));
   assert.equal(sent.body.primaryApproval, undefined);
   assert.equal(f.state.sendCount, 1);
   await f.mine();
+  if (practiceFirst) {
+    const disarmed = { registrar: null, funder: null };
+    const pending = async () => {
+      const response = await status();
+      assert.equal(response.status, 200, JSON.stringify(response));
+      assert.equal(response.body.primaryApproval, undefined);
+      return response.body.operations;
+    };
+    const registration = await pending();
+    assert(Array.isArray(registration));
+    assert.deepEqual(registration.map(op => [op.kind, op.state]), [["registration", "consumed"]]);
+    const { pinned, current, publish } = await preparePractice();
+    await worker.restart({ ...disarmed, primaryConfiguration: pinned, primaryKeys });
+    await publish(current);
+    Object.assign(site.config, current);
+    assert.deepEqual(await pending(), registration);
+
+    // Restoring signing cannot authorize an unreviewed target, an unrelated
+    // edit, another host or a response without the publisher's proof.
+    await worker.restart({ ...disarmed, primaryConfiguration: configuration });
+    await pending();
+    await worker.restart({ ...disarmed, primaryConfiguration: pinned });
+    f.state.installationMismatch = true;
+    await pending();
+    f.state.installationMismatch = false;
+    f.state.hostFingerprint = "2".repeat(64);
+    await pending();
+    f.state.hostFingerprint = registrationAuth.installationCommitment.hostFingerprint;
+    f.state.installationProofInvalid = true;
+    await pending();
+    f.state.installationProofInvalid = false;
+
+    const before = reads;
+    const recovered = await status();
+    assert.equal(recovered.status, 200, JSON.stringify(recovered));
+    assert.deepEqual(recovered.body.operations, registration);
+    assert.ok(recovered.body.primaryApproval, "missing first approval after practice");
+    const first = body(recovered.body.primaryApproval);
+    assert.deepEqual(first, { schema: "pirate.hns-primary-approval/1", ...ids, ...observed,
+      issuedAt: first.issuedAt, hostFingerprint: registrationAuth.installationCommitment.hostFingerprint, sequence: 1 });
+    assert(Number.isSafeInteger(first.issuedAt));
+    assert.equal(reads, before + 1);
+    await worker.restart({ ...disarmed, primaryKeys: null });
+    assert.deepEqual(await status(), recovered);
+    assert.equal(reads, before + 1);
+    assert.deepEqual(f.state.directReads, []);
+    assert.equal(f.state.sendCount, 1);
+    return;
+  }
   await worker.restart({ registrar: null });
   f.state.hostFingerprint = "2".repeat(64);
   assert.equal((await status()).body.primaryApproval, undefined);
@@ -168,30 +255,7 @@ test("a private registration survives lost signing, controller rechecks and over
   assert.equal(reads, count);
   assert.equal(f.state.sendCount, 1);
 
-  // Private practice changes exactly two fields. The controller account on
-  // the disposable chain submits the same directory call as activation.
-  const learning = f.compiled.LearningResultsV5!;
-  const creation = await f.wallet.deployContract({ abi: learning.abi, bytecode: learning.bytecode,
-    args: [f.directory, e.plan.profile.directoryCodeHash, ids.communityId] });
-  const learningRecords = lower((await f.local.waitForTransactionReceipt({ hash: creation })).contractAddress!);
-  const practice = { learningRecords, learningRecordsRuntimeHash: keccak256((await f.local.getCode({ address: learningRecords }))!) };
-  const pinned = { ...configuration, routes: [{ ...route, practice }] };
-  const current = { ...e.plan.config, configurationRevision: 2, learningRecords };
-  const publish = async (config: typeof current) => {
-    const bytes = new TextEncoder().encode(canonical(config));
-    const pin = await preparePin(bytes, "application/json");
-    f.pins.set(pin.uri, bytes);
-    const data = encodeFunctionData({ abi: directoryV3Abi, functionName: "configureHostedCommunity",
-      args: [ids.communityId, BigInt(config.configurationRevision - 1), { controller, publisher: config.publisher,
-        operatorPayments: config.operatorPayments, learningRecords, sha256Digest: pin.sha256, uri: pin.uri },
-        hashText(config.app.origin)] });
-    await f.rpc("anvil_impersonateAccount", [controller]);
-    const hash = await f.rpc("eth_sendTransaction", [{ from: controller, to: f.directory, data, gas: "0x180000" }]) as Hex;
-    await f.rpc("anvil_stopImpersonatingAccount", [controller]);
-    assert.equal((await f.local.waitForTransactionReceipt({ hash })).status, "success");
-    await f.mine();
-  };
-  await f.rpc("anvil_setBalance", [controller, "0x3635c9adc5dea00000"]);
+  const { practice, pinned, current, publish } = await preparePractice();
   f.state.hostFingerprint = "3".repeat(64);
   const next = await move(3);
   const snapshot = await f.rpc("evm_snapshot");
@@ -249,4 +313,4 @@ test("a private registration survives lost signing, controller rechecks and over
   await publish({ ...current, configurationRevision: 3 });
   await refused(await move(4), "unauthorized");
   assert.equal(reads, afterMove);
-});
+}
