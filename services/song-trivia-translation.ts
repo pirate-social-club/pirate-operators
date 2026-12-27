@@ -51,7 +51,12 @@ function suitable(text: string, english: string, language: string, choice = fals
   if (/\b(?:[Oo]ption|[Cc]hoice|[Aa]nswer)\s+(?:is\s+)?[A-D]\b/u.test(canonical) ||
       /(?:选项|選択肢|[Вв]ариант|答案|正解)\s*[：:是为は]?\s*[(]?(?:[A-DА-Г](?![\p{Script=Latin}\p{Script=Cyrillic}\d])|[1-4](?![\p{L}\d]))/u.test(canonical)) return false;
   if (choice && (/^\(?[A-DА-Г][.):]/u.test(canonical) || /^[①-④]/u.test(text))) return false;
-  if (canonical === english.normalize("NFKC")) return choice && /^(?:\d+|[A-Z][A-Z0-9&]{1,5})$/u.test(text);
+  if (canonical === english.normalize("NFKC")) {
+    if (!choice) return false;
+    if (/^(?:\d+|[A-Z][A-Z0-9&]{1,5})$/u.test(text)) return true;
+    // Shared words such as "Radio" still need to pass blind alignment.
+    if (language !== "es") return false;
+  }
 
   // A quoted Japanese expression can be the subject of a Chinese question.
   // Remove only a verbatim phrase from this exact English field before
@@ -66,8 +71,10 @@ function suitable(text: string, english: string, language: string, choice = fals
   if (language === "es") {
     // Spanish and English share a script. Screen obvious untranslated
     // framing and positional hints here. The blind pass still checks language.
-    if (/(?:^|[^\p{L}])(?:opción|respuesta|alternativa)(?: correcta)?(?: es)?(?: la)?\s*[:(]?\s*(?:[A-D]|[1-4])(?![\p{L}\d])/iu.test(prose) ||
-        /\b(?:what|which|why|how|does|the|according to|because|this|that|there|they)\b/iu.test(prose)) return false;
+    const hints = /(?:^|[^\p{L}])(?:opción|respuesta|alternativa)(?: correcta)?(?: es)?(?: la)?\s*[:(]?\s*([A-D1-4])(?![\p{L}\d])/giu;
+    // Lowercase "a" can be a preposition in "una respuesta a ...".
+    for (const hint of prose.matchAll(hints)) if (hint[1] !== "a") return false;
+    if (!choice && /^¿?\s*(?:what|which|why|how|where|who|when|according to|because)\b/iu.test(prose)) return false;
     return (prose.match(/\p{Script=Latin}/gu)?.length ?? 0) * 2 > letters;
   }
   if (language === "ru") return enough(prose.match(/\p{Script=Cyrillic}/gu)?.length ?? 0);

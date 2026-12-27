@@ -254,3 +254,22 @@ test("Spanish leads the suggestions without opting anyone in or adding a fourth 
     assert.deepEqual(bad.failures, [{ language: "es", reason: "invalid_text" }]);
   }
 });
+
+test("Spanish keeps shared words, song titles and ordinary prepositions through the independent check", async () => {
+  const choices = ["Radio", "Hotel", "What We Left Behind", "Piano"];
+  const master = { ...english, questions: [{ ...english.questions[0], choices,
+    prompt: "What brings back the memory in The Last Train?",
+    explanation: "The broadcast is a response to an earlier goodbye." }] };
+  const result = await prepareTranslation(master, "es", async request => {
+    if (request.stage === "translate") return { items: [{
+      index: 0, prompt: "¿Qué evoca el recuerdo en The Last Train?", choices,
+      explanation: "La emisión es una respuesta a una despedida anterior.",
+    }] };
+    const [q] = JSON.parse(request.messages[1].content).items;
+    const local: string[] = q.translated.choices;
+    return { items: [{ index: 0, issue: "none", answer: "ABCD"[local.indexOf("Radio")],
+      matches: local.map(text => "ABCD"[q.english.choices.indexOf(text)]) }] };
+  });
+  assert.ok(result);
+  assert.equal(result.questions[0].choices[result.questions[0].answer], "Radio");
+});
