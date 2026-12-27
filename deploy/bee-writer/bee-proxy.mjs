@@ -64,17 +64,32 @@ function policy(config) {
   check(batchList(deniedBatches) && batchList(retainedBatches))
   const denied = new Set([...retainedBatches, ...deniedBatches])
   check(Array.isArray(sites) && sites.length > 0 && sites.length <= maxSites)
+  const credentials = []
   for (const site of sites) {
-    check(exactKeys(site, 'allowedOrigins,feedOwner,id,serviceHash,serviceIP'))
+    const playback = exactKeys(site, 'allowedOrigins,feedOwner,id,playbackHash,serviceHash,serviceIP')
+    check(playback || exactKeys(site, 'allowedOrigins,feedOwner,id,serviceHash,serviceIP'))
     check(typeof site.id === 'string' && siteId.test(site.id))
     check(typeof site.serviceIP === 'string' && isIPv4(site.serviceIP))
     check(validHex(site.serviceHash, 64) && !denied.has(site.serviceHash))
     check(validHex(site.feedOwner, 40))
     check(Array.isArray(site.allowedOrigins) && site.allowedOrigins.length > 0 &&
       site.allowedOrigins.every(v => typeof v === 'string' && v.length <= 255 && httpsOrigin.test(v)))
+    const { id, serviceIP, serviceHash, playbackHash, feedOwner } = site
+    const feed = new RegExp('^/feeds/' + feedOwner + '/[0-9a-f]{64}$')
+    credentials.push({
+      role: 'writer', id, feedOwner, serviceIP, feed, digest: Buffer.from(serviceHash, 'hex'),
+      soc: new RegExp('^/soc/' + feedOwner + '/[0-9a-f]{64}[?]sig=[0-9a-f]{130}$'),
+      pool: { active: 0, limit: 16 },
+    })
+    if (playback) {
+      check(validHex(playbackHash, 64) && !denied.has(playbackHash))
+      credentials.push({ role: 'playback', serviceIP, feed, digest: Buffer.from(playbackHash, 'hex'),
+        pool: { active: 0, limit: 16 } })
+    }
   }
-  // A shared source IP is fine. Everything that identifies one site is not shared.
-  for (const key of ['id', 'serviceHash', 'feedOwner']) check(unique(sites.map(site => site[key])))
+  // A shared source IP is fine. A credential identifies exactly one site and role.
+  for (const key of ['id', 'feedOwner']) check(unique(sites.map(site => site[key])))
+  check(unique(credentials.map(entry => entry.digest.toString('hex'))))
   const origins = sites.flatMap(site => site.allowedOrigins)
   check(unique(origins))
   return {
@@ -87,22 +102,16 @@ function policy(config) {
     origins: new Set(origins),
     viewerMbit: config.viewerMbit,
     viewers: { active: 0, limit: viewerPlaces(config.viewerMbit) },
-    sites: sites.map(({ id, serviceIP, serviceHash, feedOwner }) => ({
-      id, feedOwner, serviceIP, digest: Buffer.from(serviceHash, 'hex'),
-      feed: new RegExp('^/feeds/' + feedOwner + '/[0-9a-f]{64}$'),
-      soc: new RegExp('^/soc/' + feedOwner + '/[0-9a-f]{64}[?]sig=[0-9a-f]{130}$'),
-      // One pool per site, so a busy site cannot use up another site's slots.
-      pool: { active: 0, limit: 16 },
-    })),
+    credentials,
   }
 }
 
 // Compare every digest, then require the source address of that same site.
-function siteFor(header, ip, sites) {
+function siteFor(header, ip, credentials) {
   if (!/^Bearer [\x21-\x7e]{32,1024}$/.test(header ?? '')) return null
   const digest = createHash('sha256').update(header.slice(7), 'ascii').digest()
   let match = null
-  for (const site of sites) if (timingSafeEqual(digest, site.digest)) match = site
+  for (const entry of credentials) if (timingSafeEqual(digest, entry.digest)) match = entry
   return match?.serviceIP === ip ? match : null
 }
 
@@ -167,17 +176,18 @@ function routeFor(req, res, pins) {
   if (Object.keys(h).some(k => k.startsWith('swarm-') &&
       !(host === pins.writer && post && k === batchHeader))) return reject(res, 403)
   if (host === pins.gateway) return playback(req, res, pins)
-  const site = siteFor(h.authorization, h['x-real-ip'], pins.sites)
+  const site = siteFor(h.authorization, h['x-real-ip'], pins.credentials)
   if (!site || h.origin !== undefined || h.range !== undefined) return reject(res, 403)
 
-  const route = { role: 'writer', pool: site.pool, headers: {}, limit: maxJson }
+  const route = { role: site.role, pool: site.pool, headers: {}, limit: maxJson }
   if (method === 'GET') {
-    // paidLiveIssuer.getIssuer reads these concurrently, including during reconciliation.
-    if (statusPaths.has(url) || stamp.test(url)) return { ...route, json: true }
     if (bzz.test(url)) return { ...route, limit: maxMedia }
     if (site.feed.test(url)) return { ...route, feed: true }
     if (chunk.test(url)) return route
   }
+  if (site.role !== 'writer') return reject(res, 403)
+  // paidLiveIssuer.getIssuer reads these concurrently, including during reconciliation.
+  if (method === 'GET' && (statusPaths.has(url) || stamp.test(url))) return { ...route, json: true }
   if (post && url === bindingsCheckPath) {
     if (encoding !== undefined || (h['content-length'] ?? '0') !== '0') return reject(res, 400)
     if (batchHeader in h) return reject(res, 403)
@@ -570,7 +580,8 @@ export function startProxy(config, { beePort = 1633, listenPort = 17633 } = {}) 
   })
   server.on('close', () => { store.close().catch(() => {}) })
   server.maxHeadersCount = 0 // Retain every duplicate within the byte cap.
-  server.maxConnections = 700 // The viewers' places, eight sites with 16 uploads each, and some to refuse.
+  // Preserve the existing viewer, upload and refusal capacity.
+  server.maxConnections = 700 + pins.credentials.filter(c => c.role === 'playback').length * 16
   server.setTimeout(25000, socket => socket.destroy())
   server.on('checkContinue', (req, res) => reject(res, 417))
   server.on('checkExpectation', (req, res) => reject(res, 417))

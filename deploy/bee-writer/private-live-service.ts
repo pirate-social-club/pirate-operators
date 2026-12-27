@@ -2,7 +2,7 @@
 // exact projection. No caller chooses the destination, method or headers.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { readdir } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import { get } from "node:http";
 import { isIPv4 } from "node:net";
 import { basename, join } from "node:path";
@@ -21,8 +21,9 @@ export interface PrivateLiveServiceConfig {
     feedOwner: string; nodeUrl: string; gatewayUrl: string; paidOwner: string; hostWallet: string;
   };
   serviceIP: string;
-  serviceHash: string;
-  tokenFile: string;
+  playbackHash: string;
+  playbackTokenFile: string;
+  writerInputs: string;
 }
 
 function playback(host: string, ip: string, token: string) {
@@ -61,15 +62,19 @@ async function run() {
   const raw = await readPrivateText(process.argv[2]!, 16_384);
   assert(hash(raw) === process.argv[3]);
   const config = object(JSON.parse(raw));
-  exact(config, ["directory", "uid", "identity", "serviceIP", "serviceHash", "tokenFile"]);
-  const { directory, uid, serviceIP, serviceHash, tokenFile } = config;
+  exact(config, ["directory", "uid", "identity", "serviceIP", "playbackHash", "playbackTokenFile", "writerInputs"]);
+  const { directory, uid, serviceIP, playbackHash, playbackTokenFile, writerInputs } = config;
   assert(typeof directory === "string" && directory === process.env.RUNTIME_DIRECTORY &&
     basename(directory) === "private-live" && uid === process.geteuid!());
   await privateDirectory(directory);
   assert((await readdir(directory)).length === 0);
-  assert(typeof serviceIP === "string" && isIPv4(serviceIP) && typeof tokenFile === "string");
-  const token = (await readPrivateText(tokenFile, 1026)).replace(/\r?\n$/, "");
-  assert(/^[\x21-\x7e]{32,1024}$/.test(token) && hash(token) === serviceHash, "private_live_auth_invalid");
+  // Fail before reading any credential if the unit did not mask the site's inputs.
+  assert(typeof writerInputs === "string");
+  const masked = await lstat(writerInputs);
+  assert(masked.isDirectory() && (masked.mode & 0o777) === 0);
+  assert(typeof serviceIP === "string" && isIPv4(serviceIP) && typeof playbackTokenFile === "string");
+  const token = (await readPrivateText(playbackTokenFile, 1026)).replace(/\r?\n$/, "");
+  assert(/^[\x21-\x7e]{32,1024}$/.test(token) && hash(token) === playbackHash, "private_live_auth_invalid");
   const identity = object(config.identity);
   assert(!Object.hasOwn(identity, "bootId") && typeof identity.nodeUrl === "string");
   const reader = JSON.stringify({ ...identity, bootId: randomBytes(32).toString("hex") });

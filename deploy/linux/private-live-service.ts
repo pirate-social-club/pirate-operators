@@ -22,8 +22,9 @@ interface VerifiedInstallation {
   originalDigest: string;
   activePlan: Web2InstallPlan;
   identities: HostIdentities;
-  /** The writer-site record accepted by the one-server installer. */
-  admission: { site: string; origin: string; serviceIP: string; serviceHash: string; feedOwner: string };
+  /** Present site admission, including the separate playback right. */
+  admission: { site: string; origin: string; serviceIP: string; serviceHash: string; feedOwner: string; playbackHash: string };
+  playbackTokenFile: string;
 }
 
 export function preparePrivateLiveService(input: VerifiedInstallation) {
@@ -53,7 +54,15 @@ export function preparePrivateLiveService(input: VerifiedInstallation) {
   requireLiveGraph(policy, graph);
   assert(selectsPaidLive(live) && live.nodeAuthTokenFile);
   const writer = writerIngressFrom(ingress.writer, ingress);
-  const { serviceIP, serviceHash } = admission;
+  const { serviceIP, serviceHash, playbackHash } = admission;
+  const { playbackTokenFile } = input;
+  const writerInputs = dirname(live.nodeAuthTokenFile);
+  assert(typeof playbackHash === "string" && /^(?!0{64}$)[a-f0-9]{64}$/.test(playbackHash) && playbackHash !== serviceHash);
+  for (const path of [live.nodeAuthTokenFile, live.feedKeyFile, playbackTokenFile])
+    assert(typeof path === "string" && /^\/[a-zA-Z0-9_./-]+$/.test(path) && resolve(path) === path);
+  assert(writerInputs !== "/" && dirname(live.feedKeyFile) === writerInputs &&
+    playbackTokenFile !== writerInputs && !playbackTokenFile.startsWith(writerInputs + "/") &&
+    !graph.secretBindings.some(b => b.path === playbackTokenFile));
   assert(live.swarmNodeUrl === "https://" + writer.writerHost && live.swarmGatewayUrl === "https://" + writer.gatewayHost &&
     serviceIP === writer.siteIpv4 && /^[a-f0-9]{64}$/.test(serviceHash) && serviceHash === identities.swarmTokenSha256 &&
     /^0x(?!0{40}$)[a-f0-9]{40}$/.test(admission.feedOwner) && admission.feedOwner === identities.addresses["live-feed"]);
@@ -67,10 +76,11 @@ export function preparePrivateLiveService(input: VerifiedInstallation) {
   assert(applications.length === 1 && /^(0|[1-9][0-9]*):[0-9]+$/.test(applications[0]!.user));
   const uid = Number(applications[0]!.user.split(":")[0]);
   const directory = join(runtime, "private-live");
+  assert(playbackTokenFile !== directory && !playbackTokenFile.startsWith(directory + "/"));
   assert(dirname(graph.socket) === runtime && graph.socket === policy.graph.socket && resolve(runtime) === runtime &&
     Buffer.byteLength(join(directory, "community-live-writer.sock")) <= 107);
   const config = JSON.stringify({
-    directory, uid, identity, serviceIP, serviceHash, tokenFile: live.nodeAuthTokenFile,
+    directory, uid, identity, serviceIP, playbackHash, playbackTokenFile, writerInputs,
   } satisfies PrivateLiveServiceConfig);
   const digest = hash(config);
   // Only this private rendering loses the ordinary writer credential. The
@@ -102,6 +112,14 @@ export function preparePrivateLiveService(input: VerifiedInstallation) {
       "RuntimeDirectoryMode=0700",
       "RuntimeDirectoryPreserve=no",
       "UMask=0077",
+      // The socket belongs to the application UID. Hide its inputs and
+      // other processes' filesystem views from the peer using that UID.
+      "InaccessiblePaths=" + writerInputs,
+      "InaccessiblePaths=-/var/lib/pirate-web2-keys -/var/lib/pirate-web2-setup -/run/docker.sock",
+      "PrivatePIDs=yes",
+      "ProtectSystem=strict",
+      "RestrictNamespaces=yes",
+      "CapabilityBoundingSet=",
       "NoNewPrivileges=yes",
       "RestrictAddressFamilies=AF_UNIX AF_INET",
       "IPAddressDeny=any",
@@ -110,8 +128,8 @@ export function preparePrivateLiveService(input: VerifiedInstallation) {
       "ExecStart=" + [node, program, configPath, digest].join(" "),
       "StandardOutput=null",
       "StandardError=journal",
-      "Restart=on-failure",
-      "RestartSec=5",
+      // Only the launcher can replace both processes with a fresh shared boot.
+      "Restart=no",
       "",
     ].join("\n");
   }
