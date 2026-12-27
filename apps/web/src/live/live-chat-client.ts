@@ -131,6 +131,9 @@ export function hostChat(auth: ChatAuth) {
       if (generation === current && view?.state !== "ended") timer = setTimeout(poll, 2000);
     }
     void poll();
+    return () => {
+      if (generation === current) dispose();
+    };
   }
   return { chat, onGoLive, dispose };
 }
