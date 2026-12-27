@@ -2779,7 +2779,7 @@ test("registrar Handshake readback requires fresh independent delegation and the
     ]) assert.throws(() => createRegistrarHnsReader({ ...options, secondary }), /^Error: hns_reader_config_invalid$/);
     assert.throws(() => createRegistrarHnsReader({ ...options, maxHeaderAgeSeconds: 0 }), /hns_reader_config_invalid/);
 
-    const handler = createHostedEnrollmentService({ ...f.runtime, readInstallation });
+    let handler = createHostedEnrollmentService({ ...f.runtime, readInstallation });
     const redeem = () => f.post("/redeem", registrationAuth, handler);
     const calls = () => a.state.calls + b.state.calls;
     const siteCalls = requests.length;
@@ -2845,13 +2845,70 @@ test("registrar Handshake readback requires fresh independent delegation and the
     assert.equal(requests.length, siteCalls);
     assert.deepEqual(faults, []);
 
+    await t.test("workerd checks a fresh authenticated answer before the existing approval gate", async t => {
+      const { verifierFixture } = await import("./fixtures/hns-verifier.ts");
+      const { state, read, installationTransport } = await verifierFixture(t, dir, options);
+      b.state.mode = "ok";
+      const direct: typeof fetch = (url, init) => {
+        assert.equal(String(url).split("&nonce=")[0],
+          e.plan.config.app.origin + "/.well-known/pirate-community.json?enrollmentId=" + e.id +
+          "&communityId=" + e.plan.profile.communityId + "&installationId=" + e.plan.profile.installationId);
+        assert.deepEqual(init, { method: "GET", cache: "no-store", redirect: "manual",
+          headers: { accept: "application/json" }, signal: init?.signal });
+        return site(url, init);
+      };
+      const web2 = installationTransport({ kind: "web2" }, direct);
+      assert.equal(web2, direct);
+      await verify(web2);
+      assert.equal(state.requests, 0);
+
+      const throughWorker = createHostedEnrollmentService({ ...f.runtime, readInstallation: read });
+      const retry = () => f.post("/redeem", registrationAuth, throughWorker);
+      const count = calls();
+      state.mode = "away";
+      assert.deepEqual(await retry(), { status: 503, body: { error: "installation_https_unavailable" } });
+      assert.equal(state.requests, 1);
+      state.mode = "alter request";
+      await refused(read);
+      assert.equal(state.status, 403);
+      assert.equal(calls(), count);
+      assert.deepEqual(await allOperations(f.db, e.id), []);
+      assert.deepEqual(await loadEnrollment(f.db, e.id), savedPlan);
+
+      state.mode = "save";
+      await verify(read);
+      const same = requests.at(-1)!;
+      state.mode = "repeat";
+      assert.equal((await read(same)).status, 503);
+      await refused(read);
+      state.mode = "ok";
+      const n = state.requests;
+      assert.equal((await read(same.replace(hostname, "other.example"))).status, 503);
+      assert.equal(state.requests, n);
+      for (state.mode of ["alter answer", "foreign", "late"]) {
+        await refused(read);
+        assert.equal(state.status, 200);
+      }
+      state.mode = "ok";
+      replay = true;
+      try { await assert.rejects(verify(read), /installation_proof_invalid/); }
+      finally { replay = false; }
+      await assert.rejects(verify(read, { ...registrationAuth.installationCommitment, generation: 2 }),
+        /installation_plan_commitment_mismatch/);
+      assert.equal(f.state.registrarSignatures, 0);
+      assert.equal(f.state.sendCount, 0);
+      assert.equal(state.unexpected, 0);
+      handler = throughWorker;
+    });
+
+    const beforeRetry = requests.length;
     b.state.mode = "catch-up";
     a.state.tipCalls = b.state.tipCalls = 0;
     assert.equal((await redeem()).status, 200);
     assert.equal(b.state.tipCalls, 4);
     assert.equal(a.state.tipCalls, 6);
     assert.deepEqual(faults, []);
-    assert.equal(requests.length, siteCalls + 1);
+    assert.equal(requests.length, beforeRetry + 1);
     assert.equal(f.state.registrarSignatures, 1);
     assert.equal(f.state.sendCount, 1);
     await f.mine();
