@@ -1388,9 +1388,13 @@ test("Live chat connects host, guest and member across two broadcasts", async ({
       const { width, height, inset } = screen === host
         ? { width: 568, height: 320, inset: 180 } : { width: 390, height: 844, inset: 310 };
       await screen.setViewportSize({ width, height });
-      await field(screen).fill(text);
+      // Wait for the overlay input. The desktop panel can still be mounted
+      // until the media query change reaches the page.
+      const phoneField = screen.locator('div[data-live-chat] input[name="live-chat"]');
+      await phoneField.fill(text);
+      await expect(button(screen, "Send")).toBeVisible();
       await cover(screen, inset);
-      const controls = [field(screen), button(screen, "Send")];
+      const controls = [phoneField, button(screen, "Send")];
       if (screen === host) controls.push(button(host, "End live"), button(host, "Hide chat"));
       for (const control of controls) {
         await control.click({ trial: true });
@@ -1406,7 +1410,8 @@ test("Live chat connects host, guest and member across two broadcasts", async ({
       }
       await cover(screen, 0);
       await screen.setViewportSize(size);
-      await expect(field(screen)).toHaveValue(text);
+      await expect(screen.locator('section[data-live-chat] input[name="live-chat"]')).toHaveValue(text);
+      console.log("live-chat keyboard checked", { width, height, inset });
     };
 
     // Fail one opening read, then simulate a session established in another
