@@ -241,6 +241,48 @@ def witness(root, primary, live, mode):
                         for pattern in ("*/page/car/site.car", "*/admission.json")
                         for file in selection.parent.glob(pattern)}
 
+            if mode in ("member-visible", "member-empty"):
+                # An explicit key is valid in both cases. Only the observation changes.
+                visible = mode == "member-visible"
+                path.write_text(json.dumps(keyed))
+                run("fixture_after_archive", ["validate-member", "ens"], interrupt="archive", observed_key=visible)
+                pending = journal.read_bytes()
+                assert "ens" not in json.loads(pending)
+                snapshot = artifacts()
+                assert sorted(file.name for file in snapshot) == ["admission.json", "site.car"]
+                stopped = run("host_setup_ens_member_changed", ["ens"], observed_key=not visible)
+                assert "restore" in stopped.report["next"].lower()
+                assert journal.read_bytes() == pending and artifacts() == snapshot
+                assert not (state / "provision").exists()
+
+                admission = next(file for file in snapshot if file.name == "admission.json")
+                admission.rename(root / "held")
+                run("host_setup_ens_admission_changed", ["ens"], observed_key=visible)
+                assert not admission.exists() and journal.read_bytes() == pending
+                (root / "held").rename(admission)
+                assert setup.sha256(admission) == snapshot[admission][2]
+                snapshot = artifacts()
+
+                paused = run("awaiting_services", ["ens"], observed_key=visible)
+                assert paused.done["ens"]["content"] == ("ipns" if visible else "none")
+                assert paused.done["ens"]["admissionFile"] == str(admission)
+                assert run("awaiting_services", ["ens"], observed_key=visible).done == paused.done
+                assert artifacts() == snapshot and not (state / "provision").exists()
+                path.write_text(json.dumps({**choices, "ensKey": member["ensKey"]}))
+                first = run("awaiting_recognition_check", ["ens", "compose"], observed_key=visible)
+                assert first.done["ens"] == paused.done["ens"]
+                policy = json.loads((first.host / "provision.json").read_bytes())["bindingPolicyBody"]
+                assert policy["ensMirrorAdmissionSha256"] == setup.sha256(admission)
+                first.save("recognition", {"checkedSha256": first.saved["files"]["provision.json"]})
+                prepared = run("awaiting_review", ["ens", "compose", "check", "preflight", "setup-1"], observed_key=visible)
+                assert prepared.done["attempts"] == 1
+                path.write_text(json.dumps(choices))
+                run("inputs_changed_after_prepare", [])
+                path.write_text(json.dumps({**choices, "ensKey": member["ensKey"]}))
+                assert run("awaiting_review", ["compose"]).done == prepared.done
+                assert artifacts() == snapshot
+                return
+
             if mode == "member-key":
                 stopped = run("ens_key_not_named", ["validate-member", "ens"], observed_key=True)
                 assert stopped.report["ipns"] == member["ensKey"]["ipns"] and not artifacts()

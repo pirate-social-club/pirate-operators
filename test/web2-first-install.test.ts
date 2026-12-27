@@ -96,6 +96,7 @@ async function prepare(path: string) {
 
 for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["primary", "base"], ["closed", "live"],
   ["member", "live"], ["member-pause", "live"], ["member-key", "live"],
+  ["member-visible", "live"], ["member-empty", "live"],
   ["validFrom", "live"], ["expiresAt", "live"], ["metadata", "live"],
   ["closure", "live"], ["freshness", "live"],
   ["services", "live"], ["funding", "live"], ["publisher", "live"], ["plan", "live"],
