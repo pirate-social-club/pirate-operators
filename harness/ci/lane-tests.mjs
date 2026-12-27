@@ -96,6 +96,24 @@ function whole(name, value, most) {
   return Number(value);
 }
 
+// Estimate in request order. The previous failures that may move to the
+// front are restored only after selection. A solo round waits for both workers.
+function rootSeconds(entries, seconds, repeat) {
+  let first = 0, second = 0;
+  for (const { file } of entries) {
+    const duration = seconds[file] ?? SOLO_FILES.get(file) ?? 20;
+    if (SOLO_FILES.has(file)) {
+      first = second = Math.max(first, second) + duration * repeat;
+    } else {
+      for (let round = 0; round < repeat; round++) {
+        if (first <= second) first += duration;
+        else second += duration;
+      }
+    }
+  }
+  return Math.max(first, second);
+}
+
 function select() {
   const { LANE = "", TESTS = "", REPEAT = "1", MACHINE = "1/1" } = process.env;
   if (!/^[a-z0-9][a-z0-9-]{0,59}$/.test(LANE))
@@ -110,18 +128,22 @@ function select() {
   const root = entries.filter(({ kind }) => kind === "root");
   if (machines > Math.max(1, root.length)) throw new Error(`${root.length} root files need no ${machines} machines`);
   const loads = Array.from({ length: machines }, () => 0);
-  const mine = new Set();
+  const assigned = new Map();
   for (const entry of [...root].sort((a, b) => cost(b) - cost(a))) {
     const least = loads.indexOf(Math.min(...loads));
     loads[least] += cost(entry);
-    if (least === machine - 1) mine.add(entry);
+    assigned.set(entry, least);
   }
-  // Two run at a time. A filter makes the time of a file unknown.
-  const predicted = Math.round(Math.max(...loads) / 2);
-  if (predicted > LIMIT_SECONDS && !root.some(({ only }) => only))
-    throw new Error(`About ${Math.round(predicted / 60)} minutes of tests on one machine. Name fewer or ask for more machines`);
+  // Keep machine assignments stable. Budget for the slowest machine, but
+  // show each one its own estimate. A filter makes the file duration unknown.
+  const estimates = loads.map((_, index) =>
+    rootSeconds(root.filter((entry) => assigned.get(entry) === index), seconds, repeat));
+  const longest = Math.max(...estimates);
+  if (longest > LIMIT_SECONDS && !root.some(({ only }) => only))
+    throw new Error(`About ${Math.round(longest / 60)} minutes of tests on one machine. Name fewer or ask for more machines`);
 
-  const chosen = entries.filter((entry) => entry.kind !== "root" ? machine === 1 : mine.has(entry));
+  const predicted = Math.round(estimates[machine - 1]);
+  const chosen = entries.filter((entry) => entry.kind !== "root" ? machine === 1 : assigned.get(entry) === machine - 1);
   mkdirSync(FAILED, { recursive: true });
   writeFileSync(PLAN, JSON.stringify({ lane: LANE, repeat, entries: chosen }, null, 2) + "\n");
   console.log(`Lane ${LANE}, machine ${machine} of ${machines}, ${repeat} time(s), about ${predicted} s of root tests`);
