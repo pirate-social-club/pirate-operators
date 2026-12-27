@@ -12,7 +12,7 @@ import { registrationIngress, signer } from "./fixtures/origin-signer.ts";
 
 // Restart the stock handler on the same disposable D1 and chain. No second
 // delivery of the original, even when the fixture knows it never left.
-for (const outcome of ["before transport", "late receipt", "replaced inclusion", "second hold"] as const)
+for (const outcome of ["before transport", "late receipt", "replaced inclusion", "second hold", "safe revert"] as const)
   test("one registration attempt shared by two communities: " + outcome, async t => {
     const f = await hostedFixture({ serviceOrigin: "https://pirate-bootstrap-fixture.fixture.workers.dev",
       maxBroadcastAttempts: 1, controllerInitialWei: "0", publisherInitialWei: "0" }, { chainId: 6343 });
@@ -139,27 +139,56 @@ for (const outcome of ["before transport", "late receipt", "replaced inclusion",
     const recovery = await runOrigin(await journal(), a, io, "plan");
     assert.equal(recovery.phase, "observe-only");
     assert.equal(recovery.originalHash, hash);
-    async function diagnose(observation: "unconfirmed" | "safe" | "unavailable", receiptRecorded: boolean, witnessed = false) {
-      const files = await readdir(dir);
-      let reads = 0;
-      const report = await runOrigin(dir, selected, { ...io, query(sql, params) {
-        assert.equal(++reads, 1);
-        return io.query(sql, params);
-      } }, "diagnose", review);
+    const fresh = state.clock;
+    async function diagnose(observation: "unconfirmed" | "safe" | "unavailable" | "reverted" | "awaiting-reconciliation",
+      receiptRecorded: boolean, witnessed = false, projection?: "mixed" | "truncated") {
+      const files = await readdir(dir), before = await original();
+      const sender = () => [state.sendCount, state.registrarSignatures, boundary, ...changes];
+      const counts = sender();
+      let reads = 0, inspections = 0;
+      const report = await runOrigin(dir, selected, { ...io,
+        // Also replay the provisional view with its original, fresh clock.
+        now: witnessed && receiptRecorded && observation === "unconfirmed" ? () => fresh : io.now,
+        async inspect() { assert.equal(++inspections, 1); return io.inspect(); },
+        async change() { assert.fail("diagnostic changed service"); },
+        async query(sql, params) {
+          assert.equal(++reads, 1);
+          const rows = await io.query(sql, params);
+          // Vary only the readback. A different use of the same budget adds
+          // one wei. A full projection includes a 65th overflow row.
+          if (projection) {
+            const row = rows[0] as { reserved: string; holds: string };
+            const extra = projection === "mixed" ? 1n : 63n;
+            row.reserved = String(BigInt(row.reserved) + extra);
+            if (projection === "truncated") row.holds = JSON.stringify([
+              ...JSON.parse(row.holds), ...Array(63).fill({ amount: "1", unmatched: 1 }),
+            ]);
+          }
+          return rows;
+        },
+      }, "diagnose", review);
       assert.deepEqual(await readdir(dir), files);
-      assert.equal(reads, 1);
-      const safe = observation === "safe", count = safe ? 0 : accepted ? 1 : 2;
+      assert.deepEqual([reads, inspections], [1, 1]);
+      assert.deepEqual(sender(), counts);
+      assert.deepEqual(await original(), before);
+      assert.equal(report.binding.enrollmentId, other ? q.e.id : p.e.id);
+      assert.deepEqual(report.pending, other ? null : { nonce: start, requestHash: saved.request_hash });
+      const safe = observation === "safe", settled = safe || before.state === "reverted";
+      const count = settled ? 0 : accepted ? 1 : 2;
+      const extra = projection === "truncated" ? 62 : 0;
+      const handoff = safe ? [] : other ? ["other-pending", "unmatched-hold"] : accepted ? ["original"] : ["original", "unmatched-hold"];
+      if (projection) handoff.push("incomplete-coverage");
       assert.equal(report.phase, safe ? "confirmed" : "unresolved");
       assert.equal(report.originalHash, other ? null : hash);
       assert.equal(report.registration?.transactionHash, safe ? hash : undefined);
-      assert.deepEqual("diagnostic" in report && report.diagnostic, {
-        state: safe ? "consumed" : other ? "prepared" : "dispatched",
+      assert.deepEqual(report.diagnostic, {
+        state: safe ? "consumed" : other ? "prepared" : settled ? "reverted" : "dispatched",
         remainingAttempts: other ? 1 : 0, authorizationExpiresAt: (other ? q : p).e.expiresAt,
         observation, receiptRecorded, priorEvidence: witnessed ? "inclusion.json" : null, otherPending: other ? 1 : 0,
-        holds: { count, reservedWei: String(bound * BigInt(count)), selected: !safe,
-          unmatched: accepted ? 0 : 1, unmatchedWei: accepted ? "0" : String(bound),
-          coverage: "global-registration-only" },
-        handoff: safe ? [] : other ? ["other-pending", "unmatched-hold"] : accepted ? ["original"] : ["original", "unmatched-hold"],
+        holds: { count: count + extra, reservedWei: String(bound * BigInt(count) + BigInt(extra)), selected: !settled,
+          unmatched: accepted ? 0 : 1 + extra, unmatchedWei: accepted ? "0" : String(bound + BigInt(extra)),
+          coverage: projection ? "incomplete" : "global-registration-only" },
+        handoff,
       });
       const output = JSON.stringify(report);
       for (const privateValue of [saved.raw!, ...(other ? [hash, p.e.id, first.config.app.origin, first.profile.communityId]
@@ -167,6 +196,10 @@ for (const outcome of ["before transport", "late receipt", "replaced inclusion",
     }
     await assert.rejects(runOrigin(dir, selected, io, "diagnose", publicId()), /origin_review_required/);
     await diagnose("unconfirmed", false);
+    if (outcome === "before transport") {
+      await diagnose("unconfirmed", false, false, "mixed");
+      await diagnose("unconfirmed", false, false, "truncated");
+    }
     if (accepted) {
       state.failRpc = true;
       try { await diagnose("unavailable", false); }
@@ -179,11 +212,35 @@ for (const outcome of ["before transport", "late receipt", "replaced inclusion",
     await assert.rejects(requireActive(db, p.e, expires), /enrollment_inactive/);
     // The operator has removed the key. Advance past approval expiry before
     // mining the pending original, without submitting it again.
-    await f.rpc("evm_increaseTime", [policy.challengeSeconds + 60]);
+    // Let the simulated registrar permission expire for a canonical revert.
+    const revert = outcome === "safe revert";
+    await f.rpc("evm_increaseTime", [revert ? 31 * 86400 : policy.challengeSeconds + 60]);
     await f.rpc("anvil_mine", ["0x1"]);
-    await f.mine(accepted ? [hash] : []);
+    await f.mine(accepted && !revert ? [hash] : []);
     assert(state.clock > expires);
     await assert.rejects(requireActive(db, p.e, state.clock), /enrollment_inactive/);
+    if (revert) {
+      state.heldSafe = undefined;
+      await assert.rejects(run("observe"), /registration_reverted/);
+      await diagnose("reverted", false);
+      await budget(1);
+      assert.equal((await status()).state, "reverted");
+      assert.equal((await original()).state, "reverted");
+      await diagnose("reverted", true);
+      await assert.rejects(run("observe"), /registration_reverted/);
+      await budget(0, true);
+      assert.equal(await nonce("latest"), start + 1);
+      assert.deepEqual(await allOperations(db, q.e.id), []);
+      assert.deepEqual(changes, [true, false]);
+      assert.deepEqual([state.registrarSignatures, state.sendCount, boundary], [1, 1, 1]);
+      return;
+    }
+    if (outcome === "late receipt") {
+      const held = state.heldSafe;
+      state.heldSafe = undefined;
+      await diagnose("awaiting-reconciliation", false);
+      state.heldSafe = held;
+    }
     if (accepted) {
       const included = await status();
       assert.equal(included.state, "consumed");
@@ -192,6 +249,8 @@ for (const outcome of ["before transport", "late receipt", "replaced inclusion",
       assert.equal((await run("observe")).phase, "dispatched");
       await budget(1);
       await diagnose("unconfirmed", true, true);
+      // The pinned safe head predates the wait past authorization expiry.
+      if (outcome === "replaced inclusion") await diagnose("unavailable", true, true);
       await assert.rejects(next(), /other_registration_pending/);
       if (outcome === "replaced inclusion") {
         // Replace the provisional block with an empty chain at the same heights.
@@ -201,6 +260,22 @@ for (const outcome of ["before transport", "late receipt", "replaced inclusion",
       }
     }
     state.heldSafe = undefined;
+    if (outcome === "late receipt") {
+      state.changeBlockHash = true;
+      try { await assert.rejects(run("diagnose"), /directory_receipt_authentication_failed/); }
+      finally { state.changeBlockHash = false; }
+      await diagnose("awaiting-reconciliation", true, true);
+      const changed = (fields: Record<string, string>) => runOrigin(dir, selected, { ...io,
+        async query(sql, params) {
+          return (await io.query(sql, params)).map(row => ({ ...row as object, ...fields }));
+        },
+      }, "diagnose", review);
+      await assert.rejects(changed({ community_id: second.profile.communityId }), /enrollment_changed/);
+      await assert.rejects(changed({ payload: "{}" }), /registration_changed/);
+      await assert.rejects(changed({ receipt: "{}" }), /registration_receipt_changed/);
+      assert.equal((await run("observe")).phase, "dispatched");
+      await budget(1);
+    }
     const result = await status();
     await diagnose(outcome === "late receipt" ? "safe" : "unconfirmed", outcome === "late receipt", accepted);
     const final = await run("observe");
