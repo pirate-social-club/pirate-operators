@@ -346,7 +346,7 @@ async function installedSite(t: TestContext) {
 
   const askFacts = async (live?: object, writerBeside = false, ingress = {}, origin = "https://community.example", generation = 1,
     files?: Record<string, string>) => {
-    const root = generation === 1 ? "/srv/old" : "/srv/new";
+    const root = files ? join(base, "release-" + generation) : generation === 1 ? "/srv/old" : "/srv/new";
     const current = files ? join(base, "generation-" + generation, "service.json") : service;
     if (files) await mkdir(join(dirname(current), "service-secrets"), { recursive: true, mode: 0o700 });
     await writeFile(current, JSON.stringify({ trust, release: signed(files ? { root, files } : { root }), runtimeProfileFile: profile }), { mode: 0o600 });
@@ -671,6 +671,8 @@ test("primary Handshake paid Live verifies its local writer before outage and on
   assert.equal(prior.writer, "here");
   const next = await askFacts(live, false, ingress, origin, 2, files);
   assert.equal(next.writer, "here");
+  const third = await askFacts(live, false, ingress, origin, 3, files);
+  assert.equal(third.writer, "here");
   const changed = await askFacts({ ...paid, privateWriter: { ...privateWriter, playbackHash: "6".repeat(64) } }, false, ingress, origin, 2);
   await assert.rejects(askFacts(paid, false, ingress, origin), /hns_primary_live_refused/);
   await assert.rejects(askFacts(live, false, { ...ingress, writer: {} }, origin), /hns_primary_selection_invalid/);
@@ -678,7 +680,7 @@ test("primary Handshake paid Live verifies its local writer before outage and on
   const site = { id: "site-hns-test", serviceIP, serviceHash: privateWriter.serviceHash, playbackHash: privateWriter.playbackHash,
     feedOwner: privateWriter.feedOwner.slice(2), allowedOrigins: [origin] };
   const { stdout } = await run(python, ["-I", "-B", join(import.meta.dirname, "fixtures/private-live-upgrade.py"),
-    base, JSON.stringify([prior, next, changed, site]), process.execPath]);
+    base, JSON.stringify([prior, next, third, changed, site]), process.execPath]);
   assert.equal(stdout.trim(), "writer checked before stop, upgrade, restart, rollback and identity change");
 });
 

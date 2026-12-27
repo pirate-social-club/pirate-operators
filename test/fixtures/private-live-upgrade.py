@@ -1,4 +1,4 @@
-"""Run the real switch with both generations of the signed fixture and disposable installed writer files."""
+"""Run the real switch with successive generations of the signed fixture and disposable installed writer files."""
 import json
 import os
 import subprocess
@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 model = runpy.run_path(str(Path(__file__).with_name("web2-upgrade-host-model.py")))
 base, host, command = (model[k] for k in ("base", "host", "command"))
-prior, successor, changed, site = json.loads(sys.argv[2])
+prior, successor, third, changed, site = json.loads(sys.argv[2])
 root = Path(sys.argv[1])
 host.SYSTEM, host.WRITER_LIB, host.WRITER_ETC, host.WRITER_STATE = (root / p for p in ("system", "lib", "etc", "state"))
 for folder in (host.SYSTEM, host.WRITER_LIB, host.WRITER_ETC, host.WRITER_STATE):
@@ -55,6 +55,23 @@ private(stage / "receipt.json", {"files": {config.name: host.writer_digest(confi
 private(token, "fixture-" * 5 + "\n")
 
 
+# Only the first pair of files belongs to the retained playback service.
+# Later upgrades have two other intact releases, neither of which can replace it.
+control = reader.parent / "private-live.sock"
+private(control, "")
+node = Path("toolchain/node")
+program = Path("source/deploy/bee-writer/private-live-service.ts")
+first = Path(prior["priorRoot"])
+for release in (prior, successor, third):
+    folder = Path(release["priorRoot"])
+    (folder / node).parent.mkdir(parents=True)
+    (folder / node).write_bytes(b"model runtime")
+    (folder / node).chmod(0o555)
+    (folder / program).parent.mkdir(parents=True)
+    (folder / program).write_bytes((model["LINUX"].parent / "bee-writer" / program.name).read_bytes())
+    (folder / program).chmod(0o444)
+
+
 def publish(facts):
     live = policy["live"]
     current = dict(hostInstallationId=facts["installationId"], generation=facts["generation"],
@@ -86,6 +103,8 @@ class Installed(model["Server"]):
                                              FIXTURE_LIFETIME=self.lifetime, FIXTURE_ROOT=str(root),
                                              FIXTURE_FAULT=json.dumps(self.fault)))
             assert "fixture-" not in result.stdout + result.stderr
+            if self.fault[0] in ("missing", "no listener"):
+                assert "probe HEAD\nprobe GET\nprobe HEAD" in result.stderr, result.stderr
             return json.loads(result.stdout)
         if action == "facts":
             return self.answers[self.boot - 1]
@@ -94,10 +113,11 @@ class Installed(model["Server"]):
 
 def server(rollback=False, current=prior):
     s = Installed(phases=model["ROTATED"], fail_at="starting" if rollback else None, always=True)
-    s.answers, s.facts = [current, successor], None
+    incoming = successor if current is prior else third
+    s.answers, s.facts = [current, incoming], None
     s.lifetime = publish(current)
     s.done["facts"] = s.facts = s.installed_facts(current["service"])
-    s.done.update(place={"root": successor["priorRoot"]}, release={"root": successor["priorRoot"], "writerFiles": expected})
+    s.done.update(place={"root": incoming["priorRoot"]}, release={"root": incoming["priorRoot"], "writerFiles": expected})
     return s
 
 
@@ -122,11 +142,12 @@ for reason in ("web2_live_paid_capture_active", "web2_live_paid_replay_unsettled
     busy.live = reason
     refuses(busy, reason)
 for rollback in (False, True):
-    s = server(rollback)
     code, boot = (4, 1) if rollback else (0, 2)
-    assert command(s) == code and s.boot == boot and s.site_answers(), s.said
-    s.restart()
-    assert command(s, "--continue") == code and s.running == model["WHOLE"][boot - 1], s.said
+    for current in (prior, successor):
+        s = server(rollback, current)
+        assert command(s) == code and s.boot == boot and s.site_answers(), s.said
+        s.restart()
+        assert command(s, "--continue") == code and s.running == model["WHOLE"][boot - 1], s.said
     s = server(rollback)
     s.answers[boot - 1] = dict(s.answers[boot - 1], primaryPlacement=changed["primaryPlacement"])
     assert command(s) == 5 and "installed_site_changed" in s.said and model["WEB"] not in s.running, s.said
@@ -172,7 +193,7 @@ for current in (prior, successor):
 
 def prepare(owner, ask, units):
     s = owner.h
-    s.done["release"].update(root=str(root / "candidate"), planDirectory=s.facts["bindingDirectory"])
+    s.done["release"].update(planDirectory=s.facts["bindingDirectory"])
     copy = model["prepare"].Copy(s, root)
     copy.service_file = lambda: s.facts["service"]
     copy.look()
@@ -185,18 +206,28 @@ faults = [(error, policy["live"][field]) for field in ("nodeAuthTokenFile", "fee
 canonical = [*(lib / name for name in host.WRITER_FILES), host.SYSTEM / host.WRITER_UNIT, lib / "node"]
 faults += [("EACCES", str(path)) for path in [*canonical, etc / "public.json", etc / "sites.json"]]
 faults += [("relocated", str(path)) for path in canonical]
+faults += [("missing", str(path)) for path in (control, first / node, first / program)]
+faults.append(("no listener", str(control)))
 for current in (prior, successor):
     for checkpoint in ("prepare", "switch"):
         for fault in faults:
             s = server(current=current)
-            with patch.object(model["Owner"], "all", prepare):
-                if checkpoint == "prepare":
-                    s.fault = fault
-                code = command(s, "--check")
             if checkpoint == "switch":
-                assert code == 0 and not s.trace, s.said
-                s.fault = fault
-                code = command(s)
+                with patch.object(model["Owner"], "all", prepare):
+                    assert command(s, "--check") == 0 and not s.trace, s.said
+            s.fault = fault
+            path = Path(fault[1])
+            if fault[0] == "missing":
+                path.rename(path.with_suffix(".away"))
+            try:
+                if checkpoint == "prepare":
+                    with patch.object(model["Owner"], "all", prepare):
+                        code = command(s, "--check")
+                else:
+                    code = command(s)
+            finally:
+                if fault[0] == "missing":
+                    path.with_suffix(".away").rename(path)
             if not (code == 1 and "private_live_playback_unavailable" in s.said and not s.trace
                     and s.boot == 1 and s.running == model["WHOLE"][0] and s.site_answers()):
                 failures.append((current["generation"], checkpoint, fault[0], Path(fault[1]).name, code, s.trace[:5]))
