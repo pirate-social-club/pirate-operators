@@ -10,10 +10,12 @@ type Access = { owner: boolean; genius: boolean; router: boolean; dailyCents: nu
 export function simulatedTriviaDay(communityId: string, access: () => Access) {
   const budget = { reserved: 0 };
   const ready = () => access().genius && access().router;
+  const revisions = new Map<string, ReturnType<typeof create>>();
   const posts = new Map<string, ReturnType<typeof create>>();
   function create(post: TriviaPublication, host: Simulation) {
     const revision = host.post.postRevision;
-    const current = () => posts.get(post.postId)?.revision === revision;
+    const identity = Symbol();
+    const current = (): boolean => posts.get(post.postId)?.identity === identity;
     const listeners = new Set<() => void>();
     let status: TriviaStatus = { state: "idle", linked: false };
     let verified: ReturnType<ReturnType<typeof manualTrivia>["view"]>["quiz"];
@@ -21,6 +23,7 @@ export function simulatedTriviaDay(communityId: string, access: () => Access) {
     const allowed = () => current() && ready() && (automatic || access().owner);
     const service = manualTrivia({
       ...host,
+      visibility: quiz => { if (current()) verified = quiz; },
       get dailyCents() { return access().dailyCents; },
       complete: request => host.complete(request),
       access: () => allowed() ? host.access() : undefined,
@@ -37,7 +40,6 @@ export function simulatedTriviaDay(communityId: string, access: () => Access) {
       const outcome = typeof offer === "object" ? await service.confirm(offer.quoteId) : offer;
       const { quiz, linked, allowed: visible } = service.view();
       if (!visible) return { state: "failed", linked: status.linked };
-      verified = quiz;
       if (outcome === "applied" && quiz) {
         const count = quiz.questions.filter(q => !before.has(q.id)).length;
         if (count) return { state: "added", count, linked };
@@ -66,24 +68,26 @@ export function simulatedTriviaDay(communityId: string, access: () => Access) {
       generate(url) { start(false, url); },
     };
     return {
-      revision, submissionId: post.submissionId, owner,
+      identity, revision, submissionId: post.submissionId, owner,
       deliver: (url: string) => start(true, url),
       settled: () => task,
       study: () => current() ? structuredClone(verified) : undefined,
     };
   }
   function register(post: TriviaPublication, host: Simulation) {
-    if (post.communityId !== communityId || !post.postId || !post.submissionId || !host.post.postRevision)
+    if (post.communityId !== communityId || !post.postId || !post.submissionId || !host.post.postRevision || post.postRevision !== host.post.postRevision)
       throw Error("trivia_publication_invalid");
-    const prior = posts.get(post.postId);
-    if (prior?.revision === host.post.postRevision) return prior;
+    const version = JSON.stringify([post.postId, post.postRevision]);
+    const prior = revisions.get(version);
+    if (prior) return prior;
     const record = create({ ...post }, host);
+    revisions.set(version, record);
     posts.set(post.postId, record);
     return record;
   }
   function published(event: TriviaPublication & { url: string }) {
     const record = posts.get(event.postId);
-    if (event.communityId === communityId && record?.submissionId === event.submissionId)
+    if (event.communityId === communityId && record && record.submissionId === event.submissionId && record.revision === event.postRevision)
       record.deliver(event.url);
   }
   return { register, published, ready, reserved: () => budget.reserved };

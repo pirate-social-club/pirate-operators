@@ -13,6 +13,7 @@ interface Simulation {
   inputNanoUsd: number;
   outputNanoUsd: number;
   dailyCents: number;
+  visibility?(quiz: VersionedTrivia | undefined): void;
   /** Return nothing if the session or the post revision is no longer valid. */
   access(): { role: "owner" | "publisher"; actor: string } | undefined;
 }
@@ -65,10 +66,12 @@ export function manualTrivia(host: Simulation, budget = { reserved: 0 }): Manual
   function save(result: Pick<Plan, "next" | "quiz">) {
     state = result.next;
     quiz = result.quiz;
+    host.visibility?.(quiz);
   }
   function failure(kind: string): "mismatch" | "genius-unavailable" | "incomplete" {
     if (kind === "mismatch") {
       quiz = undefined;
+      host.visibility?.(undefined);
       return "mismatch";
     }
     return kind === "declined" ? "genius-unavailable" : "incomplete";
@@ -111,11 +114,12 @@ export function manualTrivia(host: Simulation, budget = { reserved: 0 }): Manual
     const current = () => valid(version, held.actor, true);
     if (!current()) return invalidated();
     if (price(held.offer) !== held.maxCents) return "stale";
+    const expired = Error("trivia_price_changed");
     let remaining = held.offer.maxCalls;
     const result = await confirmTriviaSource(held.post, ++sequence, provider(), held.state, held.offer, async request => {
       if (!current() || remaining < 1) throw Error("stale");
       if (remaining === held.offer.maxCalls) {
-        if (price(held.offer) !== held.maxCents) throw Error("stale");
+        if (price(held.offer) !== held.maxCents) throw expired;
         budget.reserved += held.maxCents;
       }
       remaining--;
@@ -127,8 +131,8 @@ export function manualTrivia(host: Simulation, budget = { reserved: 0 }): Manual
       } finally {
         clearTimeout(timer);
       }
-    }).catch(() => {
-      if (!current()) return { kind: "stale", plan: undefined } as const;
+    }).catch(error => {
+      if (error === expired || !current()) return { kind: "stale", plan: undefined } as const;
       throw Error("trivia_completion_failed");
     });
     if (!current()) return invalidated();

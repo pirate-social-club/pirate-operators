@@ -1,3 +1,4 @@
+import { englishMaxCents } from "../services/song-trivia-prompts.ts";
 // A bad source, paid retry, cross-source verification, exposed evidence,
 // position-dependent key or stale rejection would affect the whole quiz.
 import assert from "node:assert/strict";
@@ -434,4 +435,16 @@ test("large multibyte evidence splits by size and duplicate ideas across writers
   assert.equal(checks, 1);
   assert.equal(result.accepted.length, 1);
   assert.equal(result.rejected.length, 6);
+});
+
+test("oversized scans, malformed text and impossible price plans are refused before any dispatch", async () => {
+  const oversized = Array.from({ length: 151 }, (_, i) => ({ ...ticket, referentId: i + 1, annotationId: i + 1 }));
+  for (const notes of [oversized, Array(7501).fill(ticket), [{ ...ticket, text: ticket.text + "\ud800".repeat(1000) }]]) {
+    const batch = { songId: 7, notes };
+    assert.equal(previewTrivia(batch).maxCalls, 0);
+    assert.equal((await generateTrivia(batch, unused)).accepted.length, 0);
+  }
+  assert.equal(validTrivia({ songId: 7, questions: Array(151).fill((await originalQuiz()).items[0].question) }), false);
+  assert.throws(() => englishMaxCents(1, 1, { maxQuestions: 9, maxCalls: 10 }));
+  assert.throws(() => englishMaxCents(-1, 2, { maxQuestions: 1, maxCalls: 2 }));
 });

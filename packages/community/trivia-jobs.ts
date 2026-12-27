@@ -9,6 +9,7 @@ export interface TriviaPublication {
   communityId: string;
   postId: string;
   submissionId: string;
+  postRevision: string;
 }
 
 export interface PublicationTrivia {

@@ -311,3 +311,21 @@ test("a malformed writer group stays eligible only on a fresh check", async () =
   assert.equal(service.view().quiz?.questions.length, 9);
   assert.equal(f.stages.filter(stage => stage === "verify").length, 9);
 });
+
+test("a rate change during the confirmation read expires the offer without charging", async () => {
+  const f = triviaFixture();
+  const send = f.host.provider.send;
+  let change = false;
+  f.host.provider.send = async request => {
+    if (change) f.host.inputNanoUsd = 10000;
+    return send(request);
+  };
+  const budget = { reserved: 0 };
+  const service = manualTrivia(f.host, budget);
+  const offer = await service.check("41");
+  assert.ok(typeof offer === "object");
+  change = true;
+  assert.equal(await service.confirm(offer.quoteId), "stale");
+  assert.deepEqual(f.stages, []);
+  assert.equal(budget.reserved, 0);
+});

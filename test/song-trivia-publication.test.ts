@@ -10,7 +10,7 @@ function setup(limit = 100) {
   const jobs = simulatedTriviaDay("community", () => access);
   function song(id: string) {
     const f = triviaFixture();
-    const post = { communityId: "community", postId: id, submissionId: "submission-" + id };
+    const post = { communityId: "community", postId: id, submissionId: "submission-" + id, postRevision: "revision-" + id };
     const host = { ...f.host, post: { ...f.host.post, postRevision: "revision-" + id } };
     const record = jobs.register(post, host);
     const event = { ...post, url: f.link };
@@ -96,4 +96,46 @@ test("manual add requires an owner and a valid link, and revocation during gener
   await record.settled();
   assert.deepEqual(f.stages, ["write"]);
   assert.equal(record.study(), undefined);
+});
+
+test("late registration and delivery never reactivate an older revision even while running", async () => {
+  for (const finish of [true, false]) {
+    const { jobs, song, access } = setup();
+    const { event, host, record, f } = song("versioned");
+    access.owner = false;
+    jobs.published(event);
+    if (finish) await record.settled();
+    assert.equal(record.owner.read().state, finish ? "added" : "running");
+    const changed = { ...event, postRevision: "second" };
+    const next = jobs.register(changed, { ...host, post: { ...host.post, postRevision: changed.postRevision } });
+    assert.equal(jobs.register(event, host), record);
+    jobs.published(event);
+    await record.settled();
+    assert.equal(next.owner.read().state, "idle");
+    assert.equal(record.study(), undefined);
+    assert.equal(jobs.reserved(), finish ? 34 : 0);
+    jobs.published(changed);
+    await next.settled();
+    assert.equal(next.owner.read().state, "added");
+    assert.equal(f.stages.filter(stage => stage === "write").length, finish ? 2 : 1);
+  }
+});
+
+test("a failed refresh preserves supported questions and suppresses edited sources consistently", async () => {
+  for (const fault of ["budget", "completion"]) {
+    const { jobs, song, access } = setup();
+    const { record, event, host, f } = song("edited");
+    record.owner.generate(f.link);
+    await record.settled();
+    jobs.published(event);
+    assert.equal(record.study()?.questions.length, 2);
+    assert.equal(jobs.reserved(), 34);
+    f.notes[1].annotations[0].body.plain += " Corrected.";
+    if (fault === "budget") access.dailyCents = 34;
+    else host.complete = async () => { throw Error("failed"); };
+    record.owner.generate();
+    await record.settled();
+    assert.equal(record.owner.read().state, "failed");
+    assert.equal(record.study(), undefined);
+  }
 });
