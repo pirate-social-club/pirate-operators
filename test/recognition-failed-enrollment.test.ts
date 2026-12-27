@@ -13,6 +13,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { localCanonicalCommunity } from "../packages/recognition/canonical-community.ts";
+import { inspectRecognition, resolveRecognition } from "../packages/recognition/operator-recovery.ts";
 import { RecognitionStore } from "../packages/recognition/store.ts";
 import { reservationClient } from "../packages/recognition/reservation-client.ts";
 import { ReservationStore } from "../packages/recognition/reservation-store.ts";
@@ -1231,21 +1232,26 @@ const page = (...data: Row[]) => Response.json({ data, next_page_url: null });
 
 // A saved answer names a copy the next listing omits. Remember it without
 // using its old marker as permission to remove a secondary file.
-for (const visible of [true, false])
-test(`saved upload before selection, hidden file ${visible ? "returns" : "stays hidden"}`, { timeout: 180_000 }, async t => {
+for (const echo of [true, false]) for (const visible of [true, false])
+test(`saved upload${echo ? "" : " without enrollment"} before selection, hidden file ${visible ? "returns" : "stays hidden"}`, { timeout: 180_000 }, async t => {
   let fault: ReturnType<typeof journalFault> | undefined;
   const s = await stallFixture({ windowSeconds: DAYS, serviceDatabase(db) {
     fault ??= journalFault(db, (_, values) => values.includes("receipt:upload"));
     return fault.database;
   } });
   t.after(() => s.f.dispose());
-  s.upload.push(lands(s, [() => {}, () => {}], row => Response.json({ data: row })));
+  s.upload.push(lands(s, [() => {}, () => {}], row => {
+    const meta = { ...row.user_defined as Row };
+    if (!echo) delete meta.enrollment;
+    return Response.json({ data: { ...row, user_defined: meta } });
+  }));
   const song = await s.enrolled(), id = String((await recording(s)).recording_id);
   const charges = await s.read("quota_charges"), [first, second] = s.f.files.values();
   assert.ok(fault?.fired() && first && second);
   assert.deepEqual([(await recording(s)).state, (await recording(s)).provider_file_id], ["upload_unknown", null]);
   const answer = (await s.read("events")).find(e => e.kind === "receipt:upload")!;
-  assert.equal(JSON.parse(JSON.parse(String(answer.evidence_json)).receipt.body).data.id, 71);
+  const saved = JSON.parse(JSON.parse(String(answer.evidence_json)).receipt.body).data;
+  assert.deepEqual([saved.id, saved.user_defined.enrollment], [71, echo ? 0 : undefined]);
   s.f.restart();
   s.lookup.push(page(second), page(), page());
   await s.f.runRecording(id);
@@ -1347,8 +1353,8 @@ test(`retry selected removal after interrupted turn and lookup failure: ${failur
 
 // A definite refusal accounts for its own request only. Even two removed
 // copies of the second send leave the first open until the original deadline.
-for (const count of [1, 2]) for (const late of [true, false])
-test(`422 after ${count} unanswered sends, first file ${late ? "appears late" : "stays hidden"}`, { timeout: 180_000 }, async t => {
+for (const [count, operator] of [[1, false], [2, false], [1, true]] as const) for (const late of [true, false])
+test(`${operator ? "operator release, " : ""}422 after ${count} unanswered sends, first file ${late ? "appears late" : "stays hidden"}`, { timeout: 180_000 }, async t => {
   const s = await stallFixture({ windowSeconds: DAYS, second: count === 2 && late });
   t.after(() => s.f.dispose());
   s.upload.push(lands(s, [() => {}], lost));
@@ -1368,9 +1374,12 @@ test(`422 after ${count} unanswered sends, first file ${late ? "appears late" : 
     await s.f.runRecording(id);
   }
   assert.deepEqual([(await recording(s)).state, s.sent.uploads], ["failed", count + 1]);
-  s.clock.offset += minutes(61);
-  await s.f.runShared(song.id);
-  assert.deepEqual(await resolved(s), [["catalog_unclear", "service"]]);
+  if (operator) await releaseSong(s, song);
+  else {
+    s.clock.offset += minutes(61);
+    await s.f.runShared(song.id);
+    assert.deepEqual(await resolved(s), [["catalog_unclear", "service"]]);
+  }
   const copies = [...s.f.files.values()].slice(1);
   s.lookup.push(page(...copies));
   if (count === 2) s.lookup.push(page());
@@ -1397,4 +1406,70 @@ test(`422 after ${count} unanswered sends, first file ${late ? "appears late" : 
     ? [[], [...prior, ["71", 204]], prior.length + 1] : [[71], prior, prior.length]);
   await checkSends(s, charges, count + 1);
   if (other) assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
+});
+
+// Releasing the gate before the service's hour must not settle any upload.
+async function releaseSong(s: StallFixture, song: Song) {
+  const { db, profile } = s.f, sent = { ...s.sent };
+  assert.equal(await s.gate(), song.id);
+  const seen = await inspectRecognition(db, profile.namespace, s.now());
+  assert.ok(seen.status !== "clear" && seen.releaseSha256);
+  const reviewed = { reservationId: song.id, evidenceSha256: seen.releaseSha256 };
+  assert.equal((await resolveRecognition(db, profile.namespace, reviewed, s.now())).alreadyResolved, false);
+  assert.deepEqual([await s.gate(), (await s.reservation(song.id)).state, await resolved(s)], [null, "held", [["operator_released", "operator"]]]);
+  assert.deepEqual(s.sent, sent);
+  s.f.restart();
+}
+
+test("operator release after 409 warns even after removing both visible copies", { timeout: 180_000 }, async t => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  t.after(() => s.f.dispose());
+  s.upload.push(lands(s, [() => {}, () => {}], () => html(409)));
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  const charges = await s.read("quota_charges");
+  assert.deepEqual([(await recording(s)).state, remaining(s)], ["failed", [71, 72]]);
+  s.clock.offset += minutes(11);
+  await releaseSong(s, song);
+  await s.f.runRecording(id);
+  assert.deepEqual([remaining(s), await removals(s)], [[], [["71", 204], ["72", 204]]]);
+  assert.deepEqual([(await recording(s)).state, notices(s), await savedNotices(s)], ["deleted", [song.id], [song.id]]);
+  s.clock.offset += minutes(11);
+  await finishCleanup(s, id, [song.id]);
+  assert.equal(s.sent.deletes, 2);
+  await checkSends(s, charges, 1);
+});
+
+// A matching row without enrollment can disappear from the confirmation
+// page. Its attempt alone must neither authorize removal nor settle a send.
+for (const late of [true, false])
+test(`mixed listing after 422, ambiguous sibling ${late ? "returns marked" : "stays hidden"}`, { timeout: 180_000 }, async t => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  t.after(() => s.f.dispose());
+  s.upload.push(lands(s, [() => {}, () => {}], lost), html(422));
+  const song = await s.enrolled(), id = String((await recording(s)).recording_id);
+  const charges = await s.read("quota_charges"), [first, sibling] = s.f.files.values();
+  assert.ok(first && sibling);
+  s.lookup.push(page());
+  s.clock.offset += minutes(11);
+  await s.f.runRecording(id);
+  s.clock.offset += minutes(61);
+  await s.f.runShared(song.id);
+  assert.deepEqual(await resolved(s), [["catalog_unclear", "service"]]);
+  const meta = { ...sibling.user_defined as Row };
+  delete meta.enrollment;
+  s.lookup.push(page(first, { ...sibling, user_defined: meta }), page());
+  await s.f.runRecording(id);
+  assert.deepEqual([remaining(s), await removals(s)], [[72], [["71", 204]]]);
+  s.clock.offset += minutes(9);
+  s.f.restart();
+  s.lookup.push(page());
+  await s.f.runRecording(id);
+  assert.deepEqual([(await recording(s)).state, s.sent.deletes, notices(s)], ["deleting", 1, []]);
+  if (late) await s.f.runRecording(id);
+  assert.equal((await recording(s)).state, late ? "deleted" : "deleting");
+  s.clock.offset += minutes(2);
+  await finishCleanup(s, id, late ? [] : [song.id]);
+  assert.deepEqual([remaining(s), await removals(s), s.sent.deletes], late
+    ? [[], [["71", 204], ["72", 204]], 2] : [[72], [["71", 204]], 1]);
+  await checkSends(s, charges, 2);
 });
