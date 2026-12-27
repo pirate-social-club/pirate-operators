@@ -448,7 +448,7 @@ test("packed phone chooses a video for a song and sees it on the public feed", a
   await page.goto(host + "/#song-" + catalogPostId);
   await loaded;
   await page.getByRole("button", { name: "Post options" }).click();
-  await page.getByRole("menuitem", { name: "Use this song" }).click();
+  await page.getByRole("menuitem", { name: "Make a video", exact: true }).click();
   const start = page.getByRole("dialog", { name: "Start", exact: true });
   await start.getByRole("button", { name: "Next", exact: true }).click();
   const picker = page.waitForEvent("filechooser");

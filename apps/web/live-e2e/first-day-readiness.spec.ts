@@ -1,5 +1,5 @@
 // Built-app Playwright tests for first-day readiness around newly posted songs,
-// short-lyric songs, the video song picker, and "Use this song".
+// short-lyric songs, the video song picker, and "Make a video".
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
@@ -620,7 +620,7 @@ test("Use this song runs one loop without polling /proof, stops turning Next on 
   const optionsButton = page.getByRole("button", { name: "Post options" });
   await expect(optionsButton).toBeVisible();
   await optionsButton.click();
-  await page.getByRole("menuitem", { name: "Use this song" }).click();
+  await page.getByRole("menuitem", { name: "Make a video", exact: true }).click();
   await expect.poll(() => new URL(page.url()).hash).toBe("#/publish");
 
   const start = page.getByRole("group", { name: "Start", exact: true });
