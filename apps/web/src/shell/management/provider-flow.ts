@@ -132,7 +132,7 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
   function review(check: RouterCheck, model: string) {
     const selected = check.models.find(item => item.id === model);
     say("Review the updated credit and prices before saving again." +
-      (selected && Number.isSafeInteger(selected.maxCents) ? " Up to " + dollars(selected.maxCents) + " per song." : ""));
+      (selected && Number.isSafeInteger(selected.maxCents) && selected.maxCents >= 0 ? " Up to " + dollars(selected.maxCents) + " per song." : ""));
   }
   async function commit(body: Mutation) {
     mutation = body;

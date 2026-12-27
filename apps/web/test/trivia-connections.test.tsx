@@ -514,6 +514,7 @@ test("a maximum increase and a later expired edit cannot silently consume confir
   host.state.now += 16 * 60_000;
   await click("Save");
   await see("expired");
+  expect(button("Save")?.disabled).toBe(true);
   await limitIs("1.70");
   expect(await host.read()).toEqual(before);
   await click("Refresh");
@@ -529,6 +530,7 @@ test("checking a replacement locks the saved controls and X restores the origina
   const before = await host.read();
   await click("Replace");
   await see("Saved key settings");
+  expect(button("Model, Studio low")?.disabled).toBe(true);
   expect(button("Refresh")?.disabled).toBe(true);
   expect(button("Disconnect")?.disabled).toBe(true);
   expect(content().querySelector<HTMLInputElement>("input[inputmode=decimal]")?.disabled).toBe(true);
@@ -542,6 +544,9 @@ test("checking a replacement locks the saved controls and X restores the origina
   } finally { host.resume(); }
   await see("Not saved");
   expect(button("Disconnect")?.disabled).toBe(true);
+  await click("Replace");
+  await wait(() => expect(content().querySelector<HTMLInputElement>("input[type=password]")?.value).toBe(""));
+  expect(button("Check")?.disabled).toBe(true);
   await click("Keep the saved key");
   await connected();
   expect(await host.read()).toEqual(before);
@@ -576,4 +581,31 @@ test("a saved key rejection keeps its controls, a price drop saves, revocation r
   expect(content().textContent).not.toMatch(/credit|balance|daily limit/i);
   expect(button("Save")).toBeUndefined();
   expect((await host.read()).openrouter.saved?.dailyCents).toBe(160);
+});
+
+test("unavailable or invalid pricing during an inline edit requires an explicit new selection", async () => {
+  const host = await setup();
+  await host.saveElsewhere();
+  const before = await host.read();
+  mount(() => <Management providers={host.ports} start="openrouter" />);
+  await enter("2", "input[inputmode=decimal]");
+  host.state.price = -1;
+  await click("Save");
+  await see("Review");
+  expect(content().textContent).not.toContain("Up to");
+  expect(button("Save")?.disabled).toBe(true);
+  host.state.models = false;
+  host.state.alternative = true;
+  await click("Refresh");
+  await see("Model unavailable");
+  expect(button("Save")?.disabled).toBe(true);
+  expect(await host.read()).toEqual(before);
+  await click("Model, Choose a model");
+  await row("Studio alternate");
+  await click("Refresh");
+  await wait(() => expect(button("Model, Studio alternate")?.disabled).toBe(false));
+  await limitIs("2");
+  await click("Save");
+  await connected();
+  expect((await host.read()).openrouter.saved?.model).toBe("studio-other");
 });

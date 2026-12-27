@@ -33,6 +33,7 @@ export const Speech: Story = {
     const page = within(canvasElement);
     await expect(page.queryByRole("button", { name: "Disconnect" })).toBeNull();
     await userEvent.click(page.getByRole("button", { name: "Replace" }));
+    await expect(page.getByRole("button", { name: "Check again" })).toBeDisabled();
     await userEvent.type(page.getByLabelText(/ElevenLabs key/), "sample-only");
     await userEvent.click(page.getByRole("button", { name: "Keep the saved key" }));
     await expect(page.getByLabelText("Ends in 9c1e")).toBeVisible();
@@ -40,5 +41,17 @@ export const Speech: Story = {
     await expect(page.getByRole("button", { name: "Check again" })).toBeEnabled();
   },
 };
-export const Storage: Story = { render: () => <Example name="Storage" label="Storage key" ending="2b3d" /> };
-export const Telegram: Story = { render: () => <Example name="Telegram" label="Bot token" ending="6b2r" optional /> };
+export const Storage: Story = { render: () => <Example name="Storage" label="Storage key" ending="2b3d" />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(page.getByRole("button", { name: "Check again" })).toBeEnabled();
+    await expect(page.queryByRole("button", { name: "Disconnect" })).toBeNull();
+  },
+};
+export const Telegram: Story = { render: () => <Example name="Telegram" label="Bot token" ending="6b2r" optional />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(page.getByRole("button", { name: "Disconnect" })).toBeEnabled();
+    await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
+  },
+};

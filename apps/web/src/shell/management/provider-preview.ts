@@ -1,21 +1,21 @@
-import type { OwnerProviders, Provider, ProviderAction, ProviderPort, ProviderResult, ProviderView, SavedRouter } from "./provider-access.ts";
+import type { OwnerProviders, Provider, ProviderAction, ProviderPort, ProviderResult, ProviderView } from "./provider-access.ts";
 
 // Display-only metadata for one simulated provider. The Linux service and
 // its stored records never receive this field. An unknown receipt is masked.
 export function simulatedEnding() {
   let confirmed: { generation: number; requestId: string; ending?: string } | undefined;
-  function project<T extends true | SavedRouter>(row: ProviderView<T>): ProviderView<T> {
+  function project(row: ProviderView): ProviderView {
     return row.saved && confirmed && row.generation === confirmed.generation && row.requestId === confirmed.requestId
       && confirmed.ending ? { ...row, ending: confirmed.ending } : row;
   }
   function session() {
     let pending: { id: string; ending?: string } | undefined;
     function observe(action: ProviderAction, result: ProviderResult) {
-      if ((action.op === "check" || action.op === "refresh") && result.checkId) {
+      if ((action.op === "check" || action.op === "refresh") && result.state === "ok" && result.checkId) {
         const ending = action.op === "check"
           ? action.secret.length >= 10 ? action.secret.slice(-4) : undefined
           : confirmed?.generation === action.generation ? confirmed.ending : undefined;
-        pending = { id: result.checkId, ending };
+        pending = { id: result.checkId, ending: ending && /^[A-Za-z0-9._~+\/=-]{4}$/.test(ending) ? ending : undefined };
       } else if (action.op === "save" && result.state === "review" && result.checkId) {
         if (pending?.id === action.checkId) pending.id = result.checkId;
       } else if ((action.op === "save" || action.op === "disconnect") && result.state === "connection-saved") {
@@ -50,7 +50,10 @@ export function previewProviders(): OwnerProviders {
         read,
         async dispose() { active = false; draft.clear(); },
         async act(body) {
-          if (!active || body.generation !== view.generation) throw Object.assign(Error(), { code: "trivia_generation_changed" });
+          if (!active || body.generation !== view.generation) {
+            draft.clear();
+            throw Object.assign(Error(), { code: "trivia_generation_changed" });
+          }
           let result: ProviderResult;
           if (body.op === "check" || body.op === "refresh") {
             checkId = crypto.randomUUID();
@@ -60,8 +63,10 @@ export function previewProviders(): OwnerProviders {
             result = { state: "ok" };
           } else {
             if (!("requestId" in body)) throw Error("Missing receipt");
-            if (body.op === "save" && (!checkId || checkId !== body.checkId))
+            if (body.op === "save" && (!checkId || checkId !== body.checkId)) {
+              draft.clear();
               throw Object.assign(Error(), { code: "trivia_check_expired" });
+            }
             view = { generation: view.generation + 1, requestId: body.requestId,
               saved: body.op === "disconnect" ? null : body.model === undefined ? true :
                 { check, model: body.model, dailyCents: body.dailyCents! } };
