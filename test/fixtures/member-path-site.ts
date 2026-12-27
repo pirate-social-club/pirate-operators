@@ -28,7 +28,7 @@ async function pack(root: string, communityId: string, canonical: string, public
     "--bundle", bundle, "--out-dir", out, "--inventory-sha256", inventorySha256,
     "--source-commit", sourceCommit, "--version", version, "--canonical-origin", canonical,
     "--community-id", communityId, "--service", service, "--generation", "2", "--revision", "2",
-    "--public-key", publicKey], { cwd: root, env: { PATH: "" }, encoding: "utf8" }));
+    "--public-key=" + publicKey], { cwd: root, env: { PATH: "" }, encoding: "utf8" }));
   const receipt = run(out, publicKey);
   assert.equal(receipt.publicKey, publicKey);
   // A disposable pack only. The site below still uses the actual generated value.
