@@ -3,14 +3,15 @@ import type { RouterCheck, TriviaPreferences } from "../../../../../packages/com
 import type { Mutation, Provider, ProviderPort, ProviderResult, ProviderSession, ProviderView } from "./provider-access.ts";
 
 // The list is read-only. A failed read must never advertise an empty slot.
-export function providerLabel(source: () => ProviderPort | undefined, section: () => unknown) {
+export function providerLabel(source: () => ProviderPort | undefined, selected: () => boolean) {
   const [value, setValue] = createSignal("Checking…");
   let revision = 0;
-  const atList = createMemo(() => !section());
-  createEffect(() => [source(), atList()] as const, ([port]) => {
+  const active = createMemo(selected);
+  createEffect(() => [source(), active()] as const, ([port]) => {
     const read = ++revision;
     setValue("Checking…");
-    if (port) void port.read().then(
+    // Let the outgoing page dispose its handle before the sidebar reads.
+    if (port) void Promise.resolve().then(() => port.read()).then(
       row => { if (read === revision) setValue(row.saved ? "Connected" : "Not connected"); },
       () => { if (read === revision) setValue("Unavailable"); },
     );

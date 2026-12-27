@@ -53,8 +53,8 @@ export interface CommunityManagementProps extends RewardsPagesProps {
 export function CommunityManagement(props: CommunityManagementProps) {
   const [danceId, setDanceId] = createSignal<string | null>(null);
   const rewards = createRewardsPages(props);
-  const [tokenStatus, setTokenStatus] = providerLabel(() => props.providers?.genius, () => props.section);
-  const [keyStatus, setKeyStatus] = providerLabel(() => props.providers?.openrouter, () => props.section);
+  const [tokenStatus, setTokenStatus] = providerLabel(() => props.providers?.genius, () => props.section === "genius");
+  const [keyStatus, setKeyStatus] = providerLabel(() => props.providers?.openrouter, () => props.section === "openrouter");
   /** A link being edited ("new" for an added one), or a key being replaced. */
   const [linkId, setLinkId] = createSignal<string | null>(null);
   const [replacing, setReplacing] = createSignal(false);

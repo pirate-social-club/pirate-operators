@@ -456,3 +456,17 @@ test("a second handle can skip and close without cancelling the first pending re
   expect(host.state.lastKey).toBe("replacement");
   expect((await host.read()).openrouter.generation).toBe(2);
 });
+
+test("leaving a connection directly for its sibling refreshes the status of the page just closed", async () => {
+  const host = await setup();
+  mount(() => <Management providers={host.ports} start="genius" />);
+  await see("Client access token");
+  const sidebar = document.querySelector("aside")!;
+  await wait(() => expect(sidebar.textContent).toContain("GeniusNot connected"));
+  await host.saveElsewhere("genius");
+  const routerPage = [...sidebar.querySelectorAll("button")].find(el => el.textContent?.startsWith("OpenRouter"))!;
+  routerPage.click();
+  flush();
+  await see("OpenRouter key");
+  await wait(() => expect(sidebar.textContent).toContain("GeniusConnected"));
+});
