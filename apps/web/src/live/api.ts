@@ -85,8 +85,8 @@ export async function get<T>(
       : {}),
   }));
   if (!response.ok) {
-    rejectAuthentication(response, path);
     if (options.onRefusal && permanentRefusal(response)) options.onRefusal(response.status);
+    rejectAuthentication(response, path);
     const error = (await response.json().catch(() => null) ?? {}) as {
       error?: string;
     };

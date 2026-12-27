@@ -401,6 +401,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   /** The settings and the community, asked for while the page was built. */
   let earlyPublic: ReturnType<typeof readPublic> | undefined;
   let committedGen = 0;
+  // Reloading repeats both capability reads, even when a different part of
+  // the opening failed. The address check consults this again before reload.
+  let refusedPracticeGen: number | undefined;
+  const practiceRefused = () => opening() && refusedPracticeGen === bootGeneration;
+  function recoverOpening(failure: unknown, shown: () => boolean) {
+    openingFailure(failure, () => !practiceRefused() && shown());
+  }
   let capabilitiesRead: AbortController | undefined;
   let openingRead: AbortController | undefined;
   onCleanup(() => openingRead?.abort());
@@ -1013,7 +1020,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       failure => {
         if (!current()) return;
         setLinkFailed(true);
-        openingFailure(failure, () => opening() && linkFailed());
+        recoverOpening(failure, () => opening() && linkFailed());
       },
     );
   }
@@ -1251,8 +1258,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   async function limitedRequest<T>(
     send: (signal: AbortSignal, onRefusal: (status: number) => void) => Promise<T>,
     budget = SIGN_IN_REQUEST_TIMEOUT_MS,
-    parent?: AbortSignal,
+    cancellation?: AbortSignal,
+    deadline?: AbortSignal,
   ): Promise<T> {
+    const parent = deadline && cancellation
+      ? AbortSignal.any([deadline, cancellation])
+      : cancellation ?? deadline;
     if (parent?.aborted) throw parent.reason;
     const limit = new AbortController();
     const cancel = () => limit.abort(parent?.reason);
@@ -1269,7 +1280,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     } catch (error) {
       // A deadline or a temporary failure of the other opening read must
       // not turn a known refusal into an automatic retry.
-      if (refused && !parent?.aborted && !permanentRefusal(error))
+      if (refused && !cancellation?.aborted && !permanentRefusal(error))
         throw new CommunityRequestError("Couldn’t load the community.", refused);
       throw error;
     } finally {
@@ -1574,7 +1585,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     // Only practice needs permissions to open. A late failure must leave
     // an activity that already opened with the quick answer alone.
     if (!caps && opening() && stagedCapabilities?.gen === gen && stagedCapabilities.failure !== undefined)
-      openingFailure(stagedCapabilities.failure, () =>
+      recoverOpening(stagedCapabilities.failure, () =>
         gen === bootGeneration && opening() && !linkFailed() && !error() && capabilitiesReady() && !capabilities());
     // The videos are read without this answer, so it is no reason to read
     // them again under whoever is watching.
@@ -1600,7 +1611,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const chainTimer = setInterval(() => {
     if (!chainWaiting() || bootPending() || document.visibilityState === "hidden") return;
     if (error()) {
-      if (communityWaitsForChain && !settling()) void refresh();
+      if (communityWaitsForChain && !settling() && !practiceRefused()) void refresh();
       return;
     }
     // A slow answer still gets its full budget between chain checks.
@@ -1610,6 +1621,18 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     });
   }, CHAIN_WAIT_MS);
   onCleanup(() => clearInterval(chainTimer));
+  function readCapabilities(
+    gen: number, path: string, signal: AbortSignal, onRefusal?: (status: number) => void,
+  ) {
+    return get<CommunityCapabilities>(path, {
+      signal,
+      onRefusal(status) {
+        if (signal.aborted || gen !== bootGeneration) return;
+        if (memberGeneration && firstRead && opening()) refusedPracticeGen = gen;
+        onRefusal?.(status);
+      },
+    });
+  }
   async function refreshCapabilities(gen: number) {
     capabilitiesRead?.abort();
     const request = new AbortController();
@@ -1619,9 +1642,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     let reason: unknown;
     try {
       const caps = await limitedRequest(
-        (signal, onRefusal) => get<CommunityCapabilities>("/api/capabilities", { signal, onRefusal }),
+        (signal, onRefusal) => readCapabilities(gen, "/api/capabilities", signal, onRefusal),
         readBudgetMs,
-        practice ? AbortSignal.any([practice, request.signal]) : request.signal,
+        request.signal,
+        practice,
       );
       if (request !== capabilitiesRead || gen !== bootGeneration) return;
       resolved =
@@ -1633,7 +1657,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       updateChainWaiting(resolved?.waiting === true);
     } catch (failure) {
       if (request !== capabilitiesRead || gen !== bootGeneration) return;
-      if (waitsForChain(failure)) {
+      if (practiceRefused() && permanentRefusal(failure)) {
+        if (!communityWaitsForChain) updateChainWaiting(false);
+      } else if (waitsForChain(failure)) {
         updateChainWaiting(true);
         // The page stays as it is, or goes on loading, until the next answer.
         if (!error()) return;
@@ -1658,13 +1684,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setRewardOffers(null);
     }
   }
-  /** Asked for only until the first full answer. A failure changes nothing. */
+  /** A quick refusal limits automatic retries but never vetoes a full answer. */
   async function readOpeningCapabilities(gen: number) {
     const request = new AbortController();
     openingRead = request;
     const practice = opening() ? firstRead?.signal : undefined;
     const signal = practice ? AbortSignal.any([practice, request.signal]) : request.signal;
-    const caps = await get<CommunityCapabilities>("/api/capabilities/opening", { signal }).catch(() => null);
+    const caps = await readCapabilities(gen, "/api/capabilities/opening", signal).catch(() => null);
     if (openingRead === request) openingRead = undefined;
     if (!signal.aborted && gen === bootGeneration && !capabilitiesReady() && caps?.schema === "pirate.community-capabilities/1")
       setOpeningCapabilities(caps);
@@ -1858,7 +1884,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         }
         setError(true);
         if (!boot() && !waits && !(failure instanceof IdentityValidationError))
-          openingFailure(failure, () => gen === bootGeneration && error() && !boot() && !unavailable());
+          recoverOpening(failure, () => gen === bootGeneration && error() && !boot() && !unavailable());
         // An answer that came first waited for the community. Release it, as one
         // that comes after the failure is, or the wallet page loads for ever.
         if (capabilitiesAnswered) setCapabilitiesReady(true);
