@@ -412,7 +412,9 @@ test("packed phone posts a song with stems, artist and cover and opens its named
   await page.locator("#song-cover").setInputFiles({ name: "cover.png", mimeType: "image/png", buffer: Buffer.from(data, "base64") });
   await expect(page.locator("[data-cover-preview]")).toBeVisible();
   await page.getByRole("button", { name: "Post", exact: true }).click();
+  await expect(page.getByText(/Waiting to send your file/)).toBeVisible();
   await expect.poll(state.posted, { timeout: 15000 }).toBe(true);
+  expect(state.calls.filter(v => v.endsWith("/audio"))).toHaveLength(2);
   await page.goto(host + "/#song-" + catalogPostId);
   await page.reload();
   await expect(page.locator("[data-song-player] img")).toBeVisible();
@@ -433,8 +435,9 @@ test("packed phone chooses a video for a song and sees it on the public feed", a
   await page.getByRole("menuitem", { name: "Use this song" }).click();
   const start = page.getByRole("dialog", { name: "Start", exact: true });
   await start.getByRole("button", { name: "Next", exact: true }).click();
-  await page.locator('section[aria-label="Video composer"] input[accept^="video/mp4"]')
-    .setInputFiles({ name: "clip.mp4", mimeType: "video/mp4", buffer });
+  const picker = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "Upload a video", exact: true }).click();
+  await (await picker).setFiles({ name: "clip.mp4", mimeType: "video/mp4", buffer });
   await page.getByRole("button", { name: "Post", exact: true }).click();
   await expect.poll(state.posted, { timeout: 15000 }).toBe(true);
   await page.goto(host + "/");

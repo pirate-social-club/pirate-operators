@@ -54,7 +54,7 @@ export async function posting(page: Page, host: string, origin: string, canonica
   let audio: Buffer = Buffer.concat([wav(), Buffer.alloc(89600)]), cover: Buffer | undefined, movie: Buffer | undefined;
   audio.writeUInt32LE(audio.length - 8, 4);
   audio.writeUInt32LE(audio.length - 44, 40);
-  let artist = "", published = video;
+  let artist = "", published = video, expectedAudio = "", uploaded = false, busy = true;
   const playbackUrl = "/api/media/" + id + "/playback";
   await page.route("**/*", async route => {
     const req = route.request(), method = req.method(), url = new URL(req.url()), path = url.pathname;
@@ -102,11 +102,18 @@ export async function posting(page: Page, host: string, origin: string, canonica
     if (action === "uploads") {
       expect(h["idempotency-key"]).toBeTruthy();
       expect(req.postDataJSON().title).toBe(title);
+      expectedAudio = req.postDataJSON().audioSha256;
       return json({ submissionId: id, postId, state: "reserved" }, 201);
     }
-    if (action === "uploads/" + id) return json({ submissionId: id, postId, state: "uploaded" });
+    if (action === "uploads/" + id) return json({ submissionId: id, postId, state: uploaded ? "uploaded" : "reserved" });
     if (action.endsWith("/audio")) {
+      if (busy) {
+        busy = false;
+        return json({ error: "member_upload_busy" }, 429);
+      }
       audio = req.postDataBuffer()!;
+      expect("0x" + digest(audio)).toBe(expectedAudio);
+      uploaded = true;
       return json({ uploaded: true });
     }
     if (action.endsWith("/artist")) {
@@ -128,6 +135,7 @@ export async function posting(page: Page, host: string, origin: string, canonica
       return json({ sealed: true });
     }
     if (action.endsWith("/seal")) {
+      expect(uploaded).toBe(true);
       expect([...stems.values()].map(s => s.state)).toEqual(["sealed", "sealed"]);
       return json({ jobId, postId }, 202);
     }

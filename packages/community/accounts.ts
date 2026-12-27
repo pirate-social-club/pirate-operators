@@ -390,6 +390,7 @@ export interface BlockedAccess {
 // Only the exact, internally dispatched request carries this authority.
 // Clones and outgoing requests cannot inherit it through headers.
 const actions = /* @__PURE__ */ new WeakMap<Request, { context: AuthContext; session: AccountSession }>();
+export const isMemberAction = (request: Request) => actions.has(request);
 export function bindMemberAction(request: Request, context: AuthContext, session: AccountSession) {
   actions.set(request, { context, session });
 }
@@ -474,7 +475,7 @@ export async function authenticatedWrite(
   requestOrigin(request, context.origin);
   const s = await accountSession(request, db, context, undefined, access);
   insist(
-    actions.has(request) || equalTokens(request.headers.get("x-csrf-token") ?? "", s.csrf_token),
+    isMemberAction(request) || equalTokens(request.headers.get("x-csrf-token") ?? "", s.csrf_token),
     "csrf_required",
     403,
   );

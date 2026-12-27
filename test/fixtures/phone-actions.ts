@@ -68,8 +68,13 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
   first.client.write("x");
   for (let i = 0; i < 30 && !received; i++) await delay(20);
   assert.equal(received, 1, "first byte arrived before the end");
-  const held = ["d", "b", "b"].map(d => start(d));
-  for (const { client } of held) client.write("y");
+  const second = start("d");
+  second.client.write("y");
+  for (let i = 0; i < 30 && received < 2; i++) await delay(20);
+  assert.equal(received, 2);
+  assert.equal(await send(path), 429, "same account, two sessions, site still has room");
+  const held = [second, start("b"), start("b")];
+  for (const { client } of held.slice(1)) client.write("y");
   for (let i = 0; i < 30 && received < 4; i++) await delay(20);
   assert.equal(received, 4);
   assert.equal(await send(path), 429);

@@ -467,7 +467,7 @@ test("named posting authenticates before reading, retains ownership and never di
   }
   assert.ok(!(await preflight("uploads", "GET", "authorization,x-pirate-native-request")).ok);
   for (const change of [{ origin: other }, { origin: page + ".invalid" }, { cookie: "a=1" },
-    { "x-csrf-token": "bad" }, { "x-unknown": "new" }, { authorization: "" }] as Record<string, string>[])
+    { "x-csrf-token": "bad" }, { "x-unknown": "new" }, { future: "field" }, { authorization: "" }] as Record<string, string>[])
     assert.ok(!(await send(prefix + "uploads", { headers: { ...headers, ...change } })).ok);
   let pulls = 0;
   const body = new ReadableStream<Uint8Array>({ pull(controller) { pulls++; controller.close(); } }, { highWaterMark: 0 });

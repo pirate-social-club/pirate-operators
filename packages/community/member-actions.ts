@@ -51,10 +51,15 @@ export function memberAction(path: string, method: string, headers: Headers, ent
   // discarded before dispatch and never become application authority.
   for (const key of headers.keys()) {
     if (entrance && route.upload && !preflight && key === partHeader && partPattern.test(headers.get(key)!)) continue;
-    if (["cookie", "proxy-authorization", "content-encoding", "range", "upgrade", "referer"].includes(key)) return;
-    if (["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-phone-peer", "x-pirate-setup-peer"].includes(key)) continue;
-    if ((key.startsWith("x-") || key === "authorization" || key === "content-type" || key === "idempotency-key") &&
-        (preflight || !fields.includes(key))) return;
+    if (!preflight && fields.includes(key)) continue;
+    if (preflight && (key === "access-control-request-method" || key === "access-control-request-headers")) continue;
+    if (key.startsWith("sec-ch-ua") || [
+      "origin", "host", "connection", "accept", "accept-language", "accept-encoding", "content-length",
+      "transfer-encoding", "user-agent", "pragma", "cache-control", "priority", "dnt", "te", "sec-gpc",
+      "sec-fetch-mode", "sec-fetch-site", "sec-fetch-dest", "x-forwarded-for", "x-forwarded-host",
+      "x-forwarded-proto", "x-phone-peer", "x-pirate-setup-peer", "cf-connecting-ip", "cf-ray", "cf-visitor",
+    ].includes(key)) continue;
+    return;
   }
   if (preflight) {
     const names = headers.get("access-control-request-headers")?.toLowerCase().split(",").map(n => n.trim());
