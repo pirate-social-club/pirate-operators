@@ -16,7 +16,7 @@ import { policyPrimary, primaryLocalEndpoint } from "./shared-ingress.ts";
 import { hash } from "./backend-state.ts";
 import { probePrivatePlayback } from "./private-live-launcher.ts";
 import { canonicalDigest, readPrivateJSON, readPrivateText, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
-import type { Web2BootstrapRelease } from "./installed-release.ts";
+import { verifyWeb2BootstrapRelease, type Web2BootstrapRelease } from "./installed-release.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { requireNoFreeLive, requireSettledPaidLive } from "./web2-live-paid-state.ts";
@@ -52,7 +52,8 @@ const why = (error: unknown) => {
 
 // The current reader can still answer after its control path disappears.
 // Inspect the listener without taking the socket's only connection.
-async function requirePlaybackRestart(runtime: string, release: string) {
+async function requirePlaybackRestart(runtime: string, original: Web2RuntimeBindingPolicy,
+  bootstrapFile: string, trust: TrustAnchor) {
   const control = join(runtime, "private-live.sock");
   assert.equal(await realpath(control), control);
   const socket = await lstat(control);
@@ -63,7 +64,16 @@ async function requirePlaybackRestart(runtime: string, release: string) {
   assert(sockets.split("\n").some(row =>
     /^\S+\s+\S+\s+\S+\s+00010000\s+0001\s+01\s+\d+ (.+)$/.exec(row)?.[1] === control));
 
-  // The retained service still runs the first release, even on a later upgrade.
+  // A running reader may have loaded modules that have since disappeared.
+  // Check setup's signed tree afresh, even when both upgrade releases are newer.
+  const release = original.graph.releaseRoot;
+  // Refuse extra links before the private record reader can recover a temporary name.
+  assert.equal((await lstat(bootstrapFile)).nlink, 1);
+  const record = await readPrivateJSON<SignedRecord<Web2BootstrapRelease>>(bootstrapFile, MAX);
+  assert(record.body.root === release && record.body.artifactDigest === original.bootstrapArtifactDigest &&
+    record.body.sourceDigest === original.bootstrapSourceDigest);
+  await verifyWeb2BootstrapRelease(record, trust);
+
   const node = join(release, "toolchain/node");
   for (const path of [node, join(release, "source/deploy/bee-writer/private-live-service.ts")]) {
     assert.equal(await realpath(path), path);
@@ -142,7 +152,7 @@ const actions = {
   // A running peer has already read its token. Check the next boot's
   // files as the service account, then ask the current peer for the piece.
   async "private-playback"(input: { current: string; stage: string; generation: number; liveSha256: string;
-    writerFiles: Record<string, string> }) {
+    originalBootstrap: string; writerFiles: Record<string, string> }) {
     try {
       const { boot, backend, bootstrap, policy } = await installed(input.current);
       const { live, nativeRuntimeDirectory, installationId, generation, graph } = policy;
@@ -194,7 +204,7 @@ const actions = {
         feedOwner: writer.feedOwner.slice(2), nodeUrl: live.swarmNodeUrl, gatewayUrl: live.swarmGatewayUrl,
         paidOwner: live.paidOwner.toLowerCase(), hostWallet: live.hostWallet.toLowerCase(),
       }, writer);
-      await requirePlaybackRestart(nativeRuntimeDirectory, peer.policy.graph.releaseRoot);
+      await requirePlaybackRestart(nativeRuntimeDirectory, peer.policy, input.originalBootstrap, boot.trust);
       return { code: null };
     } catch {
       return { code: "private_live_playback_unavailable" };

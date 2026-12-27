@@ -561,6 +561,7 @@ class Host(Machine):
             try:
                 stage = json.loads((SETUP / self.id / "steps.json").read_bytes())["prepare"]["host"]
                 answer = self.helper("private-playback", current=self.facts["service"], stage=stage,
+                                     originalBootstrap=str(KEYS / self.id / "signed/bootstrap.json"),
                                      generation=self.facts["generation"], liveSha256=self.facts["primaryPlacement"]["liveSha256"],
                                      writerFiles=expected)
             except (Stop, OSError, ValueError, KeyError, TypeError):
