@@ -7,6 +7,8 @@ import { DatabaseSync } from "node:sqlite";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
 import { DATABASES, RENEWED, type CopyRoot } from "./community-copy-files.ts";
+import { keepMissingVideoPins, PIN_JOURNAL } from "./community-copy-video.ts";
+import { videoHold } from "./community-video-pins.ts";
 import { RETURNED_TOKENS, type ReturnedTokens } from "./community-media-storage.ts";
 import { RETURN_GUARD } from "./maintenance-guard.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
@@ -78,7 +80,7 @@ export function returnedHost(raw: string): OldHost {
 }
 
 /** Each names the Filebase token of a file by its number. */
-const PINS = { "wizard/community-pin-journal/pin-journal.sqlite": "pin_credentials",
+const PINS = { [PIN_JOURNAL]: "pin_credentials",
   "wizard/web2-configuration-pins/configuration-pins.sqlite": "setup_pins" };
 /** How many confirmed files across kinds and ages a returned site asks the
  * first token for before deciding the token belongs to another bucket. */
@@ -89,7 +91,6 @@ const RETURN_ROOT_SAMPLE_LIMIT = 12;
  * across kinds (excluding completed/attempted removals and given-up buckets),
  * so removing the newest videos since the copy never causes a false refusal. */
 function storedRoots(state: string, names: string[]) {
-  const pinJournalPath = "wizard/community-pin-journal/pin-journal.sqlite";
   const setupPinsPath = "wizard/web2-configuration-pins/configuration-pins.sqlite";
   const cid = (uri: unknown) =>
     typeof uri === "string" && uri.startsWith("ipfs://") ? uri.slice("ipfs://".length) : "";
@@ -108,8 +109,8 @@ function storedRoots(state: string, names: string[]) {
   const mediaOldest: string[] = [];
   const mediaNewest: string[] = [];
 
-  if (names.includes(pinJournalPath)) {
-    const db = new DatabaseSync(join(state, pinJournalPath), { readOnly: true });
+  if (names.includes(PIN_JOURNAL)) {
+    const db = new DatabaseSync(join(state, PIN_JOURNAL), { readOnly: true });
     try {
       if (hasTable(db, "pin_buckets_gone")) {
         gone = Number(
@@ -126,11 +127,14 @@ function storedRoots(state: string, names: string[]) {
         const liveBucket = filterGone
           ? " AND operation_id NOT IN (SELECT operation_id FROM pin_credentials WHERE generation <= ?)"
           : "";
-        const baseParams = filterGone ? [gone] : [];
+        const held = hasTable(db, "pin_returned_doubt")
+          ? " AND NOT EXISTS (SELECT 1 FROM pin_returned_doubt d WHERE d.operation_id=? || funded_pins.operation_id)"
+          : "";
+        const baseParams = [...(filterGone ? [gone] : []), ...(held ? [videoHold.purchase] : [])];
         const pick = (extra: string, order: "ASC" | "DESC", limit: number, extraParams: (string | number)[] = []) =>
           (db
             .prepare(
-              `SELECT json_extract(intent_json,'$.uri') AS uri FROM funded_pins WHERE state='confirmed'${kept}${liveBucket}${extra} ORDER BY created_at ${order}, rowid ${order} LIMIT ?`,
+              `SELECT json_extract(intent_json,'$.uri') AS uri FROM funded_pins WHERE state='confirmed'${kept}${liveBucket}${held}${extra} ORDER BY created_at ${order}, rowid ${order} LIMIT ?`,
             )
             .all(...baseParams, ...extraParams, limit) as Array<{ uri: unknown }>)
             .map((row) => cid(row.uri))
@@ -361,9 +365,13 @@ export async function placeCommunityReturn(input: {
     written[root].push(target);
     count++;
   }
+  const journal = await keepMissingVideoPins(input.state, names.state);
+  if (journal) written.state.push(journal);
   // With only one token ever, the first one of this server has its number already.
   const highest = lastToken(join(opened, "state"), names.state), last = highest > 1 ? highest : 0;
-  const roots = storedRoots(join(opened, "state"), names.state);
+  // Keep the generation high-water mark, but never sample a disputed
+  // purchase as evidence that the first new token names the same bucket.
+  const roots = storedRoots(input.state, names.state);
   if (last || roots.length) {
     const target = join(input.state, "wizard/community-media-vault", RETURNED_TOKENS);
     await write(target, { text: JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last, roots } satisfies ReturnedTokens) });
