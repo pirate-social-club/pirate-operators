@@ -31,6 +31,52 @@ concurrency:
   group: draft-${{ inputs.lane && format('lane-{0}', inputs.lane) || format('pr-{0}', github.event.pull_request.number) }}
   cancel-in-progress: true
 jobs:
+  # Review branch only. Keep this comparison out of every normal draft run.
+  worker-comparison:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/diagnostic/worker-comparison-64f69d914' && inputs.lane == 'worker-comparison' && inputs.tests == 'frozen'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        reading: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: diagnostic
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: frozen
+          ref: 43a1c4f26c688ef140f69018f99e5f2fabfd724e
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+          ref: 64f69d914248b4889314e4dd95287318be3b80f4
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.3"
+      - name: Verify revisions and install locked inputs
+        run: |
+          test "$(git -C diagnostic rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C diagnostic log -1 --format=%P)" = "64f69d914248b4889314e4dd95287318be3b80f4"
+          test "$(git -C frozen rev-parse HEAD)" = "43a1c4f26c688ef140f69018f99e5f2fabfd724e"
+          test "$(git -C candidate rev-parse HEAD)" = "64f69d914248b4889314e4dd95287318be3b80f4"
+          for tree in frozen candidate; do
+            for root in . apps/community-wizard apps/web; do
+              npm ci --prefix "$tree/$root" --ignore-scripts --no-audit --no-fund --silent
+            done
+            git -C "$tree" diff --quiet HEAD --
+          done
+      - name: Compare both pairs offline
+        run: |
+          # Drop privileges and clear the environment before loading either tree.
+          # Only the redacted report on descriptor 3 may reach the job log.
+          sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --no-new-privs \
+            env -i PATH="$PATH" /bin/bash -c 'exec node diagnostic/harness/ci/worker-comparison/compare.mjs 3>&1 >/dev/null 2>&1'
   types:
     name: Type checks and changed apps
     if: github.event_name == 'pull_request'
@@ -78,6 +124,7 @@ jobs:
         working-directory: apps/creator-spike
         run: npm run check
   near-tests:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/diagnostic/worker-comparison-64f69d914' && inputs.lane == 'worker-comparison' && inputs.tests == 'frozen') }}
     name: ${{ inputs.lane && format('Types and named tests {0}', matrix.machine) || 'Root tests near the change' }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ inputs.lane && 60 || 30 }}
