@@ -21,7 +21,7 @@ for (const fault of [
     const bytes = fault === "stop before shorter copy save"
       ? f.source.slice(0, -3) : new Uint8Array([...f.source, 1, 2, 3]);
     const processor = f.ports.processor!;
-    let renders = 0;
+    let renders = 0, writes = 0;
     f.ports.processor = {
       async render(...args) {
         const output = await processor.render(...args);
@@ -69,8 +69,10 @@ for (const fault of [
     // copy and the first removal is deferred until trimming.
     f.ports.bucket = new Proxy(f.media, {
       get(target, prop) {
-        if (prop === "put" && !replacement && (beforeSave || lost || pause))
+        if (prop === "put")
           return async (key: string, data: Uint8Array<ArrayBuffer>, options: R2PutOptions) => {
+            if (key.startsWith(`${prefix}rendition/`)) writes++;
+            if (replacement || !(beforeSave || lost || pause)) return target.put(key, data, options);
             replacement = key;
             if (pause) {
               started.resolve();
@@ -92,7 +94,7 @@ for (const fault of [
             assert.equal((await repository.get(id)).state, "queued");
           }
           if ((late || stopped || beforeSave || lost || delayed || fault === "rejected removal") &&
-            !rejected && [key].flat().includes(replacement) && (!late || await target.head(replacement))) {
+            !rejected && [key].flat().includes(replacement) && (!(late || delayed) || await target.head(replacement))) {
             rejected = true;
             throw Error("removal refused");
           }
@@ -119,13 +121,20 @@ for (const fault of [
       assert.equal(used, (original ? f.source.length : 0) + (visible ? bytes.length : 0));
       const fit = used + (reserved ? bytes.length : 0) + f.source.length;
       const admits = (bytesPerCommunity: number) => repository.hasSpace(f.source.length, { bytesPerCommunity });
-      if (!(await admits(fit)) || await admits(fit - 1)) mismatches.push(`${stage}: wrong quota at ${fit}/${fit - 1}`);
+      const [exact, under] = await Promise.all([admits(fit), admits(fit - 1)]);
+      if (!exact || under) mismatches.push(`${stage}: wrong quota at ${fit}/${fit - 1}`);
       const owner = row.claim ?? row.interruptedClaim;
       if ((visible || reserved) && row.renditionKey !== replacement &&
           (!owner || `${prefix}rendition/${owner}.mp4` !== replacement)) mismatches.push(`${stage}: no owner`);
       assert.deepEqual(f.effects(), [0, 0]);
       return row;
     }
+    // The damaged copy still occupies its original 32 bytes before replacement.
+    const initial = (await f.media.list({ prefix })).objects;
+    assert.deepEqual(initial.map(o => o.key).sort(), [sourceKey, old].sort());
+    assert.equal(initial.reduce((sum, o) => sum + o.size, 0), 64);
+    assert.equal(await repository.hasSpace(32, { bytesPerCommunity: 96 }), true);
+    assert.equal(await repository.hasSpace(32, { bytesPerCommunity: 95 }), false);
     if (pause) {
       const worker = f.service.process(id);
       try {
@@ -135,7 +144,10 @@ for (const fault of [
         assert.ok(writing.claim && writing.leaseUntil);
         f.setNow(writing.leaseUntil);
         if (withdrawn) {
-          await reopen().withdraw(id, actor);
+          // Only the owner making this request is active. The worker stays blocked.
+          const owner = reopen();
+          owner.ports.active = async () => true;
+          await owner.withdraw(id, actor);
           await inventory("withdrawn", false, false);
         } else {
           await recoverInChild(reopen());
@@ -160,6 +172,7 @@ for (const fault of [
       }
       if (absent || withdrawn) {
         assert.equal(renders, 1);
+        assert.equal(writes, 1);
         assert.deepEqual(mismatches, []);
         return;
       }
@@ -171,7 +184,10 @@ for (const fault of [
     assert.ok(replacement && replacement !== old);
 
     const next = new CommunityMedia({ ...f.service.ports, repository });
-    if (lost || delayed) await inventory("after PUT", true);
+    if (lost || delayed) {
+      await inventory("after PUT", true);
+      assert.deepEqual(mismatches, []);
+    }
     async function check(stage: string, state: string) {
       const row = await repository.get(id);
       assert.equal(row.state, state);
@@ -248,6 +264,7 @@ for (const fault of [
     }
     assert.ok((await check("trim", "ready")).renditionTrimmed);
     assert.deepEqual(f.effects(), [2, 1]);
+    assert.equal(writes, stopped || beforeSave ? 2 : 1);
     assert.deepEqual(mismatches, []);
     if (late || stopped || beforeSave) {
       assert.notEqual(posted.renditionKey, replacement);
