@@ -23,6 +23,7 @@ import type { HostIdentities } from "../deploy/linux/web2-host-keys.ts";
 import { permitHostReturn } from "../deploy/linux/web2-host-return.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { extractConfiguredMirrors } from "../deploy/linux/web2-state-preserving-upgrade.ts";
+import { filebaseMissing } from "./fixtures/filebase-pin-ls.ts";
 import { ipns, syntheticProvider } from "./fixtures/web2-ens-provider.ts";
 import { h, hostServicesFixture } from "./fixtures/web2-host-setup.ts";
 import { createInstalledBootEntry } from "./fixtures/web2-upgrade-boot-entry.ts";
@@ -59,8 +60,11 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
   // Interrupt after the installed writer has reserved the switch, or prevent
   // saving its success. Keep the durable reservation for the next process.
   let cut: "dispatch" | "save" | undefined;
-  let reservation: Buffer | undefined;
+  let reservation: Buffer | undefined, lostConfirmation: Buffer | undefined;
+  let missingPin = "";
   const fetcher: typeof fetch = async (request, init) => {
+    if (missingPin && request instanceof Request && request.url.endsWith("pin/ls?arg=" + missingPin))
+      return filebaseMissing(missingPin);
     if (cut && (request instanceof Request ? request.url : String(request)).includes("name/publish")) {
       reservation = await readFile(saved);
       if (cut === "dispatch") throw new Error("stopped before dispatch");
@@ -311,6 +315,7 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
     await attempt.close();
     assert.deepEqual(writes.slice(count), ["/ipfs/" + b]);
     const pending = await readFile(saved);
+    lostConfirmation = pending;
     const file = at("state/returned/state/returned/keys/ens/1234567890abcdef/page/car/site.car");
     const car = await readFile(file);
     await rm(file);
@@ -434,13 +439,91 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
     const later = await bringBack(3, b, c);
     assert.equal(later.ensMirror?.returnedRootCid, b);
     provider.importPage(c);
-    const active = await later.reopen();
+    const count = writes.length, source = JSON.parse(settled.toString());
+    assert.deepEqual(extractConfiguredMirrors(later.policy.body.graph).sort(), [b, c].sort());
+    const publishC = (site: Awaited<ReturnType<typeof open>>) => site.setup.act("ens-publish", {
+      expectedRootCid: c, expectedCarSha256: hash("later archive"), expectedEns: ens, confirmPublish: true,
+    }, { communityId, origin });
     now += 3 * 86400;
+    provider.changeTarget();
+    const outside = await later.reopen();
+    assert.equal((await outside.read()).targetIssue, "other");
+    await outside.close();
+    const held = await later.reopen();
+    assert.equal((await held.setup.renewIfDue()).outcome, "skipped");
+    await assert.rejects(publishC(held), /write_unconfirmed/);
+    await held.close();
+    const observed = await readFile(saved);
+    provider.importPage(b);
+    provider.restore();
+    provider.importPage(c);
+    const restored = await later.reopen();
+    const view = await restored.read();
+    assert.equal(view.targetIssue, "prior-update");
+    const input = ensPageState(view)?.publishInput;
+    assert(input && input.expectedRootCid === b && input.expectedWaitingRootCid === c);
+    const confirm = (site: typeof restored) => site.setup.act("ens-publish", { ...input }, { communityId, origin });
+    assert.equal((await restored.setup.renewIfDue()).outcome, "skipped");
+    await assert.rejects(publishC(restored), /write_unconfirmed/);
+    await restored.close();
+
+    // A matching target cannot settle a possible write or prove a different pin.
+    const ambiguous = JSON.parse(observed.toString()), wrong = JSON.parse(observed.toString());
+    delete ambiguous.transition.observedOnly;
+    wrong.publicationPin = wrong.transition.toPin = "0".repeat(64);
+    assert(lostConfirmation);
+    for (const bytes of [lostConfirmation, Buffer.from(JSON.stringify(ambiguous)), Buffer.from(JSON.stringify(wrong))]) {
+      await writeFile(saved, bytes);
+      const refused = await later.reopen();
+      assert.equal((await refused.setup.renewIfDue()).outcome, "skipped");
+      await assert.rejects(confirm(refused), /write_unconfirmed/);
+      await assert.rejects(publishC(refused), /write_unconfirmed/);
+      await refused.close();
+      assert.deepEqual(await readFile(saved), bytes);
+    }
+    await writeFile(saved, observed);
+    for (const listing of [[b], [c]]) {
+      const unlisted = await later.reopen(listing);
+      await assert.rejects(confirm(unlisted), /list_both_pages/);
+      await unlisted.close();
+    }
+    const owner = await later.reopen();
+    const prior = at("state/returned/" + relative(at(""), dirname(ensMirrorAdmissionFile)));
+    for (const file of [join(prior, "page/car/site.car"), join(dirname(later.admissionFile), "page/car/site.car"),
+      at("state/returned/" + backend)]) {
+      const bytes = await readFile(file);
+      await writeFile(file, "changed");
+      await assert.rejects(confirm(owner), /write_unconfirmed/);
+      await writeFile(file, bytes);
+    }
+    missingPin = b;
+    await assert.rejects(confirm(owner), /write_unconfirmed/);
+    missingPin = "";
+    fault.missingKey = true;
+    await assert.rejects(confirm(owner), /write_unconfirmed/);
+    fault.missingKey = false;
+    provider.changeTarget();
+    await assert.rejects(confirm(owner), /write_unconfirmed/);
+    provider.importPage(b);
+    provider.restore();
+    provider.importPage(c);
+    assert.deepEqual(await readFile(saved), observed);
+    assert.equal((await confirm(owner)).state, "confirmed");
+    await owner.close();
+    const confirmed = JSON.parse(await readFile(saved, "utf8"));
+    assert.deepEqual(confirmed.published, source.published);
+    assert.deepEqual(confirmed.renewal, source.renewal);
+    assert.deepEqual(confirmed.transition, source.transition);
+    assert.equal(confirmed.publicationPin, source.publicationPin);
+    assert.equal(writes.length, count);
+
+    const active = await later.reopen();
     assert.equal((await active.setup.renewIfDue()).outcome, "renewed");
     assert.equal(provider.target(), "/ipfs/" + b);
-    assert.equal((await active.setup.act("ens-publish", { expectedRootCid: c, expectedCarSha256: hash("later archive"),
-      expectedEns: ens, confirmPublish: true }, { communityId, origin })).state, "published");
+    assert.equal((await publishC(active)).state, "published");
     await active.close();
     assert.equal(provider.target(), "/ipfs/" + c);
+    assert.deepEqual(writes.slice(count), [b, c].map(root => "/ipfs/" + root));
+    assert(!calls.includes("key/gen"));
   });
 });
