@@ -1,10 +1,9 @@
 import { CallExecutionError, ContractFunctionExecutionError, HttpRequestError, TimeoutError } from "viem";
 import { canonical, CommunityError, hashJson, insist, integer, object } from "../packages/community/common.ts";
-import type { CatalogPublicationPorts } from "../packages/community/catalog-publication.ts";
 import { authorizeCanonicalRequest, canonicalPath, readCanonicalBytes } from "../packages/recognition/canonical-protocol.ts";
 import { checkCollector, collectorPost, receiptHeader, type CollectorSelection, type CollectorSend } from "../packages/recognition/collector-channel.ts";
 import { collectorFrames, collectorRelay } from "../packages/recognition/collector-stream.ts";
-import { collectorOperations, collectorResponse } from "./collector-operations.ts";
+import { collectorOperations, collectorResponse, type CollectorPorts } from "./collector-operations.ts";
 import { communityCanonicalFetch } from "./community-canonical.ts";
 
 function delay(ms: number, signal: AbortSignal) {
@@ -63,7 +62,7 @@ function temporaryConfigurationRead(error: unknown) {
 
 // Supervised separately from publication leases. No startup registration.
 // Three collectors leave a reader available even with both audio slots busy.
-export async function runRecognitionCollector(ports: CatalogPublicationPorts, selection: CollectorSelection,
+export async function runRecognitionCollector(ports: CollectorPorts, selection: CollectorSelection,
   send: CollectorSend, stop: AbortSignal) {
   const group = new AbortController();
   const signal = AbortSignal.any([stop, group.signal]);

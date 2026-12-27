@@ -1,6 +1,12 @@
-import type { CollectorCheck } from "../packages/recognition/canonical-intent.ts";
+import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type { PublicClient } from "viem";
 import type { CatalogPublicationPorts } from "../packages/community/catalog-publication.ts";
+
+// Only the site can bind a fresh configuration read to a collector claim.
+export type CollectorCheck = (() => void) & { readonly signal?: AbortSignal };
+export interface CollectorPorts extends CatalogPublicationPorts {
+  currentConfiguration(check?: CollectorCheck): Promise<CommunityConfig>;
+}
 
 // Guard calls, not just property access. A caller may have saved a method,
 // a bound statement or an object body before its last await.
@@ -88,7 +94,7 @@ export function collectorDatabase(db: D1Database, check: () => void) {
   return wrap(db);
 }
 
-export function collectorOperations(ports: CatalogPublicationPorts, check: CollectorCheck): CatalogPublicationPorts {
+export function collectorOperations(ports: CollectorPorts, check: CollectorCheck): CatalogPublicationPorts {
   const client = (original: PublicClient) => ports.collectorClient?.(original, check) ?? collectorClient(original, check);
   const posting = ports.posting, verification = ports.ownerVerification;
   const media = guarded(ports.media, check);

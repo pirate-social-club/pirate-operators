@@ -227,9 +227,8 @@ import {
 import { authenticatedRegistrationBlock } from "./community-registration-block.ts";
 import { attended, type PublicResultStore } from "./public-result-store.ts";
 import { ChainUnreachable, watchChain } from "./public-chain-watch.ts";
-import { collectorClient, collectorDatabase, collectorFetch, guarded } from "./collector-operations.ts";
+import { collectorClient, collectorDatabase, collectorFetch, guarded, type CollectorCheck, type CollectorPorts } from "./collector-operations.ts";
 import { batchedReadClient } from "../packages/community/chain-batch-limits.ts";
-import type { CollectorCheck } from "../packages/recognition/canonical-intent.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { keptSongProofs, type KeptSongProofs } from "./kept-song-proof.ts";
 import { publicSongAudio, type ProvedSongAudio } from "./public-song-audio.ts";
@@ -1582,7 +1581,7 @@ function checkSiteConfiguration(config: CommunityConfig, deployment: CommunityDe
 
 /** The same fresh authority and runtime for direct and collected canonical questions. */
 export function canonicalCatalog(env: CommunityEnv, config: CommunityConfig,
-  timing = new RequestTiming(), ports = dependencies(env, timing, "included"), deployment = deploymentProfile(env)) {
+  timing = new RequestTiming(), ports = dependencies(env, timing, "included"), deployment = deploymentProfile(env)): CollectorPorts {
   const runtime = ports.releaseRuntime?.(config) ??
     firstSongRuntime(env, config, async check =>
       checkSiteConfiguration(await freshAuthority(ports, deployment)(check), deployment), deployment, timing.chainCall);
