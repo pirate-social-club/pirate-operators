@@ -219,7 +219,7 @@ test("private Live installed media read, restart, replacement and retirement thr
   let delay: "headers" | "body" | undefined;
   let arrived = Promise.withResolvers<void>(), hold = Promise.withResolvers<void>();
   let versionRead = Promise.withResolvers<void>(), releaseVersion = Promise.withResolvers<void>();
-  let finalProbe: (() => void) | undefined;
+  let finalProbe: (() => void | Promise<void>) | undefined;
   let applicationIdentity: Record<string, unknown> = {}, readerProof: string | undefined;
   let evidence: (() => string | undefined) | undefined;
   const playlistReference = h("c").slice(2), playlistObject = "/bzz/" + playlistReference + "/";
@@ -243,7 +243,14 @@ test("private Live installed media read, restart, replacement and retirement thr
     const headers: Record<string, string> = { [header]: active };
     const proof = evidence ? evidence() : readerProof;
     if (proof !== undefined) headers[readerHeader] = proof;
-    if (path === probe) { probes++; await finalProbe?.(); return new LocalResponse(null, { status: 204, headers }); }
+    if (path === probe) {
+      probes++;
+      // The overlap callback releases the version read synchronously. Only
+      // the deliberate last-HEAD hold should yield before returning proof.
+      const wait = finalProbe?.();
+      if (wait) await wait;
+      return new LocalResponse(null, { status: 204, headers });
+    }
     const body = path === feedPath ? pointer || rewritten : path === playlistObject ? rewritten : "piece";
     if (path === feedPath) {
       feedReads++;
