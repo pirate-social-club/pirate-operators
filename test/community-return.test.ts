@@ -92,6 +92,32 @@ test("old broadcasts end, their paid orders stay used, and open payouts wait for
   assert.deepEqual(read(), after);
 });
 
+// Ways to fail: a recording behind the lost private writer still offers to play; an
+// ordinary site loses recordings that Swarm still has; a repeat moves the time.
+test("no copied recording of a private Live plays again, and an ordinary site keeps its own", async (t) => {
+  const dir = await folder(t);
+  const live = { paidOwner: "0xnewowner", hostWallet: "0xhost", copySha256: "a".repeat(64) };
+  for (const privateLive of [true, false]) {
+    const file = join(dir, `recordings-${privateLive}.sqlite`), db = new DatabaseSync(file);
+    db.exec("CREATE TABLE setup_schema(version INTEGER); CREATE TABLE karaoke_state(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    for (const name of ["0029_live.sql", "0031_live_paid_orders.sql"]) db.exec(await migration(name));
+    db.exec("PRAGMA foreign_keys=OFF");
+    const broadcast = db.prepare(`INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,
+      admission_state,broadcast_json,created_at_ms,updated_at_ms) VALUES('c',?1,?1,'a',?1,?1,?2,?3,1,1)`);
+    const done = { id: "done", state: "ended", endedAtMs: 5, replayUntilMs: NOW + 1000 }, lost = { ...done, id: "lost", replayLostAtMs: 6 };
+    broadcast.run("done", "ended", JSON.stringify(done));
+    broadcast.run("lost", "ended", JSON.stringify(lost));
+    broadcast.run("unpub", "unpublished", JSON.stringify({ id: "unpub", state: "ended" }));
+    db.close();
+    for (const now of [NOW, NOW + 1]) assert.deepEqual(
+      settleCommunity(file, now, { ...live, ...(privateLive && { private: true as const }) }).broadcasts, []);
+    assert.deepEqual(rows(file, "SELECT revision,broadcast_json FROM live_broadcasts ORDER BY broadcast_id")
+      .map(row => [row.revision, JSON.parse(String(row.broadcast_json))]), [
+      privateLive ? [1, { ...done, updatedAtMs: NOW, replayLostAtMs: NOW }] : [0, done],
+      [0, lost], [0, { id: "unpub", state: "ended" }]]);
+  }
+});
+
 // Ways to fail: a paid Live that had not begun (preparing or unpublished) is
 // ended before LOST_LIVE is written and omitted, or a broadcast that had
 // already begun (live) or ended is falsely reported as never able to start.
@@ -249,6 +275,8 @@ test("a copy is put on a fresh server, blocked until it is finished, with a new 
     await chmod(at(name, "setup"), 0o755); // As setup makes it.
     return { opened: at("opened"), copySha256: "a".repeat(64), state: at(name, "state"), keys: at(name, "keys"), setup: at(name, "setup") };
   };
+  // The copy says when it was made. The owner reads that time before comments open.
+  await put(at("opened", REPORT), JSON.stringify({ createdAt: "2026-12-28T03:00:00.000Z", notComplete: [], leftOut: [] }));
   const target = await fresh("new"), text = (path: string) => readFile(at("new", path), "utf8");
 
   // Setup takes the identities for a complete set, and deletes the opened copy after `placed.json`.
@@ -279,6 +307,7 @@ test("a copy is put on a fresh server, blocked until it is finished, with a new 
 
   const result = await placeCommunityReturn(target);
   assert.deepEqual([...new Set(finishing)], ["identities.json", "placed.json"]);
+  assert.equal(JSON.parse(await text("state/returned/placed.json")).copiedAt, "2026-12-28T03:00:00.000Z");
   assert.deepEqual(await lost(), []);
   for (const [path, value] of Object.entries(back)) {
     assert.equal(await text(path), value);

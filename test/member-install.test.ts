@@ -32,6 +32,7 @@ test("installed member Publish and renewal read the approved primary over loopba
   if (!run) return t.skip("this host does not allow a private network namespace");
   const results = await run(80, join(import.meta.dirname, "fixtures/member-registration.ts"), "publish");
   assert.deepEqual(results, ["closed", "pinned", "prepared", "reopened", "approved",
-    "ordinary CA", "published", "changed leaf refused", "wrong installation refused", "missing approval refused", "renewed"]);
+    "ordinary CA", "published", "changed leaf refused", "wrong installation refused", "missing approval refused", "renewed",
+    "next release published"]);
   t.diagnostic(JSON.stringify(results));
 });

@@ -72,7 +72,7 @@ An upgrade cannot change or remove a name that the site has.
 
 ## Change the page at an installed ENS name
 
-An ordinary upgrade keeps renewing the published page. Only a listener page can be replaced with this command. A new member page requires a new signed selection. If the command reports `web2_upgrade_ens_member_approval_required`, use the printed repeat command to keep the existing page. The refusal preserves an unexpired approval for an unchanged ordinary upgrade.
+An ordinary upgrade keeps renewing the published page. This command replaces it with the page of the new release. A page that opens the community on phones keeps its key, server address and `.eth` addresses, and only its release changes. If the command reports `web2_upgrade_ens_member_approval_required`, the proposed page is of another kind or for another phone address. Use the printed repeat command to keep the existing page.
 
 Older installed commands reject the page options with `usage`. Start with a plain check of the intended release. Use the same commit or folder, release digest and site for both commands.
 
@@ -81,7 +81,7 @@ sudo community-upgrade COMMIT RELEASE_DIGEST --check
 sudo community-upgrade COMMIT RELEASE_DIGEST --update-ens-page
 ```
 
-The check installs the release’s command and shows an ordinary plan. It stops before owner approval or a site switch. Do not complete an ordinary upgrade in between. That would use up this release. For an eligible listener page, the second command discards the checked plan and asks for a fresh review of the page change.
+The check installs the release’s command and shows an ordinary plan. It stops before owner approval or a site switch. Do not complete an ordinary upgrade in between. That would use up this release. The second command discards the checked plan and asks for a fresh review of the page change.
 
 Compare the ENS name, IPNS key, both roots and both admission digests on the owner approval page. Approval installs the choice. The published page keeps renewing until the owner chooses Publish update in Settings. Both roots stay listed. Keep both archives and the publication record.
 

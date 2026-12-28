@@ -22,6 +22,7 @@ import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { heldAfterReturn } from "../services/return-hold.ts";
 import { RETURN_HOLD } from "../services/return-hold-file.ts";
+import { plansFolder, returnFiles } from "./fixtures/return-files.ts";
 import { readPublicKey } from "../deploy/linux/community-copy-format.ts";
 import { writeCommunityCopy } from "../deploy/linux/community-copy.ts";
 import { canonicalDigest, canonicalPublicKeyIdentity, signRecord } from "../deploy/linux/installed-records.ts";
@@ -338,7 +339,9 @@ test(destroyed ? "a destroyed host with an unreachable former address allows pla
     schema: string;
     copySha256: string;
     returnId: string;
+    copiedAt?: string;
   };
+  assert.equal(new Date(committedHoldBody.copiedAt ?? "").toISOString(), committedHoldBody.copiedAt, "the time that the copy itself names");
   assert.equal(committedHoldBody.schema, "pirate.community-return-hold/1");
   assert.equal(committedHoldBody.copySha256, sha("a"));
   assert.match(committedHoldBody.returnId, /^[a-f0-9]{64}$/);
@@ -703,8 +706,8 @@ test(destroyed ? "a destroyed host with an unreachable former address allows pla
   await openCopy({ copy: again, privateKeyFile: privateKey, folder: join(root, "opened-again") });
   const copied = openSqliteD1(await returnedDatabase(join(root, "opened-again/state/data/db")));
   t.after(() => copied.close());
-  const held = (returnId: string) => heldAfterReturn({ DB: copied as unknown as D1Database, UPGRADE_HOLD: {
-    fetch: async () => Response.json({ schema: "pirate.community-return-hold/1", copySha256: sha("a"), returnId }) } as unknown as Fetcher }, "payouts");
+  const held = (returnId: string) => heldAfterReturn({ DB: copied as unknown as D1Database, UPGRADE_HOLD: plansFolder(
+    returnFiles({ schema: "pirate.community-return-hold/1", copySha256: sha("a"), returnId })) }, "payouts");
   assert.deepEqual([await held(returnId), await held(sha("b"))], [false, true]);
   await service.close();
 });

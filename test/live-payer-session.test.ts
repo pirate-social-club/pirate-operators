@@ -57,6 +57,7 @@ import { createSwarmLiveTransport, publicationConfiguration } from "../services/
 import { firstSong } from "../services/first-song-profile.ts";
 import { LOST_LIVE, REVIEW_LIVE } from "../services/return-hold-file.ts";
 import { returnReleaseApi } from "../services/return-hold.ts";
+import { plansFolder, returnFiles } from "./fixtures/return-files.ts";
 import { communityRuntime } from "./community-runtime.ts";
 import { configuration, publisher } from "./fixtures/release-admission.ts";
 import { releasePostsFixture } from "./fixtures/release-posts.ts";
@@ -77,8 +78,8 @@ async function site(runtime?: Miniflare, returned?: { community: Community; owne
     COMMUNITY_NAME: "Payer", PLAN_ID: "plan-payer", APPLICATION_PROFILE_HASH: `0x${"a".repeat(64)}`,
     COMMUNITY_PUBLISHER_PRIVATE_KEY: `0x${"12".repeat(32)}`, MANAGED_PROFILE_HASH: "payer-fixture",
     COMMUNITY_PIN_SERVICE: { fetch: async () => Response.json({ bytes: LIVE_ROOM, below: 0 }) },
-    UPGRADE_HOLD: { fetch: async () => hold.on ? Response.json({ schema: "pirate.community-return-hold/1",
-      copySha256: "a".repeat(64), returnId: hold.returnId }) : new Response(null, { status: 404 }) },
+    UPGRADE_HOLD: plansFolder((name) => hold.on ? returnFiles({ schema: "pirate.community-return-hold/1",
+      copySha256: "a".repeat(64), returnId: hold.returnId })(name) : undefined),
     LIVE_HOST_WALLET: host.address, LIVE_PAID_OWNER: owner,
     LIVE_SWARM_NODE_URL: "https://writer.invalid", LIVE_SWARM_GATEWAY_URL: "https://gateway.invalid",
     LIVE_SWARM_FEED_PRIVATE_KEY: "99".repeat(32),
@@ -426,6 +427,7 @@ test("a site that returns with a new writer can be upgraded and takes a new paid
   await assert.rejects(view(back, await back.member(stranger)), { status: 403, code: "community_owner_required" });
   await assert.rejects(view(back, hostBack, `0x${"9".repeat(64)}`), { status: 401, code: "session_required" });
   assert.deepEqual((await view(back, hostBack)).lostLives, [firstPaid]);
+  await view(back, hostBack, configuration.communityId, "comments");
   await view(back, hostBack, configuration.communityId, "payouts");
   await view(back, hostBack, configuration.communityId, "drawings");
   const released = await view(back, hostBack, configuration.communityId, "broadcasts");
@@ -465,8 +467,8 @@ test("a site that returns with a new writer can be upgraded and takes a new paid
     const again = await site(undefined, { owner: live.paidOwner, now: at,
       community: { db: restored as unknown as D1Database, media: s.community.media, dispose: async () => undefined } });
     const signedIn = await again.member();
-    again.env.UPGRADE_HOLD = { fetch: async () => Response.json({ schema: "pirate.community-return-hold/1",
-      copySha256, returnId: "d".repeat(64) }) } as unknown as Fetcher;
+    again.env.UPGRADE_HOLD = plansFolder(returnFiles({ schema: "pirate.community-return-hold/1",
+      copySha256, returnId: "d".repeat(64) }));
     return { restored, orders: (await view(again, signedIn)).lostLives };
   };
   const { restored, orders } = await readCopy(second, live.copySha256, now + 3);
@@ -980,7 +982,7 @@ test("return review and reopening after release: " + history, async t => {
         assert.deepEqual(await ownerView(await fresh(settled + 3)), seen);
       }
       const success = await again.read(await submit(again));
-      assert.deepEqual(success, { held: body.work === "drawings" ? ["broadcasts", "payouts"] : ["payouts", "drawings"],
+      assert.deepEqual(success, { held: body.work === "drawings" ? ["broadcasts", "comments", "payouts"] : ["comments", "payouts", "drawings"],
         drawings: [], lostLives: expected });
       const retry = await fresh(settled + 4);
       assert.deepEqual(await ownerView(retry), success);

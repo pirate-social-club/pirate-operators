@@ -23,7 +23,7 @@ import {
   linuxWeb2DraftFrom,
   type LinuxWeb2Draft,
 } from "../../packages/community-setup/linux-web2-profile.ts";
-import { discussionReturnFiles, verifyUnopenedRestoreReceipt } from "../../services/linux-discussion-policy.ts";
+import { verifyUnopenedRestoreReceipt } from "../../services/linux-discussion-policy.ts";
 import {
   hash,
   rawDigest,
@@ -415,11 +415,7 @@ async function checkGen1RecoveryHistory(
   }
 
   if (names.includes("web2-restore-completed.json")) {
-    const dormantReturn = discussionReturnFiles.some((name) =>
-      bindingEntries.includes(name),
-    );
     const activeDiscussion =
-      !dormantReturn &&
       discussionRequest(p.graph, { dormant: true }) !== undefined;
     const backupsRoot = join(p.target.maintenanceDirectory, "backups");
     await privateDirectory(backupsRoot);

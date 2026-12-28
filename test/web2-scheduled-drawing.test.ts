@@ -24,6 +24,7 @@ import {
 import { RewardStore } from "../packages/rewards/store.ts";
 import { lastPrizeWallets } from "../services/community-account-block.ts";
 import { heldAfterReturn, returnReleaseApi } from "../services/return-hold.ts";
+import { returnPermit } from "./fixtures/return-files.ts";
 import { ScheduledJobs } from "../services/scheduled-jobs.ts";
 import type { CommunityPrivateDance } from "../services/community-private-dance.ts";
 import { communityIpfsTransport } from "../services/community-deployment-profile.ts";
@@ -273,9 +274,11 @@ test("scheduled runs attach, close and seal an opened drawing past stalled media
   assert.equal(await f.one("SELECT state AS v FROM reward_offers"), "open");
 
   // The site came back from a copy: nothing is signed until the owner releases it.
-  const sent = f.anchors.sent.length, hold = { answer: () => Response.json({ schema: "pirate.community-return-hold/1",
-    copySha256: "a".repeat(64), returnId: "b".repeat(64) }) };
+  const back = { schema: "pirate.community-return-hold/1" as const, copySha256: "a".repeat(64), returnId: "b".repeat(64) };
+  const missing = () => new Response("", { status: 404 }), permitted = () => Response.json(returnPermit(back));
+  const sent = f.anchors.sent.length, hold = { answer: () => Response.json(back), permit: permitted };
   f.env.UPGRADE_HOLD = { fetch: async (url: string) => {
+    if (url === "http://upgrade-hold/web2-return.json") return hold.permit();
     assert.equal(url, "http://upgrade-hold/web2-return-hold.json");
     return hold.answer();
   } } as unknown as Fetcher;
@@ -286,11 +289,14 @@ test("scheduled runs attach, close and seal an opened drawing past stalled media
     return ((await f.read("/api/rewards/offers")).offers as { offerId: string }[]).map(({ offerId }) => offerId);
   };
   const returned = hold.answer;
-  assert.deepEqual(await offered(() => new Response("", { status: 404 })), ["drawing_01"]);
+  hold.permit = missing;
+  assert.deepEqual(await offered(missing), ["drawing_01"], "a site that never came back");
+  hold.permit = permitted;
+  assert.deepEqual(await offered(missing), [], "the hold is lost");
   assert.deepEqual(await offered(() => new Response("", { status: 500 })), []);
   assert.deepEqual(await offered(returned), []);
   f.at(f.cutoffAt);
-  for (const answer of [hold.answer, () => new Response("{", { status: 200 }), () => new Response("", { status: 500 }),
+  for (const answer of [hold.answer, missing, () => Response.json({ ...back, copySha256: "c".repeat(64) }), () => new Response("{", { status: 200 }), () => new Response("", { status: 500 }),
     () => Response.json({}), () => { throw Error("unreadable"); }]) {
     hold.answer = answer;
     await f.schedule();
@@ -300,7 +306,7 @@ test("scheduled runs attach, close and seal an opened drawing past stalled media
     assert.equal(await f.one("SELECT state AS v FROM reward_offers"), "open");
   }
   // The owner is shown this drawing, releases it by name, and it goes on below.
-  hold.answer = () => Response.json({ schema: "pirate.community-return-hold/1", copySha256: "a".repeat(64), returnId: "b".repeat(64) });
+  hold.answer = returned;
   await f.env.DB.prepare("CREATE TABLE IF NOT EXISTS karaoke_state(key TEXT PRIMARY KEY, value TEXT NOT NULL)").run();
   let rewardsOn = false;
   const owned = (path: string, body?: object) => returnReleaseApi(new Request(f.origin + "/api/operator/return" + path,
@@ -308,18 +314,25 @@ test("scheduled runs attach, close and seal an opened drawing past stalled media
     freshController: async () => f.profile.operatorWallet, rewards: () => rewardsOn ? new RewardStore(f.env.DB, f.profile) : null, now: f.ports.now });
   // Rewards stays off until the Wizard has found the owner's approval again.
   await assert.rejects(owned("/release", { work: "drawings", offerIds: [] }), /community_return_rewards_off/);
-  assert.deepEqual(await owned(""), { held: ["broadcasts", "payouts", "drawings"], drawings: [], rewardsOff: true });
+  assert.deepEqual(await owned(""), { held: ["broadcasts", "comments", "payouts", "drawings"], drawings: [], rewardsOff: true });
   assert.equal(await heldAfterReturn(f.env, "drawings"), true);
   rewardsOn = true;
-  assert.deepEqual(await owned(""), { held: ["broadcasts", "payouts", "drawings"],
+  assert.deepEqual(await owned(""), { held: ["broadcasts", "comments", "payouts", "drawings"],
     drawings: [{ offerId: "drawing_01", songKey, cutoffAt: f.cutoffAt, entries: null }] });
   for (const offerIds of [[], ["drawing_02"], ["drawing_01", "drawing_02"], "drawing_01"])
     await assert.rejects(owned("/release", { work: "drawings", offerIds }), /community_return_drawing_changed/);
   assert.equal(await heldAfterReturn(f.env, "drawings"), true);
-  assert.deepEqual(await owned("/release", { work: "drawings", offerIds: ["drawing_01"] }), { held: ["broadcasts", "payouts"], drawings: [] });
+  assert.deepEqual(await owned("/release", { work: "drawings", offerIds: ["drawing_01"] }), { held: ["broadcasts", "comments", "payouts"], drawings: [] });
+
+  // Without its hold nobody can tell which return that release was for.
+  f.at(f.cutoffAt);
+  hold.answer = missing;
+  await f.schedule();
+  assert.equal(f.anchors.sent.length, sent);
+  assert.equal(await f.one("SELECT state AS v FROM reward_offers"), "open");
+  hold.answer = returned;
 
   // At the cutoff, media never returns and the payment reader is down.
-  f.at(f.cutoffAt);
   let release = () => {};
   f.media.tick = () => new Promise<void>((resolve) => { release = resolve; });
   f.payments.fail = true;
