@@ -1,7 +1,6 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import {
-  Avatar,
   CommunityAvatar,
   IconArrowLeft,
   IconButton,
@@ -59,7 +58,6 @@ export interface SongEarnActivity {
 
 export interface SongDetailScreenProps {
   readonly communityName: string;
-  readonly communityHref?: string;
   readonly post?: CommunityPost;
   readonly language?: string;
   /** Optional relative age label override (used by stories; live derives from publishedAt). */
@@ -112,7 +110,6 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
     earnSheetFocusTarget?.focus({ preventScroll: true });
     setEarnTerms(terms);
   };
-  const communityHref = () => props.communityHref ?? "/#/community";
   const state = () =>
     props.loading
       ? "loading"
@@ -176,33 +173,6 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
           >
             <IconArrowLeft class="size-5" />
           </IconButton>
-          <a
-            class="flex min-w-0 items-center gap-2 rounded-full hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            href={communityHref()}
-            onClick={(event) => {
-              if (
-                event.defaultPrevented ||
-                event.button !== 0 ||
-                event.metaKey ||
-                event.ctrlKey ||
-                event.shiftKey ||
-                event.altKey
-              )
-                return;
-              event.preventDefault();
-              props.onOpenCommunity();
-            }}
-          >
-            <Avatar
-              class="text-xs leading-3"
-              fallback={props.communityName}
-              fallbackSeed={props.communityName}
-              size="xs"
-            />
-            <span class="truncate text-base leading-6 font-semibold text-foreground">
-              {props.communityName}
-            </span>
-          </a>
           <Show when={headerMenuActions()}>
             {(actions) => (
               <div class="ml-auto flex shrink-0 items-center">
