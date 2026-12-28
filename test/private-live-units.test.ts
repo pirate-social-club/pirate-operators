@@ -4,6 +4,7 @@
 // 3. The reader sees the site's inputs, or the author sees the site.
 // 4. A stop hangs because the first process of a namespace ignores SIGTERM.
 // 5. A start that failed stays behind in systemd.
+// 6. The author refuses because it cannot even look at the masked release, below the folder that setup closes.
 // Both programs are the real isolation check, behind the real sockets and start lines.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -20,12 +21,20 @@ import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-bind
 import { copyAuthorFiles, listedAuthorFiles } from "./fixtures/private-live-author-copy.ts";
 
 const run = promisify(execFile), system = "/run/systemd/system", id = "unit-test", proxy = "pirate-writer-proxy.service";
+/** Python with the setup program loaded. */
+const withSetup = async (code: string, argument: string) => (await run("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, json, subprocess, sys
+from types import SimpleNamespace
+spec = importlib.util.spec_from_file_location("setup", "deploy/linux/web2-host-setup-cli.py")
+setup = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(setup)
+${code}`, argument], { cwd: join(import.meta.dirname, "..") })).stdout.trim();
 const hosted = process.geteuid!() === 0 && process.env.HOME === "/home/runner" && existsSync(system);
 
 test("systemd starts both programs of private Live isolated and without any right", {
   skip: !hosted && "It changes accounts and units, so it runs only on a hosted runner.", timeout: 90_000,
 }, async t => {
-  const base = "/var/lib/pirate-unit-test", runtime = "/run/pirate-unit-test", release = join(base, "release"), state = join(base, "state");
+  const base = "/var/lib/pirate-unit-test", runtime = "/run/pirate-unit-test", release = join(base, "releases/one"), state = join(base, "state");
   const stamp = "/var/lib/pirate-writer-setup", author = authorPaths(id), config = join(state, "private-playback/private-live.json");
   const made = [base, runtime, stamp, authorStore, author.root, dirname(author.config), author.control];
   for (const path of [...made, join(system, proxy)]) assert(!existsSync(path), path);
@@ -58,6 +67,13 @@ test("systemd starts both programs of private Live isolated and without any righ
   // The release's own files. Only the first file of each process is another one.
   await mkdir(base);
   const listed = await listedAuthorFiles(join(base, "list"));
+  // Setup's own function makes the folder above the release, so its rights here are the real ones.
+  await withSetup(`
+host = object.__new__(sys.modules["web2_host_setup_host"].Host)
+sys.modules["web2_host_setup_record"].Record.directory(SimpleNamespace(h=host), sys.argv[1])
+`, dirname(release));
+  const above = await stat(dirname(release));
+  assert.deepEqual([above.uid, above.gid, above.mode & 0o777], [1000, 1000, 0o700]);
   for (const [role, root, program] of [["reader", release, "service"], ["author", author.root, "author"]] as const) {
     await copyAuthorFiles(listed.release, root, listed.files);
     await put(join(root, `source/deploy/bee-writer/private-live-${program}.ts`), `
@@ -112,11 +128,6 @@ test("systemd starts both programs of private Live isolated and without any righ
   // Setup asks this before the review. It uses the staged start lines, so it cannot drift from them.
   await t.test("setup accepts this server and refuses a start without the namespace", async () => {
     const check = `
-import importlib.util, json, subprocess, sys
-from types import SimpleNamespace
-spec = importlib.util.spec_from_file_location("setup", "deploy/linux/web2-host-setup-cli.py")
-setup = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(setup)
 part, pairs = sys.modules["web2_host_setup_private"], json.loads(sys.argv[1])
 class Staged(part.PrivateLiveSteps):
     def __init__(self): self.h = SimpleNamespace(root=lambda argv, allow: (subprocess.run(argv).returncode, ""))
@@ -127,7 +138,7 @@ try:
 except setup.Stop as stop:
     print(str(stop), stop.report["unit"])
 `;
-    const verdict = async (text: string) => (await run("/usr/bin/python3", ["-I", "-B", "-c", check, text], { cwd: join(import.meta.dirname, "..") })).stdout.trim();
+    const verdict = (text: string) => withSetup(check, text);
     const text = JSON.stringify(units);
     assert.equal(await verdict(text), "starts");
     const bare = text.replaceAll("/usr/bin/unshare --pid --fork --mount-proc ", "");
