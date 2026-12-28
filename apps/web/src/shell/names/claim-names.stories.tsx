@@ -2,7 +2,7 @@ import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { createSignal, untrack } from "solid-js";
 import { expect, userEvent, within } from "storybook/test";
 import { CommunityPageShell } from "../reference/community-page-shell.tsx";
-import { ChooseHandleOnTld, HandlesList, type NameAnswer } from "./claim-names.tsx";
+import { ChooseHandleOnTld, HandlesList, SendNameSheet, type NameAnswer } from "./claim-names.tsx";
 import { NamesPage } from "./names-parts.tsx";
 import emojiPicture from "./pictures/emoji.svg";
 import expiredPicture from "./pictures/expired.svg";
@@ -91,11 +91,21 @@ export const OneEmoji: Story = { name: "Later: one emoji costs the same as one l
 export const EmojiRefused: Story = { name: "An emoji joined from several", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="👨‍👩‍👧" /> };
 export const Desktop: Story = { name: "On a computer", render: () => <Claim label="nightowl" desktop /> };
 
-function Handles() {
+function Handles(props: { sending?: boolean }) {
+  const start = untrack(() => props.sending ?? false);
   const [shown, setShown] = createSignal("nightowl.harbor");
+  const [names, setNames] = createSignal<readonly string[]>(["nightowl.harbor", "nightowl.lights", "dj.harbor"]);
+  const [sending, setSending] = createSignal(start);
+  const send = (name: string) => {
+    setNames((list) => list.filter((one) => one !== name));
+    setShown((now) => (now === name ? names().find((one) => one !== name) ?? "" : now));
+    setSending(false);
+  };
   return (
     <NamesPage title="Handles" onBack={() => {}}>
-      <HandlesList names={["nightowl.harbor", "nightowl.lights"]} shown={shown()} open={["tide"]} onShow={setShown} onClaim={() => {}} />
+      <HandlesList names={names()} gifts={{ "dj.harbor": "tidal.harbor" }} shown={shown()} open={["tide"]}
+        onShow={setShown} onClaim={() => {}} onSend={() => setSending(true)} />
+      <SendNameSheet open={sending()} names={names()} to={start ? "wavemaker.harbor" : undefined} onSend={send} onClose={() => setSending(false)} />
     </NamesPage>
   );
 }
@@ -110,6 +120,7 @@ export const YourHandles: Story = {
     await userEvent.click(page.getByRole("radio", { name: /nightowl\.harbor/u }));
   },
 };
+export const SendName: Story = { name: "Sending a name to somebody", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Handles sending /> };
 /** These four files are what the contract itself draws. */
 export const Pictures: Story = {
   name: "The picture a wallet shows",

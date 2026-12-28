@@ -3,8 +3,19 @@
 // community.
 import type { JSX } from "@solidjs/web";
 import { Show } from "solid-js";
-import { IconCaretRight, IconShareNetwork, Type, buttonVariants, cn } from "../../design-system.ts";
+import { IconCaretRight, IconShareNetwork, Type } from "../../design-system.ts";
 import { ErrorState } from "../../ui/error-state.tsx";
+
+/** The way to the community: small, because the page is about the member. */
+function CommunityLink(props: { name: string; href: string }) {
+  return (
+    <a href={props.href}
+      class="flex min-h-8 max-w-full items-center gap-1 rounded text-sm font-medium text-primary-text underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+      <span class="truncate">{props.name}</span>
+      <IconCaretRight class="size-4 shrink-0 rtl:rotate-180" />
+    </a>
+  );
+}
 
 /** The app's profile without what needs the app: no Back, votes or comments.
  * ProfileLayout takes the community as text, so its header is repeated here. */
@@ -15,8 +26,6 @@ export function NameSite(props: {
   bio?: string;
   coverSrc?: string;
   avatarSrc?: string;
-  /** How the community is reached. */
-  way?: "link" | "button";
   children?: JSX.Element;
 }) {
   const initial = () => [...new Intl.Segmenter("en").segment(props.name)][0]?.segment.toUpperCase();
@@ -42,20 +51,9 @@ export function NameSite(props: {
           </div>
           <div class="flex min-w-0 flex-1 basis-0 flex-col items-start gap-1">
             <Type as="h1" variant="h2" class="break-words leading-8">{props.name}</Type>
-            <Show when={props.way !== "button"} fallback={<Type variant="caption" class="text-sm">{props.communityName}</Type>}>
-              <a href={props.communityHref}
-                class="flex max-w-full items-center gap-1 rounded text-sm font-medium text-primary-text underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                <span class="truncate">{props.communityName}</span>
-                <IconCaretRight class="size-4 shrink-0 rtl:rotate-180" />
-              </a>
-            </Show>
+            <CommunityLink name={props.communityName} href={props.communityHref} />
           </div>
           <Show when={props.bio}><p class="basis-full whitespace-pre-wrap break-words md:order-1">{props.bio}</p></Show>
-          <Show when={props.way === "button"}>
-            <a href={props.communityHref} class={cn(buttonVariants({ variant: "outline" }), "mt-1 inline-flex w-full items-center justify-center bg-transparent md:mt-0 md:w-auto")}>
-              Visit community
-            </a>
-          </Show>
         </section>
         <div class="px-5">{props.children}</div>
       </div>
@@ -66,15 +64,9 @@ export function NameSite(props: {
 /** A name nobody claimed in the app, or whose profile is hidden. */
 export function NameSiteEmpty(props: { name: string; communityName: string; communityHref: string }) {
   return (
-    <main class="mx-auto flex min-h-dvh w-full max-w-[640px] flex-col bg-background px-5 text-foreground">
-      <div class="flex flex-1 items-center justify-center">
-        <ErrorState page tone="calm" headingLevel="h1" title={props.name} description="There’s no profile here." />
-      </div>
-      <div class="border-t border-border-soft pb-[max(1rem,env(safe-area-inset-bottom))] pt-3">
-        <a href={props.communityHref} class={cn(buttonVariants({ size: "lg" }), "inline-flex w-full items-center justify-center")}>
-          Open {props.communityName}
-        </a>
-      </div>
+    <main class="mx-auto flex min-h-dvh w-full max-w-[640px] flex-col items-center justify-center gap-3 bg-background px-5 text-foreground">
+      <ErrorState page tone="calm" headingLevel="h1" title={props.name} description="There’s no profile here." />
+      <CommunityLink name={props.communityName} href={props.communityHref} />
     </main>
   );
 }

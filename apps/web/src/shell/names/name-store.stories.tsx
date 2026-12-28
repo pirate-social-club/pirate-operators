@@ -32,8 +32,8 @@ const PAID_IN = ["Paid in", "USDm"] as const;
 const image = (src: string) => <img src={src} alt="" class="size-full" />;
 const tokens = () => [
   { symbol: "USDm", name: "MegaUSD", amount: "25", worth: "$25.00", enough: true, icon: image(usdm) },
-  { symbol: "ETH", name: "Ether", amount: "0.0164", worth: "$51.20", enough: false, icon: <TokenETH class="size-full" /> },
-  { symbol: "HARBOR", name: "Harbor Lights", amount: "400,000", worth: "$0.42", enough: true, icon: image(harborCoin) },
+  { symbol: "ETH", name: "Ether", amount: "0.0164", worth: "$25.00", enough: false, icon: <TokenETH class="size-full" /> },
+  { symbol: "HARBOR", name: "10% off", amount: "4,500", worth: "$22.50", enough: true, icon: image(harborCoin) },
 ];
 
 function Buy(props: { name: string }) {

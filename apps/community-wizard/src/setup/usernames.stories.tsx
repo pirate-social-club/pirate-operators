@@ -2,8 +2,8 @@ import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { createSignal } from "solid-js";
 import { expect, userEvent, within } from "storybook/test";
 import {
-  AddUsernameTldPage, ConnectUsernameTldPage, UsernamePricePage,
-  UsernameReservedPage, UsernameTldPage, UsernamesPage, type SetupTld,
+  AddUsernameTldPage, ConnectUsernameTldPage, UsernameLengthPage, UsernamePricePage,
+  UsernameReservedPage, UsernameTldPage, UsernamesPage, setupPriceRange, type SetupNamePrice, type SetupTld,
 } from "./usernames-pages.tsx";
 import { PRICES, RECORDS } from "./usernames-story-fixtures.ts";
 
@@ -12,25 +12,26 @@ const meta = { title: "Wizard/Flows/Usernames (planned)", tags: ["flow"] } satis
 export default meta;
 type Story = StoryObj<typeof meta>;
 const back = () => {};
-type At = "list" | "tld" | "price" | "reserved" | "add" | "connect";
+type At = "list" | "tld" | "price" | "length" | "reserved" | "add" | "connect";
 function Journey() {
   const [at, setAt] = createSignal<At>("list");
   const [open, setOpen] = createSignal("harbor");
   const [tlds, setTlds] = createSignal<readonly SetupTld[]>([{ name: "harbor", state: "working" }]);
   const [claims, setClaims] = createSignal(true);
-  const [prices, setPrices] = createSignal<readonly string[]>(PRICES);
-  const [yearly, setYearly] = createSignal("0.10");
+  const [prices, setPrices] = createSignal<readonly SetupNamePrice[]>(PRICES);
+  const [length, setLength] = createSignal(0);
   const [reserved, setReserved] = createSignal<readonly string[]>(["support", "admin"]);
   const [added, setAdded] = createSignal("");
-  const last = () => prices().filter(Boolean).at(-1) ?? "Free";
   const clean = () => added().trim().replace(/^\./u, "").toLowerCase();
   return (
     <>
       {at() === "tld" ? <UsernameTldPage name={open()} claims={claims()} reserved={reserved().length + 1}
-          price={last() === "Free" ? "Free" : `Free–$${last()}`} onBack={() => setAt("list")} onClaims={setClaims}
+          price={setupPriceRange(prices())} onBack={() => setAt("list")} onClaims={setClaims}
           onPrice={() => setAt("price")} onReserved={() => setAt("reserved")} onDone={() => setAt("list")} />
-        : at() === "price" ? <UsernamePricePage prices={prices()} yearly={yearly()} onBack={() => setAt("tld")} onSave={() => setAt("tld")}
-            onYearly={setYearly} onPrice={(index, price) => setPrices((list) => list.map((one, place) => (place === index ? price : one)))} />
+        : at() === "price" ? <UsernamePricePage prices={prices()} onBack={() => setAt("tld")} onSave={() => setAt("tld")}
+            onOpen={(index) => { setLength(index); setAt("length"); }} />
+        : at() === "length" ? <UsernameLengthPage length={length()} price={prices()[length()]!} onBack={() => setAt("price")}
+            onDone={(price) => { setPrices((list) => list.map((one, place) => (place === length() ? price : one))); setAt("price"); }} />
         : at() === "reserved" ? <UsernameReservedPage tld={open()} own="club" names={reserved()} onChange={setReserved}
             onBack={() => setAt("tld")} onDone={() => setAt("tld")} />
         : at() === "add" ? <AddUsernameTldPage value={added()} onInput={setAdded} onBack={() => setAt("list")} onContinue={() => setAt("connect")} />

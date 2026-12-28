@@ -1,8 +1,17 @@
 // What the planned username screens work with. No server or contract types yet.
 
-/** Prices by length: index 0 is 8 or more characters, index 7 is one character.
- * "" is Off, and only the first can be "Free". */
-export type LengthPrices = readonly string[];
+/** What a name costs. 0 is free. */
+export interface NamePrice {
+  /** The first year, and every year when `after` is missing. */
+  readonly first: string;
+  /** Every year after the first, when that is a different price. */
+  readonly after?: string;
+  /** Nobody can get a name of this length. */
+  readonly off?: boolean;
+}
+
+/** Prices by length: index 0 is 8 or more characters, index 7 is one character. */
+export type LengthPrices = readonly NamePrice[];
 
 export const LENGTHS = [
   "8 or more characters",
@@ -10,12 +19,8 @@ export const LENGTHS = [
   "1 character",
 ] as const;
 
-/** A dollar sign goes before a number, and never before Free. */
-export const dollars = (price: string): string => (/^\s*[\d.]/u.test(price) ? `$${price.trim()}` : price);
-
-/** What a name costs, in one line. The contract has one renewal price for each TLD. */
-export const yearly = (first: string, renewal: string): string =>
-  first === renewal ? `${dollars(first)} a year.` : `${dollars(first)}, then ${dollars(renewal)} a year.`;
+/** A percentage from 0 to 100. */
+export const isPercent = (text: string): boolean => /^\d{1,3}(\.\d+)?$/u.test(text.trim()) && Number(text) <= 100;
 
 const amount = (price: string): number | null => {
   const text = price.trim().replaceAll(",", "");
@@ -23,29 +28,48 @@ const amount = (price: string): number | null => {
   return /^\d+(\.\d+)?$/u.test(text) ? Number(text) : null;
 };
 
+/** A dollar sign goes before a number, and 0 is Free. */
+export const dollars = (price: string): string =>
+  amount(price) === 0 ? "Free" : amount(price) === null ? price.trim() : `$${price.trim()}`;
+
+/** What a name costs, in one line. */
+export const yearly = (first: string, after: string): string => {
+  if (amount(first) === amount(after)) return amount(first) === 0 ? "Free." : `${dollars(first)} a year.`;
+  return `${dollars(first)}, then ${amount(after) === 0 ? "free" : `${dollars(after)} a year`}.`;
+};
+
+/** Under a price in a list, only when later years cost something else. */
+export const thenPrice = (price: NamePrice): string | undefined =>
+  price.off || price.after === undefined || amount(price.after) === amount(price.first) ? undefined
+    : `then ${amount(price.after) === 0 ? "free" : dollars(price.after)}`;
+
+/** Whether one price can be kept. Only names of 8 or more characters can be free. */
+export const complete = (price: NamePrice, canBeFree: boolean): boolean =>
+  Boolean(price.off) || (amount(price.first) !== null && (canBeFree || amount(price.first)! > 0)
+    && (price.after === undefined || amount(price.after) !== null));
+
 /** The first price that can't be saved. The contract refuses a shorter name that
- * costs less than a longer one; a length that is Off is skipped. */
-export function priceProblem(prices: LengthPrices, coin = false): { index: number; line: string } | null {
+ * costs less than a longer one; a length that is off is skipped. */
+export function priceProblem(prices: LengthPrices): { index: number; line: string } | null {
   let most = 0;
   let shown = "";
   for (const [index, price] of prices.entries()) {
-    if (!price.trim() || /^off$/iu.test(price.trim())) continue;
-    const value = amount(price);
-    if (value === null || (value === 0 && index > 0)) return { index, line: "Enter a price, or leave it empty." };
-    if (value < most) return { index, line: `At least ${coin ? shown : dollars(shown)}. Shorter names can’t cost less.` };
+    if (price.off) continue;
+    const value = amount(price.first);
+    if (value === null) return { index, line: "Enter a price." };
+    if (value < most) return { index, line: `At least ${dollars(shown)}. Shorter names can’t cost less.` };
     most = value;
-    shown = price.trim();
+    shown = price.first;
   }
   return null;
 }
 
 /** Such as "Free–$500". */
 export function priceRange(prices: LengthPrices): string {
-  const known = prices.filter((price) => amount(price) !== null);
+  const known = prices.filter((price) => !price.off);
   if (!known.length) return "Off";
-  const [first, last] = [known[0]!, known.at(-1)!];
-  if (first === last) return dollars(first);
-  return `${dollars(first)}–${dollars(last)}`;
+  const [first, last] = [dollars(known[0]!.first), dollars(known.at(-1)!.first)];
+  return first === last ? first : `${first}–${last}`;
 }
 
 export type TldState = "working" | "confirming" | "not-working" | "off";
@@ -57,7 +81,8 @@ export interface UsernameTld {
   readonly claimed: number;
 }
 
-export interface PricedName {
+/** A name with its own price, whatever its length costs. */
+export interface PremiumName {
   readonly label: string;
-  readonly price: string;
+  readonly price: NamePrice;
 }

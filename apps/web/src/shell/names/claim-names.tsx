@@ -1,8 +1,8 @@
 // Planned. Claiming a handle with more than one TLD, after Paper Names/Claim
 // (a2R3C). The choosing step of ChooseHandle with a line for each TLD; waiting,
 // done and failed stay as they are there.
-import { For, Show, createUniqueId } from "solid-js";
-import { Button, IconPlus, Modal, ModalContent, ModalTitle } from "../../design-system.ts";
+import { For, Show, createSignal, createUniqueId, untrack } from "solid-js";
+import { Button, IconGift, IconPlus, Modal, ModalContent, ModalTitle } from "../../design-system.ts";
 import { dollars, yearly } from "./names-model.ts";
 import { ChoiceRow, NameField, Row, Rows } from "./names-parts.tsx";
 
@@ -100,11 +100,14 @@ export function ChooseHandleOnTld(props: {
 /** A member's names, one free on each TLD, and which one their posts show. */
 export function HandlesList(props: {
   names: readonly string[];
+  /** Names somebody gave them, with who it was. */
+  gifts?: Readonly<Record<string, string>>;
   shown: string;
   /** TLDs where this member has no name yet. */
   open: readonly string[];
   onShow: (name: string) => void;
   onClaim: (tld: string) => void;
+  onSend?: () => void;
 }) {
   const group = createUniqueId();
   return (
@@ -112,7 +115,7 @@ export function HandlesList(props: {
       <For each={props.names}>
         {(name) => (
           <ChoiceRow group={group} label={name} checked={name === props.shown}
-            detail={name === props.shown ? "Shown on your posts" : undefined} onChoose={() => props.onShow(name)} />
+            detail={name === props.shown ? "Shown on your posts" : props.gifts?.[name] ? `From ${props.gifts[name]}` : undefined} onChoose={() => props.onShow(name)} />
         )}
       </For>
       <For each={props.open}>
@@ -120,6 +123,45 @@ export function HandlesList(props: {
           <Row label={`Claim on .${tld}`} left={<IconPlus class="size-5 shrink-0" />} noArrow onOpen={() => props.onClaim(tld)} />
         )}
       </For>
+      <Show when={props.onSend && props.names.length}>
+        <Row label="Send a name" left={<IconGift class="size-5 shrink-0" />} noArrow onOpen={() => props.onSend?.()} />
+      </Show>
     </Rows>
+  );
+}
+
+/** Gives one of the member's names to somebody else. */
+export function SendNameSheet(props: {
+  open: boolean;
+  names: readonly string[];
+  /** Stories only. */
+  to?: string;
+  forceMobile?: boolean;
+  onSend: (name: string, to: string) => void;
+  onClose: () => void;
+}) {
+  const group = createUniqueId();
+  const [picked, setPicked] = createSignal<string | null>(null);
+  const [to, setTo] = createSignal(untrack(() => props.to ?? ""));
+  const name = () => props.names.find((one) => one === picked()) ?? props.names.at(-1) ?? "";
+  const ready = () => Boolean(name()) && to().trim().length > 2;
+  return (
+    <Modal open={props.open} forceMobile={props.forceMobile} onOpenChange={(open) => { if (!open) props.onClose(); }}>
+      <ModalContent mobileSide="bottom" hideCloseButtonOnMobile class="flex w-full max-w-[440px] flex-col gap-5 px-5 py-8 max-md:max-w-none">
+        <ModalTitle class="text-start text-xl font-semibold leading-7">Send a name</ModalTitle>
+        <form class="flex flex-col gap-5" onSubmit={(event) => { event.preventDefault(); if (ready()) props.onSend(name(), to().trim()); }}>
+          <Rows framed label="Name">
+            <For each={props.names}>
+              {(one) => <ChoiceRow compact group={group} label={one} checked={one === name()} onChoose={() => setPicked(one)} />}
+            </For>
+          </Rows>
+          <div class="flex flex-col gap-1.5">
+            <span aria-hidden="true" class="font-medium">To</span>
+            <NameField label="To" placeholder="Handle or wallet" value={to()} onInput={setTo} />
+          </div>
+          <Button size="lg" type="submit" class="w-full" disabled={!ready()}>Send</Button>
+        </form>
+      </ModalContent>
+    </Modal>
   );
 }

@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import {
-  AddUsernameTldPage, ConnectUsernameTldPage, SwitchUsernameTldPage, UsernamePricePage,
+  AddUsernameTldPage, ConnectUsernameTldPage, SwitchUsernameTldPage, UsernameLengthPage, UsernamePricePage,
   UsernameReservedPage, UsernameTldPage, UsernamesPage,
 } from "./usernames-pages.tsx";
 import { PRICES, RECORDS } from "./usernames-story-fixtures.ts";
@@ -18,7 +18,9 @@ export const Tld: Story = {
   name: "usernames-tld",
   render: () => <UsernameTldPage claims name="harbor" onBack={back} price="Free–$500" reserved={3} />,
 };
-export const Price: Story = { name: "usernames-price", render: () => <UsernamePricePage onBack={back} prices={PRICES} yearly="0.10" /> };
+export const Price: Story = { name: "usernames-price", render: () => <UsernamePricePage onBack={back} prices={PRICES} /> };
+export const Length: Story = { name: "usernames-length", render: () => <UsernameLengthPage length={3} onBack={back} price={PRICES[3]!} /> };
+export const LengthLater: Story = { name: "usernames-length-later", render: () => <UsernameLengthPage length={5} onBack={back} price={PRICES[5]!} /> };
 export const Reserved: Story = {
   name: "usernames-reserved",
   render: () => <UsernameReservedPage names={["support", "admin"]} onBack={back} own="club" tld="harbor" />,

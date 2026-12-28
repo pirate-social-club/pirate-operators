@@ -1,10 +1,9 @@
 // Planned. Usernames in Manage, after Paper Names/Manage (a2QCW): one line for
-// each TLD, and behind it its prices, single names, reserved names and records.
+// each TLD, and behind it its prices, premium names, reserved names and records.
+import type { JSX } from "@solidjs/web";
 import { For, Show, createSignal, untrack } from "solid-js";
 import {
   Button,
-  FlatTabBar,
-  FlatTabButton,
   IconButton,
   IconCheckCircle,
   IconCopy,
@@ -21,9 +20,15 @@ import { ErrorState } from "../../ui/error-state.tsx";
 import { PageActions } from "../management/page-actions.tsx";
 import {
   LENGTHS,
+  complete,
+  dollars,
+  isPercent,
   priceProblem,
+  thenPrice,
+  yearly,
   type LengthPrices,
-  type PricedName,
+  type NamePrice,
+  type PremiumName,
   type TldState,
   type UsernameTld,
 } from "./names-model.ts";
@@ -80,14 +85,15 @@ export function NoTld(props: { onAdd: () => void }) {
 export function TldPage(props: {
   tld: UsernameTld;
   price: string;
-  single: number;
+  premium: number;
   reserved: number;
   /** Later, once names can be auctioned. */
   auctions?: number;
   onClaims: (on: boolean) => void;
   onPrice: () => void;
-  onSingle: () => void;
+  onPremium: () => void;
   onReserved: () => void;
+  onGive: () => void;
   onAuctions?: () => void;
   onRecords: () => void;
 }) {
@@ -106,11 +112,14 @@ export function TldPage(props: {
       </Rows>
       <Rows>
         <Row label="Price" value={props.price} onOpen={() => props.onPrice()} />
-        <Row label="Single names" value={String(props.single)} onOpen={() => props.onSingle()} />
+        <Row label="Premium names" value={String(props.premium)} onOpen={() => props.onPremium()} />
         <Row label="Reserved names" value={String(props.reserved)} onOpen={() => props.onReserved()} />
         <Show when={props.auctions !== undefined}>
           <Row label="Auctions" value={String(props.auctions)} onOpen={() => props.onAuctions?.()} />
         </Show>
+      </Rows>
+      <Rows>
+        <Row label="Give a name" onOpen={() => props.onGive()} />
       </Rows>
       <Rows>
         <Row
@@ -124,198 +133,254 @@ export function TldPage(props: {
   );
 }
 
-/** An idea to talk about: the contract has one renewal price for a whole TLD, so
- * a renewal price for every length needs a change there first. */
-export function RenewalByLengthPage(props: { first: LengthPrices; after: LengthPrices }) {
-  const start = untrack(() => ({ first: props.first, after: props.after }));
-  const [first, setFirst] = createSignal(start.first);
-  const [after, setAfter] = createSignal(start.after);
-  const put = (list: LengthPrices, index: number, value: string) => list.map((one, at) => (at === index ? value : one));
+/** The lines that set one price. One price for every year is the usual case; the
+ * switch adds a second field for the years after the first. */
+function PriceLines(props: {
+  value: NamePrice;
+  /** A short length can be off. For 8 or more characters the TLD's own switch does
+   * that, and a premium name is removed instead. */
+  canBeOff?: boolean;
+  canBeFree?: boolean;
+  onChange: (price: NamePrice) => void;
+}) {
+  const same = () => props.value.after === undefined;
+  const line = () => {
+    const { first, after, off } = props.value;
+    if (off) return undefined;
+    if (!complete(props.value, true)) return props.canBeFree ? "0 is free." : undefined;
+    if (!complete(props.value, Boolean(props.canBeFree))) return "Only 8 or more characters can be free.";
+    return yearly(first, after ?? first);
+  };
+  return (
+    <div class="flex flex-col gap-3">
+      <Rows framed>
+        <Show when={props.canBeOff}>
+          <Row label="Available" right={<Switch aria-label="Available" checked={!props.value.off}
+            onChange={(on: boolean) => props.onChange({ ...props.value, off: !on })} />} />
+        </Show>
+        <Show when={!props.value.off}>
+          <Row label={same() ? "Price a year" : "First year"} right={
+            <AmountInput dollar label="First year, USDm" placeholder="0" value={props.value.first}
+              onInput={(first) => props.onChange({ ...props.value, first })} />} />
+          <Row label="Same price every year" right={<Switch aria-label="Same price every year" checked={same()}
+            onChange={(on: boolean) => props.onChange({ ...props.value, after: on ? undefined : props.value.first })} />} />
+          <Show when={!same()}>
+            <Row label="Every year after" right={
+              <AmountInput dollar label="Every year after, USDm" placeholder="0" value={props.value.after ?? ""}
+                onInput={(after) => props.onChange({ ...props.value, after })} />} />
+          </Show>
+        </Show>
+      </Rows>
+      <Show when={line()}><p role="status" class="text-muted-foreground">{line()}</p></Show>
+    </div>
+  );
+}
+
+function PriceSheet(props: {
+  open: boolean;
+  title: string;
+  ready: boolean;
+  button: string;
+  forceMobile?: boolean;
+  children: JSX.Element;
+  onRemove?: () => void;
+  onDone: () => void;
+  onClose: () => void;
+}) {
+  return (
+    <Modal open={props.open} forceMobile={props.forceMobile} onOpenChange={(open) => { if (!open) props.onClose(); }}>
+      <ModalContent mobileSide="bottom" hideCloseButtonOnMobile class="flex w-full max-w-[440px] flex-col gap-5 px-5 py-8 max-md:max-w-none">
+        <ModalTitle class="text-start text-xl font-semibold leading-7">{props.title}</ModalTitle>
+        <form class="flex flex-col gap-5" onSubmit={(event) => { event.preventDefault(); if (props.ready) props.onDone(); }}>
+          {props.children}
+          <div class="flex flex-col gap-2">
+            <Button size="lg" type="submit" class="w-full" disabled={!props.ready}>{props.button}</Button>
+            <Show when={props.onRemove}>
+              {(remove) => <Button size="lg" type="button" variant="ghost" class="w-full text-destructive-text" onClick={() => remove()()}>Remove</Button>}
+            </Show>
+          </div>
+        </form>
+      </ModalContent>
+    </Modal>
+  );
+}
+
+/** Every length on one line. Pressing it opens its price. */
+function LengthList(props: {
+  prices: LengthPrices;
+  forceMobile?: boolean;
+  /** Stories only: open one length. */
+  editing?: number;
+  onPrice: (index: number, price: NamePrice) => void;
+}) {
+  const [at, setAt] = createSignal<number | null>(untrack(() => props.editing ?? null));
+  const [draft, setDraft] = createSignal<NamePrice>(untrack(() => props.prices[props.editing ?? 0] ?? { first: "" }));
+  const problem = () => priceProblem(props.prices);
+  const free = () => at() === 0;
   return (
     <>
-      <Group label="In USDm">
-        <div class="overflow-hidden rounded-xl bg-card">
-          <div aria-hidden="true" class="grid grid-cols-[minmax(0,1fr)_6rem_6rem] gap-2 px-4 pt-3 text-sm text-muted-foreground">
-            <span>Characters</span><span>First year</span><span>Renewal</span>
-          </div>
-          <ul aria-label="Prices in USDm" class="flex flex-col divide-y divide-border-soft">
-            <For each={LENGTHS}>
-              {(length, index) => (
-                <li class="grid grid-cols-[minmax(0,1fr)_6rem_6rem] items-center gap-2 px-4 py-2">
-                  <span class="font-medium"><span class="sr-only">{length}</span><span aria-hidden="true">{index() === 0 ? "8 or more" : 8 - index()}</span></span>
-                  <AmountInput fill dollar label={`${length}, first year, USDm`} placeholder="Off" value={first()[index()] ?? ""}
-                    onInput={(value) => setFirst((now) => put(now, index(), value))} />
-                  <AmountInput fill dollar label={`${length}, renewal, USDm`} placeholder="Off" value={after()[index()] ?? ""}
-                    onInput={(value) => setAfter((now) => put(now, index(), value))} />
-                </li>
-              )}
-            </For>
-          </ul>
-        </div>
-      </Group>
-      <PageActions><Button size="lg" class="w-full md:w-auto md:px-7">Save</Button></PageActions>
+      <Rows label="Prices in USDm">
+        <For each={LENGTHS}>
+          {(length, index) => {
+            const price = () => props.prices[index()] ?? { first: "", off: true };
+            return (
+              <Row
+                label={length}
+                value={price().off ? "Off" : dollars(price().first)}
+                valueTone={price().off ? undefined : "price"}
+                valueDetail={thenPrice(price())}
+                note={problem()?.index === index() ? problem()!.line : undefined}
+                onOpen={() => { setDraft(price()); setAt(index()); }}
+              />
+            );
+          }}
+        </For>
+      </Rows>
+      <PriceSheet open={at() !== null} title={LENGTHS[at() ?? 0]!} button="Done" forceMobile={props.forceMobile}
+        ready={complete(draft(), free())} onClose={() => setAt(null)}
+        onDone={() => { const index = at(); if (index !== null) props.onPrice(index, draft()); setAt(null); }}>
+        <PriceLines canBeOff={!free()} canBeFree={free()} value={draft()} onChange={setDraft} />
+      </PriceSheet>
     </>
   );
 }
 
-/** The fields themselves, so setup can show the same list. */
-export function PriceFields(props: {
-  prices: LengthPrices;
-  /** The community's own coin, which has no $. */
-  coin?: string;
-  onPrice: (index: number, value: string) => void;
-}) {
-  const problem = () => priceProblem(props.prices, props.coin !== undefined);
-  return (
-    <Rows label={`Prices in ${props.coin ?? "USDm"}`}>
-      <For each={LENGTHS}>
-        {(length, index) => (
-          <Row
-            label={length}
-            note={problem()?.index === index() ? problem()!.line : undefined}
-            right={
-              <AmountInput
-                label={`${length}, ${props.coin ?? "USDm"}`}
-                dollar={props.coin === undefined}
-                value={props.prices[index()] ?? ""}
-                placeholder="Off"
-                invalid={problem()?.index === index()}
-                onInput={(value) => props.onPrice(index(), value)}
-              />
-            }
-          />
-        )}
-      </For>
-    </Rows>
-  );
+export interface NamePercents {
+  /** Off the price for whoever pays with the community's coin, at its exchange rate. */
+  readonly discount: string;
+  /** What the TLD gets when a member sells their name. */
+  readonly resale: string;
 }
 
 export function PricePage(props: {
   prices: LengthPrices;
-  yearly: string;
+  percents: NamePercents;
   /** The community's own coin, once it has one. */
-  coin?: { symbol: string; prices: LengthPrices; onePerMember: boolean; open?: boolean };
-  onSave: (next: { prices: LengthPrices; yearly: string }) => void;
+  coin?: string;
+  /** Stories only: open one length, and on a phone. */
+  editing?: number;
+  forceMobile?: boolean;
+  onSave: (prices: LengthPrices, percents: NamePercents) => void;
 }) {
-  const start = untrack(() => ({ prices: props.prices, yearly: props.yearly, coin: props.coin }));
+  const start = untrack(() => ({ prices: props.prices, percents: props.percents }));
   const [prices, setPrices] = createSignal<LengthPrices>(start.prices);
-  const [yearly, setYearly] = createSignal(start.yearly);
-  const [coinPrices, setCoinPrices] = createSignal<LengthPrices>(start.coin?.prices ?? []);
-  const [once, setOnce] = createSignal(start.coin?.onePerMember ?? true);
-  const [coinTab, setCoinTab] = createSignal(start.coin?.open ?? false);
-  const put = (list: LengthPrices, index: number, value: string) =>
-    list.map((price, at) => (at === index ? value : price));
-  const blocked = () => priceProblem(prices()) !== null || (props.coin ? priceProblem(coinPrices(), true) !== null : false);
-  const usdm = () => (
-    <>
-      <Group label="In USDm">
-        <PriceFields prices={prices()} onPrice={(index, value) => setPrices((now) => put(now, index, value))} />
-      </Group>
-      <Rows>
-        <Row label="Every year after the first"
-          right={<AmountInput dollar label="Every year after the first, USDm" value={yearly()} onInput={setYearly} />} />
-      </Rows>
-    </>
-  );
+  const [percents, setPercents] = createSignal(start.percents);
+  const wrong = (value: string) => value.trim() !== "" && !isPercent(value);
+  const blocked = () => priceProblem(prices()) !== null || wrong(percents().discount) || wrong(percents().resale);
   return (
     <>
-      <Show when={props.coin} fallback={usdm()}>
-        {(coin) => (
-          <>
-            <FlatTabBar columns={2}>
-              <FlatTabButton active={!coinTab()} onClick={() => setCoinTab(false)}>USDm</FlatTabButton>
-              <FlatTabButton active={coinTab()} onClick={() => setCoinTab(true)}>{coin().symbol}</FlatTabButton>
-            </FlatTabBar>
-            <Show when={coinTab()} fallback={usdm()}>
-              <Group label={`In ${coin().symbol}`}>
-                <PriceFields prices={coinPrices()} coin={coin().symbol}
-                  onPrice={(index, value) => setCoinPrices((now) => put(now, index, value))} />
-              </Group>
-              <Rows>
-                <Row label="One name per member"
-                  right={<Switch aria-label="One name per member" checked={once()} onChange={setOnce} />} />
-              </Rows>
-            </Show>
-          </>
-        )}
-      </Show>
+      <Group label="A year, in USDm">
+        <LengthList prices={prices()} editing={props.editing} forceMobile={props.forceMobile}
+          onPrice={(index, price) => setPrices((now) => now.map((one, at) => (at === index ? price : one)))} />
+      </Group>
+      <Rows>
+        <Show when={props.coin}>
+          {(coin) => (
+            <Row label={`Discount with ${coin()}`} right={
+              <AmountInput percent label={`Discount with ${coin()}, percent`} placeholder="0" value={percents().discount}
+                invalid={wrong(percents().discount)} onInput={(discount) => setPercents((now) => ({ ...now, discount }))} />} />
+          )}
+        </Show>
+        <Row label="Resale fee" detail="When a name is resold" right={
+          <AmountInput percent label="Resale fee, percent" placeholder="0" value={percents().resale}
+            invalid={wrong(percents().resale)} onInput={(resale) => setPercents((now) => ({ ...now, resale }))} />} />
+      </Rows>
       <PageActions>
-        <Button size="lg" class="w-full md:w-auto md:px-7" disabled={blocked()}
-          onClick={() => props.onSave({ prices: prices(), yearly: yearly() })}>
-          Save
-        </Button>
+        <Button size="lg" class="w-full md:w-auto md:px-7" disabled={blocked()} onClick={() => props.onSave(prices(), percents())}>Save</Button>
       </PageActions>
     </>
   );
 }
 
-export function SingleNamesPage(props: {
+/** The community gives a name away: the first year is free, whatever it costs. */
+export function GiveNamePage(props: {
   tld: string;
-  names: readonly PricedName[];
+  /** What every year after the first costs for this name, or undefined while there is none. */
+  after: (label: string) => string | undefined;
+  /** Stories only. */
+  label?: string;
+  to?: string;
+  onGive: (label: string, to: string) => void;
+}) {
+  const [label, setLabel] = createSignal(untrack(() => props.label ?? ""));
+  const [to, setTo] = createSignal(untrack(() => props.to ?? ""));
+  const after = () => props.after(label().trim());
+  const ready = () => after() !== undefined && to().trim().length > 2;
+  return (
+    <form class="contents" onSubmit={(event) => { event.preventDefault(); if (ready()) props.onGive(label().trim(), to().trim()); }}>
+      <div class="flex flex-col gap-1.5">
+        <span aria-hidden="true" class="font-medium">Username</span>
+        <NameField label="Username" placeholder="name" value={label()} tld={props.tld} onInput={setLabel} />
+      </div>
+      <div class="flex flex-col gap-1.5">
+        <span aria-hidden="true" class="font-medium">To</span>
+        <NameField label="To" placeholder="Handle or wallet" value={to()} onInput={setTo} />
+      </div>
+      <Show when={after()}>{(price) => <p role="status" class="text-muted-foreground">{yearly("0", price())}</p>}</Show>
+      <PageActions><Button size="lg" type="submit" class="w-full md:w-auto md:px-7" disabled={!ready()}>Give</Button></PageActions>
+    </form>
+  );
+}
+
+/** Names with their own price, whatever their length costs. */
+export function PremiumNamesPage(props: {
+  tld: string;
+  names: readonly PremiumName[];
   /** Stories only: open the sheet, and on a phone. */
-  adding?: PricedName;
+  adding?: PremiumName;
   forceMobile?: boolean;
-  onSave: (names: readonly PricedName[]) => void;
+  onSave: (names: readonly PremiumName[]) => void;
 }) {
   const start = untrack(() => ({ names: props.names, adding: props.adding }));
   const [names, setNames] = createSignal(start.names);
-  const [draft, setDraft] = createSignal<PricedName | null>(start.adding ?? null);
+  const [draft, setDraft] = createSignal<PremiumName | null>(start.adding ?? null);
+  // The name being changed; null while a new one is added.
+  const [open, setOpen] = createSignal<string | null>(null);
+  const label = () => draft()?.label.trim() ?? "";
   const ready = () => {
     const now = draft();
-    return Boolean(now?.label.trim() && Number(now.price) > 0 && !names().some((item) => item.label === now.label.trim()));
+    return Boolean(now && label() && complete(now.price, false)
+      && (open() !== null || !names().some((item) => item.label === label())));
   };
-  const add = () => {
+  const close = () => setDraft(null);
+  const done = () => {
     const now = draft();
     if (!now || !ready()) return;
-    setNames((list) => [...list, { ...now, label: now.label.trim() }]);
-    setDraft(null);
+    const next = { label: label(), price: now.price };
+    setNames((list) => open() === null ? [...list, next] : list.map((one) => (one.label === open() ? next : one)));
+    close();
   };
   return (
     <>
-      <Group label="In USDm">
-        <Rows label="Single names">
+      <Group label="A year, in USDm">
+        <Rows label="Premium names">
           <For each={names()} keyed={(item) => item.label}>
             {(item) => (
-              <Row
-                label={`${item().label}.${props.tld}`}
-                right={
-                  <span class="flex shrink-0 items-center gap-1">
-                    <AmountInput label={`Price of ${item().label}.${props.tld}`} value={item().price} dollar
-                      onInput={(price) => setNames((list) => list.map((one) => one.label === item().label ? { ...one, price } : one))} />
-                    <IconButton aria-label={`Remove ${item().label}.${props.tld}`} class="-me-2" variant="ghost"
-                      onClick={() => setNames((list) => list.filter((one) => one.label !== item().label))}>
-                      <IconX class="size-5 text-muted-foreground" />
-                    </IconButton>
-                  </span>
-                }
-              />
+              <Row label={`${item().label}.${props.tld}`} value={dollars(item().price.first)} valueTone="price"
+                valueDetail={thenPrice(item().price)}
+                onOpen={() => { setOpen(item().label); setDraft(item()); }} />
             )}
           </For>
           <Row label="Add name" left={<IconPlus class="size-5 shrink-0" />} noArrow
-            onOpen={() => setDraft({ label: "", price: "" })} />
+            onOpen={() => { setOpen(null); setDraft({ label: "", price: { first: "" } }); }} />
         </Rows>
       </Group>
       <PageActions>
         <Button size="lg" class="w-full md:w-auto md:px-7" onClick={() => props.onSave(names())}>Save</Button>
       </PageActions>
-      <Modal open={draft() !== null} forceMobile={props.forceMobile} onOpenChange={(open) => { if (!open) setDraft(null); }}>
-        <ModalContent mobileSide="bottom" hideCloseButtonOnMobile class="flex w-full max-w-[440px] flex-col gap-5 px-5 py-8 max-md:max-w-none">
-          <ModalTitle class="text-start text-xl font-semibold leading-7">Add name</ModalTitle>
-          <form class="flex flex-col gap-5" onSubmit={(event) => { event.preventDefault(); add(); }}>
-            <div class="flex flex-col gap-1.5">
-              <span aria-hidden="true" class="font-medium">Username</span>
-              <NameField label="Username" value={draft()?.label ?? ""} tld={props.tld}
-                onInput={(label) => setDraft((now) => ({ label, price: now?.price ?? "" }))} />
-            </div>
-            <div class="flex flex-col gap-1.5">
-              <span aria-hidden="true" class="font-medium">First year</span>
-              <AmountInput fill dollar label="First year, USDm" value={draft()?.price ?? ""}
-                onInput={(price) => setDraft((now) => ({ label: now?.label ?? "", price }))} />
-            </div>
-            <Button size="lg" type="submit" class="w-full" disabled={!ready()}>Add</Button>
-          </form>
-        </ModalContent>
-      </Modal>
+      <PriceSheet open={draft() !== null} title={open() === null ? "Add name" : `${open()}.${props.tld}`}
+        button={open() === null ? "Add" : "Done"} ready={ready()} forceMobile={props.forceMobile} onDone={done} onClose={close}
+        onRemove={open() === null ? undefined : () => { setNames((list) => list.filter((one) => one.label !== open())); close(); }}>
+        <Show when={open() === null}>
+          <div class="flex flex-col gap-1.5">
+            <span aria-hidden="true" class="font-medium">Username</span>
+            <NameField label="Username" value={draft()?.label ?? ""} tld={props.tld}
+              onInput={(next) => setDraft((now) => ({ label: next, price: now?.price ?? { first: "" } }))} />
+          </div>
+        </Show>
+        <PriceLines value={draft()?.price ?? { first: "" }}
+          onChange={(price) => setDraft((now) => ({ label: now?.label ?? "", price }))} />
+      </PriceSheet>
     </>
   );
 }

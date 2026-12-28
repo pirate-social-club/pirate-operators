@@ -1,11 +1,11 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { createSignal, untrack } from "solid-js";
-import { expect, userEvent, within } from "storybook/test";
+import { expect, userEvent, waitFor, within } from "storybook/test";
 import { ManagementShell, type ManagementSection } from "../management/management-shell.tsx";
 import {
-  NoTld, PricePage, RecordsPage, RenewalByLengthPage, ReservedNamesPage, SingleNamesPage, TldList, TldPage, type TldRecord,
+  GiveNamePage, NoTld, PremiumNamesPage, PricePage, RecordsPage, ReservedNamesPage, TldList, TldPage, type TldRecord,
 } from "./manage-names.tsx";
-import { priceRange, type LengthPrices, type PricedName, type UsernameTld } from "./names-model.ts";
+import { priceRange, type LengthPrices, type PremiumName, type UsernameTld } from "./names-model.ts";
 
 const meta = {
   title: "Community/Flows/Usernames in Manage (planned)",
@@ -32,24 +32,28 @@ const TLDS: readonly UsernameTld[] = [
   { name: "harbor", state: "working", claimed: 128 },
   { name: "lights", state: "confirming", claimed: 0 },
 ];
-const PRICES: LengthPrices = ["Free", "5", "5", "25", "25", "50", "100", "500"];
-const COIN_PRICES: LengthPrices = ["Free", "80,000", "80,000", "400,000", "400,000", "", "", ""];
-const SINGLE: readonly PricedName[] = [{ label: "dj", price: "250" }, { label: "radio", price: "90" }];
+const PRICES: LengthPrices = [
+  { first: "0" }, { first: "5" }, { first: "5" }, { first: "25" }, { first: "25" },
+  { first: "50", after: "100" }, { first: "100", after: "200" }, { first: "500", after: "1,000" },
+];
+const PREMIUM: readonly PremiumName[] = [
+  { label: "dj", price: { first: "250" } }, { label: "radio", price: { first: "90", after: "180" } },
+];
 const records = (wrong: boolean): readonly TldRecord[] => [
   { type: "TXT", value: "verify=8c4a…6ef2", state: "ok" },
   { type: "GLUE4", value: wrong ? "ns1.lights. 198.51.100.4" : "ns1.lights. 203.0.113.7", state: wrong ? "wrong" : "ok" },
   { type: "DS", value: "41712 13 2 5d21…dcc8", state: "ok" },
 ];
 
-type Page = "both" | "list" | "tld" | "price" | "single" | "reserved" | "records";
+type Page = "list" | "tld" | "price" | "premium" | "reserved" | "give" | "records";
 const TITLES: Partial<Record<Page, string>> = {
-  price: "Price", both: "Price", single: "Single names", reserved: "Reserved names", records: "Handshake records",
+  price: "Price", premium: "Premium names", reserved: "Reserved names", give: "Give a name", records: "Handshake records",
 };
 
 /** Works like the finished pages, and forgets everything on reload. */
 function Manage(props: {
   page?: Page; tld?: string; tlds?: readonly UsernameTld[]; prices?: LengthPrices;
-  adding?: PricedName; coin?: boolean; auctions?: number;
+  adding?: PremiumName; editing?: number; coin?: false; gift?: { label: string; to: string }; auctions?: number;
 }) {
   const start = untrack(() => ({ page: props.page ?? "list", tld: props.tld ?? "harbor",
     tlds: props.tlds ?? TLDS, prices: props.prices ?? PRICES }));
@@ -57,8 +61,8 @@ function Manage(props: {
   const [open, setOpen] = createSignal(start.tld);
   const [tlds, setTlds] = createSignal(start.tlds);
   const [prices, setPrices] = createSignal(start.prices);
-  const [yearly, setYearly] = createSignal("0.10");
-  const [single, setSingle] = createSignal(SINGLE);
+  const [percents, setPercents] = createSignal({ discount: "10", resale: "5" });
+  const [premium, setPremium] = createSignal(PREMIUM);
   const [reserved, setReserved] = createSignal<readonly string[]>(["support", "admin"]);
   const tld = () => tlds().find((item) => item.name === open());
   const back = () => setPage((now) => (now === "tld" || now === "list" ? "list" : "tld"));
@@ -68,19 +72,20 @@ function Manage(props: {
       onSection={() => setPage("list")} onBack={back} onExit={() => {}}>
       {tlds().length === 0 ? <NoTld onAdd={() => {}} />
         : page() === "list" ? <TldList tlds={tlds()} onAdd={() => {}} onOpen={(name) => { setOpen(name); setPage("tld"); }} />
-        : page() === "price" ? <PricePage prices={prices()} yearly={yearly()}
-            coin={props.coin ? { symbol: "HARBOR", prices: COIN_PRICES, onePerMember: true, open: true } : undefined}
-            onSave={(next) => { setPrices(next.prices); setYearly(next.yearly); setPage("tld"); }} />
-        : page() === "both" ? <RenewalByLengthPage first={PRICES} after={["Free", "10", "10", "50", "50", "100", "200", "1,000"]} />
-        : page() === "single" ? <SingleNamesPage tld={open()} names={single()} adding={props.adding}
-            onSave={(names) => { setSingle(names); setPage("tld"); }} />
+        : page() === "price" ? <PricePage prices={prices()} editing={props.editing}
+            coin={props.coin === false ? undefined : "HARBOR"} percents={percents()}
+            onSave={(next, fees) => { setPrices(next); setPercents(fees); setPage("tld"); }} />
+        : page() === "give" ? <GiveNamePage tld={open()} label={props.gift?.label} to={props.gift?.to} onGive={() => setPage("tld")}
+            after={(label) => { const price = premium().find((one) => one.label === label)?.price ?? prices()[Math.max(0, 8 - [...label].length)]; return label && price ? price.after ?? price.first : undefined; }} />
+        : page() === "premium" ? <PremiumNamesPage tld={open()} names={premium()} adding={props.adding}
+            onSave={(names) => { setPremium(names); setPage("tld"); }} />
         : page() === "reserved" ? <ReservedNamesPage tld={open()} own="club" names={reserved()} onChange={setReserved} />
         : page() === "records" ? <RecordsPage records={records(tld()?.state === "not-working")} onCheck={() => {}} />
-        : <TldPage tld={tld()!} price={priceRange(prices())} single={single().length}
+        : <TldPage tld={tld()!} price={priceRange(prices())} premium={premium().length}
             reserved={reserved().length + 1} auctions={props.auctions}
             onClaims={(on) => setTlds((list) => list.map((item) =>
               item.name === open() ? { ...item, state: on ? "working" as const : "off" as const } : item))}
-            onPrice={() => setPage("price")} onSingle={() => setPage("single")} onReserved={() => setPage("reserved")}
+            onPrice={() => setPage("price")} onPremium={() => setPage("premium")} onReserved={() => setPage("reserved")} onGive={() => setPage("give")}
             onRecords={() => setPage("records")} />}
     </ManagementShell>
   );
@@ -90,24 +95,42 @@ function Manage(props: {
 export const TryIt: Story = { name: "Try it", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage /> };
 export const OneTld: Story = { name: "A TLD’s own page", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="tld" /> };
 export const Price: Story = { name: "A price for every length", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" /> };
+/** One price for every year, which is how it starts. */
+export const PriceOfOneLength: Story = { name: "The price of one length", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" editing={3} /> };
+export const LaterYears: Story = {
+  name: "Another price after the first year",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <Manage page="price" editing={3} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    await userEvent.click(await page.findByRole("switch", { name: "Same price every year" }));
+    const after = page.getByRole("textbox", { name: "Every year after, USDm" });
+    await userEvent.clear(after);
+    await userEvent.type(after, "60");
+    await expect(page.getByText("$25, then $60 a year.")).toBeVisible();
+  },
+};
+export const FreeNames: Story = { name: "A length that is free", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" editing={0} /> };
 export const PriceTooLow: Story = {
   name: "A shorter name that costs less",
   globals: { viewport: { value: "phone", isRotated: false } },
   render: () => <Manage page="price" />,
   play: async ({ canvasElement }) => {
-    const page = within(canvasElement);
-    const field = page.getByRole("textbox", { name: "3 characters, USDm" });
+    const page = within(canvasElement.ownerDocument.body);
+    await userEvent.click(page.getByRole("button", { name: /^3 characters/u }));
+    const field = await page.findByRole("textbox", { name: "First year, USDm" });
     await userEvent.clear(field);
     await userEvent.type(field, "20");
-    await expect(page.getByText("At least $25. Shorter names can’t cost less.")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
+    await userEvent.click(page.getByRole("button", { name: "Done" }));
+    await expect(await page.findByText("At least $25. Shorter names can’t cost less.")).toBeVisible();
+    await waitFor(() => expect(within(canvasElement).getByRole("button", { name: "Save" })).toBeDisabled());
   },
 };
-export const SingleNames: Story = { name: "Single names", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="single" /> };
-export const AddSingleName: Story = {
-  name: "Add a single name",
+export const PremiumNames: Story = { name: "Premium names", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="premium" /> };
+export const AddPremiumName: Story = {
+  name: "Add a premium name",
   globals: { viewport: { value: "phone", isRotated: false } },
-  render: () => <Manage page="single" adding={{ label: "echo", price: "90" }} />,
+  render: () => <Manage page="premium" adding={{ label: "echo", price: { first: "90" } }} />,
 };
 export const Reserved: Story = {
   name: "Reserved names",
@@ -136,11 +159,7 @@ export const WrongRecord: Story = {
 export const NoTldYet: Story = { name: "No TLD yet", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage tlds={[]} /> };
 export const Desktop: Story = { name: "On a computer", render: () => <Manage /> };
 export const DesktopTld: Story = { name: "A TLD on a computer", render: () => <Manage page="tld" /> };
-export const PriceInCoin: Story = { name: "Later: prices in the community’s coin", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" coin /> };
+/** A community without a coin has no discount line. */
+export const PriceWithoutCoin: Story = { name: "Prices without a community coin", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" coin={false} /> };
+export const GiveName: Story = { name: "Giving a name away", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="give" gift={{ label: "dj", to: "tidal.harbor" }} /> };
 export const WithAuctions: Story = { name: "Later: a TLD with auctions", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="tld" auctions={1} /> };
-/** Needs a change in the contract first: today one renewal price counts for all names on a TLD. */
-export const RenewalByLength: Story = {
-  name: "To discuss: a renewal price for every length",
-  globals: { viewport: { value: "phone", isRotated: false } },
-  render: () => <Manage page="both" />,
-};

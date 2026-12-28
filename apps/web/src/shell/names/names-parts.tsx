@@ -53,7 +53,9 @@ export function Row(props: {
   detail?: string;
   left?: JSX.Element;
   value?: JSX.Element;
-  valueTone?: "warning";
+  valueTone?: "warning" | "price";
+  /** A second, quieter line under the value. */
+  valueDetail?: string;
   right?: JSX.Element;
   note?: string;
   onOpen?: () => void;
@@ -65,8 +67,9 @@ export function Row(props: {
       {props.left}
       <RowText label={props.label} detail={props.detail} />
       <Show when={props.value}>
-        <span class={cn("shrink-0 text-end", props.valueTone === "warning" ? "text-warning" : "text-muted-foreground")}>
+        <span class={cn("flex shrink-0 flex-col text-end tabular-nums", props.valueTone === "warning" ? "text-warning" : props.valueTone === "price" ? "" : "text-muted-foreground")}>
           {props.value}
+          <Show when={props.valueDetail}><span class="text-sm text-muted-foreground">{props.valueDetail}</span></Show>
         </span>
       </Show>
       {props.right}
@@ -147,11 +150,14 @@ export function ChoiceRow(props: {
   );
 }
 
-/** A short field at the end of a line. `dollar` puts a $ before a number. */
+/** A short field at the end of a line, with its number on the right so that amounts
+ * line up. `dollar` puts a $ before the number. `fill` is for a field on its own,
+ * which starts on the left like every other field. */
 export function AmountInput(props: {
   label: string;
   value: string;
   dollar?: boolean;
+  percent?: boolean;
   placeholder?: string;
   invalid?: boolean;
   /** As wide as its place. */
@@ -159,18 +165,19 @@ export function AmountInput(props: {
   onInput: (value: string) => void;
 }) {
   return (
-    <span
+    <label
       dir="ltr"
       class={cn(
-        "flex h-11 shrink-0 items-center rounded-[var(--radius-lg)] border bg-background px-4 focus-within:ring-2",
-        props.fill ? "w-full" : "w-28",
+        "flex h-11 shrink-0 cursor-text items-center rounded-[var(--radius-lg)] border bg-background px-4 focus-within:ring-2",
+        props.fill ? "w-full" : "w-28 justify-end",
         props.invalid ? "border-destructive focus-within:ring-destructive" : "border-input focus-within:ring-ring",
       )}
     >
       <Show when={props.dollar && /^\s*[\d.]/u.test(props.value)}><span aria-hidden="true" class="shrink-0">$</span></Show>
       <Input
         variant="flat"
-        class="h-full min-w-0"
+        class="h-full min-w-0 tabular-nums"
+        style={props.fill ? undefined : { width: `calc(${Math.max(props.value.length, props.placeholder?.length ?? 1)}ch + 2px)` }}
         aria-label={props.label}
         aria-invalid={props.invalid ? "true" : undefined}
         autocomplete="off"
@@ -179,7 +186,8 @@ export function AmountInput(props: {
         value={props.value}
         onInput={(event) => props.onInput(event.currentTarget.value)}
       />
-    </span>
+      <Show when={props.percent}><span aria-hidden="true" class="shrink-0">%</span></Show>
+    </label>
   );
 }
 

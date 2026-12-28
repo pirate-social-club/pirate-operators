@@ -1,7 +1,7 @@
 // Planned. Step 4 of setup, after Paper Names/Setup (a2QOO): the TLDs added
 // under Domains are on the list already, so most owners only press Continue.
 import type { JSX } from "@solidjs/web";
-import { For, Show, createSignal } from "solid-js";
+import { For, Show, createSignal, untrack } from "solid-js";
 import {
   Button,
   IconButton,
@@ -165,81 +165,156 @@ export function UsernameTldPage(props: {
 }
 
 const LENGTHS = ["8 or more characters", ...[7, 6, 5, 4, 3, 2].map((length) => `${length} characters`), "1 character"];
-const value = (price: string) => (/^free$/iu.test(price.trim()) ? 0 : Number(price.replaceAll(",", "")));
 
-/** Same rule as in Manage: a shorter name can't cost less, and empty is Off. */
-function tooLow(prices: readonly string[]) {
+/** The same prices as in Manage. 0 is free; without `after` every year costs the same. */
+export interface SetupNamePrice {
+  first: string;
+  after?: string;
+  /** Nobody can get a name of this length. */
+  off?: boolean;
+}
+const amount = (price: string) => {
+  const text = price.trim().replaceAll(",", "");
+  return /^\d+(\.\d+)?$/u.test(text) ? Number(text) : null;
+};
+const dollars = (price: string) => (amount(price) === 0 ? "Free" : `$${price.trim()}`);
+const later = (price: SetupNamePrice) =>
+  price.off || price.after === undefined || amount(price.after) === amount(price.first) ? undefined
+    : `then ${amount(price.after) === 0 ? "free" : dollars(price.after)}`;
+
+/** Such as "Free–$500". */
+export function setupPriceRange(prices: readonly SetupNamePrice[]) {
+  const known = prices.filter((price) => !price.off);
+  if (!known.length) return "Off";
+  const [first, last] = [dollars(known[0]!.first), dollars(known.at(-1)!.first)];
+  return first === last ? first : `${first}–${last}`;
+}
+
+/** Same rule as in Manage: a shorter name can't cost less, and one that is off is skipped. */
+function tooLow(prices: readonly SetupNamePrice[]) {
   let most = 0;
   let shown = "";
   for (const [index, price] of prices.entries()) {
-    if (!price.trim()) continue;
-    const now = value(price);
-    if (Number.isNaN(now) || (now <= 0 && index > 0)) return { index, line: "Enter a price, or leave it empty." };
-    if (now < most) return { index, line: `At least $${shown}. Shorter names can’t cost less.` };
+    if (price.off) continue;
+    const now = amount(price.first);
+    if (now === null) return { index, line: "Enter a price." };
+    if (now < most) return { index, line: `At least ${dollars(shown)}. Shorter names can’t cost less.` };
     most = now;
-    shown = price.trim();
+    shown = price.first;
   }
   return null;
 }
 
 export function UsernamePricePage(props: {
-  prices: readonly string[];
-  yearly: string;
-  onPrice?: (index: number, price: string) => void;
-  onYearly?: (price: string) => void;
+  prices: readonly SetupNamePrice[];
+  onOpen?: (index: number) => void;
   onBack?: () => void;
   onSave?: () => void;
 }) {
   const problem = () => tooLow(props.prices);
-  const field = (label: string, price: () => string, wrong: () => boolean, change: (price: string) => void) => (
-    <span
-      class={cn(
-        "flex h-11 w-28 shrink-0 items-center rounded-[var(--radius-lg)] border bg-background px-4 focus-within:ring-2 focus-within:ring-ring",
-        wrong() ? "border-destructive" : "border-input",
-      )}
-      dir="ltr"
-    >
-      <Show when={/^\s*[\d.]/u.test(price())}><span aria-hidden="true">$</span></Show>
-      <input
-        aria-invalid={wrong() ? "true" : undefined}
-        aria-label={`${label}, USDm`}
-        autocomplete="off"
-        class="h-full w-full min-w-0 bg-transparent text-base outline-none placeholder:text-muted-foreground"
-        inputmode="decimal"
-        onInput={(event) => change(event.currentTarget.value)}
-        placeholder="Off"
-        value={price()}
-      />
-    </span>
-  );
   return (
     <Page>
       <SetupHeading onBack={props.onBack} title="Price" />
       <section class="flex flex-col gap-2">
-        <h2 class="text-sm font-medium text-muted-foreground">In USDm</h2>
+        <h2 class="text-sm font-medium text-muted-foreground">A year, in USDm</h2>
         <List label="Prices in USDm">
           <For each={LENGTHS}>
-            {(label, index) => (
-              <li class="px-4 py-2 lg:py-1">
-                <div class="flex items-center gap-3">
-                  <span class="min-w-0 flex-1 font-medium">{label}</span>
-                  {field(label, () => props.prices[index()] ?? "", () => problem()?.index === index(), (price) => props.onPrice?.(index(), price))}
-                </div>
-                <Show when={problem()?.index === index()}>
-                  <p class="pt-1 text-sm text-destructive-text" role="alert">{problem()!.line}</p>
-                </Show>
-              </li>
-            )}
+            {(label, index) => {
+              const price = () => props.prices[index()] ?? { first: "", off: true };
+              return (
+                <li>
+                  <button class={cn(lineButton, "lg:min-h-14 lg:py-1.5")} onClick={() => props.onOpen?.(index())} type="button">
+                    <span class="min-w-0 flex-1 font-medium">{label}</span>
+                    <span class={cn("flex flex-col text-end tabular-nums", price().off && "text-muted-foreground")}>
+                      {price().off ? "Off" : dollars(price().first)}
+                      <Show when={later(price())}><span class="text-sm leading-4 text-muted-foreground">{later(price())}</span></Show>
+                    </span>
+                    <IconCaretRight class="size-5 shrink-0 text-muted-foreground" />
+                  </button>
+                  <Show when={problem()?.index === index()}>
+                    <p class="px-4 pb-3 text-sm text-destructive-text" role="alert">{problem()!.line}</p>
+                  </Show>
+                </li>
+              );
+            }}
           </For>
         </List>
       </section>
-      <List>
-        <li class="flex items-center gap-3 px-4 py-2 lg:py-1">
-          <span class="min-w-0 flex-1 font-medium">Every year after the first</span>
-          {field("Every year after the first", () => props.yearly, () => false, (price) => props.onYearly?.(price))}
-        </li>
-      </List>
       <Actions><Button class={action} disabled={problem() !== null} onClick={props.onSave} size="lg">Save</Button></Actions>
+    </Page>
+  );
+}
+
+/** The price of one length. One price for every year is the usual case. */
+export function UsernameLengthPage(props: {
+  length: number;
+  price: SetupNamePrice;
+  onBack?: () => void;
+  onDone?: (price: SetupNamePrice) => void;
+}) {
+  const [price, setPrice] = createSignal<SetupNamePrice>(untrack(() => props.price));
+  const free = () => props.length === 0;
+  const same = () => price().after === undefined;
+  const filled = () => amount(price().first) !== null && (same() || amount(price().after!) !== null);
+  const ready = () => Boolean(price().off) || (filled() && (free() || amount(price().first)! > 0));
+  const line = () => {
+    if (price().off) return undefined;
+    if (!filled()) return free() ? "0 is free." : undefined;
+    if (!ready()) return "Only 8 or more characters can be free.";
+    if (later(price())) return `${dollars(price().first)}, ${later(price())}${amount(price().after!) === 0 ? "" : " a year"}.`;
+    return amount(price().first) === 0 ? "Free." : `${dollars(price().first)} a year.`;
+  };
+  const row = "flex items-center gap-3 px-4 py-2";
+  const field = (label: string, value: () => string, change: (value: string) => void) => (
+    <label
+      class="flex h-11 w-28 shrink-0 cursor-text items-center justify-end rounded-[var(--radius-lg)] border border-input bg-background px-4 focus-within:ring-2 focus-within:ring-ring"
+      dir="ltr"
+    >
+      <Show when={/^\s*[\d.]/u.test(value())}><span aria-hidden="true">$</span></Show>
+      <input
+        aria-label={`${label}, USDm`}
+        autocomplete="off"
+        class="h-full min-w-0 bg-transparent text-base tabular-nums outline-none placeholder:text-muted-foreground"
+        inputmode="decimal"
+        onInput={(event) => change(event.currentTarget.value)}
+        placeholder="0"
+        style={{ width: `calc(${Math.max(value().length, 1)}ch + 2px)` }}
+        value={value()}
+      />
+    </label>
+  );
+  return (
+    <Page>
+      <SetupHeading onBack={props.onBack} title={LENGTHS[props.length]!} />
+      <section class="flex flex-col gap-3">
+        <List>
+          <Show when={!free()}>
+            <li class={row}>
+              <span class="flex min-h-11 min-w-0 flex-1 items-center font-medium">Available</span>
+              <OnOff checked={!price().off} label="Available" onChange={(on) => setPrice((now) => ({ ...now, off: !on }))} />
+            </li>
+          </Show>
+          <Show when={!price().off}>
+            <li class={row}>
+              <span class="min-w-0 flex-1 font-medium">{same() ? "Price a year" : "First year"}</span>
+              {field("First year", () => price().first, (first) => setPrice((now) => ({ ...now, first })))}
+            </li>
+            <li class={row}>
+              <span class="flex min-h-11 min-w-0 flex-1 items-center font-medium">Same price every year</span>
+              <OnOff checked={same()} label="Same price every year"
+                onChange={(on) => setPrice((now) => ({ ...now, after: on ? undefined : now.first }))} />
+            </li>
+            <Show when={!same()}>
+              <li class={row}>
+                <span class="min-w-0 flex-1 font-medium">Every year after</span>
+                {field("Every year after", () => price().after ?? "", (after) => setPrice((now) => ({ ...now, after })))}
+              </li>
+            </Show>
+          </Show>
+        </List>
+        <Show when={line()}><p class="text-muted-foreground" role="status">{line()}</p></Show>
+      </section>
+      <Actions><Button class={action} disabled={!ready()} onClick={() => props.onDone?.(price())} size="lg">Done</Button></Actions>
     </Page>
   );
 }
