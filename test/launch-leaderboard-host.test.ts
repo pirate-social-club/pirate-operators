@@ -406,8 +406,8 @@ async function installed(t: TestContext) {
     .bind(song.communityId, song.postId, word(83)).run();
   const operatorSeed = word(71), issuerSeed = word(72);
   const operator = privateKeyToAccount(operatorSeed).address, issuer = privateKeyToAccount(issuerSeed).address;
-  const count = (time = friday + 10000, dance = true) =>
-    countLaunchDays(db, deployment, { operator, issuer, dance }, () => time);
+  const count = (time = friday + 10000, dance = true, limit?: number) =>
+    countLaunchDays(db, deployment, { operator, issuer, dance }, () => time, limit);
   const board = async () => {
     ports.launchLeaderboard = await songBoardAuthority(db, deployment, song.postId, async () => true);
     const answer = await f.board() as {
@@ -517,18 +517,39 @@ test("one song's board is unchanged among fifty thousand days of other songs", a
   t.diagnostic(`minute job with nothing new: ${Math.round(performance.now() - again)} ms`);
 });
 
-test("a Dance on a withdrawn song waits without failing the round or holding up other dances", async t => {
+const danceMarks = "SELECT count(*) AS n FROM karaoke_state WHERE key LIKE 'launchDayCounted:dance:%'";
+
+test("a Dance on a withdrawn song waits without failing the round and counts when the song is back", async t => {
   const { count, board, put, db, song, warnings } = await installed(t);
-  await count(launchAt * 1000);
+  await count(launchAt * 1000, false);
   const change = `publicSong:${song.communityId}:${song.postId}`;
   await put(change, { withdrawnAt: friday });
   for (let round = 0; round < 3; round++) await count();
-  const marks = "SELECT count(*) AS n FROM karaoke_state WHERE key LIKE 'launchDayCounted:dance:%'";
-  assert.equal(await db.prepare(marks).first("n"), 0, "it is not counted while the song is away");
+  assert.equal(await db.prepare(danceMarks).first("n"), 0);
   await db.prepare("DELETE FROM karaoke_state WHERE key=?").bind(change).run();
   await count();
-  assert.equal(await db.prepare(marks).first("n"), 1);
-  assert.equal((await board()).rows.length, 1, "the day counts once the song is back");
+  assert.equal(await db.prepare(danceMarks).first("n"), 1);
+  assert.equal((await board()).rows.length, 1);
+  assert.deepEqual(warnings, []);
+});
+
+test("a withdrawn song's Dance takes no other dance's place in the round", async t => {
+  const { count, board, put, db, song, warnings } = await installed(t);
+  await count(launchAt * 1000, false);
+  // Another song's dance comes first in the queue, and a round takes only one.
+  const other = word(84);
+  await db.prepare(`INSERT INTO public_post_revisions VALUES(?,?,1,?,1,'','','{}','1','','',0,0)`)
+    .bind(song.communityId, other, word(83)).run();
+  await db.prepare(`INSERT INTO dance_captures SELECT '0',community_id,account_id,'first',request_hash,
+    json_set(capture_json,'$.songKey',?) FROM dance_captures`).bind(songKeyOf({ ...song, postId: other })).run();
+  await db.prepare(`INSERT INTO dance_reviews SELECT '0',community_id,account_id,'first','first',
+    media_json,receipt_json,revision,state,local_denied FROM dance_reviews`).run();
+  await db.prepare(`INSERT INTO dance_chain_observations SELECT 'other','0',command_id,evidence_json,observed_at_ms
+    FROM dance_chain_observations LIMIT 1`).run();
+  await put(`publicSong:${song.communityId}:${other}`, { withdrawnAt: friday });
+  await count(undefined, true, 1);
+  assert.equal(await db.prepare(danceMarks).first("n"), 1);
+  assert.equal((await board()).rows.length, 1);
   assert.deepEqual(warnings, []);
 });
 
