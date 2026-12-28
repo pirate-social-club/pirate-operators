@@ -534,6 +534,8 @@ Skip this without an ENS name. Ask the release builder first whether your releas
 
 Setup makes the page and signs it. It publishes nothing and never changes the ENS name. The server renews the page every day and needs no further Ethereum fee. New songs and pictures appear by themselves, because the page reads the site each time it opens. If renewal keeps failing, the name’s row in Settings says “Needs attention”, and its page says what the owner can do. That is after three failures in a row, or after two days without a renewal. A published page works for seven days without one.
 
+If you put a snapshot of the whole server back that is older than the last “Publish update”, the server does not know the page that the name shows, and says that the name points to an unexpected page. It publishes and renews nothing until you act, and the page stops working seven days after its last renewal. At Filebase, point the name’s key back at the page that was published before, which must still be pinned there. Then choose “Check again”, “Confirm published page” and “Publish update” in the Wizard. The key and the ENS record stay the same. Nobody has tried this at Filebase itself yet.
+
 Do not use `ensName` together with `ensMirrorAdmissionFile`. Setup refuses that with `choices_ens_name_and_admission_file`.
 
 Setup stops in these cases before the policy is signed. To go on without the name, open the names page again and clear it. If the name is in `choices.json`, remove `ensName`, `ensKey` and `ensRpcUrl` together, because setup refuses the other two alone with `choices_ens_name_missing`.
