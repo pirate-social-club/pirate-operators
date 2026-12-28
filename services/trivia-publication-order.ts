@@ -1,6 +1,6 @@
-// Private, disabled proof. The site records its order in song_publication_order,
-// but nothing outside its database witnesses that order yet. Only a fixture
-// supplies the tip, so an installation has no publication evidence to offer.
+// The site records its order in song_publication_order. A witness outside that
+// database (deploy/linux/trivia-witness.ts) keeps what trivia has seen of it,
+// and only an order that the witness holds counts as publication evidence.
 import type { DatabaseSync } from "node:sqlite";
 import { bytes32, hashJson, object } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
@@ -10,19 +10,22 @@ import { requireJob } from "./song-trivia-machine.ts";
 import { publicationRevision, type PublicationEvidence } from "./trivia-publication-revision.ts";
 
 export interface AcceptedChange { eventId: string; title: string; artist: string | null; withdrawn: boolean }
-// Held outside the restored database. The test installation witnesses actual
-// successful commands. A restored database cannot issue itself this evidence.
-export interface AcceptedTip {
-  issued: CommunityConfig;
-  current: CommunityConfig;
-  visible: boolean;
-  id: string;
+// Held outside the site's database, which cannot issue itself this evidence.
+export interface AcceptedOrder {
+  /** The configuration that the song was published under. */
+  configurationRevision: number;
   submission: string;
   inputHash: string;
   transaction: string;
   blockHash: string;
   blockNumber: string;
   changes: readonly AcceptedChange[];
+}
+export interface AcceptedTip extends AcceptedOrder {
+  issued: CommunityConfig;
+  current: CommunityConfig;
+  visible: boolean;
+  id: string;
 }
 
 interface Row {
@@ -127,6 +130,27 @@ function snapshot(db: DatabaseSync, tip: AcceptedTip): PublicationEvidence {
   };
   publicationRevision(community, id, proof);
   return proof;
+}
+
+/** What the site's database says now, for the witness to compare and keep. It is
+ * no evidence by itself. Undefined until the song is published and in order. */
+export function siteOrder(db: DatabaseSync, community: string, id: string): AcceptedOrder | undefined {
+  const row = db.prepare(`SELECT s.submission_id,j.input_hash,p.manifest_json,p.transaction_hash,p.block_hash,p.block_number,
+      p.configuration_revision,(SELECT json_group_array(json_object('event',event,'change',change)) FROM
+        (SELECT event,change FROM song_publication_order WHERE community_id=p.community_id AND post_id=p.post_id ORDER BY ordinal)) AS changes
+    FROM public_post_revisions p JOIN media_submissions s ON s.post_id=p.post_id
+    JOIN publication_jobs j ON j.submission_id=s.submission_id AND j.phase='published'
+    WHERE p.community_id=? AND p.post_id=? AND p.revision=1 AND p.quarantined=0`).get(community, id);
+  if (!row) return;
+  const { title } = object(JSON.parse(String(row.manifest_json)));
+  const changes = (JSON.parse(String(row.changes)) as { event: string; change: string | null }[]).map(({ event, change }) => {
+    const shown = change === null ? {} : object(JSON.parse(change));
+    return { eventId: event, title: String(shown.title ?? title), artist: (shown.artist ?? null) as string | null,
+      withdrawn: shown.withdrawnAt !== undefined };
+  });
+  if (!changes.length) return;
+  return { submission: String(row.submission_id), inputHash: String(row.input_hash), transaction: String(row.transaction_hash),
+    blockHash: String(row.block_hash), blockNumber: String(row.block_number), configurationRevision: Number(row.configuration_revision), changes };
 }
 
 export function readAcceptedPublication(db: DatabaseSync, tip?: AcceptedTip) {

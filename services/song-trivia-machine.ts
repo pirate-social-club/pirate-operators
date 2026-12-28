@@ -1,5 +1,5 @@
-export type Phase = "queued" | "reading" | "dispatched" | "done" | "failed" | "uncertain" | "stale";
-export type JobEvent = "claim" | "reserve" | "call" | "added" | "unchanged" | "fail" | "recover" | "withdraw" | "supersede";
+export type Phase = "queued" | "reading" | "dispatched" | "done" | "failed" | "uncertain" | "lost" | "stale";
+export type JobEvent = "claim" | "reserve" | "call" | "added" | "unchanged" | "fail" | "recover" | "withdraw" | "supersede" | "restart" | "restored" | "settle";
 export type Fault = "transition" | "fenced" | "denied" | "invalid" | "busy" | "budget" | "provider" | "storage" | "corrupt";
 
 export class TriviaFault extends Error {
@@ -26,6 +26,11 @@ export function transition(phase: Phase, event: JobEvent): Phase {
     case "unchanged": if (reading || sent) return "done"; break;
     case "fail": if (reading || sent) return sent ? "uncertain" : "failed"; break;
     case "recover": if (reading || sent) return sent ? "uncertain" : "queued"; break;
+    // Waited longer than its price was good for, across a start.
+    case "restart": if (phase === "queued" || reading) return "failed"; break;
+    // The witness knows a call that this older ledger has not sent yet.
+    case "restored": if (phase === "queued" || reading) return "uncertain"; break;
+    case "settle": if (phase === "uncertain") return "lost"; break;
     case "withdraw":
     case "supersede":
       if (phase === "queued" || reading || sent) return sent ? "uncertain" : "stale";

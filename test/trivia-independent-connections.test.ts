@@ -142,7 +142,7 @@ test("Genius saves alone, check IDs cannot cross providers and skipping a replac
   const confirm = { ...save, checkId: offer.checkId };
   assert.equal((await g.act(confirm)).state, "connection-saved");
   await assert.rejects(g.act(confirm), /generation_changed/);
-  const saved = { generation: 1, requestId: save.requestId, saved: true };
+  const saved = { generation: 1, requestId: save.requestId, ending: "turn", saved: true };
   assert.deepEqual(await g.read(), saved);
   assert.deepEqual(await r.read(), empty);
   assert.equal((await g.act({ ...genius, generation: 1, secret: "declined" })).state, "rejected");
@@ -228,7 +228,7 @@ test("a pair saved without a controller shows nothing, is never checked and give
   await split.dispose();
   await assert.rejects(legacy.read());
   const next = await f.open();
-  assert.deepEqual(await next.genius.read(), { generation: 2, requestId: confirm.requestId, saved: true });
+  assert.deepEqual(await next.genius.read(), { generation: 2, requestId: confirm.requestId, ending: "turn", saved: true });
   assert.deepEqual(await next.openrouter.read(), unowned);
   await assert.rejects(next.openrouter.act({ op: "refresh", generation: 1 }), /trivia_key_required/);
   assert.equal(f.checks.length, before);

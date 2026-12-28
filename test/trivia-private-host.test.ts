@@ -540,7 +540,8 @@ test("connections refuse another origin, a missing write token, another account 
 
 test("control that changes hands during a check withholds the answer, even for the same account", async t => {
   const x = await privateFixture(t);
-  const page = "1".repeat(32), before = await x.connect("genius");
+  const page = "1".repeat(32), { ending, ...before } = await x.connect("genius");
+  assert.equal(ending, "nput");
   let during = async () => {};
   x.installation.connections.verifyToken = async () => { await during(); return "ok"; };
   during = async () => { assert.deepEqual(await x.connect("genius", checked(page)), { status: 409 }); };

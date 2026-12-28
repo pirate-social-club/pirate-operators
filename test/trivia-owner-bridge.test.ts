@@ -308,7 +308,7 @@ test("the settings pages answer only the signed-in controller, and a lost save i
   assert.deepEqual(lost, { status: 503, state: "unconfirmed" });
   b.offline(false);
   await b.restart();
-  const settled = { status: 200, generation: 2, requestId: save.requestId, saved: true };
+  const settled = { status: 200, generation: 2, requestId: save.requestId, ending: "nput", saved: true };
   assert.deepEqual(await b.connect(controller, "genius"), settled);
   assert.deepEqual(await b.connect(controller, "genius", save), { status: 409, error: "trivia_generation_changed" });
 

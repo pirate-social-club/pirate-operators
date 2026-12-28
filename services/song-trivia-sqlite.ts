@@ -23,6 +23,12 @@ export interface PrivateAuthority {
   settings(): ConnectionPair & { dailyCents: number; controllerRevision: string };
   quote(pair: ConnectionPair): ExecutionQuote | undefined;
   now(): number;
+  /** Paid calls known outside this ledger. An older ledger has lost some. */
+  witness?: {
+    sent(id: string): boolean;
+    holds(post: string): boolean;
+    reserved(day: number): number;
+  };
 }
 interface Intent {
   id: string; request: string; binding: string; owner: string; controller: string | null; digest: string; abandoned: number;
@@ -119,6 +125,9 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     ) STRICT;
     CREATE INDEX IF NOT EXISTS trivia_for_post ON trivia_intents(binding,abandoned);
     CREATE TABLE IF NOT EXISTS trivia_busy(id TEXT PRIMARY KEY, digest TEXT NOT NULL, scope TEXT NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS trivia_links(
+      submission TEXT PRIMARY KEY, post TEXT NOT NULL UNIQUE, owner TEXT NOT NULL, controller TEXT NOT NULL, url TEXT NOT NULL, at INTEGER NOT NULL
+    ) STRICT;
   `);
   function write<T>(work: () => T): T {
     db.exec("BEGIN IMMEDIATE");
@@ -206,7 +215,7 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     requireJob(row, "denied");
     if (!row.id && !row.refused) return;
     const state = row.refused ? "refused" :
-      row.phase === "done" || row.phase === "failed" || row.phase === "uncertain" ? row.phase : "running";
+      row.phase === "done" || row.phase === "failed" || row.phase === "uncertain" || row.phase === "lost" ? row.phase : "running";
     return { revision: post.postRevision, receipt: hash(["receipt", row.id ?? row.refused]), state };
   }
 
@@ -237,6 +246,8 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
       ORDER BY admitted DESC,id LIMIT 1`)
       .get(community, postId, except, community, postId, except) as { id: string; binding: string; admitted: number } | undefined;
   }
+  // Also a call that only the witness remembers.
+  const busy = (postId: string, except = "") => !!postHold(postId, except) || !!authority?.witness?.holds(postId);
   function matchingSettings(intent: Intent) {
     requireJob(authority, "denied");
     const pair = authority.settings();
@@ -264,7 +275,7 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
   function describe(intent: Intent) {
     const state = intent.abandoned ? "abandoned" : intent.phase === null ? "prepared" :
       intent.phase === "stale" ? "stale" :
-      intent.phase === "done" || intent.phase === "failed" || intent.phase === "uncertain" ? intent.phase : "running";
+      intent.phase === "done" || intent.phase === "failed" || intent.phase === "uncertain" || intent.phase === "lost" ? intent.phase : "running";
     return { request: intent.request, state };
   }
   function inspect(post: Binding, owner: string, request?: string) {
@@ -274,6 +285,7 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     requireJob(request === undefined || text(request), "invalid");
     if (request !== undefined) {
       const exact = row && findIntent(key, manualId(request));
+      if (!exact && authority?.witness?.sent(manualId(request))) return { request, state: "lost" };
       if (!exact || exact.owner !== owner) return { state: "unconfirmed" };
       const receipt = describe(exact);
       if (receipt.state !== "done") return receipt;
@@ -281,6 +293,7 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
       return { ...receipt, added: exact.added };
     }
     const hold = postHold(post.postId);
+    if (!hold && authority?.witness?.holds(post.postId)) return { state: "held", hold: undefined };
     if (!hold) return { state: "none", linked: !!row?.snapshot };
     const intent = findIntent(hold.binding, hold.id);
     if (row && intent?.binding === key && intent.owner === owner) return describe(intent);
@@ -313,24 +326,24 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     return { key, reference: reference ?? null, digest: hash([key, owner, reference]) };
   }
   function prepare(post: Binding, owner: string, url?: string) {
-    return write(() => {
-      const gate = privateOwner(post, owner);
-      const { key, reference, digest } = action(post, owner, url);
-      // A new request must not resolve an existing job as a side effect.
-      requireJob(!postHold(post.postId), "busy");
-      registerCurrent(post);
-      requireJob(!!current(key)?.snapshot === !reference, "invalid");
-      const pair = gate.settings(), q = freshQuote(pair);
-      requireJob(Math.min(pair.dailyCents, q.creditCeiling) > reserved(q.day), "budget");
-      requireJob(text(pair.controllerRevision) && positive(pair.geniusGeneration) && positive(pair.routerGeneration) &&
-        text(pair.model) && positive(pair.dailyCents), "denied");
-      const request = randomUUID().replaceAll("-", "");
-      db.prepare(`INSERT INTO trivia_intents(id,request,binding,owner,digest,genius_generation,router_generation,
-        model,daily,input,output,expires,controller) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-        .run(manualId(request), request, key, owner, digest, pair.geniusGeneration, pair.routerGeneration,
-          pair.model, pair.dailyCents, q.inputNanoUsd, q.outputNanoUsd, q.expires, pair.controllerRevision);
-      return { state: "prepared", request };
-    });
+    return write(() => prepareRow(post, owner, randomUUID().replaceAll("-", ""), url));
+  }
+  function prepareRow(post: Binding, owner: string, request: string, url?: string) {
+    const gate = privateOwner(post, owner);
+    const { key, reference, digest } = action(post, owner, url);
+    // A new request must not resolve an existing job as a side effect.
+    requireJob(!busy(post.postId), "busy");
+    registerCurrent(post);
+    requireJob(!!current(key)?.snapshot === !reference, "invalid");
+    const pair = gate.settings(), q = freshQuote(pair);
+    requireJob(Math.min(pair.dailyCents, q.creditCeiling) > reserved(q.day), "budget");
+    requireJob(text(pair.controllerRevision) && positive(pair.geniusGeneration) && positive(pair.routerGeneration) &&
+      text(pair.model) && positive(pair.dailyCents), "denied");
+    db.prepare(`INSERT INTO trivia_intents(id,request,binding,owner,digest,genius_generation,router_generation,
+      model,daily,input,output,expires,controller) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(manualId(request), request, key, owner, digest, pair.geniusGeneration, pair.routerGeneration,
+        pair.model, pair.dailyCents, q.inputNanoUsd, q.outputNanoUsd, q.expires, pair.controllerRevision);
+    return { state: "prepared", request };
   }
   function prior(post: Binding, owner: string, request: string, url?: string) {
     privateOwner(post, owner);
@@ -338,25 +351,67 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     const intent = current(key) && findIntent(key, manualId(request));
     if (!intent || intent.owner !== owner) return { state: "unconfirmed" };
     requireJob(intent.digest === digest, "invalid");
+    // This ledger is older than the call. It must not be sent again.
+    if (intent.phase === null && authority?.witness?.sent(intent.id)) return { request, state: "lost" };
     if (intent.abandoned || intent.phase !== null) return describe(intent);
   }
   function admit(post: Binding, owner: string, request: string, url?: string) {
+    return write(() => admitRow(post, owner, request, url));
+  }
+  function admitRow(post: Binding, owner: string, request: string, url?: string) {
+    const existing = prior(post, owner, request, url);
+    if (existing) return existing;
+    const { key, digest, reference } = action(post, owner, url);
+    const intent = findIntent(key, manualId(request))!;
+    requireJob(!busy(post.postId, intent.id), "busy");
+    const pair = matchingSettings(intent);
+    const q = matchingQuote(intent, pair);
+    requireJob(intent.expires > q.now, "denied");
+    requireJob(Math.min(pair.dailyCents, q.creditCeiling) > reserved(q.day), "budget");
+    requireJob(!!current(key)?.snapshot === !reference, "invalid");
+    db.prepare(`INSERT INTO trivia_jobs(id,binding,community,digest,owner,reference,phase,model,input,output)
+      VALUES(?,?,?,?,?,?,'queued',?,?,?)`)
+      .run(intent.id, key, community, digest, owner, reference, intent.model, intent.input, intent.output);
+    db.prepare("UPDATE trivia_posts SET automatic=1 WHERE binding=?").run(key);
+    return { state: "running", request };
+  }
+  // One press on Generate. The browser chose the request, so repeating it after
+  // a lost answer finds the first one, whatever became of it.
+  function generateRow(post: Binding, owner: string, request: string, url?: string) {
+    const known = findRequest(post, owner, request, url);
+    if (known) return known;
+    prepareRow(post, owner, request, url);
+    return admitRow(post, owner, request, url);
+  }
+  function findRequest(post: Binding, owner: string, request: string, url?: string) {
+    const found = prior(post, owner, request, url), id = manualId(request);
+    if (found?.state !== "unconfirmed") return found;
+    if (authority?.witness?.sent(id)) return { request, state: "lost" };
+    // An edited song or another owner does not make the same request a new one.
+    requireJob(!db.prepare("SELECT 1 FROM trivia_intents WHERE id=?").get(id), "denied");
+  }
+  function generate(post: Binding, owner: string, request: string, url?: string) {
+    return write(() => generateRow(post, owner, request, url));
+  }
+
+  // The form's link waits here for its song. It is used once.
+  function keepLink(submission: string, postId: string, owner: string, controller: string, url: string, at: number) {
+    requireJob([submission, postId, owner, controller].every(text) && songReference(url) && /^https:\/\//iu.test(url.trim()), "invalid");
     return write(() => {
-      const existing = prior(post, owner, request, url);
-      if (existing) return existing;
-      const { key, digest, reference } = action(post, owner, url);
-      const intent = findIntent(key, manualId(request))!;
-      requireJob(!postHold(post.postId, intent.id), "busy");
-      const pair = matchingSettings(intent);
-      const q = matchingQuote(intent, pair);
-      requireJob(intent.expires > q.now, "denied");
-      requireJob(Math.min(pair.dailyCents, q.creditCeiling) > reserved(q.day), "budget");
-      requireJob(!!current(key)?.snapshot === !reference, "invalid");
-      db.prepare(`INSERT INTO trivia_jobs(id,binding,community,digest,owner,reference,phase,model,input,output)
-        VALUES(?,?,?,?,?,?,'queued',?,?,?)`)
-        .run(intent.id, key, community, digest, owner, reference, intent.model, intent.input, intent.output);
-      db.prepare("UPDATE trivia_posts SET automatic=1 WHERE binding=?").run(key);
-      return { state: "running", request };
+      requireJob(!db.prepare("SELECT 1 FROM trivia_posts WHERE community=? AND post=?").get(community, postId), "busy");
+      db.prepare("INSERT OR REPLACE INTO trivia_links(submission,post,owner,controller,url,at) VALUES(?,?,?,?,?,?)")
+        .run(submission, postId, owner, controller, url, at);
+      return { state: "kept" };
+    });
+  }
+  const links = () => db.prepare("SELECT * FROM trivia_links ORDER BY rowid").all() as unknown as
+    { submission: string; post: string; owner: string; controller: string; url: string; at: number }[];
+  const dropLink = (postId: string) => { db.prepare("DELETE FROM trivia_links WHERE post=?").run(postId); };
+  // The link goes with the request in one transaction. After a refusal the caller drops it.
+  function generateLinked(post: Binding, owner: string, url: string) {
+    return write(() => {
+      dropLink(post.postId);
+      return generateRow(post, owner, randomUUID().replaceAll("-", ""), url);
     });
   }
   function privateQueue() {
@@ -438,6 +493,7 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     const post = JSON.parse(row.binding) as Binding;
     requireJob(!postHold(post.postId, row.id), "busy");
     if (authority) {
+      requireJob(row.phase === "dispatched" || !authority.witness?.sent(row.id), "denied");
       const intent = findIntent(row.binding, row.id);
       requireJob(intent && !intent.abandoned && row.owner === intent.owner && row.digest === intent.digest, "denied");
       privateOwner(post, intent.owner);
@@ -461,7 +517,7 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
   function reserved(bucket = day(policy().now)) {
     const result = db.prepare("SELECT coalesce(sum(amount),0) AS total FROM trivia_jobs WHERE community=? AND day=?")
       .get(community, bucket);
-    const total = Number(result?.total);
+    const total = Math.max(Number(result?.total), authority?.witness?.reserved(bucket) ?? 0);
     requireJob(Number.isSafeInteger(total) && total >= 0, "corrupt");
     return total;
   }
@@ -531,6 +587,32 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
       }
     });
   }
+  // After recover() at the start of the host. The witness names calls that an older
+  // ledger has lost. A whole folder from an older copy lost them in both, so waiting
+  // work goes on only within the time of its own quote, and form links never do.
+  function restart(sent: Iterable<[string, { day: number; cents: number }]>, now: number) {
+    write(() => {
+      db.exec("DELETE FROM trivia_links");
+      for (const [id, { day, cents }] of sent) {
+        const row = db.prepare("SELECT phase FROM trivia_jobs WHERE community=? AND id=?").get(community, id);
+        if (row?.phase !== "queued") continue;
+        move(job(id), "restored");
+        db.prepare("UPDATE trivia_jobs SET day=?,amount=? WHERE id=?").run(day, cents, id);
+      }
+      for (const { id } of db.prepare(`SELECT id FROM trivia_jobs j WHERE community=? AND phase='queued'
+        AND NOT EXISTS(SELECT 1 FROM trivia_intents i WHERE i.id=j.id AND i.expires>?)`).all(community, now))
+        move(job(String(id)), "restart");
+    });
+  }
+  const uncertain = () => db.prepare("SELECT id FROM trivia_jobs WHERE community=? AND phase='uncertain'")
+    .all(community).map(row => String(row.id));
+  /** Ends the hold on the song. The day keeps the whole reservation, and only a new press can pay again. */
+  const settle = (id: string) => write(() => { move(job(id), "settle"); });
+  function sending(id: string) {
+    const row = job(id);
+    requireJob(row.phase === "dispatched" && row.day !== null, "fenced");
+    return { post: (JSON.parse(row.binding) as Binding).postId, day: row.day, cents: row.amount, calls: row.calls };
+  }
   // Recovery callers need no in-memory copy of the previous queue.
   // Duplicate wakeups from two readers are resolved by the claim transaction.
   function queued(limit = 32) {
@@ -552,13 +634,19 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
     switch (row?.phase) {
       case "queued": case "reading": case "dispatched": return { state: "running", linked };
       case "done": return row.added ? { state: "added", count: Number(row.added), linked } : { state: "unchanged", linked };
-      case "failed": case "uncertain": return { state: "failed", linked };
+      case "failed": case "uncertain": case "lost": return { state: "failed", linked };
       default: return { state: "idle", linked };
     }
   }
   return {
-    privateRequests: { inspect, abandon, prepare, prior, admit, queued: privateQueue },
-    register, recover, queued, status, study, reserved: () => reserved(), phase: (id: string) => job(id).phase,
+    privateRequests: { inspect, abandon, prepare, prior, admit, findRequest, generate, queued: privateQueue },
+    links: { keep: keepLink, all: links, drop: dropLink, generate: generateLinked,
+      has: (postId: string) => !!db.prepare("SELECT 1 FROM trivia_links WHERE post=?").get(postId) },
+    register, recover, restart, uncertain, settle, sending, queued, status, study, reserved: () => reserved(), reservedOn: (bucket: number) => reserved(bucket),
+    phase: (id: string) => job(id).phase,
+    /** Undefined if an older copy of this ledger does not know the job. */
+    known: (id: string) => db.prepare("SELECT phase FROM trivia_jobs WHERE community=? AND id=?").get(community, id)?.phase as Phase | undefined,
+    linked: (post: Binding) => !!current(binding(post))?.snapshot,
     withdraw: (post: Binding) => write(() => retire(binding(post), "withdraw")),
     published: (post: Binding, url: string) => enqueue(post, null, null, url),
     manual: (post: Binding, owner: string, request: string, url?: string) => enqueue(post, owner, request, url),

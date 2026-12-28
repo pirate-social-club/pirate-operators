@@ -6,6 +6,8 @@ import { openTriviaVault, secret, type Sealed, type VaultInput } from "./trivia-
 interface TriviaView {
   generation: number;
   requestId: string | null;
+  /** The last four characters of the saved key, if it is long enough to show them. */
+  ending?: string;
   saved: (TriviaPreferences & { check: RouterCheck }) | null;
 }
 interface GeniusView extends Omit<TriviaView, "saved"> { saved: true | null }
@@ -233,7 +235,8 @@ export async function openTriviaConnections(input: VaultInput & {
         const records = await load();
         steady();
         insist(records[kind].view.generation === generation, stale, 409);
-        const view = { generation: generation + 1, requestId };
+        const typed = draft?.bytes.toString() ?? "";
+        const view = { generation: generation + 1, requestId, ...(typed.length >= 10 ? { ending: typed.slice(-4) } : {}) };
         records.generation++;
         insist(Number.isSafeInteger(records.generation), invalid, 503);
         function guard() {
@@ -276,6 +279,19 @@ export async function openTriviaConnections(input: VaultInput & {
     },
     genius: { read: async () => (await load()).genius.view, act: genius.act },
     openrouter: { read: async () => (await load()).router.view, act: router.act },
+    /** Hands the saved key to one provider request. Only the present controller's own key. */
+    async use<T>(kind: "genius" | "router", generation: number, run: (value: string) => Promise<T>) {
+      const controller = currentController();
+      const { view, credential } = (await load())[kind];
+      const steady = () => insist(!disposed && currentController() === controller, stale, 409);
+      insist(credential && view.generation === generation, stale, 409);
+      const value = await vault.withKey(async key => {
+        steady();
+        return vault.unseal(key, kind, generation, credential);
+      });
+      steady();
+      return run(value);
+    },
     async dispose() {
       disposed = true;
       genius.clear();

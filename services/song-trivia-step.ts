@@ -8,6 +8,9 @@ export interface Simulation {
   provider: TriviaProvider;
   /** Reject on lost lease. False means only the settings snapshot was invalidated. */
   checkpoint?(): Promise<boolean>;
+  /** Records a paid call outside the ledger. The call goes out only after it returns. */
+  sending?(id: string): Promise<void>;
+  completeMs?: number;
   complete(request: Parameters<Completion>[0] & { model: string }): Promise<unknown>;
 }
 
@@ -23,7 +26,7 @@ async function bounded(ports: Simulation, request: Parameters<Completion>[0], mo
       interrupted,
       ports.complete({ ...request, model }),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new TriviaFault("provider")), 15_000);
+        timer = setTimeout(() => reject(new TriviaFault("provider")), ports.completeMs ?? 15_000);
       }),
     ]);
   } catch { throw new TriviaFault("provider"); }
@@ -50,11 +53,11 @@ export function triviaStep(store: ReturnType<typeof triviaStore>, id: string, po
       // Recording readers intentionally hide transport errors. Preserve a
       // failure of the host fence separately from a simulated provider reply.
       let boundary: TriviaFault | undefined;
-      async function check<T>(run: () => void, proceed: () => Promise<T>): Promise<T> {
+      async function check<T>(run: () => void | Promise<void>, proceed: () => Promise<T>): Promise<T> {
         try {
           if (ports.checkpoint && !await current()) throw new TriviaFault("denied");
           active();
-          run();
+          await run();
         } catch (error) {
           boundary = error instanceof TriviaFault ? error : new TriviaFault("storage");
           throw boundary;
@@ -94,8 +97,10 @@ export function triviaStep(store: ReturnType<typeof triviaStore>, id: string, po
         }
         store.authorize(ticket);
         const result = await confirmTriviaSource(post, sequence + 1, provider, plan.next, quote,
-          request => check(() => store.dispatch(ticket, quote, checked),
-            () => bounded(ports, request, ticket.model, signal)));
+          request => check(async () => {
+            store.dispatch(ticket, quote, checked);
+            await ports.sending?.(ticket.id);
+          }, () => check(() => {}, () => bounded(ports, request, ticket.model, signal))));
         if (boundary) throw boundary;
         if (result.kind !== "applied") {
           if (result.kind === "mismatch") mismatch();

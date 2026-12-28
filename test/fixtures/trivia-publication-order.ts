@@ -86,7 +86,7 @@ export async function orderFixture(t: TestContext, mode: "artist" | "empty" | "l
   function accept(expected: number) {
     assert.equal(changes.length, expected);
     witnessed = {
-      issued, current: configuration(), visible: true, id, submission: published.submissionId,
+      issued, current: configuration(), visible: true, id, configurationRevision: issued.configurationRevision, submission: published.submissionId,
       inputHash: published.job.input_hash, transaction: post.transactionHash, blockHash: receipt.blockHash,
       blockNumber: receipt.blockNumber.toString(), changes: changes.slice(),
     };
@@ -141,7 +141,7 @@ export async function orderFixture(t: TestContext, mode: "artist" | "empty" | "l
     },
     id, community, db, install, change, retrySeal, accept, reopen, lost: filesLostGuard(community, id),
     tip: () => { assert.ok(witnessed); return witnessed; },
-    read: (proof = witnessed) => readAcceptedPublication(reader!, proof),
+    read: (proof = witnessed, from = reader!) => readAcceptedPublication(from, proof),
     stored: () => db.prepare("SELECT value FROM karaoke_state WHERE key=?").bind(key).first<string>("value"),
     count: () => db.prepare("SELECT COUNT(*) AS n FROM song_publication_order").first<number>("n"),
   };
