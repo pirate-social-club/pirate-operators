@@ -93,6 +93,8 @@ import {
   type SessionCountdownAnchor,
 } from "./setup/session-status.ts";
 import { ownerNeeds, type OwnerNeed } from "./setup/owner-needs.ts";
+import { createProviderSettings } from "./setup/provider-setup.tsx";
+import { providerControls } from "./setup/provider-controls.mjs";
 import { SettingsGroup, SettingsPage, SettingsRow } from "./setup/settings-page.tsx";
 import { backupCopyValue, ensValue, handshakeValue, roomValue, speechValue, storageValue, telegramValue, walletValue } from "./setup/settings-values.ts";
 import { PublishingWaitPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
@@ -579,6 +581,21 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   }
   const send = (action: Web2Action, input: Record<string, unknown> = {}) =>
     api.send(action, input, snapshot()!);
+
+  // The host orders these by their own generation. The rest of the answer is an
+  // older look at setup than the page may hold by now, so it is left alone.
+  const triviaProviders = providerControls.httpProviders(async (service, body) => {
+    try {
+      const { view: { triviaAnswer } } = await send("trivia-connection", { service, ...(body ?? { op: "read" }) });
+      if (!triviaAnswer) throw Error("Invalid connection answer");
+      return triviaAnswer;
+    } catch (error) {
+      if (isWeb2SessionEnded(error)) setFailure({ kind: "session-ended" });
+      throw error;
+    }
+  });
+  const triviaShown = createMemo(() => view()?.trivia === true && stage().page === "live" && settingsShown());
+  const trivia = createProviderSettings(() => triviaShown() ? triviaProviders : {});
 
   // The opening check has just read this snapshot, so do not read it again.
   onSettled(() => {
@@ -2988,7 +3005,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                           </Show>
                         </SettingsGroup>
                       </Show>
-                      <Show when={speech() || media() || telegram()}>
+                      <Show when={speech() || media() || telegram() || triviaShown()}>
                         <SettingsGroup label="Connections">
                           <Show when={speech()}>
                             {(key) => (
@@ -3023,6 +3040,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                               />
                             )}
                           </Show>
+                          <trivia.Rows />
                         </SettingsGroup>
                       </Show>
                       <Show when={view()?.postingWallet || view()?.postRoom || view()?.backupCopy}>
@@ -3048,6 +3066,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                   </Show>
                 }
               >
+                <Match when={trivia.opened()}><trivia.Page /></Match>
                 <Match when={settingsDetail() === "storage" && media()}>
                   {(storage) => (
                     <StorageStatusPage

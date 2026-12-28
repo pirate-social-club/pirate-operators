@@ -1,4 +1,5 @@
 import { Show, createEffect, createUniqueId, untrack } from "solid-js";
+import { triviaText as t } from "./trivia-locale.ts";
 
 const box = "min-h-12 w-full rounded-xl border bg-background text-base";
 
@@ -42,8 +43,8 @@ export function KeyField(props: {
   const maskLabel = () => {
     const checked = props.state === "checked";
     const suffix = ending();
-    if (suffix) return (checked ? "Checked key, ends in " : "Ends in ") + suffix;
-    return checked ? "Checked key" : "Saved key";
+    if (suffix) return t(checked ? "checkedEnds" : "savedEnds", { ending: suffix });
+    return t(checked ? "checkedKey" : "savedKey");
   };
   function ending() {
     const value = props.state === "checked" ? props.checkedEnding : props.state === "saved" ? props.ending : undefined;
@@ -57,14 +58,14 @@ export function KeyField(props: {
           <bdi dir="ltr" aria-hidden="true"><span class="text-muted-foreground">••••••••</span>{ending()}</bdi>
         </span>
         <Show when={props.state === "saved"} fallback={
-          <Keep busy={props.busy} label={props.onKeep ? "Keep the saved key" : "Clear checked key"}
+          <Keep busy={props.busy} label={t(props.onKeep ? "keepKey" : "clearKey")}
             button={el => { action = el; }} run={() => (props.onKeep ?? props.onReplace)()} />
         }>
           <button ref={el => { action = el; }} type="button" disabled={props.busy} onClick={() => props.onReplace()}
-            class="min-h-11 rounded-lg px-3 text-sm font-medium text-primary-text hover:underline disabled:opacity-50">Replace</button>
+            class="min-h-11 rounded-lg px-3 text-sm font-medium text-primary-text hover:underline disabled:opacity-50">{t("replace")}</button>
         </Show>
       </div>
-      <Show when={props.state === "checked"}><p class="text-sm text-muted-foreground" role="status">Checked. Not saved.</p></Show>
+      <Show when={props.state === "checked"}><p class="text-sm text-muted-foreground" role="status">{t("checkedNote")}</p></Show>
     </>}>
       <div class="relative">
         <label class="flex flex-col gap-2 text-sm font-medium leading-5">
@@ -84,7 +85,7 @@ export function KeyField(props: {
 }
 
 function Keep(props: { busy?: boolean; label?: string; button?(el: HTMLButtonElement): void; run(): void }) {
-  return <button type="button" ref={el => props.button?.(el)} aria-label={props.label ?? "Keep the saved key"}
+  return <button type="button" ref={el => props.button?.(el)} aria-label={props.label ?? t("keepKey")}
     disabled={props.busy} onClick={() => props.run()}
     class="flex size-12 items-center justify-center text-muted-foreground hover:text-foreground disabled:opacity-50">
     <svg class="size-4" aria-hidden="true" viewBox="0 0 16 16"><path d="m3 3 10 10M13 3 3 13" stroke="currentColor" stroke-width="1.5" fill="none" /></svg>

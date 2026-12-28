@@ -1,4 +1,5 @@
 import type { OwnerProviders, Provider, ProviderPort } from "./provider-access.ts";
+import type { ProviderSend } from "./provider-http.ts";
 
 // Each catalog supplies its own Solid JSX type. Only the setup controls cross
 // the boundary, with the same props checked at both ends.
@@ -18,6 +19,7 @@ export interface ProviderLayout<Element> {
 }
 
 export interface ProviderControls<Element> {
+  httpProviders: (send: ProviderSend) => Required<OwnerProviders>;
   onProviderRevoked: (section: () => Provider | undefined, providers: () => OwnerProviders, leave: () => void) => void;
   providerLabel: (
     source: () => ProviderPort | undefined, selected: () => boolean,

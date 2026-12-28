@@ -145,6 +145,8 @@ export async function hostedWizardFixture(
     preVerifySpeech?: boolean;
     /** False only to test hosts without Telegram setup configured. */
     telegram?: boolean;
+    /** The host's two trivia connections. Absent, as on a site without trivia. */
+    trivia?: Web2SetupInputs["trivia"];
     activation?(attachment: Web2PublishingAttachment): Promise<void | string>;
     checkPublishingActivation?: LinuxWeb2Installation["checkPublishingActivation"];
     activatePublishing?: LinuxWeb2Installation["activatePublishing"];
@@ -849,6 +851,7 @@ export async function hostedWizardFixture(
       mediaStorage: undefined as CommunityMediaStorage | undefined,
       speechCredential: undefined as CommunitySpeechCredential | undefined,
       telegram: undefined as Web2TelegramSetup | undefined,
+      trivia: options.trivia,
       dns: undefined as import("../../apps/community-wizard/server/web2-dns-setup.ts").Web2DnsSetup | undefined,
       async pinConfiguration(value: { uri: string; bytes: Uint8Array }) {
         chain.contents.set(value.uri.slice(7), value.bytes);

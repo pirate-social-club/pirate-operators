@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { dollars, type RouterCheck, type TriviaPreferences } from "../../../../../packages/community/trivia-settings.ts";
+import { triviaText as t } from "../trivia-locale.ts";
 import type { Mutation, OwnerProviders, Provider, ProviderPort, ProviderResult, ProviderSession, ProviderView } from "./provider-access.ts";
 
 // Losing the active capability retires that page. A later grant must
@@ -14,16 +15,16 @@ export function onProviderRevoked(section: () => string | null | undefined,
 
 // The list is read-only. A failed read must never advertise an empty slot.
 export function providerLabel(source: () => ProviderPort | undefined, selected: () => boolean) {
-  const [value, setValue] = createSignal("Checking…");
+  const [value, setValue] = createSignal(t("checking"));
   let revision = 0;
   const active = createMemo(selected);
   createEffect(() => [source(), active()] as const, ([port]) => {
     const read = ++revision;
-    setValue("Checking…");
+    setValue(t("checking"));
     // Let the outgoing page dispose its handle before the sidebar reads.
     if (port) void Promise.resolve().then(() => read === revision ? port.read() : undefined).then(
-      row => { if (row && read === revision) setValue(row.saved ? "Connected" : "Not connected"); },
-      () => { if (read === revision) setValue("Unavailable"); },
+      row => { if (row && read === revision) setValue(t(row.saved ? "connected" : "notConnected")); },
+      () => { if (read === revision) setValue(t("unavailable")); },
     );
     return () => { revision++; };
   });
@@ -66,8 +67,8 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
     show(next);
   }
   function unavailable() {
-    status("Unavailable");
-    reset("unconfirmed", mutation ? "Change unconfirmed. Check again before making another change." : "Unavailable. Check again.");
+    status(t("unavailable"));
+    reset("unconfirmed", t(mutation ? "unconfirmed" : "unavailableAgain"));
   }
   // No retry of a write. Even a thrown save can follow the final rename.
   async function read(notice = "") {
@@ -83,11 +84,11 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
           (mutation.op === "disconnect" ? !row.saved : "model" in mutation
             ? row.saved && row.saved !== true && mutation.model === row.saved.model && mutation.dailyCents === row.saved.dailyCents
             : row.saved === true);
-        if (!match) notice = "Settings changed. Review the saved connection.";
+        if (!match) notice = t("changedReview");
         mutation = undefined;
       }
       setView(row);
-      status(row.saved ? "Connected" : "Not connected");
+      status(t(row.saved ? "connected" : "notConnected"));
       reset(row.saved ? "connected" : "entry", notice);
     } catch { if (live) unavailable(); }
   }
@@ -105,10 +106,10 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
       const code = (error as { code?: string })?.code;
       if (code === "trivia_check_expired" && page() === "connected" && quote()) {
         mutation = undefined;
-        invalidate("The check expired. Refresh before saving.");
+        invalidate(t("expiredRefresh"));
       } else if (code === "trivia_generation_changed" || code === "trivia_check_expired" || code === "trivia_request_invalid") {
         mutation = undefined;
-        await read(code === "trivia_check_expired" ? "Check again. The previous check expired." : "Settings changed. Check again.");
+        await read(t(code === "trivia_check_expired" ? "expiredAgain" : "changedAgain"));
       } else if (mutation) await read();
       else if (code === "trivia_key_invalid") failed({ state: "rejected" });
       else unavailable();
@@ -125,23 +126,22 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
   }
   function failed(result: ProviderResult, editing = false) {
     if (result.state === "rejected") {
-      if (editing) invalidate("OpenRouter didn’t accept the saved key. Replace it or refresh.");
+      if (editing) invalidate(t("savedKeyRefused"));
       else {
-        reset("entry", kind === "genius" ? "Genius didn’t accept this token." : "OpenRouter didn’t accept this key.");
+        reset("entry", t(kind === "genius" ? "tokenRefused" : "keyRefused"));
         setRefused(true);
       }
     } else if (result.state === "offline") {
-      if (editing) invalidate("Couldn’t refresh OpenRouter models. Refresh again before saving.");
-      else if (page() === "entry") say(kind === "genius" ? "Couldn’t reach Genius. Paste the token again." :
-        "Couldn’t reach OpenRouter. Paste the key again.");
-      else say("Couldn’t reach OpenRouter. Nothing was saved.");
+      if (editing) invalidate(t("modelsOffline"));
+      else if (page() === "entry") say(t(kind === "genius" ? "tokenOffline" : "keyOffline"));
+      else say(t("saveOffline"));
     } else return false;
     return true;
   }
   function review(check: RouterCheck, model: string) {
     const selected = check.models.find(item => item.id === model);
-    say("Review the updated credit and prices before saving again." +
-      (selected && Number.isSafeInteger(selected.maxCents) && selected.maxCents >= 0 ? " Up to " + dollars(selected.maxCents) + " per song." : ""));
+    say(t("reviewPrices") +
+      (selected && Number.isSafeInteger(selected.maxCents) && selected.maxCents >= 0 ? t("upTo", { amount: dollars(selected.maxCents) }) : ""));
   }
   async function commit(body: Mutation) {
     mutation = body;
@@ -161,7 +161,7 @@ export function providerFlow(kind: Provider, port: ProviderPort, leave: () => vo
     if (!live) return;
     if (next === "leave") leave();
     else if (next === "keep") reset("connected");
-    else reset("entry", next === "refresh" ? "Enter the key again to refresh models." : "");
+    else reset("entry", next === "refresh" ? t("keyForModels") : "");
   });
   const check = () => run(async () => {
     const value = secret().trim();

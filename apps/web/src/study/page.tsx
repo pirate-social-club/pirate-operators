@@ -7,6 +7,7 @@ import type {
 import { createStudyClient, type StudyClient, type StudyStartHandoff } from "./client.ts";
 import { songGoneWords, songIsGone } from "./closed-lesson.ts";
 import { StudyScreen, StudyLoading } from "./screen.tsx";
+import { readSongQuestions, type SongQuestions } from "./song-trivia.ts";
 import {
   StudyAuthRequiredState,
   StudyRouteLoadFailureState,
@@ -113,6 +114,8 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
   const [publication, setPublication] =
     createSignal<LearningPublicationView | null>(null);
   const [checking, setChecking] = createSignal(false);
+  const [questions, setQuestions] = createSignal<SongQuestions>();
+  const reading = new AbortController();
   let terminalId: string | undefined,
     polls = 0,
     timer: ReturnType<typeof setTimeout> | undefined,
@@ -142,12 +145,18 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
   });
   onCleanup(() => {
     active = false;
+    reading.abort();
     generation += 1;
     clearTimeout(timer);
     clearTimeout(loadTimer);
     preparePoller.dispose();
     clearActions();
   });
+  /** Read beside the lesson, once for each. What comes too late is for the next. */
+  const readQuestions = () => void readSongQuestions(owner.postId, reading.signal).then((next) => {
+    if (active) setQuestions(next);
+  });
+  readQuestions();
   const request = async <T,>(path: string, body?: unknown, opening?: boolean) => {
     if (!current()) throw new Error("This Study was closed or replaced.");
     try {
@@ -327,6 +336,7 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
       polls = 0;
       setPublication(null);
       void checkPublication();
+      readQuestions();
     }
   }
   async function checkPublication() {
@@ -450,6 +460,7 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
             <StudyScreen
               client={value()}
               account={props.account}
+              questions={questions()}
               postId={owner.postId}
               lessonId={owner.lessonId}
               completionCapability={props.completionCapability}

@@ -1,3 +1,4 @@
+import type { SongTriviaPort } from "./trivia-action.tsx";
 import type { Leaderboard } from "./leaderboard/projection.ts";
 import type { Command } from "./song-discussion-client.ts";
 import type { ContentAction } from "./reference/content-overflow-menu.tsx";
@@ -116,6 +117,8 @@ export interface ShellIntegrations {
   danceSongSwitch?: ShellDanceSongSwitch;
   /** Controller-only POST /api/operator/songs/:postId/title and /withdraw. */
   songOperator?: ShellSongOperator;
+  /** For the owner, once both trivia connections are saved. */
+  songTrivia?: SongTriviaPort;
   songLeaderboard?: ShellSongLeaderboard;
   /** Opens the video composer with this song. Absent where nobody may post a video. */
   useSong?: (postId: string) => void;

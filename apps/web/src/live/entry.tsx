@@ -4,6 +4,7 @@ import "../abort-signal-any.ts";
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
 import { createUnreadNotifications } from "./notifications-seen.ts";
 import { createDancesToReview } from "./dances-to-review.ts";
+import { createOwnerTrivia } from "./trivia-owner.ts";
 import { createOpenDraws, LOTTERY } from "../shell/open-draws.ts";
 import { FeedWithLivestream } from "../shell/your-livestream.tsx";
 import type { CreateSavedLearningHistory, SavedLearningHistory } from "./learning-pages.tsx";
@@ -2920,6 +2921,7 @@ function CommunityPage(props: {
         const scope = runWithOwner(appOwner, () =>
           mod.createCommunityComposerScope({
             current: composerContext,
+            trivia: { ready: () => trivia.ready(), keep: (submission, url) => trivia.keep(submission, url) },
             loading: () =>
               settling() ||
               bootPending() ||
@@ -3616,6 +3618,11 @@ function CommunityPage(props: {
     open: () => !walletPage && view() === "notifications",
     covered: practiceOpen,
   });
+  const trivia = createOwnerTrivia({
+    owner: () => boot() && !settling() && !publicService && session()?.operator === true ? session()?.csrf : undefined,
+    page: () => !walletPage && !practiceOpen() && ["home", "community", "song", "publish", "manage"].includes(view())
+      ? view() : undefined,
+  });
   /** The controller reviews this community's dances. */
   const reviewsDances = createMemo(() =>
     boot() && !settling() && session()?.operator === true &&
@@ -4037,7 +4044,11 @@ function CommunityPage(props: {
               canSignIn={signInAvailable()}
               rewards={Boolean(boot() && capabilities()?.rewards === true)}
               offers={rewardOffers()}
-              onManage={reviewsDances() ? () => openDance({ kind: "queue" }) : undefined}
+              onManage={trivia.providers() ? () => navigateInApp("/#/manage")
+                : reviewsDances() ? () => openDance({ kind: "queue" }) : undefined}
+              onQueue={reviewsDances() ? () => openDance({ kind: "queue" }) : undefined}
+              management={trivia.providers() ??
+                (!sessionReady() || settling() || (session()?.operator && !publicService && !trivia.state()) ? "pending" : undefined)}
               manageCount={dancesToReview()}
               onRewards={boot() && !settling() && session()?.rewardsOperator === true
                 ? () => location.assign("/operator/rewards")
@@ -4059,6 +4070,7 @@ function CommunityPage(props: {
                 },
                 danceSongSwitch: danceSongSwitch(),
                 songOperator: songOperator(),
+                songTrivia: trivia.song(),
                 verifySongEngagement: props.integrations?.verifySongEngagement ??
                   (!props.createBoard && songCheckReady() ? verifyMemberSong : undefined),
                 songLeaderboard: songBoard?.navigation,

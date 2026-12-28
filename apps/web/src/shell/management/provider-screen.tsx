@@ -4,9 +4,12 @@ import {
   creditProblem, dailyLimit, dollars, preferenceError, routerCredit, type RouterCheck, type TriviaPreferences,
 } from "../../../../../packages/community/trivia-settings.ts";
 import { Button, Modal, ModalContent, ModalFooter, ModalHeader, ModalTitle } from "../../design-system.ts";
+import { liveStatusLocale, liveStatusLocaleAttrs } from "../../live-status-locale.ts";
 import { KeyField } from "../connection-key.tsx";
+import { triviaText as t } from "../trivia-locale.ts";
 import { ModelPicker } from "../trivia-model-picker.tsx";
 import type { Provider, ProviderPort } from "./provider-access.ts";
+import { httpProviders } from "./provider-http.ts";
 import { onProviderRevoked, providerFlow, providerLabel } from "./provider-flow.ts";
 import type { LinkLine, ProviderControls, ProviderLayout as Layout } from "./provider-presentation.ts";
 
@@ -18,10 +21,10 @@ function Balance(props: { check: RouterCheck; timing?: string }) {
   return <div class="flex flex-col gap-2 rounded-xl bg-card p-4 text-sm text-muted-foreground">
     <Show when={props.timing}><p>{props.timing}</p></Show>
     <Show when={props.check.allowanceCents !== null}>
-      <div class="flex justify-between gap-2">Left on this key<bdi class="font-semibold text-foreground">{dollars(props.check.allowanceCents!)}</bdi></div>
+      <div class="flex justify-between gap-2">{t("leftOnKey")}<bdi class="font-semibold text-foreground">{dollars(props.check.allowanceCents!)}</bdi></div>
     </Show>
-    <div class="flex justify-between gap-2">Account balance<bdi class="font-semibold text-foreground">
-      {props.check.balanceCents === null ? "Unavailable" : dollars(props.check.balanceCents)}
+    <div class="flex justify-between gap-2">{t("balance")}<bdi class="font-semibold text-foreground">
+      {props.check.balanceCents === null ? t("unavailable") : dollars(props.check.balanceCents)}
     </bdi></div>
   </div>;
 }
@@ -45,13 +48,19 @@ export function RouterEditor(props: {
     Number.isSafeInteger(item.questionCents) && (item.questionCents ?? 0) > 0 ? item : { ...item, questionCents: undefined }) });
   const selected = () => priced().models.find(item => item.id === model());
   const limit = () => dailyLimit(amount());
-  const problem = () => preferenceError(selected(), limit(), true);
+  const problem = () => {
+    if (!preferenceError(selected(), limit(), true)) return;
+    const model = selected();
+    if (!model) return t("chooseModel");
+    if (!Number.isSafeInteger(model.maxCents) || model.maxCents < 0) return t("refreshPricing");
+    return limit() === null ? t("limitAmount") : t("limitTooLow", { amount: dollars(model.maxCents) });
+  };
   const funding = () => {
     if (props.editing) return;
     const required = Math.max(100, selected()?.maxCents ?? 0);
-    if (routerCredit(props.check).cents === null) return "Set a key limit of at least " + dollars(required) + " to verify credit.";
+    if (routerCredit(props.check).cents === null) return t("setKeyLimit", { amount: dollars(required) });
     const issue = creditProblem(props.check, required);
-    if (issue) return issue.action + ". At least " + dollars(required) + " must be available.";
+    if (issue) return t(issue.href.endsWith("/keys") ? "raiseLimit" : "addCredit", { amount: dollars(required) });
   };
   const unchanged = () => props.editing && props.initial?.model === model() && props.initial?.dailyCents === limit();
   const blocked = () => unchanged() || !!props.expired || props.busy || !!problem() || !!funding() || selected()?.questionCents === undefined;
@@ -64,11 +73,11 @@ export function RouterEditor(props: {
     <Balance check={props.check} timing={props.timing} />
     <Show when={funding()}>{reason => <p role="alert" class={alert}>{reason()}</p>}</Show>
     <div class={props.readOnly ? "flex flex-col gap-6 [&_button:disabled]:opacity-50 [&_input:disabled]:opacity-50" : "contents"}>
-      <ModelPicker perQuestion refreshLabel="Refresh" check={priced()} model={model()} onModel={select} open={open()} onOpen={setOpen}
+      <ModelPicker perQuestion refreshLabel={t("refreshModels")} check={priced()} model={model()} onModel={select} open={open()} onOpen={setOpen}
         busy={props.busy} onRefresh={props.onRefresh} />
       <Show when={!open()}>
         <label class="flex flex-col gap-2 text-sm font-medium">
-          <span>Daily limit (USD) <span class="text-destructive-text" aria-hidden="true">*</span></span>
+          <span>{t("dailyLimit")} <span class="text-destructive-text" aria-hidden="true">*</span></span>
           <input class={field} inputmode="decimal" autocomplete="off" required value={amount()} disabled={props.busy}
             onInput={event => setAmount(event.currentTarget.value)} />
         </label>
@@ -78,7 +87,7 @@ export function RouterEditor(props: {
     <Show when={!open() && !props.readOnly}>
       <div class="flex flex-wrap justify-end gap-3">
         {props.secondary}
-        <Button type="button" size="lg" class="px-7" disabled={blocked()} onClick={save}>Save</Button>
+        <Button type="button" size="lg" class="px-7" disabled={blocked()} onClick={save}>{t("save")}</Button>
       </div>
     </Show>
   </>;
@@ -99,7 +108,7 @@ export function ProviderPage(props: {
   const ui = providerFlow(kind, untrack(() => props.port), () => props.onLeave(), value => props.onStatus(value));
   const genius = kind === "genius";
   const name = providerNames[kind];
-  const title = "Disconnect " + name + "?";
+  const title = t("disconnectTitle", { name });
   let trigger: HTMLButtonElement | undefined;
   let cancel: HTMLElement | undefined;
   createEffect(ui.confirming, open => {
@@ -108,10 +117,10 @@ export function ProviderPage(props: {
     question({ cancel: ui.cancel });
     return () => question(undefined);
   });
-  const label = genius ? "Client access token" : "OpenRouter key";
+  const label = t(genius ? "token" : "key");
   const line = genius
-    ? { before: "Create an API client on ", link: { label: name, href: "https://genius.com/api-clients" }, after: " and copy its token." }
-    : { before: "Create a key on ", link: { label: name, href: "https://openrouter.ai/settings/keys" }, after: " with at least $1 of credit." };
+    ? { before: t("tokenBefore"), link: { label: name, href: "https://genius.com/api-clients" }, after: t("tokenAfter") }
+    : { before: t("keyBefore"), link: { label: name, href: "https://openrouter.ai/settings/keys" }, after: t("keyAfter") };
   const settings = () => {
     const saved = ui.saved();
     return saved && saved !== true ? saved : undefined;
@@ -125,23 +134,24 @@ export function ProviderPage(props: {
       <a class="font-medium text-primary-text underline underline-offset-4" href={help.link.href} target="_blank" rel="noreferrer">{help.link.label}</a>
       {help.after}</p>;
   const other = () => <Show when={ui.saved()} fallback={
-    <Show when={props.layout}><Button type="button" size="lg" variant="outline" disabled={ui.busy()} onClick={ui.skip}>Skip</Button></Show>
+    <Show when={props.layout}><Button type="button" size="lg" variant="outline" disabled={ui.busy()} onClick={ui.skip}>{t("skip")}</Button></Show>
   }>
     <Button type="button" size="lg" variant="outline" disabled={ui.busy() || !connected()} onClick={event => {
       trigger = event.currentTarget;
       ui.confirm();
-    }}>Disconnect</Button>
+    }}>{t("disconnect")}</Button>
   </Show>;
 
-  return <Switch>
-    <Match when={ui.page() === "loading"}>{heading(name)}<p role="status">Checking…</p></Match>
+  const arabic = liveStatusLocale() === "ar";
+  return <div class="contents" {...(arabic ? liveStatusLocaleAttrs("ar") : {})}><Switch>
+    <Match when={ui.page() === "loading"}>{heading(name)}<p role="status">{t("checking")}</p></Match>
     <Match when={ui.page() === "unconfirmed"}>
       {heading(name)}
       <p class={alert} role="alert">{ui.message()}</p>
-      <Button type="button" class="self-end" size="lg" variant="outline" disabled={ui.busy()} onClick={ui.reload}>Check again</Button>
+      <Button type="button" class="self-end" size="lg" variant="outline" disabled={ui.busy()} onClick={ui.reload}>{t("checkAgain")}</Button>
     </Match>
     <Match when={typing() || connected() || ui.page() === "models"}>
-      {heading(ui.saved() ? name : "Connect " + name, typing() ? line : undefined)}
+      {heading(ui.saved() ? name : t("connect", { name }), typing() ? line : undefined)}
       <KeyField label={label} state={typing() ? ui.saved() ? "replacing" : "empty" : connected() ? "saved" : "checked"}
         busy={ui.busy()} focusOrigin={ui.focusOrigin} value={ui.secret()} ending={ui.ending()}
         checkedEnding={ui.quote()?.ending} onInput={ui.enter} onReplace={ui.replace}
@@ -151,7 +161,7 @@ export function ProviderPage(props: {
       <Show when={settings()} keyed>{saved => <>
         <Show when={ui.page() !== "models" && ui.page()} keyed>{mode =>
           <RouterEditor editing initial={saved} check={ui.quote()?.check ?? saved.check}
-            timing={ui.quote() && ui.quote()?.check !== saved.check ? "Credit at last check" : "Credit at last save"}
+            timing={ui.quote() && ui.quote()?.check !== saved.check ? t("creditAtCheck") : t("creditAtSave")}
             readOnly={mode === "entry"} expired={ui.quote()?.checkId === ""} busy={ui.busy() || mode === "entry"}
             onRefresh={ui.refresh} onSave={ui.save} secondary={other()} />
         }</Show>
@@ -165,13 +175,13 @@ export function ProviderPage(props: {
           {other()}
           <Show when={typing()}>
             <Button type="button" size="lg" class="px-7" disabled={ui.busy() || !ui.secret().trim()}
-              onClick={ui.check}>{genius ? "Save" : "Check"}</Button>
+              onClick={ui.check}>{t(genius ? "save" : "checkKey")}</Button>
           </Show>
         </div>
       </Show>
       <Show when={ui.confirming()}>
         <Modal open onOpenChange={open => { if (!open) ui.cancel(); }}>
-          <ModalContent mobileSide="bottom" hideCloseButton
+          <ModalContent mobileSide="bottom" hideCloseButton {...(arabic ? liveStatusLocaleAttrs("ar") : {})}
             class="gap-5 pb-[calc(env(safe-area-inset-bottom)+1.5rem)] md:max-w-[440px]"
             onOpenAutoFocus={event => {
               event.preventDefault();
@@ -183,17 +193,18 @@ export function ProviderPage(props: {
             }}>
             <ModalHeader class="pe-0 max-md:text-center"><ModalTitle>{title}</ModalTitle></ModalHeader>
             <ModalFooter class="gap-3 max-md:flex-col-reverse">
-              <Button ref={(el: HTMLElement) => { cancel = el; }} size="lg" variant="outline" disabled={ui.busy()} onClick={ui.cancel}>Cancel</Button>
-              <Button size="lg" variant="destructive" loading={ui.busy()} onClick={ui.disconnect}>Disconnect</Button>
+              <Button ref={(el: HTMLElement) => { cancel = el; }} size="lg" variant="outline" disabled={ui.busy()} onClick={ui.cancel}>{t("cancel")}</Button>
+              <Button size="lg" variant="destructive" loading={ui.busy()} onClick={ui.disconnect}>{t("disconnect")}</Button>
             </ModalFooter>
           </ModalContent>
         </Modal>
       </Show>
     </Match>
-  </Switch>;
+  </Switch></div>;
 }
 
 export const providerControls: ProviderControls<JSX.Element> = {
+  httpProviders,
   onProviderRevoked,
   providerLabel,
   ProviderPage,

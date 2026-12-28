@@ -56,6 +56,7 @@ export type Web2Action =
   | "storage-save"
   | "storage-check"
   | "storage-reconcile"
+  | "trivia-connection"
   | "speech-save"
   | "speech-check"
   | "speech-reconcile"
@@ -105,6 +106,7 @@ const actions: readonly string[] = [
   "storage-save",
   "storage-check",
   "storage-reconcile",
+  "trivia-connection",
   "speech-save",
   "speech-check",
   "speech-reconcile",

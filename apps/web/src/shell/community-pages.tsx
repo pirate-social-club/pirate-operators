@@ -2,11 +2,12 @@ import { lazy, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import type { CommunityFeed, CommunitySessionView } from "../api-contract.ts";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
-import { Type, buttonVariants } from "../design-system.ts";
+import { Spinner, Type, buttonVariants } from "../design-system.ts";
 import { loadOnce } from "../live/load-once.ts";
 import { DeferredFeatureBoundary } from "../ui/deferred-feature-boundary.tsx";
 import { createPostProjector } from "./decentralized-adapter.ts";
 import type { ShellFeatureContext, ShellIntegrations } from "./interfaces.ts";
+import type { OwnerProviders } from "./management/provider-access.ts";
 import {
   SongPlaybackProvider,
   useSongPlayback,
@@ -34,6 +35,10 @@ const LazySongPage = lazy(loadSongPage, { export: "SongPage" });
 const LazyLiveNotificationsPage = lazy(loadNotificationsPage, {
   export: "LiveNotificationsPage",
 });
+const LazyTriviaManagement = lazy(
+  loadOnce(() => import("./management/trivia-management.tsx")),
+  { export: "TriviaManagement" },
+);
 const LazyFallbackAccountPage = lazy(loadFallbackAccountPage, {
   export: "FallbackAccountPage",
 });
@@ -92,6 +97,10 @@ export interface CommunityPagesProps {
   /** For the controller: the dances that wait for a review, and how many. */
   onManage?: () => void;
   manageCount?: string;
+  /** The owner's Management pages. "pending" until the server has said whether there are any. */
+  management?: "pending" | OwnerProviders;
+  /** The dance queue, where this account reviews dances. */
+  onQueue?: () => void;
   /** For the wallet that pays the prizes: who won, and the payments. */
   onRewards?: () => void;
   onBack?: () => void;
@@ -205,7 +214,31 @@ export function CommunityPages(props: CommunityPagesProps) {
           <LazyFallbackAccountPage {...props} />
         </DeferredFeatureBoundary>
       </Show>
-      <Show when={props.view === "missing"}>
+      <Show when={props.view === "manage" && typeof props.management === "object" && props.management} keyed>
+        {(providers) => (
+          <DeferredFeatureBoundary
+            feature="Management"
+            asMain
+            exitLabel="Back to community"
+            onExit={() => props.onNavigate("/#/community")}
+          >
+            <LazyTriviaManagement
+              communityId={props.communityId}
+              communityName={props.name}
+              communityAvatarSrc={props.avatarSrc}
+              providers={providers}
+              hash={props.hash}
+              onQueue={props.onQueue}
+              queueCount={props.manageCount}
+              onNavigate={props.onNavigate}
+            />
+          </DeferredFeatureBoundary>
+        )}
+      </Show>
+      <Show when={props.view === "manage" && props.management === "pending"}>
+        <main class="grid min-h-dvh place-items-center"><Spinner /></main>
+      </Show>
+      <Show when={props.view === "missing" || (props.view === "manage" && !props.management)}>
         <main class="mx-auto w-full max-w-3xl px-4 py-8">
           <Type as="h1" variant="h2">
             This isn’t here

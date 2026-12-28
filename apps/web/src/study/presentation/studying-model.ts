@@ -1,3 +1,4 @@
+import { triviaText } from "../../shell/trivia-locale.ts";
 // Adopted from pirate-web-solid c7cb87835a1858a1955c820b03d566365e6d42db src/features/studying/studying-model.ts; independently owned, including the 2026-11-12 explicit-Next correction.
 // Framework-pure studying lesson model, ported from the legacy React app
 // (`web/src/app/authenticated-routes/study-route.tsx` and
@@ -221,7 +222,8 @@ export function primaryActionLabel(
       // Owner correction, 2026-11-12: retain the selected card while grading,
       // then require an explicit Next for either authoritative outcome.
       if (state.submitting) return undefined;
-      return state.result ? "Next" : state.trivia ? "Skip" : undefined;
+      if (state.trivia) return triviaText(state.result ? "studyNext" : "studySkip");
+      return state.result ? "Next" : undefined;
     case "complete":
       return undefined;
   }

@@ -6,7 +6,8 @@ import { SongPlaybackProvider } from "./player/playback-context.tsx";
 import type { CommunityPost } from "./reference/community-model.ts";
 import { songEarnActivities } from "../../test/shell-composition-inputs.tsx";
 import { createDiscussion, PlannedSong, type PostComment } from "../../test/song-engagement.tsx";
-import { harborArt, UnconfirmedSong, type PendingCheck } from "../../test/trivia-unconfirmed.tsx";
+import { harborArt, triviaStandIn, TriviaSong } from "../../test/trivia-unconfirmed.tsx";
+import type { SongTriviaPort } from "./trivia-action.tsx";
 
 const meta = {
   title: "Community/Flows/Check trivia", tags: ["flow"], parameters: { layout: "fullscreen" },
@@ -14,7 +15,7 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-// The proposed owner windows use the same illustrative backdrop as the drawings.
+// The owner's windows use the same illustrative backdrop as the drawings.
 const post: CommunityPost = {
   id: "harbor-lights-post", kind: "song", authorHandle: "wavemaker", authorPersonaId: "wavemaker",
   title: "Harbor Lights", mediaTitle: "Harbor Lights", mediaArtist: "The Tidewater", mediaSrc: harborArt,
@@ -27,30 +28,44 @@ const comments: readonly PostComment[] = [
 ];
 const run = () => {};
 
-function Example(props: { kind: PendingCheck["kind"] }) {
-  const owner: PendingCheck = {
-    post: post.id, viewer: "controller", revision: "1".repeat(64), request: "2".repeat(32),
-    kind: props.kind, notify: true,
-    async read(_, command) {
-      await new Promise(resolve => window.setTimeout(resolve, 1100));
-      return { status: 200, ...command, state: props.kind === "result" ? "uncertain" : "prepared" };
+const later = () => new Promise(resolve => window.setTimeout(resolve, 1100));
+
+function Example(props: { kind: "request" | "result" }) {
+  const server = triviaStandIn(props.kind === "result" ? { state: "uncertain", linked: true } : { linked: true });
+  // The first reply is lost. In the first story no later read gets through either.
+  let sent = props.kind === "result", first = true;
+  const port: SongTriviaPort = {
+    async read(postId, request) {
+      if (first) { first = false; return server.port.read(postId, request); }
+      await later();
+      if (props.kind === "request" && sent) throw Error("Offline");
+      server.finish("lost");
+      return server.port.read(postId, request);
     },
+    async generate() { sent = true; throw Error("Offline"); },
   };
+  const target = { port, postId: post.id };
   const thread = createDiscussion(comments);
   const activities = songEarnActivities("harbor-lights").map(item => ({ ...item, onClick: run }));
   return <SongPlaybackProvider scopeKey="story:check-trivia">
     <CommunityAppShell name="Harbor Collective" communityId="harbor-collective" view="song" walletPage={false}
       practiceOpen={false} signedIn ready busy={false} canSignIn accountHandle="harbor.8s28" onSignIn={run}>
-      <UnconfirmedSong owner={owner} page={menu =>
+      <TriviaSong target={target} page={menu =>
         <PlannedSong thread={thread} communityName="Harbor Collective" post={post} ageLabel="2h" earnActivities={activities}
           menuActions={menu()} onBack={run} onOpenCommunity={run} />} />
     </CommunityAppShell>
   </SongPlaybackProvider>;
 }
 
-async function exercise(canvasElement: HTMLElement, title: string, explanation: string, terminal = false) {
-    const page = within(canvasElement.ownerDocument.body);
-    await expect(page.queryByRole("dialog")).toBeNull();
+async function exercise(canvasElement: HTMLElement, title: string, explanation: string, result = false) {
+  const page = within(canvasElement.ownerDocument.body);
+  const choose = async (name: string) => {
+    await userEvent.click(await page.findByRole("button", { name: "Post options" }));
+    await userEvent.click(await page.findByRole("menuitem", { name }));
+  };
+  await expect(page.queryByRole("dialog")).toBeNull();
+  if (!result) {
+    await choose("Refresh trivia");
     const dismiss = await page.findByRole("button", { name: "Dismiss trivia message" });
     await expect(page.getByText(title)).toBeVisible();
     if (window.matchMedia("(max-width: 767px)").matches) {
@@ -59,43 +74,39 @@ async function exercise(canvasElement: HTMLElement, title: string, explanation: 
     }
     await userEvent.click(dismiss);
     await expect(page.queryByText(title)).toBeNull();
-    const open = async (expected = title, detail = explanation) => {
-      await userEvent.click(await page.findByRole("button", { name: "Post options" }));
-      await expect(page.queryByRole("menuitem", { name: /Add trivia|Refresh trivia|Generating trivia/ })).toBeNull();
-      await userEvent.click(await page.findByRole("menuitem", { name: "Check trivia" }));
-      const panel = await page.findByRole("dialog");
-      const dialog = within(panel);
-      await expect(dialog.getByText(expected)).toBeVisible();
-      await expect(dialog.getByText(detail)).toBeVisible();
-      await expect(panel.scrollWidth).toBeLessThanOrEqual(panel.clientWidth);
-      await expect(panel.getBoundingClientRect().right).toBeLessThanOrEqual(window.innerWidth);
-      await expect(panel.getBoundingClientRect().left).toBeGreaterThanOrEqual(0);
-      return dialog;
-    };
-    const dialog = await open();
-    const button = dialog.getByRole("button", { name: "Check status" });
-    await userEvent.click(button);
-    await expect(button).toBeDisabled();
-    await expect(button.querySelector("svg.animate-spin")).toBeTruthy();
-    const none = "No new questions added";
-    const warning = "No answer from OpenRouter was saved. Credit may have been used.";
-    if (terminal) {
-      const link = await dialog.findByRole("link", { name: "See usage on OpenRouter" }, { timeout: 5000 });
-      await expect(link).toHaveAttribute("href", "https://openrouter.ai/activity");
-      await expect(dialog.getByText(none)).toBeVisible();
-      await expect(dialog.getByText(warning)).toBeVisible();
-      await expect(dialog.queryByRole("button", { name: "Check status" })).toBeNull();
-    } else {
-      await waitFor(() => expect(button).toBeEnabled(), { timeout: 5000 });
-      await expect(dialog.queryByRole("link")).toBeNull();
-    }
+  }
+  const open = async () => {
+    await choose("Check trivia");
+    const panel = await page.findByRole("dialog");
+    const dialog = within(panel);
+    await expect(dialog.getByText(title)).toBeVisible();
+    await expect(dialog.getByText(explanation)).toBeVisible();
+    await expect(panel.scrollWidth).toBeLessThanOrEqual(panel.clientWidth);
+    await expect(panel.getBoundingClientRect().right).toBeLessThanOrEqual(window.innerWidth);
+    await expect(panel.getBoundingClientRect().left).toBeGreaterThanOrEqual(0);
+    return dialog;
+  };
+  const dialog = await open();
+  const button = dialog.getByRole("button", { name: "Check status" });
+  await userEvent.click(button);
+  await expect(button).toBeDisabled();
+  await expect(button.querySelector("svg.animate-spin")).toBeTruthy();
+  if (result) {
+    const link = await page.findByRole("link", { name: "See usage on OpenRouter" }, { timeout: 5000 });
+    await expect(link).toHaveAttribute("href", "https://openrouter.ai/activity");
+    await expect(page.getByText("No new questions added")).toBeVisible();
+    await expect(page.getByText("No answer from OpenRouter was saved. Credit may have been used.")).toBeVisible();
+    await expect(page.queryByRole("button", { name: "Check status" })).toBeNull();
+  } else {
+    await waitFor(() => expect(button).toBeEnabled(), { timeout: 5000 });
+    await expect(dialog.queryByRole("link")).toBeNull();
     await userEvent.click(dialog.getByRole("button", { name: "Close" }));
     await waitFor(() => expect(page.queryByRole("dialog")).toBeNull());
-    if (terminal) await open(none, warning);
-    else await open();
-    await waitFor(() => expect(page.getByRole("dialog").contains(canvasElement.ownerDocument.activeElement)).toBe(true));
-    await userEvent.keyboard("{Escape}");
-    await waitFor(() => expect(page.queryByRole("dialog")).toBeNull());
+    await open();
+  }
+  await waitFor(() => expect(page.getByRole("dialog").contains(canvasElement.ownerDocument.activeElement)).toBe(true));
+  await userEvent.keyboard("{Escape}");
+  await waitFor(() => expect(page.queryByRole("dialog")).toBeNull());
 }
 
 export const Request: Story = {

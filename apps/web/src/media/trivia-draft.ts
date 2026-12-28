@@ -12,10 +12,27 @@ function key(song: CommunitySongDraft) {
 
 export function savedGeniusLink(song: CommunitySongDraft) {
   try {
-    return geniusURL(localStorage.getItem(key(song)) ?? "") ?? "";
+    return geniusURL((localStorage.getItem(key(song)) ?? "").replace(KEPT, "")) ?? "";
   } catch {
     return "";
   }
+}
+
+// The server has the link of an accepted song. It stays here for Edit song,
+// where a new request takes it over without this mark and sends it again.
+const KEPT = /^kept /;
+export function linkToSend(song: CommunitySongDraft) {
+  if (!song.jobId || !song.submissionId) return "";
+  try {
+    return KEPT.test(localStorage.getItem(key(song)) ?? "") ? "" : savedGeniusLink(song);
+  } catch {
+    return "";
+  }
+}
+export function markLinkSent(song: CommunitySongDraft, url: string) {
+  try {
+    if (localStorage.getItem(key(song)) === url) localStorage.setItem(key(song), "kept " + url);
+  } catch { /* It is only sent again, which the server allows. */ }
 }
 
 function save(song: CommunitySongDraft, value: string) {

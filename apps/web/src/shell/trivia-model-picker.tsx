@@ -1,4 +1,5 @@
 import { createSignal, For, Show } from "solid-js";
+import { triviaText as t } from "./trivia-locale.ts";
 import { dollars, type RouterCheck } from "../../../../packages/community/trivia-settings.ts";
 
 const link = "text-sm font-medium text-primary-text hover:underline disabled:opacity-60";
@@ -20,7 +21,7 @@ export function ModelPicker(props: {
   const selected = () => props.check.models.find(item => item.id === props.model);
   const results = () => props.check.models.filter(item =>
     (item.name + " " + item.id).toLowerCase().includes(filter().toLowerCase().trim()));
-  const name = () => "Model, " + (selected()?.name ?? "Choose a model");
+  const name = () => t("model") + ", " + (selected()?.name ?? t("chooseModel"));
   let trigger: HTMLButtonElement | undefined;
   function close() {
     props.onOpen(false);
@@ -30,8 +31,8 @@ export function ModelPicker(props: {
   return (
     <div class="flex min-w-0 flex-col gap-2">
       <div class="flex items-center justify-between gap-2">
-        <span class="text-sm font-medium">Model <span aria-hidden="true" class="text-destructive-text">*</span></span>
-        <button type="button" class={link} disabled={props.busy} onClick={props.onRefresh}>{props.refreshLabel ?? "Refresh models"}</button>
+        <span class="text-sm font-medium">{t("model")} <span aria-hidden="true" class="text-destructive-text">*</span></span>
+        <button type="button" class={link} disabled={props.busy} onClick={props.onRefresh}>{props.refreshLabel ?? t("refreshModels")}</button>
       </div>
       <Show when={props.open} fallback={
         <>
@@ -44,15 +45,15 @@ export function ModelPicker(props: {
             disabled={props.busy || !props.check.models.length}
             onClick={() => props.onOpen(true)}
           >
-            <span class="min-w-0 break-words">{selected()?.name ?? "Choose a model"}</span>
+            <span class="min-w-0 break-words">{selected()?.name ?? t("chooseModel")}</span>
             <svg class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" viewBox="0 0 16 16"><path d="m3 6 5 5 5-5" stroke="currentColor" fill="none" /></svg>
           </button>
           <p role={props.model && !selected() ? "alert" : "status"}
             class={props.model && !selected() ? "min-h-5 text-sm text-destructive-text" : "min-h-5 text-sm text-muted-foreground"}>
-            {!props.check.models.length ? "No compatible models. Refresh models or change key."
-              : selected() && props.perQuestion ? selected()!.questionCents === undefined ? "Refresh model pricing." : "About " + dollars(selected()!.questionCents!) + " per question"
+            {!props.check.models.length ? t("noModels")
+              : selected() && props.perQuestion ? selected()!.questionCents === undefined ? t("refreshPricing") : t("perQuestion", { amount: dollars(selected()!.questionCents!) })
               : selected() ? "Up to " + dollars(selected()!.maxCents) + " per song to write and check."
-              : props.model ? "Model unavailable. Choose another." : props.perQuestion ? "" : "Prices include writing and checking."}
+              : props.model ? t("modelGone") : props.perQuestion ? "" : "Prices include writing and checking."}
           </p>
         </>
       }>
@@ -62,12 +63,12 @@ export function ModelPicker(props: {
           ref={el => queueMicrotask(() => el.querySelector("input")?.focus())}
         >
           <label class="flex flex-col gap-2 text-sm font-medium">
-            Search models
+            {t("searchModels")}
             <input class="min-h-11 w-full rounded-xl border border-border bg-background px-3 text-base"
               autocomplete="off" value={filter()} onInput={e => setFilter(e.currentTarget.value)} />
           </label>
           <div class="setup-rows flex max-h-60 flex-col overflow-y-auto">
-            <For each={results()} fallback={<p role="status" class="text-sm text-muted-foreground">No matching models.</p>}>
+            <For each={results()} fallback={<p role="status" class="text-sm text-muted-foreground">{t("noMatch")}</p>}>
               {item => (
                 <button
                   type="button"
@@ -77,14 +78,14 @@ export function ModelPicker(props: {
                   onClick={() => { props.onModel(item.id); close(); }}
                 >
                   <span class="min-w-0 break-words">{item.name}
-                    <Show when={item.recommended}><span class="block text-xs text-primary-text">Recommended for quality</span></Show>
+                    <Show when={item.recommended}><span class="block text-xs text-primary-text">{t("recommended")}</span></Show>
                     <bdi class="block break-all text-xs text-muted-foreground">{item.id}</bdi></span>
-                  <span class="shrink-0 text-sm text-muted-foreground">{props.perQuestion ? item.questionCents === undefined ? "" : "About " + dollars(item.questionCents) + " / question" : "Up to " + dollars(item.maxCents) + " / song"}</span>
+                  <span class="shrink-0 text-sm text-muted-foreground">{props.perQuestion ? item.questionCents === undefined ? "" : t("perQuestionShort", { amount: dollars(item.questionCents) }) : "Up to " + dollars(item.maxCents) + " / song"}</span>
                 </button>
               )}
             </For>
           </div>
-          <button type="button" class={"min-h-10 " + link} aria-label="Cancel model selection" onClick={close}>Cancel</button>
+          <button type="button" class={"min-h-10 " + link} aria-label={t("cancelModel")} onClick={close}>{t("cancel")}</button>
         </div>
       </Show>
     </div>
