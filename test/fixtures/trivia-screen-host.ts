@@ -28,6 +28,7 @@ export async function openScreenHost(): Promise<ScreenHost> {
       return action(key);
     } },
     now: () => state.now,
+    controllerRevision: () => "1",
     async verifyToken(token) {
       calls.push("token");
       if (state.pause) await new Promise<void>(resolve => { resume = resolve; });

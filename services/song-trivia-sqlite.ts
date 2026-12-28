@@ -19,12 +19,13 @@ export interface ExecutionQuote extends ConnectionPair {
 }
 export interface PrivateAuthority {
   owner(post: Binding): string;
-  settings(): ConnectionPair & { dailyCents: number };
+  // Both connections belong to this controllerRevision, the current one.
+  settings(): ConnectionPair & { dailyCents: number; controllerRevision: string };
   quote(pair: ConnectionPair): ExecutionQuote | undefined;
   now(): number;
 }
 interface Intent {
-  id: string; request: string; binding: string; owner: string; digest: string; abandoned: number;
+  id: string; request: string; binding: string; owner: string; controller: string | null; digest: string; abandoned: number;
   genius_generation: number; router_generation: number; model: string; daily: number;
   input: number; output: number; expires: number; phase: Phase | null; added: number | null;
 }
@@ -113,7 +114,8 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
       id TEXT PRIMARY KEY, request TEXT NOT NULL UNIQUE, binding TEXT NOT NULL REFERENCES trivia_posts(binding),
       owner TEXT NOT NULL, digest TEXT NOT NULL, abandoned INTEGER NOT NULL DEFAULT 0,
       genius_generation INTEGER NOT NULL, router_generation INTEGER NOT NULL,
-      model TEXT NOT NULL, daily INTEGER NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL, expires INTEGER NOT NULL
+      model TEXT NOT NULL, daily INTEGER NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL, expires INTEGER NOT NULL,
+      controller TEXT
     ) STRICT;
     CREATE INDEX IF NOT EXISTS trivia_for_post ON trivia_intents(binding,abandoned);
     CREATE TABLE IF NOT EXISTS trivia_busy(id TEXT PRIMARY KEY, digest TEXT NOT NULL, scope TEXT NOT NULL) STRICT;
@@ -129,6 +131,12 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
       throw error;
     }
   }
+  // Requests stored before this column keep NULL, which matches no controller.
+  // They cannot run, and an uncertain call of theirs still holds its post.
+  const recorded = () => db.prepare("SELECT 1 FROM pragma_table_info('trivia_intents') WHERE name='controller'").get();
+  if (!recorded()) write(() => {
+    if (!recorded()) db.exec("ALTER TABLE trivia_intents ADD COLUMN controller TEXT");
+  });
   function binding(post: Binding) {
     const { communityId, postId, postRevision, submissionId, title, artist, order } = post;
     requireJob(communityId === community && positive(order) &&
@@ -232,7 +240,10 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
   function matchingSettings(intent: Intent) {
     requireJob(authority, "denied");
     const pair = authority.settings();
-    requireJob(pair.geniusGeneration === intent.genius_generation && pair.routerGeneration === intent.router_generation &&
+    // An earlier controller's request stays dead even if the community and
+    // the same generations come back.
+    requireJob(text(pair.controllerRevision) && pair.controllerRevision === intent.controller &&
+      pair.geniusGeneration === intent.genius_generation && pair.routerGeneration === intent.router_generation &&
       pair.model === intent.model && pair.dailyCents === intent.daily, "denied");
     return pair;
   }
@@ -311,13 +322,13 @@ export function triviaStore(db: DatabaseSync, community: string, policy: () => P
       requireJob(!!current(key)?.snapshot === !reference, "invalid");
       const pair = gate.settings(), q = freshQuote(pair);
       requireJob(Math.min(pair.dailyCents, q.creditCeiling) > reserved(q.day), "budget");
-      requireJob(positive(pair.geniusGeneration) && positive(pair.routerGeneration) &&
+      requireJob(text(pair.controllerRevision) && positive(pair.geniusGeneration) && positive(pair.routerGeneration) &&
         text(pair.model) && positive(pair.dailyCents), "denied");
       const request = randomUUID().replaceAll("-", "");
       db.prepare(`INSERT INTO trivia_intents(id,request,binding,owner,digest,genius_generation,router_generation,
-        model,daily,input,output,expires) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
+        model,daily,input,output,expires,controller) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(manualId(request), request, key, owner, digest, pair.geniusGeneration, pair.routerGeneration,
-          pair.model, pair.dailyCents, q.inputNanoUsd, q.outputNanoUsd, q.expires);
+          pair.model, pair.dailyCents, q.inputNanoUsd, q.outputNanoUsd, q.expires, pair.controllerRevision);
       return { state: "prepared", request };
     });
   }

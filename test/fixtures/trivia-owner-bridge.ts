@@ -1,6 +1,7 @@
 // Disposable app only. The browser does not provide either the account or
 // the controller and cannot choose the journal, installation or lease.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
@@ -10,6 +11,7 @@ import { isBlocked } from "../../packages/community/blocks.ts";
 import { CommunityError, hashJson, hashText } from "../../packages/community/common.ts";
 import { publicationRevision } from "../../services/trivia-publication-revision.ts";
 import { reply, song } from "./trivia-manual.ts";
+import { ownerPorts } from "./trivia-owner-ports.ts";
 import { orderFixture } from "./trivia-publication-order.ts";
 import { privateFixture } from "./trivia-private-host.ts";
 
@@ -24,6 +26,7 @@ export async function ownerBridge(t: TestContext) {
   // Only a successful safe-block read can advance authority. During a
   // transfer the fixture's in-memory proposal can precede acceptance.
   let directory = await app.liveConfiguration();
+  let controllerRevision = await app.controllerRevision(directory);
   let unavailable = false;
   function agrees(config: typeof directory) {
     const { directoryProfile: profile, posts } = app.deployment;
@@ -44,7 +47,11 @@ export async function ownerBridge(t: TestContext) {
       (next.configurationRevision === directory.configurationRevision && hashJson(next) !== hashJson(directory))) {
       throw Error("Outdated Directory response");
     }
+    const revision = await app.controllerRevision(next);
+    if (revision < controllerRevision) throw Error("Outdated Directory response");
+    // Both change together. No await may separate them.
     directory = next;
+    controllerRevision = revision;
   }
   const { lease } = installation.connections;
   installation.connections.lease = { ...lease, async assertHeld() {
@@ -89,6 +96,7 @@ export async function ownerBridge(t: TestContext) {
   installation.origin = origin;
   installation.authenticate = active;
   installation.owner = owner;
+  installation.controllerRevision = () => agrees(directory) ? controllerRevision : undefined;
   installation.publication = publication;
   const { send } = installation.simulation.provider;
   installation.simulation.provider.send = async request => {
@@ -101,6 +109,7 @@ export async function ownerBridge(t: TestContext) {
   installation.quote = pair => { quotes++; return quote(pair); };
   await server.reopen();
 
+  const connections = "/private/trivia-connections/";
   const denied = () => Response.json({}, { status: 403, headers: { "cache-control": "no-store" } });
   async function handle(request: Request, beforeReply?: () => Promise<void>) {
     const cookie = request.headers.get("cookie");
@@ -115,7 +124,9 @@ export async function ownerBridge(t: TestContext) {
       if (session.session_hash !== current.session_hash || session.account_id !== current.account_id ||
         session.binding_id !== current.binding_id || current.wallet.toLowerCase() !== directory.controller.toLowerCase()) return denied();
       grants.set(request, { session, write, cookie: hashText(cookie), version: directory.configurationRevision });
-      const revision = () => publicationRevision(communityId, id, publication(id)).postRevision;
+      // The connections belong to the community, not to a song.
+      const settings = new URL(request.url).pathname.startsWith(connections);
+      const revision = () => settings ? "" : publicationRevision(communityId, id, publication(id)).postRevision;
       let expected: string;
       try { expected = revision(); } catch { return denied(); }
       const response = await server.host().handle(request);
@@ -130,8 +141,8 @@ export async function ownerBridge(t: TestContext) {
       return Response.json({ state: "unconfirmed" }, { status: 503, headers: { "cache-control": "no-store" } });
     } finally { grants.delete(request); }
   }
-  function request(caller: typeof app.controller, body?: object, extra = {}) {
-    return new Request(origin + "/private/trivia/" + id, {
+  function request(caller: typeof app.controller, body?: object, extra = {}, path = "/private/trivia/" + id) {
+    return new Request(origin + path, {
       method: body ? "POST" : "GET", body: body && JSON.stringify(body),
       headers: { origin, cookie: caller.cookie, "x-csrf-token": caller.session.csrf, "content-type": "application/json", ...extra },
     });
@@ -146,6 +157,21 @@ export async function ownerBridge(t: TestContext) {
   function read(caller: typeof app.controller, body?: object, extra = {}, beforeReply?: () => Promise<void>) {
     return dispatch(request(caller, body, extra), beforeReply);
   }
+  function connect(caller: typeof app.controller, kind: "genius" | "openrouter", body?: object, extra = {}, beforeReply?: () => Promise<void>) {
+    return dispatch(request(caller, body, extra, connections + kind), beforeReply);
+  }
+  // Types both keys as this caller, each on a page of its own.
+  async function enterKeys(caller: typeof app.controller) {
+    for (const kind of ["genius", "openrouter"] as const) {
+      const page = randomBytes(16).toString("hex");
+      const { generation } = await connect(caller, kind);
+      const { checkId } = await connect(caller, kind, { op: "check", page, generation, secret: "simulated-input" });
+      const result = await connect(caller, kind, { op: "save", page, generation, checkId, requestId: randomBytes(16).toString("hex"),
+        ...(kind === "genius" ? {} : { model: "simulator", dailyCents: 100, maxCents: 72 }) });
+      assert.equal(result.state, "connection-saved");
+    }
+  }
+  const ports = (caller: typeof app.controller) => ownerPorts((kind, body) => connect(caller, kind, body));
   function effects() {
     const { jobs, cents } = server.ledger();
     assert(typeof jobs === "number" && typeof cents === "number");
@@ -164,7 +190,7 @@ export async function ownerBridge(t: TestContext) {
     } finally { store.close(); }
   }
   return {
-    app, server, request, dispatch, read, effects, snapshot, url: server.f.link,
+    app, server, request, dispatch, read, connect, enterKeys, ports, effects, snapshot, url: server.f.link,
     offline(value: boolean) { unavailable = value; },
     async restart() { await server.host().close(); app.reopen(); await server.reopen(); },
     async wake() { wakes++; await refresh(); return server.host().wake(); },

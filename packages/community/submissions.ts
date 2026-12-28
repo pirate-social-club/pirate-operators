@@ -29,6 +29,7 @@ import {
 } from "./owner-policy.ts";
 import { catalogObligationStatement, intentFromSealed } from "./catalog-outbox.ts";
 import { sealedArtwork, type StoredArtwork } from "./song-artwork-version.ts";
+import { acceptedSong, keepsPublicationOrder } from "./publication-order.ts";
 import { recognitionProfile, type RecognitionProfile } from "../recognition/intent.ts";
 import type { OwnerAuthorization } from "./owner-authorization.ts";
 
@@ -442,7 +443,8 @@ async function sealRow(
     audioBytes: row.audio_bytes,
     authority,
   });
-  const jobId = `publication:${id}`, acceptedAt = row.sealed_at ?? time;
+  const jobId = `publication:${id}`, acceptedAt = row.sealed_at ?? time,
+    ordered = await keepsPublicationOrder(db);
   await db.batch([
     db
       .prepare(
@@ -468,6 +470,7 @@ async function sealRow(
         id,
         session.account_id,
       ),
+    ...(ordered ? [acceptedSong(db, profile.communityId, id, inputHash)] : []),
     ...(catalog ? [catalogObligationStatement(db, intentFromSealed({jobId,inputHash,authority,row,metadata,acceptedAt})),
       db.prepare("INSERT INTO transaction_guards(guard_id,valid) SELECT ?,CASE WHEN EXISTS(SELECT 1 FROM publication_catalog_obligations o JOIN publication_jobs j ON j.job_id=o.job_id WHERE j.job_id=? AND j.input_hash=? AND o.intent_sha256=?) THEN 1 ELSE 0 END")
         .bind(token(),jobId,inputHash,hashJson(intentFromSealed({jobId,inputHash,authority,row,metadata,acceptedAt}))) ] : []),
