@@ -1339,7 +1339,7 @@ The next step depends on the main address.
    sudo jq -e '.plan | {profile, config, uri}' "$STATE/wizard/web2-wizard-original.json" > "$OUT/preparation.json"
    ```
 
-2. The operator writes `REQUEST`. `COMPLETE` is `complete.json` from step 4, `ENROLLMENT_POLICY` the policy from step 4 as its own file, and `ORIGIN_JOURNAL` a new empty private folder. `SITE` is the installation ID.
+2. The operator writes `REQUEST`. `COMPLETE` is `complete.json` from step 4, `ENROLLMENT_POLICY` the policy from step 4 as its own file, and `ORIGIN_JOURNAL` a new empty private folder. `SITE` is the installation ID. A site whose own address is a Handshake name must [be approved first](BARE-SERVER-REFERENCE.md#approve-a-primary-handshake-site), and then takes `target` from that answer.
 
    ```sh
    jq -n --slurpfile complete "$COMPLETE" --slurpfile trust "$HOST_TRUST" --slurpfile host "$HOST_POLICY" \

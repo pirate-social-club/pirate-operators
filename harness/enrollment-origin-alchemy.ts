@@ -44,6 +44,8 @@ interface Change {
   clean: Record<string, string>;
   armed: boolean;
   before: WorkerState;
+  /** Set to change the site list and leave the key alone: the package that Alchemy recorded last. */
+  recorded?: StockPackage;
   authorize(): Promise<void>;
   custody: Awaited<ReturnType<typeof managedCustody>>;
 }
@@ -69,6 +71,17 @@ async function storedResource(directory: string, prefix: string, material: strin
   const relative = prefix + "/managed/" + name + ".json";
   const bytes = await readPrivateText(join(directory, ".alchemy/state", relative), 4 * 1024 * 1024);
   return object(JSON.parse(unseal(bytes, material, "alchemy-state:" + relative)));
+}
+
+/** Which of these packages Alchemy recorded, also in a change that broke off. */
+export async function storedPackage(directory: string, prefix: string, material: string, packages: StockPackage[]) {
+  const [only, ...others] = packages;
+  if (!others.length) return only!;
+  const { props } = await storedResource(directory, prefix, material, "HostedService");
+  const raw = object(object(props).env).HOSTED_COMMUNITY_CONFIGURATION_JSON;
+  const found = packages.find(pkg => canonical(pkg.configuration) === raw);
+  insist(found, "alchemy_readback_mismatch");
+  return found;
 }
 
 // A matching public version alone cannot prove completion after a lost reply.
@@ -151,7 +164,7 @@ async function environment(change: Change) {
 // The CLI is single-use. Scope the installed SDK to the selected deployment
 // and keep provider diagnostics out of both the journal and terminal.
 export async function changeRegistrar(change: Change) {
-  const { directory, target, armed, before, pkg } = change;
+  const { directory, target, armed, before, pkg, recorded } = change;
   const expected = { stack: target.prefix, stage: "managed" };
   const modules = await realpath(join(directory, "node_modules"));
   const load = (name: string) => import(pathToFileURL(join(modules, name)).href);
@@ -160,9 +173,11 @@ export async function changeRegistrar(change: Change) {
   // deletes a secret only if it recorded the upload, and that record can be
   // missing. So the first change puts a worthless value in place of the key.
   // That one is recorded, and the next change removes it like any other key.
-  const interrupted = before.interrupted === "broken", bound = armed || interrupted;
+  // A change of the site list never had a key in the service.
+  const interrupted = before.interrupted === "broken", bound = !recorded && (armed || interrupted);
   insist(!before.interrupted || !armed, "enrollment_change_interrupted");
-  if (interrupted) {
+  insist(!recorded || !armed && !before.armed, "site_registrar_open");
+  if (interrupted && !recorded) {
     env[registrarBinding] = "removed";
     env[untilBinding] = EMPTIED;
   }
@@ -191,7 +206,7 @@ export async function changeRegistrar(change: Change) {
       const rows = () => E.forEach(ids, (fqn: string) => store.get({ ...expected, fqn }));
       const [db, service] = yield* rows();
       const output = yield* store.getOutput(expected);
-      const config = canonical(pkg.configuration);
+      const config = canonical(pkg.configuration), last = canonical((recorded ?? pkg).configuration);
       insist(same(output, { profile: "hosted-enrollment", planId: pkg.identity.planId,
         database: target.databaseId, origin: pkg.configuration.policy.serviceOrigin }) &&
         db.attr.databaseId === target.databaseId && db.attr.databaseName === target.prefix + "-hosted-db" &&
@@ -228,16 +243,19 @@ export async function changeRegistrar(change: Change) {
         checkPrivateServices(pkg, app.props.env);
         // What Alchemy last wanted. After a break it can differ from what serves.
         const wanted = Object.hasOwn(previous, registrarBinding);
-        insist((interrupted || wanted === before.armed && before.armed !== armed) &&
+        insist((recorded ? !wanted : interrupted || wanted === before.armed && before.armed !== armed) &&
           same(Object.keys(previous).sort(), enrollmentNames(pkg, wanted)) &&
-          same(previous.DB, db.attr) && previous.HOSTED_COMMUNITY_CONFIGURATION_JSON === config &&
-          previous.HOSTED_COMMUNITY_CONFIGURATION_SHA256 === hashText(config) &&
+          same(previous.DB, db.attr) && previous.HOSTED_COMMUNITY_CONFIGURATION_JSON === last &&
+          previous.HOSTED_COMMUNITY_CONFIGURATION_SHA256 === hashText(last) &&
           previous.HOSTED_COMMUNITY_PROFILE === "hosted-enrollment" &&
           same(Object.keys(app.props.env).sort(), enrollmentNames(pkg, bound)), "unexpected_binding_set");
+        const site: Record<string, string> = { HOSTED_COMMUNITY_CONFIGURATION_JSON: config,
+          HOSTED_COMMUNITY_CONFIGURATION_SHA256: hashText(config) };
         const strip = (value: unknown) => {
           const props = persisted(value);
           delete props.env[registrarBinding];
           delete props.env[untilBinding];
+          if (recorded) for (const name of Object.keys(site)) delete props.env[name];
           return props;
         };
         insist(same(strip(app.props), strip(service.props)) && app.props.main === "./worker/worker.mjs" &&
@@ -258,6 +276,10 @@ export async function changeRegistrar(change: Change) {
             insist(item.action === written && app.props.env[untilBinding] === env[untilBinding] &&
               same(persisted(item.data), { bindings: [{ name: untilBinding, type: "plain_text",
                 text: env[untilBinding] }] }), "unexpected_registrar_binding");
+          } else if (recorded && Object.hasOwn(site, item.sid)) {
+            const text = site[item.sid]!;
+            insist(old && item.action === (same(persisted(item.data), old.data) ? "noop" : "update") && app.props.env[item.sid] === text &&
+              same(persisted(item.data), { bindings: [{ name: item.sid, type: "plain_text", text }] }), "unexpected_binding_update");
           } else insist(item.action === ([registrarBinding, untilBinding].includes(item.sid) ? "delete" : "noop") &&
             same(persisted(item.data), old.data), "unexpected_binding_update");
         }
@@ -273,6 +295,7 @@ export async function changeRegistrar(change: Change) {
       const [unchanged, next] = yield* rows();
       insist(same(unchanged, db) && next.instanceId === service.instanceId && next.attr.workerId === target.workerId &&
         next.attr.versionId !== before.versionId && Object.hasOwn(next.props.env, registrarBinding) === bound &&
+        next.props.env.HOSTED_COMMUNITY_CONFIGURATION_JSON === config &&
         same(output, yield* store.getOutput(expected)), "enrollment_update_unconfirmed");
     });
     await E.runPromise(program.pipe(E.provide(A.layer()), E.scoped));
