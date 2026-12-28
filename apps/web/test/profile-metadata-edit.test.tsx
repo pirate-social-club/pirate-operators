@@ -257,6 +257,8 @@ function createSimulatedProfileServer(options: SimulatedServerOptions = {}) {
   };
 }
 
+// jsdom has no layout; the menu scrolls its trigger and items into view.
+Element.prototype.scrollIntoView ??= () => {};
 const pressKey = (target: Element, name: string) => {
   for (const type of ["keydown", "keyup"])
     target.dispatchEvent(new KeyboardEvent(type, { key: name, bubbles: true, cancelable: true }));
@@ -265,8 +267,6 @@ const pictureActions = () => [...document.querySelectorAll<HTMLElement>('[role="
 /** Opens the menu of a picture and gives the words it offers. */
 async function openPictureMenu(editor: HTMLElement, label: string) {
   await vi.waitFor(() => expect(pictureActions()).toHaveLength(0));
-  // The page takes the focus to its heading when it opens, which closes a menu.
-  await vi.waitFor(() => expect(document.activeElement).not.toBe(document.body));
   const button = await within(editor).findByRole("button", { name: label });
   button.focus();
   pressKey(button, "ArrowDown");
