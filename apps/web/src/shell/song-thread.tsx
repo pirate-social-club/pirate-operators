@@ -6,7 +6,7 @@ import {
 import { ContentOverflowMenu } from "./reference/content-overflow-menu.tsx";
 import { liveStatusLocale, liveStatusLocaleAttrs } from "../live-status-locale.ts";
 import { compactRelativeTime } from "./reference/relative-time.ts";
-import { songPageText } from "./song-page-locale.ts";
+import { songPageText, tooManyComments } from "./song-page-locale.ts";
 import type { Discussion } from "./song-discussion.ts";
 import type { Comment, Vote } from "./song-discussion-client.ts";
 
@@ -120,9 +120,9 @@ function Message(props: {
   );
 }
 
-function Wait() {
+function Wait(props: { until: number }) {
   return (
-    <p role="alert" class="mt-1 text-sm" {...liveStatusLocaleAttrs(liveStatusLocale())}>{songPageText("tooManyComments")}</p>
+    <p role="alert" class="mt-1 text-sm" {...liveStatusLocaleAttrs(liveStatusLocale())}>{tooManyComments(props.until)}</p>
   );
 }
 
@@ -194,14 +194,14 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
               </form>
               <Show when={discussion.tooLong()}><p role="alert">Use at most 1,000 characters.</p></Show>
             </Show>
-            <Show when={discussion.tooFast() && discussion.canDraft()}><Wait /></Show>
+            <Show when={discussion.canDraft() && discussion.tooFastUntil()}>{until => <Wait until={until()} />}</Show>
             <Show when={discussion.savedOffPage()}>
               <p role="alert" aria-live="assertive" class="mt-1 text-sm md:mt-5">{discussion.notice()}</p>
             </Show>
           </div>
         )}
       </Show>
-      <Show when={discussion.tooFast() && !discussion.thread()}><Wait /></Show>
+      <Show when={!discussion.thread() && discussion.tooFastUntil()}>{until => <Wait until={until()} />}</Show>
       {/* A background read should not interrupt a player or owner action. */}
       <Show when={held() || (discussion.notice() && !discussion.savedOffPage())}>
         <div role={discussion.thread() ? "alert" : undefined}

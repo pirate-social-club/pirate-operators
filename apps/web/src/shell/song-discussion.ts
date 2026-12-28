@@ -3,7 +3,7 @@ import { pendingCommentSlot, type PendingComment } from "./pending-comment.ts";
 import type { CommunityPagesProps } from "./community-pages.tsx";
 import { recheckSessionOn401 } from "../live/session-recheck.ts";
 import {
-  DiscussionSessionExpired, isCommentVote, isReceiptCommand, isRemoval, isReplyCommand, readReceipt, readReplyReceipt,
+  CommentWait, DiscussionSessionExpired, isCommentVote, isReceiptCommand, isRemoval, isReplyCommand, readReceipt, readReplyReceipt,
   readSongVote, readThread, sendCommand,
   type Acknowledgement, type Action, type Command, type ReceiptCommand, type ReplyCommand, type SongVote, type Thread, type Vote,
 } from "./song-discussion-client.ts";
@@ -16,7 +16,7 @@ interface Drafts {
   uncertain?: Command[];
   /** The last comment refused for frequency. Sending the same words again keeps
    * its identity, so a scan the server still holds counts for it. */
-  tooFast?: Extract<Command, { kind: "comment" }>;
+  tooFast?: { command: Extract<Command, { kind: "comment" }>; until: number };
   readback?: Readback;
   pages?: number;
   removed?: Set<string>;
@@ -442,7 +442,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       const target = retry?.kind === "comment" ? retry.parentId : nextTarget;
       if (saved.readback || resolved || superseded.size || target !== saved.target)
         save({ ...saved, text: nextText, target, uncertain, readback: undefined,
-          tooFast: saved.tooFast === resolved ? undefined : saved.tooFast },
+          tooFast: saved.tooFast?.command === resolved ? undefined : saved.tooFast },
           resolved && isRemoval(resolved) ? resolved.commentId : undefined);
       setVotesUnavailable(false);
       setData(voteOnly ?? result);
@@ -596,7 +596,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     const pending = draft().uncertain?.includes(command);
     const retrying = pending || !!slot?.storedId;
     let dispatched = false, storageFailed = false;
-    let accepted: Acknowledgement | "too-fast" | false;
+    let accepted: Acknowledgement | CommentWait | false;
     try {
       accepted = await sendCommand(post()!, session.csrf, command, attempt, (input, options) => {
         if (command.kind === "comment" && !slot?.reserve(command.requestId)) {
@@ -632,7 +632,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       return;
     }
     if (!current()) return;
-    if (accepted === "too-fast") {
+    if (accepted instanceof CommentWait) {
       // Only comments get this answer. Anything else stays unconfirmed.
       if (command.kind !== "comment") {
         await read(scope, isReceiptCommand(command) ? command : "refresh", false, attempt);
@@ -642,7 +642,8 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       const cleared = retrying || !slot || slot.clear(command.requestId);
       save({ ...draft(), uncertain: retrying ? draft().uncertain : without(command),
         // An identity that could not be cleared counts as settled. Never send it again.
-        tooFast: cleared ? command : Object.freeze({ ...command, requestId: crypto.randomUUID() }) });
+        tooFast: { until: accepted.until,
+          command: cleared ? command : Object.freeze({ ...command, requestId: crypto.randomUUID() }) } });
       await read(scope, "refresh", !cleared, attempt);
       return;
     }
@@ -669,7 +670,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     const authorId = props.session!.authorId;
     const communityId = props.communityId;
     const { uncertain = [], tooFast } = draft();
-    const pending = [...uncertain, ...(tooFast ? [tooFast] : [])].find(item => {
+    const pending = [...uncertain, ...(tooFast ? [tooFast.command] : [])].find(item => {
       if (item.authorId !== authorId || item.communityId !== communityId || item.kind !== action.kind) return false;
       if (item.kind === "comment")
         return action.kind === "comment" && item.parentId === action.parentId && item.body === action.body;
@@ -699,6 +700,11 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       if (!current()) return false;
       if (error instanceof DiscussionSessionExpired) {
         await suspend();
+        return false;
+      }
+      // Refused before the scan. Nothing was sent, so an unconfirmed request stays as it was.
+      if (error instanceof CommentWait && next.kind === "comment") {
+        save({ ...draft(), tooFast: { command: next, until: error.until } });
         return false;
       }
       // A refusal may reflect a revoked membership or a removed post.
@@ -833,7 +839,10 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     },
     savedOffPage: () => !!thread() && !!feedback().offPageId,
     verify: () => request(),
-    tooFast: () => !!draft().tooFast && draft().tooFast!.parentId === draft().target,
+    tooFastUntil: () => {
+      const { tooFast, target } = draft();
+      return tooFast?.command.parentId === target ? tooFast.until : undefined;
+    },
     inputLocked, pendingComment: () => !!pendingComment(), uncertain: () => !!draft().uncertain?.length,
     bind: (element: HTMLInputElement) => { input = element; },
     vote: (commentId: string | null, vote: Vote) => request({ kind: "vote", commentId, vote }),
