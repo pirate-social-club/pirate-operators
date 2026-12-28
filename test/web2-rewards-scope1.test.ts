@@ -1420,9 +1420,11 @@ test(
       modules: true,
       script: "export default { fetch() { return new Response('ok'); } }",
       d1Databases: { DB: "web2-scope1-rewards", GROUP: "web2-quicknet", CHANGED: "web2-quicknet-changed" },
+      r2Buckets: ["MEDIA"],
     });
     try {
       const db = await createFreshWeb2Db(mf);
+      const media = (await mf.getR2Bucket("MEDIA")) as unknown as R2Bucket;
       const origin = "https://scope1-pilot.web2.example";
       const communityKey = ("0x" + "71".repeat(32)) as Hex;
       const communityId = directoryInstanceId(6343, communityKey);
@@ -1770,7 +1772,7 @@ test(
 
       const env: CommunityEnv = {
         DB: db,
-        MEDIA: {} as R2Bucket,
+        MEDIA: media,
         JOBS: { send: async () => {} } as unknown as Queue<never>,
         ASSETS: {
           fetch: async () => new Response("not found", { status: 404 }),
