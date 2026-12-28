@@ -2593,6 +2593,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
               <PrimaryRecheckPage
                 hostname={view()!.primaryChoice!.hostname}
                 ipv4={request().ipv4}
+                phones={request().phones}
                 state={request().state}
                 disabled={busy() || view()?.busy || signingPreflight() === "idle" ||
                   signingPreflight() === "checking" || signingPreflight() === "missing"}

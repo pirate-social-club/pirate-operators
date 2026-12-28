@@ -512,7 +512,7 @@ export async function composeHost(input: {
     trust: issuer.trust, installationId, origin, communityId: identities.communityId,
     sourceHead: bootstrap.sourceHead });
   const member = ensMirror?.member;
-  if (!facts.returning && (member || facts.memberSha256 || (facts.primary && root))) {
+  if (member || facts.memberSha256 || (!facts.returning && facts.primary && root)) {
     insist(facts.primary && member && root && root === ensMirror?.rootCid &&
       canonicalDigest(member) === facts.memberSha256 && member.phone.ipv4 === facts.serverIpv4 &&
       member.inventorySha256 === bootstrap.files["member/inventory.json"] &&
@@ -532,7 +532,7 @@ export async function composeHost(input: {
   const hostFingerprint = await measuredHostFingerprint(facts);
   let checkReturnGuard: (() => Promise<void>) | undefined;
   const ingress = await describeIngress(facts, identities, { identities, hostFingerprint },
-    input.firstSetup === true && !facts.returning, facts.returning ? undefined : member?.phone,
+    input.firstSetup === true && !facts.returning, member?.phone,
     facts.returning === true ? async (ingress, approval) => {
       const { assertClosedNameReturn } = await import("./closed-name-return.ts");
       checkReturnGuard = await assertClosedNameReturn({ state: paths.state, keys: paths.keys, installationId,

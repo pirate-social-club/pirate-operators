@@ -21,6 +21,8 @@ type Saved = {
 };
 export interface PrimaryRecheckView {
   ipv4: string;
+  /** The .eth page names this server too. */
+  phones?: true;
   state: Prompt | Waiting | "opening";
   challenge: ReturnType<typeof typed> | null;
 }
@@ -123,13 +125,14 @@ export async function openPrimaryRecheck(p: PublicIngress, journal: Journal, ids
     await file.write(saved);
     mismatchPending = false;
   }
+  const shown = { ipv4, ...(p.phone && { phones: true as const }) };
   function view(): PrimaryRecheckView {
-    if (saved.state === "unsent" || (!saved.request && !verified)) return { ipv4, state: "checking", challenge: null };
+    if (saved.state === "unsent" || (!saved.request && !verified)) return { ...shown, state: "checking", challenge: null };
     if (!saved.request && (!challenge || Number(challenge.message.validUntil) <= now())) {
       challenge = typed(profile, { ...fixed, previousSequence: String(saved.sequence),
         nonce: publicId(), validUntil: String(now() + 30 * 86400) });
     }
-    return { ipv4, state: saved.state, challenge };
+    return { ...shown, state: saved.state, challenge };
   }
   function checkSubmission(body: Record<string, unknown>) {
     exact(body, ["nonce", "controllerSignature"]);

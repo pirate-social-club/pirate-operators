@@ -4,6 +4,7 @@ import { lstat, mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { savedEnsMirror } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
+import { receiptMember } from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
 import { canonical, object } from "../../packages/community/common.ts";
 import { hash } from "./backend-state.ts";
 import { primaryFolder } from "./community-copy-files.ts";
@@ -14,7 +15,7 @@ import { canonicalDigest, readPrivateJSON, readPrivateText, verifyRecord, type S
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import { readAdmittedCar, readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
 import { siteKeyLabel } from "./web2-host-ens-name.ts";
-import { hostEnsFolder } from "./web2-host-ens-setup.ts";
+import { hostEnsFolder, isHostEnsFolder, nextMember } from "./web2-host-ens-setup.ts";
 import { readWeb2HostIssuerPublic } from "./web2-host-issuer.ts";
 import { certificateFits, createRedirectLeaf, hostRedirect, redirectRecords } from "./web2-host-keys.ts";
 import type { Web2HostProvisionConfig } from "./web2-host-provision.ts";
@@ -30,7 +31,9 @@ export interface CopiedNames {
   hns: { name: string; folder: string | null; primary?: never } |
     { name: string; folder: string; primary: Pick<HnsRedirectTls, "tlsCertSha256" | "allowedSpkiSha256"> & { records?: string[] } } | null;
   /** As setup asks for it. `ensName` is null if the copy does not say the name. */
-  ens: { ensName: string | null; ensKey?: { label: string; ipns: string }; ensRpcUrl?: string; publishedRootCid?: string } | null;
+  ens: { ensName: string | null; ensKey?: { label: string; ipns: string }; ensRpcUrl?: string; publishedRootCid?: string;
+    /** The installed page is one for phones. Its successor keeps the key. */
+    member?: NonNullable<ReturnType<typeof receiptMember>> } | null;
 }
 interface SavedMirror { ens: string | null; createdIpns?: string | null; published: { ipns: string; rootCid: string } | null }
 
@@ -115,8 +118,10 @@ export async function copiedEnsAdmission(opened: string, { trust, policy, config
     if (!expectedSha256 && !(configured ?? byDefault).endsWith(end)) continue;
     const bytes = await orMissing(readFile(admissionFile));
     if (!bytes || expectedSha256 && hash(bytes) !== expectedSha256) continue;
-    return { ensConfig: (await readSignedWeb2EnsMirrorAdmission({ admissionFile, optional: false, trust, installationId: policy.installationId,
-      canonicalOrigin: policy.origin, ...(expectedSha256 ? { expectedSha256 } : {}) }))?.ensConfig };
+    const admission = await readSignedWeb2EnsMirrorAdmission({ admissionFile, optional: false, trust, installationId: policy.installationId,
+      canonicalOrigin: policy.origin, ...(expectedSha256 ? { expectedSha256 } : {}) });
+    const member = admission && receiptMember(admission.receipt);
+    return { ensConfig: admission?.ensConfig, ...(member && { member }) };
   }
   return {};
 }
@@ -133,6 +138,7 @@ async function copiedEns(opened: string, policy: Web2RuntimeBindingPolicy, trust
     ...(config && ipns ? { ensKey: { label: config.keyLabel, ipns } } : {}),
     ...(config ? { ensRpcUrl: config.rpcUrl } : {}),
     ...(saved?.published ? { publishedRootCid: saved.published.rootCid } : {}),
+    ...(admission.member ? { member: admission.member } : {}),
   };
 }
 
@@ -254,7 +260,8 @@ export async function returnedEnsSource(state: string, trust: TrustAnchor, curre
   assert(next.receipt.rootCid !== rootCid && next.receipt.expectedCommunityId === communityId &&
     next.receipt.sourceCommit === bootstrap.sourceHead && next.ensConfig.ens === ens &&
     !next.ensConfig.allowCreate && next.ensConfig.expectedIpns === ipns &&
-    admissionFile === join(keys, "ens", hostEnsFolder(next.ensConfig, origin, communityId, bootstrap), "admission.json") &&
+    admissionFile === join(keys, "ens", basename(directory), "admission.json") &&
+    isHostEnsFolder(basename(directory), next.ensConfig, origin, communityId, bootstrap, receiptMember(next.receipt)) &&
     next.carFile === join(directory, "page/car/site.car"));
   let returned = join(state, "returned");
   const listed = extractConfiguredMirrors(current.graph);
@@ -269,6 +276,7 @@ export async function returnedEnsSource(state: string, trust: TrustAnchor, curre
   }
   // A second copy nests the previous placement. Descend only past the same
   // authenticated waiting page. Never search for a policy that happens to fit.
+  let later = receiptMember(next.receipt);
   for (;;) {
     const service = join(returned, "state/service");
     const old = await readPrivateJSON<{ bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy>; ensMirrorAdmissionFile: string }>(
@@ -292,11 +300,15 @@ export async function returnedEnsSource(state: string, trust: TrustAnchor, curre
     assert(page.carFile === join(dirname(old.ensMirrorAdmissionFile), "page/car/site.car") &&
       page.receipt.expectedCommunityId === communityId && page.ensConfig.ens === ens &&
       isDeepStrictEqual(next.ensConfig, { ...page.ensConfig, allowCreate: false, expectedIpns: ipns }));
-    const carFile = join(local, "page/car/site.car");
-    if (page.receipt.rootCid === next.receipt.rootCid) {
-      assert(isDeepStrictEqual(page.receipt, next.receipt) && isDeepStrictEqual(page.ensConfig, next.ensConfig) &&
-        extractConfiguredMirrors(prior.graph).includes(next.receipt.rootCid));
+    const carFile = join(local, "page/car/site.car"), member = receiptMember(page.receipt);
+    // Every return moves a member page, so a waiting one has a root of its own.
+    // It must still be the exact page that the later one followed.
+    assert(member ? later && isDeepStrictEqual(later, nextMember(member, later, later.phone.ipv4)) : !later);
+    if (page.receipt.rootCid === next.receipt.rootCid || (member && page.receipt.rootCid !== rootCid)) {
+      assert((member || isDeepStrictEqual(page.receipt, next.receipt)) && isDeepStrictEqual(page.ensConfig, next.ensConfig) &&
+        extractConfiguredMirrors(prior.graph).includes(page.receipt.rootCid));
       await readAdmittedCar({ ...page, carFile });
+      later = member;
       returned = join(returned, "state/returned");
       continue;
     }
