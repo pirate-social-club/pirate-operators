@@ -77,10 +77,11 @@ for name, method in {**{n: n for n in ("shipment", "engine", "caddy", "verify", 
         "temporary_agent", "provisioned", "credential", "ready")}, "install": "layout", "signed": "sign", "agent_unit": "agent",
         "units": "install_units"}.items():
     setattr(Invented, method, work(name, values.get(name, True)))
+Invented.discussion = lambda self: None  # The services file is invented too.
 m.Setup = Invented
 m.load_choices = lambda path: {"hostname": hostname, "serverIpv4": "203.0.113.10", "features": [], "drawingSender": False, "services": {},
     "serviceUser": "pirate", "ports": {"front": 1, "inner": 2, "upstream": 3}, "shipment": {"sha256": "0" * 64}}
-sys.exit(m.main(["choices", *sys.argv[6:]], Machine()))
+sys.exit(m.main(["choices", *(sys.argv[6:] or ["--without-comments"])], Machine()))
 `;
 
 async function machine(t: TestContext) {

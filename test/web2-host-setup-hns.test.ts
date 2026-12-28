@@ -143,6 +143,9 @@ for (const [label, selection] of [
 test("only a pinned primary release may take credentials and prepare the host", async t => {
   const base = await root(t), file = join(base, "choices.json"), marker = join(base, "recognition-key.json");
   const services = { file: join(base, "services"), sha256: "2".repeat(64) };
+  // A setup that has begun, so that it is not asked about comments first.
+  await mkdir(join(base, primaryChoice.hostname.replaceAll(".", "-")));
+  await writeFile(join(base, primaryChoice.hostname.replaceAll(".", "-"), "steps.json"), "{}");
   for (const recognition of [undefined, { binding: join(base, "binding"), credentials: marker }]) {
     await writeFile(file, JSON.stringify({ ...primaryChoice, services, recognition }));
     for (const args of [[], ["--names"], ["--approve", "1".repeat(64)], ["--stop-attended"]]) {

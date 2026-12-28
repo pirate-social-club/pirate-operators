@@ -220,6 +220,8 @@ export interface Web2WizardView {
   busy: boolean;
   /** This server came back from a copy of a lost server. */
   returned?: true;
+  /** Whether the signed policy has votes and comments, for the first approval. */
+  comments?: boolean;
   signingOrigin:string|null;
   serverPublisher: {
     address: `0x${string}`;
@@ -445,6 +447,8 @@ export interface Web2SetupInputs {
   hostInstallationId?: string;
   /** True when this server came back from a copy of a lost server. */
   returned?: boolean;
+  /** Whether the signed policy has votes and comments. An upgrade cannot change it. */
+  comments?: boolean;
   transport?: typeof fetch;
   clock?: () => number;
   /** Time between the reads that settle an unfunded registration. */
@@ -1483,6 +1487,7 @@ export async function createWeb2Setup(
       ...(input.handshake === undefined ? {} : { handshake: handshakeView(input.handshake) }),
       ...(!journal.request && journal.identity ? { identity: journal.identity } : {}),
       communityAddress: journal.hostedOrigin?.binding.communityAddress ?? null,
+      ...(input.comments === undefined ? {} : { comments: input.comments }),
       ...(requiredController ? { requiredController } : {}),
       walletChangeAvailable: selectionClearable(journal),
       supportedCommunityAddresses: hosted.supported,

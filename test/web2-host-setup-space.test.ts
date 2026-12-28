@@ -51,7 +51,7 @@ if way == "tools":
     except m.Stop as stop: print(json.dumps(stop.report))
     sys.exit()
 m.load_choices = lambda path: choices
-sys.exit(m.main(["choices"], Machine()))
+sys.exit(m.main(["choices", *([] if way == "return" else ["--without-comments"])], Machine()))
 `;
 
 async function host(t: TestContext, sizes = { archive: GIB, image: 2 * GIB }) {
