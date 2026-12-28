@@ -742,6 +742,7 @@ class WholeInstallation(Case):
                 path.write_text(text)
                 self.stops("choices_invalid", lambda: iw.load_choices(path))
 
+    @unittest.skipUnless((TOOLS / "bee").exists(), "needs the real Bee, Caddy and Node of run-installer-offline.sh")
     def test_real_programs_from_first_run_to_upload_check_and_loss(self):
         """The packaged Bee, Node, Caddy and proxy. Only systemd, accounts and Bee's network are stood in."""
         root = fresh()

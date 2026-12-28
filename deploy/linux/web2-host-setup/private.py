@@ -75,7 +75,7 @@ class PrivateLiveSteps(Record):
                                      "/usr/bin/python3", "-I", "-B", "-c", ISOLATED, str(account)], allow=range(256))
             require(status == 0, "private_live_unsupported", unit=stem,
                     next="Private Live needs Ubuntu 24.04 on a full virtual machine or a server of its own, not in a container. "
-                         "Install on another server, or leave out Live.")
+                         "Install on another server.")
 
     def private_ready(self):
         self.check_program()

@@ -184,6 +184,8 @@ function playbackUnit(paths: Program, runtime: string, writerInputs: string, uid
     "StandardError=journal",
     // Only the launcher can replace both processes with a fresh shared boot.
     "Restart=no",
+    // The first process of a namespace ignores SIGTERM until its handler is there, and the proxy waits for this stop.
+    "TimeoutStopSec=5",
     "",
   ].join("\n");
 }

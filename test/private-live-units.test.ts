@@ -146,13 +146,12 @@ except setup.Stop as stop:
       assert.equal(await left(name), "", "a failed start stays behind");
       const second = ask(path);
       assert.equal(await second.answer, `[${uid},${uid},[${uid}]]\n`);
-      if (name === "pirate-live-author") {
-        // The unit stops with the writer's proxy, and the proxy waits for that.
-        const began = performance.now();
-        await run("systemctl", ["stop", proxy]);
-        assert(performance.now() - began < 10_000);
-      } else second.socket.destroy();
+      // The unit stops with the writer's proxy, and the proxy waits for that. This program has no handler for the stop.
+      const began = performance.now();
+      await run("systemctl", ["stop", proxy]);
+      assert(performance.now() - began < 10_000, "the proxy waits too long");
       await second.closed;
+      await run("systemctl", ["start", proxy]);
     });
   }
 });
