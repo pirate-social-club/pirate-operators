@@ -50,7 +50,9 @@ interface Peer {
 }
 
 async function result(op: Operation, response: Response): Promise<Result> {
-  const { status } = response;
+  // A read that the node did not answer is complete. After an upload the same
+  // answer proves nothing, because the node can have stored it.
+  const status = op.method === "GET" && [502, 504].includes(response.status) ? 503 : response.status;
   assert(!response.redirected && !response.headers.has("content-encoding"));
   const limit = op.path.startsWith("/bzz/") ? 16 * 1024 ** 2 : 1024 ** 2;
   const chunks: Uint8Array[] = [];
@@ -130,29 +132,26 @@ export function serveAuthor(socket: Socket, admit: (records: LiveRecords) => Pro
       if (command === "operation") operations.set(id, cancel);
       await peer.custody();
       if (command === "custody") return lifetime;
-      assert(command === "ready" || (command === "operation" && ready));
+      assert(command === "ready" || command === "operation");
       const op = command === "ready" ? { method: "GET", path: "/health", headers: {}, body: "" } : args as Operation;
       const size = allowed(op, peer.identity.feedOwner);
       assert(!size || decode(op.body, size).length > 0);
-      const signal = AbortSignal.any([end.signal, cancel.signal]);
-      let reply: Result;
+      if (command === "operation" && !ready) return null;
+      // A node that accepts and never answers is not ready. The channel stays.
+      const signal = AbortSignal.any([end.signal, cancel.signal, ...(command === "ready" ? [AbortSignal.timeout(5000)] : [])]);
+      let reply: Result | undefined;
       try {
         signal.throwIfAborted();
         reply = await result(op, await peer.forward(op, signal));
       } catch {
-        // Only an authenticated complete response can carry a proof.
-        ready = false;
-        for (const operation of operations.values()) operation.abort();
-        await peer.custody();
-        return null;
+        // Only an authenticated complete response can carry a proof. A failure ends this operation alone.
       }
       await peer.custody();
-      if (signal.aborted) return null;
       if (command === "ready") {
-        ready = reply.status === 200;
+        ready = !signal.aborted && reply?.status === 200;
         return ready ? lifetime : null;
       }
-      return reply;
+      return signal.aborted ? null : reply ?? null;
     }
     void run().then(result => send({ id, nonce, result })).catch(stop).finally(() => {
       clearTimeout(timeout);

@@ -8,11 +8,12 @@
 // 6. A right leaves its own file.
 // 7. `--status` still sends the operator to `--site`, which refuses on this writer.
 // 8. The list stays unreadable for the service account that plays a private Live, and the answer is still `bound`.
-// 9. A stock writer binds, although nothing delivers the rights yet.
+// 9. A missing right is not made, is made again after the reservation, is readable by others, or a stop loses it.
+// 10. The writer and its proxy do not mean the same test piece.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -25,14 +26,17 @@ interface Seen {
     { rows: Row[]; restarts: number[]; shown: string[]; mode: number; lost: string; down: string; stopped: string };
   cuts: { at: string; rows: Row[]; said: unknown; admitted: unknown; again: unknown; last: Row; restarts: number }[];
   ordinary: string;
+  made: Record<"None" | "before" | "after", { rows: Row[]; same: boolean; lost: boolean; kept: boolean;
+    sizes: number[]; leftover: string[]; modes: string[] }>;
   stopped: Record<"settings" | "port" | "between" | "lost", [Row[], unknown, number]>;
 }
 const fixture = join(import.meta.dirname, "fixtures/web2-writer-playback-bind.py");
 const digest = (text: string) => createHash("sha256").update(text.repeat(3)).digest("hex");
+const piece = createHash("sha256").update("pirate private playback test piece\n").digest("hex");
 const roles = { serviceIP: "192.0.2.1", serviceHash: digest("fixture-service-"), playbackHash: digest("fixture-playback-") };
 const site = [{ id: "site-example", ...roles, feedOwner: "a".repeat(40), allowedOrigins: ["https://site.example"] }];
 const answer = { writerHost: "writer.example", gatewayHost: "gateway.example", paidOwner: "0x" + "7".repeat(40),
-  privateWriter: { ...roles, feedOwner: "0x" + "a".repeat(40), probeReference: "5".repeat(64), probeSha256: "6".repeat(64) } };
+  privateWriter: { ...roles, feedOwner: "0x" + "a".repeat(40), probeReference: piece, probeSha256: piece } };
 const ends = (rows: Row[]) => rows.map(row => [row.name, row.exit, row.said, row.unchanged]);
 const busy = "setup_already_running";
 
@@ -41,12 +45,11 @@ test("two reserved rights are bound to one site once, also after a stop at any s
   t.after(() => rm(base, { recursive: true, force: true }));
   const { stdout } = await promisify(execFile)("/usr/bin/python3", ["-I", "-B", fixture, "drive", base], { maxBuffer: 1 << 24 });
   t.diagnostic(stdout.trim());
-  const { refused, bound, cuts, ordinary, stopped } = JSON.parse(stdout) as Seen;
+  const { refused, bound, cuts, ordinary, stopped, made } = JSON.parse(stdout) as Seen;
 
   assert.deepEqual(ends(refused[0]), [
     ["not reserved", 1, "playback_not_reserved", true],
     ["reserve", 0, "reserved", false],
-    ["stock", 1, "playback_binding_disabled", true],
     ["other site", 1, "playback_site_changed", true],
     ["other address", 1, "playback_reservation_changed", true],
     ["other service", 1, "playback_service_changed", true],
@@ -57,7 +60,6 @@ test("two reserved rights are bound to one site once, also after a stop at any s
     ["playback missing", 1, "playback_right_missing", true],
     ["playback changed", 1, "playback_reservation_changed", true],
     ["equal rights", 1, "playback_rights_equal", true],
-    ["piece changed", 1, "playback_reservation_changed", true],
     ["reservation damaged", 1, "playback_reservation_changed", true],
     ["sites.json present", 1, "playback_writer_in_use", true],
     ["public.json present", 1, "playback_writer_in_use", true],
@@ -93,6 +95,21 @@ test("two reserved rights are bound to one site once, also after a stop at any s
     ["proxy outdated", 1, "proxy_outdated", true],
   ]);
   assert.deepEqual([bound.first, bound.again], [answer, answer]);
+  assert.match(await readFile(join(import.meta.dirname, "../deploy/bee-writer/bee-proxy.mjs"), "utf8"),
+    /const testPiece = Buffer\.from\('pirate private playback test piece\\n'\)/);
+
+  for (const [at, seen] of Object.entries(made)) {
+    assert.deepEqual(ends(seen.rows), [
+      ...(at === "None" ? [] : [["cut", -9, "killed", false]]),
+      ["reserve", 0, "reserved", false],
+      ["reserve", 0, "reserved", true],
+      ["service missing", 1, "playback_right_missing", true],
+      ["reserve", 1, "playback_right_missing", true],
+      ["bind", 0, "bound", false],
+    ], at);
+    assert.deepEqual({ ...seen, rows: 0 }, { rows: 0, same: true, lost: true, kept: true, sizes: [64, 64], leftover: [],
+      modes: ["0o600", "0o755", "0o600", "0o700"] }, at);
+  }
   assert.deepEqual([bound.admitted, bound.kept, bound.restored], [[site, site], [site, site], [answer, [site, site]]]);
   assert.deepEqual(bound.shown, []);
   assert.equal(bound.mode, 0o644);

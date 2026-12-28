@@ -39,6 +39,10 @@ const bindingsSchema = 'pirate.bee-proxy-batch-bindings/1'
 const bindingsCheckPath = '/pirate-writer/bindings-check'
 const bindingsCheckReply = Buffer.from(JSON.stringify({ schema: 'pirate.bee-proxy-bindings-check/1', writable: true }))
 const flock = '/usr/bin/flock'
+// A reader proves its right and the whole way to this proxy with a piece that no
+// node holds. Its reference is the SHA-256 of its bytes, which no Swarm reference is.
+const testPiece = Buffer.from('pirate private playback test piece\n')
+const testPath = '/bzz/' + createHash('sha256').update(testPiece).digest('hex') + '/'
 
 const validHex = (s, n) => typeof s === 'string' && s.length === n &&
   /^[0-9a-f]+$/.test(s) && !/^0+$/.test(s)
@@ -181,6 +185,7 @@ function routeFor(req, res, pins) {
 
   const route = { role: site.role, pool: site.pool, headers: {}, limit: maxJson }
   if (method === 'GET') {
+    if (site.role === 'playback' && url === testPath) return { ...route, test: true }
     if (bzz.test(url)) return { ...route, limit: maxMedia }
     if (site.feed.test(url)) return { ...route, feed: true }
     if (chunk.test(url)) return route
@@ -540,6 +545,10 @@ export function startProxy(config, { beePort = 1633, listenPort = 17633 } = {}) 
         const { signal } = controller
         return await withPiece(req.url, signal, piece =>
           sendPiece(piece, res, { range: route.range, head: req.method === 'HEAD', pace, signal }))
+      }
+      if (route.test) {
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(testPiece.length) }).end(testPiece)
+        return
       }
       if (route.bindingsCheck) {
         const refused = await store.verify(route.site, controller.signal)

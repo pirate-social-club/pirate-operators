@@ -3,7 +3,7 @@
     web2-writer-playback-bind.py drive BASE
 
 The same machine is stood in for, and everything else is the real installer program. On top of that a command
-here may bind, which a stock writer refuses, and may be killed beside one rename. WRITER_TEST names both.
+here may be killed beside one rename. WRITER_TEST names it.
 """
 from concurrent.futures import ThreadPoolExecutor
 import importlib
@@ -29,8 +29,6 @@ def writer(base, program, locked, *args):
     sys.path.insert(0, program)
     import one_server
     told = json.loads(os.environ.get("WRITER_TEST", "{}"))
-    if not told.get("stock"):
-        one_server.OneServerHost.playback_binding = True
     real_command, real_rename = one_server.command, os.rename
 
     def command(args, host, setup, load):
@@ -115,7 +113,6 @@ def refused(base):
     s = Server(base, "refused")
     s.bind("not reserved")
     s.run(*s.reserve)
-    s.bind("stock", stock=True)
     s.bind("other site", site_name="other.example")
     s.bind("other address", ip="192.0.2.2")
     s.bind("other service", service="8" * 64)
@@ -126,7 +123,6 @@ def refused(base):
     s.changed(s.reader, None, "playback missing")
     s.changed(s.reader, "another-playback-" * 3, "playback changed")
     s.changed(s.reader, s.author.read_text(), "equal rights")
-    s.changed(s.etc / "playback-probe.json", json.dumps(dict(probeReference="9" * 64, probeSha256="6" * 64)), "piece changed")
     s.changed(s.state / "playback-pair.json", "{", "reservation damaged")
     for file in (s.etc / "sites.json", s.etc / "public.json"):
         s.changed(file, "[]", file.name + " present")
@@ -237,6 +233,36 @@ def stopped(base):
     return out
 
 
+def made(base):
+    """No right was delivered. The writer makes both, once, and a stop beside either name loses nothing."""
+    out = {}
+    for at in (None, "before", "after"):
+        s = Server(base, f"made-{at}")
+        for file in (s.author, s.reader):
+            site.shutil.rmtree(file.parent)
+        s.author.parent.parent.rmdir()
+        if at:
+            s.run("cut", s.reserve[1], cut=("token", at))
+        kept = s.author.read_bytes() if s.author.exists() else None
+        first = s.run(*s.reserve)
+        rights = [file.read_bytes() for file in (s.author, s.reader)]
+        again = s.run(*s.reserve)
+        digests = [site.hashlib.sha256(right).hexdigest() for right in rights]
+        s.changed(s.author, None, "service missing", service=digests[0])
+        s.author.unlink(missing_ok=True)
+        s.run(*s.reserve)  # The pair is reserved, so a lost right is never made again.
+        lost = not s.author.exists()
+        s.author.write_bytes(rights[0])
+        s.author.chmod(0o600)
+        s.bind(service=digests[0])
+        out[str(at)] = dict(
+            rows=s.rows, same=first == again and digests == [first.get("serviceHash"), first.get("playbackHash")], lost=lost,
+            kept=kept in (None, rights[0]), sizes=[len(right) for right in rights], leftover=[p.name for f in (s.author, s.reader)
+            for p in f.parent.iterdir() if p != f],
+            modes=[oct(p.stat().st_mode & 0o777) for f in (s.author, s.reader) for p in (f, f.parent)])
+    return out
+
+
 def ordinary(base):
     s = Server(base, "ordinary")
     s.run(*s.site())
@@ -248,8 +274,8 @@ def drive(base):
     os.umask(0o077)
     with ThreadPoolExecutor(4) as pool:
         cuts = [pool.submit(cut, base, at) for at in CUTS]
-        others = [pool.submit(job, base) for job in (refused, bound, ordinary, stopped)]
-        print(json.dumps(dict(zip(("refused", "bound", "ordinary", "stopped"), (job.result() for job in others)),
+        others = [pool.submit(job, base) for job in (refused, bound, ordinary, stopped, made)]
+        print(json.dumps(dict(zip(("refused", "bound", "ordinary", "stopped", "made"), (job.result() for job in others)),
                               cuts=[job.result() for job in cuts])))
 
 

@@ -260,7 +260,7 @@ class ComposeSteps(WriterSteps):
         row = {"record": str(self.root / "public"), "inputs": str(self.state / "inputs"), "roles": str(self.keys / "roles"),
                "hostname": self.c["hostname"], **key}
         if "hostnameMode" in self.c and "live" in self.c["features"]:
-            # The local writer reserves two delivered rights. It cannot bind them yet, so composition still stops.
+            # The local writer makes and reserves both rights. `compose` binds them.
             admission = getattr(self.h, "playback_admission", self)
             require(not any(os.path.lexists(self.h.writer_etc / name) for name in ("sites.json", "public.json")),
                     "live_writer_admission_changed")
@@ -495,19 +495,19 @@ class ComposeSteps(WriterSteps):
         try:
             site, = json.loads((etc / "sites.json").read_bytes())
             proxy = json.loads((etc / "public.json").read_bytes())
-            probe = json.loads((etc / "playback-probe.json").read_bytes())
+            probe = {k: self.done["playback_pair"][k] for k in ("probeReference", "probeSha256")}
             require(not os.path.lexists(self.state / "inputs/swarm-auth.txt"), "private_live_direct_token")
             writer = {"serviceIP": self.c["serverIpv4"], "serviceHash": made["swarmTokenSha256"],
                       "playbackHash": site["playbackHash"], "feedOwner": made["addresses"]["live-feed"]}
             expected = dict(writer, feedOwner=writer["feedOwner"].removeprefix("0x"), id=self.id[:54].rstrip("-"),
                             allowedOrigins=["https://" + self.c["hostname"]])
-            require(site == expected and proxy["sites"] == [expected] and set(probe) == {"probeReference", "probeSha256"}
+            require(site == expected and proxy["sites"] == [expected]
                     and public["swarmNodeUrl"] == "https://" + proxy["writerHost"]
                     and public["swarmGatewayUrl"] == "https://" + proxy["gatewayHost"], "live_writer_admission_changed")
             return {"writerHost": proxy["writerHost"], "gatewayHost": proxy["gatewayHost"],
                     "paidOwner": public["paidOwner"], "privateWriter": {**writer, **probe}}
         except (OSError, ValueError, KeyError, TypeError):
-            raise Stop("hns_primary_live_refused", next="This site needs a separate local playback right and a known readable piece.") from None
+            raise Stop("hns_primary_live_refused", next="The writer on this server does not hold the two rights of this site.") from None
 
     def compose(self):
         facts = self.facts()
@@ -520,12 +520,11 @@ class ComposeSteps(WriterSteps):
             facts["memberSha256"] = self.done["member"]["digest"]
         services, text = self.root / "requests" / "services.json", self.services()
         if "primary" in facts and "live" in facts["features"]:
-            # Never send the legacy --site request: it replaces the playback right.
-            # No setup option issues this right. Require an existing local one.
+            # Never send the legacy --site request: it has no place for the playback right.
             require(self.writer_here(text), "hns_primary_live_refused",
                     next="A Handshake primary needs a local writer with a private playback connection.")
-            admission = getattr(self.h, "playback_admission", None)
-            require(admission is not None and "playback_pair" in self.done, "hns_primary_live_refused")
+            admission = getattr(self.h, "playback_admission", self)
+            require("playback_pair" in self.done, "hns_primary_live_refused")
             public = self.writer_ready()
             made = self.done["identities"]["identities"]
             try:

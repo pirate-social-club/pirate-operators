@@ -479,6 +479,21 @@ test('bee proxy, offline', parallel, async t => {
     assert(r.seen.at(-1).body.equals(big))
   })
 
+  it('only the playback right gets the test piece, and it never reaches the node', async t => {
+    const right = 'synthetic-playback-'.repeat(3), piece = 'pirate private playback test piece\n'
+    const r = await rig(t, { sites: [{ ...siteA, playbackHash: sha(right) }, siteB] })
+    const path = '/bzz/' + sha(piece) + '/', before = r.seen.length
+    const reply = await r.call(path, writer(right))
+    assert.deepEqual([reply.status, reply.body, r.seen.length], [200, piece, before])
+    await r.refused(403, path, writer(right), 'POST', 'x')
+    await r.refused(403, path + '?x', writer(right))
+    for (const headers of [writer(tokens.a), viewer()]) {
+      const seen = r.seen.length
+      assert.notEqual((await r.call(path, headers)).body, piece)
+      assert(r.seen.length > seen, 'anybody else is answered by the node')
+    }
+  })
+
   it('startup refuses every invalid config', () => {
     const site = change => config({ sites: [{ ...siteA, ...change }, siteB] })
     const without = key => { const c = config(); delete c.sites[0][key]; return c }

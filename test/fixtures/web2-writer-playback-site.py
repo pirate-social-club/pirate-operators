@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
 
@@ -57,10 +58,11 @@ def writer(base, program, locked, *args):
 
     def stand_in(real):
         class Local(real):
-            author = service = me[0]
+            author = service = me
 
             def check(self): pass
             def account(self, name): return me
+            def author_account(self): pass
             def room(self, path): return 100 * one_server.GIB
             def memory(self): return 8 * one_server.GIB
             def mounted(self): return (machine / "mounted").exists()
@@ -128,8 +130,6 @@ class Server:
         self.ask(*self.install)
         for folder, right in ((author, "fixture-service-"), (reader, "fixture-playback-")):
             (folder / "token").write_text(right * 3)
-        (self.etc / "playback-probe.json").write_text(json.dumps(dict(probeReference="5" * 64, probeSha256="6" * 64)))
-        (self.etc / "playback-probe.json").chmod(0o644)
         self.reserve = ("reserve", ["--reserve-playback", SITE, IP, root / "site"])
 
     def site(self, name="site", owner="a", **change):

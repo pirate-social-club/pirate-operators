@@ -1,19 +1,22 @@
 """The writer on the same server as the site. The site always comes first.
 
 Bee gets a disk, memory, processor time and network rate of its own, cannot read
-the site's keys, and starts after the site. The site's own Caddy hands the two
-names on, so nothing here listens on port 80 or 443.
+the site's keys, and starts after the site. Only root and the proxy reach its port.
+The site's own Caddy hands the two names on, so nothing here listens on port 80 or 443.
 """
 import contextlib
 import fcntl
+import grp
 import hashlib
 import http.client
 import ipaddress
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import runpy
+import secrets
 import stat
 import subprocess
 import time
@@ -38,13 +41,16 @@ ORDINARY = {"id", "serviceIP", "serviceHash", "feedOwner", "allowedOrigins"}  # 
 PLAYBACK = "playback-"  # Every record of a reserved or bound playback in the locked state folder starts with this.
 RESERVATION = PLAYBACK + "pair.json"  # Public values, but no site is admitted by them.
 BOUND = PLAYBACK + "bound.json"  # The same values and the feed owner. Saved before the row that admits the site.
+AUTHOR, AUTHOR_UID, SERVICE_UID = "pirate-live-author", 986, 1000  # `authorUid` of the release, and the site's account.
+# The proxy answers this piece itself, and only to the playback right (`testPiece` in bee-proxy.mjs).
+PIECE = dict.fromkeys(("probeReference", "probeSha256"), hashlib.sha256(b"pirate private playback test piece\n").hexdigest())
 LONG = "The first synchronization can take 20 minutes."
 
 # needrestart restarts every service that uses a library which an update replaced.
 RULES_FILE, RULES = "51-pirate-writer.conf", """\
 # Written by the installer of the Swarm writer on this server.
 # A restart would cut off a live that is running, so an update leaves the writer alone.
-$nrconf{override_rc}->{qr(^pirate-writer-.+\\.service$)} = 0;
+$nrconf{override_rc}->{qr(^pirate-(?:writer-.+|live(?:-author)?@.+)\\.service$)} = 0;
 """
 
 SLICE_UNIT = f"""[Unit]
@@ -93,15 +99,17 @@ def mount_unit_name(path):
     return re.sub(r"[^a-zA-Z0-9_./]", lambda m: f"\\x{ord(m[0]):02x}", str(path).strip("/")).replace("/", "-") + ".mount"
 
 
-def network_rules(uid):
+def network_rules(uid, proxy):
     """Traffic of Bee's account over any real interface. Answers are known by the
-    connection that they belong to. Too much is dropped, so TCP slows down."""
+    connection that they belong to. Too much is dropped, so TCP slows down.
+    Bee itself asks nobody for a right, so no other account may reach its port."""
     over = f"limit rate over {RATE} mbytes/second burst {RATE} mbytes drop"
     return f"""table inet pirate_writer
 delete table inet pirate_writer
 table inet pirate_writer {{
 	chain out {{
 		type filter hook output priority 10; policy accept;
+		oifname "lo" tcp dport 1633 meta skuid != {{ 0, {proxy} }} reject with tcp reset
 		oifname "lo" accept
 		meta skuid {uid} ct mark set ct mark or {MARK:#x}
 		meta skuid {uid} {over}
@@ -116,8 +124,20 @@ table inet pirate_writer {{
 
 class OneServerHost:
     """The effects on the machine that only this mode needs."""
-    author, service = 986, 1000  # The accounts that read the two rights: authorUid of the release, and the site's.
-    playback_binding = False  # No program delivers the two rights yet, and setup has no step that binds them.
+    author, service = (AUTHOR_UID, AUTHOR_UID), (SERVICE_UID, SERVICE_UID)  # The accounts that read the two rights.
+
+    def author_account(self):
+        """The release names this account by its number. Made before any other, because Linux
+        gives out the numbers of system accounts from 999 downward."""
+        found = [row for row in pwd.getpwall() if row.pw_name == AUTHOR or row.pw_uid == AUTHOR_UID]
+        groups = [row.gr_name for row in grp.getgrall() if row.gr_name == AUTHOR or row.gr_gid == AUTHOR_UID]
+        if not found and not groups:
+            self.run(["/usr/sbin/useradd", "--system", "--uid", str(AUTHOR_UID), "--user-group", "--home-dir", "/var/empty",
+                      "--no-create-home", "--shell", "/usr/sbin/nologin", AUTHOR], "account_failed")
+            found, groups = [pwd.getpwnam(AUTHOR)], [grp.getgrgid(AUTHOR_UID).gr_name]
+        require(groups == [AUTHOR] and [(row.pw_name, row.pw_uid, row.pw_gid, row.pw_shell) for row in found]
+                == [(AUTHOR, AUTHOR_UID, AUTHOR_UID, "/usr/sbin/nologin")], "author_account_taken", account=AUTHOR, number=AUTHOR_UID,
+                next=f"Another account or group on this server has the number {AUTHOR_UID}. Install on a new server, with the writer first.")
 
     def room(self, path):
         info = os.statvfs(path)
@@ -232,7 +252,7 @@ Where={self.h.data}
 Type=ext4
 Options=loop,nodev,nosuid,noexec,noatime,nofail
 """)
-        self.put_file(self.h.etc, "network.nft", network_rules(self.bee[0]))
+        self.put_file(self.h.etc, "network.nft", network_rules(self.bee[0], self.proxy[0]))
         if not self.h.mounted():
             self.h.systemctl("daemon-reload")
             self.h.systemctl("start", mount)
@@ -268,6 +288,8 @@ Options=loop,nodev,nosuid,noexec,noatime,nofail
     def remember(self, public):
         """What a later run, the watch and the site's setup read. Only the endpoint is private."""
         kept = {key: value for key, value in self.c.items() if key != "sites"}
+        if kept.pop("namesInside", False):  # Made up again at every run.
+            del kept["writerHost"], kept["gatewayHost"]
         self.put_file(self.h.etc, CHOICES, compact(kept), 0o600)
         for name in OWN_FILES:
             self.put_file(self.h.library, name, (Path(__file__).parent / name).read_text())
@@ -347,7 +369,7 @@ ExecStart=/usr/bin/python3 -I -B {self.h.library / 'install-writer.py'} --watch
             return self.steps()
 
     def reserve_playback(self, hostname, ipv4, state):
-        """Keep the public pair of two rights that were already delivered, once."""
+        """Keep the public pair of the two rights, once. Rights that are missing are made first."""
         require(hostname == self.c.get("site"), "playback_site_changed")
         with self.locked():
             try:
@@ -368,7 +390,6 @@ ExecStart=/usr/bin/python3 -I -B {self.h.library / 'install-writer.py'} --watch
         continues after a stop between any two. Once the start record exists it only puts a lost or unreadable
         list back and looks, because a restart would cut off a Live.
         """
-        require(self.h.playback_binding, "playback_binding_disabled")
         require(hostname == self.c.get("site"), "playback_site_changed")
         with self.locked():
             require(RESERVATION in os.listdir(self.state), "playback_not_reserved")
@@ -402,7 +423,7 @@ ExecStart=/usr/bin/python3 -I -B {self.h.library / 'install-writer.py'} --watch
 class PlaybackAdmission:
     """Compare public evidence only. Neither observation exists on a stock writer."""
     def pending(self):
-        # Needs exclusive local custody, an independent piece and no admitted site or startup history.
+        # Needs exclusive local custody and no admitted site or startup history.
         return None
 
     def current(self):
@@ -451,9 +472,9 @@ class PlaybackAdmission:
     def bind(self, hostname, ipv4, reserved, service, owner):
         self._checked(hostname, ipv4, reserved)
         observed = self.current()
-        if type(observed) is not tuple or len(observed) != 6 or not self._owner(owner):
+        if type(observed) is not tuple or len(observed) != 5 or not self._owner(owner):
             raise ValueError
-        bound, sites, public, piece, files, stamp = observed
+        bound, sites, public, files, stamp = observed
         current = self._read(bound)
         if (type(current) is not dict or current.pop("feedOwner", None) != owner
                 or current != reserved or current["serviceHash"] != service):
@@ -465,22 +486,46 @@ class PlaybackAdmission:
             raise ValueError
         writer = dict(serviceIP=ipv4, serviceHash=service, playbackHash=current["playbackHash"], feedOwner=owner)
         row = self.row(current, owner)
-        probe = {k: current[k] for k in ("probeReference", "probeSha256")}
+        probe = {k: current[k] for k in PIECE}
         if (self._read(sites) != [row] or type(proxy) is not dict or proxy.get("sites") != [row]
-                or self._read(piece) != probe or any(proxy.get(k) != current[k] for k in ("writerHost", "gatewayHost"))):
+                or probe != PIECE or any(proxy.get(k) != current[k] for k in ("writerHost", "gatewayHost"))):
             raise ValueError
         return {k: current[k] for k in ("writerHost", "gatewayHost", "paidOwner")} | {"privateWriter": {**writer, **probe}}
 
 
 class PlaybackReservation(PlaybackAdmission):
     """Both observations, from what is on this server. The caller holds the installer's lock.
-    No right is made, replaced or shown here. Only its digest leaves `right`."""
+    A right is made only while nothing is reserved, never replaced, and only its digest leaves `right`."""
     def __init__(self, writer, ipv4, state):
         self.w, self.ipv4, self.at = writer, ipv4, Path(state)
 
     def pending(self):
         self.unused()
+        if RESERVATION not in os.listdir(self.w.state):
+            self.deliver()
         return self.pair()
+
+    def places(self):
+        """Where the release reads both rights (authorPaths() and private-live-installed.ts), who reads
+        each, and who owns its folders. Last the folders that are made for it, with their mode."""
+        h, root, store, own = self.w.h, self.w.root, self.w.h.data.parent / "pirate-live-author", self.at / "private-playback"
+        author = store / self.w.c["site"].replace(".", "-")
+        return (author / "token", h.author, root, (store, author), 0o755), (own / "token", h.service, h.service, (own,), 0o700)
+
+    def deliver(self):
+        """Make the rights that are missing. Each gets its name only when it is complete."""
+        ipaddress.IPv4Address(self.ipv4)
+        require(self.at.is_dir() and os.lstat(self.at).st_uid == self.w.h.service[0], "playback_right_unsafe")
+        for path, reader, keeper, folders, mode in self.places():
+            if os.path.lexists(path):
+                continue  # `right` judges it, with its folders as they are.
+            for folder in folders:
+                os.close(self.w.directory(folder, keeper, mode))
+            at = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                self.w.replace(at, path.name, [secrets.token_hex(32).encode()], 0o600, reader)
+            finally:
+                os.close(at)
 
     def unused(self):
         h = self.w.h
@@ -493,16 +538,14 @@ class PlaybackReservation(PlaybackAdmission):
         problem = proxy_problem(h)
         require(problem is None, problem)
         return (self.kept(h.state, BOUND, 0o600), self.kept(h.etc, SITES, 0o644), self.kept(h.etc, "public.json", 0o644),
-                self.kept(h.etc, "playback-probe.json", 0o644), tuple(map(w.digest, proxy_files(h))),
+                tuple(map(w.digest, proxy_files(h))),
                 self._read(self.kept(h.state, f"started-{PROXY}.json", 0o600)))
 
     def pair(self):
         """The public pair as the delivered rights and the writer's own records give it now."""
         w, h = self.w, self.w.h
         ipaddress.IPv4Address(self.ipv4)
-        # The places that the release reads: authorPaths() and private-live-installed.ts.
-        service = self.right(h.data.parent / "pirate-live-author" / w.c["site"].replace(".", "-") / "token", h.author, w.root[0])
-        playback = self.right(self.at / "private-playback/token", h.service, h.service)
+        service, playback = (self.right(path, reader[0], keeper[0]) for path, reader, keeper, *_ in self.places())
         require(service != playback, "playback_rights_equal")
         names = {key: w.c[key] for key in ("writerHost", "gatewayHost")}
         owner = self.record(h.state, "node.json", 0o600, {"address"}, "playback_writer_record_invalid")["address"]
@@ -510,9 +553,8 @@ class PlaybackReservation(PlaybackAdmission):
         require(shown["site"] == w.c["site"] and shown["public"] == {
             "swarmNodeUrl": "https://" + names["writerHost"], "swarmGatewayUrl": "https://" + names["gatewayHost"],
             "paidOwner": owner}, "playback_writer_record_invalid")
-        piece = self.record(h.etc, "playback-probe.json", 0o644, {"probeReference", "probeSha256"}, "playback_piece_invalid")
         return compact({"site": w.c["site"], "serviceIP": self.ipv4, "serviceHash": service, "playbackHash": playback,
-                        **names, "paidOwner": owner, **piece}).encode()
+                        **names, "paidOwner": owner, **PIECE}).encode()
 
     def kept(self, folder, name, mode):
         at = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -590,6 +632,14 @@ def proxy_problem(host):
     return None if ok else "proxy_outdated"
 
 
+def names_inside(host):
+    """Whether the choices left both names out, so that they exist only inside this server."""
+    try:
+        return "writerHost" not in json.loads((host.etc / CHOICES).read_bytes())
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def status(host):
     """Whether the site can sell a Live now, and a sentence for the operator."""
     try:
@@ -597,6 +647,8 @@ def status(host):
     except (OSError, ValueError):
         return {"status": "not_installed", "say": "No Swarm writer is installed on this server. Install it first."}
     row = {"site": kept["site"], "public": kept["public"]}
+    if names_inside(host):
+        row["names"] = "inside"  # Nobody registers or looks up the two names in `public`.
     if not host.mounted():
         return {**row, "status": "disk_missing", "say": "The writer's own disk is not mounted. The site runs, but Live does not."}
     free = host.room(host.data)

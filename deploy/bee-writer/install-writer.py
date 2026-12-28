@@ -30,7 +30,7 @@ PROGRAMS = {
     "bee": "a2a5ab6245100e08fdfaa56d2f75a38b07cb286e5ff3d7fd5143775c48e3bedd",  # 2.8.5, linux-amd64
     "caddy": "a563843e11cbce39c557bd429ebb787d56f49d51d9bbb3292cd9b36b37a60cdf",  # 2.11.9
     "node": "f3432a45b03b2da0d270095fdd8813dc34cbea73f5fc8b18c7a384b7cf9b333a",  # 24.18.1
-    "bee-proxy.mjs": "97518ef02497b661e9ecc091bc2d5b10cdb8d0033cad10b6902bd851974a7c21",
+    "bee-proxy.mjs": "7dbdbaa0716ccbde8c4d2bf9f494f1a33ae1d4819aceb19cca86a32ee260a09c",
     "viewer-pieces.mjs": "1ae604e9c962d7a78094fac5b9b54400a3b5fb71db242af02bd2cfbfda8011c7",
 }
 BEE, TLS, PROXY = "pirate-writer-bee", "pirate-writer-tls", "pirate-writer-proxy"
@@ -140,6 +140,8 @@ class Setup(OneServer, BindingFile):
     def steps(self):
         self.mode()
         beside = "site" in self.c
+        if beside:
+            self.h.author_account()  # Its number is fixed, so it comes before the two others.
         self.bee, self.proxy = self.h.account(BEE), self.h.account(PROXY)
         self.binding_file()  # First, so a lost file stops everything else too.
         self.etc = self.directory(self.h.etc, self.root, 0o755)
@@ -361,7 +363,11 @@ def load_choices(path):
     require(len(data) <= 16384, "choices_invalid")
     c = strict_json(data, "choices_invalid")
     needed, optional = {"writerHost", "gatewayHost", "gnosisRpcUrl"}, {"sites", "deniedBatches", "retainedBatches", "site", "lineMbit"}
-    require(type(c) is dict and needed <= set(c) <= needed | optional, "choices_invalid")
+    require(type(c) is dict, "choices_invalid")
+    inside = type(c.get("site")) is str and not {"writerHost", "gatewayHost"} & set(c)
+    if inside:  # A site that plays its own Lives needs no public name for its writer.
+        c.update(writerHost="writer." + c["site"], gatewayHost="gateway." + c["site"])
+    require(needed <= set(c) <= needed | optional, "choices_invalid")
     for name in ("writerHost", "gatewayHost"):
         require(type(c[name]) is str and len(c[name]) <= 253 and DNS.fullmatch(c[name]), "choices_invalid", field=name)
     require(c["writerHost"] != c["gatewayHost"], "choices_invalid", field="gatewayHost")
@@ -376,7 +382,7 @@ def load_choices(path):
             "choices_invalid", field="lineMbit")
     for name in (optional - {"site", "lineMbit"}) & set(c):
         require(type(c[name]) is list, "choices_invalid", field=name)
-    return c
+    return {**c, "namesInside": True} if inside else c
 
 
 if __name__ == "__main__":

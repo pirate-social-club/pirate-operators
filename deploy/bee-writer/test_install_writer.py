@@ -38,7 +38,9 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 assert [name for _, name in socket.if_nameindex()] == ["lo"], "run inside bwrap --unshare-net"
 HERE = Path(__file__).resolve().parent
@@ -213,13 +215,17 @@ class StandIn(iw.Host):
     """Single-user namespace: every account is its root. Services are flags, except a real proxy."""
     def __init__(self, root, real=False):
         super().__init__(root)
-        self.real, self.active, self.calls, self.process, self.inits = real, set(), [], None, 0
+        self.real, self.active, self.calls, self.process, self.inits, self.accounts = real, set(), [], None, 0, []
 
     def check(self):
         pass
 
     def account(self, name):
+        self.accounts.append(name)
         return 0, 0
+
+    def author_account(self):
+        self.accounts.append(osv.AUTHOR)
 
     def initialize_node(self, argv, password):
         self.inits += 1
@@ -956,6 +962,63 @@ class BesideSite(Case):
         path.write_text(json.dumps({**CHOICES, "lineMbit": 500}))  # A server of its own has no site to protect.
         self.stops("choices_invalid", lambda: iw.load_choices(path))
 
+    def test_names_left_out_exist_only_inside_the_server(self):
+        host, path = Beside(fresh()), Path("/tmp/work/choices.json")
+        base = {"gnosisRpcUrl": CHOICES["gnosisRpcUrl"], "site": self.SITE, "lineMbit": 500}
+        path.write_text(json.dumps(base))
+        for _ in range(2):  # The second run reads the choices that the first one kept.
+            with self.assertRaises(wb.Stop) as caught:
+                iw.Setup(host, iw.load_choices(path), self.small).main()
+            self.assertEqual(caught.exception.report["public"]["swarmNodeUrl"], "https://writer." + self.SITE)
+            self.assertEqual(json.loads((host.etc / osv.CHOICES).read_bytes()), base)
+            path = host.etc / osv.CHOICES
+        self.assertEqual(osv.status(host)["names"], "inside")
+        self.joined(host)
+        settings = json.loads((host.etc / "public.json").read_bytes())
+        self.assertEqual((settings["writerHost"], settings["gatewayHost"]), ("writer." + self.SITE, "gateway." + self.SITE))
+        named = Beside(fresh())
+        self.waits(named)
+        self.assertNotIn("names", osv.status(named))
+        path = Path("/tmp/work/choices.json")
+        for change in ({"writerHost": "writer.example.test"}, {"gatewayHost": "gateway.example.test"}, {"namesInside": True}):
+            with self.subTest(change):
+                path.write_text(json.dumps({**base, **change}))
+                self.stops("choices_invalid", lambda: iw.load_choices(path))
+        path.write_text(json.dumps({"gnosisRpcUrl": CHOICES["gnosisRpcUrl"]}))  # A server of its own has to be found.
+        self.stops("choices_invalid", lambda: iw.load_choices(path))
+
+    def test_the_author_account_comes_first_and_never_shares_its_number(self):
+        host = Beside(fresh())
+        self.waits(host)
+        self.assertEqual(host.accounts[:3], [osv.AUTHOR, iw.BEE, iw.PROXY])
+        alone = StandIn(fresh())
+        with contextlib.suppress(wb.Stop):
+            iw.Setup(alone, dict(CHOICES), self.small).main()
+        self.assertNotIn(osv.AUTHOR, alone.accounts)
+
+        users, groups, made = [], [], []
+        row = lambda name, uid=986, gid=986, shell="/usr/sbin/nologin": SimpleNamespace(pw_name=name, pw_uid=uid, pw_gid=gid, pw_shell=shell)
+        group = lambda name, gid=986: SimpleNamespace(gr_name=name, gr_gid=gid)
+        class Accounts(iw.Host):
+            def run(self, argv, code, **options):
+                made.append(argv)
+                users.append(row(argv[-1]))
+                groups.append(group(argv[-1]))
+        find = lambda rows, key, value: next(r for r in rows if getattr(r, key) == value)
+        with mock.patch.object(osv, "pwd", SimpleNamespace(getpwall=lambda: users, getpwnam=lambda n: find(users, "pw_name", n))), \
+                mock.patch.object(osv, "grp", SimpleNamespace(getgrall=lambda: groups, getgrgid=lambda n: find(groups, "gr_gid", n))):
+            for _ in range(2):
+                Accounts("/tmp/work").author_account()
+            self.assertEqual(len(made), 1)
+            self.assertEqual(made[0][made[0].index("--uid") + 1], "986")
+            good = group(osv.AUTHOR)
+            for users[:], groups[:] in (([row("docker")], [good]), ([], [group("docker")]), ([row(osv.AUTHOR, uid=985)], [good]),
+                                        ([row(osv.AUTHOR, gid=100)], [good]), ([row(osv.AUTHOR, shell="/bin/bash")], [good]),
+                                        ([row(osv.AUTHOR), row("other")], [good]), ([row(osv.AUTHOR)], [good, group("other")])):
+                with self.subTest([*users, *groups]):
+                    self.stops("author_account_taken", Accounts("/tmp/work").author_account)
+            self.assertEqual(len(made), 1)
+
     def test_a_server_that_is_too_small_is_refused_before_a_key_exists(self):
         for change, code in (({"memory": 4 * osv.GIB}, "server_too_small"), ({"free": 26 * osv.GIB - 1}, "disk_space_insufficient")):
             host = Beside(fresh(), **change)
@@ -1188,6 +1251,8 @@ class BesideSite(Case):
             subprocess.run(["/usr/sbin/nft", "-f", host.etc / "network.nft"], check=True)
         shown = subprocess.run(["/usr/sbin/nft", "list", "ruleset"], check=True, capture_output=True, text=True).stdout
         self.assertEqual(shown.count("limit rate over 5 mbytes/second"), 2)
+        self.assertRegex(shown, r'oifname "lo" tcp dport 1633 meta skuid != [^\n]*reject with tcp reset\n\s*oifname "lo" accept')
+        self.assertIn("meta skuid != { 0, 995 } reject", osv.network_rules(996, 995))
         self.left_alone_by_updates(host)
 
 

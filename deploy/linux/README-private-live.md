@@ -20,7 +20,7 @@ cannot serve this loopback connection.
 2. Keep the existing writer and all paid records. The original peer
    configuration, running release and incoming release must agree on
    all five writer file digests. The reviewed `bee-proxy.mjs` SHA-256 is
-   `97518ef02497b661e9ecc091bc2d5b10cdb8d0033cad10b6902bd851974a7c21`.
+   `7dbdbaa0716ccbde8c4d2bf9f494f1a33ae1d4819aceb19cca86a32ee260a09c`.
    A writer change needs a separate plan
    that works on both upgrade and return. Do not replace the writer to
    satisfy an incompatible shipment.
