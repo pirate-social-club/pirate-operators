@@ -730,6 +730,12 @@ async function publishInTurn(
   }
   const { ended } = await current(service, record);
   if (!journal?.operation && !journal?.transactionHash) {
+    // The record can have been replaced since the start, so its file is checked again.
+    requireMedia(
+      record.renditionKey && record.rendition,
+      "media_publication_unavailable",
+      503,
+    );
     const object = await bucket.get(record.renditionKey);
     requireMedia(
       object && object.size === record.rendition.bytes,

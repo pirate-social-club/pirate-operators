@@ -83,6 +83,14 @@ function makeNativeOriginal(
   };
 }
 
+function signedHostAdmission(
+  { admission }: Pick<ActiveHost, "admission">,
+): SignedRecord<Web2HostAdmission> {
+  const { schema } = admission.body;
+  assert(schema === "pirate.linux-web2-host-admission/1");
+  return { ...admission, body: { ...admission.body, schema } };
+}
+
 interface Gen1RestoreArtifacts {
   originalNative: Web2NativeOriginal;
   originalDigest: string;
@@ -343,7 +351,7 @@ async function writeGen1RestoreArtifacts(
     backupManifestPath,
     backupManifestSha256,
     preservedSuccessorDir: preservedDir,
-    preservedSuccessorManifestSha256,
+    preservedSuccessorManifestSha256: preservedManifestSha256,
     preUpgradeObjectsVerified: 0,
     postUpgradeAddedObjects: addedObjects,
     postUpgradeObjectsRetainedOnDisk: true,
@@ -373,7 +381,7 @@ async function writeGen1RestoreArtifacts(
       installationId: p.installationId, durableScope: p.graph.durableScope,
       originalDigest, restoreId, restoredGeneration: 1, targetGeneration,
       upgradeDigest, backupManifestPath, backupManifestSha256,
-      preservedSuccessorDir: preservedDir, preservedSuccessorManifestSha256,
+      preservedSuccessorDir: preservedDir, preservedSuccessorManifestSha256: preservedManifestSha256,
       restoredLaunchDigest, receiptSha256: hash(raw),
       ...(options?.unopened ? { successorNeverOpened: true } : {}),
     });
@@ -636,7 +644,7 @@ test("installed generation 1 renewal succeeds after verified backup restore on e
   assert.deepEqual(await inspect(), expectedSettled);
 
   // 3. Refreshed live currentAdmissionFile after restore while backup preserves earlier valid admission.
-  const earlierAdmission = host.admission;
+  const earlierAdmission = signedHostAdmission(host);
   const refreshedAdmission = host.f.host.sign({
     ...earlierAdmission.body,
     issuedAt: host.clock.now * 1000,
@@ -994,11 +1002,12 @@ test("explicit refusals for in-progress, stale, malformed, conflicting, replay, 
   await assert.rejects(inspect(), unsettled);
 
   // Recomputed manifest/receipt hashes with forged or stale hostAdmission fail closed.
+  const admissionBody = signedHostAdmission(host).body;
   const forgedAdmissionCases: SignedRecord<Web2HostAdmission>[] = [
-    signRecord(host.admission.body, foreignTrust, foreignKeyDer),
-    host.f.host.sign({ ...host.admission.body, generation: 2 }),
-    host.f.host.sign({ ...host.admission.body, revokedPlanIds: [host.identity.planId] }),
-    host.f.host.sign({ ...host.admission.body, targetDigest: "9".repeat(64) }),
+    signRecord(admissionBody, foreignTrust, foreignKeyDer),
+    host.f.host.sign({ ...admissionBody, generation: 2 }),
+    host.f.host.sign({ ...admissionBody, revokedPlanIds: [host.identity.planId] }),
+    host.f.host.sign({ ...admissionBody, targetDigest: "9".repeat(64) }),
   ];
   for (const forgedAdmission of forgedAdmissionCases) {
     await writeGen1RestoreArtifacts(host, {

@@ -1537,8 +1537,9 @@ test("wired launcher + linuxDiscussion isolate recovers from Phase 6 restore hol
     const probe = async (env: LinuxCommunityEnv, rel: Awaited<ReturnType<typeof web2ApplicationRelease>>) => {
       const dispatch = discussion.bind(env, rel);
       let sawVerifier = false;
-      await dispatch(Date.now(), async (verify) => {
+      await dispatch(Date.now, async (verify) => {
         sawVerifier = verify !== undefined;
+        return new Response(null, { status: 204 });
       });
       return sawVerifier;
     };

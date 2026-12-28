@@ -503,8 +503,8 @@ async function verifyPriorLaunchRecord(
   const signedRelease = requirePlainObject(priorLaunch.release, code, status) as unknown as SignedRecord<unknown>;
   const signedAppRelease = requirePlainObject(priorLaunch.applicationRelease, code, status) as unknown as SignedRecord<unknown>;
   try {
-    await verifyNativeRecord(signedRelease, trust, status);
-    await verifyNativeRecord(signedAppRelease, trust, status);
+    await verifyNativeRecord(signedRelease, trust, 503);
+    await verifyNativeRecord(signedAppRelease, trust, 503);
   } catch {
     throw new CommunityError(code, status);
   }
