@@ -939,11 +939,11 @@ export function SongExcerptComposer(props: {
               src={ready().audioUrl}
             />
             <div class="grid min-w-0 grid-cols-1 gap-1">
-              <div class="flex min-w-0 items-center gap-3 rounded-[var(--radius-2xl)] border border-input p-2">
+              <div class="flex min-w-0 items-center gap-3 rounded-[var(--radius-2xl)] border border-border-soft p-2">
                 <Show
                   when={choosable()}
                   fallback={
-                    <span class="grid size-12 shrink-0 place-items-center rounded-[var(--radius-md)] bg-muted">
+                    <span class="grid size-12 shrink-0 place-items-center rounded-[var(--radius-md)] bg-secondary">
                       <IconMusicNote aria-hidden="true" class="size-5" />
                     </span>
                   }
@@ -951,7 +951,7 @@ export function SongExcerptComposer(props: {
                   <IconButton
                     active={playing()}
                     aria-label={playing() ? "Pause the song" : "Play from here"}
-                    class="size-12 shrink-0 rounded-[var(--radius-md)] border-0 bg-muted text-foreground"
+                    class="size-12 shrink-0 rounded-[var(--radius-md)] border-0 bg-secondary text-foreground"
                     onClick={togglePlayback}
                   >
                     {playing() ? (

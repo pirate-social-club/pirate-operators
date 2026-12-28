@@ -407,7 +407,7 @@ export function SongPicker(props: {
                       type="button"
                     >
                       <span
-                        class={`relative grid size-12 shrink-0 place-items-center overflow-hidden rounded-[var(--radius-md)] text-foreground ${picked() ? "bg-secondary" : "bg-muted"}`}
+                        class="relative grid size-12 shrink-0 place-items-center overflow-hidden rounded-[var(--radius-md)] bg-secondary text-foreground"
                       >
                         <Show when={song.artworkSrc}>
                           {(src) => (

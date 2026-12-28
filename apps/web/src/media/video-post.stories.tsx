@@ -421,7 +421,7 @@ export const ReviewComputer: Story = {
     );
     await button(canvasElement, "Post");
     // The song is the way back to the songs, and shows no button of its own.
-    const song = await button(canvasElement, "Song: Midnight Waves. Change song");
+    const song = await button(canvasElement, "Midnight Waves tide.pirate Change song");
     await expect(within(canvasElement).queryByRole("button", { name: "Change song" })).toBeNull();
     await expect(within(song).getByText("tide.pirate")).toBeVisible();
   },

@@ -312,10 +312,10 @@ function VideoSong(props: {
   changeButton?: boolean;
   disabled?: boolean;
 }) {
-  const row = "flex min-h-16 w-full items-center gap-3 rounded-[var(--radius-2xl)] border border-input p-2 text-start";
+  const row = "flex min-h-16 w-full items-center gap-3 rounded-[var(--radius-2xl)] border border-border-soft p-2 text-start";
   const song = () => (
     <>
-      <span class="grid size-12 shrink-0 place-items-center rounded-[var(--radius-md)] bg-muted text-muted-foreground">
+      <span class="grid size-12 shrink-0 place-items-center rounded-[var(--radius-md)] bg-secondary text-muted-foreground">
         <IconMusicNote aria-hidden="true" class="size-5" />
       </span>
       <SongNames title={props.label!} artist={props.artist} />
@@ -339,7 +339,6 @@ function VideoSong(props: {
           }
         >
           <button
-            aria-label={`Song: ${props.label}. Change song`}
             class={cn(row, "cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default")}
             data-video-song
             disabled={props.disabled}
@@ -347,6 +346,7 @@ function VideoSong(props: {
             type="button"
           >
             {song()}
+            <span class="sr-only">Change song</span>
           </button>
         </Show>
       </section>
@@ -552,10 +552,11 @@ export function OriginalVideoReviewSurface(
   );
 }
 
-/** On a phone the video fills the screen, with the controls over it. */
+/** On a phone the video fills the screen, with the controls over it. The song
+ * step, one layer up, covers it. */
 function ReviewScreen(props: OriginalVideoReviewSurfaceProps) {
   return (
-    <section class="relative h-dvh overflow-hidden bg-black text-white [--review-footer:calc(4.75rem+max(1rem,env(safe-area-inset-bottom)))]">
+    <section class="fixed inset-0 z-40 overflow-hidden bg-black text-white [--review-footer:calc(4.75rem+max(1rem,env(safe-area-inset-bottom)))]">
       <header class="absolute inset-x-0 top-0 z-10 flex items-center gap-3 px-4 pt-[max(0.75rem,env(safe-area-inset-top))]">
         <IconButton
           aria-label="Back to capture"
