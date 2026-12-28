@@ -22,7 +22,7 @@ import {
   httpsOrigin,
   readJson,
 } from "../packages/telegram/security.ts";
-import { namedHost } from "../packages/community/named-host.ts";
+import { ethPage } from "../packages/community/named-host.ts";
 import type { SongSite } from "./telegram-bot-view.ts";
 import type { TelegramVoiceFiles } from "./telegram-speech.ts";
 import { MAX_STUDY_AUDIO_BYTES } from "../packages/study/contracts.ts";
@@ -268,17 +268,7 @@ export function telegramApi(
       throw new TelegramDeliveryError("telegram_song_site_unavailable", "known_failed");
     }
     try {
-      if (
-        grant?.generation !== 2 ||
-        grant.origin !== mediaOrigin ||
-        grant.communityId !== boundScope.communityId
-      ) return;
-      const pages = grant.origins.filter((page) => {
-        const url = new URL(httpsOrigin(page));
-        return !url.port && /^.+\.eth\..+$/.test(url.hostname);
-      });
-      if (pages.length === 1 && namedHost(new URL(pages[0]).hostname))
-        return pages[0];
+      return ethPage(grant, { origin: mediaOrigin, communityId: boundScope.communityId });
     } catch {
       // A malformed grant authorizes no gateway.
     }

@@ -1,4 +1,5 @@
 import { digest } from "../packages/protocol/index.ts";
+import { ethPage } from "../packages/community/named-host.ts";
 import {
   TELEGRAM_HISTORY_MS,
   actorKey,
@@ -333,15 +334,9 @@ export class TelegramBotViews {
     const path = "/#song-" + song.postId;
     // The bot outlives changes to the page grant. Never retain a selection.
     try {
-      const grant = await this.songSite?.();
-      if (grant?.generation === 2 && grant.origin === this.origin &&
-          grant.communityId === actor.communityId && song.communityId === actor.communityId) {
-        const pages = grant.origins.filter(page => {
-          const url = new URL(page);
-          return page === httpsOrigin(page) && !url.port && /^.+\.eth\..+$/.test(url.hostname);
-        });
-        if (pages.length === 1) return pages[0] + path;
-      }
+      const page = song.communityId === actor.communityId &&
+        ethPage(await this.songSite?.(), { origin: this.origin, communityId: actor.communityId });
+      if (page) return page + path;
     } catch { /* No fresh grant. Keep the original destination. */ }
     return this.origin + path;
   }

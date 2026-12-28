@@ -1,5 +1,5 @@
 import { createMemberPicture } from "./member-picture.ts";
-import { communityOrigin, configureNamedMember, expectedCommunityId, forgetNamedSession, keepNamedSession, memberFetch, memberGeneration, openingFailure, permanentRefusal, publicService, resumeNamedSession } from "./member-service.ts";
+import { communityOrigin, configureNamedMember, expectedCommunityId, forgetNamedSession, keepNamedSession, keepShareOrigin, loadShareOrigin, memberFetch, memberGeneration, openingFailure, permanentRefusal, publicService, resumeNamedSession } from "./member-service.ts";
 import "../abort-signal-any.ts";
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
 import { createUnreadNotifications } from "./notifications-seen.ts";
@@ -285,6 +285,7 @@ export function App(props: CommunityIntegrations & { songVerification?: SongVeri
   const slug = /^\/posts\/([a-z0-9][a-z0-9-]{1,80})\/?$/.exec(location.pathname)?.[1];
   if (slug) {
     if (publicService && !memberGeneration) return <UnavailablePage title={liveUnavailable} />;
+    void loadShareOrigin().catch(() => undefined);
     // A shared watch link stays public. Only a tap mounts the session and
     // sign-in flow, alongside the player so it never has to start again.
     const [requested, request] = createSignal(false);
@@ -1699,7 +1700,7 @@ function CommunityPage(props: {
         if (memberGeneration && firstRead && opening()) refusedPracticeGen = gen;
         onRefusal?.(status);
       },
-    });
+    }).then(keepShareOrigin);
   }
   async function refreshCapabilities(gen: number) {
     capabilitiesRead?.abort();

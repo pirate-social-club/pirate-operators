@@ -163,6 +163,8 @@ export interface CommunityCapabilities {
   upload: boolean;
   publication: boolean;
   policyVersion: string;
+  /** The site's one approved .eth page. Shared links open it in any browser. */
+  shareOrigin?: string;
   /** Posting and prizes are off only until the chain confirms again. */
   waiting?: true;
 }

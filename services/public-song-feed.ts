@@ -35,6 +35,8 @@ interface KeptConfiguration {
   readonly config: CommunityConfig;
   /** The Directory block it was read at. */
   readonly block?: VideoHead;
+  /** As in PublicReadPorts. Not in a saved state. */
+  readonly shareOrigin?: string;
   /** From a saved state the chain says is unchanged, not from a check here. */
   readonly opened?: true;
 }
@@ -42,7 +44,7 @@ interface ConfigurationInput {
   store: PublicResultStore;
   communityId: string;
   configuration: () => Promise<CommunityConfig>;
-  reads?: Pick<PublicReadPorts, "configurationBlock" | "configurationProvisional">;
+  reads?: Pick<PublicReadPorts, "configurationBlock" | "configurationProvisional" | "shareOrigin">;
   /** Builds a fresh unmemoized configuration+reads snapshot for each proof
    * attempt so retries never re-stamp a memoized Directory history. */
   attempt?: () => {
@@ -65,7 +67,8 @@ async function openingConfiguration(input: ConfigurationInput, check: PublicChec
     const config = await input.configuration(),
       provisional = (await input.reads?.configurationProvisional?.()) === true,
       block = await input.reads?.configurationBlock?.(),
-      kept: KeptConfiguration = { config, block };
+      shareOrigin = await input.reads?.shareOrigin?.().catch(() => undefined),
+      kept: KeptConfiguration = { config, block, ...(shareOrigin && { shareOrigin }) };
     if (provisional) {
       check.incomplete();
       return { ...kept, authorityGeneration: beforeGen, accepted: false };
@@ -90,17 +93,17 @@ async function openingConfiguration(input: ConfigurationInput, check: PublicChec
 
 /** The configuration for a public answer that shows nothing else from the
  * chain. Every check of the songs renews it on the way. */
-export async function publicConfiguration(input: ConfigurationInput): Promise<CommunityConfig> {
+export async function publicOpening(input: ConfigurationInput): Promise<Pick<KeptConfiguration, "config" | "shareOrigin">> {
   const key = configurationKey(input.communityId),
     prove = (check: PublicCheck) => openingConfiguration(input, check);
-  const { config } = await (input.renew
+  return await (input.renew
     ? input.store.renew(key, prove)
     : input.store.read(key, prove, input.background)
   ).catch((error: unknown) => {
     throw reported(error);
   });
-  return config;
 }
+export const publicConfiguration = async (input: ConfigurationInput) => (await publicOpening(input)).config;
 
 interface SongFeed {
   readonly config: CommunityConfig;

@@ -407,3 +407,39 @@ test("the opening answer needs no chain read and never grants posting", { timeou
   assert.notEqual((await ask("/api/capabilities/opening")).status, 200);
   f.chain.unavailable(false);
 });
+
+// Guarded here: a share address that outlives its grant, that fails the answer it
+// comes with, or that costs a page's opening its own read.
+test("both capabilities answers name the approved .eth page while the grant lasts", { timeout: 180000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2 });
+  t.after(f.close);
+  let now = Date.now(), refreshes: Promise<unknown>[] = [], reads = 0;
+  const { env } = f.application, page = "https://community.eth.gateway.invalid";
+  env.PUBLIC_RESULTS = createPublicResults(() => now);
+  env.LIVE_WAIT_UNTIL = (work) => { refreshes.push(work); };
+  let granted: () => string | undefined = () => page;
+  const ask = async (path: string) => {
+    const response = await communityFetch(new Request(f.application.deployment.origin + path), env, {
+      configuration: async () => f.application.configuration(),
+      publicReads: { shareOrigin: async () => { reads++; return granted(); } } as unknown as NonNullable<CommunityDependencies["publicReads"]>,
+      verifyLogin: async () => assert.fail("unexpected login"),
+      creatorHealth: async () => false,
+    });
+    assert.equal(response.status, 200, await response.clone().text());
+    await Promise.all(refreshes);
+    refreshes = [];
+    return ((await response.json()) as { shareOrigin?: string }).shareOrigin;
+  };
+  const opening = "/api/capabilities/opening", full = "/api/capabilities";
+  assert.deepEqual([await ask(opening), await ask(full)], [page, page]);
+  reads = 0;
+  assert.equal(await ask(opening), page);
+  assert.equal(reads, 0, "an opening uses what is kept");
+  granted = () => undefined;
+  assert.equal(await ask(full), undefined);
+  now += 91_000;
+  assert.equal(await ask(opening), undefined);
+  granted = () => { throw new Error("no fresh grant"); };
+  now += 91_000;
+  assert.deepEqual([await ask(opening), await ask(full)], [undefined, undefined]);
+});
