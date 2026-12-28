@@ -189,7 +189,7 @@ test("the running site sees the hold of a return, and holds when it cannot read 
   assert.equal(await held(), false);
   // The hold is gone, and the permit beside it says that this site came back.
   const permit = join(dirname(returnHold), "web2-return.json");
-  for (const text of [JSON.stringify(returnPermit({ schema: "pirate.community-return-hold/1", copySha256: scope, returnId: scope })), "{"]) {
+  for (const text of [JSON.stringify(returnPermit({ copySha256: scope })), "{"]) {
     await writeFile(permit, text, { mode: 0o600 });
     assert.equal(await held(), true, text);
   }

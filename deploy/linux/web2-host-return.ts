@@ -66,7 +66,7 @@ function newWriter(old: Policy["live"], next: { serviceHash?: string; playbackHa
 
 /** Members proved that they are human to one app. Under another one the site
  * would not know their copied memberships, and could not make new ones. */
-function sameVerification(old: Policy, next: Policy) {
+function sameVerification(old: Pick<Policy, "graph">, next: Pick<Policy, "graph">) {
   const [before, now] = [old, next].map(({ graph }) => {
     const text = graph?.applicationBindings?.find(({ name }) => name === "SONG_ENGAGEMENT_PROFILE_JSON")?.text;
     return text === undefined ? undefined : (JSON.parse(text) as { appId?: string }).appId;
