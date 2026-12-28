@@ -358,7 +358,7 @@ async function exercise() {
       const lateAt = await phoneCertificateLateAt(p.dataDirectory, ip, later);
       assert(lateAt && lateAt < later);
     });
-    let metrics, feeds;
+    let metrics: object | undefined, feeds: unknown;
     const failures: unknown[] = [];
     async function part(label: string, run: () => Promise<void>) {
       try {

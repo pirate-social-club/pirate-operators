@@ -42,7 +42,7 @@ async function memberScan(raw: unknown) {
 export function createSongVerification(source: "member" | SongVerificationFixture) {
   const fixture = source === "member" ? undefined : source;
   type Scan = Awaited<ReturnType<typeof import("./song-scan.ts").songScan>>;
-  const [waiting, setWaiting] = createSignal<{
+  const [waiting, setWaiting] = createSignal<undefined | {
     cancel: () => void; VerifySheet: Sheet; scan?: Scan; signal: AbortSignal; current: () => boolean;
   }>(undefined, { ownedWrite: true }); // Leaving the page during a scan closes it from a cleanup.
   let stop: (() => void) | undefined;
