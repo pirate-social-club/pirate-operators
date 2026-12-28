@@ -105,6 +105,7 @@ class ReleaseSteps(SpaceSteps):
                     shutil.copyfileobj(src, out, MIB)
                     out.seek(0)
                     result = checked_file(out, name, pin, size)
+                    os.fsync(fd)  # A power cut after the link must not leave a name without its contents.
                     os.link(f"/proc/self/fd/{fd}", target, src_dir_fd=fd, follow_symlinks=True)
                     return result
             return staged_file(folder, present, name, pin, size)
@@ -157,14 +158,15 @@ class ReleaseSteps(SpaceSteps):
         return str(target / "release")
 
     def engine(self):
-        held = []
-        if not os.path.exists(self.h.docker):
+        held, before = [], self.done.get("docker_before")
+        if before is not None or not os.path.exists(self.h.docker):
             require(self.c["installDocker"], "docker_missing")
             self.h.root(["/usr/bin/apt-get", "update"])
-            before = self.packages(*RUNTIME)
+            if before is None:  # Kept, because APT can finish after this program was stopped.
+                before = self.save("docker_before", sorted(self.packages(*RUNTIME)))
             self.h.root(["/usr/bin/apt-get", "install", "--yes", "--no-install-recommends", "docker.io"], seconds=1800)
             # Only what this installation added. Everything that was here before stays the operator's.
-            held = sorted(self.packages(*RUNTIME) - before)
+            held = sorted(self.packages(*RUNTIME) - set(before))
             if held:
                 self.h.root(["/usr/bin/apt-mark", "hold", *held])
                 print(json.dumps({"dockerPackagesHeld": held}), flush=True)

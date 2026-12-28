@@ -32,15 +32,15 @@ PRIMARY_REGISTRAR_SHA256 = None
 # In load order. The digest of this file, which the operator compares, covers
 # every part. test/web2-host-setup-attended.test.ts prints the current values.
 PARTS = {
-    "base": "acb14b3a131d5a824a61c727ad0237039ab8ce89aff431a26cbd415bc211a302",
-    "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
+    "base": "596b472d44bac61869b29210496d9505bcdfa574b0c2bc05d8c7d35af5d5c60a",
+    "download": "5fed2527823107c4bd9bfb44161cd188375f78ae392f70ecf68dc39e3288392b",
     "updates": "85ee3be9c5c8a7609c5b1c75874b515b9d51082ed22165135f9ff62ace2e5040",
     "choices": "4ebc5f46a3945814a2d3ba0d5ed07a1c65539d978cc00d488d662e3ffc9325bb",
     "host": "140bcf139e8670dfe3da5cd7787e1b7ca7f30d2d3f07cb2813463e9781a0c5ab",
-    "record": "ca0d05d07531d69cd539da87f5a7a216562578966a56359f96c99942e418c51b",
+    "record": "36424f88829258eb60e2a2e220bc19f6a98ed5b9eeb7340b32baa69ea4735bb3",
     "room": "892f0ab71c04e0486f6f625853acbe768156811450d06617413f7edcaa7147f1",
     "space": "7fb04ef72eb9d38fed74bd5172d58dbdc115cce60b0dca787dc1bda9c1bb51b3",
-    "release": "ee80c3b54eeaf2ce781bdd6f8c8bac3754806615f90c8e69c95980fcba898d3d",
+    "release": "003a645138731fb69f62756c0772d9d45e0d232bce84cba76648293a0d8aae8d",
     "names": "3c0b9cac0f85622f2928a4893267febc802196d0d1be49167c2e915cad5d6fff",
     "writer": "ddc6737fd2692240f16946988deee849b4a29c312d5c2febac798e5731924a1d",
     "compose": "af771c1e82f82a2311750b2e55e442669549c66e4034f023757d95b963fc7998",
