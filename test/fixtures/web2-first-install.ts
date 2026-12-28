@@ -109,7 +109,7 @@ export async function firstInstall(t: TestContext, mode: string, feature: string
   let hasKey = false;
   let lookups = 0, pageLookups = 0;
   for await (const line of lines) {
-    const { request, root, hostname, provision, evidence, interruptPlan, validate, ens, action, observedKey,
+    const { request, root, hostname, provision, evidence, interruptPlan, validate, ens, action, observedKey, identify,
       review, decision, approved, issuer, playbackConfig, choices, identities } = JSON.parse(line);
     if (approved) {
       assert(journey && !visited && mode === "member-approved" && choices && identities);
@@ -233,6 +233,7 @@ export async function firstInstall(t: TestContext, mode: string, feature: string
       }
     }
     const reply = ens ? await runHostCompose(action, ens).catch(error => ({ error: hostComposeError(error) }))
+      : identify ? await runHostCompose("identities", identify).catch(error => ({ error: hostComposeError(error) }))
       : validate ? await runHostCompose("validate-playback", validate).catch(error => ({ error: hostComposeError(error) }))
       : evidence ? await runHostCompose("playback-attempt", evidence).catch(error => ({ error: hostComposeError(error) }))
       : provision ? await prepare(provision) : root ? await layout(root, hostname)

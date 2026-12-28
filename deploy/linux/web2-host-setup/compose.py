@@ -260,16 +260,28 @@ class ComposeSteps(WriterSteps):
         row = {"record": str(self.root / "public"), "inputs": str(self.state / "inputs"), "roles": str(self.keys / "roles"),
                "hostname": self.c["hostname"], **key}
         if "hostnameMode" in self.c and "live" in self.c["features"]:
+            # The local writer reserves two delivered rights. It cannot bind them yet, so composition still stops.
+            admission = getattr(self.h, "playback_admission", self)
+            require(not any(os.path.lexists(self.h.writer_etc / name) for name in ("sites.json", "public.json")),
+                    "live_writer_admission_changed")
             try:
-                site, = json.loads((self.h.writer_etc / "sites.json").read_bytes())
-                require(isinstance(site, dict) and site["serviceHash"] != site["playbackHash"]
-                        and site["id"] == self.id[:54].rstrip("-") and site["serviceIP"] == self.c["serverIpv4"]
-                        and site["allowedOrigins"] == ["https://" + self.c["hostname"]]
-                        and all(re.fullmatch("[0-9a-f]{64}", site[k]) and int(site[k], 16)
-                                for k in ("serviceHash", "playbackHash")), "live_writer_admission_changed")
-                row["serviceHash"] = site["serviceHash"]
-            except (OSError, KeyError, TypeError, ValueError):
+                pair = admission.reserve(self.c["hostname"], self.c["serverIpv4"])
+            except (OSError, ValueError):
                 raise Stop("hns_primary_live_refused") from None
+            require(not self.done.keys() & {"measure", "install", "playback_intent", "playback", "attempts",
+                                            "prepare", "review", "signed", "temporary_agent", "provisioned"},
+                    "live_writer_admission_changed")
+            if "playback_pair" not in self.done:
+                require(not os.path.lexists(self.root / "public/identities.json"), "live_writer_admission_changed")
+                self.save("playback_pair", pair)
+            require(self.done["playback_pair"] == pair, "live_writer_admission_changed")
+            # Sync the journal rename before identity creation, including on a retry.
+            directory = os.open(self.root, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            row["serviceHash"] = pair["serviceHash"]
         if self.c["drawingSender"]:
             row["drawing"] = {"directory": str(self.keys / "drawing"), "stateRoots": [str(self.state), str(self.release)]}
         if ("hnsHostname" in self.c or "hostnameMode" in self.c) and not self.brought("hns"):
@@ -512,7 +524,17 @@ class ComposeSteps(WriterSteps):
             # No setup option issues this right. Require an existing local one.
             require(self.writer_here(text), "hns_primary_live_refused",
                     next="A Handshake primary needs a local writer with a private playback connection.")
-            facts["playback"] = self.private_writer(self.writer_ready())
+            admission = getattr(self.h, "playback_admission", None)
+            require(admission is not None and "playback_pair" in self.done, "hns_primary_live_refused")
+            public = self.writer_ready()
+            made = self.done["identities"]["identities"]
+            try:
+                expected = admission.bind(self.c["hostname"], self.c["serverIpv4"], self.done["playback_pair"],
+                                          made["swarmTokenSha256"], made["addresses"]["live-feed"])
+            except (OSError, KeyError, TypeError, ValueError):
+                raise Stop("hns_primary_live_refused") from None
+            facts["playback"] = self.private_writer(public)
+            require(facts["playback"] == expected, "live_writer_admission_changed")
         else:
             writer = self.writer(text)
             if writer:

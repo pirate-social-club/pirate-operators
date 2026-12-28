@@ -7,6 +7,8 @@ from web2_host_setup_record import Record
 
 # What only a services file for a writer somewhere else names.
 ELSEWHERE = {"swarmNodeUrl", "swarmGatewayUrl", "paidOwner", "postageBatchId"}
+# All that the writer tells about two rights which it only reserved.
+PAIR = {"site", "serviceIP", "writerHost", "gatewayHost", "paidOwner", "serviceHash", "playbackHash", "probeReference", "probeSha256"}
 
 
 class WriterSteps(Record):
@@ -42,6 +44,18 @@ class WriterSteps(Record):
                      "Run setup again when the writer is ready.".strip())
         require(seen["site"] == self.c["hostname"], "live_writer_for_another_site", site=seen["site"])
         return seen["public"]
+
+    def reserve(self, hostname, ipv4):
+        """The public pair of two rights that were delivered to this server. The writer reads
+        them and keeps the pair. Setup sees neither right, and no site is admitted yet."""
+        try:
+            status, pair = self.writer_command("--reserve-playback", hostname, ipv4, str(self.state))
+        except Stop as stop:
+            said = {"reason": str(stop), **stop.report}
+            raise Stop("hns_primary_live_refused", **{k: said[k] for k in ("reason", "next") if k in said}) from None
+        require(status == 0 and type(pair) is dict and pair.keys() == PAIR and (pair["site"], pair["serviceIP"]) == (hostname, ipv4)
+                and pair["serviceHash"] != pair["playbackHash"], "live_writer_refused")
+        return pair
 
     def writer(self, services):
         """The writer's public values for the policy, once it can sell a Live.

@@ -2,10 +2,12 @@
 The host has no command runner, services, credentials or network.
 """
 import contextlib
+import fcntl
 import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import shutil
@@ -16,10 +18,28 @@ setup = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(setup)
 
 
+sys.path.insert(0, str(Path("deploy/bee-writer").resolve()))
+from one_server import PlaybackAdmission
+
+
+class PairWitness(PlaybackAdmission):
+    """Inert independent inputs. Nothing here runs or configures a writer."""
+    def __init__(self, pair):
+        self.pair = pair
+        self.observation = None
+
+    def pending(self):
+        return json.dumps(self.pair).encode()
+
+    def current(self):
+        return self.observation
+
+
 class Host:
     def __init__(self, root):
         self.setup = self.keys = self.library = self.runtime = self.system = self.writer_etc = root
         self.docker = self.socket = str(root / "unused")
+        self.writer = root / "no-writer"
 
     @property
     def updates(self): return self
@@ -39,6 +59,8 @@ class Order(setup.Setup):
     def owned(self, adopt): pass
 
     def writer_command(self, *args):
+        if args[0] == "--reserve-playback":
+            return super().writer_command(*args)
         assert args == ("--status",)
         return 0, {"status": "ready", "site": self.c["hostname"], "public": {
             "swarmNodeUrl": "https://writer.example", "swarmGatewayUrl": "https://gateway.example",
@@ -66,6 +88,17 @@ class Order(setup.Setup):
             return reply
         if action == "primary-trust":
             return {"state": "challenge-only"}  # Assume a future release with registrar pins.
+        if action == "identities":
+            self.trace.append(action)
+            assert json.loads((self.root / "steps.json").read_bytes())["playback_pair"] == self.h.playback_admission.pair
+            sent = json.loads(Path(request).read_bytes())
+            assert sent["serviceHash"] == "2" * 64 and "playbackHash" not in sent
+            if self.interrupt == "reserved":
+                raise setup.Stop("fixture_reserved")
+            return self.h.synthetic_identity
+        if action == "validate-playback" and self.interrupt == "pair":
+            self.trace.append(action)
+            raise setup.Stop("fixture_before_compose")
         if action == "playback-attempt":
             print(json.dumps(dict(evidence=str(request))), file=sys.__stdout__, flush=True)
             reply = json.loads(input())
@@ -123,6 +156,8 @@ class Order(setup.Setup):
 
     def step(self, name, action):
         # Simulate external effects as journal markers. Never call a signer or an agent.
+        if name in getattr(self.h, "layout_markers", {}):
+            return super().step(name, lambda: self.h.layout_markers[name])
         if name in ("signed", "temporary_agent", "provisioned", "credential", "agent_unit", "units", "ready"):
             def marker():
                 if self.interrupt and name == "signed":
@@ -137,7 +172,7 @@ class Order(setup.Setup):
 
 
 def witness(root, primary, live, mode):
-    full = mode not in ("primary", "ordinary")
+    full = mode not in ("primary", "ordinary", "playback-pair")
     hostname = "club.eth" if mode == "member-preset" else "club.77c" if full else "site.example"
     journey = sys.argv[3:] == ["journey"]
     if journey:
@@ -191,11 +226,27 @@ def witness(root, primary, live, mode):
         if mode == "playback-authority":
             fixture_right = b"fixture-playback-" * 3
             site["playbackHash"] = hashlib.sha256(fixture_right).hexdigest()
-        for name, value in {
-            "sites": [site], "public": dict(sites=[site], writerHost="writer.example", gatewayHost="gateway.example"),
-            "playback-probe": dict(probeReference="5" * 64, probeSha256="6" * 64),
-        }.items():
-            (root / (name + ".json")).write_text(json.dumps(value))
+        piece = dict(probeReference="5" * 64, probeSha256="6" * 64)
+        endpoints = dict(writerHost="writer.example", gatewayHost="gateway.example")
+        pair = dict(site=hostname, serviceIP=ip, serviceHash=site["serviceHash"], playbackHash=site["playbackHash"],
+                    paidOwner="0x" + "7" * 40, **endpoints, **piece)
+        admission = PairWitness(pair)
+
+        def observe():
+            rows = json.dumps([site]).encode()
+            proxy = json.dumps(dict(sites=[site], **endpoints)).encode()
+            probe = json.dumps(piece).encode()
+            for name, data in (("sites", rows), ("public", proxy), ("playback-probe", probe)):
+                (root / (name + ".json")).write_bytes(data)
+            files = ("a" * 64, "b" * 64, "c" * 64, hashlib.sha256(proxy).hexdigest(), "d" * 64)
+            bound = json.dumps(dict(pair, feedOwner=ids["addresses"]["live-feed"])).encode()
+            admission.observation = (bound, rows, proxy, probe, files, hashlib.sha256("".join(files).encode()).hexdigest())
+
+        if mode != "playback-pair":
+            # Existing witnesses start after the identities step.
+            host.playback_admission = admission
+            initial.done["playback_pair"] = admission.reserve(hostname, ip)
+            observe()
     initial.done.update(shipment=True, engine=dict(daemonId="fixture", gid=1), caddy=str(path),
                         verify=dict(plans=str(root / "plans"), release=str(root)), clear=True,
                         tools=str(root), image=True, folders=True, issuer={}, measure=dict(network="fixture", config={}),
@@ -232,6 +283,12 @@ def witness(root, primary, live, mode):
             (state / "phone").mkdir(mode=0o700)
             (root / "phone-fixture").rename(state / "phone/address-ed25519.pkcs8.der")
     initial.done["install"] = True
+    if mode == "playback-pair":
+        host.synthetic_identity = initial.done.pop("identities")
+        host.synthetic_identity["redirect"]["records"] = []
+        host.layout_markers = {k: initial.done.pop(k) for k in ("measure", "install")}
+        later = choices.pop("services")
+        path.write_text(json.dumps(choices))
     # Use the actual fixed choices and persisted selection on each subsequent invocation.
     initial.save("choices", initial.fixed)
     journal = initial.root / "steps.json"
@@ -257,6 +314,35 @@ def witness(root, primary, live, mode):
             assert "issuing" not in json.loads(journal.read_bytes()).get("member", {}), (result, current.trace, "reserved")
         assert (result, current.trace) == (expected, trace), (result, current.trace)
         return current
+
+    if mode == "playback-pair":
+        run("hns_primary_live_refused", [])
+        host.playback_admission = admission
+        run("fixture_reserved", ["identities"], interrupt="reserved")
+        reserved = journal.read_bytes()
+        pair.update(serviceHash="3" * 64, playbackHash="2" * 64)
+        run("live_writer_admission_changed", [])
+        assert journal.read_bytes() == reserved
+        pair.update(serviceHash="2" * 64, playbackHash="3" * 64)
+        run("awaiting_services", ["identities"])
+        run("awaiting_services", [])
+        paused = journal.read_bytes()
+        run("hns_primary_live_refused", [], services=later)
+        # Both lists and the stamp agree with the substituted pair. The reservation must still win.
+        site["playbackHash"] = pair["playbackHash"] = "8" * 64
+        observe()
+        run("hns_primary_live_refused", [], services=later)
+        assert journal.read_bytes() == paused and not request.exists()
+        site["playbackHash"] = pair["playbackHash"] = "3" * 64
+        observe()
+        del host.playback_admission
+        run("hns_primary_live_refused", [], services=later)
+        host.playback_admission = admission
+        run("fixture_before_compose", ["validate-playback"], interrupt="pair", services=later)
+        chosen = json.loads(request.read_bytes())["facts"]["playback"]["privateWriter"]
+        assert chosen == dict(piece, serviceIP=ip, serviceHash="2" * 64, playbackHash="3" * 64, feedOwner="0x" + "4" * 40)
+        assert journal.read_bytes() == paused and not list(wizard.iterdir())
+        return
 
     if mode.startswith("member"):
         selection = initial.keys / "ens/member.json"
@@ -1040,13 +1126,24 @@ def witness(root, primary, live, mode):
         initial.save("prepare", dict(host=str(output), attempt="setup-1", commitment="a" * 64))
         initial.save("review", "a" * 64)
         reviewed = journal.read_bytes()
+        receipt = output / "receipt.json"
+        saved = receipt.read_bytes()
         run("private_live_preparation_changed", ["compose"])
         current.unlink()
         run("private_live_preparation_changed", ["compose"])
         assert journal.read_bytes() == reviewed and not list(wizard.iterdir())
         probe.write_text(json.dumps({**json.loads(original), "probeSha256": "9" * 64}))
-        run("inputs_changed_after_prepare", [])
+        run("live_writer_admission_changed", [])
+        assert journal.read_bytes() == reviewed and receipt.read_bytes() == saved
         probe.write_bytes(original)
+        # Keep the local writer selection intact while changing the prepared services digest.
+        original_services = services.read_bytes()
+        services.write_bytes(original_services + b" ")
+        changed = setup.sha256(services)
+        assert changed != intent["servicesSha256"]
+        run("inputs_changed_after_prepare", [], services=dict(file=str(services), sha256=changed))
+        assert journal.read_bytes() == reviewed and receipt.read_bytes() == saved
+        services.write_bytes(original_services)
         initial.write(provision, "changed")
         run("host_setup_composed_files_changed", ["compose"])
         assert journal.read_bytes() == reviewed
@@ -1065,5 +1162,257 @@ def witness(root, primary, live, mode):
     assert resumed.done["review"] == prepared["commitment"] and not list(wizard.iterdir())
 
 
+class Installed(Host, setup.Host):
+    """The writer's own command runs as a process of its own, on folders of this test."""
+    heard = ""
+
+    def run(self, argv, **options):
+        status, text = super().run(argv, **options)
+        self.heard += text
+        return status, text
+
+    def refused(self, command, status, said):
+        self.heard += said.decode()
+        super().refused(command, status, said)
+
+
+class Interrupted(BaseException):
+    """The process is gone. No later line of setup may run."""
+
+
+class Reserving(Order):
+    def writer_command(self, *args):
+        reply = super().writer_command(*args)
+        if self.interrupt == "pending":
+            raise Interrupted
+        return reply
+
+    def node(self, script, flag, action, request_flag, request, installed=False, **options):
+        if action != "identities":
+            return super().node(script, flag, action, request_flag, request, installed, **options)
+        if self.interrupt == "journal":
+            raise Interrupted
+        self.trace.append(action)
+        print(json.dumps(dict(identify=request)), file=sys.__stdout__, flush=True)
+        reply = json.loads(input())
+        if "error" in reply:
+            raise setup.Stop(reply["error"])
+        if self.interrupt == "identities":
+            raise Interrupted
+        return reply
+
+
+# The installed program itself. Only the root folder and the two accounts differ, because a test has one account.
+WRITER = """import os, runpy, sys
+from pathlib import Path
+library, root, accounts = Path({library!r}), Path({root!r}), {accounts!r}
+sys.path.insert(0, str(library))
+import one_server
+real = one_server.command
+def command(args, host, *rest):
+    class Local(type(host)):
+        author, service = accounts
+        def check(self): pass
+    return real(args, Local(root), *rest)
+one_server.command = command
+runpy.run_path(str(library / "install-writer.py"), run_name="__main__")
+"""
+
+
+def reservation(root):
+    """From two delivered rights to the identities that use one of them. Ways this can fail:
+    1. Setup goes on without both rights, or takes one that another account could read or replace.
+    2. An interruption leaves another pair, community or feed owner than the first run.
+    3. A right that changed later replaces the reserved one, or a used writer is reserved again.
+    4. A right reaches the journal, a request, the pending record or any output.
+    5. The reservation admits a site, starts a proxy or lets setup compose.
+    """
+    hostname, ip, uid = "site.example", "192.0.2.1", os.geteuid()
+    spec = importlib.util.spec_from_file_location("install_writer", "deploy/bee-writer/install-writer.py")
+    writer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(writer)
+    local = writer.Host(root / "writer")
+    local.systemctl = lambda *args, **options: ""
+    store = local.data.parent / "pirate-live-author"
+    for folder, mode in ((local.state, 0o700), (local.etc, 0o755), (local.library, 0o755), (local.system, 0o755), (store, 0o755)):
+        folder.mkdir(parents=True)
+        folder.chmod(mode)
+    joined = writer.Setup(local, dict(writerHost="writer.example", gatewayHost="gateway.example",
+                                      gnosisRpcUrl="https://rpc.example/fixture", site=hostname, lineMbit=500), local.library)
+    joined.root = (uid, os.getegid())
+    paid, piece = "0x" + "7" * 40, dict(probeReference="5" * 64, probeSha256="6" * 64)
+    joined.remember(dict(swarmNodeUrl="https://writer.example", swarmGatewayUrl="https://gateway.example", paidOwner=paid))
+    joined.put_file(local.state, "node.json", json.dumps(dict(address=paid)), 0o600)
+
+    host = Installed(root)
+    host.keys, host.writer, host.writer_etc = root / "keys", root / "writer-command.py", local.etc
+    host.layout_markers = dict(measure=dict(network="fixture", config={}), install=True)
+
+    def command(author=uid, service=uid):
+        host.writer.write_text(WRITER.format(library=str(local.library), root=str(root / "writer"), accounts=(author, service)))
+        host.writer.chmod(0o644)
+
+    def known(**changed):
+        joined.put_file(local.etc, "playback-probe.json", json.dumps({**piece, **changed}))
+
+    path = root / "choices"
+    path.write_text(json.dumps(dict(
+        schema="pirate.web2-host-setup/1", hostname=hostname, serverIpv4=ip, serviceUser="operator", features=["live"],
+        hostnameMode="hns-primary", shipment=dict(directory=str(root), sha256="1" * 64))))
+    services = root / "services"
+    services.write_text(json.dumps({"live": {}}))
+    initial = Reserving(host, setup.load_choices(path))
+    initial.root.mkdir()
+    initial.recorded()
+    state = root / "state"
+    for folder in (state, state / "inputs", state / "wizard", initial.keys / "roles", initial.keys / "redirect"):
+        initial.directory(folder)
+    initial.done.update(shipment=True, engine=dict(daemonId="fixture", gid=1), caddy=str(path),
+                        verify=dict(plans=str(state / "plans"), release=str(root / "release")), clear=True,
+                        tools=str(root), image=True, folders=True, issuer={})
+    initial.save("choices", initial.fixed)
+    journal, identities = initial.root / "steps.json", initial.root / "public/identities.json"
+    pending = local.state / "playback-pair.json"
+
+    rights = dict(service="fixture-service-" * 3, playback="fixture-playback-" * 3)
+    files = dict(service=store / "site-example/token", playback=state / "private-playback/token")
+    pair = dict(site=hostname, serviceIP=ip, writerHost="writer.example", gatewayHost="gateway.example", paidOwner=paid,
+                serviceHash=hashlib.sha256(rights["service"].encode()).hexdigest(),
+                playbackHash=hashlib.sha256(rights["playback"].encode()).hexdigest(), **piece)
+
+    def deliver(**changed):
+        for name, file in files.items():
+            shutil.rmtree(file.parent, ignore_errors=True)
+            file.parent.mkdir()
+            file.parent.chmod(0o755 if name == "service" else 0o700)
+            file.write_text({**rights, **changed}[name] + "\n")
+            file.chmod(0o600)
+
+    def run(expected, trace, reason=None, interrupt=False, **changes):
+        current = Reserving(host, {**setup.load_choices(path), **changes})
+        current.trace, current.interrupt, report = [], interrupt, {}
+        try:
+            current.recorded()
+            current.steps()
+        except Interrupted:
+            report = dict(error="interrupted")
+        except setup.Stop as stop:
+            report = stop.report
+        host.heard += json.dumps(report)
+        seen = (report.get("error", report.get("status")), report.get("reason"), current.trace)
+        assert seen == (expected, reason, trace), seen
+        return report
+
+    def kept():
+        return [file.read_bytes() if file.exists() else None for file in (journal, pending, identities)]
+
+    def refused(reason, change, restore=deliver, code="hns_primary_live_refused"):
+        before = kept()
+        change()
+        run(code, [], reason)
+        assert kept() == before, reason
+        restore()
+
+    def alone(reason, *args):
+        """The writer refuses by itself, whatever setup checked before."""
+        try:
+            host.root(["/usr/bin/python3", "-I", "-B", str(host.writer), "--reserve-playback", *args])
+        except setup.Stop as stop:
+            assert stop.report["reason"] == reason, stop.report
+        else:
+            raise AssertionError("the writer accepted " + reason)
+
+    def linked(file):
+        file.rename(file.with_name("other"))
+        file.symlink_to(file.with_name("other"))
+
+    def refusals():
+        for file in files.values():
+            refused("playback_right_missing", file.unlink)
+            for change in (lambda: file.chmod(0o640), lambda: linked(file), lambda: os.link(file, file.with_name("other")),
+                           lambda: file.parent.chmod(0o777), lambda: file.write_text("short"),
+                           lambda: file.write_text("two words " * 4)):
+                refused("playback_right_unsafe", change)
+        refused("playback_rights_equal", lambda: deliver(playback=rights["service"]))
+        for account in ("author", "service"):
+            refused("playback_right_unsafe", lambda: command(**{account: uid + 1}), command)
+        refused("playback_piece_invalid", (local.etc / "playback-probe.json").unlink, known)
+        refused("playback_piece_invalid", lambda: known(extra="1"), known)
+        refused("playback_reservation_invalid", lambda: known(probeSha256="0" * 64), known)
+        lock = os.open(local.state, os.O_RDONLY)
+        refused("setup_already_running", lambda: fcntl.flock(lock, fcntl.LOCK_EX), lambda: os.close(lock))
+        here = (hostname, ip, str(state))
+        for file in (local.etc / "sites.json", local.etc / "public.json"):
+            def used():
+                file.write_text("[]")
+                alone("playback_writer_in_use", *here)
+            refused(None, used, file.unlink, "live_writer_admission_changed")
+        for file in (local.system / "pirate-writer-proxy.service", local.state / "started-pirate-writer-proxy.json"):
+            refused("playback_writer_in_use", lambda: file.write_text("{}"), file.unlink)
+        before = kept()
+        alone("playback_site_changed", "other.example", ip, str(state))
+        alone("playback_reservation_invalid", hostname, "192.0.2.256", str(state))
+        assert kept() == before
+
+    command()
+    known()
+    run("hns_primary_live_refused", [], "playback_right_missing")
+    assert kept()[1:] == [None, None]
+    deliver()
+    refusals()
+    assert kept()[1:] == [None, None] and "playback_pair" not in json.loads(journal.read_bytes())
+
+    # The writer kept the pair, but setup never heard of it.
+    run("interrupted", [], interrupt="pending")
+    assert json.loads(pending.read_bytes()) == pair and not identities.exists()
+    assert "playback_pair" not in json.loads(journal.read_bytes())
+    # Setup recorded the pair and made no key yet.
+    run("interrupted", [], interrupt="journal")
+    assert json.loads(journal.read_bytes())["playback_pair"] == pair and not identities.exists()
+    # Every key exists, but the step is not recorded.
+    run("interrupted", ["identities"], interrupt="identities")
+    made = json.loads(identities.read_bytes())
+    assert "identities" not in json.loads(journal.read_bytes()) and made["swarmTokenSha256"] == pair["serviceHash"]
+
+    refusals()
+    changed = "playback_reservation_changed"
+    refused(changed, lambda: deliver(playback="fixture-changed-" * 3))
+    refused(changed, lambda: deliver(service="fixture-changed-" * 3))
+    refused(changed, lambda: deliver(service=rights["playback"], playback=rights["service"]))
+    refused(changed, lambda: known(probeReference="8" * 64), known)
+    reserved = pending.read_bytes()
+
+    def altered():
+        pending.write_text(json.dumps({**pair, "playbackHash": "8" * 64}))
+        alone(changed, hostname, ip, str(state))
+        pending.write_bytes(reserved)
+        pending.chmod(0o644)
+        alone(changed, hostname, ip, str(state))
+    altered()
+    pending.chmod(0o600)
+
+    shown = run("awaiting_services", ["identities"])["public"]
+    assert (shown["communityId"], shown["addresses"]) == (made["communityId"], made["addresses"])
+    done = json.loads(journal.read_bytes())
+    assert done["playback_pair"] == pair and done["identities"]["identities"] == made
+    paused = kept()
+    assert run("awaiting_services", [])["public"] == shown and kept() == paused
+
+    sent = (initial.root / "requests/identities.json").read_text()
+    assert json.loads(sent)["serviceHash"] == pair["serviceHash"] and pair["playbackHash"] not in sent
+    # The pair is only reserved. Services must not take setup any further.
+    run("hns_primary_live_refused", [], services=dict(file=str(services), sha256=setup.sha256(services)))
+    assert kept() == paused and paused[1] == reserved and not (initial.root / "requests/compose.json").exists()
+    assert not list((state / "wizard").iterdir()) and not (state / "inputs/swarm-auth.txt").exists()
+    assert not any((local.etc / name).exists() for name in ("sites.json", "public.json", "public.json.next"))
+    assert [file.read_text() for file in files.values()] == [right + "\n" for right in rights.values()]
+    told = [host.heard, sys.stdout.getvalue(), *(file.read_bytes().decode("latin1") for file in root.rglob("*")
+                                                 if file.is_file() and file not in files.values())]
+    assert not any(right in text for right in rights.values() for text in told)
+
+
 with tempfile.TemporaryDirectory(dir="/tmp") as folder, contextlib.redirect_stdout(io.StringIO()):
-    witness(Path(folder), sys.argv[1] != "ordinary", sys.argv[2] == "live", sys.argv[1])
+    if sys.argv[1] == "playback-reservation":
+        reservation(Path(folder))
+    else:
+        witness(Path(folder), sys.argv[1] != "ordinary", sys.argv[2] == "live", sys.argv[1])
