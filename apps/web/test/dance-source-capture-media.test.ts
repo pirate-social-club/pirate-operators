@@ -147,6 +147,13 @@ test("abort or changed authority during media work cannot return a usable file",
   }
 });
 
+type Rows = Awaited<ReturnType<typeof packets>>["video"];
+const holes = (rows: Rows) =>
+  rows.filter(
+    (p, i) =>
+      i > 0 &&
+      p.timestamp - rows[i - 1]!.timestamp - rows[i - 1]!.duration > 0.001,
+  ).length;
 /** The fixture written again the way the recorder writes a take, without the
  * packets a busy encoder skipped. */
 async function withSkipped(
@@ -176,20 +183,23 @@ async function withSkipped(
     const videoConfig = (await video.getDecoderConfig())!,
       audioConfig = (await audio.getDecoderConfig())!;
     let missing = 0;
-    await Promise.all([
-      (async () => {
-        for await (const p of new EncodedPacketSink(video).packets())
-          if (skipped("video", p.timestamp)) missing++;
-          else await pictures.add(p, { decoderConfig: videoConfig });
-        pictures.close();
-      })(),
-      (async () => {
-        for await (const p of new EncodedPacketSink(audio).packets())
-          if (skipped("audio", p.timestamp)) missing++;
-          else await sound.add(p, { decoderConfig: audioConfig });
-        sound.close();
-      })(),
-    ]);
+    const rows = [];
+    for (const [kind, track] of [
+      ["video", video],
+      ["audio", audio],
+    ] as const)
+      for await (const packet of new EncodedPacketSink(track).packets())
+        if (skipped(kind, packet.timestamp)) missing++;
+        else rows.push({ kind, packet });
+    // In the order of a live take. A track written ahead of the other would
+    // let the writer close the hole at the end of a fragment.
+    rows.sort((a, b) => a.packet.timestamp - b.packet.timestamp);
+    for (const { kind, packet } of rows)
+      if (kind === "video")
+        await pictures.add(packet, { decoderConfig: videoConfig });
+      else await sound.add(packet, { decoderConfig: audioConfig });
+    pictures.close();
+    sound.close();
     await output.finalize();
     return {
       missing,
@@ -208,20 +218,21 @@ const bound = (file: File) =>
     assertCurrent: () => {},
   });
 // The fixture has a key picture every second from 1.021 s on. The recorder
-// closes a fragment there.
-for (const [name, from, to, count] of [
-  ["one picture before a key picture", 3.98, 4.02, 1],
-  ["several pictures before a key picture", 3.7, 4.02, 9],
-  ["several pictures inside a second", 3.3, 3.6, 9],
-  ["the last pictures of the take", 7.8, 8.02, 6],
+// closes a fragment there, and only there the file shows the hole.
+for (const [name, from, to, count, shown] of [
+  ["one picture before a key picture", 3.98, 4.02, 1, 1],
+  ["several pictures before a key picture", 3.7, 4.02, 9, 1],
+  ["several pictures inside a second", 3.3, 3.6, 9, 0],
+  ["the last pictures of the take", 7.8, 8.02, 6, 1],
 ] as const)
   test(`a take that skipped ${name} keeps every other packet and holds the picture before them`, async () => {
     const take = await withSkipped(
       (kind, t) => kind === "video" && t > from && t < to,
     );
     assert.equal(take.missing, count);
-    const before = await packets(take.file),
-      after = await packets(await bound(take.file));
+    const before = await packets(take.file);
+    assert.equal(holes(before.video), shown);
+    const after = await packets(await bound(take.file));
     assert.deepEqual(
       after.ends.map((n) => Math.round(n * 1000)),
       [8013, 8013, 8013],
@@ -257,22 +268,16 @@ test("one missing piece of sound still ends the take", async () => {
   const near = (await packets(await fixture())).audio.filter(
     (p) => p.timestamp > 3.9 && p.timestamp < 4.1,
   );
-  let holes = 0;
+  let refusals = 0;
   for (const lost of near) {
     const take = await withSkipped(
       (kind, t) => kind === "audio" && Math.abs(t - lost.timestamp) < 0.001,
     );
     assert.equal(take.missing, 1);
-    const { audio } = await packets(take.file);
     // The file shows the hole only where a fragment ends.
-    const hole = audio.some(
-      (p, i) =>
-        i > 0 &&
-        p.timestamp - audio[i - 1]!.timestamp - audio[i - 1]!.duration > 0.001,
-    );
-    if (!hole) continue;
-    holes++;
+    if (holes((await packets(take.file)).audio) === 0) continue;
+    refusals++;
     await assert.rejects(bound(take.file), /incomplete/);
   }
-  assert.ok(holes > 0);
+  assert.ok(refusals > 0);
 });
