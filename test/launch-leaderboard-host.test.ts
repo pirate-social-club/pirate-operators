@@ -500,6 +500,33 @@ test("Karaoke days count from the signed takes, one a day, and a silent or forge
   assert.match(warnings[0], /launch_day_refused/);
 });
 
+test("a round that takes long leaves the rest of its results to the next one", async t => {
+  const f = await installed(t);
+  const { db, sqlite, song, entry, put, deployment } = f;
+  const { retain } = await offchainFixture({
+    db, song, operator: f.operator, community: a("4"), token: a("5"),
+    issuerSeed: f.issuerSeed, operatorSeed: f.operatorSeed, opensAt: friday - 3 * 86400000, cutoffAt: friday + 86400000,
+  });
+  await f.count(launchAt * 1000 - 86400000, false);
+  for (let n = 1; n <= 3; n++) {
+    const take = await retain(entry.learner, n, friday / 1000 - 100 * n, true);
+    await put(["publicKaraokeResult", entry.learner, song.postId, take.body.ticketId].join(":"), { postId: song.postId, result: take });
+  }
+  // Each result takes six seconds of the site's clock.
+  let time = friday + 100000;
+  const prepare = sqlite.prepare;
+  sqlite.prepare = sql => {
+    if (sql.startsWith("INSERT OR REPLACE INTO karaoke_state")) time += 6000;
+    return prepare.call(sqlite, sql);
+  };
+  const round = async () => {
+    await countLaunchDays(db, deployment, { operator: f.operator, issuer: f.issuer }, () => time);
+    return db.prepare("SELECT count(*) AS n FROM karaoke_state WHERE key LIKE 'launchDayCounted:%'").first("n");
+  };
+  assert.equal(await round(), 2);
+  assert.equal(await round(), 3);
+});
+
 test("the take that earned the day answers its streak, and no other take does", async t => {
   const f = await installed(t);
   const { db, song, entry, put, count, board, deployment, ports, cookie, initial, profile } = f;
@@ -636,6 +663,28 @@ test("a song's board stays quick with thousands of members", async t => {
     // Well above the usual time, far below one that grows with the square of the members.
     assert.ok(took < members / 2 + 250, `${members} members took ${Math.round(took)} ms`);
   }
+});
+
+test("a round with nothing new stays quick with thousands of dances behind it", async t => {
+  const { count, db } = await installed(t);
+  await count(launchAt * 1000);
+  await count();
+  const add = (sql: string) => db.prepare(
+    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5000), d AS (SELECT '0xf0'||printf('%062x',i) AS id,i FROM n) " + sql).run();
+  await add(`INSERT INTO dance_captures SELECT d.id,community_id,account_id,'many-'||i,request_hash,capture_json
+    FROM d JOIN (SELECT * FROM dance_captures LIMIT 1)`);
+  await add(`INSERT INTO dance_reviews SELECT d.id,community_id,account_id,'many-'||i,'many-'||i,media_json,receipt_json,revision,state,local_denied
+    FROM d JOIN (SELECT * FROM dance_reviews LIMIT 1)`);
+  for (const time of ["first", "second"]) await add(`INSERT INTO dance_chain_observations
+    SELECT '${time}-'||i,d.id,command_id,evidence_json,observed_at_ms FROM d JOIN (SELECT * FROM dance_chain_observations LIMIT 1)`);
+  await add(`INSERT INTO karaoke_state SELECT 'launchDayCounted:dance:'||id,'{"version":2}' FROM d`);
+  const state = () => db.prepare("SELECT count(*) AS n FROM karaoke_state").first("n");
+  const before = await state(), started = performance.now();
+  await count();
+  const took = performance.now() - started;
+  t.diagnostic(`round behind 5,000 dances: ${Math.round(took)} ms`);
+  assert.equal(await state(), before);
+  assert.ok(took < 1000, `took ${Math.round(took)} ms`);
 });
 
 test("many members cost the board no more questions than one", async t => {

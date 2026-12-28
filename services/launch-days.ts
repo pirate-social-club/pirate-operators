@@ -184,13 +184,16 @@ async function dances(db: D1Database, deployment: Web2CommunityDeploymentProfile
   ).bind(song.communityId).all<{ post_id: Hex }>();
   const songs = new Map(posts.results.map(({ post_id: postId }) => [songKeyOf({ ...song, postId }), postId]));
   const rows = await db.prepare(
-    `SELECT r.review_id,json_extract(c.capture_json,'$.songKey') AS song_key,
-       (SELECT count(*) FROM dance_chain_observations n WHERE n.review_id=r.review_id)+r.local_denied AS version
-     FROM dance_reviews r JOIN dance_captures c ON c.capture_id=r.review_id
-     JOIN dance_chain_observations o ON o.rowid=(SELECT MAX(l.rowid) FROM dance_chain_observations l WHERE l.review_id=r.review_id)
+    // The observations have no index by dance, so they are read once for all.
+    `WITH seen AS MATERIALIZED (
+       SELECT review_id,MAX(rowid) AS newest,count(*) AS observed FROM dance_chain_observations GROUP BY review_id
+     )
+     SELECT r.review_id,json_extract(c.capture_json,'$.songKey') AS song_key,s.observed+r.local_denied AS version
+     FROM seen s CROSS JOIN dance_reviews r ON r.review_id=s.review_id
      LEFT JOIN karaoke_state k ON k.key='${counted}dance:'||r.review_id
-     WHERE r.community_id=? AND json_extract(k.value,'$.version') IS NOT
-         (SELECT count(*) FROM dance_chain_observations n WHERE n.review_id=r.review_id)+r.local_denied
+     JOIN dance_captures c ON c.capture_id=r.review_id
+     JOIN dance_chain_observations o ON o.rowid=s.newest
+     WHERE r.community_id=? AND json_extract(k.value,'$.version') IS NOT s.observed+r.local_denied
        AND (r.local_denied=1 OR json_extract(o.evidence_json,'$.finality')='safe' OR NOT json_extract(o.evidence_json,'$.canonical'))
        AND json_extract(c.capture_json,'$.songKey') IN (SELECT value FROM json_each(?))
      ORDER BY r.review_id LIMIT ?`,
@@ -243,11 +246,15 @@ async function count(
     .bind(counted + found.key, JSON.stringify({ version: found.version, refused })).run();
 }
 
-/** Counts what has no count yet, a bounded number of each kind at a time. */
+/** The next round, and with it the next step of a drawing, waits for this one. */
+const ROUND_MS = 10_000;
+
+/** Counts what has no count yet, a bounded number of each kind at a time and
+ * nothing new after ROUND_MS. What is left is counted in the next round. */
 export async function countLaunchDays(
   db: D1Database, deployment: Web2CommunityDeploymentProfile, source: LaunchSource, now = Date.now, limit = 50,
 ) {
-  const { communityId } = deployment.directoryProfile;
+  const { communityId } = deployment.directoryProfile, until = now() + ROUND_MS;
   await db.prepare("INSERT OR IGNORE INTO karaoke_state(key,value) VALUES(?,?)")
     .bind(startKey(communityId), JSON.stringify({ at: Math.floor(now() / 1000) })).run();
   const authority = await launchAuthority(db, deployment, () => ({ entries: [] }));
@@ -256,7 +263,10 @@ export async function countLaunchDays(
   for (const found of [
     ...await results(db, deployment, source, authority.config.launchAt, limit),
     ...(source.dance ? await dances(db, deployment, limit) : []),
-  ]) await count(db, deployment, found, now).catch((error: unknown) => failures.push(error));
+  ]) {
+    if (now() >= until) break;
+    await count(db, deployment, found, now).catch((error: unknown) => failures.push(error));
+  }
   if (failures.length) throw failures[0];
 }
 

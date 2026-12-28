@@ -4575,8 +4575,6 @@ async function maintainWeb2Community(
               await alignWeb2Karaoke(env, deployment, ports, config, karaokeSyncIdle);
               if (karaokeSyncIdle) onKaraokeIdleSynced?.();
             }),
-            // Beside the others: what Study has just repaired is counted next time.
-            run("leaderboard", () => countWeb2LaunchDays(env, deployment, ports, config)),
           ])).flat() }),
         ])(),
       ])).flat(),
@@ -4591,6 +4589,10 @@ async function maintainWeb2Community(
     ...await run("rewards", () => maintainWeb2Rewards(env, config, deployment, ports)),
     ...await songs,
     ...await drawing,
+    // Last of all, so that no other work of the round waits for it. A failure
+    // does not fail the round either: the next one, a minute later, tries again.
+    ...await run("leaderboard", () => countWeb2LaunchDays(env, deployment, ports, config),
+      () => ({ quick: 0, longestMs: 60_000 })),
   ]);
 }
 

@@ -128,6 +128,11 @@ async function installation(managed = true, site?: Awaited<ReturnType<typeof web
       await db.batch(sql.replace(/--[^\n]*/g, "").split(";").map((s) => s.trim()).filter(Boolean)
         .map((s) => db.prepare(s)));
     }
+    // Dance is on below, and an installed site with Dance has its tables. Its
+    // triggers hold semicolons, so each statement ends before the next CREATE.
+    const dance = await readFile(new URL("../apps/community-wizard/infra/migrations/0016_dance.sql", import.meta.url), "utf8");
+    await db.batch(dance.replace(/--[^\n]*/g, "").split(/;\s*(?=CREATE\s|$)/).map((s) => s.trim()).filter(Boolean)
+      .map((s) => db.prepare(s)));
     const op = learning.karaokeOperator, directory = deployment.directoryProfile;
     const recognition = { schema: "pirate.recognition-profile/1" as const, namespace: hashText("namespace"),
       origin: "https://recognition.example", signer: ("0x" + "3a".repeat(20)) as Hex, providerBindingSha256: hashText("provider") };
@@ -508,6 +513,53 @@ test("a job that keeps failing pauses alone, never gives up and is reported once
   const tries = f.counts().audits - before;
   assert.ok(tries >= 7 && tries <= 10, `payments asked ${tries} times in half an hour`);
   assert.equal(lines("rewards").length, 1);
+});
+
+// Way to fail: payments or a drawing wait for the leaderboards, or a fault there
+// ends the round, is told every minute, or is given up.
+test("the count of leaderboard days holds up no payment or drawing, fails alone and is repeated",
+  { timeout: 120000 }, async (t) => {
+  const f = await installation();
+  t.after(f.dispose);
+  await f.fund();
+  await f.open();
+  f.at(f.opensAt - 30 * MINUTE);
+  let clock = 0, reads = 0, broken = true, fail = () => {};
+  const log: { event: string; job: string; code?: string }[] = [],
+    jobs = new ScheduledJobs(() => clock, (line) => log.push(JSON.parse(line)));
+  await f.schedule({}, jobs);
+  // The database does not answer the count's read of the dances, then refuses it.
+  const stalled = new Promise<void>((resolve) => { fail = resolve; });
+  const refused = { bind: () => refused, all: async () => {
+    reads++;
+    await stalled;
+    throw Error("D1_ERROR: database is locked: SQLITE_BUSY");
+  } };
+  const DB = new Proxy(f.env.DB, { get(db, name) {
+    if (name === "prepare") return (sql: string) =>
+      broken && /FROM dance_reviews|JOIN dance_reviews/.test(sql) ? refused : db.prepare(sql);
+    const value = Reflect.get(db, name);
+    return typeof value === "function" ? value.bind(db) : value;
+  } }) as CommunityEnv["DB"];
+  const audits = f.counts().audits;
+  f.at(f.cutoffAt);
+  clock = MINUTE;
+  const round = f.schedule({ DB }, jobs);
+  const done = async () => reads === 1 && f.counts().audits > audits && (await f.kinds()).length === 2;
+  for (let i = 0; !await done() && i < 400; i++) await new Promise((r) => setTimeout(r, 25));
+  assert.equal(reads, 1);
+  assert.deepEqual(await f.kinds(), ["open", "seal"]);
+  assert.equal(f.counts().audits, audits + 1, "the payments did not wait");
+  fail();
+  await round;
+  clock = 2 * MINUTE;
+  await f.schedule({ DB }, jobs);
+  assert.equal(reads, 2, "the next round tries again");
+  assert.deepEqual(log, [{ level: "error", event: "scheduled_job_failed", job: "leaderboard", code: "SQLITE_BUSY" }]);
+  broken = false;
+  clock = 3 * MINUTE;
+  await f.schedule({ DB }, jobs);
+  assert.deepEqual(log.slice(1).map(({ event, job }) => [event, job]), [["scheduled_job_recovered", "leaderboard"]]);
 });
 
 test("a Quicknet profile without a drawing wallet gains no scheduled drawing work",
