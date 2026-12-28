@@ -185,7 +185,8 @@ test("return holds pending public-feed jobs across states idempotently and clear
     db.close();
     await rm(dir, { recursive: true, force: true });
   });
-  db.exec(`CREATE TABLE community_media(id TEXT,community_id TEXT,request_id TEXT,state TEXT,
+  db.exec(`CREATE TABLE karaoke_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE community_media(id TEXT,community_id TEXT,request_id TEXT,state TEXT,
     purpose TEXT,revision INTEGER,expires_at INTEGER,body TEXT);
     CREATE TABLE dance_private_video_releases(community_id TEXT, released_media_id TEXT)`);
   const insert = db.prepare(`INSERT INTO community_media VALUES (?, 'community', ?, ?, ?, 1, ?, ?)`);
@@ -228,6 +229,17 @@ test("return holds pending public-feed jobs across states idempotently and clear
     "withdrawn-clip": { state: "withdrawn", expiresAt: 5_000_000 },
     "private-queued": { state: "queued", purpose: "private-review", expiresAt: 5_000_000, extra: { sourceKey: "source/private" } },
     "signed-unsent": { state: "publishing", extra: { videoPost: { ...pinnedIntent, operation: { prepared_json: "signed", retryAt: null } } } },
+    "signed-replacement": {
+      state: "publishing",
+      extra: { videoPost: { ...pinnedIntent, operation: { prepared_json: "signed-next", retryAt: null }, unsentCreate: { prepared_json: "prior" } } },
+    },
+    "signed-sent": { state: "publishing", extra: { videoPost: { ...pinnedIntent, operation: { prepared_json: "sent", retryAt: 123 } } } },
+    "signed-older-journal": { state: "publishing", extra: { videoPost: { ...pinnedIntent, operation: { prepared_json: "older" } } } },
+    "signed-refused": {
+      state: "publishing",
+      extra: { videoPost: { ...pinnedIntent, operation: { prepared_json: "refused", retryAt: null, revertedHash: `0x${"6".repeat(64)}` } } },
+    },
+    "signed-withdrawn": { state: "withdrawn", extra: { videoPost: { ...pinnedIntent, operation: { prepared_json: "withdrawn", retryAt: null } } } },
     "unsent-create-only": { state: "publishing", extra: { videoPost: { ...pinnedIntent, unsentCreate: { prepared_json: "prior" } } } },
   };
   for (const [id, spec] of Object.entries(untouchedCases)) {
@@ -266,7 +278,21 @@ test("return holds pending public-feed jobs across states idempotently and clear
     assert.deepEqual(afterFirst[id], before[id], id);
   }
 
+  const marks = () => Object.fromEntries(
+    (db.prepare("SELECT key,value FROM karaoke_state").all() as { key: string; value: string }[])
+      .map(row => [row.key, JSON.parse(row.value) as unknown]),
+  );
+  assert.deepEqual(marks(), {
+    "communityReturn:video:community:signed-unsent": { preparedJson: "signed" },
+    "communityReturn:video:community:signed-replacement": { preparedJson: "signed-next" },
+  });
+  // What the first look after a return noted has to survive the next return.
+  db.prepare("UPDATE karaoke_state SET value=? WHERE key='communityReturn:video:community:signed-unsent'")
+    .run(JSON.stringify({ preparedJson: "signed", openNonce: 7 }));
+  const noted = marks();
+
   // Duplicate settlement with a later clock must not bump revisions or reset expiry.
   settleCommunity(file, settledAt + 60_000);
   assert.deepEqual(read(), afterFirst);
+  assert.deepEqual(marks(), noted);
 });

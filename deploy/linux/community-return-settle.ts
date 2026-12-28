@@ -30,7 +30,9 @@ const count = (value: { changes: number | bigint }) => Number(value.changes);
  * this copy, whether queued, processing, waiting for storage, or awaiting publisher
  * funds or fees. Keep the recording, consent and any pin intent as evidence, retire
  * dead worker leases and storage turns, and hold before any worker or wallet refill
- * can publish it. Signed operations, submitted transactions, private Dance review,
+ * can publish it. One that was signed and not yet noted as sent keeps its row and
+ * journal, and is only marked: the lost server may have posted or removed it since.
+ * Operations noted as sent, submitted transactions, private Dance review,
  * performance clips and released Dance records stay untouched here. */
 function holdWaitingVideos(db: DatabaseSync, now: number) {
   if (!has(db, "community_media")) return;
@@ -51,6 +53,20 @@ function holdWaitingVideos(db: DatabaseSync, now: number) {
     expires: now + PUBLIC_RETENTION_MS, reason: "media_public_consent_required",
     consent: VIDEO_CONSENT,
   });
+  // The first mark stands: what a later look added to it must survive a repeat.
+  if (has(db, "karaoke_state"))
+    db.prepare(`INSERT OR IGNORE INTO karaoke_state(key,value)
+      SELECT 'communityReturn:video:'||m.community_id||':'||m.id,
+        json_object('preparedJson',json_extract(m.body,'$.videoPost.operation.prepared_json'))
+      FROM community_media AS m
+      WHERE m.state IN ('queued','processing','publishing') AND m.purpose='public-feed'
+        AND json_extract(m.body,'$.publicConsent')=1 AND json_extract(m.body,'$.publicationConsent')=:consent
+        AND json_type(m.body,'$.videoPost.operation.prepared_json')='text'
+        AND json_type(m.body,'$.videoPost.operation.retryAt')='null'
+        AND json_extract(m.body,'$.videoPost.operation.revertedHash') IS NULL
+        AND json_extract(m.body,'$.videoPost.transactionHash') IS NULL
+        AND json_type(m.body,'$.performance') IS NULL AND m.request_id NOT LIKE 'dance-release:%'
+        ${released}`).run({ consent: VIDEO_CONSENT });
 }
 
 /** The paid Live that this site is signed for now, the copy it came from, and the
