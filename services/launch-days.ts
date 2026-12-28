@@ -174,6 +174,13 @@ async function results(
  * ever added and a dance is denied once, so their number orders the decisions. */
 async function dances(db: D1Database, deployment: Web2CommunityDeploymentProfile, limit: number): Promise<Found[]> {
   const song = songOf(deployment);
+  // A withdrawn song waits here too: its dances count when it is back.
+  const posts = await db.prepare(
+    `SELECT DISTINCT p.post_id FROM public_post_revisions p WHERE p.community_id=?
+       AND NOT EXISTS(SELECT 1 FROM karaoke_state w WHERE w.key=${songChangeKey("p.community_id", "p.post_id")}
+         AND json_type(w.value,'$.withdrawnAt') IS NOT NULL)`,
+  ).bind(song.communityId).all<{ post_id: Hex }>();
+  const songs = new Map(posts.results.map(({ post_id: postId }) => [songKeyOf({ ...song, postId }), postId]));
   const rows = await db.prepare(
     `SELECT r.review_id,json_extract(c.capture_json,'$.songKey') AS song_key,
        (SELECT count(*) FROM dance_chain_observations n WHERE n.review_id=r.review_id)+r.local_denied AS version
@@ -183,12 +190,9 @@ async function dances(db: D1Database, deployment: Web2CommunityDeploymentProfile
      WHERE r.community_id=? AND json_extract(k.value,'$.version') IS NOT
          (SELECT count(*) FROM dance_chain_observations n WHERE n.review_id=r.review_id)+r.local_denied
        AND (r.local_denied=1 OR json_extract(o.evidence_json,'$.finality')='safe' OR NOT json_extract(o.evidence_json,'$.canonical'))
+       AND json_extract(c.capture_json,'$.songKey') IN (SELECT value FROM json_each(?))
      ORDER BY r.review_id LIMIT ?`,
-  ).bind(song.communityId, limit).all<{ review_id: Hex; song_key: Hex; version: number }>();
-  if (!rows.results.length) return [];
-  const posts = await db.prepare("SELECT DISTINCT post_id FROM public_post_revisions WHERE community_id=?")
-    .bind(song.communityId).all<{ post_id: Hex }>();
-  const songs = new Map(posts.results.map(({ post_id: postId }) => [songKeyOf({ ...song, postId }), postId]));
+  ).bind(song.communityId, JSON.stringify([...songs.keys()]), limit).all<{ review_id: Hex; song_key: Hex; version: number }>();
   return rows.results.flatMap(({ review_id: sourceId, song_key: songKey, version }): Found[] => {
     const postId = songs.get(songKey);
     if (!postId) return [];

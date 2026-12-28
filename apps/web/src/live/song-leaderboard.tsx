@@ -207,7 +207,8 @@ export function createSongLeaderboard(
     active = undefined;
     if (restore !== undefined) cancelAnimationFrame(restore);
   });
-  const Surfaces = (props: { children: JSX.Element }) => {
+  const opened = () => !!opening();
+  const Dialog = () => {
     let dialog: HTMLDivElement | undefined;
     createEffect(opening, shown => {
       if (!shown) return;
@@ -216,8 +217,7 @@ export function createSongLeaderboard(
       dialog?.querySelector("button")?.focus({ preventScroll: true });
       return () => { style.overflow = previous; };
     });
-    return <>
-      <div class="contents" inert={!!opening()}>{props.children}</div>
+    return (
       <Show when={opening()} keyed>
         {shown => (
           <div ref={dialog} role="dialog" aria-modal="true" aria-label="Song leaderboard"
@@ -237,7 +237,11 @@ export function createSongLeaderboard(
           </div>
         )}
       </Show>
-    </>;
+    );
   };
-  return { navigation, Surfaces, syncLocation };
+  const Surfaces = (props: { children: JSX.Element }) => <>
+    <div class="contents" inert={opened()}>{props.children}</div>
+    <Dialog />
+  </>;
+  return { navigation, Surfaces, Dialog, opened, syncLocation };
 }

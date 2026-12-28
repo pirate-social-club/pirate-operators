@@ -45,16 +45,28 @@ export interface LaunchAuthority {
 const unavailable = { kind: "unavailable" } as const;
 const changed = "launch_snapshot_unavailable";
 
-async function binding(db: D1Database, accountId: string, bindingId: string, learner: Address) {
+type Bound = Pick<LaunchEntry, "accountId" | "bindingId" | "learner">;
+
+/** Whether each account is blocked. Refuses unless every one has exactly this binding. */
+async function blocks(db: D1Database, members: readonly Bound[]) {
+  const accounts = [...new Set(members.map(member => member.accountId))];
   const rows = await db.prepare(
-    `SELECT b.binding_id,b.subject,${isBlocked("b.account_id")} AS blocked
-     FROM credential_bindings b JOIN community_accounts a ON a.account_id=b.account_id
-     WHERE b.account_id=? AND b.namespace='moss' AND b.network=6343 LIMIT 2`,
-  ).bind(accountId).all<{ binding_id: string; subject: string; blocked: number }>();
-  insist(rows.success && rows.results.length === 1 && rows.results[0].binding_id === bindingId &&
-    rows.results[0].subject === address(learner), changed);
-  return rows.results[0].blocked === 1;
+    `SELECT b.account_id,b.binding_id,b.subject,${isBlocked("b.account_id")} AS blocked
+     FROM json_each(?) e JOIN credential_bindings b ON b.account_id=e.value
+     JOIN community_accounts a ON a.account_id=b.account_id
+     WHERE b.namespace='moss' AND b.network=6343`,
+  ).bind(JSON.stringify(accounts)).all<{ account_id: string; binding_id: string; subject: string; blocked: number }>();
+  const found = new Map(rows.results.map(row => [row.account_id, row]));
+  insist(rows.success && rows.results.length === accounts.length && found.size === accounts.length &&
+    members.every(({ accountId, bindingId, learner }) => {
+      const row = found.get(accountId);
+      return row?.binding_id === bindingId && row.subject === address(learner);
+    }), changed);
+  return new Map([...found].map(([account, row]) => [account, row.blocked === 1]));
 }
+
+const binding = async (db: D1Database, accountId: string, bindingId: string, learner: Address) =>
+  (await blocks(db, [{ accountId, bindingId, learner }])).get(accountId);
 
 async function prepare(
   db: D1Database, deployment: Web2CommunityDeploymentProfile, postId: Hex,
@@ -117,14 +129,16 @@ export async function recordLaunchDays(
   insist(await current(), changed);
 }
 
-type CheckedBinding = Pick<LaunchEntry, "accountId" | "bindingId" | "learner"> & { blocked: boolean };
+type CheckedBinding = Bound & { blocked: boolean };
 
 async function attribution(db: D1Database, replay: LaunchReplay) {
   insist(replay.attributionVerified === true, changed);
   const handles = new Map<string, string | null>();
   const bindings = new Map<string, CheckedBinding>();
-  for (const { accountId, bindingId, learner, handle } of replay.members ?? replay.entries) {
-    const blocked = await binding(db, accountId, bindingId, learner);
+  const members = replay.members ?? replay.entries;
+  const blockedAccounts = await blocks(db, members);
+  for (const { accountId, bindingId, learner, handle } of members) {
+    const blocked = blockedAccounts.get(accountId) === true;
     insist(handle === null || (typeof handle === "string" && handle.trim() &&
       !handle.includes(accountId) && !handle.includes(bindingId)), changed);
     const visible = blocked ? null : handle;
