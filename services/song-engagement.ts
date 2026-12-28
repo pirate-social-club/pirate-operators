@@ -1,12 +1,13 @@
 import { accountSession, authenticatedWrite, type AccountSession, type AuthContext } from "../packages/community/accounts.ts";
 import { isBlocked } from "../packages/community/blocks.ts";
-import { CommunityError, exact, hashJson, hashText, insist, integer, jsonBody, text, token } from "../packages/community/common.ts";
+import { CommunityError, exact, hashJson, hashText, insist, integer, jsonBody, object, text, token } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { moderationReceiptQuery, replyReceiptQuery, voteReceiptQuery } from "../packages/community/member-actions.ts";
+import { web2RewardProfile } from "../packages/rewards/validation.ts";
 import { returnHold } from "./return-hold.ts";
 import { songShownFence } from "./song-changes.ts";
 import { songMembership } from "./song-membership.ts";
-import { membershipStore } from "./song-verification.ts";
+import { membershipStore, songEngagementScope } from "./song-verification.ts";
 import { discussionOpen, readSongVotes, readThread, requireDiscussion } from "./song-thread.ts";
 import type { UpgradeHold } from "./upgrade-hold.ts";
 
@@ -92,6 +93,8 @@ interface Thread {
   postId: string;
   now: () => number;
   verify?: SongVerification;
+  /** The installed server's signed settings omit discussion or turn it off. */
+  unselected?: boolean;
   upgradeHold?: UpgradeHold["UPGRADE_HOLD"];
   settled: () => Promise<CommunityConfig>;
   published: () => Promise<{ controller: string; transaction: string; pageApproved: boolean }>;
@@ -112,6 +115,22 @@ async function votesHeldOnReturn(upgradeHold: UpgradeHold["UPGRADE_HOLD"]) {
   }
 }
 
+/** Accept only the disabled profile that setup writes for this community
+ * (`hostServices`). It never shares its app with prizes. Any doubt is false. */
+export function discussionTurnedOff(profile: unknown, communityId: string, rewards?: string) {
+  if (typeof profile !== "string") return false;
+  try {
+    const row = object(JSON.parse(profile)), scope = songEngagementScope(communityId);
+    exact(row, ["schema", "enabled", "purpose", "communityId", "appId", "scope"]);
+    return row.schema === "pirate.song-engagement/1" && row.enabled === false && row.purpose === "song-engagement" &&
+      row.communityId === communityId && row.scope === scope && scope !== "0" &&
+      typeof row.appId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(row.appId) &&
+      (rewards === undefined || web2RewardProfile(rewards).veryAppId !== row.appId);
+  } catch {
+    return false;
+  }
+}
+
 const receiptSearch = new RegExp("^" + moderationReceiptQuery + "$");
 const voteReceiptSearch = new RegExp("^" + voteReceiptQuery + "$");
 const replyReceiptSearch = new RegExp("^" + replyReceiptQuery + "$");
@@ -120,6 +139,10 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const { db, context, postId, now, verify } = thread, { communityId } = context;
   const { search } = new URL(request.url), write = request.method === "POST";
   insist(request.method === "GET" || (write && !anonymous), "method_not_allowed", 405);
+  // A 404 hides the optional controls. Give it only when the plans show that this
+  // is no returned site. A hold, an unreadable answer and every write go on below.
+  if (thread.unselected && !write && thread.upgradeHold && !await votesHeldOnReturn(thread.upgradeHold))
+    throw new CommunityError("not_found", 404);
   const voteRead = !write && search === "?view=vote";
   const moderationLookup = !write && !anonymous && receiptSearch.exec(search);
   const voteLookup = !write && !anonymous && !moderationLookup && voteReceiptSearch.exec(search);
