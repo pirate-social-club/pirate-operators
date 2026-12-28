@@ -78,11 +78,19 @@ const NAMESPACE_UNKNOWN_SELECTOR = keccak256(stringToHex("NamespaceUnknown()")).
 
 export type RegistryCallerRole = "admin" | "operator" | "refresher";
 
+export interface PriceTierV5 {
+  readonly primaryPrice: bigint;
+  readonly annualRenewalPrice: bigint;
+}
+
 /** Open list of per-label special rules that override default length-tier pricing.
  * For now only `reserved` is active; any unknown rule kind fails closed as not available (`NOT_FOR_SALE`). */
 export interface SpecialNameRule {
   readonly label: string;
   readonly kind: string;
+  /** Deliberate annual renewal price stored alongside `NOT_FOR_SALE` on chain.
+   * Defaults to `reservedRenewalPrice ?? annualRenewalPrice` if omitted. */
+  readonly annualRenewalPrice?: bigint;
 }
 
 export const DEFAULT_SPECIAL_RULES_BATCH_SIZE = 50;
@@ -91,7 +99,6 @@ export interface PlannedRegistryAction {
   readonly step: number;
   readonly functionName:
     | "registerNamespace"
-    | "setAnnualRenewalPrice"
     | "setLengthPrices"
     | "setPremiumPrices"
     | "configurePolicy"
@@ -130,15 +137,24 @@ export interface TldAdmissionInput {
   maxAuthorityLifetimeSeconds: bigint;
   /** Lifetime for this initial attestation (1..maxAuthorityLifetimeSeconds). */
   attestationLifetimeSeconds: bigint;
-  /** Annual renewal price locked into names when claimed (MUST be set before first claim). */
+  /** Default annual renewal price (seeds `registerNamespace` tier 0 and defaults any tier or reserved label
+   * without an explicit per-length / per-rule renewal price). */
   annualRenewalPrice: bigint;
+  /** Optional explicit renewal price for reserved labels when not overridden per rule (defaults to `annualRenewalPrice`). */
+  reservedRenewalPrice?: bigint;
   /** Total namespace free-claim cap. */
   namespaceClaimLimit: bigint;
   /** Minimum free label length (default 8; max 10 tiers). */
   minFreeLabelLength?: number;
-  /** Optional prices for lengths 1..(minFreeLabelLength-1). Must follow contract rules:
-   * each finite tier > 0, <= uint128.max, monotonically non-increasing; final tier is ALWAYS NOT_FOR_SALE. */
+  /** Optional explicit per-length `(primaryPrice, annualRenewalPrice)` schedule (1..10 rows).
+   * Separate from `minFreeLabelLength`, so lengths 8, 9, and 10+ can each carry distinct renewal prices
+   * while their first-year prices stay `NOT_FOR_SALE` so free claims remain open. */
+  lengthTiers?: readonly PriceTierV5[];
+  /** Optional prices for lengths 1..(minFreeLabelLength-1) when `lengthTiers` is omitted. Must follow contract rules:
+   * each finite tier > 0, <= uint128.max, monotonically non-increasing; tiers at `>= minFreeLabelLength` are NOT_FOR_SALE. */
   shorterTierPrices?: readonly bigint[];
+  /** Optional per-length renewal prices (length `minFreeLabelLength..10`) when `lengthTiers` is omitted. */
+  lengthRenewalPrices?: readonly bigint[];
   /** Entrance hostname if this TLD also carries the community's app (e.g. `club.testtld`).
    * Its label is automatically closed with `setPremiumPrices(..., NOT_FOR_SALE)` BEFORE the TLD opens. */
   entranceHostname?: string;
@@ -191,15 +207,100 @@ export interface TldAdmissionPlan {
     label: string;
     kind: string;
     onChainEffect: "NOT_FOR_SALE";
+    annualRenewalPrice: string;
   }>;
   readonly alreadyOwnedReservedLabels: AlreadyOwnedReservedLabel[];
   readonly policyDiffs: string[];
   readonly pendingFinalitySteps: string[];
   readonly reasons: string[];
   readonly lengthPrices: string[];
+  readonly lengthTiers: Array<{ primaryPrice: string; annualRenewalPrice: string }>;
   readonly annualRenewalPrice: string;
   readonly actions: PlannedRegistryAction[];
   readonly waitingReason?: "stale_state";
+}
+
+/** Build paired `(primaryPrice, annualRenewalPrice)` length tiers matching V5 `_setLengthPrices` rules:
+ *  - Between `minFreeLabelLength` and `MAX_LENGTH_TIERS` (10) rows, separating schedule length from `minFreeLabelLength`
+ *    so lengths 8, 9, and 10+ can carry distinct renewal prices,
+ *  - Every `annualRenewalPrice` is validated in `0..uint128.max` (before the `NOT_FOR_SALE` primary skip; no order rule),
+ *  - Every finite `primaryPrice` is in `1..uint128.max` and monotonically non-increasing across `NOT_FOR_SALE` gaps,
+ *  - Every tier at length `>= minFreeLabelLength` keeps `primaryPrice === NOT_FOR_SALE` so free claims stay open. */
+export function buildSafeLengthTiers(options: {
+  minFreeLabelLength?: number;
+  defaultAnnualRenewalPrice: bigint;
+  lengthTiers?: readonly PriceTierV5[];
+  shorterTierPrices?: readonly bigint[];
+  lengthRenewalPrices?: readonly bigint[];
+}): PriceTierV5[] {
+  const minFreeLabelLength = options.minFreeLabelLength ?? DEFAULT_ADMISSION_MIN_FREE_LENGTH;
+  if (!Number.isInteger(minFreeLabelLength) || minFreeLabelLength < 1 || minFreeLabelLength > MAX_LENGTH_TIERS) {
+    throw new Error(
+      `invalid_min_free_label_length: must be an integer between 1 and ${MAX_LENGTH_TIERS}, got ${String(minFreeLabelLength)}`,
+    );
+  }
+  const maxPaid = (1n << 128n) - 1n;
+  if (options.defaultAnnualRenewalPrice < 0n || options.defaultAnnualRenewalPrice > maxPaid) {
+    throw new Error(
+      `invalid_annual_renewal_price: must be in 0..uint128.max, got ${options.defaultAnnualRenewalPrice.toString()}`,
+    );
+  }
+
+  let rawTiers: PriceTierV5[];
+  if (options.lengthTiers !== undefined) {
+    if (options.lengthTiers.length < minFreeLabelLength || options.lengthTiers.length > MAX_LENGTH_TIERS) {
+      throw new Error(
+        `invalid_length_tiers: expected between ${minFreeLabelLength} and ${MAX_LENGTH_TIERS} tiers, got ${options.lengthTiers.length}`,
+      );
+    }
+    rawTiers = options.lengthTiers.map((t) => ({
+      primaryPrice: t.primaryPrice,
+      annualRenewalPrice: t.annualRenewalPrice,
+    }));
+  } else {
+    const basePrimaries = buildSafeLengthPrices(minFreeLabelLength, options.shorterTierPrices);
+    const totalTiers = options.lengthRenewalPrices ? options.lengthRenewalPrices.length : basePrimaries.length;
+    if (totalTiers < minFreeLabelLength || totalTiers > MAX_LENGTH_TIERS) {
+      throw new Error(
+        `invalid_length_renewal_prices: expected between ${minFreeLabelLength} and ${MAX_LENGTH_TIERS} entries, got ${totalTiers}`,
+      );
+    }
+    rawTiers = [];
+    for (let i = 0; i < totalTiers; i++) {
+      rawTiers.push({
+        primaryPrice: i < basePrimaries.length ? basePrimaries[i]! : NOT_FOR_SALE,
+        annualRenewalPrice: options.lengthRenewalPrices ? options.lengthRenewalPrices[i]! : options.defaultAnnualRenewalPrice,
+      });
+    }
+  }
+
+  let lastFinite = NOT_FOR_SALE;
+  for (let i = 0; i < rawTiers.length; i++) {
+    const tier = rawTiers[i]!;
+    if (tier.annualRenewalPrice < 0n || tier.annualRenewalPrice > maxPaid) {
+      throw new Error(
+        `invalid_length_renewal_price_value: tier ${i + 1} renewal must be in 0..uint128.max, got ${tier.annualRenewalPrice.toString()}`,
+      );
+    }
+    if (i >= minFreeLabelLength - 1 && tier.primaryPrice !== NOT_FOR_SALE) {
+      throw new Error(
+        `invalid_free_tier_primary: tier ${i + 1} (>= minFreeLabelLength ${minFreeLabelLength}) must keep primaryPrice=NOT_FOR_SALE`,
+      );
+    }
+    if (tier.primaryPrice === NOT_FOR_SALE) continue;
+    if (tier.primaryPrice <= 0n || tier.primaryPrice > maxPaid) {
+      throw new Error(
+        `invalid_length_price_value: tier ${i + 1} must be NOT_FOR_SALE or in 1..uint128.max, got ${tier.primaryPrice.toString()}`,
+      );
+    }
+    if (tier.primaryPrice > lastFinite) {
+      throw new Error(
+        `invalid_length_prices_order: tier ${i + 1} (${tier.primaryPrice.toString()}) exceeds shorter tier (${lastFinite.toString()})`,
+      );
+    }
+    lastFinite = tier.primaryPrice;
+  }
+  return rawTiers;
 }
 
 /** Build the length-price schedule matching V4 `_setLengthPrices` rules exactly:
@@ -417,6 +518,10 @@ export async function planTldAdmission(
   if (input.annualRenewalPrice < 0n || input.annualRenewalPrice > (1n << 128n) - 1n) {
     throw new Error("invalid_annual_renewal_price");
   }
+  const defaultReservedRenewal = input.reservedRenewalPrice ?? input.annualRenewalPrice;
+  if (defaultReservedRenewal < 0n || defaultReservedRenewal > (1n << 128n) - 1n) {
+    throw new Error("invalid_reserved_renewal_price");
+  }
   if (input.namespaceClaimLimit <= 0n || input.scope.totalClaimLimit <= 0n) {
     throw new Error("invalid_claim_limit: must be > 0");
   }
@@ -426,21 +531,36 @@ export async function planTldAdmission(
   }
 
   const minFreeLabelLength = input.minFreeLabelLength ?? DEFAULT_ADMISSION_MIN_FREE_LENGTH;
-  const desiredLengthPrices = buildSafeLengthPrices(minFreeLabelLength, input.shorterTierPrices);
+  const desiredLengthTiers = buildSafeLengthTiers({
+    minFreeLabelLength,
+    defaultAnnualRenewalPrice: input.annualRenewalPrice,
+    ...(input.lengthTiers ? { lengthTiers: input.lengthTiers } : {}),
+    ...(input.shorterTierPrices ? { shorterTierPrices: input.shorterTierPrices } : {}),
+    ...(input.lengthRenewalPrices ? { lengthRenewalPrices: input.lengthRenewalPrices } : {}),
+  });
+  const desiredLengthPrices = desiredLengthTiers.map((t) => t.primaryPrice);
+  const formattedLengthTiers = desiredLengthTiers.map((t) => ({
+    primaryPrice: t.primaryPrice.toString(),
+    annualRenewalPrice: t.annualRenewalPrice.toString(),
+  }));
 
   // Merge entrance hostname + reservedLabels + open-list specialNameRules.
-  const rulesByLabel = new Map<string, { label: string; kind: string }>();
-  const putRule = (label: string, kind: string) => {
+  const maxPaid = (1n << 128n) - 1n;
+  const rulesByLabel = new Map<string, { label: string; kind: string; annualRenewalPrice: bigint }>();
+  const putRule = (label: string, kind: string, annualRenewalPrice: bigint) => {
+    if (annualRenewalPrice < 0n || annualRenewalPrice > maxPaid) {
+      throw new Error(`invalid_special_rule_renewal_price: ${label}`);
+    }
     const existing = rulesByLabel.get(label);
-    if (existing && existing.kind !== kind) {
+    if (existing && (existing.kind !== kind || existing.annualRenewalPrice !== annualRenewalPrice)) {
       throw new Error(`conflicting_special_name_rule: ${label}`);
     }
-    rulesByLabel.set(label, { label, kind });
+    rulesByLabel.set(label, { label, kind, annualRenewalPrice });
   };
   if (input.entranceHostname) {
     const parsedEntrance = parseEntranceHostname(input.entranceHostname);
     if (parsedEntrance.tld === tld) {
-      putRule(parsedEntrance.label, "reserved");
+      putRule(parsedEntrance.label, "reserved", defaultReservedRenewal);
     }
   }
   for (const raw of input.reservedLabels ?? []) {
@@ -448,7 +568,7 @@ export async function planTldAdmission(
     if (!isCanonicalSharedLabel(cleaned, 1)) {
       throw new Error(`invalid_reserved_label: ${raw}`);
     }
-    putRule(cleaned, "reserved");
+    putRule(cleaned, "reserved", defaultReservedRenewal);
   }
   for (const rawRule of input.specialNameRules ?? []) {
     const cleaned = String(rawRule.label ?? "").trim().toLowerCase();
@@ -457,7 +577,7 @@ export async function planTldAdmission(
     }
     const kind = String(rawRule.kind ?? "").trim().toLowerCase();
     if (!kind) throw new Error(`invalid_special_rule_kind: ${cleaned}`);
-    putRule(cleaned, kind);
+    putRule(cleaned, kind, rawRule.annualRenewalPrice ?? defaultReservedRenewal);
   }
   const normalizedRules = Array.from(rulesByLabel.values()).sort((a, b) => a.label.localeCompare(b.label));
   const reservedLabels = normalizedRules.map((r) => r.label);
@@ -465,6 +585,7 @@ export async function planTldAdmission(
     label: r.label,
     kind: r.kind,
     onChainEffect: "NOT_FOR_SALE" as const,
+    annualRenewalPrice: r.annualRenewalPrice.toString(),
   }));
 
   // Verify Handshake ownership, NS, glue, and DNSSEC BEFORE opening (required; never skip unchecked).
@@ -490,6 +611,7 @@ export async function planTldAdmission(
       pendingFinalitySteps: [],
       reasons: hnsCheck.reasons,
       lengthPrices: desiredLengthPrices.map((p) => p.toString()),
+      lengthTiers: formattedLengthTiers,
       annualRenewalPrice: input.annualRenewalPrice.toString(),
       actions: [],
     };
@@ -518,6 +640,7 @@ export async function planTldAdmission(
         pendingFinalitySteps: [],
         reasons: ["stale_state"],
         lengthPrices: desiredLengthPrices.map((p) => p.toString()),
+        lengthTiers: formattedLengthTiers,
         annualRenewalPrice: input.annualRenewalPrice.toString(),
         actions: [],
         waitingReason: "stale_state",
@@ -590,46 +713,28 @@ export async function planTldAdmission(
           input.maxAuthorityLifetimeSeconds,
           input.annualRenewalPrice,
         ],
-        `register namespace .${tld} with initial annualRenewalPrice=${input.annualRenewalPrice.toString()}`,
+        `register namespace .${tld} with initial fallback renewal=${input.annualRenewalPrice.toString()}`,
       ),
     );
-  } else {
-    const saleCfg = await readEffective<{
-      operator: Address;
-      payee: Address;
-      annualRenewalPrice: bigint;
-      pirateFeeBps: number;
-      salesEnabled: boolean;
-    }>("saleConfig", [namespaceId]);
-    if (saleCfg.annualRenewalPrice !== input.annualRenewalPrice) {
-      if (isAlreadyOpened && !input.forceUpdateOpenedPolicy) {
-        policyDiffs.push(
-          `annualRenewalPrice differs on opened TLD: on-chain=${saleCfg.annualRenewalPrice.toString()}, config=${input.annualRenewalPrice.toString()}`,
-        );
-      } else {
-        actions.push(
-          encodeAction(
-            ++step,
-            "setAnnualRenewalPrice",
-            "operator",
-            registry,
-            [namespaceId, input.annualRenewalPrice],
-            `lock annualRenewalPrice=${input.annualRenewalPrice.toString()} before claims`,
-          ),
-        );
-      }
-    }
   }
 
-  // Length prices: enforce full tier schedule ending in NOT_FOR_SALE.
-  const currentLengthPrices = isRegistered ? await readEffective<readonly bigint[]>("lengthPrices", [namespaceId]) : [];
-  const lengthPricesMatch =
-    currentLengthPrices.length === desiredLengthPrices.length &&
-    currentLengthPrices.every((p, idx) => p === desiredLengthPrices[idx]);
-  if (!lengthPricesMatch) {
+  // Length tiers: compare BOTH primaryPrice AND annualRenewalPrice on every row.
+  const currentLengthTiers = isRegistered
+    ? await readEffective<readonly { primaryPrice: bigint; annualRenewalPrice: bigint }[]>("lengthPrices", [namespaceId])
+    : [];
+  const lengthTiersMatch =
+    currentLengthTiers.length === desiredLengthTiers.length &&
+    currentLengthTiers.every(
+      (tier, idx) =>
+        tier.primaryPrice === desiredLengthTiers[idx]!.primaryPrice &&
+        tier.annualRenewalPrice === desiredLengthTiers[idx]!.annualRenewalPrice,
+    );
+  if (!lengthTiersMatch) {
     if (isAlreadyOpened && !input.forceUpdateOpenedPolicy) {
+      const fmt = (rows: readonly { primaryPrice: bigint; annualRenewalPrice: bigint }[]) =>
+        rows.map((r) => `${r.primaryPrice.toString()}/${r.annualRenewalPrice.toString()}`).join(",");
       policyDiffs.push(
-        `lengthPrices differ on opened TLD: on-chain=[${currentLengthPrices.map(String).join(",")}], config=[${desiredLengthPrices.map(String).join(",")}]`,
+        `lengthPrices (primary/annualRenewalPrice) differ on opened TLD: on-chain=[${fmt(currentLengthTiers)}], config=[${fmt(desiredLengthTiers)}]`,
       );
     } else {
       actions.push(
@@ -638,22 +743,23 @@ export async function planTldAdmission(
           "setLengthPrices",
           "operator",
           registry,
-          [namespaceId, desiredLengthPrices],
-          `set ${desiredLengthPrices.length}-tier length prices ending with NOT_FOR_SALE so ${minFreeLabelLength}L+ free claims stay open`,
+          [namespaceId, desiredLengthTiers],
+          `set ${desiredLengthTiers.length}-tier length prices and renewals keeping ${minFreeLabelLength}L+ free claims open`,
         ),
       );
     }
   }
 
-  // Reserved names (entrance + reservedLabels + unknown special rules): check ownership AND apply NOT_FOR_SALE in batches BEFORE opening.
-  const pendingNotForSale: string[] = [];
+  // Reserved names (entrance + reservedLabels + unknown special rules): check ownership AND compare BOTH
+  // primaryPrice=NOT_FOR_SALE and deliberate annualRenewalPrice, writing in batches BEFORE opening.
+  const pendingNotForSale: Array<{ label: string; annualRenewalPrice: bigint }> = [];
   for (const rule of normalizedRules) {
     if (!isRegistered) {
-      pendingNotForSale.push(rule.label);
+      pendingNotForSale.push({ label: rule.label, annualRenewalPrice: rule.annualRenewalPrice });
       continue;
     }
-    const [[isSet, currentPrice], [tokenId, generation, tokenStatus]] = await Promise.all([
-      readEffective<readonly [boolean, bigint]>("premiumPriceOf", [namespaceId, rule.label]),
+    const [[isSet, currentPrice, currentRenewal], [tokenId, generation, tokenStatus]] = await Promise.all([
+      readEffective<readonly [boolean, bigint, bigint]>("premiumPriceOf", [namespaceId, rule.label]),
       readEffective<readonly [bigint, bigint, number]>("currentToken", [namespaceId, rule.label]),
     ]);
     if ((tokenStatus === 1 || tokenStatus === 2) && generation > 0n) {
@@ -665,11 +771,13 @@ export async function planTldAdmission(
         owner,
       });
     }
-    if (!isSet || currentPrice !== NOT_FOR_SALE) {
+    if (!isSet || currentPrice !== NOT_FOR_SALE || currentRenewal !== rule.annualRenewalPrice) {
       if (isAlreadyOpened && !input.forceUpdateOpenedPolicy) {
-        policyDiffs.push(`reserved label "${rule.label}" is not NOT_FOR_SALE on opened TLD`);
+        policyDiffs.push(
+          `reserved label "${rule.label}" differs on opened TLD: on-chain=(set=${String(isSet)}, primary=${currentPrice.toString()}, renewal=${currentRenewal.toString()}), config=(NOT_FOR_SALE, ${rule.annualRenewalPrice.toString()})`,
+        );
       } else {
-        pendingNotForSale.push(rule.label);
+        pendingNotForSale.push({ label: rule.label, annualRenewalPrice: rule.annualRenewalPrice });
       }
     }
   }
@@ -681,8 +789,15 @@ export async function planTldAdmission(
         "setPremiumPrices",
         "operator",
         registry,
-        [namespaceId, batch, batch.map(() => NOT_FOR_SALE)],
-        `close reserved/special labels [${batch.join(", ")}] with NOT_FOR_SALE before opening .${tld}`,
+        [
+          namespaceId,
+          batch.map((r) => ({
+            label: r.label,
+            primaryPrice: NOT_FOR_SALE,
+            annualRenewalPrice: r.annualRenewalPrice,
+          })),
+        ],
+        `close reserved/special labels [${batch.map((r) => r.label).join(", ")}] with NOT_FOR_SALE and deliberate renewal prices before opening .${tld}`,
       ),
     );
   }
@@ -832,6 +947,7 @@ export async function planTldAdmission(
     pendingFinalitySteps,
     reasons: [],
     lengthPrices: desiredLengthPrices.map((p) => p.toString()),
+    lengthTiers: formattedLengthTiers,
     annualRenewalPrice: input.annualRenewalPrice.toString(),
     actions,
   };

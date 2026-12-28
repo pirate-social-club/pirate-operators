@@ -1,5 +1,5 @@
 // Integration and behavioral tests for the SharedNameRegistryV5 pin and runtime:
-//  1. SharedNameRegistryV5 pin sync to pirate-registry fef8db0,
+//  1. SharedNameRegistryV5 pin sync to pirate-registry a31c369,
 //     including 5-arg setNamespaceOperator(..., retireOperatorPolicy) and two-step operator handover.
 //  2. GET /api/pirate-names/suggest (format, reserved/premium/taken/active-slot skipping, bounded 503)
 //     and runnable HTTP claim-service server entrypoint with SQLite D1 schema bootstrap, HMAC auth,
@@ -193,7 +193,7 @@ async function startPreseededPowerDnsApi(apiKey: string) {
   };
 }
 
-test("Synced V5 fef8db0 pin supports 5-arg setNamespaceOperator(..., retireOperatorPolicy) and two-step handover", { timeout: 60_000 }, async () => {
+test("Synced V5 a31c369 pin supports 5-arg setNamespaceOperator(..., retireOperatorPolicy) and two-step handover", { timeout: 60_000 }, async () => {
   const stack = await startLocalV4Stack();
   try {
     assert.equal(v4RegistryArtifact.provenance.commit, PINNED_V4_FINGERPRINTS.commit);
@@ -230,12 +230,24 @@ test("Synced V5 fef8db0 pin supports 5-arg setNamespaceOperator(..., retireOpera
     });
     assert.equal(pendingAfter, "0x0000000000000000000000000000000000000000");
 
-    // 5-arg admin setNamespaceOperator with retireOperatorPolicy=false preserves existing premium price book!
+    // 5-arg admin setNamespaceOperator with retireOperatorPolicy=false refuses nonzero reset renewal price!
+    await assert.rejects(
+      () =>
+        stack.setNamespaceOperator({
+          namespaceId: club.namespaceId,
+          newOperator: stack.accounts.operatorB.address,
+          newPayee: stack.accounts.treasury.address,
+          newAnnualRenewalPrice: 200_000n,
+          retireOperatorPolicy: false,
+        }),
+    );
+
+    // 5-arg admin setNamespaceOperator with retireOperatorPolicy=false and 0 reset preserves existing premium price book!
     await stack.setNamespaceOperator({
       namespaceId: club.namespaceId,
       newOperator: stack.accounts.operatorB.address,
       newPayee: stack.accounts.treasury.address,
-      newAnnualRenewalPrice: 200_000n,
+      newAnnualRenewalPrice: 0n,
       retireOperatorPolicy: false,
     });
     const premiumPreserved = (await stack.publicClient.readContract({
@@ -243,9 +255,10 @@ test("Synced V5 fef8db0 pin supports 5-arg setNamespaceOperator(..., retireOpera
       abi: sharedRegistryV4Abi,
       functionName: "premiumPriceOf",
       args: [club.namespaceId, "flagship"],
-    })) as readonly [boolean, bigint];
+    })) as readonly [boolean, bigint, bigint];
     assert.equal(premiumPreserved[0], true, "retireOperatorPolicy=false must preserve premium price override");
     assert.equal(premiumPreserved[1], 42_000_000n);
+    assert.equal(premiumPreserved[2], 100_000n);
 
     // 5-arg admin setNamespaceOperator with retireOperatorPolicy=true retires the old operator price book!
     await stack.setNamespaceOperator({
@@ -260,8 +273,10 @@ test("Synced V5 fef8db0 pin supports 5-arg setNamespaceOperator(..., retireOpera
       abi: sharedRegistryV4Abi,
       functionName: "premiumPriceOf",
       args: [club.namespaceId, "flagship"],
-    })) as readonly [boolean, bigint];
+    })) as readonly [boolean, bigint, bigint];
     assert.equal(premiumRetired[0], false, "retireOperatorPolicy=true must retire old operator premium overrides");
+    assert.equal(premiumRetired[1], 0n);
+    assert.equal(premiumRetired[2], 0n);
   } finally {
     await stack.dispose();
   }

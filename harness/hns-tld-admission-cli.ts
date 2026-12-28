@@ -206,6 +206,11 @@ async function runCli(): Promise<void> {
     const tld = String(raw.tld).trim().toLowerCase();
     const hnsVerification = await observeHnsForCli(raw, tld);
     const scope = raw.scope as Record<string, unknown>;
+    const parsePriceAtom = (val: unknown): bigint => {
+      const text = String(val ?? "").trim();
+      if (text === "NOT_FOR_SALE") return (1n << 256n) - 1n;
+      return BigInt(text);
+    };
     const plan = await planTldAdmission(sourceOptions, {
       tld,
       operator: raw.operator as Address,
@@ -214,10 +219,24 @@ async function runCli(): Promise<void> {
       maxAuthorityLifetimeSeconds: BigInt(String(raw.maxAuthorityLifetimeSeconds ?? 30 * 86400)),
       attestationLifetimeSeconds: BigInt(String(raw.attestationLifetimeSeconds ?? 30 * 86400)),
       annualRenewalPrice: BigInt(String(raw.annualRenewalPrice)),
+      ...(raw.reservedRenewalPrice !== undefined
+        ? { reservedRenewalPrice: BigInt(String(raw.reservedRenewalPrice)) }
+        : {}),
       namespaceClaimLimit: BigInt(String(raw.namespaceClaimLimit)),
       minFreeLabelLength: raw.minFreeLabelLength !== undefined ? Number(raw.minFreeLabelLength) : 8,
+      ...(Array.isArray(raw.lengthTiers)
+        ? {
+            lengthTiers: (raw.lengthTiers as Array<Record<string, unknown>>).map((row) => ({
+              primaryPrice: parsePriceAtom(row.primaryPrice),
+              annualRenewalPrice: BigInt(String(row.annualRenewalPrice)),
+            })),
+          }
+        : {}),
       ...(Array.isArray(raw.shorterTierPrices)
-        ? { shorterTierPrices: raw.shorterTierPrices.map((v) => BigInt(String(v))) }
+        ? { shorterTierPrices: raw.shorterTierPrices.map(parsePriceAtom) }
+        : {}),
+      ...(Array.isArray(raw.lengthRenewalPrices)
+        ? { lengthRenewalPrices: raw.lengthRenewalPrices.map((v) => BigInt(String(v))) }
         : {}),
       ...(typeof raw.entranceHostname === "string" ? { entranceHostname: raw.entranceHostname } : {}),
       ...(Array.isArray(raw.reservedLabels) ? { reservedLabels: raw.reservedLabels.map(String) } : {}),
@@ -226,6 +245,9 @@ async function runCli(): Promise<void> {
             specialNameRules: (raw.specialNameRules as Array<Record<string, unknown>>).map((r) => ({
               label: String(r.label ?? ""),
               kind: String(r.kind ?? ""),
+              ...(r.annualRenewalPrice !== undefined
+                ? { annualRenewalPrice: BigInt(String(r.annualRenewalPrice)) }
+                : {}),
             })),
           }
         : {}),

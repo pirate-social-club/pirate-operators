@@ -31,6 +31,7 @@ import { DNS_TYPE_CODES, HsdRpcClient, type DnsQueryResult, type QueryDnsType } 
 import { PowerDnsClient, type PowerDnsCryptokey } from "../packages/community-names/pirate-zone-publisher.ts";
 import {
   buildSafeLengthPrices,
+  buildSafeLengthTiers,
   executePlannedRegistryActions,
   NOT_FOR_SALE,
   observeHsdTldHolder,
@@ -199,6 +200,55 @@ test("buildSafeLengthPrices guards against the <8-tier, zero-price, rising-price
   assert.throws(() => buildSafeLengthPrices(8, [0n, 0n, 0n, 0n, 0n, 0n, 0n]), /invalid_length_price_value/);
   assert.throws(() => buildSafeLengthPrices(8, [1n, 2n, 3n, 4n, 5n, 6n, 7n]), /invalid_length_prices_order/);
   assert.throws(() => buildSafeLengthPrices(11), /invalid_min_free_label_length/);
+
+  // Paired tiers: separate schedule length (10) from minFreeLabelLength (8), allowing distinct renewals at 8, 9, 10+
+  // and non-monotonic renewals, while validating renewal bounds before the NOT_FOR_SALE primary skip.
+  const tenTiers = buildSafeLengthTiers({
+    minFreeLabelLength: 8,
+    defaultAnnualRenewalPrice: 100_000n,
+    lengthTiers: [
+      { primaryPrice: 500n, annualRenewalPrice: 10n },
+      { primaryPrice: 200n, annualRenewalPrice: 20n },
+      { primaryPrice: 100n, annualRenewalPrice: 30n },
+      { primaryPrice: 50n, annualRenewalPrice: 40n },
+      { primaryPrice: 25n, annualRenewalPrice: 50n },
+      { primaryPrice: 15n, annualRenewalPrice: 60n },
+      { primaryPrice: 10n, annualRenewalPrice: 70n },
+      { primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 3_000_000n },
+      { primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 1_000_000n },
+      { primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 0n },
+    ],
+  });
+  assert.equal(tenTiers.length, 10);
+  assert.equal(tenTiers[7]!.annualRenewalPrice, 3_000_000n);
+  assert.equal(tenTiers[8]!.annualRenewalPrice, 1_000_000n);
+  assert.equal(tenTiers[9]!.annualRenewalPrice, 0n);
+
+  // Closed tier with NOT_FOR_SALE or >uint128.max renewal must be refused!
+  assert.throws(
+    () =>
+      buildSafeLengthTiers({
+        minFreeLabelLength: 2,
+        defaultAnnualRenewalPrice: 0n,
+        lengthTiers: [
+          { primaryPrice: 10n, annualRenewalPrice: 1n },
+          { primaryPrice: NOT_FOR_SALE, annualRenewalPrice: NOT_FOR_SALE },
+        ],
+      }),
+    /invalid_length_renewal_price_value/,
+  );
+  assert.throws(
+    () =>
+      buildSafeLengthTiers({
+        minFreeLabelLength: 2,
+        defaultAnnualRenewalPrice: 0n,
+        lengthTiers: [
+          { primaryPrice: 10n, annualRenewalPrice: 1n },
+          { primaryPrice: 5n, annualRenewalPrice: 1n },
+        ],
+      }),
+    /invalid_free_tier_primary/,
+  );
 });
 
 test("Idempotent TLD admission locks renewal price, 8 tiers, and batched special rules before opening; 30-day refresh checks holder, NS, glue, and DNSSEC", { timeout: 60_000 }, async () => {
@@ -265,14 +315,27 @@ test("Idempotent TLD admission locks renewal price, 8 tiers, and batched special
       maxAuthorityLifetimeSeconds: 30n * 86400n,
       attestationLifetimeSeconds: 30n * 86400n,
       annualRenewalPrice: 5_000_000n,
+      reservedRenewalPrice: 6_000_000n,
       namespaceClaimLimit: 500n,
       minFreeLabelLength: 8,
+      lengthRenewalPrices: [
+        50_000_000n,
+        25_000_000n,
+        15_000_000n,
+        10_000_000n,
+        8_000_000n,
+        7_000_000n,
+        6_000_000n,
+        5_000_000n, // 8L
+        2_000_000n, // 9L
+        0n, // 10L+
+      ],
       entranceHostname: "club.testtld",
       reservedLabels: ["admin", "ns1"],
       specialNameRules: [
         { label: "specialvip", kind: "reserved" },
-        // Unknown kind in open list must fail closed as NOT_FOR_SALE on-chain!
-        { label: "dutchlot", kind: "dutch_auction" },
+        // Unknown kind in open list must fail closed as NOT_FOR_SALE on-chain with its deliberate renewal!
+        { label: "dutchlot", kind: "dutch_auction", annualRenewalPrice: 25_000_000n },
       ],
       rulesPerBatch: 2,
       hnsVerification: await goodHnsVerification(),
@@ -320,8 +383,14 @@ test("Idempotent TLD admission locks renewal price, 8 tiers, and batched special
       maxAuthorityLifetimeSeconds: admissionInput.maxAuthorityLifetimeSeconds.toString(),
       attestationLifetimeSeconds: admissionInput.attestationLifetimeSeconds.toString(),
       annualRenewalPrice: admissionInput.annualRenewalPrice.toString(),
+      reservedRenewalPrice: admissionInput.reservedRenewalPrice.toString(),
+      lengthRenewalPrices: admissionInput.lengthRenewalPrices.map((v) => v.toString()),
       namespaceClaimLimit: admissionInput.namespaceClaimLimit.toString(),
-      specialNameRules: admissionInput.specialNameRules,
+      specialNameRules: admissionInput.specialNameRules.map((r) => ({
+        label: r.label,
+        kind: r.kind,
+        ...(r.annualRenewalPrice !== undefined ? { annualRenewalPrice: r.annualRenewalPrice.toString() } : {}),
+      })),
       scope: { ...admissionInput.scope, totalClaimLimit: admissionInput.scope.totalClaimLimit.toString() },
     };
     const { pirateFeeBps: _droppedFee, ...withoutFee } = baseCliPayload;
@@ -438,66 +507,95 @@ test("Idempotent TLD admission locks renewal price, 8 tiers, and batched special
       abi: sharedRegistryV4Abi,
       functionName: "premiumPriceOf",
       args: [nsId, "club"],
-    })) as readonly [boolean, bigint];
-    assert.deepEqual(clubPrice, [true, NOT_FOR_SALE]);
+    })) as readonly [boolean, bigint, bigint];
+    assert.deepEqual(clubPrice, [true, NOT_FOR_SALE, 6_000_000n]);
 
     const dutchPrice = (await stack.publicClient.readContract({
       address: stack.source.registry,
       abi: sharedRegistryV4Abi,
       functionName: "premiumPriceOf",
       args: [nsId, "dutchlot"],
-    })) as readonly [boolean, bigint];
-    assert.deepEqual(dutchPrice, [true, NOT_FOR_SALE], "unknown special rule kind must fail closed as NOT_FOR_SALE");
+    })) as readonly [boolean, bigint, bigint];
+    assert.deepEqual(
+      dutchPrice,
+      [true, NOT_FOR_SALE, 25_000_000n],
+      "unknown special rule kind must fail closed as NOT_FOR_SALE with deliberate renewal price",
+    );
 
     const specialVipPrice = (await stack.publicClient.readContract({
       address: stack.source.registry,
       abi: sharedRegistryV4Abi,
       functionName: "premiumPriceOf",
       args: [nsId, "specialvip"],
-    })) as readonly [boolean, bigint];
-    assert.deepEqual(specialVipPrice, [true, NOT_FOR_SALE]);
+    })) as readonly [boolean, bigint, bigint];
+    assert.deepEqual(specialVipPrice, [true, NOT_FOR_SALE, 6_000_000n]);
 
-    const freeQuote = (await stack.publicClient.readContract({
+    const freeQuote8 = (await stack.publicClient.readContract({
       address: stack.source.registry,
       abi: sharedRegistryV4Abi,
       functionName: "quote",
       args: [nsId, communityId, "sailor01"],
     })) as { initialPrice: bigint; issuanceEnabled: boolean; annualRenewalPrice: bigint };
-    assert.equal(freeQuote.initialPrice, 0n);
-    assert.equal(freeQuote.issuanceEnabled, true);
-    assert.equal(freeQuote.annualRenewalPrice, 5_000_000n);
+    assert.equal(freeQuote8.initialPrice, 0n);
+    assert.equal(freeQuote8.issuanceEnabled, true);
+    assert.equal(freeQuote8.annualRenewalPrice, 5_000_000n);
+
+    const freeQuote9 = (await stack.publicClient.readContract({
+      address: stack.source.registry,
+      abi: sharedRegistryV4Abi,
+      functionName: "quote",
+      args: [nsId, communityId, "sailor009"],
+    })) as { initialPrice: bigint; issuanceEnabled: boolean; annualRenewalPrice: bigint };
+    assert.equal(freeQuote9.issuanceEnabled, true);
+    assert.equal(freeQuote9.annualRenewalPrice, 2_000_000n);
+
+    const freeQuote10 = (await stack.publicClient.readContract({
+      address: stack.source.registry,
+      abi: sharedRegistryV4Abi,
+      functionName: "quote",
+      args: [nsId, communityId, "sailor0010"],
+    })) as { initialPrice: bigint; issuanceEnabled: boolean; annualRenewalPrice: bigint };
+    assert.equal(freeQuote10.issuanceEnabled, true);
+    assert.equal(freeQuote10.annualRenewalPrice, 0n);
 
     const clubQuote = (await stack.publicClient.readContract({
       address: stack.source.registry,
       abi: sharedRegistryV4Abi,
       functionName: "quote",
       args: [nsId, communityId, "club"],
-    })) as { initialPrice: bigint; issuanceEnabled: boolean; salesEnabled: boolean };
+    })) as { initialPrice: bigint; issuanceEnabled: boolean; salesEnabled: boolean; annualRenewalPrice: bigint };
     assert.equal(clubQuote.initialPrice, NOT_FOR_SALE);
     assert.equal(clubQuote.issuanceEnabled, false);
     assert.equal(clubQuote.salesEnabled, false);
+    assert.equal(clubQuote.annualRenewalPrice, 6_000_000n);
 
-    // 4. Running planTldAdmission a SECOND time is a no-op (idempotent!), and Point 14: changing config prices
-    // on an already-opened TLD only reports `policyDiffs` without overwriting moderator edits unless forced!
+    // 4. Running planTldAdmission a SECOND time is a no-op (idempotent!), and Point 14: changing config renewal
+    // prices on an already-opened TLD only reports `policyDiffs` without overwriting moderator edits unless forced!
     const plan2 = await planTldAdmission(await stack.sourceOptions(), admissionInput);
     assert.equal(plan2.status, "already_converged");
     assert.equal(plan2.actions.length, 0);
 
+    const updatedLengthRenewals = [...admissionInput.lengthRenewalPrices];
+    updatedLengthRenewals[7] = 9_000_000n;
     const openedDiffPlan = await planTldAdmission(await stack.sourceOptions(), {
       ...admissionInput,
-      annualRenewalPrice: 9_000_000n,
+      lengthRenewalPrices: updatedLengthRenewals,
+      reservedRenewalPrice: 12_000_000n,
     });
     assert.equal(openedDiffPlan.status, "already_converged");
     assert.equal(openedDiffPlan.actions.length, 0, "must not overwrite prices on an already-opened TLD by default");
-    assert.ok(openedDiffPlan.policyDiffs.some((d) => d.includes("annualRenewalPrice")));
+    assert.ok(openedDiffPlan.policyDiffs.some((d) => d.includes("lengthPrices")));
+    assert.ok(openedDiffPlan.policyDiffs.some((d) => d.includes('reserved label "club"')));
 
     const forcedPlan = await planTldAdmission(await stack.sourceOptions(), {
       ...admissionInput,
-      annualRenewalPrice: 9_000_000n,
+      lengthRenewalPrices: updatedLengthRenewals,
+      reservedRenewalPrice: 12_000_000n,
       forceUpdateOpenedPolicy: true,
     });
     assert.equal(forcedPlan.status, "ready");
-    assert.ok(forcedPlan.actions.some((a) => a.functionName === "setAnnualRenewalPrice"));
+    assert.ok(forcedPlan.actions.some((a) => a.functionName === "setLengthPrices"));
+    assert.ok(forcedPlan.actions.some((a) => a.functionName === "setPremiumPrices"));
 
     // 5. 30-day Refresh verification (Change 4 + Points 3 & 21): holder ADDRESS, NS, glue, DNSSEC, and HNS expiry cap!
     const holderId = holderAddress;

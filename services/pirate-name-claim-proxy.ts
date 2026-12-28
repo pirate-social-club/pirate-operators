@@ -286,13 +286,25 @@ export async function pirateNamesCommunityProxyApi(
     if (method === "POST") {
       const body = (await jsonBody(request, 4096)) as Record<string, unknown>;
       const keys = Object.keys(body);
-      const allowedKeys = new Set(["idempotencyKey", "label", "tld"]);
+      const allowedKeys = new Set([
+        "idempotencyKey",
+        "label",
+        "tld",
+        "maxAnnualRenewalPriceAtomic",
+        "renewalToken",
+      ]);
       if (
         !keys.includes("idempotencyKey") ||
         !keys.includes("label") ||
         keys.some((k) => !allowedKeys.has(k))
       ) {
-        return reply({ error: "request_conflict", message: "expected idempotencyKey, label, and optional tld" }, 400);
+        return reply(
+          {
+            error: "request_conflict",
+            message: "expected idempotencyKey, label, and optional tld, maxAnnualRenewalPriceAtomic, renewalToken",
+          },
+          400,
+        );
       }
       let bodyTld: string | undefined;
       if (body.tld !== undefined) {
@@ -305,10 +317,20 @@ export async function pirateNamesCommunityProxyApi(
         }
         bodyTld = normalized;
       }
+      if (body.maxAnnualRenewalPriceAtomic !== undefined && typeof body.maxAnnualRenewalPriceAtomic !== "string") {
+        return reply({ error: "invalid_renewal_limit", message: "maxAnnualRenewalPriceAtomic must be a string" }, 400);
+      }
+      if (body.renewalToken !== undefined && typeof body.renewalToken !== "string") {
+        return reply({ error: "invalid_renewal_limit", message: "renewalToken must be a string" }, 400);
+      }
       forwardBody = JSON.stringify({
         idempotencyKey: String(body.idempotencyKey ?? ""),
         label: String(body.label ?? ""),
         ...(bodyTld !== undefined ? { tld: bodyTld } : {}),
+        ...(body.maxAnnualRenewalPriceAtomic !== undefined
+          ? { maxAnnualRenewalPriceAtomic: body.maxAnnualRenewalPriceAtomic }
+          : {}),
+        ...(body.renewalToken !== undefined ? { renewalToken: body.renewalToken } : {}),
       });
     }
 

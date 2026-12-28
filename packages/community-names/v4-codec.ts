@@ -1,6 +1,6 @@
 // Independently owned V5 identity, DNS record codecs, and error types.
 // Provenance: adapted from pirate-social-club/pirate-registry feat/shared-names-v5-20261228
-// (commit fef8db00bacbc33e53cd9b3e6866dba5f15b070e, tree 2aa6ea98e29c9b89fbb549e593b4dd2bdb4afade,
+// (commit a31c369b7a405818c6b45e88d70a080edf7435e4, tree d57b44c55f09f0530bc64221235d7fb825f7a172,
 // packages/resolver/src/{shared-keys-v5,encoding,delegation}.ts and packages/sdk/src/shared-names-v5.ts);
 // no workspace link back to pirate-registry.
 import {

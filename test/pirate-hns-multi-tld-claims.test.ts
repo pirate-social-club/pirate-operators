@@ -148,7 +148,13 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
       address: stack.source.registry,
       abi: sharedRegistryV4Abi,
       functionName: "setPremiumPrices",
-      args: [tld1.namespaceId, ["reserved1", "pricedone"], [NOT_FOR_SALE, 25_000_000n]],
+      args: [
+        tld1.namespaceId,
+        [
+          { label: "reserved1", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n },
+          { label: "pricedone", primaryPrice: 25_000_000n, annualRenewalPrice: 100_000n },
+        ],
+      ],
     });
     await stack.publicClient.waitForTransactionReceipt({ hash: txRules });
     await stack.settle();
@@ -453,7 +459,7 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
         address: stack.source.registry,
         abi: sharedRegistryV4Abi,
         functionName: "setPremiumPrices",
-        args: [tld1.namespaceId, ["reserved2"], [NOT_FOR_SALE]],
+        args: [tld1.namespaceId, [{ label: "reserved2", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n }]],
       });
       await stack.publicClient.waitForTransactionReceipt({ hash: txBump });
       await stack.settle();
@@ -481,7 +487,7 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
         address: stack.source.registry,
         abi: sharedRegistryV4Abi,
         functionName: "setPremiumPrices",
-        args: [tld1.namespaceId, ["harbor04"], [NOT_FOR_SALE]],
+        args: [tld1.namespaceId, [{ label: "harbor04", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n }]],
       });
       await stack.publicClient.waitForTransactionReceipt({ hash: txReserveOwn });
       await stack.settle();
@@ -494,6 +500,167 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
       assert.equal(refusedResign.status, 409);
       assert.equal(((await refusedResign.json()) as Record<string, unknown>).error, "name_reserved");
       assert.equal(grantSignCount, signBeforeRefusedResign);
+
+      // Renewal ceiling protection (CONTRACT-RENEWALS.md):
+      //  a) Quote -> operator raises renewal -> POST with old maxAnnualRenewalPriceAtomic refuses 409 before signing.
+      //  b) Wrong renewalToken refuses 409 renewal_terms_changed before signing.
+      //  c) Pending claim -> operator raises renewal (or sets higher premium renewal) -> retry refuses 409
+      //     renewal_price_changed without signing; lowering renewal -> auto-resign keeps original ceiling;
+      //     re-submitting with new idempotencyKey and accepted higher maxAnnualRenewalPriceAtomic succeeds!
+      const tokenD = await mint("member-renewal-guard", stack.accounts.payeeB.address);
+      const quoteBeforeRise = (await (await fetch(`${server.url}/api/pirate-names/quote?label=tidepool1&tld=secondtld`, {
+        headers: { authorization: `Bearer ${tokenD}` },
+      })).json()) as PirateClaimQuoteView;
+      assert.equal(quoteBeforeRise.annualRenewalPriceAtomic, "100000");
+
+      // Raise renewal price on secondtld (all lengths -> 500_000) between quote and POST!
+      const txRaiseTld2 = await adminWallet.writeContract({
+        address: stack.source.registry,
+        abi: sharedRegistryV4Abi,
+        functionName: "setLengthPrices",
+        args: [tld2.namespaceId, [{ primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 500_000n }]],
+      });
+      await stack.publicClient.waitForTransactionReceipt({ hash: txRaiseTld2 });
+      await stack.settle();
+
+      const signBeforeCeiling = grantSignCount;
+      const postAboveCap = await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${tokenD}` },
+        body: JSON.stringify({
+          idempotencyKey: "s2-ren-post-cap-01",
+          label: "tidepool1",
+          tld: "secondtld",
+          maxAnnualRenewalPriceAtomic: quoteBeforeRise.annualRenewalPriceAtomic,
+          renewalToken: quoteBeforeRise.renewalToken,
+        }),
+      });
+      assert.equal(postAboveCap.status, 409);
+      assert.equal(((await postAboveCap.json()) as Record<string, unknown>).error, "renewal_price_changed");
+      assert.equal(grantSignCount, signBeforeCeiling, "must never sign when renewal exceeds maxAnnualRenewalPriceAtomic");
+
+      const postWrongToken = await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${tokenD}` },
+        body: JSON.stringify({
+          idempotencyKey: "s2-ren-post-tok-01",
+          label: "tidepool1",
+          tld: "secondtld",
+          maxAnnualRenewalPriceAtomic: "500000",
+          renewalToken: stack.accounts.treasury.address,
+        }),
+      });
+      assert.equal(postWrongToken.status, 409);
+      assert.equal(((await postWrongToken.json()) as Record<string, unknown>).error, "renewal_terms_changed");
+      assert.equal(grantSignCount, signBeforeCeiling);
+
+      // Create pending claim at 500_000 (without explicit max -> first quote 500_000 is stored as the limit),
+      // then operator raises renewal to 900_000 -> retry MUST refuse 409 renewal_price_changed and NOT sign!
+      failGrantOnce = true;
+      const pendingRenRes = await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${tokenD}` },
+        body: JSON.stringify({ idempotencyKey: "s2-ren-retry-cap-01", label: "tidepool1", tld: "secondtld" }),
+      });
+      assert.equal(pendingRenRes.status, 503);
+
+      // Replaying same idempotencyKey with a conflicting maxAnnualRenewalPriceAtomic refuses 409 request_conflict.
+      const conflictingReplay = await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${tokenD}` },
+        body: JSON.stringify({
+          idempotencyKey: "s2-ren-retry-cap-01",
+          label: "tidepool1",
+          tld: "secondtld",
+          maxAnnualRenewalPriceAtomic: "999999",
+        }),
+      });
+      assert.equal(conflictingReplay.status, 409);
+      assert.equal(((await conflictingReplay.json()) as Record<string, unknown>).error, "request_conflict");
+
+      const txRaiseAgain = await adminWallet.writeContract({
+        address: stack.source.registry,
+        abi: sharedRegistryV4Abi,
+        functionName: "setLengthPrices",
+        args: [tld2.namespaceId, [{ primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 900_000n }]],
+      });
+      await stack.publicClient.waitForTransactionReceipt({ hash: txRaiseAgain });
+      await stack.settle();
+
+      const signBeforeRetryRefusal = grantSignCount;
+      const retryAboveCap = await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${tokenD}` },
+        body: JSON.stringify({ idempotencyKey: "s2-ren-retry-cap-01", label: "tidepool1", tld: "secondtld" }),
+      });
+      assert.equal(retryAboveCap.status, 409);
+      assert.equal(((await retryAboveCap.json()) as Record<string, unknown>).error, "renewal_price_changed");
+      assert.equal(grantSignCount, signBeforeRetryRefusal, "retry must never auto-resign after renewal price increase");
+
+      // Unrelated reservation bump + lowering renewal back to 400_000 (<= original 500_000 limit) lets the
+      // original idempotencyKey auto-resign cleanly and lock 400_000!
+      const txLowerBack = await adminWallet.writeContract({
+        address: stack.source.registry,
+        abi: sharedRegistryV4Abi,
+        functionName: "setLengthPrices",
+        args: [tld2.namespaceId, [{ primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 400_000n }]],
+      });
+      await stack.publicClient.waitForTransactionReceipt({ hash: txLowerBack });
+      await stack.settle();
+
+      const retryWithinCap = await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${tokenD}` },
+        body: JSON.stringify({ idempotencyKey: "s2-ren-retry-cap-01", label: "tidepool1", tld: "secondtld" }),
+      });
+      assert.equal(retryWithinCap.status, 200);
+      const settledWithinCap = (await retryWithinCap.json()) as PirateClaimView;
+      assert.equal(settledWithinCap.state, "consumed");
+      assert.equal(settledWithinCap.receipt?.annualRenewalPriceAtomic, "400000");
+
+      // Also verify a fresh request after a 409 renewal_price_changed refusal can accept the new higher rate!
+      const tokenE = await mint("member-renewal-reaccept", stack.accounts.operatorB.address);
+      failGrantOnce = true;
+      const pendingE = await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${tokenE}` },
+        body: JSON.stringify({
+          idempotencyKey: "s2-ren-reaccept-01",
+          label: "seabird01",
+          tld: "secondtld",
+          maxAnnualRenewalPriceAtomic: "400000",
+        }),
+      });
+      assert.equal(pendingE.status, 503);
+      const txRaiseE = await adminWallet.writeContract({
+        address: stack.source.registry,
+        abi: sharedRegistryV4Abi,
+        functionName: "setPremiumPrices",
+        args: [tld2.namespaceId, [{ label: "seabird01", primaryPrice: 0n, annualRenewalPrice: 750_000n }]],
+      });
+      await stack.publicClient.waitForTransactionReceipt({ hash: txRaiseE });
+      await stack.settle();
+      const refusedE = await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${tokenE}` },
+        body: JSON.stringify({ idempotencyKey: "s2-ren-reaccept-01", label: "seabird01", tld: "secondtld" }),
+      });
+      assert.equal(refusedE.status, 409);
+      assert.equal(((await refusedE.json()) as Record<string, unknown>).error, "renewal_price_changed");
+      const acceptedE = await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${tokenE}` },
+        body: JSON.stringify({
+          idempotencyKey: "s2-ren-reaccept-02",
+          label: "seabird01",
+          tld: "secondtld",
+          maxAnnualRenewalPriceAtomic: "750000",
+        }),
+      });
+      assert.equal(acceptedE.status, 200);
+      const viewE = (await acceptedE.json()) as PirateClaimView;
+      assert.equal(viewE.state, "consumed");
+      assert.equal(viewE.receipt?.annualRenewalPriceAtomic, "750000");
 
       // 6. Point 7: Closing claims on testtld persists in pirate_v4_tlds across a full server restart!
       await server.setClaimsEnabled("testtld", false);
@@ -770,7 +937,7 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
         address: stack.source.registry,
         abi: sharedRegistryV4Abi,
         functionName: "setPremiumPrices",
-        args: [tld3.namespaceId, ["otherres8"], [NOT_FOR_SALE]],
+        args: [tld3.namespaceId, [{ label: "otherres8", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n }]],
       });
       await stack.publicClient.waitForTransactionReceipt({ hash: bumpTx });
       await stack.settle();

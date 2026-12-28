@@ -1,4 +1,4 @@
-// Shared local Anvil + SharedNameRegistryV5 (pirate-registry feat/shared-names-v5-20261228 fef8db00) + Miniflare D1 bootstrap
+// Shared local Anvil + SharedNameRegistryV5 (pirate-registry feat/shared-names-v5-20261228 a31c369b) + Miniflare D1 bootstrap
 // for the HNS Assignment 2 integration test and mixed-delegation regtest harness.
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -39,16 +39,16 @@ const TEST_MNEMONIC = "test test test test test test test test test test test ju
 const ZERO_DIGEST = `0x${"0".repeat(64)}` as Hex;
 
 export const PINNED_V4_FINGERPRINTS = Object.freeze({
-  commit: "fef8db00bacbc33e53cd9b3e6866dba5f15b070e",
-  mergeCommit: "fef8db00bacbc33e53cd9b3e6866dba5f15b070e",
-  tree: "2aa6ea98e29c9b89fbb549e593b4dd2bdb4afade",
-  sourceSha256: "20c73c188a44e18c5a241c68a4dd719c6c8f9f26b066179bb478fc5f38976b90",
-  abiSha256: "ae8d625e8f30f9e8d26d2d124ed7c4cfd3f6b2657cc47e8c4f670e76f82aafa9",
-  initCodeSha256: "e62e800ed73ec4ae75203fef8d50b960ba4c831ac6ef6031b0a35907eb24af92",
-  runtimeTemplateSha256: "23bd01a96333de489c95483ac4fc0b54464d97e797256667d815ec8fcad7a9f7",
-  initCodeBytes: 50302,
-  completeInitCodeBytes: 50398,
-  runtimeBytes: 48803,
+  commit: "a31c369b7a405818c6b45e88d70a080edf7435e4",
+  mergeCommit: "a31c369b7a405818c6b45e88d70a080edf7435e4",
+  tree: "d57b44c55f09f0530bc64221235d7fb825f7a172",
+  sourceSha256: "193d529f147cf55dd1c75b2c3ef0584f468ebea7494cb33e197db1bbe10ffce6",
+  abiSha256: "40bef5dcd3ea1e763857273422557a0ba141654ad2782071b81177815b912866",
+  initCodeSha256: "a8ef1a29356686858120a8654c00dbbfcbd5090a286f3d15b456eefad19d66da",
+  runtimeTemplateSha256: "0e1576832c8087a1ddae41d687b6756dbb86b36bbbab5c88ef8b98849ffb6c43",
+  initCodeBytes: 50885,
+  completeInitCodeBytes: 50981,
+  runtimeBytes: 49386,
 });
 
 export function assertPinnedV4ArtifactFingerprints(): void {
@@ -209,7 +209,7 @@ export async function startLocalV4Stack() {
       };
     };
 
-    // Prove vendored artifact and deployed bytecode match reviewed pirate-registry fef8db0 fingerprints & immutables.
+    // Prove vendored artifact and deployed bytecode match reviewed pirate-registry a31c369 fingerprints & immutables.
     assertPinnedV4ArtifactFingerprints();
     await verifySharedSourceV4(await sourceOptions());
 
@@ -239,7 +239,7 @@ export async function startLocalV4Stack() {
       payeeAddress?: Address;
       pirateFeeBps?: number;
       reservedLabels?: string[];
-      premiumLabels?: Array<{ label: string; price: bigint }>;
+      premiumLabels?: Array<{ label: string; price: bigint; renewalPrice?: bigint }>;
     }) => {
       const nsId = sharedNamespaceIdFor(opts.tld);
       const authHash = keccak256(stringToHex(opts.authTag));
@@ -273,8 +273,11 @@ export async function startLocalV4Stack() {
       if (opts.premiumLabels && opts.premiumLabels.length > 0) {
         await writeReg(opts.operatorIndex ?? 0, "setPremiumPrices", [
           nsId,
-          opts.premiumLabels.map((p) => p.label),
-          opts.premiumLabels.map((p) => p.price),
+          opts.premiumLabels.map((p) => ({
+            label: p.label,
+            primaryPrice: p.price,
+            annualRenewalPrice: p.renewalPrice ?? launchRenewalPrice,
+          })),
         ]);
       }
       const scopeAuth: ScopeAuthorizationV4 = {

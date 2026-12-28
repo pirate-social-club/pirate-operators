@@ -1,6 +1,6 @@
 // Reproducible Assignment 2 mixed-delegation regtest proof.
 // Proves end to end on local ephemeral infrastructure (zero mainnet/public writes):
-//  1. SharedNameRegistryV5 (pirate-registry fef8db0) verified on Anvil (--code-size-limit 524288).
+//  1. SharedNameRegistryV5 (pirate-registry a31c369) verified on Anvil (--code-size-limit 524288).
 //  2. Eligible free 8+ label.pirate claims delivered via pirate-operators claim service + D1 custody.
 //  3. Signed `.pirate.` zone published to PowerDNS 5.1 (ECDSAP256SHA256 + NSEC3) with DS anchored in hsd regtest.
 //  4. Mixed delegation verified end to end through hsd 8.0.0 DNSSEC-validating recursive resolver:

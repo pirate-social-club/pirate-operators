@@ -1,5 +1,5 @@
 // Standalone pirate-operators V5 grant-only free `label.<tld>` claim service.
-// Uses the reviewed SharedNameRegistryV5 interface (pirate-registry fef8db0),
+// Uses the reviewed SharedNameRegistryV5 interface (pirate-registry a31c369),
 // enforces strict 8+ canonical labels, separates grantSigner and submitter,
 // enforces atomic D1 gas-budget + active-slot CAS guards, validates signed
 // EIP-1559 transaction bytes before persistence and broadcast, resumes saved
@@ -201,6 +201,56 @@ interface StoredSignedTx {
 interface StoredPreparedEnvelope {
   selectionSha256: string;
   prepared: PreparedSharedClaimV4;
+  acceptedMaxAnnualRenewalPrice?: bigint;
+  acceptedRenewalToken?: Address;
+}
+
+const MAX_UINT128 = (1n << 128n) - 1n;
+
+function parseAcceptedRenewalTerms(input: {
+  maxAnnualRenewalPriceAtomic?: string | bigint;
+  renewalToken?: string;
+}): { maxAnnualRenewalPrice?: bigint; renewalToken?: Address } {
+  let maxAnnualRenewalPrice: bigint | undefined;
+  if (input.maxAnnualRenewalPriceAtomic !== undefined) {
+    if (typeof input.maxAnnualRenewalPriceAtomic === "bigint") {
+      maxAnnualRenewalPrice = input.maxAnnualRenewalPriceAtomic;
+    } else if (typeof input.maxAnnualRenewalPriceAtomic === "string" && /^(0|[1-9][0-9]*)$/.test(input.maxAnnualRenewalPriceAtomic)) {
+      maxAnnualRenewalPrice = BigInt(input.maxAnnualRenewalPriceAtomic);
+    } else {
+      throw new PirateClaimServiceError(
+        "invalid_renewal_limit",
+        400,
+        "maxAnnualRenewalPriceAtomic must be a canonical non-negative integer string",
+      );
+    }
+    if (maxAnnualRenewalPrice < 0n || maxAnnualRenewalPrice > MAX_UINT128) {
+      throw new PirateClaimServiceError(
+        "invalid_renewal_limit",
+        400,
+        "maxAnnualRenewalPriceAtomic must be between 0 and uint128.max",
+      );
+    }
+  }
+  let renewalToken: Address | undefined;
+  if (input.renewalToken !== undefined) {
+    try {
+      renewalToken = requireNonzeroAddress(input.renewalToken, "invalid_renewal_limit");
+    } catch {
+      throw new PirateClaimServiceError("invalid_renewal_limit", 400, "renewalToken must be a non-zero EVM address");
+    }
+  }
+  return { maxAnnualRenewalPrice, renewalToken };
+}
+
+function envelopeAcceptedTerms(envelope: StoredPreparedEnvelope): {
+  acceptedMaxAnnualRenewalPrice: bigint;
+  acceptedRenewalToken: Address;
+} {
+  return {
+    acceptedMaxAnnualRenewalPrice: envelope.acceptedMaxAnnualRenewalPrice ?? envelope.prepared.annualRenewalPrice,
+    acceptedRenewalToken: getAddress(envelope.acceptedRenewalToken ?? envelope.prepared.renewalToken),
+  };
 }
 
 interface SlotSupersedeProof {
@@ -927,9 +977,15 @@ export class PirateNameClaimService {
     supersede?: SlotSupersedeProof,
     subjectSupersede?: AccountClaimSupersedeProof,
     recipientSupersede?: AccountClaimSupersedeProof,
+    acceptedTerms?: { acceptedMaxAnnualRenewalPrice: bigint; acceptedRenewalToken: Address },
   ): Promise<{ row: StoredClaimRow; created: boolean }> {
     const maxGasWei = this.config.gas.gasLimit * this.config.gas.maxFeePerGas;
-    const envelope: StoredPreparedEnvelope = { selectionSha256, prepared };
+    const envelope: StoredPreparedEnvelope = {
+      selectionSha256,
+      prepared,
+      acceptedMaxAnnualRenewalPrice: acceptedTerms?.acceptedMaxAnnualRenewalPrice ?? prepared.annualRenewalPrice,
+      acceptedRenewalToken: getAddress(acceptedTerms?.acceptedRenewalToken ?? prepared.renewalToken),
+    };
     const preparedJson = serializeWithBigInt(envelope);
     const preparedDigest = hashJson(JSON.parse(preparedJson));
     const bucket = this.config.gas.budgetBucket;
@@ -1498,11 +1554,13 @@ export class PirateNameClaimService {
 
   async #resignForPolicyRevision(
     row: StoredClaimRow,
-    prepared: PreparedSharedClaimV4,
+    envelope: StoredPreparedEnvelope,
     currentPolicyRevision: bigint,
     subjectId: string,
     resignDepth: number,
   ): Promise<PirateClaimView> {
+    const prepared = envelope.prepared;
+    const accepted = envelopeAcceptedTerms(envelope);
     if (resignDepth >= 3) {
       throw new PirateClaimServiceError("authority_changed", 503, "policy revision changed repeatedly during claim");
     }
@@ -1525,6 +1583,20 @@ export class PirateNameClaimService {
     }
     if (quoted.snapshot.quote.initialPrice > 0n) {
       throw new PirateClaimServiceError("not_free", 409, "label is no longer free-eligible");
+    }
+    if (getAddress(quoted.snapshot.quote.renewalToken) !== accepted.acceptedRenewalToken) {
+      throw new PirateClaimServiceError(
+        "renewal_terms_changed",
+        409,
+        "renewal payment token changed after claim was requested",
+      );
+    }
+    if (quoted.snapshot.quote.annualRenewalPrice > accepted.acceptedMaxAnnualRenewalPrice) {
+      throw new PirateClaimServiceError(
+        "renewal_price_changed",
+        409,
+        `annual renewal price ${quoted.snapshot.quote.annualRenewalPrice.toString()} exceeds accepted limit ${accepted.acceptedMaxAnnualRenewalPrice.toString()}`,
+      );
     }
     const recipient = getAddress(row.recipient);
     const [activeSlot, activeSubject, activeRecipient] = await Promise.all([
@@ -1570,6 +1642,7 @@ export class PirateNameClaimService {
       quoted.observedAt,
       this.config.timing,
     );
+    // Carry the member's original accepted renewal limit and token unchanged — never derive from the new quote.
     const { row: newRow } = await this.#persistOriginal(
       { subjectId: row.subject_id, ...(row.author_id ? { authorId: row.author_id } : {}), recipient },
       derivedKey,
@@ -1578,6 +1651,7 @@ export class PirateNameClaimService {
       slotSupersede,
       subjectSupersede,
       recipientSupersede,
+      accepted,
     );
     return this.#drivePersistedClaim(newRow, subjectId, resignDepth + 1);
   }
@@ -1609,10 +1683,11 @@ export class PirateNameClaimService {
     }
 
     // If an operator batch (e.g. reserved names) raised on-chain policy.revision while this grant was
-    // pending, the old grant can never verify on chain — re-quote and re-sign automatically.
+    // pending, the old grant can never verify on chain — re-quote and re-sign automatically
+    // only if the renewal price and token remain within the member's original accepted terms.
     const chainCheck = await this.#readCurrentTokenAndPolicy(opts, activeRow.label);
     if (chainCheck.policyRevision > prepared.claim.policyRevision) {
-      return this.#resignForPolicyRevision(activeRow, prepared, chainCheck.policyRevision, subjectId, resignDepth);
+      return this.#resignForPolicyRevision(activeRow, envelope, chainCheck.policyRevision, subjectId, resignDepth);
     }
 
     const nowSec = await this.#currentNowSec(opts);
@@ -1663,7 +1738,7 @@ export class PirateNameClaimService {
           return {
             resigned: await this.#resignForPolicyRevision(
               activeRow,
-              prepared,
+              envelope,
               postFailState.policyRevision,
               subjectId,
               resignDepth,
@@ -1681,7 +1756,12 @@ export class PirateNameClaimService {
 
   async claimFreeName(
     subject: PirateClaimSubject,
-    input: { idempotencyKey: string; label: string },
+    input: {
+      idempotencyKey: string;
+      label: string;
+      maxAnnualRenewalPriceAtomic?: string | bigint;
+      renewalToken?: string;
+    },
   ): Promise<PirateClaimView> {
     if (
       typeof input.idempotencyKey !== "string" ||
@@ -1695,23 +1775,40 @@ export class PirateNameClaimService {
     if (!parsedInputLabel || parsedInputLabel.visualLength < 8) {
       throw new PirateClaimServiceError("invalid_label", 422, "eligible free label requires 8-63 visual chars");
     }
+    const requestedTerms = parseAcceptedRenewalTerms(input);
     const canonicalInputLabel = parsedInputLabel.ascii;
-    input = { idempotencyKey: input.idempotencyKey, label: canonicalInputLabel };
+    input = { ...input, label: canonicalInputLabel };
     const recipient = requireNonzeroAddress(subject.recipient, "invalid_address");
+    const assertSameKeyCompatible = (winner: StoredClaimRow): void => {
+      if (winner.label !== input.label || getAddress(winner.recipient) !== recipient) {
+        throw new PirateClaimServiceError("request_conflict", 409, "idempotencyKey already bound to another claim");
+      }
+      if (requestedTerms.maxAnnualRenewalPrice !== undefined || requestedTerms.renewalToken !== undefined) {
+        const stored = envelopeAcceptedTerms(this.#decodeEnvelope(winner));
+        if (
+          (requestedTerms.maxAnnualRenewalPrice !== undefined &&
+            requestedTerms.maxAnnualRenewalPrice !== stored.acceptedMaxAnnualRenewalPrice) ||
+          (requestedTerms.renewalToken !== undefined &&
+            requestedTerms.renewalToken !== stored.acceptedRenewalToken)
+        ) {
+          throw new PirateClaimServiceError(
+            "request_conflict",
+            409,
+            "idempotencyKey already bound to different renewal terms",
+          );
+        }
+      }
+    };
     try {
       const existing = await this.#findByIdempotency(subject.subjectId, input.idempotencyKey);
       if (existing) {
-        if (existing.label !== input.label || getAddress(existing.recipient) !== recipient) {
-          throw new PirateClaimServiceError("request_conflict", 409, "idempotencyKey already bound to another claim");
-        }
+        assertSameKeyCompatible(existing);
         return await this.#drivePersistedClaim(existing, subject.subjectId);
       }
 
       const recheckSameKey = async (): Promise<StoredClaimRow | null> => {
         const winner = await this.#findByIdempotency(subject.subjectId, input.idempotencyKey);
-        if (winner && (winner.label !== input.label || getAddress(winner.recipient) !== recipient)) {
-          throw new PirateClaimServiceError("request_conflict", 409, "idempotencyKey already bound to another claim");
-        }
+        if (winner) assertSameKeyCompatible(winner);
         return winner;
       };
 
@@ -1768,6 +1865,24 @@ export class PirateNameClaimService {
       if (quoted.snapshot.quote.initialPrice > 0n) {
         throw new PirateClaimServiceError("not_free", 409, "label is not free-eligible");
       }
+      const quotedRenewalToken = getAddress(quoted.snapshot.quote.renewalToken);
+      const acceptedRenewalToken = requestedTerms.renewalToken ?? quotedRenewalToken;
+      const acceptedMaxAnnualRenewalPrice =
+        requestedTerms.maxAnnualRenewalPrice ?? quoted.snapshot.quote.annualRenewalPrice;
+      if (quotedRenewalToken !== acceptedRenewalToken) {
+        throw new PirateClaimServiceError(
+          "renewal_terms_changed",
+          409,
+          "renewal payment token differs from accepted token",
+        );
+      }
+      if (quoted.snapshot.quote.annualRenewalPrice > acceptedMaxAnnualRenewalPrice) {
+        throw new PirateClaimServiceError(
+          "renewal_price_changed",
+          409,
+          `annual renewal price ${quoted.snapshot.quote.annualRenewalPrice.toString()} exceeds accepted limit ${acceptedMaxAnnualRenewalPrice.toString()}`,
+        );
+      }
 
       let supersede: SlotSupersedeProof | undefined;
       const activeSlot = await this.#findActiveSlot(input.label);
@@ -1776,9 +1891,7 @@ export class PirateNameClaimService {
         // that missed the initial lookup converges on the winning original instead of failing name_taken.
         const sameKeyWinner = await this.#findByIdempotency(subject.subjectId, input.idempotencyKey);
         if (sameKeyWinner) {
-          if (sameKeyWinner.label !== input.label || getAddress(sameKeyWinner.recipient) !== recipient) {
-            throw new PirateClaimServiceError("request_conflict", 409, "idempotencyKey already bound to another claim");
-          }
+          assertSameKeyCompatible(sameKeyWinner);
           return await this.#drivePersistedClaim(sameKeyWinner, subject.subjectId);
         }
         try {
@@ -1786,9 +1899,7 @@ export class PirateNameClaimService {
         } catch (slotErr) {
           const racedSameKey = await this.#findByIdempotency(subject.subjectId, input.idempotencyKey);
           if (racedSameKey) {
-            if (racedSameKey.label !== input.label || getAddress(racedSameKey.recipient) !== recipient) {
-              throw new PirateClaimServiceError("request_conflict", 409, "idempotencyKey already bound to another claim");
-            }
+            assertSameKeyCompatible(racedSameKey);
             return await this.#drivePersistedClaim(racedSameKey, subject.subjectId);
           }
           throw slotErr;
@@ -1813,6 +1924,7 @@ export class PirateNameClaimService {
         supersede,
         subjectSupersede,
         recipientSupersede,
+        { acceptedMaxAnnualRenewalPrice, acceptedRenewalToken },
       );
       // Always drive from the persisted winning row (never localPrepared) so concurrent
       // same-key callers converge on one exact requestId, claim, grant, and transaction.
@@ -2091,16 +2203,26 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
       if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405);
       const body = (await jsonBody(request, 4096)) as Record<string, unknown>;
       const keys = Object.keys(body);
-      const allowedKeys = new Set(["idempotencyKey", "label", "tld"]);
+      const allowedKeys = new Set(["idempotencyKey", "label", "tld", "maxAnnualRenewalPriceAtomic", "renewalToken"]);
       if (
         !keys.includes("idempotencyKey") ||
         !keys.includes("label") ||
         keys.some((k) => !allowedKeys.has(k))
       ) {
-        throw new PirateClaimServiceError("request_conflict", 400, "expected idempotencyKey, label, and optional tld");
+        throw new PirateClaimServiceError(
+          "request_conflict",
+          400,
+          "expected idempotencyKey, label, and optional tld, maxAnnualRenewalPriceAtomic, renewalToken",
+        );
       }
       if (body.tld !== undefined && typeof body.tld !== "string") {
         throw new PirateClaimServiceError("request_conflict", 400, "tld must be a string");
+      }
+      if (body.maxAnnualRenewalPriceAtomic !== undefined && typeof body.maxAnnualRenewalPriceAtomic !== "string") {
+        throw new PirateClaimServiceError("invalid_renewal_limit", 400, "maxAnnualRenewalPriceAtomic must be a string");
+      }
+      if (body.renewalToken !== undefined && typeof body.renewalToken !== "string") {
+        throw new PirateClaimServiceError("invalid_renewal_limit", 400, "renewalToken must be a string");
       }
       const entry = selectTldEntry(entries, typeof body.tld === "string" ? body.tld : undefined);
       if (!entry.claimsEnabled) {
@@ -2109,6 +2231,10 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
       const view = await entry.service.claimFreeName(subject, {
         idempotencyKey: String(body.idempotencyKey ?? ""),
         label: String(body.label ?? ""),
+        ...(body.maxAnnualRenewalPriceAtomic !== undefined
+          ? { maxAnnualRenewalPriceAtomic: body.maxAnnualRenewalPriceAtomic }
+          : {}),
+        ...(body.renewalToken !== undefined ? { renewalToken: body.renewalToken } : {}),
       });
       return reply(view, 200);
     }

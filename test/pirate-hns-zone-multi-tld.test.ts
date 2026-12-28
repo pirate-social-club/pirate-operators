@@ -190,7 +190,16 @@ test("Slice 1: multi-TLD zone publisher synthesizes default A/AAAA/TLSA, cleans 
     const NOT_FOR_SALE = (1n << 256n) - 1n;
     await stack.writeReg(0, "setLengthPrices", [
       tld1.namespaceId,
-      [100_000n, 100_000n, 100_000n, 100_000n, 100_000n, 100_000n, 100_000n, NOT_FOR_SALE],
+      [
+        { primaryPrice: 100_000n, annualRenewalPrice: 100_000n },
+        { primaryPrice: 100_000n, annualRenewalPrice: 100_000n },
+        { primaryPrice: 100_000n, annualRenewalPrice: 100_000n },
+        { primaryPrice: 100_000n, annualRenewalPrice: 100_000n },
+        { primaryPrice: 100_000n, annualRenewalPrice: 100_000n },
+        { primaryPrice: 100_000n, annualRenewalPrice: 100_000n },
+        { primaryPrice: 100_000n, annualRenewalPrice: 100_000n },
+        { primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n },
+      ],
     ]);
     await stack.writeReg(0, "setSalesEnabled", [tld1.namespaceId, true]);
     // Mint mock payment token and approve registry for memberA (account index 5) to buy 3-char `cat.testtld`.
