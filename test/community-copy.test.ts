@@ -11,7 +11,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { Writable } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
 import { basename, join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { describe, test, type TestContext } from "node:test";
 import { Miniflare } from "miniflare";
 import { serveCommunityCopy } from "../deploy/linux/web2-community-copy-cli.ts";
 import { copyWriter, publicKeyArgument, readPublicKey } from "../deploy/linux/community-copy-format.ts";
@@ -2823,8 +2823,9 @@ test(`${scheduled ? "scheduled" : "manual"} copies check practice receipts after
 // The restart pins both admissions before either write. A first publishing
 // receipt can lose its practice link. Even after intent removal, confirmation
 // can leave damaged bytes for upgrade. A live pair also needs confirmed approval.
-for (const scheduled of [false, true])
-test(`${scheduled ? "scheduled" : "manual"} copies retain practice restart evidence`, { timeout: 120_000 }, async t => {
+type RestartEvidenceFiles = Record<string, string>;
+
+async function buildPracticeRestartEvidence() {
   const { record, applied, live, signed, backend, publishing, admission, activation, rotation, original, practice, published,
     publishingText } = await practiceRestartRecords();
   const start = "state/plans/web2-start-intent.json", restart = "state/plans/web2-private-practice-activation-restart.json";
@@ -2851,8 +2852,7 @@ test(`${scheduled ? "scheduled" : "manual"} copies retain practice restart evide
     containers: [{ ...prior, key: worker.key, id: worker.id }, prior] }),
     [publishing]: line({ ...published, containers: [app, worker] }) };
 
-  type Files = Record<string, string>;
-  function copy(label: string, files: Files, problem?: string): CopyChanges[number] {
+  function copy(label: string, files: RestartEvidenceFiles, problem?: string): CopyChanges[number] {
     const absent = [restart, publishing, practiceReceipt, admission, practiceAdmission, practiceSidecar].filter(path => !(path in files));
     return [label, async folder => {
       for (const path of absent) await rm(join(folder, path), { force: true });
@@ -2865,81 +2865,136 @@ test(`${scheduled ? "scheduled" : "manual"} copies retain practice restart evide
     }];
   }
   // Each fault gets its own successful copy and marker, even if another case fails.
-  function fault(label: string, good: Files, path: string, replacement: string | undefined, problem = path) {
-    return t.test(label, child => {
-      const changed = { ...good };
-      assert(Object.hasOwn(good, path));
-      assert.notEqual(good[path], replacement);
-      if (replacement === undefined) delete changed[path];
-      else changed[path] = replacement;
-      return checkCopies(child, scheduled, [copy("unchanged control for " + label, good), copy(label, changed, problem)]);
-    });
+  function faultFor(t: TestContext, scheduled: boolean) {
+    return (label: string, good: RestartEvidenceFiles, path: string, replacement: string | undefined, problem = path) =>
+      t.test(label, { timeout: 60_000 }, child => {
+        const changed = { ...good };
+        assert(Object.hasOwn(good, path));
+        assert.notEqual(good[path], replacement);
+        if (replacement === undefined) delete changed[path];
+        else changed[path] = replacement;
+        return checkCopies(child, scheduled, [copy("unchanged control for " + label, good), copy(label, changed, problem)]);
+      });
   }
+  return { applied, live, signed, publishing, admission, rotation, original, practice, published, publishingText,
+    restart, line, planId, planDigest, dormant, only, intent, before, interrupted, settled, pending, reopened,
+    app, worker, prior, two, copy, faultFor };
+}
 
-  await t.test("valid setup stages", child => checkCopies(child, scheduled, [
-    copy("dormant empty slots", dormant),
-    copy("retry parses the publishing admission as JSON", { ...interrupted, [admission]: only[admission].slice(0, -1) }),
-    copy("both writes before restart intent removal", { ...interrupted, [practiceReceipt]: line(practice) }),
-    copy("both receipts before the Wizard saves completion", pending),
-    copy("reopened for confirmation", reopened),
-    copy("publishing predates the intent", { ...before, [publishing]: line({ ...original,
-      containers: [{ ...app, startedAt: "2026-11-29T00:00:00Z" }] }) }),
-    copy("publishing at the intent start", { ...before, [publishing]: line({ ...original,
-      containers: [{ ...app, startedAt: prior.startedAt }] }) }),
-    copy("only one start advanced", { ...two, [publishing]: line({ ...original,
-      containers: [app, { ...worker, startedAt: prior.startedAt }] }) }),
-  ]));
-  for (const path of [admission, practiceAdmission]) {
-    await fault("before either receipt missing " + path, before, path, undefined);
-    await fault("before either receipt with empty " + path, before, path, "");
-  }
-  await fault("before either receipt missing practice LF", before, practiceAdmission, signed);
-  await fault("before either receipt with a different practice pin", before, restart,
-    line({ ...intent, activationDigest: "f".repeat(64) }));
-  await fault("before either receipt with a different publishing pin", before, restart,
-    line({ ...intent, publishingActivationDigest: canonicalDigest(rotation) }));
-  await fault("before either receipt missing the publishing pin", before, restart,
-    line({ schema: intent.schema, planId, planDigest, activationDigest: applied.activationDigest, containers: intent.containers }));
-  await fault("first publishing write lost the practice link", interrupted, publishing, line(original));
-  await fault("both starts advanced without the link", two, publishing, line({ ...original, containers: [app, worker] }));
-  await fault("first write and intent name different containers", interrupted, restart,
-    line({ ...intent, containers: [{ ...prior, id: worker.id }] }));
-  for (const [stage, files] of [["pending", pending], ["reopened", reopened]] as const) {
-    await fault(stage + " missing publishing admission", files, admission, undefined);
-    await fault(stage + " with empty publishing admission", files, admission, "");
-    for (const path of [publishing, practiceAdmission] as const)
-      await fault(stage + " missing final LF in " + path, files, path, files[path].slice(0, -1));
-  }
-  await fault("interrupted with stale publishing receipt", interrupted, publishing,
-    line({ ...published, activationDigest: canonicalDigest(rotation) }));
-  await fault("interrupted with unreadable publishing admission", interrupted, admission, "{\n");
-  await fault("interrupted with a different publishing pin", interrupted, restart,
-    line({ ...JSON.parse(interrupted[restart]), publishingActivationDigest: canonicalDigest(rotation) }));
-  for (const path of [publishing, practiceAdmission] as const) {
-    const text = interrupted[path];
-    assert(text.endsWith("\n"));
-    await fault("interrupted missing final LF in " + path, interrupted, path, text.slice(0, -1));
-  }
-  await fault("publishing alone after rotation", only, admission, publishingText(rotation), publishing);
-  for (const path of [admission, practiceAdmission]) {
-    await fault("interrupted missing " + path, interrupted, path, undefined);
-    await fault("interrupted with empty " + path, interrupted, path, "");
-    await fault("live pair missing " + path, settled, path, undefined);
-    await fault("live pair with empty " + path, settled, path, "");
-  }
-  for (const path of [publishing, practiceReceipt, practiceAdmission, practiceSidecar] as const) {
-    const text = settled[path];
-    assert(text.endsWith("\n"));
-    await fault("live pair missing final LF in " + path, settled, path, text.slice(0, -1));
-  }
-  await fault("live without confirmation", settled, practiceSidecar, line({ ...live, confirmedOnChain: false }));
-  await fault("live and still pending", settled, practiceSidecar, line({ ...live, activationPending: true }));
-  await fault("neither live nor pending", settled, practiceSidecar, line({ ...live, live: false }));
-  await fault("extra practice envelope field", settled, practiceAdmission, line({ ...JSON.parse(signed), extra: true }));
-  await fault("publishing alone missing receipt LF", only, publishing, only[publishing].slice(0, -1));
-  await t.test("publishing admission only needs JSON", child => checkCopies(child, scheduled, [
-    copy("live publishing admission without LF", { ...settled, [admission]: settled[admission].slice(0, -1) }),
-  ]));
+let cachedPracticeRestartEvidence: ReturnType<typeof buildPracticeRestartEvidence> | undefined;
+function practiceRestartEvidence() {
+  return cachedPracticeRestartEvidence ??= buildPracticeRestartEvidence();
+}
+
+for (const scheduled of [false, true])
+describe(`${scheduled ? "scheduled" : "manual"} copies retain practice restart evidence`, () => {
+  test("valid setup stages", { timeout: 120_000 }, async t => {
+    const { publishing, admission, original, practice, line, dormant, only, before, interrupted, pending, reopened,
+      app, worker, prior, two, copy } = await practiceRestartEvidence();
+    await checkCopies(t, scheduled, [
+      copy("dormant empty slots", dormant),
+      copy("retry parses the publishing admission as JSON", { ...interrupted, [admission]: only[admission].slice(0, -1) }),
+      copy("both writes before restart intent removal", { ...interrupted, [practiceReceipt]: line(practice) }),
+      copy("both receipts before the Wizard saves completion", pending),
+      copy("reopened for confirmation", reopened),
+      copy("publishing predates the intent", { ...before, [publishing]: line({ ...original,
+        containers: [{ ...app, startedAt: "2026-11-29T00:00:00Z" }] }) }),
+      copy("publishing at the intent start", { ...before, [publishing]: line({ ...original,
+        containers: [{ ...app, startedAt: prior.startedAt }] }) }),
+      copy("only one start advanced", { ...two, [publishing]: line({ ...original,
+        containers: [app, { ...worker, startedAt: prior.startedAt }] }) }),
+    ]);
+  });
+
+  test("before either receipt", { timeout: 120_000 }, async t => {
+    const { applied, signed, admission, rotation, restart, line, planId, planDigest, intent, before,
+      faultFor } = await practiceRestartEvidence();
+    const fault = faultFor(t, scheduled);
+    for (const path of [admission, practiceAdmission]) {
+      await fault("before either receipt missing " + path, before, path, undefined);
+      await fault("before either receipt with empty " + path, before, path, "");
+    }
+    await fault("before either receipt missing practice LF", before, practiceAdmission, signed);
+    await fault("before either receipt with a different practice pin", before, restart,
+      line({ ...intent, activationDigest: "f".repeat(64) }));
+    await fault("before either receipt with a different publishing pin", before, restart,
+      line({ ...intent, publishingActivationDigest: canonicalDigest(rotation) }));
+    await fault("before either receipt missing the publishing pin", before, restart,
+      line({ schema: intent.schema, planId, planDigest, activationDigest: applied.activationDigest, containers: intent.containers }));
+  });
+
+  test("interrupted restart links and pins", { timeout: 120_000 }, async t => {
+    const { publishing, admission, rotation, original, published, restart, line, intent, interrupted,
+      app, worker, prior, two, faultFor } = await practiceRestartEvidence();
+    const fault = faultFor(t, scheduled);
+    await fault("first publishing write lost the practice link", interrupted, publishing, line(original));
+    await fault("both starts advanced without the link", two, publishing, line({ ...original, containers: [app, worker] }));
+    await fault("first write and intent name different containers", interrupted, restart,
+      line({ ...intent, containers: [{ ...prior, id: worker.id }] }));
+    await fault("interrupted with stale publishing receipt", interrupted, publishing,
+      line({ ...published, activationDigest: canonicalDigest(rotation) }));
+    await fault("interrupted with unreadable publishing admission", interrupted, admission, "{\n");
+    await fault("interrupted with a different publishing pin", interrupted, restart,
+      line({ ...JSON.parse(interrupted[restart]), publishingActivationDigest: canonicalDigest(rotation) }));
+  });
+
+  test("interrupted restart admissions and line endings", { timeout: 120_000 }, async t => {
+    const { publishing, admission, interrupted, faultFor } = await practiceRestartEvidence();
+    const fault = faultFor(t, scheduled);
+    for (const path of [publishing, practiceAdmission] as const) {
+      const text = interrupted[path];
+      assert(text.endsWith("\n"));
+      await fault("interrupted missing final LF in " + path, interrupted, path, text.slice(0, -1));
+    }
+    for (const path of [admission, practiceAdmission]) {
+      await fault("interrupted missing " + path, interrupted, path, undefined);
+      await fault("interrupted with empty " + path, interrupted, path, "");
+    }
+  });
+
+  test("pending and reopened confirmation", { timeout: 120_000 }, async t => {
+    const { publishing, admission, pending, reopened, faultFor } = await practiceRestartEvidence();
+    const fault = faultFor(t, scheduled);
+    for (const [stage, files] of [["pending", pending], ["reopened", reopened]] as const) {
+      await fault(stage + " missing publishing admission", files, admission, undefined);
+      await fault(stage + " with empty publishing admission", files, admission, "");
+      for (const path of [publishing, practiceAdmission] as const)
+        await fault(stage + " missing final LF in " + path, files, path, files[path].slice(0, -1));
+    }
+  });
+
+  test("live pair admissions and line endings", { timeout: 120_000 }, async t => {
+    const { publishing, admission, settled, faultFor } = await practiceRestartEvidence();
+    const fault = faultFor(t, scheduled);
+    for (const path of [admission, practiceAdmission]) {
+      await fault("live pair missing " + path, settled, path, undefined);
+      await fault("live pair with empty " + path, settled, path, "");
+    }
+    for (const path of [publishing, practiceReceipt, practiceAdmission, practiceSidecar] as const) {
+      const text = settled[path];
+      assert(text.endsWith("\n"));
+      await fault("live pair missing final LF in " + path, settled, path, text.slice(0, -1));
+    }
+  });
+
+  test("live confirmation, envelopes and publishing alone", { timeout: 120_000 }, async t => {
+    const { live, signed, publishing, admission, rotation, publishingText, line, only, settled,
+      faultFor } = await practiceRestartEvidence();
+    const fault = faultFor(t, scheduled);
+    await fault("publishing alone after rotation", only, admission, publishingText(rotation), publishing);
+    await fault("live without confirmation", settled, practiceSidecar, line({ ...live, confirmedOnChain: false }));
+    await fault("live and still pending", settled, practiceSidecar, line({ ...live, activationPending: true }));
+    await fault("neither live nor pending", settled, practiceSidecar, line({ ...live, live: false }));
+    await fault("extra practice envelope field", settled, practiceAdmission, line({ ...JSON.parse(signed), extra: true }));
+    await fault("publishing alone missing receipt LF", only, publishing, only[publishing].slice(0, -1));
+  });
+
+  test("publishing admission only needs JSON", { timeout: 60_000 }, async t => {
+    const { admission, settled, copy } = await practiceRestartEvidence();
+    await checkCopies(t, scheduled, [
+      copy("live publishing admission without LF", { ...settled, [admission]: settled[admission].slice(0, -1) }),
+    ]);
+  });
 });
 
 // A rollback can replace publishing and stop before writing practice. Neither
