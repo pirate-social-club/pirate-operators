@@ -1,4 +1,5 @@
 import { requireReleased, returnReleaseApi } from "../services/return-hold.ts";
+import { plansFolder, returnFiles, returnPermit } from "./fixtures/return-files.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { hashText, CommunityError } from "../packages/community/common.ts";
@@ -38,8 +39,10 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
         )
         .run();
     let purchases = 0;
-    const held = { DB: f.db, UPGRADE_HOLD: { fetch: async () => Response.json({ schema: "pirate.community-return-hold/1",
-      copySha256: "a".repeat(64), returnId: "b".repeat(64) }) } as unknown as Fetcher };
+    const hold = { schema: "pirate.community-return-hold/1" as const, copySha256: "a".repeat(64), returnId: "b".repeat(64) };
+    const held = { DB: f.db, UPGRADE_HOLD: plansFolder(returnFiles(hold)) };
+    // The same site after its hold was lost.
+    const lost = { DB: f.db, UPGRADE_HOLD: plansFolder(returnFiles(undefined, returnPermit(hold))) };
     const ports = {
       db: f.db,
       profile: rewardTestProfile,
@@ -151,6 +154,7 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
     assert.equal(await state(legacy.offerId), "open");
     // After a return, the attended routes are held as well. Nothing is read from the chain.
     const holding = { ...ports, requireReleased: (work: "drawings" | "payouts") => requireReleased(held, work) };
+    const holdLost = { ...ports, requireReleased: (work: "drawings" | "payouts") => requireReleased(lost, work) };
     const fresh = { offerId: "offer_held_01", drawingId: "79", songKey: rewardHash(500), opensAt: f.now() + 1000,
       cutoffAt: f.now() + 10000, purchaseHash: rewardHash(1079), ticketIds: ["79"] };
     const asked = purchases;
@@ -262,9 +266,11 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
     assert.ok(Number.isSafeInteger(won.won_at) && won.won_at > 0);
     const attempt = { action: "pay", attemptId: "attempt_001" };
     // After a return from a copy, no payout begins until the owner releases them.
-    const refused = await call(2, base + "/dispatch", "POST", attempt, true, context.origin, holding);
-    assert.deepEqual([refused.status, await refused.json()], [409, { error: "community_return_payouts_held" }]);
-    assert.equal(await payout(), "awaiting_payment");
+    for (const using of [holding, holdLost]) {
+      const refused = await call(2, base + "/dispatch", "POST", attempt, true, context.origin, using);
+      assert.deepEqual([refused.status, await refused.json()], [409, { error: "community_return_payouts_held" }]);
+      assert.equal(await payout(), "awaiting_payment");
+    }
     assert.equal(
       (await call(0, base + "/dispatch", "POST", attempt)).status,
       403,
@@ -294,8 +300,9 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
     assert.equal(await payout(), "unconfirmed");
     // The payout account cancels it. That moves no money to the member.
     const cancel = { action: "cancel", attemptId: "attempt_003" };
-    assert.equal((await call(2, base + "/outcome", "POST", { attemptId: "attempt_002", outcome: "unknown" })).status, 200);
-    assert.equal((await call(2, base + "/dispatch", "POST", cancel)).status, 200);
+    // What the wallet did is still recorded, and cancelled, while the hold is lost.
+    assert.equal((await call(2, base + "/outcome", "POST", { attemptId: "attempt_002", outcome: "unknown" }, true, context.origin, holdLost)).status, 200);
+    assert.equal((await call(2, base + "/dispatch", "POST", cancel, true, context.origin, holdLost)).status, 200);
     const cancelling = (await (
       await call(2, base + "/outcome", "POST", { attemptId: "attempt_003", outcome: "approved", hash: rewardHash(251) })
     ).json()) as RewardPayment;

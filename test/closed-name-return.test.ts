@@ -1,5 +1,6 @@
 // A checked leaf could be mistaken for placement, an old decision could open
-// the new site, or strict admission could prevent even a closed recheck.
+// the new site, or strict admission could prevent even a closed recheck. Private Live
+// could come back on the lost writer: with its owner, its rights or a direct token.
 import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -11,134 +12,129 @@ import type { ReturnedSite } from "../deploy/linux/community-return-finish.ts";
 // Install the disposable public registrar pin before linking the host modules.
 const { closedCopy } = await import("./fixtures/closed-name-return.ts");
 const { permitHostReturn, placeHostReturn } = await import("../deploy/linux/web2-host-return.ts");
+const { runHostCompose } = await import("../deploy/linux/web2-host-compose-cli.ts");
+const { hash } = await import("../deploy/linux/backend-state.ts");
 const { composeHost, composeHostIngress, measuredHostFingerprint } = await import("../deploy/linux/web2-host-compose.ts");
 const { primaryAdmission, acceptPrimaryApproval } = await import("../deploy/linux/primary-admission.ts");
 const { assertStartAllowed, RETURN_GUARD } = await import("../deploy/linux/maintenance-guard.ts");
 const { finishCommunityReturn } = await import("../deploy/linux/community-return-finish.ts");
-const { verifyRecord, canonicalDigest } = await import("../deploy/linux/installed-records.ts");
-const { checkPrivateLiveDisposition } = await import("../deploy/linux/private-live-return.ts");
+const { verifyRecord } = await import("../deploy/linux/installed-records.ts");
+const { assertClosedNameReturn } = await import("../deploy/linux/closed-name-return.ts");
 
-test("a tokenless private Live copy is refused before chain reads or placement", async t => {
+test("a private Live copy comes back only with a new writer, and brings no right or token of the old one", async t => {
   const f = await closedCopy(t, true);
-  const { request, policy, original } = f;
-  const { opened, state } = request;
+  const { request, policy, original, look, ids } = f, { opened, state, keys, serverIpv4 } = request;
   const { live } = policy;
   assert(live?.enabled && "privateWriter" in live && live.paidOwner && live.privateWriter);
   assert.equal(live.privateWriter.serviceHash, original.swarmTokenSha256);
-  assert.equal(live.privateWriter.feedOwner, original.addresses["live-feed"]);
-  assert.equal(Object.hasOwn(live, "nodeAuthTokenFile"), false);
-  await assert.rejects(readFile(join(opened, "state/inputs/swarm-auth.txt")), { code: "ENOENT" });
-  const saved = await readFile(f.savedProvision, "utf8");
-  const backend = JSON.parse(await readFile(join(opened, "state/service/service-secrets/backend.json"), "utf8"));
-  const signed = verifyRecord(backend.bindingPolicy, f.fresh.issuer.trust);
-  assert.deepEqual(signed, policy);
-  assert.deepEqual(JSON.parse(saved).bindingPolicyBody, signed);
+  const writer = { serviceHash: "8".repeat(64), paidOwner: "0x" + "8".repeat(40) };
+  const place = (change?: object, other: typeof request = request) =>
+    placeHostReturn({ ...other, hostnameMode: "hns-primary", ...change } as PlaceReturn, look);
   const inventory = async () => (await readdir(dirname(state), { recursive: true })).sort();
   const before = await inventory();
   await new Promise<void>(resolve => f.prior.close(() => resolve()));
-  await assert.rejects(placeHostReturn({ ...request, hostnameMode: "hns-primary" }, f.look),
-    { message: "private_live_return_refused" });
-  assert.deepEqual(f.methods, []);
-  assert.deepEqual(f.reads, []);
-  for (const file of ["returned/site.json", "returned/placed.json", "maintenance/maintenance-guard.json"])
-    await assert.rejects(readFile(join(state, file)), { code: "ENOENT" });
-  assert.deepEqual(await inventory(), before);
-  assert.equal(await readFile(f.savedProvision, "utf8"), saved);
+
+  await t.test("nothing is read from the chain or placed without one", async () => {
+    await assert.rejects(place(), { message: "private_live_writer_required" });
+    // A guide lets an operator keep the old writer's key, and an address can be written in capitals.
+    for (const reused of [{ ...writer, paidOwner: live.paidOwner! }, { ...writer, paidOwner: "0x" + live.paidOwner!.slice(2).toUpperCase() },
+      { ...writer, serviceHash: live.privateWriter!.serviceHash }, { ...writer, serviceHash: live.privateWriter!.playbackHash }])
+      await assert.rejects(place({ writer: reused }), { message: "private_live_writer_reused" });
+    for (const bad of [{ ...writer, serviceHash: "8" }, { ...writer, serviceHash: "0".repeat(64) }, { ...writer, paidOwner: "0x8" }, {}])
+      await assert.rejects(place({ writer: bad }), { message: "private_live_writer_invalid" });
+    // The provision file is not signed. The policy beside it is.
+    const backend = join(opened, "state/service/service-secrets/backend.json"), signed = await readFile(backend, "utf8");
+    const forged = JSON.parse(signed);
+    forged.bindingPolicy.body.live.paidOwner = "0x" + "6".repeat(40);
+    await f.put(backend, forged);
+    await assert.rejects(place({ writer: { ...writer, paidOwner: live.paidOwner } }), /record_signature_invalid/);
+    await f.put(backend, signed);
+    assert.deepEqual([f.methods, f.reads], [[], []]);
+    assert.deepEqual(await inventory(), before);
+  });
+
+  const placed = await place({ writer });
+  assert("names" in placed && placed.names?.hns && "primary" in placed.names.hns && placed.placed);
+  const { tls } = placed.names.hns.primary;
+  await t.test("the reserved right takes the place of a token, also after a lost reply", async () => {
+    await place({ writer });
+    await assert.rejects(readFile(join(state, "inputs/swarm-auth.txt")), { code: "ENOENT" });
+    const { identities } = await f.moved(tls, writer.serviceHash);
+    assert.deepEqual(identities, { ...original, swarmTokenSha256: writer.serviceHash });
+    await assert.rejects(f.moved(tls), /host_setup_identities_changed/);
+  });
+
+  const { facts, identities, services, issuer } = await f.moved(tls, writer.serviceHash);
+  const hostFingerprint = await measuredHostFingerprint(facts), placement = { ipv4: serverIpv4, ipv6: null, hostFingerprint };
+  await t.test("the closed return accepts Live as it was signed, and not a site without it", async () => {
+    const check = (liveSelected: boolean) => assertClosedNameReturn({ state, keys, installationId: facts.installationId,
+      trust: issuer.trust, identities, controller: services.controller as string, liveSelected, approval: "prior",
+      ingress: { ...policy.ingress, configurationFile: join(state, "Caddyfile"), tls: { kind: "hns-primary", entrance: tls, placement } } });
+    await (await check(true))();
+    await assert.rejects(check(false), { message: "hns_primary_live_refused" });
+  });
+
+  await t.test("the permit is refused for a plan that names the old writer after all", async () => {
+    const provision = join(request.setup, "provision.json"), plans = join(state, "plans");
+    const permit = async (change: object) => {
+      const next = { ...live, privateWriter: { ...live.privateWriter, serviceIP: serverIpv4, serviceHash: writer.serviceHash,
+        playbackHash: "9".repeat(64) }, paidOwner: writer.paidOwner, ...change };
+      await f.put(provision, { bindingPolicyBody: { ...policy, hostFingerprint, live: next } });
+      return permitHostReturn({ state, plans, issuerDir: join(keys, "issuer"), provision });
+    };
+    await assert.rejects(permit({ paidOwner: live.paidOwner }), { message: "private_live_writer_reused" });
+    await assert.rejects(permit({ privateWriter: live.privateWriter }), { message: "private_live_writer_reused" });
+    assert.deepEqual(await readdir(plans), []);
+    await permit({});
+    assert.deepEqual(await readdir(plans), ["web2-return.json"]);
+    assert.equal(ids.communityId, original.communityId);
+  });
 });
 
-test("private Live evidence covers one move and the writer through loss, without granting placement", async t => {
-  const f = await closedCopy(t, true);
-  const { request, policy, original: identities, originalDigest, plan } = f;
-  const { live } = policy;
-  assert(live?.enabled && "privateWriter" in live && live.privateWriter);
-  const previous = live.privateWriter;
-  const input = { ...request, hostnameMode: "hns-primary" as const };
-  const { copySha256, sourceHead, oldServer, serverIpv4 } = input;
-  const release = { ok: true, copyRelease: sourceHead, thisRelease: sourceHead };
-  const candidate = { input, policy, release, releaseSha256: plan.releaseSha256, savedIpv4: oldServer };
-  const destination = { ipv4: serverIpv4, ipv6: null,
-    hostFingerprint: await measuredHostFingerprint(f.replacement(f.leaf, identities).facts) };
-  const writer = { ...previous, serviceIP: serverIpv4 };
-  const checkpoint = { writerSha256: "1".repeat(64), batchesSha256: "2".repeat(64),
-    accountingSha256: "3".repeat(64), usageSha256: "4".repeat(64) };
-  const history = { kind: "reconciled" as const, throughLossSha256: "5".repeat(64),
-    obligationsSha256: "6".repeat(64), orders: 2, closed: 2, unresolved: 0, reservations: 1, consumed: 1 };
-  const policySha256 = canonicalDigest(policy);
-  // Fixture values only. A retry keeps the hold. A second return of the same copy has a new ID.
-  const current = { attemptSha256: "7".repeat(64), destination: { ...destination },
-    hold: { schema: "pirate.community-return-hold/1" as const, copySha256, returnId: "a".repeat(64) } };
-  const attemptSha256 = "7".repeat(64), returnId = "a".repeat(64);
-  const observed = { identities, originalDigest, policySha256, destination, writer, attemptSha256, returnId,
-    atLoss: checkpoint, surviving: { ...checkpoint }, history };
-  const decision = { copySha256, sourceHead, releaseSha256: plan.releaseSha256, originalDigest, policySha256,
-    identitiesSha256: canonicalDigest(identities), destination, writer, attemptSha256, returnId, checkpoint, history };
-  const denied = /private_live_return_refused/;
-  const check = (change: Partial<typeof candidate> = {}) =>
-    checkPrivateLiveDisposition({ ...candidate, ...change }, observed, decision, current);
-  assert.equal(check(), "reconciled");
-  assert.equal(checkPrivateLiveDisposition(candidate, observed, decision, structuredClone(current)), "reconciled");
-  assert.throws(() => checkPrivateLiveDisposition(candidate, observed, decision), denied);
-
-  // Replay both proofs intact, even with the old request. Change only host-held facts.
-  const next = { ...current, attemptSha256: "b".repeat(64),
-    hold: { ...current.hold, returnId: "c".repeat(64) } };
-  for (const host of [{ ...current, attemptSha256: next.attemptSha256 }, { ...current, hold: next.hold }, next,
-    { ...current, hold: { ...current.hold, copySha256: "d".repeat(64) } },
-    { ...current, destination: { ...current.destination, ipv4: "192.0.2.12" } },
-    { ...current, destination: { ...current.destination, hostFingerprint: "d".repeat(64) } }])
-    assert.throws(() => checkPrivateLiveDisposition(candidate, observed, decision, host), denied);
-  for (const stale of [{ attemptSha256: next.attemptSha256 }, { returnId: next.hold.returnId }])
-    assert.throws(() => checkPrivateLiveDisposition(candidate, { ...observed, ...stale }, decision, current), denied);
-  const fresh = { attemptSha256: next.attemptSha256, returnId: next.hold.returnId };
-  assert.equal(checkPrivateLiveDisposition(candidate, { ...observed, ...fresh },
-    { ...decision, ...fresh }, next), "reconciled");
-
-  const unused = { ...history, kind: "unused" as const, orders: 0, closed: 0, reservations: 0, consumed: 0,
-    throughLossSha256: "8".repeat(64), obligationsSha256: "9".repeat(64) };
-  assert.equal(checkPrivateLiveDisposition(candidate, { ...observed, history: unused },
-    { ...decision, history: unused }, current), "unused");
-  assert.throws(() => checkPrivateLiveDisposition(candidate, undefined, decision, current), denied);
-  for (const evidence of [undefined, {}, { unused: true }, { ownerReleased: true }, { orders: [] },
-    { ...decision, history: unused }, { ...decision, ownerReleased: true }])
-    assert.throws(() => checkPrivateLiveDisposition(candidate, observed, evidence, current), denied);
-
-  const other = "e".repeat(64);
-  for (const field of ["copySha256", "sourceHead", "releaseSha256", "originalDigest",
-    "policySha256", "identitiesSha256", "attemptSha256", "returnId"])
-    assert.throws(() => checkPrivateLiveDisposition(candidate, observed, { ...decision, [field]: other }, current), denied);
-  for (const change of [{ destination: { ...destination, hostFingerprint: other } },
-    { destination: { ...destination, ipv4: oldServer } }, { writer: { ...writer, serviceHash: other } },
-    { writer: { ...writer, playbackHash: other } }, { writer: { ...writer, feedOwner: live.hostWallet } }])
-    assert.throws(() => checkPrivateLiveDisposition(candidate, observed, { ...decision, ...change }, current), denied);
-  for (const field of Object.keys(checkpoint))
-    assert.throws(() => checkPrivateLiveDisposition(candidate,
-      { ...observed, surviving: { ...checkpoint, [field]: other } }, decision, current), denied);
-  for (const bad of [{ ...unused, reservations: 1 }, { ...unused, consumed: 1 },
-    { ...unused, orders: 1, closed: 1 }, { ...history, closed: 1 }, { ...history, unresolved: 1 },
-    { ...history, orders: 0, closed: 0 }, { ...history, throughLossSha256: "" }, { ...history, obligationsSha256: "" }])
-    assert.throws(() => checkPrivateLiveDisposition(candidate, { ...observed, history: bad },
-      { ...decision, history: bad }, current), denied);
-  assert.throws(() => check({ release: { ...release, copyRelease: "" } }), denied);
-  assert.throws(() => check({ release: { ...release, thisRelease: "b".repeat(40) } }), denied);
-  assert.throws(() => check({ savedIpv4: serverIpv4 }), denied);
-  assert.throws(() => check({ policy: { ...policy, hostFingerprint: other } }), denied);
-  const changed = { ...identities, swarmTokenSha256: other };
-  assert.throws(() => checkPrivateLiveDisposition(candidate, { ...observed, identities: changed },
-    { ...decision, identitiesSha256: canonicalDigest(changed) }, current), denied);
-  const same = { ...destination, hostFingerprint: policy.hostFingerprint };
-  assert.throws(() => checkPrivateLiveDisposition(candidate, { ...observed, destination: same },
-    { ...decision, destination: same }, { ...current, destination: same }), denied);
-  const prior = { ...destination, ipv4: oldServer };
-  assert.throws(() => checkPrivateLiveDisposition({ ...candidate, input: { ...input, serverIpv4: oldServer } },
-    { ...observed, destination: prior, writer: previous },
-    { ...decision, destination: prior, writer: previous }, { ...current, destination: prior }), denied);
-
-  // Request fields cannot supply independent observations.
-  const forged = { ...input, observed, decision, current };
+test("a copy without private Live takes no writer, and memberships keep the verification they were made with", async t => {
+  const f = await closedCopy(t, false);
+  const { request, look, policy } = f, { opened, state, keys } = request;
   await new Promise<void>(resolve => f.prior.close(() => resolve()));
-  await assert.rejects(placeHostReturn(forged, f.look), { message: "private_live_return_refused" });
-  assert.deepEqual(f.methods, []);
-  await assert.rejects(readFile(join(input.state, "returned/placed.json")), { code: "ENOENT" });
+  const place = (change?: object) => placeHostReturn({ ...request, hostnameMode: "hns-primary", ...change }, look);
+  await assert.rejects(place({ writer: { serviceHash: "8".repeat(64), paidOwner: "0x" + "8".repeat(40) } }),
+    { message: "private_live_return_refused" });
+  const asking = (appId: string) => ({ ...policy, graph: { ...policy.graph, applicationBindings: [...policy.graph.applicationBindings,
+    { name: "SONG_ENGAGEMENT_PROFILE_JSON", text: JSON.stringify({ requested: true, appId }) }] } });
+  await f.put(join(opened, "state/service/service-secrets/backend.json"), { bindingPolicy: f.sign(asking("members")) });
+  const placed = await place();
+  assert("names" in placed && placed.names?.hns && "primary" in placed.names.hns);
+  const { facts, services, issuer, bootstrap } = await f.moved(placed.names.hns.primary.tls);
+  const provision = join(request.setup, "provision.json"), plans = join(state, "plans");
+  const setupFile = (name: string) => join(request.setup, name);
+  const compose = async (songEngagement?: object) => {
+    const text = JSON.stringify({ ...services, ...(songEngagement && { songEngagement }) });
+    await f.put(setupFile("services.json"), text);
+    await f.put(setupFile("bootstrap.json"), bootstrap);
+    await f.put(setupFile("compose.json"), { facts, services: setupFile("services.json"), servicesSha256: hash(text), issuer,
+      identities: setupFile("public/identities.json"), bootstrap: setupFile("bootstrap.json"), output: setupFile("public/host-1") });
+    return await runHostCompose("compose", setupFile("compose.json")) as { review: { communityId: string } };
+  };
+  // The services file can be corrected until setup prepares what is signed. So it is refused before that.
+  for (const wrong of [{ requested: true, veryAppId: "others" }, { enabled: false, veryAppId: "members" }, undefined]) {
+    await assert.rejects(compose(wrong), { message: "community_return_other_verification" });
+    assert.deepEqual((await readdir(setupFile("public"))).filter(name => name.startsWith("host-1")), []);
+    assert.deepEqual(await readdir(plans), []);
+  }
+  const permit = async (body: object) => {
+    await f.put(provision, { bindingPolicyBody: body });
+    return permitHostReturn({ state, plans, issuerDir: join(keys, "issuer"), provision });
+  };
+  // Every copied membership names this app. With another one no member could write again.
+  for (const wrong of [asking("others"), policy])
+    await assert.rejects(permit(wrong), { message: "community_return_other_verification" });
+  assert.deepEqual(await readdir(plans), []);
+  await permit(asking("members"));
+  assert.equal((await compose({ requested: true, veryAppId: "members" })).review.communityId, f.original.communityId);
+
+  // A site that had no comments does not get them by the way either.
+  await f.put(join(state, "returned/state/service/service-secrets/backend.json"), { bindingPolicy: f.sign(policy) });
+  await assert.rejects(permit(asking("members")), { message: "community_return_other_verification" });
+  await permit(policy);
 });
 
 test("move an approved primary without Live to a closed replacement", async t => {

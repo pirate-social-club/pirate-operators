@@ -53,6 +53,27 @@ export function hostEnsFolder(config: Web2EnsMirrorConfig, origin: string, commu
     sourceHead: bootstrap.sourceHead, ...(member && { member }) })).slice(0, 16);
 }
 
+const contents = ["none", "ipns", "other"] as const;
+/** Recognize setup's own folder. For a member it also covers what the name
+ * showed at that time, which the admission itself does not say. */
+export function isHostEnsFolder(folder: string, config: Web2EnsMirrorConfig, origin: string, communityId: string,
+  bootstrap: Web2BootstrapRelease, selection?: ReturnType<typeof parseMemberInstall>) {
+  return selection
+    ? contents.some(content => folder === hostEnsFolder(config, origin, communityId, bootstrap, { selection, content }))
+    : folder === hostEnsFolder(config, origin, communityId, bootstrap);
+}
+
+/** The only page that may follow an approved one. The name, the community, the
+ * phone key and the origins stay. An upgrade changes the release. A return also
+ * moves the page to its new server, under the next revision. */
+export function nextMember(previous: ReturnType<typeof parseMemberInstall>,
+  release: Pick<ReturnType<typeof parseMemberInstall>, "sourceCommit" | "version" | "inventorySha256" | "packerSha256">,
+  returnedIpv4?: string) {
+  const { sourceCommit, version, inventorySha256, packerSha256 } = release, { phone } = previous;
+  return parseMemberInstall({ ...previous, sourceCommit, version, inventorySha256, packerSha256,
+    ...(returnedIpv4 !== undefined && { phone: { ...phone, ipv4: returnedIpv4, revision: phone.revision + 1 } }) });
+}
+
 /** A host-supplied signed selection. Only its public digest enters the setup journal. */
 export async function readSetupMember(directory: string, state: string, ipv4: string, trust: TrustAnchor, expected?: string) {
   const signed = await readPrivateJSON<SignedRecord<unknown>>(join(directory, "member.json")).catch(error => {
@@ -130,8 +151,7 @@ export async function prepareHostEns(
   const folder = folderFor(content);
   const admissionFile = join(folder, "admission.json"), page = join(folder, "page"), carFile = join(page, "car/site.car");
   if (request.existingAdmission !== undefined && (!member || admissionFile !== request.existingAdmission)) {
-    const kinds = ["none", "ipns", "other"] as const;
-    if (member && kinds.some(kind => join(folderFor(kind), "admission.json") === request.existingAdmission))
+    if (member && contents.some(kind => join(folderFor(kind), "admission.json") === request.existingAdmission))
       return { state: "pointer_changed" };
     throw Error("host_setup_ens_admission_changed");
   }

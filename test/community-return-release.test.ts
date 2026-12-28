@@ -2,14 +2,18 @@
  * a member releases it; the operator's wallet or an old session is enough; an
  * unreadable hold, database or chain counts as free; one release frees all; a
  * release that came in a copy frees the next return; drawings are released
- * unseen while Rewards is still off. */
+ * unseen while Rewards is still off; a hold that is lost, or is not the one of
+ * this return, frees everything while the permit still says that the site came
+ * back, and the owner is told that nothing is held. */
 import assert from "node:assert/strict";
 import test from "node:test";
 import { HELD_WORK, heldAfterReturn, returnReleaseApi } from "../services/return-hold.ts";
+import { RETURN_HOLD } from "../services/return-hold-file.ts";
+import { plansFolder, returnPermit } from "./fixtures/return-files.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
 /** The digest stays: a choices file of an earlier return can name it again. */
-const file = (id: string) => ({ schema: "pirate.community-return-hold/1", copySha256: "c".repeat(64), returnId: id.repeat(64) });
+const file = (id: string) => ({ schema: "pirate.community-return-hold/1" as const, copySha256: "c".repeat(64), returnId: id.repeat(64) });
 
 test("only the owner releases held work, each by itself, and only for this return", { timeout: 180_000 }, async (t) => {
   const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2 });
@@ -31,9 +35,15 @@ test("only the owner releases held work, each by itself, and only for this retur
   assert.deepEqual(await read(owner.cookie), [200, { held: [], drawings: [] }]);
   assert.deepEqual(await release(owner, { work: "payouts" }), [409, { error: "community_return_not_held" }]);
 
-  let answer = (): Response => Response.json(file("a"));
-  env.UPGRADE_HOLD = { fetch: async () => answer() } as unknown as Fetcher;
-  assert.equal(await held(), "111");
+  let answer = (): unknown => undefined, permit = (): unknown => undefined;
+  env.UPGRADE_HOLD = plansFolder((name) => name === RETURN_HOLD ? answer() : name === "web2-return.json" ? permit() : undefined);
+  assert.equal(await held(), "0000");
+  assert.deepEqual(await read(owner.cookie), [200, { held: [], drawings: [] }]);
+  assert.deepEqual(await release(owner, { work: "payouts" }), [409, { error: "community_return_not_held" }]);
+
+  answer = () => file("a");
+  permit = () => returnPermit(file("a"));
+  assert.equal(await held(), "1111");
   assert.equal((await read())[0], 401);
   assert.deepEqual(await read(member.cookie), [403, { error: "community_owner_required" }]);
   for (const work of HELD_WORK)
@@ -42,53 +52,85 @@ test("only the owner releases held work, each by itself, and only for this retur
     headers: { cookie: owner.cookie, origin: f.application.configuration().app.origin, "content-type": "application/json" } });
   assert.equal(forged.status, 403, "no CSRF token");
   assert.equal((await release(owner, { work: "everything" }))[0], 400);
-  assert.equal(await held(), "111");
+  assert.equal(await held(), "1111");
 
-  assert.deepEqual(await read(owner.cookie), [200, { held: ["broadcasts", "payouts", "drawings"], drawings: [] }]);
-  assert.deepEqual(await release(owner, { work: "payouts" }), [200, { held: ["broadcasts", "drawings"], drawings: [] }]);
-  assert.equal(await held(), "101");
+  assert.deepEqual(await read(owner.cookie), [200, { held: ["broadcasts", "comments", "payouts", "drawings"], drawings: [] }]);
+  assert.deepEqual(await release(owner, { work: "payouts" }), [200, { held: ["broadcasts", "comments", "drawings"], drawings: [] }]);
+  assert.equal(await held(), "1101");
   // This is not the drawing that the owner was shown, because there is none.
   assert.deepEqual(await release(owner, { work: "drawings", offerIds: ["drawing_01"] }), [409, { error: "community_return_drawing_changed" }]);
   // The copy had Rewards, and this site has not switched it on yet: nobody can say what is unfinished.
   await db.prepare("INSERT INTO reward_programs(program_id,profile_hash) VALUES('program','hash')").run();
   assert.deepEqual(await release(owner, { work: "drawings", offerIds: [] }), [409, { error: "community_return_rewards_off" }]);
-  assert.deepEqual(await read(owner.cookie), [200, { held: ["broadcasts", "drawings"], drawings: [], rewardsOff: true }]);
-  assert.equal(await held(), "101");
+  assert.deepEqual(await read(owner.cookie), [200, { held: ["broadcasts", "comments", "drawings"], drawings: [], rewardsOff: true }]);
+  assert.equal(await held(), "1101");
   await db.prepare("DELETE FROM reward_programs").run();
   assert.equal((await release(owner, { work: "drawings", offerIds: [] }))[0], 200);
   assert.equal((await release(owner, { work: "broadcasts" }))[0], 200);
+  assert.equal(await held(), "0100", "comments wait for a press of their own");
+  // The time of the copy is shown with what comes back from it.
+  answer = () => ({ ...file("a"), copiedAt: "2026-12-28T03:00:00.000Z" });
+  assert.deepEqual(await read(owner.cookie), [200, { held: ["comments"], drawings: [], copiedAt: "2026-12-28T03:00:00.000Z" }]);
+  answer = () => file("a");
+  assert.deepEqual(await release(owner, { work: "comments" }), [200, { held: [], drawings: [] }]);
   const saved = () => db.prepare("SELECT key,value FROM karaoke_state WHERE key LIKE 'communityReturn:%' ORDER BY key").all();
   const first = (await saved()).results;
   assert.equal((await release(owner, { work: "broadcasts" }))[0], 200, "again");
   assert.deepEqual((await saved()).results, first);
-  assert.equal(await held(), "000");
+  assert.equal(await held(), "0000");
 
   // Nothing that cannot be read is free.
   for (const unread of [() => new Response("{"), () => new Response(null, { status: 500 }), () => Response.json({}),
     () => Response.json({ ...file("a"), returnId: undefined }), () => { throw Error("gone"); }]) {
     answer = unread;
-    assert.equal(await held(), "111");
+    assert.equal(await held(), "1111");
     assert.equal((await release(owner, { work: "payouts" }))[0], 503);
   }
-  answer = () => Response.json(file("a"));
+  // The permit still says that this site came back, and the hold is gone or not the one of this return.
+  for (const [name, hold, signed] of [
+    ["gone", undefined, returnPermit(file("a"))],
+    ["gone, with a permit that says nothing", undefined, {}],
+    ["of another copy", { ...file("a"), copySha256: "d".repeat(64) }, returnPermit(file("a"))],
+    ["of no copy", { ...file("a"), copySha256: undefined }, { body: { schema: "pirate.web2-community-return/1" } }],
+    ["beside a damaged permit", file("a"), "{"],
+  ] as const) {
+    answer = () => hold;
+    permit = () => signed === "{" ? new Response(signed) : signed;
+    assert.equal(await held(), "1111", name);
+    const unconfirmed = [409, { error: "community_return_hold_unconfirmed" }];
+    assert.deepEqual(await read(owner.cookie), unconfirmed, name);
+    for (const work of HELD_WORK) assert.deepEqual(await release(owner, { work }), unconfirmed, name);
+    assert.deepEqual(await read(member.cookie), [403, { error: "community_owner_required" }], name);
+  }
+  // A permit that could not be read proves nothing in either direction.
+  for (const hold of [undefined, file("a")]) for (const unread of [() => new Response(null, { status: 500 }), () => { throw Error("gone"); }]) {
+    answer = () => hold;
+    permit = unread;
+    assert.equal(await held(), "1111");
+    assert.deepEqual(await read(owner.cookie), [503, { error: "community_return_unread" }]);
+  }
+  assert.deepEqual((await saved()).results, first, "none of this released or forgot anything");
+  answer = () => file("a");
+  permit = () => returnPermit(file("a"));
+  assert.equal(await held(), "0000", "the same hold is back, with what the owner had released");
   const broken = { UPGRADE_HOLD: env.UPGRADE_HOLD, DB: { withSession() { throw Error("no database"); } } as unknown as D1Database };
   assert.equal(await heldAfterReturn(broken, "payouts"), true);
 
   // The database with these releases came back once more, and setup was given the old digest.
-  answer = () => Response.json(file("b"));
-  assert.equal(await held(), "111");
+  answer = () => file("b");
+  assert.equal(await held(), "1111");
 
   // Without the chain nobody is known to be the owner.
   const context = { communityId: f.application.configuration().communityId, origin: f.application.configuration().app.origin };
   await assert.rejects(returnReleaseApi(new Request(context.origin + path + "/release", { method: "POST", body: JSON.stringify({ work: "payouts" }),
     headers: { cookie: owner.cookie, origin: context.origin, "x-csrf-token": owner.session.csrf, "content-type": "application/json" } }), env,
   { context, freshController: async () => { throw Error("no chain"); }, rewards: () => null }), /no chain/);
-  assert.equal(await held(), "111");
+  assert.equal(await held(), "1111");
 
   // A session that is gone, as after a return, releases nothing.
   await db.prepare("DELETE FROM community_sessions").run();
   assert.equal((await release(owner, { work: "payouts" }))[0], 401);
-  assert.equal(await held(), "111");
+  assert.equal(await held(), "1111");
   assert.equal((await release(await f.login("controller"), { work: "payouts" }))[0], 200);
-  assert.equal(await held(), "101");
+  assert.equal(await held(), "1101");
 });

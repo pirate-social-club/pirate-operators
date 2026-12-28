@@ -1,12 +1,12 @@
 /** Existing ENS publication and the name an upgrade can add to a site without one. */
 import { lstat } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { savedEnsMirror } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
-import { MAX_MIRRORS, mergePreservedMirrors } from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
+import { MAX_MIRRORS, mergePreservedMirrors, receiptMember } from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
 import { CommunityError, exact, insist, object } from "../../packages/community/common.ts";
 import { privateDirectory } from "./backend-state.ts";
-import { hostEnsFolder } from "./web2-host-ens-setup.ts";
+import { isHostEnsFolder, nextMember } from "./web2-host-ens-setup.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import { extractConfiguredMirrors } from "./web2-state-preserving-upgrade.ts";
 import { canonicalDigest, readPrivateJSON, type TrustAnchor } from "./installed-records.ts";
@@ -168,14 +168,16 @@ async function publishedPage(input: InstalledPage, allowWaiting: boolean) {
     published.rootCid === live.rootCid && published.carSha256 === live.carSha256 && published.sourceCommit === live.sourceCommit &&
     (expectedIpns === ipns || (!expectedIpns && allowCreate && state.createdIpns === ipns)) &&
     listed.includes(page.rootCid) && listed.includes(live.rootCid), changed, 409);
-  const listener = admission.receipt.schema === "pirate.listener-offline-check/1" && !prior.ingress.phone;
-  return { page, publicationPin, communityId, ens, keyLabel, ipns, rpcUrl, waiting, listener, created: state.createdIpns === ipns };
+  // The signed entrance answers for exactly the phone page that is installed.
+  const member = receiptMember(admission.receipt);
+  insist(isDeepStrictEqual(member?.phone, prior.ingress.phone), memberApprovalRequired, 409);
+  return { page, publicationPin, communityId, ens, keyLabel, ipns, rpcUrl, waiting, member, created: state.createdIpns === ipns };
 }
 
 export async function ensPageChoice(input: InstalledPage) {
-  const { ens, keyLabel, ipns, rpcUrl, waiting, listener } = await publishedPage(input, true);
+  const { ens, keyLabel, ipns, rpcUrl, waiting, member } = await publishedPage(input, true);
   const previous = input.prior.target.ensPageChange?.from;
-  return { waiting, listener, ensName: ens, ensKey: { label: keyLabel, ipns }, ensRpcUrl: rpcUrl,
+  return { waiting, ...(member && { member }), ensName: ens, ensKey: { label: keyLabel, ipns }, ensRpcUrl: rpcUrl,
     full: extractConfiguredMirrors(input.prior.graph).length >= MAX_MIRRORS,
     ...(previous && { previous: { file: previous.file, sha256: previous.sha256 } }) };
 }
@@ -184,10 +186,12 @@ export async function reviewEnsPageChange(input: InstalledPage, request: EnsPage
   release: Web2BootstrapRelease, expectedCommunity: string) {
   exact(object(request), ["action", "file", "sha256"]);
   const { action, file, sha256 } = request, { prior } = input;
-  const { page: from, publicationPin, communityId, ens, ipns, keyLabel, rpcUrl, created, waiting, listener } =
+  const { page: from, publicationPin, communityId, ens, ipns, keyLabel, rpcUrl, created, waiting, member } =
     await publishedPage(input, action === "previous");
   const { admission, page: to } = await readPage(input, file, sha256);
-  const config = admission.ensConfig, listed = extractConfiguredMirrors(prior.graph);
+  const config = admission.ensConfig, listed = extractConfiguredMirrors(prior.graph), proposed = receiptMember(admission.receipt);
+  // Neither kind of page may take the place of the other, nor another phone key or address.
+  insist(isDeepStrictEqual(proposed?.phone, member?.phone), memberApprovalRequired, 409);
   insist(communityId.toLowerCase() === expectedCommunity.toLowerCase() && admission.receipt.expectedCommunityId === communityId &&
     config.ens === ens && config.keyLabel === keyLabel && config.rpcUrl === rpcUrl &&
     from.file !== to.file && from.sha256 !== to.sha256 && from.rootCid !== to.rootCid &&
@@ -199,15 +203,18 @@ export async function reviewEnsPageChange(input: InstalledPage, request: EnsPage
       listed.includes(to.rootCid) && (config.expectedIpns === ipns || (created && config.allowCreate && !config.expectedIpns)),
       changed, 409);
   } else {
+    const kind = member ? "member" : "listener";
+    const inventorySha256 = release.files[kind + "/inventory.json"], packerSha256 = release.files[`${kind}/pack-${kind}.mjs`];
     insist(action === "replace" && config.expectedIpns === ipns && !config.allowCreate &&
       !listed.includes(to.rootCid) && to.sourceCommit === release.sourceHead &&
-      release.files["listener/inventory.json"] && release.files["listener/pack-listener.mjs"], changed, 409);
+      inventorySha256 && packerSha256, changed, 409);
     insist(listed.length < MAX_MIRRORS, "web2_upgrade_ens_mirrors_full", 409);
-    // The listener packer has no fresh member approval. Check both signed
-    // admissions here as direct proposals and promotion also use this path.
-    insist(listener && admission.receipt.schema === "pirate.listener-offline-check/1", memberApprovalRequired, 409);
-    const folder = join(dirname(dirname(file)), hostEnsFolder(config, prior.origin, expectedCommunity, release));
-    insist(file === join(folder, "admission.json") && admission.carFile === join(folder, "page/car/site.car"), changed, 409);
+    // Direct proposals and promotion also use this path, so compare the whole record.
+    if (member && proposed) insist(isDeepStrictEqual(proposed, nextMember(member,
+      { sourceCommit: release.sourceHead, version: proposed.version, inventorySha256, packerSha256 })), changed, 409);
+    const folder = dirname(file);
+    insist(file === join(folder, "admission.json") && admission.carFile === join(folder, "page/car/site.car") &&
+      isHostEnsFolder(basename(folder), config, prior.origin, expectedCommunity, release, proposed), changed, 409);
   }
   const change: EnsPageChange = { action, generation: prior.generation + 1, priorPolicyDigest: canonicalDigest(prior),
     communityId, ens, ipns, publicationPin, ...(waiting && { keepPublished: true }), from, to };

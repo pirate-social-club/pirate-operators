@@ -1832,16 +1832,17 @@ async function communityFetchBusiness(
         host && (async (postId, origin, recheck) => reply(await launchSongBoard(
           request, env.DB, deployment, bytes32(postId), host, now, { origin, recheck }))));
     }
+    // Only the installed server passes a dispatch. A profile that is damaged,
+    // uncertain or not admitted still counts as selected.
+    const withoutComments = () => !!discussion && (!("SONG_ENGAGEMENT_PROFILE_JSON" in env) ||
+      discussionTurnedOff(env.SONG_ENGAGEMENT_PROFILE_JSON, context.communityId, env.REWARDS_PROFILE_JSON));
     const engagement = web2 && /^\/api\/(public\/)?posts\/(0x[0-9a-f]{64})\/engagement$/.exec(url.pathname);
     if (engagement) {
       const postId = engagement[2], now = ports.now ?? Date.now;
       security.set("cache-control", "no-store");
       const run = async (verify?: SongVerification) => reply(await songEngagement(request, {
         db: env.DB, context, postId, now, verify,
-        // Only the installed server passes a dispatch. A profile that is damaged,
-        // uncertain or not admitted still counts as selected.
-        unselected: !!discussion && (!("SONG_ENGAGEMENT_PROFILE_JSON" in env) ||
-          discussionTurnedOff(env.SONG_ENGAGEMENT_PROFILE_JSON, context.communityId, env.REWARDS_PROFILE_JSON)),
+        unselected: withoutComments(),
         upgradeHold: env.UPGRADE_HOLD,
         settled: settledMember,
         published: async () => {
@@ -2838,6 +2839,7 @@ async function communityFetchBusiness(
         const profile = requirePrivateRewards(env, practice);
         return new RewardStore(env.DB, profile);
       },
+      withoutComments: withoutComments(),
       now: ports.now,
     });
     if (returned) return reply(returned);

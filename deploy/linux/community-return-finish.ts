@@ -14,7 +14,7 @@ import { otherSites, type OtherSite } from "./community-return-other-site.ts";
 import { checkReturnRelease, committedReturnPlan, otherReleaseError, readReturnedPlan, replaceReturnedPlan, type CommunityReturn, type ReturnMigrationPlan, type ReturnReleaseWarning } from "./community-return-plan.ts";
 import { closedPaidOrders } from "./web2-live-paid-release.ts";
 import { holdReturnedProfileText } from "./community-return-profile-text.ts";
-import { settleCommunity, settleOperator, settlePinJournal, settleTelegram } from "./community-return-settle.ts";
+import { settleCommunity, settleOperator, settlePinJournal, settleTelegram, type PaidLiveNow } from "./community-return-settle.ts";
 import { openSqliteD1 } from "./d1-sqlite.ts";
 import { readPrivateJSON, readPrivateText, type SignedRecord } from "./installed-records.ts";
 import { assertStartAllowed, RETURN_GUARD } from "./maintenance-guard.ts";
@@ -101,7 +101,7 @@ interface ReturnInput {
   /** The original that this machine's setup wrote and signed. */
   plan: string; hostFingerprint: string;
   /** With paid Live, as the signed release names them. */
-  live?: { paidOwner: string; hostWallet: string };
+  live?: Pick<PaidLiveNow, "paidOwner" | "hostWallet" | "private">;
   /** Read only for a return. */
   migrationPlan(): Promise<ReturnMigrationPlan>;
   /** The commit of this server's release. */
@@ -143,7 +143,7 @@ async function checkReturn(input: ReturnInput, guard: { copySha256: string } | n
   const { maintenance } = input, state = dirname(maintenance), now = (input.now ?? Date.now)();
   const guardFile = join(maintenance, "maintenance-guard.json"), returned = join(state, "returned");
   assert(basename(maintenance) === "maintenance", "community_return_maintenance_invalid");
-  const placed = await optional(readPrivateJSON<{ copySha256: string }>(join(returned, "placed.json"), 16 * 1024 ** 2));
+  const placed = await optional(readPrivateJSON<{ copySha256: string; copiedAt?: string }>(join(returned, "placed.json"), 16 * 1024 ** 2));
   assert(placed && /^[a-f0-9]{64}$/.test(placed.copySha256) &&
     (!guard || placed.copySha256 === guard.copySha256), "community_return_not_placed");
   const permit = await readPrivateJSON<SignedRecord<CommunityReturn>>(join(input.plans, "web2-return.json"));
@@ -211,7 +211,7 @@ async function checkReturn(input: ReturnInput, guard: { copySha256: string } | n
     // Keep the same return identity across interrupted settlement, even without Live.
     if (!await optional(readFile(join(input.plans, RETURN_HOLD)))) {
       const hold: ReturnHold = { schema: "pirate.community-return-hold/1", copySha256: guard.copySha256,
-        returnId: randomBytes(32).toString("hex") };
+        returnId: randomBytes(32).toString("hex"), ...(placed.copiedAt && { copiedAt: placed.copiedAt }) };
       await createJSON(input.plans, RETURN_HOLD.slice(0, -5), hold);
     }
     const { returnId } = await checkHold();

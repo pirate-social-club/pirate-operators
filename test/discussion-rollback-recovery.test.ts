@@ -1245,12 +1245,10 @@ test("verifyDiscussionServeRecovery and createDiscussionLaunchHandler enforce he
   await chmod(join(planDir, RESTORE_COMPLETED), 0o644);
   assert.equal(await fetchGen1(), 503);
   await chmod(join(planDir, RESTORE_COMPLETED), 0o600);
-  for (const marker of ["web2-return.json", RETURN_HOLD]) {
-    await writePrivateFile(join(planDir, marker), "{}\n");
-    assert.equal(await fetchGen1(), 503);
-    await unlink(join(planDir, marker));
-  }
+  // A site that came back keeps these two for good. They hold comments, not the service.
+  for (const marker of ["web2-return.json", RETURN_HOLD]) await writePrivateFile(join(planDir, marker), "{}\n");
   assert.equal(await fetchGen1(), 200);
+  for (const marker of ["web2-return.json", RETURN_HOLD]) await unlink(join(planDir, marker));
 
   // 6. Legitimate >16 MiB unopened restore receipt passes discussion verification (no 16 MiB mismatch).
   const largeAddedObjects = Array.from({ length: 120_000 }, (_, i) => ({

@@ -23,10 +23,10 @@ import {
   createDrawingSender, createHostIdentities, createRedirectLeaf, createServiceCredential, hostRedirect, redirectRecords, type HostIdentities,
 } from "./web2-host-keys.ts";
 import { hostEnsMirror, type HostEnsMirror } from "./web2-host-ens-mirror.ts";
-import { setupMember } from "./web2-host-member.ts";
+import { prepareNextMember, setupMember } from "./web2-host-member.ts";
 import { validateHostEnsConfig } from "./web2-host-ens-name.ts";
 import { checkHostEnsInputs, prepareHostEns, readSetupMember, type HostEnsRequest } from "./web2-host-ens-setup.ts";
-import { permitHostReturn, placeHostReturn, type PlaceReturn } from "./web2-host-return.ts";
+import { checkReturnedVerification, permitHostReturn, placeHostReturn, type PlaceReturn } from "./web2-host-return.ts";
 import { hostRecognitionCheck, type RecognitionRequest } from "./web2-host-recognition.ts";
 
 const LIMIT = 16 * 1024 ** 2;
@@ -88,6 +88,8 @@ async function composeInputs(request: ComposeRequest, now: number) {
   const bootstrap = await readPrivateJSON<Web2BootstrapRelease>(request.bootstrap, LIMIT);
   const files = await composeHost({ facts: request.facts, services: JSON.parse(text), identities, issuer: request.issuer,
     bootstrap, now, firstSetup: request.playbackSetup === "first" });
+  const { returning, paths } = request.facts;
+  if (returning) await checkReturnedVerification(paths.state, paths.issuer, files.provision.bindingPolicyBody);
   return { files, identities, bootstrap };
 }
 
@@ -291,7 +293,8 @@ export async function runHostCompose(action: string, requestFile: string): Promi
   if (action === "compose") return compose(await readPrivateJSON<ComposeRequest>(requestFile, LIMIT));
   if (action === "ens" || action === "validate-member" || action === "member-proposal" || action === "issue-member") {
     // An upgrade names the community itself. It reads the installed plan.
-    const { identities, selection, ...request } = await readPrivateJSON<HostEnsRequest & { identities?: string;
+    const { identities, selection, next, ...request } = await readPrivateJSON<HostEnsRequest & { identities?: string;
+      next?: Parameters<typeof prepareNextMember>[1];
       selection?: { identities: HostIdentities; state: string; serverIpv4: string; issuer: HostIssuer; digest?: string };
     }>(requestFile);
     if (selection) {
@@ -312,8 +315,9 @@ export async function runHostCompose(action: string, requestFile: string): Promi
       return prepareHostEns(named);
     }
     assert(action === "ens" && !(identities && request.hostnameMode), "host_setup_ens_member_required");
-    return prepareHostEns(identities === undefined ? request
-      : { ...request, communityId: (await readPrivateJSON<HostIdentities>(identities)).communityId });
+    const named = identities === undefined ? request
+      : { ...request, communityId: (await readPrivateJSON<HostIdentities>(identities)).communityId };
+    return next ? prepareNextMember(named, next) : prepareHostEns(named);
   }
   if (action === "recognition") return hostRecognitionCheck(await readPrivateJSON<RecognitionRequest>(requestFile));
   if (action === "funding") return fundingStatus(await readPrivateJSON<Funding>(requestFile));

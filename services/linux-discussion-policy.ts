@@ -13,18 +13,11 @@ import type { SignedRecord, TrustAnchor } from "../deploy/linux/installed-record
 import type { FullRelease } from "../deploy/linux/installed-release.ts";
 import type { Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts";
 import { songEngagementScope } from "./song-verification.ts";
-import { RETURN_HOLD } from "./return-hold-file.ts";
-
-export const discussionReturnFiles = [
-  RETURN_HOLD, "web2-return.json",
-] as const;
 
 export const RESTORE_JOURNAL = "web2-restore-journal.json";
 export const RESTORE_COMPLETED = "web2-restore-completed.json";
 
-export const discussionBlockingRecovery = [
-  ...discussionReturnFiles, RESTORE_JOURNAL,
-] as const;
+export const discussionBlockingRecovery = [RESTORE_JOURNAL] as const;
 
 export const discussionRecovery = [
   ...discussionBlockingRecovery, RESTORE_COMPLETED,
