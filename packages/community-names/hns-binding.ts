@@ -52,14 +52,99 @@ export const HNS_PAUSE_PROVEN_CHANGE_MIN_CONFIRMATIONS = 12;
 export const HNS_PAUSE_MISSING_RECORD_MIN_CONFIRMATIONS = 144;
 export const HNS_DEFAULT_MIN_REMAINING_BLOCKS = 144;
 
-const HNS_NETWORK_BECH32_PREFIX: Readonly<Record<"main" | "regtest", string>> = Object.freeze({
-  main: "hs1",
-  regtest: "rs1",
+const HNS_NETWORK_BECH32_HRP: Readonly<Record<"main" | "regtest", string>> = Object.freeze({
+  main: "hs",
+  regtest: "rs",
 });
+const VALID_HNS_BECH32_HRPS = new Set(["hs", "rs", "ts", "ss"]);
 
-const HNS_BECH32_ADDRESS_RE = /^(hs|rs|ts|ss)1[023456789acdefghjklmnpqrstuvwxyz]{14,74}$/;
+const BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+const BECH32_TABLE = (() => {
+  const table = new Int8Array(128).fill(-1);
+  for (let i = 0; i < BECH32_CHARSET.length; i++) {
+    table[BECH32_CHARSET.charCodeAt(i)] = i;
+  }
+  return table;
+})();
+
+function bech32Polymod(pre: number): number {
+  const b = pre >>> 25;
+  let chk = (pre & 0x1ffffff) << 5;
+  if (b & 1) chk ^= 0x3b6a57b2;
+  if (b & 2) chk ^= 0x26508e6d;
+  if (b & 4) chk ^= 0x1ea119fa;
+  if (b & 8) chk ^= 0x3d4233dd;
+  if (b & 16) chk ^= 0x2a1462b3;
+  return chk >>> 0;
+}
+
+function bech32HrpExpand(hrp: string): number {
+  let chk = 1;
+  for (let i = 0; i < hrp.length; i++) {
+    chk = bech32Polymod(chk) ^ (hrp.charCodeAt(i) >> 5);
+  }
+  chk = bech32Polymod(chk);
+  for (let i = 0; i < hrp.length; i++) {
+    chk = bech32Polymod(chk) ^ (hrp.charCodeAt(i) & 0x1f);
+  }
+  return chk >>> 0;
+}
+
+function bech32ConvertBits(data: readonly number[], fromBits: number, toBits: number, pad: boolean): number[] {
+  let acc = 0;
+  let bits = 0;
+  const maxv = (1 << toBits) - 1;
+  const out: number[] = [];
+  for (const val of data) {
+    if (val < 0 || val >> fromBits !== 0) {
+      throw new V4RegistryError("invalid_hns_holder", "invalid bech32 bit group");
+    }
+    acc = (acc << fromBits) | val;
+    bits += fromBits;
+    while (bits >= toBits) {
+      bits -= toBits;
+      out.push((acc >>> bits) & maxv);
+    }
+  }
+  if (pad) {
+    if (bits > 0) out.push((acc << (toBits - bits)) & maxv);
+  } else {
+    if (bits >= fromBits || ((acc << (toBits - bits)) & maxv) !== 0) {
+      throw new V4RegistryError("invalid_hns_holder", "invalid bech32 padding bits");
+    }
+  }
+  return out;
+}
+
+/** Encode a valid BIP-173 Handshake Bech32 address matching `hsd/lib/primitives/address.js`. */
+export function encodeHnsBech32Address(
+  hrp: "hs" | "rs" | "ts" | "ss",
+  version: number,
+  hash: Uint8Array,
+): string {
+  if (!Number.isInteger(version) || version < 0 || version > 31) {
+    throw new V4RegistryError("invalid_hns_holder", `invalid witness version ${String(version)}`);
+  }
+  if (hash.length < 2 || hash.length > 40 || (version === 0 && hash.length !== 20 && hash.length !== 32)) {
+    throw new V4RegistryError("invalid_hns_holder", `invalid witness program length ${hash.length} for v${version}`);
+  }
+  const data = [version, ...bech32ConvertBits(Array.from(hash), 8, 5, true)];
+  let chk = bech32HrpExpand(hrp);
+  let out = `${hrp}1`;
+  for (const v of data) {
+    chk = bech32Polymod(chk) ^ v;
+    out += BECH32_CHARSET[v]!;
+  }
+  for (let i = 0; i < 6; i++) chk = bech32Polymod(chk);
+  chk = (chk ^ 1) >>> 0;
+  for (let i = 0; i < 6; i++) {
+    out += BECH32_CHARSET[(chk >>> ((5 - i) * 5)) & 31]!;
+  }
+  return out;
+}
+
 const BINDING_RECORD_RE =
-  /^names-v5=chain:([1-9][0-9]{0,18});registry:(0x[0-9a-fA-F]{40});controller:(0x[0-9a-fA-F]{40});holder:((?:hs|rs|ts|ss)1[023456789acdefghjklmnpqrstuvwxyz]{14,74});nonce:([0-9a-f]{32})$/;
+  /^names-v5=chain:([1-9][0-9]{0,18});registry:(0x[0-9a-fA-F]{40});controller:(0x[0-9a-fA-F]{40});holder:((?:hs|rs|ts|ss)1[023456789acdefghjklmnpqrstuvwxyz]{7,87});nonce:([0-9a-f]{32})$/;
 
 export interface ParsedHnsBindingRecordV5 {
   readonly chainId: number;
@@ -86,19 +171,74 @@ export function normalizeHnsNonce16(nonce: string): Hex {
   return `0x${cleaned}` as Hex;
 }
 
+/** Strictly validate a Handshake Bech32 address: HRP, BIP-173 polymod checksum,
+ * witness version (0..31), and witness program length (2..40, with v0 strictly 20 or 32 bytes),
+ * matching `hsd/lib/primitives/address.js` + `bcrypto/lib/js/bech32.js`. */
 export function validateHnsHolderBech32(holder: string, expectedNetwork?: "main" | "regtest"): string {
-  const normalized = holder.trim().toLowerCase();
-  if (!HNS_BECH32_ADDRESS_RE.test(normalized)) {
-    throw new V4RegistryError("invalid_hns_holder", `invalid Handshake bech32 address: ${holder}`);
+  if (typeof holder !== "string") {
+    throw new V4RegistryError("invalid_hns_holder", "Handshake address must be a string");
   }
-  if (expectedNetwork) {
-    const requiredPrefix = HNS_NETWORK_BECH32_PREFIX[expectedNetwork];
-    if (!normalized.startsWith(requiredPrefix)) {
-      throw new V4RegistryError(
-        "invalid_hns_holder",
-        `holder ${normalized} does not match expected Handshake network ${expectedNetwork} (${requiredPrefix}...)`,
-      );
+  const trimmed = holder.trim();
+  if (trimmed.length < 8 || trimmed.length > 90) {
+    throw new V4RegistryError("invalid_hns_holder", `invalid Handshake bech32 address length: ${holder}`);
+  }
+  let hasLower = false;
+  let hasUpper = false;
+  let sepIdx = -1;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed.charCodeAt(i);
+    if (ch < 33 || ch > 126) {
+      throw new V4RegistryError("invalid_hns_holder", `invalid Handshake bech32 character: ${holder}`);
     }
+    if (ch >= 97 && ch <= 122) hasLower = true;
+    else if (ch >= 65 && ch <= 90) hasUpper = true;
+    else if (ch === 49) sepIdx = i;
+  }
+  if (hasLower && hasUpper) {
+    throw new V4RegistryError("invalid_hns_holder", `mixed-case Handshake bech32 address: ${holder}`);
+  }
+  if (sepIdx <= 0 || trimmed.length - (sepIdx + 1) < 6) {
+    throw new V4RegistryError("invalid_hns_holder", `invalid Handshake bech32 separator/data: ${holder}`);
+  }
+  const normalized = trimmed.toLowerCase();
+  const hrp = normalized.slice(0, sepIdx);
+  if (!VALID_HNS_BECH32_HRPS.has(hrp)) {
+    throw new V4RegistryError("invalid_hns_holder", `unsupported Handshake address prefix: ${hrp}`);
+  }
+  if (expectedNetwork && hrp !== HNS_NETWORK_BECH32_HRP[expectedNetwork]) {
+    throw new V4RegistryError(
+      "invalid_hns_holder",
+      `holder ${normalized} does not match expected Handshake network ${expectedNetwork} (${HNS_NETWORK_BECH32_HRP[expectedNetwork]}1...)`,
+    );
+  }
+  const dataPart = normalized.slice(sepIdx + 1);
+  if (dataPart.length - 6 < 1 || dataPart.length - 6 > 65) {
+    throw new V4RegistryError("invalid_hns_holder", `invalid Handshake bech32 payload length: ${holder}`);
+  }
+  let chk = bech32HrpExpand(hrp);
+  const payload: number[] = [];
+  for (let i = 0; i < dataPart.length; i++) {
+    const code = dataPart.charCodeAt(i);
+    const val = code < 128 ? BECH32_TABLE[code]! : -1;
+    if (val === -1) {
+      throw new V4RegistryError("invalid_hns_holder", `invalid Handshake bech32 character in data: ${holder}`);
+    }
+    chk = bech32Polymod(chk) ^ val;
+    if (i < dataPart.length - 6) payload.push(val);
+  }
+  if (chk !== 1) {
+    throw new V4RegistryError("invalid_hns_holder", `invalid Handshake bech32 checksum: ${holder}`);
+  }
+  const version = payload[0]!;
+  if (version < 0 || version > 31) {
+    throw new V4RegistryError("invalid_hns_holder", `invalid Handshake witness version ${version}`);
+  }
+  const program = bech32ConvertBits(payload.slice(1), 5, 8, false);
+  if (program.length < 2 || program.length > 40) {
+    throw new V4RegistryError("invalid_hns_holder", `invalid Handshake witness program length ${program.length}`);
+  }
+  if (version === 0 && program.length !== 20 && program.length !== 32) {
+    throw new V4RegistryError("invalid_hns_holder", `invalid v0 Handshake witness program length ${program.length}`);
   }
   return normalized;
 }
@@ -276,7 +416,6 @@ export function computeHnsAuthorizationHashV5(params: {
 }
 
 export type HnsLossReasonV5 =
-  | "name_expired"
   | "name_revoked"
   | "covenant_transfer"
   | "covenant_finalize"
@@ -891,30 +1030,34 @@ export function evaluateHnsAttestationV5(input: EvaluateHnsAttestationInput): Ev
   let observedConfirmations = obs.confirmations ?? 0;
   let lossRecordRaw = "";
 
-  // 1. Expired or revoked TLD: count 12 blocks from the block in which it expired/revoked.
+  // 1. Revoked TLD: chain proves revocation irreversibly -> 12 confirmations from revocation height.
+  //    Bare absence / non-CLOSED (including expired names where real hsd returns info: null) signs NOTHING.
   if (obs.nameState === "REVOKED" || obs.revokedHeight !== null) {
-    lossReason = "name_revoked";
-    requiredConfirmations = HNS_PAUSE_PROVEN_CHANGE_MIN_CONFIRMATIONS;
-    observedConfirmations =
-      obs.revokedHeight !== null ? Math.max(0, obs.chainHeight - obs.revokedHeight + 1) : 0;
-  } else if (obs.nameState !== "CLOSED" || obs.expired) {
-    lossReason = "name_expired";
-    requiredConfirmations = HNS_PAUSE_PROVEN_CHANGE_MIN_CONFIRMATIONS;
-    if (obs.renewalPeriodEnd !== null && obs.chainHeight >= obs.renewalPeriodEnd) {
-      // Count 12 full blocks from the block in which the name expired.
-      observedConfirmations = obs.chainHeight - obs.renewalPeriodEnd;
-    } else {
+    if (obs.revokedHeight === null || obs.chainHeight < obs.revokedHeight) {
       return {
         ok: false,
-        code: "expiry_height_unproven",
-        message: `TLD .${tld} is ${obs.nameState} without a confirmed expiry or revocation block height`,
+        code: "revocation_height_unproven",
+        message: `TLD .${tld} is REVOKED without a confirmed revocation block height`,
         retryable: true,
       };
     }
+    lossReason = "name_revoked";
+    requiredConfirmations = HNS_PAUSE_PROVEN_CHANGE_MIN_CONFIRMATIONS;
+    observedConfirmations = obs.chainHeight - obs.revokedHeight + 1;
+  } else if (obs.nameState !== "CLOSED") {
+    return {
+      ok: false,
+      code: "name_not_closed",
+      message: `TLD .${tld} is ${obs.nameState} (not CLOSED/REVOKED); checkers sign nothing on bare absence`,
+      retryable: true,
+    };
   } else {
-    // 2. CLOSED TLD: check confirmed transfer/finalize first (12 conf), then strictly one valid
-    //    `names-v5=` TXT naming another holder/controller/target/binding (12 conf), otherwise
-    //    missing/duplicate/malformed TXT waits for 144 confirmations.
+    // 2. CLOSED TLD:
+    //    - 12 confirmations ONLY when the chain proves TRANSFER/FINALIZE or one valid record names
+    //      another holder or another controller.
+    //    - 144 confirmations (with owner warning) in EVERY other case: missing/duplicate/malformed
+    //      record (including bad Bech32 checksum), new nonce with same holder & controller, or
+    //      different chain/registry with same holder & controller.
     if (obs.confirmations === null || obs.confirmations < 1 || !obs.holderAddress || !obs.outpoint) {
       return {
         ok: false,
@@ -955,13 +1098,24 @@ export function evaluateHnsAttestationV5(input: EvaluateHnsAttestationInput): Ev
             retryable: false,
           };
         }
+        // Same holder and same controller with a new nonce: warn owner and wait 144 confirmations.
         lossReason = "binding_replaced";
-        requiredConfirmations = HNS_PAUSE_PROVEN_CHANGE_MIN_CONFIRMATIONS;
+        requiredConfirmations = HNS_PAUSE_MISSING_RECORD_MIN_CONFIRMATIONS;
       }
     } else if (parsedBinding.status === "other_target") {
-      lossReason = "target_mismatch";
-      lossRecordRaw = parsedBinding.record.raw;
-      requiredConfirmations = HNS_PAUSE_PROVEN_CHANGE_MIN_CONFIRMATIONS;
+      const rec = parsedBinding.record;
+      lossRecordRaw = rec.raw;
+      if (rec.holder !== obs.holderAddress) {
+        lossReason = "holder_mismatch";
+        requiredConfirmations = HNS_PAUSE_PROVEN_CHANGE_MIN_CONFIRMATIONS;
+      } else if (getAddress(rec.controller) !== getAddress(authority.controller)) {
+        lossReason = "controller_mismatch";
+        requiredConfirmations = HNS_PAUSE_PROVEN_CHANGE_MIN_CONFIRMATIONS;
+      } else {
+        // Same holder and same controller targeting another chain/registry: warn owner and wait 144.
+        lossReason = "target_mismatch";
+        requiredConfirmations = HNS_PAUSE_MISSING_RECORD_MIN_CONFIRMATIONS;
+      }
     } else {
       // Missing, duplicate, or malformed record on a CLOSED non-transferring name: wait 144 confirmations.
       lossReason =

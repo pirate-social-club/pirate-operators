@@ -230,15 +230,6 @@ export async function runTldRefreshCycle(options: {
         results.push({ tld: entry.tld, status: "blocked", pausePlan });
         continue;
       }
-      if (pausePlan.status === "owner_warning") {
-        results.push({
-          tld: entry.tld,
-          status: "owner_warning",
-          pausePlan,
-          ownerWarning: pausePlan.ownerWarning,
-        });
-        continue;
-      }
       if (pausePlan.status === "pause_ready") {
         let txHash: Hex | undefined;
         if (options.execute && pausePlan.actions.length > 0) {
@@ -254,12 +245,11 @@ export async function runTldRefreshCycle(options: {
         });
         continue;
       }
-      if (pausePlan.status === "waiting") {
-        results.push({ tld: entry.tld, status: "waiting", pausePlan });
-        continue;
-      }
 
-      // 2. Binding is intact: check 30-day refresh (including while issuanceEnabled == false).
+      // 2. No pause quorum: ALWAYS ask checkers for 30-day refresh (even if one checker was
+      //    unreachable during pause check!). Checkers themselves refuse refresh if the binding
+      //    is missing or invalid, so one unreachable checker never blocks a healthy 2-of-3 refresh.
+      //    Keep any owner warning attached alongside the refresh result.
       const refreshPlan = await planTldRefreshV5(sourceOptions, {
         tld: entry.tld,
         ...(entry.renewBeforeExpirySeconds !== undefined
@@ -282,16 +272,23 @@ export async function runTldRefreshCycle(options: {
         const receipts = await executePlannedRegistryActions(refreshPlan.actions, options.submitAction);
         txHash = receipts[0]?.transactionHash;
       }
+      const resolvedStatus = txHash
+        ? "refreshed_executed"
+        : refreshPlan.status === "refresh_ready"
+          ? "refresh_ready"
+          : refreshPlan.status === "paused"
+            ? "already_paused"
+            : pausePlan.status === "owner_warning"
+              ? "owner_warning"
+              : pausePlan.status === "waiting" && refreshPlan.status === "fresh"
+                ? "waiting"
+                : refreshPlan.status;
       results.push({
         tld: entry.tld,
-        status:
-          txHash
-            ? "refreshed_executed"
-            : refreshPlan.status === "paused"
-              ? "already_paused"
-              : refreshPlan.status,
+        status: resolvedStatus,
         pausePlan,
         refreshPlan,
+        ...(pausePlan.ownerWarning ? { ownerWarning: pausePlan.ownerWarning } : {}),
         ...(txHash ? { transactionHash: txHash } : {}),
       });
     } catch (error) {

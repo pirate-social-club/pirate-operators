@@ -27,6 +27,7 @@ import {
   type DnskeyRecord,
   type ParentChainObservation,
 } from "../packages/community-names/hns-ds-lifecycle.ts";
+import { encodeHnsBech32Address } from "../packages/community-names/hns-binding.ts";
 import { DNS_TYPE_CODES, HsdRpcClient, type DnsQueryResult, type QueryDnsType } from "../packages/community-names/hns-regtest-dns.ts";
 import { PowerDnsClient, type PowerDnsCryptokey } from "../packages/community-names/pirate-zone-publisher.ts";
 import {
@@ -300,7 +301,7 @@ test("Idempotent V5 TLD open locks renewal price, 10 tiers, and special rules at
       };
       return { parentObservation, zoneHealth };
     };
-    const holderAddress = "rs1qtesttldholderaddress0000000000000000000";
+    const holderAddress = encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(0x21));
     const goodHnsVerification = async () => ({
       network: "regtest" as const,
       observedHolderAddress: holderAddress,
@@ -473,19 +474,28 @@ test("Idempotent V5 TLD open locks renewal price, 10 tiers, and special rules at
     assert.ok(blockedOpen.reasons.includes("holder_unverified"));
     assert.equal(blockedOpen.actions.length, 0);
 
-    // 3. Staged batching when rulesPerBatch=2 < 5 rules: openNamespace (issuance off) -> setPremiumPrices batches -> setNamespaceIssuance -> authorizeScope!
+    // 3. Opening is ALWAYS a single transaction: when rulesPerBatch=2 < 5 rules, refuse before sending and say how many fit!
+    const oversizedPlan = await planTldOpenV5(await stack.sourceOptions(), {
+      ...openInput,
+      hnsVerification: await goodHnsVerification(),
+    });
+    assert.equal(oversizedPlan.status, "blocked");
+    assert.equal(oversizedPlan.actions.length, 0);
+    assert.ok(
+      oversizedPlan.reasons.some((r) => r.includes("too_many_reserved_names") && r.includes("2")),
+      `expected too_many_reserved_names naming 2 fitting, got ${oversizedPlan.reasons.join("; ")}`,
+    );
+
+    // With default/sufficient rulesPerBatch (50 >= 5 rules), all 5 rules + 10 tiers + scope open atomically in 1 tx!
     const plan1 = await planTldOpenV5(await stack.sourceOptions(), {
       ...openInput,
+      rulesPerBatch: 50,
       hnsVerification: await goodHnsVerification(),
     });
     assert.equal(plan1.observedHolderAddress, holderAddress);
     assert.equal(plan1.status, "ready");
-    const fnNames = plan1.actions.map((a) => a.functionName);
-    assert.equal(fnNames[0], "openNamespace");
-    const enableIdx = fnNames.indexOf("setNamespaceIssuance");
-    const lastPremiumIdx = fnNames.lastIndexOf("setPremiumPrices");
-    assert.ok(lastPremiumIdx > 0 && lastPremiumIdx < enableIdx, "staged setPremiumPrices must run before enabling issuance");
-    assert.equal(fnNames.at(-1), "authorizeScope");
+    assert.equal(plan1.actions.length, 1);
+    assert.equal(plan1.actions[0]!.functionName, "openNamespace");
 
     // Execute planned actions against Anvil.
     const localChain = defineChain({
@@ -902,6 +912,75 @@ test("Safe live TLD move copies all records + club.<tld>, blocks cutover on mism
     assert.ok(prepExec.hnsRecords.some((r) => r.type === "GLUE4" && r.ns === "ns1.newsecondtld." && r.address === "203.0.113.10"));
     assert.ok(prepExec.hnsRecords.some((r) => r.type === "NS" && r.ns === "ns2.external.example."));
     assert.ok(prepExec.hnsRecords.some((r) => r.type === "DS" && r.digestType === 2));
+
+    // Review-10 Finding 7: prepare prints the complete names-v5= TXT binding for the current holder alongside NS/GLUE/DS
+    // and refuses BEFORE writing PowerDNS if the combined Handshake resource exceeds 512 bytes.
+    const validBindingHolder = encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(0x33));
+    const prepWithBindingDry = await prepareNewTldZone({
+      tld: "boundtld",
+      pdns,
+      nameservers: ["ns1.boundtld."],
+      glue: [{ name: "ns1.boundtld.", type: "A", address: "203.0.113.10" }],
+      binding: {
+        chainId: 31337,
+        registry: "0x1111111111111111111111111111111111111111",
+        controller: "0x2222222222222222222222222222222222222222",
+        holder: validBindingHolder,
+        nonce: "0123456789abcdef0123456789abcdef",
+        expectedNetwork: "regtest",
+      },
+    });
+    assert.equal(prepWithBindingDry.dryRun, true);
+    assert.ok(prepWithBindingDry.bindingRecord?.startsWith("names-v5="));
+    assert.ok(prepWithBindingDry.authorizationHash);
+    assert.ok((prepWithBindingDry.estimatedHnsResourceBytes ?? 0) > 0 && (prepWithBindingDry.estimatedHnsResourceBytes ?? 999) <= 512);
+    assert.equal(pdnsServer.zones.has("boundtld."), false);
+
+    const prepWithBindingExec = await prepareNewTldZone({
+      dryRun: false,
+      tld: "boundtld",
+      pdns,
+      nameservers: ["ns1.boundtld."],
+      glue: [{ name: "ns1.boundtld.", type: "A", address: "203.0.113.10" }],
+      binding: {
+        chainId: 31337,
+        registry: "0x1111111111111111111111111111111111111111",
+        controller: "0x2222222222222222222222222222222222222222",
+        holder: validBindingHolder,
+        nonce: "0123456789abcdef0123456789abcdef",
+        expectedNetwork: "regtest",
+      },
+    });
+    assert.ok(prepWithBindingExec.hnsRecords);
+    assert.ok(
+      prepWithBindingExec.hnsRecords.some(
+        (r) => r.type === "TXT" && r.txt[0] === prepWithBindingExec.bindingRecord,
+      ),
+      "prepare --execute with binding must include names-v5 TXT alongside delegation and DS",
+    );
+
+    // Oversized combined HNS resource (> 512 wire bytes) refuses BEFORE creating any PowerDNS zone!
+    const manyNameservers = Array.from({ length: 10 }, (_, i) => `very-long-external-nameserver-host-${i}.delegation-provider.example.`);
+    await assert.rejects(
+      () =>
+        prepareNewTldZone({
+          dryRun: false,
+          tld: "toobigtld",
+          pdns,
+          nameservers: manyNameservers,
+          glue: [],
+          binding: {
+            chainId: 4326,
+            registry: "0x1111111111111111111111111111111111111111",
+            controller: "0x2222222222222222222222222222222222222222",
+            holder: encodeHnsBech32Address("hs", 0, new Uint8Array(32).fill(0xaa)),
+            nonce: "0123456789abcdef0123456789abcdef",
+            expectedNetwork: "main",
+          },
+        }),
+      /hns_resource_too_large/,
+    );
+    assert.equal(pdnsServer.zones.has("toobigtld."), false, "oversized HNS resource must refuse before touching PowerDNS");
   } finally {
     await pdnsServer.close();
   }
@@ -910,9 +989,30 @@ test("Safe live TLD move copies all records + club.<tld>, blocks cutover on mism
 test("Review Points 3, 10, 18, 19: tip-bracketed HNS owner address survives RENEW, refresh runner CLI refuses mainnet execute, RPC error does not look unregistered", async () => {
   let currentTxHash = "a".repeat(64);
   let currentVout = 0;
-  let currentAddress = "rs1qcommunityowner0000000000000000000000000";
+  let currentAddress = encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(0x41));
   const blockHash = "d".repeat(64);
   const hsdServer = createServer(async (req, res) => {
+    // Real hsd REST endpoint `GET /coin/:hash/:index` supplies covenant, height, address, hash, index.
+    if (req.method === "GET") {
+      const m = /^\/coin\/([0-9a-f]{64})\/(\d+)$/.exec(req.url ?? "");
+      if (m && m[1] === currentTxHash && Number(m[2]) === currentVout) {
+        res.writeHead(200, { "content-type": "application/json" }).end(
+          JSON.stringify({
+            version: 0,
+            height: 1000 - 9 + 1,
+            value: 1,
+            address: currentAddress,
+            covenant: { type: 7, action: "UPDATE", items: [] },
+            coinbase: false,
+            hash: currentTxHash,
+            index: currentVout,
+          }),
+        );
+        return;
+      }
+      res.writeHead(404).end();
+      return;
+    }
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id: number; method: string; params: unknown[] };
@@ -942,12 +1042,12 @@ test("Review Points 3, 10, 18, 19: tip-bracketed HNS owner address survives RENE
       return;
     }
     if (body.method === "gettxout") {
+      // Real hsd gettxout omits covenant (hsd/lib/node/rpc.js:947-960).
       ok({
         bestblock: blockHash,
         confirmations: 9,
         value: 1,
         address: { version: 0, hash: "11".repeat(20), string: currentAddress },
-        covenant: { type: 7, action: "UPDATE" },
         version: 0,
         coinbase: false,
       });
@@ -979,7 +1079,7 @@ test("Review Points 3, 10, 18, 19: tip-bracketed HNS owner address survives RENE
     // Simulate Handshake TRANSFER + FINALIZE to a different bech32 address: holderId MUST change!
     currentTxHash = "c".repeat(64);
     currentVout = 0;
-    currentAddress = "rs1qbuyernewowner00000000000000000000000000";
+    currentAddress = encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(0x42));
     const holderAfterTransfer = await observeHsdTldHolder(hsdClient, "testtld");
     assert.ok(holderAfterTransfer);
     assert.notEqual(holderAfterTransfer.holderId, holderBeforeRenew.holderId, "TRANSFER must change holderId");

@@ -1,9 +1,11 @@
 // Full real-daemon end-to-end journey for post-v1 multi-TLD `<username>.<tld>` member names.
 // Runs ONLY real programs on local ephemeral ports and an isolated Docker bridge (zero mocks for
-// Caddy, PowerDNS, Handshake hsd, EVM, or community migrations/profiles):
+// Caddy, PowerDNS, Handshake hsd, checkers, claim proofs, EVM, or community migrations/profiles):
 //  - Real pinned Caddy v2.11.9 (`tls { get_certificate http ... }` + `reverse_proxy`)
 //  - Real PowerDNS Authoritative 5.1 (`powerdns/pdns-auth-51:latest`, ECDSAP256SHA256 + NSEC3)
-//  - Real Handshake `hsd` 8.0.0 regtest (wallet, RPC `getnameinfo`+`gettxout`, DNSSEC recursive resolver)
+//  - Real Handshake `hsd` 8.0.0 regtest (wallet, RPC `getnameinfo`+`gettxout`+REST `/coin`, DNSSEC recursive resolver)
+//  - Three real stateless `startPirateTldCheckerServer` servers (2-of-3 quorum) pointed at real `hsd` + Anvil
+//  - Real `createHsdScopeProofPort` live HNS claim proof port (zero synthetic signatures or proof stubs)
 //  - Real Anvil + pinned `SharedNameRegistryV5`
 //  - Real community D1 migrations + `communityProfilesApi` + `pirateNamesCommunityProxyApi`
 //  - Real `startPirateNameClaimServer` (SQLite `DELETE` mode + persistent `pirate_v4_tlds`)
@@ -11,24 +13,25 @@
 //  - Real `startPirateProfileHost({ mode: "caddy-loopback", certPort, certSecret, claimsDbPath, ... })`
 //
 // Proves:
-//  1. Live admission of `testtld` verified against real `hsd` (`{ version, hash, string }` owner address,
-//     GLUE4/NS, DS) and real PowerDNS 5.1 DNSSEC RRSIGs with V5 730-day authority lifetime.
+//  1. Live opening of `testtld` using `prepare` CLI (printing `names-v5=` TXT + GLUE4 + DS, checking <= 512 bytes),
+//     real `hsd` (`gettxout` + `GET /coin/:hash/:index`), real 2-of-3 checkers, and `openTldWithRecoveryV5`.
 //  2. One-emoji names (`🌊`, `xn--qg8h`) are refused (422) BEFORE anything is signed (`grantSignCount === 0`).
-//  3. Member claims `sailor01.testtld` through SIWE -> proxy (`author_id` in Ed25519 JWT) -> claim server -> V5.
+//  3. Member claims `sailor01.testtld` through SIWE -> proxy -> claim server (with real `createHsdScopeProofPort`) -> V5.
 //  4. Running DNS updater publishes `sailor01.testtld` A + `_443._tcp.sailor01.testtld` TLSA to PowerDNS 5.1.
 //  5. Real `hsd` DNSSEC-validating recursive resolver validates `sailor01.testtld` A & TLSA (`AD=true`).
-//  6. Opening `https://sailor01.testtld/` through real pinned Caddy v2.11.9 using the DNS answers verifies
-//     exact-name cert SAN, exact SPKI match to the DNS TLSA 3 1 1 record, cookie-free 200 HTML, and real
-//     profile content from `/api/public/authors/<author>/activity`.
-//  7. Adding a 2nd TLD (`secondtld`) and a 3rd EMOJI TLD (`xn--qg8h`, 🌊) WHILE EVERYTHING RUNS (zero restarts
-//     of updater, profile host, or Caddy) automatically discovers both TLDs from `pirate_v4_tlds`, claims an
-//     8-emoji name (`🌊🔥❤️🇳🇱👍🏽1️⃣🎧🌙` -> `xn--1-2sn360a5p05cja68nfd94cbwhy35e.xn--qg8h`), syncs both into
-//     PowerDNS 5.1, validates via real `hsd` (`AD=true`), and opens through real Caddy with exact-name cert
-//     + identical TLSA pin.
-//  8. Real Handshake `sendupdate` on `testtld` changes the owner UTXO outpoint while preserving the bech32
-//     owner address so `observeHsdTldHolder` + `planTldRefresh` keep continuity (never false `holder_changed`).
-//  9. Transferring `sailor01.testtld` ERC-721 removes BOTH A and `_443._tcp` TLSA in real PowerDNS 5.1
-//     (`NXDOMAIN` with `AD=true` in real `hsd`) and turns the page through real Caddy into a plain page.
+//  6. Opening `https://sailor01.testtld/` through real pinned Caddy v2.11.9 verifies exact-name cert SAN,
+//     exact SPKI match to DNS TLSA 3 1 1, cookie-free 200 HTML, and real profile content.
+//  7. Adding `secondtld` and emoji TLD (`xn--qg8h`, 🌊) WHILE EVERYTHING RUNS (opened via real checkers,
+//     zero restarts of updater, profile host, or Caddy) discovers both TLDs, claims an 8-emoji name,
+//     syncs PowerDNS 5.1, validates via real `hsd` (`AD=true`), and opens through real Caddy.
+//  8. Real Handshake `sendupdate` + real 2-of-3 checkers execute `refreshNamespace` on chain, advancing
+//     `authority.observedAt` and `authority.validUntil` while keeping UTXO/holder continuity.
+//  9. Removing `names-v5=` TXT on real `hsd` (< 144 blocks) triggers `owner_warning` (no pause) from real checkers,
+//     then restoring `names-v5=` TXT recovers `binding_intact`.
+// 10. Transferring `sailor01.testtld` ERC-721 removes A + TLSA in PowerDNS 5.1 (`NXDOMAIN` `AD=true` in real `hsd`)
+//     and turns the Caddy page into a plain page.
+// 11. Real Handshake `sendtransfer` on `secondtld` waits at 11 confirmations, then at 12 confirmations real
+//     2-of-3 checkers sign Pause and `runTldRefreshCycle` executes `pauseNamespace` (`authority.paused === true`).
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, X509Certificate } from "node:crypto";
@@ -50,6 +53,7 @@ import {
   type TransactionSerializedEIP1559,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { collectCheckerQuorumV5 } from "../packages/community-names/hns-binding.ts";
 import { DNS_TYPE_CODES, HsdRpcClient, queryDnsUdp, type ParsedTlsa } from "../packages/community-names/hns-regtest-dns.ts";
 import {
   PowerDnsClient,
@@ -57,28 +61,27 @@ import {
 } from "../packages/community-names/pirate-zone-publisher.ts";
 import { generateProfileHostKeyPair, mintExactNameCertificate } from "../packages/community-names/profile-host-certs.ts";
 import {
-  executePlannedRegistryActions,
   observeHsdTldHolder,
-  planTldOpenV5,
-  planTldRefreshV5,
+  openTldWithRecoveryV5,
   type PlannedRegistryAction,
   type PrepareNewTldZoneResult,
 } from "../packages/community-names/tld-admission.ts";
-import type { NamespaceAttestationV5, V4ScopeProofPort } from "../packages/community-names/v4-claims.ts";
-import { AttestationActionV5, sharedNameKeyFor, sharedNamespaceIdFor, sharedTokenIdFor } from "../packages/community-names/v4-codec.ts";
+import type { V4ScopeProofPort } from "../packages/community-names/v4-claims.ts";
+import { sharedNameKeyFor, sharedNamespaceIdFor, sharedTokenIdFor } from "../packages/community-names/v4-codec.ts";
 import { sharedRegistryV4Abi } from "../packages/community-names/v4-source.ts";
 import { accountSession, loginChallenge, loginVerify } from "../packages/community/accounts.ts";
 import { validateConfig } from "../packages/community/config-manifest.ts";
 import { communityProfilesApi } from "../services/community-profiles.ts";
-import { firstSong } from "../services/first-song-profile.ts";
 import { pirateNamesCommunityProxyApi } from "../services/pirate-name-claim-proxy.ts";
-import { startPirateNameClaimServer } from "../services/pirate-name-claim-server.ts";
+import { createHsdScopeProofPort, startPirateNameClaimServer } from "../services/pirate-name-claim-server.ts";
 import type { PirateClaimView } from "../services/pirate-name-claim-service.ts";
 import {
   createCommunityApiProfileHostLookup,
   createV4ProfileChainPort,
   startPirateProfileHost,
 } from "../services/pirate-profile-host.ts";
+import { startPirateTldCheckerServer } from "../services/pirate-tld-checker.ts";
+import { runTldRefreshCycle } from "../services/pirate-tld-refresh-runner.ts";
 import {
   derivePerTldStateFilePath,
   MultiTldZoneSyncRunner,
@@ -192,15 +195,13 @@ async function startPowerDnsContainer(opts: {
   return { apiPort, dnsPort: opts.hostDnsPort, client };
 }
 
-async function registerHsdTld(hsd: HsdRpcClient, addr: string, tld: string, records: unknown[]): Promise<void> {
+async function openAndWinHsdTld(hsd: HsdRpcClient, addr: string, tld: string): Promise<void> {
   await hsd.wallet("sendopen", [tld]);
   await hsd.node("generatetoaddress", [6, addr]);
   await hsd.wallet("sendbid", [tld, 1, 2]);
   await hsd.node("generatetoaddress", [5, addr]);
   await hsd.wallet("sendreveal", [tld]);
-  await hsd.node("generatetoaddress", [10, addr]);
-  await hsd.wallet("sendupdate", [tld, { records }]);
-  await hsd.node("generatetoaddress", [15, addr]);
+  await hsd.node("generatetoaddress", [12, addr]);
 }
 
 async function openHttpsViaCaddyAndVerifyDane(opts: {
@@ -294,6 +295,7 @@ async function main(): Promise<void> {
   let claimServer: Awaited<ReturnType<typeof startPirateNameClaimServer>> | undefined;
   let profileHost: Awaited<ReturnType<typeof startPirateProfileHost>> | undefined;
   let zoneLoop: { stop: () => Promise<void> } | undefined;
+  let checkerServers: Array<Awaited<ReturnType<typeof startPirateTldCheckerServer>>> = [];
   let bridgeCreated = false;
 
   try {
@@ -512,13 +514,55 @@ async function main(): Promise<void> {
       upstreamServerName,
     };
 
-    // 4. Shared profile host keypair (one fixed ECDSA P-256 key -> one TLSA 3 1 1 across ALL TLDs).
+    // 4. Start THREE REAL stateless V5 checker servers (2-of-3 quorum) pointed at real hsd 8.0.0 + Anvil!
+    //    Sync Anvil's safe block timestamp with real hsd's regtest tip whenever new hsd blocks are mined.
+    let journeyNowSec = await stack.currentNow();
+    const syncAnvilToHsdTip = async () => {
+      const info = await hsd.node<{ blocks: number; bestblockhash: string }>("getblockchaininfo");
+      const hdr = await hsd.node<{ time: number }>("getblockheader", [info.bestblockhash]);
+      const curEvm = await stack.currentNow();
+      const targetTs = BigInt(hdr.time) + 15n > curEvm ? BigInt(hdr.time) + 15n : curEvm + 2n;
+      await stack.testClient.setNextBlockTimestamp({ timestamp: targetTs });
+      await stack.settle();
+      journeyNowSec = await stack.currentNow();
+      return { hsdHeight: info.blocks, hsdTime: BigInt(hdr.time), evmNow: journeyNowSec };
+    };
+    await syncAnvilToHsdTip();
+
+    const checkerAccounts = [stack.accounts.checker1, stack.accounts.checker2, stack.accounts.checker3];
+    checkerServers = await Promise.all(
+      checkerAccounts.map((acct) =>
+        startPirateTldCheckerServer({
+          config: {
+            host: "127.0.0.1",
+            port: 0,
+            rpcUrl: stack.rpcUrl,
+            source: stack.source,
+            expectedSourceSha256: stack.expectedSourceSha256,
+            maxSourceAgeSeconds: 900,
+            hsd: { nodeUrl: `http://127.0.0.1:${hsdRpcPort}/`, apiKey: hsdApiKey, expectedNetwork: "regtest" },
+            checkerAddress: acct.address,
+          },
+          signTypedData: (td) => acct.signTypedData(td as never),
+          sourceOptions: () => stack.sourceOptions(),
+          nowSeconds: () => journeyNowSec,
+        }),
+      ),
+    );
+    const checkerUrls = checkerServers.map((s) => s.url);
+
+    // 4b. Shared profile host keypair (one fixed ECDSA P-256 key -> one TLSA 3 1 1 across ALL TLDs).
     const profileKey = generateProfileHostKeyPair();
     const entranceTlsa = `3 1 1 ${"cd".repeat(32)}`;
     const certSecret = randomBytes(16).toString("hex");
 
     const submitRegistryAction = async (action: PlannedRegistryAction): Promise<Hex> => {
-      const account = action.callerRole === "operator" ? stack.accounts.operatorB : stack.accounts.admin;
+      const account =
+        action.callerRole === "operator"
+          ? stack.accounts.operatorB
+          : action.callerRole === "anyone" || action.callerRole === "refresher"
+            ? stack.accounts.refresher
+            : stack.accounts.admin;
       const hash = await walletFor(account).sendTransaction({ to: action.to, data: action.calldata, value: 0n });
       const receipt = await stack.publicClient.waitForTransactionReceipt({ hash });
       assert.equal(receipt.status, "success");
@@ -526,13 +570,25 @@ async function main(): Promise<void> {
     };
 
     const provisionAndAdmitTld = async (tld: string, includeClub: boolean) => {
-      // Use the real `prepare` CLI command (dry-run first -> 0 writes, then `--execute` -> signed zone + HNS records)!
+      // 1) Win the TLD in real `hsd` regtest so it is CLOSED with a real live holder address.
+      await openAndWinHsdTld(hsd, miningAddr, tld);
+
+      // 2) Use the real `prepare` CLI command WITH `hsd` + `binding` (no hardcoded holder!):
+      //    dry-run first (0 PowerDNS writes, prints `names-v5=` TXT & validates <= 512 bytes),
+      //    then `--execute` (creates signed zone and prints complete HNS records including GLUE4 + DS + names-v5= TXT)!
       const prepCfgPath = join(scratchDir, `prepare-${tld}.json`);
       writeFileSync(
         prepCfgPath,
         JSON.stringify({
           tld,
           pdns: { apiBaseUrl: `http://127.0.0.1:${pdns.apiPort}`, apiKey: pdnsApiKey },
+          hsd: { nodeUrl: `http://127.0.0.1:${hsdRpcPort}/`, apiKey: hsdApiKey, expectedNetwork: "regtest" },
+          binding: {
+            chainId: 31337,
+            registry: stack.source.registry,
+            controller: stack.accounts.admin.address,
+            expectedNetwork: "regtest",
+          },
           nameservers: [`ns1.${tld}.`],
           glue: [{ name: `ns1.${tld}.`, type: "A", address: pdnsIp }],
           ...(includeClub
@@ -553,6 +609,8 @@ async function main(): Promise<void> {
       assert.equal(dryOut.dryRun, true);
       assert.equal(dryOut.action, "planned");
       assert.equal(dryOut.hnsRecords, null, `prepare dry-run must omit hnsRecords until --execute creates DS`);
+      assert.ok(dryOut.bindingRecord?.startsWith("names-v5="), `prepare dry-run must print names-v5= binding record`);
+      assert.ok((dryOut.estimatedHnsResourceBytes ?? 999) <= 512, `HNS resource must fit <= 512 bytes`);
       assert.equal((await pdns.client.getZone(`${tld}.`)).status, 404, `prepare dry-run must not write ${tld}. to PowerDNS`);
 
       const execOut = JSON.parse(
@@ -562,16 +620,24 @@ async function main(): Promise<void> {
       ) as PrepareNewTldZoneResult;
       assert.equal(execOut.dryRun, false);
       assert.equal(execOut.action, "created");
-      assert.ok(execOut.hnsRecords, `prepare --execute must return complete hnsRecords including DS`);
+      assert.ok(execOut.hnsRecords, `prepare --execute must return complete hnsRecords including DS and names-v5 TXT`);
+      assert.ok(execOut.bindingRecord?.startsWith("names-v5="));
+      assert.ok(execOut.authorizationHash);
+      assert.ok(
+        execOut.hnsRecords.some((r) => r.type === "TXT" && r.txt[0] === execOut.bindingRecord),
+        `prepare --execute hnsRecords must contain the names-v5= TXT record`,
+      );
       const sha256Ds = execOut.dsRecords.filter((d) => d.digestType === 2);
       assert.equal(sha256Ds.length, 1);
       const ds = sha256Ds[0]!;
 
-      // Register TLD in real `hsd` regtest directly using `execOut.hnsRecords` printed by `prepare --execute`!
-      await registerHsdTld(hsd, miningAddr, tld, execOut.hnsRecords);
+      // 3) Publish `execOut.hnsRecords` (GLUE4 + DS + `names-v5=` TXT) in real `hsd` regtest and confirm!
+      await hsd.wallet("sendupdate", [tld, { records: execOut.hnsRecords }]);
+      await hsd.node("generatetoaddress", [15, miningAddr]);
+      await syncAnvilToHsdTip();
 
-      // Verify REAL `hsd` holder address (proving `{ version, hash, string }` extraction works on real hsd!),
-      // real `hsd.observeParent`, and real PowerDNS 5.1 DNSSEC RRSIG probe before admitting!
+      // 4) Verify REAL `hsd` holder address (via `gettxout` + `GET /coin/:hash/:index`),
+      //    real `hsd.observeParent`, and real PowerDNS 5.1 DNSSEC RRSIG probe!
       const nowSec = Math.floor(Date.now() / 1000);
       const [holder, parentObs, zoneHealth] = await Promise.all([
         observeHsdTldHolder(hsd, tld),
@@ -587,73 +653,72 @@ async function main(): Promise<void> {
       assert.ok(holder && holder.holderAddress.startsWith("rs1"), `real hsd holder address missing for ${tld}: ${JSON.stringify(holder)}`);
       assert.equal(zoneHealth.dnssecValid, true, `PowerDNS DNSSEC probe failed for ${tld}: ${zoneHealth.detail}`);
 
-      const authHash = keccak256(stringToHex(`live-j-auth-${tld}`));
-      const evidenceHash = keccak256(stringToHex(`live-j-ev-${tld}`));
+      // 5) Open the TLD in ONE transaction using REAL 2-of-3 checkers (`collectCheckerQuorumV5`)
+      //    and `openTldWithRecoveryV5` with a durable journal (ZERO synthetic statements)!
       const installationId = keccak256(stringToHex(`live-j-inst-${tld}`));
       const scopeEvidenceHash = keccak256(stringToHex(`live-j-scope-ev-${tld}`));
       const nsId = sharedNamespaceIdFor(tld);
-      const nowBig = await stack.currentNow();
-      const checkerEpoch = (await stack.publicClient.readContract({
-        address: stack.source.registry,
-        abi: sharedRegistryV4Abi,
-        functionName: "checkerEpoch",
-      })) as bigint;
-      const att: NamespaceAttestationV5 = {
-        action: AttestationActionV5.Open,
-        namespaceId: nsId,
-        controller: stack.accounts.admin.address,
-        authorizationHash: authHash,
-        evidenceHash,
-        observedAt: nowBig,
-        validUntil: nowBig + 30n * 86400n,
-        submitBy: nowBig + 4n * 3600n,
-        checkerEpoch,
-        expectedRevision: 0n,
-      };
-      const sigs = await stack.signAttestation(att);
-
-      const plan = await planTldOpenV5(await stack.sourceOptions(), {
-        tld,
-        controller: stack.accounts.admin.address,
-        operator: stack.accounts.operatorB.address,
-        payee: stack.accounts.payeeB.address,
-        maxPirateFeeBps: 1000,
-        annualRenewalPrice: 5_000_000n,
-        namespaceClaimLimit: 500n,
-        minFreeLabelLength: 8,
-        ...(includeClub ? { entranceHostname: `club.${tld}` } : {}),
-        reservedLabels: ["admin"],
-        attestation: att,
-        checkerSignatures: sigs,
-        hnsVerification: {
-          network: "regtest",
-          observedHolderAddress: holder.holderAddress,
-          expectedNsTargets: [`ns1.${tld}.`],
-          expectedGlueAddresses: [pdnsIp],
-          parentObservation: parentObs,
-          zoneHealth,
+      const journalPath = join(scratchDir, `open-journal-${tld}.json`);
+      const openResult = await openTldWithRecoveryV5({
+        sourceOptions: () => stack.sourceOptions(),
+        journalPath,
+        dryRun: false,
+        openConfig: {
+          tld,
+          controller: stack.accounts.admin.address,
+          operator: stack.accounts.operatorB.address,
+          payee: stack.accounts.payeeB.address,
+          maxPirateFeeBps: 1000,
+          annualRenewalPrice: 5_000_000n,
+          namespaceClaimLimit: 500n,
+          minFreeLabelLength: 8,
+          ...(includeClub ? { entranceHostname: `club.${tld}` } : {}),
+          reservedLabels: ["admin"],
+          hnsVerification: {
+            network: "regtest",
+            observedHolderAddress: holder.holderAddress,
+            expectedNsTargets: [`ns1.${tld}.`],
+            expectedGlueAddresses: [pdnsIp],
+            parentObservation: parentObs,
+            zoneHealth,
+          },
+          scope: {
+            communityId,
+            installationId,
+            evidenceHash: scopeEvidenceHash,
+            submitter: stack.accounts.submitter.address,
+            grantSigner: stack.accounts.grantSigner.address,
+            totalClaimLimit: 250n,
+          },
         },
-        scope: {
-          communityId,
-          installationId,
-          evidenceHash: scopeEvidenceHash,
-          submitter: stack.accounts.submitter.address,
-          grantSigner: stack.accounts.grantSigner.address,
-          totalClaimLimit: 250n,
+        collectOpenQuorum: async () =>
+          collectCheckerQuorumV5({
+            sourceOptions: await stack.sourceOptions(),
+            checkerUrls,
+            action: "open",
+            tld,
+            controller: stack.accounts.admin.address,
+            nowSeconds: () => journeyNowSec,
+          }),
+        submitTransaction: submitRegistryAction,
+        waitForConfirmation: async () => {
+          await stack.settle();
+          journeyNowSec = await stack.currentNow();
         },
       });
-      assert.equal(plan.status, "ready", `admission blocked for ${tld}: ${plan.reasons.join(",")}`);
-      await executePlannedRegistryActions(plan.actions, submitRegistryAction);
-      await stack.settle();
+      assert.equal(openResult.status, "opened", `real-checker opening failed for ${tld}: ${openResult.reasons.join("; ")}`);
+      const authHash = openResult.journal!.authorizationHash;
+      assert.equal(authHash, execOut.authorizationHash, "opened authority hash must match prepare binding hash");
 
       return {
         tld,
-        namespaceId: sharedNamespaceIdFor(tld),
+        namespaceId: nsId,
         authHash,
+        bindingRecord: execOut.bindingRecord!,
         holder,
         ds,
         scopeAuth: {
-          namespaceId: sharedNamespaceIdFor(tld),
+          namespaceId: nsId,
           communityId,
           installationId,
           controller: stack.accounts.admin.address,
@@ -667,18 +732,20 @@ async function main(): Promise<void> {
     // 5. Admit ONLY the 1st TLD (`testtld`) before starting the permanent services!
     const tld1 = await provisionAndAdmitTld("testtld", true);
 
-    const makeProofs = (tld: string, authHash: Hex, scopeEvidence: Hex): V4ScopeProofPort => ({
-      async verifyNamespace() {
-        const parent = await hsd.observeParent(tld);
-        assert.equal(parent.rootExists, true, `${tld} must be CLOSED in real hsd`);
-        return { namespaceAuthorizationHash: authHash, validUntil: (await stack.currentNow()) + 3600n, finish: async () => {} };
-      },
-      async verifyScope() {
-        return { evidenceHash: scopeEvidence, validUntil: (await stack.currentNow()) + 3600n, finish: async () => {} };
-      },
-    });
+    // Use the REAL live Handshake issuance claim proof port (`createHsdScopeProofPort`, zero fake proof stubs!).
+    const makeProofs = (tldInfo: { holder: { holderAddress: string }; scopeAuth: typeof tld1.scopeAuth }): V4ScopeProofPort =>
+      createHsdScopeProofPort(
+        {
+          nodeUrl: `http://127.0.0.1:${hsdRpcPort}/`,
+          apiKey: hsdApiKey,
+          expectedNetwork: "regtest",
+          expectedHolderAddress: tldInfo.holder.holderAddress,
+        },
+        tldInfo.scopeAuth,
+        () => journeyNowSec,
+      );
     const proofsByTld: Record<string, V4ScopeProofPort> = {
-      testtld: makeProofs("testtld", tld1.authHash, tld1.scopeAuth.evidenceHash),
+      testtld: makeProofs(tld1),
     };
 
     // 6. Start real claim server (with ONLY `testtld` initially!), backed by `claims.sqlite` (DELETE mode).
@@ -970,7 +1037,7 @@ async function main(): Promise<void> {
 
     // --- JOURNEY STEP 2: Add `secondtld` WHILE EVERYTHING RUNS (ZERO RESTARTS OF UPDATER, PROFILE HOST, OR CADDY!) ---
     const tld2 = await provisionAndAdmitTld("secondtld", false);
-    const proofs2 = makeProofs("secondtld", tld2.authHash, tld2.scopeAuth.evidenceHash);
+    const proofs2 = makeProofs(tld2);
     proofsByTld.secondtld = proofs2;
     await claimServer.addTld(
       {
@@ -1008,7 +1075,7 @@ async function main(): Promise<void> {
     const emojiLabelAscii = "xn--1-2sn360a5p05cja68nfd94cbwhy35e";
     const expectedEmojiShown = "🌊\ufe0f🔥\ufe0f❤️🇳🇱👍🏽1️⃣🎧\ufe0f🌙\ufe0f.🌊\ufe0f";
     const tldEmoji = await provisionAndAdmitTld(emojiTld, false);
-    const proofsEmoji = makeProofs(emojiTld, tldEmoji.authHash, tldEmoji.scopeAuth.evidenceHash);
+    const proofsEmoji = makeProofs(tldEmoji);
     proofsByTld[emojiTld] = proofsEmoji;
     await claimServer.addTld(
       {
@@ -1075,7 +1142,15 @@ async function main(): Promise<void> {
       15_000,
     );
 
-    // --- JOURNEY STEP 3: Real Handshake `sendupdate` changes owner UTXO while preserving holderAddress! ---
+    // --- JOURNEY STEP 3: Real Handshake `sendupdate` -> REAL 2-of-3 checker refresh + owner_warning (<144) + recovery! ---
+    const authBeforeRefresh = (await stack.publicClient.readContract({
+      address: stack.source.registry,
+      abi: sharedRegistryV4Abi,
+      functionName: "authority",
+      args: [tld1.namespaceId],
+    })) as { observedAt: bigint; validUntil: bigint; paused: boolean };
+
+    // Keep `names-v5=` TXT intact during `sendupdate` while changing the owner UTXO outpoint.
     await hsd.wallet("sendupdate", [
       "testtld",
       {
@@ -1088,11 +1163,14 @@ async function main(): Promise<void> {
             digestType: tld1.ds.digestType,
             digest: tld1.ds.digest,
           },
+          { type: "TXT", txt: [tld1.bindingRecord] },
           { type: "TXT", txt: ["v=pirate-renewed-continuity"] },
         ],
       },
     ]);
     await hsd.node("generatetoaddress", [15, miningAddr]);
+    await syncAnvilToHsdTip();
+
     const holderAfterUpdate = await observeHsdTldHolder(hsd, "testtld");
     assert.ok(holderAfterUpdate);
     assert.notEqual(holderAfterUpdate.outpoint, tld1.holder.outpoint, "real HNS update must produce a new owner UTXO outpoint");
@@ -1111,13 +1189,124 @@ async function main(): Promise<void> {
     ]);
     assert.equal(parentAfterUpdate.rootExists, true);
     assert.equal(healthAfterUpdate.dnssecValid, true);
-    const refreshCheck = await planTldRefreshV5(await stack.sourceOptions(), {
-      tld: "testtld",
-      collectRefreshQuorum: async () => {
-        throw new Error("should not call checkers while fresh");
+
+    // Execute REAL 2-of-3 checker refresh on chain via `runTldRefreshCycle` (even with 1 checker unreachable!).
+    const realRefreshRun = await runTldRefreshCycle({
+      config: {
+        mode: "once",
+        intervalSeconds: 300,
+        rpcUrl: stack.rpcUrl,
+        source: stack.source,
+        expectedSourceSha256: stack.expectedSourceSha256,
+        maxSourceAgeSeconds: 900,
+        checkerUrls: [checkerUrls[0]!, checkerUrls[1]!, "http://127.0.0.1:1"],
+        tlds: [{ tld: "testtld", renewBeforeExpirySeconds: 31n * 86400n }],
       },
+      execute: true,
+      submitAction: submitRegistryAction,
+      sourceOptions: () => stack.sourceOptions(),
+      nowSeconds: () => journeyNowSec,
     });
-    assert.equal(refreshCheck.status, "fresh", `real HNS update must stay fresh: ${refreshCheck.reasons.join(",")}`);
+    const fmtDiag = (val: unknown) => JSON.stringify(val, (_k, v) => (typeof v === "bigint" ? v.toString() : v));
+    assert.equal(
+      realRefreshRun[0]?.status,
+      "refreshed_executed",
+      `real-checker refresh failed on testtld: ${fmtDiag(realRefreshRun[0])}`,
+    );
+    await stack.settle();
+    journeyNowSec = await stack.currentNow();
+    const authAfterRefresh = (await stack.publicClient.readContract({
+      address: stack.source.registry,
+      abi: sharedRegistryV4Abi,
+      functionName: "authority",
+      args: [tld1.namespaceId],
+    })) as { observedAt: bigint; validUntil: bigint; paused: boolean };
+    assert.ok(authAfterRefresh.observedAt > authBeforeRefresh.observedAt, "real refresh must advance authority.observedAt");
+    assert.ok(authAfterRefresh.validUntil >= authBeforeRefresh.validUntil, "real refresh must preserve or extend authority.validUntil");
+    assert.equal(authAfterRefresh.paused, false);
+
+    // Remove `names-v5=` TXT on real `hsd` (< 144 blocks) -> real checkers emit `owner_warning` (NO pause!),
+    // then restore `names-v5=` TXT -> real checkers confirm healthy again!
+    await hsd.wallet("sendupdate", [
+      "testtld",
+      {
+        records: [
+          { type: "GLUE4", ns: "ns1.testtld.", address: pdnsIp },
+          {
+            type: "DS",
+            keyTag: tld1.ds.keyTag,
+            algorithm: tld1.ds.algorithm,
+            digestType: tld1.ds.digestType,
+            digest: tld1.ds.digest,
+          },
+        ],
+      },
+    ]);
+    await hsd.node("generatetoaddress", [15, miningAddr]);
+    await syncAnvilToHsdTip();
+
+    const realWarningRun = await runTldRefreshCycle({
+      config: {
+        mode: "once",
+        intervalSeconds: 300,
+        rpcUrl: stack.rpcUrl,
+        source: stack.source,
+        expectedSourceSha256: stack.expectedSourceSha256,
+        maxSourceAgeSeconds: 900,
+        checkerUrls,
+        tlds: [{ tld: "testtld" }],
+      },
+      execute: true,
+      submitAction: async () => {
+        throw new Error("missing names-v5 TXT under 144 confirmations must warn, NEVER pause");
+      },
+      sourceOptions: () => stack.sourceOptions(),
+      nowSeconds: () => journeyNowSec,
+    });
+    assert.equal(
+      realWarningRun[0]?.status,
+      "owner_warning",
+      `expected owner_warning on real hsd missing TXT, got ${fmtDiag(realWarningRun[0])}`,
+    );
+    assert.equal(realWarningRun[0]?.ownerWarning?.requiredConfirmations, 144);
+    assert.ok((realWarningRun[0]?.ownerWarning?.confirmations ?? 0) >= 15);
+
+    // Restore `names-v5=` TXT on `testtld`!
+    await hsd.wallet("sendupdate", [
+      "testtld",
+      {
+        records: [
+          { type: "GLUE4", ns: "ns1.testtld.", address: pdnsIp },
+          {
+            type: "DS",
+            keyTag: tld1.ds.keyTag,
+            algorithm: tld1.ds.algorithm,
+            digestType: tld1.ds.digestType,
+            digest: tld1.ds.digest,
+          },
+          { type: "TXT", txt: [tld1.bindingRecord] },
+        ],
+      },
+    ]);
+    await hsd.node("generatetoaddress", [15, miningAddr]);
+    await syncAnvilToHsdTip();
+
+    const restoredRun = await runTldRefreshCycle({
+      config: {
+        mode: "once",
+        intervalSeconds: 300,
+        rpcUrl: stack.rpcUrl,
+        source: stack.source,
+        expectedSourceSha256: stack.expectedSourceSha256,
+        maxSourceAgeSeconds: 900,
+        checkerUrls,
+        tlds: [{ tld: "testtld" }],
+      },
+      execute: false,
+      sourceOptions: () => stack.sourceOptions(),
+      nowSeconds: () => journeyNowSec,
+    });
+    assert.equal(restoredRun[0]?.status, "fresh");
 
     // --- JOURNEY STEP 4: Transfer `sailor01.testtld` -> plain page via Caddy & NXDOMAIN (AD=true) in real hsd! ---
     const tokenId1 = sharedTokenIdFor(sharedNameKeyFor(tld1.namespaceId, "sailor01"), 1n);
@@ -1149,6 +1338,66 @@ async function main(): Promise<void> {
       return aRes.rcode === "NXDOMAIN" && aRes.ad && tRes.rcode === "NXDOMAIN" && tRes.ad;
     }, "real hsd DNSSEC NXDOMAIN AD=true after ERC-721 transfer", 25_000);
 
+    // --- JOURNEY STEP 5: Real Handshake `sendtransfer` on `secondtld` -> waits at 11 conf, PAUSES ON CHAIN at 12 conf! ---
+    const transferBuyerAddr = await hsd.wallet<string>("getnewaddress");
+    await hsd.wallet("sendtransfer", ["secondtld", transferBuyerAddr]);
+    await hsd.node("generatetoaddress", [11, miningAddr]); // tx block + 10 more = 11 confirmations!
+    await syncAnvilToHsdTip();
+
+    const pauseAt11 = await runTldRefreshCycle({
+      config: {
+        mode: "once",
+        intervalSeconds: 300,
+        rpcUrl: stack.rpcUrl,
+        source: stack.source,
+        expectedSourceSha256: stack.expectedSourceSha256,
+        maxSourceAgeSeconds: 900,
+        checkerUrls,
+        tlds: [{ tld: "secondtld" }],
+      },
+      execute: true,
+      submitAction: async () => {
+        throw new Error("real TRANSFER at 11 confirmations must wait, never pause");
+      },
+      sourceOptions: () => stack.sourceOptions(),
+      nowSeconds: () => journeyNowSec,
+    });
+    assert.equal(pauseAt11[0]?.status, "waiting", `expected waiting at 11 conf TRANSFER, got ${fmtDiag(pauseAt11[0])}`);
+
+    // Mine 1 more block -> 12 confirmations -> REAL 2-of-3 checkers sign Pause -> `pauseNamespace` on Anvil!
+    await hsd.node("generatetoaddress", [1, miningAddr]);
+    await syncAnvilToHsdTip();
+
+    const pauseAt12 = await runTldRefreshCycle({
+      config: {
+        mode: "once",
+        intervalSeconds: 300,
+        rpcUrl: stack.rpcUrl,
+        source: stack.source,
+        expectedSourceSha256: stack.expectedSourceSha256,
+        maxSourceAgeSeconds: 900,
+        checkerUrls,
+        tlds: [{ tld: "secondtld" }],
+      },
+      execute: true,
+      submitAction: submitRegistryAction,
+      sourceOptions: () => stack.sourceOptions(),
+      nowSeconds: () => journeyNowSec,
+    });
+    assert.equal(
+      pauseAt12[0]?.status,
+      "paused_executed",
+      `real-checker pause at 12 conf TRANSFER failed: ${fmtDiag(pauseAt12[0])}`,
+    );
+    await stack.settle();
+    const secondAuthPaused = (await stack.publicClient.readContract({
+      address: stack.source.registry,
+      abi: sharedRegistryV4Abi,
+      functionName: "authority",
+      args: [tld2.namespaceId],
+    })) as { paused: boolean };
+    assert.equal(secondAuthPaused.paused, true, "secondtld authority.paused must read true on chain after real-checker pause");
+
     const artifact = {
       schema: "pirate.member-names-live-daemon-journey/1",
       verifiedAtIso: new Date().toISOString(),
@@ -1156,6 +1405,7 @@ async function main(): Promise<void> {
         caddy: CADDY_BIN,
         powerdnsImage: PDNS_IMAGE,
         hsd: `${HSD_CONTAINER_IMAGE} + ${HSD_NODE_MODULES}/hsd/bin/hsd`,
+        checkers: checkerUrls.length,
       },
       profileHostTlsa: profileKey.tlsaRecord,
       visits: {
@@ -1167,11 +1417,20 @@ async function main(): Promise<void> {
         holderAddress: tld1.holder.holderAddress,
         outpointBeforeUpdate: tld1.holder.outpoint,
         outpointAfterUpdate: holderAfterUpdate.outpoint,
-        refreshStatus: refreshCheck.status,
+        refreshStatus: realRefreshRun[0]?.status,
+        observedAtBeforeRefresh: authBeforeRefresh.observedAt.toString(),
+        observedAtAfterRefresh: authAfterRefresh.observedAt.toString(),
+        warningStatus: realWarningRun[0]?.status,
+        warningConfirmations: realWarningRun[0]?.ownerWarning?.confirmations,
+        pauseAt11Status: pauseAt11[0]?.status,
+        pauseAt12Status: pauseAt12[0]?.status,
+        secondTldPausedOnChain: secondAuthPaused.paused,
       },
       checksPassed: [
-        "real_prepare_cli_dry_run_and_execute",
-        "real_hsd_holder_address_object_extraction",
+        "real_prepare_cli_dry_run_and_execute_with_names_v5_binding",
+        "real_hsd_gettxout_and_rest_coin_covenant_extraction",
+        "real_2_of_3_checkers_open_refresh_warning_and_pause",
+        "real_hsd_claim_scope_proof_port",
         "real_pdns_dnssec_and_hsd_ad_true",
         "v5_one_emoji_refused_before_signing",
         "real_caddy_get_certificate_server_name_and_secret_path",
@@ -1179,8 +1438,10 @@ async function main(): Promise<void> {
         "live_second_tld_discovered_without_restart",
         "v5_live_emoji_tld_and_emoji_name_end_to_end",
         "real_server_dns_updater_per_tld_state_files_survive_restart",
-        "real_hsd_update_utxo_change_preserves_holder_address",
+        "real_hsd_update_utxo_change_preserves_holder_address_and_refreshes_with_one_checker_down",
+        "real_hsd_missing_txt_emits_owner_warning_without_pausing",
         "erc721_transfer_plain_page_and_hsd_nxdomain_ad_true",
+        "real_hsd_transfer_waits_11_and_pauses_on_chain_at_12",
       ],
     };
     if (values.out) {
@@ -1196,6 +1457,7 @@ async function main(): Promise<void> {
     }
     await profileHost?.close().catch(() => {});
     await claimServer?.close().catch(() => {});
+    await Promise.all(checkerServers.map((s) => s.close().catch(() => {})));
     if (siteServer) {
       await new Promise<void>((r) => {
         siteServer!.closeAllConnections();

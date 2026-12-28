@@ -3,16 +3,18 @@
 // Dry-run by default across ALL subcommands (zero writes to DNS or chain).
 // Execution requires `--execute` and is unconditionally forbidden on mainnet (chainId 4326),
 // where this tool only prints verified calldata for offline/hardware signing and refuses env keys.
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { createPublicClient, createWalletClient, defineChain, http, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { collectCheckerQuorumV5 } from "../packages/community-names/hns-binding.ts";
+import { HsdRpcClient } from "../packages/community-names/hns-regtest-dns.ts";
 import { PowerDnsClient } from "../packages/community-names/pirate-zone-publisher.ts";
 import {
   executePlannedRegistryActions,
+  observeHsdTldHolder,
   openTldWithRecoveryV5,
   planOperatorGiftV5,
   planTldPauseV5,
@@ -98,15 +100,59 @@ async function runCli(): Promise<void> {
     }
     const apiKey = process.env.PIRATE_PDNS_API_KEY ?? pdnsRaw.apiKey ?? "";
     if (!apiKey) throw new Error("pdns apiKey required (config or PIRATE_PDNS_API_KEY)");
+    const tld = String(raw.tld ?? "");
+    let binding:
+      | {
+          chainId: number;
+          registry: Address;
+          controller: Address;
+          holder: string;
+          nonce?: string;
+          expectedNetwork?: "main" | "regtest";
+        }
+      | undefined;
+    if (raw.binding && typeof raw.binding === "object" && !Array.isArray(raw.binding)) {
+      const b = raw.binding as Record<string, unknown>;
+      let holder = typeof b.holder === "string" && b.holder.trim().length > 0 ? b.holder.trim() : "";
+      const expectedNetwork =
+        b.expectedNetwork === "main" || b.expectedNetwork === "regtest" ? b.expectedNetwork : undefined;
+      if (!holder && raw.hsd && typeof raw.hsd === "object" && !Array.isArray(raw.hsd)) {
+        const hsdRaw = raw.hsd as Record<string, unknown>;
+        const hsdClient = new HsdRpcClient({
+          nodeUrl: String(hsdRaw.nodeUrl ?? ""),
+          ...(process.env.PIRATE_HSD_API_KEY || hsdRaw.apiKey
+            ? { apiKey: String(process.env.PIRATE_HSD_API_KEY ?? hsdRaw.apiKey) }
+            : {}),
+          expectedNetwork: (hsdRaw.expectedNetwork === "main" ? "main" : "regtest"),
+        });
+        const obs = await hsdClient.observeNameBinding(tld);
+        if (obs.nameState !== "CLOSED" || !obs.holderAddress) {
+          throw new Error(
+            `holder_unavailable: unable to observe live Handshake holder for .${tld} (state=${obs.nameState})`,
+          );
+        }
+        holder = obs.holderAddress;
+      }
+      if (!holder) throw new Error("invalid_config: binding.holder (or live hsd config) is required");
+      binding = {
+        chainId: Number(b.chainId),
+        registry: String(b.registry) as Address,
+        controller: String(b.controller) as Address,
+        holder,
+        ...(typeof b.nonce === "string" ? { nonce: b.nonce } : {}),
+        ...(expectedNetwork ? { expectedNetwork } : {}),
+      };
+    }
     const result = await prepareNewTldZone({
       dryRun: !values.execute,
-      tld: String(raw.tld ?? ""),
+      tld,
       pdns: new PowerDnsClient({ apiBaseUrl: pdnsRaw.apiBaseUrl, apiKey, serverId: pdnsRaw.serverId }),
       nameservers: (raw.nameservers as string[]) ?? [],
       glue: (raw.glue as never) ?? [],
       ...(Array.isArray(raw.extraStaticRrsets) ? { extraStaticRrsets: raw.extraStaticRrsets as never } : {}),
       ...(Array.isArray(raw.reservedLabels) ? { reservedLabels: raw.reservedLabels.map(String) } : {}),
       ...(typeof raw.nsec3Param === "string" ? { nsec3Param: raw.nsec3Param } : {}),
+      ...(binding ? { binding } : {}),
     });
     process.stdout.write(`${jsonStringifyBigInt(result)}\n`);
     return;
@@ -181,10 +227,17 @@ async function runCli(): Promise<void> {
       return BigInt(text);
     };
     const scopeRaw = raw.scope as Record<string, unknown> | undefined;
+    const journalPath = values.journal ?? (typeof raw.journalPath === "string" ? raw.journalPath : undefined);
+    if (values.execute && (!journalPath || journalPath.trim().length === 0)) {
+      throw new Error("opening_journal_required: --journal <path.json> (or config.journalPath) is required with --execute");
+    }
     const result = await openTldWithRecoveryV5({
       sourceOptions,
       dryRun: !values.execute,
-      journalPath: values.journal ?? (typeof raw.journalPath === "string" ? raw.journalPath : undefined),
+      journalPath,
+      ...(typeof raw.expectedAuthorizationHash === "string"
+        ? { expectedAuthorizationHash: raw.expectedAuthorizationHash as Hex }
+        : {}),
       openConfig: {
         tld,
         controller,
@@ -198,6 +251,8 @@ async function runCli(): Promise<void> {
           : {}),
         namespaceClaimLimit: BigInt(String(raw.namespaceClaimLimit)),
         minFreeLabelLength: raw.minFreeLabelLength !== undefined ? Number(raw.minFreeLabelLength) : 8,
+        ...(raw.issuanceEnabled !== undefined ? { issuanceEnabled: Boolean(raw.issuanceEnabled) } : {}),
+        ...(raw.salesEnabled !== undefined ? { salesEnabled: Boolean(raw.salesEnabled) } : {}),
         ...(Array.isArray(raw.lengthTiers)
           ? {
               lengthTiers: (raw.lengthTiers as Array<Record<string, unknown>>).map((row) => ({
@@ -245,12 +300,15 @@ async function runCli(): Promise<void> {
       waitForConfirmation: txHelper.waitForConfirmation,
       completeLocalSetup: async (info) => {
         if (values["save-holder"] && info.holderAddress) {
-          mkdirSync(dirname(values["save-holder"]), { recursive: true });
+          const targetPath = values["save-holder"];
+          mkdirSync(dirname(targetPath), { recursive: true });
+          const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
           writeFileSync(
-            values["save-holder"],
+            tmpPath,
             `${JSON.stringify({ tld: info.tld, expectedHolderAddress: info.holderAddress, authorizationHash: info.authorizationHash, observedAtIso: new Date().toISOString() }, null, 2)}\n`,
             { mode: 0o600 },
           );
+          renameSync(tmpPath, targetPath);
         }
       },
     });

@@ -507,6 +507,8 @@ export class HnsObservationUnavailableError extends Error {
 }
 
 export const KNOWN_HNS_COVENANTS = Object.freeze([
+  "CLAIM",
+  "REVEAL",
   "REGISTER",
   "UPDATE",
   "RENEW",
@@ -606,6 +608,71 @@ export class HsdRpcClient {
 
   node<T>(method: string, params: unknown[] = []): Promise<T> {
     return this.call<T>(this.config.nodeUrl, method, params);
+  }
+
+  /** Fetch live UTXO coin metadata (including `covenant`) from hsd's REST endpoint `GET /coin/:hash/:index`.
+   * Real `hsd` omits `covenant` from JSON-RPC `gettxout` (`hsd/lib/node/rpc.js:947-960`) while exposing the
+   * exact live coin including `covenant`, `address`, `height`, `hash`, and `index` on `/coin/:hash/:index`. */
+  async getCoin(txHash: string, index: number): Promise<{
+    version?: unknown;
+    height?: unknown;
+    value?: unknown;
+    address?: unknown;
+    covenant?: { type?: unknown; action?: unknown; items?: unknown } | null;
+    coinbase?: unknown;
+    hash?: unknown;
+    index?: unknown;
+  } | null> {
+    const cleanHash = txHash.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(cleanHash) || !Number.isSafeInteger(index) || index < 0) {
+      throw new HnsObservationUnavailableError("invalid_response", `invalid coin outpoint ${txHash}:${String(index)}`);
+    }
+    const base = this.config.nodeUrl.replace(/\/+$/, "");
+    const url = `${base}/coin/${cleanHash}/${index}`;
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (this.config.apiKey) {
+      headers.authorization = `Basic ${Buffer.from(`x:${this.config.apiKey}`).toString("base64")}`;
+    }
+    const timeoutMs = this.config.requestTimeoutMs ?? 5_000;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let response: Response;
+    try {
+      response = await fetch(url, { method: "GET", headers, signal: controller.signal });
+    } catch (error) {
+      throw new HnsObservationUnavailableError(
+        "rpc_error",
+        `hsd GET /coin/${cleanHash}/${index} transport error: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+    if (response.status === 404) return null;
+    if (!response.ok) {
+      throw new HnsObservationUnavailableError(
+        "rpc_error",
+        `hsd GET /coin/${cleanHash}/${index} HTTP ${response.status}`,
+      );
+    }
+    let parsed: unknown;
+    try {
+      parsed = await response.json();
+    } catch {
+      throw new HnsObservationUnavailableError("invalid_response", `hsd GET /coin/${cleanHash}/${index} returned non-JSON`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new HnsObservationUnavailableError("invalid_response", `hsd GET /coin/${cleanHash}/${index} did not return an object`);
+    }
+    return parsed as {
+      version?: unknown;
+      height?: unknown;
+      value?: unknown;
+      address?: unknown;
+      covenant?: { type?: unknown; action?: unknown; items?: unknown } | null;
+      coinbase?: unknown;
+      hash?: unknown;
+      index?: unknown;
+    };
   }
 
   wallet<T>(method: string, params: unknown[] = []): Promise<T> {
@@ -742,6 +809,7 @@ export class HsdRpcClient {
       let holderAddress: string | null = null;
       let confirmations: number | null = null;
       let covenant: KnownHnsCovenant | null = null;
+      let transferHeight = 0;
       try {
         res = await this.node<ResourceInfo>("getnameresource", [normalized, false]);
       } catch (error) {
@@ -750,6 +818,17 @@ export class HsdRpcClient {
       }
 
       if (nameState === "CLOSED") {
+        if (
+          typeof info?.transfer !== "number" ||
+          !Number.isSafeInteger(info.transfer) ||
+          info.transfer < 0
+        ) {
+          throw new HnsObservationUnavailableError(
+            "invalid_response",
+            `CLOSED name ${normalized} missing valid transfer height`,
+          );
+        }
+        transferHeight = info.transfer;
         const owner = info?.owner;
         if (
           !owner ||
@@ -791,22 +870,70 @@ export class HsdRpcClient {
             `UTXO for ${normalized} has ${String(utxo.confirmations)} confirmations`,
           );
         }
-        const rawCovenant =
-          utxo.covenant && typeof utxo.covenant === "object" && typeof utxo.covenant.action === "string"
-            ? utxo.covenant.action.trim().toUpperCase()
-            : "";
-        if (!KNOWN_HNS_COVENANT_SET.has(rawCovenant)) {
-          throw new HnsObservationUnavailableError(
-            "unknown_covenant",
-            `unknown or missing HNS covenant action '${rawCovenant}' for ${normalized}`,
-          );
-        }
         const addr =
           extractHsdAddressField(utxo.address) ??
           extractHsdAddressField(utxo.scriptPubKey?.address) ??
           extractHsdAddressField(utxo.scriptPubKey?.addresses?.[0]);
         if (!addr) {
           throw new HnsObservationUnavailableError("holder_missing", `live UTXO for ${normalized} has no holder address`);
+        }
+
+        // Read the exact live coin from REST `GET /coin/:hash/:index` within the same tip bracket
+        // (real hsd omits `covenant` from JSON-RPC `gettxout`), and verify identity, holder, and height agree.
+        const coin = await this.getCoin(ownerHash, ownerIndex);
+        if (!coin) {
+          lastTransientError = new HnsObservationUnavailableError(
+            "utxo_not_live",
+            `GET /coin/${ownerHash}/${ownerIndex} returned 404 for CLOSED name ${normalized}`,
+          );
+          continue;
+        }
+        if (coin.hash !== undefined) {
+          if (typeof coin.hash !== "string" || coin.hash.trim().toLowerCase() !== ownerHash) {
+            throw new HnsObservationUnavailableError(
+              "invalid_response",
+              `coin hash mismatch for ${normalized}: expected ${ownerHash}, got ${String(coin.hash)}`,
+            );
+          }
+        }
+        if (coin.index !== undefined) {
+          if (typeof coin.index !== "number" || coin.index !== ownerIndex) {
+            throw new HnsObservationUnavailableError(
+              "invalid_response",
+              `coin index mismatch for ${normalized}: expected ${ownerIndex}, got ${String(coin.index)}`,
+            );
+          }
+        }
+        const coinAddr = extractHsdAddressField(coin.address);
+        if (!coinAddr || coinAddr !== addr) {
+          throw new HnsObservationUnavailableError(
+            "invalid_response",
+            `coin holder address mismatch for ${normalized}: gettxout=${addr}, /coin=${String(coinAddr)}`,
+          );
+        }
+        if (typeof coin.height !== "number" || !Number.isSafeInteger(coin.height) || coin.height < 0) {
+          throw new HnsObservationUnavailableError(
+            "invalid_response",
+            `coin missing valid confirmation height for ${normalized}`,
+          );
+        }
+        const expectedCoinConfirmations = before.blocks - coin.height + 1;
+        if (expectedCoinConfirmations !== utxo.confirmations) {
+          lastTransientError = new HnsObservationUnavailableError(
+            "tip_moving",
+            `coin height ${coin.height} at tip ${before.blocks} (${expectedCoinConfirmations} conf) disagreed with gettxout confirmations (${utxo.confirmations})`,
+          );
+          continue;
+        }
+        const rawCovenant =
+          coin.covenant && typeof coin.covenant === "object" && typeof coin.covenant.action === "string"
+            ? coin.covenant.action.trim().toUpperCase()
+            : "";
+        if (!KNOWN_HNS_COVENANT_SET.has(rawCovenant)) {
+          throw new HnsObservationUnavailableError(
+            "unknown_covenant",
+            `unknown or missing HNS covenant action '${rawCovenant}' for ${normalized}`,
+          );
         }
         outpoint = `${ownerHash}:${ownerIndex}`;
         holderAddress = addr;
@@ -834,33 +961,52 @@ export class HsdRpcClient {
         continue;
       }
 
-      const rawRecords = res && typeof res === "object" && Array.isArray(res.records) ? res.records : [];
-      if (res !== null && (typeof res !== "object" || (res.records !== undefined && !Array.isArray(res.records)))) {
+      if (res !== null && (typeof res !== "object" || Array.isArray(res) || (res.records !== undefined && !Array.isArray(res.records)))) {
         throw new HnsObservationUnavailableError("invalid_response", "getnameresource returned malformed payload");
       }
+      const rawRecords = res && typeof res === "object" && Array.isArray(res.records) ? res.records : [];
       const txtRecords: string[][] = [];
       const nsTargets: string[] = [];
       const glue4: Array<{ ns: string; address: string }> = [];
       const glue6: Array<{ ns: string; address: string }> = [];
       const dsRecords: DsRecord[] = [];
       for (const rec of rawRecords) {
-        if (!rec || typeof rec !== "object") continue;
-        const type = typeof rec.type === "string" ? rec.type.toUpperCase() : "";
-        if (type === "TXT" && Array.isArray(rec.txt)) {
-          txtRecords.push(rec.txt.map(String));
-        } else if (type === "NS" && typeof rec.ns === "string") {
+        if (!rec || typeof rec !== "object" || Array.isArray(rec) || typeof rec.type !== "string" || rec.type.trim().length === 0) {
+          throw new HnsObservationUnavailableError("invalid_response", "getnameresource contained malformed record entry");
+        }
+        const type = rec.type.trim().toUpperCase();
+        if (type === "TXT") {
+          if (!Array.isArray(rec.txt) || rec.txt.some((item) => typeof item !== "string")) {
+            throw new HnsObservationUnavailableError("invalid_response", "getnameresource contained malformed TXT record");
+          }
+          txtRecords.push(rec.txt);
+        } else if (type === "NS") {
+          if (typeof rec.ns !== "string" || rec.ns.trim().length === 0) {
+            throw new HnsObservationUnavailableError("invalid_response", "getnameresource contained malformed NS record");
+          }
           nsTargets.push(rec.ns);
-        } else if (type === "GLUE4" && typeof rec.ns === "string" && typeof rec.address === "string") {
+        } else if (type === "GLUE4") {
+          if (typeof rec.ns !== "string" || typeof rec.address !== "string") {
+            throw new HnsObservationUnavailableError("invalid_response", "getnameresource contained malformed GLUE4 record");
+          }
           glue4.push({ ns: rec.ns, address: rec.address });
-        } else if (type === "GLUE6" && typeof rec.ns === "string" && typeof rec.address === "string") {
+        } else if (type === "GLUE6") {
+          if (typeof rec.ns !== "string" || typeof rec.address !== "string") {
+            throw new HnsObservationUnavailableError("invalid_response", "getnameresource contained malformed GLUE6 record");
+          }
           glue6.push({ ns: rec.ns, address: rec.address });
-        } else if (
-          type === "DS" &&
-          typeof rec.keyTag === "number" &&
-          typeof rec.algorithm === "number" &&
-          typeof rec.digestType === "number" &&
-          typeof rec.digest === "string"
-        ) {
+        } else if (type === "DS") {
+          if (
+            typeof rec.keyTag !== "number" ||
+            !Number.isSafeInteger(rec.keyTag) ||
+            typeof rec.algorithm !== "number" ||
+            !Number.isSafeInteger(rec.algorithm) ||
+            typeof rec.digestType !== "number" ||
+            !Number.isSafeInteger(rec.digestType) ||
+            typeof rec.digest !== "string"
+          ) {
+            throw new HnsObservationUnavailableError("invalid_response", "getnameresource contained malformed DS record");
+          }
           dsRecords.push({
             keyTag: rec.keyTag,
             algorithm: rec.algorithm,
@@ -870,10 +1016,12 @@ export class HsdRpcClient {
         }
       }
 
-      const transferHeight =
-        typeof info?.transfer === "number" && Number.isSafeInteger(info.transfer) && info.transfer >= 0
-          ? info.transfer
-          : 0;
+      if (nameState !== "CLOSED") {
+        transferHeight =
+          typeof info?.transfer === "number" && Number.isSafeInteger(info.transfer) && info.transfer >= 0
+            ? info.transfer
+            : 0;
+      }
       const revokedHeight =
         typeof info?.revoked === "number" && Number.isSafeInteger(info.revoked) && info.revoked > 0
           ? info.revoked

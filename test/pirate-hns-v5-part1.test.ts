@@ -1,13 +1,15 @@
 // Delivery 2 Part 1 integration tests against the approved SharedNameRegistryV5 contract (0fda099b / 617c63a) on Anvil:
-//  - `names-v5=` TXT 16-byte nonce length (<= 255 bytes) & full HNS resource wire size (<= 512 bytes)
-//  - Independent stateless checker HTTP servers (2-of-3 quorum), statement agreement, disagreement retry, submitBy freshness
+//  - `names-v5=` TXT 16-byte nonce length (<= 255 bytes), BIP-173 Bech32 checksum validation & full HNS resource wire size (<= 512 bytes)
+//  - Independent stateless checker HTTP servers (2-of-3 quorum), statement agreement, 1-unreachable-checker refresh continuity, submitBy freshness
+//  - Real hsd 8.0.0 response shape: gettxout omits covenant; GET /coin/:hash/:index supplies covenant+height+address
 //  - Confirmation rules: Open (1), Refresh (1, also while issuanceEnabled=false), Rebind (12),
-//    Pause (12 for confirmed TRANSFER/FINALIZE/expiry/revocation/valid replacement record; 144 for missing/duplicate/malformed TXT)
-//  - Out-of-sync, timeout, moving tip, null UTXO, and unknown covenant never sign and never pause
-//  - Durable 1-tx opening restart recovery (crash after broadcast, crash after confirmation before local setup, conflict)
-//  - Royalty ceiling defaulting to 0 on every path and retry (including royalty raised between retries & restart)
-//  - Real tip-bracketed HNS issuance & resolution proof ports with live `finish()` rechecks
-//  - Operator-only `gift` planner & mainnet pause runner calldata-only enforcement
+//    Pause (12 for confirmed TRANSFER/FINALIZE/REVOKED/valid replacement naming another holder or controller;
+//    144 with owner warning for missing/duplicate/malformed/new-nonce/other-target with same holder+controller)
+//  - Out-of-sync, timeout, moving tip, null UTXO, 404 /coin, mismatched /coin, incomplete RPC, bare absence (info:null) never sign and never pause
+//  - Durable 1-tx opening restart recovery (mandatory journal, oversized refusal, safe/latest finality, settings comparison, idempotent local setup)
+//  - Royalty ceiling defaulting to 0 on every path and retry (including raise before first claim, concurrent limit race, within-limit & over-limit replacements)
+//  - Real tip-bracketed HNS issuance & resolution proof ports with live `finish()` rechecks and on-chain pause readback
+//  - Operator-only `gift` planner & mainnet pause warning wording (never promises automatic mainnet pause)
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -28,6 +30,7 @@ import {
   collectCheckerQuorumV5,
   computeHnsAuthorizationHashV5,
   createHsdResolutionNamespaceProofPort,
+  encodeHnsBech32Address,
   estimateHnsResourceWireBytes,
   formatHnsBindingRecordV5,
   HNS_MAX_RESOURCE_BYTES,
@@ -39,6 +42,7 @@ import {
   executePlannedRegistryActions,
   openTldWithRecoveryV5,
   planOperatorGiftV5,
+  planTldOpenV5,
   planTldRebindV5,
   type PlannedRegistryAction,
 } from "../packages/community-names/tld-admission.ts";
@@ -64,8 +68,10 @@ interface MockHsdState {
   synced: boolean;
   initialBlockDownload?: boolean;
   nameState: string;
+  infoNull?: boolean;
   expired?: boolean;
   transfer: number;
+  omitTransfer?: boolean;
   revoked?: number;
   renewalPeriodEnd: number;
   ownerHash: string;
@@ -74,6 +80,13 @@ interface MockHsdState {
   confirmations: number;
   covenantAction: string;
   utxoNull?: boolean;
+  coinNull?: boolean;
+  coinAddress?: string;
+  coinHeight?: number;
+  coinHash?: string;
+  coinIndex?: number;
+  omitCoinCovenant?: boolean;
+  malformedResourceRecord?: boolean;
   moveTipMidSnapshot?: boolean;
   rpcError?: boolean;
   txtRecords: string[][];
@@ -85,14 +98,39 @@ async function startMockHsdServer(getState: () => MockHsdState): Promise<{
 }> {
   let infoCalls = 0;
   const server: Server = createServer(async (req, res) => {
-    const chunks: Buffer[] = [];
-    for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
-    const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id?: number; method: string; params: unknown[] };
     const st = getState();
     if (st.rpcError) {
       res.writeHead(503).end("hsd down");
       return;
     }
+
+    // Real hsd 8.0.0 REST `GET /coin/:hash/:index` (hsd/lib/node/http.js:241-257):
+    // exposes covenant, height, address, hash, index; returns 404 if spent/missing.
+    if (req.method === "GET") {
+      const m = /^\/coin\/([0-9a-f]{64})\/(\d+)$/.exec(req.url ?? "");
+      if (!m || st.utxoNull || st.coinNull || m[1] !== st.ownerHash || Number(m[2]) !== st.ownerIndex) {
+        res.writeHead(404).end();
+        return;
+      }
+      const height = st.coinHeight ?? st.blocks - st.confirmations + 1;
+      res.writeHead(200, { "content-type": "application/json" }).end(
+        JSON.stringify({
+          version: 0,
+          height,
+          value: 1,
+          address: st.coinAddress ?? st.holderAddress,
+          covenant: st.omitCoinCovenant ? null : { type: 7, action: st.covenantAction, items: [] },
+          coinbase: false,
+          hash: st.coinHash ?? st.ownerHash,
+          index: st.coinIndex ?? st.ownerIndex,
+        }),
+      );
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id?: number; method: string; params: unknown[] };
     const ok = (result: unknown) =>
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 1, result }));
 
@@ -116,25 +154,32 @@ async function startMockHsdServer(getState: () => MockHsdState): Promise<{
       return;
     }
     if (body.method === "getnameinfo") {
-      ok({
-        info: {
-          state: st.nameState,
-          expired: st.expired ?? false,
-          transfer: st.transfer,
-          revoked: st.revoked ?? 0,
-          owner: { hash: st.ownerHash, index: st.ownerIndex },
-          stats: { renewalPeriodEnd: st.renewalPeriodEnd },
-        },
-      });
+      if (st.infoNull) {
+        ok({ info: null });
+        return;
+      }
+      const infoObj: Record<string, unknown> = {
+        state: st.nameState,
+        expired: st.expired ?? false,
+        revoked: st.revoked ?? 0,
+        owner: { hash: st.ownerHash, index: st.ownerIndex },
+        stats: { renewalPeriodEnd: st.renewalPeriodEnd },
+      };
+      if (!st.omitTransfer) {
+        infoObj.transfer = st.transfer;
+      }
+      ok({ info: infoObj });
       return;
     }
     if (body.method === "getnameresource") {
-      ok({
-        records: [
-          { type: "GLUE4", ns: "ns1.testtld.", address: "198.51.100.10" },
-          ...st.txtRecords.map((txt) => ({ type: "TXT", txt })),
-        ],
-      });
+      const records: unknown[] = [
+        { type: "GLUE4", ns: "ns1.testtld.", address: "198.51.100.10" },
+        ...st.txtRecords.map((txt) => ({ type: "TXT", txt })),
+      ];
+      if (st.malformedResourceRecord) {
+        records.push({ type: "TXT", txt: "not-an-array" });
+      }
+      ok({ records });
       return;
     }
     if (body.method === "gettxout") {
@@ -142,12 +187,13 @@ async function startMockHsdServer(getState: () => MockHsdState): Promise<{
         ok(null);
         return;
       }
+      // Real hsd 8.0.0 gettxout (hsd/lib/node/rpc.js:947-960) omits `covenant` completely!
       ok({
         bestblock: st.bestBlockHash,
         confirmations: st.confirmations,
         value: 1,
         address: { version: 0, hash: "11".repeat(20), string: st.holderAddress },
-        covenant: { type: 7, action: st.covenantAction },
+        version: 0,
         coinbase: false,
       });
       return;
@@ -167,9 +213,14 @@ async function startMockHsdServer(getState: () => MockHsdState): Promise<{
   };
 }
 
-test("names-v5 TXT binding fits <= 255 bytes with worst-case multisig holder and <= 512 bytes for full HNS resource", () => {
-  // 32-byte witness v0 multisig bech32 address (62 chars) on mainnet chain 4326.
-  const multisigHolder = "hs1q" + "qpzry9x8gf2tvdw0s3jn54khce6mua7lqpzry9x8gf2tvdw0s3jn54khce";
+function flipLastBech32Char(addr: string): string {
+  const last = addr[addr.length - 1]!;
+  return addr.slice(0, -1) + (last === "q" ? "p" : "q");
+}
+
+test("names-v5 TXT binding validates BIP-173 Bech32 checksum, fits <= 255 bytes with worst-case holder and <= 512 bytes for full HNS resource", () => {
+  // Valid 32-byte witness v0 multisig bech32 address (62 chars) on mainnet chain 4326.
+  const multisigHolder = encodeHnsBech32Address("hs", 0, new Uint8Array(32).fill(0xab));
   assert.equal(multisigHolder.length, 62);
   const registry = "0x1111111111111111111111111111111111111111" as Address;
   const controller = "0x2222222222222222222222222222222222222222" as Address;
@@ -188,8 +239,9 @@ test("names-v5 TXT binding fits <= 255 bytes with worst-case multisig holder and
   const txtBytes = Buffer.byteLength(txt, "utf8");
   assert.ok(txtBytes <= HNS_MAX_TXT_STRING_BYTES, `TXT length ${txtBytes} must be <= ${HNS_MAX_TXT_STRING_BYTES}`);
 
-  // Even an extreme 40-byte witness program (74-char bech32) fits inside 255 bytes with a 16-byte nonce.
-  const maxBech32Holder = "hs1q" + "q".repeat(70);
+  // Even an extreme valid 40-byte witness v1 program (74-char bech32) fits inside 255 bytes with a 16-byte nonce.
+  const maxBech32Holder = encodeHnsBech32Address("hs", 1, new Uint8Array(40).fill(0xcd));
+  assert.equal(maxBech32Holder.length, 74);
   const txtExtreme = formatHnsBindingRecordV5({
     chainId: 4326,
     registry,
@@ -211,6 +263,28 @@ test("names-v5 TXT binding fits <= 255 bytes with worst-case multisig holder and
     resourceBytes <= HNS_MAX_RESOURCE_BYTES,
     `full HNS resource (${resourceBytes} bytes) must fit <= ${HNS_MAX_RESOURCE_BYTES} bytes`,
   );
+
+  // Corrupted Bech32 checksum (single-character typo) MUST be rejected by formatter AND classified as malformed by parser!
+  const typoHolder = flipLastBech32Char(multisigHolder);
+  assert.throws(
+    () =>
+      formatHnsBindingRecordV5({
+        chainId: 4326,
+        registry,
+        controller,
+        holder: typoHolder,
+        nonce,
+        expectedNetwork: "main",
+      }),
+    /checksum/i,
+  );
+  const txtWithTypo = txt.replace(multisigHolder, typoHolder);
+  assert.equal(
+    parseHnsBindingRecordsV5([[txtWithTypo]], "main", { chainId: 4326, registry }).status,
+    "malformed",
+    "mistyped holder with bad Bech32 checksum must count as malformed, never a valid replacement",
+  );
+  assert.throws(() => encodeHnsBech32Address("hs", 0, new Uint8Array(21).fill(0x11)), /invalid witness program length/);
 
   // Parser preserves per-RR boundaries and classifies missing / duplicate / split / wrong target accurately.
   const okParsed = parseHnsBindingRecordsV5([[txt], ["v=other-record"]], "main", { chainId: 4326, registry });
@@ -235,13 +309,14 @@ test("names-v5 TXT binding fits <= 255 bytes with worst-case multisig holder and
 test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry without tip change, 1-tx open, refresh while issuance off, pause confirmation thresholds (12 vs 144), rebind, and outage safety", { timeout: 90_000 }, async () => {
   const stack = await startLocalV4Stack();
   const tmpDir = makeTempDir("pirate-v5-part1-checkers-");
-  const holderA = "rs1qqpzry9x8gf2tvdw0s3jn54khce6mua7l000000";
-  const holderB = "rs1q999999qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+  const holderA = encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(0x51));
+  const holderB = encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(0x52));
   const nonce1 = "11223344556677889900aabbccddeeff";
   const nonce2 = "ffeeddccbbaa00998877665544332211";
   const tld = "openfive";
   const nsId = sharedNamespaceIdFor(tld);
   const closers: Array<() => Promise<void>> = [];
+  let checkerSignerCalls = 0;
 
   try {
     let evmNow = await stack.currentNow();
@@ -301,7 +376,10 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
           hsd: { nodeUrl: hsd1.url, expectedNetwork: "regtest" },
           checkerAddress: stack.accounts.checker1.address,
         },
-        signTypedData: (td) => stack.accounts.checker1.signTypedData(td as never),
+        signTypedData: (td) => {
+          checkerSignerCalls += 1;
+          return stack.accounts.checker1.signTypedData(td as never);
+        },
         sourceOptions: () => stack.sourceOptions(),
         nowSeconds: () => evmNow,
       }),
@@ -316,7 +394,10 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
           hsd: { nodeUrl: hsd2.url, expectedNetwork: "regtest" },
           checkerAddress: stack.accounts.checker2.address,
         },
-        signTypedData: (td) => stack.accounts.checker2.signTypedData(td as never),
+        signTypedData: (td) => {
+          checkerSignerCalls += 1;
+          return stack.accounts.checker2.signTypedData(td as never);
+        },
         sourceOptions: () => stack.sourceOptions(),
         nowSeconds: () => evmNow,
       }),
@@ -331,7 +412,10 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
           hsd: { nodeUrl: hsd3.url, expectedNetwork: "regtest" },
           checkerAddress: stack.accounts.checker3.address,
         },
-        signTypedData: (td) => stack.accounts.checker3.signTypedData(td as never),
+        signTypedData: (td) => {
+          checkerSignerCalls += 1;
+          return stack.accounts.checker3.signTypedData(td as never);
+        },
         sourceOptions: () => stack.sourceOptions(),
         nowSeconds: () => evmNow,
       }),
@@ -437,8 +521,7 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
     evmNow = await stack.currentNow();
     syncAllHsd({ blocks: 2001, bestBlockHash: "4".repeat(64), blockTime: Number(evmNow) - 30 });
 
-    // 7. Durable 1-tx opening with crash AFTER confirmation BEFORE local setup:
-    //    First call simulates crash inside completeLocalSetup; restart completes local setup ONCE without opening twice!
+    // 7a. Mandatory journal on execute + oversized reserved list refusal before sending!
     const journalPath = join(tmpDir, "openfive-journal.json");
     let txSendCount = 0;
     let localSetupRuns = 0;
@@ -464,6 +547,69 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
         totalClaimLimit: 50n,
       },
     };
+    await assert.rejects(
+      () =>
+        openTldWithRecoveryV5({
+          sourceOptions: () => stack.sourceOptions(),
+          openConfig,
+          dryRun: false,
+          collectOpenQuorum: async () => {
+            throw new Error("must reject missing journalPath before calling checkers");
+          },
+          submitTransaction: async () => {
+            throw new Error("must reject missing journalPath before submitting");
+          },
+        }),
+      /opening_journal_required/,
+    );
+
+    const oversizedOpen = await openTldWithRecoveryV5({
+      sourceOptions: () => stack.sourceOptions(),
+      openConfig: {
+        ...openConfig,
+        reservedLabels: ["club", "admin", "ns1", "ns2", "mail"],
+        rulesPerBatch: 2,
+      },
+      journalPath: join(tmpDir, "oversized-journal.json"),
+      dryRun: false,
+      collectOpenQuorum: async () =>
+        collectCheckerQuorumV5({
+          sourceOptions: await stack.sourceOptions(),
+          checkerUrls,
+          action: "open",
+          tld,
+          controller: stack.accounts.admin.address,
+          nowSeconds: () => evmNow,
+        }),
+      submitTransaction: async () => {
+        throw new Error("oversized opening must refuse before sending");
+      },
+    });
+    assert.equal(oversizedOpen.status, "blocked");
+    assert.ok(oversizedOpen.reasons.some((r) => r.includes("too_many_reserved_names") && r.includes("2")));
+
+    // 7b. Opening with `issuanceEnabled: false` plans a single openNamespace action with issuance off.
+    const pausedInitQuorum = await collectCheckerQuorumV5({
+      sourceOptions: await stack.sourceOptions(),
+      checkerUrls,
+      action: "open",
+      tld,
+      controller: stack.accounts.admin.address,
+      nowSeconds: () => evmNow,
+    });
+    assert.equal(pausedInitQuorum.status, "quorum_met");
+    const issuanceOffPlan = await planTldOpenV5(await stack.sourceOptions(), {
+      ...openConfig,
+      issuanceEnabled: false,
+      attestation: pausedInitQuorum.attestation,
+      checkerSignatures: pausedInitQuorum.signatures,
+    });
+    assert.equal(issuanceOffPlan.status, "ready");
+    assert.equal(issuanceOffPlan.actions.length, 1);
+    assert.match(issuanceOffPlan.actions[0]!.reason, /issuance=off/);
+
+    // 7c. Durable 1-tx opening with crash AFTER confirmation BEFORE local setup:
+    //     First call simulates crash inside completeLocalSetup; restart completes local setup ONCE without opening twice!
     await assert.rejects(
       async () =>
         openTldWithRecoveryV5({
@@ -542,10 +688,48 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
     assert.equal(alreadyDone.status, "already_complete");
     assert.equal(localSetupRuns, 1);
 
+    // Recovery with mismatched safe on-chain settings MUST report `conflict` + `settingsDifferences` without mutating chain!
+    const mismatchSettings = await openTldWithRecoveryV5({
+      sourceOptions: await stack.sourceOptions(),
+      openConfig: { ...openConfig, annualRenewalPrice: 999_999n, reservedLabels: ["club", "missinglabel"] },
+      expectedAuthorizationHash: authHash1,
+      journalPath: join(tmpDir, "settings-diff-journal.json"),
+      dryRun: false,
+      collectOpenQuorum: async () => {
+        throw new Error("must not query checkers when safe settings differ");
+      },
+      submitTransaction: async () => {
+        throw new Error("must not mutate chain on settings difference");
+      },
+      completeLocalSetup: async () => {
+        throw new Error("must not complete local setup on settings difference");
+      },
+    });
+    assert.equal(mismatchSettings.status, "conflict");
+    assert.ok(mismatchSettings.settingsDifferences && mismatchSettings.settingsDifferences.length >= 2);
+    assert.ok(mismatchSettings.settingsDifferences.some((d) => d.includes("reserved_rule_mismatch(missinglabel)")));
+    assert.ok(mismatchSettings.settingsDifferences.some((d) => d.includes("lengthPrice_tier_")));
+
+    // Recovery without recorded expectedAuthorizationHash refuses (never accepts controller match alone without binding hash)!
+    const unknownBindingConflict = await openTldWithRecoveryV5({
+      sourceOptions: await stack.sourceOptions(),
+      openConfig,
+      journalPath: join(tmpDir, "no-binding-journal.json"),
+      dryRun: false,
+      collectOpenQuorum: async () => {
+        throw new Error("must not query checkers on unknown binding conflict");
+      },
+      submitTransaction: async () => {
+        throw new Error("must not broadcast on unknown binding conflict");
+      },
+    });
+    assert.equal(unknownBindingConflict.status, "conflict");
+
     // Conflict check: different controller trying to open the same TLD stops with `conflict` (never implicitly rebinds).
     const conflictRes = await openTldWithRecoveryV5({
       sourceOptions: await stack.sourceOptions(),
       openConfig: { ...openConfig, controller: stack.accounts.controllerB.address },
+      journalPath: join(tmpDir, "conflict-controller-journal.json"),
       dryRun: false,
       collectOpenQuorum: async () => {
         throw new Error("must not query checkers on conflict");
@@ -556,7 +740,7 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
     });
     assert.equal(conflictRes.status, "conflict");
 
-    // 8. Refresh while `issuanceEnabled == false`!
+    // 8. Refresh while `issuanceEnabled == false` AND WITH ONE OF THREE CHECKERS UNREACHABLE (Review-10 point 2)!
     //    Controller switches issuance off (bumps `revision` to 2 while `bindingRevision` stays 1).
     await stack.writeReg(0, "setNamespaceIssuance", [nsId, false]);
     await stack.settle();
@@ -576,8 +760,25 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
       tlds: [{ tld }],
     };
 
+    // Simulate checker 3 unreachable (connection refused on unused port): 2-of-3 refresh MUST STILL SUCCEED!
+    const deadCheckerConfig = {
+      ...runnerConfig,
+      checkerUrls: [checkerUrls[0]!, checkerUrls[1]!, "http://127.0.0.1:1"],
+    };
+    const refreshOneDownDry = await runTldRefreshCycle({
+      config: deadCheckerConfig,
+      execute: false,
+      sourceOptions: () => stack.sourceOptions(),
+      nowSeconds: () => evmNow,
+    });
+    assert.equal(
+      refreshOneDownDry[0]?.status,
+      "refresh_ready",
+      "one unreachable checker out of 3 must NEVER block a healthy 2-of-3 refresh",
+    );
+
     const refreshOffCycle = await runTldRefreshCycle({
-      config: runnerConfig,
+      config: deadCheckerConfig,
       execute: true,
       submitAction: async (action) => {
         const hash = await sendAs(stack.accounts.refresher, action);
@@ -587,7 +788,7 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
       sourceOptions: () => stack.sourceOptions(),
       nowSeconds: () => evmNow,
     });
-    assert.equal(refreshOffCycle[0]?.status, "refreshed_executed", "must refresh even while issuanceEnabled is false");
+    assert.equal(refreshOffCycle[0]?.status, "refreshed_executed", "must refresh with 2-of-3 even while issuanceEnabled is false and 1 checker is down");
     await stack.settle();
 
     // Re-enable issuance to verify operator-only gift helper too.
@@ -634,38 +835,61 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
     assert.equal(warnCycle[0]?.status, "owner_warning");
     assert.equal(warnCycle[0]?.ownerWarning?.confirmations, 143);
     assert.equal(warnCycle[0]?.ownerWarning?.requiredConfirmations, 144);
+    assert.match(
+      warnCycle[0]?.ownerWarning?.message ?? "",
+      /never sent automatically/i,
+      "owner warning must clarify mainnet never pauses automatically",
+    );
 
-    // 10. Out-of-sync, moving tip, null UTXO, and unknown covenant NEVER lead to a pause!
-    for (const fault of [
+    // 10. Out-of-sync, moving tip, null UTXO, 404 /coin, mismatched /coin, unknown covenant,
+    //     incomplete RPC (missing transfer / malformed resource), and bare absence (info: null)
+    //     NEVER sign anything (checkerSignerCalls stays unchanged!) and NEVER pause!
+    const faultCases: Array<Partial<MockHsdState>> = [
       { synced: false, initialBlockDownload: true },
       { synced: true, initialBlockDownload: false, moveTipMidSnapshot: true },
       { moveTipMidSnapshot: false, utxoNull: true },
-      { utxoNull: false, covenantAction: "UNKNOWN_COV" },
-    ]) {
+      { utxoNull: false, coinNull: true },
+      { coinNull: false, coinAddress: holderB },
+      { coinAddress: undefined, coinHeight: 1 },
+      { coinHeight: undefined, covenantAction: "UNKNOWN_COV" },
+      { covenantAction: "UPDATE", omitTransfer: true },
+      { omitTransfer: false, malformedResourceRecord: true },
+      { malformedResourceRecord: false, infoNull: true },
+    ];
+    for (const fault of faultCases) {
       syncAllHsd({ confirmations: 200, ...fault });
+      const callsBefore = checkerSignerCalls;
       const faultCycle = await runTldRefreshCycle({
         config: runnerConfig,
         execute: true,
         submitAction: async () => {
-          throw new Error("node fault must NEVER trigger pause");
+          throw new Error("node fault or incomplete RPC must NEVER trigger pause");
         },
         sourceOptions: () => stack.sourceOptions(),
         nowSeconds: () => evmNow,
       });
       assert.equal(faultCycle[0]?.status, "waiting");
+      assert.equal(checkerSignerCalls, callsBefore, `checker must NOT invoke signer on fault: ${JSON.stringify(fault)}`);
     }
 
-    // 11. Proven TRANSFER at 11 confirmations waits; at 12 confirmations pauses immediately!
+    // 11. Proven TRANSFER at 11 confirmations waits (0 signatures); at 12 confirmations signs Pause!
     syncAllHsd({
       synced: true,
       initialBlockDownload: false,
       moveTipMidSnapshot: false,
       utxoNull: false,
+      coinNull: false,
+      coinAddress: undefined,
+      coinHeight: undefined,
+      omitTransfer: false,
+      malformedResourceRecord: false,
+      infoNull: false,
       covenantAction: "TRANSFER",
       transfer: 2630,
       confirmations: 11,
       txtRecords: [[binding1]],
     });
+    const callsBeforeXfer11 = checkerSignerCalls;
     const xfer11 = await collectCheckerQuorumV5({
       sourceOptions: await stack.sourceOptions(),
       checkerUrls,
@@ -675,8 +899,20 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
     });
     assert.equal(xfer11.status, "no_quorum");
     assert.ok(xfer11.refusals.every((r) => r.code === "waiting_pause_confirmations"));
+    assert.equal(checkerSignerCalls, callsBeforeXfer11);
 
-    // Also test missing TXT at 144 confirmations pauses on Anvil!
+    syncAllHsd({ confirmations: 12 });
+    const xfer12 = await collectCheckerQuorumV5({
+      sourceOptions: await stack.sourceOptions(),
+      checkerUrls,
+      action: "pause",
+      tld,
+      nowSeconds: () => evmNow,
+    });
+    assert.equal(xfer12.status, "quorum_met");
+    assert.equal(xfer12.lossReason, "covenant_transfer");
+
+    // Also test missing TXT at 144 confirmations pauses on Anvil and verify `authority(nsId).paused === true` on chain!
     syncAllHsd({
       covenantAction: "UPDATE",
       transfer: 0,
@@ -696,6 +932,13 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
     });
     assert.equal(pauseCycle[0]?.status, "paused_executed");
     await stack.settle();
+    const authAfterPause = (await stack.publicClient.readContract({
+      address: stack.registry,
+      abi: sharedRegistryV4Abi,
+      functionName: "authority",
+      args: [nsId],
+    })) as { paused: boolean; bindingRevision: bigint };
+    assert.equal(authAfterPause.paused, true, "authority.paused must read true on chain after pauseNamespace");
 
     // Already-paused TLD is skipped on next cycle (never pauses twice!).
     const secondPauseCycle = await runTldRefreshCycle({
@@ -860,8 +1103,32 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
       assert.equal(pendingBroadcastCount, 1);
       assert.equal(pendingLocalSetupRuns, 0);
 
-      // Mine the pending tx + safe blocks, then restart again: completes local setup ONCE without opening twice!
-      await stack.testClient.mine({ blocks: 3 });
+      // Mine 1 block ONLY so `latest` sees the opening while `safe` has NOT finalized it yet:
+      // recovery MUST return `waiting_finality` and NOT run completeLocalSetup!
+      await stack.testClient.mine({ blocks: 1 });
+      evmNow = await stack.currentNow();
+      const waitingSafe = await openTldWithRecoveryV5({
+        sourceOptions: await stack.sourceOptions(),
+        openConfig: { ...openConfig, tld: tldPending, scope: undefined },
+        journalPath: pendingJournalPath,
+        dryRun: false,
+        collectOpenQuorum: async () => {
+          throw new Error("must not call checkers while waiting for safe finality");
+        },
+        submitTransaction: async () => {
+          pendingBroadcastCount += 1;
+          throw new Error("must not broadcast again while waiting for safe finality");
+        },
+        completeLocalSetup: async () => {
+          pendingLocalSetupRuns += 1;
+        },
+      });
+      assert.equal(waitingSafe.status, "waiting_finality");
+      assert.equal(pendingBroadcastCount, 1);
+      assert.equal(pendingLocalSetupRuns, 0);
+
+      // Mine remaining safe blocks, then restart again: completes local setup ONCE without opening twice!
+      await stack.testClient.mine({ blocks: 2 });
       evmNow = await stack.currentNow();
       const finishedAfterPending = await openTldWithRecoveryV5({
         sourceOptions: await stack.sourceOptions(),
@@ -893,14 +1160,15 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
   }
 });
 
-test("Proven loss pause rules: 12 confirmations for FINALIZE, expired name (from expiry block), and valid replacement TXT", { timeout: 60_000 }, async () => {
+test("Proven loss pause rules: 12 confirmations ONLY for TRANSFER/FINALIZE/REVOKED/other holder or controller; 144 for new nonce, other target, or Bech32 typo; bare absence signs nothing", { timeout: 60_000 }, async () => {
   const stack = await startLocalV4Stack();
-  const holderA = "rs1qqpzry9x8gf2tvdw0s3jn54khce6mua7l000000";
-  const holderB = "rs1q999999qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+  const holderA = encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(0x61));
+  const holderB = encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(0x62));
   const nonce1 = "11223344556677889900aabbccddeeff";
   const nonce2 = "22334455667788990011bbccddeeff00";
   const tld = "losscheck";
   const closers: Array<() => Promise<void>> = [];
+  let lossSignerCalls: number = 0;
 
   try {
     const authHash1 = computeHnsAuthorizationHashV5({
@@ -929,6 +1197,22 @@ test("Proven loss pause rules: 12 confirmations for FINALIZE, expired name (from
       nonce: nonce1,
       expectedNetwork: "regtest",
     });
+    const bindingSameOwnerNewNonce = formatHnsBindingRecordV5({
+      chainId: 31337,
+      registry: stack.registry,
+      controller: stack.accounts.admin.address,
+      holder: holderA,
+      nonce: nonce2,
+      expectedNetwork: "regtest",
+    });
+    const bindingSameOwnerOtherChain = formatHnsBindingRecordV5({
+      chainId: 6343,
+      registry: stack.registry,
+      controller: stack.accounts.admin.address,
+      holder: holderA,
+      nonce: nonce1,
+      expectedNetwork: "regtest",
+    });
     const bindingOtherController = formatHnsBindingRecordV5({
       chainId: 31337,
       registry: stack.registry,
@@ -937,6 +1221,7 @@ test("Proven loss pause rules: 12 confirmations for FINALIZE, expired name (from
       nonce: nonce2,
       expectedNetwork: "regtest",
     });
+    const bindingBadChecksumHolder = binding1.replace(holderA, flipLastBech32Char(holderA));
 
     let hsdState: MockHsdState = {
       chain: "regtest",
@@ -950,7 +1235,7 @@ test("Proven loss pause rules: 12 confirmations for FINALIZE, expired name (from
       ownerHash: "b".repeat(64),
       ownerIndex: 0,
       holderAddress: holderA,
-      confirmations: 12,
+      confirmations: 11,
       covenantAction: "FINALIZE",
       txtRecords: [[binding1]],
     };
@@ -968,7 +1253,10 @@ test("Proven loss pause rules: 12 confirmations for FINALIZE, expired name (from
           hsd: { nodeUrl: hsd.url, expectedNetwork: "regtest" },
           checkerAddress: stack.accounts.checker1.address,
         },
-        signTypedData: (td) => stack.accounts.checker1.signTypedData(td as never),
+        signTypedData: (td) => {
+          lossSignerCalls += 1;
+          return stack.accounts.checker1.signTypedData(td as never);
+        },
         sourceOptions: () => stack.sourceOptions(),
         nowSeconds: () => evmNow,
       }),
@@ -983,14 +1271,30 @@ test("Proven loss pause rules: 12 confirmations for FINALIZE, expired name (from
           hsd: { nodeUrl: hsd.url, expectedNetwork: "regtest" },
           checkerAddress: stack.accounts.checker2.address,
         },
-        signTypedData: (td) => stack.accounts.checker2.signTypedData(td as never),
+        signTypedData: (td) => {
+          lossSignerCalls += 1;
+          return stack.accounts.checker2.signTypedData(td as never);
+        },
         sourceOptions: () => stack.sourceOptions(),
         nowSeconds: () => evmNow,
       }),
     ]);
     for (const c of checkers) closers.push(c.close);
     const checkerUrls = checkers.map((c) => c.url);
-    // 1. FINALIZE at 12 confirmations -> quorum met!
+
+    // 1. FINALIZE waits at 11 confirmations (0 signatures), pauses at 12 confirmations!
+    const fin11 = await collectCheckerQuorumV5({
+      sourceOptions: await stack.sourceOptions(),
+      checkerUrls,
+      action: "pause",
+      tld,
+      nowSeconds: () => evmNow,
+    });
+    assert.equal(fin11.status, "no_quorum");
+    assert.ok(fin11.refusals.every((r) => r.code === "waiting_pause_confirmations"));
+    assert.equal(lossSignerCalls, 0);
+
+    hsdState = { ...hsdState, confirmations: 12 };
     const fin12 = await collectCheckerQuorumV5({
       sourceOptions: await stack.sourceOptions(),
       checkerUrls,
@@ -1029,13 +1333,24 @@ test("Proven loss pause rules: 12 confirmations for FINALIZE, expired name (from
     assert.equal(ctrl12.status, "quorum_met");
     assert.equal(ctrl12.lossReason, "controller_mismatch");
 
-    // 3. Strictly one valid record naming old holder while live holder changed -> 12 conf pauses!
+    // 3. Strictly one valid record naming old holder while live holder changed -> 11 conf waits, 12 conf pauses!
     hsdState = {
       ...hsdState,
       holderAddress: holderB,
-      confirmations: 12,
+      confirmations: 11,
       txtRecords: [[binding1]],
     };
+    const holder11 = await collectCheckerQuorumV5({
+      sourceOptions: await stack.sourceOptions(),
+      checkerUrls,
+      action: "pause",
+      tld,
+      nowSeconds: () => evmNow,
+    });
+    assert.equal(holder11.status, "no_quorum");
+    assert.ok(holder11.refusals.every((r) => r.code === "waiting_pause_confirmations"));
+
+    hsdState = { ...hsdState, confirmations: 12 };
     const holder12 = await collectCheckerQuorumV5({
       sourceOptions: await stack.sourceOptions(),
       checkerUrls,
@@ -1046,45 +1361,104 @@ test("Proven loss pause rules: 12 confirmations for FINALIZE, expired name (from
     assert.equal(holder12.status, "quorum_met");
     assert.equal(holder12.lossReason, "holder_mismatch");
 
-    // 4. Expired name counts 12 blocks from the expiry block (renewalPeriodEnd)!
+    // 4. Review-10 point 4: New nonce with SAME holder & SAME controller waits 144 (NEVER 12)!
+    for (const [label, txt, expectedReason] of [
+      ["new nonce (same holder+controller)", bindingSameOwnerNewNonce, "binding_replaced"],
+      ["other chain (same holder+controller)", bindingSameOwnerOtherChain, "target_mismatch"],
+      ["Bech32 typo (bad checksum)", bindingBadChecksumHolder, "binding_malformed"],
+    ] as const) {
+      for (const conf of [12, 143]) {
+        hsdState = {
+          ...hsdState,
+          holderAddress: holderA,
+          confirmations: conf,
+          txtRecords: [[txt]],
+        };
+        const callsBefore: number = lossSignerCalls;
+        const waited = await collectCheckerQuorumV5({
+          sourceOptions: await stack.sourceOptions(),
+          checkerUrls,
+          action: "pause",
+          tld,
+          nowSeconds: () => evmNow,
+        });
+        assert.equal(waited.status, "no_quorum", `${label} at ${conf} conf must wait 144, not pause`);
+        assert.ok(
+          waited.refusals.every((r) => r.code === "waiting_missing_record_confirmations"),
+          `${label} at ${conf} conf must emit owner warning wait (got ${waited.refusals.map((r) => r.code).join(",")})`,
+        );
+        assert.equal(lossSignerCalls, callsBefore, `${label} at ${conf} conf must invoke signer 0 times`);
+      }
+      hsdState = { ...hsdState, confirmations: 144 };
+      const paused144 = await collectCheckerQuorumV5({
+        sourceOptions: await stack.sourceOptions(),
+        checkerUrls,
+        action: "pause",
+        tld,
+        nowSeconds: () => evmNow,
+      });
+      assert.equal(paused144.status, "quorum_met", `${label} must pause at 144 confirmations`);
+      assert.equal(paused144.lossReason, expectedReason);
+    }
+
+    // 5. Review-10 point 5: REVOKED stays 12 blocks (11 waits, 12 pauses); bare absence (real hsd info: null) signs NOTHING!
     hsdState = {
       ...hsdState,
-      nameState: "OPENING",
-      expired: true,
-      renewalPeriodEnd: 3000,
-      blocks: 3011, // only 11 blocks past expiry
+      nameState: "REVOKED",
+      revoked: 3000,
+      blocks: 3010, // 11 confirmations (3010 - 3000 + 1 = 11)
       txtRecords: [],
     };
-    const exp11 = await collectCheckerQuorumV5({
+    const rev11 = await collectCheckerQuorumV5({
       sourceOptions: await stack.sourceOptions(),
       checkerUrls,
       action: "pause",
       tld,
       nowSeconds: () => evmNow,
     });
-    assert.equal(exp11.status, "no_quorum");
-    assert.ok(exp11.refusals.every((r) => r.code === "waiting_pause_confirmations"));
+    assert.equal(rev11.status, "no_quorum");
+    assert.ok(rev11.refusals.every((r) => r.code === "waiting_pause_confirmations"));
 
-    hsdState = { ...hsdState, blocks: 3012 }; // 12 blocks past expiry!
-    const exp12 = await collectCheckerQuorumV5({
+    hsdState = { ...hsdState, blocks: 3011 }; // 12 confirmations (3011 - 3000 + 1 = 12)
+    const rev12 = await collectCheckerQuorumV5({
       sourceOptions: await stack.sourceOptions(),
       checkerUrls,
       action: "pause",
       tld,
       nowSeconds: () => evmNow,
     });
-    assert.equal(exp12.status, "quorum_met");
-    assert.equal(exp12.lossReason, "name_expired");
+    assert.equal(rev12.status, "quorum_met");
+    assert.equal(rev12.lossReason, "name_revoked");
+
+    // Expired/unregistered name on real hsd returns info: null -> refuses `name_not_closed`, ZERO signatures!
+    hsdState = {
+      ...hsdState,
+      infoNull: true,
+      revoked: 0,
+      blocks: 4000,
+      txtRecords: [],
+    };
+    const callsBeforeAbsent: number = lossSignerCalls;
+    const absentRes = await collectCheckerQuorumV5({
+      sourceOptions: await stack.sourceOptions(),
+      checkerUrls,
+      action: "pause",
+      tld,
+      nowSeconds: () => evmNow,
+    });
+    assert.equal(absentRes.status, "no_quorum");
+    assert.ok(absentRes.refusals.every((r) => r.code === "name_not_closed"));
+    assert.equal(lossSignerCalls, callsBeforeAbsent, "bare absence (info: null) must sign nothing");
   } finally {
     await Promise.all(closers.map((fn) => fn().catch(() => {})));
     await stack.dispose();
   }
 });
 
-test("Royalty ceiling defaults to 0 on every path and every retry, rejects increase before first claim and between retries, and enforces live HNS proof ports", { timeout: 60_000 }, async () => {
+test("Royalty ceiling defaults to 0 on every path and every retry, rejects raise before first claim, concurrent limit race, within-limit & over-limit replacements, and enforces live HNS proof ports while paused on chain", { timeout: 60_000 }, async () => {
   const stack = await startLocalV4Stack();
-  const holderA = "rs1qqpzry9x8gf2tvdw0s3jn54khce6mua7l000000";
-  const holderB = "rs1q999999qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+  const holderA = encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(0x71));
+  const holderB = encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(0x72));
   const nonce1 = "abcdef0123456789abcdef0123456789";
   const tld = "royaltytld";
   const closers: Array<() => Promise<void>> = [];
@@ -1106,6 +1480,8 @@ test("Royalty ceiling defaults to 0 on every path and every retry, rejects incre
       authorizationHash: authHash,
     });
 
+    await stack.testClient.increaseTime({ seconds: 3600 });
+    await stack.settle();
     const evmNow = await stack.currentNow();
     const bindingTxt = formatHnsBindingRecordV5({
       chainId: 31337,
@@ -1168,11 +1544,28 @@ test("Royalty ceiling defaults to 0 on every path and every retry, rejects incre
     const service = makeService();
     const subjectA = { subjectId: "acct_a", recipient: stack.accounts.memberA.address };
     const subjectB = { subjectId: "acct_b", recipient: stack.accounts.memberB.address };
+    const subjectC = { subjectId: "acct_c", recipient: stack.accounts.holderC.address };
 
-    // 1. Quote exposes royaltyBps.
+    // 1. Quote exposes royaltyBps (250).
     const quote = await service.quoteLabel("sailor001", subjectA.recipient);
     assert.equal(quote.eligible, true);
     assert.equal(quote.royaltyBps, 250);
+
+    // 1b. Operator raises royalty between initial quote (250) and FIRST POST (to 300) -> 409 royalty_above_max!
+    await stack.writeReg(7, "setRoyaltyBps", [admitted.namespaceId, 300]);
+    await stack.settle();
+    await assert.rejects(
+      () =>
+        service.claimFreeName(subjectA, {
+          idempotencyKey: "royalty-before-first-001",
+          label: "sailor001",
+          maxRoyaltyBps: quote.royaltyBps,
+        }),
+      (err: unknown) => err instanceof PirateClaimServiceError && err.code === "royalty_above_max" && err.status === 409,
+    );
+    // Restore 250 bps for the following cases.
+    await stack.writeReg(7, "setRoyaltyBps", [admitted.namespaceId, 250]);
+    await stack.settle();
 
     // 2. Omitting maxRoyaltyBps defaults strictly to 0 -> refused when royaltyBps=250!
     await assert.rejects(
@@ -1180,12 +1573,27 @@ test("Royalty ceiling defaults to 0 on every path and every retry, rejects incre
       (err: unknown) => err instanceof PirateClaimServiceError && err.code === "royalty_above_max" && err.status === 409,
     );
 
-    // 3. Explicit maxRoyaltyBps: 250 succeeds!
-    const claimedA = await service.claimFreeName(subjectA, {
-      idempotencyKey: "royalty-ok-000001",
-      label: "sailor001",
-      maxRoyaltyBps: 250,
-    });
+    // 3. Race two concurrent first requests with same idempotencyKey and DIFFERENT maxRoyaltyBps:
+    //    one succeeds and the other MUST reject with 409 request_conflict!
+    const [race1, race2] = await Promise.allSettled([
+      service.claimFreeName(subjectA, {
+        idempotencyKey: "royalty-ok-000001",
+        label: "sailor001",
+        maxRoyaltyBps: 250,
+      }),
+      service.claimFreeName(subjectA, {
+        idempotencyKey: "royalty-ok-000001",
+        label: "sailor001",
+        maxRoyaltyBps: 300,
+      }),
+    ]);
+    const fulfilledRace = [race1, race2].filter((r) => r.status === "fulfilled");
+    const rejectedRace = [race1, race2].filter((r) => r.status === "rejected");
+    assert.equal(fulfilledRace.length, 1, "exactly one concurrent request with conflicting maxRoyaltyBps may succeed");
+    assert.equal(rejectedRace.length, 1);
+    const raceErr = (rejectedRace[0] as PromiseRejectedResult).reason;
+    assert.ok(raceErr instanceof PirateClaimServiceError && raceErr.code === "request_conflict" && raceErr.status === 409);
+    const claimedA = (fulfilledRace[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof service.claimFreeName>>>).value;
     assert.equal(claimedA.state, "consumed");
     assert.equal(claimedA.receipt?.royaltyBps, 250);
 
@@ -1204,29 +1612,76 @@ test("Royalty ceiling defaults to 0 on every path and every retry, rejects incre
       (err: unknown) => err instanceof PirateClaimServiceError && err.code === "request_conflict" && err.status === 409,
     );
 
-    // 5. Royalty raised BETWEEN two tries (prepared at 250, stopped before broadcast, operator raises royalty to 500, retry)!
+    // 5a. Complete a WITHIN-LIMIT policy-revision replacement:
+    //     Prepared at royalty 250 with maxRoyaltyBps=400, stopped right before broadcast (verify prepared row in DB!),
+    //     operator raises royalty to 350 (<= 400, bumps policy.revision), restart & retry -> succeeds and mints at 350!
     const failingService = makeService({ failBroadcast: true });
+    await assert.rejects(
+      () =>
+        failingService.claimFreeName(subjectC, {
+          idempotencyKey: "royalty-within-limit-01",
+          label: "sailor003",
+          maxRoyaltyBps: 400,
+        }),
+      (err: unknown) => err instanceof Error && /simulated_stop_before_tx|service_unavailable/.test(err.message),
+    );
+    const preparedWithin = await stack.db
+      .prepare("SELECT request_id, prepared_json FROM pirate_v4_claims WHERE idempotency_key = ?")
+      .bind("royalty-within-limit-01")
+      .first<{ request_id: string; prepared_json: string }>();
+    assert.ok(preparedWithin, "first try must have persisted pirate_v4_claims row before stopping");
+    const withinGrant = await stack.db
+      .prepare("SELECT kind FROM pirate_v4_claim_artifacts WHERE request_id = ?")
+      .bind(preparedWithin.request_id)
+      .all<{ kind: string }>();
+    assert.deepEqual(withinGrant.results.map((r) => r.kind), ["grant"], "first try must have signed grant and stopped right at signSubmitterTx");
+    assert.equal(JSON.parse(preparedWithin.prepared_json).acceptedMaxRoyaltyBps, 400);
+
+    await stack.writeReg(7, "setRoyaltyBps", [admitted.namespaceId, 350]);
+    await stack.settle();
+    const restartedServiceWithin = makeService();
+    const replacedOk = await restartedServiceWithin.claimFreeName(subjectC, {
+      idempotencyKey: "royalty-within-limit-01",
+      label: "sailor003",
+      maxRoyaltyBps: 400,
+    });
+    assert.equal(replacedOk.state, "consumed");
+    assert.equal(replacedOk.receipt?.royaltyBps, 350);
+
+    // 5b. Reject a LATER OVER-LIMIT replacement:
+    //     Prepared at royalty 350 with maxRoyaltyBps=400, stopped before broadcast (verify prepared row in DB!),
+    //     operator raises royalty to 500 (> 400), restart & retry -> MUST REFUSE 409 royalty_above_max!
     await assert.rejects(
       () =>
         failingService.claimFreeName(subjectB, {
           idempotencyKey: "royalty-retry-001",
           label: "sailor002",
-          maxRoyaltyBps: 250,
+          maxRoyaltyBps: 400,
         }),
-      /simulated_stop_before_tx|service_unavailable/,
+      (err: unknown) => err instanceof Error && /simulated_stop_before_tx|service_unavailable/.test(err.message),
     );
-    // Operator raises royalty from 250 to 500 bps (bumps policy.revision on chain!).
+    const preparedOver = await stack.db
+      .prepare("SELECT request_id, prepared_json FROM pirate_v4_claims WHERE idempotency_key = ?")
+      .bind("royalty-retry-001")
+      .first<{ request_id: string; prepared_json: string }>();
+    assert.ok(preparedOver, "first try must have persisted pirate_v4_claims row before stopping");
+    const overGrant = await stack.db
+      .prepare("SELECT kind FROM pirate_v4_claim_artifacts WHERE request_id = ?")
+      .bind(preparedOver.request_id)
+      .all<{ kind: string }>();
+    assert.deepEqual(overGrant.results.map((r) => r.kind), ["grant"], "first try must have signed grant and stopped right at signSubmitterTx");
+    assert.equal(JSON.parse(preparedOver.prepared_json).acceptedMaxRoyaltyBps, 400);
+
     await stack.writeReg(7, "setRoyaltyBps", [admitted.namespaceId, 500]);
     await stack.settle();
 
-    // Retry with original accepted limit (250) on a fresh service instance (simulating restart) -> MUST REFUSE 409 royalty_above_max!
     const restartedService = makeService();
     await assert.rejects(
       () =>
         restartedService.claimFreeName(subjectB, {
           idempotencyKey: "royalty-retry-001",
           label: "sailor002",
-          maxRoyaltyBps: 250,
+          maxRoyaltyBps: 400,
         }),
       (err: unknown) => err instanceof PirateClaimServiceError && err.code === "royalty_above_max" && err.status === 409,
     );
@@ -1240,13 +1695,93 @@ test("Royalty ceiling defaults to 0 on every path and every retry, rejects incre
     ]) {
       hsdState = { ...hsdState, ...badState };
       await assert.rejects(
-        () => restartedService.quoteLabel("sailor003", subjectB.recipient),
+        () => restartedService.quoteLabel("sailor004", subjectB.recipient),
         (err: unknown) => err instanceof PirateClaimServiceError && err.code === "authority_stale",
       );
     }
 
-    // 7. Holder-resolution proof port keeps resolving existing active name (`sailor001.royaltytld`)
-    //    even while issuance binding TXT is missing and authority is paused on chain!
+    // 7. Pause `royaltytld` ON CHAIN via real checkers, read `authority(nsId).paused === true` directly from V5,
+    //    and confirm holder-resolution proof port keeps resolving existing active name (`sailor001.royaltytld`)!
+    const pauseCheckers = await Promise.all([
+      startPirateTldCheckerServer({
+        config: {
+          host: "127.0.0.1",
+          port: 0,
+          rpcUrl: stack.rpcUrl,
+          source: stack.source,
+          expectedSourceSha256: stack.expectedSourceSha256,
+          maxSourceAgeSeconds: 600,
+          hsd: { nodeUrl: hsd.url, expectedNetwork: "regtest" },
+          checkerAddress: stack.accounts.checker1.address,
+        },
+        signTypedData: (td) => stack.accounts.checker1.signTypedData(td as never),
+        sourceOptions: () => stack.sourceOptions(),
+        nowSeconds: () => evmNow,
+      }),
+      startPirateTldCheckerServer({
+        config: {
+          host: "127.0.0.1",
+          port: 0,
+          rpcUrl: stack.rpcUrl,
+          source: stack.source,
+          expectedSourceSha256: stack.expectedSourceSha256,
+          maxSourceAgeSeconds: 600,
+          hsd: { nodeUrl: hsd.url, expectedNetwork: "regtest" },
+          checkerAddress: stack.accounts.checker2.address,
+        },
+        signTypedData: (td) => stack.accounts.checker2.signTypedData(td as never),
+        sourceOptions: () => stack.sourceOptions(),
+        nowSeconds: () => evmNow,
+      }),
+    ]);
+    for (const c of pauseCheckers) closers.push(c.close);
+
+    hsdState = {
+      ...hsdState,
+      covenantAction: "UPDATE",
+      transfer: 0,
+      holderAddress: holderA,
+      confirmations: 144,
+      txtRecords: [],
+    };
+    const localChain = defineChain({
+      id: 31337,
+      name: "pirate-v5-local",
+      nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+      rpcUrls: { default: { http: [stack.rpcUrl] } },
+    });
+    const pauseRun = await runTldRefreshCycle({
+      config: {
+        mode: "once",
+        intervalSeconds: 300,
+        rpcUrl: stack.rpcUrl,
+        source: stack.source,
+        expectedSourceSha256: stack.expectedSourceSha256,
+        maxSourceAgeSeconds: 600,
+        checkerUrls: pauseCheckers.map((c) => c.url),
+        tlds: [{ tld }],
+      },
+      execute: true,
+      submitAction: async (action) => {
+        const w = createWalletClient({ chain: localChain, account: stack.accounts.refresher, transport: http(stack.rpcUrl) });
+        const h = await w.sendTransaction({ to: action.to, data: action.calldata, value: 0n });
+        const r = await stack.publicClient.waitForTransactionReceipt({ hash: h });
+        assert.equal(r.status, "success");
+        return h;
+      },
+      sourceOptions: () => stack.sourceOptions(),
+      nowSeconds: () => evmNow,
+    });
+    assert.equal(pauseRun[0]?.status, "paused_executed");
+    await stack.settle();
+    const pausedAuth = (await stack.publicClient.readContract({
+      address: stack.registry,
+      abi: sharedRegistryV4Abi,
+      functionName: "authority",
+      args: [admitted.namespaceId],
+    })) as { paused: boolean };
+    assert.equal(pausedAuth.paused, true, "royaltytld authority.paused must be true on chain before resolution check");
+
     const hsdClient = new HsdRpcClient({ nodeUrl: hsd.url, expectedNetwork: "regtest" });
     const resProofs = createHsdResolutionNamespaceProofPort({
       client: hsdClient,

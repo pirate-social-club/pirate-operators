@@ -1,7 +1,7 @@
 // Idempotent SharedNameRegistryV5 TLD opening (1-tx openNamespace with durable restart
 // recovery), 30-day checker-quorum refresh & pause, explicit rebind, operator-only gift,
 // and safe pre-cutover verification for moving a live TLD that carries `club.<tld>`.
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import {
@@ -23,8 +23,14 @@ import {
   type ParentChainObservation,
 } from "./hns-ds-lifecycle.ts";
 import {
+  computeHnsAuthorizationHashV5,
+  estimateHnsResourceWireBytes,
+  formatHnsBindingRecordV5,
+  HNS_MAX_RESOURCE_BYTES,
+  normalizeHnsNonce16,
   type CheckerQuorumResult,
   type HnsLossReasonV5,
+  type HnsResourceRecordForSize,
 } from "./hns-binding.ts";
 import type { HsdResource } from "./hns-custody-verifier.ts";
 import { entranceTlsaOwner, parseEntranceHostname } from "./hns-entrance-records.ts";
@@ -169,8 +175,13 @@ export interface TldOpenInputV5 {
   specialNameRules?: readonly SpecialNameRule[];
   /** Optional claimant reservations (`InitialReservation[]`). */
   reservations?: ReadonlyArray<{ label: string; claimant: Address }>;
-  /** Maximum premium-price rules embedded in the initial `openNamespace` tx before falling back to staged batching (default 200). */
+  /** Maximum premium-price rules embedded in a single `openNamespace` tx (default 200).
+   * An opening is ALWAYS one transaction: if more rules are provided, `planTldOpenV5` refuses
+   * before sending and states how many fit so the owner can open with `issuanceEnabled: false`,
+   * add the remaining reserved names separately, and then enable issuance. */
   rulesPerBatch?: number;
+  /** Enable issuance immediately on open (default true; set false to add extra reserved names before opening). */
+  issuanceEnabled?: boolean;
   /** Enable paid sales on open (default false). */
   salesEnabled?: boolean;
   /** Optional initial community scope authorized atomically inside `openNamespace`. */
@@ -253,6 +264,8 @@ export interface OpenTldWithRecoveryResultV5 {
   readonly journal?: TldOpeningJournalV5;
   readonly plan?: TldOpenPlanV5;
   readonly quorum?: CheckerQuorumResult;
+  /** Differences found between safe on-chain settings and the requested opening config (reported without mutating chain). */
+  readonly settingsDifferences?: string[];
   readonly reasons: string[];
 }
 
@@ -781,12 +794,19 @@ export async function planTldOpenV5(
   const [safeAuthority, latestAuthority] = await Promise.all([readAuthorityAt(false), readAuthorityAt(true)]);
   await v.finish();
 
-  const existingAuthority = latestAuthority ?? safeAuthority;
-  if (existingAuthority !== null) {
-    const matches =
-      getAddress(existingAuthority.controller) === controller &&
-      existingAuthority.authorizationHash === att.authorizationHash;
-    if (!matches) {
+  const safeMatches =
+    safeAuthority !== null &&
+    getAddress(safeAuthority.controller) === controller &&
+    safeAuthority.authorizationHash === att.authorizationHash;
+  const latestMatches =
+    latestAuthority !== null &&
+    getAddress(latestAuthority.controller) === controller &&
+    latestAuthority.authorizationHash === att.authorizationHash;
+  if (safeAuthority !== null || latestAuthority !== null) {
+    const anyMatches = safeMatches || latestMatches;
+    const bothAgree = safeMatches && latestMatches;
+    if (!anyMatches) {
+      const existingAuthority = latestAuthority ?? safeAuthority!;
       return {
         schema: "pirate.v5-tld-open-plan/1",
         status: "conflict",
@@ -813,7 +833,7 @@ export async function planTldOpenV5(
     }
     return {
       schema: "pirate.v5-tld-open-plan/1",
-      status: safeAuthority !== null ? "already_open_matching" : "pending_finality",
+      status: bothAgree ? "already_open_matching" : "pending_finality",
       tld,
       namespaceId,
       chainId: v.source.chainId,
@@ -834,124 +854,64 @@ export async function planTldOpenV5(
     };
   }
 
-  const actions: PlannedRegistryAction[] = [];
-  let step = 0;
-  const fitsSingleTx = normalizedRules.length <= rulesPerBatch;
-
-  if (fitsSingleTx) {
-    const openConfig = {
-      operator,
-      payee,
-      maxPirateFeeBps: input.maxPirateFeeBps,
+  // An opening is ALWAYS a single transaction: refuse oversized reserved lists before sending and
+  // tell the caller how many fit so they can open with issuanceEnabled=false, add the rest, and enable issuance.
+  if (normalizedRules.length > rulesPerBatch) {
+    return {
+      schema: "pirate.v5-tld-open-plan/1",
+      status: "blocked",
+      tld,
+      namespaceId,
+      chainId: v.source.chainId,
+      registry,
+      safeBlockNumber: v.reader.block.number.toString(),
+      safeBlockHash: v.reader.block.hash,
+      controller,
+      authorizationHash: att.authorizationHash,
+      ...(observedHolderAddress ? { observedHolderAddress } : {}),
+      reservedLabels,
+      specialNameRules: specialNameRulesSummary,
+      reasons: [
+        `too_many_reserved_names: ${normalizedRules.length} reserved rules exceed the single-transaction limit of ${rulesPerBatch}; at most ${rulesPerBatch} fit in openNamespace — open with issuanceEnabled=false, add the remaining reserved names separately, then enable issuance`,
+      ],
+      lengthPrices: desiredLengthPrices.map((p) => p.toString()),
+      lengthTiers: formattedLengthTiers,
+      annualRenewalPrice: input.annualRenewalPrice.toString(),
       royaltyBps,
-      totalClaimLimit: input.namespaceClaimLimit,
-      minFreeLabelLength,
-      lengthPrices: desiredLengthTiers,
-      premiumPrices: normalizedRules.map((r) => ({
-        label: r.label,
-        primaryPrice: NOT_FOR_SALE,
-        annualRenewalPrice: r.annualRenewalPrice,
-      })),
-      reservations: normalizedReservations,
-      enableScope: Boolean(scopeValidated),
-      initialScope: scopeValidated ?? emptyInitialScope(),
-      issuanceEnabled: true,
-      salesEnabled: Boolean(input.salesEnabled),
+      actions: [],
     };
-    actions.push(
-      encodeAction(
-        ++step,
-        "openNamespace",
-        "controller",
-        registry,
-        [tld, att, input.checkerSignatures, openConfig],
-        `open .${tld} in one transaction with ${desiredLengthTiers.length} tiers, ${normalizedRules.length} reserved rules, and ${scopeValidated ? "initial scope" : "no initial scope"}`,
-      ),
-    );
-  } else {
-    const firstBatch = normalizedRules.slice(0, rulesPerBatch);
-    const openConfig = {
-      operator,
-      payee,
-      maxPirateFeeBps: input.maxPirateFeeBps,
-      royaltyBps,
-      totalClaimLimit: input.namespaceClaimLimit,
-      minFreeLabelLength,
-      lengthPrices: desiredLengthTiers,
-      premiumPrices: firstBatch.map((r) => ({
-        label: r.label,
-        primaryPrice: NOT_FOR_SALE,
-        annualRenewalPrice: r.annualRenewalPrice,
-      })),
-      reservations: normalizedReservations,
-      enableScope: false,
-      initialScope: emptyInitialScope(),
-      issuanceEnabled: false,
-      salesEnabled: false,
-    };
-    actions.push(
-      encodeAction(
-        ++step,
-        "openNamespace",
-        "controller",
-        registry,
-        [tld, att, input.checkerSignatures, openConfig],
-        `open .${tld} staged (issuance off while writing ${normalizedRules.length} reserved rules)`,
-      ),
-    );
-    for (let i = rulesPerBatch; i < normalizedRules.length; i += rulesPerBatch) {
-      const batch = normalizedRules.slice(i, i + rulesPerBatch);
-      actions.push(
-        encodeAction(
-          ++step,
-          "setPremiumPrices",
-          operator !== ZERO_ADDRESS ? "operator" : "controller",
-          registry,
-          [
-            namespaceId,
-            batch.map((r) => ({
-              label: r.label,
-              primaryPrice: NOT_FOR_SALE,
-              annualRenewalPrice: r.annualRenewalPrice,
-            })),
-          ],
-          `write staged reserved batch [${batch.map((r) => r.label).join(", ")}] before enabling .${tld}`,
-        ),
-      );
-    }
-    actions.push(
-      encodeAction(
-        ++step,
-        "setNamespaceIssuance",
-        "controller",
-        registry,
-        [namespaceId, true],
-        `enable issuance on .${tld} after all reserved rules are written`,
-      ),
-    );
-    if (scopeValidated) {
-      const stagedScopeAuth: ScopeAuthorizationV4 = {
-        ...scopeValidated.authorization,
-        namespaceAuthorizationRevision: 2n,
-      };
-      actions.push(
-        encodeAction(
-          ++step,
-          "authorizeScope",
-          "controller",
-          registry,
-          [
-            stagedScopeAuth,
-            scopeValidated.submitter,
-            scopeValidated.grantSigner,
-            scopeValidated.totalClaimLimit,
-            0n,
-          ],
-          `authorize community scope on .${tld}`,
-        ),
-      );
-    }
   }
+
+  const issuanceEnabled = input.issuanceEnabled !== false;
+  const openConfig = {
+    operator,
+    payee,
+    maxPirateFeeBps: input.maxPirateFeeBps,
+    royaltyBps,
+    totalClaimLimit: input.namespaceClaimLimit,
+    minFreeLabelLength,
+    lengthPrices: desiredLengthTiers,
+    premiumPrices: normalizedRules.map((r) => ({
+      label: r.label,
+      primaryPrice: NOT_FOR_SALE,
+      annualRenewalPrice: r.annualRenewalPrice,
+    })),
+    reservations: normalizedReservations,
+    enableScope: Boolean(scopeValidated),
+    initialScope: scopeValidated ?? emptyInitialScope(),
+    issuanceEnabled,
+    salesEnabled: Boolean(input.salesEnabled),
+  };
+  const actions: PlannedRegistryAction[] = [
+    encodeAction(
+      1,
+      "openNamespace",
+      "controller",
+      registry,
+      [tld, att, input.checkerSignatures, openConfig],
+      `open .${tld} in one transaction with ${desiredLengthTiers.length} tiers, ${normalizedRules.length} reserved rules, issuance=${issuanceEnabled ? "on" : "off"}, and ${scopeValidated ? "initial scope" : "no initial scope"}`,
+    ),
+  ];
 
   return {
     schema: "pirate.v5-tld-open-plan/1",
@@ -976,6 +936,143 @@ export async function planTldOpenV5(
   };
 }
 
+/** Compare safe on-chain namespace settings against the requested opening config without mutating chain state. */
+async function compareSafeOnChainOpenSettings(
+  v: Awaited<ReturnType<typeof verifySharedSourceV4>>,
+  namespaceId: Hex,
+  openConfig: Omit<TldOpenInputV5, "attestation" | "checkerSignatures">,
+  safeAuthority: AuthorityStateV4,
+): Promise<string[]> {
+  const diffs: string[] = [];
+  const registry = v.source.registry;
+  const expectedOperator = openConfig.operator === ZERO_ADDRESS ? ZERO_ADDRESS : getAddress(openConfig.operator);
+  const expectedPayee = getAddress(openConfig.payee);
+  const expectedRoyaltyBps = openConfig.royaltyBps ?? 0;
+  const expectedMinFree = openConfig.minFreeLabelLength ?? 8;
+  const expectedIssuance = openConfig.issuanceEnabled !== false;
+  const expectedSales = Boolean(openConfig.salesEnabled);
+
+  const [saleCfg, polCfg, chainLengthPrices] = (await Promise.all([
+    v.reader.read(registry, v.abi, "saleConfig", [namespaceId]),
+    v.reader.read(registry, v.abi, "policy", [namespaceId]),
+    v.reader.read(registry, v.abi, "lengthPrices", [namespaceId]),
+  ])) as [
+    { operator: Address; payee: Address; pirateFeeBps: number; salesEnabled: boolean; royaltyBps: number },
+    { totalClaimLimit: bigint; totalClaims: bigint; revision: bigint; minFreeLabelLength: number; configured: boolean },
+    Array<{ primaryPrice: bigint; annualRenewalPrice: bigint }>,
+  ];
+
+  if (getAddress(saleCfg.operator) !== expectedOperator) {
+    diffs.push(`operator_mismatch: onChain=${getAddress(saleCfg.operator)} requested=${expectedOperator}`);
+  }
+  if (getAddress(saleCfg.payee) !== expectedPayee) {
+    diffs.push(`payee_mismatch: onChain=${getAddress(saleCfg.payee)} requested=${expectedPayee}`);
+  }
+  if (Number(saleCfg.royaltyBps) !== expectedRoyaltyBps) {
+    diffs.push(`royaltyBps_mismatch: onChain=${Number(saleCfg.royaltyBps)} requested=${expectedRoyaltyBps}`);
+  }
+  if (Number(saleCfg.pirateFeeBps) > openConfig.maxPirateFeeBps) {
+    diffs.push(`pirateFeeBps_above_max: onChain=${Number(saleCfg.pirateFeeBps)} max=${openConfig.maxPirateFeeBps}`);
+  }
+  if (Boolean(saleCfg.salesEnabled) !== expectedSales) {
+    diffs.push(`salesEnabled_mismatch: onChain=${String(saleCfg.salesEnabled)} requested=${String(expectedSales)}`);
+  }
+  if (BigInt(polCfg.totalClaimLimit) !== openConfig.namespaceClaimLimit) {
+    diffs.push(
+      `totalClaimLimit_mismatch: onChain=${BigInt(polCfg.totalClaimLimit).toString()} requested=${openConfig.namespaceClaimLimit.toString()}`,
+    );
+  }
+  if (Number(polCfg.minFreeLabelLength) !== expectedMinFree) {
+    diffs.push(`minFreeLabelLength_mismatch: onChain=${Number(polCfg.minFreeLabelLength)} requested=${expectedMinFree}`);
+  }
+  if (Boolean(safeAuthority.issuanceEnabled) !== expectedIssuance) {
+    diffs.push(
+      `issuanceEnabled_mismatch: onChain=${String(safeAuthority.issuanceEnabled)} requested=${String(expectedIssuance)}`,
+    );
+  }
+
+  // Compare requested length tiers.
+  const desiredTiers = buildSafeLengthTiers({
+    minFreeLabelLength: expectedMinFree,
+    defaultAnnualRenewalPrice: openConfig.annualRenewalPrice,
+    ...(openConfig.lengthTiers ? { lengthTiers: openConfig.lengthTiers } : {}),
+    ...(openConfig.shorterTierPrices ? { shorterTierPrices: openConfig.shorterTierPrices } : {}),
+    ...(openConfig.lengthRenewalPrices ? { lengthRenewalPrices: openConfig.lengthRenewalPrices } : {}),
+  });
+  if (chainLengthPrices.length !== desiredTiers.length) {
+    diffs.push(`lengthPrices_count_mismatch: onChain=${chainLengthPrices.length} requested=${desiredTiers.length}`);
+  } else {
+    for (let i = 0; i < desiredTiers.length; i++) {
+      const oc = chainLengthPrices[i]!;
+      const req = desiredTiers[i]!;
+      if (BigInt(oc.primaryPrice) !== req.primaryPrice || BigInt(oc.annualRenewalPrice) !== req.annualRenewalPrice) {
+        diffs.push(`lengthPrice_tier_${i}_mismatch`);
+      }
+    }
+  }
+
+  // Compare requested reserved labels / special rules (all must be NOT_FOR_SALE on chain).
+  const expectedReserved = new Map<string, bigint>();
+  const defaultReservedRenewal = openConfig.reservedRenewalPrice ?? openConfig.annualRenewalPrice;
+  if (openConfig.entranceHostname) {
+    const parsedEntrance = parseEntranceHostname(openConfig.entranceHostname);
+    if (parsedEntrance && parsedEntrance.tld === openConfig.tld.trim().toLowerCase().replace(/\.$/, "")) {
+      expectedReserved.set(parsedEntrance.label, defaultReservedRenewal);
+    }
+  }
+  for (const lbl of openConfig.reservedLabels ?? []) {
+    expectedReserved.set(lbl.trim().toLowerCase(), defaultReservedRenewal);
+  }
+  for (const rule of openConfig.specialNameRules ?? []) {
+    expectedReserved.set(rule.label.trim().toLowerCase(), rule.annualRenewalPrice ?? defaultReservedRenewal);
+  }
+  for (const [label, expectedRenewal] of expectedReserved) {
+    const [isSet, primaryPrice, annualRenewal] = (await v.reader.read(registry, v.abi, "premiumPriceOf", [
+      namespaceId,
+      label,
+    ])) as readonly [boolean, bigint, bigint];
+    if (!isSet || primaryPrice !== NOT_FOR_SALE || annualRenewal !== expectedRenewal) {
+      diffs.push(
+        `reserved_rule_mismatch(${label}): set=${String(isSet)} primary=${primaryPrice.toString()} renewal=${annualRenewal.toString()}`,
+      );
+    }
+  }
+
+  // Compare requested reservations.
+  for (const res of openConfig.reservations ?? []) {
+    const lbl = res.label.trim().toLowerCase();
+    const expectedClaimant = getAddress(res.claimant);
+    const onChainClaimant = (await v.reader.read(registry, v.abi, "reservedFor", [namespaceId, lbl])) as Address;
+    if (getAddress(onChainClaimant) !== expectedClaimant) {
+      diffs.push(`reservation_mismatch(${lbl}): onChain=${getAddress(onChainClaimant)} requested=${expectedClaimant}`);
+    }
+  }
+
+  // Compare requested initial scope if configured.
+  if (openConfig.scope) {
+    const ocScope = (await v.reader.read(registry, v.abi, "scope", [
+      namespaceId,
+      openConfig.scope.communityId,
+    ])) as {
+      submitter: Address;
+      grantSigner: Address;
+      totalClaimLimit: bigint;
+      enabled: boolean;
+    };
+    if (
+      !ocScope.enabled ||
+      getAddress(ocScope.submitter) !== getAddress(openConfig.scope.submitter) ||
+      getAddress(ocScope.grantSigner) !== getAddress(openConfig.scope.grantSigner) ||
+      BigInt(ocScope.totalClaimLimit) !== openConfig.scope.totalClaimLimit
+    ) {
+      diffs.push(
+        `scope_mismatch: enabled=${String(ocScope.enabled)} submitter=${getAddress(ocScope.submitter)} grantSigner=${getAddress(ocScope.grantSigner)} limit=${BigInt(ocScope.totalClaimLimit).toString()}`,
+      );
+    }
+  }
+  return diffs;
+}
+
 export interface OpenTldWithRecoveryOptions {
   sourceOptions: SharedV4SourceOptions | (() => Promise<SharedV4SourceOptions>);
   openConfig: Omit<TldOpenInputV5, "attestation" | "checkerSignatures">;
@@ -997,12 +1094,13 @@ export interface OpenTldWithRecoveryOptions {
 }
 
 /** Durable restart-safe 1-tx TLD opening orchestrator.
- * Persists opening intent BEFORE broadcast and `txHash` IMMEDIATELY after broadcast.
+ * Requires `journalPath` whenever `dryRun === false` so intent is persisted BEFORE sending.
  * On restart:
- * - If a pending tx is still in flight, waits without opening twice.
- * - If a matching opening is confirmed on chain, finishes local setup ONCE without sending a second tx.
- * - If a conflicting opening exists on chain, records `conflict` and stops without rebinding.
- * - If a prior tx was dropped/reverted or attestation expired before submit, collects fresh checker signatures cleanly. */
+ * - Waits when latest and safe disagree or safe has not finalized our opening yet.
+ * - Counts recovery complete ONLY when the safe block has the opening with our controller and
+ *   binding hash AND compares safe on-chain settings against requested settings (reporting any
+ *   differences without mutating chain state).
+ * - Runs `completeLocalSetup` idempotently (safe to run twice across crashes). */
 export async function openTldWithRecoveryV5(
   options: OpenTldWithRecoveryOptions,
 ): Promise<OpenTldWithRecoveryResultV5> {
@@ -1013,6 +1111,9 @@ export async function openTldWithRecoveryV5(
   const namespaceId = sharedNamespaceIdFor(tld);
   const controller = requireNonzeroAddress(options.openConfig.controller, "invalid_controller");
   const dryRun = options.dryRun !== false;
+  if (!dryRun && (!options.journalPath || options.journalPath.trim().length === 0)) {
+    throw new Error("opening_journal_required: journalPath is required when dryRun is false");
+  }
 
   let journal: TldOpeningJournalV5 | undefined = options.journalPath
     ? (readOpeningJournalV5(options.journalPath) ?? undefined)
@@ -1077,13 +1178,79 @@ export async function openTldWithRecoveryV5(
   const expectedHolder = journal?.expectedHolderAddress ?? options.expectedHolderAddress;
 
   // 1. Reconcile if the namespace already exists on chain (at latest or safe).
-  const existing = latestAuthority ?? safeAuthority;
-  if (existing !== null) {
-    await v.finish();
-    const controllerMatches = getAddress(existing.controller) === controller;
-    const authHashMatches = expectedAuthHash === undefined || existing.authorizationHash === expectedAuthHash;
-    if (!controllerMatches || !authHashMatches) {
-      const conflictReason = `existing namespace controller=${existing.controller} authHash=${existing.authorizationHash} conflicts with expected controller=${controller} authHash=${expectedAuthHash ?? "unknown"}`;
+  if (safeAuthority !== null || latestAuthority !== null) {
+    // Wait on safe/latest disagreement or while safe has not yet finalized the opening.
+    if (
+      safeAuthority === null ||
+      latestAuthority === null ||
+      getAddress(safeAuthority.controller) !== getAddress(latestAuthority.controller) ||
+      safeAuthority.authorizationHash !== latestAuthority.authorizationHash
+    ) {
+      await v.finish();
+      const observed = latestAuthority ?? safeAuthority!;
+      const controllerMatches = getAddress(observed.controller) === controller;
+      const authHashMatches = expectedAuthHash !== undefined && observed.authorizationHash === expectedAuthHash;
+      if (!controllerMatches || (expectedAuthHash !== undefined && !authHashMatches)) {
+        const conflictReason = `existing namespace controller=${observed.controller} authHash=${observed.authorizationHash} conflicts with expected controller=${controller} authHash=${expectedAuthHash ?? "unknown"}`;
+        const conflictJournal: TldOpeningJournalV5 = {
+          schema: "pirate.v5-tld-opening-journal/1",
+          tld,
+          namespaceId,
+          chainId: v.source.chainId,
+          registry,
+          controller,
+          authorizationHash: expectedAuthHash ?? observed.authorizationHash,
+          ...(expectedHolder ? { expectedHolderAddress: expectedHolder } : {}),
+          ...(journal?.txHash ? { txHash: journal.txHash } : {}),
+          status: "conflict",
+          conflictReason,
+        };
+        if (!dryRun) saveJournal(conflictJournal);
+        return {
+          schema: "pirate.v5-tld-open-recovery/1",
+          status: "conflict",
+          tld,
+          namespaceId,
+          ...(journal?.txHash ? { txHash: journal.txHash } : {}),
+          journal: conflictJournal,
+          reasons: [conflictReason],
+        };
+      }
+      const waitingJournal: TldOpeningJournalV5 = {
+        schema: "pirate.v5-tld-opening-journal/1",
+        tld,
+        namespaceId,
+        chainId: v.source.chainId,
+        registry,
+        controller,
+        authorizationHash: observed.authorizationHash,
+        ...(expectedHolder ? { expectedHolderAddress: expectedHolder } : {}),
+        ...(journal?.txHash ? { txHash: journal.txHash } : {}),
+        ...(journal?.submittedAtIso ? { submittedAtIso: journal.submittedAtIso } : {}),
+        status: "confirmed_on_chain",
+      };
+      if (!dryRun) saveJournal(waitingJournal);
+      return {
+        schema: "pirate.v5-tld-open-recovery/1",
+        status: "waiting_finality",
+        tld,
+        namespaceId,
+        ...(waitingJournal.txHash ? { txHash: waitingJournal.txHash } : {}),
+        journal: waitingJournal,
+        reasons: ["waiting_safe_finality_or_safe_latest_agreement"],
+      };
+    }
+
+    // Both safe and latest agree on (controller, authorizationHash). Require matching controller AND binding!
+    const controllerMatches = getAddress(safeAuthority.controller) === controller;
+    const authHashKnownAndMatches =
+      expectedAuthHash !== undefined && safeAuthority.authorizationHash === expectedAuthHash;
+    if (!controllerMatches || !authHashKnownAndMatches) {
+      await v.finish();
+      const conflictReason =
+        expectedAuthHash === undefined
+          ? `existing safe namespace .${tld} has authHash=${safeAuthority.authorizationHash} but no expected authorizationHash was recorded in journal or options`
+          : `existing safe namespace controller=${safeAuthority.controller} authHash=${safeAuthority.authorizationHash} conflicts with expected controller=${controller} authHash=${expectedAuthHash}`;
       const conflictJournal: TldOpeningJournalV5 = {
         schema: "pirate.v5-tld-opening-journal/1",
         tld,
@@ -1091,7 +1258,7 @@ export async function openTldWithRecoveryV5(
         chainId: v.source.chainId,
         registry,
         controller,
-        authorizationHash: expectedAuthHash ?? existing.authorizationHash,
+        authorizationHash: expectedAuthHash ?? safeAuthority.authorizationHash,
         ...(expectedHolder ? { expectedHolderAddress: expectedHolder } : {}),
         ...(journal?.txHash ? { txHash: journal.txHash } : {}),
         status: "conflict",
@@ -1109,29 +1276,35 @@ export async function openTldWithRecoveryV5(
       };
     }
 
-    if (safeAuthority === null) {
-      const waitingJournal: TldOpeningJournalV5 = {
+    // Compare safe on-chain settings against requested opening config; show any differences without mutating chain!
+    const settingsDifferences = await compareSafeOnChainOpenSettings(v, namespaceId, options.openConfig, safeAuthority);
+    await v.finish();
+    if (settingsDifferences.length > 0) {
+      const conflictReason = `on-chain safe settings differ from requested opening: ${settingsDifferences.join("; ")}`;
+      const conflictJournal: TldOpeningJournalV5 = {
         schema: "pirate.v5-tld-opening-journal/1",
         tld,
         namespaceId,
         chainId: v.source.chainId,
         registry,
         controller,
-        authorizationHash: existing.authorizationHash,
+        authorizationHash: safeAuthority.authorizationHash,
         ...(expectedHolder ? { expectedHolderAddress: expectedHolder } : {}),
         ...(journal?.txHash ? { txHash: journal.txHash } : {}),
-        ...(journal?.submittedAtIso ? { submittedAtIso: journal.submittedAtIso } : {}),
-        status: "confirmed_on_chain",
+        confirmedBlockNumber: v.reader.block.number.toString(),
+        status: "conflict",
+        conflictReason,
       };
-      if (!dryRun) saveJournal(waitingJournal);
+      if (!dryRun) saveJournal(conflictJournal);
       return {
         schema: "pirate.v5-tld-open-recovery/1",
-        status: "waiting_finality",
+        status: "conflict",
         tld,
         namespaceId,
-        ...(waitingJournal.txHash ? { txHash: waitingJournal.txHash } : {}),
-        journal: waitingJournal,
-        reasons: [],
+        ...(journal?.txHash ? { txHash: journal.txHash } : {}),
+        journal: conflictJournal,
+        settingsDifferences,
+        reasons: [conflictReason],
       };
     }
 
@@ -1143,6 +1316,7 @@ export async function openTldWithRecoveryV5(
         namespaceId,
         ...(journal.txHash ? { txHash: journal.txHash } : {}),
         journal,
+        settingsDifferences: [],
         reasons: [],
       };
     }
@@ -1154,7 +1328,7 @@ export async function openTldWithRecoveryV5(
       chainId: v.source.chainId,
       registry,
       controller,
-      authorizationHash: existing.authorizationHash,
+      authorizationHash: safeAuthority.authorizationHash,
       ...(expectedHolder ? { expectedHolderAddress: expectedHolder } : {}),
       ...(journal?.txHash ? { txHash: journal.txHash } : {}),
       ...(journal?.submittedAtIso ? { submittedAtIso: journal.submittedAtIso } : {}),
@@ -1168,7 +1342,7 @@ export async function openTldWithRecoveryV5(
           tld,
           namespaceId,
           controller,
-          authorizationHash: existing.authorizationHash,
+          authorizationHash: safeAuthority.authorizationHash,
           holderAddress: expectedHolder,
           txHash: confirmedJournal.txHash,
         });
@@ -1186,6 +1360,7 @@ export async function openTldWithRecoveryV5(
         namespaceId,
         ...(doneJournal.txHash ? { txHash: doneJournal.txHash } : {}),
         journal: doneJournal,
+        settingsDifferences: [],
         reasons: [],
       };
     }
@@ -1196,6 +1371,7 @@ export async function openTldWithRecoveryV5(
       namespaceId,
       ...(confirmedJournal.txHash ? { txHash: confirmedJournal.txHash } : {}),
       journal: confirmedJournal,
+      settingsDifferences: [],
       reasons: [],
     };
   }
@@ -1268,7 +1444,7 @@ export async function openTldWithRecoveryV5(
     attestation: quorum.attestation,
     checkerSignatures: quorum.signatures,
   });
-  if (plan.status !== "ready" || plan.actions.length === 0) {
+  if (plan.status !== "ready" || plan.actions.length !== 1) {
     return {
       schema: "pirate.v5-tld-open-recovery/1",
       status:
@@ -1315,7 +1491,7 @@ export async function openTldWithRecoveryV5(
   // Persist opening intent BEFORE broadcasting.
   saveJournal(intentJournal);
 
-  // Broadcast primary openNamespace tx and persist txHash IMMEDIATELY before waiting for confirmation.
+  // Broadcast the single openNamespace transaction and persist txHash IMMEDIATELY before waiting.
   const openAction = plan.actions[0]!;
   const txHash = await options.submitTransaction(openAction);
   const submittedJournal: TldOpeningJournalV5 = {
@@ -1329,42 +1505,103 @@ export async function openTldWithRecoveryV5(
   if (options.waitForConfirmation) {
     await options.waitForConfirmation(txHash);
   }
-  for (let i = 1; i < plan.actions.length; i++) {
-    const followHash = await options.submitTransaction(plan.actions[i]!);
-    if (options.waitForConfirmation) await options.waitForConfirmation(followHash);
-  }
 
-  // Re-check safe confirmation before running completeLocalSetup.
+  // Re-check safe+latest agreement with our exact controller, binding hash, and settings before running completeLocalSetup.
   const vAfter = await verifySharedSourceV4(await getSourceOptions());
-  let safeAfter: AuthorityStateV4 | null = null;
-  try {
-    const rawSafe = (await vAfter.reader.read(vAfter.source.registry, vAfter.abi, "authority", [namespaceId])) as AuthorityStateV4;
-    if (rawSafe.tld && rawSafe.tld.length > 0) safeAfter = rawSafe;
-  } catch (err) {
-    if (!isNamespaceUnknownRevert(err)) throw err;
-  }
-  await vAfter.finish();
-
-  const confirmedJournal: TldOpeningJournalV5 = {
-    ...submittedJournal,
-    status: "confirmed_on_chain",
-    ...(safeAfter ? { confirmedBlockNumber: vAfter.reader.block.number.toString() } : {}),
+  const readAfter = async (latest: boolean): Promise<AuthorityStateV4 | null> => {
+    try {
+      const raw = latest
+        ? ((await vAfter.reader.client.readContract({
+            address: vAfter.source.registry,
+            abi: vAfter.abi,
+            functionName: "authority",
+            args: [namespaceId],
+            blockTag: "latest",
+          } as never)) as AuthorityStateV4)
+        : ((await vAfter.reader.read(vAfter.source.registry, vAfter.abi, "authority", [namespaceId])) as AuthorityStateV4);
+      return raw.tld && raw.tld.length > 0 ? raw : null;
+    } catch (err) {
+      if (isNamespaceUnknownRevert(err)) return null;
+      throw err;
+    }
   };
-  saveJournal(confirmedJournal);
+  const [safeAfter, latestAfter] = await Promise.all([readAfter(false), readAfter(true)]);
 
-  if (!safeAfter) {
+  if (
+    !safeAfter ||
+    !latestAfter ||
+    getAddress(safeAfter.controller) !== getAddress(latestAfter.controller) ||
+    safeAfter.authorizationHash !== latestAfter.authorizationHash
+  ) {
+    await vAfter.finish();
     return {
       schema: "pirate.v5-tld-open-recovery/1",
       status: "waiting_finality",
       tld,
       namespaceId,
       txHash,
-      journal: confirmedJournal,
+      journal: submittedJournal,
       plan,
       quorum,
-      reasons: [],
+      reasons: ["waiting_safe_finality_or_safe_latest_agreement"],
     };
   }
+  if (
+    getAddress(safeAfter.controller) !== controller ||
+    safeAfter.authorizationHash !== quorum.attestation.authorizationHash
+  ) {
+    await vAfter.finish();
+    const conflictReason = `post-submit safe authority mismatch: controller=${safeAfter.controller} authHash=${safeAfter.authorizationHash}`;
+    const conflictJournal: TldOpeningJournalV5 = {
+      ...submittedJournal,
+      status: "conflict",
+      conflictReason,
+    };
+    saveJournal(conflictJournal);
+    return {
+      schema: "pirate.v5-tld-open-recovery/1",
+      status: "conflict",
+      tld,
+      namespaceId,
+      txHash,
+      journal: conflictJournal,
+      plan,
+      quorum,
+      reasons: [conflictReason],
+    };
+  }
+
+  const settingsDifferences = await compareSafeOnChainOpenSettings(vAfter, namespaceId, options.openConfig, safeAfter);
+  await vAfter.finish();
+  if (settingsDifferences.length > 0) {
+    const conflictReason = `post-submit safe settings mismatch: ${settingsDifferences.join("; ")}`;
+    const conflictJournal: TldOpeningJournalV5 = {
+      ...submittedJournal,
+      confirmedBlockNumber: vAfter.reader.block.number.toString(),
+      status: "conflict",
+      conflictReason,
+    };
+    saveJournal(conflictJournal);
+    return {
+      schema: "pirate.v5-tld-open-recovery/1",
+      status: "conflict",
+      tld,
+      namespaceId,
+      txHash,
+      journal: conflictJournal,
+      plan,
+      quorum,
+      settingsDifferences,
+      reasons: [conflictReason],
+    };
+  }
+
+  const confirmedJournal: TldOpeningJournalV5 = {
+    ...submittedJournal,
+    status: "confirmed_on_chain",
+    confirmedBlockNumber: vAfter.reader.block.number.toString(),
+  };
+  saveJournal(confirmedJournal);
 
   if (options.completeLocalSetup) {
     await options.completeLocalSetup({
@@ -1391,6 +1628,7 @@ export async function openTldWithRecoveryV5(
     journal: doneJournal,
     plan,
     quorum,
+    settingsDifferences: [],
     reasons: [],
   };
 }
@@ -1694,7 +1932,7 @@ export async function planTldPauseV5(
       namespaceId,
       ownerWarning: {
         code: "binding_record_missing_waiting_144_confirmations",
-        message: `Handshake names-v5 TXT record is missing or unreadable on .${tld}; restore it before 144 confirmations to avoid automatic pause.`,
+        message: `Handshake names-v5 TXT record is missing, unreadable, or changed on .${tld}; restore the active binding before 144 confirmations so checkers do not authorize a pause (on mainnet a pause transaction is prepared for operator broadcast, never sent automatically).`,
         ...(confirmations !== undefined ? { confirmations } : {}),
         requiredConfirmations: 144,
       },
@@ -1703,11 +1941,9 @@ export async function planTldPauseV5(
     };
   }
 
-  const allIntact =
-    quorum.refusals.length > 0 &&
-    quorum.refusals.every((r) => r.code === "binding_intact") &&
-    quorum.matchingCounts.length === 0;
-  if (allIntact) {
+  const hasLossWait = quorum.refusals.some((r) => r.code === "waiting_pause_confirmations");
+  const intactCount = quorum.refusals.filter((r) => r.code === "binding_intact").length;
+  if (!hasLossWait && intactCount >= quorum.threshold && quorum.matchingCounts.length === 0) {
     return {
       schema: "pirate.v5-tld-pause-plan/1",
       status: "binding_intact",
@@ -2344,6 +2580,16 @@ export async function executePlannedRegistryActions(
 
 // --- Prepare First DNS Zone for a Brand-New TLD (Before Handshake Anchor & V4 Admission) ---
 
+export interface PrepareNewTldZoneBindingInput {
+  chainId: number;
+  registry: Address;
+  controller: Address;
+  holder: string;
+  /** Optional 16-byte hex nonce (auto-generated when omitted). */
+  nonce?: string;
+  expectedNetwork?: "main" | "regtest";
+}
+
 export interface PrepareNewTldZoneInput {
   /** Defaults to true (zero PowerDNS writes). Only explicit `dryRun: false` creates/signs the zone. */
   dryRun?: boolean;
@@ -2356,6 +2602,9 @@ export interface PrepareNewTldZoneInput {
   reservedLabels?: readonly string[];
   defaultProfileHost?: StaticZonePolicy["defaultProfileHost"];
   nsec3Param?: string;
+  /** Optional V5 Handshake binding inputs: prints the complete `names-v5=` TXT record alongside
+   * NS/GLUE/DS and refuses if the combined Handshake resource exceeds 512 wire bytes. */
+  binding?: PrepareNewTldZoneBindingInput;
 }
 
 export interface PrepareNewTldZoneResult {
@@ -2367,9 +2616,13 @@ export interface PrepareNewTldZoneResult {
   readonly zonePolicy: StaticZonePolicy;
   readonly plannedRrsets: ZoneRrset[];
   readonly dsRecords: DsRecord[];
-  /** Complete Handshake resource records (NS, GLUE4/GLUE6, and SHA-256 DS).
+  /** Complete Handshake resource records (NS, GLUE4/GLUE6, SHA-256 DS, and optional `names-v5=` TXT).
    * Always `null` during dry-run because the DNSSEC DS record does not exist until `--execute`. */
   readonly hnsRecords: HnsUpdateRecord[] | null;
+  readonly bindingRecord?: string;
+  readonly bindingNonce?: Hex;
+  readonly authorizationHash?: Hex;
+  readonly estimatedHnsResourceBytes?: number;
   readonly note?: string;
 }
 
@@ -2446,7 +2699,50 @@ export async function prepareNewTldZone(input: PrepareNewTldZoneInput): Promise<
     ),
   ];
 
+  let bindingRecord: string | undefined;
+  let bindingNonce: Hex | undefined;
+  let authorizationHash: Hex | undefined;
+  if (input.binding) {
+    const rawNonce = input.binding.nonce ?? randomBytes(16).toString("hex");
+    bindingNonce = normalizeHnsNonce16(rawNonce);
+    bindingRecord = formatHnsBindingRecordV5({
+      chainId: input.binding.chainId,
+      registry: input.binding.registry,
+      controller: input.binding.controller,
+      holder: input.binding.holder,
+      nonce: bindingNonce,
+      expectedNetwork: input.binding.expectedNetwork,
+    });
+    const network: "main" | "regtest" =
+      input.binding.expectedNetwork ?? (input.binding.holder.trim().toLowerCase().startsWith("rs1") ? "regtest" : "main");
+    authorizationHash = computeHnsAuthorizationHashV5({
+      network,
+      tld,
+      holder: input.binding.holder,
+      nonce: bindingNonce,
+      controller: input.binding.controller,
+    });
+    baseHnsRecords.push({ type: "TXT", txt: [bindingRecord] });
+  }
+
+  // Check combined Handshake resource wire size BEFORE mutating PowerDNS (using a 32-byte SHA-256 DS
+  // placeholder on dry-run so oversized delegation+binding sets fail fast even on dry-run).
+  const checkHnsResourceSize = (records: readonly HnsUpdateRecord[]): number => {
+    const wireBytes = estimateHnsResourceWireBytes(records as readonly HnsResourceRecordForSize[]);
+    if (wireBytes > HNS_MAX_RESOURCE_BYTES) {
+      throw new Error(
+        `hns_resource_too_large: combined Handshake resource for .${tld} is ${wireBytes} bytes, exceeding Handshake's ${HNS_MAX_RESOURCE_BYTES}-byte limit`,
+      );
+    }
+    return wireBytes;
+  };
+
   if (dryRun) {
+    const dryRunEstimateRecords: HnsUpdateRecord[] = [
+      ...baseHnsRecords,
+      { type: "DS", keyTag: 65535, algorithm: 13, digestType: 2, digest: "0".repeat(64) },
+    ];
+    const estimatedHnsResourceBytes = checkHnsResourceSize(dryRunEstimateRecords);
     return {
       schema: "pirate.v4-tld-prepare-zone/1",
       dryRun: true,
@@ -2457,9 +2753,17 @@ export async function prepareNewTldZone(input: PrepareNewTldZoneInput): Promise<
       plannedRrsets: compiled.rrsets,
       dsRecords: [],
       hnsRecords: null,
+      ...(bindingRecord ? { bindingRecord, bindingNonce, authorizationHash } : {}),
+      estimatedHnsResourceBytes,
       note: "Dry run only: the DNSSEC zone has not been created yet, so the DS record is missing. Re-run with --execute to create/sign the zone and print the complete Handshake records including DS.",
     };
   }
+
+  // Pre-check estimated size before creating the zone so oversized resources refuse cleanly.
+  checkHnsResourceSize([
+    ...baseHnsRecords,
+    { type: "DS", keyTag: 65535, algorithm: 13, digestType: 2, digest: "0".repeat(64) },
+  ]);
 
   const receipt = await publishSignedZone(input.pdns, zonePolicy, [], { deletionPolicy: "managed-only" });
   const sha256Ds = receipt.dsRecords.filter((d) => d.digestType === 2);
@@ -2477,6 +2781,7 @@ export async function prepareNewTldZone(input: PrepareNewTldZoneInput): Promise<
       digest: ds.digest,
     })),
   ];
+  const estimatedHnsResourceBytes = checkHnsResourceSize(hnsRecords);
 
   return {
     schema: "pirate.v4-tld-prepare-zone/1",
@@ -2488,5 +2793,7 @@ export async function prepareNewTldZone(input: PrepareNewTldZoneInput): Promise<
     plannedRrsets: compiled.rrsets,
     dsRecords: receipt.dsRecords,
     hnsRecords,
+    ...(bindingRecord ? { bindingRecord, bindingNonce, authorizationHash } : {}),
+    estimatedHnsResourceBytes,
   };
 }
