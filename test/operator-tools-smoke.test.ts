@@ -81,6 +81,7 @@ const lazyModules: Record<string, Record<string, string[]>> = {
   // The provider brings in the Alchemy, package and runner token files. They are named so that each is checked.
   "harness/enrollment-origin-cli.ts": {
     "harness/enrollment-origin-provider.ts": ["originProvider"],
+    "harness/enrollment-site.ts": ["runSite"],
     "harness/enrollment-origin-alchemy.ts": ["changeRegistrar", "managedCustody"],
     "harness/enrollment-origin-package.ts": ["verifyStockPackage"],
     "harness/cloudflare-runner-token.ts": ["runnerCloudflareToken"],
