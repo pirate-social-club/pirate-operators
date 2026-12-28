@@ -205,6 +205,7 @@ function memberCase(separate: boolean, first: "early" | "entry") {
     const requests: string[] = [], assets: string[] = [], ranges: string[] = [];
     const context = page.context();
     let held = latch(), waiting = latch(), configRead = latch();
+    let tabReported: Promise<void> | undefined;
     const releaseSong = latch();
     const staticReads: string[] = [], imageReads: string[] = [];
     const failVideoAvatar = service === site && first === "entry";
@@ -240,11 +241,13 @@ function memberCase(separate: boolean, first: "early" | "entry") {
     });
     fixture.handle(async (url, request) => {
       const { origin, pathname: path } = url;
-      if (origin === site && (path === "/" || path === onAir.postUrl))
+      if (origin === site && (path === "/" || path === onAir.postUrl)) {
+        await tabReported;
         return {
           contentType: "text/html",
           body: service === site ? html : staticPage(html, service, communityId),
         };
+      }
       if (path.startsWith("/app/assets/")) {
         expect(origin).toBe(site);
         assets.push(path);
@@ -354,9 +357,13 @@ function memberCase(separate: boolean, first: "early" | "entry") {
       held = latch();
       waiting = latch();
       configRead = latch();
-      const tab = link ? await Promise.all([
+      // A document that arrives while Playwright still attaches to a tab the
+      // browser opened can load without a "page" event. Send it after the event.
+      const reported = latch();
+      if (link) tabReported = reported.promise;
+      const tab = await (link ? Promise.all([
         context.waitForEvent("page"), link.click({ button: "middle", delay: 50 }),
-      ]).then(([opened]) => opened) : await context.newPage();
+      ]).then(([opened]) => opened) : context.newPage()).finally(reported.resolve);
       try {
         if (!link) await tab.goto(site + path, { waitUntil: "commit" });
         await waiting.promise;
