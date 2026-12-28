@@ -1,3 +1,5 @@
+import type { DurableObjectStorage, Fetcher } from "@cloudflare/workers-types";
+
 /** From the start of a new version until the journal of its upgrade is gone, the
  * site is closed and the upgrade can still go back to a database from before it.
  * Until then nothing in this version begins work by itself: what it posted, paid

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { discussionPolicy } from "../../services/linux-discussion-policy.ts";
+import { nativeDigest } from "../../packages/community/native-business-binding.ts";
 import { basename, dirname, join } from "node:path";
 import { communityDanceRendererSocket, communityPinSocket, communitySpeechSocket, communityTelegramSocket } from "./community-release-path.ts";
 import { SPEECH_RAISES, speechRaiseKeys, validateMaintenanceGraph } from "./web2-maintenance-transition.ts";
@@ -64,13 +66,70 @@ function privateLiveBindings(g: NativeGraph, option: PrivateLiveRead, bootId: st
   ];
 }
 
+type PolicyGraph = Pick<NativeGraph, "applicationBindings" | "allowedOrigins" | "fixtureTransport" | "secretBindings">;
+function setting(g: PolicyGraph, name: string) {
+  const rows = g.applicationBindings.filter(b => b.name === name);
+  assert(!g.secretBindings.some(b => b.name === name) && rows.length <= 1 &&
+    (!rows.length || (typeof rows[0]!.text === "string" && Object.keys(rows[0]!).length === 2)), "discussion_binding_invalid");
+  return rows[0]?.text;
+}
+
+const discussionOrigins = ["https://bridge.very.org", "https://verify.very.org"] as const;
+
+export function discussionRequest(g: PolicyGraph, { dormant = false }: { dormant?: boolean } = {}) {
+  const text = setting(g, "SONG_ENGAGEMENT_PROFILE_JSON");
+  if (text === undefined || JSON.parse(text)?.requested !== true) return;
+  // Never let an environment file shadow either effective policy.
+  setting(g, "REWARDS_PROFILE_JSON");
+  if (!dormant) {
+    assert(!g.fixtureTransport && discussionOrigins.every(origin =>
+      g.allowedOrigins.includes(origin)), "discussion_official_transport_required");
+  }
+  return text;
+}
+
+export function requireDiscussionContinuity(
+  prior: PolicyGraph,
+  next: PolicyGraph,
+  options?: { dormant?: boolean },
+) {
+  const request = discussionRequest(prior, options);
+  assert(request === discussionRequest(next, options), "discussion_request_changed");
+  if (request !== undefined && options?.dormant) {
+    assert(discussionOrigins.every(origin =>
+      prior.allowedOrigins.includes(origin) === next.allowedOrigins.includes(origin)),
+      "discussion_request_changed");
+  }
+  return request;
+}
+
+export interface DiscussionLaunch {
+  generation: number; communityId: string; originalDigest: string; launchDigest: string; upgradeDigest: string | null;
+}
+
+export function discussionBinding(g: NativeGraph, bootId: string, launch: DiscussionLaunch) {
+  const profile = discussionRequest(g), rewards = setting(g, "REWARDS_PROFILE_JSON");
+  assert(profile && discussionPolicy(profile, rewards).communityId === launch.communityId, "discussion_policy_changed");
+  const { generation, originalDigest, launchDigest, upgradeDigest } = launch;
+  assert(Number.isSafeInteger(generation) && generation > 0 &&
+    (generation === 1 ? upgradeDigest === null : typeof upgradeDigest === "string" && /^[a-f0-9]{64}$/.test(upgradeDigest)) &&
+    [originalDigest, launchDigest, bootId].every(v => typeof v === "string" && /^[a-f0-9]{64}$/.test(v)),
+    "discussion_launch_invalid");
+  return q({ schema: "pirate.linux-discussion-serve/1", bootId, installationId: g.installationId,
+    generation, originalDigest, launchDigest, upgradeDigest, policyDigest: nativeDigest([profile, rewards ?? null]) });
+}
+
 /** Actual native services, not the diagnostic ledger. Unknown selected actors
  * or final Directory binding refuse; the caller supplies exact accepted bytes. */
-export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"cold-reconcile"="serve",bootId?:string,nativeOriginalFile?:string,runtimeSocket=g.socket,communityPins=false,communitySpeech=false,communityTelegram=false,communityDanceRenderer=false,nativeUpgradeFile?:string,upgradeJournalRoot?:string,privateLive?:PrivateLiveRead) {
+export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"cold-reconcile"="serve",bootId?:string,nativeOriginalFile?:string,runtimeSocket=g.socket,communityPins=false,communitySpeech=false,communityTelegram=false,communityDanceRenderer=false,nativeUpgradeFile?:string,upgradeJournalRoot?:string,privateLive?:PrivateLiveRead,discussion?:DiscussionLaunch) {
   validateMaintenanceGraph(g);
   const reserved = ["LIVE_PRIVATE_WRITER", "COMMUNITY_LIVE_WRITER_SERVICE", "COMMUNITY_LIVE_AUTHOR_SERVICE", "NATIVE_LIVE_WRITER_JSON"];
   const privateService = (name?: string) => name === "community-live-writer" || name === "community-live-author";
   const declared = [...g.applicationBindings, ...g.actors.flatMap(a => a.bindings)];
+  const authority = ["NATIVE_DISCUSSION_JSON", "DISCUSSION_LAUNCH", "UPGRADE_HOLD", "SONG_ENGAGEMENT", "SONG_ENGAGEMENT_VERY"];
+  assert(![...declared, ...g.secretBindings].some(b => authority.includes(b.name)) &&
+    !declared.some(b => b.service === "discussion-launch" || b.durable?.service === "discussion-launch") &&
+    !g.actors.some(a => a.service === "discussion-launch"), "reserved_discussion_binding");
   assert(![...declared, ...g.secretBindings].some(b => reserved.includes(b.name)) &&
     !declared.some(b => privateService(b.service) || privateService(b.durable?.service)) &&
     !g.actors.some(a => privateService(a.service)), "reserved_private_live_binding");
@@ -158,6 +217,14 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
       ...(actor.namespaces.length?hold:[])].join(","),
       actor.namespaces.map(x=>ns(actor.service,x.className,x.key)).join(","),actor.namespaces.length?store:undefined,actorOutbound));
   }
+  if (discussion !== undefined) {
+    const boot = dirname(runtimeSocket), socket = join(boot, "song.sock");
+    assert(mode === "serve" && nativeOriginalFile && upgradeJournalRoot && upgradeJournalRoot === g.stateRoots.configuration &&
+      Boolean(nativeUpgradeFile) === (discussion.generation > 1) && /^boot-[a-zA-Z0-9]{6}$/.test(basename(boot)) &&
+      runtimeSocket === join(dirname(g.socket), basename(boot), "serve.sock") && Buffer.byteLength(socket) <= 107,
+      "discussion_serve_required");
+    services.push('(name="discussion-launch",external=(address='+q("unix:"+socket)+',http=()))');
+  }
   if (telegramEnabled) {
     assert(g.stateRoots.telegram!.startsWith("/"), "native_durable_root_required");
     services.push(disk("telegram-storage", g.stateRoots.telegram!));
@@ -198,6 +265,8 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     +(nativeOriginalFile?'(name="NATIVE_APPLICATION_ORIGINAL_JSON",text=embed '+q(nativeOriginalFile)+'),'
       +(nativeUpgradeFile?'(name="NATIVE_APPLICATION_UPGRADE_JSON",text=embed '+q(nativeUpgradeFile)+'),':'')
       +'(name="NATIVE_READBACK_KEY",text=embed '+q(g.readbackKeyFile)+'),':'')
+    +(discussion ? binding({ name: "NATIVE_DISCUSSION_JSON", text: discussionBinding(g, bootId!, discussion) }) +
+      ',(name="DISCUSSION_LAUNCH",service="discussion-launch"),' : '')
     +[...hold,...(privateLive ? privateLiveBindings(g, privateLive, bootId!, bootLocal) : g.applicationBindings.filter(b =>
       !g.privatePlayback || b.name !== "LIVE_SWARM_NODE_URL").map(binding)),...g.secretBindings.map(x=>'(name='+q(x.name)+',text=embed '+q(x.path)+')')].join(","),
     telegramEnabled?ns("application","TelegramSignupFreeState","telegram-signup-free-v1-"+scope):"",

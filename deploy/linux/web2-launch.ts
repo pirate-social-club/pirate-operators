@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /** Installed Web2 process owner. No default profile, HNS adapter or shell. */
 import assert from "node:assert/strict";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { spawn } from "node:child_process";
 import { constants, existsSync, readFileSync } from "node:fs";
-import { lstat, open, readFile, realpath, rename } from "node:fs/promises";
+import { chmod, lstat, open, readdir, readFile, realpath, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { initializeWeb2Socket } from "./web2-initialize.ts";
@@ -11,6 +12,7 @@ import { randomBytes } from "node:crypto";
 import { createPublicClient, http } from "viem";
 import {
   canonicalDigest,
+  readPrivateBytes,
   readPrivateJSON,
   readPrivateText,
   verifyRecord,
@@ -32,6 +34,7 @@ import {
 } from "./installed-release.ts";
 import { createBootDirectory } from "./local-installation.ts";
 import {
+  dropUnfinishedName,
   hash,
   privateDirectory,
   processIdentity,
@@ -50,7 +53,20 @@ import {
   verifyCommunityDanceRendererSocket,
 } from "./community-dance-renderer-socket.ts";
 import { waitForCommunityTelegramSocket } from "./community-telegram-socket.ts";
-import { renderFullNativeConfig } from "./full-native-config.ts";
+import {
+  classifyUpgradeJournal,
+  discussionRecovery,
+  discussionReturnFiles,
+  discussionUpgradeStaging,
+  mergeRenewalExpectation,
+  renewalCutoverPinFromBytes,
+  verifyBootActivationDigest,
+  verifyPublishingActivationApplied,
+  verifyPublishingRestartIntent,
+  verifyRenewalPromotion,
+  type RenewalExpectation,
+} from "../../services/linux-discussion-policy.ts";
+import { discussionBinding, discussionRequest, renderFullNativeConfig, type DiscussionLaunch } from "./full-native-config.ts";
 import {
   verifyWeb2TelegramSecretCustody,
   web2TelegramIsWizardManaged,
@@ -65,7 +81,7 @@ import { verifyWeb2PirateNamesSecretCustody } from "./web2-pirate-names-release.
 import { assertStartAllowed } from "./maintenance-guard.ts";
 import { READ_RETRY_DELAYS_MS, RETRYABLE_READ_METHODS, readBatchingFetch } from "../../packages/community/chain.ts";
 import { normalizeBatchRpcResponse } from "../../packages/community/chain-batch-limits.ts";
-import { CommunityError } from "../../packages/community/common.ts";
+import { CommunityError, object } from "../../packages/community/common.ts";
 import { readBounded } from "../../packages/community/ipfs.ts";
 import {
   approvalAcceptedAt,
@@ -92,6 +108,265 @@ import {
   type CommunityDeploymentProfile,
 } from "../../services/community-deployment-profile.ts";
 import { setTimeout as delay } from "node:timers/promises";
+
+const verifiedPostOpenUnlink = Symbol("verified_post_open_unlink");
+
+async function readOptionalTransientPlan(path: string, maxBytes = 2 ** 20): Promise<string | null> {
+  assert(Number.isSafeInteger(maxBytes) && maxBytes > 0 && maxBytes <= 16 * 1024 ** 2, "private_record_bound_invalid");
+  const uid = process.getuid!();
+  const uidBig = BigInt(uid);
+  const maxBig = BigInt(maxBytes);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let before: Awaited<ReturnType<typeof dropUnfinishedName>>;
+    let handle: Awaited<ReturnType<typeof open>>;
+    try {
+      const entry = await lstat(path);
+      assert(!entry.isSymbolicLink(), "backend_file_not_canonical");
+      let resolved: string;
+      try { resolved = await realpath(path); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          const again = await lstat(path).catch((err) => {
+            if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+            throw err;
+          });
+          if (again === null) return null;
+          assert(false, "backend_file_not_canonical");
+        }
+        throw error;
+      }
+      assert.equal(resolved, path, "backend_file_not_canonical");
+      before = await dropUnfinishedName(path);
+      assert(before.isFile() && before.nlink === 1 && before.uid === uid && !(before.mode & 0o077),
+        "backend_private_file_required");
+      assert(Number.isSafeInteger(before.dev) && Number.isSafeInteger(before.ino), "backend_file_changed");
+      handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+    try {
+      const a = await handle.stat({ bigint: true });
+      const sameBefore = a.dev === BigInt(before.dev) && a.ino === BigInt(before.ino) &&
+        a.isFile() && a.size <= maxBig && a.uid === uidBig && (a.mode & 0o077n) === 0n;
+      if (sameBefore && a.nlink === 0n) {
+        if (attempt === 0) throw verifiedPostOpenUnlink;
+        assert(false, "backend_file_changed");
+      }
+      assert(sameBefore && a.nlink === 1n, "backend_file_changed");
+      const bytes = await handle.readFile();
+      const b = await handle.stat({ bigint: true });
+      const sameRead = a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
+        a.mtimeNs === b.mtimeNs && b.isFile() && b.size <= maxBig &&
+        b.size === BigInt(bytes.byteLength) && b.uid === uidBig && (b.mode & 0o077n) === 0n;
+      if (sameRead && b.nlink === 0n) {
+        if (attempt === 0) throw verifiedPostOpenUnlink;
+        assert(false, "record_changed");
+      }
+      assert(sameRead && a.ctimeNs === b.ctimeNs && b.nlink === 1n, "record_changed");
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch (error) {
+      if (error === verifiedPostOpenUnlink) continue;
+      throw error;
+    } finally {
+      await handle.close();
+    }
+  }
+  assert(false, "backend_file_changed");
+}
+
+async function readOptionalStrictPlan(path: string, maxBytes = 2 ** 20): Promise<string | null> {
+  try {
+    const entry = await lstat(path);
+    assert(!entry.isSymbolicLink(), "backend_file_not_canonical");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  try {
+    return await readPrivateText(path, maxBytes);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      const again = await lstat(path).catch((err) => {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw err;
+      });
+      if (again === null) return null;
+      assert(false, "backend_file_not_canonical");
+    }
+    throw error;
+  }
+}
+
+export interface DiscussionLaunchHandlerOptions {
+  digest: string;
+  planDirectory: string;
+  generation: number;
+  originalPlan: Web2InstallPlan;
+  originalPlanDigest: string;
+  originalDigest: string;
+  durableScope: string;
+  trust: TrustAnchor;
+  upgradeDigest?: string;
+  upgradeReleaseSha256?: string;
+  bootActivationBytes?: string;
+  ready: () => boolean;
+  stopped: () => boolean;
+  admission: () => Promise<{ generation: number; expiresAt: number }>;
+}
+
+export function createDiscussionLaunchHandler(options: DiscussionLaunchHandlerOptions) {
+  const {
+    digest, planDirectory, generation, originalPlan, originalPlanDigest, originalDigest,
+    durableScope, trust, upgradeDigest, upgradeReleaseSha256, bootActivationBytes,
+    ready, stopped, admission,
+  } = options;
+  const readTransient = (name: string, limit = 2 ** 20) =>
+    readOptionalTransientPlan(join(planDirectory, name), limit);
+  let pendingRenewal: RenewalExpectation | undefined;
+  let discussionOpened = false;
+  let queue: Promise<void> = Promise.resolve();
+  const serialize = <T>(work: () => Promise<T>): Promise<T> => {
+    const next = queue.then(work, work);
+    queue = next.then(() => undefined, () => undefined);
+    return next;
+  };
+  return async (req: IncomingMessage, res: ServerResponse) => {
+    res.setHeader("cache-control", "no-store");
+    try {
+      const match = req.method === "GET" ? /^\/current\?nonce=([0-9a-f]{64})$/.exec(req.url ?? "") : null;
+      assert(match && !stopped());
+      const nonce = match[1]!;
+      const outcome = await serialize(async () => {
+        assert(!stopped());
+        if (!ready()) return { status: 425 as const };
+        const live = await admission();
+        assert(ready() && !stopped() && live.generation === generation);
+        await privateDirectory(planDirectory);
+        const initialEntries = await readdir(planDirectory);
+        assert(!discussionRecovery.some(name => initialEntries.includes(name)));
+        let journalRaw = await readTransient("web2-upgrade-journal.json");
+        const cutoverRaw = await readTransient("web2-renewal-cutover.json", 4096);
+        const promotionRaw = await readTransient("web2-renewal-promotion.json", 16 * 1024 ** 2);
+        const restartRaw = await readTransient("web2-publishing-activation-restart.json");
+        if (journalRaw === null) {
+          const currentEntries = await readdir(planDirectory);
+          assert(!discussionRecovery.some(name => currentEntries.includes(name)));
+          if (discussionUpgradeStaging.some(name => currentEntries.includes(name))) {
+            journalRaw = await readTransient("web2-upgrade-journal.json");
+            assert(journalRaw !== null);
+          }
+        }
+        let hold = false;
+        let nextPendingRenewal = pendingRenewal;
+        if (journalRaw !== null) {
+          const practiceRestartRaw = await readTransient("web2-private-practice-activation-restart.json");
+          assert(cutoverRaw === null && promotionRaw === null && restartRaw === null &&
+            practiceRestartRaw === null && nextPendingRenewal === undefined);
+          const pending = object(JSON.parse(journalRaw));
+          const kind = classifyUpgradeJournal(pending, {
+            installationId: originalPlan.installationId,
+            durableScope,
+            originalPlanDigest,
+            originalNativeDigest: originalDigest,
+            generation,
+            upgradeDigest,
+            releaseSha256: upgradeReleaseSha256,
+          });
+          if (kind === "startup" || kind === "rollback_startup") {
+            const finalEntries = await readdir(planDirectory);
+            assert(!discussionRecovery.some(name => finalEntries.includes(name)));
+            assert(!discussionOpened && ready() && !stopped());
+            return { status: 425 as const };
+          }
+          assert(kind === "pre_stop");
+          hold = true;
+        } else if (cutoverRaw !== null) {
+          assert(restartRaw === null);
+          const pin = renewalCutoverPinFromBytes(cutoverRaw);
+          const archivedRaw = await readPrivateText(
+            join(planDirectory, "renewal-archives", pin, "web2-renewal-promotion.json"),
+            16 * 1024 ** 2,
+          );
+          if (promotionRaw !== null) assert(promotionRaw === archivedRaw);
+          const expected = await verifyRenewalPromotion(archivedRaw, originalPlan, trust);
+          const appliedRaw = await readPrivateText(join(planDirectory, "web2-publishing-activation-applied.json"), 2 ** 20);
+          verifyPublishingActivationApplied(appliedRaw, originalPlan, expected);
+          assert(bootActivationBytes !== undefined);
+          verifyBootActivationDigest(bootActivationBytes, [expected.activationDigest]);
+          nextPendingRenewal = mergeRenewalExpectation(nextPendingRenewal, {
+            pin,
+            activationDigest: expected.activationDigest,
+            ...(expected.privatePracticeActivationDigest !== undefined
+              ? { privatePracticeActivationDigest: expected.privatePracticeActivationDigest }
+              : {}),
+          });
+          hold = true;
+        } else if (restartRaw !== null) {
+          const expected = verifyPublishingRestartIntent(restartRaw, originalPlan);
+          if (promotionRaw !== null) {
+            const promo = await verifyRenewalPromotion(promotionRaw, originalPlan, trust);
+            assert(promo.activationDigest === expected.activationDigest &&
+              promo.privatePracticeActivationDigest === expected.privatePracticeActivationDigest);
+          }
+          nextPendingRenewal = mergeRenewalExpectation(nextPendingRenewal, expected);
+          hold = true;
+        } else if (promotionRaw !== null) {
+          const expected = await verifyRenewalPromotion(promotionRaw, originalPlan, trust);
+          if (bootActivationBytes !== undefined) {
+            verifyBootActivationDigest(bootActivationBytes, [expected.previousActivationDigest, expected.activationDigest]);
+          }
+          const preRestart = bootActivationBytes !== undefined &&
+            nativeDigest(object(JSON.parse(bootActivationBytes)).body) === expected.previousActivationDigest;
+          nextPendingRenewal = mergeRenewalExpectation(nextPendingRenewal, {
+            activationDigest: expected.activationDigest,
+            ...(expected.privatePracticeActivationDigest !== undefined
+              ? { privatePracticeActivationDigest: expected.privatePracticeActivationDigest }
+              : {}),
+            ...(preRestart ? { preRestart: true } : {}),
+          });
+          hold = true;
+        } else if (nextPendingRenewal !== undefined) {
+          if (!nextPendingRenewal.preRestart) {
+            const appliedRaw = await readPrivateText(join(planDirectory, "web2-publishing-activation-applied.json"), 2 ** 20);
+            verifyPublishingActivationApplied(appliedRaw, originalPlan, nextPendingRenewal);
+            if (nextPendingRenewal.pin) {
+              const archivedRaw = await readPrivateText(
+                join(planDirectory, "renewal-archives", nextPendingRenewal.pin, "web2-renewal-promotion.json"),
+                16 * 1024 ** 2,
+              );
+              const verified = await verifyRenewalPromotion(archivedRaw, originalPlan, trust);
+              assert(verified.activationDigest === nextPendingRenewal.activationDigest &&
+                verified.privatePracticeActivationDigest === nextPendingRenewal.privatePracticeActivationDigest);
+            }
+            assert(bootActivationBytes !== undefined);
+            verifyBootActivationDigest(bootActivationBytes, [nextPendingRenewal.activationDigest]);
+          } else {
+            const appliedRaw = await readOptionalStrictPlan(join(planDirectory, "web2-publishing-activation-applied.json"));
+            if (appliedRaw !== null) {
+              assert(object(JSON.parse(appliedRaw)).activationDigest !== nextPendingRenewal.activationDigest);
+            }
+          }
+          nextPendingRenewal = undefined;
+        }
+        const finalEntries = await readdir(planDirectory);
+        assert(!discussionRecovery.some(name => finalEntries.includes(name)));
+        assert(ready() && !stopped());
+        pendingRenewal = nextPendingRenewal;
+        if (hold) {
+          return { status: 423 as const, body: { status: "cutover", digest, expiresAt: live.expiresAt, nonce } };
+        }
+        discussionOpened = true;
+        return { status: 200 as const, body: { digest, expiresAt: live.expiresAt, nonce } };
+      });
+      if (res.destroyed || res.headersSent) return;
+      if (outcome.status === 425) return void res.writeHead(425).end();
+      res.writeHead(outcome.status, { "content-type": "application/json" }).end(JSON.stringify(outcome.body));
+    } catch {
+      if (!res.destroyed && !res.headersSent) res.writeHead(503).end();
+    }
+  };
+}
 
 export interface Web2LaunchConfiguration {
   schema: "pirate.linux-web2-launch/1";
@@ -170,6 +445,9 @@ const launchErrors = new Set([
   "web2_initialize_response_limit", "web2_initialize_request_timeout",
   "web2_initialize_http_non_200", "actual_web2_startup_required",
   "web2_upgrade_initialize_receipt_mismatch", "unexpected_web2_native_exit",
+  "discussion_launch_invalid", "discussion_policy_changed",
+  "discussion_official_transport_required", "discussion_binding_invalid",
+  "reserved_discussion_binding", "discussion_serve_required",
 ]);
 
 export function launchDiagnostics() {
@@ -452,10 +730,8 @@ async function launch(
   progress: ReturnType<typeof launchDiagnostics>,
   options?: Web2StaleSafeWaitOptions,
 ) {
-  const config = await readPrivateJSON<Web2LaunchConfiguration>(
-    configPath,
-    16 * 1024 ** 2,
-  );
+  const launchBytes = await readPrivateBytes(configPath, 16 * 1024 ** 2);
+  const config: Web2LaunchConfiguration = JSON.parse(launchBytes.toString("utf8"));
   assert(config.schema === "pirate.linux-web2-launch/1");
   assert.deepEqual(Object.keys(config).sort(), [
     "applicationRelease",
@@ -852,6 +1128,8 @@ async function launch(
   );
   let author: Awaited<ReturnType<typeof openAuthor>> | undefined;
   let playback: Awaited<ReturnType<typeof startPrivatePlayback>> | undefined;
+  let discussionOwner: ReturnType<typeof createServer> | undefined;
+  let discussionReady = false;
   async function phase(mode: "initialize" | "serve") {
     progress.phase = mode;
     progress.step = "start";
@@ -862,6 +1140,23 @@ async function launch(
     const privateLive = placement && { generation: plan.generation, originalDigest: nativeDigest(original),
       feedOwner: placement.feedOwner.slice(2) };
     const bootId = randomBytes(32).toString("hex"), socket = join(scratch, mode + ".sock");
+    let discussion: DiscussionLaunch | undefined;
+    const dormantRequest = mode === "serve" && discussionRequest(graph, { dormant: true });
+    // Setup can request both features before the prize profile has been
+    // activated. The activation restart supplies that effective profile.
+    const plans = dormantRequest && await readdir(graph.stateRoots.configuration!);
+    const returned = Boolean(plans && discussionReturnFiles.some(name => plans.includes(name)));
+    const request = dormantRequest && !returned ? discussionRequest(graph) : undefined;
+    if (request && plans && !discussionRecovery.some(name => plans.includes(name)) &&
+        (JSON.parse(request).rewardsAppId === null ||
+          graph.applicationBindings.some(b => b.name === "REWARDS_PROFILE_JSON"))) {
+      assert(configPath === join(graph.stateRoots.configuration!, "web2-launch.json") &&
+        config.minimumGeneration === plan.generation && original.record.body.generation === 1 &&
+        plan.installationId === graph.installationId && (await admission()).generation === plan.generation,
+        "discussion_launch_invalid");
+      discussion = { generation: plan.generation, communityId: plan.draft.enrollment.communityId,
+        originalDigest: nativeDigest(original), launchDigest: hash(launchBytes), upgradeDigest: config.upgradeDigest ?? null };
+    }
     if (placement && privateLive) {
       const setting = (name: string) => graph.applicationBindings.find(b => b.name === name)!.text!;
       const feedFile = graph.secretBindings.find(b => b.name === "LIVE_SWARM_FEED_PRIVATE_KEY")!.path;
@@ -922,10 +1217,64 @@ async function launch(
         nativeUpgradeFile,
         graph.stateRoots.configuration!,
         privateLive && { ...privateLive, bootLocal: true, author: true },
+        discussion,
       ),
     );
     await syncDirectory(scratch);
     await current("pre-spawn");
+    if (discussion) {
+      // Only this boot can answer. Never expose the admission directory, the
+      // signed record or a caller-selected path to the application.
+      const digest = hash(discussionBinding(graph, bootId, discussion));
+      const planDirectory = graph.stateRoots.configuration!;
+      const originalPlan = original.record.body;
+      const originalPlanDigest = canonicalDigest(originalPlan);
+      const originalDigest = nativeDigest(original);
+      const upgradeReleaseSha256 = upgradeRaw ? (JSON.parse(upgradeRaw) as Web2NativeUpgrade).releaseSha256 : undefined;
+      const activationBinding = graph.applicationBindings.find(b => b.name === "WEB2_PUBLISHING_ACTIVATION_JSON");
+      const bootActivationBytes = activationBinding
+        ? (activationBinding.text ?? (activationBinding.file ? await readPrivateText(activationBinding.file, 2 ** 20) : undefined))
+        : undefined;
+      const handle = createDiscussionLaunchHandler({
+        digest,
+        planDirectory,
+        generation: plan.generation,
+        originalPlan,
+        originalPlanDigest,
+        originalDigest,
+        durableScope: original.durableScope,
+        trust: config.trust,
+        upgradeDigest: config.upgradeDigest,
+        upgradeReleaseSha256,
+        bootActivationBytes,
+        ready: () => discussionReady,
+        stopped: () => stopped,
+        admission,
+      });
+      const server = createServer({ maxHeaderSize: 16_384 }, (req, res) => {
+        void handle(req, res).catch(() => res.destroy());
+      });
+      server.on("checkContinue", (_req, res) => res.writeHead(417, { connection: "close" }).end());
+      server.maxConnections = 32;
+      server.maxRequestsPerSocket = 1;
+      server.setTimeout(10_000);
+      discussionOwner = server;
+      const songSocket = join(scratch, "song.sock");
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(songSocket, resolve);
+      });
+      try {
+        await chmod(songSocket, 0o600);
+        const info = await lstat(songSocket);
+        assert(info.isSocket() && info.uid === process.getuid!() && (info.mode & 0o777) === 0o600, "discussion_launch_invalid");
+      } catch (error) {
+        server.closeAllConnections();
+        server.close();
+        discussionOwner = undefined;
+        throw error;
+      }
+    }
     progress.step = "spawn";
     assert(!stopped, "web2_native_cancelled");
     // The signed graph uses absolute schema/module paths. Cap'n Proto resolves
@@ -1128,6 +1477,7 @@ async function launch(
       }
       await syncDirectory(scratch);
       if (mode === "serve") {
+        discussionReady = Boolean(discussion) && !stopped;
         playback?.start(launchAbort.signal);
         progress.step = "terminal";
         const result = await terminal;
@@ -1142,6 +1492,7 @@ async function launch(
       throw error;
     } finally {
       try {
+        discussionReady = false;
         await owner.stop();
       } catch (error) {
         // Report both before a possible custody hold. Keep the first rejection.
@@ -1157,7 +1508,18 @@ async function launch(
     // The real idempotent initializer checks the retained ledger/original on every
     // boot before queue/scheduler ingress opens. It does not reset application data.
     await phase("initialize");
-    try { await phase("serve"); } finally { await Promise.all([author?.close(), playback?.close()]); }
+    const closeDiscussionOwner = async () => {
+      const server = discussionOwner;
+      discussionOwner = undefined;
+      if (!server) return;
+      const closed = new Promise<void>(resolve => server.close(() => resolve()));
+      server.closeAllConnections();
+      await closed;
+    };
+    try { await phase("serve"); } finally {
+      discussionReady = false;
+      await Promise.all([closeDiscussionOwner(), author?.close(), playback?.close()]);
+    }
   } catch (error) {
     if (active) {
       // Keep the actual owner reachable on uncertain cleanup. No fresh process,

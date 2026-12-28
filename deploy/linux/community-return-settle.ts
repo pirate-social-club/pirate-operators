@@ -26,20 +26,25 @@ function change<T>(file: string, work: (db: DatabaseSync) => T) {
 }
 const count = (value: { changes: number | bigint }) => Number(value.changes);
 
-/** The member may have withdrawn a waiting clip after this copy. Keep the
- * recording and consent as evidence, but retire its storage turn before any
- * worker can wake it. Journaled purchases and transactions still need readback. */
+/** The member may have withdrawn a pending clip after this copy, whether queued,
+ * processing, waiting for storage, or awaiting publisher funds or fees. Keep the
+ * recording, consent and any pin intent as evidence, retire dead worker leases and
+ * storage turns, and hold before any worker or wallet refill can publish it.
+ * Signed operations and submitted transactions still need on-chain readback. */
 function holdWaitingVideos(db: DatabaseSync, now: number) {
   if (!has(db, "community_media")) return;
   const released = has(db, "dance_private_video_releases")
     ? `AND NOT EXISTS (SELECT 1 FROM dance_private_video_releases r
         WHERE r.community_id=m.community_id AND r.released_media_id=m.id)` : "";
   db.prepare(`UPDATE community_media AS m SET state='failed', revision=revision+1,
-      expires_at=:expires, body=json_set(body, '$.state','failed', '$.revision',revision+1,
-        '$.expiresAt',CAST(:expires AS INTEGER), '$.error',:reason, '$.returnError',:reason)
-    WHERE state='publishing' AND purpose='public-feed'
+      expires_at=:expires, body=json_remove(json_set(body, '$.state','failed', '$.revision',revision+1,
+        '$.expiresAt',CAST(:expires AS INTEGER), '$.error',:reason, '$.returnError',:reason),
+        '$.claim', '$.interruptedClaim', '$.leaseUntil', '$.waitingSince')
+    WHERE state IN ('queued','processing','publishing') AND purpose='public-feed'
       AND json_extract(body,'$.publicConsent')=1 AND json_extract(body,'$.publicationConsent')=:consent
-      AND json_extract(body,'$.waitingSince') IS NOT NULL AND json_extract(body,'$.videoPost') IS NULL
+      AND json_extract(body,'$.videoPost.operation') IS NULL
+      AND json_extract(body,'$.videoPost.unsentCreate') IS NULL
+      AND json_extract(body,'$.videoPost.transactionHash') IS NULL
       AND COALESCE(json_extract(body,'$.danceIntent'),'none')='none'
       AND json_extract(body,'$.mediaPolicyVersion') IS NOT :choreography
       AND json_type(body,'$.performance') IS NULL AND request_id NOT LIKE 'dance-release:%'

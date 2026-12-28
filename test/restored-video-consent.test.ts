@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { hashJson } from "../packages/community/common.ts";
+import type { MediaStatus } from "../packages/community-media/contracts.ts";
 import { videoPinScope } from "../packages/community-media/video-pin.ts";
 import { videoSite } from "./fixtures/restored-video-consent.ts";
 
@@ -102,4 +103,104 @@ test("returning an older copy cannot renew a withdrawn video's consent", { timeo
   await t.test("a second copy still needs the member's fresh choice", () => {
     assert.deepEqual(second, privateOnly);
   });
+});
+
+test("refilling the publisher wallet after return cannot revive a withdrawn video that awaited funds", { timeout: 240_000 }, async t => {
+  const site = await videoSite(t);
+  const { app, clips, record, sweep, visible, effects } = site;
+
+  // Normal restart without return still publishes an awaiting-funds clip after refill.
+  await site.wallet("0x0");
+  const restarted = await clips.unposted();
+  await site.process(restarted);
+  const normalWait = await record(restarted);
+  assert.equal(normalWait.state, "publishing");
+  assert.equal(normalWait.error, "publication_publisher_balance_low");
+  assert.equal(normalWait.waitingSince, undefined);
+  assert.equal(normalWait.videoPost, undefined);
+  await site.restart();
+  await site.wallet("0x3635c9adc5dea00000");
+  assert.ok((await sweep()).includes(restarted));
+  await sweep();
+  const receipt = (await record(restarted)).videoPost?.transactionHash;
+  assert.ok(receipt);
+  assert.deepEqual(await visible(restarted), { listed: true, playback: 200 });
+
+  // A second clip with its source and rendition awaits publisher funds at snapshot time,
+  // then its author withdraws it before return.
+  await site.wallet("0x0");
+  const unfunded = crypto.randomUUID();
+  const sourceKey = `community-media/${encodeURIComponent(clips.config.communityId)}/${unfunded}/source/${crypto.randomUUID()}`;
+  const sourceBytes = new TextEncoder().encode(`unfunded clip ${unfunded}`);
+  await app.env.MEDIA.put(sourceKey, sourceBytes);
+  await clips.save(unfunded, sourceBytes, {
+    state: "publishing", sourceKey, sealedAt: Date.now(), expiresAt: Number.MAX_SAFE_INTEGER,
+  });
+  await site.process(unfunded);
+  const old = await record(unfunded);
+  assert.equal(old.state, "publishing");
+  assert.equal(old.error, "publication_publisher_balance_low");
+  assert.equal(old.waitingSince, undefined);
+  assert.equal(old.videoPost, undefined);
+  assert.equal(old.sourceKey, sourceKey);
+  assert.ok(old.renditionKey);
+
+  const before = await effects();
+  const restore = await site.copy();
+  const deleted = await site.author.write(`/api/media/${unfunded}`, "DELETE", "");
+  assert.equal(deleted.status, 200, await deleted.clone().text());
+  assert.equal((await record(unfunded)).state, "withdrawn");
+  assert.equal(await app.env.MEDIA.head(sourceKey), null);
+  assert.equal(await app.env.MEDIA.head(old.renditionKey), null);
+  assert.deepEqual(await effects(), before);
+
+  // Interrupted return settlement repeats settleCommunity before reopening.
+  await restore({ repeatSettle: true });
+  assert.ok(await app.env.MEDIA.head(sourceKey));
+  assert.ok(await app.env.MEDIA.head(old.renditionKey));
+  const held = await record(unfunded) as Awaited<ReturnType<typeof record>> & { returnError?: string };
+  assert.equal(held.state, "failed");
+  assert.equal(held.error, "media_public_consent_required");
+  assert.equal(held.returnError, "media_public_consent_required");
+  assert.equal(held.revision, old.revision + 1);
+  assert.equal(held.sourceKey, sourceKey);
+  assert.equal(held.recordingSha256, old.recordingSha256);
+  assert.equal(held.publicationConsent, old.publicationConsent);
+
+  // Wallet refill, sweep, stale queue delivery and post-return restart cannot publish it.
+  await site.wallet("0x3635c9adc5dea00000");
+  const woke = (await sweep()).includes(unfunded);
+  await site.process(unfunded);
+  await site.restart();
+  await sweep();
+
+  const exposure = async (id: string) => {
+    const { listed, playback } = await visible(id);
+    return { listed, denied: playback === 409 || playback === 410 };
+  };
+  assert.equal(woke, false);
+  assert.deepEqual(await exposure(unfunded), { listed: false, denied: true });
+  assert.equal((await record(unfunded)).videoPost, undefined);
+  assert.deepEqual(await effects(), before);
+
+  // Renewed login sees the consent hold and cannot retry the restored job.
+  const author = await site.f.login();
+  const statusResponse = await app.fetch(`/api/media/${unfunded}`, { headers: { cookie: author.cookie } });
+  assert.equal(statusResponse.status, 200, await statusResponse.clone().text());
+  const status = await statusResponse.json() as MediaStatus;
+  assert.equal(status.state, "failed");
+  assert.equal(status.error, "media_public_consent_required");
+  assert.equal(status.canRetry, false);
+  const retry = await author.write(`/api/media/${unfunded}/retry`, "POST", "");
+  assert.equal(retry.status, 409, await retry.clone().text());
+  assert.deepEqual(await retry.json(), { error: "media_retry_unavailable" });
+
+  // Existing eligible completed video stays readable; a second copy stays idempotent.
+  assert.equal((await record(restarted)).videoPost?.transactionHash, receipt);
+  assert.deepEqual(await visible(restarted), { listed: true, playback: 200 });
+  const again = await site.copy();
+  await again();
+  await sweep();
+  assert.deepEqual(await record(unfunded), held);
+  assert.deepEqual(await effects(), before);
 });

@@ -1,9 +1,17 @@
-import { createSignal, For, onCleanup, onSettled, Show } from "solid-js";
+import {
+  createEffect,
+  createSignal,
+  For,
+  onCleanup,
+  onSettled,
+  Show,
+} from "solid-js";
 import {
   MEDIA_VERSION,
   type OwnerVideoPage,
 } from "../../../../packages/community-media/contracts.ts";
-import { Button, IconCaretRight, Type } from "../design-system.ts";
+import { Button, IconCaretRight, IconPlay, Type } from "../design-system.ts";
+import { publicService, publicVideoSource } from "../live/member-service.ts";
 import { mediaClient, MediaHttpError } from "./client.ts";
 
 interface OwnerVideoProps {
@@ -144,7 +152,7 @@ function VideoList(
     setBusy("withdraw");
     setError("");
     try {
-      const receipt = await client.withdraw(id, signal);
+      const receipt = await client.withdraw(id, signal, props.accountId);
       if (!current()) return;
       if (
         receipt.id !== id ||
@@ -195,14 +203,7 @@ function VideoList(
                     : " · In progress"}
             </Type>
             <Show when={video.state === "ready" && video.title !== null}>
-              <video
-                aria-label={`Preview ${video.title || "video"}`}
-                controls
-                playsinline
-                preload="none"
-                class="max-h-64 w-full rounded-lg"
-                src={`/api/media/${video.id}/playback`}
-              />
+              <OwnerVideoPreview id={video.id} title={video.title} />
             </Show>
             <Show
               when={selected() === video.id}
@@ -269,5 +270,107 @@ function VideoList(
         </Button>
       </Show>
     </section>
+  );
+}
+
+function OwnerVideoPreview(props: { id: string; title: string | null }) {
+  let video: HTMLVideoElement | undefined;
+  let source = 0;
+  const gated = Boolean(window.pirateMediaWait);
+  const [played, setPlayed] = createSignal(false);
+  const label = () => props.title || "video";
+  const url = () =>
+    publicVideoSource({
+      id: props.id,
+      playbackUrl: `/api/media/${props.id}/playback`,
+    });
+  const reset = () => {
+    if (!video) return;
+    const active =
+      !video.paused || video.readyState > 0 || video.networkState === 2;
+    if (!video.paused) video.pause();
+    video.removeAttribute("src");
+    if (active) video.load();
+  };
+  createEffect(url, (_target, previous) => {
+    if (previous === undefined) return;
+    source++;
+    setPlayed(false);
+    if (gated) reset();
+  });
+  onCleanup(() => {
+    source++;
+    reset();
+  });
+  const requestPlay = () => {
+    if (!video) return;
+    video.focus();
+    const wait = window.pirateMediaWait;
+    if (!wait) {
+      setPlayed(true);
+      void video.play().catch(() => {});
+      return;
+    }
+    const target = url();
+    const current = ++source;
+    const start = () => {
+      if (!video || current !== source) return;
+      if (!video.src || video.error) video.src = target;
+      void video.play().then(
+        () => {
+          if (current === source && video?.src) setPlayed(true);
+        },
+        () => {
+          if (current !== source) return;
+          setPlayed(false);
+          if (video && video.paused) {
+            video.removeAttribute("src");
+            video.load();
+          }
+        },
+      );
+    };
+    const pending = wait(video);
+    if (pending) void pending.then(start, () => {});
+    else start();
+  };
+  return (
+    <div class="relative overflow-hidden rounded-lg">
+      <video
+        ref={(element) => {
+          video = element;
+        }}
+        aria-label={`Preview ${label()}`}
+        controls={!gated || played()}
+        playsinline
+        preload="none"
+        class="max-h-64 w-full rounded-lg"
+        crossorigin={publicService ? "anonymous" : undefined}
+        src={gated ? undefined : url()}
+        onPlay={() => {
+          if (video?.src) setPlayed(true);
+        }}
+        onError={() => {
+          if (!gated) return;
+          if (video && !video.paused) video.pause();
+          setPlayed(false);
+        }}
+      />
+      <Show when={gated && !played()}>
+        <button
+          type="button"
+          aria-label={`Play ${label()}`}
+          class="absolute inset-0 grid place-items-center bg-black/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          onClick={requestPlay}
+        >
+          <span
+            aria-hidden="true"
+            class="grid size-12 place-items-center rounded-full bg-black/60 text-white"
+          >
+            <IconPlay class="size-5" />
+          </span>
+        </button>
+      </Show>
+    </div>
   );
 }

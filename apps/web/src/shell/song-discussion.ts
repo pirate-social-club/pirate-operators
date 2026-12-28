@@ -3,8 +3,8 @@ import { pendingCommentSlot, type PendingComment } from "./pending-comment.ts";
 import type { CommunityPagesProps } from "./community-pages.tsx";
 import { recheckSessionOn401 } from "../live/session-recheck.ts";
 import {
-  DiscussionSessionExpired, isRemoval, readRemoval, readSongVote, readThread, sendCommand,
-  type Acknowledgement, type Action, type Command, type Removal, type SongVote, type Thread, type Vote,
+  DiscussionSessionExpired, isCommentVote, isReceiptCommand, isRemoval, readReceipt, readSongVote, readThread, sendCommand,
+  type Acknowledgement, type Action, type Command, type ReceiptCommand, type SongVote, type Thread, type Vote,
 } from "./song-discussion-client.ts";
 
 type Readback = "saved" | "refused" | { commentId: string; recovered: boolean };
@@ -231,8 +231,10 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     return { ...page, comments: [...rows.values()], nextCursor: keep ? loaded.nextCursor : page.nextCursor };
   };
   let receiptIndex = 0;
-  type ReadMode = LoadMode | "initial" | "refresh" | Removal | { recheck: string };
-  const read = async (scope: Scope, mode: ReadMode = "refresh", cleanupFailed = false, attempt?: Attempt) => {
+  type ReadMode = LoadMode | "initial" | "refresh" | ReceiptCommand | { recheck: string };
+  const read = async (
+    scope: Scope, mode: ReadMode = "refresh", cleanupFailed = false, attempt?: Attempt,
+  ): Promise<Thread | SongVote | undefined> => {
     let idleStop: AbortController | undefined;
     let abortIdle: (() => void) | undefined;
     if (!attempt) {
@@ -263,15 +265,17 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       const stored = drafts.get(draftKey());
       const pending = stored?.uncertain ?? [];
       // Check the failed request first. Rotate on Retry so a miss cannot starve older requests.
-      const removals = pending.filter(isRemoval);
-      const removal = typeof mode === "object" && "kind" in mode ? mode :
-        !intent && (mode === "retry" || mode === "initial") && removals.length
-          ? removals[receiptIndex++ % removals.length] : undefined;
+      const receiptable = pending.filter(isReceiptCommand);
+      const checked = typeof mode === "object" && "kind" in mode ? mode :
+        !intent && (mode === "retry" || mode === "initial") && receiptable.length
+          ? receiptable[receiptIndex++ % receiptable.length] : undefined;
+      const removal = checked && isRemoval(checked) ? checked : undefined;
+      const voteCheck = checked && isCommentVote(checked) ? checked : undefined;
       const receiptStatus = removal && eligible() && removal.authorId === author && removal.communityId === props.communityId &&
-        await readRemoval(id, removal, request);
+        await readReceipt(id, removal, request);
       if (!valid()) return;
       const skip = new Set(stored?.removed);
-      for (const item of removals) skip.add(item.commentId);
+      for (const item of receiptable) skip.add(item.commentId);
       const votes = pending.filter(item => item.kind === "vote");
       const wanted = [intent?.kind === "vote" ? intent.commentId : intent?.parentId, stored?.target,
         ...pending.map(item => item.kind === "comment" ? item.parentId : item.commentId)];
@@ -286,11 +290,39 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
           if (target && target.voteVersion !== vote.version) superseded.add(vote);
         }
       };
+      const readHeld = async () => {
+        // Drop all pages before waiting for a separate, cursor-free vote read.
+        setData(undefined);
+        setVotesUnavailable(false);
+        result = undefined;
+        scope.pages = 1;
+        if (props.session?.communityId && props.session.communityId !== props.communityId)
+          throw new DiscussionSessionExpired();
+        const vote = await readSongVote(props.communityId, id, author, request);
+        if (!valid()) return false;
+        if (vote === "held") {
+          if (joining) joining.interrupted = true;
+          const saved = draft();
+          const receipt = saved.readback;
+          if (receipt) save({ ...saved, readback: undefined });
+          setVotesUnavailable(true);
+          const warning = cleanupFailed ? " Couldn’t clear the request in this tab." : "";
+          const confirmed = typeof receipt === "object" && receipt.recovered ? recoveredNotice : savedNotice;
+          if (receipt === "refused") setNotice(refused + warning);
+          else if (receipt) setNotice(confirmed + warning);
+          else setNotice(warning.trim());
+          return false;
+        }
+        voteOnly = vote;
+        superseded.clear();
+        checkVotes(voteOnly);
+        return true;
+      };
       const recheck = typeof mode === "object" && "recheck" in mode ? mode.recheck : undefined;
-      const recovery = !!removal || !!recheck || (!intent && (mode === "retry" || mode === "initial") &&
+      const recovery = !!checked || !!recheck || (!intent && (mode === "retry" || mode === "initial") &&
         wanted.some(id => id && stored?.removed?.has(id)));
       const loaded = verified() && (recovery || more) ? thread() : undefined;
-      const selected = loaded?.comments.find(row => row.id === (recheck ?? removal?.commentId));
+      const selected = loaded?.comments.find(row => row.id === (recheck ?? checked?.commentId));
       const position = selected && positions.get(selected);
       // Never skip an earlier unresolved gap to check a row in the old suffix.
       const advance = more || position?.suffix;
@@ -299,6 +331,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       // Restart replaces the list from page one even if a draft target moved.
       const singlePage = more || mode === "restart" || recovery;
       let count = singlePage ? 1 : scope.pages;
+      let voteTargetSeen = false;
       for (let i = 0; i < count; i++) {
         const cursor = start ?? result?.nextCursor ?? undefined;
         const page = receiptStatus === "held" ? "held" :
@@ -311,35 +344,12 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
           return;
         }
         if (page === "held") {
-          // Drop all pages before waiting for a separate, cursor-free vote read.
-          setData(undefined);
-          setVotesUnavailable(false);
-          result = undefined;
-          scope.pages = 1;
-          if (props.session?.communityId && props.session.communityId !== props.communityId)
-            throw new DiscussionSessionExpired();
-          const vote = await readSongVote(props.communityId, id, author, request);
-          if (!valid()) return;
-          if (vote === "held") {
-            if (joining) joining.interrupted = true;
-            const saved = draft();
-            const receipt = saved.readback;
-            if (receipt) save({ ...saved, readback: undefined });
-            setVotesUnavailable(true);
-            const warning = cleanupFailed ? " Couldn’t clear the request in this tab." : "";
-            const confirmed = typeof receipt === "object" && receipt.recovered ? recoveredNotice : savedNotice;
-            if (receipt === "refused") setNotice(refused + warning);
-            else if (receipt) setNotice(confirmed + warning);
-            else setNotice(warning.trim());
-            return;
-          }
-          voteOnly = vote;
-          superseded.clear();
-          checkVotes(voteOnly);
+          if (!await readHeld()) return;
           break;
         }
         if (cursor && cursor === page.nextCursor) throw new Error("Cursor did not advance");
         checkVotes(page);
+        if (voteCheck && page.comments.some(row => row.id === voteCheck.commentId)) voteTargetSeen = true;
         for (const row of page.comments) positions.set(row, { cursor, depth: singlePage ? depth : i + 1 });
         if (loaded && (!eligible() || page.viewer?.access !== "verified")) result = undefined;
         else if (loaded && (recovery || loaded.comments.some(row => positions.get(row)?.suffix))) {
@@ -356,13 +366,33 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         const missing = wanted.some(id => id && !skip.has(id) && !rows.has(id));
         if (!singlePage && i + 1 === count && missing && rows.size < page.commentCount && rows.size > before) count++;
       }
+      // Only check a comment vote receipt when the fresh page did not include its target.
+      let voteReceipt: boolean | "held" | undefined;
+      if (!voteOnly && result && voteCheck && !voteTargetSeen && !superseded.has(voteCheck) &&
+          eligible() && result.viewer?.access === "verified" &&
+          voteCheck.authorId === author && voteCheck.communityId === props.communityId) {
+        voteReceipt = await readReceipt(id, voteCheck, request);
+        if (!valid()) return;
+        if (voteReceipt === "held" && !await readHeld()) return;
+      }
       if (!voteOnly) scope.pages = more ? depth : count;
       // Restore a moved reply from the fetched rows, but never displace
       // another reply (even if its parent just disappeared) or a pending root.
       const saved = draft();
-      const resolved = receiptStatus === true && eligible() && result?.viewer?.access === "verified" &&
-        (removal?.kind === "delete" || result.canRemoveOthers) ? removal : undefined;
-      if (result && resolved) {
+      const resolved: ReceiptCommand | undefined =
+        receiptStatus === true && eligible() && result?.viewer?.access === "verified" &&
+          (removal?.kind === "delete" || result.canRemoveOthers) ? removal
+        : voteReceipt === true && eligible() && result?.viewer?.access === "verified" ? voteCheck
+        : undefined;
+      if (resolved && isCommentVote(resolved)) {
+        for (const vote of votes) {
+          if (vote !== resolved && vote.commentId === resolved.commentId &&
+              vote.communityId === resolved.communityId && vote.authorId === resolved.authorId &&
+              vote.version <= resolved.version)
+            superseded.add(vote);
+        }
+      }
+      if (result && resolved && isRemoval(resolved)) {
         // Surviving replies on other pages must lose the hidden parent, just like a fresh server read.
         result.comments = result.comments.filter(row => row.id !== resolved.commentId).map(row => {
           if (row.parentId !== resolved.commentId) return row;
@@ -372,11 +402,11 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         });
       }
       const uncertain = saved.uncertain?.filter(item => item !== resolved && !superseded.has(item));
-      const retry = !removal && result && mode === "retry" && saved.target === null && !pendingComment()
+      const retry = !checked && result && mode === "retry" && saved.target === null && !pendingComment()
         ? uncertain?.find(item => item.kind === "comment" && permitted(item, result)) : undefined;
       const target = retry?.kind === "comment" ? retry.parentId : saved.target;
       if (saved.readback || resolved || superseded.size || target !== saved.target)
-        save({ ...saved, target, uncertain, readback: undefined }, resolved?.commentId);
+        save({ ...saved, target, uncertain, readback: undefined }, resolved && isRemoval(resolved) ? resolved.commentId : undefined);
       setVotesUnavailable(false);
       setData(voteOnly ?? result);
       // A recovered retry cannot distinguish a removed row from one beyond the loaded pages.
@@ -559,12 +589,12 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
           save({ ...draft(), uncertain: without(command), readback: "refused" });
         }
         await suspend();
-      } else await read(scope, isRemoval(command) ? command : "refresh", false, attempt);
+      } else await read(scope, isReceiptCommand(command) ? command : "refresh", false, attempt);
       return;
     }
     if (!current()) return;
     if (!accepted && retrying) {
-      await read(scope, isRemoval(command) ? command : "refresh", false, attempt);
+      await read(scope, isReceiptCommand(command) ? command : "refresh", false, attempt);
       return;
     }
     const cleared = !slot || slot.clear(command.requestId);

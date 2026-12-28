@@ -1,4 +1,7 @@
 import { installedLiveAuthor, installedLiveRead, withoutLiveHandles } from "./linux-live-writer.ts";
+import { discussionPolicy } from "./linux-discussion-policy.ts";
+import type { SongServeAdmission } from "./song-engagement-verifier.ts";
+import { linuxDiscussion, type LinuxSongBoot } from "./linux-song-engagement.ts";
 import { privateFileRelease } from "./community-live.ts";
 import { RequestTiming } from "./request-timing.ts";
 import { nativeApplicationOriginal, web2ApplicationOriginal, web2ApplicationRelease } from "./application-native-readback.ts";
@@ -9,7 +12,7 @@ import {
   type CommunityEnv,
 } from "./community-application.ts";
 import { readCommunityDeploymentProfile, isWeb2Deployment, type CommunityDeploymentProfile } from "./community-deployment-profile.ts";
-import { canonical, CommunityError, insist } from "../packages/community/common.ts";
+import { canonical, CommunityError, exact, hashText, insist, object } from "../packages/community/common.ts";
 import { TelegramError } from "../packages/telegram/contracts.ts";
 import { telegramAlarmScheduler } from "./telegram-alarm.ts";
 import type { CommunityQueueJob } from "./community-private-dance.ts";
@@ -19,9 +22,16 @@ import { warmAfterFirstAnswer, warmBesideOpening, warmPublicResults } from "./pu
 
 export interface LinuxCommunityEnv extends CommunityEnv, UpgradeHold {
   COMMUNITY_DEPLOYMENT_PROFILE_JSON: string;
+  NATIVE_DISCUSSION_JSON?: string;
+  DISCUSSION_LAUNCH?: Fetcher;
+  SONG_ENGAGEMENT_PROFILE_JSON?: string;
   COMMUNITY_LIVE_WRITER_SERVICE?: Pick<Fetcher, "fetch">;
   COMMUNITY_LIVE_AUTHOR_SERVICE?: Pick<Fetcher, "fetch">;
   NATIVE_LIVE_WRITER_JSON?: string;
+}
+function applicationBindings(env: LinuxCommunityEnv) {
+  const { NATIVE_DISCUSSION_JSON: _binding, DISCUSSION_LAUNCH: _launch, ...application } = withoutLiveHandles(env);
+  return application;
 }
 type Web2Original=Awaited<ReturnType<typeof web2ApplicationOriginal>>;
 async function installedOriginal(env:LinuxCommunityEnv,deployment:CommunityDeploymentProfile,
@@ -50,19 +60,23 @@ const warmOnce = warmAfterFirstAnswer();
 const besideOpening = warmBesideOpening();
 
 /** Explicit Linux composition. Missing/invalid server inputs never select First Song. */
-export default {
-  async fetch(request:Request, env:LinuxCommunityEnv, ctx?: ExecutionContext) {
+export function createLinuxCommunity(boot?: LinuxSongBoot) {
+  const discussion = linuxDiscussion(boot);
+  async function fetch(request:Request, env:LinuxCommunityEnv, ctx?: ExecutionContext) {
+    discussion.observe(env);
     let deployment: CommunityDeploymentProfile;
     try {
       deployment = readCommunityDeploymentProfile(env.COMMUNITY_DEPLOYMENT_PROFILE_JSON);
     } catch {
+      discussion.retire();
       return Response.json({ error: "community_deployment_unconfigured" }, {
         status: 503, headers: { "cache-control": "no-store" },
       });
     }
+    let checked = false;
     try {
       // A first visit asks for many of these at once, beside what it waits for.
-      const clean=withoutLiveHandles(env);
+      const clean=applicationBindings(env);
       const file=await releaseFile(request,clean,deployment.origin);
       if(file)return file;
       const timing=new RequestTiming();
@@ -70,6 +84,8 @@ export default {
         ? await timing.measure("native_original",()=>web2ApplicationRelease(env)) : undefined;
       const original=release?.original;
       const bound=await installedOriginal(clean,deployment,original);
+      const dispatch = discussion.bind(env, release);
+      checked = true;
       const author = await installedLiveAuthor(env, request, release);
       const reader = author ? undefined : installedLiveRead(env, request, release);
       const live = author?.scope ?? reader;
@@ -80,7 +96,7 @@ export default {
           [privateFileRelease]: reader && "fileRelease" in reader ? reader.fileRelease : undefined,
           LIVE_SWARM_NODE_URL: live.LIVE_SWARM_NODE_URL, LIVE_SWARM_FEED_PRIVATE_KEY: env.LIVE_SWARM_FEED_PRIVATE_KEY }
         : { ...application, ...live };
-      const response=await communityFetch(request, requestEnv, undefined, {timing,original});
+      const response=await communityFetch(request, requestEnv, undefined, {timing,original,discussion:dispatch});
       const finish = author?.finish ?? (reader && "finishRead" in reader ? reader.finishRead : undefined);
       const answer=finish ? await finish(response) : response;
       if(isWeb2Deployment(deployment)){
@@ -93,23 +109,181 @@ export default {
       }
       return answer;
     } catch(error) {
+      if (!checked) discussion.retire();
       if(error instanceof CommunityError)return Response.json({error:error.code},{status:error.status,headers:{"cache-control":"no-store"}});
       throw error;
     }
-  },
+  }
+  return { ...background, fetch } satisfies ExportedHandler<LinuxCommunityEnv, CommunityQueueJob>;
+}
+
+const background = {
   async queue(batch, env) {
     const deployment = readCommunityDeploymentProfile(env.COMMUNITY_DEPLOYMENT_PROFILE_JSON);
-    const clean = withoutLiveHandles(env);
+    const clean = applicationBindings(env);
     const bound=isWeb2Deployment(deployment)?await installedOriginal(clean,deployment):clean;
     await communityQueue(batch, bound);
   },
   async scheduled(_event, env) {
     const deployment = readCommunityDeploymentProfile(env.COMMUNITY_DEPLOYMENT_PROFILE_JSON);
-    const clean = withoutLiveHandles(env);
+    const clean = applicationBindings(env);
     const bound=isWeb2Deployment(deployment)?await installedOriginal(clean,deployment):clean;
     await communityTick(bound);
   },
 } satisfies ExportedHandler<LinuxCommunityEnv, CommunityQueueJob>;
+
+function installedDiscussion(env: LinuxCommunityEnv): LinuxSongBoot | undefined {
+  const { DB: database, UPGRADE_HOLD: plans, DISCUSSION_LAUNCH: launch, NATIVE_DISCUSSION_JSON: binding,
+    SONG_ENGAGEMENT_PROFILE_JSON: profile, REWARDS_PROFILE_JSON: rewards, NATIVE_APPLICATION_UPGRADE_JSON: upgrade,
+    WEB2_PUBLISHING_ACTIVATION_JSON: activation } = env;
+  if (!database || !plans || !launch || !binding || !profile) return;
+  const record = object(JSON.parse(binding));
+  exact(record, ["schema", "installationId", "bootId", "generation", "originalDigest", "launchDigest", "upgradeDigest", "policyDigest"]);
+  const { bootId, installationId, generation, originalDigest, launchDigest } = record;
+  const digest = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+  const identity = discussionPolicy(profile, rewards);
+  if (record.schema !== "pirate.linux-discussion-serve/1" || typeof installationId !== "string" || !installationId ||
+      !digest(bootId) || !digest(originalDigest) || !digest(launchDigest) ||
+      typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1 ||
+      record.policyDigest !== nativeDigest([profile, rewards ?? null]) ||
+      (generation === 1 ? upgrade !== undefined || record.upgradeDigest !== null :
+        !upgrade || record.upgradeDigest !== nativeDigest(JSON.parse(upgrade)))) return;
+
+  const expected = hashText(binding).slice(2);
+  let leases = 0, validUntil = 0, lost = false, epoch = 0;
+  let confirmed: string | undefined;
+  const retire = () => {
+    lost = true;
+    confirmed = undefined;
+    validUntil = 0;
+  };
+  const suspend = () => {
+    epoch++;
+    confirmed = undefined;
+    validUntil = 0;
+  };
+  type LaunchCheck =
+    | { status: "ok"; checked: string; expiry: number }
+    | { status: "starting" | "cutover" | "stale" };
+  async function currentLaunch(): Promise<LaunchCheck> {
+    const startEpoch = epoch;
+    const raw = new Uint8Array(32);
+    crypto.getRandomValues(raw);
+    const nonce = Array.from(raw, b => b.toString(16).padStart(2, "0")).join("");
+    const response = await launch!.fetch("http://discussion-launch/current?nonce=" + nonce,
+      { redirect: "manual", signal: AbortSignal.timeout(5000) });
+    if (response.redirected) throw Error();
+    if (response.status === 425) {
+      await response.body?.cancel();
+      if (lost) throw Error();
+      return { status: "starting" };
+    }
+    if (response.status === 423) {
+      const held = object(await response.json());
+      exact(held, ["status", "digest", "expiresAt", "nonce"]);
+      const expiry = held.expiresAt;
+      if (held.status !== "cutover" || held.digest !== expected || held.nonce !== nonce ||
+          typeof expiry !== "number" || !Number.isSafeInteger(expiry) || expiry <= Date.now() || lost)
+        throw Error();
+      suspend();
+      return { status: "cutover" };
+    }
+    if (response.status !== 200) {
+      await response.body?.cancel();
+      throw Error();
+    }
+    const proof = object(await response.json());
+    exact(proof, ["digest", "expiresAt", "nonce"]);
+    const expiry = proof.expiresAt;
+    const checked = proof.digest;
+    if (checked !== expected || proof.nonce !== nonce ||
+        typeof expiry !== "number" || !Number.isSafeInteger(expiry) ||
+        expiry <= Date.now() || lost) throw Error();
+    if (epoch !== startEpoch) return { status: "stale" };
+    return { status: "ok", checked, expiry };
+  }
+
+  // Policy, store and boot cannot be replaced under this child. Each acquisition
+  // rechecks the signed host admission with a fresh nonce. Only a positive plans
+  // and store read opens a lease. The launcher owns the stop barrier through child exit.
+  const fetcher: typeof fetch = (input, init) => globalThis.fetch(input, init);
+  const admission: SongServeAdmission = Object.freeze({
+    ...identity, mode: "serve" as const, installationId, bootId, generation, database,
+    current: () => leases > 0 && !lost,
+    enabled: () => !lost && confirmed === expected,
+    revocationsCurrent: () => !lost && Date.now() < validUntil,
+    restoreClear: () => !lost && leases > 0,
+    fetcher,
+  });
+  return Object.freeze({
+    admission, originalDigest, launchDigest, profile, rewards, activation, plans, launch, binding, upgrade,
+    epoch: () => epoch,
+    suspend,
+    retire,
+    async acquire() {
+      if (lost) return;
+      const acquiredEpoch = epoch;
+      let result: LaunchCheck;
+      try { result = await currentLaunch(); }
+      catch { retire(); return; }
+      if (result.status !== "ok") return result.status;
+      if (acquiredEpoch !== epoch) return "stale";
+      const { checked, expiry } = result;
+      let admitted = false;
+      return {
+        admission,
+        admit() {
+          if (lost) throw Error();
+          if (acquiredEpoch !== epoch) return false;
+          if (expiry <= Date.now()) {
+            retire();
+            throw Error();
+          }
+          confirmed = checked;
+          validUntil = expiry;
+          admitted = true;
+          leases++;
+          return true;
+        },
+        suspend,
+        async release() {
+          if (!admitted) return;
+          admitted = false;
+          leases--;
+          if (lost) throw Error();
+          const suspended = acquiredEpoch !== epoch;
+          let after: LaunchCheck;
+          try { after = await currentLaunch(); }
+          catch (error) { retire(); throw error; }
+          if (after.status === "stale") {
+            try { after = await currentLaunch(); }
+            catch (error) { retire(); throw error; }
+            if (after.status === "ok") return "stale" as const;
+          }
+          if (after.status === "cutover" || after.status === "stale") return after.status;
+          if (after.status !== "ok") { retire(); throw Error(); }
+          if (suspended || acquiredEpoch !== epoch) return "stale" as const;
+          if (confirmed === expected) validUntil = after.expiry;
+        },
+      };
+    },
+  });
+}
+
+// A workerd isolate owns one installation. A replacement isolate must open
+// a new challenge. Never recover pending proof state from a durable receipt.
+export function createInstalledLinuxCommunity() {
+  let entry: ReturnType<typeof createLinuxCommunity> | undefined;
+  return { ...background, fetch(request: Request, env: LinuxCommunityEnv, ctx?: ExecutionContext) {
+    if (!entry) {
+      let boot: LinuxSongBoot | undefined;
+      try { boot = installedDiscussion(env); } catch { /* malformed bindings stay off */ }
+      entry = createLinuxCommunity(boot);
+    }
+    return entry.fetch(request, env, ctx);
+  } } satisfies ExportedHandler<LinuxCommunityEnv, CommunityQueueJob>;
+}
+export default createInstalledLinuxCommunity();
 
 /** Exported Durable Object class for the installed Linux workerd runtime.
  * Enforces the installed community original binding before handling any
@@ -120,7 +294,7 @@ export class TelegramSignupFreeState {
   private implementation?: TelegramSignupFreeStateImplementation;
   constructor(ctx: DurableObjectState, env: LinuxCommunityEnv) {
     this.ctx = ctx;
-    this.env = withoutLiveHandles(env);
+    this.env = applicationBindings(env);
   }
   private async ready() {
     const deployment = readCommunityDeploymentProfile(

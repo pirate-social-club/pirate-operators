@@ -2,7 +2,7 @@ import { accountSession, authenticatedWrite, type AccountSession, type AuthConte
 import { isBlocked } from "../packages/community/blocks.ts";
 import { exact, hashJson, insist, integer, jsonBody, text, token } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
-import { moderationReceiptQuery } from "../packages/community/member-actions.ts";
+import { moderationReceiptQuery, voteReceiptQuery } from "../packages/community/member-actions.ts";
 import { returnHold } from "./return-hold.ts";
 import { songShownFence } from "./song-changes.ts";
 import { songMembership } from "./song-membership.ts";
@@ -113,18 +113,26 @@ async function votesHeldOnReturn(upgradeHold: UpgradeHold["UPGRADE_HOLD"]) {
 }
 
 const receiptSearch = new RegExp("^" + moderationReceiptQuery + "$");
+const voteReceiptSearch = new RegExp("^" + voteReceiptQuery + "$");
 
 export async function songEngagement(request: Request, thread: Thread, anonymous: boolean) {
   const { db, context, postId, now, verify } = thread, { communityId } = context;
   const { search } = new URL(request.url), write = request.method === "POST";
   insist(request.method === "GET" || (write && !anonymous), "method_not_allowed", 405);
   const voteRead = !write && search === "?view=vote";
-  const lookup = !write && !anonymous && receiptSearch.exec(search);
+  const moderationLookup = !write && !anonymous && receiptSearch.exec(search);
+  const voteLookup = !write && !anonymous && !moderationLookup && voteReceiptSearch.exec(search);
+  const lookup = moderationLookup || voteLookup;
   insist(!search || voteRead || lookup || (!write && /^\?cursor=[0-9a-f]{64}$/.test(search)), "invalid_cursor");
   const session: SongSession | undefined = anonymous ? undefined : write ? await authenticatedWrite(request, db, context)
     : await accountSession(request, db, context, now(), { evenBlocked: true });
-  const body: Record<string, unknown> | undefined = write ? await jsonBody(request, 16384) : lookup ? {
-    requestId: lookup[1], kind: lookup[2], commentId: lookup[3], communityId: lookup[4], authorId: lookup[5],
+  const body: Record<string, unknown> | undefined = write ? await jsonBody(request, 16384) : moderationLookup ? {
+    requestId: moderationLookup[1], kind: moderationLookup[2], commentId: moderationLookup[3],
+    communityId: moderationLookup[4], authorId: moderationLookup[5],
+  } : voteLookup ? {
+    requestId: voteLookup[1], kind: voteLookup[2], commentId: voteLookup[3],
+    vote: voteLookup[4] === "null" ? null : voteLookup[4], version: Number(voteLookup[5]),
+    communityId: voteLookup[6], authorId: voteLookup[7],
   } : undefined;
   let requestId: string | undefined;
   if (body) {
@@ -276,7 +284,8 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const payload = scope!.command!;
   if (!write) {
     // Same grant and snapshot as a replay, without enrolling or executing a command.
-    insist(action.kind === "delete" || action.kind === "remove", "invalid_action");
+    insist(action.kind === "delete" || action.kind === "remove" || (action.kind === "vote" && action.commentId !== null),
+      "invalid_action");
     const [status, match] = await db.batch<Record<string, unknown>>([
       state,
       db.prepare(`SELECT 1 FROM song_commands WHERE request_id=? AND payload_hash=? AND target_id=?
@@ -290,7 +299,11 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
     insist(!request.signal.aborted && grant.expiresAt > now() && grant.current?.() !== false,
       "verification_unavailable", 503);
     if (row.conflict || !match.results.length) return {};
-    return { communityId, postId, authorId: session.author_id, kind: action.kind, requestId, targetId: action.commentId };
+    return {
+      communityId, postId, authorId: session.author_id, kind: action.kind, requestId, targetId: action.commentId,
+      ...(action.kind === "vote"
+        ? { vote: action.choice === 0 ? null : action.choice === 1 ? "up" : "down", version: action.version } : {}),
+    };
   }
   const attempt = token(), target = action.kind === "comment" ? token() : action.commentId ?? postId;
   const referenced = action.kind === "comment" ? action.parentId : action.commentId;

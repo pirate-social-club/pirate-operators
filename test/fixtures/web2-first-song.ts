@@ -102,7 +102,7 @@ import {
 
 type FixtureSong = {title:string; audio:Uint8Array<ArrayBuffer>; instrumental:Uint8Array<ArrayBuffer>; vocals:Uint8Array<ArrayBuffer>};
 
-export async function web2FirstSongFixture(options: { member?: MemberInstallation; origin?: string; memberOrigins?: string[]; runtime?: Miniflare; localStorage?: boolean; song?: FixtureSong; matchAudio?: boolean; http?: boolean; authorizationVersion?: 1 | 2; contractController?: boolean; ownerWindowSeconds?:number; managedGate?:boolean; historyLimit?:number; evidenceDirectory?:string; lyrics?:string; nativeOriginal?: boolean; allowsDerivatives?: boolean; limits?: OwnerBudgetGrant["limits"] } = {}) {
+export async function web2FirstSongFixture(options: { member?: MemberInstallation; origin?: string; memberOrigins?: string[]; runtime?: Miniflare; localStorage?: boolean; song?: FixtureSong; matchAudio?: boolean; http?: boolean; authorizationVersion?: 1 | 2; contractController?: boolean; ownerWindowSeconds?:number; managedGate?:boolean; historyLimit?:number; evidenceDirectory?:string; lyrics?:string; nativeOriginal?: boolean; discussionUpgrade?: boolean; discussionRenewal?: boolean; allowsDerivatives?: boolean; limits?: OwnerBudgetGrant["limits"] } = {}) {
   const evidenceDirectory=options.evidenceDirectory ?? ".local/web2-owner-signing-implementation/completion";
   const community = await communityRuntime({ runtime: options.runtime, profiles: !!options.memberOrigins }),
     mf = new Miniflare({
@@ -420,7 +420,7 @@ export async function web2FirstSongFixture(options: { member?: MemberInstallatio
       return pinner.view ? pinner.view(live) : live;
     };
     const scope = {schema:"pirate.web2-owner-grant-scope/1" as const,enrollmentId:hashText("actual-local-fixture-enrollment"),
-      installationId:c.profile.installationId,hostInstallationId:options.member?.hostInstallationId ?? "web2-first-song-fixture",deploymentDigest:hashJson(deployment),
+      installationId:c.profile.installationId,hostInstallationId:options.member?.hostInstallationId ?? (options.discussionRenewal ? "web2-first-song-fixture-installation" : "web2-first-song-fixture"),deploymentDigest:hashJson(deployment),
       communityId:c.profile.communityId,origin:deployment.origin,controller:c.current().controller,ownerWallet:grant.ownerWallet as `0x${string}`,
       policy:grant.policy,chainId:6343 as const,postsContract:c.current().postsContract,publisher:c.current().publisher};
     const selected={schema:"pirate.web2-configured-owner-grant/1" as const,scope,grant,admissionReference:"explicit-local-fixture-admission"},
@@ -432,6 +432,16 @@ export async function web2FirstSongFixture(options: { member?: MemberInstallatio
     const recognitionGrants = new Map([
       [c.profile.communityId as string, { validFrom: grant.validFrom, expiresAt: grant.expiresAt }],
     ]);
+    let nextNativeRelease: string | undefined;
+    let discussionRenewal: {
+      pin: string;
+      cutover: string;
+      promotion: string;
+      foreignPromotion: string;
+      applied: string;
+      previousActivation: string;
+      successorActivation: string;
+    } | undefined;
     let nativeOriginalJson: string | undefined;
     const installationEnrollmentId = scope.enrollmentId;
     if (options.nativeOriginal) {
@@ -476,12 +486,27 @@ export async function web2FirstSongFixture(options: { member?: MemberInstallatio
         generation INTEGER NOT NULL CHECK(generation>0),current_json TEXT NOT NULL CHECK(json_valid(current_json)))`),
       community.db.prepare(`CREATE TABLE native_binding_guards(id TEXT PRIMARY KEY,valid INTEGER NOT NULL CHECK(valid=1))`),
     ]);
+    const renewalEnrollment = options.discussionRenewal
+      ? (await import("../../packages/community/hosted-enrollment.ts")).enrollmentDocument({
+          schema: "pirate.hosted-enrollment/1",
+          id: installationEnrollmentId,
+          inviteId: null,
+          allowanceId: null,
+          expiresAt: now + 3600,
+          policyHash: hashText("fixture-renewal-policy"),
+          noticeSha256: hashText("fixture-renewal-notice"),
+          plan: c.original.plan,
+        })
+      : undefined;
     const installedDraft = linuxWeb2DraftFrom({
       schema: "pirate.linux-web2-draft/1",
       name: deployment.name,
       origin: deployment.origin,
       deployment,
       configuration: c.current(),
+      ...(renewalEnrollment
+        ? { authorization: { enrollment: renewalEnrollment, controllerSignature: ("0x" + "22".repeat(65)) as Hex } }
+        : {}),
       enrollment: {
         schema: "pirate.hosted-enrollment-status/1",
         enrollmentId: installationEnrollmentId,
@@ -489,7 +514,7 @@ export async function web2FirstSongFixture(options: { member?: MemberInstallatio
         installationId: c.profile.installationId,
         profile: deployment.directoryProfile,
         configurationUri: c.original.plan.uri,
-        operations: [
+        operations: options.discussionRenewal ? [] : [
           {
             kind: "registration",
             state: "consumed",
@@ -514,6 +539,17 @@ export async function web2FirstSongFixture(options: { member?: MemberInstallatio
         format: "der",
         type: "pkcs8",
       });
+    const registeredEnrollment = {
+      schema: "pirate.linux-web2-enrollment-evidence/1" as const,
+      transactionHash: c.original.transactionHash,
+      registrationBlock: "1",
+      registrationBlockHash: ("0x" + "1".repeat(64)) as Hex,
+      safeBlock: "1",
+      safeBlockHash: ("0x" + "1".repeat(64)) as Hex,
+      observedAt: String(Math.floor(Date.now() / 1000)),
+      configurationRevision: 1,
+      configurationSha256: canonicalDigest(c.current()),
+    };
     const installPlan = {
       schema: "pirate.linux-web2-install-plan/1" as const,
       planId: "web2-" + installationEnrollmentId.slice(2),
@@ -523,22 +559,25 @@ export async function web2FirstSongFixture(options: { member?: MemberInstallatio
       draft: installedDraft,
       releaseArtifactDigest: "0x" + "b".repeat(64),
       releaseSourceDigest: "0x" + "c".repeat(64),
-      ...(options.authorizationVersion === 2
+      ...(options.authorizationVersion === 2 && !options.discussionRenewal
         ? { publishingAttachmentDigest: attachment.digest }
         : {}),
       targetDigest: "d".repeat(64),
       hostFingerprint: "web2-first-song-fixture-host",
-      enrollment: {
-        schema: "pirate.linux-web2-enrollment-evidence/1" as const,
-        transactionHash: c.original.transactionHash,
-        registrationBlock: "1",
-        registrationBlockHash: ("0x" + "1".repeat(64)) as Hex,
-        safeBlock: "1",
-        safeBlockHash: ("0x" + "1".repeat(64)) as Hex,
-        observedAt: String(Math.floor(Date.now() / 1000)),
-        configurationRevision: 1,
-        configurationSha256: canonicalDigest(c.current()),
-      },
+      enrollment: renewalEnrollment
+        ? {
+            schema: "pirate.linux-web2-installation-authorization/1" as const,
+            enrollmentId: installationEnrollmentId,
+            controller: c.current().controller,
+            enrollmentSha256: canonicalDigest(renewalEnrollment),
+            expiresAt: String(now + 3600),
+            safeBlock: "1",
+            safeBlockHash: ("0x" + "1".repeat(64)) as Hex,
+            observedAt: String(Math.floor(Date.now() / 1000)),
+            configurationRevision: 1,
+            configurationSha256: canonicalDigest(c.current()),
+          }
+        : registeredEnrollment,
       registrationAuthority: {
         registrar: c.original.plan.registrar,
         registrarRevision: String(c.original.plan.registrarRevision),
@@ -547,7 +586,7 @@ export async function web2FirstSongFixture(options: { member?: MemberInstallatio
     };
     const applicationRelease = {
       schema: "pirate.complete-linux-web2-release/1" as const,
-      ...(options.authorizationVersion === 2
+      ...(options.authorizationVersion === 2 && !options.discussionRenewal
         ? { publishingAttachmentDigest: attachment.digest }
         : {}),
       artifactDigest: installPlan.releaseArtifactDigest,
@@ -566,11 +605,76 @@ export async function web2FirstSongFixture(options: { member?: MemberInstallatio
       release: signRecord(applicationRelease, nativeTrust, nativePrivateKey),
     };
     nativeOriginalJson = nativeCanonical(nativeOriginal);
+    if (options.discussionRenewal) {
+      const { web2PublishingActivationBodyFor } = await import("../../packages/community/web2-publishing-activation.ts");
+      const renewedBody = { ...attachmentBody, custodyBindingDigest: hashText("explicit-public-test-publisher-binding-renewed") };
+      const renewedAttachment = { ...renewedBody, digest: hashJson(renewedBody) };
+      installed = { grant, attachment: renewedAttachment };
+      const previousBody = web2PublishingActivationBodyFor({
+        plan: installPlan, attachment, managedProfileHash: hashText("actual Web2 fixture managed"), managedProfileGeneration: 1,
+      });
+      const successorBody = web2PublishingActivationBodyFor({
+        plan: installPlan, attachment: renewedAttachment, managedProfileHash: hashText("actual Web2 fixture managed"), managedProfileGeneration: 2,
+      });
+      const previousActivation = signRecord(previousBody, nativeTrust, nativePrivateKey);
+      const successorActivation = signRecord(successorBody, nativeTrust, nativePrivateKey);
+      const foreignKeys = generateKeyPairSync("ed25519");
+      const foreignTrust = {
+        keyId: nativeTrust.keyId,
+        spki: foreignKeys.publicKey.export({ format: "der", type: "spki" }).toString("base64"),
+      };
+      const foreignSuccessor = signRecord(
+        successorBody, foreignTrust, foreignKeys.privateKey.export({ format: "der", type: "pkcs8" }),
+      );
+      const proposal = {
+        planDigest: canonicalDigest(installPlan),
+        previousActivationDigest: canonicalDigest(previousBody),
+        body: successorBody,
+      };
+      const promotionRecord = {
+        schema: "pirate.web2-renewal-promotion/1", proposal, previous: previousActivation, successor: successorActivation,
+      };
+      const pin = canonicalDigest({ schema: "pirate.web2-renewal-archive/1", promotion: canonicalDigest(promotionRecord) });
+      discussionRenewal = {
+        pin,
+        cutover: JSON.stringify({ schema: "pirate.web2-renewal-cutover/1", archiveDigest: pin }) + "\n",
+        promotion: JSON.stringify(promotionRecord) + "\n",
+        foreignPromotion: JSON.stringify({ ...promotionRecord, successor: foreignSuccessor }) + "\n",
+        applied: JSON.stringify({
+          schema: "pirate.web2-publishing-activation-applied/1",
+          planId: installPlan.planId,
+          planDigest: canonicalDigest(installPlan),
+          activationDigest: canonicalDigest(successorBody),
+          containers: [{ key: "app", id: "1".repeat(64), startedAt: "2026-12-28T00:00:00Z" }],
+        }) + "\n",
+        previousActivation: nativeCanonical(previousActivation) + "\n",
+        successorActivation: nativeCanonical(successorActivation) + "\n",
+      };
+    }
+    if (options.discussionUpgrade) {
+      const next = {
+        ...installPlan,
+        generation: 2,
+        releaseArtifactDigest: "0x" + "e".repeat(64),
+        ...(options.discussionRenewal ? { enrollment: registeredEnrollment } : {}),
+      };
+      const release = { ...applicationRelease, artifactDigest: next.releaseArtifactDigest };
+      nextNativeRelease = nativeCanonical({
+        schema: "pirate.web2-native-application-upgrade/1", originalDigest: canonicalDigest(nativeOriginal),
+        previousGeneration: 1, previousPlanDigest: canonicalDigest(installPlan),
+        previousReleaseSha256: "1".repeat(64), releaseSha256: "2".repeat(64),
+        record: signRecord(next, nativeTrust, nativePrivateKey), release: signRecord(release, nativeTrust, nativePrivateKey),
+        trust: nativeTrust, durableScope: next.durableScope,
+      });
+    }
     await initializeWeb2NativeOriginal(community.db, nativeOriginalJson);
     }
     const env = {
       ...(nativeOriginalJson
         ? { NATIVE_APPLICATION_ORIGINAL_JSON: nativeOriginalJson }
+        : {}),
+      ...(discussionRenewal
+        ? { WEB2_PUBLISHING_ACTIVATION_JSON: discussionRenewal.successorActivation }
         : {}),
       DB: community.db,
       MEDIA: community.media,
@@ -1100,7 +1204,7 @@ export async function web2FirstSongFixture(options: { member?: MemberInstallatio
     return {
       // Actual selected application fixture; callers may join further runtimes
       // without a second server, authority mock or publishing attachment.
-      application: { env, deployment, grant, jobs, fetch: call, configuration: c.current, get db() { return community.db; },
+      application: { env, deployment, grant, jobs, nextNativeRelease, discussionRenewal, fetch: call, configuration: c.current, get db() { return community.db; },
         /** After closing the caller-owned runtime, use its settled copy for
          * requests, the account fence and publication job reads alike. */
         async rebind(runtime: Miniflare) {

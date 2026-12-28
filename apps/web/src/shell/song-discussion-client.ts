@@ -134,22 +134,46 @@ export function isRemoval(command: Command): command is Removal {
   return command.kind === "delete" || command.kind === "remove";
 }
 
-export async function readRemoval(postId: string, command: Removal, request: RequestScope): Promise<boolean | "held"> {
+export type CommentVote = Extract<Command, { kind: "vote" }> & { commentId: string };
+export function isCommentVote(command: Command): command is CommentVote {
+  return command.kind === "vote" && command.commentId !== null;
+}
+
+export type ReceiptCommand = Removal | CommentVote;
+export function isReceiptCommand(command: Command): command is ReceiptCommand {
+  return isRemoval(command) || isCommentVote(command);
+}
+
+export async function readReceipt(
+  postId: string, command: ReceiptCommand, request: RequestScope,
+): Promise<boolean | "held"> {
   const { requestId, kind, commentId, communityId, authorId } = command;
-  const query = new URLSearchParams({ receipt: requestId, kind, commentId, communityId, authorId });
+  const query = command.kind === "vote"
+    ? new URLSearchParams({
+        receipt: requestId, kind, commentId, vote: command.vote ?? "null",
+        version: String(command.version), communityId, authorId,
+      })
+    : new URLSearchParams({ receipt: requestId, kind, commentId, communityId, authorId });
   try {
     const response = await fetchEngagement(postId, authorId, request, "?" + query);
     if (response && await heldThread(response)) return "held";
     if (response?.status !== 200) return false;
     const data = await response.json();
-    return data?.requestId === requestId && data.targetId === commentId && data.kind === kind &&
-      data.communityId === communityId && data.postId === postId && data.authorId === authorId &&
-      Object.keys(data).length === 6;
+    const matched = data?.requestId === requestId && data.targetId === commentId && data.kind === kind &&
+      data.communityId === communityId && data.postId === postId && data.authorId === authorId;
+    if (command.kind === "vote")
+      return matched && data.vote === command.vote && data.version === command.version &&
+        Object.keys(data).length === 8;
+    return matched && Object.keys(data).length === 6;
   } catch (error) {
     if (error instanceof DiscussionSessionExpired) throw error;
     // A failed lookup cannot settle a command or prevent a fresh thread read.
     return false;
   }
+}
+
+export function readRemoval(postId: string, command: Removal, request: RequestScope) {
+  return readReceipt(postId, command, request);
 }
 
 export type Acknowledgement = "saved" | { commentId: string };

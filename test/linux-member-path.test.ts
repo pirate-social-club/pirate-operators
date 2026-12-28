@@ -22,3 +22,12 @@ test("an approved named phone page keeps its first verified upvote across a stor
     t.diagnostic(report);
     assert.match(report, /^# pass 1$/m);
   });
+
+test("Linux discussion preserves enrollment and receipts through restart and a generation change",
+  { timeout: 240000 }, async t => {
+    const run = await lowPortNamespace(t, 230000);
+    if (!run) return t.skip("this host does not allow a private network namespace");
+    const report = await run(80, "--test", "--test-reporter=tap", join(import.meta.dirname, "fixtures/linux-song-engagement.ts"));
+    t.diagnostic(report);
+    assert.match(report, /^# pass 1$/m);
+  });

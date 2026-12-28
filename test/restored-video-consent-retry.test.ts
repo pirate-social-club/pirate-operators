@@ -155,3 +155,97 @@ test("return leaves Dance and journaled waiting videos untouched", async t => {
   settleCommunity(file);
   assert.deepEqual(rows(), original);
 });
+
+test("return holds pending public-feed jobs across states idempotently and clears dead leases", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "returned-pending-videos-"));
+  const file = join(dir, "community.sqlite");
+  const db = new DatabaseSync(file);
+  t.after(async () => {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  db.exec(`CREATE TABLE community_media(id TEXT,community_id TEXT,request_id TEXT,state TEXT,
+    purpose TEXT,revision INTEGER,expires_at INTEGER,body TEXT);
+    CREATE TABLE dance_private_video_releases(community_id TEXT, released_media_id TEXT)`);
+  const insert = db.prepare(`INSERT INTO community_media VALUES (?, 'community', ?, ?, ?, 1, ?, ?)`);
+  const base = (id: string, state: string, purpose = "public-feed") => ({
+    id, state, purpose, revision: 1, publicConsent: purpose === "public-feed",
+    mediaPolicyVersion: "song-clip/1", recordingSha256: "a".repeat(64),
+    ...(purpose === "public-feed" ? { publicationConsent: "pirate.public-video/1" } : {}),
+  });
+  const pinnedIntent = {
+    postId: `0x${"1".repeat(64)}`,
+    authorId: `0x${"2".repeat(64)}`,
+    configurationRevision: 1,
+    video: { uri: "ipfs://bafyvideo", sha256: `0x${"3".repeat(64)}`, byteLength: 100, mediaType: "video/mp4" },
+    manifest: { uri: "ipfs://bafymanifest", sha256: `0x${"4".repeat(64)}`, byteLength: 50, mediaType: "application/json" },
+  };
+  const heldCases: Record<string, { state: string; extra: Record<string, unknown> }> = {
+    "queued-clip": { state: "queued", extra: { sourceKey: "source/queued", sealedAt: 10 } },
+    "processing-clip": {
+      state: "processing",
+      extra: {
+        sourceKey: "source/processing", sealedAt: 11,
+        claim: "worker-claim-1", interruptedClaim: "worker-claim-0", leaseUntil: 999_999,
+        rendition: { sha256: "b".repeat(64), bytes: 100, durationMs: 6000, width: 320, height: 240, videoCodec: "h264", audioCodec: "aac" },
+      },
+    },
+    "low-balance-clip": { state: "publishing", extra: { renditionKey: "rendition/low", error: "publication_publisher_balance_low" } },
+    "fee-cap-clip": { state: "publishing", extra: { renditionKey: "rendition/cap", error: "publication_fee_exceeds_cap" } },
+    "waiting-storage-clip": { state: "publishing", extra: { renditionKey: "rendition/wait", waitingSince: 100, error: "media_waiting_for_storage" } },
+    "pinned-low-balance-clip": {
+      state: "publishing",
+      extra: { renditionKey: "rendition/pinned", storedAt: 50, error: "publication_publisher_balance_low", videoPost: pinnedIntent },
+    },
+  };
+  for (const [id, { state, extra }] of Object.entries(heldCases)) {
+    insert.run(id, id, state, "public-feed", Number.MAX_SAFE_INTEGER, JSON.stringify({ ...base(id, state), ...extra }));
+  }
+  const untouchedCases: Record<string, { state: string; purpose?: string; expiresAt?: number; extra?: Record<string, unknown> }> = {
+    "ready-clip": { state: "ready", extra: { renditionKey: "rendition/ready", videoPost: { ...pinnedIntent, transactionHash: `0x${"5".repeat(64)}` } } },
+    "failed-control": { state: "failed", expiresAt: 5_000_000, extra: { sourceKey: "source/failed", error: "media_render_timeout" } },
+    "withdrawn-clip": { state: "withdrawn", expiresAt: 5_000_000 },
+    "private-queued": { state: "queued", purpose: "private-review", expiresAt: 5_000_000, extra: { sourceKey: "source/private" } },
+    "signed-unsent": { state: "publishing", extra: { videoPost: { ...pinnedIntent, operation: { prepared_json: "signed", retryAt: null } } } },
+    "unsent-create-only": { state: "publishing", extra: { videoPost: { ...pinnedIntent, unsentCreate: { prepared_json: "prior" } } } },
+  };
+  for (const [id, spec] of Object.entries(untouchedCases)) {
+    const purpose = spec.purpose ?? "public-feed";
+    const expiresAt = spec.expiresAt ?? Number.MAX_SAFE_INTEGER;
+    insert.run(id, id, spec.state, purpose, expiresAt, JSON.stringify({ ...base(id, spec.state, purpose), expiresAt, ...spec.extra }));
+  }
+  const read = () => Object.fromEntries(
+    (db.prepare("SELECT * FROM community_media ORDER BY id").all() as { id: string; state: string; revision: number; expires_at: number; body: string }[])
+      .map(row => [row.id, row]),
+  );
+  const before = read();
+  const settledAt = 1_700_000_000_000;
+  settleCommunity(file, settledAt);
+  const afterFirst = read();
+
+  for (const id of Object.keys(heldCases)) {
+    const row = afterFirst[id]!;
+    const body = JSON.parse(row.body) as Record<string, unknown>;
+    assert.equal(row.state, "failed", id);
+    assert.equal(row.revision, 2, id);
+    assert.equal(row.expires_at, settledAt + month, id);
+    assert.equal(body.state, "failed", id);
+    assert.equal(body.revision, 2, id);
+    assert.equal(body.expiresAt, settledAt + month, id);
+    assert.equal(body.error, "media_public_consent_required", id);
+    assert.equal(body.returnError, "media_public_consent_required", id);
+    assert.equal(body.claim, undefined, id);
+    assert.equal(body.interruptedClaim, undefined, id);
+    assert.equal(body.leaseUntil, undefined, id);
+    assert.equal(body.waitingSince, undefined, id);
+    assert.equal(body.recordingSha256, "a".repeat(64), id);
+  }
+  assert.deepEqual((JSON.parse(afterFirst["pinned-low-balance-clip"]!.body) as { videoPost?: unknown }).videoPost, pinnedIntent);
+  for (const id of Object.keys(untouchedCases)) {
+    assert.deepEqual(afterFirst[id], before[id], id);
+  }
+
+  // Duplicate settlement with a later clock must not bump revisions or reset expiry.
+  settleCommunity(file, settledAt + 60_000);
+  assert.deepEqual(read(), afterFirst);
+});

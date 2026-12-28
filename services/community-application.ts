@@ -348,6 +348,8 @@ export interface DancePrivatePracticeRuntimeInputs {
   renderer: Pick<Fetcher, "fetch">;
   verdictPublisher?: import("./dance-private-verdict-publisher.ts").DancePrivateVerdictPublisher;
 }
+export type SongDispatch = (now: () => number, run: (verify?: SongVerification) => Promise<Response>) => Promise<Response>;
+
 export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv, UpgradeHold {
   QUICKNET_KARAOKE_SOURCE?: string;
   DB: D1Database;
@@ -1519,7 +1521,7 @@ export async function web2PublishingActivationEnvironment(
 export async function communityFetch(
   request: Request, env: CommunityEnv, provided?: CommunityDependencies,
   /** What the server's entry has already read for this very request. */
-  entry: { timing?: RequestTiming; original?: Web2InstalledOriginal } = {},
+  entry: { timing?: RequestTiming; original?: Web2InstalledOriginal; discussion?: SongDispatch } = {},
 ): Promise<Response> {
   const timing = entry.timing ?? new RequestTiming();
   if ((env.PUBLIC_RESULTS || isMemberAction(request)) && request.method === "POST" && new URL(request.url).pathname === "/api/study/lessons") {
@@ -1527,7 +1529,7 @@ export async function communityFetch(
       reading = isWeb2Deployment(deployment) && await openLessonReading(request, env.DB,
         { communityId: deployment.directoryProfile.communityId, origin: deployment.origin });
     if (reading) {
-      const answer = await answerRequest(reading, env, provided, timing, entry.original),
+      const answer = await answerRequest(reading, env, provided, timing, entry.original, entry.discussion),
         lesson = answer.ok ? (await answer.clone().json()) as { status?: unknown } | null : null;
       if (lesson?.status === "active") {
         const headers = new Headers(answer.headers);
@@ -1537,11 +1539,11 @@ export async function communityFetch(
       }
     }
   }
-  return answerRequest(request, env, provided, timing, entry.original);
+  return answerRequest(request, env, provided, timing, entry.original, entry.discussion);
 }
 async function answerRequest(
   request: Request, env: CommunityEnv, provided: CommunityDependencies | undefined,
-  timing: RequestTiming, installed: Web2InstalledOriginal | undefined,
+  timing: RequestTiming, installed: Web2InstalledOriginal | undefined, discussion?: SongDispatch,
 ): Promise<Response> {
   try {
     const deployment = provided?.deployment ?? deploymentProfile(env);
@@ -1584,7 +1586,7 @@ async function answerRequest(
     return timed(await nativeBusinessResponse({request,env:businessEnv,
       configuration:freshAuthority(actual, deployment),
       privateDance:actual.privateDance,
-      business:()=>communityFetchBusiness(request,businessEnv,actual,Boolean(provided?.privateDance),timing,images,provided)}), pathname, timing);
+      business:()=>communityFetchBusiness(request,businessEnv,actual,Boolean(provided?.privateDance),timing,images,provided,discussion)}), pathname, timing);
   } catch(error) {
     if(error instanceof CommunityError)return timed(Response.json({...(error.details??{}),error:error.code},{status:error.status,headers:{"cache-control":"no-store"}}),new URL(request.url).pathname,timing);
     throw error;
@@ -1693,6 +1695,7 @@ async function communityFetchBusiness(
   timing = new RequestTiming(),
   images?: CommunityImages,
   providedPorts?: CommunityDependencies,
+  discussion?: SongDispatch,
 ): Promise<Response> {
   const deployment=ports?.deployment??deploymentProfile(env);
   const web2 = isWeb2Deployment(deployment);
@@ -1825,7 +1828,7 @@ async function communityFetchBusiness(
     if (web2 && url.pathname.startsWith(actionPrefix)) {
       const host = ports.launchLeaderboard, now = ports.now ?? Date.now;
       return await namedAction(request, env.DB, deployment.planId, security, settledMember, now,
-        inner => communityFetch(inner, env, providedPorts, { timing }),
+        inner => communityFetch(inner, env, providedPorts, { timing, discussion }),
         host && (async (postId, origin, recheck) => reply(await launchSongBoard(
           request, env.DB, deployment, bytes32(postId), host, now, { origin, recheck }))));
     }
@@ -1833,8 +1836,8 @@ async function communityFetchBusiness(
     if (engagement) {
       const postId = engagement[2], now = ports.now ?? Date.now;
       security.set("cache-control", "no-store");
-      return reply(await songEngagement(request, {
-        db: env.DB, context, postId, now, verify: songEngagementProvider(env, now),
+      const run = async (verify?: SongVerification) => reply(await songEngagement(request, {
+        db: env.DB, context, postId, now, verify,
         upgradeHold: env.UPGRADE_HOLD,
         settled: settledMember,
         published: async () => {
@@ -1847,6 +1850,7 @@ async function communityFetchBusiness(
           return { controller: current.controller, transaction: records[0].transactionHash, pageApproved };
         },
       }, !!engagement[1]));
+      return await (discussion ? discussion(now, run) : run(songEngagementProvider(env, now)));
     }
     // The bot keeps the message first and works on it later, so taking it does
     // not wait for the chain.
@@ -3563,7 +3567,7 @@ async function communityFetchBusiness(
     }
     if (request.method === "GET" && url.pathname === "/api/feed") {
       const [livePosts, telegram] = await Promise.all([
-        liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()),
+        liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()).catch(() => undefined),
         connectedTelegramBot(env),
       ]);
       const posts = songs?.posts ?? (await publicSongViews(env.DB, config, publicReads, "posted"));
@@ -3573,7 +3577,7 @@ async function communityFetchBusiness(
         communityId: config.communityId,
         posts,
         ...(older ? { older } : {}),
-        livePosts,
+        ...(livePosts ? { livePosts } : {}),
         ...telegram,
       };
       return reply(feed);

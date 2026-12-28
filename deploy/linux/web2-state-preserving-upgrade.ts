@@ -65,7 +65,8 @@ import {
 } from "./backend-state.ts";
 import { linuxCreateRuntimeProfileFrom } from "./create-runtime-profile.ts";
 import { pinOriginalFence } from "./final-fence-unlink.ts";
-import type { NativeGraph } from "./full-native-config.ts";
+import { requireDiscussionContinuity, type NativeGraph } from "./full-native-config.ts";
+import { discussionPolicy, discussionRecovery, discussionRenewalFiles, discussionReturnFiles } from "../../services/linux-discussion-policy.ts";
 import {
   canonicalDigest,
   readPrivateJSON,
@@ -132,7 +133,7 @@ import {
   validateWeb2SchemaPlan,
 } from "./web2-initialization.ts";
 import {
-  validateAppendOnlyMigrationTransition,
+  SONG_ENGAGEMENT_MIGRATION, validateAppendOnlyMigrationTransition,
 } from "./web2-append-only-migrations.ts";
 import {
   cleanupStaleBackupStagingDirectories,
@@ -3232,6 +3233,31 @@ async function runWeb2StatePreservingUpgrade(
     ? successorPolicy : priorPolicy, existingRelease.graph);
   requireLiveGraph(existingLaunch.minimumGeneration === successorPolicy.generation
     ? successorPolicy : priorPolicy, existingRelease.graph);
+  // Refuse policy loss, a new grant, an unsupported successor or a recovery
+  // before preparing the transition. Success would otherwise clear the restore receipt.
+  const planFiles = await readdir(planDirectory);
+  const dormantReturn = discussionReturnFiles.some(name => planFiles.includes(name));
+  const requested = requireDiscussionContinuity(priorPolicy.graph, successorPolicy.graph, { dormant: dormantReturn });
+  requireDiscussionContinuity(priorPolicy.graph, existingRelease.graph, { dormant: dormantReturn });
+  if (requested && !dormantReturn) {
+    const failure = "web2_upgrade_discussion_continuity_required";
+    insist(![...discussionRecovery, ...discussionRenewalFiles].some(name => planFiles.includes(name)) &&
+      originalPlan.generation === 1 && successorPolicy.generation === priorPolicy.generation + 1 &&
+      [priorPolicy.generation, successorPolicy.generation].includes(existingLaunch.minimumGeneration) &&
+      (existingLaunch.minimumGeneration === 1 ? !Object.hasOwn(existingLaunch, "upgradeDigest") :
+        typeof existingLaunch.upgradeDigest === "string" && /^[a-f0-9]{64}$/.test(existingLaunch.upgradeDigest)) &&
+      Object.hasOwn(bootstrap.sourceHashes, "services/linux-discussion-policy.ts") &&
+      Object.hasOwn(bootstrap.sourceHashes, "services/linux-song-engagement.ts"), failure, 409);
+    const intent = await readPrivateJSON(join(planDirectory, "web2-start-intent.json"));
+    insist(canonicalDigest(intent) === canonicalDigest({ planId: originalPlan.planId,
+      planDigest: canonicalDigest(originalPlan), installationId: originalPlan.installationId,
+      targetDigest: originalPlan.targetDigest }), failure, 409);
+    for (const p of [priorPolicy, successorPolicy]) {
+      const prize = (p.privatePractice ?? p.privatePracticeTemplate)?.rewards?.profile;
+      insist(discussionPolicy(requested, prize && JSON.stringify(prize)).communityId ===
+        originalPlan.draft.enrollment.communityId, failure, 409);
+    }
+  }
   const preservedOwnerBindingNames = new Set([
     "OWNER_GRANT_JSON",
     "OWNER_AUTHORIZATION_JSON",
@@ -3286,6 +3312,12 @@ async function runWeb2StatePreservingUpgrade(
     successorPolicy.graph.migrationPlanFile,
     bootstrap.files["migration-plan.json"],
   );
+  if (requested) {
+    const { name, sha256 } = SONG_ENGAGEMENT_MIGRATION;
+    insist(bootstrap.files["sql/" + name] === sha256 &&
+      successorMigrationPlan.migrations.some(m => m.name === name && m.sha256 === sha256),
+      "web2_upgrade_discussion_migration_required", 409);
+  }
   const migrationTransition = await validateAppendOnlyMigrationTransition(
     priorMigrationPlan.migrations,
     successorMigrationPlan.migrations,
@@ -4138,6 +4170,7 @@ async function runWeb2StatePreservingUpgrade(
       }
     }
     const graph = buildGraph();
+    requireDiscussionContinuity(successorPolicy.graph, graph, { dormant: dormantReturn });
     requireMaintenanceGraph(successorPolicy, graph);
     requireLiveGraph(successorPolicy, graph);
     const releaseBody: FullRelease = {
@@ -4257,6 +4290,15 @@ async function runWeb2StatePreservingUpgrade(
       409,
     );
     const verifiedRelease = await verifyInstalledRelease(staged.release, captured.trust);
+    requireDiscussionContinuity(successorPolicy.graph, verifiedRelease.graph, { dormant: dormantReturn });
+    if (requested) insist(verifiedRelease.artifactDigest === bootstrap.artifactDigest &&
+      verifiedRelease.sourceDigest === bootstrap.sourceDigest &&
+      staged.upgrade.record.body.generation === successorPolicy.generation &&
+      staged.upgrade.previousGeneration === priorPolicy.generation &&
+      staged.upgrade.releaseSha256 === successorMigrationPlan.releaseSha256 &&
+      staged.upgrade.record.body.targetDigest === targetDigest &&
+      canonicalDigest(verifiedRelease.graph) === canonicalDigest(buildGraph()),
+      "web2_upgrade_discussion_staged_changed", 409);
     requireMaintenanceGraph(successorPolicy, verifiedRelease.graph);
     requireLiveGraph(successorPolicy, verifiedRelease.graph);
   }

@@ -122,7 +122,7 @@ export async function videoSite(t: TestContext) {
     f.pinJournal(db => db.prepare("VACUUM INTO ?").run(journal));
     await start();
 
-    return async () => {
+    return async (options: { repeatSettle?: boolean } = {}) => {
       await stop();
       await placeCommunityReturn({ opened, state, keys: join(folder, "keys"),
         setup: join(folder, "setup"), copySha256: "a".repeat(64) });
@@ -138,7 +138,9 @@ export async function videoSite(t: TestContext) {
         }
       });
       assert.equal(files.length, 1);
-      settleCommunity(join(dbRoot, files[0]!));
+      const dbFile = join(dbRoot, files[0]!);
+      settleCommunity(dbFile);
+      if (options.repeatSettle) settleCommunity(dbFile, Date.now() + 60_000);
       const placed = join(state, PIN_JOURNAL);
       settlePinJournal(placed);
       // No purchase occurred between snapshot and loss. Rebind the fixture's
@@ -162,6 +164,9 @@ export async function videoSite(t: TestContext) {
       json_object('id','usage-'||n,'state','withdrawn','storedAt',?) FROM used`)
     .bind(communityId, Date.now()).run();
   const free = () => app.db.prepare("DELETE FROM community_media WHERE account_id='quota_fixture'").run();
+  const wallet = async (balance: `0x${string}`) => {
+    await f.chain.rpc("anvil_setBalance", [clips.config.publisher, balance]);
+  };
 
   async function visible(id: string) {
     const feed = await app.fetch("/api/media/feed");
@@ -178,5 +183,5 @@ export async function videoSite(t: TestContext) {
       fees: await app.db.prepare("SELECT count(*) AS n FROM spending_reservations WHERE asset='post_fee_wei'").first<number>("n"),
     };
   }
-  return { app, f, author, clips, record, process, sweep, restart, copy, full, free, visible, effects };
+  return { app, f, author, clips, record, process, sweep, restart, copy, full, free, wallet, visible, effects };
 }
