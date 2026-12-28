@@ -159,11 +159,10 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const { db, context, postId, now, verify } = thread, { communityId } = context;
   const { search } = new URL(request.url), write = request.method === "POST";
   insist(request.method === "GET" || (write && !anonymous), "method_not_allowed", 405);
-  // A 404 hides the optional controls. Give it only when the plans show that this
-  // is no returned site, or its owner started comments. A hold, an unreadable answer and every write go on below.
-  const returned = () => heldAfterReturn({ DB: db, UPGRADE_HOLD: thread.upgradeHold }, "comments");
-  if (thread.unselected && !write && thread.upgradeHold && !await returned())
-    throw new CommunityError("not_found", 404);
+  // A 404 hides the optional controls. It holds after a return too: setup gives a
+  // returned site the choice of the lost one, so there are no comments to hold back.
+  // Every write goes on below.
+  if (thread.unselected && !write && thread.upgradeHold) throw new CommunityError("not_found", 404);
   const voteRead = !write && search === "?view=vote";
   const moderationLookup = !write && !anonymous && receiptSearch.exec(search);
   const voteLookup = !write && !anonymous && !moderationLookup && voteReceiptSearch.exec(search);
@@ -208,7 +207,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const cleaning = owner && !voteRead && (!action || action.kind === "remove" || action.kind === "delete");
   let held = false;
   const requireReleasedComments = async () => {
-    held = await returned();
+    held = await heldAfterReturn({ DB: db, UPGRADE_HOLD: thread.upgradeHold }, "comments");
     requireDiscussion(held && !cleaning ? 0 : 1);
   };
   // Check before participation or verification, including commands that look

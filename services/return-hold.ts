@@ -140,8 +140,11 @@ export async function returnReleaseApi(request: Request, env: Held, ports: {
   freshController(): Promise<string>;
   /** Null without Rewards. */
   rewards(): RewardStore | null;
+  /** The signed settings have no comments, so there are none to start. */
+  withoutComments?: boolean;
   now?: () => number;
 }) {
+  const offered = HELD_WORK.filter((work) => work !== "comments" || !ports.withoutComments);
   const url = new URL(request.url), { context } = ports, releasing = url.pathname === "/api/operator/return/release";
   if (!releasing && url.pathname !== "/api/operator/return") return null;
   insist(request.method === (releasing ? "POST" : "GET") && !url.search, "not_found", 404);
@@ -165,7 +168,7 @@ export async function returnReleaseApi(request: Request, env: Held, ports: {
   const rewardsOff = !store && await env.DB.withSession("first-primary")
     .prepare("SELECT 1 AS yes FROM reward_programs LIMIT 1").first("yes") === 1;
   if (releasing) {
-    const body = await jsonBody(request, 65536), work = HELD_WORK.find((name) => name === body.work);
+    const body = await jsonBody(request, 65536), work = offered.find((name) => name === body.work);
     insist(work, "invalid_return_release");
     exact(body, work === "drawings" ? ["work", "offerIds"] : ["work"]);
     insist(work !== "drawings" || !rewardsOff, "community_return_rewards_off", 409);
@@ -184,7 +187,7 @@ export async function returnReleaseApi(request: Request, env: Held, ports: {
     insist(meta.changes, "session_required", 401);
   }
   const held: HeldWork[] = [];
-  for (const work of HELD_WORK) if (!await released(env.DB, hold, work)) held.push(work);
+  for (const work of offered) if (!await released(env.DB, hold, work)) held.push(work);
   const lost = lives.length ? { lostLives: lives } : {}, { copiedAt } = hold;
   const about = { ...(copiedAt && held.includes("comments") && { copiedAt }), ...lost };
   return held.includes("drawings") ? { held, drawings, ...(rewardsOff && { rewardsOff }), ...about } : { held, drawings: [], ...about };
