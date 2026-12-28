@@ -611,6 +611,33 @@ test("a withdrawn song's Dance takes no other dance's place in the round", async
   assert.deepEqual(warnings, []);
 });
 
+test("a song's board stays quick with thousands of members", async t => {
+  const { count, board, db, sqlite } = await installed(t);
+  // An installed site has this second index on the bindings too.
+  await sqlite.exec(`CREATE INDEX learning_authority_credential_subject
+    ON credential_bindings(namespace,network,subject COLLATE NOCASE)`);
+  await count(launchAt * 1000);
+  await count();
+  let from = 1;
+  for (const members of [300, 2000, 5000]) {
+    const more = "WITH RECURSIVE n(i) AS (SELECT ? UNION ALL SELECT i+1 FROM n WHERE i<?) ";
+    const add = (sql: string) => db.prepare(more + sql).bind(from, members - 1).run();
+    await add("INSERT INTO community_accounts SELECT 'many-'||i,'0x'||printf('%064x',i+1000),0 FROM n");
+    await add("INSERT INTO credential_bindings SELECT 'tie-'||i,'many-'||i,'moss',6343,'0xc'||printf('%039x',i),0 FROM n");
+    await add(`INSERT INTO karaoke_state SELECT substr(d.key,1,length(d.key)-64)||printf('%064x',i),
+      json_set(d.value,'$.learner','0xc'||printf('%039x',i),'$.id','0x'||printf('%064x',i)) FROM n
+      JOIN (SELECT key,value FROM karaoke_state WHERE key LIKE 'launchDay:v1:%' ORDER BY key DESC LIMIT 1) d`);
+    from = members;
+    const started = performance.now();
+    const { rows } = await board();
+    const took = performance.now() - started;
+    t.diagnostic(`board of ${members} members: ${Math.round(took)} ms`);
+    assert.equal(rows.length, 8);
+    // Well above the usual time, far below one that grows with the square of the members.
+    assert.ok(took < members / 2 + 250, `${members} members took ${Math.round(took)} ms`);
+  }
+});
+
 test("many members cost the board no more questions than one", async t => {
   const { count, board, db, sqlite } = await installed(t);
   await count(launchAt * 1000);

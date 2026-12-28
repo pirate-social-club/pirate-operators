@@ -79,12 +79,14 @@ export function songBoardAuthority(
 ) {
   const { communityId } = deployment.directoryProfile;
   return launchAuthority(db, deployment, async () => {
+    // CROSS JOIN keeps SQLite on this order: each learner's sign-in by its address.
+    // The other way round it reads all learners once per sign-in.
     const rows = await db.prepare(
       `SELECT b.account_id,b.binding_id,b.subject,a.author_id,
          CASE WHEN NOT ${isHeldProfileText("p.community_id", "p.account_id")} THEN p.display_name END AS name
        FROM (SELECT DISTINCT json_extract(value,'$.learner') AS learner FROM karaoke_state
          WHERE key>=? AND key<? AND json_extract(value,'$.postId')=?) d
-       JOIN credential_bindings b ON b.namespace='moss' AND b.network=6343 AND b.subject=d.learner
+       CROSS JOIN credential_bindings b ON b.namespace='moss' AND b.network=6343 AND b.subject=d.learner
        JOIN community_accounts a ON a.account_id=b.account_id
        LEFT JOIN community_profiles p ON p.account_id=a.account_id AND p.community_id=?`,
     ).bind(...range(launchDayPrefix(songOf(deployment))), postId, communityId)
