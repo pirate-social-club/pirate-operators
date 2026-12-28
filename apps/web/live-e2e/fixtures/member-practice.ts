@@ -255,7 +255,7 @@ export async function practice(page: Page, host: string, origin: string, canonic
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   page.on("pageerror", error => console.error(error.message));
   page.on("console", message => {
-    if (message.type() === "error") console.error("practice browser", message.text().slice(0, 700));
+    if (message.type() === "error") console.error("practice browser", message.text().slice(0, 250));
   });
   try {
     if (activity === "dance") {

@@ -16,7 +16,7 @@ import {
   validDanceCaptureWindow,
 } from "./dance-capture-window.ts";
 
-const refused = (at = "", facts: unknown = null) => (console.error("DIAG refused", at, JSON.stringify(facts)), new Error("dance_capture_incomplete"));
+const refused = () => new Error("dance_capture_incomplete");
 
 /** Keep the complete zero-based capture prefix, including its assigned cue.
  * Only the tail after the frozen endpoint is removed. Packets are copied,
@@ -45,7 +45,7 @@ export async function boundDanceRecording(input: {
     !Number.isSafeInteger(input.maximumBytes) ||
     input.maximumBytes <= 0
   )
-    throw refused("r1");
+    throw refused();
   const end = bodyEndMs / 1000;
   const fitsCue = (start: number) =>
     noPose
@@ -88,13 +88,13 @@ export async function boundDanceRecording(input: {
       videoCodec !== "avc" ||
       (audioCodec !== "aac" && audioCodec !== "opus")
     )
-      throw refused("r2");
+      throw refused();
     const [videoConfig, audioConfig] = await Promise.all([
       video.getDecoderConfig(),
       audio.getDecoderConfig(),
     ]);
     current();
-    if (!videoConfig || !audioConfig) throw refused("r3");
+    if (!videoConfig || !audioConfig) throw refused();
     const videoOutput = new EncodedVideoPacketSource("avc"),
       audioOutput = new EncodedAudioPacketSource(audioCodec);
     output.addVideoTrack(videoOutput);
@@ -113,11 +113,11 @@ export async function boundDanceRecording(input: {
         // The app's realtime baseline capture has no reordered frames. Do not
         // cut a dependency out of another encoder's reordered stream.
         if (packet.timestamp < previous || packet.duration <= 0)
-          throw refused("r4", { kind, t: packet.timestamp, previous, d: packet.duration });
+          throw refused();
         // Non-presented AAC pre-roll may seed decoder history. This path
         // cannot preserve negative timestamps, so refuse instead of silently
         // dropping a packet or shifting either track to make it fit.
-        if (packet.timestamp < 0) throw refused("r5");
+        if (packet.timestamp < 0) throw refused();
         if (first) {
           starts[kind] = packet.timestamp;
           if (
@@ -125,11 +125,11 @@ export async function boundDanceRecording(input: {
               ? packet.type !== "key" || !fitsCue(packet.timestamp)
               : Math.round(packet.timestamp * 1e6) > audioStartLimitMs * 1000
           )
-            throw refused("r6", { kind, t: packet.timestamp, type: packet.type });
+            throw refused();
           coveredUntil = packet.timestamp;
         }
         if (packet.timestamp >= end) break;
-        if (packet.timestamp - coveredUntil > 0.000001) throw refused("r7", { kind, t: packet.timestamp, coveredUntil, type: packet.type });
+        if (packet.timestamp - coveredUntil > 0.000001) throw refused();
         previous = packet.timestamp;
         coveredUntil = Math.max(
           coveredUntil,
@@ -151,14 +151,14 @@ export async function boundDanceRecording(input: {
         first = false;
       }
       current();
-      if (first || coveredUntil + 0.000001 < end) throw refused("r8", { kind, coveredUntil, end });
+      if (first || coveredUntil + 0.000001 < end) throw refused();
       if (kind === "video") videoOutput.close();
       else audioOutput.close();
     };
     await Promise.all([copy("video"), copy("audio")]);
     current();
     if (Math.round(Math.min(starts.video, starts.audio) * 1e6) !== 0)
-      throw refused("r9");
+      throw refused();
     await output.finalize();
     current();
     if (!target.buffer || target.buffer.byteLength > input.maximumBytes)
@@ -176,7 +176,7 @@ export async function boundDanceRecording(input: {
         verified.getPrimaryAudioTrack(),
       ]);
       current();
-      if (!v || !a) throw refused("r10");
+      if (!v || !a) throw refused();
       const [videoEnd, audioEnd, containerEnd, videoStart, audioStart] =
         await Promise.all([
           v.computeDuration(),
@@ -194,7 +194,7 @@ export async function boundDanceRecording(input: {
           (value) => Math.round(value * 1000) !== bodyEndMs,
         )
       )
-        throw refused("r11");
+        throw refused();
     } finally {
       verified.dispose();
     }

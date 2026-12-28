@@ -51,7 +51,6 @@ export function startDanceCapture(
   let finishTimer: ReturnType<typeof setTimeout> | undefined;
   let watch: ReturnType<typeof setInterval> | undefined;
   const covered = { video: 0, audio: 0 };
-  const diag = { began: performance.now(), opened: 0, v: 0, a: 0, firstV: -1, firstA: -1, firstVAt: 0, firstAAt: 0, stopAt: 0 };
   let resolve!: (take: DanceRecordedTake) => void,
     reject!: (error: unknown) => void;
   const result = new Promise<DanceRecordedTake>((yes, no) => {
@@ -74,7 +73,6 @@ export function startDanceCapture(
   const fail = (error: unknown) => {
     if (stopped) return;
     stopped = true;
-    console.error('DIAG fail', error instanceof Error ? error.message : String(error), JSON.stringify({ ...diag, covered, at: performance.now(), end: session.body_end_ms }).replace(/(\.\d)\d+/g, '$1'));
     controller.abort();
     cleanup();
     void capture?.cancel().catch(() => {});
@@ -93,7 +91,6 @@ export function startDanceCapture(
   const finish = async () => {
     if (stopped || finishing || !capture) return;
     finishing = true;
-    diag.stopAt = performance.now();
     try {
       current();
       const original = await capture.stop();
@@ -107,7 +104,6 @@ export function startDanceCapture(
       });
       current();
       stopped = true;
-      console.error('DIAG ok', JSON.stringify({ ...diag, covered }).replace(/(\.\d)\d+/g, '$1'));
       cleanup();
       resolve({
         sessionId: session.session_id,
@@ -171,7 +167,6 @@ export function startDanceCapture(
       onSourceSample(sample) {
         try {
           current();
-          if (sample.kind === 'video') { if (!diag.v++) { diag.firstV = sample.timestampMs; diag.firstVAt = performance.now(); } } else if (!diag.a++) { diag.firstA = sample.timestampMs; diag.firstAAt = performance.now(); }
           // A native camera's first VideoFrame can have no duration. It still
           // establishes the shared origin, but contributes no covered time.
           // Subsequent samples and the encoded-file check must prove coverage.
@@ -209,7 +204,6 @@ export function startDanceCapture(
       },
     });
     capture = started;
-    diag.opened = performance.now();
     if (stopped) {
       await started.cancel();
       return;
