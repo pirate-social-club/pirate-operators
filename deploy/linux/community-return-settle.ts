@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { VIDEO_CONSENT } from "../../packages/community-media/contracts.ts";
-import { NEW_CHOREOGRAPHY_CLIP_POLICY, PUBLIC_RETENTION_MS } from "../../packages/community-media/validation.ts";
+import { PUBLIC_RETENTION_MS } from "../../packages/community-media/validation.ts";
 import { LOST_LIVE, REVIEW_LIVE } from "../../services/return-hold-file.ts";
 import { profileMediaHoldKey } from "../../packages/community-profile/store.ts";
 import { discussionHoldKey } from "../../services/song-thread.ts";
@@ -26,11 +26,12 @@ function change<T>(file: string, work: (db: DatabaseSync) => T) {
 }
 const count = (value: { changes: number | bigint }) => Number(value.changes);
 
-/** The member may have withdrawn a pending clip after this copy, whether queued,
- * processing, waiting for storage, or awaiting publisher funds or fees. Keep the
- * recording, consent and any pin intent as evidence, retire dead worker leases and
- * storage turns, and hold before any worker or wallet refill can publish it.
- * Signed operations and submitted transactions still need on-chain readback. */
+/** The member may have withdrawn a pending public clip or New Dance routine after
+ * this copy, whether queued, processing, waiting for storage, or awaiting publisher
+ * funds or fees. Keep the recording, consent and any pin intent as evidence, retire
+ * dead worker leases and storage turns, and hold before any worker or wallet refill
+ * can publish it. Signed operations, submitted transactions, private Dance review,
+ * performance clips and released Dance records stay untouched here. */
 function holdWaitingVideos(db: DatabaseSync, now: number) {
   if (!has(db, "community_media")) return;
   const released = has(db, "dance_private_video_releases")
@@ -45,12 +46,10 @@ function holdWaitingVideos(db: DatabaseSync, now: number) {
       AND json_extract(body,'$.videoPost.operation') IS NULL
       AND json_extract(body,'$.videoPost.unsentCreate') IS NULL
       AND json_extract(body,'$.videoPost.transactionHash') IS NULL
-      AND COALESCE(json_extract(body,'$.danceIntent'),'none')='none'
-      AND json_extract(body,'$.mediaPolicyVersion') IS NOT :choreography
       AND json_type(body,'$.performance') IS NULL AND request_id NOT LIKE 'dance-release:%'
       ${released}`).run({
     expires: now + PUBLIC_RETENTION_MS, reason: "media_public_consent_required",
-    consent: VIDEO_CONSENT, choreography: NEW_CHOREOGRAPHY_CLIP_POLICY.version,
+    consent: VIDEO_CONSENT,
   });
 }
 

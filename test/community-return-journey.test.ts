@@ -204,7 +204,8 @@ test(destroyed ? "a destroyed host with an unreachable former address allows pla
   assert.equal((await f.docker.readState()).containers.length, 0);
   assert.equal((await readdir(dirs.plan)).includes("web2-start-intent.json"), false);
   await port.checkRegisteredApproval!(selection, await f.approve(plan.binding));
-  // Stop after the batch commits, while the real guard is still in place.
+  // First prove an unreadable return-hold path fails before settlement or plan
+  // replacement; then stop after replacement commits while the guard remains.
   const hold = join(dirs.plan, RETURN_HOLD), guard = join(dirs.maintenance, "maintenance-guard.json");
   const guardBytes = await readFile(guard), { counts } = await f.docker.readState(), sends = f.hosted.state.sendCount;
   const stillStopped = async () => {
@@ -216,11 +217,85 @@ test(destroyed ? "a destroyed host with an unreachable former address allows pla
     assert.deepEqual(state.counts, counts);
     assert.equal(f.hosted.state.sendCount, sends);
   };
-  await mkdir(hold, { mode: 0o700 });
-  await assert.rejects(port.apply(selection), { code: "EISDIR" });
-  await stillStopped();
-  const keptPlan = await readFile(join(root, "returned/plan.json"), "utf8");
   const file = await returnedDatabase(dirs.database);
+  const readPlanState = () => {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      const row = db.prepare("SELECT original_digest,original_json FROM native_application_original WHERE singleton=1").get()!;
+      const sessions = Number(db.prepare("SELECT COUNT(*) AS count FROM community_sessions").get()!.count);
+      const textHolds = Number(db.prepare("SELECT COUNT(*) AS count FROM karaoke_state WHERE key LIKE 'communityReturn:profileText:%'").get()!.count);
+      return {
+        digest: String(row.original_digest),
+        originalJson: String(row.original_json),
+        activeRelease: db.prepare("SELECT 1 FROM sqlite_schema WHERE name='_pirate_web2_active_release'").get(),
+        mismatchedBinding: db.prepare("SELECT 1 FROM native_business_bindings WHERE original_digest<>?").get(row.original_digest!),
+        schema: db.prepare("PRAGMA schema_version").get(),
+        sessions,
+        textHolds,
+      };
+    } finally { db.close(); }
+  };
+  const precommit = readPlanState();
+  assert(precommit.sessions > 0, "expected copied sessions before return settlement");
+  assert.equal(precommit.textHolds, 0, "unexpected profile text holds before return settlement");
+  assert.notEqual(precommit.activeRelease, undefined, "expected active release table before replacement");
+  assert.equal(precommit.mismatchedBinding, undefined);
+  assert.notEqual(canonicalDigest(JSON.parse(precommit.originalJson).record.body), selection.planDigest);
+  assert.equal(rows.community_profiles?.length, 2);
+  assert.deepEqual(await f.storedRows(), rows);
+  await mkdir(hold, { mode: 0o700 });
+  let precommitSettlements = 0;
+  const { exec: realExec } = DatabaseSync.prototype;
+  DatabaseSync.prototype.exec = function (sql) {
+    if (sql === "DELETE FROM community_sessions") precommitSettlements++;
+    return realExec.call(this, sql);
+  };
+  try {
+    await assert.rejects(port.apply(selection), { code: "EISDIR" });
+  } finally {
+    DatabaseSync.prototype.exec = realExec;
+  }
+  await stillStopped();
+  assert.equal(precommitSettlements, 0, "EISDIR reached settlement");
+  const keptPlan = await readFile(join(root, "returned/plan.json"), "utf8");
+  const afterPrecommit = readPlanState();
+  assert.equal(afterPrecommit.digest, JSON.parse(keptPlan).digest);
+  assert.deepEqual(afterPrecommit, precommit);
+  assert.deepEqual(await f.storedRows(), rows);
+  assert((await lstat(hold)).isDirectory());
+  await rmdir(hold);
+  await assert.rejects(lstat(hold), { code: "ENOENT" });
+  t.diagnostic("EISDIR on return hold path refused before settlement and plan replacement");
+
+  const postcommitCut = Error("postcommit_before_guard_removal");
+  let guardRemovals = 0;
+  const { rm: realRm } = fs;
+  const cutGuardRemoval: typeof realRm = async (path, options) => {
+    if (path === guard) {
+      guardRemovals++;
+      throw postcommitCut;
+    }
+    return realRm(path, options);
+  };
+  try {
+    Object.assign(fs, { rm: cutGuardRemoval });
+    syncBuiltinESMExports();
+    await assert.rejects(port.apply(selection), (error: unknown) => error === postcommitCut);
+  } finally {
+    Object.assign(fs, { rm: realRm });
+    syncBuiltinESMExports();
+  }
+  assert.equal(guardRemovals, 1, "postcommit interruption did not reach guard removal");
+  await stillStopped();
+  const committedHold = await readFile(hold);
+  const committedHoldBody = JSON.parse(committedHold.toString("utf8")) as {
+    schema: string;
+    copySha256: string;
+    returnId: string;
+  };
+  assert.equal(committedHoldBody.schema, "pirate.community-return-hold/1");
+  assert.equal(committedHoldBody.copySha256, sha("a"));
+  assert.match(committedHoldBody.returnId, /^[a-f0-9]{64}$/);
   const committedPlan = () => {
     const db = new DatabaseSync(file, { readOnly: true });
     try {
@@ -234,7 +309,17 @@ test(destroyed ? "a destroyed host with an unreachable former address allows pla
     } finally { db.close(); }
   };
   const committed = committedPlan(), settled = await f.storedRows();
-  await rmdir(hold);
+  const afterPostcommit = readPlanState();
+  assert.equal(afterPostcommit.sessions, 0, "settlement did not purge copied sessions");
+  assert.equal(afterPostcommit.textHolds, 2, "profile text holds were not recorded for both profiles");
+  const communityId = (before["owner profile"]!.body as { profile: { communityId: string } }).profile.communityId;
+  const expectedTextHolds = [f.owner.accountId, f.member.accountId].map((accountId) => JSON.stringify({
+    key: `communityReturn:profileText:${communityId}:${accountId}`,
+    value: JSON.stringify({ heldRevision: 1, active: 1 }),
+  })).sort();
+  assert.deepEqual(settled.community_profiles, rows.community_profiles);
+  assert.deepEqual(settled.karaoke_state, [...(rows.karaoke_state ?? []), ...expectedTextHolds].sort());
+  assert.equal(await readFile(join(root, "returned/plan.json"), "utf8"), keptPlan);
   t.diagnostic("replacement committed with the original guard intact and no start");
 
   // The first discovery must finish before the account reads. Never count UDP
@@ -281,7 +366,8 @@ test(destroyed ? "a destroyed host with an unreachable former address allows pla
   assert.deepEqual(committedPlan(), committed);
   assert(await readFile(join(root, "returned/plan.json"), "utf8") === keptPlan, "saved plan changed");
   assert(JSON.stringify(await f.storedRows()) === JSON.stringify(settled), "retry changed settled rows");
-  const retryHold = existsSync(hold) ? await readFile(hold) : undefined;
+  const retryHold = await readFile(hold);
+  assert.deepEqual(retryHold, committedHold);
 
   const resumeAfterCut = async ({ cut, answer }: typeof cases[number]) => {
     const intentFile = join(dirs.plan, "web2-start-intent.json"), baseline = join(root, "returned/site.json");
@@ -466,13 +552,77 @@ test(destroyed ? "a destroyed host with an unreachable former address allows pla
   const { status, progress, current } = JSON.parse(lesson.body.toString("utf8"));
   assert.deepEqual([status, progress.resolved, progress.total, current.line.text], ["active", 3, 10, "Line 4"]);
   const after = await f.observe(), kept = await f.storedRows();
-  for (const [label, read] of Object.entries(before)) if (!/session/.test(label))
-    assert.deepEqual(after[label], read, label);
+  type ObservedProfileView = {
+    profile: {
+      schema: string;
+      communityId: string;
+      authorId: string;
+      revision: number;
+      displayName: string | null;
+      bio: string | null;
+      avatarRef: string | null;
+      coverRef: string | null;
+      returnHeld?: true;
+    };
+    [key: string]: unknown;
+  };
+  const expectedNames: Record<string, string> = {
+    "owner profile": "Harbor Steward",
+    "member profile": "Tide Singer",
+    "owner activity": "Harbor Steward",
+    "member activity": "Tide Singer",
+  };
+  const ownerProfileLabels = new Set(["owner profile", "member profile"]);
+  const publicProfileLabels = new Set(["owner activity", "member activity"]);
+  for (const label of [...ownerProfileLabels, ...publicProfileLabels]) {
+    assert(Object.hasOwn(before, label), `missing pre-return observation: ${label}`);
+    assert(Object.hasOwn(after, label), `missing post-return observation: ${label}`);
+  }
+  const heldProfile = (label: string, read: { status: number; body: unknown }, ownerView: boolean) => {
+    assert.equal(read.status, 200, label);
+    const body = read.body as ObservedProfileView;
+    const expectedName = expectedNames[label]!;
+    assert.equal(body.profile.revision, 1, label);
+    assert.equal(body.profile.displayName, expectedName, label);
+    assert.equal(body.profile.bio, `${expectedName} before the upgrade`, label);
+    assert.equal(body.profile.avatarRef, null, label);
+    assert.equal(body.profile.coverRef, null, label);
+    assert.equal(Object.hasOwn(body.profile, "returnHeld"), false, label);
+    return {
+      status: read.status,
+      body: {
+        ...body,
+        profile: {
+          ...body.profile,
+          displayName: null,
+          bio: null,
+          avatarRef: null,
+          coverRef: null,
+          ...(ownerView ? { returnHeld: true as const } : {}),
+        },
+      },
+    };
+  };
+  for (const [label, read] of Object.entries(before)) {
+    if (/session/.test(label)) continue;
+    if (ownerProfileLabels.has(label)) {
+      assert.deepEqual(after[label], heldProfile(label, read, true), label);
+    } else if (publicProfileLabels.has(label)) {
+      assert.deepEqual(after[label], heldProfile(label, read, false), label);
+      assert.equal(Object.hasOwn((after[label]!.body as ObservedProfileView).profile, "returnHeld"), false, label);
+    } else {
+      assert.deepEqual(after[label], read, label);
+    }
+  }
   const moving = new Set(["_pirate_web2_schema", "_pirate_linux_migrations", "_pirate_web2_active_release", "native_application_original",
     "native_business_bindings", "native_readback_nonces", "chain_scan_state", "community_sessions", "login_challenges"]);
   const gone = Object.entries(rows).filter(([table]) => !moving.has(table)).flatMap(([table, saved]) =>
     saved.filter((row) => !(kept[table] ?? []).includes(row)).map((row) => `${table}: ${String(row).slice(0, 200)}`));
   assert.deepEqual(gone, []);
+  assert.deepEqual(kept.community_profiles, rows.community_profiles);
+  const keptTextHolds = (kept.karaoke_state ?? []).filter((row) =>
+    String((JSON.parse(String(row)) as { key: string }).key).startsWith("communityReturn:profileText:"));
+  assert.deepEqual(keptTextHolds, expectedTextHolds);
 
   // The owner releases payouts. A member cannot.
   const release = async (who: typeof f.owner) => {

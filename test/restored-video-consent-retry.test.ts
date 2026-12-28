@@ -124,7 +124,7 @@ test("a restored source cannot be posted by ordinary retry or stale delivery", {
   });
 });
 
-test("return leaves Dance and journaled waiting videos untouched", async t => {
+test("return holds pending New Dance routines while leaving Dance releases and journaled waiting videos untouched", async t => {
   const dir = await mkdtemp(join(tmpdir(), "returned-videos-"));
   const file = join(dir, "community.sqlite");
   const db = new DatabaseSync(file);
@@ -150,10 +150,31 @@ test("return leaves Dance and journaled waiting videos untouched", async t => {
       waitingSince: 100, publicationConsent: "pirate.public-video/1", ...fields,
     }));
   }
-  const rows = () => db.prepare("SELECT * FROM community_media ORDER BY id").all();
+  const rows = () => Object.fromEntries(
+    (db.prepare("SELECT * FROM community_media ORDER BY id").all() as { id: string; state: string; revision: number; expires_at: number; body: string }[])
+      .map(row => [row.id, row]),
+  );
   const original = rows();
-  settleCommunity(file);
-  assert.deepEqual(rows(), original);
+  const settledAt = 1_700_000_000_000;
+  settleCommunity(file, settledAt);
+  const after = rows();
+  const routine = after.routine!;
+  const routineBody = JSON.parse(routine.body) as Record<string, unknown>;
+  assert.equal(routine.state, "failed");
+  assert.equal(routine.revision, 2);
+  assert.equal(routine.expires_at, settledAt + month);
+  assert.equal(routineBody.state, "failed");
+  assert.equal(routineBody.revision, 2);
+  assert.equal(routineBody.expiresAt, settledAt + month);
+  assert.equal(routineBody.error, "media_public_consent_required");
+  assert.equal(routineBody.returnError, "media_public_consent_required");
+  assert.equal(routineBody.waitingSince, undefined);
+  assert.equal(routineBody.publicConsent, true);
+  assert.equal(routineBody.danceIntent, "new_choreography");
+  assert.equal(routineBody.publicationConsent, "pirate.public-video/1");
+  for (const id of ["performance", "winner", "dance-release:old", "uncertain", "unconfirmed"]) {
+    assert.deepEqual(after[id], original[id], id);
+  }
 });
 
 test("return holds pending public-feed jobs across states idempotently and clears dead leases", async t => {
