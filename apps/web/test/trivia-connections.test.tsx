@@ -1,10 +1,11 @@
+import { createRequire } from "node:module";
 import { createSignal, flush } from "solid-js";
 import { expect, test, vi } from "vitest";
 import { ProviderSetup } from "./trivia-setup.mjs";
 import { Management } from "../src/shell/management/provider-management-fixture.tsx";
 import type { OwnerProviders } from "../src/shell/management/provider-access.ts";
 
-import { setup, mount, content, dialog, wait, see, button, click, row, enter, connected, limitIs, genius, router, choose } from "./trivia-screen-actions.ts";
+import { cleanup, setup, mount, content, dialog, wait, see, button, click, row, enter, connected, limitIs, genius, router, choose } from "./trivia-screen-actions.ts";
 
 test.each(["Genius", "OpenRouter"])("save %s first in setup and read both back in owner Management", async first => {
   const host = await setup();
@@ -738,4 +739,34 @@ test("leaving a disconnect question clears the heading and cancels no other serv
   await see("OpenRouter key");
   expect(document.body.textContent).not.toContain("Disconnect Genius?");
   expect((await host.read()).genius.saved).toBe(true);
+});
+
+test("the page saves through the private dispatcher, and a transfer leaves neither controls nor credit on it", async () => {
+  // As in trivia-unconfirmed.test.tsx, UnixFS must recognize Node's bytes.
+  vi.stubGlobal("Uint8Array", new TextEncoder().encode().constructor);
+  const { privateFixture } = createRequire(import.meta.url)("../../../test/fixtures/trivia-private-host.ts") as {
+    privateFixture(t: { after(fn: () => Promise<void>): void }, connected: boolean): Promise<{
+      ports: Required<OwnerProviders>; state: { owner: string; controllerRevision: bigint };
+    }>;
+  };
+  const host = await privateFixture({ after(fn) { cleanup.push(fn); } }, false);
+  mount(() => <Management providers={host.ports} start="openrouter" />);
+  await enter("simulated-input");
+  await click("Check");
+  await see("Not saved");
+  expect((await host.ports.openrouter.read()).saved).toBeNull();
+  await click("Model, Choose a model");
+  await row("Simulated");
+  await click("Save");
+  await connected();
+  expect((await host.ports.openrouter.read()).saved).toMatchObject({ model: "simulator", dailyCents: 100 });
+  expect((await host.ports.genius.read()).saved).toBeNull();
+  await see("$5.00");
+  host.state.owner = "successor";
+  host.state.controllerRevision++;
+  await click("Replace");
+  await see("Unavailable");
+  expect(button("Save")).toBeUndefined();
+  expect(content().querySelector("input")).toBeNull();
+  expect(content().textContent).not.toContain("$");
 });
