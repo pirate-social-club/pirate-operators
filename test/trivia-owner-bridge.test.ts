@@ -49,7 +49,7 @@ test("private inspection uses the current signed-in controller, the witnessed so
   assert.equal((await b.read(controller)).status, 403);
   const fresh = await b.app.signInController();
   assert.equal((await b.read(fresh)).state, "none");
-  await db.prepare("DELETE FROM trivia_edit_history WHERE ordinal=1").run();
+  await db.prepare("DELETE FROM song_publication_order WHERE ordinal=1").run();
   await b.restart();
   assert.equal((await b.read(fresh)).status, 403);
   assert.deepEqual(b.effects(), { jobs: 0, cents: 0, sends: 0, calls: 0 });
