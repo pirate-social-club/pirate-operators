@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,7 +9,7 @@ import type { CommunityConfig } from "../../packages/community/config-manifest.t
 import { filesLostGuard } from "../../packages/community/lost-files.ts";
 import { directoryV3Abi } from "../../packages/community/web2-directory.ts";
 import { songChangeApi } from "../../services/song-changes.ts";
-import { orderJournal, readAcceptedPublication, type AcceptedChange, type AcceptedTip } from "../../services/trivia-publication-order.ts";
+import { readAcceptedPublication, type AcceptedChange, type AcceptedTip } from "../../services/trivia-publication-order.ts";
 import { web2Other } from "./web2-first-song-chain.ts";
 import { web2FirstSongFixture } from "./web2-first-song.ts";
 
@@ -36,8 +36,9 @@ export async function orderFixture(t: TestContext, mode: "artist" | "empty" | "l
   const owner = await app.login(), member = await app.login("other");
   const controller = owner.session.mossAddress.toLowerCase() === issued.controller.toLowerCase()
     ? owner : await app.login("controller");
+  // The shipped migration, on the database that the catalog rebuild has already changed.
   const install = async () => {
-    for (const sql of orderJournal) await db.prepare(sql).run();
+    await db.prepare(readFileSync("apps/community-wizard/infra/migrations/0034_song_publication_order.sql", "utf8")).run();
   };
   if (mode !== "legacy") await install();
   const headers = { "content-type": "application/json" };
@@ -49,7 +50,6 @@ export async function orderFixture(t: TestContext, mode: "artist" | "empty" | "l
       assert.equal(saved.status, 200, await saved.clone().text());
     },
   });
-  if (mode === "legacy") await install();
   const { post, receipt } = await app.assertPublicSong(published);
   const id = post.manifest.postId, key = "publicSong:" + community + ":" + id;
   const at = Date.now();
@@ -75,9 +75,10 @@ export async function orderFixture(t: TestContext, mode: "artist" | "empty" | "l
   // just the new event token once per acceptance, never on read or reopen.
   const changes: AcceptedChange[] = [];
   async function observe(change: Omit<AcceptedChange, "eventId">) {
-    const eventId = await db.prepare("SELECT event FROM trivia_edit_history WHERE song=? AND ordinal=?")
-      .bind(key, changes.length + 1).first<string>("event");
-    if (mode !== "legacy") assert.ok(eventId);
+    const eventId = mode === "legacy" ? "" : await db
+      .prepare("SELECT event FROM song_publication_order WHERE community_id=? AND post_id=? AND ordinal=?")
+      .bind(community, id, changes.length + 1).first<string>("event");
+    assert.ok(eventId || mode === "legacy");
     changes.push({ ...change, eventId: eventId ?? "" });
   }
   await observe({ title: "Actual Web2 first song", artist, withdrawn: false });
@@ -138,10 +139,10 @@ export async function orderFixture(t: TestContext, mode: "artist" | "empty" | "l
         publisherRevocations: [{ postsContract, publisher, fromBlock: "0" }],
       });
     },
-    id, community, db, change, retrySeal, accept, reopen, lost: filesLostGuard(community, id),
+    id, community, db, install, change, retrySeal, accept, reopen, lost: filesLostGuard(community, id),
     tip: () => { assert.ok(witnessed); return witnessed; },
     read: (proof = witnessed) => readAcceptedPublication(reader!, proof),
     stored: () => db.prepare("SELECT value FROM karaoke_state WHERE key=?").bind(key).first<string>("value"),
-    count: () => db.prepare("SELECT COUNT(*) AS n FROM trivia_edit_history WHERE song=?").bind(key).first<number>("n"),
+    count: () => db.prepare("SELECT COUNT(*) AS n FROM song_publication_order").first<number>("n"),
   };
 }

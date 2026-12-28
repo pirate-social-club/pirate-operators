@@ -1,5 +1,5 @@
-// The local application accepts and confirms the song. Only this disposable
-// database has the journal. No public runtime or credential bridge is mounted.
+// The local application accepts and confirms the song, and its real writers
+// record the order. No public runtime or credential bridge is mounted.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { publicationRevision } from "../services/trivia-publication-revision.ts";
@@ -28,6 +28,7 @@ test("accepted edits, even identical or reverted within a tick, fence earlier ow
     const first = await x.prepare(f.id);
     await x.request({ op: "admit", ...first }, f.id);
     await assert.rejects(f.change({ title: "Refused" }, true), /song_operator_required/);
+    assert.equal(await f.count(), 1);
     assert.deepEqual(bind(), initial);
 
     await f.change({ title: "Edited" });
@@ -61,16 +62,16 @@ test("accepted edits, even identical or reverted within a tick, fence earlier ow
     assert.equal(bind().order, 3);
     assert.notEqual(bind().postRevision, edit.postRevision);
     // Restore an older prefix while the public row is byte-for-byte equal.
-    await f.db.prepare("CREATE TABLE retained_third AS SELECT * FROM trivia_edit_history WHERE ordinal=3").run();
-    await f.db.prepare("DELETE FROM trivia_edit_history WHERE ordinal=3").run();
+    await f.db.prepare("CREATE TABLE retained_third AS SELECT * FROM song_publication_order WHERE ordinal=3").run();
+    await f.db.prepare("DELETE FROM song_publication_order WHERE ordinal=3").run();
     f.reopen();
     assert.equal(f.read(), undefined);
-    await f.db.prepare("INSERT INTO trivia_edit_history SELECT * FROM retained_third").run();
+    await f.db.prepare("INSERT INTO song_publication_order SELECT * FROM retained_third").run();
     assert.equal(bind().order, 3);
     // A same-content fork at the same ordinal is still a different event.
-    await f.db.prepare("UPDATE trivia_edit_history SET event=lower(hex(randomblob(16))) WHERE ordinal=3").run();
+    await f.db.prepare("UPDATE song_publication_order SET event=lower(hex(randomblob(16))) WHERE ordinal=3").run();
     assert.equal(f.read(), undefined);
-    await f.db.prepare("UPDATE trivia_edit_history SET event=(SELECT event FROM retained_third) WHERE ordinal=3").run();
+    await f.db.prepare("UPDATE song_publication_order SET event=(SELECT event FROM retained_third) WHERE ordinal=3").run();
     assert.equal(bind().order, 3);
     await f.change({ title: initial.title });
     f.accept(4);
@@ -127,7 +128,7 @@ test("accepted edits, even identical or reverted within a tick, fence earlier ow
     await f.db.prepare("UPDATE external_operations SET provider_id=json_extract(result_json,'$.transactionHash') WHERE step='publication'").run();
     assert.deepEqual(bind(), restored);
     // Lose a middle entry with the same first and last contents.
-    await f.db.prepare("DELETE FROM trivia_edit_history WHERE ordinal=2").run();
+    await f.db.prepare("DELETE FROM song_publication_order WHERE ordinal=2").run();
     f.reopen();
     assert.equal(f.read(), undefined);
     assert.equal((await x.request(undefined, f.id, { "x-fixture-principal": "successor" })).status, 403);
@@ -157,18 +158,22 @@ test("the first artist edit inserts a row, removal and withdrawal hide it and wi
     assert.equal(await f.stored(), withdrawn);
     assert.equal(await f.count(), 5);
     await assert.rejects(f.change({ title: "Revive" }), /public_song_not_found/);
+    assert.equal(await f.count(), 5);
     f.reopen();
     assert.equal(f.read(), undefined);
   });
 
-test("an old sealed song never gains a baseline on retry, index refresh or edit",
+test("a site without the table posts and edits as before, and its songs never gain a baseline later",
   { timeout: 180_000 }, async t => {
     const f = await orderFixture(t, "legacy");
-    await f.retrySeal();
     await f.change({ title: "Corrected" });
+    assert.equal(JSON.parse((await f.stored())!).title, "Corrected");
+    await f.install();
+    await f.retrySeal();
+    await f.change({ title: "Corrected again" });
     assert.equal(await f.count(), 0);
     f.reopen();
     assert.equal(f.read(), undefined);
-    f.accept(2);
+    f.accept(3);
     assert.equal(f.read(), undefined);
   });

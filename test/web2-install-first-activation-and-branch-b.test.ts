@@ -570,6 +570,7 @@ async function createMinimalBootstrap(
         ...(selection.livePaid ? ["0031_live_paid_orders.sql"] : []),
         ...(selection.drawingSender ? ["0032_drawing_sender.sql"] : []),
         "0033_song_engagement.sql",
+        "0034_song_publication_order.sql",
       ];
       assert.deepEqual(names.slice(-expected.length), expected);
     }
@@ -1247,6 +1248,7 @@ const livePin = "e542a5b0eca1c5734a0b4bacccdde3153eff23884b21c45e9b0a7effe7c9e93
 
 const paidPin = "0fa100bde40788c658688a46a1caa6e74d8b38b7f50a4dd0318262ebbecb29f9";
 const songPin = "87f4d32de6ef01fdff485b44d653598d69c4d6526e289689f782d370aa57e1de";
+const orderPin = "7d70bc927955c585b1c5e6ac932f249156d80391a5b598212cd05bded6524987";
 const drawingPin = "f92af483254919e72f6c7814fe9d2a551fbd1afcb92a3f27fc600ba3ee96fc07";
 // Public throwaway constant. It is never provisioned, funded or used to send.
 const drawingTestKey = hashText("pirate install drawing sender public test constant");
@@ -1264,6 +1266,7 @@ async function checkFreshLiveQuicknetLedger(release: Web2BootstrapRelease, paid:
     ...(paid ? [["0031_live_paid_orders.sql", paidPin] as const] : []),
     ...(drawing ? [["0032_drawing_sender.sql", drawingPin] as const] : []),
     ["0033_song_engagement.sql", songPin],
+    ["0034_song_publication_order.sql", orderPin],
   ] as const) {
     const matches = plan.migrations.filter(row => row.name === name);
     assert.equal(matches.length, 1);
@@ -1295,12 +1298,13 @@ async function checkFreshLiveQuicknetLedger(release: Web2BootstrapRelease, paid:
     assert.deepEqual(results, plan.migrations.map(({ name, sha256 }, index) => ({
       ordinal: index + 1, name, sha256, release_sha256: plan.releaseSha256,
     })));
-    assert.deepEqual(results.slice(-3 - Number(paid) - Number(drawing)).map(row => [row.name, row.sha256]), [
+    assert.deepEqual(results.slice(-4 - Number(paid) - Number(drawing)).map(row => [row.name, row.sha256]), [
       ["0029_live.sql", livePin],
       ["0030_quicknet.sql", quicknetPin],
       ...(paid ? [["0031_live_paid_orders.sql", paidPin]] : []),
       ...(drawing ? [["0032_drawing_sender.sql", drawingPin]] : []),
       ["0033_song_engagement.sql", songPin],
+      ["0034_song_publication_order.sql", orderPin],
     ]);
     assert.equal(!!await db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name='live_paid_orders'").first(), paid);
     assert.equal(!!await db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name='reward_drawing_intents'").first(), drawing);

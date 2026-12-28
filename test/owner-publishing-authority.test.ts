@@ -1487,7 +1487,8 @@ test("each selected package profile applies through the actual Alchemy D1 bounda
       const drawing = "drawingSender" in selected && selected.drawingSender === true;
       assert.equal(selectedNames.includes("0032_drawing_sender.sql"), drawing);
       const engagement = "studyGraderV5" in selected && selected.studyGraderV5 === true;
-      assert.equal(selectedNames.includes("0033_song_engagement.sql"), engagement);
+      for (const name of ["0033_song_engagement.sql", "0034_song_publication_order.sql"])
+        assert.equal(selectedNames.includes(name), engagement);
       const records = await migrate(
         db,
         selectedNames.map((name) => `${COMMUNITY}/${name}`),
