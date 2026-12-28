@@ -81,11 +81,13 @@ const practice = [
   rule("POST", review + "/(withdraw|visibility)", danceWrite),
   rule("GET", media + "/playback", { answer: { ...jsonAnswer, type: "video/mp4", limit: 32 * mib } }),
 ];
-// A receipt is private and admits exactly one complete moderation or comment-vote command.
+// A receipt is private and admits exactly one complete moderation, comment-vote or reply command.
 export const moderationReceiptQuery = "\\?receipt=(" + id + ")&kind=(delete|remove)&commentId=([0-9a-f]{64})" +
   "&communityId=(" + post + ")&authorId=(" + post + ")";
 export const voteReceiptQuery = "\\?receipt=(" + id + ")&kind=(vote)&commentId=([0-9a-f]{64})" +
   "&vote=(up|down|null)&version=(0|[1-9][0-9]{0,15})&communityId=(" + post + ")&authorId=(" + post + ")";
+export const replyReceiptQuery = "\\?receipt=(" + id + ")&kind=(comment)&parentId=([0-9a-f]{64})" +
+  "&bodyHash=(" + post + ")&communityId=(" + post + ")&authorId=(" + post + ")";
 const routes = [
   ...practice,
   rule("POST", "live-chat/" + post, { request: { ...json, "x-live-chat": chatCursor }, limit: 2048 }),
@@ -113,6 +115,7 @@ const routes = [
   rule("GET", "posts/" + post + "/engagement", { query: "(?:\\?(?:cursor=[0-9a-f]{64}|view=vote))?", evenBlocked: true }),
   rule("GET", "posts/" + post + "/engagement", { query: moderationReceiptQuery }),
   rule("GET", "posts/" + post + "/engagement", { query: voteReceiptQuery }),
+  rule("GET", "posts/" + post + "/engagement", { query: replyReceiptQuery }),
   rule("POST", "posts/" + post + "/engagement", { request: json, limit: 16384 }),
   rule("GET", "profile/owner"),
   rule("GET", "profile/owner/mutations/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"),

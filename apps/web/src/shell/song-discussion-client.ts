@@ -176,6 +176,41 @@ export function readRemoval(postId: string, command: Removal, request: RequestSc
   return readReceipt(postId, command, request);
 }
 
+export type ReplyCommand = Extract<Command, { kind: "comment" }> & { parentId: string };
+export function isReplyCommand(command: Command): command is ReplyCommand {
+  return command.kind === "comment" && command.parentId !== null;
+}
+
+async function bodyDigest(value: string) {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return "0x" + Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export async function readReplyReceipt(
+  postId: string, command: ReplyCommand, request: RequestScope,
+): Promise<{ commentId: string } | false | "held"> {
+  const { requestId, kind, parentId, body, communityId, authorId } = command;
+  try {
+    const bodyHash = await bodyDigest(body);
+    request.signal.throwIfAborted();
+    if (request.current && !request.current()) return false;
+    const query = new URLSearchParams({ receipt: requestId, kind, parentId, bodyHash, communityId, authorId });
+    const response = await fetchEngagement(postId, authorId, request, "?" + query);
+    if (response && await heldThread(response)) return "held";
+    if (response?.status !== 200) return false;
+    const data = await response.json();
+    const matched = data?.requestId === requestId && data.kind === kind && data.parentId === parentId &&
+      data.bodyHash === bodyHash && data.communityId === communityId && data.postId === postId &&
+      data.authorId === authorId && typeof data.targetId === "string" && /^[0-9a-f]{64}$/.test(data.targetId) &&
+      Object.keys(data).length === 8;
+    return matched ? { commentId: data.targetId } : false;
+  } catch (error) {
+    if (error instanceof DiscussionSessionExpired) throw error;
+    // A failed lookup cannot settle a command or prevent a fresh thread read.
+    return false;
+  }
+}
+
 export type Acknowledgement = "saved" | { commentId: string };
 
 /** Only a matching acknowledgement settles a send. A lost answer leaves the

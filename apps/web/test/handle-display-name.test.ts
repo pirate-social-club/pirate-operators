@@ -82,8 +82,9 @@ function createProfileServer(initial: Partial<PublicProfile> = {}) {
           { status: 409 },
         );
       }
+      const { returnHeld: _clearedHold, ...unheldProfile } = profile;
       profile = {
-        ...profile,
+        ...unheldProfile,
         revision: profile.revision + 1,
         displayName: parsed.displayName,
         bio: parsed.bio,
@@ -108,10 +109,11 @@ function createProfileServer(initial: Partial<PublicProfile> = {}) {
       });
     }
     if (url.pathname === "/api/public/authors" && method === "GET") {
+      const { returnHeld: _ownerOnly, ...publicProfile } = profile;
       return Response.json({
         schema: "pirate.community-profile-list/1",
         communityId,
-        profiles: [{ ...profile }],
+        profiles: [publicProfile],
       });
     }
     return Response.json({ error: "not_found" }, { status: 404 });
@@ -123,7 +125,9 @@ function createProfileServer(initial: Partial<PublicProfile> = {}) {
     ownerReads: () => ownerReads,
     profile: () => ({ ...profile }),
     mutateRemotely(patch: Partial<PublicProfile>) {
-      profile = { ...profile, ...patch };
+      const next: PublicProfile = { ...profile, ...patch };
+      if (!next.returnHeld) delete next.returnHeld;
+      profile = next;
     },
     failNextPut(status: number) {
       failNextPutStatus = status;
@@ -562,6 +566,311 @@ test("failed profile save does not report synced or loop, and a later sign-in ba
     assert.equal(secondSignIn, true);
     assert.equal(syncedCount, 1);
     assert.equal(server.profile().displayName, "harbor-light-77.pirate");
+  } finally {
+    handleStep.dispose();
+    controller.dispose();
+  }
+});
+
+test("returned held profile skips automatic .pirate backfill on sign-in and preserves held fields", async () => {
+  const server = createProfileServer({
+    revision: 1,
+    displayName: null,
+    bio: null,
+    avatarRef: null,
+    coverRef: null,
+    returnHeld: true,
+  });
+  const client = createProfileClient(communityId, server.fetcher);
+  let identity: ProfileIdentity = {
+    authorId,
+    csrf: "csrf-1",
+    scopeKey: "csrf-1",
+  };
+  const controller = createProfileController({
+    client,
+    identity: () => identity,
+    changed: () => {},
+  });
+  const ownerKey = JSON.stringify([communityId, authorId]);
+  const handleStep = createHandleStep({
+    owner: () => ownerKey,
+    names: {
+      mine: async () =>
+        fixtureMine(fixtureClaim("quiet-harbor-4821", "consumed")),
+      suggest: async () => fixtureSuggestion(),
+      quote: async (label) => fixtureQuote(label),
+      claim: async (label) => fixtureClaim(label, "consumed"),
+      claimStatus: async () => fixtureClaim("quiet-harbor-4821", "consumed"),
+    },
+    newKey: () => "key-1",
+    changed: () => {},
+    offered: () => true,
+    markOffered: () => {},
+  });
+  let syncedCount = 0;
+  const syncer = createHandleDisplayNameSync({
+    onSynced: () => {
+      syncedCount++;
+    },
+  });
+
+  try {
+    await controller.load();
+    handleStep.sync();
+    await flush();
+
+    const loadedView = controller.state.view;
+    if (loadedView.kind !== "ready") assert.fail("expected ready owner view");
+    assert.equal(loadedView.owner.profile.returnHeld, true);
+
+    // Sign-in while held must not issue a profile write or publish the handle.
+    const synced = await syncer.sync({
+      communityId,
+      identity,
+      handleOwner: ownerKey,
+      handle: handleStep.state(),
+      profile: controller.state,
+      controller,
+    });
+    assert.equal(synced, false);
+    assert.equal(syncedCount, 0);
+    assert.equal(server.writes.length, 0);
+    assert.equal(server.profile().revision, 1);
+    assert.equal(server.profile().returnHeld, true);
+
+    // A later sign-in with a new session CSRF while still held also issues zero writes.
+    identity = { authorId, csrf: "csrf-2", scopeKey: "csrf-2" };
+    controller.sync();
+    await controller.load();
+    const secondSignInHeld = await syncer.sync({
+      communityId,
+      identity,
+      handleOwner: ownerKey,
+      handle: handleStep.state(),
+      profile: controller.state,
+      controller,
+    });
+    assert.equal(secondSignInHeld, false);
+    assert.equal(syncedCount, 0);
+    assert.equal(server.writes.length, 0);
+    assert.equal(server.profile().returnHeld, true);
+
+    const publicAuthors = await client.authors(
+      [authorId],
+      new AbortController().signal,
+    );
+    assert.equal(publicAuthors[0]?.displayName, null);
+    assert.equal(Object.hasOwn(publicAuthors[0]!, "returnHeld"), false);
+    assert.equal(
+      projectOwnerPost(publicAuthors).authorHandle,
+      fallbackUserName(authorId),
+    );
+
+    // An explicit same-session save that leaves displayName blank clears the hold
+    // without triggering automatic handle backfill over the member's choice.
+    await controller.save({
+      displayName: null,
+      bio: "Fresh consented bio",
+      avatarRef: null,
+      coverRef: null,
+    });
+    assert.equal(server.writes.length, 1);
+    assert.equal(server.profile().revision, 2);
+    assert.equal(server.profile().displayName, null);
+    assert.equal(server.profile().bio, "Fresh consented bio");
+    assert.equal(Object.hasOwn(server.profile(), "returnHeld"), false);
+
+    const afterExplicitBlank = await syncer.sync({
+      communityId,
+      identity,
+      handleOwner: ownerKey,
+      handle: handleStep.state(),
+      profile: controller.state,
+      controller,
+    });
+    assert.equal(afterExplicitBlank, false);
+    assert.equal(syncedCount, 0);
+    assert.equal(server.writes.length, 1);
+    assert.equal(server.profile().displayName, null);
+    assert.equal(server.profile().bio, "Fresh consented bio");
+  } finally {
+    handleStep.dispose();
+    controller.dispose();
+  }
+});
+
+test("expectedRevision conflict reload into a held profile stops without a second write", async () => {
+  const server = createProfileServer();
+  const client = createProfileClient(communityId, server.fetcher);
+  const identity: ProfileIdentity = {
+    authorId,
+    csrf: "csrf-1",
+    scopeKey: "csrf-1",
+  };
+  const controller = createProfileController({
+    client,
+    identity: () => identity,
+    changed: () => {},
+  });
+  const ownerKey = JSON.stringify([communityId, authorId]);
+  const handleStep = createHandleStep({
+    owner: () => ownerKey,
+    names: {
+      mine: async () => fixtureMine(fixtureClaim("harbor-light-77", "consumed")),
+      suggest: async () => fixtureSuggestion(),
+      quote: async (label) => fixtureQuote(label),
+      claim: async (label) => fixtureClaim(label, "consumed"),
+      claimStatus: async () => fixtureClaim("harbor-light-77", "consumed"),
+    },
+    newKey: () => "key-1",
+    changed: () => {},
+    offered: () => true,
+    markOffered: () => {},
+  });
+  let syncedCount = 0;
+  const syncer = createHandleDisplayNameSync({
+    onSynced: () => {
+      syncedCount++;
+    },
+  });
+
+  try {
+    await controller.load();
+    handleStep.sync();
+    await flush();
+
+    // Server transitioned to a held revision before our PUT arrived.
+    server.mutateRemotely({
+      revision: 1,
+      displayName: null,
+      bio: null,
+      returnHeld: true,
+    });
+
+    const synced = await syncer.sync({
+      communityId,
+      identity,
+      handleOwner: ownerKey,
+      handle: handleStep.state(),
+      profile: controller.state,
+      controller,
+    });
+    assert.equal(synced, false);
+    assert.equal(syncedCount, 0);
+    assert.equal(server.ownerReads(), 2);
+    assert.equal(server.writes.length, 1);
+    assert.equal(server.profile().revision, 1);
+    assert.equal(server.profile().displayName, null);
+    assert.equal(server.profile().returnHeld, true);
+  } finally {
+    handleStep.dispose();
+    controller.dispose();
+  }
+});
+
+test("explicit consented save replaces a held profile and operator revalidation preserves restored text on sign-in", async () => {
+  const server = createProfileServer({
+    revision: 1,
+    displayName: null,
+    bio: null,
+    returnHeld: true,
+  });
+  const client = createProfileClient(communityId, server.fetcher);
+  let identity: ProfileIdentity = {
+    authorId,
+    csrf: "csrf-1",
+    scopeKey: "csrf-1",
+  };
+  const controller = createProfileController({
+    client,
+    identity: () => identity,
+    changed: () => {},
+  });
+  const ownerKey = JSON.stringify([communityId, authorId]);
+  const handleStep = createHandleStep({
+    owner: () => ownerKey,
+    names: {
+      mine: async () => fixtureMine(fixtureClaim("tide-pool-1234", "consumed")),
+      suggest: async () => fixtureSuggestion(),
+      quote: async (label) => fixtureQuote(label),
+      claim: async (label) => fixtureClaim(label, "consumed"),
+      claimStatus: async () => fixtureClaim("tide-pool-1234", "consumed"),
+    },
+    newKey: () => "key-1",
+    changed: () => {},
+    offered: () => true,
+    markOffered: () => {},
+  });
+  let syncedCount = 0;
+  const syncer = createHandleDisplayNameSync({
+    onSynced: () => {
+      syncedCount++;
+    },
+  });
+
+  try {
+    await controller.load();
+    handleStep.sync();
+    await flush();
+
+    // Automatic backfill refuses while held.
+    assert.equal(
+      await syncer.sync({
+        communityId,
+        identity,
+        handleOwner: ownerKey,
+        handle: handleStep.state(),
+        profile: controller.state,
+        controller,
+      }),
+      false,
+    );
+    assert.equal(server.writes.length, 0);
+
+    // Operator revalidation restores the original displayName and removes returnHeld.
+    server.mutateRemotely({
+      displayName: "Restored Alias",
+      bio: "Restored bio",
+      returnHeld: undefined,
+    });
+    identity = { authorId, csrf: "csrf-2", scopeKey: "csrf-2" };
+    controller.sync();
+    await controller.load();
+
+    assert.equal(
+      await syncer.sync({
+        communityId,
+        identity,
+        handleOwner: ownerKey,
+        handle: handleStep.state(),
+        profile: controller.state,
+        controller,
+      }),
+      false,
+    );
+    assert.equal(syncedCount, 0);
+    assert.equal(server.writes.length, 0);
+    assert.equal(server.profile().displayName, "Restored Alias");
+    assert.equal(server.profile().bio, "Restored bio");
+
+    // Re-held after another return: explicit user save still works with fresh consent.
+    server.mutateRemotely({
+      displayName: null,
+      bio: null,
+      returnHeld: true,
+    });
+    await controller.load();
+    await controller.save({
+      displayName: "Fresh Explicit Name",
+      bio: "Fresh bio",
+      avatarRef: null,
+      coverRef: null,
+    });
+    assert.equal(server.writes.length, 1);
+    assert.equal(server.profile().revision, 2);
+    assert.equal(server.profile().displayName, "Fresh Explicit Name");
+    assert.equal(Object.hasOwn(server.profile(), "returnHeld"), false);
   } finally {
     handleStep.dispose();
     controller.dispose();

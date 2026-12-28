@@ -1,4 +1,5 @@
 import { isBlocked } from "../packages/community/blocks.ts";
+import { isHeldProfileText } from "../packages/community-profile/store.ts";
 import { insist } from "../packages/community/common.ts";
 
 // Only independent deletion history can clear this hold. Ordinary return
@@ -60,7 +61,7 @@ export async function readThread(db: D1Database, community: string, post: string
         ORDER BY coalesce(c.root_seq,c.seq),c.seq LIMIT 26
       )
       SELECT c.id, parent.id AS parentId, c.created_at AS createdAt, c.body, a.author_id AS authorId,
-        coalesce(p.display_name,a.author_id) AS handle, ${scores}
+        coalesce(CASE WHEN p.display_name IS NOT NULL AND NOT ${isHeldProfileText("p.community_id", "p.account_id")} THEN p.display_name END,a.author_id) AS handle, ${scores}
       FROM page c JOIN community_accounts a ON a.account_id=c.account_id
       LEFT JOIN community_profiles p ON p.community_id=c.community_id AND p.account_id=c.account_id
       LEFT JOIN song_comments parent ON parent.id=c.parent_id AND ${visible("parent")}

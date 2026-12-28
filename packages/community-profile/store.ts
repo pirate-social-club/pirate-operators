@@ -14,6 +14,7 @@ type Row = {
   bio: string | null;
   avatar_ref: string | null;
   cover_ref: string | null;
+  return_held?: number;
 };
 const projection = (communityId: string, row: Row): PublicProfile => ({
   schema: "pirate.community-profile/1",
@@ -24,6 +25,7 @@ const projection = (communityId: string, row: Row): PublicProfile => ({
   bio: row.bio,
   avatarRef: row.avatar_ref,
   coverRef: row.cover_ref,
+  ...(row.return_held ? { returnHeld: true as const } : {}),
 });
 const RETURN_MEDIA_HOLD_PREFIX = "communityReturn:profileMedia:";
 /** SQL expression for a returned profile picture hold key in karaoke_state. */
@@ -32,10 +34,27 @@ export const profileMediaHoldKey = (community: string, ref: string) =>
 /** Whether the profile image ref in this SQL expression is withheld after return. */
 export const isHeldProfileMedia = (community: string, ref: string) =>
   `EXISTS(SELECT 1 FROM karaoke_state profile_holds WHERE profile_holds.key=${profileMediaHoldKey(community, ref)})`;
+const RETURN_TEXT_HOLD_PREFIX = "communityReturn:profileText:";
+/** SQL expression for a returned profile text hold key in karaoke_state. */
+export const profileTextHoldKey = (community: string, account: string) =>
+  `'${RETURN_TEXT_HOLD_PREFIX}'||${community}||':'||${account}`;
+/** Whether the profile display_name/bio in this SQL expression is withheld after return. */
+export const isHeldProfileText = (community: string, account: string) =>
+  `EXISTS(SELECT 1 FROM karaoke_state profile_text_holds WHERE profile_text_holds.key=${profileTextHoldKey(community, account)} AND CASE WHEN json_valid(profile_text_holds.value) THEN COALESCE(json_extract(profile_text_holds.value,'$.active'),1)<>0 ELSE 1 END)`;
+const isHeldProfileTextReceipt = (
+  community: string,
+  account: string,
+  revision: string,
+) =>
+  `EXISTS(SELECT 1 FROM karaoke_state profile_text_holds WHERE profile_text_holds.key=${profileTextHoldKey(community, account)} AND CASE WHEN json_valid(profile_text_holds.value) THEN COALESCE(json_extract(profile_text_holds.value,'$.active'),1)<>0 OR COALESCE(CAST(json_extract(profile_text_holds.value,'$.heldRevision') AS INTEGER),0)>=COALESCE(CAST(${revision} AS INTEGER),0) ELSE 1 END)`;
+const visibleText = (column: "display_name" | "bio") =>
+  `CASE WHEN p.${column} IS NOT NULL AND NOT ${isHeldProfileText("p.community_id", "p.account_id")} THEN p.${column} END AS ${column}`;
+const ownerReturnHeld =
+  `CASE WHEN p.account_id IS NOT NULL AND (${isHeldProfileText("p.community_id", "p.account_id")} OR (p.avatar_ref IS NOT NULL AND ${isHeldProfileMedia("p.community_id", "p.avatar_ref")}) OR (p.cover_ref IS NOT NULL AND ${isHeldProfileMedia("p.community_id", "p.cover_ref")})) THEN 1 ELSE 0 END AS return_held`;
 const visibleRef = (column: "avatar_ref" | "cover_ref") =>
   `CASE WHEN p.${column} IS NOT NULL AND NOT ${isHeldProfileMedia("p.community_id", `p.${column}`)} THEN p.${column} END AS ${column}`;
 const columns =
-  `a.author_id,p.revision,p.display_name,p.bio,${visibleRef("avatar_ref")},${visibleRef("cover_ref")}`;
+  `a.author_id,p.revision,${visibleText("display_name")},${visibleText("bio")},${visibleRef("avatar_ref")},${visibleRef("cover_ref")}`;
 
 /** D1 owns authority and CAS. No metadata row is synthesized by a read. */
 export class CommunityProfileStore {
@@ -62,7 +81,7 @@ export class CommunityProfileStore {
   async owner(session: AccountSession) {
     const row = await this.db
       .prepare(
-        `SELECT ${columns} FROM community_accounts a LEFT JOIN community_profiles p ON p.account_id=a.account_id AND p.community_id=? WHERE a.account_id=? AND a.author_id=?`,
+        `SELECT ${columns},${ownerReturnHeld} FROM community_accounts a LEFT JOIN community_profiles p ON p.account_id=a.account_id AND p.community_id=? WHERE a.account_id=? AND a.author_id=?`,
       )
       .bind(this.context.communityId, session.account_id, session.author_id)
       .first<Row>();
@@ -88,7 +107,7 @@ export class CommunityProfileStore {
   ): Promise<ProfileMutationReceipt | null> {
     const row = await this.db
       .prepare(
-        `SELECT m.request_hash,m.result_json,${isHeldProfileMedia("m.community_id", "json_extract(m.result_json,'$.avatarRef')")} AS avatar_held,${isHeldProfileMedia("m.community_id", "json_extract(m.result_json,'$.coverRef')")} AS cover_held FROM community_profile_mutations m WHERE m.community_id=? AND m.account_id=? AND m.mutation_id=?`,
+        `SELECT m.request_hash,m.result_json,${isHeldProfileMedia("m.community_id", "json_extract(m.result_json,'$.avatarRef')")} AS avatar_held,${isHeldProfileMedia("m.community_id", "json_extract(m.result_json,'$.coverRef')")} AS cover_held,${isHeldProfileTextReceipt("m.community_id", "m.account_id", "json_extract(m.result_json,'$.revision')")} AS text_held FROM community_profile_mutations m WHERE m.community_id=? AND m.account_id=? AND m.mutation_id=?`,
       )
       .bind(this.context.communityId, session.account_id, id)
       .first<{
@@ -96,6 +115,7 @@ export class CommunityProfileStore {
         result_json: string | null;
         avatar_held: number;
         cover_held: number;
+        text_held: number;
       }>();
     if (!row) return null;
     if (requestHash !== undefined)
@@ -111,6 +131,7 @@ export class CommunityProfileStore {
       mutationId: id,
       profile: {
         ...profile,
+        ...(row.text_held ? { displayName: null, bio: null } : {}),
         ...(row.avatar_held ? { avatarRef: null } : {}),
         ...(row.cover_held ? { coverRef: null } : {}),
       },
@@ -172,6 +193,23 @@ export class CommunityProfileStore {
           body.mutationId,
           hash,
           body.expectedRevision,
+        ),
+      this.db
+        .prepare(
+          `UPDATE karaoke_state SET value=json_object('heldRevision',MAX(CASE WHEN json_valid(value) THEN COALESCE(CAST(json_extract(value,'$.heldRevision') AS INTEGER),0) ELSE 0 END,?),'active',0)
+        WHERE key=${profileTextHoldKey("?", "?")}
+          AND CASE WHEN json_valid(value) THEN COALESCE(json_extract(value,'$.active'),1)<>0 ELSE 1 END
+          AND EXISTS(SELECT 1 FROM community_profiles p JOIN community_profile_mutations m ON m.community_id=p.community_id AND m.account_id=p.account_id WHERE p.community_id=? AND p.account_id=? AND p.revision=? AND m.mutation_id=? AND m.request_hash=? AND m.result_json IS NULL)`,
+        )
+        .bind(
+          body.expectedRevision,
+          community,
+          account,
+          community,
+          account,
+          body.expectedRevision + 1,
+          body.mutationId,
+          hash,
         ),
       this.db
         .prepare(

@@ -8,6 +8,8 @@ export interface PublicProfile {
   bio: string | null;
   avatarRef: string | null;
   coverRef: string | null;
+  /** Private owner reads set this while returned text or media is still held. */
+  returnHeld?: true;
 }
 export interface OwnerProfile {
   schema: "pirate.community-profile-owner/1";

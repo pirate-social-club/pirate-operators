@@ -66,7 +66,8 @@ export function decodeProfile(
     row.communityId !== communityId ||
     (authorId !== undefined && row.authorId !== authorId) ||
     !Number.isSafeInteger(row.revision) ||
-    Number(row.revision) < 0
+    Number(row.revision) < 0 ||
+    (row.returnHeld !== undefined && typeof row.returnHeld !== "boolean")
   )
     fail();
   return {
@@ -78,6 +79,7 @@ export function decodeProfile(
     bio: nullable(row.bio, 4000),
     avatarRef: media(row.avatarRef),
     coverRef: media(row.coverRef),
+    ...(row.returnHeld === true ? { returnHeld: true as const } : {}),
   };
 }
 export interface ProfileVideo {

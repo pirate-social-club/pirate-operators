@@ -1,3 +1,4 @@
+import { isHeldProfileText } from "../community-profile/store.ts";
 import type { RewardWinnerView } from "./contracts.ts";
 import { isOldPaymentId } from "./pay-once.ts";
 import { PAYMENT_ACTION, payoutStatus, type CreditRow, type RewardStore } from "./store.ts";
@@ -49,7 +50,7 @@ export async function rewardWinners(
     .statement(
       `SELECT c.credit_id,o.offer_id,o.song_key,o.cutoff_at,o.${store.claimStartColumn} AS claim_start_at,
          c.wallet,c.amount_atomic,c.paid_atomic,c.claim_state,p.state AS payment_state,p.guard_nonce,${PAYMENT_ACTION},
-         f.display_name AS name
+         CASE WHEN f.display_name IS NOT NULL AND NOT ${isHeldProfileText("f.community_id", "f.account_id")} THEN f.display_name END AS name
        FROM reward_offers o
        CROSS JOIN reward_credits c ON c.program_id=o.program_id AND c.offer_id=o.offer_id
        LEFT JOIN reward_payments p ON p.payment_id=c.payment_id

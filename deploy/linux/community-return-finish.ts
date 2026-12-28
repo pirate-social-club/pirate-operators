@@ -13,6 +13,7 @@ import { copiedReleaseNote } from "./community-return-files.ts";
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
 import { checkReturnRelease, committedReturnPlan, otherReleaseError, readReturnedPlan, replaceReturnedPlan, type CommunityReturn, type ReturnMigrationPlan, type ReturnReleaseWarning } from "./community-return-plan.ts";
 import { closedPaidOrders } from "./web2-live-paid-release.ts";
+import { holdReturnedProfileText } from "./community-return-profile-text.ts";
 import { settleCommunity, settleOperator, settlePinJournal, settleTelegram } from "./community-return-settle.ts";
 import { openSqliteD1 } from "./d1-sqlite.ts";
 import { readPrivateJSON, readPrivateText, type SignedRecord } from "./installed-records.ts";
@@ -215,6 +216,7 @@ async function checkReturn(input: ReturnInput, guard: { copySha256: string } | n
     }
     const { returnId } = await checkHold();
     const community = settleCommunity(own, now, input.live && { ...input.live, copySha256: guard.copySha256, closed }, returnId);
+    holdReturnedProfileText(own);
     const telegram = (input.stores.telegram ? await databases(input.stores.telegram) : []).map((file) => settleTelegram(file, now));
     for (const file of input.stores.operator ? await databases(input.stores.operator) : []) settleOperator(file, site.accounts.operator.transactions);
     const pinJournal = join(state, "wizard/community-pin-journal/pin-journal.sqlite");

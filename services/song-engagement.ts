@@ -1,8 +1,8 @@
 import { accountSession, authenticatedWrite, type AccountSession, type AuthContext } from "../packages/community/accounts.ts";
 import { isBlocked } from "../packages/community/blocks.ts";
-import { exact, hashJson, insist, integer, jsonBody, text, token } from "../packages/community/common.ts";
+import { CommunityError, exact, hashJson, hashText, insist, integer, jsonBody, text, token } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
-import { moderationReceiptQuery, voteReceiptQuery } from "../packages/community/member-actions.ts";
+import { moderationReceiptQuery, replyReceiptQuery, voteReceiptQuery } from "../packages/community/member-actions.ts";
 import { returnHold } from "./return-hold.ts";
 import { songShownFence } from "./song-changes.ts";
 import { songMembership } from "./song-membership.ts";
@@ -114,6 +114,7 @@ async function votesHeldOnReturn(upgradeHold: UpgradeHold["UPGRADE_HOLD"]) {
 
 const receiptSearch = new RegExp("^" + moderationReceiptQuery + "$");
 const voteReceiptSearch = new RegExp("^" + voteReceiptQuery + "$");
+const replyReceiptSearch = new RegExp("^" + replyReceiptQuery + "$");
 
 export async function songEngagement(request: Request, thread: Thread, anonymous: boolean) {
   const { db, context, postId, now, verify } = thread, { communityId } = context;
@@ -122,7 +123,8 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const voteRead = !write && search === "?view=vote";
   const moderationLookup = !write && !anonymous && receiptSearch.exec(search);
   const voteLookup = !write && !anonymous && !moderationLookup && voteReceiptSearch.exec(search);
-  const lookup = moderationLookup || voteLookup;
+  const replyLookup = !write && !anonymous && !moderationLookup && !voteLookup && replyReceiptSearch.exec(search);
+  const lookup = moderationLookup || voteLookup || replyLookup;
   insist(!search || voteRead || lookup || (!write && /^\?cursor=[0-9a-f]{64}$/.test(search)), "invalid_cursor");
   const session: SongSession | undefined = anonymous ? undefined : write ? await authenticatedWrite(request, db, context)
     : await accountSession(request, db, context, now(), { evenBlocked: true });
@@ -133,6 +135,9 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
     requestId: voteLookup[1], kind: voteLookup[2], commentId: voteLookup[3],
     vote: voteLookup[4] === "null" ? null : voteLookup[4], version: Number(voteLookup[5]),
     communityId: voteLookup[6], authorId: voteLookup[7],
+  } : replyLookup ? {
+    requestId: replyLookup[1], kind: replyLookup[2], parentId: replyLookup[3], bodyHash: replyLookup[4],
+    communityId: replyLookup[5], authorId: replyLookup[6],
   } : undefined;
   let requestId: string | undefined;
   if (body) {
@@ -147,7 +152,9 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
     insist(step === "open" || step === "poll" || step === "cancel", "invalid_verification");
     delete body!.verification;
   }
-  const action = body && parse(body);
+  const action: Action | { kind: "comment"; parentId: string; bodyHash: string } | undefined =
+    replyLookup ? { kind: "comment", parentId: commentId(replyLookup[3]), bodyHash: replyLookup[4] }
+    : body ? parse(body) : undefined;
   const { controller, transaction, pageApproved } = await thread.published();
   const owner = session?.wallet.toLowerCase() === controller.toLowerCase();
   if (action?.kind === "remove") insist(owner, "song_operator_required", 403);
@@ -284,6 +291,35 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const payload = scope!.command!;
   if (!write) {
     // Same grant and snapshot as a replay, without enrolling or executing a command.
+    if ("bodyHash" in action) {
+      const [status, match] = await db.batch<Record<string, unknown>>([
+        state,
+        db.prepare(`SELECT cmd.payload_hash AS payloadHash, c.id AS targetId, c.body AS body
+          FROM song_commands cmd
+          JOIN song_comments c ON c.id=cmd.target_id
+          WHERE cmd.request_id=? AND c.community_id=? AND c.post_id=? AND c.account_id=? AND c.parent_id=?
+            AND EXISTS (SELECT 1 FROM song_participants WHERE community_id=? AND account_id=? AND subject_hash=?)`)
+          .bind(requestId, communityId, postId, account, action.parentId, communityId, account, subject),
+      ]);
+      const row = status.results[0];
+      insist(row.visible, "public_song_not_found", 404);
+      insist(row.live && session.expires_at > now(), "session_required", 401);
+      requireDiscussion(row.discussionOpen);
+      insist(!request.signal.aborted && grant.expiresAt > now() && grant.current?.() !== false,
+        "verification_unavailable", 503);
+      const found = match.results[0];
+      if (row.conflict || !found || typeof found.body !== "string" || typeof found.targetId !== "string" ||
+          hashText(found.body) !== action.bodyHash) return {};
+      const expected = hashJson([communityId, postId, account, {
+        communityId, authorId: session.author_id, requestId, kind: "comment",
+        parentId: action.parentId, body: found.body,
+      }]);
+      if (found.payloadHash !== expected) return {};
+      return {
+        communityId, postId, authorId: session.author_id, kind: "comment", requestId,
+        targetId: found.targetId, parentId: action.parentId, bodyHash: action.bodyHash,
+      };
+    }
     insist(action.kind === "delete" || action.kind === "remove" || (action.kind === "vote" && action.commentId !== null),
       "invalid_action");
     const [status, match] = await db.batch<Record<string, unknown>>([
@@ -305,6 +341,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
         ? { vote: action.choice === 0 ? null : action.choice === 1 ? "up" : "down", version: action.version } : {}),
     };
   }
+  if ("bodyHash" in action) throw new CommunityError("invalid_action");
   const attempt = token(), target = action.kind === "comment" ? token() : action.commentId ?? postId;
   const referenced = action.kind === "comment" ? action.parentId : action.commentId;
   const guards = [visible, live, discussion, unique, membership];

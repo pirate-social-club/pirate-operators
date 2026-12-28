@@ -1,6 +1,6 @@
 import { CHAT_HEADER } from "../packages/community/live-chat.ts";
 import { isBlocked } from "../packages/community/blocks.ts";
-import { isHeldProfileMedia } from "../packages/community-profile/store.ts";
+import { isHeldProfileMedia, isHeldProfileText } from "../packages/community-profile/store.ts";
 import { appendChat, chatInput, chatOpen, chatWindow, closeLiveChat } from "./community-live-chat.ts";
 import { liveSetupKey as key, setupForOrder, validSetup, type StoredLiveSetup } from "./community-live-setup.ts";
 import { asPayer, livePayerApi, payerSession, payerWrite } from "./live-payer.ts";
@@ -1015,7 +1015,8 @@ export async function communityLiveApi(
     // Same public identity projection as the profile, plus the admission and
     // session at this send. Never use host capture or media payment credentials.
     const row = await env.DB.prepare(
-      `SELECT l.admission_state,l.broadcast_json,l.revision,p.display_name,
+      `SELECT l.admission_state,l.broadcast_json,l.revision,
+        CASE WHEN p.display_name IS NOT NULL AND NOT ${isHeldProfileText("p.community_id", "p.account_id")} THEN p.display_name END AS display_name,
         CASE WHEN p.avatar_ref IS NOT NULL AND NOT ${isHeldProfileMedia("p.community_id", "p.avatar_ref")} THEN p.avatar_ref END AS avatar_ref
        FROM live_broadcasts l JOIN community_sessions s ON s.community_id=l.community_id
        LEFT JOIN community_profiles p ON p.community_id=l.community_id AND p.account_id=s.account_id

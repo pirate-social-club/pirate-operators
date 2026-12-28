@@ -767,6 +767,7 @@ for (const label of ["Delete", "Remove"]) {
       if (visible === rows) reads.push(url.search);
       if (url.searchParams.has("receipt")) {
         if (outcome === "held") return route.fulfill({ status: 503, json: { error: "song_discussion_temporarily_unavailable" } });
+        if (url.searchParams.get("kind") === "comment") return route.fulfill({ json: {} });
         const { requestId } = JSON.parse(writes.at(-1)!);
         const receipt = { communityId, postId: catalogPostId, authorId: ownerAuthorId, kind, requestId, targetId: target.id };
         return route.fulfill({ json: outcome === "missing" ? {} : outcome === "wrong target"
@@ -838,17 +839,24 @@ for (const label of ["Delete", "Remove"]) {
       await expect(page.getByText(/You can copy your reply/)).toBeVisible();
       await expect(button("Reply")).toHaveCount(49);
       await expect(page.getByRole("group", { name: "Votes on reply by member", exact: true })).toHaveCount(0);
-      // Only the reply remains pending. Its parent cannot trigger a scan or another receipt check.
+      const { requestId: replyId } = JSON.parse(original[0]!);
+      const replyDigest = await page.evaluate(async text => {
+        const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+        return "0x" + Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+      }, "Still unconfirmed");
+      const replyQuery = `?receipt=${replyId}&kind=comment&parentId=${target.id}&bodyHash=${replyDigest}` +
+        `&communityId=${communityId}&authorId=${ownerAuthorId}`;
+      // Only the reply remains pending. Its parent cannot trigger a scan, and Retry checks only the reply receipt.
       for (let i = 0; i < 2; i++) {
         reads.length = 0;
         await retry.click();
-        await expect.poll(() => reads.length).toBe(1);
+        await expect.poll(() => reads.length).toBe(2);
         await expect(retry).toBeEnabled();
         await expect(reply).toHaveValue("  Still unconfirmed  ");
         await expect(button("Load next page")).toHaveCount(0);
         await expect(reply).not.toBeEditable();
         await expect(button("Send reply again")).toBeDisabled();
-        expect(reads).toEqual([""]);
+        expect(reads).toEqual(["", replyQuery]);
       }
       await button("Cancel").click();
     }

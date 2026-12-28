@@ -3,8 +3,9 @@ import { pendingCommentSlot, type PendingComment } from "./pending-comment.ts";
 import type { CommunityPagesProps } from "./community-pages.tsx";
 import { recheckSessionOn401 } from "../live/session-recheck.ts";
 import {
-  DiscussionSessionExpired, isCommentVote, isReceiptCommand, isRemoval, readReceipt, readSongVote, readThread, sendCommand,
-  type Acknowledgement, type Action, type Command, type ReceiptCommand, type SongVote, type Thread, type Vote,
+  DiscussionSessionExpired, isCommentVote, isReceiptCommand, isRemoval, isReplyCommand, readReceipt, readReplyReceipt,
+  readSongVote, readThread, sendCommand,
+  type Acknowledgement, type Action, type Command, type ReceiptCommand, type ReplyCommand, type SongVote, type Thread, type Vote,
 } from "./song-discussion-client.ts";
 
 type Readback = "saved" | "refused" | { commentId: string; recovered: boolean };
@@ -266,11 +267,14 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       const pending = stored?.uncertain ?? [];
       // Check the failed request first. Rotate on Retry so a miss cannot starve older requests.
       const receiptable = pending.filter(isReceiptCommand);
-      const checked = typeof mode === "object" && "kind" in mode ? mode :
-        !intent && (mode === "retry" || mode === "initial") && receiptable.length
-          ? receiptable[receiptIndex++ % receiptable.length] : undefined;
+      const retryReceipts: (ReceiptCommand | ReplyCommand)[] = !intent && mode === "retry"
+        ? pending.filter((item): item is ReceiptCommand | ReplyCommand => isReceiptCommand(item) || isReplyCommand(item))
+        : !intent && mode === "initial" ? receiptable : [];
+      const checked: ReceiptCommand | ReplyCommand | undefined = typeof mode === "object" && "kind" in mode ? mode :
+        retryReceipts.length ? retryReceipts[receiptIndex++ % retryReceipts.length] : undefined;
       const removal = checked && isRemoval(checked) ? checked : undefined;
       const voteCheck = checked && isCommentVote(checked) ? checked : undefined;
+      const replyCheck = checked && isReplyCommand(checked) ? checked : undefined;
       const receiptStatus = removal && eligible() && removal.authorId === author && removal.communityId === props.communityId &&
         await readReceipt(id, removal, request);
       if (!valid()) return;
@@ -319,10 +323,10 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         return true;
       };
       const recheck = typeof mode === "object" && "recheck" in mode ? mode.recheck : undefined;
-      const recovery = !!checked || !!recheck || (!intent && (mode === "retry" || mode === "initial") &&
+      const recovery = !!removal || !!voteCheck || !!recheck || (!intent && (mode === "retry" || mode === "initial") &&
         wanted.some(id => id && stored?.removed?.has(id)));
       const loaded = verified() && (recovery || more) ? thread() : undefined;
-      const selected = loaded?.comments.find(row => row.id === (recheck ?? checked?.commentId));
+      const selected = loaded?.comments.find(row => row.id === (recheck ?? (removal ?? voteCheck)?.commentId));
       const position = selected && positions.get(selected);
       // Never skip an earlier unresolved gap to check a row in the old suffix.
       const advance = more || position?.suffix;
@@ -375,15 +379,35 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         if (!valid()) return;
         if (voteReceipt === "held" && !await readHeld()) return;
       }
+      // Only check a reply receipt on Retry when its parent is absent from the fresh thread.
+      let replyReceipt: { commentId: string } | false | "held" | undefined;
+      if (!voteOnly && result && replyCheck && !parent(replyCheck.parentId, result) &&
+          eligible() && result.viewer?.access === "verified" &&
+          replyCheck.authorId === author && replyCheck.communityId === props.communityId) {
+        replyReceipt = await readReplyReceipt(id, replyCheck, request);
+        if (!valid()) return;
+        if (replyReceipt === "held" && !await readHeld()) return;
+      }
       if (!voteOnly) scope.pages = more ? depth : count;
+      const resolvedReply = replyReceipt && replyReceipt !== "held" && replyCheck &&
+        eligible() && result?.viewer?.access === "verified"
+        ? { command: replyCheck, commentId: replyReceipt.commentId } : undefined;
+      if (resolvedReply) {
+        const slot = await pendingCommentSlot(resolvedReply.command.communityId, id, resolvedReply.command.authorId, {
+          kind: "comment", parentId: resolvedReply.command.parentId, body: resolvedReply.command.body,
+        });
+        if (!valid()) return;
+        if (!slot || (slot.storedId === resolvedReply.command.requestId && !slot.clear(resolvedReply.command.requestId)))
+          cleanupFailed = true;
+      }
       // Restore a moved reply from the fetched rows, but never displace
       // another reply (even if its parent just disappeared) or a pending root.
       const saved = draft();
-      const resolved: ReceiptCommand | undefined =
+      const resolved: ReceiptCommand | ReplyCommand | undefined =
         receiptStatus === true && eligible() && result?.viewer?.access === "verified" &&
           (removal?.kind === "delete" || result.canRemoveOthers) ? removal
         : voteReceipt === true && eligible() && result?.viewer?.access === "verified" ? voteCheck
-        : undefined;
+        : resolvedReply?.command;
       if (resolved && isCommentVote(resolved)) {
         for (const vote of votes) {
           if (vote !== resolved && vote.commentId === resolved.commentId &&
@@ -402,15 +426,25 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         });
       }
       const uncertain = saved.uncertain?.filter(item => item !== resolved && !superseded.has(item));
-      const retry = !checked && result && mode === "retry" && saved.target === null && !pendingComment()
+      const nextText = resolvedReply ? new Map(saved.text) : saved.text;
+      let nextTarget = saved.target;
+      if (resolvedReply) {
+        if ((nextText.get(resolvedReply.command.parentId) ?? "").trim() === resolvedReply.command.body)
+          nextText.delete(resolvedReply.command.parentId);
+        if (nextTarget === resolvedReply.command.parentId) nextTarget = null;
+      }
+      const retry = !removal && !voteCheck && !resolvedReply && result && mode === "retry" &&
+          nextTarget === null && !pendingComment()
         ? uncertain?.find(item => item.kind === "comment" && permitted(item, result)) : undefined;
-      const target = retry?.kind === "comment" ? retry.parentId : saved.target;
+      const target = retry?.kind === "comment" ? retry.parentId : nextTarget;
       if (saved.readback || resolved || superseded.size || target !== saved.target)
-        save({ ...saved, target, uncertain, readback: undefined }, resolved && isRemoval(resolved) ? resolved.commentId : undefined);
+        save({ ...saved, text: nextText, target, uncertain, readback: undefined },
+          resolved && isRemoval(resolved) ? resolved.commentId : undefined);
       setVotesUnavailable(false);
       setData(voteOnly ?? result);
       // A recovered retry cannot distinguish a removed row from one beyond the loaded pages.
-      const receipt = saved.readback;
+      const receipt: Readback | undefined = resolvedReply
+        ? { commentId: resolvedReply.commentId, recovered: true } : saved.readback;
       const offPageId = typeof receipt === "object" && !result?.comments.some(row => row.id === receipt.commentId)
         ? receipt.commentId : "";
       // A changed page can still omit the saved comment. Keep its receipt until it appears.
