@@ -1416,7 +1416,11 @@ async function runCli(): Promise<void> {
     throw new Error("invalid_config: communityId is required when claimsDbPath is configured");
   }
   const trimmedCommunityId = rawCommunityId.trim();
-  requireNonzeroBytes32(trimmedCommunityId, "invalid_config");
+  try {
+    requireNonzeroBytes32(trimmedCommunityId, "invalid_config");
+  } catch {
+    throw new Error("invalid_config: communityId must be a canonical nonzero 32-byte hex string");
+  }
   const communityId = trimmedCommunityId.toLowerCase() as Hex;
   const expectedScope: ClaimsDbScopeExpectation = {
     communityId,

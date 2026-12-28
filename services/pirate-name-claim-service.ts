@@ -93,6 +93,8 @@ export interface PirateClaimServiceConfig {
   submitterAddress: Address;
   signSubmitterTx: (tx: TransactionSerializableEIP1559) => Promise<TransactionSerializedEIP1559>;
   afterBroadcast?: (txHash: Hex) => Promise<void>;
+  /** Invoked when a claim first confirms `consumed` or when a claim-attached primary choice is saved. */
+  onClaimConfirmedOrChoiceSaved?: () => void;
   isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
   nowMs?: () => number;
   /** Open-list per-label special rules (e.g. `reserved` or future kinds). Any unknown rule kind fails closed as unavailable. */
@@ -2258,6 +2260,17 @@ export class PirateNameClaimService {
       });
       const obsJson = serializeWithBigInt(result);
       const obsDigest = hashJson(JSON.parse(obsJson));
+      const alreadyConsumed =
+        result.state === "consumed"
+          ? (
+              await this.config.db
+                .prepare(
+                  "SELECT 1 AS ok FROM pirate_v4_claim_observations WHERE request_id = ? AND state = 'consumed' LIMIT 1",
+                )
+                .bind(row.request_id)
+                .first<{ ok: number }>()
+            )?.ok === 1
+          : false;
       await this.config.db
         .prepare(
           `INSERT OR IGNORE INTO pirate_v4_claim_observations(request_id, observation_digest, state, observation_json, created_at_ms)
@@ -2268,6 +2281,7 @@ export class PirateNameClaimService {
       // Correction #4 + Review-13 Point 1: decide `selectAsPrimary: true` STRICTLY ONCE on the first
       // confirmed consumption, storing `"applied"` or `"skipped"` durably so later reads never reconsider it.
       // If chain checks are transiently unreadable, decide nothing so later reconciliation / background loop retries.
+      let choiceApplied = false;
       if (
         result.state === "consumed" &&
         envelope.selectAsPrimary === true &&
@@ -2275,7 +2289,7 @@ export class PirateNameClaimService {
         typeof row.author_id === "string" &&
         /^0x[0-9a-f]{64}$/i.test(row.author_id)
       ) {
-        await applyClaimAttachedPrimaryChoiceV5({
+        const outcome = await applyClaimAttachedPrimaryChoiceV5({
           db: this.config.db,
           communityId: row.community_id,
           subjectId: row.subject_id,
@@ -2296,7 +2310,12 @@ export class PirateNameClaimService {
         }).catch((err) => {
           if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") throw err;
           // Never fail claim confirmation because of an optional post-confirm selection error.
+          return undefined;
         });
+        if (outcome?.outcome === "applied") choiceApplied = true;
+      }
+      if (result.state === "consumed" && (!alreadyConsumed || choiceApplied)) {
+        this.config.onClaimConfirmedOrChoiceSaved?.();
       }
       return {
         schema: "pirate.v4-name-claim/1",

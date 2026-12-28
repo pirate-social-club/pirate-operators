@@ -799,6 +799,8 @@ export interface SyncHoldingsIndexOptions {
   retainBlockWindow?: bigint;
   /** Maximum chunk span for in-place reorg log replay before switching to resumable full rebuild (default 20). */
   maxReorgReplayChunks?: number;
+  /** Called immediately when the saved canonical tip hash no longer matches the chain (before rewind/replay finishes). */
+  onReorgDetected?: () => void;
   nowMs?: () => number;
 }
 
@@ -888,6 +890,7 @@ export async function syncHoldingsIndexV5(
       cursorHash = savedTip.block_hash.toLowerCase() as Hex;
     } else {
       reorged = true;
+      options.onReorgDetected?.();
       // Walk backward through retained window to locate the highest matching ancestor <= safeBlock.number.
       let ancestor: { block_number: number; block_hash: string } | null = null;
       for (const row of savedBlocks) {
@@ -1968,6 +1971,15 @@ export async function selectPrimaryHandleV5(options: {
   if (!tldEntry) {
     throw new PrimaryHandleError("unknown_tld", 404, `tld .${normalizedTld} is not an active community TLD`);
   }
+  const initialTldEpoch = tldEntry.enrollmentEpoch;
+
+  // Review-15 Point 1: Read the subject's selection_revision BEFORE asking the chain so a
+  // concurrent clear or retire+re-add arriving while the chain check is in flight is never undone.
+  const existing = await readSubjectSelectionRow(options.db, options.communityId, options.subjectId);
+  const currentRev = existing?.selectionRevision ?? 0;
+  if (options.expectedSelectionRevision !== undefined && options.expectedSelectionRevision !== currentRev) {
+    throw new PrimaryHandleError("selection_conflict", 409, "selection revision changed concurrently");
+  }
 
   const wallets = normalizeServerWallets(options.recipient, options.wallets);
   const walletSet = new Set(wallets.map((w) => w.toLowerCase()));
@@ -1997,12 +2009,6 @@ export async function selectPrimaryHandleV5(options: {
   const recordVerStr = live.recordVersion.toString();
   const authorLower = options.authorId.toLowerCase();
 
-  const existing = await readSubjectSelectionRow(options.db, options.communityId, options.subjectId);
-  const currentRev = existing?.selectionRevision ?? 0;
-  if (options.expectedSelectionRevision !== undefined && options.expectedSelectionRevision !== currentRev) {
-    throw new PrimaryHandleError("selection_conflict", 409, "selection revision changed concurrently");
-  }
-
   // Review-13 point 12: If another account sharing this wallet already holds the winning choice
   // for this exact name, report that explicitly instead of returning it as the caller's primary!
   const existingCandidates = await listSelectedHandlesForName(
@@ -2020,7 +2026,8 @@ export async function selectPrimaryHandleV5(options: {
     );
   }
 
-  // Idempotent re-selection of the exact same active choice preserves `chosen_at_ms` tie-break position.
+  // Idempotent re-selection of the exact same active choice preserves `chosen_at_ms` tie-break position,
+  // ONLY if neither the selection revision nor the TLD's enrollment_epoch changed during the chain read.
   if (
     existing &&
     existing.status === "selected" &&
@@ -2030,6 +2037,19 @@ export async function selectPrimaryHandleV5(options: {
     existing.expectedRecordVersion === recordVerStr &&
     existing.chosenWallet?.toLowerCase() === holderLower
   ) {
+    const [latestSel, latestTld] = await Promise.all([
+      readSubjectSelectionRow(options.db, options.communityId, options.subjectId),
+      options.db
+        .prepare("SELECT retired, enrollment_epoch FROM pirate_v4_tlds WHERE lower(namespace_id)=?")
+        .bind(namespaceLower)
+        .first<{ retired: number; enrollment_epoch: number }>(),
+    ]);
+    if (!latestTld || Number(latestTld.retired) === 1) {
+      throw new PrimaryHandleError("unknown_tld", 404, `tld .${normalizedTld} is not an active community TLD`);
+    }
+    if ((latestSel?.selectionRevision ?? 0) !== currentRev || Number(latestTld.enrollment_epoch) !== initialTldEpoch) {
+      throw new PrimaryHandleError("selection_conflict", 409, "selection revision or tld enrollment changed concurrently");
+    }
     return {
       schema: "pirate.v5-primary-handle/1",
       selectionRevision: existing.selectionRevision,
@@ -2079,10 +2099,10 @@ export async function selectPrimaryHandleV5(options: {
           .prepare(
             `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
              SELECT ?, CASE WHEN changes()=1 AND EXISTS(
-               SELECT 1 FROM pirate_v4_tlds WHERE lower(namespace_id)=? AND retired=0
+               SELECT 1 FROM pirate_v4_tlds WHERE lower(namespace_id)=? AND retired=0 AND enrollment_epoch=?
              ) THEN 1 ELSE 0 END`,
           )
-          .bind(guardId, namespaceLower),
+          .bind(guardId, namespaceLower, initialTldEpoch),
         options.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id=?").bind(guardId),
       ]);
     } else {
@@ -2115,10 +2135,10 @@ export async function selectPrimaryHandleV5(options: {
           .prepare(
             `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
              SELECT ?, CASE WHEN changes()=1 AND EXISTS(
-               SELECT 1 FROM pirate_v4_tlds WHERE lower(namespace_id)=? AND retired=0
+               SELECT 1 FROM pirate_v4_tlds WHERE lower(namespace_id)=? AND retired=0 AND enrollment_epoch=?
              ) THEN 1 ELSE 0 END`,
           )
-          .bind(guardId, namespaceLower),
+          .bind(guardId, namespaceLower, initialTldEpoch),
         options.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id=?").bind(guardId),
       ]);
     }
@@ -2126,11 +2146,14 @@ export async function selectPrimaryHandleV5(options: {
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.includes("CHECK constraint failed") || msg.includes("UNIQUE constraint failed")) {
       const stillActiveTld = await options.db
-        .prepare("SELECT retired FROM pirate_v4_tlds WHERE lower(namespace_id)=?")
+        .prepare("SELECT retired, enrollment_epoch FROM pirate_v4_tlds WHERE lower(namespace_id)=?")
         .bind(namespaceLower)
-        .first<{ retired: number }>();
+        .first<{ retired: number; enrollment_epoch: number }>();
       if (!stillActiveTld || Number(stillActiveTld.retired) === 1) {
         throw new PrimaryHandleError("unknown_tld", 404, `tld .${normalizedTld} is not an active community TLD`);
+      }
+      if (Number(stillActiveTld.enrollment_epoch) !== initialTldEpoch) {
+        throw new PrimaryHandleError("selection_conflict", 409, "tld enrollment changed concurrently");
       }
       throw new PrimaryHandleError("selection_conflict", 409, "selection revision changed concurrently");
     }

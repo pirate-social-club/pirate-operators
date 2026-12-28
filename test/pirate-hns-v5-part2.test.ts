@@ -3291,7 +3291,7 @@ test("Part 2.7 (REVIEW-14 points 1-6 + 2 missed protections): DB-only zero-RPC /
       ];
 
       for (const variant of badCommunityVariants) {
-        // 1) Profile host CLI
+        // 1) Profile host CLI (uses `keyFilePath` so startup reaches the `communityId` check!)
         const profCfgPath = join(tmpDir, `prof-${variant.tag}.json`);
         writeFileSync(
           profCfgPath,
@@ -3304,7 +3304,7 @@ test("Part 2.7 (REVIEW-14 points 1-6 + 2 missed protections): DB-only zero-RPC /
             communityName: "Harbor",
             communityOrigin: "https://club.testtld",
             claimsDbPath: sqlitePath,
-            privateKeyPath: keyFile,
+            keyFilePath: keyFile,
             rpcUrl: proxyRpcUrl,
             source: stack.source,
             expectedSourceSha256: sharedSourceSha256V4(stack.source),
@@ -3322,7 +3322,8 @@ test("Part 2.7 (REVIEW-14 points 1-6 + 2 missed protections): DB-only zero-RPC /
           env: { ...process.env, PIRATE_COMMUNITY_ID: "" },
         });
         assert.notEqual(profRes.status, 0, `profile host CLI must refuse ${variant.tag} communityId`);
-        assert.match(profRes.stderr, /invalid_config/);
+        assert.doesNotMatch(profRes.stderr, /keyFilePath/, "profile host CLI must not stop early on keyFilePath");
+        assert.match(profRes.stderr, /invalid_config: communityId/);
 
         // 2) DNS zone sync CLI
         const dnsCfgPath = join(tmpDir, `dns-${variant.tag}.json`);
@@ -3742,6 +3743,475 @@ test("Part 2.7 (REVIEW-14 points 1-6 + 2 missed protections): DB-only zero-RPC /
   } finally {
     await new Promise<void>((r) => rpcServer.close(() => r()));
     await pdns.close();
+    await stack.dispose();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Part 2.8 (REVIEW-15 points 1-3 + age limit): PUT /primary refuses concurrent clear or retire+re-add during held chain check (409, no choice saved), short reorg replay immediately flips indexUpToDate=false without new TLD and restores true after recovery, timer-off immediate indexing after claim/PUT and queued follow-up, and freshness age-limit expiry", { timeout: 120_000 }, async () => {
+  const stack = await startLocalV4Stack();
+  const tmpDir = makeTempDir("pirate-v5-p2-r15-");
+  const sqlitePath = join(tmpDir, "claims-r15.sqlite");
+
+  let totalRpcCalls = 0;
+  let ethCallGate: Promise<void> | null = null;
+  let onEthCallHitGate: (() => void) | null = null;
+  let rangeLogsGate: Promise<void> | null = null;
+  let onRangeLogsHitGate: (() => void) | null = null;
+
+  const rpcServer = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+    const rawText = Buffer.concat(chunks).toString("utf8");
+    const body = JSON.parse(rawText) as { id?: unknown; method?: string; params?: unknown[] };
+    totalRpcCalls += 1;
+
+    if (body.method === "eth_call" && ethCallGate) {
+      onEthCallHitGate?.();
+      await ethCallGate;
+    }
+    if (body.method === "eth_getLogs" && rangeLogsGate) {
+      const filter = (body.params?.[0] ?? {}) as { fromBlock?: string; toBlock?: string };
+      if (filter.fromBlock !== undefined || filter.toBlock !== undefined) {
+        onRangeLogsHitGate?.();
+        await rangeLogsGate;
+      }
+    }
+
+    const upstream = await fetch(stack.rpcUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: rawText,
+    });
+    const outText = await upstream.text();
+    res.writeHead(upstream.status, { "content-type": "application/json" }).end(outText);
+  });
+  await new Promise<void>((r) => rpcServer.listen(0, "127.0.0.1", r));
+  const rpcAddr = rpcServer.address();
+  assert.ok(rpcAddr && typeof rpcAddr !== "string");
+  const proxyRpcUrl = `http://127.0.0.1:${rpcAddr.port}`;
+
+  try {
+    const tld1 = await stack.admitTld({ tld: "testtld", authTag: "r15-t1", scopeTag: "r15-s1" });
+    const tld2 = await stack.admitTld({ tld: "secondtld", authTag: "r15-t2", scopeTag: "r15-s2" });
+    const communityId = tld1.scopeAuth.communityId;
+    const keys = makeEd25519PemPair();
+    const authorA = `0x${"a1".repeat(32)}` as Hex;
+    const authorB = `0x${"b2".repeat(32)}` as Hex;
+    const authorC = `0x${"c3".repeat(32)}` as Hex;
+
+    const proxySourceOptions = async () => ({
+      ...(await stack.sourceOptions()),
+      rpcUrl: proxyRpcUrl,
+    });
+    const makeProofs = (authHash: Hex, evidenceHash: Hex): V4ScopeProofPort => ({
+      async verifyNamespace() {
+        return { namespaceAuthorizationHash: authHash, validUntil: (await stack.currentNow()) + 7200n, finish: async () => {} };
+      },
+      async verifyScope() {
+        return { evidenceHash, validUntil: (await stack.currentNow()) + 7200n, finish: async () => {} };
+      },
+    });
+    const mintToken = async (subjectId: string, authorId: Hex, recipient: Address) =>
+      signEd25519ClaimAuthToken(
+        keys.privateKeyPem,
+        {
+          iss: "club.local",
+          aud: "pirate-claim-r15",
+          communityId,
+          subjectId,
+          authorId,
+          recipient,
+          wallets: [recipient],
+          iat: Math.floor(Date.now() / 1000),
+          exp: Math.floor(Date.now() / 1000) + 240,
+        },
+        "k1",
+      );
+
+    let fakeNowMs = Date.now();
+    const server = await startPirateNameClaimServer({
+      config: {
+        host: "127.0.0.1",
+        port: 0,
+        tld: "testtld",
+        tlds: [
+          { tld: "testtld", authorization: tld1.scopeAuth, claimsEnabled: true },
+          { tld: "secondtld", authorization: tld2.scopeAuth, claimsEnabled: true },
+        ],
+        sqlitePath,
+        rpcUrl: proxyRpcUrl,
+        source: stack.source,
+        expectedSourceSha256: sharedSourceSha256V4(stack.source),
+        maxSourceAgeSeconds: 900,
+        authorization: tld1.scopeAuth,
+        timing: { signingMarginSeconds: 30, inclusionMarginSeconds: 30 },
+        gas: {
+          gasLimit: 800_000n,
+          maxFeePerGas: 2_000_000_000n,
+          maxPriorityFeePerGas: 1_000_000_000n,
+          budgetBucket: keccak256(stringToHex("p2-r15-budget")),
+          budgetLimitWei: 50n * 10n ** 18n,
+        },
+        auth: {
+          audience: "pirate-claim-r15",
+          maxTokenLifetimeSeconds: 300,
+          clockSkewSeconds: 30,
+          issuers: [{ issuer: "club.local", communityId, keyId: "k1", publicKeyPem: keys.publicKeyPem }],
+        },
+        suggestMaxAttempts: 5,
+      },
+      proofsByTld: new Map([
+        ["testtld", makeProofs(tld1.authHash, tld1.scopeAuth.evidenceHash)],
+        ["secondtld", makeProofs(tld2.authHash, tld2.scopeAuth.evidenceHash)],
+      ]),
+      signGrant: (td) => stack.accounts.grantSigner.signTypedData(td as never),
+      submitterAddress: stack.accounts.submitter.address,
+      signSubmitterTx: async (tx) => (await stack.accounts.submitter.signTransaction(tx)) as TransactionSerializedEIP1559,
+      sourceOptions: proxySourceOptions,
+      afterBroadcast: async () => { await stack.settle(); },
+      startIndexerOnLaunch: false,
+      indexerIntervalSeconds: 0,
+      indexFreshnessMaxAgeMs: 10_000,
+      nowMs: () => fakeNowMs,
+      logError: () => {},
+    });
+
+    const tokA = await mintToken("acct-a", authorA, stack.accounts.memberA.address);
+    const tokB = await mintToken("acct-b", authorB, stack.accounts.memberB.address);
+    const tokC = await mintToken("acct-c", authorC, stack.accounts.holderC.address);
+    const chain = makeChain(stack.rpcUrl);
+    const wAdmin = createWalletClient({ chain, account: stack.accounts.admin, transport: http(stack.rpcUrl) });
+    const wMemberA = createWalletClient({ chain, account: stack.accounts.memberA, transport: http(stack.rpcUrl) });
+
+    const waitForPrimaryAndHolding = async (token: string, expectedName: string) => {
+      for (let i = 0; i < 60; i++) {
+        const [hRes, pRes] = await Promise.all([
+          fetch(`${server.url}/api/pirate-names/holdings`, { headers: { authorization: `Bearer ${token}` } }),
+          fetch(`${server.url}/api/pirate-names/primary`, { headers: { authorization: `Bearer ${token}` } }),
+        ]);
+        const h = (await hRes.json()) as MemberHoldingsViewV5;
+        const p = (await pRes.json()) as { indexUpToDate: boolean; primary: { name: string } | null };
+        if (
+          h.indexUpToDate &&
+          p.indexUpToDate &&
+          h.holdings.some((item) => item.name === expectedName) &&
+          h.primary?.name === expectedName &&
+          p.primary?.name === expectedName
+        ) {
+          return true;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return false;
+    };
+
+    try {
+      // =========================================================================
+      // Point 3a: Timer OFF — claim with `selectAsPrimary: true` shows up in
+      // `/holdings` and `/primary` automatically WITHOUT calling syncHoldingsIndex!
+      // =========================================================================
+      const cA = (await (await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          idempotencyKey: "r15-p3-claim-a-001",
+          label: "fastclm01",
+          tld: "testtld",
+          selectAsPrimary: true,
+        }),
+      })).json()) as PirateClaimView;
+      assert.equal(cA.state, "consumed");
+      assert.equal(
+        await waitForPrimaryAndHolding(tokA, "fastclm01.testtld"),
+        true,
+        "claimed name with selectAsPrimary must show up immediately in /holdings and /primary with timer off",
+      );
+
+      // =========================================================================
+      // Point 3b: Timer OFF — gifted name chosen via `PUT /primary` shows up in
+      // `/holdings` and `/primary` automatically WITHOUT calling syncHoldingsIndex!
+      // =========================================================================
+      const giftB = await planOperatorGiftV5(await stack.sourceOptions(), {
+        tld: "testtld",
+        label: "fastput02",
+        recipient: stack.accounts.memberB.address,
+      });
+      assert.equal(giftB.status, "gift_ready");
+      await executePlannedRegistryActions(giftB.actions, async (action) => {
+        const hash = await wAdmin.sendTransaction({ to: action.to, data: action.calldata, value: 0n });
+        await stack.publicClient.waitForTransactionReceipt({ hash });
+        return hash;
+      });
+      await stack.settle();
+
+      const putB = await fetch(`${server.url}/api/pirate-names/primary`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${tokB}`, "content-type": "application/json" },
+        body: JSON.stringify({ tld: "testtld", label: "fastput02" }),
+      });
+      assert.equal(putB.status, 200);
+      assert.equal(
+        await waitForPrimaryAndHolding(tokB, "fastput02.testtld"),
+        true,
+        "PUT /primary must show up immediately in /holdings and /primary with timer off",
+      );
+
+      // =========================================================================
+      // Point 3c: If an index run is ALREADY going when a claim confirms, one
+      // follow-up run executes right after it so the new name still shows up!
+      // =========================================================================
+      await stack.testClient.mine({ blocks: 1 });
+      let hitFollowUpGate!: () => void;
+      const followUpGateReached = new Promise<void>((r) => { hitFollowUpGate = r; });
+      let releaseFollowUpGate!: () => void;
+      rangeLogsGate = new Promise<void>((r) => { releaseFollowUpGate = r; });
+      onRangeLogsHitGate = () => { hitFollowUpGate(); };
+      const inFlightRun = server.syncHoldingsIndex();
+      await followUpGateReached;
+      // While the index run is held mid-flight, confirm a new claim with `selectAsPrimary: true`!
+      const cA2 = (await (await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          idempotencyKey: "r15-p3-queue-a-002",
+          label: "queued003",
+          tld: "secondtld",
+          selectAsPrimary: false,
+        }),
+      })).json()) as PirateClaimView;
+      assert.equal(cA2.state, "consumed");
+      // Release the held run: the queued follow-up run must execute right after it!
+      onRangeLogsHitGate = null;
+      rangeLogsGate = null;
+      releaseFollowUpGate();
+      await inFlightRun;
+      const holdingsAfterFollowUp = (await (await fetch(`${server.url}/api/pirate-names/holdings`, {
+        headers: { authorization: `Bearer ${tokA}` },
+      })).json()) as MemberHoldingsViewV5;
+      assert.equal(
+        holdingsAfterFollowUp.holdings.some((item) => item.name === "queued003.secondtld"),
+        true,
+        "follow-up index run queued during an in-flight sync must pick up the new claim automatically",
+      );
+
+      // =========================================================================
+      // Age-limit mutation test (`wf.nowMs - wf.lastSyncCompletedAtMs <= wf.maxAgeMs`):
+      // moving the clock past maxAgeMs without a new run flips all 3 routes to false!
+      // =========================================================================
+      totalRpcCalls = 0;
+      const freshBeforeAge = (await (await fetch(`${server.url}/api/pirate-names/holdings`, {
+        headers: { authorization: `Bearer ${tokA}` },
+      })).json()) as MemberHoldingsViewV5;
+      assert.equal(freshBeforeAge.indexUpToDate, true);
+      assert.equal(totalRpcCalls, 0);
+
+      fakeNowMs += 15_000; // > indexFreshnessMaxAgeMs (10_000) without a new run!
+      totalRpcCalls = 0;
+      const [hStale, rStale, pStale] = await Promise.all([
+        (await fetch(`${server.url}/api/pirate-names/holdings`, { headers: { authorization: `Bearer ${tokA}` } })).json() as Promise<MemberHoldingsViewV5>,
+        (await fetch(`${server.url}/api/pirate-names/received`, { headers: { authorization: `Bearer ${tokA}` } })).json() as Promise<MemberReceivedViewV5>,
+        (await fetch(`${server.url}/api/pirate-names/primary`, { headers: { authorization: `Bearer ${tokA}` } })).json() as Promise<{ indexUpToDate: boolean }>,
+      ]);
+      assert.equal(hStale.indexUpToDate, false, "advancing clock past maxAgeMs must flip /holdings indexUpToDate=false");
+      assert.equal(rStale.indexUpToDate, false, "advancing clock past maxAgeMs must flip /received indexUpToDate=false");
+      assert.equal(pStale.indexUpToDate, false, "advancing clock past maxAgeMs must flip /primary indexUpToDate=false");
+      assert.equal(totalRpcCalls, 0, "stale-age checks on the three routes must still make 0 chain requests");
+      await server.syncHoldingsIndex();
+
+      // =========================================================================
+      // Point 1a: `PUT /primary` with chain answer held -> member clears during
+      // check -> expect 409 and NO choice saved!
+      // =========================================================================
+      // Clear Member B first so they start at selection_revision = 2 (cleared), then try PUT while held!
+      assert.equal(
+        (await fetch(`${server.url}/api/pirate-names/primary`, {
+          method: "DELETE",
+          headers: { authorization: `Bearer ${tokB}` },
+        })).status,
+        200,
+      );
+      let hitClearGate!: () => void;
+      const clearGateReached = new Promise<void>((r) => { hitClearGate = r; });
+      let releaseClearGate!: () => void;
+      ethCallGate = new Promise<void>((r) => { releaseClearGate = r; });
+      onEthCallHitGate = () => { hitClearGate(); };
+
+      // Omit `expectedSelectionRevision` to prove `selectPrimaryHandleV5` itself reads revision before asking the chain!
+      const putDuringClearPromise = fetch(`${server.url}/api/pirate-names/primary`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${tokB}`, "content-type": "application/json" },
+        body: JSON.stringify({ tld: "testtld", label: "fastput02" }),
+      });
+      await clearGateReached;
+
+      // Clear while the PUT's chain check is held!
+      const concurrentClearRes = await fetch(`${server.url}/api/pirate-names/primary`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${tokB}` },
+      });
+      assert.equal(concurrentClearRes.status, 200);
+
+      onEthCallHitGate = null;
+      ethCallGate = null;
+      releaseClearGate();
+
+      const putDuringClearRes = await putDuringClearPromise;
+      assert.equal(putDuringClearRes.status, 409, "PUT /primary cleared during held chain check MUST return 409");
+      const priBAfterClearRace = (await (await fetch(`${server.url}/api/pirate-names/primary`, {
+        headers: { authorization: `Bearer ${tokB}` },
+      })).json()) as { primary: unknown };
+      assert.equal(priBAfterClearRace.primary, null, "no choice may be saved when cleared during PUT chain check");
+
+      // =========================================================================
+      // Point 1b: `PUT /primary` for brand-new member (no row!) with chain answer
+      // held -> retire AND re-add TLD during check -> expect 409 and NO choice saved!
+      // =========================================================================
+      const giftC = await planOperatorGiftV5(await stack.sourceOptions(), {
+        tld: "secondtld",
+        label: "retput003",
+        recipient: stack.accounts.holderC.address,
+      });
+      assert.equal(giftC.status, "gift_ready");
+      await executePlannedRegistryActions(giftC.actions, async (action) => {
+        const hash = await wAdmin.sendTransaction({ to: action.to, data: action.calldata, value: 0n });
+        await stack.publicClient.waitForTransactionReceipt({ hash });
+        return hash;
+      });
+      await stack.settle();
+      await server.syncHoldingsIndex();
+
+      let hitRetireGate!: () => void;
+      const retireGateReached = new Promise<void>((r) => { hitRetireGate = r; });
+      let releaseRetireGate!: () => void;
+      ethCallGate = new Promise<void>((r) => { releaseRetireGate = r; });
+      onEthCallHitGate = () => { hitRetireGate(); };
+
+      const putDuringRetirePromise = fetch(`${server.url}/api/pirate-names/primary`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${tokC}`, "content-type": "application/json" },
+        body: JSON.stringify({ tld: "secondtld", label: "retput003" }),
+      });
+      await retireGateReached;
+
+      // Retire AND re-add `secondtld` while PUT's chain check is held!
+      await server.retireTld("secondtld");
+      await server.addTld(
+        { tld: "secondtld", authorization: tld2.scopeAuth, claimsEnabled: true },
+        { proofs: makeProofs(tld2.authHash, tld2.scopeAuth.evidenceHash) },
+      );
+
+      onEthCallHitGate = null;
+      ethCallGate = null;
+      releaseRetireGate();
+
+      const putDuringRetireRes = await putDuringRetirePromise;
+      assert.equal(
+        putDuringRetireRes.status,
+        409,
+        "PUT /primary across retire + re-add during held chain check MUST return 409",
+      );
+      await server.syncHoldingsIndex();
+      const priCAfterRetireRace = (await (await fetch(`${server.url}/api/pirate-names/primary`, {
+        headers: { authorization: `Bearer ${tokC}` },
+      })).json()) as { primary: unknown };
+      assert.equal(
+        priCAfterRetireRace.primary,
+        null,
+        "no choice may be saved when TLD was retired and re-added during PUT chain check",
+      );
+      const roCheckC = new DatabaseSync(sqlitePath, { readOnly: true });
+      try {
+        const rowC = roCheckC
+          .prepare("SELECT status FROM pirate_v5_selected_handles WHERE subject_id=?")
+          .get("club.local:acct-c") as { status?: string } | undefined;
+        assert.equal(rowC, undefined, "rolled-back PUT across retire+re-add must leave no row in pirate_v5_selected_handles");
+      } finally {
+        roCheckC.close();
+      }
+
+      // =========================================================================
+      // Point 2: Hold a short reorg replay with NO new TLD -> `/holdings`,
+      // `/received`, and `/primary` immediately report `indexUpToDate: false`
+      // (with 0 RPCs), and `true` again once recovery finishes!
+      // =========================================================================
+      const snapShortReorg = (await stack.testClient.request({ method: "evm_snapshot" as never })) as Hex;
+      const fastTokenId = sharedTokenIdFor(sharedNameKeyFor(tld1.namespaceId, "fastclm01"), 1n);
+      await stack.publicClient.waitForTransactionReceipt({
+        hash: await wMemberA.writeContract({
+          address: stack.registry,
+          abi: sharedRegistryV4Abi,
+          functionName: "transferFrom",
+          args: [stack.accounts.memberA.address, stack.accounts.memberB.address, fastTokenId],
+        }),
+      });
+      await stack.settle();
+      await server.syncHoldingsIndex();
+
+      // Confirm caught-up and NO unbackfilled TLD before the reorg!
+      const hBeforeShortReorg = (await (await fetch(`${server.url}/api/pirate-names/holdings`, {
+        headers: { authorization: `Bearer ${tokB}` },
+      })).json()) as MemberHoldingsViewV5;
+      assert.equal(hBeforeShortReorg.indexUpToDate, true);
+      assert.equal(hBeforeShortReorg.holdings.some((item) => item.name === "fastclm01.testtld"), true);
+
+      // Revert to retained ancestor and mine 1 empty replacement block (NO new TLD added!).
+      assert.equal(await stack.testClient.request({ method: "evm_revert" as never, params: [snapShortReorg] as never }), true);
+      await stack.testClient.mine({ blocks: 1 });
+
+      let hitReplayGate!: () => void;
+      const replayGateReached = new Promise<void>((r) => { hitReplayGate = r; });
+      let releaseReplayGate!: () => void;
+      rangeLogsGate = new Promise<void>((r) => { releaseReplayGate = r; });
+      onRangeLogsHitGate = () => { hitReplayGate(); };
+
+      const shortReorgSync = server.syncHoldingsIndex();
+      await replayGateReached;
+
+      // While the short replay is paused (after tip replacement was detected, BEFORE commit):
+      // all three routes MUST report `indexUpToDate: false` with 0 RPC calls!
+      const callsBeforeRead = totalRpcCalls;
+      const [hDuringReorg, rDuringReorg, pDuringReorg] = await Promise.all([
+        (await fetch(`${server.url}/api/pirate-names/holdings`, { headers: { authorization: `Bearer ${tokB}` } })).json() as Promise<MemberHoldingsViewV5>,
+        (await fetch(`${server.url}/api/pirate-names/received`, { headers: { authorization: `Bearer ${tokB}` } })).json() as Promise<MemberReceivedViewV5>,
+        (await fetch(`${server.url}/api/pirate-names/primary`, { headers: { authorization: `Bearer ${tokA}` } })).json() as Promise<{ indexUpToDate: boolean }>,
+      ]);
+      assert.equal(totalRpcCalls, callsBeforeRead, "three routes during held reorg replay must make 0 RPC calls");
+      assert.equal(hDuringReorg.indexUpToDate, false, "/holdings must report indexUpToDate=false while repairing a replaced block");
+      assert.equal(rDuringReorg.indexUpToDate, false, "/received must report indexUpToDate=false while repairing a replaced block");
+      assert.equal(pDuringReorg.indexUpToDate, false, "/primary must report indexUpToDate=false while repairing a replaced block");
+
+      // Release the replay and wait for recovery -> all three routes flip back to `indexUpToDate: true`!
+      onRangeLogsHitGate = null;
+      rangeLogsGate = null;
+      releaseReplayGate();
+      const reorgRes = await shortReorgSync;
+      assert.equal(reorgRes.reorged, true);
+
+      const callsAfterRecovery = totalRpcCalls;
+      const [hAfterReorgA, hAfterReorgB, rAfterReorgB, pAfterReorgA] = await Promise.all([
+        (await fetch(`${server.url}/api/pirate-names/holdings`, { headers: { authorization: `Bearer ${tokA}` } })).json() as Promise<MemberHoldingsViewV5>,
+        (await fetch(`${server.url}/api/pirate-names/holdings`, { headers: { authorization: `Bearer ${tokB}` } })).json() as Promise<MemberHoldingsViewV5>,
+        (await fetch(`${server.url}/api/pirate-names/received`, { headers: { authorization: `Bearer ${tokB}` } })).json() as Promise<MemberReceivedViewV5>,
+        (await fetch(`${server.url}/api/pirate-names/primary`, { headers: { authorization: `Bearer ${tokA}` } })).json() as Promise<{ indexUpToDate: boolean; primary: { name: string } | null }>,
+      ]);
+      assert.equal(totalRpcCalls, callsAfterRecovery, "three routes after reorg recovery must make 0 RPC calls");
+      assert.equal(hAfterReorgA.indexUpToDate, true);
+      assert.equal(hAfterReorgB.indexUpToDate, true);
+      assert.equal(rAfterReorgB.indexUpToDate, true);
+      assert.equal(pAfterReorgA.indexUpToDate, true);
+      assert.equal(hAfterReorgA.holdings.some((item) => item.name === "fastclm01.testtld"), true);
+      assert.equal(hAfterReorgB.holdings.some((item) => item.name === "fastclm01.testtld"), false);
+      assert.equal(pAfterReorgA.primary?.name, "fastclm01.testtld");
+    } finally {
+      ethCallGate = null;
+      onEthCallHitGate = null;
+      rangeLogsGate = null;
+      onRangeLogsHitGate = null;
+      await server.close();
+    }
+  } finally {
+    await new Promise<void>((r) => rpcServer.close(() => r()));
     await stack.dispose();
     rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -915,6 +915,9 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         signSubmitterTx,
         ...(entryCfg.specialNameRules ? { specialNameRules: entryCfg.specialNameRules } : {}),
         ...(options.afterBroadcast ? { afterBroadcast: options.afterBroadcast } : {}),
+        onClaimConfirmedOrChoiceSaved: () => {
+          triggerHoldingsSync(true);
+        },
         ...(options.isWalletLinked ? { isWalletLinked: options.isWalletLinked } : {}),
         ...(options.nowMs ? { nowMs: options.nowMs } : {}),
         suggest: {
@@ -1063,8 +1066,12 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     };
 
     // Single serialized catch-up loop for the holdings index.
+    // Review-15 Point 2: invalidate `lastSyncOk` immediately when a replaced tip is found.
+    // Review-15 Point 3: queue one follow-up run if a claim confirms or choice saves mid-run.
     let activeSyncPromise: Promise<SyncHoldingsIndexResult> | null = null;
-    const syncHoldingsIndex = (overrides?: {
+    let resyncRequested = false;
+
+    const runHoldingsSyncLoop = (overrides?: {
       chunkBlocks?: bigint;
       retainBlockWindow?: bigint;
       maxReorgReplayChunks?: number;
@@ -1072,32 +1079,54 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       if (activeSyncPromise) return activeSyncPromise;
       activeSyncPromise = (async () => {
         try {
-          const result = await syncHoldingsIndexV5({
-            db,
-            communityId: config.authorization.communityId,
-            sourceOptions: await defaultSourceOptions(),
-            ...(overrides?.chunkBlocks ?? options.indexerChunkBlocks
-              ? { chunkBlocks: overrides?.chunkBlocks ?? options.indexerChunkBlocks }
-              : {}),
-            ...(overrides?.retainBlockWindow ? { retainBlockWindow: overrides.retainBlockWindow } : {}),
-            ...(overrides?.maxReorgReplayChunks !== undefined
-              ? { maxReorgReplayChunks: overrides.maxReorgReplayChunks }
-              : {}),
-            nowMs: options.nowMs,
-          });
-          workerState.lastSyncOk = true;
-          workerState.lastSyncCompletedAtMs = options.nowMs?.() ?? Date.now();
-          workerState.lastSyncedBlockNumber = result.safeBlockNumber;
-          workerState.lastSyncedBlockHash = result.safeBlockHash.toLowerCase() as Hex;
-          return result;
+          let nextOverrides = overrides;
+          while (true) {
+            resyncRequested = false;
+            const result = await syncHoldingsIndexV5({
+              db,
+              communityId: config.authorization.communityId,
+              sourceOptions: await defaultSourceOptions(),
+              onReorgDetected: () => {
+                workerState.lastSyncOk = false;
+              },
+              ...(nextOverrides?.chunkBlocks ?? options.indexerChunkBlocks
+                ? { chunkBlocks: nextOverrides?.chunkBlocks ?? options.indexerChunkBlocks }
+                : {}),
+              ...(nextOverrides?.retainBlockWindow ? { retainBlockWindow: nextOverrides.retainBlockWindow } : {}),
+              ...(nextOverrides?.maxReorgReplayChunks !== undefined
+                ? { maxReorgReplayChunks: nextOverrides.maxReorgReplayChunks }
+                : {}),
+              nowMs: options.nowMs,
+            });
+            workerState.lastSyncOk = true;
+            workerState.lastSyncCompletedAtMs = options.nowMs?.() ?? Date.now();
+            workerState.lastSyncedBlockNumber = result.safeBlockNumber;
+            workerState.lastSyncedBlockHash = result.safeBlockHash.toLowerCase() as Hex;
+            if (!resyncRequested || shuttingDown) {
+              return result;
+            }
+            nextOverrides = undefined;
+          }
         } catch (err) {
           workerState.lastSyncOk = false;
           throw err;
         } finally {
+          resyncRequested = false;
           activeSyncPromise = null;
         }
       })();
       return activeSyncPromise;
+    };
+
+    const syncHoldingsIndex = async (overrides?: {
+      chunkBlocks?: bigint;
+      retainBlockWindow?: bigint;
+      maxReorgReplayChunks?: number;
+    }): Promise<SyncHoldingsIndexResult> => {
+      while (activeSyncPromise) {
+        await activeSyncPromise.catch(() => {});
+      }
+      return runHoldingsSyncLoop(overrides);
     };
 
     const logError =
@@ -1106,9 +1135,15 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         console.error(line);
       });
 
-    const triggerHoldingsSync = () => {
-      if (shuttingDown || activeSyncPromise) return;
-      void syncHoldingsIndex().catch((err) => {
+    const triggerHoldingsSync = (queueFollowUpIfRunning = false) => {
+      if (shuttingDown) return;
+      if (activeSyncPromise) {
+        if (queueFollowUpIfRunning) {
+          resyncRequested = true;
+        }
+        return;
+      }
+      void runHoldingsSyncLoop().catch((err) => {
         if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") {
           logError(JSON.stringify({ event: "claim_server_scope_mismatch", code: err.code }));
           return;
@@ -1185,7 +1220,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         });
       },
       async selectPrimary(subject, input) {
-        return selectPrimaryHandleV5({
+        const result = await selectPrimaryHandleV5({
           db,
           communityId: config.authorization.communityId,
           subjectId: subject.subjectId,
@@ -1199,6 +1234,8 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           isWalletLinked: options.isWalletLinked,
           nowMs: options.nowMs,
         });
+        triggerHoldingsSync(true);
+        return result;
       },
       async clearPrimary(subject, input) {
         return clearPrimaryHandleV5({
@@ -1387,12 +1424,13 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     const close = () => {
       if (closePromise) return closePromise;
       shuttingDown = true;
+      resyncRequested = false;
       if (indexerTimer) {
         clearInterval(indexerTimer);
         indexerTimer = null;
       }
       closePromise = (async () => {
-        if (activeSyncPromise) {
+        while (activeSyncPromise) {
           await activeSyncPromise.catch(() => {});
         }
         if (activePendingChoicePromise) {
