@@ -10,10 +10,13 @@ import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import { createServer as tlsServer } from "node:tls";
 import { hash } from "../../deploy/linux/backend-state.ts";
-import { signRecord } from "../../deploy/linux/installed-records.ts";
+import { canonicalDigest, signRecord } from "../../deploy/linux/installed-records.ts";
 import type { Web2BootstrapRelease } from "../../deploy/linux/installed-release.ts";
+import { createPhoneKey } from "../../deploy/linux/phone-address.ts";
 import { acceptPrimaryApproval, primaryAdmission } from "../../deploy/linux/primary-admission.ts";
 import { composeHost, type HostFacts } from "../../deploy/linux/web2-host-compose.ts";
+import { hostEnsName } from "../../deploy/linux/web2-host-ens-name.ts";
+import { prepareHostEns } from "../../deploy/linux/web2-host-ens-setup.ts";
 import { readWeb2HostIssuerPublic } from "../../deploy/linux/web2-host-issuer.ts";
 import { createHostIdentities, createRedirectLeaf, type HostIdentities } from "../../deploy/linux/web2-host-keys.ts";
 import { nativeCanonical, nativeDigest } from "../../packages/community/native-business-binding.ts";
@@ -22,13 +25,16 @@ import { linuxWeb2DraftFrom } from "../../packages/community-setup/linux-web2-pr
 import { issue } from "./primary-service-key.ts";
 import { recordRelease } from "./returned-community.ts";
 import { siteIssuer } from "./site-keys.ts";
+import { standInMember } from "./stand-in-member.ts";
 import { a, h, web2DirectoryFixture } from "./web2-directory.ts";
 import { hostServicesFixture } from "./web2-host-setup.ts";
 import { loadMigrationAndSchemaPlan } from "./web2-upgrade-installation.ts";
 
-const installationId = "community-example", oldServer = "127.0.0.2", serverIpv4 = "192.0.2.11";
+const installationId = "community-example", serverIpv4 = "192.0.2.11";
 
-export async function freshPrimary(t: TestContext, profile: "ordinary" | "private" | "legacy") {
+export async function freshPrimary(t: TestContext, profile: "ordinary" | "private" | "legacy", phones = false) {
+  // Phones need a public address. Nothing listens on this one.
+  const oldServer = phones ? "192.0.2.10" : "127.0.0.2";
   const privateLive = profile !== "ordinary";
   const root = await mkdtemp(join(tmpdir(), "closed-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -57,11 +63,13 @@ export async function freshPrimary(t: TestContext, profile: "ordinary" | "privat
   await put(migrationPlan, plan);
   for (const tool of ["docker", "caddy", "ca"]) await put(join(root, tool), tool);
   const sourceHead = "a".repeat(40);
-  const files = Object.fromEntries([...plan.migrations.map(m => ["sql/" + m.name, m.sha256]),
+  const release = join(root, "release"), member = phones ? await standInMember(release, sourceHead) : undefined;
+  const files: Record<string, string> = Object.fromEntries([...plan.migrations.map(m => ["sql/" + m.name, m.sha256]),
     ["migration-plan.json", hash(JSON.stringify(plan))], ...["application.mjs", "source/services/community-application.ts"]
-      .map(name => [name, hash(name)])]);
-  const bootstrap = { root: join(root, "release"), sourceHead, sourceTree: "b".repeat(40), files,
-    artifactDigest: h("1"), sourceDigest: h("2"), imageId: "sha256:" + "3".repeat(64) } as unknown as Web2BootstrapRelease;
+      .map(name => [name, hash(name)]),
+    ...(member ? [["member/inventory.json", member.inventorySha256], ["member/pack-member.mjs", member.packerSha256]] : [])]);
+  const bootstrap = { schema: "pirate.linux-web2-bootstrap-release/1", root: release, sourceHead, sourceTree: "b".repeat(40), files,
+    artifactDigest: phones ? "0x" + canonicalDigest(files) : h("1"), sourceDigest: h("2"), imageId: "sha256:" + "3".repeat(64) } as unknown as Web2BootstrapRelease;
   const features: HostFacts["features"] = privateLive ? ["live"] : [];
   const services = { ...await hostServicesFixture(original.communityId, features),
     ...(privateLive && { live: { hostWallet: a("9"), gnosisRpcUrls: ["https://one-rpc.example", "https://two-rpc.example"] } }) };
@@ -78,21 +86,40 @@ export async function freshPrimary(t: TestContext, profile: "ordinary" | "privat
       privateWriter: { serviceIP: ip, serviceHash: identities.swarmTokenSha256, feedOwner: identities.addresses["live-feed"],
         playbackHash: "3".repeat(64), probeReference: "5".repeat(64), probeSha256: "6".repeat(64) } } }),
   });
+  // The first server's page, as setup makes it after the owner's review.
+  let page: Pick<HostFacts, "ensMirrorAdmissionFile" | "ensMirrorAdmissionSha256" | "ensMirrorRootCid" | "memberSha256"> = {};
+  if (member) {
+    const ensName = "community-test.eth", communityId = original.communityId;
+    const approved = { schema: "pirate.member-install/1", installationId, canonicalOrigin: "https://" + hostname,
+      expectedCommunityId: communityId, ens: ensName, generation: 2, ...member,
+      phone: { ipv4: oldServer, publicKey: await createPhoneKey(join(opened, "state/ingress-data")), revision: 2,
+        origins: ["https://" + ensName, "https://" + ensName + ".limo"] } };
+    await put(join(root, "bootstrap.json"), bootstrap);
+    await mkdir(join(opened, "keys/ens"), { mode: 0o700 });
+    const made = await prepareHostEns({ installationId, hostname, ensName, communityId, release, hostnameMode: "hns-primary",
+      bootstrap: join(root, "bootstrap.json"), issuerDir: join(opened, "keys/issuer"), directory: join(opened, "keys/ens"),
+      member: sign(approved) }, request => hostEnsName(request, async () => ({ kind: "none" })));
+    assert(made.state === "ready");
+    page = { ensMirrorAdmissionFile: made.admissionFile, ensMirrorAdmissionSha256: hash(await readFile(made.admissionFile)),
+      ensMirrorRootCid: made.rootCid, memberSha256: canonicalDigest(approved) };
+  }
   const inputs = { services, issuer, bootstrap, now: Date.now(), firstSetup: privateLive };
-  const fresh = { ...inputs, facts: factsFor(opened, original, leaf, oldServer), identities: original };
+  const fresh = { ...inputs, facts: { ...factsFor(opened, original, leaf, oldServer), ...page }, identities: original };
   const replacement = (primary: typeof leaf, identities: HostIdentities) =>
     ({ ...inputs, identities, facts: factsFor(target, identities, primary, serverIpv4) });
-  return { fresh, replacement, opened, target, put, sign, hostname, leaf, plan, migrationPlan, sourceHead, readIdentity };
+  return { fresh, replacement, opened, target, put, sign, hostname, leaf, plan, migrationPlan, sourceHead, readIdentity,
+    oldServer, bootstrap, bootstrapFile: join(root, "bootstrap.json") };
 }
 
-export async function closedCopy(t: TestContext, privateLive: boolean) {
-  const { fresh, replacement, opened, target, put, sign, hostname, leaf, plan, migrationPlan, sourceHead, readIdentity } =
-    await freshPrimary(t, privateLive ? "private" : "ordinary");
+export async function closedCopy(t: TestContext, privateLive: boolean, phones = false) {
+  const { fresh, replacement, opened, target, put, sign, hostname, leaf, plan, migrationPlan, sourceHead, readIdentity,
+    oldServer, bootstrap, bootstrapFile } = await freshPrimary(t, privateLive ? "private" : "ordinary", phones);
   const { identities: original, issuer } = fresh;
   const { provision } = await composeHost(fresh);
   const policy = provision.bindingPolicyBody;
-  await put(join(opened, "state/service/service-secrets/backend.json"), { bindingPolicy: sign(policy) });
-  await put(join(opened, "state/service/web2-local-installation.json"), { release: { body: { sourceHead } } });
+  await put(join(opened, "state/service/service-secrets/backend.json"), { bindingPolicy: sign(policy),
+    ...(phones && { ensMirrorAdmissionFile: fresh.facts.ensMirrorAdmissionFile }) });
+  await put(join(opened, "state/service/web2-local-installation.json"), { release: phones ? sign(bootstrap) : { body: { sourceHead } } });
 
   // As in community-copy, keep the signed native original so the final
   // transaction check runs against the same community as placement.
@@ -158,16 +185,16 @@ export async function closedCopy(t: TestContext, privateLive: boolean) {
   const copySha256 = hash("simulated copy " + originalDigest);
   await put(join(opened, "copy-sha256"), copySha256);
   const prior = tlsServer({ key: await readFile(leaf.tlsKeyFile), cert: await readFile(leaf.tlsCertFile) });
-  prior.listen(0, oldServer);
+  prior.listen(0, "127.0.0.2");
   await once(prior, "listening");
   t.after(() => { if (prior.listening) prior.close(); });
   const listener = prior.address();
   assert(listener && typeof listener !== "string");
-  const look = { port: listener.port, addresses: async () => assert.fail("no public lookup for a primary") };
+  const look = { port: listener.port, ...(phones && { timeoutMs: 100 }), addresses: async () => assert.fail("no public lookup for a primary") };
   const request = { opened, hostname, oldServer, serverIpv4, copySha256, migrationPlan, sourceHead,
     keys: join(target, "keys"), setup: join(target, "setup"), state: join(target, "state") };
   return { request, look, prior, reads, methods, leaf, approval, ids, original, policy, plan, originalDigest, put,
-    fresh, replacement, savedProvision,
+    fresh, replacement, savedProvision, bootstrap, bootstrapFile,
     nativePlan: (fingerprint: string) => nativeCanonical(native(fingerprint)),
     sign,
     async moved(primary: typeof leaf, serviceHash?: string) {
