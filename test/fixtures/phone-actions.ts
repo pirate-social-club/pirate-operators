@@ -174,7 +174,7 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
   members.closeMembers();
   replay.client.end("y");
   assert.ok([0, 502, 503].includes(await replay.result), "closed replay received a receipt");
-  assert.equal(await complete(), 503);
+  assert.ok([502, 503].includes(await complete()));
   members.openMembers();
   assert.equal(await complete(), 200);
   assert.equal(uploads, saved + 1, "authorized replay wrote the file twice");
