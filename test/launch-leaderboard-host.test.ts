@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test, { type TestContext } from "node:test";
 import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
+import { privateKeyToAccount } from "viem/accounts";
 import { hashJson, hashText } from "../packages/community/common.ts";
+import { fallbackUserName } from "../packages/community/fallback-name.ts";
 import { validateWeb2Configuration, type Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
 import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
 import { hashPrivateDanceCaptureV2 } from "../packages/dance/capture-v2.ts";
@@ -10,9 +12,11 @@ import { danceSourceHash } from "../packages/dance-chain/v2/wire.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { communityFetch, type CommunityDependencies, type CommunityEnv } from "../services/community-application.ts";
 import type { Web2CommunityDeploymentProfile } from "../services/community-deployment-profile.ts";
+import { countLaunchDays, songBoardAuthority } from "../services/launch-days.ts";
 import { recordLaunchDays, type LaunchAuthority, type LaunchReplay } from "../services/launch-leaderboard-host.ts";
 import { danceCaptureV2Fixture, word } from "./fixtures/dance-capture-v2.ts";
 import { a, web2DirectoryFixture } from "./fixtures/web2-directory.ts";
+import { offchainFixture } from "./quicknet-offchain-fixture.ts";
 
 const origin = "https://community.example";
 const friday = Date.parse("2027-01-15T17:00:00Z");
@@ -23,7 +27,7 @@ const unavailable = { kind: "unavailable" };
 async function fixture(t: TestContext) {
   const sqlite = openSqliteD1(":memory:");
   t.after(() => sqlite.close());
-  for (const migration of ["0001_setup", "0002_first_song", "0008_karaoke", "0009_study", "0010_study_retention", "0016_dance"]) {
+  for (const migration of ["0001_setup", "0002_first_song", "0008_karaoke", "0009_study", "0010_study_retention", "0016_dance", "0019_community_profiles"]) {
     await sqlite.exec(await readFile(new URL(
       "../apps/community-wizard/infra/migrations/" + migration + ".sql", import.meta.url), "utf8"));
   }
@@ -392,4 +396,118 @@ test("blocked learners disappear for another viewer and a blocked or expired vie
   ports.now = () => until;
   assert.equal((await read()).status, 401);
   assert.equal(ranked, false);
+});
+
+// The installed site has no verifier of its own. It counts the results it holds.
+async function installed(t: TestContext) {
+  const f = await fixture(t);
+  const { db, deployment, song, ports } = f;
+  await db.prepare(`INSERT INTO public_post_revisions VALUES(?,?,1,?,1,'','','{}','1','','',0)`)
+    .bind(song.communityId, song.postId, word(83)).run();
+  const operatorSeed = word(71), issuerSeed = word(72);
+  const operator = privateKeyToAccount(operatorSeed).address, issuer = privateKeyToAccount(issuerSeed).address;
+  const count = (time = friday + 10000, dance = true) =>
+    countLaunchDays(db, deployment, { operator, issuer, dance }, () => time);
+  const board = async () => {
+    ports.launchLeaderboard = await songBoardAuthority(db, deployment, song.postId, async () => true);
+    return f.board();
+  };
+  const put = (key: string, value: unknown) => db.prepare("INSERT OR REPLACE INTO karaoke_state VALUES(?,?)")
+    .bind(key, JSON.stringify(value)).run();
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (line: string) => { warnings.push(line); });
+  return { ...f, count, board, put, warnings, operator, operatorSeed, issuerSeed };
+}
+
+test("the site counts a canonical Dance pass once and takes the day back when it is orphaned", async t => {
+  const { count, board, observe, db, deployment, song, warnings } = await installed(t);
+  assert.equal(await songBoardAuthority(db, deployment, song.postId, async () => true), undefined);
+  await count(launchAt * 1000);
+  await count();
+  const standing = { rank: 1, handle: fallbackUserName(word(83)), current: 1 };
+  const expected = { kind: "ready", rows: [standing],
+    viewer: { ...standing, best: 1, days: 1, week: [false, false, false, true, false, false, false] } };
+  assert.deepEqual(await board(), expected);
+  await observe("orphan", false);
+  await count();
+  assert.deepEqual(await board(), { kind: "ready", rows: [] });
+  await observe("again", true);
+  await count();
+  assert.deepEqual(await board(), expected);
+  await db.prepare("UPDATE dance_reviews SET local_denied=1").run();
+  await count();
+  assert.deepEqual(await board(), { kind: "ready", rows: [] });
+  assert.deepEqual(warnings, []);
+});
+
+test("a result from before the first count is not included", async t => {
+  const { count, board } = await installed(t);
+  await count();
+  assert.deepEqual(await board(), { kind: "ready", rows: [] });
+});
+
+test("the board shows a member's name, never an address, and leaves a blocked member out", async t => {
+  const { count, board, put, db, song, entry } = await installed(t);
+  await count(launchAt * 1000);
+  await count();
+  const shown = async (name: string) => {
+    await db.prepare("INSERT OR REPLACE INTO community_profiles(community_id,account_id,revision,display_name) VALUES(?,?,1,?)")
+      .bind(song.communityId, entry.accountId, name).run();
+    return (await board()).rows[0].handle;
+  };
+  assert.equal(await shown("High  Tide "), "High Tide");
+  assert.equal(await shown("me 0x" + "ab".repeat(20)), fallbackUserName(word(83)));
+  await put("blocked:" + entry.accountId, {});
+  const left = await board();
+  assert.equal(left.kind === "ready" ? left.rows.length : 0, 0);
+});
+
+test("Karaoke days count from the signed takes, one a day, and a silent or forged take earns none", async t => {
+  const f = await installed(t);
+  const { db, song, entry, put, count, board, warnings } = f;
+  f.ports.now = () => friday + 100000;
+  const { retain } = await offchainFixture({
+    db, song, operator: f.operator, community: a("4"), token: a("5"),
+    issuerSeed: f.issuerSeed, operatorSeed: f.operatorSeed, opensAt: friday - 3 * 86400000, cutoffAt: friday + 86400000,
+  });
+  const at = friday / 1000;
+  let n = 0;
+  async function sing(endedAt: number, assessed = true, change: object = {}) {
+    const take = await retain(entry.learner, ++n, endedAt, assessed);
+    await put(["publicKaraokeResult", entry.learner, song.postId, take.body.ticketId].join(":"),
+      { postId: song.postId, result: { ...take, body: { ...take.body, ...change } } });
+  }
+  await count(launchAt * 1000 - 86400000, false);
+  await sing(at - 90000);
+  await sing(at - 600);
+  await sing(at - 300);
+  await sing(at + 60, false);
+  await sing(at + 90, true, { performanceEndedAt: at + 80 });
+  await count(friday + 100000, false);
+  const days = "SELECT count(*) AS n FROM karaoke_state WHERE key LIKE 'launchDay:%'";
+  const before = await db.prepare(days).first("n");
+  await count(friday + 100000, false);
+  assert.equal(await db.prepare(days).first("n"), before, "a second round counts nothing again");
+  const { rows, viewer } = await board();
+  assert.deepEqual(rows, [{ rank: 1, handle: fallbackUserName(word(83)), current: 2 }]);
+  assert.deepEqual([viewer.best, viewer.days], [2, 2]);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /launch_day_refused/);
+});
+
+test("one song's board is unchanged among fifty thousand days of other songs", async t => {
+  const { count, board, db } = await installed(t);
+  await count(launchAt * 1000);
+  await count();
+  const alone = await board();
+  await db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<50000)
+    INSERT INTO karaoke_state SELECT substr(d.key,1,length(d.key)-64)||printf('%064x',n.i),
+      json_set(d.value,'$.postId',?,'$.id','0x'||printf('%064x',n.i)) FROM n
+      JOIN (SELECT key,value FROM karaoke_state WHERE key LIKE 'launchDay:v1:%' LIMIT 1) d`).bind(word(99)).run();
+  const started = performance.now();
+  for (let i = 0; i < 5; i++) assert.deepEqual(await board(), alone);
+  t.diagnostic(`board read among 50,000 days: ${Math.round((performance.now() - started) / 5)} ms`);
+  const again = performance.now();
+  await count();
+  t.diagnostic(`minute job with nothing new: ${Math.round(performance.now() - again)} ms`);
 });

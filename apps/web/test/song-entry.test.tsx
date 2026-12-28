@@ -22,12 +22,18 @@ const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
 const action = (label: string) => [...dialog()!.querySelectorAll("button")]
   .find(button => (button.getAttribute("aria-label") ?? button.textContent.trim()) === label)!;
 const soon = (check: () => void) => vi.waitFor(check, { timeout: 15_000 });
+// What the site's own count answers, when no simulation supplies a board.
+let standings: object = { kind: "ready", rows: [] };
+let asked: { path: string; headers: Headers }[] = [];
 let dispose: (() => void) | undefined;
 
 afterEach(() => {
   dispose?.();
   dispose = undefined;
   qr.mockClear();
+  standings = { kind: "ready", rows: [] };
+  asked = [];
+  sessionStorage.clear();
   vi.doUnmock("@megaeth-labs/wallet-sdk");
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -35,7 +41,7 @@ afterEach(() => {
   history.replaceState(null, "", "/");
 });
 
-async function mount(mode: "desktop" | "board" | "phone" | "disabled" | "unsafe" | "member") {
+async function mount(mode: "desktop" | "board" | "phone" | "disabled" | "unsafe" | "member" | "own", signedIn = false) {
   vi.resetModules();
   const root = document.body.appendChild(document.createElement("div"));
   root.id = "app";
@@ -58,6 +64,11 @@ async function mount(mode: "desktop" | "board" | "phone" | "disabled" | "unsafe"
       return send(url, options);
     };
     vi.stubGlobal("pirateAddressGuard", guard);
+    if (signedIn) {
+      sessionStorage.setItem("pirate.named-member.scope", JSON.stringify({ until: Date.now() + 60_000,
+        scope: JSON.stringify([location.origin, communityId, canonicalOrigin, 2, id("7")]) }));
+      sessionStorage.setItem("pirate.named-member.token", "c".repeat(64));
+    }
     let connected = false;
     vi.doMock("@megaeth-labs/wallet-sdk", () => ({ mega: {
       initialise: async () => {},
@@ -126,7 +137,7 @@ async function mount(mode: "desktop" | "board" | "phone" | "disabled" | "unsafe"
         return Response.json({ token: "c".repeat(64), expiresInMs: 60_000 });
       case "/api/named/session":
         return Response.json({ authenticated: true, communityId, authorId, mossAddress: address, generation: 2,
-          expiresInMs: 60_000, creator: null, pendingConnection: null, publicResults: "on", publisher: false });
+          expiresAt: Date.now() + 60_000, expiresInMs: 60_000, creator: null, pendingConnection: null, publicResults: "on", publisher: false });
       case "/api/public/posts/" + postId + "/engagement":
         return Response.json({ communityId, postId, viewer: null, participation: true, score: 0,
           viewerVote: null, voteVersion: 0, comments: [], commentCount: 0, nextCursor: null });
@@ -136,8 +147,13 @@ async function mount(mode: "desktop" | "board" | "phone" | "disabled" | "unsafe"
         if (requests.length) events.push(verified ? "verified" : "verify");
         return Response.json({ communityId, postId, viewer: { authorId, access: verified ? "verified" : "verify" },
           score: voted ? 1 : 0, viewerVote: voted ? "up" : null, voteVersion: voted ? 1 : 0 });
+      case "/api/posts/" + postId + "/leaderboard":
+      case "/api/named/actions/posts/" + postId + "/leaderboard":
+        asked.push({ path: url.pathname, headers: new Headers(options?.headers) });
+        return Response.json(standings);
       case "/api/session":
         return Response.json({ authenticated: true, communityId, authorId, csrf: "fixture", mossAddress: address,
+          ...(mode === "own" && { expiresAt: Date.now() + 60_000, expiresInMs: 60_000 }),
           creator: null, pendingConnection: null, publicResults: "off", publisher: false });
       case "/api/posts/" + postId + "/engagement":
         if (options?.method === "POST") {
@@ -152,7 +168,7 @@ async function mount(mode: "desktop" | "board" | "phone" | "disabled" | "unsafe"
   };
   vi.stubGlobal("fetch", fetchPage);
   vi.stubGlobal("scrollTo", vi.fn());
-  if (!member && mode !== "disabled") {
+  if (!member && mode !== "disabled" && mode !== "own") {
     const { songSimulations } = await import("../src/live/song-entry.ts");
     if (mode === "phone") vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Android");
     songSimulations.set(root, {
@@ -297,6 +313,32 @@ test("a board alone opens and returns focus without granting comment access", as
   expect(location.href).toBe(page.original);
   expect(input()).toBeNull();
   expect(page.requests).toEqual([]);
+});
+
+test.each([
+  ["own", "/api/posts/"], ["member", "/api/named/actions/posts/"],
+] as const)("a member of an installed %s site opens the counted board from the song and comes back", async (mode, path) => {
+  const first = { rank: 1, current: 3, handle: "crew.pirate" };
+  standings = { kind: "ready", rows: [first, { rank: 2, current: 1, handle: "port.pirate" }],
+    viewer: { rank: 2, current: 1, handle: "port.pirate", best: 2, days: 4, week: [true, ...Array(6).fill(false)] } };
+  const page = await mount(mode, true);
+  await soon(() => expect(row()?.textContent).toContain("crew.pirate"));
+  expect(asked.at(-1)!.path).toBe(path + postId + "/leaderboard");
+  expect(asked.at(-1)!.headers.get("authorization")).toBe(mode === "member" ? "Bearer " + "c".repeat(64) : null);
+  row()!.click();
+  await soon(() => expect(dialog()?.textContent).toContain("High tide"));
+  expect(dialog()!.textContent).toContain("port.pirate");
+  action("Back").click();
+  await soon(() => expect(dialog()).toBeNull());
+  expect(location.href).toBe(page.original);
+  expect(row()).toBeTruthy();
+});
+
+test.each(["own", "member"] as const)("nothing stands above the comments of an installed %s site without a first place", async mode => {
+  const page = await mount(mode, true);
+  await soon(() => expect(asked.length).toBeGreaterThan(0));
+  await soon(() => expect(page.root.querySelector('button[aria-label="Upvote"]')).toBeTruthy());
+  expect(row()).toBeNull();
 });
 
 test("a failed song actions download offers reload before any discussion or board opens", async () => {

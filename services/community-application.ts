@@ -1785,6 +1785,15 @@ async function communityFetchBusiness(
       communityId: deployment.directoryProfile.communityId,
       origin: deployment.origin,
     };
+    const publicReads = ports.publicReads ?? {
+      client: megaethReadClient(undefined, deployment.rpcUrl),
+      profile: publicPostsProfile(deployment),
+    };
+    const checkedConfiguration = (config: CommunityConfig) => checkSiteConfiguration(config, deployment);
+    const configuration = async (fresh = false) =>
+      checkedConfiguration(
+        await (web2 && fresh ? freshAuthority(ports, deployment)() : ports.configuration()),
+      );
     const board = web2 && /^\/api\/posts\/(0x[0-9a-f]{64})\/leaderboard$/.exec(url.pathname);
     // Song reads prove their song this way too, so the board shows no other.
     const boardAuthority = async (postId: string) => ports.launchLeaderboard ??
@@ -1811,15 +1820,6 @@ async function communityFetchBusiness(
       return reply(await lessonStreak(env.DB, deployment,
         { operator: env.KARAOKE_OPERATOR_ADDRESS as Address }, session.wallet, streak[1], now));
     }
-    const publicReads = ports.publicReads ?? {
-      client: megaethReadClient(undefined, deployment.rpcUrl),
-      profile: publicPostsProfile(deployment),
-    };
-    const checkedConfiguration = (config: CommunityConfig) => checkSiteConfiguration(config, deployment);
-    const configuration = async (fresh = false) =>
-      checkedConfiguration(
-        await (web2 && fresh ? freshAuthority(ports, deployment)() : ports.configuration()),
-      );
     const hostAvailable = (wallet: string, sessionConfig: CommunityConfig | null) => {
       if (!livePaymentSelected(env, ports)) return isLiveHost(env, wallet);
       const owner = env.LIVE_PAID_OWNER;
