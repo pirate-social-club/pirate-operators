@@ -140,7 +140,7 @@ class Setup(OneServer, BindingFile):
     def steps(self):
         self.mode()
         beside = "site" in self.c
-        if beside:
+        if self.c.get("namesInside"):  # Only such a site has private Live.
             self.h.author_account()  # Its number is fixed, so it comes before the two others.
         self.bee, self.proxy = self.h.account(BEE), self.h.account(PROXY)
         self.binding_file()  # First, so a lost file stops everything else too.

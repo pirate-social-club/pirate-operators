@@ -988,9 +988,20 @@ class BesideSite(Case):
         self.stops("choices_invalid", lambda: iw.load_choices(path))
 
     def test_the_author_account_comes_first_and_never_shares_its_number(self):
-        host = Beside(fresh())
-        self.waits(host)
+        host, path = Beside(fresh()), Path("/tmp/work/choices.json")
+        path.write_text(json.dumps({"gnosisRpcUrl": CHOICES["gnosisRpcUrl"], "site": self.SITE, "lineMbit": 500}))
+        with self.assertRaises(wb.Stop) as caught:
+            iw.Setup(host, iw.load_choices(path), self.small).main()
+        self.assertEqual(caught.exception.report["status"], "awaiting_site")
         self.assertEqual(host.accounts[:3], [osv.AUTHOR, iw.BEE, iw.PROXY])
+        # An ordinary site never uses the account, so a taken number cannot stop its writer or an update of it.
+        ordinary = Beside(fresh())
+        for _ in range(2):
+            self.waits(ordinary)
+        self.assertNotIn(osv.AUTHOR, ordinary.accounts)
+        with contextlib.suppress(wb.Stop):  # There is no site here to make a right for. The account still comes first.
+            iw.Setup(ordinary, {**CHOICES, "site": self.SITE, "lineMbit": 500}, self.small).reserve_playback(self.SITE, "203.0.113.10", "/tmp/work/no-site")
+        self.assertEqual(ordinary.accounts[-1], osv.AUTHOR)
         alone = StandIn(fresh())
         with contextlib.suppress(wb.Stop):
             iw.Setup(alone, dict(CHOICES), self.small).main()

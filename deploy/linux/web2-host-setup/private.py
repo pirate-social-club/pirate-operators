@@ -22,6 +22,15 @@ NODE = "toolchain/node"
 UNITS = (("pirate-live", "private-live-units.json", ID), ("pirate-live-author", "private-author-units.json", 986))
 SYSTEMCTL = "/usr/bin/systemctl"
 CHANGED = "private_live_installation_changed"
+# What makes the namespace in both units. The rest depends on paths that come later.
+LIMITS = ("CapabilityBoundingSet=", "NoNewPrivileges=", "ProtectHome=", "ProtectSystem=", "RestrictAddressFamilies=", "RestrictNamespaces=")
+ISOLATED = """
+import os, sys
+own = dict(row.split(":", 1) for row in open("/proc/self/status"))
+sys.exit(not (os.getpid() == 1 and [name for name in os.listdir("/proc") if name.isdigit()] == ["1"]
+    and os.getresuid() == os.getresgid() == (int(sys.argv[1]),) * 3 and not os.getgroups() and own["NoNewPrivs"].strip() == "1"
+    and not any(int(own[name], 16) for name in ("CapEff", "CapPrm", "CapBnd", "CapAmb"))))
+"""
 # The service account can change this folder, so root never writes into it.
 KEEP = """
 import os, sys
@@ -53,6 +62,20 @@ class PrivateLiveSteps(Record):
         self.step("private_settings", self.private_settings)
         self.step("private_units", self.private_units)
         self.step("private_sockets", self.private_sockets)
+
+    def private_start(self):
+        """Prove before the review that this server can start both units. A socket listens also when it cannot,
+        and paid Live can only be chosen now. Only the program behind the reviewed start line is another one."""
+        for stem, name, account in UNITS:
+            rows = json.loads(self.staged(name))["service"].splitlines()
+            line, = (row.removeprefix("ExecStart=!").split(" ") for row in rows if row.startswith("ExecStart="))
+            node, = (n for n, word in enumerate(line) if word.endswith("/" + NODE))
+            limits = ["--property=" + row for row in rows if row.startswith(LIMITS)]
+            status, _ = self.h.root(["/usr/bin/systemd-run", "--wait", "--collect", "--quiet", "--pipe", *limits, *line[:node],
+                                     "/usr/bin/python3", "-I", "-B", "-c", ISOLATED, str(account)], allow=range(256))
+            require(status == 0, "private_live_unsupported", unit=stem,
+                    next="Private Live needs Ubuntu 24.04 on a full virtual machine or a server of its own, not in a container. "
+                         "Install on another server, or leave out Live.")
 
     def private_ready(self):
         self.check_program()

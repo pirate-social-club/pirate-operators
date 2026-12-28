@@ -4,6 +4,7 @@
 3. A changed program, setting or unit is found only after the site has started.
 4. Setup replaces a unit of something else, or root writes where the service account chose.
 5. A socket that does not listen lets the Wizard start.
+6. The server cannot start a unit, and setup says nothing before the review.
 """
 import hashlib
 import importlib.util
@@ -32,11 +33,12 @@ class Cut(BaseException):
 class Host:
     drop_in = ""
     listens = True
+    starts = 0
 
     def __init__(self, root):
         for name in ("setup", "keys", "library", "runtime", "system", "author_programs", "author_etc"):
             setattr(self, name, root / name)
-        self.left, self.sockets, self.fragments = None, [], {}
+        self.left, self.sockets, self.fragments, self.tried = None, [], {}, []
 
     def effect(self):
         if self.left is not None:
@@ -55,6 +57,10 @@ class Host:
             done = setup.subprocess.run(argv, input=feed, umask=0o077)
             assert done.returncode == 0
             return 0, ""
+        if argv[0] == "/usr/bin/systemd-run":
+            self.tried.append(argv)
+            assert self.starts in allow
+            return self.starts, ""
         assert argv[0] == "/usr/bin/systemctl" and not user
         if argv[1] == "add-wants":
             wants = self.system / (argv[2] + ".wants")
@@ -102,7 +108,9 @@ def site(root, extra={}):
             "private-live.json": put(staged / "private-live.json", b"{}")}
     for stem, name, account in part.UNITS:
         pins[name] = put(staged / name, json.dumps({"socket": f"[Socket]\nListenStream={root}/run/{stem}/a.sock\n",
-                                                    "service": f"[Service]\nUser={account}\n"}).encode())
+                                                    "service": f"[Service]\nUser={account}\nInaccessiblePaths=/later\nRestrictNamespaces=mnt pid\n"
+                                                               f"ExecStart=!/usr/bin/unshare --pid /usr/bin/setpriv --reuid={account} "
+                                                               "/release/toolchain/node /release/x.ts --installed\n"}).encode())
     current = resume(host)
     current.done["playback"] = {"host": str(staged), "files": pins}
     host.setup.mkdir()
@@ -240,9 +248,26 @@ def changes(folder):
     assert (current.h.system / "pirate-live.socket").read_bytes() == b"[Socket]\n"
 
 
+def starts(folder):
+    """The exact start line and limits of both staged units, with a check in the place of the program."""
+    current = site(folder / "starts")
+    host = current.h
+    current.private_start()
+    assert len(host.tried) == 2
+    for argv, (_, _, account) in zip(host.tried, part.UNITS):
+        assert argv[5:10] == ["--property=RestrictNamespaces=mnt pid", "/usr/bin/unshare", "--pid", "/usr/bin/setpriv", f"--reuid={account}"], argv
+        assert argv[10] == "/usr/bin/python3" and argv[-1] == str(account) and "--installed" not in argv
+    # The check itself has to refuse a process that kept the namespace of this test.
+    assert setup.subprocess.run(host.tried[0][10:]).returncode == 1
+    for host.starts in (1, 203, 226):
+        refused(current, "private_live_unsupported", "private_start")
+    assert not list(host.system.iterdir())
+
+
 os.umask(0o022)
 # A socket path has at most 107 bytes, so not the runner's own temporary folder.
 with tempfile.TemporaryDirectory(dir="/tmp", prefix="live-") as temporary:
     stops = cuts(Path(temporary).resolve())
     changes(Path(temporary).resolve())
+    starts(Path(temporary).resolve())
 print(json.dumps({"stops": stops}))

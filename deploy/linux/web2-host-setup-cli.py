@@ -42,11 +42,11 @@ PARTS = {
     "space": "7fb04ef72eb9d38fed74bd5172d58dbdc115cce60b0dca787dc1bda9c1bb51b3",
     "release": "003a645138731fb69f62756c0772d9d45e0d232bce84cba76648293a0d8aae8d",
     "names": "3c0b9cac0f85622f2928a4893267febc802196d0d1be49167c2e915cad5d6fff",
-    "writer": "ddc6737fd2692240f16946988deee849b4a29c312d5c2febac798e5731924a1d",
-    "compose": "af771c1e82f82a2311750b2e55e442669549c66e4034f023757d95b963fc7998",
+    "writer": "f06c1ac01a43b0f12dfa1d2d3992cd67c11dfe4c6611fe5e530b03197c84ea7d",
+    "compose": "d40ef4c0b1c7378a1c85d6c68cc9352e997bff279efc1f9642a35cd89fb85b4b",
     "approval": "df2b110076b172bf99f55f83eb09e94b98f731e13155a1fd6a8c2be4d334167b",
     "units": "f0642f10ef22ae0f4253244084c5111d1b8b8defec6eca3dc3069e39dc765e2a",
-    "private": "c397c66e054ee7ce33b5ca6c567efba25543a3a3eb155c521b82471026deaff0",
+    "private": "9b6a2c1fe1292c9981a6001b194b2462c9a6187713a84865f5e5ecaa0ba34728",
     "attended": "f87b13d115adfcf9cee494820e998a9b91d278c3517d0ba3a31e1510699f7934",
 }
 STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
@@ -218,6 +218,8 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, PrivateLiveSt
                 shown["hnsRecords"] = self.redirect()["records"]
             raise Stop("awaiting_services", 3, public=shown)
         self.saved = self.compose()  # Rechecked on every run.
+        if "playback" in self.done and "prepare" not in self.done:
+            self.private_start()
         if "returning" in self.c and "prepare" not in self.done:
             self.names_back()
         if "signed" not in self.done:

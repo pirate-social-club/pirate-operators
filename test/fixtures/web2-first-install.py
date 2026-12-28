@@ -60,6 +60,8 @@ AGAIN = ["compose", "private_live", "private_ready", "attend"]
 
 class Order(setup.Setup):
     interrupt = False
+    bee = "ready"
+    started = False
 
     def space(self): pass
     def owned(self, adopt): pass
@@ -68,7 +70,7 @@ class Order(setup.Setup):
         if args[0] in ("--reserve-playback", "--bind-playback"):
             return super().writer_command(*args)
         assert args == ("--status",)
-        return 0, {"status": "ready", "site": self.c["hostname"], "public": {
+        return 0 if self.bee == "ready" else 3, {"status": self.bee, "site": self.c["hostname"], "public": {
             "swarmNodeUrl": "https://writer.example", "swarmGatewayUrl": "https://gateway.example",
             "paidOwner": "0x" + "7" * 40}}
 
@@ -174,6 +176,7 @@ class Order(setup.Setup):
         return super().step(name, action)
 
     # test/web2-private-live-install.test.ts has the real ones.
+    def private_start(self): self.started = True
     def private_live(self): self.trace.append("private_live")
     def private_ready(self): self.trace.append("private_ready")
 
@@ -1010,10 +1013,11 @@ def witness(root, primary, live, mode):
         assert {"source": control, "target": control, "readOnly": True} in policy["target"]["containers"][0]["mounts"]
         assert "ListenStream=" + control + "/author.sock" in units["socket"].splitlines()
         assert set(["Accept=yes", "SocketMode=0600", "SocketUser=1000", "MaxConnections=1", "RemoveOnStop=yes"]) <= set(units["socket"].splitlines())
-        assert set(["User=" + str(author["uid"]), "Restart=no", "PrivatePIDs=yes", "StandardInput=socket",
+        assert set(["User=" + str(author["uid"]), "Restart=no", "StandardInput=socket",
                     "BindsTo=pirate-writer-proxy.service", "NoNewPrivileges=yes"]) <= set(units["service"].splitlines())
         runtime = "/opt/pirate-live-author/" + initial.id
-        assert ("ExecStart=" + runtime + "/toolchain/node " + runtime + "/source/deploy/bee-writer/private-live-author.ts "
+        assert ("ExecStart=!/usr/bin/unshare --pid --fork --mount-proc /usr/bin/setpriv --reuid=986 --regid=986 --clear-groups "
+                + "--bounding-set=-all " + runtime + "/toolchain/node " + runtime + "/source/deploy/bee-writer/private-live-author.ts "
                 + "/etc/pirate-live-author/" + initial.id + "/private-author.json " + files["private-author.json"]
                 + " --installed") in units["service"].splitlines()
         for name in ("private-author.json", "private-author-units.json", "private-live.json", "private-live-units.json", "provision.json"):
@@ -1021,6 +1025,7 @@ def witness(root, primary, live, mode):
         assert not list(wizard.iterdir())
         first.save("recognition", {"checkedSha256": files["provision.json"]})
         paused = run("awaiting_review", ["compose", "check", "preflight", "setup-1"])
+        assert paused.started  # This server can start both units. Later it is too late to leave out Live.
         prepared = paused.done["prepare"]
         run("awaiting_review", ["compose"])
         run("approved_commitment_mismatch", ["compose"], "b" * 64)
@@ -1091,7 +1096,9 @@ def witness(root, primary, live, mode):
         run("returned", AGAIN)
         assert json.loads(decision.read_bytes()) == {"body": {"sequence": 1}}
         decision.unlink()
-        run("returned", AGAIN)
+        # The node hangs or still starts. The owner already chose Live, so the Wizard opens without it.
+        for Order.bee in ("starting", "synchronizing", "ready"):
+            run("returned", AGAIN)
         assert journal.read_bytes() == reviewed and receipt.read_bytes() == saved and not list(wizard.iterdir())
         return
 
@@ -1102,6 +1109,9 @@ def witness(root, primary, live, mode):
         listed.unlink()
         run("hns_primary_live_refused", [])
         listed.write_bytes(original)
+        Order.bee = "synchronizing"
+        run("live_writer_not_ready", [])  # Nothing is reviewed yet, so setup waits.
+        Order.bee = "ready"
         run("hns_primary_approval_missing", ["compose"])
         selected = request.read_bytes()
         output = Path(json.loads(selected)["output"])
@@ -1224,6 +1234,7 @@ def command(args, host, *rest):
     class Local(type(host)):
         author, service = accounts
         def check(self): pass
+        def author_account(self): pass
     return real(args, Local(root), *rest)
 one_server.command = command
 runpy.run_path(str(library / "install-writer.py"), run_name="__main__")

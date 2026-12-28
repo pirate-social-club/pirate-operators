@@ -40,6 +40,7 @@ anything that changed:
 | Stop | Meaning |
 | --- | --- |
 | `author_account_taken` | Another account already has the author's name or its user ID 986 |
+| `private_live_unsupported` | The server cannot start the two programs in a process namespace of their own. This stops before the review |
 | `installed_release_changed` | A file of the installed release differs from the reviewed release |
 | `private_live_installation_changed` | An installed program, setting or unit differs. `path` names it |
 | `private_live_socket_not_ready` | A socket does not listen. `next` has the command |

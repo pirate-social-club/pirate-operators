@@ -187,8 +187,8 @@ function openChannel({ socket, check }: Connection, bootId: string) {
         channel.ready = true;
         worked();
         await away;
-        // A failure ends the author's other actions too. Let each settle
-        // before asking, so that a late one cannot undo the new answer.
+        // Other actions can still run. Let each settle before asking,
+        // so that a late one cannot undo the new answer.
         await Promise.allSettled(operations);
       }
     },

@@ -525,7 +525,7 @@ class ComposeSteps(WriterSteps):
                     next="A Handshake primary needs a local writer with a private playback connection.")
             admission = getattr(self.h, "playback_admission", self)
             require("playback_pair" in self.done, "hns_primary_live_refused")
-            public = self.writer_ready()
+            public = self.writer_ready(reviewed="prepare" in self.done)
             made = self.done["identities"]["identities"]
             try:
                 expected = admission.bind(self.c["hostname"], self.c["serverIpv4"], self.done["playback_pair"],
