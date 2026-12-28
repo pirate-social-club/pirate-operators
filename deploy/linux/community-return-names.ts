@@ -4,7 +4,7 @@ import { lstat, mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { savedEnsMirror } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
-import { receiptMember } from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
+import { receiptMember, type Web2EnsMirrorConfig } from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
 import { canonical, object } from "../../packages/community/common.ts";
 import { hash } from "./backend-state.ts";
 import { primaryFolder } from "./community-copy-files.ts";
@@ -107,7 +107,8 @@ export interface EnsAdmission {
 }
 /** Undefined if the site has no such name, and without `ensConfig` if the copy lacks the whole
  * file. Then the name does not get its key back. A copy asks this too. */
-export async function copiedEnsAdmission(opened: string, { trust, policy, configured }: EnsAdmission) {
+export async function copiedEnsAdmission(opened: string, { trust, policy, configured }: EnsAdmission):
+  Promise<{ ensConfig?: Web2EnsMirrorConfig; member?: ReturnType<typeof receiptMember> } | undefined> {
   const expectedSha256 = policy.ensMirrorAdmissionSha256, byDefault = join(opened, "state/wizard/web2-ens-mirror-admission.json");
   if (!expectedSha256 && !configured && !await exists(byDefault)) return undefined;
   const folder = join(opened, "keys/ens"), made = await orMissing(readdir(folder, { withFileTypes: true })) ?? [];

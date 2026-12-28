@@ -223,7 +223,7 @@ test("a page for phones is asked for with its old record and this server, and th
   assert.deepEqual(phones.asked.map((row: { next: unknown }) => row.next), [{ previous: member, returned: { state: "/s", serverIpv4 } }]);
   assert.match(phones.said.next, /publishes it once.*Until then, phones that open this name try the old server/);
   const { member: _, ...listener } = ens;
-  const other = await setup(f.at("run"), returned(listener), { choices, review, ens: made });
+  const other = await setup(f.at("other-run"), returned(listener), { choices, review, ens: made });
   assert.deepEqual(other.asked.map((row: object) => "next" in row), [false]);
   assert.doesNotMatch(other.said.next, /phones/);
 });
