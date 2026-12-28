@@ -35,7 +35,7 @@ export async function memberDiscussion(
     steps.push(command.verification ?? "write");
     if (command.verification) {
       if ((vote || cancel) && !waiting) waiting = hold(wait);
-      // Part of the time budget elapses before verification completes.
+      // A slow scan has its own time. It takes nothing from the comment's.
       if (stage === "comment transport" && !waiting) await page.evaluate(() => {
         const now = Date.now;
         Date.now = () => now() + 65000;
@@ -77,10 +77,10 @@ export async function memberDiscussion(
       await page.getByRole("dialog").getByRole("button", { name: "Back", exact: true }).tap();
       await page.clock.fastForward(5100);
     } else if (!vote && !reply) {
-      // Wall time passes while timers sleep. The proof resumes before any timer.
+      // The comment's whole time passes while timers sleep. The proof resumes before any timer.
       await page.evaluate(() => {
         const now = Date.now;
-        Date.now = () => now() + 60000;
+        Date.now = () => now() + 121000;
       });
       release();
     } else await page.clock.fastForward(121000);

@@ -318,6 +318,26 @@ function sendMemberRequest(path: string, init: RequestInit, transport = fetch) {
   });
 }
 
+// Only the server knows the current grant. Without its answer, and on a named
+// page, a shared link keeps the address of the page itself.
+let shareOrigin = "";
+export function keepShareOrigin<T>(caps: T): T {
+  const value = (caps as { shareOrigin?: unknown } | null)?.shareOrigin;
+  shareOrigin = !publicService && typeof value === "string" ? value : "";
+  return caps;
+}
+/** For a shared Live page, which reads no capabilities of its own. */
+export async function loadShareOrigin() {
+  if (publicService) return;
+  const response = await memberFetch("/api/capabilities/opening",
+    { credentials: "same-origin", cache: "no-store", headers: { accept: "application/json" } });
+  if (response.ok) keepShareOrigin(await response.json());
+}
+export function shareLink(address: string) {
+  const url = new URL(address, location.origin);
+  return (shareOrigin || url.origin) + url.pathname + url.search + url.hash;
+}
+
 export const videoLink = (id: string) => `${location.origin}/#video-${id}`;
 
 // A named page serves the share link. The playback path exists only at

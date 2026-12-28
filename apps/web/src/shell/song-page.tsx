@@ -22,6 +22,7 @@ import { createSongDiscussion } from "./song-discussion.ts";
 import { songLeader } from "./song-leader-row.tsx";
 import { SongActions, SongThread } from "./song-thread.tsx";
 import { songPageText } from "./song-page-locale.ts";
+import { shareLink } from "../live/member-service.ts";
 
 /** "1 in 2", in lowest terms. Nothing from 99 in 100: "999999 in 1000000" helps nobody. */
 function chanceText(chance?: { numerator: string; denominator: string }) {
@@ -308,7 +309,7 @@ export function SongPage(
               {
                 label: songPageText("share"),
                 run: () => void shareCommunityLink(
-                  `${location.origin}/#song-${cardPost()!.id}`, cardPost()!.title,
+                  shareLink(`/#song-${cardPost()!.id}`), cardPost()!.title,
                 ),
               },
               {

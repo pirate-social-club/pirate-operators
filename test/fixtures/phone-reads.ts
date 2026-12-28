@@ -79,6 +79,7 @@ async function refusals(read: Read, ca: Buffer, namedCa: Buffer) {
 
 export async function phoneReads(f: Awaited<ReturnType<typeof ingressFixture>>, read: Read, ca: Buffer, namedCa: Buffer) {
   const errors: unknown[] = [];
+  let feedsOpened: { of20: number; of40: number; othersOf2: number } | undefined;
   const check = async (label: string, run: () => Promise<void>) => {
     try { await run(); } catch (error) { errors.push(error); console.error(label, error); }
   };
@@ -194,11 +195,11 @@ export async function phoneReads(f: Awaited<ReturnType<typeof ingressFixture>>, 
       assert.equal(reply.headers["content-type"], "text/plain");
     };
     try {
-      for (let i = 0; i < 6; i++) hold(2);
+      for (let i = 0; i < 24; i++) hold(2);
       await full();
       const fromSamePeer = busy(2);
       void fromSamePeer.catch(() => {});
-      for (let i = 0; i < 44; i++) hold(3 + i % 9);
+      for (let i = 0; i < 26; i++) hold(3 + i % 9);
       await full();
       await Promise.all([fromSamePeer, busy(12)]);
       assert.equal((await named("/")).body, "named page");
@@ -265,7 +266,58 @@ export async function phoneReads(f: Awaited<ReturnType<typeof ingressFixture>>, 
       await Promise.all([page(1), page(2), page(3)]);
     } finally { stop.resolve(); }
     assert.equal((await playing).body, "playingdone");
-    assert(peak > 1 && peak <= 6);
+    assert(peak > 1 && peak <= 24);
+  });
+
+  // A mobile network or a household shares one address. The full capabilities take
+  // 2.2 to 2.7 s on the real site. The other answers here take 50 ms, an assumption.
+  await check("twenty phones behind one address open the feed at once, and leave room for others", async () => {
+    let videos = 0;
+    const stop = Promise.withResolvers<void>();
+    f.setApplicationHandler(async (req, res) => {
+      if (req.url === video) {
+        videos++;
+        res.writeHead(200, { "Content-Type": "video/mp4" }).write("playing");
+        await stop.promise;
+        return void res.end();
+      }
+      const slow = req.url!.startsWith("/api/capabilities") && !req.url!.endsWith("/opening");
+      await delay(slow ? 2200 + Math.random() * 500 : 50);
+      res.writeHead(200, { "Content-Type": req.url!.endsWith("/artwork") ? "image/jpeg" : "application/json" }).end("{}");
+    });
+    const opened = async (phones: number, address: string) => {
+      const open = async (path: string) => (await read(path, headers, "GET", ip, "", address)).status === 200;
+      const phone = async (number: number) => {
+        const covers = Array.from({ length: 6 }, (_, i) =>
+          "/api/public/posts/0x" + (number * 6 + i + 1).toString(16).padStart(64, "0") + "/artwork");
+        for (const step of [[proof],
+          ["/.well-known/pirate-client.json", "/api/public/community", "/api/capabilities/opening", "/api/media/feed"],
+          ["/api/capabilities", ...covers]])
+          if (!(await Promise.all(step.map(open))).every(Boolean)) return false;
+        return true;
+      };
+      const all = await Promise.all(Array.from({ length: phones }, (_, i) => phone(i).catch(() => false)));
+      return all.filter(Boolean).length;
+    };
+    const together = await opened(20, "127.0.0.2");
+    // Far more than one address may have, beside two phones on another one.
+    const [crowd, others] = await Promise.all([opened(40, "127.0.0.2"), delay(500).then(() => opened(2, "127.0.0.3"))]);
+    feedsOpened = { of20: together, of40: crowd, othersOf2: others };
+    assert.equal(together, 20);
+    assert.equal(others, 2);
+
+    // A video keeps its place while it plays.
+    const play = (address: string) => read(video, headers, "GET", ip, "", address);
+    const playing = Array.from({ length: 24 }, () => play("127.0.0.2"));
+    try {
+      for (let i = 0; videos < 24 && i < 200; i++) await delay(10);
+      assert.equal(videos, 24);
+      const refused = play("127.0.0.2");
+      playing.push(play("127.0.0.3"));
+      assert.equal((await refused).status, 503);
+      assert.equal(videos, 25);
+    } finally { stop.resolve(); }
+    for (const reply of await Promise.all(playing)) assert.equal(reply.status, 200);
   });
 
   await check("media validators stay with their own cache rules", async () => {
@@ -307,6 +359,7 @@ export async function phoneReads(f: Awaited<ReturnType<typeof ingressFixture>>, 
     }
   });
   if (errors.length) throw new AggregateError(errors, "phone read contract");
+  return feedsOpened;
 }
 
 // Start each comparison on a fresh proxy before it has contacted the application.

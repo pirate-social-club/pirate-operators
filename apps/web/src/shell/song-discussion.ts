@@ -3,10 +3,11 @@ import { pendingCommentSlot, type PendingComment } from "./pending-comment.ts";
 import type { CommunityPagesProps } from "./community-pages.tsx";
 import { recheckSessionOn401 } from "../live/session-recheck.ts";
 import {
-  CommentWait, DiscussionSessionExpired, isCommentVote, isReceiptCommand, isRemoval, isReplyCommand, readReceipt, readReplyReceipt,
+  CommentWait, DiscussionSessionExpired, ScanEnded, isCommentVote, isReceiptCommand, isRemoval, isReplyCommand, readReceipt, readReplyReceipt,
   readSongVote, readThread, sendCommand,
   type Acknowledgement, type Action, type Command, type ReceiptCommand, type ReplyCommand, type SongVote, type Thread, type Vote,
 } from "./song-discussion-client.ts";
+import { songPageText } from "./song-page-locale.ts";
 
 type Readback = "saved" | "refused" | { commentId: string; recovered: boolean };
 
@@ -24,6 +25,8 @@ interface Drafts {
 // Survives route changes only in this tab. No session credentials go into drafts.
 const drafts = new Map<string, Drafts>();
 const actionLimit = 120_000;
+/** The server gives a scan five minutes. The rest is for opening it and a last answer. */
+const scanLimit = 330_000;
 type Intent = { kind: "compose"; parentId: string | null } | Omit<Extract<Action, { kind: "vote" }>, "version">;
 const storageFailure = "Couldn’t save the request in this tab. This attempt wasn’t sent.";
 const savedNotice = "Change saved.";
@@ -174,13 +177,20 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       else if (verify !== props.integrations?.verifySongEngagement) cancel();
       return !signal.aborted;
     };
-    const timer = setTimeout(expire, Math.max(0, until - Date.now()));
+    let timer = setTimeout(expire, Math.max(0, until - Date.now()));
+    /** From now on. A scan takes longer than a tap may otherwise wait. */
+    const allow = (ms: number) => {
+      if (signal.aborted) return;
+      until = Date.now() + ms;
+      clearTimeout(timer);
+      timer = setTimeout(expire, ms);
+    };
     scope.stop.signal.addEventListener("abort", finish, { once: true });
     window.addEventListener("pageshow", current, { signal });
     document.addEventListener("visibilitychange", current, { signal });
     window.addEventListener("pagehide", cancel, { signal });
     window.addEventListener("pirate-address-lost", cancel, { signal });
-    return { scope, current, signal, finish };
+    return { scope, current, signal, finish, allow };
   }
   type Attempt = ReturnType<typeof begin>;
   // A missing optional route is quiet until a writer needs readback. Never
@@ -572,14 +582,15 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   };
   // A verification refresh can end before a displaced row even when the
   // draft parent is present. Check that tap from the earliest gap, once.
-  async function refreshAction(attempt: Attempt, command: Command) {
+  const notVerified = () => songPageText(access() === "blocked" ? "palmTaken" : "notVerified");
+  async function refreshAction(attempt: Attempt, command: Command, ended?: string) {
     const { scope, current } = attempt;
     const before = actionRow(command);
     if (!before || !positions.get(before)?.snapshot) return !!await read(scope, "refresh", false, attempt);
     const fresh = await read(scope, { recheck: before.id }, false, attempt);
     if (!fresh || !current() || !("comments" in fresh)) return false;
     if (!verified()) {
-      setNotice("Couldn’t verify your account.");
+      setNotice(ended ?? notVerified());
       return false;
     }
     const row = actionRow(command);
@@ -702,11 +713,13 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     const session = props.session;
     if (!current() || !eligible() || !session?.csrf || session.authorId !== next.authorId ||
         next.communityId !== props.communityId) return false;
+    let ended: string | undefined;
     try {
+      attempt.allow(scanLimit);
       const checked = await verify(Object.freeze({
         communityId: next.communityId, postId: post()!, authorId: next.authorId, csrf: session.csrf,
         signal, current, command: next,
-      }));
+      })).finally(() => attempt.allow(actionLimit));
       if (!checked || !current()) return false;
       const fresh = await refreshAction(attempt, next);
       if (!fresh || !current()) return false;
@@ -723,9 +736,10 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         return false;
       }
       // A refusal may reflect a revoked membership or a removed post.
-      if (!await refreshAction(attempt, next)) return false;
+      if (error instanceof ScanEnded) ended = songPageText(error.refused ? "scanRefused" : "scanOver");
+      if (!await refreshAction(attempt, next, ended)) return false;
     }
-    if (current()) setNotice("Couldn’t verify your account.");
+    if (current()) setNotice(ended ?? notVerified());
     return false;
   }
 

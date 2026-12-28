@@ -193,11 +193,14 @@ function allowance(perPeer: number, total: number, waitingPerPeer: number) {
 
 function readLimits() {
   return {
-    short: allowance(6, 50, 320),
-    // One in-flight piece for each of 50 viewers (ten behind one address),
-    // with 14 spare slots (two shared) and room for one more wave to wait.
-    playback: allowance(12, 64, 32),
-    proof: allowance(2, 10, 8),
+    // Mobile networks and Wi-Fi put many phones behind one address. Twenty can open
+    // the feed at once, and more than half of the places stay for everybody else.
+    short: allowance(24, 50, 320),
+    // One in-flight piece for each of 50 viewers, with 14 spare slots. A video keeps
+    // its slot while it plays. There is room for one more wave to wait.
+    playback: allowance(24, 64, 32),
+    // Every page asks for one before anything else, and it takes no chain.
+    proof: allowance(4, 10, 40),
   };
 }
 

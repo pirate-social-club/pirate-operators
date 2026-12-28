@@ -1,5 +1,5 @@
 import { liveFetch } from "../live/member-live.ts";
-import { publicService } from "../live/member-service.ts";
+import { publicService, shareLink } from "../live/member-service.ts";
 import { phoneRead } from "../../../../packages/community/phone-reads.ts";
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import Hls from "hls.js";
@@ -1186,7 +1186,7 @@ export function LiveWatchPage(props: {
                   aria-label={t("share")}
                   class={cn("rounded-full p-0 text-white hover:bg-white/10", wide() ? "size-[52px] bg-black/30" : "size-14")}
                   onClick={() => void shareCommunityLink(
-                    address(current()), current().title, undefined, { copied: t("linkCopied"), failed: t("copyFailed") })}
+                    shareLink(current().postPath), current().title, undefined, { copied: t("linkCopied"), failed: t("copyFailed") })}
                   type="button"
                   variant="ghost"
                 >

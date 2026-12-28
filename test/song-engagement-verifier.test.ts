@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { CommunityError } from "../packages/community/common.ts";
 import { rewardProgramScope } from "../packages/rewards/validation.ts";
 import { decrypt, encrypt } from "../packages/rewards/very-transport.ts";
 import { songEngagementVerifier, type SongServeAdmission } from "../services/song-engagement-verifier.ts";
@@ -26,7 +27,7 @@ function fixture() {
   const calls: string[] = [];
   let envelope: unknown, response: unknown;
   const state = { current: true, enabled: true, revocationsCurrent: true, restoreClear: true,
-    expireAt: "", verdict: "valid" };
+    expireAt: "", verdict: "valid", status: "completed", fault: undefined as undefined | ((route: string) => void | Response) };
   const fetcher: typeof fetch = async (url, init) => {
     const route = init?.method + " " + String(url);
     calls.push(route);
@@ -35,11 +36,13 @@ function fixture() {
     assert.deepEqual([...new Headers(init?.headers).keys()].sort(),
       route === poll ? ["accept"] : ["accept", "content-type"]);
     if (route === state.expireAt) state.current = false;
+    const fault = state.fault?.(route);
+    if (fault) return fault;
     if (route === open) {
       envelope = JSON.parse(String(init?.body));
       return Response.json({ sessionId: "offline" });
     }
-    if (route === poll) return Response.json({ status: "completed", response });
+    if (route === poll) return Response.json({ status: state.status, response });
     assert.equal(route, verify);
     return Response.json({ status: state.verdict });
   };
@@ -130,7 +133,8 @@ test("a shared app rejects prize proofs, negative verdicts and custody loss betw
     const check = songEngagementVerifier(env, admission)!;
     const launch = await check.interact!(command, "open", signal, confirm);
     answer(launch.launchUrl!, kind === "prize" ? prize : scope);
-    await assert.rejects(check.interact!(command, "poll", signal, confirm), /verification_unavailable/);
+    await assert.rejects(check.interact!(command, "poll", signal, confirm),
+      kind === "prize" || kind === "invalid" ? /verification_refused/ : /verification_unavailable/);
     assert.deepEqual(calls, kind === "prize" || kind === poll ? [open, poll] : [open, poll, verify]);
     assert.equal(await check({ ...command, action: "read" }, signal), null);
     if (kind === poll || kind === verify) {
@@ -152,4 +156,81 @@ test("discussion alone requires live enablement and restore clearance before ope
     assert.equal(songEngagementVerifier(alone, admission), undefined);
     assert.deepEqual(calls, []);
   }
+});
+
+test("a scan outlives failed and lost questions, and ends with its own five minutes", async () => {
+  const { env, admission, calls, state, answer } = fixture();
+  let time = 1_800_000_000_000;
+  const start = time, check = songEngagementVerifier(env, admission, () => time)!;
+  const ask = (from = signal, authority = confirm) => check.interact!(command, "poll", from, authority);
+  answer((await check.interact!(command, "open", signal, confirm)).launchUrl!);
+
+  // The provider, its verifier, the network and our own authority read fail in turn.
+  const faults = [
+    (route: string) => route === poll ? new Response("", { status: 502 }) : undefined,
+    (route: string) => { if (route === poll) throw new TypeError("network"); },
+    (route: string) => route === verify ? new Response("", { status: 503 }) : undefined,
+  ];
+  for (const fault of faults) {
+    state.fault = fault;
+    await assert.rejects(ask(), /verification_unavailable/);
+    time += 60_000;
+  }
+  state.fault = undefined;
+  state.status = "pending";
+  assert.deepEqual(await ask(), { state: "pending" });
+  // A phone that switches apps drops its question. The answer to it still counts.
+  state.status = "completed";
+  const left = new AbortController();
+  state.fault = route => { if (route === verify) left.abort(); };
+  await assert.rejects(ask(left.signal), /request_cancelled/);
+  state.fault = undefined;
+  const asked = calls.length;
+  const slow = async () => { throw new CommunityError("community_authority_unavailable", 503); };
+  await assert.rejects(ask(signal, slow), /community_authority_unavailable/);
+  time = start + 299_999;
+  assert.deepEqual(await ask(), { state: "complete" });
+  assert.equal(calls.length, asked, "a proved scan is not asked for again");
+  assert.equal((await check({ ...command, action: "read" }, signal))?.expiresAt, start + 300_000);
+  assert.equal(await check({ ...command, accountId: "other" }, signal), null);
+  time = start + 300_000;
+  assert.equal(await check({ ...command, action: "read" }, signal), null);
+  await assert.rejects(ask(), /verification_changed/);
+
+  // Nor does an unanswered one last longer.
+  await check.interact!(command, "open", signal, confirm);
+  time += 300_000;
+  await assert.rejects(ask(), /verification_changed/);
+});
+
+test("a refusal by the provider ends the scan", async () => {
+  for (const refusal of ["error", "verdict"]) {
+    const { env, admission, state, answer } = fixture();
+    const check = songEngagementVerifier(env, admission)!;
+    answer((await check.interact!(command, "open", signal, confirm)).launchUrl!);
+    if (refusal === "error") state.status = "error";
+    else state.verdict = "invalid";
+    await assert.rejects(check.interact!(command, "poll", signal, confirm), /verification_refused/);
+    Object.assign(state, { status: "completed", verdict: "valid" });
+    await assert.rejects(check.interact!(command, "poll", signal, confirm), /verification_changed/);
+  }
+});
+
+test("a member holds one open scan, whatever the song or the session", async () => {
+  const { env, admission, state } = fixture();
+  const check = songEngagementVerifier(env, admission)!;
+  state.status = "pending";
+  const step = (scope: Partial<typeof command> | object, verification: "open" | "poll") =>
+    check.interact!({ ...command, ...scope }, verification, signal, confirm);
+  const other = { accountId: "other" };
+  await step(other, "open");
+  let last: object = {};
+  await step(last, "open");
+  for (const next of [{ postId: "second" }, { sessionHash: "phone" }, { postId: "third", sessionHash: "phone" }]) {
+    await step(next, "open");
+    await assert.rejects(step(last, "poll"), /verification_changed/);
+    assert.deepEqual(await step(next, "poll"), { state: "pending" });
+    last = next;
+  }
+  assert.deepEqual(await step(other, "poll"), { state: "pending" });
 });

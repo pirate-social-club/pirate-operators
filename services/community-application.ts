@@ -1,4 +1,5 @@
 import { sharedNamespaceId } from "../packages/community/shared-identity.ts";
+import { ethPage } from "../packages/community/named-host.ts";
 import type { SongSite } from "./telegram-bot-view.ts";
 import { actionPrefix } from "../packages/community/member-actions.ts";
 import { publicEngagement } from "../packages/community/member-reads.ts";
@@ -249,7 +250,7 @@ import { ownerAuthorizationRecord } from "../packages/community/owner-authorizat
 import { validateOwnerGrant } from "../packages/release/owner-grant.ts";
 import { retireCommunity, retireSongAudio } from "./public-result-local.ts";
 import { practising, publicReading, requireOnlySlow, runningBroadcast, takingAway } from "./public-slow-chain.ts";
-import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
+import { createPublicResults, publicOpening, publicSongFeed } from "./public-song-feed.ts";
 import { CLIPS, saveCheckedState } from "./public-checked-state.ts";
 import { openCheckedState } from "./public-state-opening.ts";
 import { PUBLIC_WARM_IDLE_MS, warmDuring, warmPublicResults } from "./public-result-warmup.ts";
@@ -1248,6 +1249,14 @@ function dependencies(
   let historySnapshot: Promise<HistoryRead> | undefined;
   const loadHistorySnapshot = () =>
     (historySnapshot ??= timing.measure("configuration", readOrReuse));
+  /** The member pages that the owner approved, for a verified Handshake address alone. */
+  const approvedPages = ({ history, hnsNamespace }: HistoryRead) => {
+    const current = history.at(-1)!, grant = memberAccess(current);
+    if (!grant || !hnsNamespace) return;
+    const labels = new URL(deployment.origin).hostname.split(".");
+    if (labels.length !== 2 || sharedNamespaceId(labels[1]) !== hnsNamespace) return;
+    return { ...grant, origin: current.app.origin, communityId: current.communityId };
+  };
   const buildPublicReads = (loadSnapshot: () => Promise<HistoryRead>): PublicReadPorts => {
     const configurationHistory = async (): Promise<CommunityConfig[]> =>
       (await loadSnapshot()).history;
@@ -1283,6 +1292,10 @@ function dependencies(
         return read && !provisional ? { blockNumber: read.through, blockHash: read.blockHash } : undefined;
       },
       configurationProvisional: async () => (await loadSnapshot()).provisional === true,
+      shareOrigin: async () => {
+        const pages = approvedPages(await loadSnapshot());
+        return ethPage(pages, { origin: deployment.origin, communityId: deployment.directoryProfile.communityId });
+      },
       artwork: {
         posts: () => postsWithArtwork(env.DB),
         read: (communityId, postId) =>
@@ -1347,14 +1360,7 @@ function dependencies(
     awaitsSafe: async () => !!(await loadHistorySnapshot()).provisional,
     onlySlow: () => slow,
     settledConfiguration: async () => (await readSettledSnapshot(true)).history.at(-1)!,
-    async songSite() {
-      const { history, hnsNamespace } = await readSettledSnapshot(true);
-      const current = history.at(-1)!, grant = memberAccess(current);
-      if (!grant || !hnsNamespace) return;
-      const labels = new URL(deployment.origin).hostname.split(".");
-      if (labels.length !== 2 || sharedNamespaceId(labels[1]) !== hnsNamespace) return;
-      return { ...grant, origin: current.app.origin, communityId: current.communityId };
-    },
+    songSite: async () => approvedPages(await readSettledSnapshot(true)),
     publicReads: ordinaryPublicReads,
     freshPublicAttempt,
     async verifyLogin(address, proof, signature) {
@@ -3265,12 +3271,9 @@ async function communityFetchBusiness(
       };
       return reply(boot);
     }
-    config =
-      keptAudio?.config ??
-      songs?.config ??
-      (await (kept && ["/.well-known/pirate-client.json", openingCapabilitiesPath].includes(url.pathname)
-        ? publicConfiguration(kept)
-        : configuration()));
+    const keptOpening = kept && ["/.well-known/pirate-client.json", openingCapabilitiesPath].includes(url.pathname)
+      ? await publicOpening(kept) : undefined;
+    config = keptAudio?.config ?? songs?.config ?? keptOpening?.config ?? await configuration();
     const named = web2 && !url.search && /^\/api\/named\/(challenge|verify|session|logout)$/.exec(url.pathname);
     if (named && config.schema === "pirate.community-config/4" && config.app.memberOrigins?.length &&
         config.configurationRevision > 2) insist(false, "named_member_revision_unsupported", 409);
@@ -3405,7 +3408,11 @@ async function communityFetchBusiness(
       const withoutKaraoke = privateKaraoke
         ? await songsWithoutKaraoke(env.DB, config.communityId, (ports.now ?? Date.now)()).catch(() => [])
         : [];
+      // From the same configuration read, so it asks the chain for nothing more.
+      const shareOrigin = keptOpening ? keptOpening.shareOrigin
+        : await publicReads?.shareOrigin?.().catch(() => undefined);
       const capabilities: CommunityCapabilities = {
+        ...(shareOrigin ? { shareOrigin } : {}),
         ...(web2 ? {membership: false} : {}),
         ...(publicVideo ? { publicVideo: true, publicVideoPublishing } : {}),
         ...(danceCapability ? { dance: danceCapability } : {}),
