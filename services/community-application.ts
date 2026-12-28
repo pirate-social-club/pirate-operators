@@ -3995,6 +3995,9 @@ async function countWeb2LaunchDays(
 ) {
   const activities = communityPrivatePractice(env, deployment)?.activities;
   if (!isWeb2Deployment(deployment) || !activities || !env.KARAOKE_OPERATOR_ADDRESS) return;
+  // Results are checked against the site's own chain, and a refusal is final. A site
+  // that signs for another chain does not count, instead of losing every day.
+  if (Number(env.KARAOKE_SIGNATURE_CHAIN_ID ?? config.chainId) !== config.chainId) return;
   await countLaunchDays(env.DB, deployment, {
     operator: env.KARAOKE_OPERATOR_ADDRESS as Address,
     ...(activities.karaoke ? { issuer: config.publisher } : {}),

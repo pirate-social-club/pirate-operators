@@ -402,7 +402,7 @@ test("blocked learners disappear for another viewer and a blocked or expired vie
 async function installed(t: TestContext) {
   const f = await fixture(t);
   const { db, deployment, song, ports } = f;
-  await db.prepare(`INSERT INTO public_post_revisions VALUES(?,?,1,?,1,'','','{}','1','','',0)`)
+  await db.prepare(`INSERT INTO public_post_revisions VALUES(?,?,1,?,1,'','','{}','1','','',0,0)`)
     .bind(song.communityId, song.postId, word(83)).run();
   const operatorSeed = word(71), issuerSeed = word(72);
   const operator = privateKeyToAccount(operatorSeed).address, issuer = privateKeyToAccount(issuerSeed).address;
@@ -410,7 +410,11 @@ async function installed(t: TestContext) {
     countLaunchDays(db, deployment, { operator, issuer, dance }, () => time);
   const board = async () => {
     ports.launchLeaderboard = await songBoardAuthority(db, deployment, song.postId, async () => true);
-    return f.board();
+    const answer = await f.board() as {
+      kind: string; rows: { handle: string }[]; viewer: { best: number; days: number };
+    };
+    assert.equal(answer.kind, "ready");
+    return answer;
   };
   const put = (key: string, value: unknown) => db.prepare("INSERT OR REPLACE INTO karaoke_state VALUES(?,?)")
     .bind(key, JSON.stringify(value)).run();
@@ -447,7 +451,8 @@ test("a result from before the first count is not included", async t => {
 });
 
 test("the board shows a member's name, never an address, and leaves a blocked member out", async t => {
-  const { count, board, put, db, song, entry } = await installed(t);
+  const f = await installed(t);
+  const { count, board, put, db, song, entry } = f;
   await count(launchAt * 1000);
   await count();
   const shown = async (name: string) => {
@@ -458,8 +463,8 @@ test("the board shows a member's name, never an address, and leaves a blocked me
   assert.equal(await shown("High  Tide "), "High Tide");
   assert.equal(await shown("me 0x" + "ab".repeat(20)), fallbackUserName(word(83)));
   await put("blocked:" + entry.accountId, {});
-  const left = await board();
-  assert.equal(left.kind === "ready" ? left.rows.length : 0, 0);
+  // The only member here is blocked, and a blocked member has no board at all.
+  assert.deepEqual(await f.board(), unavailable);
 });
 
 test("Karaoke days count from the signed takes, one a day, and a silent or forged take earns none", async t => {

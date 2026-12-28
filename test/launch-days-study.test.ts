@@ -9,6 +9,7 @@
 // - a late count of an already emptied lesson finds nothing;
 // - a member without a result, a visitor or a withdrawn song gets a wrong board.
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { createServer, type AddressInfo } from "node:net";
 import test from "node:test";
 import type { Address, Hex } from "viem";
@@ -109,6 +110,12 @@ test("a finished lesson earns its day once and keeps it after the thirty-day cle
     return { id: opened.lessonId, board: "/api/posts/" + song.postId + "/leaderboard", postId: song.postId };
   }
   const streak = (id: string, auth: Auth) => get(path(id) + "/streak", auth);
+
+  // What the set-up of every installed site leaves behind.
+  const profiles = await readFile(new URL("../apps/community-wizard/infra/migrations/0019_community_profiles.sql", import.meta.url), "utf8");
+  for (const statement of profiles.replace(/--[^\n]*/g, "").split(";").map(part => part.trim()).filter(Boolean))
+    await f.db.prepare(statement).run();
+  await f.db.prepare("INSERT OR IGNORE INTO application_identity VALUES(1,?,?)").bind(communityId, origin).run();
 
   const auth = await f.login();
   const before = await lesson(auth);
