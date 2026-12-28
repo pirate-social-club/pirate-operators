@@ -492,6 +492,49 @@ test("a recorded video stays through a visit to the songs, and only Discard take
   await vi.waitFor(() => expect(liveHolds()).toBe(false));
 }, 30_000);
 
+test("going back to the songs calls off a Next that was still being checked", async () => {
+  disposers.push((stories.Recording as { beforeEach: () => () => void }).beforeEach());
+  const root = document.createElement("div");
+  document.body.append(root);
+  const ready = jsdomPhonePorts().songPreflight;
+  let answer!: () => void;
+  const held = new Promise<void>((resolve) => { answer = resolve; });
+  let answered = 0;
+  disposers.push(render(() => (
+    <CommunityPostComposer
+      open
+      onOpenChange={() => {}}
+      community={RECORDED_COMMUNITY}
+      accountId="22222222-2222-4222-8222-222222222222"
+      client={mediaClient(() => "csrf-1", async () => { throw new Error("unused"); })}
+      video={jsdomPhonePorts({
+        songPreflight: async (request, signal) => {
+          if (request.body.interval) { await held; answered += 1; }
+          return ready(request, signal);
+        },
+      })}
+      initialMode="video"
+      initialVideo={{ song: { postId: RECORDED_SONG.postId, communityId: RECORDED_COMMUNITY.id } }}
+    />
+  ), root));
+  const screen = () => root.querySelector("[data-song-choice-screen]");
+  const press = async (name: string) => userEvent.click(await vi.waitFor(() => {
+    const found = [...root.querySelectorAll("button")].find((each) =>
+      (each.getAttribute("aria-label") ?? each.textContent?.trim()) === name);
+    expect(found, name).toBeTruthy();
+    expect(found!.disabled, name).toBe(false);
+    return found!;
+  }, { timeout: 5_000 }));
+  await press("Next");
+  await press("Back");
+  await vi.waitFor(() => expect(screen()?.getAttribute("aria-label")).toBe("Song"));
+  answer();
+  await vi.waitFor(() => expect(answered).toBeGreaterThan(0), { timeout: 5_000 });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  expect(screen()?.getAttribute("aria-label")).toBe("Song");
+  expect(screen()?.getAttribute("aria-hidden")).toBeNull();
+}, 20_000);
+
 test("a video replaced after changing its song is never the one posted", async () => {
   const { host, open } = twoTabs();
   const { root, left, press } = await open("first.mp4");

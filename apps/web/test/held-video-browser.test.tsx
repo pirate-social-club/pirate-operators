@@ -1431,7 +1431,9 @@ for (const lang of ["en", "ar"] as const) {
           return button!;
         });
         play.click();
-        await ui.press("Use");
+        await ui.press("Next");
+        await vi.waitFor(() =>
+          expect(ui.host.querySelector("[data-song-choice-screen]")?.getAttribute("aria-label")).toBe("Start"));
         await ui.press("Next");
         await vi.waitFor(() => {
           expect(ui.flow.songSheetOpen()).toBe(false);

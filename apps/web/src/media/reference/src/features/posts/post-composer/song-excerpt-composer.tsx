@@ -77,7 +77,7 @@ import {
 export interface SoundtrackSelection {
   readonly songPostId: string;
   readonly title: string;
-  readonly artist: string;
+  readonly artist?: string;
   readonly audioUrl: string;
   readonly bounds: ExcerptBounds;
 }
@@ -89,6 +89,8 @@ export type SongStep =
       readonly kind: "list";
       /** Loads the ticked song; absent until one is ticked. */
       readonly next?: () => void;
+      /** Leaves the list for the song that is still chosen. */
+      readonly close?: () => void;
     }
   | {
       readonly kind: "start";
@@ -663,7 +665,7 @@ export function SongExcerptComposer(props: {
     ({ list, ticked }) => {
       reportStep?.(
         list
-          ? { kind: "list", ...(ticked ? { next: usePicked } : {}) }
+          ? { kind: "list", close: () => setRelisting(false), ...(ticked ? { next: usePicked } : {}) }
           : { kind: "start", back: openList },
       );
     },

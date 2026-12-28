@@ -212,11 +212,10 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
   // Paper Flows/Posts/Video: Song, where one is ticked, then Start.
   const [songStep, setSongStep] = createSignal<SongStep>({ kind: "list" });
   const songSheetTitle = () => (songStep().kind === "list" ? "Song" : "Start");
-  const backToList = () => {
-    const step = songStep();
-    if (step.kind !== "start") return;
-    send({ type: "LIST_SONGS" });
-    step.back();
+  const showStep = (step: SongStep) => {
+    // A Next still being checked must not leave the list behind the author's back.
+    if (step.kind === "list" && songStep().kind === "start") send({ type: "LIST_SONGS" });
+    setSongStep(step);
   };
   /** Where Next leads from here, once it can. */
   const next = () => {
@@ -271,7 +270,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
             }
             songs={props.songPicker}
             changeButton={page}
-            onStep={setSongStep}
+            onStep={showStep}
             onPlan={(plan) => send({ type: "SONG_PLAN", plan })}
             onChoice={(choice) => send({ type: "SONG_CHOICE", choice })}
             onSource={(source) => send({ type: "SONG_SOURCE", source })}
@@ -407,10 +406,17 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
                 <MobilePageHeader
                   class="relative z-10"
                   title={songSheetTitle()}
-                  onBackClick={backToList}
+                  onBackClick={() => {
+                    const step = songStep();
+                    if (step.kind === "start") step.back();
+                  }}
                   onCloseClick={
                     songStep().kind === "list"
-                      ? () => send({ type: "BACK_FROM_SONG" })
+                      ? () => {
+                          const step = songStep();
+                          if (step.kind === "list") step.close?.();
+                          send({ type: "BACK_FROM_SONG" });
+                        }
                       : undefined
                   }
                 />

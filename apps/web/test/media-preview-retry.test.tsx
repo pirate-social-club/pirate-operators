@@ -93,7 +93,8 @@ test("a blocked play shows the failure and Next stops the retried preview", asyn
   const pause = vi.spyOn(audio, "pause").mockImplementation(() => {});
   const play = vi.spyOn(audio, "play").mockResolvedValue(undefined);
   try {
-    expect(step).toEqual({ kind: "list" });
+    expect(step?.kind).toBe("list");
+    expect(step).not.toHaveProperty("next");
     play.mockRejectedValueOnce(new DOMException("blocked", "NotAllowedError"));
     await vi.waitFor(() => expect(button("Play First")).toBeTruthy());
     button("Play First")!.click();
