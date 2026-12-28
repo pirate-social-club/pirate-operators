@@ -4,7 +4,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { ALL_FORMATS, BlobSource, EncodedPacketSink, Input } from "mediabunny";
+import {
+  ALL_FORMATS,
+  BlobSource,
+  BufferTarget,
+  EncodedAudioPacketSource,
+  EncodedPacketSink,
+  EncodedVideoPacketSource,
+  Input,
+  Mp4OutputFormat,
+  Output,
+} from "mediabunny";
 import { boundDanceRecording } from "../src/dance/source/dance-capture-media.ts";
 const window = {
   body_start_ms: 0,
@@ -135,4 +145,134 @@ test("abort or changed authority during media work cannot return a usable file",
     });
     await assert.rejects(pending);
   }
+});
+
+/** The fixture written again the way the recorder writes a take, without the
+ * packets a busy encoder skipped. */
+async function withSkipped(
+  skipped: (kind: "video" | "audio", timestamp: number) => boolean,
+) {
+  const input = new Input({
+    source: new BlobSource(await fixture()),
+    formats: ALL_FORMATS,
+  });
+  try {
+    const video = await input.getPrimaryVideoTrack(),
+      audio = await input.getPrimaryAudioTrack();
+    assert.ok(video && audio);
+    const target = new BufferTarget();
+    const output = new Output({
+      target,
+      format: new Mp4OutputFormat({
+        fastStart: "fragmented",
+        minimumFragmentDuration: 1,
+      }),
+    });
+    const pictures = new EncodedVideoPacketSource("avc"),
+      sound = new EncodedAudioPacketSource("aac");
+    output.addVideoTrack(pictures);
+    output.addAudioTrack(sound);
+    await output.start();
+    const videoConfig = (await video.getDecoderConfig())!,
+      audioConfig = (await audio.getDecoderConfig())!;
+    let missing = 0;
+    await Promise.all([
+      (async () => {
+        for await (const p of new EncodedPacketSink(video).packets())
+          if (skipped("video", p.timestamp)) missing++;
+          else await pictures.add(p, { decoderConfig: videoConfig });
+        pictures.close();
+      })(),
+      (async () => {
+        for await (const p of new EncodedPacketSink(audio).packets())
+          if (skipped("audio", p.timestamp)) missing++;
+          else await sound.add(p, { decoderConfig: audioConfig });
+        sound.close();
+      })(),
+    ]);
+    await output.finalize();
+    return {
+      missing,
+      file: new File([target.buffer!], "take.mp4", { type: "video/mp4" }),
+    };
+  } finally {
+    input.dispose();
+  }
+}
+const bound = (file: File) =>
+  boundDanceRecording({
+    file,
+    window,
+    maximumBytes: 1000000,
+    signal: new AbortController().signal,
+    assertCurrent: () => {},
+  });
+// The fixture has a key picture every second from 1.021 s on. The recorder
+// closes a fragment there.
+for (const [name, from, to, count] of [
+  ["one picture before a key picture", 3.98, 4.02, 1],
+  ["several pictures before a key picture", 3.7, 4.02, 9],
+  ["several pictures inside a second", 3.3, 3.6, 9],
+  ["the last pictures of the take", 7.8, 8.02, 6],
+] as const)
+  test(`a take that skipped ${name} keeps every other packet and holds the picture before them`, async () => {
+    const take = await withSkipped(
+      (kind, t) => kind === "video" && t > from && t < to,
+    );
+    assert.equal(take.missing, count);
+    const before = await packets(take.file),
+      after = await packets(await bound(take.file));
+    assert.deepEqual(
+      after.ends.map((n) => Math.round(n * 1000)),
+      [8013, 8013, 8013],
+    );
+    for (const kind of ["video", "audio"] as const) {
+      const rows = after[kind];
+      assert.deepEqual(
+        rows.map((p) => [p.timestamp, p.digest]),
+        before[kind]
+          .filter((p) => p.timestamp < 8.013)
+          .map((p) => [p.timestamp, p.digest]),
+      );
+      rows.forEach((p, i) => {
+        const next = rows[i + 1]?.timestamp ?? 8.013;
+        assert.ok(
+          Math.abs(p.timestamp + p.duration - next) < 0.001,
+          `${kind} at ${p.timestamp} lasts until ${next}`,
+        );
+      });
+    }
+  });
+for (const [name, from, to] of [
+  ["before a key picture", 3.4, 4.02],
+  ["inside a second", 3.2, 3.8],
+] as const)
+  test(`a picture held longer than half a second ${name} ends the take`, async () => {
+    const take = await withSkipped(
+      (kind, t) => kind === "video" && t > from && t < to,
+    );
+    await assert.rejects(bound(take.file), /incomplete/);
+  });
+test("one missing piece of sound still ends the take", async () => {
+  const near = (await packets(await fixture())).audio.filter(
+    (p) => p.timestamp > 3.9 && p.timestamp < 4.1,
+  );
+  let holes = 0;
+  for (const lost of near) {
+    const take = await withSkipped(
+      (kind, t) => kind === "audio" && Math.abs(t - lost.timestamp) < 0.001,
+    );
+    assert.equal(take.missing, 1);
+    const { audio } = await packets(take.file);
+    // The file shows the hole only where a fragment ends.
+    const hole = audio.some(
+      (p, i) =>
+        i > 0 &&
+        p.timestamp - audio[i - 1]!.timestamp - audio[i - 1]!.duration > 0.001,
+    );
+    if (!hole) continue;
+    holes++;
+    await assert.rejects(bound(take.file), /incomplete/);
+  }
+  assert.ok(holes > 0);
 });

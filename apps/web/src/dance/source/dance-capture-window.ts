@@ -7,6 +7,9 @@ export type DanceCaptureWindow = Pick<
 // Native sources share a clock but need not deliver their first sample together.
 // A no-pose take starts with video; its microphone may join within this bound.
 export const DANCE_SOURCE_START_LIMIT_MS = 250;
+// A busy phone skips pictures, and the last one stays on screen meanwhile. A
+// take may hold one picture this long, wherever in the file that falls.
+export const DANCE_PICTURE_HOLD_LIMIT_MS = 500;
 
 export function isNoPoseDanceWindow(window: DanceCaptureWindow): boolean {
   return (
