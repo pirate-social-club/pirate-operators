@@ -120,6 +120,12 @@ function Message(props: {
   );
 }
 
+function Wait() {
+  return (
+    <p role="alert" class="mt-1 text-sm" {...liveStatusLocaleAttrs(liveStatusLocale())}>{songPageText("tooManyComments")}</p>
+  );
+}
+
 export function SongThread(props: { discussion: Discussion; handle?: string | null; avatar?: string | null }) {
   const discussion = props.discussion;
   let section: HTMLElement | undefined;
@@ -188,12 +194,14 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
               </form>
               <Show when={discussion.tooLong()}><p role="alert">Use at most 1,000 characters.</p></Show>
             </Show>
+            <Show when={discussion.tooFast() && discussion.canDraft()}><Wait /></Show>
             <Show when={discussion.savedOffPage()}>
               <p role="alert" aria-live="assertive" class="mt-1 text-sm md:mt-5">{discussion.notice()}</p>
             </Show>
           </div>
         )}
       </Show>
+      <Show when={discussion.tooFast() && !discussion.thread()}><Wait /></Show>
       {/* A background read should not interrupt a player or owner action. */}
       <Show when={held() || (discussion.notice() && !discussion.savedOffPage())}>
         <div role={discussion.thread() ? "alert" : undefined}

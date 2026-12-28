@@ -214,16 +214,21 @@ export async function readReplyReceipt(
 export type Acknowledgement = "saved" | { commentId: string };
 
 /** Only a matching acknowledgement settles a send. A lost answer leaves the
- * original command intact, including its vote version and request identity. */
+ * original command intact, including its vote version and request identity.
+ * "too-fast" says that no receipt existed when the server answered. */
 export async function sendCommand(
   postId: string, csrf: string, command: Command, request: RequestScope, dispatch: typeof fetch,
-): Promise<Acknowledgement | false> {
+): Promise<Acknowledgement | "too-fast" | false> {
   const response = await memberFetch(`/api/posts/${postId}/engagement`, {
     method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error", signal: request.signal,
     headers: { "content-type": "application/json", "x-csrf-token": csrf },
     body: JSON.stringify(command),
   }, discussionTransport(request, dispatch));
   if (response.status === 401) throw new DiscussionSessionExpired();
+  if (response.status === 429 && command.kind === "comment") {
+    const refusal = await response.json().catch(() => undefined);
+    return refusal?.error === "song_comments_too_fast" && "too-fast";
+  }
   if (response.status >= 400 && response.status < 500 && response.status !== 408) return false;
   if (response.status !== 200) throw new Error("Missing acknowledgement");
   const result = await response.json();
