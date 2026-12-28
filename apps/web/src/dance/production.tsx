@@ -12,7 +12,13 @@ import { songKeyOf } from "../../../../packages/protocol/records.ts";
 import { ownerTransport } from "../live/early-read.ts";
 import { DancePage, DancePageLoading } from "./dance-page.tsx";
 import { DanceOperatorQueueView } from "./operator-queue.tsx";
-import { DanceSongPage } from "./source/dance-song-page.tsx";
+import { DanceSongPage, type DanceDetails } from "./source/dance-song-page.tsx";
+import { danceReferenceIdForMedia } from "../../../../packages/community-media/choreography.ts";
+import { mediaClient } from "../media/client.ts";
+import type { PublicSongView } from "../api-contract.ts";
+import { fallbackUserName } from "../shell/fallback-name.ts";
+import { memberSongArtworkSrc } from "../shell/playback-access.ts";
+import type { ProfileClient } from "../shell/profiles/client.ts";
 import { DanceReviewPage } from "./source/dance-review-page.tsx";
 import { DanceResultPage } from "./source/dance-result-page.tsx";
 import { createProductionDanceAccount, type DanceSessionProducer } from "./source/production-account.ts";
@@ -30,6 +36,46 @@ import { wordsAttrs } from "../live-status-locale.ts";
 /** What the community's public answer calls a song, if it has the song. */
 export type DanceSongNames = (postId: string) =>
   { readonly chainId: number; readonly postsContract: string; readonly communityId: string } | undefined;
+
+/** The community's public answers, for the words beside a dance's video. */
+export interface DancePublicFacts {
+  readonly songs: () => readonly PublicSongView[] | undefined;
+  readonly profiles: () => Pick<ProfileClient, "public"> | undefined;
+}
+/** A dance of an older video goes without its dancer. */
+const VIDEO_PAGES = 5;
+
+/** The dancer is the author of the public video that the dance came from. */
+export async function danceDetails(
+  facts: DancePublicFacts,
+  target: { communityId: string; songKey: string; reference: { id: string } | null },
+  postId: string | null,
+  signal: AbortSignal,
+): Promise<DanceDetails> {
+  const video = async () => {
+    if (!target.reference) return undefined;
+    // Not the client of Home: a second read there ends the one under way.
+    const videos = mediaClient(() => "");
+    let cursor: string | undefined;
+    for (let page = 0; page < VIDEO_PAGES; page++) {
+      const answer = await videos.feed(cursor, signal);
+      const found = answer.items.find((item) => item.songKey === target.songKey &&
+        danceReferenceIdForMedia({ communityId: target.communityId, songKey: target.songKey, resourceId: item.id }) === target.reference!.id);
+      if (found || !answer.cursor) return found;
+      cursor = answer.cursor;
+    }
+  };
+  const shown = await video().catch(() => undefined);
+  const songId = postId ?? shown?.songPostId;
+  const song = facts.songs()?.find((item) => item.manifest.postId === songId);
+  const author = shown?.authorId;
+  const profile = author && await facts.profiles()?.public(author, signal).catch(() => undefined);
+  return {
+    artist: song?.artist ?? shown?.artist,
+    artwork: song && memberSongArtworkSrc(song),
+    dancer: author && ((profile && profile.displayName) || fallbackUserName(author)),
+  };
+}
 
 /** Construct per Root owner generation; dispose on route-owner teardown. This
  * composes the existing machine/controllers/IDB original and command stores.
@@ -220,6 +266,7 @@ export function DanceProductionPage(props: {
   route: DanceProductionRoute;
   fetcher?: typeof fetch;
   resolveSongPostId?(songKey: string): string | null;
+  facts?: DancePublicFacts;
   /** False while only the quick answer says that members post videos here. */
   postingConfirmed?: boolean;
   onCreateDance?(postId: string): void;
@@ -357,6 +404,8 @@ export function DanceProductionPage(props: {
       openDanceId={route.kind === "song" ? route.danceId : undefined}
       account={props.producer.account} catalogue={props.producer.catalogue} playback={props.producer.playback}
       source={props.producer.source}
+      details={(target, signal) => props.facts
+        ? danceDetails(props.facts, target, postIdForSong(), signal) : Promise.resolve({})}
       canCreateDance={props.onCreateDance ? canCreateDance : undefined}
       postingConfirmed={props.postingConfirmed}
       onCreateDance={props.onCreateDance ? () => {
@@ -386,6 +435,7 @@ export function DanceProductionMount(props: {
   profile?: "private-v2";
   resolveSongPostId?(songKey: string): string | null;
   songNames?: DanceSongNames;
+  facts?: DancePublicFacts;
   postingConfirmed?: boolean;
   onCreateDance?(postId: string): void;
   onOpenQueue?(): void;
@@ -409,7 +459,7 @@ export function DanceProductionMount(props: {
       songNames: postId => props.songNames?.(postId) });
     onCleanup(producer.dispose);
     return <DanceProductionPage producer={producer} communityId={owner.communityId} route={owner.route}
-      resolveSongPostId={props.resolveSongPostId} postingConfirmed={props.postingConfirmed} onCreateDance={props.onCreateDance}
+      resolveSongPostId={props.resolveSongPostId} facts={props.facts} postingConfirmed={props.postingConfirmed} onCreateDance={props.onCreateDance}
       onOpenQueue={props.onOpenQueue}
       onBack={props.onBack} onSignIn={props.onSignIn} onReview={props.onReview}
       onManage={props.onManage} onTryAgain={props.onTryAgain} onAccessLost={props.onAccessLost} />;

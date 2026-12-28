@@ -63,7 +63,7 @@ async function editor(page: Page, existing = false) {
     coverRef: existing ? coverRef : null,
   };
   const writes: Record<string, unknown>[] = [];
-  let outcome: "lost" | "refused" | "saved" = "lost";
+  let outcome: "lost" | "refused" | "gone" | "saved" = "lost";
   let receipt: {
     mutationId: string;
     profile: typeof profile;
@@ -104,6 +104,11 @@ async function editor(page: Page, existing = false) {
         status: 409,
         json: { error: "profile_revision_conflict" },
       });
+    if (outcome === "gone")
+      return route.fulfill({
+        status: 409,
+        json: { error: "profile_media_unavailable" },
+      });
     Object.assign(
       profile,
       outcome === "lost" ? { avatarRef, coverRef } : empty,
@@ -131,7 +136,7 @@ async function editor(page: Page, existing = false) {
     respond(next: typeof outcome) {
       outcome = next;
     },
-    save: button(page, "Save profile"),
+    save: button(page, "Save"),
   };
 }
 
@@ -197,13 +202,15 @@ test("a chosen picture can be saved at once, a lost reply reconciles, and remova
   await expect(page.getByText("Profile saved.")).toBeVisible();
   expect(writes).toHaveLength(1);
 
-  const readBack = async () => {
-    await button(page, "View profile").click();
+  const readBack = async (from: "profile" | "settings") => {
+    // The cross leads back to where the page was opened.
+    await button(page, "Close").click();
+    if (from === "settings") await button(page, "View profile").click();
     const layout = page.locator("[data-profile-layout]");
     await expect(layout).toBeVisible();
     return layout.locator("img");
   };
-  const images = await readBack();
+  const images = await readBack("profile");
   await expect
     .poll(() =>
       images.evaluateAll((nodes: HTMLImageElement[]) =>
@@ -216,18 +223,29 @@ test("a chosen picture can be saved at once, a lost reply reconciles, and remova
     .toEqual([origin + avatarRef, origin + coverRef]);
   await page.goto(origin + "/#/settings");
   await button(page, "Edit profile").click();
-  await button(page, "Remove avatar").click();
+  // The page itself has no Remove; pressing the picture offers it.
+  await expect(page.getByText(/^Remove/)).toHaveCount(0);
+  await button(page, "Change avatar").click();
+  await expect(page.getByRole("menuitem")).toHaveText(["New picture", "Remove"]);
+  await page.screenshot({ path: test.info().outputPath("menu.png") });
+  await page.getByRole("menuitem", { name: "Remove", exact: true }).click();
+  await expect(page.getByText("Avatar will be removed on save.")).toBeVisible();
+  await expect(button(page, "Add avatar")).toBeFocused();
+  // A picture that the community cannot keep has its own Remove.
+  respond("gone");
+  await save.click();
   await button(page, "Remove cover").click();
   respond("saved");
   await save.click();
   await expect(page.getByText("Profile saved.")).toBeVisible();
-  expect(writes[1]).toEqual({
+  expect(writes).toHaveLength(3);
+  expect(writes[2]).toEqual({
     mutationId: expect.any(String),
     expectedRevision: 2,
     ...text,
     ...empty,
   });
-  await expect(await readBack()).toHaveCount(0);
+  await expect(await readBack("settings")).toHaveCount(0);
   await page.screenshot({ path: test.info().outputPath("removed.png") });
 });
 
@@ -245,8 +263,13 @@ test("bad files stay local and a rejected upload keeps the saved profile", async
   await input.setInputFiles({ ...file, buffer: file.buffer.subarray(0, 16) });
   await expect(page.getByText(/That image didn’t work/)).toBeVisible();
   expect(writes).toHaveLength(0);
-  await input.setInputFiles(file);
-  await expect(page.getByText("Everyone can see your name, bio and pictures.")).toBeVisible();
+  // The same menu from the keyboard.
+  await button(page, "Change avatar").press("Enter");
+  await expect(page.getByRole("menuitem", { name: "New picture", exact: true })).toBeFocused();
+  const chooser = page.waitForEvent("filechooser");
+  await page.keyboard.press("Enter");
+  await (await chooser).setFiles(file);
+  await expect(page.getByText(/That image didn’t work/)).toHaveCount(0);
   await save.click();
   await expect(button(page, "Reload profile")).toBeVisible();
   expect(writes[0]).toMatchObject({ avatarRef: null, coverRef });

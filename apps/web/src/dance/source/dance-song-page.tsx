@@ -17,6 +17,7 @@ import {
 import {
   Button,
   IconArrowLeft,
+  IconMusicNote,
   IconPlus,
   IconButton,
   IconCaretRight,
@@ -26,7 +27,9 @@ import { deviceRunsVerifierApp } from "../../lib/verifier-device.ts";
 import { ErrorState } from "../../ui/error-state.tsx";
 import { CHAIN_WAIT_MS, chainWaitWords, waitsForChain } from "../../live/chain-wait.ts";
 import { accountRestrictedSentence, isAccountRestricted } from "../../live/account-restricted.ts";
-import { wordsAttrs } from "../../live-status-locale.ts";
+import { liveStatusLocale, liveStatusLocaleAttrs, wordsAttrs } from "../../live-status-locale.ts";
+import { createMemberPicture } from "../../live/member-picture.ts";
+import { danceWatchText } from "../dance-watch-locale.ts";
 import { privateAccessLost } from "../client.ts";
 import { DANCE_PAGE, DanceGridSkeleton, DancePageHeader } from "../dance-page.tsx";
 import { PhoneHandoff } from "../phone-handoff.tsx";
@@ -65,6 +68,57 @@ function danceVerdictToneClass(result: DanceResult): string {
   return "text-white";
 }
 
+/** What the community shows about a dance beside its video on a computer. */
+export interface DanceDetails {
+  readonly artist?: string;
+  readonly artwork?: string;
+  readonly dancer?: string;
+}
+
+/** The song, the dancer and the reward beside the video (Paper 4BS-0). */
+function DanceFacts(props: {
+  readonly target: DanceReferenceChoice;
+  readonly details: DanceDetails | null;
+}) {
+  const artwork = createMemberPicture(() => props.details?.artwork);
+  return (
+    <>
+      <div class="flex flex-col gap-2">
+        <p class="font-medium">{danceWatchText("song")}</p>
+        <div class="flex items-center gap-3 rounded-2xl border border-border p-2">
+          <span class="grid size-12 shrink-0 place-items-center overflow-hidden rounded-lg bg-secondary text-muted-foreground">
+            <Show when={artwork()} fallback={<IconMusicNote aria-hidden="true" class="size-5" />}>
+              {(src) => <img src={src()} alt="" class="size-full object-cover" />}
+            </Show>
+          </span>
+          <div class="min-w-0">
+            <p dir="auto" class="truncate font-medium">{props.target.title}</p>
+            <Show when={props.details?.artist}>
+              {(artist) => <p dir="auto" class="truncate text-sm text-muted-foreground">{artist()}</p>}
+            </Show>
+          </div>
+        </div>
+      </div>
+      <Show when={props.details?.dancer}>
+        {(dancer) => (
+          <div class="flex flex-col gap-1.5">
+            <p class="font-medium">{danceWatchText("danceBy")}</p>
+            <p><bdi>{dancer()}</bdi></p>
+          </div>
+        )}
+      </Show>
+      <Show when={props.target.offerId}>
+        <div class="flex flex-col items-start gap-1.5">
+          <p class="font-medium">{danceWatchText("youGet")}</p>
+          <span class="rounded-full bg-secondary px-2 py-1 text-sm font-medium text-success">
+            {danceWatchText("reward")}
+          </span>
+        </div>
+      </Show>
+    </>
+  );
+}
+
 export interface DanceSongPageProps {
   /** A host may explicitly present reference browsing without posting. */
   readonly browseOnly?: boolean;
@@ -79,6 +133,11 @@ export interface DanceSongPageProps {
     current: () => DanceScope | null,
   ) => DanceSourcePorts;
   readonly recorder?: typeof createDanceRecorder;
+  /** Read only on a computer. What it cannot tell stays off the page. */
+  readonly details?: (
+    target: DanceReferenceChoice,
+    signal: AbortSignal,
+  ) => Promise<DanceDetails>;
   readonly canCreateDance?: (
     songKey: string,
     signal: AbortSignal,
@@ -117,6 +176,21 @@ export function DanceSongPage(props: DanceSongPageProps) {
     latest: AnyDanceReview | null;
   } | null>(null);
   const [recording, setRecording] = createSignal<DanceSourcePorts | null>(null);
+  const computer = () => !viewportAllowsPosting();
+  const [details, setDetails] = createSignal<DanceDetails | null>(null);
+  createEffect(
+    () => (computer() ? selected() : null),
+    (target) => {
+      setDetails(null);
+      if (!target || !props.details) return;
+      const request = new AbortController();
+      void props.details(target, request.signal).then(
+        (value) => { if (!request.signal.aborted) setDetails(value); },
+        () => {},
+      );
+      return () => request.abort();
+    },
+  );
   const [busy, setBusy] = createSignal(false),
     [message, setMessage] = createSignal("");
   let alive = true,
@@ -596,11 +670,16 @@ export function DanceSongPage(props: DanceSongPageProps) {
               <Show when={selected()} keyed>
                 {(target) => (
                   <section
-                    class="fixed inset-0 z-30 flex flex-col overflow-y-auto bg-black text-white"
+                    class="fixed inset-0 z-30 flex flex-col overflow-y-auto bg-black text-white md:bg-background md:text-foreground"
                     aria-label="Selected dance"
+                    {...liveStatusLocaleAttrs(liveStatusLocale())}
                     data-dance-selection={busy() ? "loading" : detail() ? "ready" : "error"}
                   >
-                    <div class="absolute inset-0">
+                    <div class="contents md:mx-auto md:grid md:w-full md:max-w-[800px] md:grid-cols-[270px_minmax(0,1fr)] md:gap-x-8 md:gap-y-9 md:px-5 md:py-9">
+                    <Show when={computer()}>
+                      <Type as="h1" variant="h1" class="col-span-2">{danceWatchText("title")}</Type>
+                    </Show>
+                    <div class="absolute inset-0 md:relative md:inset-auto md:aspect-[9/16] md:w-full md:self-start md:overflow-hidden md:rounded-2xl md:border md:border-border-soft">
                       <VideoPlayer
                         postId={target.reference?.id ?? target.songKey}
                         state={{
@@ -619,23 +698,28 @@ export function DanceSongPage(props: DanceSongPageProps) {
                         }}
                       />
                     </div>
-                    <div class="pointer-events-none relative z-10 flex min-h-dvh flex-col justify-between px-4 pb-4 pt-2">
+                    <div class="pointer-events-none relative z-10 flex min-h-dvh flex-col justify-between px-4 pb-4 pt-2 md:min-h-0 md:justify-start md:p-0">
+                      <Show when={!computer()}>
                       <header class="flex h-14 items-center">
                       <IconButton
                         class="pointer-events-auto size-11 bg-transparent"
-                        aria-label="Back to dances"
+                        aria-label={danceWatchText("backToDances")}
                         variant="secondary"
                         onClick={back}
                       >
-                        <IconArrowLeft class="size-[22px]" />
+                        <IconArrowLeft class="size-[22px] rtl:rotate-180" />
                       </IconButton>
                       </header>
-                      <div class="pointer-events-auto mx-auto flex w-full max-w-md flex-col gap-3">
-                        <Type as="h2" variant="h3" class="sr-only">
-                          Dance
-                        </Type>
+                      </Show>
+                      <div class="pointer-events-auto mx-auto flex w-full max-w-md flex-col gap-3 md:mx-0 md:max-w-none md:gap-7">
+                        <Show
+                          when={computer()}
+                          fallback={<Type as="h2" variant="h3" class="sr-only">{danceWatchText("title")}</Type>}
+                        >
+                          <DanceFacts target={target} details={details()} />
+                        </Show>
                         <Show when={busy()}>
-                          <p aria-busy="true">Checking your recording…</p>
+                          <p aria-busy="true">{danceWatchText("checking")}</p>
                         </Show>
                         <Show when={detail()} keyed>
                           {(_entry) => (
@@ -657,7 +741,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
                                     }}
                                   >
                                     <span class="text-white/75">
-                                      Your video
+                                      {danceWatchText("yourVideo")}
                                     </span>
                                     <span class="inline-flex items-center gap-1 font-semibold">
                                       <span
@@ -667,7 +751,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
                                       </span>
                                       <IconCaretRight
                                         aria-hidden="true"
-                                        class="size-4 text-white/70"
+                                        class="size-4 text-white/70 rtl:rotate-180"
                                       />
                                     </span>
                                   </a>
@@ -684,7 +768,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
                                       }
                                     >
                                       <p>
-                                        Not available here.
+                                        {danceWatchText("unavailable")}
                                       </p>
                                     </Show>
                                     <Show
@@ -750,6 +834,19 @@ export function DanceSongPage(props: DanceSongPageProps) {
                           </Button>
                         </Show>
                       </div>
+                    </div>
+                    <Show when={computer()}>
+                      <footer class="col-span-2 flex justify-end border-t border-border-soft pt-5">
+                        <Button
+                          aria-label={danceWatchText("backToDances")}
+                          size="lg"
+                          variant="outline"
+                          onClick={back}
+                        >
+                          {danceWatchText("back")}
+                        </Button>
+                      </footer>
+                    </Show>
                     </div>
                   </section>
                 )}

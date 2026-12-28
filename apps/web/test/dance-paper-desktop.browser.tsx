@@ -17,6 +17,7 @@ export async function runDancePaperDesktopBrowserCase(host: HTMLElement, options
     account={{ current: () => scope, load: async () => scope, subscribe: () => () => {} }}
     catalogue={{ options: async () => ({ choices: [{ ...scope, title: "Fixture song", durationMs: f.c.durationSamples / 48, playback: "ready", recordingAllowed: true }], consent, owner: false, cursor: null }), latest: async () => null }}
     playback={f.ports.playback}
+    details={async () => ({ artist: "Fixture artist", dancer: "Fixture dancer" })}
     source={() => { reservations++; throw Error("Desktop must never construct a posting source"); }}
     onBack={() => {}} onSignIn={() => {}}
   />, host);
@@ -34,6 +35,15 @@ export async function runDancePaperDesktopBrowserCase(host: HTMLElement, options
     const forbidden = ["Do this dance", "Accept and continue", "Record", "Submit for review"];
     if ([...host.querySelectorAll("button")].some(b => forbidden.includes(b.textContent?.trim() ?? ""))) throw Error("Desktop exposed new posting");
     await settle(() => !!host.querySelector('[data-dance-selection="ready"] [data-dance-phone-handoff] img'));
+    const page = host.querySelector<HTMLElement>('[data-dance-selection="ready"]')!;
+    if (view.matchMedia("(min-width: 768px)").matches) {
+      await settle(() => !!page.textContent?.includes("Fixture dancer"));
+      for (const words of ["Song", "Fixture song", "Fixture artist", "Dance by", "Do this dance", "Scan with your phone", "Back"])
+        if (!page.textContent?.includes(words)) throw Error("A computer must show beside the video: " + words);
+      if (page.textContent?.includes("You get")) throw Error("A dance without an offer promises nothing");
+      const video = page.querySelector("video")!.getBoundingClientRect(), code = page.querySelector("[data-dance-phone-handoff]")!.getBoundingClientRect();
+      if (code.left < video.right) throw Error("The code must stand beside the video, not on it");
+    }
     if (host.querySelector('video[aria-label="Camera preview"]') || reservations !== 0) throw Error("Desktop initialized capture authority");
     (host.querySelector('button[aria-label="Back to dances"]') as HTMLButtonElement).click();
     await settle(() => !host.querySelector('[aria-label="Selected dance"]'));
