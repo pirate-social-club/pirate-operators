@@ -47,14 +47,18 @@ const changed = "launch_snapshot_unavailable";
 
 type Bound = Pick<LaunchEntry, "accountId" | "bindingId" | "learner">;
 
+// Every binding has the same namespace and network. The plus keeps SQLite from
+// choosing the index on those two, which reads all bindings once per member.
+const mossBinding = "+b.namespace='moss' AND +b.network=6343";
+
 /** Whether each account is blocked. Refuses unless every one has exactly this binding. */
 async function blocks(db: D1Database, members: readonly Bound[]) {
   const accounts = [...new Set(members.map(member => member.accountId))];
   const rows = await db.prepare(
     `SELECT b.account_id,b.binding_id,b.subject,${isBlocked("b.account_id")} AS blocked
-     FROM json_each(?) e JOIN credential_bindings b ON b.account_id=e.value
+     FROM json_each(?) e CROSS JOIN credential_bindings b ON b.account_id=e.value
      JOIN community_accounts a ON a.account_id=b.account_id
-     WHERE b.namespace='moss' AND b.network=6343`,
+     WHERE ${mossBinding}`,
   ).bind(JSON.stringify(accounts)).all<{ account_id: string; binding_id: string; subject: string; blocked: number }>();
   const found = new Map(rows.results.map(row => [row.account_id, row]));
   insist(rows.success && rows.results.length === accounts.length && found.size === accounts.length &&
@@ -184,7 +188,7 @@ async function stillReadable(
        AND NOT EXISTS (
          SELECT 1 FROM json_each(?) e WHERE NOT EXISTS (
            SELECT 1 FROM credential_bindings b JOIN community_accounts a ON a.account_id=b.account_id
-           WHERE b.account_id=json_extract(e.value,'$.accountId') AND b.namespace='moss' AND b.network=6343
+           WHERE b.account_id=json_extract(e.value,'$.accountId') AND ${mossBinding}
            GROUP BY b.account_id HAVING count(*)=1 AND b.binding_id=json_extract(e.value,'$.bindingId')
              AND b.subject=json_extract(e.value,'$.learner')
              AND ${isBlocked("b.account_id")}=json_extract(e.value,'$.blocked')
