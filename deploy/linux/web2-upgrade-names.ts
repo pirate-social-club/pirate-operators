@@ -2,7 +2,7 @@
 import { lstat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { savedEnsMirror } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
+import { savedEnsMirror, settledEnsPage } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
 import { MAX_MIRRORS, mergePreservedMirrors, receiptMember } from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
 import { CommunityError, exact, insist, object } from "../../packages/community/common.ts";
 import { privateDirectory } from "./backend-state.ts";
@@ -144,8 +144,7 @@ async function publishedPage(input: InstalledPage, allowWaiting: boolean) {
   const { prior, trust, wizardDirectory, admissionFile } = input;
   const { installationId, origin, publisherCustody, ensMirrorAdmissionSha256 } = prior;
   const state = await readEnsState(wizardDirectory);
-  insist(state?.published && state.publicationPin && !state.targetConflict && !state.transition?.pending &&
-    (!state.pendingWrite || state.pendingWrite.refreshed) && publisherCustody, changed, 409);
+  insist(settledEnsPage(state) && publisherCustody, changed, 409);
   const { published, publicationPin } = state;
   const { ipns } = published;
   const { admission, page } = await readPage(input, admissionFile, ensMirrorAdmissionSha256);

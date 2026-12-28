@@ -321,7 +321,7 @@ test("a name that would be missing, or needs a new record, is said before anybod
 // The older two-name case has no installed policy. A real first Publish pins
 // the creation admission. Return must prove its one change, never mint a new
 // approval from a matching root, a different publisher or an unsettled write.
-const returns = ["created", "explicit", "custody", "archive", "pending", "rpc", "missing key", "second return",
+const returns = ["created", "explicit", "custody", "archive", "pending", "refreshed", "rpc", "missing key", "second return",
   "old digest", "new digest", "old signature", "conflict", "label", "new archive", "published receipt"] as const;
 
 async function returnPublished(t: TestContext, change: typeof returns[number]) {
@@ -381,10 +381,11 @@ async function returnPublished(t: TestContext, change: typeof returns[number]) {
   const first = await open(old, page.admissionFile, "first");
   assert.equal((await first.publish()).state, "published");
   assert.equal(calls.filter(call => call === "key/gen").length, explicit ? 0 : 1);
-  if (change === "pending") {
+  if (change === "pending" || change === "refreshed") {
     dropReply();
     assert.equal((await first.publish()).state, "unavailable");
   }
+  if (change === "refreshed") assert.equal((await first.publish()).state, "published");
   await first.close();
   const journal = () => readFile(at("state/wizard/ens-mirror/web2-ens-mirror-original.json"), "utf8");
   await mkdir(at("state/data/db"), { recursive: true, mode: 0o700 });
@@ -408,7 +409,7 @@ async function returnPublished(t: TestContext, change: typeof returns[number]) {
     const before = await journal(), saved = JSON.parse(before);
     assert(saved.publicationPin);
     if (!explicit) assert.equal(saved.createdIpns, providerKey);
-    if (change === "pending") assert(saved.pendingWrite);
+    if (change === "pending" || change === "refreshed") assert.equal(saved.pendingWrite.refreshed, change === "refreshed" || undefined);
     calls.length = 0;
     if (change === "old digest") {
       // Valid signature and identical body, but these bytes never pinned the publication.
@@ -475,7 +476,7 @@ async function returnPublished(t: TestContext, change: typeof returns[number]) {
       assert.deepEqual(calls, ["key/list", "key/list"]);
       return;
     }
-    if (change !== "created" && change !== "second return" && !explicit) {
+    if (change !== "created" && change !== "refreshed" && change !== "second return" && !explicit) {
       assert.equal(await journal(), before);
       assert.deepEqual(calls, []);
       if (change === "conflict") {

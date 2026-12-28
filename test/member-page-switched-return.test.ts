@@ -2,7 +2,9 @@
 // the proof of the old one. Without that proof nobody can publish, and the old page expires.
 // Ways to fail: an earlier switch that is long finished; an upgrade before the owner's Publish;
 // a page approved in an upgrade and not published when the server is lost; or, the other way
-// round, a switch that nobody confirmed passes for a finished one.
+// round, a switch that nobody confirmed passes for a finished one. The answer to Publish can be
+// lost, or the name can show the old page once more: then no press works and the page expires, or
+// the old page is written over the new one.
 // The registrar, the name lookup, Filebase and the packer are stand-ins. An upgrade is what it signs.
 import assert from "node:assert/strict";
 import { cp, lstat, mkdir, readFile, rm } from "node:fs/promises";
@@ -106,8 +108,9 @@ async function phoneSites(t: TestContext) {
       durableScope: policy.graph.durableScope, hostFingerprint: policy.hostFingerprint, copySha256 }));
     return { shown, site: await installed({ ...site, ...next, root, policy }) };
   }
-  /** The proof as the running site asks for it. */
-  const prove = (site: Site) => returnedEnsSource(join(site.root, "state"), trust, site.policy, site.admissionFile);
+  /** The proof as the running site asks for it, or as setup does. */
+  const prove = (site: Site, setup = false) => returnedEnsSource(join(site.root, "state"), trust, site.policy, site.admissionFile,
+    setup ? site.release : undefined);
   async function running<T>(site: Site, act: (setup: NonNullable<Awaited<ReturnType<typeof openInstalledCommunityEnsMirror>>>["setup"]) => Promise<T>) {
     const phase = "mirror-" + ++count, control = join(base, phase);
     await directory(control);
@@ -132,17 +135,36 @@ async function phoneSites(t: TestContext) {
     assert.equal(done.state, "published");
     assert.equal(provider.target(), "/ipfs/" + site.rootCid);
   }
-  /** Days later the old page is renewed by itself, and stays the one that the name shows. */
-  async function renews(site: Site, rootCid: string) {
+  /** Days later. What the renewal did, and what it wrote. */
+  async function renewal(site: Site) {
     now += 3 * 86_400;
-    assert.equal((await running(site, setup => setup.renewIfDue())).outcome, "renewed");
+    const before = provider.writes.length, { outcome } = await running(site, setup => setup.renewIfDue());
+    return [outcome, ...provider.writes.slice(before)];
+  }
+  /** The page is renewed by itself, and stays the one that the name shows. */
+  async function renews(site: Site, rootCid: string) {
+    assert.deepEqual(await renewal(site), ["renewed", "/ipfs/" + rootCid]);
     assert.equal(provider.target(), "/ipfs/" + rootCid);
   }
+  const saved = async (site: Site) => JSON.parse(await readFile(join(site.root, journal), "utf8"));
+  /** Something else wrote the name, or a late write arrived. */
+  const show = (rootCid: string) => { provider.importPage(rootCid); provider.restore(); };
+  async function refused(site: Site, reason = /write_unconfirmed/) {
+    const target = provider.target(), before = provider.writes.length;
+    await assert.rejects(publish(site), reason);
+    assert.deepEqual([provider.target(), provider.writes.length], [target, before]);
+  }
+  /** The owner publishes, and Filebase's answer never arrives. */
+  async function publishUnanswered(site: Site, live: boolean) {
+    provider.dropReply(live);
+    await assert.rejects(publish(site), /write_unconfirmed/);
+  }
   await publish(first);
-  return { f, first, upgrade, comeBack, prove, publish, renews, now: () => now };
+  return { f, first, provider, upgrade, comeBack, prove, publish, publishUnanswered, refused, renewal, renews, running, saved, show,
+    now: () => now };
 }
 
-test("a page that the owner published after a return is proven after the next loss, and only while its switch is settled", async t => {
+test("a page that the owner published after a return is proven after the next loss, and by setup only while its switch is settled", async t => {
   const s = await phoneSites(t);
   const second = await s.comeBack(s.first, "192.0.2.11");
   assert.equal(second.shown, s.first.rootCid);
@@ -153,17 +175,21 @@ test("a page that the owner published after a return is proven after the next lo
 
   const file = join(third.site.root, journal), kept = JSON.parse(await readFile(file, "utf8")), { transition, ...single } = kept;
   assert.deepEqual([transition.to, transition.pending], [second.site.rootCid, false]);
-  const write = { rootCid: transition.to, startedAt: s.now() };
-  for (const unclear of [
-    { ...kept, transition: { ...transition, pending: true } },
-    { ...kept, transition: { ...transition, pending: true, observedOnly: true } },
-    { ...kept, transition: { ...transition, unresolved: { rootCid: transition.from, pin: transition.fromPin, startedAt: s.now() } } },
-    { ...kept, pendingWrite: { ...write, ipns } },
-    { ...single, targetConflict: true },
-  ]) {
-    savedEnsMirror(unclear); // A real journal, and not one that is refused for its form.
-    await s.f.put(file, unclear);
-    await assert.rejects(s.prove(third.site));
+  const write = { ipns, rootCid: transition.to, startedAt: s.now() };
+  const unresolved = { rootCid: transition.from, pin: transition.fromPin, startedAt: s.now() };
+  for (const [settled, row] of [
+    [false, { ...kept, transition: { ...transition, pending: true } }],
+    [false, { ...kept, transition: { ...transition, pending: true, observedOnly: true } }],
+    [false, { ...kept, pendingWrite: write }],
+    [false, { ...single, targetConflict: true }],
+    // One lost answer of an earlier renewal, which a later renewal made good, stays on record.
+    [true, { ...kept, transition: { ...transition, unresolved } }],
+    [true, { ...kept, pendingWrite: { ...write, refreshed: true } }],
+  ] as const) {
+    savedEnsMirror(row); // A real journal, and not one that is refused for its form.
+    await s.f.put(file, row);
+    if (settled) assert.equal((await s.prove(third.site, true)).rootCid, second.site.rootCid);
+    else await assert.rejects(s.prove(third.site, true));
   }
   await s.f.put(file, kept);
   await s.publish(third.site);
@@ -203,3 +229,143 @@ for (const switched of [false, true]) {
     await s.publish(second.site);
   });
 }
+
+// A returned site has two pages of its own: the proven old one and the installed new one. If the name
+// shows either, "Publish update" may put the new one there. A renewal never changes which page the
+// name shows, and never prolongs the old one once the new one was confirmed. Setup trusts none of these.
+for (const upgraded of [false, true]) {
+  const also = upgraded ? ", after an ordinary upgrade" : "";
+  async function returned(t: TestContext) {
+    const s = await phoneSites(t), { site } = await s.comeBack(s.first, "192.0.2.11");
+    const other = (await s.comeBack(s.first, "192.0.2.12")).site.rootCid;
+    const next = () => upgraded ? s.upgrade(site, "c", false) : Promise.resolve(site);
+    return { s, site, next, old: s.first.rootCid, other };
+  }
+  const setupRefuses = async (s: Awaited<ReturnType<typeof returned>>["s"], site: Awaited<ReturnType<typeof returned>>["site"]) =>
+    assert.equal((await s.comeBack(site, "192.0.2.13")).shown, undefined);
+
+  for (const live of [true, false]) test("the answer to Publish is lost and the name shows the " + (live ? "new" : "old") + " page" + also, async t => {
+    const { s, site: before, next, old, other } = await returned(t);
+    await s.publishUnanswered(before, live);
+    const site = await next(), shown = live ? site.rootCid : old;
+    const { transition, published } = await s.saved(site);
+    assert.deepEqual([transition.pending, transition.to, published.rootCid, s.provider.target()], [true, site.rootCid, old, "/ipfs/" + shown]);
+    await setupRefuses(s, site);
+    s.show(other);
+    assert.deepEqual(await s.renewal(site), ["skipped"]);
+    await s.refused(site);
+    s.show(shown);
+    await s.renews(site, shown);
+    await s.renews(site, shown);
+    // The owner has ordered the new page, so its renewal settles the order. Otherwise it still waits.
+    const after = await s.saved(site);
+    assert.deepEqual([after.transition.pending, after.published.rootCid], [!live, shown]);
+    await s.publish(site);
+    assert.equal((await s.comeBack(site, "192.0.2.13")).shown, site.rootCid);
+  });
+
+  test("the owner repeats a Publish at once, whatever became of the first" + also, async t => {
+    const { s, site: before, next } = await returned(t);
+    await s.publishUnanswered(before, false);
+    const site = await next();
+    await s.publishUnanswered(site, true);
+    await s.publish(site);
+    assert.equal((await s.saved(site)).transition.pending, false);
+  });
+
+  test("after the new page was published the name shows the old one once" + also, async t => {
+    const { s, site: before, next, old, other } = await returned(t);
+    await s.publish(before);
+    const site = await next();
+    s.show(old);
+    assert.deepEqual(await s.renewal(site), ["skipped"], "the old page is not prolonged");
+    const { transition, published } = await s.saved(site);
+    assert.deepEqual([transition.pending, transition.observedOnly, published.rootCid], [true, true, site.rootCid]);
+    await setupRefuses(s, site);
+    await s.publish(site);
+    // The same, but the name shows the new page again by itself.
+    s.show(old);
+    assert.deepEqual(await s.renewal(site), ["skipped"]);
+    s.show(other);
+    assert.deepEqual(await s.renewal(site), ["skipped"]);
+    await s.refused(site);
+    s.show(site.rootCid);
+    await s.renews(site, site.rootCid);
+    assert.equal((await s.saved(site)).transition.observedOnly, true, "the owner still has to look");
+    await s.publish(site);
+    assert.equal((await s.comeBack(site, "192.0.2.13")).shown, site.rootCid);
+  });
+
+  test("one lost answer after the new page was published stops neither renewal nor Publish" + also, async t => {
+    const { s, site: before, next } = await returned(t);
+    await s.publish(before);
+    const site = await next();
+    await s.publishUnanswered(site, true);
+    await setupRefuses(s, site);
+    await s.renews(site, site.rootCid);
+    assert.equal((await s.saved(site)).transition.pending, false);
+    for (const cure of [() => s.renews(site, site.rootCid), () => s.publish(site)]) {
+      s.provider.dropReply(true);
+      assert.equal((await s.renewal(site))[0], "failed");
+      await cure();
+    }
+    assert.equal((await s.comeBack(site, "192.0.2.13")).shown, site.rootCid);
+  });
+
+  test("before the owner publishes, another page or a lost answer of a renewal is over once the old page shows" + also, async t => {
+    const { s, site: before, next, old, other } = await returned(t), site = await next();
+    s.provider.dropReply(true);
+    assert.equal((await s.renewal(site))[0], "failed");
+    await s.refused(site); // This write of the old page could still arrive.
+    await s.renews(site, old);
+    s.show(other);
+    await assert.rejects(s.publish(site)); // The first press only finds it and keeps it on record.
+    assert.deepEqual([(await s.saved(site)).targetConflict, s.provider.target()], [true, "/ipfs/" + other]);
+    assert.deepEqual(await s.renewal(site), ["skipped"]);
+    await s.refused(site);
+    s.show(old);
+    await setupRefuses(s, site);
+    await s.renews(site, old);
+    await s.publish(site);
+    const { transition, targetConflict } = await s.saved(site);
+    assert.deepEqual([transition.pending, targetConflict], [false, undefined]);
+    assert.equal(before.rootCid, site.rootCid);
+  });
+}
+
+test("a second return with an older switch on record: another page is over once the old page shows", async t => {
+  const s = await phoneSites(t), { site: second } = await s.comeBack(s.first, "192.0.2.11");
+  await s.publish(second);
+  const { site } = await s.comeBack(second, "192.0.2.12");
+  s.show(s.first.rootCid); // Published before the last page, so not one of the two.
+  assert.deepEqual(await s.renewal(site), ["skipped"]);
+  assert.equal((await s.saved(site)).transition.observedOnly, true);
+  await s.refused(site);
+  s.show(second.rootCid);
+  await s.renews(site, second.rootCid);
+  await s.publish(site);
+  const { transition, published } = await s.saved(site);
+  assert.deepEqual([transition.from, transition.pending, published.rootCid], [second.rootCid, false, site.rootCid]);
+});
+
+test("a renewal does not follow an unanswered Publish at once, and both pages must carry their signed pins", async t => {
+  const s = await phoneSites(t), { site } = await s.comeBack(s.first, "192.0.2.11");
+  await s.renews(site, s.first.rootCid);
+  assert.deepEqual(await s.renewal(site), ["renewed", "/ipfs/" + s.first.rootCid]);
+  await s.publishUnanswered(site, false);
+  // Even with the old page long due: the new page can still arrive, and must not be written over.
+  const file = join(site.root, journal), kept = await s.saved(site), { transition, published } = kept;
+  await s.f.put(file, { ...kept, published: { ...published, publishedAt: s.now() - 5 * 86_400 } });
+  const before = s.provider.writes.length;
+  assert.equal((await s.running(site, setup => setup.renewIfDue())).outcome, "not_due");
+  assert.equal(s.provider.writes.length, before);
+  for (const change of [{ toPin: "7".repeat(64) }, { fromPin: "7".repeat(64) }]) {
+    const row = { ...kept, transition: { ...transition, ...change }, ...("fromPin" in change && { publicationPin: change.fromPin }) };
+    savedEnsMirror(row);
+    await s.f.put(file, row);
+    assert.deepEqual(await s.renewal(site), ["skipped"]);
+    await s.refused(site, /ens_mirror_/);
+  }
+  await s.f.put(file, kept);
+  await s.publish(site);
+});
