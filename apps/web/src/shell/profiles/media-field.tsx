@@ -1,5 +1,6 @@
 import { createMemberPicture } from "../../live/member-picture.ts";
-import { Show, type JSX } from "solid-js";
+import { Show } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import { liveStatusLocale, liveStatusLocaleAttrs } from "../../live-status-locale.ts";
 import {
   DropdownMenu,
@@ -28,7 +29,11 @@ function PictureMenu(props: {
 }) {
   let trigger: HTMLButtonElement | undefined;
   return (
-    <DropdownMenu modal={false} placement="bottom-start">
+    <DropdownMenu
+      modal={false}
+      // Sides here do not turn with the direction of the words.
+      placement={liveStatusLocale() === "ar" ? "bottom-end" : "bottom-start"}
+    >
       <DropdownMenuTrigger
         ref={(button: HTMLButtonElement) => { trigger = button; }}
         aria-label={props.label}

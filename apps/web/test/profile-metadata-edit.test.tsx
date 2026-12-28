@@ -265,10 +265,12 @@ const pictureActions = () => [...document.querySelectorAll<HTMLElement>('[role="
 /** Opens the menu of a picture and gives the words it offers. */
 async function openPictureMenu(editor: HTMLElement, label: string) {
   await vi.waitFor(() => expect(pictureActions()).toHaveLength(0));
+  // The page takes the focus to its heading when it opens, which closes a menu.
+  await vi.waitFor(() => expect(document.activeElement).not.toBe(document.body));
   const button = await within(editor).findByRole("button", { name: label });
   button.focus();
   pressKey(button, "ArrowDown");
-  await vi.waitFor(() => expect(pictureActions().length).toBeGreaterThan(0));
+  await vi.waitFor(() => expect(pictureActions().length, `menu of "${label}"`).toBeGreaterThan(0));
   // The menu takes the focus after its next paint.
   await new Promise((settled) => setTimeout(settled, 100));
   return pictureActions().map((item) => item.textContent?.trim());

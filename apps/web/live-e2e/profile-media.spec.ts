@@ -263,9 +263,11 @@ test("bad files stay local and a rejected upload keeps the saved profile", async
   await input.setInputFiles({ ...file, buffer: file.buffer.subarray(0, 16) });
   await expect(page.getByText(/That image didn’t work/)).toBeVisible();
   expect(writes).toHaveLength(0);
-  await button(page, "Change avatar").click();
+  // The same menu from the keyboard.
+  await button(page, "Change avatar").press("Enter");
+  await expect(page.getByRole("menuitem", { name: "New picture", exact: true })).toBeFocused();
   const chooser = page.waitForEvent("filechooser");
-  await page.getByRole("menuitem", { name: "New picture", exact: true }).click();
+  await page.keyboard.press("Enter");
   await (await chooser).setFiles(file);
   await expect(page.getByText(/That image didn’t work/)).toHaveCount(0);
   await save.click();
