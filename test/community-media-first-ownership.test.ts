@@ -195,37 +195,218 @@ test("a refused source cleanup after identity loss blocks a second PUT until rec
   assert.equal((await other.upload(id, actor, f.source)).state, "queued");
 });
 
+/** The bucket with some calls replaced. */
+const changed = (bucket: R2Bucket, change: Partial<R2Bucket>) =>
+  new Proxy(bucket, {
+    get(target, prop) {
+      const value = Reflect.get(change, prop) ?? Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+const refused = async () => { throw Error("storage is away"); };
+
 for (const kind of ["source", "conversion"])
-  test(`an unanswered first ${kind} survives expiry until the exact key arrives`, async (t) => {
+  for (const arrival of ["before", "after"])
+    test(`an unanswered first ${kind} stays charged until storage answers, and its PUT arrives ${arrival} the sweep`, async (t) => {
+      const f = await fixture(t);
+      const { id } = await f.reserve();
+      const source = kind === "source";
+      if (!source) await f.service.upload(id, actor, f.source);
+      const sent: Parameters<R2Bucket["put"]>[] = [];
+      f.ports.bucket = changed(f.media, {
+        put: async (...args: Parameters<R2Bucket["put"]>) => {
+          sent.push(args);
+          throw Error("reply lost");
+        },
+      });
+      if (source) await assert.rejects(f.service.upload(id, actor, f.source), /reply lost/);
+      else await f.service.process(id);
+      assert.equal(sent.length, 1);
+      const late = sent[0]!, key = late[0];
+      const pending = await f.repository.get(id);
+      assert.ok(pending.claim && pending.leaseUntil);
+      f.setNow(pending.leaseUntil);
+      const next = reopen(f);
+      for (const fault of [{ get: refused }, { put: refused }]) {
+        next.ports.bucket = changed(f.media, fault);
+        await next.recover();
+        assert.equal((await f.repository.get(id)).claim, pending.claim);
+        await fixed(f, (source ? 1 : 2) * f.source.length);
+      }
+      next.ports.bucket = f.media;
+      if (arrival === "before") assert.ok(await f.media.put(...late));
+      await next.recover();
+      if (arrival === "after") {
+        assert.equal(await f.media.put(...late), null);
+        assert.equal((await f.media.head(key))?.size, 0);
+      } else assert.equal(await f.media.head(key), null);
+      const settled = await f.repository.get(id);
+      assert.equal(settled.state, source ? "uploading" : "queued");
+      assert.equal(settled.claim, undefined);
+      await fixed(f, source ? 0 : f.source.length);
+    });
+
+// Ways an upload that stops between its place and its file can go wrong:
+// 1. No file ever comes, and the place and the bytes are held for good.
+// 2. The PUT arrives after the sweep gave up on it, and leaves bytes nobody counts.
+// 3. The refused PUT is taken for a stored one, and the empty fence is sealed.
+// 4. Storage does not answer, and the place is given back too early.
+// 5. A slow upload that is still running here loses its key to the sweep.
+
+/** The place is taken and saved, and then the process stops before the PUT. */
+async function stopBeforePut(f: Fixture, id: string) {
+  const service = reopen(f), { repository } = service.ports;
+  const takePlace = repository.takePlace.bind(repository);
+  repository.takePlace = async (...args) => {
+    await takePlace(...args);
+    throw Error("process stopped");
+  };
+  await assert.rejects(service.upload(id, actor, f.source), /process stopped/);
+  const row = await f.repository.get(id);
+  assert.equal(row.state, "receiving");
+  assert.ok(row.claim && row.leaseUntil);
+  return { ...row, leaseUntil: row.leaseUntil, key: `${f.service.prefix(id)}source/${row.claim}` };
+}
+
+for (const end of ["lease", "upload hour"])
+  test(`five uploads that stopped before their PUT give back every place after the ${end}`, async (t) => {
+    const f = await fixture(t);
+    f.allowPublic();
+    const reserve = (requestId: string) =>
+      f.reserve({ requestId, purpose: "public-feed", publicConsent: true });
+    const rows: Awaited<ReturnType<typeof stopBeforePut>>[] = [];
+    for (let n = 0; n < 5; n++)
+      rows.push(await stopBeforePut(f, (await reserve(`stopped_upload_${n}`)).id));
+    const { leaseUntil, uploadExpiresAt } = rows[0]!;
+    f.setNow(leaseUntil - 1);
+    await reopen(f).recover();
+    for (const { id, claim, key } of rows) {
+      assert.equal((await f.repository.get(id)).claim, claim);
+      assert.equal(await f.media.head(key), null);
+    }
+    await fixed(f, 5 * f.source.length);
+    await assert.rejects(reserve("sixth_upload"), /media_capacity_full_unfinished/);
+
+    const expired = end === "upload hour";
+    f.setNow(expired ? uploadExpiresAt : leaseUntil);
+    await Promise.all([reopen(f).recover(), reopen(f).recover()]);
+    await fixed(f, 0);
+    for (const { id, key } of rows) {
+      const row = await f.repository.get(id);
+      assert.equal(row.state, expired ? "expired" : "uploading");
+      assert.equal(row.claim, undefined);
+      assert.ok(!row.erasePending);
+      assert.equal((await f.media.head(key))?.size, 0);
+      if (expired) continue;
+      assert.equal((await reopen(f).upload(id, actor, f.source)).state, "queued");
+      await reopen(f).process(id);
+      assert.equal((await f.repository.get(id)).state, "ready");
+    }
+    assert.equal((await reserve("sixth_upload")).state, "uploading");
+  });
+
+for (const sweep of ["stopped before saving", "finished", "finished a withdrawal"])
+  test(`a source PUT refused by the fence is never sealed, sweep ${sweep}`, async (t) => {
     const f = await fixture(t);
     const { id } = await f.reserve();
-    const source = kind === "source";
-    if (!source) await f.service.upload(id, actor, f.source);
+    const service = reopen(f), { repository } = service.ports;
+    const takePlace = repository.takePlace.bind(repository);
+    const withdrawn = sweep === "finished a withdrawal";
     let key = "";
-    f.ports.bucket = new Proxy(f.media, {
-      get(target, prop) {
-        if (prop === "put") return async (name: string) => {
-          key = name;
-          throw Error("reply lost");
-        };
-        const value = Reflect.get(target, prop);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-    if (source) await assert.rejects(f.service.upload(id, actor, f.source), /reply lost/);
-    else await f.service.process(id);
+    repository.takePlace = async (...args) => {
+      const row = await takePlace(...args);
+      key = `${f.service.prefix(id)}source/${row.claim}`;
+      // The reply is slow. A sweep comes first, once the lease is over.
+      if (withdrawn) await reopen(f).withdraw(id, actor);
+      f.setNow(row.leaseUntil!);
+      const sweeper = reopen(f);
+      if (sweep === "stopped before saving") {
+        sweeper.ports.repository.save = async () => { throw Error("sweep stopped"); };
+        await assert.rejects(sweeper.recover(), /sweep stopped/);
+        assert.deepEqual(await f.repository.get(id), row);
+      } else await sweeper.recover();
+      assert.equal((await f.media.head(key))?.size, 0);
+      return row;
+    };
+    await assert.rejects(service.upload(id, actor, f.source), /media_service_unavailable/);
+    const row = await f.repository.get(id);
+    assert.equal(row.state, withdrawn ? "withdrawn" : "uploading");
+    assert.equal(row.sourceKey, undefined);
+    assert.equal(row.claim, undefined);
+    await fixed(f, 0);
+    if (!withdrawn) {
+      assert.equal((await reopen(f).upload(id, actor, f.source)).state, "queued");
+      await reopen(f).process(id);
+      const ready = await f.repository.get(id);
+      assert.equal(ready.state, "ready");
+      assert.notEqual(ready.sourceKey, key);
+      await reopen(f).withdraw(id, actor);
+    }
+    // Removal takes the recording but keeps the fence, also in later sweeps.
+    await reopen(f).recover();
+    const { objects } = await f.media.list({ prefix: f.service.prefix(id) });
+    assert.deepEqual(objects.map((o) => [o.key, o.size]), [[key, 0]]);
+    await fixed(f, 0);
+  });
+
+test("a withdrawn upload without a file is charged until its fence is confirmed", async (t) => {
+  const f = await fixture(t);
+  f.ports.quota.perAccount = 1;
+  const { id } = await f.reserve();
+  const { claim, key, leaseUntil } = await stopBeforePut(f, id);
+  await reopen(f).withdraw(id, actor);
+  assert.equal(await f.media.head(key), null);
+  f.setNow(leaseUntil);
+  const next = reopen(f);
+  const lost = async (...args: Parameters<R2Bucket["put"]>) => {
+    await f.media.put(...args);
+    throw Error("fence reply lost");
+  };
+  for (const fault of [{ get: refused }, { put: refused }, { put: lost }]) {
+    next.ports.bucket = changed(f.media, fault);
+    await next.recover();
+    const held = await f.repository.get(id);
+    assert.equal(held.erasePending, true);
+    assert.equal(held.claim, claim);
+    await fixed(f, f.source.length);
+    await assert.rejects(f.reserve({ requestId: "after_withdrawal" }), /media_capacity_full_unfinished/);
+  }
+  next.ports.bucket = f.media;
+  await next.recover();
+  const erased = await f.repository.get(id);
+  assert.equal(erased.erasePending, false);
+  assert.equal(erased.claim, undefined);
+  assert.equal((await f.media.head(key))?.size, 0);
+  await fixed(f, 0);
+  assert.equal((await f.reserve({ requestId: "after_withdrawal" })).state, "uploading");
+});
+
+test("a source PUT that is still running here after its lease is sealed", async (t) => {
+  const f = await fixture(t);
+  const { id } = await f.reserve();
+  const started = Promise.withResolvers<string>(), resume = Promise.withResolvers<void>();
+  f.ports.bucket = changed(f.media, {
+    put: async (...args: Parameters<R2Bucket["put"]>) => {
+      started.resolve(args[0]);
+      await resume.promise;
+      return f.media.put(...args);
+    },
+  });
+  const upload = f.service.upload(id, actor, f.source);
+  try {
+    const key = await Promise.race([started.promise, upload.then(() => "")]);
     assert.ok(key);
-    const pending = await f.repository.get(id);
-    assert.ok(pending.claim && pending.leaseUntil);
-    f.setNow(pending.leaseUntil);
+    f.setNow((await f.repository.get(id)).leaseUntil!);
     const next = reopen(f);
     next.ports.bucket = f.media;
     await next.recover();
-    assert.equal((await f.repository.get(id)).claim, pending.claim);
-    await fixed(f, (source ? 1 : 2) * f.source.length);
-    await f.media.put(key, f.source);
-    await next.recover();
     assert.equal(await f.media.head(key), null);
-    assert.equal((await f.repository.get(id)).state, source ? "uploading" : "queued");
-    await fixed(f, source ? 0 : f.source.length);
-  });
+    resume.resolve();
+    assert.equal((await upload).state, "queued");
+    assert.equal((await f.repository.get(id)).sourceKey, key);
+    assert.equal((await f.media.head(key))?.size, f.source.length);
+  } finally {
+    resume.resolve();
+    await upload.catch(() => {});
+  }
+});

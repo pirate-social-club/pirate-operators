@@ -18,15 +18,75 @@ export function pendingSourceKey(service: CommunityMedia, record: MediaRecord) {
     return `${service.prefix(record.id)}source/${claim}`;
 }
 
-export async function confirmedSourceKey(service: CommunityMedia, record: MediaRecord) {
-  const key = pendingSourceKey(service, record);
-  if (!key || record.interruptedClaim) return key;
+export const SOURCE_FENCE_METADATA_KEY = "sourceFence";
+export function isSourceFenceObject(
+  object: Pick<R2Object, "size" | "customMetadata"> | null,
+  claim?: string,
+) {
+  const fenced = object?.size === 0 ? object.customMetadata?.[SOURCE_FENCE_METADATA_KEY] : undefined;
+  return !!fenced && (claim === undefined || fenced === claim);
+}
+
+// A sweep in this process never fences a write that is still in flight here.
+const sending = new Set<string>();
+
+async function readSource(
+  service: CommunityMedia,
+  record: MediaRecord,
+  key: string,
+): Promise<"stored" | "fenced" | "absent" | undefined> {
+  const copy = await service.ports.bucket.get(key);
+  if (!copy) return "absent";
+  if (isSourceFenceObject(copy, record.claim)) return "fenced";
+  if (copy.size !== record.sourceBytes) return;
+  const bytes = new Uint8Array(await copy.arrayBuffer());
+  if (bytes.length === record.sourceBytes && await sha256(bytes) === record.recordingSha256)
+    return "stored";
+}
+
+/** The one PUT of this claim. A refused PUT returns null and does not throw. The
+ * object at the key is then a sweep's empty fence, which must never be sealed. */
+export async function putSource(
+  service: CommunityMedia,
+  record: MediaRecord,
+  key: string,
+  bytes: Uint8Array,
+) {
+  const claim = record.claim!;
+  sending.add(claim);
   try {
-    const copy = await service.ports.bucket.get(key);
-    if (copy?.size !== record.sourceBytes) return;
-    const bytes = new Uint8Array(await copy.arrayBuffer());
-    if (bytes.length === record.sourceBytes && await sha256(bytes) === record.recordingSha256)
-      return key;
+    const stored = await service.ports.bucket.put(key, bytes, {
+      sha256: record.recordingSha256,
+      onlyIf: { etagDoesNotMatch: "*" },
+    });
+    return !!stored || await readSource(service, record, key) === "stored";
+  } finally {
+    sending.delete(claim);
+  }
+}
+
+/** Finds out what became of the source PUT. Once its lease is over, an empty
+ * object takes an absent key, so that a late PUT cannot land. Nothing is
+ * returned while the PUT may still arrive or storage does not answer. */
+export async function settleSource(
+  service: CommunityMedia,
+  record: MediaRecord,
+): Promise<"stored" | "fenced" | undefined> {
+  const key = pendingSourceKey(service, record);
+  if (!key) return;
+  // Its PUT was confirmed before the deletion began.
+  if (record.interruptedClaim) return "stored";
+  const claim = record.claim!;
+  try {
+    let found = await readSource(service, record, key);
+    if (found === "absent" && !sending.has(claim) && (record.leaseUntil ?? 0) <= service.ports.now()) {
+      const fence = await service.ports.bucket.put(key, new Uint8Array(0), {
+        onlyIf: { etagDoesNotMatch: "*" },
+        customMetadata: { [SOURCE_FENCE_METADATA_KEY]: claim },
+      });
+      found = isSourceFenceObject(fence, claim) ? "fenced" : await readSource(service, record, key);
+    }
+    return found === "absent" ? undefined : found;
   } catch {
     // An unreadable write may still arrive. The claim stays reserved.
   }
@@ -36,8 +96,17 @@ export async function confirmedSourceKey(service: CommunityMedia, record: MediaR
 // a PUT that has not arrived yet. Neither phase allows a second upload.
 export async function discardReceiving(service: CommunityMedia, record: MediaRecord, error = record.error) {
   const { repository, bucket } = service.ports;
-  const key = await confirmedSourceKey(service, record);
-  if (!key) return record;
+  const key = pendingSourceKey(service, record);
+  const source = await settleSource(service, record);
+  if (!key || !source) return record;
+  // The fence stays at its key. A new upload has a new claim and key.
+  if (source === "fenced")
+    return repository.save(record, {
+      state: "uploading",
+      claim: undefined,
+      leaseUntil: undefined,
+      error,
+    });
   if (record.claim) {
     record = await repository.save(record, {
       interruptedClaim: record.claim,

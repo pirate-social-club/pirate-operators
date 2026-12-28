@@ -4,6 +4,7 @@ import { MediaRepository } from "../packages/community-media/repository.ts";
 import { POST_ROOM_LOW } from "../packages/community-media/room.ts";
 import { MAX_MEDIA_BYTES, PUBLIC_RETENTION_MS, sha256 } from "../packages/community-media/validation.ts";
 import { CommunityMedia } from "../services/community-media.ts";
+import { RENDITION_FENCE_METADATA_KEY } from "../services/community-media-jobs.ts";
 import { actor } from "./community-media-fixture.ts";
 import { damagedVideo, recoverInChild } from "./video-replacement-cleanup-fixture.ts";
 
@@ -44,6 +45,13 @@ for (const fault of [
     const started = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
     const repository = new MediaRepository(f.db, f.song.communityId);
     let replacement = "", rejected = false;
+    let absentPut:
+      | {
+          key: string;
+          data: Uint8Array<ArrayBuffer>;
+          options: R2PutOptions & { onlyIf: R2Conditional };
+        }
+      | undefined;
     const stop = () => {
       f.repository.get = async () => { throw Error("worker stopped"); };
       throw Error("worker stopped");
@@ -78,7 +86,14 @@ for (const fault of [
               started.resolve();
               await resume.promise;
             }
-            if (absent) throw Error("PUT unavailable");
+            if (absent) {
+              absentPut = {
+                key,
+                data: new Uint8Array(data),
+                options: options as R2PutOptions & { onlyIf: R2Conditional },
+              };
+              throw Error("PUT unavailable");
+            }
             const result = await target.put(key, data, options);
             if (lost) throw Error("PUT reply lost");
             return result;
@@ -148,11 +163,13 @@ for (const fault of [
     assert.equal(await repository.hasSpace(32, { bytesPerCommunity: 95 }), false);
     if (pause) {
       const worker = f.service.process(id);
+      let pausedClaim = "";
       try {
         await Promise.race([started.promise, worker]);
         assert.ok(replacement);
         const writing = await inventory("before visibility", false);
         assert.ok(writing.claim && writing.leaseUntil);
+        pausedClaim = writing.claim;
         f.setNow(writing.leaseUntil);
         if (withdrawn) {
           await checkHostRoom("processing", MAX_MEDIA_BYTES);
@@ -171,20 +188,55 @@ for (const fault of [
         await worker.catch(error => assert.match(error.message, /removal refused/));
       }
       if (absent) {
-        for (const time of [0, 86_400_000]) {
+        const failedStorage = (method: "get" | "put") =>
+          new CommunityMedia({
+            ...f.ports,
+            repository,
+            bucket: new Proxy(f.media, {
+              get(target, prop) {
+                if (prop === method) {
+                  return async () => {
+                    throw Error(`storage ${method} unavailable`);
+                  };
+                }
+                const value = Reflect.get(target, prop);
+                return typeof value === "function" ? value.bind(target) : value;
+              },
+            }),
+          });
+        // Storage read or fence-write errors keep the reservation, quota, and host room held.
+        for (const [time, method] of [[0, "get"], [86_400_000, "put"]] as const) {
           f.setNow(f.now() + time);
-          await reopen().recover();
+          await failedStorage(method).recover();
           await reopen().process(id);
-          const held = await inventory("still absent", false);
+          const held = await inventory(`storage ${method} error`, false);
           assert.equal(held.state, "processing");
+          assert.equal(held.claim, pausedClaim);
         }
+        await checkHostRoom("absent_storage_error", MAX_MEDIA_BYTES);
+        assert.equal(renders, 1);
+        assert.equal(writes, 1);
+
+        // Once storage accepts the conditional 0-byte fence tombstone, recovery
+        // unblocks the recording and atomically blocks the delayed worker PUT.
+        await reopen().recover();
+        assert.equal(writes, 2);
+        const tombstone = await f.media.head(replacement);
+        assert.ok(tombstone);
+        assert.equal(tombstone.size, 0);
+        assert.equal(tombstone.customMetadata?.[RENDITION_FENCE_METADATA_KEY], pausedClaim);
+        const delayedPut = absentPut;
+        if (!delayedPut) assert.fail("expected captured absent PUT");
+        assert.equal(
+          await f.media.put(delayedPut.key, delayedPut.data, delayedPut.options),
+          null,
+        );
+        assert.equal((await f.media.head(replacement))?.size, 0);
       }
       if (withdrawn) {
         await reopen().recover();
         assert.equal((await inventory("erased", false, false, false)).erasePending, false);
         await checkHostRoom("erased", 0);
-      }
-      if (absent || withdrawn) {
         assert.equal(renders, 1);
         assert.equal(writes, 1);
         assert.deepEqual(mismatches, []);
@@ -208,7 +260,11 @@ for (const fault of [
       assert.equal(row.accountId, actor.accountId);
       assert.equal(row.claim, undefined);
       assert.equal(row.interruptedClaim, undefined);
-      const expected = [row.sourceKey, row.renditionTrimmed ? undefined : row.renditionKey]
+      const expected = [
+        row.sourceKey,
+        row.renditionTrimmed ? undefined : row.renditionKey,
+        absent ? replacement : undefined,
+      ]
         .filter((key) => key !== undefined).sort();
       const { objects } = await f.media.list({ prefix });
       const actual = objects.map(o => o.key).sort();
@@ -241,13 +297,13 @@ for (const fault of [
       await inventory("refused cleanup", true);
       await reopen().recover();
     }
-    if (late || stopped || beforeSave) {
+    if (late || stopped || beforeSave || absent) {
       await check("requeue", "queued");
       await next.process(id);
     }
     const failed = await check("restart", "failed");
     assert.equal(failed.error, "media_account_inactive");
-    if (fault === "rejected removal") await checkHostRoom("confirmed", 0);
+    if (absent || fault === "rejected removal") await checkHostRoom("confirmed", 0);
     await next.recover();
     await check("sweep", "failed");
     assert.deepEqual(f.effects(), [0, 0]);
@@ -279,11 +335,20 @@ for (const fault of [
     }
     assert.ok((await check("trim", "ready")).renditionTrimmed);
     assert.deepEqual(f.effects(), [2, 1]);
-    assert.equal(writes, stopped || beforeSave ? 2 : 1);
+    assert.equal(writes, absent ? 3 : stopped || beforeSave ? 2 : 1);
     assert.deepEqual(mismatches, []);
-    if (late || stopped || beforeSave) {
+    if (late || stopped || beforeSave || absent) {
       assert.notEqual(posted.renditionKey, replacement);
       assert.equal(renders, 2);
       if (late) assert.equal(rejected, false, "expired worker wrote after cleanup");
+      if (absent) {
+        const delayedPut = absentPut;
+        if (!delayedPut) assert.fail("expected captured absent PUT");
+        assert.equal((await f.media.head(replacement))?.size, 0);
+        assert.equal(
+          await f.media.put(delayedPut.key, delayedPut.data, delayedPut.options),
+          null,
+        );
+      }
     } else assert.equal(renders, 1);
   });

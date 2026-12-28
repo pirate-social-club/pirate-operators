@@ -61,7 +61,7 @@ import {
   processCommunityMedia,
 } from "./community-media-jobs.ts";
 import { CONFIGURATION_OUTDATED } from "../packages/community/publication-permission.ts";
-import { reconcileMediaArtifact } from "./community-media-reconciliation.ts";
+import { putSource, reconcileMediaArtifact } from "./community-media-reconciliation.ts";
 import { atMost, CLIPS_AT_A_TIME } from "./at-most.ts";
 import { postGone } from "./replaced-posts.ts";
 
@@ -484,10 +484,11 @@ export class CommunityMedia {
       leaseUntil: now + MEDIA_LEASE_MS,
     }, now, quota);
     try {
-      await this.ports.bucket.put(sourceKey, bytes, {
-        sha256: before.recordingSha256,
-        onlyIf: { etagDoesNotMatch: "*" },
-      });
+      requireMedia(
+        await putSource(this, receiving, sourceKey, bytes),
+        "media_service_unavailable",
+        503,
+      );
       // Recheck identity immediately before committing received bytes.
       await this.usable(receiving);
       const sealedAt = this.ports.now();
