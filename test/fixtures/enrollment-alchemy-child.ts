@@ -87,11 +87,13 @@ globalThis.fetch = async (url, init) => {
   if (cut === "before-" + point) process.exit(9);
   // The new package is in its place, and nothing was sent for it yet.
   if (cut === "installed" && installed() !== original) process.exit(9);
-  if (lost) throw new TypeError("network lost");
+  if (lost) return reply(10000, 403);
   const response = answer(request.method, path, body, form);
   save();
   if (cut === "after-" + point) process.exit(9);
-  if (cut === "lost-" + point) { lost = true; throw new TypeError("reply lost"); }
+  // The effect stays and its answer is lost. A refusal ends at once, where
+  // Alchemy would ask a dead network again for minutes.
+  if (cut === "lost-" + point) { lost = true; return reply(10000, 403); }
   return response;
 };
 const env = { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, HOME: directory, ALCHEMY_HOME: directory, CI: "true", NO_COLOR: "1", DO_NOT_TRACK: "1",

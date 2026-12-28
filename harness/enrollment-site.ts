@@ -12,6 +12,7 @@
 // - the program ends between the file, the upload and the record;
 // - the answer to the upload is lost, or a repetition writes without looking.
 import { open, readdir, rename } from "node:fs/promises";
+import { isIPv4 } from "node:net";
 import { join } from "node:path";
 import type { Hex } from "viem";
 import { createJSON, privateDirectory, syncDirectory } from "../deploy/linux/backend-state.ts";
@@ -54,6 +55,8 @@ function intended(pkg: StockPackage, input: unknown): Site {
   const site = object(input), primary = pkg.configuration.primary;
   exact(site, ["origin", "communityId", "installationId", "enrollmentId", "previousSequence", "hostFingerprint", "ipv4", "spkiSha256"]);
   insist(primary, "site_registrar_without_primary");
+  // Reading it as a URL would fail without a code, as if something had been sent.
+  insist(isIPv4(text(site.ipv4)), "hosted_primary_configuration_invalid");
   const route = primary.routes.find(route => route.origin === site.origin);
   insist(route, "site_route_missing");
   const { origin, endpoint, binding, serviceId } = route;
