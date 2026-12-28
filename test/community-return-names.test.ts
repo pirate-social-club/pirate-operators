@@ -255,9 +255,13 @@ test("a name that would be missing, or needs a new record, is said before anybod
   const listed = { ...review.ensMirror, rootCid: "another", mirrors: [f.rootCid, "another"] };
   const held = await setup(f.at("run"), returned, { review: { ensMirror: listed } });
   assert.match(held.said.next, /could not verify the published page/);
+  // The site starts without it. The owner hears what that costs while nothing is signed.
+  assert.equal(held.said.warning, "ens_page_not_verified");
+  assert.match(held.said.next, /not renewed.*cannot publish.*stops opening.*Do not approve/s);
   assert.doesNotMatch(held.said.next, /reconnect Filebase|publishes it once/i);
   const verified = await setup(f.at("run"), returned, { review: { ensMirror: { ...listed, returnedRootCid: f.rootCid } } });
   assert.match(verified.said.next, /only if.*same key.*both pages/i);
+  assert.equal("warning" in verified.said, false);
 
   // Without the old key, or with one that does not fit, the name needs a new record, and setup says so.
   const pair = (file: string) => join(opened, `keys/redirects/${HNS}`, file), key = await readFile(pair("leaf.key")), pem = await readFile(pair("leaf.pem"));

@@ -2,7 +2,7 @@
 // the new site, or strict admission could prevent even a closed recheck. Private Live
 // could come back on the lost writer: with its owner, its rights or a direct token.
 import assert from "node:assert/strict";
-import { readFile, readdir } from "node:fs/promises";
+import { readFile, readdir, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { issue } from "./fixtures/primary-service-key.ts";
@@ -11,7 +11,7 @@ import type { ReturnedSite } from "../deploy/linux/community-return-finish.ts";
 
 // Install the disposable public registrar pin before linking the host modules.
 const { closedCopy } = await import("./fixtures/closed-name-return.ts");
-const { permitHostReturn, placeHostReturn } = await import("../deploy/linux/web2-host-return.ts");
+const { checkReturnedVerification, permitHostReturn, placeHostReturn } = await import("../deploy/linux/web2-host-return.ts");
 const { runHostCompose } = await import("../deploy/linux/web2-host-compose-cli.ts");
 const { hash } = await import("../deploy/linux/backend-state.ts");
 const { composeHost, composeHostIngress, measuredHostFingerprint } = await import("../deploy/linux/web2-host-compose.ts");
@@ -244,6 +244,13 @@ test("move an approved primary without Live to a closed replacement", async t =>
     const file = join(request.setup, "provision.json");
     await f.put(file, provision);
     const permit = () => permitHostReturn({ state, plans, issuerDir: facts.paths.issuer, provision: file });
+    // Without what the lost site signed there is nothing to compare with, and that is no agreement.
+    const lost = join(state, "returned/state/service/service-secrets/backend.json"), policyOfLost = await readFile(lost);
+    await rm(lost);
+    await assert.rejects(checkReturnedVerification(state, facts.paths.issuer, policy), { message: "community_return_copy_incomplete" });
+    await assert.rejects(permit(), { message: "community_return_copy_incomplete" });
+    assert.deepEqual(await readdir(plans), []);
+    await f.put(lost, policyOfLost);
     await permit();
     const signed = await read("plans/web2-return.json");
     assert.deepEqual(verifyRecord(JSON.parse(signed), moved.issuer.trust), { schema: "pirate.web2-community-return/1",
