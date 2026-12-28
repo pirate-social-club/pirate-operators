@@ -421,6 +421,8 @@ test("both capabilities answers name the approved .eth page while the grant last
   const ask = async (path: string) => {
     const response = await communityFetch(new Request(f.application.deployment.origin + path), env, {
       configuration: async () => f.application.configuration(),
+      freshConfiguration: async () => f.application.configuration(),
+      settledConfiguration: async () => f.application.configuration(),
       publicReads: { shareOrigin: async () => { reads++; return granted(); } } as unknown as NonNullable<CommunityDependencies["publicReads"]>,
       verifyLogin: async () => assert.fail("unexpected login"),
       creatorHealth: async () => false,

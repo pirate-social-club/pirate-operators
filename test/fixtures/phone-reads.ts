@@ -79,6 +79,7 @@ async function refusals(read: Read, ca: Buffer, namedCa: Buffer) {
 
 export async function phoneReads(f: Awaited<ReturnType<typeof ingressFixture>>, read: Read, ca: Buffer, namedCa: Buffer) {
   const errors: unknown[] = [];
+  let feedsOpened: { of20: number; of40: number; othersOf2: number } | undefined;
   const check = async (label: string, run: () => Promise<void>) => {
     try { await run(); } catch (error) { errors.push(error); console.error(label, error); }
   };
@@ -301,7 +302,7 @@ export async function phoneReads(f: Awaited<ReturnType<typeof ingressFixture>>, 
     const together = await opened(20, "127.0.0.2");
     // Far more than one address may have, beside two phones on another one.
     const [crowd, others] = await Promise.all([opened(40, "127.0.0.2"), delay(500).then(() => opened(2, "127.0.0.3"))]);
-    console.error("Phones that opened the feed at once", JSON.stringify({ of20: together, of40: crowd, othersOf2: others }));
+    feedsOpened = { of20: together, of40: crowd, othersOf2: others };
     assert.equal(together, 20);
     assert.equal(others, 2);
 
@@ -358,6 +359,7 @@ export async function phoneReads(f: Awaited<ReturnType<typeof ingressFixture>>, 
     }
   });
   if (errors.length) throw new AggregateError(errors, "phone read contract");
+  return feedsOpened;
 }
 
 // Start each comparison on a fresh proxy before it has contacted the application.

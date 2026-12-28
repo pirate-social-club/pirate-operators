@@ -358,7 +358,7 @@ async function exercise() {
       const lateAt = await phoneCertificateLateAt(p.dataDirectory, ip, later);
       assert(lateAt && lateAt < later);
     });
-    let metrics;
+    let metrics, feeds;
     const failures: unknown[] = [];
     async function part(label: string, run: () => Promise<void>) {
       try {
@@ -394,7 +394,7 @@ async function exercise() {
       assert.equal((await read()).serial, renewed);
       assert.equal(ca.state.issued, 2);
       assert.equal(ca.state.challenges, 2);
-      await part("phone reads", () => phoneReads(f, read, ca.ca, namedCa));
+      await part("phone reads", async () => { feeds = await phoneReads(f, read, ca.ca, namedCa); });
 
       // An interrupted media response must not become a complete cache hit.
       let broken: import("node:net").Socket | undefined, closed = false;
@@ -497,7 +497,7 @@ async function exercise() {
     });
     if (failures.length) throw new AggregateError(failures, "phone entrance");
     process.stdout.write(JSON.stringify({ issued: ca.state.issued, challenges: ca.state.challenges, persisted: true,
-      metrics, large: selected.large }));
+      metrics: { ...metrics, feeds }, large: selected.large }));
   } finally { ca.close(); }
 }
 try { await exercise(); } finally {

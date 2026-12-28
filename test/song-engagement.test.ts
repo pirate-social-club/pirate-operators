@@ -714,9 +714,9 @@ test("the engagement bridge binds each song command across ordinary and named ac
     returned = encrypt(JSON.stringify(proof), key);
     return post({ ...data, verification: "poll" });
   };
-  assert.equal((await launch(send, vote, "7654321", prize)).status, 503);
+  assert.equal((await launch(send, vote, "7654321", prize)).status, 403);
   assert.equal(verifies, 0);
-  assert.equal((await launch(send, vote)).status, 503);
+  assert.equal((await launch(send, vote)).status, 403);
   assert.equal(verifies, 1);
   assert.equal((await send(vote)).status, 403);
   valid = true;

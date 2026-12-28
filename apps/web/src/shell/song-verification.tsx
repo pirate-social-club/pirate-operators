@@ -44,7 +44,7 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
   type Scan = Awaited<ReturnType<typeof import("./song-scan.ts").songScan>>;
   const [waiting, setWaiting] = createSignal<{
     cancel: () => void; VerifySheet: Sheet; scan?: Scan; signal: AbortSignal; current: () => boolean;
-  }>();
+  }>(undefined, { ownedWrite: true }); // Leaving the page during a scan closes it from a cleanup.
   let stop: (() => void) | undefined;
   onCleanup(() => stop?.());
 
