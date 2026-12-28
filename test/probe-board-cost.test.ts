@@ -142,7 +142,8 @@ async function installed(t: TestContext) {
   return { ...f, count, board, put, warnings, operator, issuer, operatorSeed, issuerSeed };
 }
 
-const SIZES = [300, 2000, 5000];
+const SIZES = (process.env.SIZES ?? "300,2000,5000").split(",").map(Number);
+const say = line => console.log(`${new Date().toISOString().slice(11, 19)} ${line}`);
 const versions = { old: oldBoard, new: newBoard };
 const at = friday + 10000;
 const median = (values) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
@@ -156,7 +157,7 @@ async function grow(db, from, members) {
     JOIN (SELECT key,value FROM karaoke_state WHERE key LIKE 'launchDay:v1:%' ORDER BY key DESC LIMIT 1) d`);
 }
 
-test("PROBE board cost, old and new", { timeout: 3000000 }, async t => {
+test("PROBE board cost, old and new", { timeout: 420000 }, async t => {
   const { count, db, sqlite, deployment, song, cookie } = await installed(t);
   await sqlite.exec("CREATE INDEX learning_authority_credential_subject ON credential_bindings(namespace,network,subject COLLATE NOCASE)");
   await count(launchAt * 1000);
@@ -187,6 +188,7 @@ test("PROBE board cost, old and new", { timeout: 3000000 }, async t => {
   const runtime = new Miniflare({ modules: true, script: outputFiles[0].text, compatibilityDate: "2026-08-06",
     compatibilityFlags: ["nodejs_compat"], d1Databases: ["DB"] });
   t.after(() => runtime.dispose());
+  say("runtime made");
   const d1 = await runtime.getD1Database("DB");
   const tables = (await db.prepare("SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY rowid").all()).results
     .filter(({ name }) => !name.startsWith("sqlite_"));
@@ -197,19 +199,21 @@ test("PROBE board cost, old and new", { timeout: 3000000 }, async t => {
       await d1.prepare(`INSERT INTO "${name}"(${columns.join(",")}) VALUES(${columns.map(() => "?").join(",")})`).bind(...Object.values(row)).run();
     }
   }
+  say("tables copied");
   const url = "https://community.example";
   const ask = async path => {
-    const started = performance.now(), response = await runtime.dispatchFetch(url + path), body = await response.json().catch(() => null);
+    const started = performance.now(), response = await runtime.dispatchFetch(url + path, { signal: AbortSignal.timeout(150000) }), body = await response.json().catch(() => null);
     return { took: performance.now() - started, status: response.status, body };
   };
   const ping = async path => {
-    const started = performance.now(); await (await runtime.dispatchFetch(url + path)).text(); return performance.now() - started;
+    const started = performance.now(); await (await runtime.dispatchFetch(url + path, { signal: AbortSignal.timeout(150000) })).text(); return performance.now() - started;
   };
 
   let from = 1;
   for (const members of SIZES) {
     await grow(db, from, members);
     await grow(d1, from, members);
+    say(`${members} members in both databases`);
     from = members;
     const boards = {};
     for (const [version, read] of Object.entries(versions)) {
@@ -237,11 +241,11 @@ test("PROBE board cost, old and new", { timeout: 3000000 }, async t => {
       }
       assert.equal(boards[version].kind, "ready");
       const top = [...slow].sort((a, b) => b[1] - a[1]).slice(0, 4).map(([name, ms]) => `${Math.round(ms / rounds)} ms ${name}`);
-      t.diagnostic(`NODE ${members} ${version}: median ${median(times).toFixed(1)} ms of ${rounds}; ${top.join(" | ")}`);
+      say(`NODE ${members} ${version}: median ${median(times).toFixed(1)} ms of ${rounds}; ${top.join(" | ")}`);
     }
     assert.deepEqual(boards.new, boards.old);
 
-    for (const version of ["old", "new"]) {
+    for (const version of ["new", "old"]) try {
       const rounds = version === "old" && members > 300 ? 1 : 7, times = [];
       const calm = { app: [], db: [] }, busy = { app: [], db: [] };
       for (let i = 0; i < 20; i++) { calm.app.push(await ping("/ping")); calm.db.push(await ping("/db")); }
@@ -250,8 +254,8 @@ test("PROBE board cost, old and new", { timeout: 3000000 }, async t => {
         const loops = Object.entries({ app: "/ping", db: "/db" }).map(async ([kind, path]) => {
           while (!done) busy[kind].push(await ping(path));
         });
-        const answer = await ask("/board?v=" + version);
-        done = true;
+        let answer;
+        try { answer = await ask("/board?v=" + version); } finally { done = true; }
         await Promise.all(loops);
         assert.equal(answer.status, 200, JSON.stringify(answer.body));
         assert.deepEqual(answer.body, boards.new);
@@ -259,9 +263,12 @@ test("PROBE board cost, old and new", { timeout: 3000000 }, async t => {
       }
       const quiet = [];
       if (rounds > 1) for (let round = 0; round < rounds; round++) quiet.push((await ask("/board?v=" + version)).took);
-      t.diagnostic(`WORKERD ${members} ${version}: alone ${quiet.length ? median(quiet).toFixed(1) : "not timed"} ms, beside others ${median(times).toFixed(1)} ms of ${rounds}; ` +
+      say(`WORKERD ${members} ${version}: alone ${quiet.length ? median(quiet).toFixed(1) : "not timed"} ms, beside others ${median(times).toFixed(1)} ms of ${rounds}; ` +
         `longest wait of another request: page ${Math.max(...busy.app).toFixed(1)} (calm ${Math.max(...calm.app).toFixed(1)}), ` +
         `database ${Math.max(...busy.db).toFixed(1)} (calm ${Math.max(...calm.db).toFixed(1)}) ms; answered meanwhile ${busy.app.length}/${busy.db.length}`);
+    } catch (error) {
+      say(`WORKERD ${members} ${version} FAILED: ${error}`);
+      if (version === "new") throw error;
     }
   }
 });
