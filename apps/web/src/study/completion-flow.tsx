@@ -14,9 +14,8 @@ export interface StudyCompletionTarget {
   postId: string;
   lessonId: string;
 }
-/** Only a reviewed exact-attempt backend can supply this capability. Current
- * operator lesson APIs provide grades/publication, not these earned-day facts.
- * Keeping it unavailable never inserts an extra step or invents a streak.
+/** The site's own count of days supplies this (`earned-streak.ts`). Without it
+ * there is no extra step and no invented streak.
  */
 export type StudyCompletionCapability =
   | { state: "unavailable"; reason: string }

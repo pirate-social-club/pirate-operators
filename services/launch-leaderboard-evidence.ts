@@ -62,9 +62,11 @@ export async function launchObservation(db: D1Database, song: SongKey, entry: La
   if (entry.activity === "study") {
     const store = new StudyLessonStore(db);
     const row = await store.row({ accountId, communityId }, sourceId);
-    const state = store.state(row);
-    const saved = state.privateV5;
-    insist(saved?.schema === "pirate.study-private-entry/5" && saved.version === 5 &&
+    // The clean-up empties a lesson after 30 days. Its signed result stays, and
+    // still names the account, song, community and profile it was graded under.
+    const state = row.history_deleted_at == null ? store.state(row) : null;
+    const saved = state?.privateV5;
+    insist(!state || (saved?.schema === "pirate.study-private-entry/5" && saved.version === 5 &&
       saved.publication.kind === "private" && !state.telegram && state.status === "completed" &&
       saved.profileHash === bytes32(entry.profileHash) && saved.learner === learner &&
       saved.source.communityId === communityId && saved.source.postId === postId &&
@@ -72,18 +74,21 @@ export async function launchObservation(db: D1Database, song: SongKey, entry: La
       saved.source.revision === state.song.lyricRevision &&
       canonical(JSON.parse(row.song_json)) === canonical(state.song) &&
       state.song.postId === postId && state.song.communityId === communityId &&
-      state.song.postsContract === song.posts && state.song.chainId === song.chainId, mismatch);
+      state.song.postsContract === song.posts && state.song.chainId === song.chainId), mismatch);
     const copy = await retained<{ lessonId: string; postId: Hex; result: Signed<unknown> }>(
       db, studyV5RewardResultKey(learner, postId, sourceId));
     const { body, outcomes } = validateStudyPrivateV5ResultBody(
       await verify(copy.result, STUDY_V5_RESULT_SIGNING_KIND, entry.operator, song.chainId));
-    const lines = studySourceSelection(saved.source, outcomes.map(item => item.sourceOrdinal)).selected;
     insist(copy.lessonId === sourceId && copy.postId === postId && digest(copy.result) === evidence &&
       body.lessonId === sourceId && body.learner === learner && body.accountId === accountId &&
       body.postId === postId && body.songKey === key && body.communityId === communityId &&
-      body.profileHash === saved.profileHash && body.graderRevision === state.graderRevision &&
-      canonical(lines) === canonical(state.items.map(item => item.line)) &&
-      outcomes.every((item, i) => item.status === state.items[i].firstPassOutcome), mismatch);
+      body.profileHash === bytes32(entry.profileHash), mismatch);
+    if (state && saved) {
+      const lines = studySourceSelection(saved.source, outcomes.map(item => item.sourceOrdinal)).selected;
+      insist(body.graderRevision === state.graderRevision &&
+        canonical(lines) === canonical(state.items.map(item => item.line)) &&
+        outcomes.every((item, i) => item.status === state.items[i].firstPassOutcome), mismatch);
+    }
     return { ...decision, activity: "study", completedAt: body.completedAt };
   }
 

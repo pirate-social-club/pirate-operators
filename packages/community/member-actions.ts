@@ -61,7 +61,7 @@ const practice = [
   rule("GET", "study/song", { query: songQuery, request: study }),
   rule("GET", "study/lessons", { query: "\\?song=" + encoded + "{1,2000}", request: study }),
   rule("POST", "study/lessons", { ...studyWrite, answer: { ...jsonAnswer, fields: [...jsonAnswer.fields, "x-study-lesson"] } }),
-  rule("GET", lesson + "(?:/publication)?", { request: study }),
+  rule("GET", lesson + "(?:/publication|/streak)?", { request: study }),
   rule("POST", lesson + "/abandon", { request: study }),
   rule("POST", lesson + "/(attempts|history|publication)", studyWrite),
   rule("PUT", lesson + "/attempts/" + lessonId + "/audio", { limit: 512 * 1024, request: {

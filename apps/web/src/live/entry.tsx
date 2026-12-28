@@ -35,6 +35,7 @@ import { Spinner, toast } from "../design-system.ts";
 import { pauseMedia } from "../shell/player/media-state.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 import { CouldNotLoad, CouldNotRefresh, NotOpenYet } from "../ui/page-states.tsx";
+import { songBoard as memberSongs } from "./member-song-board.ts";
 import { sameValues } from "./same-values.ts";
 import { liveUnavailable, UnavailablePage } from "./unavailable.tsx";
 import { GateState } from "./gate-state.tsx";
@@ -278,7 +279,6 @@ function studyAvailable(
 interface CommunityIntegrations {
   integrations?: ShellIntegrations;
   songLeaderboardSource?: SongLeaderboardSource;
-  createMemberBoard?: CreateSongBoard;
 }
 
 export function App(props: CommunityIntegrations & { songVerification?: SongVerificationFixture } = {}) {
@@ -310,7 +310,7 @@ export function App(props: CommunityIntegrations & { songVerification?: SongVeri
   }
   const songVerification = props.songVerification;
   if (!songVerification && !props.songLeaderboardSource)
-    return <CommunityPage integrations={props.integrations} createMemberBoard={props.createMemberBoard} />;
+    return <CommunityPage integrations={props.integrations} createBoard={memberSongs} />;
   return (
     <DeferredFeatureBoundary feature="Song actions" asMain>
       <LazySongActions Page={CommunityPage} integrations={props.integrations}
@@ -322,7 +322,6 @@ export function App(props: CommunityIntegrations & { songVerification?: SongVeri
 function CommunityPage(props: {
   integrations?: ShellIntegrations;
   createBoard?: CreateSongBoard;
-  createMemberBoard?: CreateSongBoard;
   onChatAuth?: (auth: ChatAuth) => void;
 }) {
   const walletPage = isWalletPage(location.pathname);
@@ -3642,7 +3641,7 @@ function CommunityPage(props: {
     setSongCheck(check);
     return check.verify(scope);
   };
-  const createBoard = props.createBoard ?? props.createMemberBoard;
+  const { createBoard } = props;
   if (createBoard) {
     songBoard = createBoard(() => {
       if (view() !== "song" || walletPage || practiceOpen() || paymentPage() || !showsPage() ||
@@ -4060,7 +4059,7 @@ function CommunityPage(props: {
                 danceSongSwitch: danceSongSwitch(),
                 songOperator: songOperator(),
                 verifySongEngagement: props.integrations?.verifySongEngagement ??
-                  (!props.createBoard && songCheckReady() ? verifyMemberSong : undefined),
+                  (props.createBoard === memberSongs && songCheckReady() ? verifyMemberSong : undefined),
                 songLeaderboard: songBoard?.navigation,
                 useSong: videoPublishing() ? (postId) => openVideoComposer(postId) : undefined,
                 communityMembership: shellMembership(),

@@ -24,12 +24,17 @@ export interface LaunchReplay {
   complete: boolean;
   attributionVerified: boolean;
   entries: readonly LaunchEntry[];
+  /** Set for the server's own count. Its days were verified against the evidence
+   * when they were counted, so a read checks only who the members are now. */
+  members?: readonly LaunchMember[];
   /** Fence the entire generation, including policy, publication, sources, bindings and consent. */
   stillCurrent(): Promise<boolean>;
 }
 
-// No default implementation. The verifier owns launch approval, historical
-// policies, thresholds, canonical evidence and the durable source journal.
+export type LaunchMember = Pick<LaunchEntry, "accountId" | "bindingId" | "learner" | "handle">;
+
+// The installed source is launch-days.ts. The verifier owns launch approval,
+// historical policies, thresholds, canonical evidence and the durable journal.
 export interface LaunchAuthority {
   verified: true;
   installationId: Hex;
@@ -72,7 +77,7 @@ async function prepare(
     replay.readable === true && replay.from === config.launchAt && replay.through === evaluatedAt &&
     replay.song.chainId === chainId && replay.song.communityId === communityId &&
     replay.song.posts.toLowerCase() === song.posts.toLowerCase() && replay.song.postId === song.postId &&
-    Array.isArray(replay.entries), changed);
+    Array.isArray(replay.entries) && !(replay.members && replay.entries.length), changed);
 
   const observations = new Map<Hex, LaunchObservation>();
   for (const entry of replay.entries) {
@@ -92,7 +97,8 @@ async function prepare(
   return { config, song, evaluatedAt, replay, observations, current };
 }
 
-/** Private qualification and recovery hook. Never run on a browser read.
+/** Private qualification and recovery hook. Never run on a board read.
+ * Records exactly the replayed results and leaves the song's other days alone.
  * A failed or interrupted run requires replay from the authoritative journal. */
 export async function recordLaunchDays(
   db: D1Database, deployment: Web2CommunityDeploymentProfile, postId: Hex,
@@ -117,7 +123,7 @@ async function attribution(db: D1Database, replay: LaunchReplay) {
   insist(replay.attributionVerified === true, changed);
   const handles = new Map<string, string | null>();
   const bindings = new Map<string, CheckedBinding>();
-  for (const { accountId, bindingId, learner, handle } of replay.entries) {
+  for (const { accountId, bindingId, learner, handle } of replay.members ?? replay.entries) {
     const blocked = await binding(db, accountId, bindingId, learner);
     insist(handle === null || (typeof handle === "string" && handle.trim() &&
       !handle.includes(accountId) && !handle.includes(bindingId)), changed);
@@ -203,7 +209,7 @@ export async function launchSongBoard(
       db, config,
       snapshot: async () => ({
         song: replay.song, viewer: viewer.wallet, evaluatedAt, complete: replay.complete, handles,
-        replay: [...observations.values()],
+        ...(replay.members ? {} : { replay: [...observations.values()] }),
         stillCurrent: async () => {
           if (!await current()) return false;
           const { handles: latest, bindings } = await attribution(db, replay);
