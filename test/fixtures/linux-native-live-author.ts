@@ -147,7 +147,7 @@ export async function nativeServe(t: TestContext, primary: boolean) {
     cleanup.push(activated.close);
     const modulePath = "../../deploy/linux/private-live-author-launcher.ts";
     const { openAuthor } = await import(modulePath);
-    const author = await openAuthor({ socket: connect(endpoint), check: async () => {} },
+    const author = openAuthor(async () => ({ socket: connect(endpoint), check: async () => {} }),
       { ...identity, bootId }, { simulated: true }, async () => {});
     cleanup.push(() => author.close());
     await author.listen(boot, playback);
@@ -193,7 +193,7 @@ export async function nativeServe(t: TestContext, primary: boolean) {
 
 export const simulatedRight = "simulated-only-".repeat(4);
 export async function simulatedAuthor(endpoint: string, file: string, identity: object,
-  proxy: (path: string) => Promise<Response>) {
+  proxy: (path: string, signal: AbortSignal) => Promise<Response>, health: (signal: AbortSignal) => Promise<Response> = async () => Response.json({ status: "ok" })) {
   const source = "../../deploy/bee-writer/private-live-author.ts";
   const { serveAuthor, writerRight } = await import(source);
   const peers = new Set<Socket>();
@@ -204,9 +204,9 @@ export async function simulatedAuthor(endpoint: string, file: string, identity: 
       const right = writerRight(file, process.getuid!(), hash(simulatedRight));
       return {
         identity, custody: async () => { await right(); },
-        forward: async ({ path }: { path: string }) => {
+        forward: async ({ path }: { path: string }, signal: AbortSignal) => {
           await right();
-          return path === "/health" ? Response.json({ status: "ok" }) : proxy(path);
+          return path === "/health" ? health(signal) : proxy(path, signal);
         },
       };
     });

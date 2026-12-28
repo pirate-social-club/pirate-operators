@@ -43,7 +43,16 @@ test("primary paid serve separates playback and author access", { timeout: 30_00
 
   await t.test("the primary application reaches a distinct author for this boot", async () => {
     assert.equal(bindings.author, true, "missing native COMMUNITY_LIVE_AUTHOR_SERVICE");
-    const reply = await ask("application", "/author");
+    const answered = async () => {
+      const end = Date.now() + 5000;
+      let reply = await ask("application", "/author");
+      while (reply.status === 503 && Date.now() < end) {
+        await delay(50);
+        reply = await ask("application", "/author");
+      }
+      return reply;
+    };
+    const reply = await answered();
     assert.equal(reply.status, 204);
     assert.equal(reply.lifetime, hashJson({ ...identity, role: "author" }));
     assert.equal(reply.reader, null);
@@ -62,7 +71,8 @@ test("primary paid serve separates playback and author access", { timeout: 30_00
     const lost = await ask("application", "/author-lost");
     assert.equal(lost.lifetime, null);
     assert.equal(lost.status, 503);
-    assert.equal((await ask("application", "/author")).lifetime, null);
+    // The lost write is never repeated here, and the next request is served.
+    assert.deepEqual(await answered(), reply);
     assert.deepEqual(writes, ["/pirate-writer/bindings-check", "soc", "soc"]);
   });
 });

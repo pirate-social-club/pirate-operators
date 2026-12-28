@@ -6,8 +6,8 @@ beside the site connect it to the Swarm writer on the same server. Setup
 installs both. A writer on another server cannot serve this connection, and a
 public writer is always refused.
 
-Private Live stays disabled in this release, because it lacks the registrar
-pins. Setup then stops with `hns_primary_trust_unavailable`.
+Setup needs a release that carries the registrar's approval key. Without one
+it stops with `hns_primary_trust_unavailable` before it changes the server.
 
 ## What setup installs
 

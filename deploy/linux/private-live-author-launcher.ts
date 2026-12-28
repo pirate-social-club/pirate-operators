@@ -1,14 +1,15 @@
-/** One connected stream per serve boot. No request may cross a reconnect. */
+/** One connected author at a time. No request may cross a reconnect. */
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { chmod, lstat, readFile, realpath } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { connect, type Socket } from "node:net";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { exact, hashJson, object } from "../../packages/community/common.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { authorPaths, type LiveRecords } from "./web2-live-release.ts";
-import type { startPrivatePlayback } from "./private-live-launcher.ts";
+import { joined, type startPrivatePlayback } from "./private-live-launcher.ts";
 import type { PrivateLiveServiceConfig } from "./private-live-service.ts";
 
 type Playback = Awaited<ReturnType<typeof startPrivatePlayback>>;
@@ -112,44 +113,45 @@ export async function connectAuthor(id: string) {
   return { socket: connect(path), check: async () => { assert(await inspect() === pinned); } };
 }
 
-export async function openAuthor(connection: Awaited<ReturnType<typeof connectAuthor>>,
-  identity: AuthorIdentity & { bootId: string }, records: LiveRecords, current: () => Promise<void>) {
-  const { socket } = connection;
-  const lifetime = hashJson({ ...identity, role: "author" });
-  const stopped = new AbortController();
-  let serial = 0, nonce = "";
-  let playback: Playback | undefined, pair: ReturnType<Playback["reader"]>;
-  let server: ReturnType<typeof createServer> | undefined;
-  let withdrawn = false, ready = false;
+type Connection = Awaited<ReturnType<typeof connectAuthor>>;
+
+/** One connected author process, until it is lost. */
+function openChannel({ socket, check }: Connection, bootId: string) {
+  const lost = new AbortController(), operations = new Set<Promise<unknown>>();
+  let serial = 0, nonce = "", left = () => {};
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
   const fail = () => {
+    channel.ready = false;
     socket.destroy();
-    stopped.abort();
-    for (const request of pending.values()) request.reject(Error("private_live_custody_changed"));
+    lost.abort();
+    left();
+    for (const request of pending.values()) request.reject(Error("private_live_author_lost"));
     pending.clear();
-    playback?.retire();
   };
   socket.once("close", fail);
   const send = framed(socket, frame => {
     exact(frame, ["id", "nonce", "result"]);
     assert(typeof frame.id === "number" && typeof frame.nonce === "string" && hex.test(frame.nonce));
     const slot = pending.get(frame.id);
-    assert(slot && (nonce ? frame.nonce === nonce : frame.id === 1 && frame.nonce !== identity.bootId));
+    assert(slot && (nonce ? frame.nonce === nonce : frame.id === 1 && frame.nonce !== bootId));
     nonce = frame.nonce;
     pending.delete(frame.id);
     slot.resolve(frame.result);
   });
+  // After a failed or cancelled operation the author takes no other until it
+  // has answered ready again. Its whole channel stays.
+  const unready = () => { channel.ready = false; left(); };
   async function call(command: string, args: unknown, signal = AbortSignal.timeout(10_000)) {
     signal.throwIfAborted();
-    stopped.signal.throwIfAborted();
+    lost.signal.throwIfAborted();
     const id = ++serial;
     assert(pending.size < 64);
     const reply = new Promise<unknown>((resolve, reject) => pending.set(id, { resolve, reject }));
     // An interrupted action must never be resumed. Keep the channel for
-    // reader custody checks, even if the reader is being replaced.
+    // reader custody checks and for the next action.
     const abort = () => {
       if (command !== "operation") return fail();
-      withdrawn = true;
+      unready();
       void call("cancel", id).catch(fail);
     };
     signal.addEventListener("abort", abort, { once: true });
@@ -161,18 +163,98 @@ export async function openAuthor(connection: Awaited<ReturnType<typeof connectAu
       signal.removeEventListener("abort", abort);
     }
   }
-  const custody = async () => {
-    try {
-      await current();
-      await connection.check();
-      assert(await call("custody", null) === lifetime);
-      stopped.signal.throwIfAborted();
-    } catch { fail(); throw Error("private_live_custody_changed"); }
+  const channel = {
+    ready: false, signal: lost.signal, check, call, fail,
+    async operation(op: Operation, signal: AbortSignal) {
+      const result = call("operation", op, signal);
+      operations.add(result);
+      try {
+        const answer = await result as Result | null;
+        if (!answer) unready();
+        return answer;
+      } finally { operations.delete(result); }
+    },
+    /** Ask until the author can work, then wait until it no longer can. */
+    async attend(lifetime: string, worked: () => void) {
+      while (!lost.signal.aborted) {
+        // The author gives its node 5 s, and closes a check that hangs for 21 s.
+        if (await call("ready", null, AbortSignal.timeout(25_000)) !== lifetime) {
+          await delay(1000, undefined, { signal: lost.signal });
+          continue;
+        }
+        lost.signal.throwIfAborted();
+        const away = new Promise<void>(resolve => { left = resolve; });
+        channel.ready = true;
+        worked();
+        await away;
+        // A failure ends the author's other actions too. Let each settle
+        // before asking, so that a late one cannot undo the new answer.
+        await Promise.allSettled(operations);
+      }
+    },
   };
-  try {
-    assert(await call("bind", { records, bootId: identity.bootId }, AbortSignal.timeout(60_000)) === lifetime);
-    await custody();
-  } catch { fail(); throw Error("private_live_custody_changed"); }
+  return channel;
+}
+type Channel = ReturnType<typeof openChannel>;
+
+/** Never waits for the author. While it, the proxy or the node is away, Live
+ * is refused and the rest of the site stays open. No request may cross from
+ * one connection to the next, and each connection verifies all records again. */
+export function openAuthor(connection: () => Promise<Connection>,
+  identity: AuthorIdentity & { bootId: string }, records: LiveRecords, current: () => Promise<void>) {
+  const lifetime = hashJson({ ...identity, role: "author" });
+  const stopped = new AbortController();
+  let playback: Playback | undefined, active: Channel | undefined, worker: Promise<void> | undefined;
+  let server: ReturnType<typeof createServer> | undefined;
+  const stop = () => {
+    stopped.abort();
+    active?.fail();
+    playback?.retire();
+  };
+  async function verified(channel: Channel) {
+    await channel.check();
+    assert(await channel.call("custody", null) === lifetime);
+    channel.signal.throwIfAborted();
+  }
+  /** False while the author is away. A change of the site's own records is
+   * final for this boot and rejects. */
+  const custody = joined(async () => {
+    try {
+      stopped.signal.throwIfAborted();
+      await current();
+    } catch { stop(); throw Error("private_live_custody_changed"); }
+    const channel = active;
+    if (!channel) return false;
+    try { await verified(channel); } catch { channel.fail(); }
+    return active === channel && !channel.signal.aborted;
+  });
+
+  async function supervise() {
+    let backoff = 250;
+    while (!stopped.signal.aborted) {
+      let channel: Channel | undefined;
+      try {
+        channel = openChannel(await connection(), identity.bootId);
+        stopped.signal.addEventListener("abort", channel.fail, { once: true });
+        stopped.signal.throwIfAborted();
+        assert(await channel.call("bind", { records, bootId: identity.bootId }, AbortSignal.timeout(60_000)) === lifetime);
+        await verified(channel);
+        active = channel;
+        await channel.attend(lifetime, () => { backoff = 250; });
+      } catch {
+        // Not installed yet, refused, or lost. Only a new connection can help.
+      } finally {
+        active = undefined;
+        if (channel) {
+          channel.fail();
+          stopped.signal.removeEventListener("abort", channel.fail);
+          playback?.renew();
+        }
+      }
+      await delay(backoff, undefined, { signal: stopped.signal }).catch(() => {});
+      backoff = Math.min(10_000, backoff * 2);
+    }
+  }
 
   async function serve(req: IncomingMessage, res: ServerResponse) {
     res.setHeader("connection", "close");
@@ -201,34 +283,39 @@ export async function openAuthor(connection: Awaited<ReturnType<typeof connectAu
       assert(req.complete && !req.rawTrailers.length && (!limit || count > 0) && (h["transfer-encoding"] || count === size));
       op.body = Buffer.concat(chunks).toString("base64");
     } catch { return refuse(403); }
-    const reader = playback?.reader();
-    if (res.destroyed || !reader || withdrawn || !ready || (pair && pair !== reader)) return refuse(503);
+    // This request belongs to one checked reader and one author connection.
+    const reader = playback?.reader(), channel = active;
+    if (res.destroyed || !reader || !channel) return refuse(503);
+    // The identity proves the installed author, not that its node works. A
+    // host's heartbeat, upload and End need no more, so that a node which is
+    // away for a while cannot end a Live on air.
+    if (!head && !channel.ready) return refuse(503);
     const cancel = new AbortController();
     res.once("close", () => { if (!res.writableFinished) cancel.abort(); });
-    const signal = AbortSignal.any([cancel.signal, reader.signal, stopped.signal, AbortSignal.timeout(head ? 1500 : 20_000)]);
+    const signal = AbortSignal.any([cancel.signal, reader.signal, channel.signal, AbortSignal.timeout(head ? 1500 : 20_000)]);
     const check = async () => {
       signal.throwIfAborted();
       await reader.check(signal);
-      await custody();
+      assert(await custody());
       await reader.check(signal);
       signal.throwIfAborted();
-      assert(!withdrawn && playback?.reader() === reader && (!pair || pair === reader));
+      assert(active === channel && playback?.reader() === reader);
     };
     try {
       await check();
-      if (!pair) {
-        pair = reader;
-        reader.signal.addEventListener("abort", () => { withdrawn = true; }, { once: true });
-      }
       if (head) return res.writeHead(204, { [proof]: lifetime }).end();
-      const result = await call("operation", op, signal) as Result;
-      assert(result && !withdrawn);
+      // Another operation can have failed during these checks. Nothing waits
+      // between here and sending. A later failure cannot take this answer.
+      assert(channel.ready);
+      const result = await channel.operation(op, signal);
+      assert(result);
       exact(object(result), ["status", "headers", "body"]);
       const bytes = decode(result.body, maxMedia);
       await check();
       res.writeHead(result.status, { ...result.headers, [proof]: lifetime, "content-length": String(bytes.length) }).end(bytes);
     } catch {
-      if (pair && !cancel.signal.aborted) withdrawn = true;
+      // Without a proof, a lost reply stays uncertain. The journal reads back
+      // before it repeats. The next request starts afresh.
       if (!res.destroyed && !res.headersSent) refuse(503);
     }
   }
@@ -246,15 +333,16 @@ export async function openAuthor(connection: Awaited<ReturnType<typeof connectAu
       server.maxRequestsPerSocket = 1;
       server.setTimeout(21_000, s => s.destroy());
       server.on("checkContinue", (_, res) => res.writeHead(417, { connection: "close" }).end());
-      server.on("error", fail);
+      server.on("error", stop);
       await once(server.listen(path), "listening");
       await chmod(path, 0o600);
       const info = await lstat(path);
       assert(info.isSocket() && info.uid === process.getuid!() && (info.mode & 0o7777) === 0o600);
-      void call("ready", null).then(value => { ready = value === lifetime; }, fail);
+      worker = supervise();
     },
     async close() {
-      fail();
+      stop();
+      await worker;
       if (server?.listening) {
         const closed = once(server, "close");
         server.close();
