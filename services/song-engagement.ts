@@ -137,16 +137,32 @@ const COMMENT_WINDOW = 3_600_000;
 const MEMBER_COMMENTS = 30;
 const COMMUNITY_COMMENTS = 600;
 
-/** Whether one more comment fits, for the batch that accepts it. Comments of the
- * hour are always among the newest COMMUNITY_COMMENTS rows, so a long history
- * costs nothing: the plus sign keeps SQLite on the row order. A deleted comment
- * keeps its row and its place. A time far ahead comes from a wrong clock. */
-function commentPlace(communityId: string, account: string, at: number) {
+/** When the next comment fits, or NULL if one fits now. Comments of the hour are
+ * always among the newest COMMUNITY_COMMENTS rows, so a long history costs
+ * nothing: the plus sign keeps SQLite on the row order. A deleted comment keeps
+ * its row and its place. A time far ahead comes from a wrong clock. */
+function commentWait(communityId: string, account: string, at: number) {
+  const recent = `SELECT created_at FROM (SELECT account_id, created_at FROM song_comments WHERE +community_id=?
+    ORDER BY seq DESC LIMIT ${COMMUNITY_COMMENTS}) WHERE created_at>? AND created_at<?`;
+  const values = [communityId, at - COMMENT_WINDOW, at + COMMENT_WINDOW];
   return {
-    sql: `(SELECT count(*)<${COMMUNITY_COMMENTS} AND coalesce(sum(account_id=?),0)<${MEMBER_COMMENTS}
-      FROM (SELECT account_id, created_at FROM song_comments WHERE +community_id=?
-        ORDER BY seq DESC LIMIT ${COMMUNITY_COMMENTS}) WHERE created_at>? AND created_at<?)`,
-    values: [account, communityId, at - COMMENT_WINDOW, at + COMMENT_WINDOW],
+    sql: `(SELECT max(created_at)+${COMMENT_WINDOW} FROM (
+      SELECT * FROM (${recent} ORDER BY created_at DESC LIMIT 1 OFFSET ${COMMUNITY_COMMENTS - 1})
+      UNION ALL SELECT * FROM (${recent} AND account_id=? ORDER BY created_at DESC LIMIT 1 OFFSET ${MEMBER_COMMENTS - 1})))`,
+    values: [...values, ...values, account],
+  };
+}
+
+function tooFast(until: unknown, at: number) {
+  return new CommunityError("song_comments_too_fast", 429, { retryAfter: Math.ceil((Number(until) - at) / 1000) });
+}
+
+/** The comment that a reply, vote or removal refers to can still be used. */
+function commentShown(communityId: string, postId: string, id: string, author?: string) {
+  return {
+    sql: `EXISTS (SELECT 1 FROM song_comments WHERE community_id=? AND post_id=? AND id=? AND body IS NOT NULL
+      AND NOT ${isBlocked("song_comments.account_id")}${author === undefined ? "" : " AND account_id=?"})`,
+    values: [communityId, postId, id, ...(author === undefined ? [] : [author])],
   };
 }
 
@@ -262,6 +278,18 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
       await confirm();
       insist(!request.signal.aborted && available(service, communityId), "verification_changed", 409);
       return { state: step === "cancel" ? "cancelled" : "complete" };
+    }
+    // Nobody scans for a comment that has no place now. The limit is checked
+    // again when the comment is saved. A saved request goes on to its receipt.
+    if (step === "open" && action?.kind === "comment" && "body" in action) {
+      const at = now(), live = liveSession(context, session, at), wait = commentWait(communityId, session.account_id, at);
+      const guards = [visible, live, discussion,
+        ...(action.parentId ? [commentShown(communityId, postId, action.parentId)] : []),
+        { sql: "NOT EXISTS (SELECT 1 FROM song_commands WHERE request_id=?)", values: [requestId] }];
+      const refused = await db.prepare(`SELECT until FROM (SELECT ${wait.sql} AS until)
+        WHERE until IS NOT NULL AND ${guards.map(g => g.sql).join(" AND ")}`)
+        .bind(...wait.values, ...guards.flatMap(g => g.values)).first();
+      if (refused) throw tooFast(refused.until, at);
     }
     return service.interact(Object.freeze(scope), step, request.signal, confirm);
   }
@@ -387,20 +415,17 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const attempt = token(), target = action.kind === "comment" ? token() : action.commentId ?? postId;
   const referenced = action.kind === "comment" ? action.parentId : action.commentId;
   const guards = [visible, live, discussion, unique, membership];
-  if (referenced) guards.push({
-    sql: `EXISTS (SELECT 1 FROM song_comments WHERE community_id=? AND post_id=? AND id=? AND body IS NOT NULL
-      AND NOT ${isBlocked("song_comments.account_id")}${action.kind === "delete" ? " AND account_id=?" : ""})`,
-    values: [communityId, postId, referenced, ...(action.kind === "delete" ? [account] : [])],
-  });
+  if (referenced) guards.push(commentShown(communityId, postId, referenced, action.kind === "delete" ? account : undefined));
   if (action.kind === "vote") guards.push({
     sql: `coalesce((SELECT version FROM song_votes WHERE community_id=? AND post_id=? AND target_id=? AND account_id=?),0)=?`,
     values: [communityId, postId, target, account, action.version],
   });
-  const place = action.kind === "comment" ? commentPlace(communityId, account, at) : undefined;
-  // True only when every other condition holds. A saved receipt comes first.
-  const tooFast = place && db.prepare(`SELECT 1 WHERE ${guards.map(g => g.sql).join(" AND ")} AND NOT ${place.sql}`)
-    .bind(...guards.flatMap(g => g.values), ...place.values);
-  if (place) guards.push(place);
+  const wait = action.kind === "comment" ? commentWait(communityId, account, at) : undefined;
+  // A row only when every other condition holds. A saved receipt comes first.
+  const refusal = wait && db.prepare(`SELECT until FROM (SELECT ${wait.sql} AS until)
+    WHERE until IS NOT NULL AND ${guards.map(g => g.sql).join(" AND ")}`)
+    .bind(...wait.values, ...guards.flatMap(g => g.values));
+  if (wait) guards.push({ sql: `${wait.sql} IS NULL`, values: wait.values });
   // Only the attempt that inserted the receipt can mutate. Replays read that
   // same receipt even after the target was removed or the vote was replaced.
   const accepted = "EXISTS (SELECT 1 FROM song_commands WHERE request_id=? AND attempt=?)";
@@ -422,7 +447,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
       .bind(communityId, account, subject, requestId, attempt),
     ...(enrollment ? [enrollment] : []),
     effect,
-    ...(tooFast ? [tooFast] : []),
+    ...(refusal ? [refusal] : []),
     db.prepare("SELECT payload_hash,target_id FROM song_commands WHERE request_id=?").bind(requestId),
   ]);
   const status = results[0], receipt = results.at(-1)!;
@@ -431,7 +456,8 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   requireDiscussion(status.results[0].discussionOpen);
   const saved = receipt.results[0];
   insist(!status.results[0].conflict, "engagement_conflict", 409);
-  insist(saved || !tooFast || !results.at(-2)!.results.length, "song_comments_too_fast", 429);
+  const refused = refusal && results.at(-2)!.results[0];
+  if (!saved && refused) throw tooFast(refused.until, at);
   if (!saved && action.kind === "delete") insist(false, "comment_author_required", 403);
   insist(saved?.payload_hash === payload, "engagement_conflict", 409);
   return { requestId, targetId: saved.target_id };
