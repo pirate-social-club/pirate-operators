@@ -1,12 +1,13 @@
 import { accountSession, authenticatedWrite, type AccountSession, type AuthContext } from "../packages/community/accounts.ts";
 import { isBlocked } from "../packages/community/blocks.ts";
-import { CommunityError, exact, hashJson, hashText, insist, integer, jsonBody, text, token } from "../packages/community/common.ts";
+import { CommunityError, exact, hashJson, hashText, insist, integer, jsonBody, object, text, token } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { moderationReceiptQuery, replyReceiptQuery, voteReceiptQuery } from "../packages/community/member-actions.ts";
+import { web2RewardProfile } from "../packages/rewards/validation.ts";
 import { returnHold } from "./return-hold.ts";
 import { songShownFence } from "./song-changes.ts";
 import { songMembership } from "./song-membership.ts";
-import { membershipStore } from "./song-verification.ts";
+import { membershipStore, songEngagementScope } from "./song-verification.ts";
 import { discussionOpen, readSongVotes, readThread, requireDiscussion } from "./song-thread.ts";
 import type { UpgradeHold } from "./upgrade-hold.ts";
 
@@ -92,6 +93,8 @@ interface Thread {
   postId: string;
   now: () => number;
   verify?: SongVerification;
+  /** The installed server's signed settings omit discussion or turn it off. */
+  unselected?: boolean;
   upgradeHold?: UpgradeHold["UPGRADE_HOLD"];
   settled: () => Promise<CommunityConfig>;
   published: () => Promise<{ controller: string; transaction: string; pageApproved: boolean }>;
@@ -112,6 +115,57 @@ async function votesHeldOnReturn(upgradeHold: UpgradeHold["UPGRADE_HOLD"]) {
   }
 }
 
+/** Accept only the disabled profile that setup writes for this community
+ * (`hostServices`). It never shares its app with prizes. Any doubt is false. */
+export function discussionTurnedOff(profile: unknown, communityId: string, rewards?: string) {
+  if (typeof profile !== "string") return false;
+  try {
+    const row = object(JSON.parse(profile)), scope = songEngagementScope(communityId);
+    exact(row, ["schema", "enabled", "purpose", "communityId", "appId", "scope"]);
+    return row.schema === "pirate.song-engagement/1" && row.enabled === false && row.purpose === "song-engagement" &&
+      row.communityId === communityId && row.scope === scope && scope !== "0" &&
+      typeof row.appId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(row.appId) &&
+      (rewards === undefined || web2RewardProfile(rewards).veryAppId !== row.appId);
+  } catch {
+    return false;
+  }
+}
+
+// New comments and replies in any one hour, on all songs of the community.
+// The amounts are first estimates. Nothing stored depends on them.
+const COMMENT_WINDOW = 3_600_000;
+const MEMBER_COMMENTS = 30;
+const COMMUNITY_COMMENTS = 600;
+
+/** When the next comment fits, or NULL if one fits now. Comments of the hour are
+ * always among the newest COMMUNITY_COMMENTS rows, so a long history costs
+ * nothing: the plus sign keeps SQLite on the row order. A deleted comment keeps
+ * its row and its place. A time far ahead comes from a wrong clock. */
+function commentWait(communityId: string, account: string, at: number) {
+  const recent = `SELECT created_at FROM (SELECT account_id, created_at FROM song_comments WHERE +community_id=?
+    ORDER BY seq DESC LIMIT ${COMMUNITY_COMMENTS}) WHERE created_at>? AND created_at<?`;
+  const values = [communityId, at - COMMENT_WINDOW, at + COMMENT_WINDOW];
+  return {
+    sql: `(SELECT max(created_at)+${COMMENT_WINDOW} FROM (
+      SELECT * FROM (${recent} ORDER BY created_at DESC LIMIT 1 OFFSET ${COMMUNITY_COMMENTS - 1})
+      UNION ALL SELECT * FROM (${recent} AND account_id=? ORDER BY created_at DESC LIMIT 1 OFFSET ${MEMBER_COMMENTS - 1})))`,
+    values: [...values, ...values, account],
+  };
+}
+
+function tooFast(until: unknown, at: number) {
+  return new CommunityError("song_comments_too_fast", 429, { retryAfter: Math.ceil((Number(until) - at) / 1000) });
+}
+
+/** The comment that a reply, vote or removal refers to can still be used. */
+function commentShown(communityId: string, postId: string, id: string, author?: string) {
+  return {
+    sql: `EXISTS (SELECT 1 FROM song_comments WHERE community_id=? AND post_id=? AND id=? AND body IS NOT NULL
+      AND NOT ${isBlocked("song_comments.account_id")}${author === undefined ? "" : " AND account_id=?"})`,
+    values: [communityId, postId, id, ...(author === undefined ? [] : [author])],
+  };
+}
+
 const receiptSearch = new RegExp("^" + moderationReceiptQuery + "$");
 const voteReceiptSearch = new RegExp("^" + voteReceiptQuery + "$");
 const replyReceiptSearch = new RegExp("^" + replyReceiptQuery + "$");
@@ -120,6 +174,10 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const { db, context, postId, now, verify } = thread, { communityId } = context;
   const { search } = new URL(request.url), write = request.method === "POST";
   insist(request.method === "GET" || (write && !anonymous), "method_not_allowed", 405);
+  // A 404 hides the optional controls. Give it only when the plans show that this
+  // is no returned site. A hold, an unreadable answer and every write go on below.
+  if (thread.unselected && !write && thread.upgradeHold && !await votesHeldOnReturn(thread.upgradeHold))
+    throw new CommunityError("not_found", 404);
   const voteRead = !write && search === "?view=vote";
   const moderationLookup = !write && !anonymous && receiptSearch.exec(search);
   const voteLookup = !write && !anonymous && !moderationLookup && voteReceiptSearch.exec(search);
@@ -220,6 +278,18 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
       await confirm();
       insist(!request.signal.aborted && available(service, communityId), "verification_changed", 409);
       return { state: step === "cancel" ? "cancelled" : "complete" };
+    }
+    // Nobody scans for a comment that has no place now. The limit is checked
+    // again when the comment is saved. A saved request goes on to its receipt.
+    if (step === "open" && action?.kind === "comment" && "body" in action) {
+      const at = now(), live = liveSession(context, session, at), wait = commentWait(communityId, session.account_id, at);
+      const guards = [visible, live, discussion,
+        ...(action.parentId ? [commentShown(communityId, postId, action.parentId)] : []),
+        { sql: "NOT EXISTS (SELECT 1 FROM song_commands WHERE request_id=?)", values: [requestId] }];
+      const refused = await db.prepare(`SELECT until FROM (SELECT ${wait.sql} AS until)
+        WHERE until IS NOT NULL AND ${guards.map(g => g.sql).join(" AND ")}`)
+        .bind(...wait.values, ...guards.flatMap(g => g.values)).first();
+      if (refused) throw tooFast(refused.until, at);
     }
     return service.interact(Object.freeze(scope), step, request.signal, confirm);
   }
@@ -345,15 +415,17 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const attempt = token(), target = action.kind === "comment" ? token() : action.commentId ?? postId;
   const referenced = action.kind === "comment" ? action.parentId : action.commentId;
   const guards = [visible, live, discussion, unique, membership];
-  if (referenced) guards.push({
-    sql: `EXISTS (SELECT 1 FROM song_comments WHERE community_id=? AND post_id=? AND id=? AND body IS NOT NULL
-      AND NOT ${isBlocked("song_comments.account_id")}${action.kind === "delete" ? " AND account_id=?" : ""})`,
-    values: [communityId, postId, referenced, ...(action.kind === "delete" ? [account] : [])],
-  });
+  if (referenced) guards.push(commentShown(communityId, postId, referenced, action.kind === "delete" ? account : undefined));
   if (action.kind === "vote") guards.push({
     sql: `coalesce((SELECT version FROM song_votes WHERE community_id=? AND post_id=? AND target_id=? AND account_id=?),0)=?`,
     values: [communityId, postId, target, account, action.version],
   });
+  const wait = action.kind === "comment" ? commentWait(communityId, account, at) : undefined;
+  // A row only when every other condition holds. A saved receipt comes first.
+  const refusal = wait && db.prepare(`SELECT until FROM (SELECT ${wait.sql} AS until)
+    WHERE until IS NOT NULL AND ${guards.map(g => g.sql).join(" AND ")}`)
+    .bind(...wait.values, ...guards.flatMap(g => g.values));
+  if (wait) guards.push({ sql: `${wait.sql} IS NULL`, values: wait.values });
   // Only the attempt that inserted the receipt can mutate. Replays read that
   // same receipt even after the target was removed or the vote was replaced.
   const accepted = "EXISTS (SELECT 1 FROM song_commands WHERE request_id=? AND attempt=?)";
@@ -375,6 +447,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
       .bind(communityId, account, subject, requestId, attempt),
     ...(enrollment ? [enrollment] : []),
     effect,
+    ...(refusal ? [refusal] : []),
     db.prepare("SELECT payload_hash,target_id FROM song_commands WHERE request_id=?").bind(requestId),
   ]);
   const status = results[0], receipt = results.at(-1)!;
@@ -383,6 +456,8 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   requireDiscussion(status.results[0].discussionOpen);
   const saved = receipt.results[0];
   insist(!status.results[0].conflict, "engagement_conflict", 409);
+  const refused = refusal && results.at(-2)!.results[0];
+  if (!saved && refused) throw tooFast(refused.until, at);
   if (!saved && action.kind === "delete") insist(false, "comment_author_required", 403);
   insist(saved?.payload_hash === payload, "engagement_conflict", 409);
   return { requestId, targetId: saved.target_id };

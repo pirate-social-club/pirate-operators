@@ -1325,7 +1325,12 @@ The operator runs `setup`. Then the owner reviews and approves. Until then “Us
 
 ### Approval 2, “Install on this server”
 
-Plan and arm only now, when the owner is present for approval 2. The owner may take a break of days before this. Never leave registration open over a pause. The service refuses to register 15 minutes after `arm-service`. If the owner stops after `armed`, or the 15 minutes have passed, run `disarm`. To go on later, use a new empty `ORIGIN_JOURNAL`, run `plan` again, have its `review` approved and arm once. That is allowed only if no registration was sent. The old journal cannot arm again.
+Plan and arm only now, when the owner is present for approval 2. The owner may take a break of days before this. Never leave registration open over a pause. The service refuses to register 15 minutes after `arm-service`. If the owner stops after `armed`, or the 15 minutes have passed, run `disarm` and require `contained` or `closed`. After `disarm_outcome_unknown_do_not_retry`, do not repeat it, and call the reviewer. Closing removes the key from the service. It does not cancel a request that the service already accepted, or a registration that is already signed. Keep `REQUEST`, `REVIEW` and the whole `ORIGIN_JOURNAL`. The old journal cannot arm again.
+
+The next step depends on the main address.
+
+- With an ordinary web address, use a new empty `ORIGIN_JOURNAL`, run `plan` again, have its `review` approved and arm once. That is allowed only if no registration was sent. First run `observe` with the old `REQUEST` and `REVIEW`. If it says `signed`, `dispatched`, `confirming`, `safe` or `closed`, follow that original instead. An error settles nothing.
+- With a Handshake name as the main address (`hostnameMode` is `hns-primary`), make no new request, journal or plan, and do not arm again. Neither the 15 minutes nor the answer `prepared` proves that the first request has ended. Leave the closed service unchanged, even for other sites, and wait until the reviewer has reconciled the original, as in [If registration is unresolved](self-hosting/launch-setup.md#if-registration-is-unresolved). This does not lift the stop for `hns-primary` in step 6.
 
 1. The administrator exports the plan, which exists only now, and sends it to the operator as `PREPARATION`.
 

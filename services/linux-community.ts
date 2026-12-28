@@ -88,7 +88,7 @@ export function createLinuxCommunity(boot?: LinuxSongBoot) {
         ? await timing.measure("native_original",()=>web2ApplicationRelease(env)) : undefined;
       const original=release?.original;
       const bound=await installedOriginal(clean,deployment,original);
-      const dispatch = discussion.bind(env, release);
+      const dispatch = discussion.bind(env, release, ctx && (work => ctx.waitUntil(work)));
       checked = true;
       const author = await installedLiveAuthor(env, request, release);
       const reader = author ? undefined : installedLiveRead(env, request, release);
@@ -136,6 +136,11 @@ const background = {
   },
 } satisfies ExportedHandler<LinuxCommunityEnv, CommunityQueueJob>;
 
+/** The launcher gave no whole answer: refused, dropped, cut off or out of time.
+ * An answer it did give, an unexplained 503 included, is never this. */
+class LaunchUnreachable extends Error {}
+const whole = <T>(read: Promise<T>) => read.catch((): never => { throw new LaunchUnreachable(); });
+
 function installedDiscussion(env: LinuxCommunityEnv): LinuxSongBoot | undefined {
   const { DB: database, UPGRADE_HOLD: plans, DISCUSSION_LAUNCH: launch, NATIVE_DISCUSSION_JSON: binding,
     SONG_ENGAGEMENT_PROFILE_JSON: profile, REWARDS_PROFILE_JSON: rewards, NATIVE_APPLICATION_UPGRADE_JSON: upgrade,
@@ -168,14 +173,14 @@ function installedDiscussion(env: LinuxCommunityEnv): LinuxSongBoot | undefined 
   };
   type LaunchCheck =
     | { status: "ok"; checked: string; expiry: number }
-    | { status: "starting" | "cutover" | "stale" };
+    | { status: "starting" | "cutover" | "stale" | "unreachable" };
   async function currentLaunch(): Promise<LaunchCheck> {
     const startEpoch = epoch;
     const raw = new Uint8Array(32);
     crypto.getRandomValues(raw);
     const nonce = Array.from(raw, b => b.toString(16).padStart(2, "0")).join("");
-    const response = await launch!.fetch("http://discussion-launch/current?nonce=" + nonce,
-      { redirect: "manual", signal: AbortSignal.timeout(5000) });
+    const response = await whole(launch!.fetch("http://discussion-launch/current?nonce=" + nonce,
+      { redirect: "manual", signal: AbortSignal.timeout(5000) }));
     if (response.redirected) throw Error();
     if (response.status === 425) {
       await response.body?.cancel();
@@ -183,7 +188,7 @@ function installedDiscussion(env: LinuxCommunityEnv): LinuxSongBoot | undefined 
       return { status: "starting" };
     }
     if (response.status === 423) {
-      const held = object(await response.json());
+      const held = object(JSON.parse(await whole(response.text())));
       exact(held, ["status", "digest", "expiresAt", "nonce"]);
       const expiry = held.expiresAt;
       if (held.status !== "cutover" || held.digest !== expected || held.nonce !== nonce ||
@@ -196,7 +201,7 @@ function installedDiscussion(env: LinuxCommunityEnv): LinuxSongBoot | undefined 
       await response.body?.cancel();
       throw Error();
     }
-    const proof = object(await response.json());
+    const proof = object(JSON.parse(await whole(response.text())));
     exact(proof, ["digest", "expiresAt", "nonce"]);
     const expiry = proof.expiresAt;
     const checked = proof.digest;
@@ -205,6 +210,16 @@ function installedDiscussion(env: LinuxCommunityEnv): LinuxSongBoot | undefined 
         expiry <= Date.now() || lost) throw Error();
     if (epoch !== startEpoch) return { status: "stale" };
     return { status: "ok", checked, expiry };
+  }
+  // Losing contact proves nothing either way. It ends all authority given so far,
+  // and only a later request's own complete check can give any again.
+  async function checkLaunch(): Promise<LaunchCheck> {
+    try { return await currentLaunch(); }
+    catch (error) {
+      if (lost || !(error instanceof LaunchUnreachable)) { retire(); throw error; }
+      if (confirmed !== undefined) suspend();
+      return { status: "unreachable" };
+    }
   }
 
   // Policy, store and boot cannot be replaced under this child. Each acquisition
@@ -228,8 +243,8 @@ function installedDiscussion(env: LinuxCommunityEnv): LinuxSongBoot | undefined 
       if (lost) return;
       const acquiredEpoch = epoch;
       let result: LaunchCheck;
-      try { result = await currentLaunch(); }
-      catch { retire(); return; }
+      try { result = await checkLaunch(); }
+      catch { return; }
       if (result.status !== "ok") return result.status;
       if (acquiredEpoch !== epoch) return "stale";
       const { checked, expiry } = result;
@@ -256,15 +271,13 @@ function installedDiscussion(env: LinuxCommunityEnv): LinuxSongBoot | undefined 
           leases--;
           if (lost) throw Error();
           const suspended = acquiredEpoch !== epoch;
-          let after: LaunchCheck;
-          try { after = await currentLaunch(); }
-          catch (error) { retire(); throw error; }
+          let after = await checkLaunch();
           if (after.status === "stale") {
-            try { after = await currentLaunch(); }
-            catch (error) { retire(); throw error; }
+            after = await checkLaunch();
             if (after.status === "ok") return "stale" as const;
           }
-          if (after.status === "cutover" || after.status === "stale") return after.status;
+          if (after.status === "cutover" || after.status === "stale" || after.status === "unreachable")
+            return after.status;
           if (after.status !== "ok") { retire(); throw Error(); }
           if (suspended || acquiredEpoch !== epoch) return "stale" as const;
           if (confirmed === expected) validUntil = after.expiry;

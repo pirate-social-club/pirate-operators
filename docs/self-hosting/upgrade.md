@@ -232,16 +232,61 @@ sudo journalctl -n 20 -u 'community-upgrade-*'
 
 `recovery_waits` gives the time of the next try, and the line above it the reason. `recovery_ended` means that no further try comes, although the site does not answer. If the reason stays the same, repeat the command and follow its `next`.
 
-If you finished the upgrade by hand, then began a restore by hand and that was cut, `community-upgrade` ends with 5 and `going_back_incomplete`, because only you may give up what members did since. Finish that restore yourself, then repeat `community-upgrade`:
+### Look at the state before you do anything by hand
+
+If every repeat ends with `going_back_incomplete` or `upgrade_cleanup_unfinished`, look first. A restore by hand puts the database back to the moment of the upgrade, and that is safe in few cases. Take the values from the last answer of `community-upgrade`. Its `repeat` ends with the release digest, `--site` and SITE. `FOLDER` is the first 16 characters of that digest:
 
 ```sh
-sudo sh -c 'grep -h web2-upgrade-cli.ts /var/lib/pirate-web2-upgrade/SITE/*/receipts.jsonl' | tail -n 1  # shows RELEASE and, after --config, OPERATION
-umask 077 && cd / && sudo setpriv --reuid 1000 --regid 1000 --groups "$(stat -c %g /run/docker.sock)" env -i HOME=/ PATH=/usr/sbin:/usr/bin:/sbin:/bin RELEASE/toolchain/node --import RELEASE/toolchain/node_modules/tsx/dist/loader.mjs RELEASE/source/deploy/linux/web2-upgrade-cli.ts --config OPERATION --action restore-backup
+sudo grep -h web2-upgrade-cli.ts /var/lib/pirate-web2-upgrade/SITE/FOLDER/receipts.jsonl | tail -n 1  # shows RELEASE, after --config OPERATION, and after --operation-sha256 OPERATION_DIGEST
+umask 077 && cd / && sudo setpriv --reuid 1000 --regid 1000 --groups "$(stat -c %g /run/docker.sock)" env -i HOME=/ PATH=/usr/sbin:/usr/bin:/sbin:/bin RELEASE/toolchain/node --import RELEASE/toolchain/node_modules/tsx/dist/loader.mjs RELEASE/source/deploy/linux/web2-upgrade-cli.ts --config OPERATION --operation-sha256 OPERATION_DIGEST --action status
 ```
 
-`RELEASE` is the part of the program's path before `/toolchain/node`. To keep the new version instead, use `--action abort-restore-pre-swap`. That works only before the database was replaced. If the upgrade itself was never finished, repeat `community-upgrade` after it: it finishes the upgrade or brings the old version back. Until then the new version does no work of its own.
+`RELEASE` is the part of the program's path before `/toolchain/node`. Take all three values from that one line, and never from another folder: each upgrade has its own, and the one that comes last by name need not be the newest. If the first command shows nothing, or the second one refuses, [stop](#if-you-have-to-stop).
 
-If every repeat ends with `upgrade_cleanup_unfinished`, the new version may have lost its container after the last check. Nobody has reached it yet, so you may go back: run the command above with `--action restore-backup --successor-never-opened`, also if it refuses, then repeat `community-upgrade`. It finishes the way back, or upgrades again.
+`--action status` only reads. Compare its `state` and `journalPhase` with this table, letter by letter. `starting_predecessor` is not `starting`.
+
+| Last answer of `community-upgrade` | `state` | `journalPhase` | What to do |
+| --- | --- | --- | --- |
+| `going_back_incomplete` with `journalPhase` `starting` | `in_progress` | `starting` | [Go back once](#go-back-once) |
+| `upgrade_cleanup_unfinished` | `completed` | `completed` | [Go back once](#go-back-once) |
+| `going_back_incomplete` with `journalPhase` `null` | `restoring` | `null` | Only if you began that restore yourself: [finish it](#finish-a-restore-that-you-began) |
+| Anything else, also `rolling_back` | | | Repeat `community-upgrade` only. If the answer stays the same, [stop](#if-you-have-to-stop) |
+
+With `rolling_back` the old version may already have run again and posted, paid or deleted something. A restore would remove that from its database, and the tool does not refuse it on every site, with or without `--successor-never-opened`. So run no `restore-backup` there.
+
+### Go back once
+
+Only for the first two rows of the table. The new version may have lost its container, or it does not answer. The service opens the site only after the upgrade's last step, so the tool can still go back if that step has not begun. Run the second command above once more, with `--action restore-backup --successor-never-opened` in place of `--action status`:
+
+- If it refuses with `web2_restore_successor_was_opened`, [stop](#if-you-have-to-stop).
+- After any other answer, repeat `community-upgrade`. It finishes the way back, or upgrades again. If it ends the same way again, stop there too.
+
+### Finish a restore that you began
+
+Only for the third row: you finished the upgrade by hand, then began a restore by hand, and that was cut. `community-upgrade` does not go on with it, because only you may give up what members did since. If members have used the new version, finishing the restore gives up everything they did since the upgrade, so decide that with the community owner. Then run the second command above with `--action restore-backup` in place of `--action status`, and repeat `community-upgrade`.
+
+To keep the new version instead, use `--action abort-restore-pre-swap`, then repeat `community-upgrade`. That works only before the database was replaced.
+
+If you did not begin that restore yourself, or do not know who did, [stop](#if-you-have-to-stop).
+
+### If you have to stop
+
+The site stays down until people have reviewed it. That is better than a step that may lose data.
+
+After `web2_restore_successor_was_opened` this is why: just before its last step, the upgrade records that the new version may open. From then on `--successor-never-opened` is refused for good, also if the power failed right after that record and nobody has reached the site. If the new container still exists, repeating `community-upgrade` can still finish the upgrade once that container answers. If the container is gone, no repeat helps: the upgrade never makes a new one at this point, and there is no approved way back.
+
+Do not try to get past a refusal. Run no `restore-backup`, with or without `--successor-never-opened`: some sites do not refuse it, and it can replace newer data with the old copy. Do not delete, edit or put back a journal, a receipt or the record of opening, do not make a container by hand, do not start another upgrade, and do not run a Docker clean-up. The server's own repeats may go on.
+
+Keep the server and its disk as they are, above all:
+
+- `/var/lib/pirate-web2-upgrade/SITE` with all its folders, and the file `OPERATION` with the folder it lies in;
+- the folders that `OPERATION` names as `bindingDirectory`, `maintenanceDirectory`, `controlDirectory` and `stateRoots`, with every backup, `upgrade-opened` and `restore-preserved` in them;
+- the release folders and Docker images of both versions, and any container that is left;
+- your latest encrypted copy from before the upgrade. A new one is refused while the upgrade is open.
+
+Save the last answer of `community-upgrade`, the output of `--action status`, of `sudo docker ps -a --no-trunc` and of the `journalctl` command above, without `-n 20`, in a private folder on another computer. Ask the people who gave you the release for help. Tell them the commits of both versions, the error codes, `state` and `journalPhase`, whether the container is gone, and whether anybody ran a command or changed a file by hand. Send no databases, keys or tokens.
+
+Somebody who maintains the upgrade tool must compare this with the code of exactly these releases, and a second person must review any step before you run it. The community owner must agree if a step can lose data. If they find no safe step, this server cannot go on. What remains is [a return on a fresh server](community-return.md) from the copy pulled before the upgrade. Everything since that copy is lost, and the old server must be destroyed first, and with it everything you kept. So begin that only after the review and with the owner's agreement.
 
 ## If the site does not answer after the upgrade
 
@@ -249,7 +294,7 @@ The command ends with 5 and either `"status":"done","siteOk":false` or an error 
 
 Read the reason with `sudo journalctl --no-pager -n 100 -u pirate-web2-SITE.service`. The service tries again every five seconds. "Waiting for network confirmation" ends by itself. Otherwise check the clock with `timedatectl`, the disks with `df -h`, and that nothing else uses ports 80 and 443; start `pirate-web2-SITE.service` if it is stopped, then repeat the same `community-upgrade` command.
 
-Do not restore the pre-upgrade backup. It is meant for an upgrade that never finished. A site with paid Live cannot be put back to that copy once the upgrade has finished; if neither a server fix nor a repaired release works, return the site on a fresh server from an encrypted backup pulled before the upgrade (everything since that backup is lost). Without paid Live, restore is refused once the new version has worked for a minute or two, and otherwise everything since the upgrade would be lost.
+Do not restore the pre-upgrade backup. It is meant for an upgrade that never finished. A site with paid Live cannot be put back to that copy once the upgrade has finished; if neither a server fix nor a repaired release works, return the site on a fresh server from an encrypted backup pulled before the upgrade (everything since that backup is lost). Do not rely on a refusal on any other site. A site with comments and votes refuses it too, but elsewhere the tool may accept the restore long after members have come back, and then everything since the upgrade is gone from the site.
 
 If the reason is in the release, ask the people who gave it to you for a repaired one and install it with `community-upgrade` as usual, even if `pirate-web2-SITE.service` is failed or inactive or the earlier command stopped at `"stage":"forward"`. All data stays. Check the new version's container with `sudo docker ps -a --filter name=pirate-web2-SITE-gen-`: if it stays `Up` twice a minute apart, or is stopped cleanly (for example after a reboot, because containers use `--restart=no`), install the repaired release with `community-upgrade`—the update checks the stopped container's identity and image against the installed record and starts it itself before taking the pre-upgrade baseline. If the container is missing or keeps crashing, start no other upgrade and ask for help. If the repaired release refuses with `old_service_did_not_release` because a killed service left its control lock or sockets behind, verify no `web2-service` or `caddy` process still runs (`pgrep -af 'web2-service|caddy'`), remove only the listed stale file from `state/control` or `state/inputs`, and repeat `community-upgrade`.
 
