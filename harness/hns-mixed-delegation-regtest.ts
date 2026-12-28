@@ -213,7 +213,7 @@ async function main() {
       scopeTag: "pirateclub-platform-scope-1",
       operatorIndex: 7,
       payeeAddress: stack.accounts.payeeB.address,
-      pirateFeeBps: 1500,
+      maxPirateFeeBps: 1500,
     });
 
     // Register `.pirateclub` on Handshake regtest with HIP-5 `_evm` delegation to the live V4 registry!

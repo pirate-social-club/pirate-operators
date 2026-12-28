@@ -292,6 +292,7 @@ export async function pirateNamesCommunityProxyApi(
         "tld",
         "maxAnnualRenewalPriceAtomic",
         "renewalToken",
+        "maxRoyaltyBps",
       ]);
       if (
         !keys.includes("idempotencyKey") ||
@@ -301,7 +302,7 @@ export async function pirateNamesCommunityProxyApi(
         return reply(
           {
             error: "request_conflict",
-            message: "expected idempotencyKey, label, and optional tld, maxAnnualRenewalPriceAtomic, renewalToken",
+            message: "expected idempotencyKey, label, and optional tld, maxAnnualRenewalPriceAtomic, renewalToken, maxRoyaltyBps",
           },
           400,
         );
@@ -323,6 +324,9 @@ export async function pirateNamesCommunityProxyApi(
       if (body.renewalToken !== undefined && typeof body.renewalToken !== "string") {
         return reply({ error: "invalid_renewal_limit", message: "renewalToken must be a string" }, 400);
       }
+      if (body.maxRoyaltyBps !== undefined && typeof body.maxRoyaltyBps !== "number" && typeof body.maxRoyaltyBps !== "string") {
+        return reply({ error: "invalid_royalty_limit", message: "maxRoyaltyBps must be a number or canonical integer string" }, 400);
+      }
       forwardBody = JSON.stringify({
         idempotencyKey: String(body.idempotencyKey ?? ""),
         label: String(body.label ?? ""),
@@ -331,6 +335,7 @@ export async function pirateNamesCommunityProxyApi(
           ? { maxAnnualRenewalPriceAtomic: body.maxAnnualRenewalPriceAtomic }
           : {}),
         ...(body.renewalToken !== undefined ? { renewalToken: body.renewalToken } : {}),
+        ...(body.maxRoyaltyBps !== undefined ? { maxRoyaltyBps: body.maxRoyaltyBps } : {}),
       });
     }
 

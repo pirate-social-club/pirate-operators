@@ -1116,7 +1116,7 @@ test("Zone sync runner config accepts TLSA in authorityProbe.requiredPayloads", 
       blockHash: `0x${"33".repeat(32)}`,
       transactionHash: `0x${"44".repeat(32)}`,
     },
-    constructor: { admin, paymentToken, treasury },
+    constructor: { admin, paymentToken, treasury, checkers: [admin], threshold: 1 },
   };
   const expectedSourceSha256 = sharedSourceSha256V4(source);
   const parsed = parseZoneSyncConfig({

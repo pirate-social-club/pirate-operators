@@ -207,7 +207,7 @@ test("Synced V5 a31c369 pin supports 5-arg setNamespaceOperator(..., retireOpera
       scopeTag: "club-handover-scope-1",
       operatorIndex: 7,
       payeeAddress: stack.accounts.payeeB.address,
-      pirateFeeBps: 1000,
+      maxPirateFeeBps: 1000,
       premiumLabels: [{ label: "flagship", price: 42_000_000n }],
     });
 

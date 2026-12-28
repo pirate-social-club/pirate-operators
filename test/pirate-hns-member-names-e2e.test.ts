@@ -30,6 +30,7 @@ import {
   keccak256,
   stringToHex,
   type Account,
+  type Address,
   type Hex,
   type TransactionSerializedEIP1559,
 } from "viem";
@@ -64,12 +65,13 @@ import {
 import { generateProfileHostKeyPair } from "../packages/community-names/profile-host-certs.ts";
 import {
   executePlannedRegistryActions,
-  planTldAdmission,
-  planTldRefresh,
+  planTldOpenV5,
+  planTldRefreshV5,
   prepareLiveTldMove,
   type PlannedRegistryAction,
 } from "../packages/community-names/tld-admission.ts";
-import type { V4ScopeProofPort } from "../packages/community-names/v4-claims.ts";
+import { AttestationActionV5 } from "../packages/community-names/v4-codec.ts";
+import type { NamespaceAttestationV5, V4ScopeProofPort } from "../packages/community-names/v4-claims.ts";
 import {
   encodeA,
   encodeAAAA,
@@ -615,19 +617,40 @@ test("Full E2E journey: 2 TLDs (with club.<tld>), claims, DNSSEC + DANE TLS 1.3 
       const installationId = keccak256(stringToHex(`e2e-inst-${tld}`));
       const scopeEvidenceHash = keccak256(stringToHex(`e2e-scope-ev-${tld}`));
       const zKey = dnsPdns.ensureZoneKey(`${tld}.`);
-      const nowSec = Number(await stack.currentNow());
+      const nowBig = await stack.currentNow();
+      const nowSec = Number(nowBig);
+      const nsId = sharedNamespaceIdFor(tld);
+      const checkerEpoch = (await stack.publicClient.readContract({
+        address: stack.source.registry,
+        abi: sharedRegistryV4Abi,
+        functionName: "checkerEpoch",
+      })) as bigint;
+      const att: NamespaceAttestationV5 = {
+        action: AttestationActionV5.Open,
+        namespaceId: nsId,
+        controller: stack.accounts.admin.address,
+        authorizationHash: authHash,
+        evidenceHash,
+        observedAt: nowBig,
+        validUntil: nowBig + 30n * 86400n,
+        submitBy: nowBig + 4n * 3600n,
+        checkerEpoch,
+        expectedRevision: 0n,
+      };
+      const sigs = await stack.signAttestation(att);
       const input = {
         tld,
+        controller: stack.accounts.admin.address,
         operator: stack.accounts.operatorB.address,
         payee: stack.accounts.payeeB.address,
-        pirateFeeBps: 1000,
-        maxAuthorityLifetimeSeconds: 30n * 86400n,
-        attestationLifetimeSeconds: 30n * 86400n,
+        maxPirateFeeBps: 1000,
         annualRenewalPrice: 5_000_000n,
         namespaceClaimLimit: 500n,
         minFreeLabelLength: 8,
         ...(entranceHostname ? { entranceHostname } : {}),
         reservedLabels: ["admin"],
+        attestation: att,
+        checkerSignatures: sigs,
         hnsVerification: {
           network: "regtest" as const,
           observedHolderAddress: "rs1qholder000000000000000000000000000000000",
@@ -665,31 +688,29 @@ test("Full E2E journey: 2 TLDs (with club.<tld>), claims, DNSSEC + DANE TLS 1.3 
             dnssecValid: true,
           },
         },
-        authorizationHash: authHash,
-        evidenceHash,
         scope: {
           communityId,
           installationId,
-          controller: stack.accounts.admin.address,
           evidenceHash: scopeEvidenceHash,
           submitter: stack.accounts.submitter.address,
           grantSigner: stack.accounts.grantSigner.address,
           totalClaimLimit: 250n,
         },
       };
-      const plan = await planTldAdmission(await stack.sourceOptions(), input);
+      const plan = await planTldOpenV5(await stack.sourceOptions(), input);
       assert.equal(plan.status, "ready");
+      assert.equal(plan.actions.length, 1, "V5 TLD open must fit in 1 transaction");
       await executePlannedRegistryActions(plan.actions, submitRegistryAction);
       await stack.settle();
       // Confirm idempotency on second run.
-      const secondPlan = await planTldAdmission(await stack.sourceOptions(), input);
-      assert.equal(secondPlan.status, "already_converged");
+      const secondPlan = await planTldOpenV5(await stack.sourceOptions(), input);
+      assert.equal(secondPlan.status, "already_open_matching");
       return {
         tld,
-        namespaceId: sharedNamespaceIdFor(tld),
+        namespaceId: nsId,
         authHash,
         scopeAuth: {
-          namespaceId: sharedNamespaceIdFor(tld),
+          namespaceId: nsId,
           communityId,
           installationId,
           controller: stack.accounts.admin.address,
@@ -1047,8 +1068,7 @@ test("Full E2E journey: 2 TLDs (with club.<tld>), claims, DNSSEC + DANE TLS 1.3 
       await stack.settle();
       currentDnsNowSec = Number(await stack.currentNow());
 
-      // Refresh `secondtld` using `planTldRefresh` + real UDP `probeAuthoritativeZoneHealth`!
-      const secondKey = dnsPdns.keys.get("secondtld.")!;
+      // Refresh `secondtld` using `planTldRefreshV5` + real UDP `probeAuthoritativeZoneHealth`!
       const secondHealth = await probeAuthoritativeZoneHealth({
         endpoints: [{ host: dnsPdns.dnsHost, port: dnsPdns.dnsPort, delegatedAddress: "127.0.0.1" }],
         allowLocalForwardingOverride: true,
@@ -1057,35 +1077,43 @@ test("Full E2E journey: 2 TLDs (with club.<tld>), claims, DNSSEC + DANE TLS 1.3 
         nowSeconds: currentDnsNowSec,
       });
       assert.equal(secondHealth.dnssecValid, true, `secondHealth invalid: ${secondHealth.detail}`);
-      const parentObs2: ParentChainObservation = {
-        provider: "hsd-e2e",
-        network: "regtest",
-        tld: "secondtld",
-        chainHeight: 2000,
-        bestBlockHash: "e".repeat(64),
-        blockTimeSeconds: currentDnsNowSec,
-        observedAtSeconds: currentDnsNowSec,
-        synced: true,
-        rootExists: true,
-        nameState: "CLOSED",
-        renewalPeriodEnd: 52_000,
-        remainingBlocks: 50_000,
-        nsTargets: ["ns1.secondtld."],
-        glue4: [{ ns: "ns1.secondtld.", address: "127.0.0.1" }],
-        txtValues: [],
-        dsRecords: [secondKey.ds],
-        unparsedRecordTypes: [],
+      const nowRefresh2 = await stack.currentNow();
+      const checkerEpoch2 = (await stack.publicClient.readContract({
+        address: stack.source.registry,
+        abi: sharedRegistryV4Abi,
+        functionName: "checkerEpoch",
+      })) as bigint;
+      const auth2Live = (await stack.publicClient.readContract({
+        address: stack.source.registry,
+        abi: sharedRegistryV4Abi,
+        functionName: "authority",
+        args: [admitted2.namespaceId],
+      })) as { controller: Address; bindingRevision: bigint };
+      const refreshAtt2: NamespaceAttestationV5 = {
+        action: AttestationActionV5.Refresh,
+        namespaceId: admitted2.namespaceId,
+        controller: auth2Live.controller,
+        authorizationHash: admitted2.authHash,
+        evidenceHash: keccak256(stringToHex("e2e-refresh-secondtld")),
+        observedAt: nowRefresh2,
+        validUntil: nowRefresh2 + 30n * 86400n,
+        submitBy: nowRefresh2 + 4n * 3600n,
+        checkerEpoch: checkerEpoch2,
+        expectedRevision: auth2Live.bindingRevision,
       };
-      const refreshPlan2 = await planTldRefresh(await stack.sourceOptions(), {
+      const refreshSigs2 = await stack.signAttestation(refreshAtt2);
+      const refreshPlan2 = await planTldRefreshV5(await stack.sourceOptions(), {
         tld: "secondtld",
-        network: "regtest",
-        expectedAuthorizationHash: admitted2.authHash,
-        expectedHolderId: "rs1qholder000000000000000000000000000000000",
-        observedHolderId: "rs1qholder000000000000000000000000000000000",
-        expectedNsTargets: ["ns1.secondtld."],
-        expectedGlueAddresses: ["127.0.0.1"],
-        parentObservation: parentObs2,
-        zoneHealth: secondHealth,
+        collectRefreshQuorum: async () => ({
+          status: "quorum_met",
+          digest: keccak256(stringToHex("e2e-refresh-digest-2")),
+          attestation: refreshAtt2,
+          signers: [stack.accounts.checker1.address, stack.accounts.checker2.address],
+          signatures: refreshSigs2,
+          threshold: 2,
+          checkerEpoch: checkerEpoch2,
+          refusals: [],
+        }),
       });
       assert.equal(refreshPlan2.status, "refresh_ready", `refresh blocked: ${refreshPlan2.reasons.join(",")}`);
       await executePlannedRegistryActions(refreshPlan2.actions, submitRegistryAction);

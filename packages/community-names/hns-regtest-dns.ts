@@ -6,6 +6,7 @@ import dgram from "node:dgram";
 import { createConnection, isIP } from "node:net";
 import type { DsRecord, ParentChainObservation } from "./hns-ds-lifecycle.ts";
 import { decodeA, decodeAAAA, decodeTXT, encodeName } from "./v4-codec.ts";
+import type { Hex } from "viem";
 
 export const DNS_TYPE_CODES = {
   A: 1,
@@ -482,6 +483,86 @@ export interface HsdRpcConfig {
   apiKey?: string;
   expectedNetwork: "regtest" | "main";
   providerName?: string;
+  requestTimeoutMs?: number;
+}
+
+export type HnsObservationUnavailableCode =
+  | "rpc_error"
+  | "network_mismatch"
+  | "node_not_synced"
+  | "tip_moving"
+  | "invalid_response"
+  | "utxo_not_live"
+  | "unconfirmed_utxo"
+  | "unknown_covenant"
+  | "holder_missing";
+
+export class HnsObservationUnavailableError extends Error {
+  readonly code: HnsObservationUnavailableCode;
+  constructor(code: HnsObservationUnavailableCode, message: string) {
+    super(`${code}: ${message}`);
+    this.name = "HnsObservationUnavailableError";
+    this.code = code;
+  }
+}
+
+export const KNOWN_HNS_COVENANTS = Object.freeze([
+  "REGISTER",
+  "UPDATE",
+  "RENEW",
+  "TRANSFER",
+  "FINALIZE",
+  "REVOKE",
+] as const);
+
+export type KnownHnsCovenant = (typeof KNOWN_HNS_COVENANTS)[number];
+
+const KNOWN_HNS_COVENANT_SET = new Set<string>(KNOWN_HNS_COVENANTS);
+
+export interface HnsNameBindingObservation {
+  readonly network: "regtest" | "main";
+  readonly tld: string;
+  readonly chainHeight: number;
+  readonly bestBlockHash: Hex;
+  readonly blockTimeSeconds: number;
+  readonly synced: boolean;
+  readonly nameState: string;
+  readonly expired: boolean;
+  readonly transferHeight: number;
+  readonly revokedHeight: number | null;
+  readonly renewalPeriodEnd: number | null;
+  readonly remainingBlocks: number | null;
+  /** Present when nameState === "CLOSED" and live UTXO was verified at bestBlockHash. */
+  readonly outpoint: string | null;
+  readonly holderAddress: string | null;
+  readonly confirmations: number | null;
+  readonly covenant: KnownHnsCovenant | null;
+  /** TXT records preserving per-RR boundaries (each outer item is one TXT RR's character strings). */
+  readonly txtRecords: readonly (readonly string[])[];
+  readonly nsTargets: readonly string[];
+  readonly glue4: readonly { ns: string; address: string }[];
+  readonly glue6: readonly { ns: string; address: string }[];
+  readonly dsRecords: readonly DsRecord[];
+}
+
+function extractHsdAddressField(raw: unknown): string | null {
+  if (typeof raw === "string" && raw.trim().length > 0) return raw.trim().toLowerCase();
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const str = (raw as { string?: unknown }).string;
+    if (typeof str === "string" && str.trim().length > 0) return str.trim().toLowerCase();
+  }
+  return null;
+}
+
+function normalizeBlockHashHex(raw: unknown): Hex {
+  if (typeof raw !== "string") {
+    throw new HnsObservationUnavailableError("invalid_response", "hsd block hash is not a string");
+  }
+  const stripped = raw.trim().toLowerCase().replace(/^0x/, "");
+  if (!/^[0-9a-f]{64}$/.test(stripped)) {
+    throw new HnsObservationUnavailableError("invalid_response", `invalid hsd block hash: ${raw}`);
+  }
+  return `0x${stripped}` as Hex;
 }
 
 export class HsdRpcClient {
@@ -495,14 +576,31 @@ export class HsdRpcClient {
     if (this.config.apiKey) {
       headers.authorization = `Basic ${Buffer.from(`x:${this.config.apiKey}`).toString("base64")}`;
     }
-    const response = await fetch(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ method, params }),
-    });
+    const timeoutMs = this.config.requestTimeoutMs ?? 5_000;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ method, params }),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      throw new HnsObservationUnavailableError(
+        "rpc_error",
+        `hsd RPC ${method} transport error: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      clearTimeout(timer);
+    }
     if (!response.ok) throw new Error(`hsd RPC ${method} HTTP ${response.status}`);
     const body = (await response.json()) as { result?: T; error?: { message?: string } };
     if (body.error) throw new Error(`hsd RPC ${method}: ${body.error.message ?? JSON.stringify(body.error)}`);
+    if (!Object.hasOwn(body, "result")) {
+      throw new HnsObservationUnavailableError("invalid_response", `hsd RPC ${method} omitted result`);
+    }
     return body.result as T;
   }
 
@@ -513,6 +611,309 @@ export class HsdRpcClient {
   wallet<T>(method: string, params: unknown[] = []): Promise<T> {
     if (!this.config.walletUrl) throw new Error("hsd walletUrl is not configured");
     return this.call<T>(this.config.walletUrl, method, params);
+  }
+
+  /** Tip-bracketed, fail-closed Handshake observation for V5 checkers and live proof ports.
+   * Never defaults missing RPC fields to NONE/empty records, never uses `getrawtransaction`
+   * to fake UTXO liveness when `gettxout` returns null, and preserves per-RR TXT boundaries. */
+  async observeNameBinding(tld: string): Promise<HnsNameBindingObservation> {
+    const normalized = tld.trim().toLowerCase().replace(/\.$/, "");
+    if (!normalized) {
+      throw new HnsObservationUnavailableError("invalid_response", "empty tld");
+    }
+    type ChainInfo = {
+      chain?: unknown;
+      blocks?: unknown;
+      bestblockhash?: unknown;
+      verificationprogress?: unknown;
+      initialblockdownload?: unknown;
+    };
+    type HeaderInfo = { hash?: unknown; height?: unknown; time?: unknown };
+    type NameInfo = {
+      info?: {
+        state?: unknown;
+        expired?: unknown;
+        transfer?: unknown;
+        revoked?: unknown;
+        owner?: { hash?: unknown; index?: unknown } | null;
+        stats?: { renewalPeriodEnd?: unknown } | null;
+      } | null;
+    } | null;
+    type ResourceInfo = {
+      records?: Array<{
+        type?: unknown;
+        ns?: unknown;
+        address?: unknown;
+        txt?: unknown;
+        keyTag?: unknown;
+        algorithm?: unknown;
+        digestType?: unknown;
+        digest?: unknown;
+      }>;
+    } | null;
+    type TxOutInfo = {
+      bestblock?: unknown;
+      confirmations?: unknown;
+      address?: unknown;
+      scriptPubKey?: { address?: unknown; addresses?: unknown[] };
+      covenant?: { action?: unknown; type?: unknown } | null;
+    } | null;
+
+    let lastTransientError: HnsObservationUnavailableError | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let before: ChainInfo;
+      let hdr: HeaderInfo;
+      let nInfo: NameInfo;
+      let res: ResourceInfo;
+      let utxo: TxOutInfo = null;
+      let after: ChainInfo;
+      try {
+        before = await this.node<ChainInfo>("getblockchaininfo");
+      } catch (error) {
+        if (error instanceof HnsObservationUnavailableError) throw error;
+        throw new HnsObservationUnavailableError("rpc_error", error instanceof Error ? error.message : String(error));
+      }
+      if (!before || typeof before !== "object" || Array.isArray(before)) {
+        throw new HnsObservationUnavailableError("invalid_response", "getblockchaininfo did not return an object");
+      }
+      if (before.chain !== this.config.expectedNetwork) {
+        throw new HnsObservationUnavailableError(
+          "network_mismatch",
+          `hsd network mismatch: expected ${this.config.expectedNetwork}, got ${String(before.chain)}`,
+        );
+      }
+      if (typeof before.blocks !== "number" || !Number.isSafeInteger(before.blocks) || before.blocks < 0) {
+        throw new HnsObservationUnavailableError("invalid_response", "invalid hsd chain height");
+      }
+      const bestHashHex = normalizeBlockHashHex(before.bestblockhash);
+      const bestHashRaw = String(before.bestblockhash).trim().toLowerCase();
+      const verificationProgress =
+        typeof before.verificationprogress === "number" ? before.verificationprogress : undefined;
+      const synced =
+        before.initialblockdownload === true
+          ? false
+          : verificationProgress !== undefined
+            ? verificationProgress >= 0.9999 || (before.chain === "regtest" && before.blocks > 0)
+            : before.chain === "regtest" && before.blocks > 0;
+      if (!synced) {
+        throw new HnsObservationUnavailableError("node_not_synced", `hsd node for ${normalized} is not synced`);
+      }
+
+      try {
+        hdr = await this.node<HeaderInfo>("getblockheader", [bestHashRaw, true]);
+        nInfo = await this.node<NameInfo>("getnameinfo", [normalized, false]);
+      } catch (error) {
+        if (error instanceof HnsObservationUnavailableError) throw error;
+        throw new HnsObservationUnavailableError("rpc_error", error instanceof Error ? error.message : String(error));
+      }
+      if (!hdr || typeof hdr !== "object" || Array.isArray(hdr)) {
+        throw new HnsObservationUnavailableError("invalid_response", "getblockheader did not return an object");
+      }
+      if (
+        typeof hdr.height !== "number" ||
+        !Number.isSafeInteger(hdr.height) ||
+        typeof hdr.time !== "number" ||
+        !Number.isSafeInteger(hdr.time) ||
+        hdr.time <= 0
+      ) {
+        throw new HnsObservationUnavailableError("invalid_response", "getblockheader missing height or time");
+      }
+      const hdrHashHex = normalizeBlockHashHex(hdr.hash);
+      if (hdrHashHex !== bestHashHex || hdr.height !== before.blocks) {
+        lastTransientError = new HnsObservationUnavailableError("tip_moving", "getblockheader did not match chain tip");
+        continue;
+      }
+      if (!nInfo || typeof nInfo !== "object" || Array.isArray(nInfo)) {
+        throw new HnsObservationUnavailableError("invalid_response", "getnameinfo did not return an object");
+      }
+
+      const info = nInfo.info;
+      const nameState =
+        info && typeof info === "object" && typeof info.state === "string" && info.state.trim().length > 0
+          ? info.state.trim().toUpperCase()
+          : info === null
+            ? "OPENING"
+            : null;
+      if (!nameState) {
+        throw new HnsObservationUnavailableError("invalid_response", "getnameinfo missing info.state");
+      }
+
+      let outpoint: string | null = null;
+      let holderAddress: string | null = null;
+      let confirmations: number | null = null;
+      let covenant: KnownHnsCovenant | null = null;
+      try {
+        res = await this.node<ResourceInfo>("getnameresource", [normalized, false]);
+      } catch (error) {
+        if (error instanceof HnsObservationUnavailableError) throw error;
+        throw new HnsObservationUnavailableError("rpc_error", error instanceof Error ? error.message : String(error));
+      }
+
+      if (nameState === "CLOSED") {
+        const owner = info?.owner;
+        if (
+          !owner ||
+          typeof owner.hash !== "string" ||
+          !/^[0-9a-fA-F]{64}$/.test(owner.hash.trim()) ||
+          typeof owner.index !== "number" ||
+          !Number.isSafeInteger(owner.index) ||
+          owner.index < 0
+        ) {
+          throw new HnsObservationUnavailableError("invalid_response", `CLOSED name ${normalized} missing valid owner outpoint`);
+        }
+        const ownerHash = owner.hash.trim().toLowerCase();
+        const ownerIndex = owner.index;
+        try {
+          utxo = await this.node<TxOutInfo>("gettxout", [ownerHash, ownerIndex, false]);
+        } catch (error) {
+          if (error instanceof HnsObservationUnavailableError) throw error;
+          throw new HnsObservationUnavailableError("rpc_error", error instanceof Error ? error.message : String(error));
+        }
+        if (!utxo || typeof utxo !== "object") {
+          // Never fall back to getrawtransaction to fake liveness when the UTXO is absent/spent.
+          lastTransientError = new HnsObservationUnavailableError(
+            "utxo_not_live",
+            `gettxout returned null for CLOSED name ${normalized} outpoint ${ownerHash}:${ownerIndex}`,
+          );
+          continue;
+        }
+        if (utxo.bestblock !== undefined && normalizeBlockHashHex(utxo.bestblock) !== bestHashHex) {
+          lastTransientError = new HnsObservationUnavailableError("tip_moving", "gettxout bestblock differed from chain tip");
+          continue;
+        }
+        if (
+          typeof utxo.confirmations !== "number" ||
+          !Number.isSafeInteger(utxo.confirmations) ||
+          utxo.confirmations < 1
+        ) {
+          throw new HnsObservationUnavailableError(
+            "unconfirmed_utxo",
+            `UTXO for ${normalized} has ${String(utxo.confirmations)} confirmations`,
+          );
+        }
+        const rawCovenant =
+          utxo.covenant && typeof utxo.covenant === "object" && typeof utxo.covenant.action === "string"
+            ? utxo.covenant.action.trim().toUpperCase()
+            : "";
+        if (!KNOWN_HNS_COVENANT_SET.has(rawCovenant)) {
+          throw new HnsObservationUnavailableError(
+            "unknown_covenant",
+            `unknown or missing HNS covenant action '${rawCovenant}' for ${normalized}`,
+          );
+        }
+        const addr =
+          extractHsdAddressField(utxo.address) ??
+          extractHsdAddressField(utxo.scriptPubKey?.address) ??
+          extractHsdAddressField(utxo.scriptPubKey?.addresses?.[0]);
+        if (!addr) {
+          throw new HnsObservationUnavailableError("holder_missing", `live UTXO for ${normalized} has no holder address`);
+        }
+        outpoint = `${ownerHash}:${ownerIndex}`;
+        holderAddress = addr;
+        confirmations = utxo.confirmations;
+        covenant = rawCovenant as KnownHnsCovenant;
+      }
+
+      try {
+        after = await this.node<ChainInfo>("getblockchaininfo");
+      } catch (error) {
+        if (error instanceof HnsObservationUnavailableError) throw error;
+        throw new HnsObservationUnavailableError("rpc_error", error instanceof Error ? error.message : String(error));
+      }
+      if (
+        !after ||
+        typeof after !== "object" ||
+        after.chain !== before.chain ||
+        after.blocks !== before.blocks ||
+        normalizeBlockHashHex(after.bestblockhash) !== bestHashHex
+      ) {
+        lastTransientError = new HnsObservationUnavailableError(
+          "tip_moving",
+          `hsd tip changed during binding observation for ${normalized}`,
+        );
+        continue;
+      }
+
+      const rawRecords = res && typeof res === "object" && Array.isArray(res.records) ? res.records : [];
+      if (res !== null && (typeof res !== "object" || (res.records !== undefined && !Array.isArray(res.records)))) {
+        throw new HnsObservationUnavailableError("invalid_response", "getnameresource returned malformed payload");
+      }
+      const txtRecords: string[][] = [];
+      const nsTargets: string[] = [];
+      const glue4: Array<{ ns: string; address: string }> = [];
+      const glue6: Array<{ ns: string; address: string }> = [];
+      const dsRecords: DsRecord[] = [];
+      for (const rec of rawRecords) {
+        if (!rec || typeof rec !== "object") continue;
+        const type = typeof rec.type === "string" ? rec.type.toUpperCase() : "";
+        if (type === "TXT" && Array.isArray(rec.txt)) {
+          txtRecords.push(rec.txt.map(String));
+        } else if (type === "NS" && typeof rec.ns === "string") {
+          nsTargets.push(rec.ns);
+        } else if (type === "GLUE4" && typeof rec.ns === "string" && typeof rec.address === "string") {
+          glue4.push({ ns: rec.ns, address: rec.address });
+        } else if (type === "GLUE6" && typeof rec.ns === "string" && typeof rec.address === "string") {
+          glue6.push({ ns: rec.ns, address: rec.address });
+        } else if (
+          type === "DS" &&
+          typeof rec.keyTag === "number" &&
+          typeof rec.algorithm === "number" &&
+          typeof rec.digestType === "number" &&
+          typeof rec.digest === "string"
+        ) {
+          dsRecords.push({
+            keyTag: rec.keyTag,
+            algorithm: rec.algorithm,
+            digestType: rec.digestType,
+            digest: rec.digest.toLowerCase(),
+          });
+        }
+      }
+
+      const transferHeight =
+        typeof info?.transfer === "number" && Number.isSafeInteger(info.transfer) && info.transfer >= 0
+          ? info.transfer
+          : 0;
+      const revokedHeight =
+        typeof info?.revoked === "number" && Number.isSafeInteger(info.revoked) && info.revoked > 0
+          ? info.revoked
+          : null;
+      const renewalPeriodEnd =
+        typeof info?.stats?.renewalPeriodEnd === "number" && Number.isSafeInteger(info.stats.renewalPeriodEnd)
+          ? info.stats.renewalPeriodEnd
+          : null;
+      const remainingBlocks = renewalPeriodEnd !== null ? renewalPeriodEnd - before.blocks : null;
+      const expired =
+        Boolean(info?.expired) || (remainingBlocks !== null && remainingBlocks <= 0);
+
+      return {
+        network: before.chain as "regtest" | "main",
+        tld: normalized,
+        chainHeight: before.blocks,
+        bestBlockHash: bestHashHex,
+        blockTimeSeconds: hdr.time,
+        synced: true,
+        nameState,
+        expired,
+        transferHeight,
+        revokedHeight,
+        renewalPeriodEnd,
+        remainingBlocks,
+        outpoint,
+        holderAddress,
+        confirmations,
+        covenant,
+        txtRecords,
+        nsTargets,
+        glue4,
+        glue6,
+        dsRecords,
+      };
+    }
+    throw (
+      lastTransientError ??
+      new HnsObservationUnavailableError("tip_moving", `hsd tip unstable during binding observation for ${normalized}`)
+    );
   }
 
   async observeParent(tld: string, nowSeconds = Math.floor(Date.now() / 1000)): Promise<ParentChainObservation> {

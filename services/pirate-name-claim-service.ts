@@ -1,7 +1,8 @@
 // Standalone pirate-operators V5 grant-only free `label.<tld>` claim service.
-// Uses the reviewed SharedNameRegistryV5 interface (pirate-registry a31c369),
+// Uses the reviewed SharedNameRegistryV5 interface (pirate-registry 0fda099b / 617c63a),
 // enforces strict 8+ canonical labels, separates grantSigner and submitter,
-// enforces atomic D1 gas-budget + active-slot CAS guards, validates signed
+// enforces atomic D1 gas-budget + active-slot CAS guards, pins renewal and royalty
+// ceilings (defaulting missing royalty consent to 0 on every path and retry), validates signed
 // EIP-1559 transaction bytes before persistence and broadcast, resumes saved
 // original claims on explicit same-key retry within window, and allows explicit
 // re-claim only after confirmed expired-unconsumed or Released generation proof.
@@ -132,6 +133,7 @@ export interface PirateClaimQuoteView {
   initialPriceAtomic: string;
   renewalToken: Address;
   annualRenewalPriceAtomic: string;
+  royaltyBps: number;
   minFreeLabelLength: number;
   namespaceClaimsRemaining: string;
   scopeClaimsRemaining: string;
@@ -155,6 +157,7 @@ export interface PirateClaimView {
     generation: string;
     expiry: string;
     annualRenewalPriceAtomic: string;
+    royaltyBps: number;
     renewalToken: Address;
     blockNumber: string;
     blockHash: Hex;
@@ -203,14 +206,17 @@ interface StoredPreparedEnvelope {
   prepared: PreparedSharedClaimV4;
   acceptedMaxAnnualRenewalPrice?: bigint;
   acceptedRenewalToken?: Address;
+  acceptedMaxRoyaltyBps?: number;
 }
 
 const MAX_UINT128 = (1n << 128n) - 1n;
+const MAX_ROYALTY_BPS = 10_000;
 
 function parseAcceptedRenewalTerms(input: {
   maxAnnualRenewalPriceAtomic?: string | bigint;
   renewalToken?: string;
-}): { maxAnnualRenewalPrice?: bigint; renewalToken?: Address } {
+  maxRoyaltyBps?: number | string;
+}): { maxAnnualRenewalPrice?: bigint; renewalToken?: Address; maxRoyaltyBps: number; maxRoyaltyBpsExplicit: boolean } {
   let maxAnnualRenewalPrice: bigint | undefined;
   if (input.maxAnnualRenewalPriceAtomic !== undefined) {
     if (typeof input.maxAnnualRenewalPriceAtomic === "bigint") {
@@ -240,16 +246,50 @@ function parseAcceptedRenewalTerms(input: {
       throw new PirateClaimServiceError("invalid_renewal_limit", 400, "renewalToken must be a non-zero EVM address");
     }
   }
-  return { maxAnnualRenewalPrice, renewalToken };
+  let maxRoyaltyBps = 0;
+  let maxRoyaltyBpsExplicit = false;
+  if (input.maxRoyaltyBps !== undefined) {
+    maxRoyaltyBpsExplicit = true;
+    if (typeof input.maxRoyaltyBps === "number") {
+      if (!Number.isSafeInteger(input.maxRoyaltyBps) || input.maxRoyaltyBps < 0 || input.maxRoyaltyBps > MAX_ROYALTY_BPS) {
+        throw new PirateClaimServiceError(
+          "invalid_royalty_limit",
+          400,
+          `maxRoyaltyBps must be an integer between 0 and ${MAX_ROYALTY_BPS}`,
+        );
+      }
+      maxRoyaltyBps = input.maxRoyaltyBps;
+    } else if (typeof input.maxRoyaltyBps === "string" && /^(0|[1-9][0-9]*)$/.test(input.maxRoyaltyBps)) {
+      const parsed = Number(input.maxRoyaltyBps);
+      if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_ROYALTY_BPS) {
+        throw new PirateClaimServiceError(
+          "invalid_royalty_limit",
+          400,
+          `maxRoyaltyBps must be an integer between 0 and ${MAX_ROYALTY_BPS}`,
+        );
+      }
+      maxRoyaltyBps = parsed;
+    } else {
+      throw new PirateClaimServiceError(
+        "invalid_royalty_limit",
+        400,
+        `maxRoyaltyBps must be a canonical integer between 0 and ${MAX_ROYALTY_BPS}`,
+      );
+    }
+  }
+  return { maxAnnualRenewalPrice, renewalToken, maxRoyaltyBps, maxRoyaltyBpsExplicit };
 }
 
 function envelopeAcceptedTerms(envelope: StoredPreparedEnvelope): {
   acceptedMaxAnnualRenewalPrice: bigint;
   acceptedRenewalToken: Address;
+  acceptedMaxRoyaltyBps: number;
 } {
   return {
     acceptedMaxAnnualRenewalPrice: envelope.acceptedMaxAnnualRenewalPrice ?? envelope.prepared.annualRenewalPrice,
     acceptedRenewalToken: getAddress(envelope.acceptedRenewalToken ?? envelope.prepared.renewalToken),
+    // Missing royalty consent ALWAYS defaults to 0 on every path and retry.
+    acceptedMaxRoyaltyBps: envelope.acceptedMaxRoyaltyBps ?? 0,
   };
 }
 
@@ -514,12 +554,14 @@ export class PirateNameClaimService {
     generation: bigint;
     status: number;
     policyRevision: bigint;
+    royaltyBps: number;
     block: { number: bigint; hash: Hex; timestamp: bigint };
   }> {
     const v = await verifySharedSourceV4(opts);
-    const [[tokenId, generation, status], policy] = await Promise.all([
+    const [[tokenId, generation, status], policy, saleConfig] = await Promise.all([
       v.reader.read(v.source.registry, v.abi, "currentToken", [this.namespaceId, label]) as Promise<readonly [bigint, bigint, number]>,
       v.reader.read(v.source.registry, v.abi, "policy", [this.namespaceId]) as Promise<{ revision: bigint }>,
+      v.reader.read(v.source.registry, v.abi, "saleConfig", [this.namespaceId]) as Promise<{ royaltyBps: number | bigint }>,
     ]);
     await v.finish();
     return {
@@ -527,6 +569,7 @@ export class PirateNameClaimService {
       generation,
       status,
       policyRevision: policy.revision,
+      royaltyBps: Number(saleConfig.royaltyBps),
       block: { number: v.reader.block.number, hash: v.reader.block.hash, timestamp: v.reader.block.timestamp },
     };
   }
@@ -653,6 +696,7 @@ export class PirateNameClaimService {
         initialPriceAtomic: q.initialPrice.toString(),
         renewalToken: getAddress(q.renewalToken),
         annualRenewalPriceAtomic: q.annualRenewalPrice.toString(),
+        royaltyBps: Number(q.royaltyBps),
         minFreeLabelLength: Number(q.minFreeLabelLength),
         namespaceClaimsRemaining: q.namespaceClaimsRemaining.toString(),
         scopeClaimsRemaining: q.scopeClaimsRemaining.toString(),
@@ -977,14 +1021,22 @@ export class PirateNameClaimService {
     supersede?: SlotSupersedeProof,
     subjectSupersede?: AccountClaimSupersedeProof,
     recipientSupersede?: AccountClaimSupersedeProof,
-    acceptedTerms?: { acceptedMaxAnnualRenewalPrice: bigint; acceptedRenewalToken: Address },
+    acceptedTerms?: {
+      acceptedMaxAnnualRenewalPrice: bigint;
+      acceptedRenewalToken: Address;
+      acceptedMaxRoyaltyBps: number;
+      explicitMaxAnnualRenewalPrice?: bigint;
+      explicitRenewalToken?: Address;
+    },
   ): Promise<{ row: StoredClaimRow; created: boolean }> {
     const maxGasWei = this.config.gas.gasLimit * this.config.gas.maxFeePerGas;
+    const acceptedMaxRoyaltyBps = acceptedTerms?.acceptedMaxRoyaltyBps ?? 0;
     const envelope: StoredPreparedEnvelope = {
       selectionSha256,
       prepared,
       acceptedMaxAnnualRenewalPrice: acceptedTerms?.acceptedMaxAnnualRenewalPrice ?? prepared.annualRenewalPrice,
       acceptedRenewalToken: getAddress(acceptedTerms?.acceptedRenewalToken ?? prepared.renewalToken),
+      acceptedMaxRoyaltyBps,
     };
     const preparedJson = serializeWithBigInt(envelope);
     const preparedDigest = hashJson(JSON.parse(preparedJson));
@@ -1196,6 +1248,20 @@ export class PirateNameClaimService {
       if (existing) {
         if (existing.label !== prepared.claim.label || getAddress(existing.recipient) !== canonicalRecipient) {
           throw new PirateClaimServiceError("request_conflict", 409, "idempotency key bound to another claim");
+        }
+        const storedTerms = envelopeAcceptedTerms(this.#decodeEnvelope(existing));
+        if (
+          storedTerms.acceptedMaxRoyaltyBps !== acceptedMaxRoyaltyBps ||
+          (acceptedTerms?.explicitMaxAnnualRenewalPrice !== undefined &&
+            acceptedTerms.explicitMaxAnnualRenewalPrice !== storedTerms.acceptedMaxAnnualRenewalPrice) ||
+          (acceptedTerms?.explicitRenewalToken !== undefined &&
+            acceptedTerms.explicitRenewalToken !== storedTerms.acceptedRenewalToken)
+        ) {
+          throw new PirateClaimServiceError(
+            "request_conflict",
+            409,
+            "idempotency key already bound to different renewal or royalty terms",
+          );
         }
         return { row: existing, created: false };
       }
@@ -1598,6 +1664,13 @@ export class PirateNameClaimService {
         `annual renewal price ${quoted.snapshot.quote.annualRenewalPrice.toString()} exceeds accepted limit ${accepted.acceptedMaxAnnualRenewalPrice.toString()}`,
       );
     }
+    if (Number(quoted.snapshot.quote.royaltyBps) > accepted.acceptedMaxRoyaltyBps) {
+      throw new PirateClaimServiceError(
+        "royalty_above_max",
+        409,
+        `royalty ${Number(quoted.snapshot.quote.royaltyBps)} bps exceeds accepted limit ${accepted.acceptedMaxRoyaltyBps} bps`,
+      );
+    }
     const recipient = getAddress(row.recipient);
     const [activeSlot, activeSubject, activeRecipient] = await Promise.all([
       this.#findActiveSlot(row.label),
@@ -1682,10 +1755,18 @@ export class PirateNameClaimService {
       return this.reconcileClaim(activeRow.request_id, subjectId);
     }
 
-    // If an operator batch (e.g. reserved names) raised on-chain policy.revision while this grant was
-    // pending, the old grant can never verify on chain — re-quote and re-sign automatically
-    // only if the renewal price and token remain within the member's original accepted terms.
+    // If an operator batch (e.g. reserved names or royalty update) raised on-chain policy.revision
+    // while this grant was pending, the old grant can never verify on chain — re-quote and re-sign
+    // automatically only if renewal price, token, and royalty remain within original accepted terms.
+    const accepted = envelopeAcceptedTerms(envelope);
     const chainCheck = await this.#readCurrentTokenAndPolicy(opts, activeRow.label);
+    if (chainCheck.royaltyBps > accepted.acceptedMaxRoyaltyBps || Number(prepared.royaltyBps) > accepted.acceptedMaxRoyaltyBps) {
+      throw new PirateClaimServiceError(
+        "royalty_above_max",
+        409,
+        `royalty ${Math.max(chainCheck.royaltyBps, Number(prepared.royaltyBps))} bps exceeds accepted limit ${accepted.acceptedMaxRoyaltyBps} bps`,
+      );
+    }
     if (chainCheck.policyRevision > prepared.claim.policyRevision) {
       return this.#resignForPolicyRevision(activeRow, envelope, chainCheck.policyRevision, subjectId, resignDepth);
     }
@@ -1761,6 +1842,7 @@ export class PirateNameClaimService {
       label: string;
       maxAnnualRenewalPriceAtomic?: string | bigint;
       renewalToken?: string;
+      maxRoyaltyBps?: number | string;
     },
   ): Promise<PirateClaimView> {
     if (
@@ -1783,8 +1865,15 @@ export class PirateNameClaimService {
       if (winner.label !== input.label || getAddress(winner.recipient) !== recipient) {
         throw new PirateClaimServiceError("request_conflict", 409, "idempotencyKey already bound to another claim");
       }
+      const stored = envelopeAcceptedTerms(this.#decodeEnvelope(winner));
+      if (requestedTerms.maxRoyaltyBps !== stored.acceptedMaxRoyaltyBps) {
+        throw new PirateClaimServiceError(
+          "request_conflict",
+          409,
+          "idempotencyKey already bound to different royalty limit",
+        );
+      }
       if (requestedTerms.maxAnnualRenewalPrice !== undefined || requestedTerms.renewalToken !== undefined) {
-        const stored = envelopeAcceptedTerms(this.#decodeEnvelope(winner));
         if (
           (requestedTerms.maxAnnualRenewalPrice !== undefined &&
             requestedTerms.maxAnnualRenewalPrice !== stored.acceptedMaxAnnualRenewalPrice) ||
@@ -1883,6 +1972,14 @@ export class PirateNameClaimService {
           `annual renewal price ${quoted.snapshot.quote.annualRenewalPrice.toString()} exceeds accepted limit ${acceptedMaxAnnualRenewalPrice.toString()}`,
         );
       }
+      const acceptedMaxRoyaltyBps = requestedTerms.maxRoyaltyBps;
+      if (Number(quoted.snapshot.quote.royaltyBps) > acceptedMaxRoyaltyBps) {
+        throw new PirateClaimServiceError(
+          "royalty_above_max",
+          409,
+          `royalty ${Number(quoted.snapshot.quote.royaltyBps)} bps exceeds accepted limit ${acceptedMaxRoyaltyBps} bps`,
+        );
+      }
 
       let supersede: SlotSupersedeProof | undefined;
       const activeSlot = await this.#findActiveSlot(input.label);
@@ -1924,7 +2021,17 @@ export class PirateNameClaimService {
         supersede,
         subjectSupersede,
         recipientSupersede,
-        { acceptedMaxAnnualRenewalPrice, acceptedRenewalToken },
+        {
+          acceptedMaxAnnualRenewalPrice,
+          acceptedRenewalToken,
+          acceptedMaxRoyaltyBps,
+          ...(requestedTerms.maxAnnualRenewalPrice !== undefined
+            ? { explicitMaxAnnualRenewalPrice: requestedTerms.maxAnnualRenewalPrice }
+            : {}),
+          ...(requestedTerms.renewalToken !== undefined
+            ? { explicitRenewalToken: requestedTerms.renewalToken }
+            : {}),
+        },
       );
       // Always drive from the persisted winning row (never localPrepared) so concurrent
       // same-key callers converge on one exact requestId, claim, grant, and transaction.
@@ -2051,6 +2158,7 @@ export class PirateNameClaimService {
                 generation: result.original.generation.toString(),
                 expiry: result.original.expiry.toString(),
                 annualRenewalPriceAtomic: result.original.annualRenewalPrice.toString(),
+                royaltyBps: result.original.royaltyBps,
                 renewalToken: result.original.renewalToken,
                 blockNumber: result.claimBlock.number.toString(),
                 blockHash: result.claimBlock.hash,
@@ -2203,7 +2311,14 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
       if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405);
       const body = (await jsonBody(request, 4096)) as Record<string, unknown>;
       const keys = Object.keys(body);
-      const allowedKeys = new Set(["idempotencyKey", "label", "tld", "maxAnnualRenewalPriceAtomic", "renewalToken"]);
+      const allowedKeys = new Set([
+        "idempotencyKey",
+        "label",
+        "tld",
+        "maxAnnualRenewalPriceAtomic",
+        "renewalToken",
+        "maxRoyaltyBps",
+      ]);
       if (
         !keys.includes("idempotencyKey") ||
         !keys.includes("label") ||
@@ -2212,7 +2327,7 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
         throw new PirateClaimServiceError(
           "request_conflict",
           400,
-          "expected idempotencyKey, label, and optional tld, maxAnnualRenewalPriceAtomic, renewalToken",
+          "expected idempotencyKey, label, and optional tld, maxAnnualRenewalPriceAtomic, renewalToken, maxRoyaltyBps",
         );
       }
       if (body.tld !== undefined && typeof body.tld !== "string") {
@@ -2223,6 +2338,9 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
       }
       if (body.renewalToken !== undefined && typeof body.renewalToken !== "string") {
         throw new PirateClaimServiceError("invalid_renewal_limit", 400, "renewalToken must be a string");
+      }
+      if (body.maxRoyaltyBps !== undefined && typeof body.maxRoyaltyBps !== "number" && typeof body.maxRoyaltyBps !== "string") {
+        throw new PirateClaimServiceError("invalid_royalty_limit", 400, "maxRoyaltyBps must be a number or canonical integer string");
       }
       const entry = selectTldEntry(entries, typeof body.tld === "string" ? body.tld : undefined);
       if (!entry.claimsEnabled) {
@@ -2235,6 +2353,7 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
           ? { maxAnnualRenewalPriceAtomic: body.maxAnnualRenewalPriceAtomic }
           : {}),
         ...(body.renewalToken !== undefined ? { renewalToken: body.renewalToken } : {}),
+        ...(body.maxRoyaltyBps !== undefined ? { maxRoyaltyBps: body.maxRoyaltyBps } : {}),
       });
       return reply(view, 200);
     }

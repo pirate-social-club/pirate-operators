@@ -1,6 +1,7 @@
 // Independently owned V5 identity, DNS record codecs, and error types.
 // Provenance: adapted from pirate-social-club/pirate-registry feat/shared-names-v5-20261228
-// (commit a31c369b7a405818c6b45e88d70a080edf7435e4, tree d57b44c55f09f0530bc64221235d7fb825f7a172,
+// (contract src/ approved at 0fda099b731dda51c98dba9dbf46e4e52a7b737c, finalized PR #5 at
+// 617c63a12b7d20cb345aae0497c8a9a101868547, tree 8834420c5cc3d516e769457cac94847bb1f33c59,
 // packages/resolver/src/{shared-keys-v5,encoding,delegation}.ts and packages/sdk/src/shared-names-v5.ts);
 // no workspace link back to pirate-registry.
 import {
@@ -35,6 +36,30 @@ export const SHARED_IDENTITY_DOMAINS = Object.freeze({
   name: keccak256(stringToHex("pirate.name/1")),
   token: keccak256(stringToHex("pirate.name-token/1")),
 });
+
+export const MAX_AUTHORITY_LIFETIME_V5 = 30n * 86400n;
+export const MAX_ATTESTATION_SUBMIT_WINDOW_V5 = 86400n;
+
+export const AttestationActionV5 = Object.freeze({
+  None: 0,
+  Open: 1,
+  Refresh: 2,
+  Rebind: 3,
+  Pause: 4,
+} as const);
+
+export type AttestationActionCodeV5 = (typeof AttestationActionV5)[keyof typeof AttestationActionV5];
+
+export const NameStatusV5 = Object.freeze({
+  Unknown: 0,
+  Active: 1,
+  Grace: 2,
+  Released: 3,
+  Superseded: 4,
+  Exported: 5,
+} as const);
+
+export type NameStatusCodeV5 = (typeof NameStatusV5)[keyof typeof NameStatusV5];
 
 const MAX_PUNYCODE = 0x7fffffff;
 

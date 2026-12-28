@@ -740,10 +740,12 @@ test("verifySharedSourceV4 succeeds under stale by-hash and maps canonical misma
   });
   assert.equal(usdcReceipt.status, "success");
   const paymentToken = usdcReceipt.contractAddress!;
+  const checkers = [admin];
+  const threshold = 1;
   const deployCalldata = encodeDeployData({
     abi: sharedRegistryV4Abi,
     bytecode: sharedRegistryV4InitCode,
-    args: [admin, paymentToken, treasury],
+    args: [admin, paymentToken, treasury, checkers, threshold],
   });
   const deployHash = await wallet.sendTransaction({
     chain: null,
@@ -775,7 +777,7 @@ test("verifySharedSourceV4 succeeds under stale by-hash and maps canonical misma
       blockHash: deployReceipt.blockHash,
       transactionHash: deployHash,
     },
-    constructor: { admin, paymentToken, treasury },
+    constructor: { admin, paymentToken, treasury, checkers, threshold },
   };
   const expectedSourceSha256 = sharedSourceSha256V4(source);
   const deployBlockHex = `0x${deployReceipt.blockNumber.toString(16)}`;

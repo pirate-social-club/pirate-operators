@@ -1,6 +1,7 @@
 // Independently owned V5 source & safe-block bytecode verifier.
 // Provenance: adapted from pirate-social-club/pirate-registry feat/shared-names-v5-20261228
-// (commit a31c369b7a405818c6b45e88d70a080edf7435e4, tree d57b44c55f09f0530bc64221235d7fb825f7a172,
+// (contract src/ approved at 0fda099b731dda51c98dba9dbf46e4e52a7b737c, finalized PR #5 at
+// 617c63a12b7d20cb345aae0497c8a9a101868547, tree 8834420c5cc3d516e769457cac94847bb1f33c59,
 // packages/resolver/src/{evm,shared-v5-source}.ts) pinned against v4-registry-artifact.json;
 // no workspace link back to pirate-registry.
 import { createHash } from "node:crypto";
@@ -108,7 +109,7 @@ export interface SharedRegistrySourceV4 {
   registry: Address;
   runtimeCodeHash: Hex;
   deployment: { blockNumber: string; blockHash: Hex; transactionHash: Hex };
-  constructor: { admin: Address; paymentToken: Address; treasury: Address };
+  constructor: { admin: Address; paymentToken: Address; treasury: Address; checkers: Address[]; threshold: number };
 }
 
 export interface V4RpcRetryOptions {
@@ -409,7 +410,22 @@ export function parseSharedRegistrySourceV4(value: unknown): SharedRegistrySourc
     "source_invalid",
     "invalid deployment block",
   );
-  const ctor = exactObjectFields(row.constructor, ["admin", "paymentToken", "treasury"]);
+  const ctor = exactObjectFields(row.constructor, ["admin", "paymentToken", "treasury", "checkers", "threshold"]);
+  requireV4(
+    Array.isArray(ctor.checkers) && ctor.checkers.length > 0 && ctor.checkers.length <= 32,
+    "source_invalid",
+    "invalid V5 initial checkers",
+  );
+  const checkers = ctor.checkers.map((entry) => requireNonzeroAddress(entry, "source_invalid"));
+  requireV4(new Set(checkers).size === checkers.length, "source_invalid", "duplicate V5 initial checker");
+  requireV4(
+    typeof ctor.threshold === "number" &&
+      Number.isSafeInteger(ctor.threshold) &&
+      ctor.threshold >= 1 &&
+      ctor.threshold <= checkers.length,
+    "source_invalid",
+    "invalid V5 checker threshold",
+  );
   requireNonzeroBytes32(row.runtimeCodeHash, "source_invalid");
   requireNonzeroBytes32(deployment.blockHash, "source_invalid");
   requireNonzeroBytes32(deployment.transactionHash, "source_invalid");
@@ -431,6 +447,8 @@ export function parseSharedRegistrySourceV4(value: unknown): SharedRegistrySourc
       admin: requireNonzeroAddress(ctor.admin, "source_invalid"),
       paymentToken: requireNonzeroAddress(ctor.paymentToken, "source_invalid"),
       treasury: requireNonzeroAddress(ctor.treasury, "source_invalid"),
+      checkers,
+      threshold: ctor.threshold,
     },
   };
 }
@@ -502,6 +520,7 @@ export function clearVerifiedV4DeploymentCache(): void {
 export async function verifySharedSourceV4(options: SharedV4SourceOptions) {
   const source = parseSharedRegistrySourceV4(options.source);
   Object.freeze(source.deployment);
+  Object.freeze(source.constructor.checkers);
   Object.freeze(source.constructor);
   Object.freeze(source);
   const selectionSha256 = sha256Hex(JSON.stringify(source));
@@ -554,7 +573,13 @@ export async function verifySharedSourceV4(options: SharedV4SourceOptions) {
     const calldata = encodeDeployData({
       abi,
       bytecode: initCode,
-      args: [source.constructor.admin, source.constructor.paymentToken, source.constructor.treasury],
+      args: [
+        source.constructor.admin,
+        source.constructor.paymentToken,
+        source.constructor.treasury,
+        source.constructor.checkers,
+        source.constructor.threshold,
+      ],
     });
     const [code, version, token, receipt] = await Promise.all([
       reader.getCode(registry),

@@ -19,11 +19,11 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { HsdRpcClient } from "../packages/community-names/hns-regtest-dns.ts";
+import { createHsdIssuanceScopeProofPort } from "../packages/community-names/hns-binding.ts";
 import type { ScopeAuthorizationV4, SharedV4Timing, V4ScopeProofPort } from "../packages/community-names/v4-claims.ts";
 import {
   isCanonicalSharedLabel,
   isCanonicalTldLabel,
-  parseEvmDelegation,
   requireNonzeroAddress,
   requireNonzeroBytes32,
   requireUint64,
@@ -239,6 +239,7 @@ export interface HsdProofConfig {
   nodeUrl: string;
   apiKey?: string;
   expectedNetwork: "main" | "regtest";
+  expectedHolderAddress?: string;
   expectedGlueAddresses?: string[];
   requireEvmDelegation?: boolean;
   proofValiditySeconds?: number;
@@ -433,6 +434,9 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
       nodeUrl: parseHttpUrl(rawHsd.nodeUrl, `${label}.nodeUrl`),
       ...(rawHsd.apiKey !== undefined ? { apiKey: String(rawHsd.apiKey) } : {}),
       expectedNetwork,
+      ...(typeof rawHsd.expectedHolderAddress === "string" && rawHsd.expectedHolderAddress.trim()
+        ? { expectedHolderAddress: rawHsd.expectedHolderAddress.trim().toLowerCase() }
+        : {}),
       ...(Array.isArray(rawHsd.expectedGlueAddresses)
         ? { expectedGlueAddresses: rawHsd.expectedGlueAddresses.map((ip) => String(ip).trim()).filter(Boolean) }
         : {}),
@@ -629,7 +633,7 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
 }
 
 export function createHsdScopeProofPort(
-  hsdConfig: HsdProofConfig,
+  hsdConfig: HsdProofConfig & { expectedHolderAddress?: string },
   authorization: ScopeAuthorizationV4,
   nowSec: () => bigint = () => BigInt(Math.floor(Date.now() / 1000)),
 ): V4ScopeProofPort {
@@ -638,41 +642,17 @@ export function createHsdScopeProofPort(
     ...(hsdConfig.apiKey ? { apiKey: hsdConfig.apiKey } : {}),
     expectedNetwork: hsdConfig.expectedNetwork,
   });
-  const validity = BigInt(hsdConfig.proofValiditySeconds ?? 3600);
-  return {
-    async verifyNamespace(ctx) {
-      const parent = await client.observeParent(ctx.tld);
-      if (!parent.synced || !parent.rootExists) {
-        throw new PirateClaimServiceError("authority_stale", 503, `HNS namespace ${ctx.tld} is not synced and closed`);
-      }
-      if (hsdConfig.requireEvmDelegation) {
-        const evm = parseEvmDelegation(parent.nsTargets);
-        if (getAddress(evm.registry) !== getAddress(ctx.source.registry) || evm.chainId !== BigInt(ctx.source.chainId)) {
-          throw new PirateClaimServiceError("authority_stale", 503, "HNS _evm delegation does not match V4 registry");
-        }
-      }
-      if (hsdConfig.expectedGlueAddresses && hsdConfig.expectedGlueAddresses.length > 0) {
-        const observedGlue = new Set([...parent.glue4.map((g) => g.address), ...(parent.glue6 ?? []).map((g) => g.address)]);
-        for (const expectedIp of hsdConfig.expectedGlueAddresses) {
-          if (!observedGlue.has(expectedIp)) {
-            throw new PirateClaimServiceError("authority_stale", 503, `expected HNS glue ${expectedIp} missing on ${ctx.tld}`);
-          }
-        }
-      }
-      return {
-        namespaceAuthorizationHash: authorization.namespaceAuthorizationHash,
-        validUntil: nowSec() + validity,
-        finish: async () => {},
-      };
+  return createHsdIssuanceScopeProofPort(
+    {
+      client,
+      proofValiditySeconds: hsdConfig.proofValiditySeconds,
+      requireEvmDelegation: hsdConfig.requireEvmDelegation,
+      expectedGlueAddresses: hsdConfig.expectedGlueAddresses,
+      expectedHolderAddress: hsdConfig.expectedHolderAddress,
+      nowSec,
     },
-    async verifyScope() {
-      return {
-        evidenceHash: authorization.evidenceHash,
-        validUntil: nowSec() + validity,
-        finish: async () => {},
-      };
-    },
-  };
+    authorization,
+  );
 }
 
 export interface StartClaimServerOptions {

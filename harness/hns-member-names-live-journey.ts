@@ -59,13 +59,13 @@ import { generateProfileHostKeyPair, mintExactNameCertificate } from "../package
 import {
   executePlannedRegistryActions,
   observeHsdTldHolder,
-  planTldAdmission,
-  planTldRefresh,
+  planTldOpenV5,
+  planTldRefreshV5,
   type PlannedRegistryAction,
   type PrepareNewTldZoneResult,
 } from "../packages/community-names/tld-admission.ts";
-import type { V4ScopeProofPort } from "../packages/community-names/v4-claims.ts";
-import { sharedNameKeyFor, sharedNamespaceIdFor, sharedTokenIdFor } from "../packages/community-names/v4-codec.ts";
+import type { NamespaceAttestationV5, V4ScopeProofPort } from "../packages/community-names/v4-claims.ts";
+import { AttestationActionV5, sharedNameKeyFor, sharedNamespaceIdFor, sharedTokenIdFor } from "../packages/community-names/v4-codec.ts";
 import { sharedRegistryV4Abi } from "../packages/community-names/v4-source.ts";
 import { accountSession, loginChallenge, loginVerify } from "../packages/community/accounts.ts";
 import { validateConfig } from "../packages/community/config-manifest.ts";
@@ -591,19 +591,40 @@ async function main(): Promise<void> {
       const evidenceHash = keccak256(stringToHex(`live-j-ev-${tld}`));
       const installationId = keccak256(stringToHex(`live-j-inst-${tld}`));
       const scopeEvidenceHash = keccak256(stringToHex(`live-j-scope-ev-${tld}`));
+      const nsId = sharedNamespaceIdFor(tld);
+      const nowBig = await stack.currentNow();
+      const checkerEpoch = (await stack.publicClient.readContract({
+        address: stack.source.registry,
+        abi: sharedRegistryV4Abi,
+        functionName: "checkerEpoch",
+      })) as bigint;
+      const att: NamespaceAttestationV5 = {
+        action: AttestationActionV5.Open,
+        namespaceId: nsId,
+        controller: stack.accounts.admin.address,
+        authorizationHash: authHash,
+        evidenceHash,
+        observedAt: nowBig,
+        validUntil: nowBig + 30n * 86400n,
+        submitBy: nowBig + 4n * 3600n,
+        checkerEpoch,
+        expectedRevision: 0n,
+      };
+      const sigs = await stack.signAttestation(att);
 
-      const plan = await planTldAdmission(await stack.sourceOptions(), {
+      const plan = await planTldOpenV5(await stack.sourceOptions(), {
         tld,
+        controller: stack.accounts.admin.address,
         operator: stack.accounts.operatorB.address,
         payee: stack.accounts.payeeB.address,
-        pirateFeeBps: 1000,
-        maxAuthorityLifetimeSeconds: 730n * 86400n,
-        attestationLifetimeSeconds: 730n * 86400n,
+        maxPirateFeeBps: 1000,
         annualRenewalPrice: 5_000_000n,
         namespaceClaimLimit: 500n,
         minFreeLabelLength: 8,
         ...(includeClub ? { entranceHostname: `club.${tld}` } : {}),
         reservedLabels: ["admin"],
+        attestation: att,
+        checkerSignatures: sigs,
         hnsVerification: {
           network: "regtest",
           observedHolderAddress: holder.holderAddress,
@@ -612,12 +633,9 @@ async function main(): Promise<void> {
           parentObservation: parentObs,
           zoneHealth,
         },
-        authorizationHash: authHash,
-        evidenceHash,
         scope: {
           communityId,
           installationId,
-          controller: stack.accounts.admin.address,
           evidenceHash: scopeEvidenceHash,
           submitter: stack.accounts.submitter.address,
           grantSigner: stack.accounts.grantSigner.address,
@@ -1091,18 +1109,15 @@ async function main(): Promise<void> {
         nowSeconds: nowSecRefresh,
       }),
     ]);
-    const refreshCheck = await planTldRefresh(await stack.sourceOptions(), {
+    assert.equal(parentAfterUpdate.rootExists, true);
+    assert.equal(healthAfterUpdate.dnssecValid, true);
+    const refreshCheck = await planTldRefreshV5(await stack.sourceOptions(), {
       tld: "testtld",
-      network: "regtest",
-      expectedAuthorizationHash: tld1.authHash,
-      expectedHolderId: tld1.holder.holderAddress,
-      observedHolderId: holderAfterUpdate.holderAddress,
-      expectedNsTargets: ["ns1.testtld."],
-      expectedGlueAddresses: [pdnsIp],
-      parentObservation: parentAfterUpdate,
-      zoneHealth: healthAfterUpdate,
+      collectRefreshQuorum: async () => {
+        throw new Error("should not call checkers while fresh");
+      },
     });
-    assert.equal(refreshCheck.status, "fresh", `real HNS update must not trigger holder_changed: ${refreshCheck.reasons.join(",")}`);
+    assert.equal(refreshCheck.status, "fresh", `real HNS update must stay fresh: ${refreshCheck.reasons.join(",")}`);
 
     // --- JOURNEY STEP 4: Transfer `sailor01.testtld` -> plain page via Caddy & NXDOMAIN (AD=true) in real hsd! ---
     const tokenId1 = sharedTokenIdFor(sharedNameKeyFor(tld1.namespaceId, "sailor01"), 1n);

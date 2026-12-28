@@ -93,12 +93,14 @@ function makeSyntheticV4Source(): {
   deployCalldata: Hex;
 } {
   const accounts = Array.from({ length: 6 }, (_, addressIndex) => mnemonicToAccount(TEST_MNEMONIC, { addressIndex }));
-  const [admin, paymentTokenAcc, treasury, deployerAcc] = accounts;
+  const [admin, paymentTokenAcc, treasury, deployerAcc, checkerAcc] = accounts;
   const registry = getContractAddress({ from: deployerAcc!.address, nonce: 0n });
+  const checkers = [checkerAcc!.address];
+  const threshold = 1;
   const deployCalldata = encodeDeployData({
     abi: sharedRegistryV4Abi,
     bytecode: sharedRegistryV4InitCode,
-    args: [admin!.address, paymentTokenAcc!.address, treasury!.address],
+    args: [admin!.address, paymentTokenAcc!.address, treasury!.address, checkers, threshold],
   });
   const source: SharedRegistrySourceV4 = {
     schema: "pirate.shared-registry-source/5",
@@ -118,6 +120,8 @@ function makeSyntheticV4Source(): {
       admin: admin!.address,
       paymentToken: paymentTokenAcc!.address,
       treasury: treasury!.address,
+      checkers,
+      threshold,
     },
   };
   return {

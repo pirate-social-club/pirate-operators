@@ -225,6 +225,7 @@ test("Slice 1: multi-TLD zone publisher synthesizes default A/AAAA/TLSA, cleans 
       stack.accounts.memberA.address,
       1_000_000n,
       1_000_000n,
+      0,
       nowBeforeReg + 3600n,
     ]);
     // Also register a 1-emoji paid name (`xn--qg8h`, which the site would not offer for free) on testtld
@@ -236,6 +237,7 @@ test("Slice 1: multi-TLD zone publisher synthesizes default A/AAAA/TLSA, cleans 
       stack.accounts.memberA.address,
       1_000_000n,
       1_000_000n,
+      0,
       nowBeforeReg + 3600n,
     ]);
     const emojiTokenId = sharedTokenIdFor(sharedNameKeyFor(tld1.namespaceId, "xn--qg8h"), 1n);
@@ -475,15 +477,20 @@ test("Slice 1: multi-TLD zone publisher synthesizes default A/AAAA/TLSA, cleans 
     await stack.testClient.increaseTime({ seconds: 400 * 86400 });
     await stack.settle();
     const nowAfterLapse = await stack.currentNow();
-    await stack.writeReg(1, "refreshNamespace", [
-      tld2.namespaceId,
-      tld2.authHash,
-      keccak256(stringToHex("secondtld-refresh-lapse")),
-      nowAfterLapse,
-      nowAfterLapse + 7n * 86400n,
-      1n,
-      1n,
-    ]);
+    const refreshAtt2 = {
+      action: 2,
+      namespaceId: tld2.namespaceId,
+      controller: stack.accounts.admin.address,
+      authorizationHash: tld2.authHash,
+      evidenceHash: keccak256(stringToHex("secondtld-refresh-lapse")),
+      observedAt: nowAfterLapse,
+      validUntil: nowAfterLapse + 7n * 86400n,
+      submitBy: nowAfterLapse + 4n * 3600n,
+      checkerEpoch: 1n,
+      expectedRevision: 1n,
+    };
+    const refreshSigs2 = await stack.signAttestation(refreshAtt2);
+    await stack.writeReg(1, "refreshNamespace", [refreshAtt2, refreshSigs2]);
     await stack.settle();
     await multiRunner.runOnce("secondtld");
     assert.equal(hasRr("secondtld.", "sailor01.secondtld.", "A"), false, "lapsed A must be deleted");

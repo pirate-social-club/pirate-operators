@@ -732,25 +732,35 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
       await stack.testClient.increaseTime({ seconds: 396 * 86400 });
       await stack.settle();
       const nowAfterLapse = await stack.currentNow();
+      const checkerEpochNow = (await stack.publicClient.readContract({
+        address: stack.source.registry,
+        abi: sharedRegistryV4Abi,
+        functionName: "checkerEpoch",
+      })) as bigint;
       const auth2 = (await stack.publicClient.readContract({
         address: stack.source.registry,
         abi: sharedRegistryV4Abi,
         functionName: "authority",
         args: [tld2.namespaceId],
-      })) as { revision: bigint; freshnessVersion: bigint; maxAuthorityLifetime: bigint };
+      })) as { controller: Address; bindingRevision: bigint };
+      const att2 = {
+        action: 2,
+        namespaceId: tld2.namespaceId,
+        controller: auth2.controller,
+        authorizationHash: tld2.authHash,
+        evidenceHash: keccak256(stringToHex("s2-refresh-after-lapse")),
+        observedAt: nowAfterLapse,
+        validUntil: nowAfterLapse + 30n * 86400n,
+        submitBy: nowAfterLapse + 4n * 3600n,
+        checkerEpoch: checkerEpochNow,
+        expectedRevision: auth2.bindingRevision,
+      };
+      const sigs2 = await stack.signAttestation(att2);
       const txRefresh2 = await adminWallet.writeContract({
         address: stack.source.registry,
         abi: sharedRegistryV4Abi,
         functionName: "refreshNamespace",
-        args: [
-          tld2.namespaceId,
-          tld2.authHash,
-          keccak256(stringToHex("s2-refresh-after-lapse")),
-          nowAfterLapse,
-          nowAfterLapse + auth2.maxAuthorityLifetime,
-          auth2.revision,
-          auth2.freshnessVersion,
-        ],
+        args: [att2, sigs2],
       });
       await stack.publicClient.waitForTransactionReceipt({ hash: txRefresh2 });
       await stack.settle();
@@ -781,20 +791,25 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
         abi: sharedRegistryV4Abi,
         functionName: "authority",
         args: [tld3.namespaceId],
-      })) as { revision: bigint; freshnessVersion: bigint; maxAuthorityLifetime: bigint };
+      })) as { controller: Address; bindingRevision: bigint };
+      const att3 = {
+        action: 2,
+        namespaceId: tld3.namespaceId,
+        controller: auth3.controller,
+        authorizationHash: tld3.authHash,
+        evidenceHash: keccak256(stringToHex("s2-refresh-tld3")),
+        observedAt: nowAfterLapse,
+        validUntil: nowAfterLapse + 30n * 86400n,
+        submitBy: nowAfterLapse + 4n * 3600n,
+        checkerEpoch: checkerEpochNow,
+        expectedRevision: auth3.bindingRevision,
+      };
+      const sigs3 = await stack.signAttestation(att3);
       const txRefresh3 = await adminWallet.writeContract({
         address: stack.source.registry,
         abi: sharedRegistryV4Abi,
         functionName: "refreshNamespace",
-        args: [
-          tld3.namespaceId,
-          tld3.authHash,
-          keccak256(stringToHex("s2-refresh-tld3")),
-          nowAfterLapse,
-          nowAfterLapse + auth3.maxAuthorityLifetime,
-          auth3.revision,
-          auth3.freshnessVersion,
-        ],
+        args: [att3, sigs3],
       });
       await stack.publicClient.waitForTransactionReceipt({ hash: txRefresh3 });
       await stack.settle();

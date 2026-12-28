@@ -22,6 +22,7 @@ import {
   type ParentChainObservation,
 } from "../packages/community-names/hns-ds-lifecycle.ts";
 import { HsdRpcClient, type QueryDnsType } from "../packages/community-names/hns-regtest-dns.ts";
+import { createHsdResolutionNamespaceProofPort } from "../packages/community-names/hns-binding.ts";
 import {
   normalizeFqdn,
   PowerDnsClient,
@@ -603,21 +604,12 @@ export class SignedZoneSyncRunner {
     if (ports.proofs) {
       this.#proofs = ports.proofs;
     } else if (hsdClient && this.config.hsd?.expectedNamespaceAuthorizationHash) {
-      const expectedAuthHash = this.config.hsd.expectedNamespaceAuthorizationHash;
-      const validity = BigInt(this.config.hsd.proofValiditySeconds ?? 3600);
-      this.#proofs = {
-        verifyNamespace: async (ctx) => {
-          const parent = await hsdClient.observeParent(ctx.tld, this.#nowSeconds());
-          if (!parent.synced || !parent.rootExists) {
-            throw new Error(`authority_stale: HNS namespace ${ctx.tld} is not synced and closed`);
-          }
-          return {
-            namespaceAuthorizationHash: expectedAuthHash,
-            validUntil: BigInt(this.#nowSeconds()) + validity,
-            finish: async () => {},
-          };
-        },
-      };
+      this.#proofs = createHsdResolutionNamespaceProofPort({
+        client: hsdClient,
+        expectedNamespaceAuthorizationHash: this.config.hsd.expectedNamespaceAuthorizationHash,
+        proofValiditySeconds: this.config.hsd.proofValiditySeconds,
+        nowSec: () => BigInt(this.#nowSeconds()),
+      });
     } else {
       throw new Error("invalid_config: either injected proofs port or hsd.expectedNamespaceAuthorizationHash is required");
     }
