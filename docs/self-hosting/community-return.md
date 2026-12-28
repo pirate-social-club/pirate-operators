@@ -56,13 +56,17 @@ On a site with Live and the storage writer on its own server, setup first looks 
 
 Setup takes the Handshake name and the `.eth` name from the copy, with the keys that their records hold. You enter neither. If the choices file names them, it must name the same ones. Setup prints both under `names_returned` before anybody approves or signs, and says what is left to do for each. If one of them would be missing, it stops:
 
-If `names_returned` carries the warning `ens_page_not_verified`, setup could not prove from the copy which `.eth` page is published, for example because a change of the page was never confirmed. The rest of the community comes back all the same. But this server does not renew that page and cannot publish another one, and at most seven days after its last renewal the name stops opening the community. Decide about that before you approve.
-
 | Answer | What to do |
 | --- | --- |
 | `return_other_name` | `hnsHostname` in the choices file is not the old Handshake name. Remove it. Nothing is in place yet. |
 | `return_name_missing` | The new site would not have the name in `old`. Correct the choices file as `next` says. |
 | `ens_key_not_named`, `ens_key_differs` | The `.eth` name was published, or got another key, after the copy was made. Add that key as `next` says. |
+
+If `names_returned` carries the warning `ens_page_not_verified`, setup could not prove from the copy which `.eth` page is published, for example because a change of the page was never confirmed. The rest of the community comes back all the same. But this server does not renew that page and cannot publish another one, and at most seven days after its last renewal the name stops opening the community. Decide about that before you approve.
+
+The warning `ens_first_page_not_confirmed` means that the storage key of the `.eth` name exists, but no page was ever confirmed before the server was lost. The owner cannot publish a page with that key on this server. Decide about that before you approve, too.
+
+Use the newest copy. If a server that came back in the meantime had published its own `.eth` page, an older copy does not know that page, and the Wizard says that the name points to an unexpected page. The simple way out is a copy made after that last "Publish update", placed on an empty server. The other way has not been tried at Filebase itself: point the name's key there back at the page that this copy knows, which must still be pinned, then choose "Check again" and "Publish update" in the Wizard. The key stays the same, so the record of the `.eth` name does not change.
 
 If the copy does not have the key of the Handshake name, or that key does not fit its certificate, setup makes a new one and says so. The name then works only after you publish the new `TLSA` record.
 

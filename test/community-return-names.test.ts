@@ -263,6 +263,17 @@ test("a name that would be missing, or needs a new record, is said before anybod
   assert.match(verified.said.next, /only if.*same key.*both pages/i);
   assert.equal("warning" in verified.said, false);
 
+  // Nobody ever confirmed a first page, though its key exists. No server that comes back can publish one.
+  const { publishedRootCid: _confirmed, ...never } = { ...names.ens!, neverConfirmed: true };
+  const first = await setup(f.at("run"), { names: { hns: null, ens: never } }, { review });
+  assert.equal(first.said.warning, "ens_first_page_not_confirmed");
+  assert.match(first.said.next, /cannot publish.*Do not approve/s);
+  assert.doesNotMatch(first.said.next, /before the first publication/);
+  const { ensKey: _key, ...keyless } = never;
+  const fresh = await setup(f.at("run"), { names: { hns: null, ens: keyless } }, { review });
+  assert.equal("warning" in fresh.said, false);
+  assert.match(fresh.said.next, /before the first publication/);
+
   // Without the old key, or with one that does not fit, the name needs a new record, and setup says so.
   const pair = (file: string) => join(opened, `keys/redirects/${HNS}`, file), key = await readFile(pair("leaf.key")), pem = await readFile(pair("leaf.pem"));
   await mkdir(f.at("other-leaf"), { mode: 0o700 });

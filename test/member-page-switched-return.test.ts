@@ -18,6 +18,7 @@ import { ipns, syntheticProvider } from "./fixtures/web2-ens-provider.ts";
 
 const { closedCopy } = await import("./fixtures/closed-name-return.ts");
 const { savedEnsMirror } = await import("../apps/community-wizard/server/web2-ens-mirror.ts");
+const { ensRenewalAlert } = await import("../apps/community-wizard/src/setup/ens-mirror-model.ts");
 const { receiptMember } = await import("../apps/community-wizard/server/web2-ens-mirror-admission.ts");
 const { acquireOperation, hash, processIdentity } = await import("../deploy/linux/backend-state.ts");
 const { DATABASES, FILES } = await import("../deploy/linux/community-copy-files.ts");
@@ -33,7 +34,7 @@ const { reviewEnsPageChange } = await import("../deploy/linux/web2-upgrade-names
 const directory = (path: string) => mkdir(path, { recursive: true, mode: 0o700 });
 const journal = "state/wizard/ens-mirror/web2-ens-mirror-original.json";
 
-async function phoneSites(t: TestContext) {
+async function phoneSites(t: TestContext, begin = true) {
   const f = await closedCopy(t, false, true), { trust } = f.fresh.issuer, { communityId } = f.original;
   const { installationId, origin } = f.policy, { opened, hostname } = f.request, base = dirname(opened);
   const facts = f.fresh.facts, own = await processIdentity(process.pid);
@@ -127,11 +128,14 @@ async function phoneSites(t: TestContext) {
     assert(mirror);
     try { return await act(mirror.setup); } finally { await mirror.close(); }
   }
-  async function publish(site: Site) {
+  async function publish(site: Site, first?: (setup: Parameters<Parameters<typeof running>[1]>[0]) => Promise<void>) {
     provider.importPage(site.rootCid);
     const { receipt } = JSON.parse(await readFile(site.admissionFile, "utf8")).body;
-    const done = await running(site, setup => setup.act("ens-publish", { confirmPublish: true, expectedEns: "community-test.eth",
-      expectedRootCid: receipt.rootCid, expectedCarSha256: receipt.carSha256 }, { communityId, origin }));
+    const done = await running(site, async setup => {
+      await first?.(setup);
+      return setup.act("ens-publish", { confirmPublish: true, expectedEns: "community-test.eth",
+        expectedRootCid: receipt.rootCid, expectedCarSha256: receipt.carSha256 }, { communityId, origin });
+    });
     assert.equal(done.state, "published");
     assert.equal(provider.target(), "/ipfs/" + site.rootCid);
   }
@@ -159,9 +163,18 @@ async function phoneSites(t: TestContext) {
     provider.dropReply(live);
     await assert.rejects(publish(site), /write_unconfirmed/);
   }
-  await publish(first);
-  return { f, first, provider, upgrade, comeBack, prove, publish, publishUnanswered, refused, renewal, renews, running, saved, show,
-    now: () => now };
+  async function publishFirstUnanswered() {
+    provider.dropReply(true);
+    await assert.rejects(publish(first));
+  }
+  /** What the owner reads under the name, after "Check again". */
+  const alert = (site: Site) => running(site, async setup => {
+    await setup.act("ens-refresh", {}, { communityId, origin });
+    return ensRenewalAlert(await setup.read({ communityId, origin })) ?? "";
+  });
+  if (begin) await publish(first);
+  return { f, first, alert, provider, upgrade, comeBack, prove, publish, publishUnanswered, publishFirstUnanswered, refused, renewal, renews, running, saved, show,
+    now: () => now, later: (seconds: number) => { now += seconds; } };
 }
 
 test("a page that the owner published after a return is proven after the next loss, and by setup only while its switch is settled", async t => {
@@ -255,6 +268,7 @@ for (const upgraded of [false, true]) {
     assert.deepEqual(await s.renewal(site), ["skipped"]);
     await s.refused(site);
     s.show(shown);
+    assert.match(await s.alert(site), live ? /^The new page is visible(?!.*paused)/ : /^The name points to the previous page(?!.*paused)/);
     await s.renews(site, shown);
     await s.renews(site, shown);
     // The owner has ordered the new page, so its renewal settles the order. Otherwise it still waits.
@@ -281,6 +295,7 @@ for (const upgraded of [false, true]) {
     assert.deepEqual(await s.renewal(site), ["skipped"], "the old page is not prolonged");
     const { transition, published } = await s.saved(site);
     assert.deepEqual([transition.pending, transition.observedOnly, published.rootCid], [true, true, site.rootCid]);
+    assert.match(await s.alert(site), /^The name points to the previous page.*Renewal is paused/);
     await setupRefuses(s, site);
     await s.publish(site);
     // The same, but the name shows the new page again by itself.
@@ -346,6 +361,71 @@ test("a second return with an older switch on record: another page is over once 
   await s.publish(site);
   const { transition, published } = await s.saved(site);
   assert.deepEqual([transition.from, transition.pending, published.rootCid], [second.rootCid, false, site.rootCid]);
+});
+
+test("an older copy is placed again, and the name already shows the new page or one of a server in between", async t => {
+  const s = await phoneSites(t), { site: before } = await s.comeBack(s.first, "192.0.2.11");
+  await s.publish(before);
+  // The same copy at the same address makes the same page, and its journal knows of no switch to it.
+  const { site } = await s.comeBack(s.first, "192.0.2.11");
+  assert.equal(site.rootCid, before.rootCid);
+  assert.equal("transition" in await s.saved(site), false);
+  assert.equal((await s.renewal(site)).length, 1, "the old page is not written over the new one");
+  assert.match(await s.alert(site), /^The new page is visible.*Renewal is paused/);
+  assert.deepEqual(await s.renewal(site), ["skipped"], "only the owner confirms a page that this site did not order");
+  await s.publish(site);
+  const { transition, published, targetConflict } = await s.saved(site);
+  assert.deepEqual([transition.from, transition.pending, published.rootCid, targetConflict], [s.first.rootCid, false, site.rootCid, undefined]);
+  await s.renews(site, site.rootCid);
+
+  // At another address the page of the server in between is not one of the two. Nothing proves it here.
+  const { site: elsewhere } = await s.comeBack(s.first, "192.0.2.12");
+  await s.refused(elsewhere, /ens_mirror_|unavailable/);
+  assert.deepEqual(await s.renewal(elsewhere), ["skipped"]);
+  assert.match(await s.alert(elsewhere), /^The name points to an unexpected page/);
+  await s.refused(elsewhere);
+  s.show(s.first.rootCid); // The owner points the name back at the old page.
+  await s.alert(elsewhere);
+  await s.publish(elsewhere);
+});
+
+for (const older of [false, true]) test("the name already shows the new page, whatever the older copy's journal says" + (older ? ", with an older switch" : ""), async t => {
+  const s = await phoneSites(t);
+  let source = s.first;
+  if (older) {
+    source = (await s.comeBack(s.first, "192.0.2.11")).site;
+    await s.publish(source);
+  }
+  await s.publish((await s.comeBack(source, "192.0.2.12")).site);
+  const { site } = await s.comeBack(source, "192.0.2.12"), file = join(site.root, journal), kept = await s.saved(site);
+  const write = { ipns, rootCid: source.rootCid, startedAt: s.now() };
+  const doubts = older ? [{}, { transition: { ...kept.transition, pending: true, observedOnly: true } }] : [{}, { targetConflict: true }];
+  for (const doubt of doubts) for (const open of [{}, { pendingWrite: { ...write, refreshed: true } }, { pendingWrite: write }]) {
+    const row = { ...kept, ...doubt, ...open }, form = JSON.stringify([doubt, open]);
+    savedEnsMirror(row);
+    await s.f.put(file, row);
+    assert.equal(s.provider.target(), "/ipfs/" + site.rootCid);
+    const before = s.provider.writes.length;
+    s.later(3 * 86_400);
+    // The hourly renewal comes first and writes nothing. The owner's next press works in the same process.
+    await s.publish(site, async setup => { assert.notEqual((await setup.renewIfDue()).outcome, "renewed", form); });
+    assert.equal(s.provider.writes.length, before + 1, form);
+    const { transition, published } = await s.saved(site);
+    assert.deepEqual([transition.from, transition.pending, published.rootCid], [source.rootCid, false, site.rootCid], form);
+  }
+});
+
+test("a first page that nobody confirmed cannot be published after a return, and the copy says so", async t => {
+  const s = await phoneSites(t, false);
+  assert.equal((await copiedNames(s.first.root)).ens?.neverConfirmed, true);
+  await s.publishFirstUnanswered();
+  const { createdIpns, published } = await s.saved(s.first);
+  assert.deepEqual([createdIpns, published], [ipns, null]);
+  const names = (await copiedNames(s.first.root)).ens!;
+  assert.deepEqual([names.neverConfirmed, names.ensKey?.ipns, names.publishedRootCid], [true, ipns, undefined]);
+  const { site } = await s.comeBack(s.first, "192.0.2.11");
+  await s.refused(site, /ens_mirror_|unavailable/);
+  assert.deepEqual(await s.renewal(site), ["skipped"]);
 });
 
 test("a renewal does not follow an unanswered Publish at once, and both pages must carry their signed pins", async t => {

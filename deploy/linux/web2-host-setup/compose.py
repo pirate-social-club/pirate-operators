@@ -157,7 +157,13 @@ class ComposeSteps(WriterSteps):
         if now["ens"]:
             published = ens and ens.get("publishedRootCid")
             again = f"When the site runs, reconnect Filebase for {now['ens']}. "
-            if not published:
+            if not published and ens and ens.get("neverConfirmed") and ("ensKey" in ens or "ensKey" in self.c):
+                warning = {"warning": "ens_first_page_not_confirmed"}
+                said.append(f"No page of {now['ens']} was ever confirmed before the server was lost, though its storage key exists. "
+                            "On this server the owner cannot publish a page with that key, so the name does not go on opening the community. "
+                            "Do not approve before you have decided about that. A newer copy may have the confirmation: "
+                            "place it on an empty server.")
+            elif not published:
                 said.append(again + "Check the name and storage key in the Wizard before the first publication.")
             elif published == mirror["rootCid"]:
                 said.append(again + "If the signed page, original key and current target are verified and no write is pending, "
