@@ -14,9 +14,8 @@ export interface StudyCompletionTarget {
   postId: string;
   lessonId: string;
 }
-/** Only a reviewed exact-attempt backend can supply this capability. Current
- * operator lesson APIs provide grades/publication, not these earned-day facts.
- * Keeping it unavailable never inserts an extra step or invents a streak.
+/** The site's own count of days supplies this (`earned-streak.ts`). Without it
+ * there is no extra step and no invented streak.
  */
 export type StudyCompletionCapability =
   | { state: "unavailable"; reason: string }
@@ -66,10 +65,14 @@ export interface StudyCompletionFlowProps {
   onStudyAgain?(): void;
 }
 
-/** Source results-first flow; only exact, fresh account-bound evidence may add
- * the original streak screen after Continue. Optional reads cannot hold results.
+/** The streak step after a result: only exact, fresh account-bound evidence adds
+ * it after Continue. Optional reads cannot hold results. Karaoke has a target
+ * once its take is finished, with the ticket in the lesson's place.
  */
-export function StudyCompletionFlow(props: StudyCompletionFlowProps) {
+export function createStreakStep(from: {
+  readonly target: StudyCompletionTarget | undefined;
+  readonly capability: StudyCompletionCapability;
+}) {
   const [earned, setEarned] = createSignal<{
     signalId: string;
     count: number;
@@ -81,12 +84,12 @@ export function StudyCompletionFlow(props: StudyCompletionFlowProps) {
   let controller: AbortController | undefined,
     timer: ReturnType<typeof setTimeout> | undefined;
   const identity = () =>
-    JSON.stringify([
-      props.target.account,
-      props.target.communityId,
-      props.target.postId,
-      props.target.lessonId,
-    ]);
+    JSON.stringify(from.target ? [
+      from.target.account,
+      from.target.communityId,
+      from.target.postId,
+      from.target.lessonId,
+    ] : null);
   const invalidate = () => {
     ++generation;
     controller?.abort();
@@ -96,11 +99,11 @@ export function StudyCompletionFlow(props: StudyCompletionFlowProps) {
   };
   async function load() {
     invalidate();
-    const capability = props.capability;
-    if (capability.state !== "available") return;
+    const { capability } = from;
+    if (capability.state !== "available" || !from.target) return;
     const revision = generation,
       key = identity(),
-      target = { ...props.target };
+      target = { ...from.target };
     const request = new AbortController();
     controller = request;
     const current = () =>
@@ -185,40 +188,43 @@ export function StudyCompletionFlow(props: StudyCompletionFlowProps) {
       if (!disposed) void load();
     }),
   );
-  const continueResult = () => {
-    const value = earned(),
-      capability = props.capability;
-    if (
-      !showStreak() &&
-      value &&
-      capability.state === "available" &&
-      capability.consumeEarnedSignal(props.target.account, value.signalId)
-    )
-      setShowStreak(true);
-    else props.onExit?.();
+  return {
+    shown: () => (showStreak() ? earned() : undefined),
+    /** Continue: to the streak if this result earned one, otherwise out. */
+    next(exit?: () => void) {
+      const value = earned(),
+        { capability, target } = from;
+      if (
+        !showStreak() &&
+        value &&
+        target &&
+        capability.state === "available" &&
+        capability.consumeEarnedSignal(target.account, value.signalId)
+      )
+        setShowStreak(true);
+      else exit?.();
+    },
   };
+}
+
+/** Source results-first flow with the original streak screen. */
+export function StudyCompletionFlow(props: StudyCompletionFlowProps) {
+  const step = createStreakStep(props);
   const surface = (): CompleteState => {
-    const value = earned();
-    return showStreak() && value
-      ? {
-          ...props.result,
-          previousStreak: undefined,
-          streak: { currentStreak: value.count, qualifiedToday: true },
-          streakWeek: value.week,
-        }
-      : {
-          ...props.result,
-          streak: undefined,
-          previousStreak: undefined,
-          streakWeek: undefined,
-        };
+    const value = step.shown();
+    return {
+      ...props.result,
+      previousStreak: undefined,
+      streak: value && { currentStreak: value.count, qualifiedToday: true },
+      streakWeek: value?.week,
+    };
   };
   return (
     <StudyingSurface
       state={surface()}
-      rewardSlot={showStreak() ? undefined : props.rewardSlot}
-      onExit={continueResult}
-      onStudyAgain={showStreak() ? undefined : props.onStudyAgain}
+      rewardSlot={step.shown() ? undefined : props.rewardSlot}
+      onExit={() => step.next(props.onExit)}
+      onStudyAgain={step.shown() ? undefined : props.onStudyAgain}
     />
   );
 }

@@ -113,6 +113,10 @@ function credit(input: LaunchObservation, config: LaunchConfig): Credit {
   return row;
 }
 
+/** Where one community's counted days are kept. */
+export const launchDayPrefix = (config: Omit<SongKey, "postId">) =>
+  `launchDay:v1:${config.chainId}:${address(config.posts)}:${bytes32(config.communityId)}:`;
+
 /** Disabled until the host supplies a verified reader and complete launch coverage. */
 export function launchLeaderboard(
   db: D1Database,
@@ -121,7 +125,7 @@ export function launchLeaderboard(
 ) {
   insist(config.chainId === 6343 && timestamp(config.launchAt) >= RECORDS_EPOCH_START &&
     config.policies.size > 0, "invalid_leaderboard_configuration");
-  const prefix = `launchDay:v1:${config.chainId}:${address(config.posts)}:${bytes32(config.communityId)}:`;
+  const prefix = launchDayPrefix(config);
   const key = (ref: LaunchReference) => prefix + ref.activity + ":" + bytes32(ref.id);
   const store = new D1Store(db, 0, "karaoke_state");
 
@@ -142,10 +146,11 @@ export function launchLeaderboard(
     });
   }
 
-  async function credits() {
+  async function credits(postId?: Hex) {
     // A single primary-key range read keeps unrelated community state out.
-    const rows = await db.prepare("SELECT key, value FROM karaoke_state WHERE key >= ? AND key < ? ORDER BY key")
-      .bind(prefix, prefix + "\uffff").all<{ key: string; value: string }>();
+    const rows = await db.prepare(`SELECT key, value FROM karaoke_state WHERE key >= ? AND key < ?
+      ${postId === undefined ? "" : "AND json_extract(value,'$.postId')=?"} ORDER BY key`)
+      .bind(prefix, prefix + "\uffff", ...(postId === undefined ? [] : [postId])).all<{ key: string; value: string }>();
     insist(rows.success, "leaderboard_read_failed");
     return rows.results.map(({ key: storedKey, value }) => {
       const row = JSON.parse(value) as Credit;
@@ -156,7 +161,7 @@ export function launchLeaderboard(
   }
 
   async function songCredits(postId?: Hex, replay?: readonly LaunchObservation[]) {
-    const rows = (await credits()).filter(row => postId === undefined || row.postId === postId);
+    const rows = await credits(postId);
     if (replay !== undefined) {
       const expected = new Map<string, string>();
       for (const item of replay) {
@@ -195,10 +200,33 @@ export function launchLeaderboard(
       return { kind: "unavailable" };
     }
   }
+  /** Every one of these results is now stored exactly as it was verified. */
   async function confirmReplay(postId: Hex, replay: readonly LaunchObservation[]) {
-    await songCredits(bytes32(postId), replay);
+    for (const item of replay) {
+      const row = credit(item, config);
+      insist(row.postId === bytes32(postId) &&
+        canonical(await store.get<Credit>(key(row)) ?? null) === canonical(row), "unreconciled_song");
+    }
   }
-  return { reconcile, pending, read, confirmReplay };
+
+  /** The learner's streak for the song, only when exactly this result earned today. */
+  async function earned(ref: LaunchReference, learner: Address, evaluatedAt: number) {
+    const own = await store.get<Credit>(key(ref));
+    const today = periodOf(timestamp(evaluatedAt));
+    if (own?.outcome !== "qualified" || own.at === null || own.learner !== address(learner) ||
+        own.at < config.launchAt || periodOf(own.at) !== today) return null;
+    const days = new Set<number>();
+    for (const row of await songCredits(own.postId)) {
+      if (row.learner !== own.learner || row.outcome !== "qualified" || row.at === null || row.at < config.launchAt) continue;
+      const period = periodOf(row.at);
+      if (period === today && (row.at < own.at || (row.at === own.at && key(row) < key(own)))) return null;
+      if (period <= today) days.add(period);
+    }
+    const board = standings(new Map([[own.learner, days]]), today, own.learner, new Map([[own.learner, "member"]]));
+    if (board.kind !== "ready" || !board.viewer) return null;
+    return { postId: own.postId, current: board.viewer.current, week: board.viewer.week, today: (today + 6) % 7 };
+  }
+  return { reconcile, pending, read, confirmReplay, earned };
 }
 
 // Same ordering and viewer week as the launch page, without converting

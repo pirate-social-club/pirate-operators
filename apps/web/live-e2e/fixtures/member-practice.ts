@@ -149,7 +149,11 @@ export async function practice(page: Page, host: string, origin: string, canonic
       if (path === "/api/feed") return json({ schema: "pirate.community-feed/1", communityId, posts: [{
         manifest: { schema: "pirate.community-post/3", postId, authorId, title: "Night crossing", language: "en", rating: "general" },
         lyricsText: line.text, audioUrl: audioPath, postUrl: "/#song-" + postId, transactionHash: hex("5"),
+        ...(activity === "study" && { practice: { chainId: song.chainId, postsContract: song.postsContract } }),
       }] });
+      if (activity === "study" && path === "/api/public/posts/" + postId + "/engagement") return json({
+        communityId, postId, viewer: null, participation: true, score: 0, viewerVote: null, voteVersion: 0,
+        comments: [], commentCount: 0, nextCursor: null });
       if (path === "/api/public/authors") return json({ schema: "pirate.community-profile-list/1", communityId, profiles: [] });
       if (path === "/api/public/posts/" + postId + "/karaoke") return json({ lines: [line], segments: [] });
       if (path === audioPath) {
@@ -166,6 +170,16 @@ export async function practice(page: Page, host: string, origin: string, canonic
     if (action === "profile/owner") return json(fixtureOwner(communityId, accountId, authorId));
     console.log("practice request", req.method(), action);
     if (action.startsWith("study/")) expect(h["x-study-account"]).toBe(address);
+    if (action === "study/lessons/" + lessonId + "/streak") return json(counts.answers
+      ? { kind: "earned", lessonId, postId, current: 3, today: 2, week: [true, true, true, false, false, false, false] } : { kind: "none" });
+    if (action === "posts/" + postId + "/leaderboard") {
+      expect(req.method()).toBe("GET");
+      const own = { rank: 1, current: 3, handle: "crew.pirate" };
+      return json({ kind: "ready", rows: [own, { rank: 2, current: 1, handle: "port.pirate" }],
+        viewer: { ...own, best: 3, days: 4, week: [true, true, true, false, false, false, false] } });
+    }
+    if (activity === "study" && action === "posts/" + postId + "/engagement") return json({
+      communityId, postId, viewer: { authorId, access: "verify" }, score: 0, viewerVote: null, voteVersion: 0 });
     if (action === "study/song") return json(song);
     if (action === "study/lessons" && req.method() === "POST") {
       counts.lessons++;
@@ -186,6 +200,11 @@ export async function practice(page: Page, host: string, origin: string, canonic
     if (action === "karaoke/posts/" + postId + "/instrumental")
       return activity === "missing" ? json({ error: "public_song_not_found" }, 404)
         : route.fulfill({ contentType: "audio/mpeg", body: fixtureInstrumentalWav(4000), headers });
+    if (action === "karaoke/tickets/" + ticketId + "/streak") {
+      expect(h["x-study-account"]).toBe(address);
+      expect([counts.scores, counts.finishes]).toEqual([1, 1]);
+      return json({ kind: "earned", ticketId, postId, current: 3, today: 2, week: [true, true, true, false, false, false, false] });
+    }
     if (action === "karaoke/tickets") {
       expect(req.postDataJSON()).toEqual({ postId });
       counts.tickets++;
@@ -315,6 +334,20 @@ export async function practice(page: Page, host: string, origin: string, canonic
       await button("Stop").click();
       await expect(page.locator("[data-activity-results]")).toBeVisible({ timeout: 15000 });
       expect([counts.lessons, counts.answers]).toEqual([1, 1]);
+      await button("Continue").click();
+      await expect(page.getByText("day streak")).toBeVisible();
+      await button("Continue").click();
+      await expect(page.getByText("day streak")).toHaveCount(0);
+      // The board's code arrives with the song and shows the same count.
+      await page.goto(host + "/#song-" + postId);
+      const row = button("Leaderboard, number 1 is crew.pirate, 3 day streak");
+      await row.click();
+      const board = page.getByRole("dialog", { name: "Song leaderboard" });
+      await expect(board).toContainText("port.pirate");
+      await board.getByRole("button", { name: "Back" }).click();
+      await expect(board).toHaveCount(0);
+      await expect(row).toBeFocused();
+      await expect(page).toHaveURL(host + "/#song-" + postId);
     } else {
       await page.goto(host + "/?sing=" + postId);
       if (activity === "missing") {
@@ -326,6 +359,11 @@ export async function practice(page: Page, host: string, origin: string, canonic
         await expect.poll(() => page.locator(".live-karaoke-overlay audio").first().evaluate((a: HTMLAudioElement) => a.currentTime)).toBeGreaterThan(0.1);
         await expect(page.getByText("Great work!", { exact: true }).first()).toBeVisible({ timeout: 15000 });
         expect([counts.tickets, counts.sockets, counts.scores, counts.finishes]).toEqual([1, 1, 1, 1]);
+        await button("Continue").click();
+        await expect(page.getByText("day streak")).toBeVisible();
+        await expect(page.getByText("Great work!", { exact: true })).toHaveCount(0);
+        await button("Continue").click();
+        await expect(page.locator(".live-karaoke-overlay")).toHaveCount(0);
       }
     }
   } finally {

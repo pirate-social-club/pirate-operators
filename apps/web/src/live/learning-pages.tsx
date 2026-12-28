@@ -8,6 +8,7 @@ import {
   createSavedKaraokeHistory,
   type KaraokeHistoryTicket,
 } from "../karaoke/saved-history.ts";
+import { karaokeStreak, studyStreak } from "../study/earned-streak.ts";
 import { sameValues } from "./same-values.ts";
 import type { KaraokeWallet } from "./learning-consent.ts";
 import type { LearningActionOwner } from "./learning-action-owner.ts";
@@ -145,6 +146,7 @@ export function LearningPageMount(props: LearningPageMountProps) {
                   serviceMode={owner.serviceMode}
                   privateKaraoke={owner.privateKaraoke}
                   signInPermission={owner.signInPermission}
+                  completionCapability={karaokeStreak(owner, lease.current)}
                   onExit={props.onExit}
                   onConnect={props.onConnect}
                   onLearningActions={lease.publish}
@@ -163,6 +165,7 @@ export function LearningPageMount(props: LearningPageMountProps) {
                 studyRuntime={owner.studyRuntime}
                 startHandoff={start}
                 song={song}
+                completionCapability={studyStreak(owner, lease.current)}
                 onExit={props.onExit}
                 onConnect={props.onConnect}
                 onLessonOpened={onLessonOpened}

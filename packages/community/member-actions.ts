@@ -61,7 +61,7 @@ const practice = [
   rule("GET", "study/song", { query: songQuery, request: study }),
   rule("GET", "study/lessons", { query: "\\?song=" + encoded + "{1,2000}", request: study }),
   rule("POST", "study/lessons", { ...studyWrite, answer: { ...jsonAnswer, fields: [...jsonAnswer.fields, "x-study-lesson"] } }),
-  rule("GET", lesson + "(?:/publication)?", { request: study }),
+  rule("GET", lesson + "(?:/publication|/streak)?", { request: study }),
   rule("POST", lesson + "/abandon", { request: study }),
   rule("POST", lesson + "/(attempts|history|publication)", studyWrite),
   rule("PUT", lesson + "/attempts/" + lessonId + "/audio", { limit: 512 * 1024, request: {
@@ -71,6 +71,7 @@ const practice = [
     answer: { ...jsonAnswer, type: "audio/mpeg", limit: 25 * mib },
   }),
   rule("GET", "karaoke/attempt", { query: songQuery, request: study }),
+  rule("GET", "karaoke/tickets/" + post + "/streak", { request: study }),
   rule("POST", "karaoke/(tickets|enrollment|purchases|history)", studyWrite),
   rule("GET", "dance/catalogue", { query: "\\?songKey=" + post + "(?:&cursor=" + encoded + "{1,2048})?", request: dance }),
   rule("GET", "dance/(reference|latest)", { query: "\\?target=" + encoded + "{1,2048}", request: dance }),
