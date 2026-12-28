@@ -959,6 +959,12 @@ class BesideSite(Case):
             with self.subTest(change):
                 path.write_text(json.dumps({**CHOICES, "site": self.SITE, **change}))
                 self.stops("choices_invalid", lambda: iw.load_choices(path))
+        for site in ("club.77c", "club.jazleeuw"):  # A Handshake ending may hold digits.
+            path.write_text(json.dumps({**CHOICES, "site": site, "lineMbit": 500}))
+            self.assertEqual(iw.load_choices(path)["site"], site)
+        for site in ("club.7", "club.0x1", "192.0.2.1"):
+            path.write_text(json.dumps({**CHOICES, "site": site, "lineMbit": 500}))
+            self.stops("choices_invalid", lambda: iw.load_choices(path))
         path.write_text(json.dumps({**CHOICES, "lineMbit": 500}))  # A server of its own has no site to protect.
         self.stops("choices_invalid", lambda: iw.load_choices(path))
 

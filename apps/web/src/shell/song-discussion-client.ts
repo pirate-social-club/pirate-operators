@@ -213,17 +213,32 @@ export async function readReplyReceipt(
 
 export type Acknowledgement = "saved" | { commentId: string };
 
+/** The server refused a comment for frequency and saved nothing for it. It names
+ * the seconds until a place can open, so `until` follows this device's clock. */
+export class CommentWait extends Error {
+  readonly until: number;
+  constructor(until: number) { super("Too many comments"); this.until = until; }
+}
+export async function commentWait(response: Response) {
+  if (response.status !== 429) return;
+  const refusal = await response.json().catch(() => undefined);
+  if (refusal?.error === "song_comments_too_fast" && Number.isSafeInteger(refusal.retryAfter) && refusal.retryAfter > 0)
+    return new CommentWait(Date.now() + refusal.retryAfter * 1000);
+}
+
 /** Only a matching acknowledgement settles a send. A lost answer leaves the
- * original command intact, including its vote version and request identity. */
+ * original command intact, including its vote version and request identity.
+ * A CommentWait says that no receipt existed when the server answered. */
 export async function sendCommand(
   postId: string, csrf: string, command: Command, request: RequestScope, dispatch: typeof fetch,
-): Promise<Acknowledgement | false> {
+): Promise<Acknowledgement | CommentWait | false> {
   const response = await memberFetch(`/api/posts/${postId}/engagement`, {
     method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error", signal: request.signal,
     headers: { "content-type": "application/json", "x-csrf-token": csrf },
     body: JSON.stringify(command),
   }, discussionTransport(request, dispatch));
   if (response.status === 401) throw new DiscussionSessionExpired();
+  if (response.status === 429 && command.kind === "comment") return await commentWait(response) ?? false;
   if (response.status >= 400 && response.status < 500 && response.status !== 408) return false;
   if (response.status !== 200) throw new Error("Missing acknowledgement");
   const result = await response.json();

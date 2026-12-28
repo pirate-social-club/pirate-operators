@@ -7,9 +7,10 @@ import { infisicalTarget, type InfisicalTarget } from "../packages/community/inf
 import { alchemyRuntimeBindings } from "./alchemy-runtime-bindings.ts";
 import { readBounded } from "../packages/community/ipfs.ts";
 import { runnerCloudflareToken, type RunnerCloudflareTokenPorts } from "./cloudflare-runner-token.ts";
-import { changeRegistrar, checkStoredService, EMPTIED, managedCustody, registrarBinding, untilBinding } from "./enrollment-origin-alchemy.ts";
-import { verifyStockPackage } from "./enrollment-origin-package.ts";
+import { changeRegistrar, checkStoredService, EMPTIED, managedCustody, registrarBinding, storedPackage, untilBinding } from "./enrollment-origin-alchemy.ts";
+import { verifyStockPackage, type StockPackage } from "./enrollment-origin-package.ts";
 import type { OriginPorts, WorkerState } from "./enrollment-origin.ts";
+import type { SitePorts, SiteState } from "./enrollment-site.ts";
 
 function identifier(value: unknown, pattern: RegExp) {
   insist(typeof value === "string" && pattern.test(value), "enrollment_provider_identifier_invalid");
@@ -91,7 +92,8 @@ export function originTarget<T extends object>(fields: T, source: Record<string,
     ...(source.infisicalEnvironment === undefined ? {} : { infisicalEnvironment: infisical.environment }) };
 }
 
-export async function originProvider(directory: string, input: unknown, rebuild: boolean): Promise<OriginPorts> {
+export async function originProvider(directory: string, input: unknown, rebuild: boolean,
+  ports?: Parameters<typeof originProviderCustodyAndToken>[3]): Promise<OriginPorts & SitePorts> {
   const source = object(input);
   // Optional. An absent field selects the default site or environment.
   const place = ["infisicalUrl", "infisicalEnvironment"].filter(key => key in source);
@@ -114,7 +116,7 @@ export async function originProvider(directory: string, input: unknown, rebuild:
     projectId,
     accountId,
     clean,
-    undefined,
+    ports,
     infisical,
   );
   async function api(path: string, query?: { sql: string; params: string[] }) {
@@ -138,7 +140,9 @@ export async function originProvider(directory: string, input: unknown, rebuild:
       active.versions.length === 1 && object(active.versions[0]).percentage === 100, "split_service_deployment");
     return { versionId: identifier(object(active.versions[0]).version_id, uuid), deploymentId: identifier(active.id, uuid) };
   }
-  async function inspect() {
+  // A change of the site list knows two packages with the same Worker. Name the
+  // one that serves and the one that Alchemy holds. Otherwise there is only one.
+  async function look(packages: StockPackage[]): Promise<SiteState> {
     const start = await head();
     const [service, db, settings, version, route] = await Promise.all([
       api(worker), api(database), api(script + "/settings"), api(worker + "/versions/" + start.versionId + "?include=modules"),
@@ -151,14 +155,23 @@ export async function originProvider(directory: string, input: unknown, rebuild:
     const module = object(version.modules[0]);
     insist(module.name === version.main_module && module.content_type === "application/javascript+module" &&
       sha256(Buffer.from(text(module.content_base64, 8388608), "base64")) === pkg.bundleSha256, "worker_bytes_changed");
-    const scope = { accountId, databaseId, prefix, configuration };
+    const live = Array.isArray(version.bindings) ? version.bindings.map(object)
+      .find(row => row.name === "HOSTED_COMMUNITY_CONFIGURATION_JSON")?.text : undefined;
+    const serves = packages.find(item => canonical(item.configuration) === live) ?? packages[0]!;
+    const scope = { accountId, databaseId, prefix, configuration: serves.configuration };
     const armed = enrollmentBindingState(version.bindings, scope, true);
     insist(enrollmentBindingState(settings.bindings, scope, true) === armed &&
       canonical(start) === canonical(await head()), "worker_transition_pending");
     const observed = { versionId: start.versionId, armed };
-    return registrationState(await checkStoredService(directory, target, pkg, custody.state, observed), version.bindings, scope, observed);
+    const stored = await storedPackage(directory, prefix, custody.state, packages);
+    return { ...registrationState(await checkStoredService(directory, target, stored, custody.state, observed), version.bindings, scope, observed),
+      serves, stored };
   }
-  return { policy, primary: configuration.primary ?? null, target, inspect, now: () => Math.floor(Date.now() / 1000),
+  async function inspect(): Promise<WorkerState> {
+    const { serves: _serves, stored: _stored, ...state } = await look([pkg]);
+    return state;
+  }
+  return { policy, primary: configuration.primary ?? null, target, inspect, look, now: () => Math.floor(Date.now() / 1000),
     client: createPublicClient({ cacheTime: 0, transport: http(configuration.rpcUrl, {
       retryCount: 0, timeout: 10000, fetchOptions: { redirect: "error" },
     }) }),
@@ -173,6 +186,10 @@ export async function originProvider(directory: string, input: unknown, rebuild:
     },
     change: (armed, before, authorize) => changeRegistrar({
       directory, pkg, target, access, clean, armed, before, authorize, custody,
+    }),
+    changeSite: (to, before, authorize) => changeRegistrar({
+      directory, pkg: to, target: { ...target, packageDigest: hashText(canonical(to)) }, access, clean, armed: false,
+      before, recorded: before.stored, authorize, custody,
     }),
   };
 }

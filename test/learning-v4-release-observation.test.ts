@@ -181,9 +181,8 @@ test("a release refuses an origin the contract accepts but the sign-in builder c
   // communityOrigin is immutable: a contract deployed with one of these could
   // never sign anyone in, so the release selection refuses it.
   const unbuildable = [
-    "https://a.b",
-    "https://example.c1",
     "https://example.123",
+    "https://example.0x1",
     `https://${"a".repeat(64)}.com`,
     "https://1.2.3",
     "https://0x7f.1",
@@ -213,6 +212,8 @@ test("a release refuses an origin the contract accepts but the sign-in builder c
     "https://localhost:8443",
     "https://127.0.0.1:8443",
     "https://xn--bcher-kva.example",
+    "https://a.b",
+    "https://club.77c",
   ]) {
     assert.equal(canonicalOriginV4(origin), true, origin);
     assert.ok(signInMessageV4({ ...ctx, origin }, signIn).includes(`URI: ${origin}\n`), origin);

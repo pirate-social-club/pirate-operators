@@ -95,7 +95,7 @@ class Order(setup.Setup):
                 raise setup.Stop("fixture_after_archive")
             return reply
         if action == "primary-trust":
-            return {"state": "challenge-only"}  # Assume a future release with registrar pins.
+            return {"state": "challenge-only"}
         if action == "identities":
             self.trace.append(action)
             assert json.loads((self.root / "steps.json").read_bytes())["playback_pair"] == self.h.playback_admission.pair
@@ -219,8 +219,10 @@ def witness(root, primary, live, mode):
     path = root / "choices"
     path.write_text(json.dumps(choices))
     if primary:
+        pin, setup.PRIMARY_REGISTRAR_SHA256 = setup.PRIMARY_REGISTRAR_SHA256, None
         with contextlib.redirect_stderr(io.StringIO()) as errors:
             assert setup.main([str(path)], host) == 1
+        setup.PRIMARY_REGISTRAR_SHA256 = pin
         assert json.loads(errors.getvalue()) == {"error": "hns_primary_trust_unavailable"}
 
     # Start at the measured layout boundary. Only the full case has a disposable TLS leaf.

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -109,78 +108,4 @@ test("one app for prizes and discussion keeps prize access unchanged and purpose
   assert.deepEqual(await compose(request, true), both);
   for (const returning of [undefined, true] as const)
     await assert.rejects(compose({ enabled: false, veryAppId }, returning), /host_setup_song_engagement_invalid/);
-});
-
-// A fresh example can lose its request, accept a mistyped ID or pass review
-// on prize origins alone. A different post or a read-only thread can look ready.
-test("the first-install guide checks the agreed discussion app and published song", async t => {
-  const guide = await readFile("docs/BARE-SERVER-GUIDE.md", "utf8");
-  const examples = Array.from(guide.matchAll(/^[ \t]*```json[ \t]*\r?\n([\s\S]*?)^[ \t]*```/gm),
-    match => JSON.parse(match[1]!)).filter(row => row?.schema === "pirate.web2-host-services/1");
-  assert.equal(examples.length, 1);
-  const request = examples[0].songEngagement;
-  assert.ok(request);
-  assert.equal(request.requested, true);
-
-  // Run only the published jq programs. No shell, server commands or HTTP.
-  const filters = new Map<string, string>();
-  for (const [, id, block] of guide.matchAll(/^[ \t]*```sh discussion-(\w+)\r?\n([\s\S]*?)^[ \t]*```/gm)) {
-    const program = block!.match(/\bjq\b[^']*'([^']+)'/)?.[1];
-    assert.ok(id && program && !filters.has(id));
-    filters.set(id, program);
-  }
-  function check(id: string, args: Record<string, string>, data: unknown, expected: boolean) {
-    const program = filters.get(id);
-    assert.ok(program, id);
-    const options = Object.entries(args).flatMap(([key, value]) => ["--arg", key, value]);
-    const run = spawnSync("jq", ["-es", ...options, program], { input: JSON.stringify(data), encoding: "utf8" });
-    if (run.error) throw run.error;
-    assert.equal(run.status, expected ? 0 : 1, id + " " + run.stderr);
-    assert.equal(run.stdout.trim(), String(expected), id);
-  }
-
-  for (const features of [[], ["karaoke", "rewards"]] as HostFacts["features"][]) {
-    // Only the example's discussion section goes into the host fixture.
-    // The prize profile here exercises ID choices, without a drawing sender.
-    const { compose, identities, services } = await fixture(t, features);
-    const community = identities.communityId, prize = services.rewards?.veryAppId ?? "";
-    const app = "approved-discussion", wanted = { community, app, prize };
-    const input = (songEngagement?: object) => ({ ...services, songEngagement });
-    const provision = async (row?: object) => ({ bindingPolicyBody: await compose(row) });
-    await assert.rejects(compose(request), /host_setup_placeholder_in_song_engagement_very_app_id/);
-    check("input", wanted, input(request), false);
-    check("input", wanted, input({ requested: true }), false);
-    check("input", { ...wanted, app: "bad.id" }, input({ ...request, veryAppId: "bad.id" }), false);
-    for (const row of [undefined, { enabled: false, veryAppId: app }, { ...request, veryAppId: "other-valid-app" }]) {
-      check("input", wanted, input(row), false);
-      check("policy", wanted, await provision(row), false);
-    }
-    for (const agreed of prize ? [app, prize] : [app]) {
-      const args = { ...wanted, app: agreed };
-      const row = { ...request, veryAppId: agreed };
-      check("input", args, input(row), true);
-      const prepared = await provision(row);
-      check("policy", args, prepared, true);
-      const graph = prepared.bindingPolicyBody.graph;
-      const binding = graph.applicationBindings.find(item => item.name === name)!;
-      const profile = JSON.parse(binding.text!);
-      binding.text = JSON.stringify({ ...profile, appId: undefined });
-      check("policy", args, prepared, false);
-      if (prize) {
-        binding.text = JSON.stringify({ ...profile, rewardsScope: profile.scope });
-        check("policy", args, prepared, false);
-      } else {
-        binding.text = JSON.stringify(profile);
-        graph.applicationBindings.push(binding);
-        check("policy", args, prepared, false);
-      }
-    }
-  }
-
-  const community = h("a"), post = h("b");
-  const page = { communityId: community, postId: post, participation: true };
-  check("public", { community, post }, page, true);
-  check("public", { community, post }, { ...page, postId: h("c") }, false);
-  check("public", { community, post }, { ...page, communityId: h("d") }, false);
-  check("public", { community, post }, { ...page, participation: undefined }, false);
 });

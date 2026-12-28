@@ -117,14 +117,6 @@ sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json
 
 Every stop is safe. Run the same command again to continue. Setup keeps finished steps, never replaces a key and refuses changed choices.
 
-For the first v1 site, start with this command instead, before `services` is in the choices:
-
-```sh
-sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --require-discussion "$DISCUSSION_APP_ID"
-```
-
-Take the ID from the written agreement with the `service_operator`, never from the services file. Setup records it with the fixed choices and prints `requiredDiscussionAppId` on every run that continues setup. A first run can stop before anything is saved, so repeat the option until that line shows the agreed ID and `.choices.discussionAppId` in `/var/lib/pirate-web2-setup/<SITE>/steps.json` is the same. Only then can later runs, `--names` included, leave it out. Repeating the same ID is harmless. A services file that does not request song discussion (`songEngagement`) with exactly this ID stops with `discussion_requirement_unmet` before anything is prepared or signed. Do not continue a first v1 site that does not print the agreed ID, and do not approve its commitment. Without the option nothing is required, so other installations stay as they are. It cannot be added, changed or removed later on the same server (`choices_changed`), and a returning community cannot use it. Setup cannot check who agreed the ID or whether the provider accepts it.
-
 At `awaiting_services` the release is installed and the server's keys exist. The output has their public addresses. Write the services file, add it to the choices, and run the command again.
 
 ```json
@@ -150,7 +142,6 @@ Everything in it is public. Setup refuses a field that the server decides, and a
 | `dance` | `source`, `captureTtlMs`, `rulesDocument`, `rubricText`, `consent`, `ownerWindow` and optional `reviewerConsent`. A consent has `version`, `text`, `publicityText` and `admission` |
 | `live` | `hostWallet`, `swarmNodeUrl`, `swarmGatewayUrl`, then `postageBatchId`, or `paidOwner` and `gnosisRpcUrls`. With [the writer on this server](../BARE-SERVER-GUIDE.md#for-live-only-install-the-storage-writer) only `hostWallet` and `gnosisRpcUrls` |
 | `rewards` | `token`, `decimals`, `operatorWallet`, `payoutWallet`, `veryAppId`, `rpcUrl` and `group` |
-| `songEngagement` | `requested`, which is `true`, and `veryAppId`, for votes, comments and replies on songs. A first v1 site needs it, with the ID of step 3. Without it discussion is off, and an ordinary upgrade cannot add it |
 | `mirrors` | Optional. The CIDs that the site names as mirrors, 1 to 16, without `ipfs://` |
 
 `group` has `numerator`, `denominator`, `prizeAtomic`, `delayMs` and `sealMarginMs`. Leave at least 20 minutes between the close and the seal.

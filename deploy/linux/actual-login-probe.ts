@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import {timingSafeEqual} from "node:crypto";
 import {privateKeyToAccount} from "viem/accounts";
-import {createSiweMessage,parseSiweMessage} from "viem/siwe";
+import {parseSiweMessage} from "viem/siwe";
+import {signInText} from "../../packages/community/ordinary-sign-in.ts";
 import type {SiweChallenge,SignInChallenge} from "../../packages/community/accounts.ts";
 import {readSignInMessageV4} from "../../packages/protocol/learning-results-v4.ts";
 import {actualHTTPS} from "./actual-service-readback.ts";
@@ -35,7 +36,7 @@ export function validateLoginChallenge(value:unknown,address:string,scope:LoginS
  assert(siwe.chainId===6343 && !siwe.resources?.length && siwe.expirationTime &&
   siwe.expirationTime.getTime()===issued+300000 && siwe.expirationTime.getTime()>now &&
   siwe.expirationTime.getTime()<=now+300000,"unexpected_login_authorization");
- const canonical=createSiweMessage({address:siwe.address,chainId:6343,domain:origin.host,uri:scope.origin,version:"1",
+ const canonical=signInText({address:siwe.address,chainId:6343,domain:origin.host,uri:scope.origin,version:"1",
   nonce:siwe.nonce,issuedAt:siwe.issuedAt,expirationTime:siwe.expirationTime,statement:ORDINARY_STATEMENT});
  assert(canonical===v.message && !readSignInMessageV4(v.message),"unexpected_login_authorization");
  return Object.freeze({id:v.id,message:v.message});

@@ -11,9 +11,9 @@ import { parseWeb2Configuration } from "../../packages/community/web2-config-man
 import { directoryV3Build, web2ProfileDocument } from "../../packages/community/web2-directory.ts";
 import type { CommunityDependencies } from "../../services/community-application.ts";
 
-const origin = "https://discussion.invalid", communityKey = hashText("discussion");
+const communityKey = hashText("discussion");
 const address = (digit: string) => `0x${digit.repeat(40)}` as const;
-const config = parseWeb2Configuration({
+const configFor = (origin: string) => parseWeb2Configuration({
   schema: "pirate.community-config/4", chainId: 6343, communityKey, communityId: directoryInstanceId(6343, communityKey),
   installationId: hashText("installation"), configurationRevision: 1, directory: address("1"), postsContract: address("2"),
   controller: address("3"), publisher: address("4"), operatorPayments: address("0"), learningRecords: address("0"),
@@ -25,7 +25,8 @@ const config = parseWeb2Configuration({
 
 // Fixed publication facts only. The application proves the indexed manifests and
 // receipts on every request. No wallet, signing, network client or media service.
-export async function discussionSite(db: DatabaseSync) {
+export async function discussionSite(db: DatabaseSync, origin = "https://discussion.invalid") {
+  const config = configFor(origin);
   const migrations = "../../apps/community-wizard/infra/migrations/";
   for (const file of ["0001_setup", "0002_first_song", "0008_karaoke", "0019_community_profiles"])
     db.exec(await readFile(new URL(migrations + file + ".sql", import.meta.url), "utf8"));

@@ -64,7 +64,7 @@ const forbidden: Record<string, string> = {
 for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
   "evidence-beside", "evidence-refused", "evidence-old", "evidence-added", "evidence-redeployed", "account-changed",
   "deploy-unbegun", "deploy-killed", "deploy-planless", "deploy-late", "deploy-running", "close-slow", "close-lost", "close-redeploys", "setup", "setup-interrupted", "setup-late", "setup-changed",
-  "setup-primary", "setup-primary-retained", "setup-primary-unknown", "setup-primary-refused",
+  "setup-primary", "setup-primary-retained", "setup-primary-unknown", "setup-primary-refused", "setup-primary-planned",
   "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-sent-soon", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy", "setup-given-up", "setup-planned", "setup-plan-unanswered",
   "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "seal-tomorrow", "sealed-tomorrow", "paste-tomorrow", "left-key", "left-key-late", "left-key-unknown",
   "absent-registration", "absent-recognition", "absent-seal", "safe-behind", "lost-attach", "login-once", "login-refused",
@@ -342,7 +342,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
           if (scenario === "setup-primary-refused") throw Error("registration_claim_unresolved");
           if (!await lstat(join(request.journal, "preview.json")).catch(() => null)) await save(join(request.journal, "preview.json"), preview);
           // The program is stopped after the plan was saved and before it opens.
-          if (scenario === "setup-planned" && !planned++) throw Error("stopped");
+          if ((scenario === "setup-planned" || scenario === "setup-primary-planned") && !planned++) throw Error("stopped");
           return { phase: "disarmed", review };
         }
         if (action === "arm-service") {
@@ -581,6 +581,17 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       await assert.rejects(lstat(join(attempt, "unused.json")), { code: "ENOENT" });
       await assert.rejects(lstat(join(work, "attempt-2")), { code: "ENOENT" });
     };
+    if (scenario === "setup-primary-planned") {
+      await stopped(/stopped/);
+      const request = join(attempt, "request.json");
+      const savedRequest = await readFile(request);
+      assert.deepEqual(await read(join(origin, "preview.json")), preview);
+      await stopped(/registration_work_unresolved/);
+      assert.deepEqual(await readFile(request), savedRequest);
+      await assert.rejects(lstat(join(attempt, "opened.json")), { code: "ENOENT" });
+      assert(!events.includes("arm-service") && !events.includes("observe"));
+      return;
+    }
     if (scenario === "setup-primary-refused") {
       await stopped(/registration_claim_unresolved/);
       await stopped(/registration_work_unresolved/);

@@ -1584,6 +1584,76 @@ One registration reserves `registrationGas` times `maxFeePerGas`, plus `extraFee
 
 In `selection`, `trust` is the host issuer’s `keyId` and `spki`, and `hostPolicy` is the whole signed binding policy from [Prepare, sign and provision](#prepare-sign-and-provision). `preparation` holds only `profile`, `config` and `uri` from `plan` in the Wizard’s `web2-wizard-original.json`, plus `noticeSha256` from the approved service policy. That plan exists only after the owner has connected the wallet, so prepare everything else beforehand. Never copy the whole Wizard file, which contains signatures.
 
+### Approve a primary Handshake site
+
+Only for a site whose own address is a Handshake name. Its registrar must name this one site before registration opens, and again before each later recheck. Do this after approval 1 and before `plan` of the opening. It uses none of the 15 minutes.
+
+`SITE_REQUEST` is a private JSON file, mode `0600`, with `deployment` and `target` as in the registration request, `journal` as a new empty directory with mode `0700`, and `site` with exactly these fields.
+
+| Field in `site` | Where it comes from |
+| --- | --- |
+| `origin`, `communityId`, `installationId` | `.plan.config.app.origin`, `.plan.profile.communityId` and `.plan.profile.installationId` in `$STATE/wizard/web2-wizard-original.json` |
+| `enrollmentId` | `.prepared.enrollmentId` in the same file |
+| `ipv4`, `hostFingerprint` | `.body.ingress.tls.placement` in `$KEYS/signed/binding-policy.json` |
+| `spkiSha256` | The digest printed by the command below |
+| `previousSequence` | The number `0` for the first approval. For a recheck, `.body.sequence` in `$STATE/wizard/primary-approval.json` |
+
+`hostFingerprint` and `spkiSha256` are 64 lowercase hex characters without `0x`. The administrator prints the second from the certificate that the signed policy names. It is the digest of the public key, not of the certificate.
+
+```sh
+CERT="$(sudo jq -er .body.ingress.tls.entrance.tlsCertFile "$KEYS/signed/binding-policy.json")"
+sudo openssl x509 -in "$CERT" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum
+```
+
+```sh
+node harness/enrollment-origin-cli.ts site-plan "$SITE_REQUEST"
+node harness/enrollment-origin-cli.ts site-apply "$SITE_REQUEST" "$SITE_REVIEW"
+```
+
+The reviewer compares `site`, `change` and `previous` in the first answer and approves its `review` as `SITE_REVIEW`. Go on only after `approved`. After any other answer, repeat the same `site-apply`. It looks before it goes on. Use the printed `target` in every later request, the opening included. The `target` in `complete.json` is refused from then on with `stock_package_changed`.
+
+| Stop | What to do |
+| --- | --- |
+| `site_sequence_outdated` | Plan again with the printed `newestSequence` and a new `journal` |
+| `site_registrar_open` | The registrar is open. Nothing was changed. Close it and follow [the order for opening again](#open-registration-again-for-a-primary-handshake-site) |
+| `approved_site_mismatch` from `plan` or `arm-service` | The address, host or key in the list is not the one in the signed policy. Nothing was opened. Correct `site` and run both commands again with a new `journal` |
+
+For a recheck, first finish `observe` of the earlier opening to `closed`, because its journal names the old package. `harness/launch-setup.ts` does not do these steps and cannot open registration for such a site.
+
+#### Open registration again for a primary Handshake site
+
+The list cannot change while the registrar is open. A request that the service accepted before it was closed can still claim the registration until the end time of that opening, 15 minutes after `arm-service` started. An earlier `prepared` therefore proves nothing.
+
+After `disarm` answers `contained`, wait until 20 minutes after the last `arm-service` command ended, then run `observe` with the old `REQUEST` and `REVIEW`: only if it says `prepared` may you correct the list with `site-apply` if needed and open once more with a new journal and a new `plan`; after any other answer do not open again and ask the reviewer.
+
+1. Close the service. Repeat the same command only after `disarm_outcome_unknown`.
+
+   ```sh
+   node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"
+   ```
+
+2. When the 20 minutes have passed, look once. Do this before any `site-apply`, because the old journal names the old package.
+
+   ```sh
+   node harness/enrollment-origin-cli.ts observe "$REQUEST" "$REVIEW"
+   ```
+
+3. Only after `prepared`, and only if the list is wrong, correct `site` in `SITE_REQUEST` and give it a new `journal`. The reviewer approves the new `review` as `SITE_REVIEW`.
+
+   ```sh
+   node harness/enrollment-origin-cli.ts site-plan "$SITE_REQUEST"
+   node harness/enrollment-origin-cli.ts site-apply "$SITE_REQUEST" "$SITE_REVIEW"
+   ```
+
+4. Keep the old request and its journal. Write a new `REQUEST` with a new empty `journal`, and with the `target` that the last `site-apply` printed. The reviewer approves the new `review` as `REVIEW`.
+
+   ```sh
+   node harness/enrollment-origin-cli.ts plan "$REQUEST"
+   node harness/enrollment-origin-cli.ts arm-service "$REQUEST" "$REVIEW"
+   ```
+
+`claim-unresolved` means that the site has already claimed its registration. No command releases that claim.
+
 ### Registration input
 
 The service issuer writes the registration input with the schema `pirate.managed-registration-input/1`.

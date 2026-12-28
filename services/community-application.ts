@@ -3,7 +3,7 @@ import type { SongSite } from "./telegram-bot-view.ts";
 import { actionPrefix } from "../packages/community/member-actions.ts";
 import { publicEngagement } from "../packages/community/member-reads.ts";
 import { songEngagementProvider, type SongEngagementVery } from "./song-engagement-provider.ts";
-import { songEngagement, type SongVerification } from "./song-engagement.ts";
+import { discussionTurnedOff, songEngagement, type SongVerification } from "./song-engagement.ts";
 import { memberAccess, namedAction, namedMember, namedSocket } from "./named-member.ts";
 import { supportsOrdinarySignIn } from "../packages/community/ordinary-sign-in.ts";
 import { freeOutdatedNonce } from "./outdated-publisher-nonce.ts";
@@ -1838,6 +1838,10 @@ async function communityFetchBusiness(
       security.set("cache-control", "no-store");
       const run = async (verify?: SongVerification) => reply(await songEngagement(request, {
         db: env.DB, context, postId, now, verify,
+        // Only the installed server passes a dispatch. A profile that is damaged,
+        // uncertain or not admitted still counts as selected.
+        unselected: !!discussion && (!("SONG_ENGAGEMENT_PROFILE_JSON" in env) ||
+          discussionTurnedOff(env.SONG_ENGAGEMENT_PROFILE_JSON, context.communityId, env.REWARDS_PROFILE_JSON)),
         upgradeHold: env.UPGRADE_HOLD,
         settled: settledMember,
         published: async () => {

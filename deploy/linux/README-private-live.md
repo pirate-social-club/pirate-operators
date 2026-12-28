@@ -69,7 +69,7 @@ one test Live with a spending limit before anybody sells one.
 2. Keep the existing writer and all paid records. The original peer
    configuration, running release and incoming release must agree on
    all five writer file digests. The reviewed `bee-proxy.mjs` SHA-256 is
-   `7dbdbaa0716ccbde8c4d2bf9f494f1a33ae1d4819aceb19cca86a32ee260a09c`.
+   `760a795faf722248c3aef28b1a79e8e8b1670c4cdc0eaf9461ecb8cc0aa56459`.
    A writer change needs a separate plan
    that works on both upgrade and return. Do not replace the writer to
    satisfy an incompatible shipment.

@@ -9,16 +9,27 @@ import { CommunityError, exact, insist, object, text } from "../packages/communi
 import { runOrigin, settledService } from "./enrollment-origin.ts";
 import { withPrivateTemporaryFolder } from "./private-temporary-folder.ts";
 
-async function locked(directory: string, target: unknown, rebuild: boolean) {
+async function held(directory: string) {
   await privateDirectory(directory);
   const handle = await open(directory, constants.O_DIRECTORY | constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     try {
       execFileSync("/usr/bin/flock", ["--nonblock", "3"], { stdio: ["ignore", "ignore", "ignore", handle.fd] });
     } catch { throw new CommunityError("enrollment_service_lock_unavailable"); }
-    const { originProvider } = await import("./enrollment-origin-provider.ts");
-    return { provider: await originProvider(directory, target, rebuild), close: () => handle.close() };
+    return handle;
   } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+async function connect(directory: string, target: unknown, rebuild: boolean) {
+  const { originProvider } = await import("./enrollment-origin-provider.ts");
+  return originProvider(directory, target, rebuild);
+}
+async function locked(directory: string, target: unknown, rebuild: boolean) {
+  const handle = await held(directory);
+  try { return { provider: await connect(directory, target, rebuild), close: () => handle.close() }; }
+  catch (error) {
     await handle.close();
     throw error;
   }
@@ -50,13 +61,27 @@ async function main(args: string[], say: (row: unknown) => void) {
     try { return { phase: (await settledService(service.provider)).armed ? "armed" : "disarmed" }; }
     finally { await service.close(); }
   }
+  // An interrupted change is hard to undo. Ctrl-C or a closed terminal must not end it.
+  const finish = () => { for (const signal of ["SIGINT", "SIGHUP"]) process.on(signal, () => {}); };
+  if (action === "site-plan" || action === "site-apply") {
+    const apply = action === "site-apply";
+    insist(request?.startsWith("/") && (apply ? args.length === 3 && /^0x[a-f0-9]{64}(?![\s\S])/.test(review!) : args.length === 2),
+      "origin_arguments_invalid");
+    const input = object(await readPrivateJSON(request));
+    exact(input, ["deployment", "journal", "target", "site"]);
+    if (apply) finish();
+    const directory = text(input.deployment), handle = await held(directory);
+    try {
+      const { runSite } = await import("./enrollment-site.ts");
+      return await runSite(directory, text(input.journal), object(input.target), input.site,
+        (target, rebuild) => connect(directory, target, rebuild), review);
+    } finally { await handle.close(); }
+  }
   insist(["plan", "plan-and-arm", "arm-service", "observe", "observe-inclusion", "diagnose", "disarm"].includes(action!) && request?.startsWith("/") &&
     (action === "plan" || action === "plan-and-arm" ? args.length === 2 : args.length === 3 && /^0x[a-f0-9]{64}(?![\s\S])/.test(review!)),
     "origin_arguments_invalid");
   const input = object(await readPrivateJSON(request!));
   exact(input, ["deployment", "journal", "target", "selection"]);
-  // An interrupted change is hard to undo. Ctrl-C or a closed terminal must not end it.
-  const finish = () => { for (const signal of ["SIGINT", "SIGHUP"]) process.on(signal, () => {}); };
   if (action === "arm-service" || action === "disarm") finish();
   const directory = text(input.deployment), journal = text(input.journal);
   await privateDirectory(journal);
@@ -87,7 +112,9 @@ if (import.meta.main) {
   } catch (error) {
     const code = error instanceof CommunityError && /^[a-z0-9_]{1,96}$/.test(error.code)
       ? error.code : "origin_unconfirmed_preserve_journal";
-    write(JSON.stringify({ error: code }) + "\n");
+    // The number that the next request needs. Nothing else is passed on.
+    const newestSequence = code === "site_sequence_outdated" ? (error as CommunityError).details?.newestSequence : undefined;
+    write(JSON.stringify({ error: code, newestSequence }) + "\n");
     process.exitCode = 2;
   }
 }

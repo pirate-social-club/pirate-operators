@@ -1,14 +1,19 @@
-# Registrar Handshake verifier (disabled)
+# Registrar Handshake verifier
 
-This is a registration read, separate from startup trust. The example unit
-has no installation target. The default package omits the primary table. The machine and
-independent secondary validator operator are still open decisions.
+This is a registration read, separate from startup trust. The default package
+omits the primary table, so nothing uses the verifier until a registrar has a
+route to it. Run it on a machine that serves no community site, because its
+keys must stay out of reach of every site it checks. Two validators under one
+operator protect against a faulty or lagging node, not against that operator.
 
 ## Admission
 
 Use one dedicated Linux network namespace or isolated host for the connector
 and verifier. Permit only the tunnel connector identity to open connections
 to the configured loopback ports. Deny other local callers by host policy.
+On a machine whose packet rules must stay as they are, other local accounts
+can open a connection, but the client certificate and the request key still
+refuse them. Accept that only where every local account has one operator.
 Publish no ports, tunnel ingress rules or public DNS routes. Limit egress to
 the approved validators, authorities, TLS peers and necessary infrastructure.
 Require a synchronized clock, with at most one second of relative skew.
@@ -27,7 +32,8 @@ registrar approval public key `spki` in base64 DER and one to eight `routes`.
 Each route gives the canonical HTTPS `origin`, the verifier's HTTPS `endpoint`
 ending in `/check`, its unique `binding` starting with `HNS_` and the VPC
 `serviceId`. The locked provider cannot configure both certificate references.
-Set and verify those separately on the private service before binding it.
+Set them when creating the private service with `cf workers-vpc services create`
+and read them back with `cf workers-vpc services get` before binding it.
 Keep `HOSTED_PRIMARY_KEYS` in hosted enrollment custody. Its JSON contains
 `privateKey` in base64 PKCS8 DER and `routes` keyed by binding, each with
 the independent hex `requestKey` and `answerKey`. This approval key is
@@ -87,8 +93,7 @@ pin while any saved approval still uses it.
 Use Node 24 and the matching source and dependencies in a read-only release
 directory. Give the dedicated service user a private directory (0700) and
 a single owned configuration file (0600, at most 1 MiB). The example JSON
-contains unusable placeholders. Stage the complete file privately from
-Infisical. Never store populated files in source control. Optional site
+contains unusable placeholders. The next section makes the file for one site. Never store populated files in source control. Optional site
 fields are `ipv6`, a single `candidateLeafPem` for a private leaf, and
 `maxHeaderAgeSeconds` (default 7200). Confirm pins, addresses, all authority
 names and ports independently. Use distinct synced validator hosts, operators
@@ -102,6 +107,31 @@ fill the machine. Busy, source disagreement, name missing and unavailable
 are refusal diagnostics only. An authoritative negative DNS reply can report
 a missing name. It provides no proof of absence or permission to register.
 Never log exchanges, secrets, network targets or raw errors.
+
+## Settings for one site
+
+Put these files into the private directory, each 0600 and owned by the
+service user, then run the program there as that user with `--settings` and
+the directory.
+
+- `server.pem` and `server.key`, the listener's certificate and key.
+- `client-ca.pem`, the one authority that issued the registrar's certificate.
+- `keys.json` with `requestKey` and `answerKey`.
+- `machine.json` with the loopback `port` and the two validators, `primary`
+  and `secondary`, each with `nodeUrl` and `credential`.
+- `site.json` with `hnsRecords`, the two lines setup prints, unchanged, and
+  `authorities`, every name server of the parent record as `ns`, `host`
+  and `port`.
+- `leaf.pem`, the site's public certificate from setup's key folder.
+
+Only the last two depend on the site, and setup's identities step makes what
+they contain. The program refuses records that name another host or digest
+than the certificate, applies the service's own rules, and only then replaces
+`service.json`. The former file stays as `service.previous.json`. A refusal
+names the file at fault and changes nothing. Restart the service afterwards.
+
+The unit expects a Node 24 binary named `node`, the bundled program
+`verifier.mjs` and `v4-registry-artifact.json` in `/opt/registrar-verifier`.
 
 ## Changes
 
