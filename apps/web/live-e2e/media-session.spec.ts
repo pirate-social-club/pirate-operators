@@ -22,7 +22,7 @@ async function retained(page: Page, accountId: string) {
   return page.evaluate(
     async ({ communityId, accountId }) => {
       const db = await new Promise<IDBDatabase>((resolve, reject) => {
-        const request = indexedDB.open("pirate-community-composer-v1", 1);
+        const request = indexedDB.open("pirate-community-composer-v1");
         request.onupgradeneeded = () => request.transaction?.abort();
         request.onsuccess = () => resolve(request.result);
         request.onerror = () => reject(request.error);

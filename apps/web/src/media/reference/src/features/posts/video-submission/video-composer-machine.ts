@@ -10,6 +10,7 @@ import type { VideoCaptureSession } from "./capture.ts";
 import type { PendingVideo } from "./coordinator.ts";
 import type { GuideAudio } from "./video-composer-media.ts";
 import type { SongChoice, SongPlanState } from "./song-reference.ts";
+import { videoPostText } from "../../../../../video-post-locale.ts";
 import { readableError } from "../../../../../../ui/readable-error.ts";
 
 export type CaptureIssue =
@@ -36,6 +37,8 @@ export interface ComposerContext {
   readonly takeSoundtrack: TakeSoundtrack | null;
   readonly takeAlignment: TakeAlignment;
   readonly error: string;
+  readonly parkError: string;
+  readonly heldConfirmed: boolean;
   readonly progress: string;
   readonly issue: CaptureIssue | null;
   readonly playbackFailed: boolean;
@@ -74,6 +77,8 @@ export type ComposerEvent =
   | { readonly type: "BACK_FROM_REVIEW" }
   | { readonly type: "PUBLISH" }
   | { readonly type: "START_OVER" }
+  | { readonly type: "PARK_HELD" }
+  | { readonly type: "CHECK_HELD" }
   | { readonly type: "DROP_UNREADABLE" }
   | { readonly type: "RECORD_CHANGED"; readonly record: PendingVideo | null }
   | { readonly type: "PROGRESS"; readonly progress: string }
@@ -151,6 +156,11 @@ export interface ComposerOperations {
     context: ComposerContext,
     signal: AbortSignal,
   ) => Promise<void>;
+  readonly parkHeld?: (
+    context: ComposerContext,
+    signal: AbortSignal,
+  ) => Promise<void>;
+  readonly recheckHeld?: () => Promise<boolean>;
   readonly dropUnreadable: () => Promise<void>;
   readonly refresh: (
     context: ComposerContext,
@@ -212,6 +222,14 @@ export function createVideoComposerMachine(
       startOver: fromPromise<void, ComposerContext>(({ input, signal }) =>
         operations.startOver(input, signal),
       ),
+      parkHeld: fromPromise<void, ComposerContext>(({ input, signal }) =>
+        operations.parkHeld
+          ? operations.parkHeld(input, signal)
+          : Promise.reject(new Error("Cannot set this video aside")),
+      ),
+      recheckHeld: fromPromise<boolean, void>(() =>
+        operations.recheckHeld?.() ?? Promise.resolve(false),
+      ),
       dropUnreadable: fromPromise<void, void>(() => operations.dropUnreadable()),
       refresh: fromPromise<boolean, ComposerContext>(({ input, signal }) =>
         operations.refresh(input, signal),
@@ -266,6 +284,8 @@ export function createVideoComposerMachine(
       takeSoundtrack: null,
       takeAlignment: "none",
       error: "",
+      parkError: "",
+      heldConfirmed: false,
       progress: "",
       issue: null,
       playbackFailed: false,
@@ -880,10 +900,7 @@ export function createVideoComposerMachine(
               target: "review",
               actions: assign({
                 error: ({ event }) =>
-                  message(
-                    event.error,
-                    "The video attempt could not be completed safely",
-                  ),
+                  message(event.error, videoPostText("tryAgain")),
                 progress: "",
               }),
             },
@@ -891,10 +908,7 @@ export function createVideoComposerMachine(
               target: "retained",
               actions: assign({
                 error: ({ event }) =>
-                  message(
-                    event.error,
-                    "The video attempt could not be completed safely",
-                  ),
+                  message(event.error, videoPostText("tryAgain")),
                 progress: "",
               }),
             },
@@ -906,10 +920,21 @@ export function createVideoComposerMachine(
         on: {
           PUBLISH: {
             target: "submitting",
-            actions: assign({ error: "", progress: "" }),
+            actions: assign({ error: "", progress: "", parkError: "", heldConfirmed: false }),
           },
           TICK: { guard: "shouldRefresh", target: "refreshing" },
-          START_OVER: "startingOver",
+          START_OVER: {
+            target: "startingOver",
+            actions: assign({ parkError: "", heldConfirmed: false }),
+          },
+          PARK_HELD: {
+            target: "parkingHeld",
+            actions: assign({ error: "", progress: "", parkError: "", heldConfirmed: false }),
+          },
+          CHECK_HELD: {
+            target: "checkingHeld",
+            actions: assign({ parkError: "", heldConfirmed: false }),
+          },
         },
       },
       refreshing: {
@@ -952,6 +977,62 @@ export function createVideoComposerMachine(
             actions: assign({
               error: ({ event }) =>
                 message(event.error, "Couldn’t start over. Try again."),
+            }),
+          },
+        },
+      },
+      checkingHeld: {
+        invoke: {
+          src: "recheckHeld",
+          onDone: {
+            target: "retained",
+            actions: assign({
+              heldConfirmed: ({ event }) => event.output,
+              parkError: ({ event }) => event.output ? "" : videoPostText("noneConfirmed"),
+            }),
+          },
+          onError: {
+            target: "retained",
+            actions: assign({
+              parkError: ({ event }) => message(event.error, videoPostText("tryAgain")),
+            }),
+          },
+        },
+      },
+      parkingHeld: {
+        invoke: {
+          src: "parkHeld",
+          input: ({ context }) => context,
+          onDone: {
+            target: "choosingSong",
+            actions: [
+              () => operations.onReset(),
+              assign({
+                record: null,
+                file: null,
+                clipDurationMs: null,
+                submittedFromReview: false,
+                rating: "general",
+                takeSoundtrack: null,
+                takeAlignment: "none",
+                issue: null,
+                enteredCapture: false,
+                selection: null,
+                songPlan: { kind: "none" },
+                songChoice: { kind: "none" },
+                songSource: "idle",
+                confirmRequested: false,
+                playbackFailed: false,
+                error: "",
+                parkError: "",
+                heldConfirmed: false,
+              }),
+            ],
+          },
+          onError: {
+            target: "retained",
+            actions: assign({
+              parkError: ({ event }) => message(event.error, videoPostText("cannotParkHeld")),
             }),
           },
         },

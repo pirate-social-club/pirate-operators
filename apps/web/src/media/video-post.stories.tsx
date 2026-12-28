@@ -373,9 +373,18 @@ export const ReviewComputer: Story = {
   },
 };
 
-/** The saved take on its way up; the simulated server never answers the bytes. */
-function UploadingPost() {
+const sent = fn();
+/** A reserved take whose bytes have not left yet; the simulated server never
+ * answers the bytes. With `slowRead` its first status answer stays out too. */
+function UploadingPost(props: { slowRead?: boolean }) {
   let saved: MediaAttempt | null = null;
+  let read = false;
+  const untilStopped = (signal?: AbortSignal | null) =>
+    new Promise<Response>((_resolve, reject) => {
+      const stop = () => reject(new DOMException("Stopped", "AbortError"));
+      if (signal?.aborted) stop();
+      else signal?.addEventListener("abort", stop, { once: true });
+    });
   return (
     <VideoPost
       ports={{
@@ -383,7 +392,7 @@ function UploadingPost() {
         storage: {
           exclusive: (work) => work(),
           load: async () =>
-            (saved ??= { ...(await savedTake()), status: { ...UPLOADING }, pending: "upload" }),
+            (saved ??= { ...(await savedTake()), status: { ...UPLOADING }, commandDispatched: false }),
           save: async (record) => {
             saved = record;
           },
@@ -394,14 +403,15 @@ function UploadingPost() {
       }}
       client={mediaClient(
         () => "story",
-        (_input, init) =>
-          init?.method === "PUT"
-            ? new Promise((_resolve, reject) =>
-                init.signal?.addEventListener("abort", () => reject(new DOMException("Stopped", "AbortError"))),
-              )
-            : Promise.resolve(
-                new Response(JSON.stringify(UPLOADING), { headers: { "content-type": "application/json" } }),
-              ),
+        async (_input, init) => {
+          if (init?.method === "PUT") {
+            sent();
+            return untilStopped(init.signal);
+          }
+          const first = !read;
+          read = true;
+          return props.slowRead && first ? untilStopped(init?.signal) : Response.json(UPLOADING);
+        },
       )}
     />
   );
@@ -411,15 +421,17 @@ export const Uploading: Story = {
   ...phone,
   render: () => <UploadingPost />,
   play: async ({ canvasElement }) => {
+    await userEvent.click(await button(canvasElement, "Try again"));
     await button(canvasElement, "Stop");
     await expect(within(canvasElement).getByRole("heading", { name: "Uploading" })).toBeInTheDocument();
   },
 };
 
+/** Stopped before any byte left, so nothing can have been posted. */
 export const UploadStopped: Story = {
   name: "Upload stopped",
   ...phone,
-  render: () => <UploadingPost />,
+  render: () => <UploadingPost slowRead />,
   play: async ({ canvasElement }) => {
     await userEvent.click(await button(canvasElement, "Stop"));
     await button(canvasElement, "Try again");
@@ -430,6 +442,29 @@ export const UploadStopped: Story = {
     await button(canvasElement, "Close");
     await expect(within(canvasElement).queryByRole("button", { name: "Back" })).toBeNull();
     await button(canvasElement, "Start over");
+  },
+};
+
+/** Stopped with bytes on the way. The host may have them, so the video is held:
+ * starting over would let go of the only copy of what may be a post. */
+export const UploadStoppedAfterSending: Story = {
+  name: "Upload stopped after bytes left",
+  ...phone,
+  render: () => <UploadingPost />,
+  play: async ({ canvasElement }) => {
+    sent.mockClear();
+    const page = within(canvasElement);
+    await userEvent.click(await button(canvasElement, "Try again"));
+    await waitFor(() => expect(sent).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+    await userEvent.click(await button(canvasElement, "Stop"));
+    await expect(
+      await page.findByText(/^Couldn’t confirm it\. Your video is saved here\./, {}, { timeout: 5_000 }),
+    ).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Upload stopped" })).toBeVisible();
+    await button(canvasElement, "Try again");
+    await button(canvasElement, "Close");
+    await expect(page.queryByRole("button", { name: "Start over" })).toBeNull();
+    await expect(sent).toHaveBeenCalledTimes(1);
   },
 };
 
@@ -556,7 +591,7 @@ export const UploadedThenLeaves: Story = {
   ...phone,
   render: () => (
     <SavedPost
-      saved={{ status: UPLOADING, stopped: true }}
+      saved={{ status: UPLOADING, stopped: true, commandDispatched: false }}
       answers={[{ body: UPLOADING }, { body: UPLOADING }, { body: { ...UPLOADING, state: "queued" } }]}
       onOpenChange={leave}
     />
@@ -572,7 +607,12 @@ export const UploadedThenLeaves: Story = {
 export const Uploaded: Story = {
   ...phone,
   render: () => (
-    <SavedPost saved={{ status: UPLOADING, stopped: true }} answers={[{ body: UPLOADING }]} held onOpenChange={leave} />
+    <SavedPost
+      saved={{ status: UPLOADING, stopped: true, commandDispatched: false }}
+      answers={[{ body: UPLOADING }]}
+      held
+      onOpenChange={leave}
+    />
   ),
   play: async ({ canvasElement }) => {
     await userEvent.click(await button(canvasElement, "Start over"));
@@ -617,19 +657,22 @@ export const SongTakesNoVideos: Story = {
   },
 };
 
-/** The connection was gone for longer than a reservation lasts. */
+/** The reservation is over. Sending again makes a new one, which gets the video. */
+const RAN_OUT = [
+  { body: { ...UPLOADING, state: "expired", posted: false } },
+  { body: { ...UPLOADING, state: "expired", posted: false } },
+  { body: { ...UPLOADING, id: "next-video" } },
+  { body: { ...UPLOADING, id: "next-video", state: "queued" } },
+];
+
+/** The author was gone for longer than a reservation lasts, and no byte had left. */
 export const UploadRanOut: Story = {
   name: "Back after the upload ran out",
   ...phone,
   render: () => (
     <SavedPost
-      saved={{ status: UPLOADING, pending: "upload" }}
-      answers={[
-        { body: { ...UPLOADING, state: "expired", posted: false } },
-        { body: { ...UPLOADING, state: "expired", posted: false } },
-        { body: { ...UPLOADING, id: "next-video" } },
-        { body: { ...UPLOADING, id: "next-video", state: "queued" } },
-      ]}
+      saved={{ status: UPLOADING, commandDispatched: false }}
+      answers={RAN_OUT}
       onOpenChange={leave}
     />
   ),
@@ -641,6 +684,30 @@ export const UploadRanOut: Story = {
     ).toBeInTheDocument();
     await userEvent.click(await button(canvasElement, "Try again"));
     await waitFor(() => expect(leave).toHaveBeenCalledWith(false));
+  },
+};
+
+/** The same, but the answer to its bytes was lost. A restored host can say this
+ * of a video it has posted, so it is held and never sent under a new name. */
+export const UploadRanOutAfterSending: Story = {
+  name: "Back after the upload ran out, bytes had left",
+  ...phone,
+  render: () => (
+    <SavedPost saved={{ status: UPLOADING, pending: "upload" }} answers={RAN_OUT} onOpenChange={leave} />
+  ),
+  play: async ({ canvasElement }) => {
+    leave.mockClear();
+    const page = within(canvasElement);
+    const held = async () => {
+      await button(canvasElement, "Try again");
+      await expect(page.getByText(/^Couldn’t confirm it\. Your video is saved here\./)).toBeInTheDocument();
+      await expect(page.queryByText(/wasn’t posted/)).toBeNull();
+      await expect(page.queryByRole("button", { name: "Start over" })).toBeNull();
+      await expect(leave).not.toHaveBeenCalled();
+    };
+    await held();
+    await userEvent.click(await button(canvasElement, "Try again"));
+    await held();
   },
 };
 

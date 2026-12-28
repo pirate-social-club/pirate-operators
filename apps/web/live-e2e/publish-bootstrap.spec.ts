@@ -259,7 +259,7 @@ for (const replacement of ["damaged", "readable"]) {
       // Write through a separate IndexedDB connection between the two presses.
       const cell = (revision?: number) => page.evaluate(async ({ communityId, accountId, revision, replacement }) => {
         const db = await new Promise<IDBDatabase>((resolve, reject) => {
-          const request = indexedDB.open("pirate-community-composer-v1", 1);
+          const request = indexedDB.open("pirate-community-composer-v1");
           request.onupgradeneeded = () => request.result.createObjectStore("records");
           request.onsuccess = () => resolve(request.result);
           request.onerror = () => reject(request.error);
