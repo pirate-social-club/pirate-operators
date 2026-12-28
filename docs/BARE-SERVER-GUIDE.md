@@ -98,7 +98,7 @@ The server’s address is signed too. Another server means [bringing the communi
 
 ### The server
 
-The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. `timedatectl` must say `System clock synchronized: yes` and `RTC in local TZ: no`, before setup and after each restart of the server. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 14 GB, which is about 18 GB free for a 1.3 GB shipment. That is counted after the shipment has been copied to the server, so with the copy plan about 20 GB. Give a community a disk of 40 GB or more. Members’ videos may use all of it except the last 9 GiB plus eight times the size of the databases, which stay free for the site, its next upgrade and the daily copy. The server keeps an ordinary video while at least 5 GiB remain for new posts, and a dance that others can learn for good. Once room for new posts drops below 5 GiB, it removes local copies of ordinary videos older than 30 days once the community’s storage account in use says that it has the file and the file can be read from outside, and keeps a played video on the server again when room allows. It keeps an unconfirmed video longer, and asks again every day, until that check succeeds. So after a change to another bucket the videos that are still on the server stay there and take room. When the disk is that full, or its free space cannot be read, the site goes on and only refuses new songs, videos and dance recordings, and sells no new Live. A Live that is paid or on air goes on. The member reads only that posting is not possible right now, and the owner reads under Notifications that the disk is nearly full and what to do, until there is room again. The owner need not wait for that: Settings in the Wizard always says how much room is left for new posts, and warns once it is less than 5 GiB. A larger disk ends it. If space is short, setup stops with `disk_space_insufficient`, names each filesystem and has started no step. Processor count and memory have not been measured, so there is no tested minimum. For paid Live on the same server take at least 4 processor cores, 8 GB of memory and 40 GB of disk. The writer takes 8 GB of that disk for itself, and its installer refuses unless it leaves the site what setup then asks for, so 26 GiB must be free before it. On 40 GB about 12 GiB remain for posts after a second version is installed, and with the writer beside the site only about 4. That is enough for a quiet community. Songs and dances that others can learn stay for good, so take 80 GB or more if you expect many, or paid Lives with replays. All this is calculated and has not been measured. The operator machine is a second Linux x86-64 computer.
+The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. A Handshake main address and Live need [more ports](#more-ports-for-a-handshake-main-address-or-live). `timedatectl` must say `System clock synchronized: yes` and `RTC in local TZ: no`, before setup and after each restart of the server. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 14 GB, which is about 18 GB free for a 1.3 GB shipment. That is counted after the shipment has been copied to the server, so with the copy plan about 20 GB. Give a community a disk of 40 GB or more. Members’ videos may use all of it except the last 9 GiB plus eight times the size of the databases, which stay free for the site, its next upgrade and the daily copy. The server keeps an ordinary video while at least 5 GiB remain for new posts, and a dance that others can learn for good. Once room for new posts drops below 5 GiB, it removes local copies of ordinary videos older than 30 days once the community’s storage account in use says that it has the file and the file can be read from outside, and keeps a played video on the server again when room allows. It keeps an unconfirmed video longer, and asks again every day, until that check succeeds. So after a change to another bucket the videos that are still on the server stay there and take room. When the disk is that full, or its free space cannot be read, the site goes on and only refuses new songs, videos and dance recordings, and sells no new Live. A Live that is paid or on air goes on. The member reads only that posting is not possible right now, and the owner reads under Notifications that the disk is nearly full and what to do, until there is room again. The owner need not wait for that: Settings in the Wizard always says how much room is left for new posts, and warns once it is less than 5 GiB. A larger disk ends it. If space is short, setup stops with `disk_space_insufficient`, names each filesystem and has started no step. Processor count and memory have not been measured, so there is no tested minimum. For paid Live on the same server take at least 4 processor cores, 8 GB of memory and 40 GB of disk. The writer takes 8 GB of that disk for itself, and its installer refuses unless it leaves the site what setup then asks for, so 26 GiB must be free before it. On 40 GB about 12 GiB remain for posts after a second version is installed, and with the writer beside the site only about 4. That is enough for a quiet community. Songs and dances that others can learn stay for good, so take 80 GB or more if you expect many, or paid Lives with replays. All this is calculated and has not been measured. The operator machine is a second Linux x86-64 computer.
 
 You need no external name reader and no mirror file. Those belong to sites with a name outside public DNS.
 
@@ -363,7 +363,7 @@ Verifying Dance writes `launch-contracts-result.json`. Keep it and its SHA-256. 
 
 ## Step 3. Prepare the server
 
-The administrator does this. First compare the server’s SSH host key fingerprint with the one in the provider’s console. Then add the DNS-only A record for the hostname, and check that no old A, AAAA or CNAME record conflicts. If the hosting provider has a firewall, allow incoming TCP 80 and 443. Do not open any other port except SSH.
+The administrator does this. First compare the server’s SSH host key fingerprint with the one in the provider’s console. Then add the DNS-only A record for the hostname, and check that no old A, AAAA or CNAME record conflicts. If the hosting provider has a firewall, allow incoming TCP 80 and 443. Do not open any other port except SSH and [those named below](#more-ports-for-a-handshake-main-address-or-live).
 
 ```sh
 sudo true && echo administrator_can_use_sudo
@@ -377,6 +377,17 @@ sudo ufw status
 If the site will have Dance, also run `sudo apt-get install --yes ffmpeg` now and check that `ffmpeg -version` and `ffprobe -version` both say 6.1, because the service does not start with Dance without that version of both.
 
 Nothing may listen on ports 80 and 443. If `ufw` is active, run `sudo ufw allow 80/tcp` and `sudo ufw allow 443/tcp`. If user ID `1000` exists, setup uses that account for the site. On a fresh Ubuntu server it is often the administrator’s own account. That works. If it belongs to something else, use another server.
+
+#### More ports for a Handshake main address or Live
+
+Skip this for an ordinary web address without Live. Open each port in the provider’s firewall too.
+
+| Site | Incoming ports | If `ufw` is active |
+| --- | --- | --- |
+| Main address is a Handshake name | 53, TCP and UDP | `sudo ufw allow 53/tcp` and `sudo ufw allow 53/udp` |
+| Storage writer for Live beside the site | 1634, TCP | `sudo ufw allow 1634/tcp` |
+
+A site whose main address is a Handshake name runs its own name server for that name, beside the site. Setup neither installs nor checks one. `sudo ss -lntup '( sport = :53 )'` may show only `127.0.0.53` and `127.0.0.54`, which belong to Ubuntu. Let the name server listen on the server’s own address, not on all addresses. It must give signed answers over both UDP and TCP, and hold the `A` and `TLSA` records that setup prints as `hnsRecords`. After each reboot, check that it runs. This was rehearsed in a container with Knot DNS on 28 December 2026. The first run on a real server is still to come.
 
 Copy the six files to a private folder on the server with `rsync --partial --compress --bwlimit=<KB per second>`, which can resume. Set the limit to about half of your upload speed. At full speed the copy slows the chain requests of the steps beside it until they stop. The files are 1.3 GB, or about 430 MB compressed, which takes about 6 minutes at half of 20 Mbit/s. If the release builder says that the release is public, you can instead [download it on the server](self-hosting/upgrade.md#download-a-release), set `SHIPMENT` to its folder, use the same folder as `shipment.directory` below and go on with the `tar` line. On 24 December 2026 no release was public, and that command ended with `release_not_found`. Then check them as an ordinary user, because the receiver refuses to run as root. The three digests came by another route.
 
@@ -739,7 +750,10 @@ Create exactly three account-owned API tokens for one account. Cloudflare calls 
 | D1 | Edit | Edit | Edit |
 | Queues | None | Edit | Read |
 | Workers R2 Storage | None | Edit | Read |
+| Connectivity Directory | Bind, for Handshake main addresses | None | None |
 | Any zone permission | None | None | None |
+
+Cloudflare’s name for the fifth one is `Connectivity Directory Bind`. The registration token needs it if the registrar checks Handshake main addresses, because its Worker then binds a private Workers VPC service. It needs it to create, open and close the registrar. Look at the token’s permissions before `create`: [without this one it fails halfway](#if-create-fails-halfway).
 
 The account needs three things first. It needs an R2 subscription, [as Cloudflare says](https://developers.cloudflare.com/r2/get-started/), and a `workers.dev` name, which you can see and change under “Workers & Pages”. It also needs the Workers Paid plan: the three Workers are set to 30 seconds of processor time per request, the [Free plan allows 10 milliseconds](https://developers.cloudflare.com/workers/platform/limits/#cpu-time), and only the paid plan lets you raise it. An installation on the Free plan has not been tried.
 
@@ -749,13 +763,14 @@ The creation and automation tokens need an expiry date, or they are refused. Let
 
 ### Infisical projects and secrets
 
-Create two projects in Infisical, one for the operator’s secrets and one for automation. The project ID is the UUID in the project’s settings. Both use the environment `staging` on `https://app.infisical.com`. The commands accept another site or environment, but that has no live record and the examples here do not cover it. In the automation project, create a machine identity. If Infisical answers only `BadRequest`, the plan’s number of identities is used up: on 24 December 2026 it refused the fifth in one account. Remove one of a retired site or take a larger plan. The identity can only read the folder `/services/<publishing prefix>/automation`. Keep its client ID and secret for step 9.
+Create two projects in Infisical, one for the operator’s secrets and one for automation. The project ID is the UUID in the project’s settings. Both use the environment `staging` on `https://app.infisical.com`. The commands accept another site or environment, but that has no live record and the examples here do not cover it. In the automation project, create a machine identity. If Infisical refuses it with status 400 and only `BadRequest`, the plan’s number of identities is used up: on 24 December 2026 it refused the fifth in one account, and on 28 December again. Remove one of a retired site or take a larger plan. The identity can only read the folder `/services/<publishing prefix>/automation`. Keep its client ID and secret for step 9.
 
 Create these folders and secrets. Never put a secret in a command, a file or a chat.
 
 | Project | Folder | Names |
 | --- | --- | --- |
 | Operator’s | `/runner` | `CLOUDFLARE_API_TOKEN`, the registration token, and `PIRATE_WIZARD_STATE_PASSWORD` |
+| Operator’s | `/services/hosted-enrollment` | The registrar’s key, and `HOSTED_PRIMARY_KEYS` if the registrar checks Handshake main addresses. The `service_operator` already keeps both |
 | Operator’s | `/services/<publishing prefix>/bootstrap` | `CLOUDFLARE_CREATE_TOKEN`, the creation token, `ACRCLOUD_ACCESS_KEY` and `ACRCLOUD_ACCESS_SECRET` |
 | Automation | `/services/<publishing prefix>/automation` | `CLOUDFLARE_API_TOKEN`, the automation token, `PIRATE_WIZARD_STATE_PASSWORD` and `ACRCLOUD_CATALOG_TOKEN` |
 
@@ -768,7 +783,7 @@ The `service_operator`, who holds the ACRCloud account, creates a new project an
 1. Use an account in the region of `https://api-v2.acrcloud.com` or `https://us-api-v2.acrcloud.com`. That address is `catalogOrigin`.
 2. Create one bucket of type File with private access and leave it empty. Its number is `bucketId`. On 24 December 2026 the plan in use allowed one File bucket for each account and refused the second with “Your bucket number exceeds limits”. Then use another account, a larger plan, or [the bucket of a retired site](#take-over-the-bucket-of-a-retired-site).
 3. Create one project for audio identification in the same account and region, with that bucket and no other. Its number is `projectId` and its host is `identifyHost`. Wait until the console shows the project, bucket and index as ready.
-4. Store the project’s access key and access secret, and a console token that can read the project and bucket and upload files, under the names in the table above.
+4. Store the project’s access key and access secret, and a console token that can read the project and bucket and upload and delete files, under the names in the table above.
 5. Before the capture, confirm in the console that the bucket holds 0 tracks. The reviewer confirms that no existing installation uses this pair of `projectId` and `bucketId`.
 
 Keep only the public values in the launch record: `projectId`, `bucketId`, `identifyHost` and `catalogOrigin`, and later `accessKeySha256`, which [a command calculates in memory](#journal-values-and-catalog-evidence). Never write the access key itself to a file on disk.
@@ -1016,6 +1031,16 @@ node harness/enrollment-bootstrap.ts create "$BOOTSTRAP_REQUEST" "$BOOTSTRAP_REV
 ```
 
 Go on from the first line only after `prompt_allowed`. `plan` prints `review`, which the reviewer approves as `BOOTSTRAP_REVIEW` after reading `plan.json`. It must name `owned-committed-lock`, the intended account and prefix, and the policy above. Require `disarmed` from `create`. No time was recorded. After an error or 10 minutes without output, assume that something may have changed, and repeat only the same `create` command. Keep `complete.json`. Its `deployment` and `target` are used in step 8.
+
+#### If create fails halfway
+
+The first `create` ends with `bootstrap_unconfirmed_preserve_operation`, and the repeat, which only reads, with `bootstrap_state_unconfirmed`. The command hides Cloudflare’s own message. On 28 December 2026 the cause was the missing `Connectivity Directory Bind`, which Cloudflare refuses with error `10196`. The database already existed, the Worker did not. A third `create` in the same folder cannot succeed. The reviewer approves each of these steps.
+
+1. Check the registration token’s permissions. If only this one is missing, add it to the same token. Its value stays, so nothing changes in Infisical. If nothing is missing, stop: the cause is another one.
+2. Confirm at Cloudflare that no Worker has the registration prefix as its name. If there is one, stop.
+3. Count the rows of every table in the database `<registration prefix>-hosted-db`. Ask the database itself, because Cloudflare’s list can still say 0 tables. Only `__alchemy_migrations` may hold rows, and `hosted_schema` exactly one. If there is any other row, stop.
+4. Delete only that database, by its ID, and see that it is gone. Otherwise `plan` refuses with `bootstrap_resource_collision`.
+5. Keep the old folder unchanged. Make a new empty one, enter it as `directory`, run `plan` again and have the new `review` approved. Then run `create` once. From here on use the new folder’s `complete.json`.
 
 ## Step 5. Describe the services to the server
 
