@@ -24,6 +24,7 @@ const FROM = `publication_jobs j JOIN external_operations c ON c.job_id=j.job_id
  * refuses the request, and then everything stays as it was. The pauses are kept
  * in memory only: a new process asks at once, which changes nothing. */
 export function endedSongCancels() {
+  let cursor: [number | null, string | null] = [null, null];
   const next = new Map<string, { at: number; pause: number }>();
   /** A database without this table has never asked the service for a song. */
   const asks = async (db: D1Database) => await db.withSession("first-primary")
@@ -31,10 +32,20 @@ export function endedSongCancels() {
   return async (db: D1Database, ports: () => { catalog?: CatalogPublicationPorts }, config: CommunityConfig, now = Date.now()) => {
     const profile = config.policies.recognition;
     if (!profile || !await asks(db)) return;
-    const bound = [now, CATALOG_OWNER_POLICY_VERSION, CATALOG_OWNER_POLICY_HASH],
-      { results } = await db.withSession("first-primary").prepare(`SELECT j.job_id,o.intent_json FROM ${FROM} WHERE ${ENDED} ORDER BY j.updated_at DESC LIMIT 100`)
-        .bind(...bound).all<{ job_id: string; intent_json: string }>(),
-      due = results.filter((row) => (next.get(row.job_id)?.at ?? 0) <= now).slice(0, ASKED_AT_ONCE);
+    const bound = [now, CATALOG_OWNER_POLICY_VERSION, CATALOG_OWNER_POLICY_HASH];
+    // Start just below the last row examined, wrapping to the newest at the end.
+    // On the first look the comparison is NULL for every row.
+    const { results } = await db.withSession("first-primary").prepare(
+      `SELECT j.job_id,j.updated_at,o.intent_json FROM ${FROM} WHERE ${ENDED}
+       ORDER BY ((j.updated_at,j.job_id) < (?,?)) DESC, j.updated_at DESC, j.job_id DESC LIMIT 100`,
+    ).bind(...bound, ...cursor).all<{ job_id: string; updated_at: number; intent_json: string }>();
+    const due: typeof results = [];
+    for (const row of results) {
+      // Advance even through a full page in backoff, but never past an untried row.
+      cursor = [row.updated_at, row.job_id];
+      if ((next.get(row.job_id)?.at ?? 0) <= now) due.push(row);
+      if (due.length === ASKED_AT_ONCE) break;
+    }
     const catalog = due.length ? ports().catalog : undefined;
     if (!catalog) return;
     await Promise.all(due.map(async ({ job_id: id, intent_json }) => {

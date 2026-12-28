@@ -13,6 +13,7 @@ import { parseWeb2ProfileDocument } from "../packages/community/web2-directory.t
 import { prepareWeb2Registration } from "../packages/community/web2-registration-chain.ts";
 import { primaryRuntime, type PrimaryConfiguration } from "../services/hosted-primary-runtime.ts";
 import { ledger, preflight, includedRegistration, safeRegistration, type LedgerPorts } from "./enrollment-origin-ledger.ts";
+import { enforceFirstOpeningGuard, type FirstOpeningGuard } from "./first-opening-guard.ts";
 
 /** `interrupted` after a change that broke off. Alchemy holds an unfinished state
  * while it is "broken". Once "emptied", a worthless value stands in place of the
@@ -23,6 +24,8 @@ export interface OriginPorts extends LedgerPorts {
   target: { prefix: string; accountId: string; databaseId: string; workerId: string; packageDigest: Hex };
   inspect(): Promise<WorkerState>;
   change(armed: boolean, before: WorkerState, authorize: () => Promise<void>): Promise<void>;
+  /** Disabled incremental arm-intent guard. No production provider supplies this field. */
+  firstOpening?: FirstOpeningGuard;
 }
 
 // Use the Worker's public listing without verifier credentials. A disagreement
@@ -154,7 +157,14 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
   if (action === "plan") {
     insist(!started && !closing && !closed, "existing_operation_requires_observation");
     // A plan made just now has looked already. Opening looks again itself.
-    if (!justPlanned) await check(before);
+    if (!justPlanned) {
+      await check(before);
+      if (selected.primary && !originalHash) {
+        const current = await ledger(io, selected);
+        insist(current.state !== "claim-unresolved", "registration_claim_unresolved");
+        insist(!current.original && canonical(current.pending) === canonical(pending), "registrar_original_changed");
+      }
+    }
     return report(originalHash ? "observe-only" : "disarmed");
   }
   // A journal witness can survive a rollback. Point to it as history only.
@@ -283,6 +293,9 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
         insist(await preflight(io, selected, current) === nonce &&
           canonical(current.pending) === canonical(pending), "registrar_original_changed");
         await check(before);
+        if (io.firstOpening !== undefined) {
+          await enforceFirstOpeningGuard(io.firstOpening, io, selected, preview, review);
+        }
         // This durable boundary is immediately before the only apply.
         await createJSON(directory, "arm-intent", { review });
       });

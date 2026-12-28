@@ -151,6 +151,128 @@ test.each([503, 404, 405])("Retry comments cannot verify or vote after a guest r
   expect(writes[0]).toMatchObject({ kind: "vote", version: 7, vote: "up", commentId: null, authorId });
 });
 
+// Let the old GET answer after abort, with a new vote or a recovered composer on screen.
+test.each(["thread", "vote", "Reply", "Join to comment"])("the first private read shares the guest tap deadline — %s", async read => {
+  const compose = read === "Reply" || read === "Join to comment";
+  const authorId = "0x" + crypto.randomUUID().replaceAll("-", "").repeat(2);
+  const [viewer, setViewer] = createSignal<CommunitySessionView | null>(null);
+  let confirm!: (author: string) => void, release!: () => void, approve!: (ok: boolean) => void;
+  const signedIn = new Promise<string>(resolve => { confirm = resolve; });
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  const approval = new Promise<boolean>(resolve => { approve = resolve; });
+  const verify = vi.fn((_scope: { command?: unknown }) => approval);
+  const writes: unknown[] = [];
+  const reads: string[] = [];
+  const parent = { id: "b".repeat(64), parentId: null, authorId, handle: "member", body: "First verse",
+    createdAt: 1800000000000, score: 0, viewerVote: null, voteVersion: 0, moderation: null };
+  const rows = { comments: compose ? [parent] : [], commentCount: compose ? 1 : 0, nextCursor: null };
+  let stalled: AbortSignal | null | undefined;
+  const score = { communityId, postId, score: 0, viewerVote: null, voteVersion: 0 };
+  const member = { ...score, viewer: { authorId, access: read === "Reply" ? "verify" : "verified" } };
+  vi.stubGlobal("fetch", async (path: string, options: RequestInit) => {
+    if (path.includes("/public/")) return Response.json({ ...score, ...rows, viewer: null, participation: true });
+    if (options.method === "POST") {
+      const command = JSON.parse(String(options.body));
+      writes.push(command);
+      return Response.json({ requestId: command.requestId, targetId: postId });
+    }
+    const voteOnly = path.endsWith("?view=vote");
+    reads.push(voteOnly ? "vote" : "thread");
+    if (reads.length === 1 && read === "vote")
+      return Response.json({ error: "song_discussion_temporarily_unavailable" }, { status: 503 });
+    if (reads.length === (read === "vote" ? 2 : 1)) {
+      stalled = options.signal;
+      await delayed;
+      return Response.json({ ...member, ...(!voteOnly && rows), voteVersion: 3, viewerVote: "up" });
+    }
+    // The first retry can restore voting before comments return.
+    if (read === "Reply" && reads.length === 2)
+      return Response.json({ error: "song_discussion_temporarily_unavailable" }, { status: 503 });
+    if (voteOnly) return Response.json(member);
+    return Response.json({ ...member, ...rows, voteVersion: 7 + writes.length, viewerVote: writes.length ? "down" : null });
+  });
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => (
+    <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+      feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+      study karaoke publisher={false} canSignIn rewards={false} offers={null} session={viewer()}
+      signInForSong={() => signedIn} integrations={{ version: 1, verifySongEngagement: verify }}
+      context={() => { throw new Error("unexpected feature"); }}
+      onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+  ), host);
+  const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+  const down = () => host.querySelector<HTMLButtonElement>('button[aria-label="Downvote"]');
+  const input = () => host.querySelector<HTMLInputElement>('input[aria-label="Add a comment"]');
+  const action = (label: string) => [...host.querySelectorAll("button")].find(button => button.textContent.trim() === label);
+  const retry = () => action("Retry comments");
+  await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    (compose ? action(read) : up())!.click();
+    await vi.advanceTimersByTimeAsync(65_000);
+    setViewer({ authorId, csrf: "fixture" } as CommunitySessionView);
+    flush();
+    if (read === "thread" || read === "Join to comment") confirm(authorId);
+    await vi.advanceTimersByTimeAsync(54_999);
+    flush();
+    expect(reads).toEqual(read === "vote" ? ["thread", "vote"] : ["thread"]);
+    expect(stalled?.aborted).toBe(false);
+    expect(retry()).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    flush();
+    expect(host.textContent).toContain("Couldn’t load comments.");
+    expect(retry()?.disabled).toBe(false);
+    expect(stalled?.aborted).toBe(true);
+    retry()!.click();
+    await vi.waitFor(() => expect(down()?.disabled).toBe(false));
+    if (read === "vote" || read === "Reply") confirm(authorId);
+    await vi.advanceTimersByTimeAsync(0);
+    flush();
+    if (compose) {
+      if (read === "Reply") {
+        expect(retry()?.disabled).toBe(false);
+        retry()!.click();
+      }
+      const field = () => read === "Reply" ? host.querySelector<HTMLInputElement>('input[aria-label="Add a reply"]') : input();
+      await vi.waitFor(() => expect(field()?.readOnly).toBe(false));
+      if (read === "Reply") expect(host.textContent).toContain("Replying to member");
+      field()!.value = "Unsent draft";
+      field()!.dispatchEvent(new Event("input", { bubbles: true }));
+      flush();
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      flush();
+      expect(field()?.value).toBe("Unsent draft");
+      expect(up()?.getAttribute("aria-pressed")).toBe("false");
+      expect(reads).toEqual(read === "Reply" ? ["thread", "thread", "vote", "thread"] : ["thread", "thread"]);
+      expect(verify).not.toHaveBeenCalled();
+      expect(writes).toEqual([]);
+      return;
+    }
+    expect(input()?.readOnly).toBe(false);
+    expect(verify).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
+    down()!.click();
+    await vi.waitFor(() => expect(verify).toHaveBeenCalledOnce());
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    flush();
+    expect(input()?.readOnly).toBe(true);
+    expect(down()?.disabled).toBe(true);
+    expect(up()?.getAttribute("aria-pressed")).toBe("false");
+    expect(writes).toEqual([]);
+    approve(true);
+    await vi.waitFor(() => expect(down()?.getAttribute("aria-pressed")).toBe("true"));
+    await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+    expect(verify).toHaveBeenCalledOnce();
+    expect(writes).toEqual([{ kind: "vote", vote: "down", commentId: null, version: 7,
+      authorId, communityId, requestId: expect.any(String) }]);
+    expect(verify.mock.calls[0]![0].command).toEqual(writes[0]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 // A lost response can leave a committed comment behind. Cancellation or
 // re-verification must not send anything until the user retries the same command.
 test.each([false, true])("verify after a lost comment response before retrying the original request, refused retry: %s", async refused => {

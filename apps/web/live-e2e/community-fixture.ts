@@ -155,6 +155,8 @@ export async function serveCommunity(
   referrerPolicy = "strict-origin",
   options: {
     songs?: boolean;
+    /** Enable ordinary member verification on this community. */
+    boundedSession?: boolean;
     rewards?: boolean;
     feedOutage?: boolean;
     profile?: "loaded" | "unavailable";
@@ -453,6 +455,7 @@ export async function serveCommunity(
       return authenticated
         ? json({
             authenticated: true,
+            ...(options.boundedSession ? { communityId, expiresInMs: 60_000 } : {}),
             authorId: ownerAuthorId,
             mossAddress: "0x" + "2".repeat(40),
             csrf: "fixture-csrf",

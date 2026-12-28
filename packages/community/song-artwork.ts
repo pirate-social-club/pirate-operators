@@ -12,7 +12,9 @@ import {
   CATALOG_OWNER_POLICY_VERSION,
   UNREGISTERED_OWNER_POLICY_VERSION,
 } from "./owner-policy.ts";
-import { artworkKey, chooseArtwork, type StoredArtwork } from "./song-artwork-version.ts";
+import {
+  artworkKey, chooseArtwork, cleanupLeasePrefix, editableSongDraft, type StoredArtwork,
+} from "./song-artwork-version.ts";
 import { ownedSubmission } from "./submissions.ts";
 
 /** The submission, while its owner may still change its cover. */
@@ -31,7 +33,11 @@ async function openSubmission(
     "artwork_not_supported",
     409,
   );
-  insist(row.upload_state !== "sealed", "artwork_already_final", 409);
+  insist(
+    row.upload_state !== "sealed" && !row.upload_lease?.startsWith(cleanupLeasePrefix),
+    "artwork_already_final",
+    409,
+  );
   return row;
 }
 
@@ -95,16 +101,29 @@ export async function saveSongArtwork(
       insist((draftChoices?.revision ?? "initial") === expected, "song_choices_changed", 409);
     // A lost reply may leave the same cover already selected.
     if (draftArtwork?.sha256 === digest &&
-        (await media.head(artworkKey(communityId, row.post_id, draftArtwork)))?.size === bytes.length)
+        (await media.head(artworkKey(communityId, row.post_id, draftArtwork)))?.size === bytes.length) {
+      // The bucket read may have raced cleanup, a seal or another choice.
+      // Confirm the exact version and revision without advancing either.
+      const current = await db.withSession("first-primary").prepare(
+        `SELECT 1 FROM media_submissions WHERE ${editableSongDraft} AND metadata_json=?`,
+      ).bind(submissionId, accountId, row.metadata_json).first();
+      insist(current, expected === null ? "artwork_already_final" : "song_choices_changed", 409);
       return { ...(expected !== null ? { revision: expected } : {}), artwork: { sha256: digest, byteLength: bytes.length } };
+    }
   }
   const artwork = { sha256: digest, version: crypto.randomUUID() };
   const key = artworkKey(communityId, row.post_id, artwork);
-  const saved = await media.put(key, bytes, { httpMetadata: { contentType } });
+  // Keep the exact version discoverable even if this put loses its reply.
+  const saved = await media.put(key, bytes, {
+    httpMetadata: { contentType }, customMetadata: { draftcover: key },
+  });
   insist(saved, "artwork_not_stored", 503);
   const choice = await chooseArtwork(db, accountId, submissionId, artwork, expected);
-  await forget(media, communityId, row.post_id, choice.accepted ? choice.replaced : artwork);
+  // A sweep may already have listed this prefix. Remove only our fresh key
+  // on a definite refusal, even if the submission has since disappeared.
+  if (!choice.accepted) await media.delete(key);
   insist(choice.accepted, expected === null ? "artwork_already_final" : "song_choices_changed", 409);
+  await forget(media, communityId, row.post_id, choice.replaced);
   return { ...(expected !== null ? { revision: choice.revision } : {}), artwork: { sha256: artwork.sha256, byteLength: bytes.length } };
 }
 

@@ -3,7 +3,7 @@ import { deviceRunsVerifierApp, verifierAppStore } from "../lib/verifier-device.
 import { memberFetch } from "../live/member-service.ts";
 import type { VerifyDevice } from "../verification/verify-sheet.tsx";
 import type { ShellIntegrations } from "./interfaces.ts";
-import { DiscussionSessionExpired } from "./song-discussion-client.ts";
+import { DiscussionSessionExpired, discussionTransport } from "./song-discussion-client.ts";
 
 type Sheet = typeof import("../verification/verify-sheet.tsx").VerifySheet;
 type Verify = NonNullable<ShellIntegrations["verifySongEngagement"]>;
@@ -36,18 +36,20 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
   const fixture = source === "member" ? undefined : source;
   type Scan = Awaited<ReturnType<typeof import("./song-scan.ts").songScan>>;
   const [waiting, setWaiting] = createSignal<{
-    cancel: () => void; VerifySheet: Sheet; scan?: Scan; signal: AbortSignal;
+    cancel: () => void; VerifySheet: Sheet; scan?: Scan; signal: AbortSignal; current: () => boolean;
   }>();
   let stop: (() => void) | undefined;
   onCleanup(() => stop?.());
 
   const verify: Verify = scope => new Promise<boolean>((resolve, reject) => {
-    if (stop || scope.signal.aborted || (source !== "member" && !source.transport)) return resolve(false);
+    if (stop || !scope.current() || (source !== "member" && !source.transport)) return resolve(false);
     const controller = new AbortController();
     let poll: ReturnType<typeof setTimeout> | undefined;
-    let deadline = setTimeout(() => fail(new Error("Verification expired")), 120_000);
+    // The submitting tap owns the deadline, including lazy loading and readback.
+    let cancelTimer: ReturnType<typeof setTimeout> | undefined;
+    let cancelUntil = Infinity;
     const finish = () => {
-      clearTimeout(deadline);
+      clearTimeout(cancelTimer);
       clearTimeout(poll);
       scope.signal.removeEventListener("abort", abandon);
       controller.abort();
@@ -73,7 +75,9 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
         method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error", signal,
         headers: { "content-type": "application/json", "x-csrf-token": scope.csrf },
         body: JSON.stringify({ ...scope.command, verification }),
-      }, fixture?.transport);
+      }, discussionTransport({
+        signal, current: () => scope.current() && Date.now() < cancelUntil,
+      }, fixture?.transport));
     const cancel = () => {
       if (stop !== abandon || controller.signal.aborted) return;
       controller.abort();
@@ -81,8 +85,8 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
       setWaiting(undefined);
       // Ignore the outstanding poll even if the transport ignores abort.
       // The cancel response can still tell us that the session ended.
-      clearTimeout(deadline);
-      deadline = setTimeout(abandon, 5000);
+      cancelUntil = Date.now() + 5000;
+      cancelTimer = setTimeout(abandon, 5000);
       void request("cancel", scope.signal).then(response => {
         if (response.status === 401) fail(new DiscussionSessionExpired());
         else abandon();
@@ -90,11 +94,11 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
     };
     const step = async (action: "open" | "poll") => {
       const response = await request(action, controller.signal);
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !scope.current()) return;
       if (response.status === 401) throw new DiscussionSessionExpired();
       if (response.status !== 200) throw new Error("Verification unavailable");
       const result = await response.json();
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !scope.current()) return;
       // An active membership completes at open, without showing a scan or polling.
       if (result.state === "complete") {
         finish();
@@ -107,11 +111,11 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
           import("../verification/verify-sheet.tsx"),
           fixture?.simulateOpenApp && import("./song-scan.ts"),
         ]);
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || !scope.current()) return;
         const scan = source === "member" ? await memberScan(result.launchUrl)
           : await presentation?.songScan(result.launchUrl, source.device);
-        if (controller.signal.aborted) return;
-        setWaiting({ cancel, VerifySheet, scan, signal: controller.signal });
+        if (controller.signal.aborted || !scope.current()) return;
+        setWaiting({ cancel, VerifySheet, scan, signal: controller.signal, current: scope.current });
         await step("poll");
       } else {
         poll = setTimeout(() => void step("poll").catch(failedStep), 1500);
@@ -123,11 +127,11 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
 
   const Sheet = () => (
     <Show when={waiting()} keyed>
-      {({ VerifySheet, cancel, scan, signal }) => {
+      {({ VerifySheet, cancel, scan, signal, current }) => {
         const [opened, setOpened] = createSignal(false);
         let launch = source === "member" ? (url: string) => location.assign(url) : source.simulateOpenApp;
         const openApp = () => {
-          if (!scan || scan.device === "desktop" || !launch || signal.aborted) return;
+          if (!scan || scan.device === "desktop" || !launch || signal.aborted || !current()) return;
           const send = launch;
           launch = undefined;
           setOpened(true);

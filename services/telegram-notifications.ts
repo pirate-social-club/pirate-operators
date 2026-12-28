@@ -5,6 +5,7 @@ import {
   type BotScope,
   type ChatActor,
 } from "../packages/telegram/contracts.ts";
+import type { TelegramNoticeGuard } from "../packages/telegram/messages.ts";
 import type { TelegramBotViews } from "./telegram-bot-view.ts";
 import type { TelegramGrants } from "./telegram-grants.ts";
 import type { TelegramOutbox } from "./telegram-outbox.ts";
@@ -27,11 +28,7 @@ export interface TelegramNoticePort {
     eventId: string,
   ): Promise<TelegramAccountNotice>;
 }
-export interface TelegramNoticeGuard {
-  kind: "reminder" | "claim_ready" | "dance_reviewed";
-  accountId: string | null;
-  eventId: string;
-}
+export type { TelegramNoticeGuard };
 /** Synchronous final fence: call after ALL external authority reads. */
 export function telegramNoticeLocal(
   grants: TelegramGrants,

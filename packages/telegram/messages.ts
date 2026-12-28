@@ -1,5 +1,6 @@
 import type { ChatActor } from "./contracts.ts";
 import type { TelegramPublicAudio } from "./study-contracts.ts";
+import type { TelegramGrantCapture } from "./transitions.ts";
 
 export interface TelegramButton {
   text: string;
@@ -92,3 +93,40 @@ export interface TelegramDeliveryPort {
    * few times, so a reply can arrive twice but is not silently lost. */
   recover?(effectId: string): Promise<TelegramDelivery | null>;
 }
+
+export interface TelegramNoticeGuard {
+  kind: "reminder" | "claim_ready" | "dance_reviewed";
+  accountId: string | null;
+  eventId: string;
+}
+export interface TelegramOutbound {
+  effectId: string;
+  /** Original webhook receipt time, absent on legacy rows and unrelated effects. */
+  readonly receiptCreatedAt?: number;
+  actor: ChatActor;
+  /** The connection it was queued under, once a new token has taken it over. */
+  queuedBy?: ChatActor;
+  sequence: number;
+  payload: TelegramNativeMessage;
+  payloadDigest: string;
+  grantId: string | null;
+  authorityVersion: string | null;
+  sessionId: string | null;
+  notice: TelegramNoticeGuard | null;
+  state: "pending" | "sending" | "unknown" | "sent" | "cancelled";
+  tries: number;
+  nextAt: number;
+  messageId: number | null;
+  failure?: string | null;
+  /** A later button check cannot rule out an earlier send. */
+  unconfirmedFailure?: string;
+  resolvedAt?: number | null;
+  unrecoverable?: boolean;
+  escalatedAt?: number | null;
+  blockCapture?: TelegramGrantCapture;
+}
+
+export const isTerminalOutboxRow = (row: TelegramOutbound) =>
+  row.state === "sent" ||
+  row.state === "cancelled" ||
+  (row.state === "unknown" && row.unrecoverable === true);

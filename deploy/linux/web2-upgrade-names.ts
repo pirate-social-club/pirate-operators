@@ -61,6 +61,7 @@ export async function readUpgradeEnsPage(input: {
   canonicalOrigin: string;
   communityId: string;
   sourceHead: string;
+  ingress: Web2RuntimeBindingPolicy["ingress"];
   listed: readonly string[];
 }): Promise<{ ens: string; mirrors: string[] }> {
   const { admission, trust, installationId, canonicalOrigin } = input, code = "web2_prepare_ens_admission_invalid";
@@ -77,10 +78,14 @@ export async function readUpgradeEnsPage(input: {
   const { receipt, ensConfig: { ens } } = signed!;
   insist(ens && receipt.sourceCommit === input.sourceHead &&
     receipt.expectedCommunityId.toLowerCase() === input.communityId.toLowerCase(), code, 409);
+  // Adding a mirror cannot add approved phone origins to an installed primary.
+  insist(input.ingress.tls.kind !== "hns-primary" && !input.ingress.phone &&
+    receipt.schema === "pirate.listener-offline-check/1", memberApprovalRequired, 409);
   return { ens, mirrors: mergePreservedMirrors([input.listed], receipt.rootCid) };
 }
 
 const changed = "web2_upgrade_ens_page_changed";
+const memberApprovalRequired = "web2_upgrade_ens_member_approval_required";
 
 export interface EnsPageRequest {
   action: "replace" | "previous";
@@ -163,13 +168,14 @@ async function publishedPage(input: InstalledPage, allowWaiting: boolean) {
     published.rootCid === live.rootCid && published.carSha256 === live.carSha256 && published.sourceCommit === live.sourceCommit &&
     (expectedIpns === ipns || (!expectedIpns && allowCreate && state.createdIpns === ipns)) &&
     listed.includes(page.rootCid) && listed.includes(live.rootCid), changed, 409);
-  return { page, publicationPin, communityId, ens, keyLabel, ipns, rpcUrl, waiting, created: state.createdIpns === ipns };
+  const listener = admission.receipt.schema === "pirate.listener-offline-check/1" && !prior.ingress.phone;
+  return { page, publicationPin, communityId, ens, keyLabel, ipns, rpcUrl, waiting, listener, created: state.createdIpns === ipns };
 }
 
 export async function ensPageChoice(input: InstalledPage) {
-  const { ens, keyLabel, ipns, rpcUrl, waiting } = await publishedPage(input, true);
+  const { ens, keyLabel, ipns, rpcUrl, waiting, listener } = await publishedPage(input, true);
   const previous = input.prior.target.ensPageChange?.from;
-  return { waiting, ensName: ens, ensKey: { label: keyLabel, ipns }, ensRpcUrl: rpcUrl,
+  return { waiting, listener, ensName: ens, ensKey: { label: keyLabel, ipns }, ensRpcUrl: rpcUrl,
     full: extractConfiguredMirrors(input.prior.graph).length >= MAX_MIRRORS,
     ...(previous && { previous: { file: previous.file, sha256: previous.sha256 } }) };
 }
@@ -178,7 +184,8 @@ export async function reviewEnsPageChange(input: InstalledPage, request: EnsPage
   release: Web2BootstrapRelease, expectedCommunity: string) {
   exact(object(request), ["action", "file", "sha256"]);
   const { action, file, sha256 } = request, { prior } = input;
-  const { page: from, publicationPin, communityId, ens, ipns, keyLabel, rpcUrl, created, waiting } = await publishedPage(input, action === "previous");
+  const { page: from, publicationPin, communityId, ens, ipns, keyLabel, rpcUrl, created, waiting, listener } =
+    await publishedPage(input, action === "previous");
   const { admission, page: to } = await readPage(input, file, sha256);
   const config = admission.ensConfig, listed = extractConfiguredMirrors(prior.graph);
   insist(communityId.toLowerCase() === expectedCommunity.toLowerCase() && admission.receipt.expectedCommunityId === communityId &&
@@ -196,6 +203,9 @@ export async function reviewEnsPageChange(input: InstalledPage, request: EnsPage
       !listed.includes(to.rootCid) && to.sourceCommit === release.sourceHead &&
       release.files["listener/inventory.json"] && release.files["listener/pack-listener.mjs"], changed, 409);
     insist(listed.length < MAX_MIRRORS, "web2_upgrade_ens_mirrors_full", 409);
+    // The listener packer has no fresh member approval. Check both signed
+    // admissions here as direct proposals and promotion also use this path.
+    insist(listener && admission.receipt.schema === "pirate.listener-offline-check/1", memberApprovalRequired, 409);
     const folder = join(dirname(dirname(file)), hostEnsFolder(config, prior.origin, expectedCommunity, release));
     insist(file === join(folder, "admission.json") && admission.carFile === join(folder, "page/car/site.car"), changed, 409);
   }

@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { VIDEO_CONSENT } from "../../packages/community-media/contracts.ts";
 import { NEW_CHOREOGRAPHY_CLIP_POLICY, PUBLIC_RETENTION_MS } from "../../packages/community-media/validation.ts";
 import { LOST_LIVE, REVIEW_LIVE } from "../../services/return-hold-file.ts";
+import { profileMediaHoldKey } from "../../packages/community-profile/store.ts";
 import { discussionHoldKey } from "../../services/song-thread.ts";
 
 /** What the lost server had begun and nobody can finish. It runs on the databases
@@ -210,6 +211,16 @@ export function settleCommunity(file: string, now = Date.now(), live?: PaidLiveN
     // Keep the original rows and reply positions for independent reconciliation.
     if (has(db, "song_comments")) db.prepare(`INSERT INTO karaoke_state(key,value)
       SELECT DISTINCT ${discussionHoldKey("community_id", "post_id")}, '1' FROM song_comments WHERE true
+      ON CONFLICT(key) DO NOTHING`).run();
+    // Copied profile pictures may have been removed after the snapshot. Keep the
+    // stored bytes and profile rows reversible, and withhold them until revalidated
+    // or replaced by a fresh member upload.
+    if (has(db, "community_profiles") && has(db, "karaoke_state")) db.prepare(`INSERT INTO karaoke_state(key,value)
+      SELECT DISTINCT ${profileMediaHoldKey("community_id", "ref")}, '1' FROM (
+        SELECT community_id, avatar_ref AS ref FROM community_profiles WHERE avatar_ref IS NOT NULL
+        UNION ALL
+        SELECT community_id, cover_ref AS ref FROM community_profiles WHERE cover_ref IS NOT NULL
+      ) WHERE true
       ON CONFLICT(key) DO NOTHING`).run();
     return { broadcasts, paidWithoutBroadcast, payouts };
   });

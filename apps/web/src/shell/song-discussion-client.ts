@@ -22,6 +22,7 @@ export interface SongVote extends Score {
   participation?: boolean;
 }
 export interface Thread extends SongVote {
+  canRemoveOthers?: boolean;
   commentCount: number;
   comments: Comment[];
   nextCursor: string | null;
@@ -47,11 +48,23 @@ function validComment(row: Comment, anonymous: boolean) {
 
 export class DiscussionSessionExpired extends Error {}
 
-async function fetchEngagement(postId: string, authorId: string | undefined, signal: AbortSignal, query: string) {
+type RequestScope = { signal: AbortSignal; current?: () => boolean };
+
+// memberFetch invokes this transport after loading the named client, confirming
+// the address and checking the tab. A timer may still be asleep on resume.
+export function discussionTransport(request: RequestScope, send = fetch): typeof fetch {
+  return (input, options) => {
+    request.signal.throwIfAborted();
+    if (request.current && !request.current()) throw new Error("Discussion action expired");
+    return send(input, options);
+  };
+}
+
+async function fetchEngagement(postId: string, authorId: string | undefined, request: RequestScope, query: string) {
   const path = `/api/${authorId ? "" : "public/"}posts/${postId}/engagement`;
   const response = await memberFetch(path + query, {
-    credentials: authorId ? "same-origin" : "omit", cache: "no-store", redirect: "error", signal,
-  }).catch(error => {
+    credentials: authorId ? "same-origin" : "omit", cache: "no-store", redirect: "error", signal: request.signal,
+  }, request.current ? discussionTransport(request) : undefined).catch(error => {
     // Older named clients reject unsupported paths before making a request.
     if (publicService && error instanceof Error && error.message === "Community request requires the page origin")
       return undefined;
@@ -75,9 +88,10 @@ function validateSong(data: SongVote, communityId: string, postId: string, autho
 }
 
 export async function readSongVote(
-  communityId: string, postId: string, authorId: string | undefined, signal: AbortSignal,
-): Promise<SongVote> {
-  const response = await fetchEngagement(postId, authorId, signal, "?view=vote");
+  communityId: string, postId: string, authorId: string | undefined, request: RequestScope,
+): Promise<SongVote | "held"> {
+  const response = await fetchEngagement(postId, authorId, request, "?view=vote");
+  if (response && await heldThread(response)) return "held";
   if (response?.status !== 200) throw new Error("Song vote unavailable");
   const data: SongVote = await response.json();
   validateSong(data, communityId, postId, authorId);
@@ -91,15 +105,18 @@ export async function readSongVote(
   return data;
 }
 
+async function heldThread(response: Response) {
+  if (response.status !== 503) return false;
+  const body = await response.json();
+  return body?.error === "song_discussion_temporarily_unavailable" && Object.keys(body).length === 1;
+}
+
 export async function readThread(
-  communityId: string, postId: string, authorId: string | undefined, signal: AbortSignal, cursor?: string,
+  communityId: string, postId: string, authorId: string | undefined, request: RequestScope, cursor?: string,
 ): Promise<Thread | "held" | undefined> {
-  const response = await fetchEngagement(postId, authorId, signal, cursor ? "?cursor=" + encodeURIComponent(cursor) : "");
+  const response = await fetchEngagement(postId, authorId, request, cursor ? "?cursor=" + encodeURIComponent(cursor) : "");
   if (!response) return undefined;
-  if (response.status === 503) {
-    const body = await response.json();
-    if (body?.error === "song_discussion_temporarily_unavailable" && Object.keys(body).length === 1) return "held";
-  }
+  if (await heldThread(response)) return "held";
   if (!response.ok) throw new Error("Discussion unavailable");
   const data: Thread = await response.json();
   validateSong(data, communityId, postId, authorId);
@@ -107,7 +124,32 @@ export async function readThread(
       !Array.isArray(data.comments) || !data.comments.every(row => validComment(row, !authorId)) ||
       !(data.nextCursor === null || (typeof data.nextCursor === "string" && data.nextCursor)))
     throw new Error("Invalid discussion");
+  // A receipt or a row from another page cannot grant current moderator access.
+  data.canRemoveOthers = !!authorId && data.viewer?.access === "verified" && data.canRemoveOthers === true;
   return data;
+}
+
+export type Removal = Extract<Command, { kind: "delete" | "remove" }>;
+export function isRemoval(command: Command): command is Removal {
+  return command.kind === "delete" || command.kind === "remove";
+}
+
+export async function readRemoval(postId: string, command: Removal, request: RequestScope): Promise<boolean | "held"> {
+  const { requestId, kind, commentId, communityId, authorId } = command;
+  const query = new URLSearchParams({ receipt: requestId, kind, commentId, communityId, authorId });
+  try {
+    const response = await fetchEngagement(postId, authorId, request, "?" + query);
+    if (response && await heldThread(response)) return "held";
+    if (response?.status !== 200) return false;
+    const data = await response.json();
+    return data?.requestId === requestId && data.targetId === commentId && data.kind === kind &&
+      data.communityId === communityId && data.postId === postId && data.authorId === authorId &&
+      Object.keys(data).length === 6;
+  } catch (error) {
+    if (error instanceof DiscussionSessionExpired) throw error;
+    // A failed lookup cannot settle a command or prevent a fresh thread read.
+    return false;
+  }
 }
 
 export type Acknowledgement = "saved" | { commentId: string };
@@ -115,13 +157,13 @@ export type Acknowledgement = "saved" | { commentId: string };
 /** Only a matching acknowledgement settles a send. A lost answer leaves the
  * original command intact, including its vote version and request identity. */
 export async function sendCommand(
-  postId: string, csrf: string, command: Command, signal: AbortSignal,
+  postId: string, csrf: string, command: Command, request: RequestScope, dispatch: typeof fetch,
 ): Promise<Acknowledgement | false> {
   const response = await memberFetch(`/api/posts/${postId}/engagement`, {
-    method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error", signal,
+    method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error", signal: request.signal,
     headers: { "content-type": "application/json", "x-csrf-token": csrf },
     body: JSON.stringify(command),
-  });
+  }, discussionTransport(request, dispatch));
   if (response.status === 401) throw new DiscussionSessionExpired();
   if (response.status >= 400 && response.status < 500 && response.status !== 408) return false;
   if (response.status !== 200) throw new Error("Missing acknowledgement");

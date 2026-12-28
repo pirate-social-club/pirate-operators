@@ -246,3 +246,56 @@ test("a hold during verification cannot authorize the original root comment", as
   expect(up()?.disabled).toBe(false);
   expect(writes).toEqual([]);
 });
+
+test.each([true, false])("withheld votes and comments omit scores and never claim zero (guest: %s)", async guest => {
+  let open = false;
+  const calls: { url: string; cache: RequestCache | undefined }[] = [];
+  const guestPage = {
+    ...page, viewer: null, viewerVote: null, voteVersion: 0, participation: true,
+    comments: [{ ...page.comments[0]!, viewerVote: null, voteVersion: 0, moderation: null }],
+  };
+  vi.stubGlobal("fetch", async (url: string, options: RequestInit = {}) => {
+    calls.push({ url, cache: options.cache });
+    if (!open) return held();
+    return Response.json(guest ? guestPage : page);
+  });
+  mount(guest);
+  await vi.waitFor(() => expect(action("Retry comments")?.disabled).toBe(false));
+  expect(up()).toBeNull();
+  expect(document.querySelector('button[aria-label="Downvote"]')).toBeNull();
+  noComments();
+  expect(document.body.textContent).toContain("Votes and comments are temporarily unavailable.");
+  expect(document.body.textContent).not.toContain("Couldn’t load comments.");
+  expect(calls).toHaveLength(2);
+  expect(calls.every(entry => entry.cache === "no-store")).toBe(true);
+  open = true;
+  action("Retry comments")!.click();
+  await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+  expect(document.body.textContent).toContain("8");
+  expect(document.body.textContent).not.toContain("Votes and comments are temporarily unavailable.");
+});
+
+test.each(["guest", "member"] as const)("cached view clears old vote counts on pagehide and withholds them after return — %s", async mode => {
+  const guest = mode === "guest";
+  let returned = false;
+  const loaded = guest ? {
+    ...page, viewer: null, viewerVote: null, voteVersion: 0, participation: true,
+    comments: [{ ...page.comments[0]!, viewerVote: null, voteVersion: 0, moderation: null }],
+  } : { ...page, viewerVote: "up" as const };
+  vi.stubGlobal("fetch", async () => returned ? held() : Response.json(loaded));
+  mount(guest);
+  await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+  expect(document.body.textContent).toContain("8");
+  if (!guest) expect(up()?.getAttribute("aria-pressed")).toBe("true");
+  window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+  flush();
+  expect(up()).toBeNull();
+  expect(document.body.textContent).not.toContain("8");
+  returned = true;
+  window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+  await vi.waitFor(() => expect(action("Retry comments")?.disabled).toBe(false));
+  expect(up()).toBeNull();
+  noComments();
+  expect(document.body.textContent).toContain("Votes and comments are temporarily unavailable.");
+  expect(document.body.textContent).not.toContain("8");
+});

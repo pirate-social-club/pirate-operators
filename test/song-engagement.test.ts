@@ -20,6 +20,7 @@ import { blockKey } from "../packages/community/blocks.ts";
 import { publicRead } from "../packages/community/member-reads.ts";
 
 interface View {
+  canRemoveOthers?: boolean;
   participation?: boolean;
   viewer: { authorId: string; access: string } | null;
   viewerVote: string | null;
@@ -191,6 +192,8 @@ test("a published song has one public thread without private viewer state", { ti
   for (const secret of [accountId, hashText(accountId), poster.session.mossAddress])
     assert.ok(!JSON.stringify([published, thread, first]).includes(secret));
   assert.equal((await read(owner)).comments[0].moderation, "remove");
+  assert.equal("canRemoveOthers" in published, false);
+  assert.equal("canRemoveOthers" in await read(owner, "?view=vote"), false);
   assert.equal((await send(reader, request(second.authorId, { kind: "delete", commentId: root.targetId }))).status, 403);
   assert.equal((await send(poster, request(author.authorId, { kind: "remove", commentId: response.targetId }))).status, 403);
   // A pre-existing named session uses the very same identity as the cookie.
@@ -288,6 +291,9 @@ test("a published song has one public thread without private viewer state", { ti
   await write(poster, erase);
   await write(poster, original);
   assert.equal((await read(reader)).commentCount, 0);
+  // Even an empty private page distinguishes a verified controller from another member.
+  assert.equal((await read(owner)).canRemoveOthers, true);
+  assert.equal((await read(reader)).canRemoveOthers, false);
   for (let index = 0; index < 26; index++)
     await write(reader, request(second.authorId, comment("row " + index)));
   env.SONG_ENGAGEMENT = Object.assign(verify, { available: () => true });
@@ -298,6 +304,77 @@ test("a published song has one public thread without private viewer state", { ti
   assert.ok(publicRead(publicPath + cursor));
   const tail = await success(call(publicPath + cursor));
   assert.deepEqual([tail.participation, tail.viewer, tail.comments.map(row => row.body)], [true, null, ["row 25"]]);
+  await t.test("only the verified actor can read an exact deletion receipt, without repeating the change", async () => {
+    const query = (requestId: string, kind: string, commentId: string, authorId: string) =>
+      `?receipt=${requestId}&kind=${kind}&commentId=${commentId}&communityId=${communityId}&authorId=${authorId}`;
+    const lookup = (actor: typeof poster, suffix: string) => call(path + suffix, { headers: { cookie: actor.cookie } });
+    const deletion = query(erase.requestId, "delete", root.targetId, author.authorId);
+    const removal = query(remove.requestId, "remove", response.targetId, controller.authorId);
+    const expected = { communityId, postId, authorId: author.authorId, requestId: erase.requestId,
+      kind: "delete", targetId: root.targetId };
+    assert.deepEqual(await success(lookup(poster, deletion)), expected);
+    assert.deepEqual(await success(lookup(owner, removal)), { communityId, postId, authorId: controller.authorId,
+      requestId: remove.requestId, kind: "remove", targetId: response.targetId });
+    assert.equal((await lookup(reader, deletion)).status, 403);
+    assert.equal((await lookup(poster, removal.replace(controller.authorId, author.authorId))).status, 403);
+    assert.equal((await lookup(poster, deletion.replace(communityId, hashText("other community")))).status, 409);
+    assert.equal((await call(path + deletion)).status, 401);
+    assert.equal((await call(publicPath + deletion)).status, 400);
+    assert.equal((await send(poster, erase, path + deletion)).status, 400);
+    assert.equal((await lookup(poster, deletion + "&view=vote")).status, 400);
+    for (const [actor, suffix] of [
+      [reader, deletion.replace(author.authorId, second.authorId)],
+      [poster, deletion.replace(root.targetId, response.targetId)],
+      [owner, removal.replace("kind=remove", "kind=delete")],
+      [owner, query(crypto.randomUUID(), "remove", page.comments[0].id, controller.authorId)],
+    ] as const) assert.deepEqual(await success(lookup(actor, suffix)), {});
+    assert.equal((await read(reader)).comments[0].id, page.comments[0].id);
+
+    // The original moderator is still signed in, but loses authority during verification.
+    const current = structuredClone(configuration());
+    env.SONG_ENGAGEMENT = async (scope, signal) => {
+      current.controller = current.publisher;
+      return verify(scope, signal);
+    };
+    const duringChange = (suffix: string) => communityFetch(new Request(deployment.origin + path + suffix, {
+      headers: { cookie: owner.cookie },
+    }), env, {
+      configuration: async () => current, freshConfiguration: async () => current,
+      settledConfiguration: async () => current,
+      verifyLogin: async () => assert.fail("unexpected login"),
+      creatorHealth: async () => assert.fail("unexpected creator service"),
+    });
+    const changed = await duringChange(removal);
+    assert.equal(changed.status, 403);
+    assert.equal((await changed.json() as { error: string }).error, "song_operator_required");
+    current.controller = configuration().controller;
+    const revoked = await success(duringChange(cursor));
+    assert.equal(revoked.viewer?.access, "verified");
+    assert.equal(revoked.canRemoveOthers, false);
+    assert.equal(revoked.comments[0].moderation, null);
+    env.SONG_ENGAGEMENT = verify;
+
+    const state = "communityReturn:songComments:" + communityId + ":" + postId;
+    await env.DB.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,'1')").bind(state).run();
+    assert.equal((await lookup(owner, removal)).status, 503);
+    await env.DB.prepare("DELETE FROM karaoke_state WHERE key=?").bind(state).run();
+    await env.DB.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,'1')").bind(blockKey(accountId)).run();
+    assert.equal((await lookup(poster, deletion)).status, 403);
+    await env.DB.prepare("DELETE FROM karaoke_state WHERE key=?").bind(blockKey(accountId)).run();
+    env.SONG_ENGAGEMENT = async () => null;
+    assert.equal((await lookup(poster, deletion)).status, 403);
+    env.SONG_ENGAGEMENT = async scope => ({ ...scope, subject: hashText(scope.accountId), expiresAt: 0 });
+    assert.equal((await lookup(poster, deletion)).status, 503);
+    const expiring = await f.login();
+    env.SONG_ENGAGEMENT = async (scope, signal) => {
+      await env.DB.prepare("UPDATE community_sessions SET expires_at=0 WHERE session_hash=?")
+        .bind(hashText(expiring.cookie.split("=")[1])).run();
+      return verify(scope, signal);
+    };
+    assert.equal((await lookup(expiring, deletion)).status, 401);
+    env.SONG_ENGAGEMENT = verify;
+    assert.deepEqual(await success(lookup(poster, deletion)), expected);
+  });
   await write(reader, request(second.authorId, { kind: "delete", commentId: page.comments.at(-1)!.id }));
   assert.deepEqual((await read(reader, cursor)).comments.map(row => row.body), ["row 25"]);
   const transient = await f.login("other");
@@ -1052,5 +1129,15 @@ for (const route of ["ordinary", "named"]) {
     await db.prepare("UPDATE song_memberships SET active=1").run();
     assert.equal((await send({ ...command, body: "different" })).status, 409);
     assert.deepEqual(await success(Promise.resolve(retry)), { requestId: command.requestId, targetId: thread.comments[0].id });
+
+    const targetId = thread.comments[0].id, requestId = crypto.randomUUID();
+    assert.equal((await send({ communityId, authorId, requestId, kind: "delete", commentId: targetId })).status, 200);
+    const lookup = () => call(path + `?receipt=${requestId}&kind=delete&commentId=${targetId}` +
+      `&communityId=${communityId}&authorId=${authorId}`, { headers: route === "named"
+        ? { origin: pages[0], authorization: headers.authorization } : { cookie: poster.cookie } });
+    assert.deepEqual(await success(lookup()), { communityId, postId, authorId, requestId, kind: "delete", targetId });
+    await db.prepare("UPDATE song_memberships SET active=0").run();
+    assert.equal((await lookup()).status, 403);
+    assert.deepEqual([opens, polls], [1, 1]);
   });
 }

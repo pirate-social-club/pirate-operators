@@ -802,7 +802,7 @@ test("a sent report always holds its 30 minutes, whatever else the page sends", 
 // surviving reservation might have been spent after the snapshot. Exercise
 // mounted handlers with seeded sessions, offline observations and no wallet.
 for (const history of ["before reservation", "before reservation, late finality", "unpaid", "late receipt",
-  "preparing", "outstanding", "confirmed", "missing setup", "expired storage", "fresh invitation",
+  "preparing", "outstanding", "confirmed", "admitted", "legacy live", "missing setup", "expired storage", "fresh invitation",
   "expired quote, host", "expired quote, payer", "expired quote, interrupted",
   "expired quote, release read error", "expired quote, release invalid JSON", "expired quote, release missing setup"] as const)
 test("return review and reopening after release: " + history, async t => {
@@ -831,14 +831,20 @@ test("return review and reopening after release: " + history, async t => {
       if (key === unreadableKey) throw Error("setup unavailable");
       return objects.has(key) ? new Response(objects.get(key)) : null;
     },
-    async list() { return { delimitedPrefixes: [], truncated: false }; },
+    async list({ prefix }: { prefix: string }) {
+      const delimitedPrefixes = [...objects.keys()].filter(key => key.startsWith(prefix) && key.endsWith("/broadcast.json"))
+        .map(key => key.slice(0, -"broadcast.json".length));
+      return { delimitedPrefixes, truncated: false };
+    },
   } as unknown as R2Bucket;
+  let observations = 0;
   const mount = async (sql: typeof source, returned: boolean, at = now) => {
     const db = sql as unknown as D1Database;
     const app = await site(undefined, { community: { db, media, dispose: async () => {} }, owner: firstOwner, now: at });
     app.hold.on = returned;
     app.ports.liveStartAdmission = liveOrders(db, firstOwner, {
       async observe(order) {
+        observations++;
         if (history === "unpaid") return null;
         return snapshot(order, at, finalized ? 21 : 19, 30, undefined,
           returned && history === "expired storage" ? 0 : 600_000);
@@ -885,15 +891,22 @@ test("return review and reopening after release: " + history, async t => {
     finalized = history !== "late receipt" && history !== "before reservation, late finality";
     assert.equal((await old.read(await old.post(confirm, who))).phase, finalized ? "ready" : "confirming");
   }
-  const claimed = ["preparing", "outstanding", "confirmed", "missing setup", "expired storage"].includes(history);
-  if (claimed) await old.read(await old.start(invited.id), 201);
+  // A copied start already has a title and a post URL. Closing it can publish
+  // both and tell the payer it finished. A lost replay alone proves neither.
+  const admitted = history === "admitted" || history === "legacy live";
+  const claimed = admitted || ["preparing", "outstanding", "confirmed", "missing setup", "expired storage"].includes(history);
+  const started = claimed ? await old.read(await old.start(invited.id), 201) as unknown as {
+    broadcast: { id: string; postId: string; slug: string; title: string };
+  } : null;
+  if (admitted) await source.prepare("UPDATE live_broadcasts SET admission_state='live',admitted_at_ms=? WHERE setup_id=?")
+    .bind(history === "admitted" ? now : null, invited.id).run();
   const marker = "swarm_paid_soc_outstanding@" + now;
-  if (history === "outstanding" || history === "confirmed")
+  if (history === "outstanding" || history === "confirmed" || history === "admitted")
     await source.prepare(`INSERT INTO live_swarm_publication_events(community_id,broadcast_id,sequence,path,kind,
       status,byte_length,received_at_ms,attempts,feed_index,payload_sha256,confirmed_at_ms,error)
       SELECT community_id,broadcast_id,3,'live.m3u8','playlist',?,100,?,1,'0000000000000000',?,?,? FROM live_broadcasts`)
-      .bind(history === "confirmed" ? "confirmed" : "uploading", now, "b".repeat(64),
-        history === "confirmed" ? now : null, history === "outstanding" ? marker : null).run();
+      .bind(history === "outstanding" ? "uploading" : "confirmed", now, "b".repeat(64),
+        history === "outstanding" ? null : now, history === "outstanding" ? marker : null).run();
   if (!missing) {
     await source.prepare("VACUUM INTO ?").bind(file).run();
     saved = new Map(objects);
@@ -911,6 +924,8 @@ test("return review and reopening after release: " + history, async t => {
   await back.read(await back.call(path, back.broadcaster), 403);
   const before = await view();
   assert.ok(before.held!.includes("broadcasts"));
+  if (started && !admitted)
+    assert.deepEqual((await back.read(await back.call("/api/live/posts"))).livePosts, []);
   if (expired) {
     assert.equal(before.lostLives, undefined);
     assert.equal(await db.prepare("SELECT tx FROM live_paid_orders").first("tx"), null);
@@ -1006,6 +1021,47 @@ test("return review and reopening after release: " + history, async t => {
   const released = await back.read(await back.post(path + "/release", { ...back.owner, body: { work: "broadcasts" } }));
   assert.ok(!released.held!.includes("broadcasts"));
   assert.deepEqual(released, await view());
+  if (started) {
+    const { id, postId, slug, title } = started.broadcast;
+    assert.equal(title, "Evening");
+    const posts = await back.read(await back.call("/api/live/posts")) as unknown as {
+      livePosts: { postId: string; title: string; state: string }[];
+    };
+    assert.deepEqual(posts.livePosts.map(p => [p.postId, p.title, p.state]), admitted ? [[postId, title, "ended"]] : []);
+    const direct = ["/api/public/live/" + postId, "/api/public/live-post/" + slug];
+    for (const url of direct) {
+      const result = await back.read(await back.call(url), admitted ? 200 : 404);
+      if (admitted) assert.equal((result.broadcast as unknown as { title: string }).title, title);
+      else assert.deepEqual(result, { error: "live_broadcast_not_found" });
+    }
+    if (history !== "missing setup") {
+      const receipt = await back.read(await back.call(link.sponsorUrl!)) as unknown as {
+        funding: { phase: string; transactions: { href: string }[] };
+      };
+      assert.equal(receipt.funding.phase, "preparing");
+      assert.ok(receipt.funding.transactions[0]?.href.endsWith("0x" + "6".repeat(64)));
+      const seen = observations;
+      const result = await back.read(await back.post(confirm, await back.session(payment)), admitted ? 200 : 503);
+      assert.deepEqual(result, admitted ? { handle, chainId: 100, phase: "ended", tx: "0x" + "6".repeat(64) }
+        : { error: "live_payment_unavailable" });
+      assert.equal(observations, seen);
+      assert.deepEqual(await view(), released);
+    }
+    if (admitted) {
+      assert.equal(before.lostLives, undefined);
+      assert.equal(released.lostLives, undefined);
+      return;
+    }
+    // A stale object pointer must not bypass the database on a direct read.
+    if (history === "outstanding") {
+      objects.set(`live/${communityId}/post/${postId}/broadcast.json`, JSON.stringify({ id }));
+      objects.set(`live/${communityId}/broadcast/${id}/broadcast.json`, JSON.stringify(started.broadcast));
+      for (const url of direct) await back.read(await back.call(url), 404);
+      const other = crypto.randomUUID();
+      objects.set(`live/${communityId}/broadcast/${other}/broadcast.json`, JSON.stringify({ ...started.broadcast, id: other }));
+      assert.deepEqual((await back.read(await back.call("/api/live/posts"))).livePosts, []);
+    }
+  }
   const retry = (site: typeof back, requestId: string) => site.post("/api/live/setup",
     { ...site.broadcaster, body: { requestId, title: "Evening" } });
   assert.equal((await retry(back, "return-invite-001")).status, 409);

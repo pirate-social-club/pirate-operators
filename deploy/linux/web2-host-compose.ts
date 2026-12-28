@@ -169,7 +169,7 @@ export function hostServices(input: unknown, features: readonly Feature[],
     const identity = { communityId, scope, appId: veryAppId };
     if (requested) {
       // Record a request only. The host supplies no transport or store authority.
-      insist(choice.requested === true && setup && setup.returning === undefined, code);
+      insist(choice.requested === true && setup && (setup.returning === undefined || setup.returning === true), code);
       const rewardsScope = has("rewards") ? rewardProgramScope(setup.rewardsProgramId).externalNullifier : null;
       insist(rewardsScope !== scope && (!has("rewards") ||
         (typeof rewardsAppId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(rewardsAppId))), code);
@@ -482,7 +482,8 @@ export async function composeHost(input: {
   insist(Boolean(drawing) === (services.drawingMinimumWei !== undefined), "host_setup_funding_invalid");
   // The release refuses this too, but only after the host policy is signed.
   insist(drawing?.drawingWallet.toLowerCase() !== services.controller, "reward_drawing_wallet_role", 409);
-  if (has("rewards") || (songEngagement && Object.hasOwn(songEngagement, "requested")))
+  // A return keeps the request dormant. Only prizes can require these origins then.
+  if (has("rewards") || (facts.returning === undefined && songEngagement && Object.hasOwn(songEngagement, "requested")))
     origins.push("https://bridge.very.org", "https://verify.very.org");
   if (has("rewards")) {
     const rewards = fields(row.rewards, ["token", "decimals", "operatorWallet", "payoutWallet", "veryAppId", "rpcUrl", "group"]);

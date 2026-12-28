@@ -50,6 +50,7 @@ export const SetupNav = createContext<{
 export interface SetupShellProps {
   /** Current step in the left list. Omit for centred pages (code, waits, status). */
   step?: RailStep;
+  approvalCount?: string;
   /** Draw content over the page, such as the wallet window. */
   overlay?: JSX.Element;
   /** Explicit direction for RTL views. Language tags stay on localized text only. */
@@ -80,7 +81,7 @@ export function SetupShell(props: ParentProps<SetupShellProps>) {
           // width. Narrower: one bar with Back, the step's name and its count,
           // over a line of segments, one for each step.
           <div class="flex flex-1 flex-col lg:flex-row">
-            <SetupRail step={step()} />
+            <SetupRail step={step()} approvalCount={props.approvalCount} />
             <main class="flex min-w-0 flex-1 px-5 pb-8 pt-5 lg:px-24 lg:py-[72px]">
               <div class="flex w-[560px] min-w-0 max-w-full flex-col gap-5 lg:gap-7">{props.children}</div>
             </main>
@@ -92,7 +93,7 @@ export function SetupShell(props: ParentProps<SetupShellProps>) {
   );
 }
 
-export function SetupRail(props: { step: RailStep }) {
+export function SetupRail(props: { step: RailStep; approvalCount?: string }) {
   const nav = useContext(SetupNav);
   const steps = () => nav.steps ?? SETUP_STEPS;
   const current = () => steps().indexOf(props.step);
@@ -153,6 +154,11 @@ export function SetupRail(props: { step: RailStep }) {
                       <span class="max-lg:sr-only">{nav.labels?.[step] ?? LABELS[step]}</span>
                     </button>
                   )}
+                </Show>
+                <Show when={step === "approve" && state() === "current" && props.approvalCount}>
+                  <span class="whitespace-nowrap text-sm font-normal leading-5 text-muted-foreground max-lg:absolute max-lg:end-5 max-lg:top-0 max-lg:flex max-lg:h-14 max-lg:items-center lg:ms-auto">
+                    {props.approvalCount}
+                  </span>
                 </Show>
               </li>
             );

@@ -15,7 +15,8 @@ const { composeHost, composeHostIngress, measuredHostFingerprint } = await impor
 const { primaryAdmission, acceptPrimaryApproval } = await import("../deploy/linux/primary-admission.ts");
 const { assertStartAllowed, RETURN_GUARD } = await import("../deploy/linux/maintenance-guard.ts");
 const { finishCommunityReturn } = await import("../deploy/linux/community-return-finish.ts");
-const { verifyRecord } = await import("../deploy/linux/installed-records.ts");
+const { verifyRecord, canonicalDigest } = await import("../deploy/linux/installed-records.ts");
+const { checkPrivateLiveDisposition } = await import("../deploy/linux/private-live-return.ts");
 
 test("a tokenless private Live copy is refused before chain reads or placement", async t => {
   const f = await closedCopy(t, true);
@@ -43,6 +44,101 @@ test("a tokenless private Live copy is refused before chain reads or placement",
     await assert.rejects(readFile(join(state, file)), { code: "ENOENT" });
   assert.deepEqual(await inventory(), before);
   assert.equal(await readFile(f.savedProvision, "utf8"), saved);
+});
+
+test("private Live evidence covers one move and the writer through loss, without granting placement", async t => {
+  const f = await closedCopy(t, true);
+  const { request, policy, original: identities, originalDigest, plan } = f;
+  const { live } = policy;
+  assert(live?.enabled && "privateWriter" in live && live.privateWriter);
+  const previous = live.privateWriter;
+  const input = { ...request, hostnameMode: "hns-primary" as const };
+  const { copySha256, sourceHead, oldServer, serverIpv4 } = input;
+  const release = { ok: true, copyRelease: sourceHead, thisRelease: sourceHead };
+  const candidate = { input, policy, release, releaseSha256: plan.releaseSha256, savedIpv4: oldServer };
+  const destination = { ipv4: serverIpv4, ipv6: null,
+    hostFingerprint: await measuredHostFingerprint(f.replacement(f.leaf, identities).facts) };
+  const writer = { ...previous, serviceIP: serverIpv4 };
+  const checkpoint = { writerSha256: "1".repeat(64), batchesSha256: "2".repeat(64),
+    accountingSha256: "3".repeat(64), usageSha256: "4".repeat(64) };
+  const history = { kind: "reconciled" as const, throughLossSha256: "5".repeat(64),
+    obligationsSha256: "6".repeat(64), orders: 2, closed: 2, unresolved: 0, reservations: 1, consumed: 1 };
+  const policySha256 = canonicalDigest(policy);
+  // Fixture values only. A retry keeps the hold. A second return of the same copy has a new ID.
+  const current = { attemptSha256: "7".repeat(64), destination: { ...destination },
+    hold: { schema: "pirate.community-return-hold/1" as const, copySha256, returnId: "a".repeat(64) } };
+  const attemptSha256 = "7".repeat(64), returnId = "a".repeat(64);
+  const observed = { identities, originalDigest, policySha256, destination, writer, attemptSha256, returnId,
+    atLoss: checkpoint, surviving: { ...checkpoint }, history };
+  const decision = { copySha256, sourceHead, releaseSha256: plan.releaseSha256, originalDigest, policySha256,
+    identitiesSha256: canonicalDigest(identities), destination, writer, attemptSha256, returnId, checkpoint, history };
+  const denied = /private_live_return_refused/;
+  const check = (change: Partial<typeof candidate> = {}) =>
+    checkPrivateLiveDisposition({ ...candidate, ...change }, observed, decision, current);
+  assert.equal(check(), "reconciled");
+  assert.equal(checkPrivateLiveDisposition(candidate, observed, decision, structuredClone(current)), "reconciled");
+  assert.throws(() => checkPrivateLiveDisposition(candidate, observed, decision), denied);
+
+  // Replay both proofs intact, even with the old request. Change only host-held facts.
+  const next = { ...current, attemptSha256: "b".repeat(64),
+    hold: { ...current.hold, returnId: "c".repeat(64) } };
+  for (const host of [{ ...current, attemptSha256: next.attemptSha256 }, { ...current, hold: next.hold }, next,
+    { ...current, hold: { ...current.hold, copySha256: "d".repeat(64) } },
+    { ...current, destination: { ...current.destination, ipv4: "192.0.2.12" } },
+    { ...current, destination: { ...current.destination, hostFingerprint: "d".repeat(64) } }])
+    assert.throws(() => checkPrivateLiveDisposition(candidate, observed, decision, host), denied);
+  for (const stale of [{ attemptSha256: next.attemptSha256 }, { returnId: next.hold.returnId }])
+    assert.throws(() => checkPrivateLiveDisposition(candidate, { ...observed, ...stale }, decision, current), denied);
+  const fresh = { attemptSha256: next.attemptSha256, returnId: next.hold.returnId };
+  assert.equal(checkPrivateLiveDisposition(candidate, { ...observed, ...fresh },
+    { ...decision, ...fresh }, next), "reconciled");
+
+  const unused = { ...history, kind: "unused" as const, orders: 0, closed: 0, reservations: 0, consumed: 0,
+    throughLossSha256: "8".repeat(64), obligationsSha256: "9".repeat(64) };
+  assert.equal(checkPrivateLiveDisposition(candidate, { ...observed, history: unused },
+    { ...decision, history: unused }, current), "unused");
+  assert.throws(() => checkPrivateLiveDisposition(candidate, undefined, decision, current), denied);
+  for (const evidence of [undefined, {}, { unused: true }, { ownerReleased: true }, { orders: [] },
+    { ...decision, history: unused }, { ...decision, ownerReleased: true }])
+    assert.throws(() => checkPrivateLiveDisposition(candidate, observed, evidence, current), denied);
+
+  const other = "e".repeat(64);
+  for (const field of ["copySha256", "sourceHead", "releaseSha256", "originalDigest",
+    "policySha256", "identitiesSha256", "attemptSha256", "returnId"])
+    assert.throws(() => checkPrivateLiveDisposition(candidate, observed, { ...decision, [field]: other }, current), denied);
+  for (const change of [{ destination: { ...destination, hostFingerprint: other } },
+    { destination: { ...destination, ipv4: oldServer } }, { writer: { ...writer, serviceHash: other } },
+    { writer: { ...writer, playbackHash: other } }, { writer: { ...writer, feedOwner: live.hostWallet } }])
+    assert.throws(() => checkPrivateLiveDisposition(candidate, observed, { ...decision, ...change }, current), denied);
+  for (const field of Object.keys(checkpoint))
+    assert.throws(() => checkPrivateLiveDisposition(candidate,
+      { ...observed, surviving: { ...checkpoint, [field]: other } }, decision, current), denied);
+  for (const bad of [{ ...unused, reservations: 1 }, { ...unused, consumed: 1 },
+    { ...unused, orders: 1, closed: 1 }, { ...history, closed: 1 }, { ...history, unresolved: 1 },
+    { ...history, orders: 0, closed: 0 }, { ...history, throughLossSha256: "" }, { ...history, obligationsSha256: "" }])
+    assert.throws(() => checkPrivateLiveDisposition(candidate, { ...observed, history: bad },
+      { ...decision, history: bad }, current), denied);
+  assert.throws(() => check({ release: { ...release, copyRelease: "" } }), denied);
+  assert.throws(() => check({ release: { ...release, thisRelease: "b".repeat(40) } }), denied);
+  assert.throws(() => check({ savedIpv4: serverIpv4 }), denied);
+  assert.throws(() => check({ policy: { ...policy, hostFingerprint: other } }), denied);
+  const changed = { ...identities, swarmTokenSha256: other };
+  assert.throws(() => checkPrivateLiveDisposition(candidate, { ...observed, identities: changed },
+    { ...decision, identitiesSha256: canonicalDigest(changed) }, current), denied);
+  const same = { ...destination, hostFingerprint: policy.hostFingerprint };
+  assert.throws(() => checkPrivateLiveDisposition(candidate, { ...observed, destination: same },
+    { ...decision, destination: same }, { ...current, destination: same }), denied);
+  const prior = { ...destination, ipv4: oldServer };
+  assert.throws(() => checkPrivateLiveDisposition({ ...candidate, input: { ...input, serverIpv4: oldServer } },
+    { ...observed, destination: prior, writer: previous },
+    { ...decision, destination: prior, writer: previous }, { ...current, destination: prior }), denied);
+
+  // Request fields cannot supply independent observations.
+  const forged = { ...input, observed, decision, current };
+  await new Promise<void>(resolve => f.prior.close(() => resolve()));
+  await assert.rejects(placeHostReturn(forged, f.look), { message: "private_live_return_refused" });
+  assert.deepEqual(f.methods, []);
+  await assert.rejects(readFile(join(input.state, "returned/placed.json")), { code: "ENOENT" });
 });
 
 test("move an approved primary without Live to a closed replacement", async t => {

@@ -25,8 +25,17 @@ const projection = (communityId: string, row: Row): PublicProfile => ({
   avatarRef: row.avatar_ref,
   coverRef: row.cover_ref,
 });
+const RETURN_MEDIA_HOLD_PREFIX = "communityReturn:profileMedia:";
+/** SQL expression for a returned profile picture hold key in karaoke_state. */
+export const profileMediaHoldKey = (community: string, ref: string) =>
+  `'${RETURN_MEDIA_HOLD_PREFIX}'||${community}||':'||${ref}`;
+/** Whether the profile image ref in this SQL expression is withheld after return. */
+export const isHeldProfileMedia = (community: string, ref: string) =>
+  `EXISTS(SELECT 1 FROM karaoke_state profile_holds WHERE profile_holds.key=${profileMediaHoldKey(community, ref)})`;
+const visibleRef = (column: "avatar_ref" | "cover_ref") =>
+  `CASE WHEN p.${column} IS NOT NULL AND NOT ${isHeldProfileMedia("p.community_id", `p.${column}`)} THEN p.${column} END AS ${column}`;
 const columns =
-  "a.author_id,p.revision,p.display_name,p.bio,p.avatar_ref,p.cover_ref";
+  `a.author_id,p.revision,p.display_name,p.bio,${visibleRef("avatar_ref")},${visibleRef("cover_ref")}`;
 
 /** D1 owns authority and CAS. No metadata row is synthesized by a read. */
 export class CommunityProfileStore {
@@ -79,10 +88,15 @@ export class CommunityProfileStore {
   ): Promise<ProfileMutationReceipt | null> {
     const row = await this.db
       .prepare(
-        "SELECT request_hash,result_json FROM community_profile_mutations WHERE community_id=? AND account_id=? AND mutation_id=?",
+        `SELECT m.request_hash,m.result_json,${isHeldProfileMedia("m.community_id", "json_extract(m.result_json,'$.avatarRef')")} AS avatar_held,${isHeldProfileMedia("m.community_id", "json_extract(m.result_json,'$.coverRef')")} AS cover_held FROM community_profile_mutations m WHERE m.community_id=? AND m.account_id=? AND m.mutation_id=?`,
       )
       .bind(this.context.communityId, session.account_id, id)
-      .first<{ request_hash: string; result_json: string | null }>();
+      .first<{
+        request_hash: string;
+        result_json: string | null;
+        avatar_held: number;
+        cover_held: number;
+      }>();
     if (!row) return null;
     if (requestHash !== undefined)
       insist(
@@ -91,10 +105,15 @@ export class CommunityProfileStore {
         409,
       );
     insist(row.result_json, "profile_mutation_unavailable", 503);
+    const profile = JSON.parse(row.result_json) as PublicProfile;
     return {
       schema: "pirate.community-profile-mutation/1",
       mutationId: id,
-      profile: JSON.parse(row.result_json) as PublicProfile,
+      profile: {
+        ...profile,
+        ...(row.avatar_held ? { avatarRef: null } : {}),
+        ...(row.cover_held ? { coverRef: null } : {}),
+      },
     };
   }
   async write(

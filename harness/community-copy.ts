@@ -199,10 +199,12 @@ export async function openCopy(input: { copy: string; privateKeyFile: string; fo
   }
   const about = { site: header!.site, createdAt: header!.createdAt, folder, files, databases };
   const report = await readFile(join(folder, REPORT), "utf8").catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return "{}"; throw error; });
-  const { notComplete, leftOut, carriedVideoHolds, carriedSongHolds } = JSON.parse(report) as {
+  const { notComplete, leftOut, carriedVideoHolds, carriedSongHolds, liveOrdersWithoutLinkEvidence } = JSON.parse(report) as {
     notComplete?: unknown; leftOut?: unknown; carriedVideoHolds?: number; carriedSongHolds?: number;
+    liveOrdersWithoutLinkEvidence?: number;
   };
   const result = { ...about, notComplete, leftOut,
+    ...(liveOrdersWithoutLinkEvidence === undefined ? {} : { liveOrdersWithoutLinkEvidence }),
     ...(carriedVideoHolds === undefined ? {} : { carriedVideoHolds }),
     ...(carriedSongHolds === undefined ? {} : { carriedSongHolds }) };
   check(!damaged.length, "copy_database_damaged", { ...result, damaged });

@@ -75,7 +75,8 @@ export function validateProfileMetadataDraft(draft: {
 export interface CommunityProfileEditorProps {
   integration: CommunityProfileIntegration;
   owner: OwnerProfile;
-  onClose: () => void;
+  /** The inline form has a Cancel action. The page supplies its own Back. */
+  onClose?: () => void;
   onSaved?: () => void;
 }
 
@@ -85,6 +86,7 @@ export interface CommunityProfileEditorProps {
  */
 export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
   const initial = untrack(() => props.owner.profile);
+  const authority = untrack(() => props.integration.authorityKey());
   const [displayName, setDisplayName] = createSignal(initial.displayName ?? "");
   const [bio, setBio] = createSignal(initial.bio ?? "");
   const [validationError, setValidationError] = createSignal("");
@@ -124,13 +126,14 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
   const saving = () => mutation() === "saving";
   const unknownOutcome = () => mutation() === "unknown";
   const conflictOutcome = () => mutation() === "conflict";
-  const locked = () => saving() || unknownOutcome();
+  const locked = () => saving() || unknownOutcome() || conflictOutcome();
 
+  const currentEditor = () => active && props.integration.authorityKey() === authority;
   const checkSavedRevision = (previousRevision: number) => {
     const controller = props.integration.controller();
     const current = controller?.state;
     if (
-      active &&
+      currentEditor() &&
       current &&
       current.mutation === "idle" &&
       current.view.kind === "ready" &&
@@ -143,7 +146,7 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
 
   const handleSubmit = async (event: SubmitEvent) => {
     event.preventDefault();
-    if (locked() || media.busy()) return;
+    if (!currentEditor() || locked() || media.busy()) return;
     setValidationError("");
     setSavedNotice("");
 
@@ -176,7 +179,7 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
       });
       checkSavedRevision(previousRevision);
     } catch {
-      if (active) {
+      if (currentEditor()) {
         setValidationError("Couldn’t save. Try again.");
       }
     }
@@ -184,7 +187,7 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
 
   const handleRetryStatus = async () => {
     const controller = props.integration.controller();
-    if (!controller || saving()) return;
+    if (!currentEditor() || !controller || !unknownOutcome()) return;
     setValidationError("");
     setSavedNotice("");
     const previousRevision = props.owner.profile.revision;
@@ -194,7 +197,7 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
 
   const handleReloadProfile = async () => {
     const controller = props.integration.controller();
-    if (!controller || saving()) return;
+    if (!currentEditor() || !controller || !conflictOutcome()) return;
     setValidationError("");
     setSavedNotice("");
     await controller.load();
@@ -208,9 +211,11 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
       novalidate
     >
       <div class="space-y-1">
-        <Type as="h2" variant="body-strong">
-          Edit profile
-        </Type>
+        <Show when={props.onClose}>
+          <Type as="h2" variant="body-strong">
+            Edit profile
+          </Type>
+        </Show>
         <Type as="p" variant="caption">
           Everyone can see your name, bio and pictures.
         </Type>
@@ -274,6 +279,14 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
         </Type>
       </Show>
 
+      <Show when={mutation() === "media-unavailable"}>
+        <Type role="alert" class="text-destructive-text">
+          {props.owner.capabilities.publicMedia
+            ? "Remove the unavailable picture or replace it, then save again."
+            : "Remove the unavailable picture, then save again."}
+        </Type>
+      </Show>
+
       <Show when={unknownOutcome()}>
         <div class="flex flex-col gap-3">
           <Type role="alert" class="text-destructive-text">
@@ -318,19 +331,21 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
 
       <div class="flex flex-wrap items-center gap-3 pt-1">
         <Button type="submit" disabled={locked() || media.busy()}>
-          {saving() ? "Saving…" : "Save profile"}
+          {saving() ? "Saving…" : props.onClose ? "Save profile" : "Save"}
         </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          disabled={saving()}
-          onClick={() => {
-            active = false;
-            props.onClose();
-          }}
-        >
-          Cancel
-        </Button>
+        <Show when={props.onClose}>
+          <Button
+            type="button"
+            variant="ghost"
+            disabled={saving()}
+            onClick={() => {
+              active = false;
+              props.onClose?.();
+            }}
+          >
+            Cancel
+          </Button>
+        </Show>
       </div>
     </form>
   );

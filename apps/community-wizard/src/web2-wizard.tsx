@@ -887,6 +887,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   // Where a fresh or reloaded session resumes before enrollment: the earliest
   // incomplete step. Afterwards the operator owns navigation.
   const activeScreen = (): Screen => {
+    if (view()?.primaryDraftStage) return "name";
     const chosen = screen();
     if (chosen) return chosen;
     return openingScreen({
@@ -953,7 +954,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   };
   const nav = {
     open: (step: SetupStep) => {
-      if (step === "approve" || busy() || view()?.busy) return;
+      if (view()?.primaryDraftStage || step === "approve" || busy() || view()?.busy) return;
       if (continuation()) {
         speechKey.clear();
         if (step === "storage") {
@@ -970,7 +971,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
       go(rail[step]);
     },
     canOpen: (step: SetupStep) =>
-      continuation() ? step === "storage" || step === "speech" : step !== "approve",
+      !view()?.primaryDraftStage && (continuation() ? step === "storage" || step === "speech" : step !== "approve"),
   };
 
   // Domain records -------------------------------------------------------
@@ -1757,6 +1758,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
           throw walletError(e instanceof Error ? e.message : "web2_wallet_unavailable");
         },
       );
+      // Clear invalidates the reviewed placement, even for the same wallet.
+      if (clear && view()?.primaryDraftStage) return snapshot()!;
       connected = account.address;
       const required = view()!.requiredController;
       if (required && account.address.toLowerCase() !== required)
@@ -2600,10 +2603,17 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
               />
             )}
           </Match>
-          <Match when={media() === null && (!continuation() || storageDetour())}>
+          <Match when={view()?.primaryDraftStage === "saved" && !failure()}>
+            <section class="mx-auto max-w-lg p-4 text-center">
+              <p role="status">{communityName()} at {view()?.primaryChoice?.hostname} is saved locally and waiting for review.</p>
+              <button type="button" class="mt-4 underline" disabled={busy() || view()?.busy}
+                onClick={() => void backFromRegister()}>Clear and edit</button>
+            </section>
+          </Match>
+          <Match when={!view()?.primaryDraftStage && media() === null && (!continuation() || storageDetour())}>
             <StatusPage kind="cant-continue" />
           </Match>
-          <Match when={speech() === null && (!continuation() || speechDetour())}>
+          <Match when={!view()?.primaryDraftStage && speech() === null && (!continuation() || speechDetour())}>
             <StatusPage kind="cant-continue" />
           </Match>
           <Match when={failure()?.kind === "stopped"}>
@@ -2709,7 +2719,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                   previousName={communityName()}
                   busy={busy() || Boolean(view()?.busy)}
                   onSave={async (identity) => {
-                    if (await perform(() => send("identity-save", { ...identity }))) go("storage");
+                    if (await perform(() => send("identity-save", { ...identity })) && !view()?.primaryDraftStage)
+                      go("storage");
                   }}
                 />
               </Match>

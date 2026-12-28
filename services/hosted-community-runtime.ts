@@ -70,8 +70,17 @@ export function configuredHostedRuntime(env: HostedCommunityEnv): HostedRuntime 
   insist(env.DB && typeof env.DB.prepare === "function", "hosted_database_unavailable", 503);
   const signer = (role: "registrar" | "funder"): HostedSigner => {
     const selected = () => role === "registrar" ? env.HOSTED_REGISTRAR_PRIVATE_KEY : env.HOSTED_FUNDER_PRIVATE_KEY;
-    const inTime = () => insist(role === "funder" || /^[1-9][0-9]{9}(?![\s\S])/.test(env.HOSTED_REGISTRAR_UNTIL ?? "") &&
-      Date.now() < Number(env.HOSTED_REGISTRAR_UNTIL) * 1000, "hosted_effect_key_unavailable", 503);
+    // Keep the deadline paired with this request's registrar through both
+    // availability and signing. Decode only canonical ten-digit wire seconds.
+    const opening = role === "registrar" ? env.HOSTED_REGISTRAR_UNTIL : undefined;
+    const inTime = () => {
+      if (role === "funder") return;
+      insist(typeof opening === "string" && /^[1-9][0-9]{9}(?![\s\S])/.test(opening) &&
+        env.HOSTED_REGISTRAR_UNTIL === opening, "hosted_effect_key_unavailable", 503);
+      const until = Number(opening);
+      insist(Number.isSafeInteger(until) && Date.now() < until * 1000, "hosted_effect_key_unavailable", 503);
+      return until;
+    };
     const usable = () => {
       const secret = selected();
       inTime();
@@ -79,14 +88,15 @@ export function configuredHostedRuntime(env: HostedCommunityEnv): HostedRuntime 
       const account = requireDedicatedManagedSigner(secret.toLowerCase() as Hex, config.rpcUrl);
       insist(account.address.toLowerCase() === policy[role], "hosted_effect_key_mismatch", 503);
       return { account, assertUnchanged: () => {
-        inTime();
+        const until = inTime();
         insist(selected() === secret &&
           env.HOSTED_COMMUNITY_CONFIGURATION_SHA256 === hashText(canonical(config)), "hosted_effect_binding_changed", 503);
+        return until;
       } };
     };
     return Object.freeze<HostedSigner>({
       address: policy[role],
-      async assertCanSign() { usable().assertUnchanged(); },
+      async assertCanSign() { return usable().assertUnchanged(); },
       async signTransaction(transaction) {
         const frozen = Object.freeze({ ...transaction });
         const { account, assertUnchanged } = usable();

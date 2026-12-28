@@ -26,7 +26,7 @@ export type PaymentStep = "opened" | "sent";
 
 const scope = "community_id=? AND account_id=? AND host_wallet=? AND owner=?";
 const values = (host: HostOrders) => [host.communityId, host.accountId, host.hostWallet, host.owner] as const;
-const stepKey = ({ communityId, order }: Link, step: PaymentStep) =>
+export const stepKey = ({ communityId, order }: Link, step: PaymentStep) =>
   `live/${communityId}/payment-${step}/${hashJson(order).slice(2)}.json`;
 
 /** Written once. A repeated report never makes anyone wait longer. */

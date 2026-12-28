@@ -2,7 +2,7 @@
 // Read its primary ledger without copying raw originals into operator evidence.
 import { type Hex, type PublicClient } from "viem";
 import { canonical, CommunityError, hashJson, insist, integer, object } from "../packages/community/common.ts";
-import { parseEnrollment, policyDocument, policyHash, safeView, setupView, assertFreshBlock, wei, type HostedPolicy } from "../packages/community/hosted-enrollment.ts";
+import { enrollmentDocument, parseEnrollment, policyDocument, policyHash, safeView, setupView, assertFreshBlock, wei, type HostedPolicy } from "../packages/community/hosted-enrollment.ts";
 import { directoryV3Abi } from "../packages/community/web2-directory.ts";
 import { bindWeb2RegistrationTransaction, observeWeb2Registration, type Web2RegistrationPlan } from "../packages/community/web2-registration-chain.ts";
 
@@ -47,7 +47,24 @@ function pendingHolds(row: Record<string, unknown>) {
     unmatched, unmatchedWei: String(unmatchedWei), coverage: complete ? "global-registration-only" : "incomplete" };
 }
 
-export async function ledger(io: LedgerPorts, selected: Selected, diagnose = false) {
+export function ledger(io: LedgerPorts, selected: Selected, diagnose = false) {
+  return readLedger(io, selected, diagnose ? "diagnose" : "normal");
+}
+
+// Never accept the planning snapshot or an expiry supplied by the caller alone.
+export async function checkFirstPreparation(io: LedgerPorts, selected: Selected, challenge: unknown) {
+  const { checkedHostedPreparation } = await import("../packages/community-setup/hosted-enrollment-client.ts");
+  const current = await readLedger(io, selected, "first");
+  const now = integer(io.now(), 1, Number.MAX_SAFE_INTEGER);
+  const signed = checkedHostedPreparation(challenge, selected.plan, io.policy, now);
+  insist(current.prepared && current.state === "prepared" && current.covered && current.competing === 0 &&
+    signed.enrollmentId === selected.enrollmentId && signed.expiresAt === current.prepared.expiresAt &&
+    canonical(signed.enrollment) === canonical(enrollmentDocument(current.prepared)) &&
+    signed.expiresAt - integer(io.now(), now, Number.MAX_SAFE_INTEGER) >= 86_400, "first_preparation_inactive");
+}
+
+async function readLedger(io: LedgerPorts, selected: Selected, mode: "normal" | "diagnose" | "first") {
+  const diagnose = mode === "diagnose";
   const { policy: p } = io, { enrollmentId: id, plan, primary } = selected;
   // Disarm can reach observation after removal even when selection failed.
   insist(typeof primary === "boolean", "host_selection_changed");
@@ -86,6 +103,11 @@ export async function ledger(io: LedgerPorts, selected: Selected, diagnose = fal
         ...(primary ? { hostnameMode: "hns-primary" } : {}),
       }), "preparation_changed");
   }
+  if (mode === "first") {
+    // A claim or a reservation can precede the operation. Leave all such work alone.
+    insist(row.community_id === null && row.id === null && row.amount === null &&
+      (row.ceiling === null || row.reserved === "0"), "registration_work_unresolved");
+  }
   if (row.community_id !== null) {
     insist(prepared && row.community_id === plan.profile.communityId && row.installation_id === plan.profile.installationId &&
       row.allowance_id === null && row.redeemed_invite === null, "enrollment_changed");
@@ -99,7 +121,12 @@ export async function ledger(io: LedgerPorts, selected: Selected, diagnose = fal
   const common = { prepared, bound, previous: row.previous, competing: row.competing,
     holds: diagnose ? pendingHolds(row) : null, attempts: row.attempts ?? 0,
     covered: row.amount !== null || available >= bound };
-  if (row.id === null) return { ...common, state: prepared ? "prepared" : "unprepared", pending: null, original: null, receipt: null };
+  if (row.id === null) {
+    // Both IDs can be held before the Worker allocates a nonce, with or without a hold.
+    // Ordinary redemption may bind before arming and keeps its existing recovery path.
+    const state = primary && row.community_id !== null ? "claim-unresolved" : prepared ? "prepared" : "unprepared";
+    return { ...common, state, pending: null, original: null, receipt: null };
+  }
   insist(row.community_id !== null && row.kind === "registration" && row.id === `${id}:registration:${plan.profile.directory}` &&
     row.chain_id === plan.profile.chainId && row.sender === p.registrar && row.payload === payload &&
     row.request_hash === expected && row.amount === row.reservation && row.amount === String(bound), "registration_changed");
@@ -120,6 +147,7 @@ export async function ledger(io: LedgerPorts, selected: Selected, diagnose = fal
 
 export async function preflight(io: LedgerPorts, selected: Selected, current: Awaited<ReturnType<typeof ledger>>) {
   const { client, policy: p, now } = io, { plan } = selected;
+  insist(current.state !== "claim-unresolved", "registration_claim_unresolved");
   insist(current.competing === 0, "other_registration_pending");
   insist(current.covered && (!current.prepared || current.prepared.expiresAt > now()), "registration_budget_or_expiry");
   insist(["unprepared", "prepared", "planned"].includes(current.state), "observe_original_only");

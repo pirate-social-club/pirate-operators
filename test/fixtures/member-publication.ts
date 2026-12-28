@@ -1,6 +1,8 @@
 // Use the installed transport throughout. Only the application response and
 // the external name and storage services are simulated in this namespace.
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { rootCertificates } from "node:tls";
@@ -10,12 +12,15 @@ import { signRecord } from "../../deploy/linux/installed-records.ts";
 import type { PrimaryIdentity } from "../../deploy/linux/primary-admission.ts";
 import { openInstalledCommunityEnsMirror } from "../../deploy/linux/web2-ens-mirror.ts";
 import { hostEnsName, siteKeyLabel } from "../../deploy/linux/web2-host-ens-name.ts";
-import { prepareHostEns } from "../../deploy/linux/web2-host-ens-setup.ts";
+import { checkHostEnsInputs, prepareHostEns } from "../../deploy/linux/web2-host-ens-setup.ts";
+import type { Web2BootstrapRelease } from "../../deploy/linux/installed-release.ts";
+import { readUpgradeEnsPage, reviewEnsPageChange } from "../../deploy/linux/web2-upgrade-names.ts";
 import type { Web2RuntimeBindingPolicy } from "../../deploy/linux/web2-runtime-binding.ts";
 import { acquireWeb2ServiceControl } from "../../deploy/linux/web2-service-lease.ts";
 import type { ingressFixture } from "./linux-web2-installation.ts";
 import type { memberInstall } from "./member-install.ts";
-import { syntheticProvider } from "./web2-ens-provider.ts";
+import { ipns, syntheticProvider } from "./web2-ens-provider.ts";
+import { sourceHead } from "./web2-host-ens.ts";
 
 export async function checkPublication(f: Awaited<ReturnType<typeof ingressFixture>>,
   installer: Awaited<ReturnType<typeof memberInstall>>, binding: Web2RuntimeBindingPolicy,
@@ -121,6 +126,76 @@ export async function checkPublication(f: Awaited<ReturnType<typeof ingressFixtu
       assert.deepEqual(provider.writes, Array(2).fill("/ipfs/" + rootCid));
       results.push("renewed");
     } finally { await renewal.close(); }
+
+    // A valid listener on the same name and key would strand the signed
+    // phone ingress on restart. Neither the command nor a direct proposal
+    // may substitute it for the member page after a successful renewal.
+    assert.notEqual(sourceHead, receipt.sourceCommit);
+    const bootstrap = installer.at("listener-upgrade.json");
+    await writeFile(bootstrap, JSON.stringify({ root: selected.release, files: installer.files, sourceHead }), { mode: 0o600 });
+    const release: Web2BootstrapRelease = JSON.parse(await readFile(bootstrap, "utf8"));
+    await assert.rejects(checkHostEnsInputs({ ...selected, bootstrap }), /host_setup_ens_member_changed/);
+    const candidate = await prepareHostEns({ ...installer.request, bootstrap, installationId, communityId,
+      hostname: selected.hostname, ensName: selected.ensName, ensKey: { label: ensConfig.keyLabel, ipns } },
+      request => hostEnsName(request, async () => ({ kind: "ipns", ipns })));
+    assert.equal(candidate.state, "ready");
+    assert.equal(candidate.content, "ipns");
+    assert.notEqual(candidate.rootCid, rootCid);
+    const prior = { ...policy, generation: 2, target: { ...policy.target },
+      graph: { ...policy.graph, releaseRoot: selected.release } };
+    const file = candidate.admissionFile, sha256 = hash(await readFile(file));
+    const installed = { prior, trust, wizardDirectory: wizard, admissionFile };
+    const journal = join(wizard, "ens-mirror/web2-ens-mirror-original.json");
+    const saved = await readFile(journal);
+    const calls = [...provider.calls];
+    const { ipv4 } = ingress.tls.placement;
+    // Feed the installed facts reader two signed installations. The primary
+    // without ENS has neither a phone entrance nor a mirror binding.
+    for (const option of ["--update-ens-page", "--names"]) {
+      const adding = option === "--names";
+      const state = installer.at(adding ? "state/primary" : "state/member");
+      const current = join(state, "boot.json"), backend = join(state, "service-secrets/backend.json");
+      const runtimeProfileFile = join(state, "profile.json"), currentAdmissionFile = join(state, "admission.json");
+      const wizardDirectory = adding ? join(state, "wizard") : wizard;
+      const expiresAt = Date.now() + 86_400_000, root = join(state, "installed");
+      const write = (file: string, body: object) => writeFile(file, JSON.stringify(body), { mode: 0o600 });
+      await mkdir(join(state, "service-secrets"), { recursive: true, mode: 0o700 });
+      if (adding) await mkdir(wizardDirectory, { mode: 0o700 });
+      await write(current, { trust, release: sign({ root }), runtimeProfileFile });
+      await write(runtimeProfileFile, { frontPort: 4100, innerPort: 4101, wizardDirectory });
+      await write(currentAdmissionFile, sign({ expiresAt }));
+      const { phone, ...withoutPhone } = ingress;
+      assert(phone);
+      const { ensMirrorAdmissionSha256, ...base } = prior;
+      const bindingPolicy = sign({ ...base, currentAdmissionFile, expiresAt,
+        ingress: adding ? withoutPhone : ingress,
+        ...(!adding && { ensMirrorAdmissionSha256 }),
+        graph: { ...prior.graph, releaseRoot: root, readbackKeyFile: join(state, "sockets/readback"),
+          stateRoots: { database: join(state, "db") }, applicationBindings: adding ? [] : prior.graph.applicationBindings },
+        target: { stateRoot: state, resourceDirectory: join(state, "resources"), maintenanceDirectory: join(state, "maintenance"),
+          containers: [{ key: "app", name: "app", user: "1000:1000", argv: ["/bin/app"], network: "net", ports: [] }] },
+      });
+      await write(backend, { bindingPolicy, wizardDirectory, controlDirectory: join(state, "control"), dns: { serverIpv4: ipv4 },
+        ...(!adding && { ensMirrorAdmissionFile: admissionFile }) });
+      const bytes = await readFile(backend);
+      const site = { current, installationId, origin, release: selected.release, bindingDirectory: f.root,
+        handoff: true, plainPlan: "ordinary", ensName: selected.ensName };
+      const { stdout } = await promisify(execFile)("/usr/bin/python3", ["-I", "-B", "test/fixtures/ens-page-command.py",
+        process.execPath, JSON.stringify(site), option]);
+      assert.deepEqual(JSON.parse(stdout), { checked: option, names: {} });
+      assert.deepEqual(await readFile(backend), bytes);
+      assert.deepEqual(await readFile(journal), saved);
+    }
+    await assert.rejects(reviewEnsPageChange(installed, { action: "replace", file, sha256 }, release, communityId),
+      /web2_upgrade_ens_member_approval_required/);
+    const addition = { admission: { file, sha256 }, trust, installationId, canonicalOrigin: origin, communityId,
+      sourceHead, listed: [], ingress: { ...ingress, phone: undefined } };
+    await assert.rejects(readUpgradeEnsPage(addition), /web2_upgrade_ens_member_approval_required/);
+    assert.deepEqual(await readUpgradeEnsPage({ ...addition, ingress: { ...f.ingress, origin } }),
+      { ens: selected.ensName, mirrors: [candidate.rootCid] });
+    assert.deepEqual(await readFile(journal), saved);
+    assert.deepEqual(provider.calls, calls);
+    assert.deepEqual(provider.writes, Array(2).fill("/ipfs/" + rootCid));
   } finally { await control.closeControl(); }
   return results;
 }

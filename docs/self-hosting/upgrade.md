@@ -52,7 +52,9 @@ People who can write to the repository can edit or replace a release after it wa
 
 ## Add a name
 
-A site that runs can get a name only together with a new release. The command refuses the release that is already installed, so without a newer release there is no way to add one.
+If Handshake is the primary address, this upgrade cannot add ENS. Leave the Content record alone. The command stops before opening the form and clears any unfinished or saved ENS addition. Use the printed repeat command to continue with the existing addresses. An approval for the rejected addition is discarded. An unexpired approval for an unchanged ordinary upgrade still applies.
+
+On a site with a Web2 hostname, use the following command to add a name with a new release. The command refuses the release already installed.
 
 ```sh
 sudo community-upgrade COMMIT RELEASE_DIGEST --names
@@ -64,20 +66,22 @@ The command first opens a page for the names and prints `readThisFile`. That fil
 
 Closing the page in the browser ends nothing: the command still waits. Stop it with Ctrl-C and it ends with 3. A repeat opens the page again with a new link, with or without `--names`. To change the names before the upgrade begins, repeat with `--names`. To leave them out, press Change if the page shows saved names, clear every field, press Continue without names, and then Finish.
 
-A Handshake name needs [the low ports](../BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name). The command stops with `hns_unprivileged_ports_required` until they are open, and keeps the names. An ENS name is published after the upgrade, from Settings in the Wizard. Open it with [`sudo community-open`](../BARE-SERVER-GUIDE.md#open-the-setup-page-again). If the name already shows other IPNS content, clear its Content record in the ENS app first.
+A Handshake name needs [the low ports](../BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name). The command stops with `hns_unprivileged_ports_required` until they are open, and keeps the names. An ENS name is published after the upgrade, from Settings in the Wizard. Open it with [`sudo community-open`](../BARE-SERVER-GUIDE.md#open-the-setup-page-again). Choose a name with no existing content. Changing a Content record can cost a fee and disconnect an existing page.
 
 An upgrade cannot change or remove a name that the site has.
 
 ## Change the page at an installed ENS name
 
-An ordinary upgrade keeps renewing the published page. Older installed commands reject the page options with `usage`. Start with a plain check of the intended release. Use the same commit or folder, release digest and site for both commands.
+An ordinary upgrade keeps renewing the published page. Only a listener page can be replaced with this command. A new member page requires a new signed selection. If the command reports `web2_upgrade_ens_member_approval_required`, use the printed repeat command to keep the existing page. The refusal preserves an unexpired approval for an unchanged ordinary upgrade.
+
+Older installed commands reject the page options with `usage`. Start with a plain check of the intended release. Use the same commit or folder, release digest and site for both commands.
 
 ```sh
 sudo community-upgrade COMMIT RELEASE_DIGEST --check
 sudo community-upgrade COMMIT RELEASE_DIGEST --update-ens-page
 ```
 
-The check installs the release’s command and shows an ordinary plan. It stops before owner approval or a site switch. Do not complete an ordinary upgrade in between. That would use up this release. The second command discards the checked plan and asks for a fresh review of the page change.
+The check installs the release’s command and shows an ordinary plan. It stops before owner approval or a site switch. Do not complete an ordinary upgrade in between. That would use up this release. For an eligible listener page, the second command discards the checked plan and asks for a fresh review of the page change.
 
 Compare the ENS name, IPNS key, both roots and both admission digests on the owner approval page. Approval installs the choice. The published page keeps renewing until the owner chooses Publish update in Settings. Both roots stay listed. Keep both archives and the publication record.
 

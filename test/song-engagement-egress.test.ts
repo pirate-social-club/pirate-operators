@@ -54,8 +54,8 @@ async function fixture(t: TestContext, features: HostFacts["features"]) {
   return { compose, identities, services };
 }
 
-test("a fresh discussion request adds only the two Very origins and the public request", async t => {
-  const { compose, identities } = await fixture(t, []);
+test("discussion adds only the public request on return and the two Very origins on fresh setup", async t => {
+  const { compose, identities, services } = await fixture(t, []);
   const ordinary = await compose();
   const origins = ordinary.graph.allowedOrigins;
   assert.deepEqual(origins, baseOrigins);
@@ -76,9 +76,13 @@ test("a fresh discussion request adds only the two Very origins and the public r
   });
   assert.deepEqual(policy, { ...ordinary, graph: { ...ordinary.graph, allowedOrigins: [...origins, ...very],
     applicationBindings: [...ordinary.graph.applicationBindings, { name, text: rows[0]!.text }] } });
-  await assert.rejects(compose(request, true), /host_setup_song_engagement_invalid/);
+  // The returned policy carries the same request, with no transport, store authority or extra origins.
+  assert.deepEqual(await compose(request, true), { ...policy, graph: { ...policy.graph, allowedOrigins: origins } });
   for (const change of [{ requested: false }, { veryAppId: "" }, { enabled: true }, { fetcher: "service" }, { origin: very[0] }])
-    await assert.rejects(compose({ ...request, ...change }), /host_setup_song_engagement_invalid|invalid_fields/);
+    for (const returning of [undefined, true] as const)
+      await assert.rejects(compose({ ...request, ...change }, returning), /host_setup_song_engagement_invalid|invalid_fields/);
+  services.communityId = h("b");
+  await assert.rejects(compose(request, true), /host_setup_services_community_mismatch/);
 });
 
 test("one app for prizes and discussion keeps prize access unchanged and purposes separate", async t => {
@@ -101,6 +105,7 @@ test("one app for prizes and discussion keeps prize access unchanged and purpose
   assert.notEqual(profile.scope, profile.rewardsScope);
   assert.deepEqual(both, { ...prizes, graph: { ...prizes.graph,
     applicationBindings: [...prizes.graph.applicationBindings, { name, text: rows[0]!.text }] } });
-  await assert.rejects(compose(request, true), /host_setup_song_engagement_invalid/);
-  await assert.rejects(compose({ enabled: false, veryAppId }), /host_setup_song_engagement_invalid/);
+  assert.deepEqual(await compose(request, true), both);
+  for (const returning of [undefined, true] as const)
+    await assert.rejects(compose({ enabled: false, veryAppId }, returning), /host_setup_song_engagement_invalid/);
 });

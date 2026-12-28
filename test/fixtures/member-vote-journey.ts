@@ -9,11 +9,13 @@ import { signRecord } from "../../deploy/linux/installed-records.ts";
 import { requirePhoneKey } from "../../deploy/linux/phone-address.ts";
 import { publicIngressFrom } from "../../deploy/linux/public-ingress.ts";
 import { openProductionWeb2EnsMirror, readSignedWeb2EnsMirrorAdmission } from "../../deploy/linux/web2-ens-mirror.ts";
+import type { HostIdentities } from "../../deploy/linux/web2-host-keys.ts";
 import type { Web2HostProvisionConfig } from "../../deploy/linux/web2-host-provision.ts";
 import type { Web2CommunityConfig } from "../../packages/community/web2-config-manifest.ts";
 import { directoryInstanceId } from "../../packages/community/shared-identity.ts";
 import { decrypt, encrypt } from "../../packages/rewards/very-transport.ts";
-import { songEngagementScope } from "../../services/song-verification.ts";
+import { songEngagementVerifier, type SongServeAdmission } from "../../services/song-engagement-verifier.ts";
+import { membershipStore, songEngagementScope } from "../../services/song-verification.ts";
 import { proofFixture } from "../very-fixture.ts";
 import { ingressFixture } from "./linux-web2-installation.ts";
 import { mountMemberRequests } from "./member-path-application.ts";
@@ -26,8 +28,9 @@ type App = Awaited<ReturnType<typeof web2FirstSongFixture>>["application"];
 type Receipt = { requestId: string; targetId: string; authorId: string };
 
 async function register(t: TestContext, f: Awaited<ReturnType<typeof ingressFixture>>,
-  provision: string, issuer: string) {
-  const cfg: Web2HostProvisionConfig = JSON.parse(await readFile(provision, "utf8"));
+  provision: string, issuer: string, choicesPath: string, identitiesPath: string) {
+  const rawProvision = await readFile(provision);
+  const cfg: Web2HostProvisionConfig = JSON.parse(rawProvision.toString("utf8"));
   const { installationId, trust, ensMirrorAdmissionFile: admissionFile, bindingPolicyBody: body } = cfg;
   const { origin, ingress, preassignedCommunityKey, issuedAt, expiresAt } = body;
   assert(admissionFile && body.ensMirrorAdmissionSha256 && preassignedCommunityKey && issuedAt && expiresAt);
@@ -36,9 +39,88 @@ async function register(t: TestContext, f: Awaited<ReturnType<typeof ingressFixt
   assert.equal(ingress.origin, origin);
   assert(ingress.phone && ingress.tls.kind === "hns-primary");
   const communityId = directoryInstanceId(6343, preassignedCommunityKey);
+  // Supplied setup inputs: choices and its pinned services file.
+  const chosen = JSON.parse(await readFile(choicesPath, "utf8")) as {
+    schema: string; hostname: string; hostnameMode?: string; serverIpv4: string;
+    communityKey?: string; ensName?: string; features: string[];
+    services: { file: string; sha256: string };
+  };
+  const rawServices = await readFile(chosen.services.file);
+  assert.equal(hash(rawServices), chosen.services.sha256);
+  const selectedServices = JSON.parse(rawServices.toString("utf8")) as {
+    communityId: string; controller: string; songEngagement?: unknown;
+  };
+  assert.equal(chosen.schema, "pirate.web2-host-setup/1");
+  assert.equal(chosen.hostnameMode, "hns-primary");
+  assert.equal(chosen.ensName, "site.eth");
+  assert.deepEqual(chosen.features, ["live"]);
+  assert.equal("https://" + chosen.hostname, origin);
+  assert.equal(chosen.serverIpv4, ingress.phone.ipv4);
+  assert.equal(selectedServices.communityId, communityId);
+  assert.equal(selectedServices.controller, cfg.wizard.controller);
+  assert.deepEqual(selectedServices.songEngagement, { requested: true, veryAppId: "offline-song" });
+  // Preseeded host identity boundary: public/identities.json is written by the fixture
+  // (bypassing Setup.identities()), then read and checked by composeHost into provision.json
+  // and the paired private Live artifacts. Comparing chosen.communityKey confirms fixture
+  // alignment across supplied choices and preseeded identities rather than propagation from choices.
+  const preseededIdentities: HostIdentities = JSON.parse(await readFile(identitiesPath, "utf8"));
+  assert.equal(preseededIdentities.hostname, chosen.hostname);
+  assert.equal(preseededIdentities.communityKey, preassignedCommunityKey);
+  assert.equal(preseededIdentities.communityId, communityId);
+  assert.equal(preseededIdentities.addresses.publisher, body.publisherCustody?.publisher);
+  assert.equal(chosen.communityKey, preseededIdentities.communityKey);
+  const hostDir = dirname(provision);
+  const composeReceipt = JSON.parse(await readFile(join(hostDir, "receipt.json"), "utf8")) as {
+    files: Record<string, string>;
+    review: {
+      installationId: string; origin: string; serverIpv4: string; features: string[];
+      communityId: string; addresses: Record<string, string>; servicesSha256: string;
+      provisionSha256: string; playbackSha256?: string; playbackUnitsSha256?: string;
+      authorSha256?: string; authorUnitsSha256?: string;
+    };
+  };
+  assert.equal(hash(rawProvision), composeReceipt.files["provision.json"]);
+  assert.equal(composeReceipt.review.provisionSha256, composeReceipt.files["provision.json"]);
+  assert.equal(composeReceipt.review.servicesSha256, chosen.services.sha256);
+  assert.equal(composeReceipt.review.installationId, installationId);
+  assert.equal(composeReceipt.review.origin, origin);
+  assert.equal(composeReceipt.review.serverIpv4, chosen.serverIpv4);
+  assert.deepEqual(composeReceipt.review.features, chosen.features);
+  assert.equal(composeReceipt.review.communityId, communityId);
+  assert.deepEqual(composeReceipt.review.addresses, preseededIdentities.addresses);
+  const rawAppProfile = await readFile(join(hostDir, "application-profile.json"));
+  assert.equal(hash(rawAppProfile), composeReceipt.files["application-profile.json"]);
+  const appProfile = JSON.parse(rawAppProfile.toString("utf8")) as {
+    installationId: string; origin: string; chainId: number; communityKey: string;
+    communityId: string; controller: string; publisher: string;
+  };
+  assert.equal(appProfile.installationId, installationId);
+  assert.equal(appProfile.origin, origin);
+  assert.equal(appProfile.chainId, 6343);
+  assert.equal(appProfile.communityKey, preassignedCommunityKey);
+  assert.equal(appProfile.communityId, communityId);
+  assert.equal(appProfile.controller, selectedServices.controller);
+  assert.equal(appProfile.publisher, preseededIdentities.addresses.publisher);
+  for (const [name, field] of [
+    ["private-live.json", "playbackSha256"],
+    ["private-live-units.json", "playbackUnitsSha256"],
+    ["private-author.json", "authorSha256"],
+    ["private-author-units.json", "authorUnitsSha256"],
+  ] as const) {
+    const raw = await readFile(join(hostDir, name));
+    assert(composeReceipt.files[name] && hash(raw) === composeReceipt.files[name]);
+    assert.equal(composeReceipt.review[field], composeReceipt.files[name]);
+  }
+  const privateAuthor = JSON.parse(await readFile(join(hostDir, "private-author.json"), "utf8")) as {
+    installationId: string; identities: HostIdentities; policy: { preassignedCommunityKey?: string };
+  };
+  assert.equal(privateAuthor.installationId, installationId);
+  assert.deepEqual(privateAuthor.identities, preseededIdentities);
+  assert.equal(privateAuthor.policy.preassignedCommunityKey, preassignedCommunityKey);
   const admission = await readSignedWeb2EnsMirrorAdmission({ admissionFile, optional: false, installationId,
     trust, canonicalOrigin: origin, expectedSha256: body.ensMirrorAdmissionSha256 });
   assert(admission && admission.receipt.schema === "pirate.member-offline-check/1");
+  assert.equal(admission.ensConfig.ens, chosen.ensName);
   const { receipt } = admission;
   assert.equal(receipt.expectedCommunityId, communityId);
   assert.equal(receipt.sourceCommit, cfg.bootstrapBody.sourceHead);
@@ -82,8 +164,22 @@ async function register(t: TestContext, f: Awaited<ReturnType<typeof ingressFixt
   assert.equal(config.communityId, communityId);
   assert.deepEqual(config.app, { label: "Studio", origin, memberOrigins: ingress.phone.origins });
 
-  const profile = body.graph.applicationBindings.find(row => row.name === "SONG_ENGAGEMENT_PROFILE_JSON")?.text;
+  const profileRows = body.graph.applicationBindings.filter(row => row.name === "SONG_ENGAGEMENT_PROFILE_JSON");
+  assert.equal(profileRows.length, 1);
+  const profile = profileRows[0]!.text;
   assert(profile);
+  assert.equal(body.privatePracticeTemplate, undefined);
+  assert(body.live?.enabled === true && body.live.nodeAuthTokenFile === undefined &&
+    "privateWriter" in body.live && body.live.privateWriter);
+  assert.deepEqual(body.graph.secretBindings.map(row => row.name), ["COMMUNITY_PUBLISHER_PRIVATE_KEY"]);
+  for (const allowed of ["https://bridge.very.org", "https://verify.very.org"])
+    assert(body.graph.allowedOrigins.includes(allowed));
+  for (const prizeOnly of ["https://api.drand.sh", "https://api2.drand.sh", "https://api3.drand.sh"])
+    assert(!body.graph.allowedOrigins.includes(prizeOnly));
+  const migrationSha256 = cfg.bootstrapBody.files["sql/0033_song_engagement.sql"];
+  assert(migrationSha256);
+  for (const pin of ["toolchain/node", "source/deploy/bee-writer/private-live-author.ts"])
+    assert(/^[0-9a-f]{64}$/.test(cfg.bootstrapBody.files[pin] ?? ""));
   const site = join(dirname(admissionFile), "page/site");
   const release = await readFile(join(site, "app/release.json"));
   assert.equal(hash(release), receipt.releaseManifestSha256);
@@ -94,36 +190,56 @@ async function register(t: TestContext, f: Awaited<ReturnType<typeof ingressFixt
   assert.equal(manifest.service, service);
   for (const asset of manifest.assets)
     assert.equal(hash(await readFile(join(site, asset.path))), asset.sha256);
-  return { config, installationId, profile, site, ingress, rootCid: receipt.rootCid, ensMirror, roots: body.graph.stateRoots };
+  return { config, installationId, generation: body.generation, profile, allowedOrigins: body.graph.allowedOrigins,
+    migrationSha256, site, ingress, rootCid: receipt.rootCid, ensMirror, roots: body.graph.stateRoots };
 }
 
 // Only the remote session and verdict are inert. The provider adapter
 // must decrypt the response and check this operation's actual challenge.
-function bridge(app: App, communityId: string, profile: string) {
+function bridge(app: App, communityId: string, profile: string, allowedOrigins: readonly string[]) {
   const scope = songEngagementScope(communityId), appId = "offline-song";
   assert.deepEqual(JSON.parse(profile), { schema: "pirate.song-engagement/1", purpose: "song-engagement",
     requested: true, communityId, appId, scope, rewardsAppId: null, rewardsScope: null });
   Object.assign(app.env, { SONG_ENGAGEMENT_PROFILE_JSON: profile });
   let envelope: unknown, response: unknown, opens = 0, verifies = 0;
+  let state = { current: true, revocations: true, restore: true };
+  let previous: App["env"]["SONG_ENGAGEMENT_VERY"];
   const fetcher: typeof fetch = async (url, init) => {
-    const path = new URL(String(url)).pathname;
-    if (path.endsWith("/sessions")) {
+    const target = new URL(String(url));
+    assert(allowedOrigins.includes(target.origin), "unexpected egress origin: " + target.origin);
+    assert.equal(init?.redirect, "manual");
+    if (init?.method === "POST" && target.href === "https://bridge.very.org/api/v1/sessions") {
       opens++;
-      envelope = JSON.parse(String(init?.body));
+      envelope = JSON.parse(String(init.body));
       return Response.json({ sessionId: "offline-song" });
     }
-    if (path.endsWith("/session/offline-song"))
+    if (init?.method === "GET" && target.href === "https://bridge.very.org/api/v1/session/offline-song")
       return Response.json(response ? { status: "completed", response } : { status: "pending" });
-    assert(path.endsWith("/verify"));
+    assert.equal(init?.method, "POST");
+    assert.equal(target.href, "https://verify.very.org/api/v1/verify");
     verifies++;
     return Response.json({ status: "valid" });
   };
   return {
+    scope,
+    appId,
+    fetcher,
     admit() {
       const database = app.db;
-      app.env.SONG_ENGAGEMENT_VERY = { communityId, scope, appId, purpose: "song-engagement", fetcher,
-        enabled: () => true, membership: { database, current: () => app.db === database },
-        registration: { revocationsCurrent: () => true, restoreClear: () => true } };
+      const flags = { current: true, revocations: true, restore: true };
+      state = flags;
+      const binding = { communityId, scope, appId, purpose: "song-engagement" as const, fetcher,
+        enabled: () => true, membership: { database, current: () => app.db === database && flags.current },
+        registration: { revocationsCurrent: () => flags.revocations, restoreClear: () => flags.restore } };
+      previous = binding;
+      app.env.SONG_ENGAGEMENT_VERY = binding;
+    },
+    reusePrevious() {
+      assert(previous);
+      app.env.SONG_ENGAGEMENT_VERY = previous;
+    },
+    setGuard(guard: "current" | "revocations" | "restore", value: boolean) {
+      state[guard] = value;
     },
     answer(launch: string) {
       assert.equal(opens, 1);
@@ -161,11 +277,13 @@ async function stored(app: App, receipt: Receipt) {
   return row;
 }
 
-export async function installedVote(t: TestContext, provision: string, issuer: string) {
+export async function installedVote(t: TestContext, provision: string, issuer: string,
+  choices: string, identities: string) {
   const f = await ingressFixture();
   let runtime: Miniflare | undefined;
   try {
-    const { config, installationId, profile, site, ingress, rootCid, ensMirror, roots } = await register(t, f, provision, issuer);
+    const { config, installationId, generation, profile, allowedOrigins, migrationSha256, site, ingress, rootCid,
+      ensMirror, roots } = await register(t, f, provision, issuer, choices, identities);
     assert(roots.database && roots.objects);
     const open = () => new Miniflare({
       modules: true, script: "export default {fetch(){throw Error('unused')}}", compatibilityDate: "2026-08-06",
@@ -195,18 +313,25 @@ export async function installedVote(t: TestContext, provision: string, issuer: s
       const { post } = await song.assertPublicSong(first);
       const postId = post.manifest.postId;
       const sql = await readFile("apps/community-wizard/infra/migrations/0033_song_engagement.sql", "utf8");
+      assert.equal(hash(sql), migrationSha256);
       await app.db.batch(sql.split(";").map(s => s.trim()).filter(Boolean).map(s => app.db.prepare(s)));
       await app.db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,'1')")
         .bind("communityReturn:songComments:" + communityId + ":" + postId).run();
-      const verifier = bridge(app, communityId, profile);
+      const verifier = bridge(app, communityId, profile, allowedOrigins);
       const anonymous = () => app.fetch("/api/public/posts/" + postId + "/engagement?view=vote");
       const unavailable = async () => {
         const result = await anonymous();
         assert.equal(result.status, 200);
         assert(!("participation" in (await result.json() as object)));
       };
+      const ready = async () => {
+        const result = await anonymous();
+        assert.equal(result.status, 200);
+        assert.equal((await result.json() as { participation?: boolean }).participation, true);
+      };
       await unavailable();
       verifier.admit();
+      await ready();
       mountMemberRequests(f, song);
       // Preserve the composed primary, both origins and the original phone
       // directory. Only the loopback upstream and Caddy use the test layout.
@@ -231,6 +356,7 @@ export async function installedVote(t: TestContext, provision: string, issuer: s
           },
         };
         let original: Awaited<ReturnType<typeof stored>> | undefined;
+        let oldDb: D1Database | undefined;
         const receipt: Receipt = await visitVote(phone, {
           async confirm(launch: string) {
             await counts(app.db, 0);
@@ -241,6 +367,7 @@ export async function installedVote(t: TestContext, provision: string, issuer: s
             assert(original);
             assert.deepEqual(await stored(app, command), original);
             const old = app.db;
+            oldDb = old;
             await runtime!.dispose();
             await assert.rejects(async () => old.prepare("SELECT 1").first());
             runtime = open();
@@ -250,9 +377,22 @@ export async function installedVote(t: TestContext, provision: string, issuer: s
             assert.deepEqual(await stored(app, command), original);
           },
         });
-        assert(original);
+        assert(original && oldDb);
         await counts(app.db, 1);
+        // Re-presenting the retired pre-restart registration on the reopened store stays closed.
+        verifier.reusePrevious();
+        await unavailable();
+        for (const guard of ["current", "revocations", "restore"] as const) {
+          verifier.admit();
+          await ready();
+          verifier.setGuard(guard, false);
+          await unavailable();
+          // Restoring the flag must not revive a retired registration without fresh admission.
+          verifier.setGuard(guard, true);
+          await unavailable();
+        }
         verifier.admit();
+        await ready();
         identity(await app.liveConfiguration(), 2);
         const restored = (await song.assertPublicSong(first)).post;
         assert.equal(restored.manifest.postId, postId);
@@ -263,6 +403,25 @@ export async function installedVote(t: TestContext, provision: string, issuer: s
         assert.equal(challenges.size, 2);
         assert.deepEqual(await stored(app, receipt), original);
         verifier.checked();
+        // Exercise the serve-admission factory directly against the composed identity and reopened store,
+        // and confirm the live application route stays inert without the fixture binding.
+        const makeServe = (bootId: string, database: D1Database): SongServeAdmission => Object.freeze({
+          mode: "serve", installationId, generation, bootId, database, communityId,
+          purpose: "song-engagement", appId: verifier.appId, scope: verifier.scope,
+          fetcher: verifier.fetcher,
+          current: () => true, enabled: () => true, revocationsCurrent: () => true, restoreClear: () => true,
+        });
+        assert.equal(songEngagementVerifier({ ...app.env, SONG_ENGAGEMENT_PROFILE_JSON: profile },
+          makeServe("1".repeat(64), app.db)), undefined);
+        delete app.env.SONG_ENGAGEMENT_VERY;
+        await unavailable();
+        const clean = { DB: app.db, SONG_ENGAGEMENT_PROFILE_JSON: profile };
+        const serve = makeServe("2".repeat(64), app.db);
+        const admitted = songEngagementVerifier(clean, serve);
+        assert(admitted && admitted.available?.(communityId) === true);
+        assert.equal(membershipStore(admitted)?.database, app.db);
+        assert.equal(songEngagementVerifier({ DB: oldDb, SONG_ENGAGEMENT_PROFILE_JSON: profile }, serve), undefined);
+        assert.equal(songEngagementVerifier(clean, serve), undefined);
         return { communityId, installationId: config.installationId, rootCid, postId, ...receipt,
           logins: challenges.size, receipts: 1, votes: 1, score: 1, voteVersion: 1 };
       } finally { await gateway.close(); }

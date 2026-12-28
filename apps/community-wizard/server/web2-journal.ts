@@ -18,6 +18,7 @@ import {
 } from "./web2-hosted-origin.ts";
 import type { Hex } from "viem";
 import {
+  bytes32,
   canonical,
   CommunityError,
   exact,
@@ -69,6 +70,23 @@ type SavedRequest = SelectionInput & (
   | { originOperationId?: Hex; hostnameMode?: never; hostname?: never }
   | (PrimaryChoice & { hostInstallationId: string; originOperationId?: never })
 );
+/** The local choice is never a request. Clearing it retains the directory ID. */
+export interface PrimaryDraft extends PrimaryChoice {
+  hostInstallationId: string;
+  installationId: Hex;
+  revision: number;
+  choice: null | {
+    policyHash: Hex;
+    identityHash: Hex;
+    custodyBindingDigest: Hex;
+    memberPageHash: Hex | null;
+    placementHash: Hex;
+    request: SelectionInput & PrimaryChoice & { hostInstallationId: string };
+    plan: ReturnType<typeof planDocument>;
+    deployment: Web2CommunityDeploymentProfile;
+    enrollmentId: Hex;
+  };
+}
 export type Phase =
   | "empty"
   | "prepared"
@@ -88,6 +106,8 @@ export interface Journal {
     recipients: Array<{ recipient: Hex; signature: Hex }> | null;
   }>;
   identity?: CommunityIdentity;
+  /** Null after successful preparation so Clear still knows to require fresh review. */
+  primaryDraft?: PrimaryDraft | null;
   hostedOrigin?: HostedOriginOriginal;
   request: SavedRequest | null;
   plan: ReturnType<typeof planDocument> | null;
@@ -139,6 +159,9 @@ export function requireSavedWeb2Selection(journal: Journal, primaryChoice: Prima
   // never acquires a primary mode, even at the same URL.
   if (primaryChoice)
     insist(!journal.hostedOrigin, "web2_original_selection_changed", 409);
+  if (journal.primaryDraft !== undefined)
+    insist(primaryChoice && (!journal.primaryDraft || journal.primaryDraft.hostname === primaryChoice.hostname),
+      "web2_original_selection_changed", 409);
   if (journal.request)
     insist(
       journal.request.hostnameMode === primaryChoice?.hostnameMode &&
@@ -146,6 +169,13 @@ export function requireSavedWeb2Selection(journal: Journal, primaryChoice: Prima
       "web2_original_selection_changed",
       409,
     );
+}
+
+export function noPrimaryEffects(journal: Journal) {
+  return journal.prepared === null && !journal.hostedOrigin && journal.rejectedAuthorizations.length === 0 &&
+    journal.controllerSignature === null && journal.recipientProofs === null && journal.enrollment === null &&
+    journal.installDraft === null && journal.installPlan === null && journal.installationCommitment === null &&
+    journal.observation === null && journal.installationReselection === null;
 }
 
 async function readOriginal(path: string): Promise<Journal> {
@@ -175,6 +205,32 @@ async function readOriginal(path: string): Promise<Journal> {
       ...(primary ? ["hostnameMode", "hostname", "hostInstallationId"] : []),
     ]);
   } else insist(journal.request === null, "web2_original_changed");
+  if (journal.primaryDraft === null) {
+    insist(journal.prepared && journal.request?.hostnameMode === "hns-primary", "web2_original_changed");
+  } else if (journal.primaryDraft !== undefined) {
+    const draft = journal.primaryDraft;
+    exact(object(draft), ["hostnameMode", "hostname", "hostInstallationId", "installationId", "revision", "choice"]);
+    integer(draft.revision, 1, journal.revision);
+    insist(draft.hostnameMode === "hns-primary" && requireRedirectName(draft.hostname) === draft.hostname &&
+      bytes32(draft.installationId) !== draft.hostInstallationId && journal.identity &&
+      noPrimaryEffects(journal), "web2_original_changed");
+    // Only a real prepare can move this choice into normal pending recovery.
+    if (journal.request) {
+      insist(journal.pending === "prepare" && ["pending", "unknown"].includes(journal.phase) &&
+        draft.choice && canonical(journal.request) === canonical(draft.choice.request) &&
+        canonical(journal.plan) === canonical(draft.choice.plan) &&
+        canonical(journal.deployment) === canonical(draft.choice.deployment), "web2_original_changed");
+    } else insist(journal.phase === "empty" && journal.pending === null &&
+      journal.plan === null && journal.deployment === null, "web2_original_changed");
+    if (draft.choice !== null) {
+      const choice = draft.choice;
+      const plan = parsePlan(choice.plan);
+      insist(choice.policyHash === journal.policyHash && plan.config.installationId === draft.installationId &&
+        choice.request.hostnameMode === draft.hostnameMode && choice.request.hostname === draft.hostname &&
+        choice.request.hostInstallationId === draft.hostInstallationId && choice.request.name === journal.identity.name,
+        "web2_original_changed");
+    }
+  }
   return journal;
 }
 
@@ -189,10 +245,17 @@ export async function checkSavedWeb2Selection(directory: string, primaryChoice: 
     throw new CommunityError("web2_original_unreadable", 503);
   }
   requireSavedWeb2Selection(journal, primaryChoice);
+  if (journal.primaryDraft)
+    insist(hostInstallationId && journal.primaryDraft.hostInstallationId === hostInstallationId,
+      "web2_original_selection_changed", 409);
   if (hostInstallationId !== undefined && primaryChoice && journal.request)
     insist(journal.request.hostnameMode === "hns-primary" && journal.request.hostInstallationId === hostInstallationId &&
       journal.request.origin === "https://" + primaryChoice.hostname, "web2_original_selection_changed", 409);
 }
+
+// One action at a time across independent Wizard opens in this process.
+// The service lease still owns exclusion between installed processes.
+const activeDraftDirectories = new Set<string>();
 
 export async function createWeb2Journal(
   directoryInput: string,
@@ -260,10 +323,17 @@ export async function createWeb2Journal(
       await parent.close();
     }
   }
-  await markerExists();
+  const initialized = await markerExists();
+  // Keep the last durable value separate from the working journal. Opening
+  // pending work changes its in-memory phase, even before the first write.
+  let draftOriginal: string | undefined;
   let journal: Journal;
   try {
     journal = await readOriginal(path);
+    if (journal.primaryDraft !== undefined) {
+      insist(initialized, "web2_original_unreadable", 503);
+      draftOriginal = canonical(journal);
+    }
     const legacy = journal as unknown as Record<string, unknown>;
     if (Object.hasOwn(legacy, "inviteToken")) {
       insist(
@@ -289,6 +359,7 @@ export async function createWeb2Journal(
       "pending",
       "rejectedAuthorizations",
       ...(Object.hasOwn(journal, "identity") ? ["identity"] : []),
+      ...(Object.hasOwn(journal, "primaryDraft") ? ["primaryDraft"] : []),
       "request",
       ...(journal.hostedOrigin ? ["hostedOrigin"] : []),
       "plan",
@@ -485,7 +556,7 @@ export async function createWeb2Journal(
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT")
       throw new CommunityError("web2_original_unreadable", 503);
-    if (await markerExists())
+    if (initialized || await markerExists())
       throw new CommunityError("web2_original_missing", 503);
     journal = {
       schema: "pirate.web2-wizard-original/1",
@@ -655,7 +726,35 @@ export async function createWeb2Journal(
       503,
     );
   }
-  async function save(next: Journal = journal) {
+  // The directory was resolved and checked against realpath above. Refuse
+  // overlap immediately, just as for two callers of the same setup.
+  async function exclusive<T>(work: () => Promise<T>): Promise<T> {
+    insist(!activeDraftDirectories.has(directory), "web2_revision_changed", 409);
+    activeDraftDirectories.add(directory);
+    try { return await work(); }
+    finally { activeDraftDirectories.delete(directory); }
+  }
+
+  // Setup's busy guard excludes other writers on this instance. A startup
+  // migration or background settlement can also save outside an action.
+  let inAction = false;
+  function withDraftAccess<T>(work: () => Promise<T>) {
+    return exclusive(async () => {
+      inAction = true;
+      try { return await work(); }
+      finally { inAction = false; }
+    });
+  }
+
+  // Null retires independent review. Keep the durable comparison. Only the
+  // first local save has no preceding original or initialization marker.
+  const savingDraft = (next: Journal) => next.primaryDraft !== undefined || draftOriginal !== undefined;
+  function save(next: Journal = journal) {
+    return savingDraft(next) && !inAction ? exclusive(() => replace(next)) : replace(next);
+  }
+  async function replace(next: Journal) {
+    const drafting = savingDraft(next);
+    if (drafting) insist(next.primaryDraft !== undefined, "web2_primary_draft_changed", 409);
     const bytes = JSON.stringify(web2Wire(next)) + "\n";
     insist(Buffer.byteLength(bytes) <= MAX, "web2_original_full", 409);
     const temporary = join(directory, `.web2-${randomUUID()}.tmp`),
@@ -667,6 +766,7 @@ export async function createWeb2Journal(
       await handle.close();
     }
     try {
+      if (drafting) await requireCurrentDraft();
       await rename(temporary, path);
       const parent = await open(directory, "r");
       try {
@@ -676,7 +776,11 @@ export async function createWeb2Journal(
       }
       // Both files are durable before effects; a missing original on the next
       // construction cannot be silently treated as first use.
-      await ensureMarker();
+      if (!drafting || draftOriginal === undefined) await ensureMarker();
+      if (drafting) {
+        insist(await markerExists(), "web2_primary_draft_changed", 409);
+        draftOriginal = canonical(JSON.parse(bytes));
+      }
     } finally {
       await unlink(temporary).catch((e: NodeJS.ErrnoException) => {
         if (e.code !== "ENOENT") throw e;
@@ -684,5 +788,23 @@ export async function createWeb2Journal(
     }
   }
 
-  return { journal, save, checkInstallationPlan, checkObservation, checkReselection, enrollmentDraft };
+  async function requireCurrentDraft() {
+    // Two fresh sessions can both have revision zero. Neither may replace
+    // the other's first save, even if its marker is still being written.
+    if (draftOriginal === undefined) {
+      insist(!await markerExists(), "web2_primary_draft_changed", 409);
+      try { await lstat(path); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+        throw new CommunityError("web2_original_unreadable", 503);
+      }
+      throw new CommunityError("web2_primary_draft_changed", 409);
+    }
+    const disk = await readOriginal(path).catch(() => {
+      throw new CommunityError("web2_original_unreadable", 503);
+    });
+    insist(await markerExists() && canonical(disk) === draftOriginal, "web2_primary_draft_changed", 409);
+  }
+  return { journal, save, checkInstallationPlan, checkObservation, checkReselection, enrollmentDraft,
+    requireCurrentDraft, savingDraft, withDraftAccess };
 }

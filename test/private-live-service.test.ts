@@ -269,7 +269,9 @@ test("the program binds one fresh reader to the local writer and frees all stall
     const map = process.geteuid!() === 0 ? [] : ["--user", "--map-current-user", "--keep-caps"];
     const child = isolate
       ? spawn("unshare", [...map, "--mount", ...(privatePids ? ["--pid", "--fork", "--kill-child", "--mount-proc"] : []), "sh", "-ec",
-        'mount -t tmpfs -o mode=000 none "$1"; mount --bind "$PWD" "$2"; mount -o remount,bind,ro "$2"; ' +
+        'mount -t tmpfs -o mode=000 none "$1" || { rc=$?; echo live-input-mask >&2 || :; exit "$rc"; }; ' +
+        'mount --bind "$PWD" "$2" || { rc=$?; echo live-checkout-bind >&2 || :; exit "$rc"; }; ' +
+        'mount -o remount,bind,ro "$2" || { rc=$?; echo live-read-only-remount >&2 || :; exit "$rc"; }; ' +
         'cd "$2"; shift 2; exec setpriv --no-new-privs --bounding-set=-all "$@"',
         "sh", inputs, source, process.execPath, ...args], { env, stdio })
       : spawn(process.execPath, args, { env });
@@ -286,7 +288,23 @@ test("the program binds one fresh reader to the local writer and frees all stall
       assert(pid > 1);
       return process.kill(pid, name);
     }
-    const failure = () => log.match(/private_live_service_failed [a-z]+|EACCES|EPERM|ERR_MODULE_NOT_FOUND|mount:|setpriv:|unshare:/)?.[0];
+    function failure() {
+      const reason = /permission denied|\bEACCES\b/i.test(log) ? " (permission denied)" :
+        /operation not permitted|\bEPERM\b/i.test(log) ? " (operation not permitted)" : "";
+      // The mount utility can write its own diagnostic before the shell marks the failed step.
+      for (const tag of ["live-input-mask", "live-checkout-bind", "live-read-only-remount"])
+        if (log.includes(tag + "\n")) return tag + reason;
+      const first = log.match(/private_live_service_failed [a-z]+|EACCES|EPERM|ERR_MODULE_NOT_FOUND|mount:|setpriv:|unshare:/)?.[0];
+      for (const stage of ["configuration", "mount", "pid", "mountinfo", "privileges", "access", "credential", "listen"]) {
+        const category = "private_live_service_failed " + stage;
+        if (first === category) return category;
+      }
+      for (const command of ["mount", "setpriv", "unshare"])
+        if (first === command + ":") return command + reason;
+      for (const code of ["EACCES", "EPERM", "ERR_MODULE_NOT_FOUND"])
+        if (first === code) return code;
+      return "unknown";
+    }
     return { child, done, signal, failure };
   }
   // Refuse a missing isolation boundary even with the correct playback credential.
@@ -305,7 +323,9 @@ test("the program binds one fresh reader to the local writer and frees all stall
     assert.equal(bare.failure(), "private_live_service_failed pid");
   }
   writeFileSync(config, plan.config.replace(owner, "e".repeat(40)));
-  assert.equal(await start().done, 1);
+  const changedConfig = start();
+  const changedExit = await changedConfig.done;
+  assert.equal(changedExit, 1, changedExit === 1 ? undefined : changedConfig.failure());
   writeFileSync(config, plan.config);
   writeFileSync(auth, "e".repeat(64));
   const denied = start();

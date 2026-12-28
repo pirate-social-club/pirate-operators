@@ -66,7 +66,7 @@ async function disconnectBot(state: string, now: number) {
     state: string;
     generation: number;
     lastAllocatedGeneration?: number;
-    botId?: string;
+    lastActive?: { generation: number; botId: string };
     pendingCandidate?: { generation?: number };
     sameBotBackupGenerations?: number[];
     pendingCleanup?: { generation?: number };
@@ -84,8 +84,11 @@ async function disconnectBot(state: string, now: number) {
     bot.pendingCleanup?.generation ?? 0,
     ...(bot.pendingCleanups?.map((entry) => entry.generation ?? 0) ?? []),
   );
+  // A declined rotation can leave the journal on an earlier generation.
+  const lastActive = bot.state === "disconnected" ? bot.lastActive : undefined;
   const at = Math.floor(now / 1000);
   await replacePrivate(file, { schema: bot.schema, state: "disconnected", generation: bot.generation,
+    lastActive: lastActive && { generation: lastActive.generation, botId: lastActive.botId },
     lastAllocatedGeneration: highest, disconnectedAt: at, updatedAt: at });
   return true;
 }

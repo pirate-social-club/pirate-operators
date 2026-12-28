@@ -28,11 +28,55 @@ class Names:
         """None in the record means that the owner was asked and has not finished.
         So a repeat opens the page again, with or without --names."""
         h = self.h
+        pending = h.done.get("names", {})
+        primary = "hostnameMode" in h.facts
+        candidate = h.done.get("candidate", {})
+        chosen, value = candidate.get("names", {}), candidate.get("value", {})
+        adding = bool(chosen.get("ens")) or "ensMirrorAdmission" in value
+        replacing = chosen.get("page") == "replace" or (value.get("ensPageChange") or {}).get("action") == "replace"
+
+        def refuse(dependent, message):
+            # A rejected edit may sit beside an already approved ordinary plan.
+            # Only the attempt that actually uses this selection must go.
+            if dependent:
+                h.drop("candidate")
+            if dependent or pending is None or pending:
+                h.save("names", {})
+            raise Stop("web2_upgrade_ens_member_approval_required", next=message)
+
+        if primary and (pending is None or pending.get("ens") or adding
+                        or (ask in (True, "--names") and not h.facts["names"]["ens"])):
+            refuse(adding, "This upgrade cannot add ENS to a Handshake primary. Use the repeat command to keep the current addresses.")
+
+        if primary and ask in (True, "--names"):
+            raise Stop("names_already_installed", next="The site has both names. Repeat without --names.")
+
+        # Check before changing the selection, including on a cache hit where
+        # step("candidate") would skip named() altogether.
         if ask in ("--update-ens-page", "--previous-ens-page"):
             require(h.facts["names"]["ens"], "ens_name_missing")
-            h.save("names", {"page": "replace" if ask == "--update-ens-page" else "previous"})
-        elif not ask and (h.done.get("names") or {}).get("page"):
+            page = "replace" if ask == "--update-ens-page" else "previous"
+            self.ens_choice = choice = h.helper("ens-page", current=h.facts["service"])
+            if page == "previous":
+                require(choice.get("previous"), "ens_previous_page_missing")
+            else:
+                if choice.get("listener") is not True:
+                    refuse(replacing, "Repeat without --update-ens-page to keep the member page. A new page needs a new signed selection.")
+                require(not choice.get("waiting"), "web2_upgrade_ens_page_changed",
+                        next="Publish the waiting page or use --previous-ens-page to review keeping the published page.")
+                require(not choice["full"], "web2_upgrade_ens_mirrors_full",
+                        next="All 16 mirror slots are in use. Repeat without --update-ens-page to keep renewing the current page, "
+                             "or use --previous-ens-page to review a listed previous page if available.")
+            h.save("names", {"page": page})
+        elif not ask and ((pending or {}).get("page") or (primary and replacing)):
+            # Omitting a page flag cancels it. Clear the saved proposal even
+            # if a later read of the publication journal fails.
+            if primary and replacing:
+                h.drop("candidate")
             h.save("names", {})
+            if primary and h.facts["names"]["ens"] and (replacing or pending.get("page") == "replace"):
+                if h.helper("ens-page", current=h.facts["service"]).get("listener") is not True:
+                    raise Stop("web2_upgrade_ens_member_approval_required", next="Repeat to keep the current member page.")
         elif ask:
             h.save("names", None)
         if "names" in h.done and h.done["names"] is None:
@@ -107,15 +151,12 @@ class Names:
                                                 serverIpv4=h.facts["serverIpv4"])["tls"]
         page = names.get("page")
         if page:
-            choice = h.helper("ens-page", current=h.facts["service"])
+            choice = self.ens_choice
             if page == "previous":
-                require(choice.get("previous"), "ens_previous_page_missing")
                 return {"ensPageChange": {"action": page, "file": choice["previous"]["file"], "sha256": choice["previous"]["sha256"]}}
-            require(not choice.get("waiting"), "web2_upgrade_ens_page_changed",
-                    next="Publish the waiting page or use --previous-ens-page to review keeping the published page.")
-            require(not choice["full"], "web2_upgrade_ens_mirrors_full",
-                    next="All 16 mirror slots are in use. Repeat without --update-ens-page to keep renewing the current page, "
-                         "or use --previous-ens-page to review a listed previous page if available.")
+        elif "ens" in names:
+            require("hostnameMode" not in h.facts, "web2_upgrade_ens_member_approval_required",
+                    next="This upgrade cannot add ENS to a Handshake primary. Repeat without --names.")
         if "ens" in names or page:
             name = choice["ensName"] if page else names["ens"]
             key = {"ensKey": choice["ensKey"], "ensRpcUrl": choice["ensRpcUrl"]} if page else {}

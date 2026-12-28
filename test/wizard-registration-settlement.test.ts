@@ -123,7 +123,7 @@ async function included(t: TestContext) {
   const id = (prepared.challenge as { message: { enrollmentId: Hex } }).message.enrollmentId;
   const enrollment = await loadEnrollment(runtime.db, id);
   assert.equal(enrollment.allowanceId, null);
-  await redeemEnrollment(runtime.db, enrollment, f.state.now);
+  await redeemEnrollment(runtime.db, enrollment, f.state.now, { kind: "ordinary" });
   await executeHostedOperation(runtime, enrollment, "registration");
   chain.mined = enrollment;
   const view = await act("registration-status");

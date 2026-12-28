@@ -2,10 +2,13 @@ import { accountSession, authenticatedWrite, type AccountSession, type AuthConte
 import { isBlocked } from "../packages/community/blocks.ts";
 import { exact, hashJson, insist, integer, jsonBody, text, token } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
+import { moderationReceiptQuery } from "../packages/community/member-actions.ts";
+import { returnHold } from "./return-hold.ts";
 import { songShownFence } from "./song-changes.ts";
 import { songMembership } from "./song-membership.ts";
 import { membershipStore } from "./song-verification.ts";
 import { discussionOpen, readSongVotes, readThread, requireDiscussion } from "./song-thread.ts";
+import type { UpgradeHold } from "./upgrade-hold.ts";
 
 type Action =
   | { kind: "vote"; commentId: string | null; choice: number; version: number }
@@ -89,19 +92,40 @@ interface Thread {
   postId: string;
   now: () => number;
   verify?: SongVerification;
+  upgradeHold?: UpgradeHold["UPGRADE_HOLD"];
   settled: () => Promise<CommunityConfig>;
   published: () => Promise<{ controller: string; transaction: string; pageApproved: boolean }>;
 }
+
+// Reuse existing durable return files in the read-only plans binding.
+// Neither file exists on a fresh site or ordinary restart. Fail closed on
+// presence or any unreadable answer until authoritative vote reconciliation.
+async function votesHeldOnReturn(upgradeHold: UpgradeHold["UPGRADE_HOLD"]) {
+  if (!upgradeHold) return false;
+  try {
+    if (await returnHold({ UPGRADE_HOLD: upgradeHold }) !== null) return true;
+    const permit = await upgradeHold.fetch("http://upgrade-hold/web2-return.json");
+    await permit.body?.cancel().catch(() => {});
+    return permit.status !== 404;
+  } catch {
+    return true;
+  }
+}
+
+const receiptSearch = new RegExp("^" + moderationReceiptQuery + "$");
 
 export async function songEngagement(request: Request, thread: Thread, anonymous: boolean) {
   const { db, context, postId, now, verify } = thread, { communityId } = context;
   const { search } = new URL(request.url), write = request.method === "POST";
   insist(request.method === "GET" || (write && !anonymous), "method_not_allowed", 405);
   const voteRead = !write && search === "?view=vote";
-  insist(!search || voteRead || (!write && /^\?cursor=[0-9a-f]{64}$/.test(search)), "invalid_cursor");
+  const lookup = !write && !anonymous && receiptSearch.exec(search);
+  insist(!search || voteRead || lookup || (!write && /^\?cursor=[0-9a-f]{64}$/.test(search)), "invalid_cursor");
   const session: SongSession | undefined = anonymous ? undefined : write ? await authenticatedWrite(request, db, context)
     : await accountSession(request, db, context, now(), { evenBlocked: true });
-  const body = write ? await jsonBody(request, 16384) : undefined;
+  const body: Record<string, unknown> | undefined = write ? await jsonBody(request, 16384) : lookup ? {
+    requestId: lookup[1], kind: lookup[2], commentId: lookup[3], communityId: lookup[4], authorId: lookup[5],
+  } : undefined;
   let requestId: string | undefined;
   if (body) {
     insist(body.communityId === communityId, "wrong_community", 409);
@@ -120,7 +144,8 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const owner = session?.wallet.toLowerCase() === controller.toLowerCase();
   if (action?.kind === "remove") insist(owner, "song_operator_required", 403);
   // Check before participation or verification, including commands that look
-  // up a parent directly and replays that could return a copied receipt.
+  // up a parent directly, vote-only songs, ?view=vote reads and replays.
+  if (await votesHeldOnReturn(thread.upgradeHold)) requireDiscussion(0);
   const discussion = voteRead || (action?.kind === "vote" && action.commentId === null)
     ? { sql: "1", values: [] } : { sql: discussionOpen, values: [communityId, postId] };
   const schema = await db.prepare(`SELECT ${discussion.sql} AS discussionOpen,
@@ -148,8 +173,9 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
     }
     const page = session!.memberScope;
     if (page) insist(page.scope(current) === page.origin, "community_authority_changed", 409);
-    if (action?.kind === "remove") insist(session!.wallet.toLowerCase() === current.controller.toLowerCase(),
-      "song_operator_required", 403);
+    const currentOwner = session!.wallet.toLowerCase() === current.controller.toLowerCase();
+    if (action?.kind === "remove") insist(currentOwner, "song_operator_required", 403);
+    return owner && currentOwner;
   };
   const shown = songShownFence(communityId, postId);
   const visible = {
@@ -164,6 +190,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
     insist(member?.valid !== false, "membership_inactive", 403);
     const confirm = async () => {
       await authority();
+      if (await votesHeldOnReturn(thread.upgradeHold)) requireDiscussion(0);
       const live = liveSession(context, session, now());
       const guard = member?.guard ?? { sql: "1", values: [] };
       const state = await db.prepare(`SELECT (${visible.sql}) AS visible, (${live.sql}) AS live,
@@ -186,10 +213,12 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
         current: () => available(service!, communityId), readBack: undefined }
     : await approval(service, scope, request.signal);
   // Recheck settled authority after verification, before the guarded batch.
-  if (checked.subject && (action || checked.readBack || member)) await authority();
+  const settledOwner = checked.subject && (action || checked.readBack || member || !voteRead)
+    ? await authority() : false;
   const at = now();
   const grant = checked.subject && (checked.expiresAt <= at || checked.current?.() === false)
     ? { access: "unavailable", subject: undefined } : checked;
+  if (await votesHeldOnReturn(thread.upgradeHold)) requireDiscussion(0);
   const viewer = session ? { authorId: session.author_id, access: grant.access } : null;
   if (!installed) {
     insist(!write, "verification_unavailable", 503);
@@ -219,6 +248,8 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
     const page = voteRead
       ? await readSongVotes(db, communityId, postId, session?.account_id, state)
       : await readThread(db, communityId, postId, session?.account_id, search.slice(8), state);
+    if (page.rows && session && viewer?.access === "verified")
+      insist(session.expires_at > now(), "session_required", 401);
     if (viewer && page.conflict) viewer.access = "blocked";
     else if (viewer && grant.subject && grant.readBack) {
       insist(!request.signal.aborted, "request_cancelled", 409);
@@ -228,15 +259,39 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
     const summary = { communityId, postId, viewer, ...(anonymous && pageApproved && ready ? { participation: true } : {}),
       ...page.summary };
     if (!page.rows) return summary;
-    return { ...summary, comments: page.rows.map(({ authorId, ...row }) => ({
-      ...row, authorId, moderation: viewer?.access !== "verified" ? null : authorId === session?.author_id ? "delete" : owner ? "remove" : null,
-    })), nextCursor: page.nextCursor };
+    // An own-only page has no Remove rows even for a controller.
+    if (viewer?.access === "verified" && grant.subject && !grant.readBack &&
+        (grant.expiresAt <= now() || grant.current?.() === false)) viewer.access = "unavailable";
+    const canRemoveOthers = viewer?.access === "verified" && settledOwner;
+    const comments = page.rows.map(({ authorId, ...row }) => ({
+      ...row, authorId, moderation: viewer?.access !== "verified" ? null
+        : authorId === session?.author_id ? "delete" : canRemoveOthers ? "remove" : null,
+    }));
+    return { ...summary, ...(viewer?.access === "verified" && { canRemoveOthers }), comments, nextCursor: page.nextCursor };
   }
   insist(grant.access !== "blocked", "membership_inactive", 403);
   insist(grant.access !== "verify", "verification_required", 403);
   insist(grant.subject, "verification_unavailable", 503);
   const account = session.account_id, subject = grant.subject;
   const payload = scope!.command!;
+  if (!write) {
+    // Same grant and snapshot as a replay, without enrolling or executing a command.
+    insist(action.kind === "delete" || action.kind === "remove", "invalid_action");
+    const [status, match] = await db.batch<Record<string, unknown>>([
+      state,
+      db.prepare(`SELECT 1 FROM song_commands WHERE request_id=? AND payload_hash=? AND target_id=?
+        AND EXISTS (SELECT 1 FROM song_participants WHERE community_id=? AND account_id=? AND subject_hash=?)`)
+        .bind(requestId, payload, action.commentId, communityId, account, subject),
+    ]);
+    const row = status.results[0];
+    insist(row.visible, "public_song_not_found", 404);
+    insist(row.live && session.expires_at > now(), "session_required", 401);
+    requireDiscussion(row.discussionOpen);
+    insist(!request.signal.aborted && grant.expiresAt > now() && grant.current?.() !== false,
+      "verification_unavailable", 503);
+    if (row.conflict || !match.results.length) return {};
+    return { communityId, postId, authorId: session.author_id, kind: action.kind, requestId, targetId: action.commentId };
+  }
   const attempt = token(), target = action.kind === "comment" ? token() : action.commentId ?? postId;
   const referenced = action.kind === "comment" ? action.parentId : action.commentId;
   const guards = [visible, live, discussion, unique, membership];

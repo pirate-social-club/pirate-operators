@@ -97,7 +97,7 @@ async function prepare(path: string) {
 }
 
 export async function firstInstall(t: TestContext, mode: string, feature: string,
-  journey?: (provision: string, issuer: string) => Promise<void>) {
+  journey?: (provision: string, issuer: string, choices: string, identities: string) => Promise<void>) {
   let visited = false;
   const child = spawn("/usr/bin/python3", ["-I", "-B", "test/fixtures/web2-first-install.py", mode, feature, ...(journey ? ["journey"] : [])]);
   t.after(() => { child.kill(); });
@@ -110,12 +110,12 @@ export async function firstInstall(t: TestContext, mode: string, feature: string
   let lookups = 0, pageLookups = 0;
   for await (const line of lines) {
     const { request, root, hostname, provision, evidence, interruptPlan, validate, ens, action, observedKey,
-      review, decision, approved, issuer, playbackConfig } = JSON.parse(line);
+      review, decision, approved, issuer, playbackConfig, choices, identities } = JSON.parse(line);
     if (approved) {
-      assert(journey && !visited && mode === "member-approved");
+      assert(journey && !visited && mode === "member-approved" && choices && identities);
       t.mock.restoreAll(); // Retire the ENS-only fetch before using loopback.
       try {
-        await journey(approved, issuer);
+        await journey(approved, issuer, choices, identities);
         visited = true;
       } finally {
         child.stdin.end("done\n");

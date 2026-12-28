@@ -10,9 +10,10 @@ import { copiedReleaseNote, placeCommunityReturn, returnedHost } from "./communi
 import { replacePrivate, returnedDatabase, type ReturnedSite } from "./community-return-finish.ts";
 import { copiedLearning, copiedNames, copiedSpeechUnits, returnedEnsPublication, returnedRedirect, type CopiedNames } from "./community-return-names.ts";
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
-import { checkReturnRelease, readReturnedPlan, type CommunityReturn, type ReturnMigrationPlan } from "./community-return-plan.ts";
+import { checkReturnRelease, readReturnedPlan, type CommunityReturn, type ReturnMigrationPlan, type ReturnReleaseCheck } from "./community-return-plan.ts";
 import { openSqliteD1, sqliteD1 } from "./d1-sqlite.ts";
 import { canonicalDigest, readPrivateJSON, readPrivateText, signRecord, verifyRecord, type SignedRecord } from "./installed-records.ts";
+import { checkPrivateLiveDisposition } from "./private-live-return.ts";
 import { requireRegistrarPins } from "./primary-admission.ts";
 import { verifiedPrimaryIdentity } from "./shared-ingress.ts";
 import { RETURN_GUARD } from "./maintenance-guard.ts";
@@ -48,12 +49,13 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
   // A refused return must not switch the opened copy to WAL mode.
   const fileToCheck = await returnedDatabase(join(input.opened, "state/data/db"));
   const db = sqliteD1(new DatabaseSync(fileToCheck, { readOnly: true }));
-  let release;
+  let release: ReturnReleaseCheck, releaseSha256: string;
   try {
     const d1 = db as unknown as D1Database;
+    const plan = JSON.parse(await readFile(input.migrationPlan, "utf8")) as ReturnMigrationPlan;
+    releaseSha256 = plan.releaseSha256;
     release = await checkReturnRelease(
-      d1,
-      JSON.parse(await readFile(input.migrationPlan, "utf8")) as ReturnMigrationPlan,
+      d1, plan,
       { copyRelease: releaseNote.commit, copyReleaseState, thisRelease: input.sourceHead },
     );
     if (!release.ok) {
@@ -75,9 +77,14 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
   const hosts = await Promise.all((await readdir(publicFiles)).filter((name) => /^host-[a-f0-9]{16}$/.test(name))
     .map(async (name) => {
       const raw = await readPrivateText(join(publicFiles, name, "provision.json"), LIMIT);
-      const policy = JSON.parse(raw).bindingPolicyBody;
-      assert(!policy?.live?.privateWriter && !(policy?.live?.enabled && policy?.ingress?.tls?.kind === "hns-primary"),
-        "private_live_return_refused");
+      const { bindingPolicyBody: policy, dns } = JSON.parse(raw);
+      if (policy?.live?.privateWriter || (policy?.live?.enabled && policy?.ingress?.tls?.kind === "hns-primary")) {
+        // Neither the copy nor setup supplies independently verified history or a decision.
+        checkPrivateLiveDisposition({ input, policy, savedIpv4: dns?.serverIpv4, release, releaseSha256 },
+          undefined, undefined);
+        // Even matching history cannot enter the direct-token placement path.
+        assert.fail("private_live_return_refused");
+      }
       return returnedHost(raw);
     }));
   const host = hosts.find((row) => row.dns.serverIpv4 === input.oldServer);

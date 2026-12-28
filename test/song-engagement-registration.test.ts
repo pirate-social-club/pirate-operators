@@ -18,7 +18,7 @@ const features = ["karaoke", "rewards"] as const;
 const setup = { rewardsProgramId: rewardTestProfile.programId };
 const request = { requested: true, veryAppId: rewardTestProfile.veryAppId };
 
-test("discussion registration is optional, closed on return and carries no authority", async () => {
+test("discussion registration is optional and preserves only the request on return", async () => {
   const communityId = h("a");
   const services = await hostServicesFixture(communityId, []);
   assert.equal(hostServices(services, []).songEngagement, undefined);
@@ -29,13 +29,21 @@ test("discussion registration is optional, closed on return and carries no autho
     communityId, appId: request.veryAppId, scope: songEngagementScope(communityId),
     rewardsAppId: null, rewardsScope: null,
   });
-  assert.throws(() => hostServices(input, [], { ...setup, returning: true }));
+  const returned = { ...setup, returning: true } as const;
+  assert.deepEqual(hostServices(input, [], returned).songEngagement, profile);
+  assert.throws(() => hostServices(input, [], { ...setup, returning: false as unknown as true }),
+    /host_setup_song_engagement_invalid/);
   for (const change of [{ requested: 1 }, { enabled: true }, { enabled: false }, { veryAppId: "" },
     { scope: "4" }, { membership: {} }, { restoreClear: true }, { fetcher: "service" }])
-    assert.throws(() => hostServices({ ...input, songEngagement: { ...request, ...change } }, [], setup));
+    for (const selection of [setup, returned])
+      assert.throws(() => hostServices({ ...input, songEngagement: { ...request, ...change } }, [], selection));
   const prizes = await hostServicesFixture(communityId, [...features]);
   assert.equal(hostServices(prizes, features, setup).songEngagement, undefined);
-  assert.throws(() => hostServices({ ...prizes, songEngagement: request }, features));
+  const selected = { ...prizes, songEngagement: request };
+  assert.throws(() => hostServices(selected, features));
+  assert.throws(() => hostServices(selected, features, { ...returned, rewardsProgramId: h("0") }), /invalid_bytes32/);
+  assert.throws(() => hostServices({ ...selected, rewards: { ...prizes.rewards, veryAppId: "" } }, features, returned),
+    /host_setup_song_engagement_invalid/);
 });
 
 // A shared app could accept the other purpose's proof, skip confirmation,

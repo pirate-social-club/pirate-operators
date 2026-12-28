@@ -2345,7 +2345,7 @@ export async function prepareWeb2UpgradeCandidate(
   const ensPage = ensMirrorAdmission === undefined ? undefined : await readUpgradeEnsPage({
     admission: ensMirrorAdmission, trust, installationId: priorPolicy.installationId, canonicalOrigin: priorPolicy.origin,
     communityId: originalPlan.draft.enrollment.communityId, sourceHead: approval.sourceHead,
-    listed: extractConfiguredMirrors(priorPolicy.graph),
+    ingress: priorPolicy.ingress, listed: extractConfiguredMirrors(priorPolicy.graph),
   });
   const proposal = cfg.candidate.ensPageChange;
   if (proposal !== undefined)

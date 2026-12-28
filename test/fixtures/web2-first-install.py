@@ -157,6 +157,10 @@ def witness(root, primary, live, mode):
                    services=dict(file=str(services), sha256=setup.sha256(services)))
     if primary:
         choices["hostnameMode"] = "hns-primary"
+    if journey:
+        # Exercise choices.py validation, Setup.fixed persistence and choices_changed refusal.
+        # Setup.identities() is bypassed below by preseeded initial.done["identities"].
+        choices["communityKey"] = "0x" + "a" * 64
     if mode.startswith("member"):
         if mode not in ("member-visits", "member-pointer", "member-resolver"):
             choices["ensName"] = "site.eth"
@@ -390,6 +394,8 @@ def witness(root, primary, live, mode):
                 run("awaiting_names", review, asking=True, interrupt="cancel")
                 assert journal.read_bytes() == saved
             run("choices_changed", [], asking=True, serverIpv4="192.0.2.2")
+            if journey:
+                run("choices_changed", [], asking=True, communityKey="0x" + "b" * 64)
             key.rename(root / "original")
             (root / "phone-fixture").rename(key)
             run("host_setup_ens_phone_changed", ["member-proposal"], asking=True)
@@ -429,9 +435,19 @@ def witness(root, primary, live, mode):
             prepared = run("awaiting_review", ["ens", "compose", "check", "preflight", "setup-1"])
             assert prepared.done["attempts"] == 1 and unchanged() == snapshot
             if journey:
-                print(json.dumps(dict(approved=str(prepared.host / "provision.json"), issuer=str(initial.keys / "issuer"))),
+                provision = prepared.host / "provision.json"
+                identities_file = initial.root / "public/identities.json"
+                assert json.loads(journal.read_bytes())["choices"]["communityKey"] == choices["communityKey"]
+                tracked = (selection, key, admission, provision, path, services, identities_file, journal,
+                           prepared.host / "receipt.json", prepared.host / "application-profile.json",
+                           prepared.host / "private-live.json", prepared.host / "private-live-units.json",
+                           prepared.host / "private-author.json", prepared.host / "private-author-units.json")
+                journey_snapshot = [(f.stat().st_ino, f.stat().st_ctime_ns, setup.sha256(f)) for f in tracked]
+                print(json.dumps(dict(approved=str(provision), issuer=str(initial.keys / "issuer"),
+                                      choices=str(path), identities=str(identities_file))),
                       file=sys.__stdout__, flush=True)
                 assert input() == "done" and unchanged() == snapshot
+                assert [(f.stat().st_ino, f.stat().st_ctime_ns, setup.sha256(f)) for f in tracked] == journey_snapshot
             return
         if mode != "member":
             initial.directory(selection.parent)

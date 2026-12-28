@@ -6,7 +6,11 @@ import { join } from "node:path";
 import test from "node:test";
 import { runOrigin, type OriginPorts } from "../harness/enrollment-origin.ts";
 import { verifyStockPackage } from "../harness/enrollment-origin-package.ts";
-import { hashJson, publicId } from "../packages/community/common.ts";
+import { read } from "../harness/launch-break-inputs.ts";
+import { firstOpeningCheck } from "../harness/launch-setup.ts";
+import { configureBudget, reserveBudget } from "../packages/community/budgets.ts";
+import { loadEnrollment, renewPreparation } from "../packages/community/hosted-enrollment-store.ts";
+import { canonical, hashJson, object, publicId } from "../packages/community/common.ts";
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
 import { registrationIngress, signer } from "./fixtures/origin-signer.ts";
 
@@ -14,7 +18,10 @@ test("operator reads the packaged Worker's exact preparation for each signed ent
   const route = { origin: "https://community.example", endpoint: "https://verifier.invalid/check",
     binding: "HNS_FIXTURE", serviceId: randomUUID() };
   const configuration = { ...signer("approval").trust, routes: [route] };
-  const f = await hostedFixture({ maxBroadcastAttempts: 1 }, { packaged: true, primary: {
+  // The comparison fixture needs room on both sides of one day.
+  const f = await hostedFixture({
+    maxBroadcastAttempts: 1, challengeSeconds: 172_800, inviteMaxSeconds: 172_800,
+  }, { packaged: true, primary: {
     configuration, keys: "{}", async check() { throw Error("unexpected verifier request"); },
   } });
   t.after(() => f.close());
@@ -91,6 +98,91 @@ test("operator reads the packaged Worker's exact preparation for each signed ent
         await assert.rejects(runOrigin(fresh, input, ports, "plan"), /preparation_changed/);
         assert.deepEqual(changes, [true, false]);
       }
+    });
+    if (primary) await t.test("a retained primary claim survives removal without an operation", async claim => {
+      await replace(String(saved));
+      const original = await loadEnrollment(f.db, binding.enrollmentId);
+      const { profile, config, uri } = body;
+      const approval = {
+        name: original.plan.config.app.label, preparation: { profile, config, uri },
+        hostPolicy: input.hostPolicy, hostTrust: input.trust, credential: { ref: "service" },
+        signed: { primary, registrar: binding.registrar, registrarRevision: binding.registrarRevision,
+          commitment: binding.commitment, policyHash: binding.policyHash, noticeSha256: binding.noticeSha256,
+          challenge: prepared.body },
+      };
+      const capture = () => firstOpeningCheck(installationId, approval);
+      const first = capture();
+      const preview = await runOrigin(next, input, ports, "plan");
+      const savedPreview = await read(join(next, "preview.json"));
+      const selected = { binding: preview.binding, plan: original.plan, enrollmentId: original.id, primary };
+      const boundary = original.expiresAt - 86_400;
+      const compare = (check = capture(), answer: Record<string, unknown> = approval,
+        now = () => boundary, query = ports.query) =>
+        check(async () => answer, { ...ports, now, query }, selected, savedPreview, preview.review);
+
+      await claim.test("the last clock sample needs a full day and fresh evidence", async () => {
+        await compare(first);
+        await assert.rejects(compare(first), /first_opening_already_checked/);
+        await compare(capture(), approval, () => boundary - 1);
+        await assert.rejects(compare(capture(), approval, () => boundary + 1), /first_preparation_inactive/);
+        let clock = boundary;
+        await assert.rejects(compare(capture(), approval, () => clock++), /first_preparation_inactive/);
+        const missing = capture();
+        await assert.rejects(compare(missing, { waiting: true }), /first_approval_changed/);
+        await assert.rejects(compare(missing), /first_opening_already_checked/);
+        await assert.rejects(compare(capture(), approval, undefined, async () => []), /ambiguous_registration/);
+        // Simulate the left join when the schema is present but the preparation is absent.
+        await assert.rejects(compare(capture(), approval, undefined, async (sql, params) =>
+          (await ports.query(sql, params)).map(row => ({ ...object(row), body: null, policy: null, preparation_hash: null }))),
+          /first_preparation_inactive/);
+        assert.deepEqual(changes, [true, false]);
+      });
+
+      // Advance the store to expiry. Replay the earlier comparison time so that
+      // both deadlines have a day left and time alone cannot explain refusal.
+      const oldJournal = capture(), changedJournal = capture();
+      const renewed = await renewPreparation(f.db, original, original.expiresAt + 86_400, original.expiresAt);
+      assert.equal(renewed.id, original.id);
+      assert.equal(renewed.expiresAt, original.expiresAt + 86_400);
+      const refreshed = await f.post("/prepare", { ...body, hostnameMode: "hns-primary" });
+      assert.equal(refreshed.status, 200);
+      assert.equal(refreshed.body.enrollmentId, original.id);
+      assert.equal(refreshed.body.expiresAt, renewed.expiresAt);
+      const latest = { ...approval, signed: { ...approval.signed, challenge: refreshed.body } };
+      await assert.rejects(compare(oldJournal), /first_preparation_inactive/);
+      await assert.rejects(compare(changedJournal, latest), /first_approval_changed/);
+      const compareLatest = () => compare(firstOpeningCheck(installationId, latest), latest);
+      await compareLatest();
+      // A request admitted earlier commits after the last read, before allocating a nonce.
+      const { enrollmentId, communityId, directoryInstallationId, chainId, directory } = binding;
+      await f.db.prepare("INSERT INTO hosted_enrollments(id,community_id,installation_id) VALUES(?,?,?)")
+        .bind(enrollmentId, communityId, directoryInstallationId).run();
+      await assert.rejects(compareLatest(), /registration_work_unresolved/);
+      const observed = await run("observe");
+      assert.equal(observed.phase, "claim-unresolved");
+      assert.deepEqual([observed.pending, observed.originalHash, observed.registration], [null, null, undefined]);
+      await assert.rejects(run("observe-inclusion"), /registration_nonce_changed/);
+      await assert.rejects(runOrigin(next, input, ports, "plan"), /registration_claim_unresolved/);
+      await assert.rejects(runOrigin(next, input, ports, "arm-service", preview.review), /registration_claim_unresolved/);
+
+      // The same interruption can leave a matching hold before operation creation.
+      const p = f.policy, { plan } = await loadEnrollment(f.db, enrollmentId);
+      const payload = canonical({ to: directory, data: plan.data, value: "0", gas: p.registrationGas,
+        maxFeePerGas: p.maxFeePerGas, maxPriorityFeePerGas: p.maxPriorityFeePerGas, extraFeeCeiling: p.extraFeeCeiling });
+      const key = { scope: "hosted:" + p.pilotId + ":global", period: "lifetime", asset: "native:" + chainId };
+      await configureBudget(f.db, key, p.globalCeiling);
+      await reserveBudget(f.db, enrollmentId + ":registration:" + directory,
+        hashJson({ enrollmentId, kind: "registration", sender: p.registrar, payload, chainId }), [key],
+        String(BigInt(p.registrationGas) * BigInt(p.maxFeePerGas) + BigInt(p.extraFeeCeiling)));
+      await assert.rejects(compareLatest(), /registration_work_unresolved/);
+      const report = await run("diagnose");
+      assert.equal(report.phase, "unresolved");
+      assert.equal(report.diagnostic?.state, "claim-unresolved");
+      assert.equal(report.diagnostic?.holds.selected, true);
+      assert.equal(report.diagnostic?.holds.unmatched, 1);
+      const fresh = await mkdtemp(join(root, "retained-"));
+      await assert.rejects(runOrigin(fresh, input, ports, "plan"), /registration_claim_unresolved/);
+      assert.deepEqual(changes, [true, false]);
     });
     assert.equal(f.state.sendCount, 0);
     assert.equal(await f.db.prepare("SELECT count(*) FROM hosted_operations").first("count(*)"), 0);

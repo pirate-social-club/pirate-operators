@@ -644,7 +644,8 @@ const CONNECT_ERRORS = {
 
 export interface ApprovalPageProps {
   kind: keyof typeof APPROVALS;
-  /** Total approval count shown beside the title (3 by default, 4 when
+  countInRail?: boolean;
+  /** Total approval count (3 by default, 4 when
    * post-enrollment Study, Karaoke, and Dance activation is enabled). */
   total?: number;
   /** What this approval covers, in plain words: Community, Address, Server, Publisher, Wallet. */
@@ -660,10 +661,11 @@ export interface ApprovalPageProps {
 export function ApprovalPage(props: ApprovalPageProps) {
   const approval = () => APPROVALS[props.kind];
   const total = () => props.total ?? 3;
+  const count = () => `${approval().index} of ${total()}`;
   return (
-    <SetupShell step="approve">
+    <SetupShell step="approve" approvalCount={props.countInRail ? count() : undefined}>
       <SetupHeading
-        count={`${approval().index} of ${total()}`}
+        count={props.countInRail ? undefined : count()}
         error={props.error && APPROVAL_ERRORS[props.error]}
         line={approval().effect}
         onBack={props.onBack}

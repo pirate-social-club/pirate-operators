@@ -9,8 +9,6 @@ import {
   type StudyTranscript,
   type StudyTranscriber,
 } from "../packages/study/speech-transcriber.ts";
-import type { StudyTranscriptGraderPolicyRevision } from "../packages/study/transcript-grading.ts";
-import type { StudyLine } from "../packages/study/contracts.ts";
 import {
   TelegramError,
   telegramCheck,
@@ -22,12 +20,12 @@ const cancelFailure = (error: unknown) =>
     : "telegram_authority_changed";
 import { TelegramDeliveryError } from "../packages/telegram/messages.ts";
 import type { TelegramVoiceInput } from "../packages/telegram/study-contracts.ts";
+import type { TelegramSpeechJob } from "../packages/telegram/work.ts";
 import { speechDayLimit } from "./study-speech-admission.ts";
 import type { TelegramJournal } from "./telegram-store.ts";
 import {
   releasedTelegramGrading,
   telegramGrade,
-  type TelegramGrade,
   type TelegramTrialGradingPort,
 } from "../packages/telegram/grading.ts";
 import {
@@ -77,52 +75,8 @@ export interface LegacyTelegramSpeechAdmission {
 export interface TelegramVoiceFiles {
   read(actor: ChatActor, voice: TelegramVoiceInput): Promise<Request>;
 }
-export interface TelegramSpeechJob {
-  id: string;
-  actor: ChatActor;
-  lessonId: string;
-  promptKey: string;
-  line: StudyLine;
-  policy: StudyTranscriptGraderPolicyRevision;
-  presentation: number;
-  take: number;
-  voice: TelegramVoiceInput | null;
-  audioDigest: string | null;
-  reservedDay: number;
-  acceptedAt: number;
-  durationMs: number;
-  state:
-    | "queued"
-    | "dispatching"
-    | "uncertain"
-    | "releasing"
-    | "settling"
-    | "retry_wait"
-    | "assessed"
-    | "refused"
-    | "applied"
-    | "cancelled";
-  retry: number;
-  nextAt: number;
-  /** Failed downloads of this recording, separate from provider retries. */
-  downloads?: number;
-  /** Unanswered calls to the shared speech budget for this recording. */
-  budgetWaits?: number;
-  finishedAt: number | null;
-  grade: TelegramGrade | null;
-  failure: string | null;
-  dispatchToken?: string;
-  submissionStarted?: boolean;
-  reservation?: { keyGeneration: string; started: boolean; shared?: boolean };
-  resolution?: {
-    state: "succeeded" | "refused" | "unknown";
-    evidenceDigest: string;
-  };
-  releaseTo?: "cancelled" | "refused";
-  retryOnRefusal?: boolean;
-  /** Tries of this recording that sent nothing to the speech provider. */
-  unsentTries?: number;
-}
+export type { TelegramSpeechJob };
+
 type SpeechReceipt =
   | { state: "assessed"; transcript: StudyTranscript }
   | { state: "unavailable"; error: string }

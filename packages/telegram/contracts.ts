@@ -75,6 +75,13 @@ export const actorKey = (actor: ChatActor) =>
 export const scopedKey = (scope: BotScope) =>
   digest([scope.communityId, scope.botId, scope.generation]);
 
+export type TelegramTrialDebit = {
+  actor: ChatActor;
+  lessonId: string;
+  day: number;
+};
+export const trialDebitKey = (jobId: string) => `trial-quota-debit:${jobId}`;
+
 export interface AccountIdentity {
   accountId: string;
   wallet: string;

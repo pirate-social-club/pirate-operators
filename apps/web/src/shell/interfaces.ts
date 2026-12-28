@@ -104,6 +104,7 @@ export interface ShellIntegrations {
   /** Verify only the submitted command. A fresh private read must still confirm access. */
   verifySongEngagement?: (scope: Readonly<{
     communityId: string; postId: string; authorId: string; csrf: string; signal: AbortSignal; command: Readonly<Command>;
+    current: () => boolean;
   }>) => Promise<boolean>;
   /** Normal song action, not a declaration of recording readiness. */
   danceNavigation?: ShellDanceNavigation;

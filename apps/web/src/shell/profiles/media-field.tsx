@@ -34,8 +34,9 @@ export function ProfileMediaField(props: {
     avatar.draft() === undefined && saved(savedAvatar() ?? null);
   const currentCover = () =>
     cover.draft() === undefined && saved(savedCover() ?? null);
-  const hasAvatar = () => !!(avatar.draft() || currentAvatar());
-  const hasCover = () => !!(cover.draft() || currentCover());
+  // A preview may fail. Only an explicit removal drops a stored reference.
+  const hasAvatar = () => avatar.draft() === undefined ? !!props.avatarRef : !!avatar.draft();
+  const hasCover = () => cover.draft() === undefined ? !!props.coverRef : !!cover.draft();
   let avatarInput: HTMLInputElement | undefined;
   let coverInput: HTMLInputElement | undefined;
 
@@ -140,7 +141,7 @@ export function ProfileMediaField(props: {
                 )}
               </Show>
               {avatar.draft()?.canvas}
-              <Show when={!hasAvatar()}>
+              <Show when={!avatar.draft() && !currentAvatar()}>
                 {props.name.trim().slice(0, 1).toUpperCase()}
               </Show>
             </span>

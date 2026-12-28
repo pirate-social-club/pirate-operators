@@ -38,8 +38,9 @@ import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import { preparePin, publicGateways } from "../packages/community/ipfs.ts";
 import { communityStorageHost } from "./fixtures/community-storage-host.ts";
 import { publisher } from "./fixtures/release-admission.ts";
-import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
+import { openSqliteD1, sqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import { renderFullNativeConfig } from "../deploy/linux/full-native-config.ts";
+import { checkLiveLink } from "./fixtures/community-copy-live.ts";
 import { archiveSongs } from "./fixtures/community-copy-stems.ts";
 import { copyPlan, copyRelease, manifest, copyChecks, recordSchema } from "./fixtures/community-copy-plan.ts";
 import { canonicalDigest, signRecord } from "../deploy/linux/installed-records.ts";
@@ -49,6 +50,8 @@ import { web2HostIssuerPublic } from "../deploy/linux/web2-host-issuer.ts";
 import { createHostIdentities, createRedirectLeaf } from "../deploy/linux/web2-host-keys.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { createKey, openCopy, pull, runCopyCommand } from "../harness/community-copy.ts";
+import type { RewardsProfile } from "../packages/rewards/contracts.ts";
+import { quicknetRuntimePin } from "../packages/rewards/validation.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
 import { nativeCanonical, nativeDigest } from "../packages/community/native-business-binding.ts";
 import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
@@ -138,9 +141,14 @@ const KEPT: Record<string, string | Buffer> = {
 const MARKER = "must-not-be-in-a-copy";
 const sqlString = (value: string) => "'" + value.replaceAll("'", "''") + "'";
 
-const INSTALLATION = await (async () => {
+const INSTALLATION = await copyInstallation();
+async function copyInstallation(returnedSha256?: string, upgradedSha256?: string, beforeRegistration = false) {
   const { config, profile, records } = await web2DirectoryFixture(1, "", undefined, { chainId: 6343, controller: a("4") });
-  const profileDoc = web2ProfileDocument(profile), enrollmentId = h("9"), txHash = h("8");
+  const { enrollmentPlan, enrollmentOf } = await import("./fixtures/wizard-operator-enrollment.ts");
+  const { enrollmentDocument } = await import("../packages/community/hosted-enrollment.ts");
+  const planned = beforeRegistration ? await enrollmentPlan(config) : undefined;
+  const enrollment = planned && enrollmentDocument(enrollmentOf(planned, 1_800_000_000));
+  const profileDoc = web2ProfileDocument(profile), enrollmentId = planned?.id ?? h("9"), txHash = h("8");
   const deployment = {
     schema: "pirate.community-deployment/2" as const, origin: config.app.origin, name: config.app.label,
     planId: "b".repeat(64), postingPeriod: "60", rpcUrl: "https://rpc.example", ipfsGateways: ["https://ipfs.example"],
@@ -153,18 +161,25 @@ const INSTALLATION = await (async () => {
     enrollment: {
       schema: "pirate.hosted-enrollment-status/1", enrollmentId, communityId: profileDoc.communityId,
       installationId: profileDoc.installationId, profile: profileDoc, configurationUri: records[0]!.pin.uri,
-      operations: [{ kind: "registration", state: "consumed", transactionHash: txHash, receipt: null }],
+      operations: enrollment ? [] : [{ kind: "registration", state: "consumed", transactionHash: txHash, receipt: null }],
     },
+    // The native reader authenticates the host record. The controller proof is opaque here.
+    ...(enrollment ? { authorization: { enrollment, controllerSignature: h("1") } } : {}),
   });
   const privateKey = ISSUER[ISSUER_KEY], trust = TRUST;
+  const evidence = {
+    schema: "pirate.linux-web2-enrollment-evidence/1" as const, transactionHash: txHash, registrationBlock: "51",
+    registrationBlockHash: h("7"), configurationRevision: returnedSha256 ? 2 : 1, configurationSha256: returnedSha256 ?? "4".repeat(64),
+  };
   const body = {
     schema: "pirate.linux-web2-install-plan/1" as const, planId: "web2-" + enrollmentId.slice(2), installationId: SITE,
     durableScope, generation: 1, draft, releaseArtifactDigest: h("1"), releaseSourceDigest: h("2"), targetDigest: "3".repeat(64),
     hostFingerprint: "copy-fixture-host",
-    enrollment: {
-      schema: "pirate.linux-web2-enrollment-evidence/1" as const, transactionHash: txHash, registrationBlock: "51",
-      registrationBlockHash: h("7"), configurationRevision: 1, configurationSha256: "4".repeat(64),
-    },
+    enrollment: enrollment ? {
+      schema: "pirate.linux-web2-installation-authorization/1", enrollmentId, controller: config.controller,
+      enrollmentSha256: canonicalDigest(enrollment), expiresAt: String(enrollment.expiresAt), safeBlock: "50",
+      safeBlockHash: h("c"), observedAt: "1799999999", configurationRevision: 1, configurationSha256: canonicalDigest(config),
+    } : evidence,
     registrationAuthority: { registrar: a("1"), registrarRevision: "3", maxSafeBlockAgeSeconds: "600" },
   };
   const release = {
@@ -178,7 +193,8 @@ const INSTALLATION = await (async () => {
   };
   const originalJson = nativeCanonical(original), originalDigest = nativeDigest(original);
   await web2NativeOriginal(originalJson);
-  const upgradeBody = { ...body, generation: 2, releaseArtifactDigest: h("5"), releaseSourceDigest: h("6") };
+  const upgradeBody = { ...body, generation: 2, releaseArtifactDigest: h("5"), releaseSourceDigest: h("6"),
+    enrollment: upgradedSha256 ? { ...evidence, configurationRevision: 2, configurationSha256: upgradedSha256 } : evidence };
   const upgradeRelease = { ...release, artifactDigest: upgradeBody.releaseArtifactDigest, sourceDigest: upgradeBody.releaseSourceDigest };
   const releaseSha256 = "7".repeat(64);
   const upgrade = {
@@ -205,7 +221,7 @@ const INSTALLATION = await (async () => {
     `INSERT INTO _pirate_web2_schema VALUES(1,'${manifest}','[]')`, recordSchema,
   ];
   return { config, originalDigest, originalJson, upgradeDigest, upgradeJson, releaseSha256, communityId, origin, identity, sql };
-})();
+}
 
 async function put(folder: string, files: Record<string, string | Buffer>) {
   for (const [path, text] of Object.entries(files)) {
@@ -464,7 +480,10 @@ async function archiveChecks(folder: string, about?: CopiedSite) {
         assert.equal(digest, result.sha256);
         await assert.rejects(serveCommunityCopy("saved-" + digest, input), /copy_receipt_mismatch|ENOENT/);
       }
-      return { opened, problems: report.notComplete.map(row => row.object).sort() };
+      const withoutEvidence = "liveOrdersWithoutLinkEvidence" in report ? report.liveOrdersWithoutLinkEvidence : undefined;
+      assert.equal(withoutEvidence, "liveOrdersWithoutLinkEvidence" in result ? result.liveOrdersWithoutLinkEvidence : undefined);
+      return { opened, sha256: result.sha256, problems: report.notComplete.map(row => row.object).sort(),
+        ...(typeof withoutEvidence === "number" ? { withoutEvidence } : {}) };
     } finally {
       out.destroy();
       assert.deepEqual(await readBackupCopy(state), { at, overdue: true });
@@ -694,7 +713,7 @@ class Setup(m.Setup):
     def save(self, name, value): self.done[name] = value
     def timing(self, *args): pass
 s = Setup(Machine(), {"hostname": r["hostname"], "hostnameMode": r["hostnameMode"], "serverIpv4": r["serverIpv4"],
-    "serviceUser": "u", "returning": {"directory": r["opened"], "copySha256": r["copySha256"]}})
+    "features": [], "serviceUser": "u", "returning": {"directory": r["opened"], "copySha256": r["copySha256"]}})
 s.state, s.fixed, s.sent = Path(r["state"]), {}, {}
 s.done = {"verify": {}, "clear": True, "tools": str(Path(r["migrationPlan"]).parent)}
 if resume: s.done["returned"] = answer
@@ -1055,7 +1074,7 @@ test("no copy without the community's own database, a key that setup made or a r
 });
 
 /** A small site and its copies, made without the runtime. */
-async function smallSite(t: TestContext) {
+async function smallSite(t: TestContext, installation = INSTALLATION) {
   const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
   t.after(() => rm(folder, { recursive: true, force: true }));
   await put(folder, KEPT);
@@ -1065,7 +1084,7 @@ async function smallSite(t: TestContext) {
     db.exec(sql);
     db.close();
   };
-  await database("state/data/db/one.sqlite", INSTALLATION.sql.join(";\n"));
+  await database("state/data/db/one.sqlite", installation.sql.join(";\n"));
   return { folder, database, notComplete: async (about?: CopiedSite) =>
     (await copyAndOpen(folder, roomy, { keys: [], tokens: [] }, await mkdtemp(join(folder, "a-")), about)).done.notComplete };
 }
@@ -2490,6 +2509,665 @@ test("a copy names a registration record that a return cannot read", async t => 
   assert.deepEqual(await notComplete(), []);
 });
 
+// A copy can lose the Wizard's only return evidence, accept a different approval,
+// or treat a template, an unfinished request or publishing alone as applied practice.
+async function practiceCopyRecords(start = 1_800_000_000) {
+  const { web2ActivationProposal } = await import("../apps/community-wizard/server/web2-activation-setup.ts");
+  const { record: { body: plan } } = await web2NativeOriginal(INSTALLATION.originalJson);
+  const { communityId, directory } = plan.draft.configuration, learningRecords = a("7"), danceVerdicts = a("8");
+  const { sidecar } = await web2ActivationProposal(plan.draft, { communityId, directoryAddress: directory,
+    learningRecords, danceVerdicts }, start);
+  const template = { schema: "pirate.web2-private-practice-policy/1", dance: { policy: { configurationRevision: 2 },
+    source: { domain: { communityId, verifier: danceVerdicts }, pin: { learningRecords, directory } } } };
+  const live = { ...sidecar, transactionHash: h("a"), confirmedOnChain: true, live: true, restartElapsedMs: 100 };
+  const activation = { schema: "pirate.web2-private-practice-activation/1", installationId: SITE, planId: plan.planId,
+    generation: plan.generation, draftDigest: hashJson(plan.draft), communityId, configurationRevision: 2,
+    configurationUri: live.configurationUri, configurationSha256: live.configurationSha256,
+    activationTransactionHash: live.transactionHash, learningRecords, danceVerdicts,
+    danceOwnerContextExpiresAtSeconds: live.expiresAtSeconds, privatePractice: template, privatePracticeDigest: hashJson(template) };
+  const applied = { schema: "pirate.web2-private-practice-activation-applied/1", planId: plan.planId,
+    planDigest: canonicalDigest(plan), activationDigest: canonicalDigest(activation), configurationRevision: 2,
+    activationTransactionHash: live.transactionHash, learningRecords, danceVerdicts,
+    danceOwnerContextExpiresAtSeconds: live.expiresAtSeconds, restartElapsedMs: live.restartElapsedMs,
+    containers: [{ key: "app", id: "a".repeat(64), startedAt: "2026-12-01T00:00:00Z" }] };
+  return { sidecar, live, applied, template, signed: canonical(signRecord(activation, TRUST, ISSUER[ISSUER_KEY])),
+    backend: canonical({ bindingPolicy: signRecord({ ...RUNTIME, privatePracticeTemplate: template }, TRUST, ISSUER[ISSUER_KEY]) }) };
+}
+
+const practiceSidecar = "state/wizard/web2-activation-sidecar.json";
+const practiceReceipt = "state/plans/web2-private-practice-activation-applied.json";
+const practiceAdmission = "state/admission/web2-private-practice-activation.json";
+const practiceLine = (value: object) => canonical(value) + "\n";
+
+test("a reopened copy needs the Wizard approval after practice activation", async t => {
+  const { folder, notComplete } = await smallSite(t), copy = await archiveChecks(folder);
+  const { sidecar, live, applied, signed, backend, publishing, admission, publishingText, activation, practice,
+    original: published } = await practiceRestartRecords();
+  const missing = [{ object: practiceSidecar, reason: "the Wizard approval for the existing practice activation is missing from the copy" }];
+  await put(folder, { [BACKEND]: backend, [practiceReceipt]: canonical(applied) });
+  const lost = await copy();
+  assert.deepEqual(lost.problems, [practiceSidecar]);
+  assert.equal(await readFile(join(lost.opened, practiceReceipt), "utf8"), canonical(applied));
+  assert(!existsSync(join(lost.opened, practiceSidecar)));
+  assert.deepEqual(await notComplete(), missing);
+  await put(folder, { [practiceSidecar]: canonical({ ...live, transactionHash: h("b") }) });
+  assert.deepEqual(await notComplete(), [{ object: practiceSidecar,
+    reason: "the Wizard approval is unreadable or does not match the existing practice activation" }]);
+  await rm(join(folder, practiceSidecar));
+  await rm(join(folder, practiceReceipt));
+  assert.deepEqual(await notComplete(), [], "template alone");
+  const intent = "state/plans/web2-private-practice-activation-restart.json";
+  await put(folder, { [intent]: canonical({ schema: "pirate.web2-private-practice-activation-restart/1",
+    planId: applied.planId, planDigest: applied.planDigest, activationDigest: applied.activationDigest,
+    containers: applied.containers.map(row => ({ ...row, running: true })) }) });
+  assert.deepEqual((await copy()).problems, [], "restart intent alone");
+  await rm(join(folder, intent));
+  await put(folder, { [practiceAdmission]: "" });
+  const dormant = await copy();
+  assert.deepEqual(dormant.problems, []);
+  assert.equal((await stat(join(dormant.opened, practiceAdmission))).size, 0);
+  await put(folder, { [publishing]: canonical(published) });
+  assert.deepEqual(await notComplete(), [], "publishing alone");
+  const paired = { ...published, privatePracticeActivationDigest: applied.activationDigest };
+  for (const invalid of [{}, { ...published, planDigest: "e".repeat(64) }, { ...published, containers: [] },
+    { ...published, privatePracticeDigest: applied.activationDigest }, { ...paired, activationDigest: null },
+    { ...paired, privatePracticeActivationDigest: "" }, { ...paired, containers: [{}] }]) {
+    await put(folder, { [publishing]: canonical(invalid) });
+    assert.deepEqual((await copy()).problems, [publishing]);
+  }
+  await put(folder, { [publishing]: canonical(published) });
+  const pending = { ...sidecar, activationPending: true, transactionHash: live.transactionHash };
+  await put(folder, { [practiceSidecar]: canonical(pending) });
+  assert.deepEqual(await notComplete(), [], "waiting for confirmation");
+  await rm(join(folder, practiceSidecar));
+  await put(folder, { [publishing]: canonical({ ...published, privatePracticeActivationDigest: applied.activationDigest }) });
+  assert.deepEqual(await notComplete(), missing, "publishing also recorded practice");
+  await rm(join(folder, practiceAdmission));
+  await put(folder, { [practiceSidecar]: canonical(live) });
+  assert.deepEqual((await copy()).problems, [], "only the paired receipt survives");
+  const other = await practiceCopyRecords(live.validFromSeconds + 1);
+  assert.notEqual(other.applied.activationDigest, applied.activationDigest);
+  await put(folder, { [practiceSidecar]: canonical(other.live) });
+  const changed = await copy();
+  assert.deepEqual(changed.problems, [practiceSidecar], "same targets and transaction, different approved window");
+  assert.equal(await readFile(join(changed.opened, practiceSidecar), "utf8"), canonical(other.live));
+  await rm(join(folder, practiceSidecar));
+  await rm(join(folder, publishing));
+  await put(folder, { [practiceAdmission]: signed });
+  assert.deepEqual(await notComplete(), missing, "signed activation before the restart receipt");
+  await put(folder, { [practiceSidecar]: canonical({ ...pending, confirmedOnChain: true }) });
+  assert.deepEqual(await notComplete(), [], "confirmed and waiting for restart");
+  await put(folder, { [practiceReceipt]: canonical(applied), [practiceSidecar]: canonical(live) });
+  assert.deepEqual((await copy()).problems, []);
+  if (process.getuid && process.getuid() !== 0) {
+    const path = join(folder, practiceSidecar);
+    await chmod(path, 0);
+    try { assert.deepEqual((await copy()).problems, [practiceSidecar]); }
+    finally { await chmod(path, 0o600); }
+  }
+  for (const text of ["{", canonical(sidecar), canonical({ ...live, transactionHash: h("b") }),
+    canonical({ ...live, validFromSeconds: live.validFromSeconds + 1 }),
+    canonical({ ...live, commandHash: h("c") }), canonical({ ...live, batch: other.live.batch, requestDigest: other.live.requestDigest }),
+    canonical({ ...live, communityId: h("c") }), canonical({ ...live, configurationSha256: h("d") }),
+    canonical({ ...live, learningRecords: a("9") }), canonical({ ...live, expiresAtSeconds: live.expiresAtSeconds + 1 })]) {
+    await put(folder, { [practiceSidecar]: text });
+    const damaged = await copy();
+    assert.deepEqual(damaged.problems, [practiceSidecar]);
+    assert.equal(await readFile(join(damaged.opened, practiceSidecar), "utf8"), text);
+  }
+  await put(folder, { [practiceSidecar]: canonical(live), [practiceReceipt]: "{" });
+  assert.deepEqual((await copy()).problems, [practiceReceipt]);
+  await put(folder, { [practiceReceipt]: canonical({ ...applied, activationDigest: "f".repeat(64) }) });
+  assert.deepEqual((await copy()).problems, [practiceReceipt]);
+  await put(folder, { [practiceAdmission]: signed + "\n", [admission]: publishingText(activation),
+    [practiceSidecar]: practiceLine(live), [practiceReceipt]: practiceLine(practice),
+    [publishing]: practiceLine({ ...published, privatePracticeActivationDigest: "d".repeat(64) }) });
+  assert.deepEqual((await copy()).problems, [publishing]);
+  await rm(join(folder, publishing));
+  await put(folder, { [practiceAdmission]: "{}" });
+  assert.deepEqual((await copy()).problems, [practiceAdmission]);
+  for (const publishingActivationDigest of ["", "a".repeat(64)]) {
+    await put(folder, { [practiceAdmission]: signed + "\n", [publishing]: practiceLine(paired),
+      [practiceReceipt]: practiceLine({ ...applied, publishingActivationDigest }) });
+    assert.deepEqual((await copy()).problems, [practiceReceipt]);
+  }
+});
+
+test("a second copy needs the returned template's approval before the host signs it again", async t => {
+  const { sidecar, live, template, backend } = await practiceCopyRecords();
+  const returned = await copyInstallation(live.configurationSha256.slice(2));
+  const { folder } = await smallSite(t, returned), copy = await archiveChecks(folder);
+  await put(folder, { [BACKEND]: canonical({ bindingPolicy: signRecord({ ...RUNTIME, privatePractice: template }, TRUST, ISSUER[ISSUER_KEY]) }) });
+  assert.deepEqual((await copy()).problems, [], "static practice has no Wizard activation");
+  await put(folder, { [BACKEND]: backend });
+  const lost = await copy();
+  assert.deepEqual(lost.problems, [practiceSidecar]);
+  assert(!existsSync(join(lost.opened, practiceSidecar)));
+  await put(folder, { [practiceAdmission]: "", [practiceSidecar]: canonical(sidecar) });
+  assert.deepEqual((await copy()).problems, [], "the browser never reported the transaction");
+  const pending = { ...live, live: false, confirmedOnChain: false, activationPending: true };
+  await put(folder, { [practiceSidecar]: canonical(pending) });
+  assert.deepEqual((await copy()).problems, [], "waiting for the Wizard to confirm again");
+  await put(folder, { [practiceSidecar]: canonical({ ...pending, validFromSeconds: pending.validFromSeconds + 1 }) });
+  assert.deepEqual((await copy()).problems, [practiceSidecar]);
+  const other = await smallSite(t, await copyInstallation("f".repeat(64)));
+  await put(other.folder, { [BACKEND]: backend, [practiceSidecar]: canonical(pending) });
+  const otherCopy = await archiveChecks(other.folder);
+  assert.deepEqual((await otherCopy()).problems, [practiceSidecar], "another signed configuration");
+});
+
+// Losing all four local records must not hide a signed change of revision.
+// A different valid approval can have the same configuration but a different
+// activation digest. An unrelated or damaged completion cannot attest it.
+async function upgradedPracticeSite(t: TestContext, installation = INSTALLATION, priorPolicyDigest = "1".repeat(64)) {
+  const { original, upgrade, originalDigest, upgradeDigest } = await web2NativeUpgrade(installation.upgradeJson, installation.originalJson);
+  const { generation } = upgrade.record.body;
+  const { folder } = await smallSite(t, installation);
+  const db = new DatabaseSync(join(folder, "state/data/db/one.sqlite"));
+  try { addUpgrade(db, installation, generation); db.exec(recordSchema); } finally { db.close(); }
+  const { template, applied } = await practiceCopyRecords();
+  const bindingPolicy = signRecord({ ...RUNTIME, generation, privatePracticeTemplate: template }, TRUST, ISSUER[ISSUER_KEY]);
+  await put(folder, { [BACKEND]: canonical({ bindingPolicy }) });
+  const completed = { schema: "pirate.web2-state-preserving-upgrade-completed/1", installationId: SITE, durableScope,
+    originalDigest, originalPlanDigest: canonicalDigest(original.record.body), upgradeDigest, generation, previousGeneration: upgrade.previousGeneration,
+    releaseSha256: upgrade.releaseSha256, previousReleaseSha256: upgrade.previousReleaseSha256,
+    targetDigest: upgrade.record.body.targetDigest, successorPolicyDigest: canonicalDigest(bindingPolicy),
+    priorPolicyDigest, successorBootstrapDigest: "2".repeat(64), controllerApprovalDigest: "3".repeat(64) };
+  const publishingPin = { publishingActivationDigest: "b".repeat(64), priorPublishingReceiptSha256: "d".repeat(64),
+    priorContainers: [{ ...applied.containers[0]!, id: "e".repeat(64) }], successorContainers: applied.containers };
+  return { folder, copy: await archiveChecks(folder), completed, publishingPin };
+}
+
+const completedUpgrade = "state/plans/web2-upgrade-completed.json";
+
+test("the signed successor alone can establish practice after all local evidence is lost", async t => {
+  const { sidecar } = await practiceCopyRecords();
+  for (const authorized of [false, true]) {
+    const active = await copyInstallation(undefined, sidecar.configurationSha256.slice(2), authorized);
+    const { folder, copy } = await upgradedPracticeSite(t, active);
+    const lost = await copy();
+    assert.deepEqual(lost.problems, [practiceSidecar]);
+    for (const file of [practiceSidecar, practiceAdmission, practiceReceipt, completedUpgrade,
+      "state/plans/web2-publishing-activation-applied.json"]) assert(!existsSync(join(lost.opened, file)));
+    await put(folder, { [practiceSidecar]: canonical(sidecar) });
+    assert.deepEqual((await copy()).problems, [], "no activation digest binds a transaction");
+  }
+  const other = await upgradedPracticeSite(t, await copyInstallation(undefined, "f".repeat(64)));
+  await put(other.folder, { [practiceSidecar]: canonical(sidecar) });
+  assert.deepEqual((await other.copy()).problems, [practiceSidecar], "wrong signed successor configuration");
+});
+
+test("only a matching completion can bind the activation window and transaction", async t => {
+  const { live, applied } = await practiceCopyRecords();
+  const site = await upgradedPracticeSite(t, await copyInstallation(undefined, live.configurationSha256.slice(2)));
+  const { folder, copy, completed, publishingPin } = site;
+  const activationPin = { ...publishingPin, privatePracticeActivationDigest: applied.activationDigest,
+    priorPrivatePracticeReceiptSha256: "c".repeat(64), restartElapsedMs: 100 };
+  const receipt = { ...completed, activationPin };
+  await put(folder, { [completedUpgrade]: canonical(receipt), [practiceSidecar]: canonical(live) });
+  assert.deepEqual((await copy()).problems, []);
+  const other = await practiceCopyRecords(live.validFromSeconds + 1);
+  assert.equal(other.live.configurationSha256, live.configurationSha256);
+  for (const changed of [other.live, { ...live, transactionHash: h("b") }, { ...live, restartElapsedMs: 101 }]) {
+    await put(folder, { [practiceSidecar]: canonical(changed) });
+    assert.deepEqual((await copy()).problems, [practiceSidecar]);
+  }
+  await put(folder, { [practiceSidecar]: canonical(live) });
+  for (const change of [{ installationId: "another" }, { activationPins: activationPin }, { originalDigest: "a".repeat(64) }, { generation: 3 },
+    { originalPlanDigest: "b".repeat(64) }, { upgradeDigest: "a".repeat(64) }, { releaseSha256: "e".repeat(64) },
+    { successorPolicyDigest: "c".repeat(64) }, { activationPin: {} }, { activationPin: { ...activationPin, successorContainers: [] } },
+    { activationPin: { ...activationPin, privatePracticeActivationDigest: null } },
+    { activationPin: { ...publishingPin, restartElapsedMs: 100 } }]) {
+    const text = canonical({ ...receipt, ...change });
+    await put(folder, { [completedUpgrade]: text });
+    const rejected = await copy();
+    assert.deepEqual(rejected.problems, [completedUpgrade]);
+    assert.equal(await readFile(join(rejected.opened, completedUpgrade), "utf8"), text);
+  }
+  const paired = { ...applied, publishingActivationDigest: publishingPin.publishingActivationDigest };
+  await put(folder, { [practiceReceipt]: canonical(paired), [completedUpgrade]: canonical({ ...completed,
+    activationPin: { ...activationPin, privatePracticeActivationDigest: other.applied.activationDigest } }) });
+  assert.deepEqual((await copy()).problems, [completedUpgrade]);
+});
+
+async function practiceRestartRecords() {
+  const { sidecar, applied, live, signed, backend } = await practiceCopyRecords();
+  const publishing = "state/plans/web2-publishing-activation-applied.json";
+  const admission = "state/admission/web2-publishing-activation.json";
+  const { record } = await web2NativeOriginal(INSTALLATION.originalJson), plan = record.body;
+  const { selectionFor } = await import("../packages/release/managed-publishing-admission.ts");
+  const { ownerAuthorizationTypedData } = await import("../packages/community/owner-authorization-typed-data.ts");
+  const { web2PublishingActivationBodyFor } = await import("../packages/community/web2-publishing-activation.ts");
+  const { configuration, deployment, enrollment } = plan.draft;
+  const fixture = await renewalFixture(undefined, { publisher: configuration.publisher, attendedInstallationId: SITE });
+  const registration = fixture.config("copy", 1_800_000_000, 1_800_003_600).registrations[0]!.body;
+  const selection = selectionFor({ ...registration, scope: { ...registration.scope, controller: configuration.controller,
+    deploymentDigest: hashJson(deployment), enrollmentId: enrollment.enrollmentId } });
+  const { communityId, ownerWallet, policy, validFrom, expiresAt } = selection.grant;
+  const authorization = { schema: "pirate.owner-publishing-authorization/2" as const, communityId, ownerWallet, policy, validFrom, expiresAt };
+  const attachment = { schema: "pirate.web2-publishing-attachment/1" as const, selection,
+    authorization: { authorization, signature: await fixture.controller.signTypedData(ownerAuthorizationTypedData(authorization, configuration)) },
+    custodyBindingDigest: fixture.custodyBindingDigest };
+  const activation = web2PublishingActivationBodyFor({ plan, attachment: { ...attachment, digest: hashJson(attachment) } });
+  const rotation = { ...activation, managedProfileHash: h("e"), managedProfileGeneration: 2 };
+  const original = { schema: "pirate.web2-publishing-activation-applied/1", planId: applied.planId,
+    planDigest: applied.planDigest, activationDigest: canonicalDigest(activation), containers: applied.containers };
+  const practice = { ...applied, publishingActivationDigest: original.activationDigest };
+  const published = { ...original, privatePracticeActivationDigest: applied.activationDigest };
+  const publishingText = (current: typeof activation | null) => current ? canonical(signRecord(current, TRUST, ISSUER[ISSUER_KEY])) + "\n" : "{}\n";
+  return { record, sidecar, applied, live, signed, backend, publishing, admission, activation, rotation, original, practice, published, publishingText } as const;
+}
+
+// An older link can hide a lost later one. Different spellings can also hide
+// equal starts, and a partial rollback can split the ordered set of containers.
+for (const scheduled of [false, true])
+test(`${scheduled ? "scheduled" : "manual"} copies check practice receipts after a restart`, { timeout: 120_000 }, async t => {
+  const { applied, live, signed, backend, publishing, admission, activation, rotation, original, practice, published,
+    publishingText } = await practiceRestartRecords();
+  const app = applied.containers[0]!, worker = { ...app, key: "worker", id: "f".repeat(64) };
+  const later = { ...app, startedAt: "2026-12-01T00:00:00.000000001Z" };
+  const same = [{ ...app, startedAt: "2026-12-01T01:00:00.000+01:00" }];
+  const rotated = { ...original, activationDigest: canonicalDigest(rotation), containers: [later] };
+  const linkedRotation = { ...rotated, privatePracticeActivationDigest: applied.activationDigest };
+
+  function scenario(label: string, pub: object | null, active: object | null, problem?: string,
+    current: typeof activation | null = activation): CopyChanges[number] {
+    const files: Record<string, string> = { [BACKEND]: backend };
+    if (pub || active) files[practiceSidecar] = canonical(live) + "\n";
+    if (pub && active) {
+      files[practiceAdmission] = signed + "\n";
+      files[admission] = publishingText(current);
+    }
+    if (pub) files[publishing] = canonical(pub) + "\n";
+    if (active) files[practiceReceipt] = canonical(active) + "\n";
+    const absent = [publishing, practiceReceipt, practiceAdmission, admission, practiceSidecar].filter(path => !(path in files));
+    return [label, async folder => {
+      for (const path of absent) await rm(join(folder, path), { force: true });
+      await put(folder, files);
+      return problem;
+    }, async opened => {
+      for (const [path, text] of Object.entries(files)) assert.equal(await readFile(join(opened, path), "utf8"), text, label);
+      for (const path of absent) assert(!existsSync(join(opened, path)), label);
+    }];
+  }
+
+  await checkCopies(t, scheduled, [
+    scenario("dormant template", null, null),
+    scenario("equivalent instants", published, { ...practice, containers: same }),
+    scenario("equal starts need publishing link", original, { ...practice, containers: same }, publishing),
+    scenario("equal starts need practice link", { ...published, containers: same }, applied, practiceReceipt),
+    scenario("practice started last", original, { ...practice, containers: [later] }),
+    scenario("missing later practice link", original, { ...applied, containers: [later] }, practiceReceipt),
+    scenario("only older publishing links", published, { ...applied, containers: [later] }, practiceReceipt),
+    scenario("publishing started last", { ...published, containers: [later] }, applied),
+    scenario("missing later publishing link", { ...original, containers: [later] }, applied, publishing),
+    scenario("only older practice links", { ...original, containers: [later] }, practice, publishing),
+    scenario("later practice names another activation", original,
+      { ...practice, publishingActivationDigest: rotated.activationDigest, containers: [later] }, practiceReceipt),
+    scenario("later publishing names another activation",
+      { ...published, privatePracticeActivationDigest: "d".repeat(64), containers: [later] }, applied, publishing),
+    scenario("stale link after rotation", rotated, practice, publishing, rotation),
+    scenario("rotation names practice", linkedRotation, practice, undefined, rotation),
+    scenario("unverifiable publishing admission", published, practice, admission, null),
+    scenario("receipts agree but publishing was superseded", published, practice, publishing, rotation),
+    scenario("only one container restarted", { ...published, containers: [later, worker] },
+      { ...applied, containers: [app, worker] }),
+    scenario("mixed starts despite both links", { ...published, containers: [later, worker] },
+      { ...practice, containers: [app, { ...worker, startedAt: later.startedAt }] }, publishing),
+    scenario("partial rollback", { ...published, containers: [{ ...later, id: worker.id }] }, practice, publishing),
+    scenario("return with practice alone", null, practice),
+    scenario("return with publishing alone", published, null),
+  ]);
+});
+
+// The restart pins both admissions before either write. A first publishing
+// receipt can lose its practice link. Even after intent removal, confirmation
+// can leave damaged bytes for upgrade. A live pair also needs confirmed approval.
+for (const scheduled of [false, true])
+test(`${scheduled ? "scheduled" : "manual"} copies retain practice restart evidence`, { timeout: 120_000 }, async t => {
+  const { record, applied, live, signed, backend, publishing, admission, activation, rotation, original, practice, published,
+    publishingText } = await practiceRestartRecords();
+  const start = "state/plans/web2-start-intent.json", restart = "state/plans/web2-private-practice-activation-restart.json";
+  const line = practiceLine;
+  const { planId, planDigest } = applied;
+  const common = { [BACKEND]: backend, "state/plans/web2-original.json": line(record),
+    [start]: line({ planId, planDigest, targetDigest: record.body.targetDigest, installationId: SITE }) };
+  const dormant = { ...common, [practiceAdmission]: "", [admission]: "" };
+  const only = { ...common, [admission]: publishingText(activation), [publishing]: line(original) };
+  const linked = { ...common, [admission]: only[admission], [practiceAdmission]: signed + "\n", [publishing]: line(published) };
+  const intent = { schema: "pirate.web2-private-practice-activation-restart/1", planId, planDigest,
+    activationDigest: applied.activationDigest, publishingActivationDigest: original.activationDigest,
+    containers: applied.containers.map(row => ({ ...row, running: true, startedAt: "2026-11-30T00:00:00Z" })) };
+  const before = { ...common, [admission]: only[admission], [practiceAdmission]: linked[practiceAdmission],
+    [restart]: line(intent), [practiceSidecar]: line({ ...live, live: false, activationPending: true, restartElapsedMs: null }) };
+  const interrupted = { ...before, [publishing]: linked[publishing] };
+  const settled = { ...linked, [practiceReceipt]: line(practice), [practiceSidecar]: line(live) };
+  const pending = { ...settled, [practiceSidecar]: interrupted[practiceSidecar] };
+  const reopened = { ...settled,
+    [practiceSidecar]: line({ ...live, live: false, activationPending: true, confirmedOnChain: false }) };
+  const app = applied.containers[0]!, worker = { ...app, key: "worker", id: "f".repeat(64) };
+  const prior = intent.containers[0]!;
+  const two = { ...interrupted, [restart]: line({ ...intent,
+    containers: [{ ...prior, key: worker.key, id: worker.id }, prior] }),
+    [publishing]: line({ ...published, containers: [app, worker] }) };
+
+  type Files = Record<string, string>;
+  function copy(label: string, files: Files, problem?: string): CopyChanges[number] {
+    const absent = [restart, publishing, practiceReceipt, admission, practiceAdmission, practiceSidecar].filter(path => !(path in files));
+    return [label, async folder => {
+      for (const path of absent) await rm(join(folder, path), { force: true });
+      await put(folder, files);
+      return problem;
+    }, async opened => {
+      for (const [path, text] of Object.entries(files))
+        assert.deepEqual(await readFile(join(opened, path)), Buffer.from(text), path);
+      for (const path of absent) assert(!existsSync(join(opened, path)), path);
+    }];
+  }
+  // Each fault gets its own successful copy and marker, even if another case fails.
+  function fault(label: string, good: Files, path: string, replacement: string | undefined, problem = path) {
+    return t.test(label, child => {
+      const changed = { ...good };
+      assert(Object.hasOwn(good, path));
+      assert.notEqual(good[path], replacement);
+      if (replacement === undefined) delete changed[path];
+      else changed[path] = replacement;
+      return checkCopies(child, scheduled, [copy("unchanged control for " + label, good), copy(label, changed, problem)]);
+    });
+  }
+
+  await t.test("valid setup stages", child => checkCopies(child, scheduled, [
+    copy("dormant empty slots", dormant),
+    copy("retry parses the publishing admission as JSON", { ...interrupted, [admission]: only[admission].slice(0, -1) }),
+    copy("both writes before restart intent removal", { ...interrupted, [practiceReceipt]: line(practice) }),
+    copy("both receipts before the Wizard saves completion", pending),
+    copy("reopened for confirmation", reopened),
+    copy("publishing predates the intent", { ...before, [publishing]: line({ ...original,
+      containers: [{ ...app, startedAt: "2026-11-29T00:00:00Z" }] }) }),
+    copy("publishing at the intent start", { ...before, [publishing]: line({ ...original,
+      containers: [{ ...app, startedAt: prior.startedAt }] }) }),
+    copy("only one start advanced", { ...two, [publishing]: line({ ...original,
+      containers: [app, { ...worker, startedAt: prior.startedAt }] }) }),
+  ]));
+  for (const path of [admission, practiceAdmission]) {
+    await fault("before either receipt missing " + path, before, path, undefined);
+    await fault("before either receipt with empty " + path, before, path, "");
+  }
+  await fault("before either receipt missing practice LF", before, practiceAdmission, signed);
+  await fault("before either receipt with a different practice pin", before, restart,
+    line({ ...intent, activationDigest: "f".repeat(64) }));
+  await fault("before either receipt with a different publishing pin", before, restart,
+    line({ ...intent, publishingActivationDigest: canonicalDigest(rotation) }));
+  await fault("before either receipt missing the publishing pin", before, restart,
+    line({ schema: intent.schema, planId, planDigest, activationDigest: applied.activationDigest, containers: intent.containers }));
+  await fault("first publishing write lost the practice link", interrupted, publishing, line(original));
+  await fault("both starts advanced without the link", two, publishing, line({ ...original, containers: [app, worker] }));
+  await fault("first write and intent name different containers", interrupted, restart,
+    line({ ...intent, containers: [{ ...prior, id: worker.id }] }));
+  for (const [stage, files] of [["pending", pending], ["reopened", reopened]] as const) {
+    await fault(stage + " missing publishing admission", files, admission, undefined);
+    await fault(stage + " with empty publishing admission", files, admission, "");
+    for (const path of [publishing, practiceAdmission] as const)
+      await fault(stage + " missing final LF in " + path, files, path, files[path].slice(0, -1));
+  }
+  await fault("interrupted with stale publishing receipt", interrupted, publishing,
+    line({ ...published, activationDigest: canonicalDigest(rotation) }));
+  await fault("interrupted with unreadable publishing admission", interrupted, admission, "{\n");
+  await fault("interrupted with a different publishing pin", interrupted, restart,
+    line({ ...JSON.parse(interrupted[restart]), publishingActivationDigest: canonicalDigest(rotation) }));
+  for (const path of [publishing, practiceAdmission] as const) {
+    const text = interrupted[path];
+    assert(text.endsWith("\n"));
+    await fault("interrupted missing final LF in " + path, interrupted, path, text.slice(0, -1));
+  }
+  await fault("publishing alone after rotation", only, admission, publishingText(rotation), publishing);
+  for (const path of [admission, practiceAdmission]) {
+    await fault("interrupted missing " + path, interrupted, path, undefined);
+    await fault("interrupted with empty " + path, interrupted, path, "");
+    await fault("live pair missing " + path, settled, path, undefined);
+    await fault("live pair with empty " + path, settled, path, "");
+  }
+  for (const path of [publishing, practiceReceipt, practiceAdmission, practiceSidecar] as const) {
+    const text = settled[path];
+    assert(text.endsWith("\n"));
+    await fault("live pair missing final LF in " + path, settled, path, text.slice(0, -1));
+  }
+  await fault("live without confirmation", settled, practiceSidecar, line({ ...live, confirmedOnChain: false }));
+  await fault("live and still pending", settled, practiceSidecar, line({ ...live, activationPending: true }));
+  await fault("neither live nor pending", settled, practiceSidecar, line({ ...live, live: false }));
+  await fault("extra practice envelope field", settled, practiceAdmission, line({ ...JSON.parse(signed), extra: true }));
+  await fault("publishing alone missing receipt LF", only, publishing, only[publishing].slice(0, -1));
+  await t.test("publishing admission only needs JSON", child => checkCopies(child, scheduled, [
+    copy("live publishing admission without LF", { ...settled, [admission]: settled[admission].slice(0, -1) }),
+  ]));
+});
+
+// A rollback can replace publishing and stop before writing practice. Neither
+// the activation digests nor the absence of a completion exposes the split.
+test("a rollback to the original plan must leave compatible applied receipts", async t => {
+  const { folder } = await smallSite(t), copy = await archiveChecks(folder);
+  const { applied, live, signed, backend, publishing, admission, activation, rotation, original: publishingOnly,
+    practice, published, publishingText } = await practiceRestartRecords();
+  const records = { [BACKEND]: backend, [practiceAdmission]: signed + "\n", [admission]: publishingText(activation),
+    [practiceSidecar]: practiceLine(live), [practiceReceipt]: practiceLine(practice), [publishing]: practiceLine(published) };
+  await put(folder, records);
+  assert.deepEqual((await copy()).problems, []);
+  // Drop just one companion digest from an otherwise valid pair.
+  for (const [path, unlinked] of [[publishing, publishingOnly], [practiceReceipt, applied]] as const) {
+    const bytes = { ...records, [path]: canonical(unlinked) + "\n" };
+    await put(folder, bytes);
+    const incomplete = await copy();
+    assert.deepEqual(incomplete.problems, [path]);
+    for (const [file, text] of Object.entries(bytes))
+      assert.equal(await readFile(join(incomplete.opened, file), "utf8"), text);
+  }
+  await put(folder, records);
+  const app = applied.containers[0]!, replacement = { ...app, id: "f".repeat(64) };
+  const worker = { ...replacement, key: "worker" };
+  for (const containers of [[replacement], [{ ...app, key: "other" }], [app, worker]]) {
+    const text = canonical({ ...published, containers }) + "\n";
+    await put(folder, { [publishing]: text });
+    const split = await copy();
+    assert.deepEqual(split.problems, [publishing]);
+    for (const [path, bytes] of Object.entries({ ...records, [publishing]: text }))
+      assert.equal(await readFile(join(split.opened, path), "utf8"), bytes);
+  }
+  await put(folder, { [practiceReceipt]: practiceLine({ ...applied, containers: [app, worker] }),
+    [publishing]: practiceLine({ ...published, containers: [worker, app] }) });
+  assert.deepEqual((await copy()).problems, [publishing], "order matters even without a publishing link on practice");
+
+  const restarted = [{ ...app, startedAt: "2026-12-02T00:00:00Z" }];
+  await put(folder, { [practiceReceipt]: practiceLine(applied), [publishing]: practiceLine({ ...published, containers: restarted }) });
+  assert.deepEqual((await copy()).problems, [], "practice predates publishing");
+  await put(folder, { [practiceReceipt]: practiceLine({ ...practice, containers: restarted }), [publishing]: practiceLine(published) });
+  assert.deepEqual((await copy()).problems, [], "practice restarted later");
+  const rotated = { ...published, activationDigest: canonicalDigest(rotation) };
+  await put(folder, { [admission]: publishingText(rotation), [publishing]: practiceLine(rotated) });
+  assert.deepEqual((await copy()).problems, [practiceReceipt], "an older receipt cannot explain a later publishing rotation");
+  await put(folder, { [practiceReceipt]: records[practiceReceipt], [publishing]: practiceLine({ ...rotated, containers: restarted }) });
+  assert.deepEqual((await copy()).problems, [], "publishing rotated on the same containers");
+  await put(folder, { [practiceSidecar]: practiceLine({ ...live, restartElapsedMs: 101 }) });
+  assert.deepEqual((await copy()).problems, [practiceSidecar], "the live Wizard and practice receipt disagree");
+  await put(folder, { [practiceSidecar]: practiceLine({ ...live, live: false, activationPending: true, restartElapsedMs: null }) });
+  assert.deepEqual((await copy()).problems, [], "the Wizard has yet to record the restart");
+});
+
+// Recovery replaces containers but keeps the activation digests. A stale
+// completion must not pass just because the Wizard and both receipts agree.
+test("a recovered pair must name the successor containers in the copy", async t => {
+  const { applied, live, signed, publishing, admission, activation, rotation, practice, published,
+    publishingText } = await practiceRestartRecords();
+  const { folder, copy, completed, publishingPin } = await upgradedPracticeSite(t,
+    await copyInstallation(undefined, live.configurationSha256.slice(2)));
+  const activationPin = { ...publishingPin, publishingActivationDigest: published.activationDigest,
+    privatePracticeActivationDigest: applied.activationDigest, priorPrivatePracticeReceiptSha256: "c".repeat(64),
+    restartElapsedMs: applied.restartElapsedMs };
+  const records = { [practiceAdmission]: signed + "\n", [admission]: publishingText(activation),
+    [practiceSidecar]: practiceLine(live), [practiceReceipt]: practiceLine(practice), [publishing]: practiceLine(published) };
+  const current = canonical({ ...completed, activationPin });
+  await put(folder, { ...records, [completedUpgrade]: current });
+  assert.deepEqual((await copy()).problems, []);
+  const stale = canonical({ ...completed, activationPin: { ...activationPin,
+    successorContainers: [{ ...applied.containers[0]!, id: "f".repeat(64) }] } });
+  await put(folder, { [completedUpgrade]: stale });
+  const rejected = await copy();
+  assert.deepEqual(rejected.problems, [completedUpgrade]);
+  for (const [path, text] of Object.entries({ ...records, [completedUpgrade]: stale }))
+    assert.equal(await readFile(join(rejected.opened, path), "utf8"), text);
+
+  const restarted = [{ ...applied.containers[0]!, startedAt: "2026-12-02T00:00:00Z" }];
+  for (const changed of [{ ...activationPin, successorContainers: restarted },
+    { ...activationPin, restartElapsedMs: 101 }, { ...activationPin, publishingActivationDigest: "e".repeat(64) }]) {
+    await put(folder, { [completedUpgrade]: canonical({ ...completed, activationPin: changed }) });
+    assert.deepEqual((await copy()).problems, [completedUpgrade]);
+  }
+  await put(folder, { [completedUpgrade]: stale });
+  await rm(join(folder, publishing));
+  assert.deepEqual((await copy()).problems, [completedUpgrade], "practice alone exposes the stale pin");
+  await put(folder, { [completedUpgrade]: current });
+  assert.deepEqual((await copy()).problems, [], "practice does not require a new publishing receipt");
+  const rotated = { ...published, activationDigest: canonicalDigest(rotation), containers: restarted };
+  await put(folder, { [admission]: publishingText(rotation), [publishing]: practiceLine(rotated) });
+  assert.deepEqual((await copy()).problems, [], "publishing rotated after a restart on the same IDs");
+  await rm(join(folder, practiceReceipt));
+  for (const changed of [{ ...published, containers: restarted },
+    { ...rotated, containers: [{ ...restarted[0]!, startedAt: "2026-11-30T00:00:00Z" }] }]) {
+    await put(folder, { [publishing]: practiceLine(changed),
+      [admission]: publishingText(changed.activationDigest === published.activationDigest ? activation : rotation) });
+    assert.deepEqual((await copy()).problems, [completedUpgrade]);
+  }
+  await put(folder, { [publishing]: canonical(rotated) + "\n", [completedUpgrade]: stale });
+  assert.deepEqual((await copy()).problems, [completedUpgrade], "only the rotated publishing receipt survives");
+});
+
+// The first upgrade cannot point back to another upgrade. A later completion
+// must refer to the predecessor of the signed active release.
+test("a copy checks the predecessor before treating a completion as publishing alone", async t => {
+  const first = await upgradedPracticeSite(t);
+  const receipt = { ...first.completed, activationPin: first.publishingPin };
+  const impossible = canonical({ ...receipt, predecessorDigest: "a".repeat(64) });
+  await put(first.folder, { [completedUpgrade]: impossible });
+  const refused = await first.copy();
+  assert.deepEqual(refused.problems, [completedUpgrade]);
+  assert.equal(await readFile(join(refused.opened, completedUpgrade), "utf8"), impossible);
+
+  const { upgrade, upgradeDigest } = await web2NativeUpgrade(INSTALLATION.upgradeJson, INSTALLATION.originalJson);
+  const next = { ...upgrade, previousGeneration: upgrade.record.body.generation, previousUpgradeDigest: upgradeDigest,
+    previousPlanDigest: nativeDigest(upgrade.record.body), previousReleaseSha256: upgrade.releaseSha256,
+    releaseSha256: "9".repeat(64), record: signRecord({ ...upgrade.record.body, generation: 3 }, TRUST, ISSUER[ISSUER_KEY]) };
+  const { folder, copy, completed, publishingPin } = await upgradedPracticeSite(t, { ...INSTALLATION,
+    upgradeJson: nativeCanonical(next), upgradeDigest: nativeDigest(next), releaseSha256: next.releaseSha256 }, receipt.successorPolicyDigest);
+  const prior = { upgrade, receipt, launchDigest: "4".repeat(64), successorPolicyDigest: completed.successorPolicyDigest };
+  const predecessorDigest = canonicalDigest(prior), path = "state/plans/web2-upgrade-predecessor-" + predecessorDigest + ".json";
+  const later = { ...completed, activationPin: publishingPin };
+  await put(folder, { [path]: canonical(prior), [completedUpgrade]: canonical({ ...later, predecessorDigest }) });
+  assert.deepEqual((await copy()).problems, []);
+  for (const row of [later, { ...later, predecessorDigest: "bad" }, { ...later, predecessorDigest: "f".repeat(64) }]) {
+    const text = canonical(row);
+    await put(folder, { [completedUpgrade]: text });
+    const rejected = await copy();
+    assert.deepEqual(rejected.problems, [completedUpgrade]);
+    assert.equal(await readFile(join(rejected.opened, completedUpgrade), "utf8"), text);
+  }
+  const changed = { ...prior, successorPolicyDigest: "f".repeat(64) }, digest = canonicalDigest(changed);
+  await put(folder, { ["state/plans/web2-upgrade-predecessor-" + digest + ".json"]: canonical(changed),
+    [completedUpgrade]: canonical({ ...later, predecessorDigest: digest }) });
+  assert.deepEqual((await copy()).problems, [completedUpgrade], "the named predecessor belongs to another successor");
+});
+
+// A publishing-only pin still describes the successor containers. Recovery
+// can leave the old pin with a new receipt or the reverse.
+test("a publishing-only completion checks each surviving receipt across restarts", async t => {
+  const { folder, copy, completed, publishingPin: pin } = await upgradedPracticeSite(t);
+  const { applied, live, signed, publishing, admission, activation, rotation, original: published,
+    publishingText } = await practiceRestartRecords();
+  const publishingPin = { ...pin, publishingActivationDigest: published.activationDigest };
+  const app = applied.containers[0]!, restarted = [{ ...app, startedAt: "2026-12-02T00:00:00Z" }];
+  const current = canonical({ ...completed, activationPin: publishingPin });
+  const stale = canonical({ ...completed, activationPin: { ...publishingPin,
+    successorContainers: [{ ...app, id: "f".repeat(64) }] } });
+  const text = canonical(published) + "\n";
+  await put(folder, { [completedUpgrade]: current, [publishing]: text, [admission]: publishingText(activation) });
+  assert.deepEqual((await copy()).problems, [], "no practice approval needed");
+  await put(folder, { [completedUpgrade]: stale });
+  const rejected = await copy();
+  assert.deepEqual(rejected.problems, [completedUpgrade]);
+  assert.equal(await readFile(join(rejected.opened, completedUpgrade), "utf8"), stale);
+  assert.equal(await readFile(join(rejected.opened, publishing), "utf8"), text);
+
+  const rotated = { ...published, activationDigest: canonicalDigest(rotation), containers: restarted };
+  await put(folder, { [admission]: publishingText(rotation), [publishing]: practiceLine(rotated) });
+  assert.deepEqual((await copy()).problems, [completedUpgrade], "rotation cannot replace containers");
+  await put(folder, { [completedUpgrade]: current });
+  assert.deepEqual((await copy()).problems, [], "rotation after a restart");
+  for (const changed of [{ ...published, containers: restarted },
+    { ...rotated, containers: [{ ...app, startedAt: "2026-11-30T00:00:00Z" }] }]) {
+    await put(folder, { [publishing]: practiceLine(changed),
+      [admission]: publishingText(changed.activationDigest === published.activationDigest ? activation : rotation) });
+    assert.deepEqual((await copy()).problems, [completedUpgrade]);
+  }
+
+  const practice = { ...applied, publishingActivationDigest: published.activationDigest, containers: restarted };
+  await put(folder, { [publishing]: text, [practiceReceipt]: practiceLine(practice), [admission]: publishingText(activation),
+    [practiceAdmission]: signed + "\n", [practiceSidecar]: practiceLine(live) });
+  assert.deepEqual((await copy()).problems, [], "practice began after the publishing-only upgrade");
+  const unlinked = canonical({ ...applied, containers: restarted }) + "\n";
+  await put(folder, { [practiceReceipt]: unlinked });
+  const missingLink = await copy();
+  assert.deepEqual(missingLink.problems, [practiceReceipt]);
+  for (const [path, bytes] of Object.entries({ [completedUpgrade]: current, [publishing]: text, [practiceReceipt]: unlinked }))
+    assert.equal(await readFile(join(missingLink.opened, path), "utf8"), bytes);
+  await put(folder, { [practiceReceipt]: practiceLine(practice),
+    [publishing]: practiceLine({ ...published, privatePracticeActivationDigest: applied.activationDigest }) });
+  assert.deepEqual((await copy()).problems, [completedUpgrade], "the original publishing receipt cannot acquire a link");
+  await put(folder, { [admission]: publishingText(rotation), [publishing]: practiceLine({ ...rotated,
+    privatePracticeActivationDigest: applied.activationDigest,
+    containers: [{ ...app, startedAt: "2026-12-03T00:00:00Z" }] }) });
+  assert.deepEqual((await copy()).problems, [], "later rotation records practice");
+  await rm(join(folder, publishing));
+  assert.deepEqual((await copy()).problems, [], "only later practice survives");
+  await put(folder, { [completedUpgrade]: stale });
+  assert.deepEqual((await copy()).problems, [completedUpgrade], "later practice still uses the successor IDs");
+});
+
+test("a publishing-only upgrade allows both dormant and later practice", async t => {
+  const { folder, copy, completed, publishingPin } = await upgradedPracticeSite(t);
+  const { applied, live } = await practiceCopyRecords();
+  assert.deepEqual((await copy()).problems, []);
+  await put(folder, { [completedUpgrade]: canonical(completed) });
+  assert.deepEqual((await copy()).problems, [], "no activation at upgrade");
+  await put(folder, { [completedUpgrade]: canonical({ ...completed, activationPin: publishingPin }) });
+  assert.deepEqual((await copy()).problems, []);
+  await put(folder, { [practiceReceipt]: canonical(applied) });
+  assert.deepEqual((await copy()).problems, [practiceSidecar]);
+  await put(folder, { [practiceSidecar]: canonical(live) });
+  assert.deepEqual((await copy()).problems, []);
+  // A recovered completion can retain a later activation while the plan still says revision one.
+  await rm(join(folder, practiceReceipt));
+  await rm(join(folder, practiceSidecar));
+  await put(folder, { [completedUpgrade]: canonical({ ...completed, activationPin: { ...publishingPin,
+    privatePracticeActivationDigest: applied.activationDigest, priorPrivatePracticeReceiptSha256: "c".repeat(64), restartElapsedMs: 100 } }) });
+  assert.deepEqual((await copy()).problems, [practiceSidecar]);
+});
+
+test("an observed practice record cannot disappear into the exclusions", async t => {
+  const { folder } = await smallSite(t), copy = await archiveChecks(folder);
+  const { backend, signed } = await practiceCopyRecords();
+  await put(folder, { [BACKEND]: backend, [practiceAdmission]: signed });
+  const path = join(folder, practiceAdmission);
+  const removed = await copy(undefined, async () => { await rm(path, { force: true }); return roomy(); });
+  assert.deepEqual(removed.problems, [practiceAdmission]);
+  assert(!existsSync(join(removed.opened, practiceAdmission)));
+  await symlink(join(folder, BACKEND), path);
+  const linked = await copy();
+  assert.deepEqual(linked.problems, [practiceAdmission]);
+  assert(!existsSync(join(linked.opened, practiceAdmission)));
+  await rm(path);
+  assert.deepEqual((await copy()).problems, [], "absent from the outset");
+  await put(folder, { [completedUpgrade]: "{}" });
+  assert.deepEqual((await copy()).problems, [completedUpgrade], "no active upgrade in the snapshot");
+});
+
 // Ways to fail: a return stops at one of these in a copy that is called good, after the older
 // copies were deleted; or a whole one is named.
 test("a copy names every other record with which a return stops", async t => {
@@ -2952,6 +3630,83 @@ test(`${scheduled ? "scheduled" : "manual"} copies need accepted audio until pos
   ], /index/);
 });
 
+// A draft can lose its selected version before seal, or retain a different image
+// under the right key. Removal and cleanup must still allow a complete copy.
+for (const scheduled of [false, true])
+test(`${scheduled ? "scheduled" : "manual"} copies check the selected draft cover before seal`, { timeout: 120_000 }, async t => {
+  const { communityId, origin } = context, post = h("8"), audio = "song", master = "staging/draft/audio";
+  const folder = await mediaSite(t, [], `
+    INSERT INTO media_submissions(submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
+      metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,object_key,upload_state,created_at)
+    VALUES('draft','${hostAccount}','${h("4")}','${post}','draft','${hashText("draft")}',
+      '{"acceptedPolicy":"${UNREGISTERED_OWNER_POLICY_VERSION}"}','${hostWallet}','null','${hashText(audio)}',4,'${master}','reserved',1);`);
+  const picture = (red: number) => encodeProfilePng({ width: 1, height: 1, pixels: Buffer.from([red, 2, 3, 255]) });
+  const selected = picture(10), other = picture(20);
+  const db = new DatabaseSync(join(folder, app));
+  let key: string, metadata: string;
+  try {
+    const d1 = sqliteD1(db) as unknown as D1Database;
+    await withStore(folder, async media => {
+      for (const body of [other, selected])
+        await saveSongArtwork(d1, media, communityId, hostAccount, "draft",
+          new Request(origin, { method: "PUT", body: new Uint8Array(body) }));
+      const { etag } = (await media.put(master, audio, { customMetadata: { sha256: hashText(audio) } }))!;
+      db.prepare("UPDATE media_submissions SET upload_state='uploaded',object_etag=?").run(etag);
+    });
+    metadata = (await ownedSubmission(d1, "draft", hostAccount)).metadata_json;
+    key = `song-artwork/${communityId}/${post}/${JSON.parse(metadata).draftArtwork.version}`;
+  } finally { db.close(); }
+
+  const retained = (expected?: Buffer) => async (opened: string) => {
+    const copy = new DatabaseSync(join(opened, app), { readOnly: true });
+    try { assert.equal(copy.prepare("SELECT metadata_json FROM media_submissions").get()?.metadata_json, metadata); }
+    finally { copy.close(); }
+    await withStore(opened, async media => {
+      assert.equal(await (await media.get(master))?.text(), audio);
+      const cover = await media.get(key);
+      assert.deepEqual(cover && Buffer.from(await cover.arrayBuffer()), expected ?? null);
+    });
+  };
+  const beforeAudio = (state: "reserved" | "uploading", lease: string | null, problem?: string): CopyFixture => async (_, db) => {
+    db.prepare("UPDATE media_submissions SET upload_state=?,object_etag=NULL,upload_lease=?").run(state, lease);
+    return problem;
+  };
+  await checkSiteCopies(folder, scheduled, [
+    ["selected replacement", "", retained(selected)],
+    ["missing digest", async (_, db) => {
+      db.exec("UPDATE media_submissions SET metadata_json=json_remove(metadata_json,'$.draftArtwork.sha256')");
+      return key;
+    }],
+    ["different digest", async (_, db) => {
+      db.prepare("UPDATE media_submissions SET metadata_json=json_set(metadata_json,'$.draftArtwork.sha256',?)").run(h("0"));
+      return key;
+    }],
+    ["missing cover version", async (_, db) => {
+      db.exec("UPDATE media_submissions SET metadata_json=json_remove(metadata_json,'$.draftArtwork.version')");
+      return `song cover for ${post}`;
+    }],
+    ["changed image", async () => {
+      await withStore(folder, media => media.put(key, new Uint8Array(other)));
+      return key;
+    }, retained(other)],
+    ["missing selection", async () => {
+      await withStore(folder, async media => {
+        await media.delete(key);
+        await media.put(`song-artwork/${communityId}/${post}/${randomUUID()}`, new Uint8Array(selected));
+        await media.put(key.replace(communityId, h("9")), new Uint8Array(selected));
+      });
+      return key;
+    }, retained()],
+    ["reserved", beforeAudio("reserved", null, key)],
+    ["active upload", beforeAudio("uploading", "upload", key)],
+    ["cleanup owns the upload", beforeAudio("uploading", "cleanup:taken")],
+    ["deliberate removal", async (_, db) => {
+      await withStore(folder, media => removeSongArtwork(sqliteD1(db) as unknown as D1Database, media, communityId, hostAccount, "draft"));
+      return undefined;
+    }],
+  ], /index/);
+});
+
 // Retain the ingest bytes. The feed payload replaces local paths with published references.
 async function replayParts(folder: string) {
   const cwd = await mkdtemp(join(folder, "capture-"));
@@ -3194,6 +3949,12 @@ test("a retained replay needs the published playlist, initialization and every r
     assert.deepEqual((await copy()).problems, []);
     assert.deepEqual(missed, []);
   });
+});
+
+for (const issuer of ["host", "payer"] as const)
+test("archive and same-writer return of a Live receipt link issued by the " + issuer, { timeout: 120_000 }, async t => {
+  const folder = await mediaSite(t, ["0029_live.sql", "0031_live_paid_orders.sql"], login);
+  await checkLiveLink(issuer, folder, context, headers, withStore, archiveChecks);
 });
 
 async function paidLiveSite(t: TestContext, id: string) {
@@ -3701,11 +4462,13 @@ test("archive distinguishes a pending request from lost approval after publishin
   const applied = "state/plans/web2-publishing-activation-applied.json", credential = "keys/roles/service-auth.txt";
   const agent = "setup/public/host-0123456789abcdef/agent.json";
   await put(folder, { [agent]: JSON.stringify({ keys: [{ ref: "service-auth", attended: { managedInputsFile: record } }] }),
-    [request]: "{}", [credential]: "c".repeat(43), "state/plans/web2-private-practice-activation-applied.json": "{}" });
+    [request]: "{}", [credential]: "c".repeat(43) });
+  const { applied: practice, live, signed, backend, admission, activation, publishingText,
+    published: receipt } = await practiceRestartRecords();
+  await put(folder, { [BACKEND]: backend, [practiceReceipt]: practiceLine(practice), [practiceSidecar]: practiceLine(live) });
   assert.deepEqual((await copy()).problems, [], "still waiting for publishing approval");
-  const receipt = JSON.stringify({ schema: "pirate.web2-publishing-activation-applied/1", planId: SITE,
-    planDigest: "a".repeat(64), activationDigest: "b".repeat(64), containers: [] });
-  await put(folder, { [applied]: receipt });
+  await put(folder, { [applied]: practiceLine(receipt), [admission]: publishingText(activation), [practiceAdmission]: signed + "\n",
+    [practiceReceipt]: practiceLine({ ...practice, publishingActivationDigest: receipt.activationDigest }) });
   const partial = await copy();
   for (const path of [request, credential, applied])
     assert.deepEqual(await readFile(join(partial.opened, path)), await readFile(join(folder, path)));
@@ -3946,10 +4709,10 @@ test("a writer without a release plan keeps the database but records no success"
   assert(existsSync(join(opened, one)));
 });
 
-function addUpgrade(db: DatabaseSync) {
+function addUpgrade(db: DatabaseSync, installation = INSTALLATION, generation = 2) {
   db.exec("CREATE TABLE _pirate_web2_active_release(singleton INTEGER PRIMARY KEY,original_digest TEXT,generation INTEGER,upgrade_digest TEXT,release_sha256 TEXT,upgrade_json TEXT)");
-  db.prepare("INSERT INTO _pirate_web2_active_release VALUES(1,?,2,?,?,?)")
-    .run(INSTALLATION.originalDigest, INSTALLATION.upgradeDigest, INSTALLATION.releaseSha256, INSTALLATION.upgradeJson);
+  db.prepare("INSERT INTO _pirate_web2_active_release VALUES(1,?,?,?,?,?)")
+    .run(installation.originalDigest, generation, installation.upgradeDigest, installation.releaseSha256, installation.upgradeJson);
 }
 
 // Both the person pulling a copy and the daily command must keep the incomplete file,
@@ -3993,41 +4756,103 @@ test("a copy checks the durable scope of the archived identities after the first
 
 // Only the archived selection identifies the program. Setup also reserves an ID on sites
 // without prizes, and a selected program need not have a database row until first use.
-const rewardProfile = {
+const rewardProfile: RewardsProfile = {
   schema: "pirate.manual-rewards/1", mode: "simulated", chainId: 6343, programId: h("e"),
   token: a("1"), decimals: 6, operatorWallet: a("2"), payoutWallet: a("3"), ticketWallet: a("4"),
   veryAppId: "fixture", rpcUrl: "https://rpc.example", resultSourceHash: h("5"),
 };
 const otherProgram = JSON.stringify({ ...JSON.parse(IDENTITIES), rewardsProgramId: h("d") });
 function rewardSite(selection: "privatePracticeTemplate" | "privatePractice" | "disabled",
-  state: "empty" | "matching" | "host" | "database" | "unreadable"): CopyFixture {
+  state: "empty" | "matching" | "host" | "database" | "unreadable" | "profile",
+  profile: RewardsProfile = rewardProfile, storedHash: string = hashJson(profile)): CopyFixture {
   return async (folder, db) => {
-    const practice = { rewards: { profile: rewardProfile, simulatedPrizeUsdcAtomic: "500" } };
+    const practice = { rewards: { profile, ...(profile.mode === "simulated" ? { simulatedPrizeUsdcAtomic: "500" } : {}) } };
     const policy = selection === "disabled" ? RUNTIME : { ...RUNTIME, [selection]: practice };
     await put(folder, {
       [BACKEND]: JSON.stringify({ bindingPolicy: signRecord(policy, TRUST, ISSUER[ISSUER_KEY]) }),
       [identitiesFile]: state === "host" ? otherProgram : IDENTITIES,
     });
-    db.exec(state === "unreadable" ? "CREATE TABLE reward_programs(other TEXT)" :
-      `CREATE TABLE reward_programs(program_id TEXT PRIMARY KEY, profile_hash TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0);
-       CREATE UNIQUE INDEX reward_one_program ON reward_programs((1))`);
+    if (state === "unreadable") db.exec("CREATE TABLE reward_programs(other TEXT)");
+    else {
+      db.exec("CREATE TABLE setup_schema(version INTEGER)");
+      for (const name of ["0011_manual_rewards.sql", "0030_quicknet.sql"])
+        db.exec(await readFile(join(root, "apps/community-wizard/infra/migrations", name), "utf8"));
+    }
     if (state !== "empty" && state !== "unreadable")
       db.prepare("INSERT INTO reward_programs(program_id,profile_hash) VALUES(?,?)")
-        .run(state === "database" ? h("d") : rewardProfile.programId, hashJson(rewardProfile));
+        .run(state === "database" ? h("d") : profile.programId, storedHash);
     db.exec(recordSchema);
     if (selection === "disabled") return;
     if (state === "host") return identitiesFile;
-    if (state === "database" || state === "unreadable") return "state/data/db/one.sqlite";
+    if (state === "database" || state === "profile" || state === "unreadable") return "state/data/db/one.sqlite";
+  };
+}
+
+// Funding and inventory reference the program independently. Losing either the
+// inventory row or the Quicknet funding height leaves all foreign keys intact.
+const quicknetProfile: RewardsProfile = { ...rewardProfile, mode: "quicknet-6343", ticketWallet: "",
+  quicknet: { numerator: "1", denominator: "2", prizeAtomic: "500", delayMs: 60000, sealMarginMs: 10000,
+    verifierCodeHash: quicknetRuntimePin } };
+function fundedSite(selection: "privatePracticeTemplate" | "privatePractice" | "disabled",
+  profile: RewardsProfile, loss?: "inventory" | "height"): CopyFixture {
+  return async (folder, db) => {
+    await rewardSite(selection, "matching", profile)(folder, db);
+    const transfer = { chainId: 6343, transactionHash: h("8"), blockHash: h("9"), blockNumber: "42", logIndex: 0,
+      sender: a("7"), recipient: profile.payoutWallet, token: profile.token, amountAtomic: "500" };
+    const source = { kind: "prefunding", sourceUsdcAtomic: "0", sourceTransactionHash: null, feeUsdcAtomic: "0" };
+    const input = hashJson({ hash: transfer.transactionHash, logIndex: 0, source });
+    db.prepare(`INSERT INTO reward_funding(funding_id,program_id,kind,source_json,destination_json,input_hash,
+      amount_atomic,transaction_hash,log_index) VALUES('deposit-1',?,'prefunding',?,?,?,'500',?,0)`)
+      .run(profile.programId, JSON.stringify(source), JSON.stringify(transfer), input, transfer.transactionHash);
+    if (loss !== "inventory")
+      db.prepare("INSERT INTO reward_inventory(program_id,received_atomic,audit_cursor,funding_high) VALUES(?,'500','42',?)")
+        .run(profile.programId, profile.mode === "quicknet-6343" && loss !== "height" ? "42" : null);
+    if (loss && selection !== "disabled") return "state/data/db/one.sqlite";
   };
 }
 
 for (const scheduled of [false, true]) {
   const mode = scheduled ? "scheduled" : "manual";
+  test(`${mode} copies keep incomplete funded archives without recording success`, { timeout: 120_000 }, t =>
+    checkCopies(t, scheduled, [
+      ["first copy without inventory", fundedSite("privatePractice", rewardProfile, "inventory")],
+      ["first copy without funding height", fundedSite("privatePracticeTemplate", quicknetProfile, "height")],
+      ["disabled with old funding", fundedSite("disabled", quicknetProfile, "inventory")],
+      ["unused Quicknet", rewardSite("privatePracticeTemplate", "empty", quicknetProfile)],
+      ["initialized without funding", rewardSite("privatePractice", "matching", quicknetProfile)],
+      ["funded without Quicknet", fundedSite("privatePractice", rewardProfile)],
+      ["Quicknet before first audit", fundedSite("privatePracticeTemplate", quicknetProfile)],
+      ["lost inventory", fundedSite("privatePracticeTemplate", quicknetProfile, "inventory")],
+      ["lost funding height", fundedSite("privatePractice", quicknetProfile, "height")],
+    ], /rewards program.*(inventory|funding height)/));
   for (const selection of ["privatePracticeTemplate", "privatePractice"] as const)
     for (const change of ["host", "database"] as const)
       test(`${mode} copies flag a different rewards program in the ${change} for ${selection}`, t =>
         checkCopies(t, scheduled, [["matching", rewardSite(selection, "matching")], [change, rewardSite(selection, change)]],
           /rewards program/, selection === "privatePractice"));
+  // A matching ID must not hide changed terms. A store may still hold its first
+  // hash after several rollovers. Live admission still refuses rehearsal policies.
+  test(`${mode} copies require the current rewards profile or an exact predecessor`, { timeout: 120_000 }, t => {
+    const normalized = { ...rewardProfile, token: a("a") }, signed = { ...normalized, token: a("A") };
+    const first = { schema: "pirate.reward-rehearsal/1", offerId: "practice-1", prizeUsdcAtomic: "500" } as const;
+    const second = { ...first, offerId: "practice-2" };
+    const original = { ...rewardProfile, mode: "live-testnet", rehearsal: first } as const;
+    const previous = { ...original, rehearsal: second, rehearsalHistory: [first] };
+    const current = { ...previous, rehearsal: { ...first, offerId: "practice-3" }, rehearsalHistory: [first, second] };
+    return checkCopies(t, scheduled, [
+      ["current", rewardSite("privatePracticeTemplate", "matching", signed, hashJson(normalized))],
+      ["same ID, changed source", rewardSite("privatePracticeTemplate", "profile", signed,
+        hashJson({ ...normalized, resultSourceHash: h("6") }))],
+      ["malformed hash", rewardSite("privatePracticeTemplate", "profile", signed, "invalid")],
+      ["invalid signed profile", async (folder, db) => {
+        await rewardSite("privatePractice", "empty", { ...rewardProfile, decimals: 5 })(folder, db);
+        return BACKEND;
+      }],
+      ["first", rewardSite("privatePractice", "matching", current, hashJson(original))],
+      ["previous", rewardSite("privatePractice", "matching", current, hashJson(previous))],
+      ["missing history", rewardSite("privatePractice", "profile", current, hashJson({ ...original, rehearsal: second }))],
+    ], /rewards program.*profile/);
+  });
   test(`${mode} copies distinguish an unused rewards program from an unreadable one`, t =>
     checkCopies(t, scheduled, [
       ["disabled", rewardSite("disabled", "database")],
@@ -4186,7 +5011,7 @@ exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${f
       else if (prepare) { db.exec(prepare); change = one; }
     } finally { db.close(); }
     const before = await readFile(path);
-    const prior = change ? await readFile(marker) : undefined;
+    const prior = change && good ? await readFile(marker) : undefined;
     const place = await mkdtemp(join(folder, "copies-"));
     let result: Record<string, unknown>;
     if (scheduled) {
@@ -4220,8 +5045,11 @@ exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${f
       assert.deepEqual(await readFile(path), before, label);
       const source = new DatabaseSync(path, { readOnly: true });
       try {
-        if (source.prepare("SELECT 1 FROM sqlite_schema WHERE name='reward_programs'").get())
-          assert.deepEqual(retained.prepare("SELECT * FROM reward_programs").all(), source.prepare("SELECT * FROM reward_programs").all(), label);
+        for (const table of ["reward_programs", "reward_funding", "reward_inventory"]) {
+          if (!source.prepare("SELECT 1 FROM sqlite_schema WHERE name=?").get(table)) continue;
+          const sql = `SELECT * FROM ${table} ORDER BY 1`;
+          assert.deepEqual(retained.prepare(sql).all(), source.prepare(sql).all(), label);
+        }
         for (const query of ["SELECT sql FROM sqlite_schema WHERE name='recovery_value'",
           "SELECT * FROM application_identity", "SELECT * FROM native_business_bindings ORDER BY record_id", "SELECT * FROM recovery", "PRAGMA foreign_key_check"])
           assert.deepEqual(retained.prepare(query).all(), source.prepare(query).all(), label);
@@ -4229,6 +5057,11 @@ exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${f
     } finally { retained.close(); }
     if (typeof check === "function") await check(opened);
     if (change) {
+      assert(!("receipt" in result), label);
+      if (!good) {
+        assert(!existsSync(marker), label);
+        continue;
+      }
       assert.deepEqual(await readFile(marker), prior, label);
       assert(existsSync(good), label);
       assert.deepEqual(await readFile(good), goodBytes!, label);

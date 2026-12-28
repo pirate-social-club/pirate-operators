@@ -46,6 +46,37 @@ test("primary approval shows the submitted native origin and only adds the gatew
   }
 });
 
+test("a local primary choice survives reload and waits for independent review before preparation", async ({ page }) => {
+  const host = fork(fileURLToPath(new URL("./web2-member-approval-host.ts", import.meta.url)), ["draft"], { execArgv: [] });
+  const failed = new Promise<never>((_, reject) => host.once("exit", code => reject(Error("fixture exited " + code))));
+  const actions: string[] = [];
+  page.on("request", request => {
+    if (request.method() === "POST") actions.push(new URL(request.url()).pathname);
+  });
+  try {
+    const [{ url }] = await Promise.race([once(host, "message"), failed]);
+    await page.goto(url + "/?setup=linux-web2");
+    const save = async (name: string) => {
+      await page.getByLabel("Community name").fill(name);
+      await page.getByRole("button", { name: "Continue", exact: true }).click();
+      await expect(page.getByRole("status").filter({ hasText: name })).toContainText("upstream.test");
+      await expect(approval(page)).toHaveCount(0);
+    };
+    await save("Studio");
+    await page.reload();
+    await expect(page.getByRole("status").filter({ hasText: "Studio" })).toContainText("waiting for review");
+    await page.getByRole("button", { name: "Clear and edit" }).click();
+    await save("Harbor");
+    expect(actions).toEqual(["/api/web2/identity-save", "/api/web2/selection-clear", "/api/web2/identity-save"]);
+    const finished = Promise.race([once(host, "message"), failed]);
+    host.send("continue");
+    const [result] = await finished;
+    expect(result).toEqual({ label: "Harbor", resumed: true, renamed: "Bay" });
+  } finally {
+    if (host.connected) host.disconnect();
+  }
+});
+
 test("ordinary approval has no member sign-in permissions", async ({ page }) => {
   const cleanup: (() => Promise<void>)[] = [];
   try {

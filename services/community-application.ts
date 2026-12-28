@@ -1835,6 +1835,7 @@ async function communityFetchBusiness(
       security.set("cache-control", "no-store");
       return reply(await songEngagement(request, {
         db: env.DB, context, postId, now, verify: songEngagementProvider(env, now),
+        upgradeHold: env.UPGRADE_HOLD,
         settled: settledMember,
         published: async () => {
           const current = await configuration(!engagement[1]);
@@ -5147,6 +5148,7 @@ export class TelegramSignupFreeStateImplementation {
           botToken: input.botToken,
           communityOrigin: origin,
           scope: registration,
+          ...(config.schema === "pirate.community-config/4" && config.app.memberOrigins?.length && { songSite: ports.songSite }),
           ...(env.TELEGRAM_API_ORIGIN
             ? { apiOrigin: env.TELEGRAM_API_ORIGIN }
             : {}),

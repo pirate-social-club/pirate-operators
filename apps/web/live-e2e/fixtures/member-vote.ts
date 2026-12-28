@@ -56,7 +56,8 @@ async function observe(page: Page, action: string, postId: string) {
           // Replay the actual successful body byte for byte.
           const body = verification ? JSON.stringify(vote) : init.body;
           repeat = async () => {
-            const result = await guard(send, url, { ...init, body, signal: undefined });
+            // This independent service control must not reuse the UI tap's expired transport.
+            const result = await guard(fetch, url, { ...init, body, signal: undefined });
             return { status: result.status, data: await result.json() };
           };
         }

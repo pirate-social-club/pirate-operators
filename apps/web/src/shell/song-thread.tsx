@@ -1,5 +1,5 @@
 // Adapt the approved Screens/Posts/Post thread from test/song-engagement.tsx.
-import { For, Show } from "solid-js";
+import { createMemo, For, Show } from "solid-js";
 import {
   Button, CommentPill, CommunityAvatar, IconArrowUp, IconChatCircle, Input, VotePill, cn,
 } from "../design-system.ts";
@@ -37,17 +37,24 @@ export function SongActions(props: { discussion: Discussion; title: string }) {
   );
 }
 
-function Message(props: { row: Comment; discussion: Discussion }) {
+function Message(props: { row: Comment; discussion: Discussion; numbers: ReadonlyMap<string, number> }) {
   const discussion = props.discussion;
   const handle = () => props.row.handle?.trim() || "Community member";
   const date = () => new Date(props.row.createdAt).toISOString();
+  const heading = () => {
+    const label = "Comment " + props.numbers.get(props.row.id);
+    if (!props.row.parentId) return label;
+    const parent = props.numbers.get(props.row.parentId);
+    return parent ? label + " in reply to comment " + parent : label + " in reply to a comment outside this view";
+  };
   return (
-    <div class={cn("flex min-w-0 flex-col gap-2", props.row.parentId && "border-s-2 border-border-soft ps-4")}>
+    <article class={cn("flex min-w-0 flex-col gap-2", props.row.parentId && "border-s-2 border-border-soft ps-4")}>
+      <h2 class="text-sm text-muted-foreground">{heading()}</h2>
       <div class="flex items-center gap-2 text-sm">
         <CommunityAvatar communityId={props.row.authorId} displayName={handle()} size="xs" />
         <span class="truncate font-medium" dir="auto">{handle()}</span>
         <time class="shrink-0 text-muted-foreground" datetime={date()} title={date()}>{compactRelativeTime(date())}</time>
-        <Show when={discussion.verified() && props.row.moderation}>
+        <Show when={discussion.verified() && discussion.moderation(props.row)}>
           {action => (
             <div class="ms-auto">
               <ContentOverflowMenu inline label="Comment options" actions={[{
@@ -70,19 +77,25 @@ function Message(props: { row: Comment; discussion: Discussion }) {
           </button>
         </Show>
       </div>
-    </div>
+    </article>
   );
 }
 
 export function SongThread(props: { discussion: Discussion; handle?: string | null; avatar?: string | null }) {
   const discussion = props.discussion;
-  const held = () => !!discussion.songVote() && !discussion.thread();
+  let section: HTMLElement | undefined;
+  const refresh = async () => {
+    if (await discussion.load("restart")) section?.scrollIntoView({ block: "start" });
+  };
+  // Number only the visible rows, including earlier pages. Never copy a parent's text into a reply.
+  const numbers = createMemo(() => new Map(discussion.thread()?.comments.map((row, i) => [row.id, i + 1] as const)));
+  const held = () => discussion.votesHeld() || (!!discussion.songVote() && !discussion.thread());
   const label = () => discussion.replying() ? "Add a reply" : "Add a comment";
   const verifyRetry = () => !discussion.verified() && discussion.pendingComment() && !discussion.missingParent();
   const sendLabel = () => (discussion.replying() ? "Send reply" : "Send comment") +
     (discussion.pendingComment() ? " again" : "");
   return (
-    <section aria-label="Comments" class="flex min-w-0 flex-col gap-5 pt-5">
+    <section ref={element => { section = element; }} aria-label="Comments" class="flex min-w-0 flex-col gap-5 pt-5">
       <Show when={discussion.thread()}>
         {thread => (
           <div class="fixed inset-x-0 bottom-0 z-30 border-t border-border-soft bg-background px-5 pt-3 pb-[calc(1rem+env(safe-area-inset-bottom))] md:static md:border-0 md:p-0">
@@ -103,11 +116,19 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
               <Show when={discussion.replying()}>
                 <div class="flex min-h-11 items-center justify-between gap-2">
                   <span role="status" class="text-sm text-muted-foreground [overflow-wrap:anywhere]">
-                    {discussion.missingParent() ? "The original comment is no longer available. You can copy your reply."
+                    {discussion.missingParent()
+                      ? discussion.canLoadParent()
+                        ? "Load more comments to look for the original."
+                        : "The original comment is no longer available. You can copy your reply."
                       : "Replying to " + (discussion.target()?.handle || "Community member")}
                   </span>
                   <Button variant="ghost" disabled={discussion.locked()} onClick={discussion.cancelReply}>Cancel</Button>
                 </div>
+              </Show>
+              <Show when={discussion.canLoadParent()}>
+                <Button variant="ghost" disabled={discussion.busy()} onClick={() => void discussion.load("more")}>
+                  Load next page
+                </Button>
               </Show>
               <Show when={discussion.pendingComment() && !discussion.busy()}>
                 <p role="alert" class="text-sm">Couldn’t confirm your change.</p>
@@ -138,7 +159,7 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
           aria-live={discussion.thread() ? "assertive" : "polite"}
           class="flex flex-wrap items-center gap-2 text-sm">
           <Show when={held()}>
-            <span>Comments are temporarily unavailable.</span>
+            <span>{discussion.votesHeld() ? "Votes and comments are temporarily unavailable." : "Comments are temporarily unavailable."}</span>
             <Show when={discussion.uncertain() && !discussion.busy()}>
               <span role="alert">Couldn’t confirm your change.</span>
             </Show>
@@ -158,10 +179,21 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
         </div>
       </Show>
       <For each={discussion.thread()?.comments} keyed={row => row.id}>
-        {row => <Message row={row()} discussion={discussion} />}
+        {row => <Message row={row()} discussion={discussion} numbers={numbers()} />}
       </For>
       <Show when={discussion.thread()?.nextCursor}>
-        <Button variant="secondary" disabled={discussion.busy()} onClick={() => void discussion.load(true)}>More comments</Button>
+        <Button variant="secondary" disabled={discussion.busy()} onClick={() => void discussion.load("more")}>More comments</Button>
+      </Show>
+      {/* A deletion can offset a new reply, even on a single page. Always offer a fresh read. */}
+      <Show when={discussion.thread()}>
+        {thread => (
+          <div class="flex flex-col gap-2 pb-[calc(3rem+env(safe-area-inset-bottom))] md:pb-0">
+            <Show when={!thread().nextCursor && thread().comments.length !== thread().commentCount}>
+              <p role="status" class="text-center text-sm">Comments have changed. Refresh to see the latest discussion.</p>
+            </Show>
+            <Button variant="ghost" disabled={discussion.busy()} onClick={() => void refresh()}>Refresh comments</Button>
+          </div>
+        )}
       </Show>
     </section>
   );

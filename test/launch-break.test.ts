@@ -64,6 +64,7 @@ const forbidden: Record<string, string> = {
 for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
   "evidence-beside", "evidence-refused", "evidence-old", "evidence-added", "evidence-redeployed", "account-changed",
   "deploy-unbegun", "deploy-killed", "deploy-planless", "deploy-late", "deploy-running", "close-slow", "close-lost", "close-redeploys", "setup", "setup-interrupted", "setup-late", "setup-changed",
+  "setup-primary", "setup-primary-retained", "setup-primary-unknown", "setup-primary-refused",
   "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-sent-soon", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy", "setup-given-up", "setup-planned", "setup-plan-unanswered",
   "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "seal-tomorrow", "sealed-tomorrow", "paste-tomorrow", "left-key", "left-key-late", "left-key-unknown",
   "absent-registration", "absent-recognition", "absent-seal", "safe-behind", "lost-attach", "login-once", "login-refused",
@@ -85,6 +86,9 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const input = { plan: preparation, enrollment: { enrollmentId: id, communityId: id,
     operations: [{ kind: "registration", state: "consumed", transactionHash: id }] }, deployment: { rpcUrl: "https://rpc.example/chain" } };
   const preview = reviewedPreview(site, id, preparation);
+  const primary = scenario.startsWith("setup-primary");
+  const hostPolicy = { body: { ingress: { tls: { kind: primary ? "hns-primary" : "public-acme" } } } };
+  if (scenario.startsWith("setup")) preview.binding.hostPolicyHash = hashJson(hostPolicy);
   if (scenario === "owner") preview.binding.controller = "other";
   if (scenario === "publisher") preview.binding.publisher = "other";
   if (scenario === "origin") preview.binding.origin = "https://other.example";
@@ -166,7 +170,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   let armed = scenario === "setup-open", late = ["setup-late", "setup-offline", "setup-cut"].includes(scenario), asked = 0;
   // The registration of the fixture service, and what the server knows of it.
   let polls = 0, openedAt = 0, longest = 0, busy = scenario === "setup-busy" ? 3 : 0;
-  const timedOut = late || scenario === "setup-sent" || scenario === "setup-unsettled", sent = timedOut && !late;
+  const sent = scenario === "setup-sent" || scenario === "setup-unsettled", timedOut = late || sent || primary;
+  let primaryPhase = "unprepared";
   const intents = new Set<string>(), guards: number[] = [];
   const output = async (operation: string, file: string, data: unknown) => {
     // Signed or not, nothing was saved. The same command signs the same input again.
@@ -301,9 +306,9 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       if (action === "approved") {
         if (++asked === 1) return { waiting: true };
         events.push(action);
-        return { name: site, preparation: input.plan, hostPolicy: {}, hostTrust: trust, credential: files.credential };
+        return { name: site, preparation: input.plan, hostPolicy, hostTrust: trust, credential: files.credential };
       }
-      if (action === "registration" && late) return { state: "waiting" };
+      if (action === "registration" && (late || primary && primaryPhase !== "signed")) return { state: "waiting" };
       events.push(action);
       if (action === "registration") return { state: "consumed", enrollmentId: id, transactionHash: id };
       if (action === "records") return { input: { schema: "pirate.public-registration-input/1", ...input },
@@ -330,10 +335,11 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       if (name === "enrollment-origin-cli") {
         events.push(action);
         if (action === "ready") return { phase: armed ? "armed" : "disarmed" };
-        if (action === "observe") return { phase: sent ? "dispatched" : "unprepared", review };
+        if (action === "observe") return { phase: primary ? primaryPhase : sent ? "dispatched" : "unprepared", review };
         if (action === "plan") {
           const request = await read(args[1]!);
           assert.equal(request.deployment, "/service");
+          if (scenario === "setup-primary-refused") throw Error("registration_claim_unresolved");
           if (!await lstat(join(request.journal, "preview.json")).catch(() => null)) await save(join(request.journal, "preview.json"), preview);
           // The program is stopped after the plan was saved and before it opens.
           if (scenario === "setup-planned" && !planned++) throw Error("stopped");
@@ -343,6 +349,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
           assert.equal(args[2], review);
           const first = !intents.has(args[1]!);
           intents.add(args[1]!);
+          if (scenario === "setup-primary-unknown") return { error: "arm_outcome_unknown_do_not_retry" };
           if (scenario === "setup-no-opening" && intents.size === 1) return { error: "arm_outcome_unknown_do_not_retry" };
           if (first) openedAt = Date.now();
           armed = true;
@@ -564,6 +571,64 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     assert.equal(grants.size, delayed ? 2 : 0);
     look = join(dir, "look-2.json");
     lookPin = await save(look, { ...first, lookedAtMs: Date.now(), previous: lookPin, number: 2 });
+  }
+  if (primary) {
+    const stopped = async (reason: RegExp) => {
+      await assert.rejects(run(), reason);
+      assert.equal(armed, false);
+      assert.equal(events.filter(x => x === "plan").length, 1);
+      assert(!events.includes("deploy") && !events.includes("sign"));
+      await assert.rejects(lstat(join(attempt, "unused.json")), { code: "ENOENT" });
+      await assert.rejects(lstat(join(work, "attempt-2")), { code: "ENOENT" });
+    };
+    if (scenario === "setup-primary-refused") {
+      await stopped(/registration_claim_unresolved/);
+      await stopped(/registration_work_unresolved/);
+      assert(!events.includes("arm-service"));
+      return;
+    }
+    if (scenario === "setup-primary-unknown") {
+      await stopped(/break_unconfirmed/);
+      await stopped(/registration_work_unresolved/);
+      return;
+    }
+    if (scenario === "setup-primary-retained") {
+      primaryPhase = "claim-unresolved";
+      await stopped(/registration_claim_unresolved/);
+      // Even an older launcher marking this opening unused cannot authorize a restart.
+      await save(join(attempt, "unused.json"), { closedAtMs: Date.now() });
+      const next = join(work, "attempt-2"), priorEvents = [...events];
+      await assert.rejects(run(), /registration_work_unresolved/);
+      await assert.rejects(lstat(next), { code: "ENOENT" });
+
+      // The old launcher could also stop after saving approval 1's credential,
+      // before writing a name or request. The first attempt still matters.
+      await mkdir(join(next, "journal"), { mode: 0o700, recursive: true });
+      await save(join(next, "service.json"), { deployment: completeFile.deployment, target: completeFile.target });
+      await save(join(next, "credential.json"), files.credential);
+      await assert.rejects(run(), /registration_work_unresolved/);
+      assert.deepEqual(events, priorEvents);
+      assert(!notices.some(line => line.includes("Making a new plan")));
+      for (const path of [join(next, "unused.json"), join(next, "request.json"), join(work, "attempt-3")])
+        await assert.rejects(lstat(path), { code: "ENOENT" });
+      return;
+    }
+    // Removal at eleven minutes cannot exclude a request already admitted.
+    await stopped(/registration_work_unresolved/);
+    primaryPhase = "prepared";
+    await stopped(/registration_work_unresolved/);
+    assert(longest >= 11 * 60_000 && longest < 15 * 60_000);
+    primaryPhase = "claim-unresolved";
+    await stopped(/registration_claim_unresolved/);
+    t.mock.timers.tick(16 * 60_000);
+    await stopped(/registration_claim_unresolved/);
+    primaryPhase = "planned";
+    await stopped(/registration_work_unresolved/);
+    primaryPhase = "signed";
+    await run();
+    assert.equal(events.filter(x => x === "arm-service").length, 1);
+    assert.equal(events.filter(x => x === "deploy").length, 1);
+    return;
   }
   if (late) {
     // Nobody gives approval 2, or the network is gone for longer than the limit.

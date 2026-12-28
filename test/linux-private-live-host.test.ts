@@ -7,11 +7,12 @@ import test from "node:test";
 import { PrivateKey } from "@ethersphere/bee-js";
 import { build } from "esbuild";
 import { Miniflare, Response as LocalResponse, type Request as LocalRequest } from "miniflare";
-import { keccak256, toHex, toFunctionSelector } from "viem";
+import { encodeFunctionData, encodeFunctionResult, keccak256, toHex, toFunctionSelector } from "viem";
 import { renderFullNativeConfig } from "../deploy/linux/full-native-config.ts";
 import { applyWeb2LiveToGraph } from "../deploy/linux/web2-live-release.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
 import { nativeDigest } from "../packages/community/native-business-binding.ts";
+import { postsAbi } from "../packages/community/post-chain.ts";
 import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
 import { LIVE_ROOM, LIVE_VERSION } from "../packages/community/live.ts";
 import { reservedPaymentLink } from "../services/community-live-evidence.ts";
@@ -19,7 +20,7 @@ import { batchCall, request } from "../services/community-live-receipt.ts";
 import { liveSetupKey } from "../services/community-live-setup.ts";
 import { snapshot } from "./fixtures/live-paid-checkout.ts";
 import { gatewayUrl } from "../apps/web/live-e2e/fixtures/private-playback.ts";
-import { communityRuntime } from "./community-runtime.ts";
+import { applyCatalogObligations, communityRuntime } from "./community-runtime.ts";
 import { a, h, web2DirectoryFixture } from "./fixtures/web2-directory.ts";
 
 const nodeUrl = "https://writer.invalid";
@@ -35,11 +36,13 @@ const hostWallet = a("1"), owner = a("2"), payer = a("3");
 async function installation(page?: string) {
   const { profile, config } = await web2DirectoryFixture(1, "", undefined, { chainId: 6343, controller: a("4") });
   const { communityId, installationId } = config, origin = config.app.origin;
+  // The simulated Directory registered at block 51. Posts has no songs at that block.
+  const postsCode = "0x6000", block = { number: toHex(51), hash: h("b"), transactions: [] };
   const deployment = { schema: "pirate.community-deployment/2", origin, name: config.app.label,
     planId: "a".repeat(64), postingPeriod: "synthetic", rpcUrl: "https://rpc.synthetic.invalid",
     ipfsGateways: ["https://ipfs.synthetic.invalid"], managedOrigin: "https://publish.synthetic.invalid",
     directoryProfile: web2ProfileDocument(profile), freshness: { maxSafeBlockAgeSeconds: "300" },
-    posts: { address: config.postsContract, runtimeCodeHash: hashText("synthetic posts code"), deploymentBlock: "50" } };
+    posts: { address: config.postsContract, runtimeCodeHash: keccak256(postsCode), deploymentBlock: "50" } };
   const scope = "a".repeat(64), host = "synthetic-host";
   const original = { record: { body: { generation: 1, installationId: host, durableScope: scope,
     draft: { deployment, origin, enrollment: { communityId, installationId } } } } };
@@ -102,8 +105,11 @@ async function installation(page?: string) {
         export const web2NativeUpgrade = async () => { throw Error("unexpected upgrade"); };
       ` }));
       builder.onLoad({ filter: /community-web2-configuration-cache\.ts$/ }, () => ({ contents: `
-        export const readAndCacheWeb2Configuration = async () => ({ eligibility: {status:"available"},
-          history: [${JSON.stringify(directory)}] });
+        export const readAndCacheWeb2Configuration = async () => ({
+          eligibility: {status:"available"}, history: [${JSON.stringify(directory)}],
+          blockNumber: 51n, blockHash: "${block.hash}",
+          configurationEvidence: {log: {blockNumber: 51n, args: {communityId: "${communityId}", revision: 1n}}}
+        });
       ` }));
       builder.onResolve({ filter: /first-song-runtime\.ts$/ }, args =>
         args.importer.endsWith("/community-application.ts") ? { path: "publisher", namespace: "fixture" } : undefined);
@@ -113,7 +119,22 @@ async function installation(page?: string) {
       ` }));
     } }],
   });
-  return { script: app.outputFiles[0]!.text, bindings, origin, communityId, original, identity, endpoints, directory };
+  // Supply only the local chain reads. The Linux handler proves and builds the feed.
+  function readPosts({ id, method, params = [] }: { id: number; method: string; params?: unknown[] }) {
+    const ok = (result: unknown) => ({ jsonrpc: "2.0", id, result });
+    if (method === "eth_chainId") return ok(toHex(config.chainId));
+    if (method === "eth_blockNumber") return ok(toHex(52));
+    if (method === "eth_getBlockByNumber" && params[0] === block.number) return ok(block);
+    if (method === "eth_getCode" && params[0] === config.postsContract) return ok(postsCode);
+    const input = params[0] as { to?: string; data?: string; address?: string } | undefined;
+    if (method === "eth_getLogs" && input?.address === config.postsContract) return ok([]);
+    if (method === "eth_call" && input?.to === config.postsContract &&
+        input.data === encodeFunctionData({ abi: postsAbi, functionName: "directory" }))
+      return ok(encodeFunctionResult({ abi: postsAbi, functionName: "directory", result: config.directory }));
+    return { jsonrpc: "2.0", id, error: { code: -32601, message: "Unexpected fixture read" } };
+  }
+  return { script: app.outputFiles[0]!.text, bindings, origin, communityId, original, identity, endpoints, directory,
+    rpcUrl: new URL(deployment.rpcUrl).href, readPosts };
 }
 
 // Two synthetic chain endpoints agree on an unpaid order during review and
@@ -166,7 +187,7 @@ function providers(community: string, setupId: string) {
 }
 
 test("installed private Live hosting with a separate writer and with playback alone", { timeout: 90_000 }, async t => {
-  const { script, bindings, origin, communityId, original, identity, endpoints } = await installation();
+  const { script, bindings, origin, communityId, original, identity, endpoints, rpcUrl, readPosts } = await installation();
   for (const author of [true, false]) await t.test(author ? "reader and writer" : "reader only", async t => {
     const setupId = crypto.randomUUID(), accountId = crypto.randomUUID(), bindingId = crypto.randomUUID();
     const provider = providers(communityId, setupId);
@@ -208,12 +229,18 @@ test("installed private Live hosting with a separate writer and with playback al
           const { id, method, params } = JSON.parse(await req.text());
           return new LocalResponse(JSON.stringify({ jsonrpc: "2.0", id, result: provider.chain(method, params) }));
         }
+        if (req.method === "POST" && req.url === rpcUrl && !req.headers.has("authorization")) {
+          const calls = JSON.parse(await req.text());
+          const reply = Array.isArray(calls) ? calls.map(readPosts) : readPosts(calls);
+          return new LocalResponse(JSON.stringify(reply), { headers: { "content-type": "application/json" } });
+        }
         unexpected.push("outside " + target);
         return new LocalResponse(null, { status: 403 });
       },
     });
     t.after(() => worker.dispose());
     const { db, media } = await communityRuntime({ runtime: worker, profiles: true });
+    await applyCatalogObligations(db);
     const now = Date.now(), postId = h("a"), broadcast = {
       schema: "pirate.community-live-broadcast/1", id: "00000000-0000-4000-8000-000000000001",
       setupId: "00000000-0000-4000-8000-000000000002", accountId: "00000000-0000-4000-8000-000000000003",
@@ -283,6 +310,15 @@ test("installed private Live hosting with a separate writer and with playback al
       assert.equal(page.status, 200);
       assert.equal(await page.text(), "<main>site</main>");
     }
+    const listing = await worker.dispatchFetch(origin + "/api/feed");
+    const listingText = await listing.text();
+    assert.equal(listing.status, 200, listingText);
+    const feedBody = JSON.parse(listingText) as { posts: unknown[]; livePosts: unknown[] };
+    assert.deepEqual(feedBody.posts, []);
+    assert.equal(feedBody.livePosts.length, 1);
+    assert.partialDeepStrictEqual(feedBody, {
+      schema: "pirate.community-feed/1", communityId, livePosts: [{ postId, slug: broadcast.slug, state: "ended" }],
+    });
     const playback = await worker.dispatchFetch(origin + path);
     assert.equal(playback.status, 200);
     assert.equal(await playback.text(), "piece");
@@ -367,6 +403,7 @@ test("installed author lifetime, session discovery and interrupted start", { tim
   });
   t.after(() => worker.dispose());
   const { db, media } = await communityRuntime({ runtime: worker, profiles: true });
+  await applyCatalogObligations(db);
   const now = Date.now(), end = now + 30 * 86_400_000;
   const session = hashText("host session").slice(2), named = hashText("named session").slice(2);
   const csrf = hashText("csrf").slice(2);

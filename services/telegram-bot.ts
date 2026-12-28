@@ -14,6 +14,7 @@ import {
 import {
   parseTelegramUpdate,
   type TelegramUpdate,
+  type UpdateReceipt,
 } from "../packages/telegram/updates.ts";
 import {
   equalSecret,
@@ -97,22 +98,8 @@ function scrubTerminalUpdate(update: TelegramUpdate): TelegramUpdate {
     : update;
 }
 
-export interface UpdateReceipt {
-  update: TelegramUpdate;
-  fingerprint: string;
-  state: "queued" | "processing" | "complete" | "failed";
-  retryAt: number;
-  createdAt: number;
-  tries?: number;
-  failure?: string | null;
-  failureCause?: string | null;
-  failedAt?: number | null;
-  returnedAttemptId?: string;
-  preferenceApplied?: {
-    key: "reminders" | "rewards" | "dance";
-    value: boolean;
-  };
-}
+export type { UpdateReceipt };
+
 /** Ordinary native fallback; optional widget rendering is supplied through
  * TelegramPresentationPort after the UI lane's review. */
 export class TelegramBot {
@@ -307,6 +294,7 @@ export class TelegramBot {
         update.voice,
         update.replyMessageId,
         update.id,
+        createdAt,
       );
       grants.store.set(`job-ready:${job.id}`, job.id);
       return [];
@@ -559,7 +547,8 @@ export class TelegramBot {
             this.failUpdate(key, current, update, control, failure);
           } else if (error instanceof TelegramReceiptPending) {
             if (!current.returnedAttemptId && grants.store.get(`control:${actorKey(update.actor)}`) === update.id)
-              this.outbox.enqueue(update.actor, `${key}:checking`, { kind: "text", text: CHECKING_ANSWER });
+              this.outbox.enqueue(update.actor, `${key}:checking`,
+                { kind: "text", text: CHECKING_ANSWER }, undefined, current.createdAt);
             grants.store.set(key, {
               ...current,
               returnedAttemptId: error.attemptId,
@@ -656,13 +645,14 @@ export class TelegramBot {
         };
         messages.forEach((message, index) => {
           const effect = `${key}:${index}`;
-          this.outbox.enqueue(update.actor, effect, message, guard);
+          this.outbox.enqueue(update.actor, effect, message, guard, current.createdAt);
           if (message.kind === "text" && message.home && !message.editMessageId)
             this.outbox.enqueue(
               update.actor,
               `${key}:pin`,
               { kind: "pin", targetEffect: effect },
               guard,
+              current.createdAt,
             );
         });
       }
@@ -694,7 +684,7 @@ export class TelegramBot {
       this.outbox.enqueue(update.actor, `${key}:failed`, {
         kind: "text",
         text: "Could not finish that request right now. Please try again later.",
-      });
+      }, undefined, current.createdAt);
     }
     grants.store.set(key, {
       ...current,

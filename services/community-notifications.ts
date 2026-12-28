@@ -9,6 +9,7 @@ import { RewardStore } from "../packages/rewards/store.ts";
 import type { StoredMedia } from "./community-media.ts";
 
 const LIMIT = 50;
+const CLAIMED_UNPAID_LIMIT = 500;
 /** Taking a video out of storage and off the chain, or waiting on funds for a
  * post, takes a few runs of the schedule at most. After this long the operator
  * is told. */
@@ -108,7 +109,7 @@ export async function communityNotificationsApi(
   const [prizes, claimedPrizes, dances, videos, removals, waiting, songFunds, videoFunds, speechAt, storageFullAt, rawStorageWaitAt, songCheckAt] =
     await Promise.all([
       rewardStore ? rewardStore.claimable(session.account_id, wallet, now, LIMIT) : [],
-      rewardStore && rewardsOperator ? rewardStore.claimedUnpaid(LIMIT) : [],
+      rewardStore && rewardsOperator ? rewardStore.claimedUnpaid(CLAIMED_UNPAID_LIMIT) : [],
       ports.dance
         ? reviewedDances(db, context.communityId, session.account_id, wallet, LIMIT)
         : [],

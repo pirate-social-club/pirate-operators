@@ -44,6 +44,24 @@ test("the named vote read keeps member authority and cannot extend other routes"
   }
 });
 
+test("only the exact private moderation receipt query crosses the named entrance", () => {
+  const receipt = "?receipt=00000000-0000-4000-8000-000000000001&kind=remove&commentId=" + "b".repeat(64)
+    + "&communityId=0x" + "c".repeat(64) + "&authorId=0x" + "d".repeat(64);
+  for (const entrance of [false, true]) {
+    for (const query of [receipt, receipt.replace("remove", "delete")]) {
+      assert.equal(memberAction(member + query, "GET", new Headers(auth), entrance)?.limit, 0);
+      assert.equal(memberAction(member + query, "OPTIONS", preflight("GET", "authorization"), entrance)?.method, "GET");
+      assert.equal(memberAction(member + query, "GET", new Headers(), entrance), undefined);
+      assert.equal(memberAction(member + query, "POST", write, entrance), undefined);
+      assert.equal(publicRead(guest + query), false);
+      assert.equal(phoneRead(guest + query), undefined);
+    }
+    for (const query of [receipt + "&" + cursor, receipt + "&kind=delete", receipt.slice(0, -1),
+      receipt.replace("remove", "vote")])
+      assert.equal(memberAction(member + query, "GET", new Headers(auth), entrance), undefined);
+  }
+});
+
 test("named engagement refuses mixed, repeated and inexact reads and every POST query", () => {
   const invalid = ["?view=vote&" + cursor, "?" + cursor + "&view=vote", "?view=vote&view=vote",
     "?" + cursor + "&" + cursor, "?view=vote&extra=1", "?view=vote&", "?view=Vote", "?view=%76ote", "?view="];

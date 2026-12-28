@@ -54,7 +54,8 @@ export interface HostedSigner {
   signTransaction(transaction: HostedUnsignedTransaction): Promise<Hex>;
   /** Rejects when signTransaction would refuse for want of a usable key. A
    * signer whose key can be absent must provide it. It never signs. */
-  assertCanSign?(): Promise<void>;
+  // A fresh primary claim also requires the deadline checked by this call.
+  assertCanSign?(): Promise<void | number>;
 }
 export interface HostedRuntime {
   readonly schemaContext?: HostedSchemaContext;
@@ -67,6 +68,7 @@ export interface HostedRuntime {
   /** Retrieve public immutable configuration bytes through the selected pin service. */
   readConfiguration: (uri: string) => Promise<Response>;
   primary?: {
+    readonly reviewedOpening?: Readonly<{ preparation: Hex; until: number }>;
     listed(origin: string): boolean;
     installation(origin: string): {
       communityId: Hex; installationId: Hex; enrollmentId: Hex; previousSequence: number;

@@ -129,6 +129,9 @@ interface PersistedTelegramState extends TelegramPollingState {
   generation: number;
   /** Monotonic high-water mark so an abandoned generation number is never reused. */
   lastAllocatedGeneration?: number;
+  /** A declined replacement can advance the allocation past the bot that ran. */
+  lastActive?: { generation: number; botId: string };
+  journalHold?: true;
   botId?: string;
   username?: string;
   requestId?: string;
@@ -968,6 +971,8 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     context: { origin?: string | null },
   ): Promise<Web2TelegramOutcome> {
     let current = await loadState();
+    if (current.journalHold === true && (action === "telegram-connect" || action === "telegram-check"))
+      return { action, state: "unavailable" };
     if (primaryOrigin && (action === "telegram-connect" || action === "telegram-check"))
       insist(context.origin === primaryOrigin, "web2_telegram_origin_required", 409);
     const status = polling && polling.status(current);
@@ -1499,6 +1504,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         state: "disconnected",
         generation: highestGeneration(drained),
         lastAllocatedGeneration: highestGeneration(drained),
+        lastActive: { generation: drained.generation, botId: drained.botId! },
         disconnectedAt: now,
         stepSkipped: true,
         updatedAt: now,

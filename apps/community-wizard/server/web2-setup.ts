@@ -97,10 +97,12 @@ import { ownerOnly } from "../../../packages/community/owner-policy.ts";
 import type { OwnerBudgetGrant } from "../../../packages/release/owner-grant.ts";
 import {
   createWeb2Journal,
+  noPrimaryEffects,
   requireSavedWeb2Selection,
   selectionClearable,
   web2Wire as wire,
   type PrimaryChoice,
+  type PrimaryDraft,
   type SelectionInput,
   type Phase,
 } from "./web2-journal.ts";
@@ -121,6 +123,7 @@ import {
   insist,
   integer,
   object,
+  publicId,
   text,
 } from "../../../packages/community/common.ts";
 import { directoryInstanceId } from "../../../packages/community/shared-identity.ts";
@@ -305,6 +308,7 @@ export interface Web2WizardView {
   dns: DnsView | null;
   /** The host's selection only. It supplies no proof of control. */
   primaryChoice?: PrimaryChoice;
+  primaryDraftStage?: "edit" | "saved";
   /** The expected community answered on the local member route. */
   primaryReady?: boolean;
   primaryApproval?: PrimaryRefusal;
@@ -423,6 +427,18 @@ export interface Web2SetupInputs {
   /** From the installation's verified binding policy. */
   primaryChoice?: Web2WizardView["primaryChoice"];
   primaryIngress?: PublicIngress;
+  /** Disabled unless supplied by a private host. Never populated from HTTP.
+   * The reviewed reader must verify fresh signed placement and host binding
+   * independently and return the exact digest from that review. */
+  primaryPlanning?: { authorizeReadback(): Promise<void> } & (
+    | {
+        kind: "local";
+        readMemberPage?: Web2EnsMirrorSetup["readMemberPage"];
+        /** Retain the independent host identity until the durable write settles. */
+        beginWrite?(): Promise<() => void | Promise<void>>;
+      }
+    | { kind: "reviewed"; readBinding(): Promise<Hex | null> }
+  );
   /** Trusted host adapters, never supplied by the paired browser. */
   hostedOrigin?: HostedOriginPorts;
   /** Trusted persistent host identity; distinct from the Directory installation ID. */
@@ -502,7 +518,14 @@ export async function createWeb2Setup(
       : undefined;
   // Only the checked host page supplies a primary's origins. Revision one
   // carries them for approval, with member access still off.
-  const readMemberPage = input.ensMirrorDown ? input.readMemberPageForRecovery : input.ensMirror?.readMemberPage;
+  const planning = input.primaryPlanning;
+  if (planning?.kind === "local")
+    insist(!input.installation && !input.publishing && !input.publishingDelivery && !input.activation &&
+      !input.mediaStorage && !input.speechCredential && !input.speechService && !input.telegram &&
+      !input.ensMirror && !input.ensMirrorDown && !input.dns && !input.signingOrigin,
+      "web2_primary_local_only", 409);
+  const readMemberPage = planning?.kind === "local" ? planning.readMemberPage :
+    input.ensMirrorDown ? input.readMemberPageForRecovery : input.ensMirror?.readMemberPage;
   const page = await readMemberPage?.();
   const ingress = input.primaryIngress;
   if (ingress) insist(primaryChoice && ingress.tls.kind === "hns-primary" &&
@@ -532,8 +555,42 @@ export async function createWeb2Setup(
       clock,
       ports,
     );
-  const { journal, save, checkInstallationPlan, checkObservation, enrollmentDraft } = store;
+  const { journal, checkInstallationPlan, checkObservation, enrollmentDraft } = store;
+  let reopenRequired = false;
+  async function guardDraft<T>(check: () => Promise<T>): Promise<T> {
+    try { return await check(); }
+    catch (error) {
+      // Neither the action catch nor a later request may repair a refused
+      // original from memory. A failed sync may also follow a rename.
+      reopenRequired = true;
+      throw error;
+    }
+  }
+  const save = (next = journal) => store.savingDraft(next)
+    ? guardDraft(async () => {
+        if (planning?.kind !== "local" || !planning.beginWrite) return store.save(next);
+        const release = await planning.beginWrite();
+        try { await store.save(next); }
+        finally { await release(); }
+      }) : store.save(next);
   requireSavedWeb2Selection(journal, primaryChoice);
+  if (journal.primaryDraft || (journal.primaryDraft === null && selectionClearable(journal)))
+    insist(planning, "web2_primary_review_required", 409);
+  if (planning && journal.prepared)
+    insist(planning.kind === "reviewed" && journal.primaryDraft === null, "web2_primary_review_required", 409);
+  if (planning && !journal.prepared) {
+    insist(primaryChoice && ingress && !input.returned && preassignedCommunityKey && requiredController &&
+      input.publisherProof && !input.ensMirrorDown && noPrimaryEffects(journal) &&
+      (journal.primaryDraft || (planning.kind === "local" && journal.revision === 0 &&
+        !journal.identity && !journal.request && !journal.plan && !journal.pending && journal.phase === "empty")),
+      "web2_primary_review_required", 409);
+    insist(planning.kind === "local" ? !journal.request : input.serviceHomeMatched === true,
+      "web2_primary_review_required", 409);
+    insist(!journal.primaryDraft || journal.primaryDraft.hostInstallationId === input.hostInstallationId,
+      "web2_primary_draft_changed", 409);
+    try { requireCanonicalTrust(ingress); }
+    catch { throw new CommunityError("hns_primary_trust_unavailable", 503); }
+  }
   // A publisher outage can preserve a selection, never create one.
   function requireExistingMemberPlan() {
     if (page && input.ensMirrorDown) insist(journal.plan, "named_member_page_required", 409);
@@ -903,6 +960,73 @@ export async function createWeb2Setup(
   const serverPublisher = input.publisherProof
     ? await input.publisherProof.selected()
     : null;
+  async function buildPrimaryDraft(identity: CommunityIdentity, revision: number, installationId: Hex): Promise<PrimaryDraft> {
+    insist(primaryChoice && ingress && preassignedCommunityKey && requiredController &&
+      input.hostInstallationId && input.hostInstallationId !== installationId && input.publisherProof && serverPublisher &&
+      ownerOnly(configuration.policies.admission) && matchesPrimaryDns(input.dns?.snapshot(), primaryChoice.hostname),
+      "web2_primary_draft_changed", 409);
+    const placement = requireCanonicalTrust(ingress);
+    insist(placement && ingress.tls.kind === "hns-primary" && ingress.origin === "https://" + primaryChoice.hostname,
+      "hns_primary_trust_unavailable", 503);
+    const publisher = await input.publisherProof.selected();
+    insist(canonical(publisher) === canonical(serverPublisher) && publisher.address !== requiredController,
+      "web2_server_publisher_changed", 409);
+    const current = await readMemberPage?.();
+    insist(canonical(current ?? null) === canonical(page ?? null) &&
+      canonical(current?.phone ?? null) === canonical(ingress.phone ?? null), "named_member_page_required", 409);
+    const selected = { name: identity.name, origin: ingress.origin, controller: requiredController, publisher: publisher.address };
+    const { plan, deployment } = await prepareWeb2WizardRegistration(
+      policy, configuration, template, selected, preassignedCommunityKey, installationId, primaryMemberOrigins,
+    );
+    const host = { ...primaryChoice, hostInstallationId: input.hostInstallationId };
+    return wire({
+      ...host, revision, installationId,
+      choice: {
+        policyHash: journal.policyHash, identityHash: hashJson(identity),
+        custodyBindingDigest: publisher.custodyBindingDigest,
+        memberPageHash: current ? hashJson(current) : null, placementHash: hashJson(placement),
+        request: { ...selected, ...host }, plan: planDocument(plan), deployment,
+        enrollmentId: hashText("hosted-enrollment:" + plan.commitment),
+      },
+    });
+  }
+  function checkedDraft(request?: SelectionInput) {
+    return guardDraft(async () => {
+      const draft = journal.primaryDraft;
+      insist(draft?.choice && journal.identity, "web2_primary_review_required", 409);
+      await store.requireCurrentDraft();
+      const rebuilt = await buildPrimaryDraft(journal.identity, draft.revision, draft.installationId);
+      insist(canonical(rebuilt) === canonical(draft) &&
+        (!request || canonical(request) === canonical(draft.choice.request)),
+        "web2_primary_draft_changed", 409);
+      await store.requireCurrentDraft();
+      return draft;
+    });
+  }
+  // A restart with the signed installation is required to leave the local step.
+  let reviewed = false;
+  if (journal.primaryDraft?.choice) {
+    const current = await checkedDraft();
+    reviewed = planning?.kind === "reviewed" && (await planning.readBinding()) === hashJson(current);
+    if (journal.request) insist(reviewed, "web2_primary_review_required", 409);
+  }
+  const paused = () => Boolean(planning && !journal.request && !reviewed);
+  async function requireReview(request?: SelectionInput) {
+    insist(planning?.kind === "reviewed" && input.serviceHomeMatched === true && reviewed,
+      "web2_primary_review_required", 409);
+    const draft = await checkedDraft(request);
+    const binding = await guardDraft(async () => {
+      const current = await planning.readBinding();
+      await store.requireCurrentDraft();
+      return current;
+    });
+    if (binding !== hashJson(draft)) {
+      if (!journal.request) reviewed = false;
+      throw new CommunityError("web2_primary_review_required", 409);
+    }
+    insist(draft.choice, "web2_primary_review_required", 409);
+    return draft.choice;
+  }
   const storage = createWeb2StorageSetup({
     storage: input.mediaStorage ?? null,
   });
@@ -1082,7 +1206,8 @@ export async function createWeb2Setup(
     const hostedOrigin = ports && hosted.supported.length
       ? ports.expectedOrigin ?? "https://site." + ports.issuer.zone
       : undefined;
-    const origin = journal.request?.origin ?? journal.hostedOrigin?.allocation?.body.origin ??
+    const origin = journal.request?.origin ?? journal.primaryDraft?.choice?.request.origin ??
+      journal.hostedOrigin?.allocation?.body.origin ??
       (hostname && !journal.hostedOrigin ? "https://" + hostname : hostedOrigin);
     if (origin) insist(supportsOrdinarySignIn(origin), "web2_sign_in_origin_unsupported", 409);
   }
@@ -1345,6 +1470,7 @@ export async function createWeb2Setup(
       ...(publishingView?.live && backupCopy ? { backupCopy } : {}),
       dns: input.dns?.snapshot() ?? null,
       ...(primaryChoice ? { primaryChoice, primaryReady } : {}),
+      ...(paused() ? { primaryDraftStage: journal.primaryDraft?.choice ? "saved" as const : "edit" as const } : {}),
       ...(primaryApproval ? { primaryApproval: primaryApproval === "hns_primary_approval_unreadable"
         ? primaryApproval : deliveryFault ?? primaryApproval } : {}),
       ...(primaryRecheck ? { primaryRecheck } : {}),
@@ -1420,7 +1546,6 @@ export async function createWeb2Setup(
   }
   // This transition performs no remote write. Keep the selected original in memory and
   // on disk until the host has checked the consumed transaction and retired target.
-  let reopenRequired = false;
   async function reselectInstallation(value: unknown) {
     const body = object(structuredClone(value));
     exact(body, ["revision", "planId", "planDigest"]);
@@ -1461,9 +1586,18 @@ export async function createWeb2Setup(
   /** Forget a wallet choice that nobody has signed. */
   async function clearSelection(body: Record<string, unknown>) {
     exact(body, []);
-    insist(selectionClearable(journal), "web2_wallet_change_unavailable", 409);
+    const local = Boolean(planning && journal.primaryDraft?.choice && !journal.request &&
+      !journal.pending && journal.phase === "empty");
+    insist(local || selectionClearable(journal), "web2_wallet_change_unavailable", 409);
+    const invalidate = journal.primaryDraft !== undefined;
+    if (invalidate) insist(planning && primaryChoice && input.hostInstallationId, "web2_primary_review_required", 409);
     const next = {
       ...journal,
+      ...(invalidate && { primaryDraft: {
+        ...primaryChoice!, hostInstallationId: input.hostInstallationId!,
+        installationId: journal.primaryDraft?.installationId ?? journal.plan!.config.installationId,
+        revision: journal.revision + 1, choice: null,
+      } }),
       request: null,
       plan: null,
       deployment: null,
@@ -1475,8 +1609,9 @@ export async function createWeb2Setup(
     try {
       await save(next);
       Object.assign(journal, next);
+      reviewed = false;
       approvalExpired = false;
-      // The next selection can have another community key.
+      // Recheck the next selection even when it retains its directory ID.
       activationCommunityChecked = false;
     } catch (error) {
       // A directory sync failure can follow a successful rename.
@@ -1556,6 +1691,17 @@ export async function createWeb2Setup(
       const next = { ...journal, identity: communityIdentityFrom(body), revision: revision + 1 };
       busy = true;
       try {
+        if (planning) {
+          // Keeping an unchanged choice retains its reviewed revision. Every
+          // edit, including returning to an earlier label, needs new review.
+          if (journal.primaryDraft?.choice && canonical(next.identity) === canonical(journal.identity)) {
+            await checkedDraft();
+          } else {
+            next.primaryDraft = await buildPrimaryDraft(next.identity, next.revision,
+              journal.primaryDraft?.installationId ?? publicId());
+            reviewed = false;
+          }
+        }
         await save(next);
         Object.assign(journal, next);
       } catch (error) {
@@ -1605,6 +1751,7 @@ export async function createWeb2Setup(
     let statusRecheckFailed = false;
     let recheckedNoRegistration = false;
     let alreadyExpiredBeforeRedeem = false;
+    let adoptingDraft = false;
     busy = true;
     try {
       if (action === "resume-prepare") {
@@ -1661,6 +1808,7 @@ export async function createWeb2Setup(
         const roles = selectionRoles(body);
         await requireVerifiedSpeech();
         await requireApprovalInputs();
+        adoptingDraft = !!journal.primaryDraft;
         if (!journal.request) {
           insist(
             input.publisherProof && serverPublisher,
@@ -1749,13 +1897,21 @@ export async function createWeb2Setup(
           : primaryChoice
             ? { ...selected, ...primaryChoice, hostInstallationId: input.hostInstallationId! }
             : selected;
+        const choice = journal.primaryDraft ? await requireReview(request) : undefined;
         if (journal.request) {
           insist(
             canonical(request) === canonical(journal.request),
             "web2_original_selection_changed",
             409,
           );
+        } else if (choice) {
+          // Only here, after the regular first-use checks, can consent enter
+          // the pending journal. A local save cannot take this branch.
+          journal.request = choice.request;
+          journal.plan = choice.plan;
+          journal.deployment = choice.deployment;
         } else {
+          insist(!planning, "web2_primary_review_required", 409);
           const { plan, deployment } = await prepareWeb2WizardRegistration(
             policy,
             configuration,
@@ -1785,9 +1941,17 @@ export async function createWeb2Setup(
               current.expectedCommunityId === plan.config.communityId && current.canonicalOrigin === plan.config.app.origin,
               "named_member_page_required", 409);
           }
+          if (choice) await requireReview(request);
           await pinRegistered(plan);
           await hosted.requireCurrent();
-          journal.prepared = await client.prepare(plan);
+          if (choice) await requireReview(request);
+          const prepared = await client.prepare(plan);
+          if (choice) {
+            insist(prepared.enrollmentId === choice.enrollmentId &&
+              parseEnrollment(prepared.enrollment).inviteId === null, "hosted_signing_request_changed", 409);
+            journal.primaryDraft = null;
+          }
+          journal.prepared = prepared;
         }
         journal.phase = "prepared";
       } else if (action === "authorize") {
@@ -2248,6 +2412,11 @@ export async function createWeb2Setup(
       await save();
       await refreshEnsMirror();
     } catch (refused) {
+      if (reopenRequired) throw refused;
+      // Preserve the durable choice on an identity or review refusal.
+      // Only an uncertain prepare reply needs normal recovery here.
+      if (adoptingDraft && !(refused instanceof CommunityError && refused.code === "hosted_acknowledgement_unknown"))
+        throw refused;
       let error = refused,
         recovered = false;
       const statusAuthorizationRefused =
@@ -2319,6 +2488,10 @@ export async function createWeb2Setup(
     bytes: new TextEncoder().encode(canonical(plan.config)),
     sha256: hashJson(plan.config),
   });
+  async function requirePinAccess() {
+    if (journal.primaryDraft) await requireReview();
+    else await guardDraft(store.requireCurrentDraft);
+  }
   /** Every active bucket must hold the community's own configuration files,
    * and nobody can post while those cannot be read. Already-confirmed files at
    * `generation` are skipped without contacting Filebase. */
@@ -2332,6 +2505,7 @@ export async function createWeb2Setup(
         (await input.configurationPins.isConfirmedAt(doc.operationId, generation))
       )
         continue;
+      if (journal.primaryDraft !== undefined) await requirePinAccess();
       await input.pinConfiguration(doc);
     }
   }
@@ -2345,6 +2519,9 @@ export async function createWeb2Setup(
     busy = true;
     let outcome: Web2StorageOutcome;
     try {
+      // A pending prepare can outlive the review that allowed its save.
+      // Check the vault call itself, then every delayed upload or commit.
+      const reviewStorage = journal.primaryDraft !== undefined ? requirePinAccess : undefined;
       if (action === "storage-save" && input.configurationPins) {
         const docs = await configurationDocuments();
         const staged: Array<{
@@ -2355,20 +2532,24 @@ export async function createWeb2Setup(
           result: Awaited<ReturnType<NonNullable<Web2SetupInputs["configurationPins"]>["stageWithToken"]>>;
         }> = [];
         let stagedGeneration = 0;
+        if (reviewStorage) await reviewStorage();
         outcome = await storage.act(action, body, {
           beforeCommit: docs.length
             ? async ({ token, generation }) => {
                 staged.length = 0;
                 for (const doc of docs) {
+                  if (reviewStorage) await reviewStorage();
                   const result = await input.configurationPins!.stageWithToken(doc, token);
                   staged.push({ ...doc, result });
                 }
                 stagedGeneration = generation;
+                if (reviewStorage) await reviewStorage();
               }
-            : undefined,
+            : reviewStorage,
         });
         if (outcome.state === "saved") {
           if (staged.length && stagedGeneration === outcome.generation) {
+            if (reviewStorage) await reviewStorage();
             await input.configurationPins.commitGeneration(staged, outcome.generation);
           } else {
             await pinConfigurationsAgain(outcome.generation);
@@ -2376,7 +2557,8 @@ export async function createWeb2Setup(
         }
         storageCache = await readStorage();
       } else {
-        outcome = await storage.act(action, body);
+        if (reviewStorage) await reviewStorage();
+        outcome = await storage.act(action, body, reviewStorage ? { beforeCommit: reviewStorage } : undefined);
         storageCache = await readStorage();
         if (outcome.state === "saved") {
           await pinConfigurationsAgain(outcome.generation);
@@ -2627,10 +2809,12 @@ export async function createWeb2Setup(
     if (reopenRequired) return Promise.reject(new CommunityError("web2_original_unreadable", 503));
     if (action !== "prepare" && hasPrimaryChoice(action, value))
       return Promise.reject(new CommunityError("invalid_fields"));
+    if (paused() && action !== "identity-save" && action !== "selection-clear")
+      return Promise.reject(new CommunityError("web2_primary_review_required", 409));
     if (action === "signing-preflight") return runSigningPreflight(value);
     if (busy)
       return Promise.reject(new CommunityError("web2_revision_changed", 409));
-    const task = action === "installation-reselect" ? reselectInstallation(value) : action.startsWith("storage-")
+    const dispatch = () => action === "installation-reselect" ? reselectInstallation(value) : action.startsWith("storage-")
       ? runStorage(action, value)
       : action.startsWith("speech-")
         ? runSpeech(action, value)
@@ -2643,6 +2827,17 @@ export async function createWeb2Setup(
               : action.startsWith("ens-")
                 ? runEnsMirror(action, value)
                 : run(action, value);
+    // Reserve the directory before checking the durable value. Keep it
+    // through dispatch, including callbacks, recovery saves and final sync.
+    // A stale original fails outside the action's recovery catch.
+    const task = planning || journal.primaryDraft !== undefined
+      ? store.withDraftAccess(async () => {
+          busy = true;
+          try { await guardDraft(store.requireCurrentDraft); }
+          finally { busy = false; }
+          return dispatch();
+        })
+      : dispatch();
     active = task.catch(() => {});
     return task;
   };
@@ -2652,6 +2847,20 @@ export async function createWeb2Setup(
   }
   return {
     snapshot,
+    // Private host readback only. The callback runs under the same writer
+    // fence as Clear. Never send the plan or its digest to the browser.
+    async withPrimaryDraft<T>(revision: number, consume: (draft: PrimaryDraft) => Promise<T>) {
+      insist(planning && !journal.request && !reopenRequired && !busy && revision === journal.revision,
+        "web2_revision_changed", 409);
+      busy = true;
+      const readingDraft = store.withDraftAccess(async () => {
+        await planning.authorizeReadback();
+        return consume(structuredClone(await checkedDraft()));
+      });
+      active = readingDraft.catch(() => {});
+      try { return await readingDraft; }
+      finally { busy = false; }
+    },
     refreshPublishingDelivery,
     refreshRegistrationService,
     refreshPostingWallet,

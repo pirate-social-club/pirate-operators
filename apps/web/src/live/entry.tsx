@@ -6,8 +6,8 @@ import { createUnreadNotifications } from "./notifications-seen.ts";
 import { createDancesToReview } from "./dances-to-review.ts";
 import { createOpenDraws, LOTTERY } from "../shell/open-draws.ts";
 import { FeedWithLivestream } from "../shell/your-livestream.tsx";
-import { createSavedStudyHistory } from "../study/saved-history.ts";
-import { createSavedKaraokeHistory } from "../karaoke/saved-history.ts";
+import type { CreateSavedLearningHistory, SavedLearningHistory } from "./learning-pages.tsx";
+import type { HandleRuntime } from "./handle-runtime.ts";
 import { songSimulations } from "./song-entry.ts";
 import type { CreateSongBoard } from "./song-actions.tsx";
 import type { SongVerificationFixture } from "../shell/song-verification.tsx";
@@ -31,7 +31,7 @@ import {
   runWithOwner,
   Show,
 } from "solid-js";
-import { toast } from "../design-system.ts";
+import { Spinner, toast } from "../design-system.ts";
 import { pauseMedia } from "../shell/player/media-state.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 import { CouldNotLoad, CouldNotRefresh, NotOpenYet } from "../ui/page-states.tsx";
@@ -43,7 +43,6 @@ import { forgetNotOpen, watchForOpening } from "./open-watch.ts";
 import { asksWhichAccount, forgetSignIn, rememberSession, rememberSignIn } from "./last-sign-in.ts";
 import type { SignInSheetState } from "./sign-in-sheet.tsx";
 import { loadOnce } from "./load-once.ts";
-import { isWalletPage, loadRewardWallet, WalletPage } from "./wallet-page.tsx";
 import {
   createSignInAttemptGuard,
   SignInCancelledByUser,
@@ -76,17 +75,13 @@ import { openingFeed } from "./opening-feed.ts";
 import "./style.css";
 import type { CommunityHostContext } from "../media/community-contracts.ts";
 import type { PostKinds } from "../media/post-page.tsx";
-import { DanceCommunityName, DancePublicationAvailable } from "../dance/publication-context.ts";
 import type { DanceProductionRoute } from "../dance/production.tsx";
 import { createLearningActionState } from "./learning-action-owner.ts";
-import { PracticeOpening } from "./practice-opening.tsx";
 import { practiceReadSignal, readBudgetMs } from "./practice-read.ts";
 import { CHAIN_WAIT_MS, chainWaitWords, waitsForChain } from "./chain-wait.ts";
 import { liveStatusLocale, wordsAttrs } from "../live-status-locale.ts";
 import { ShownError } from "../ui/readable-error.ts";
 import { holdWallet, WalletBusyError } from "../wallet/wallet-lock.ts";
-import { StudyAuthRequiredState, StudyRouteLoadingState } from "../study/presentation/studying-route-states.tsx";
-import { KaraokeRouteLoadingState } from "../karaoke/route-states.tsx";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
 import type { KaraokeWallet } from "../karaoke/page.tsx";
 
@@ -132,18 +127,13 @@ import {
 import {
   acceptedJoin, createCommunityMembership, type MembershipState,
 } from "../shell/community-membership.ts";
-import { createPirateNamesHttp } from "../shell/pirate-names.ts";
-import {
-  canGetHandle, createHandleStep, emptyHandleStep, needsHandle, type HandleStepState,
-} from "../shell/handle-step.ts";
-import { createHandleDisplayNameSync } from "../shell/profiles/handle-display-name.ts";
+import type { HandleStepState } from "../shell/handle-step.ts";
 import type {
   ShellFeatureContext,
   ShellIntegrations,
   SongLeaderboardSource,
   ShellPublicVideo,
 } from "../shell/interfaces.ts";
-import { DancePageLoading, danceLoadingKind } from "../dance/dance-page.tsx";
 
 /** The server's code while a new community waits to open. */
 const NOT_OPEN = "community_registration_confirming";
@@ -169,6 +159,38 @@ const LazyLearningPageMount = lazy(learningPages, {
 const LazyDancePageMount = lazy(dancePages, {
   export: "DancePageMount",
 });
+const isWalletPage = (pathname: string) =>
+  ["/wallet", "/verify/very", "/operator/rewards"].includes(pathname);
+const EMPTY_HANDLE_STATE: HandleStepState = {
+  owner: null, service: "unknown", tld: "pirate", claim: null, mode: null,
+  phase: "suggesting", confirming: false, invalid: null, label: "", fallback: false,
+};
+function danceLoadingLabel(route: { readonly kind: string; readonly route?: { readonly kind: string } }) {
+  const kind = route.route?.kind;
+  if (kind === "queue") return "Loading the queue";
+  return kind === "review" || kind === "result" ? "Loading your recording" : "Loading dances";
+}
+function PracticeLoadingStatus(props: { label: string }) {
+  return (
+    <div
+      class="live-study-overlay flex items-center justify-center bg-background text-foreground"
+      role="status"
+      aria-busy="true"
+      aria-live="polite"
+      aria-atomic="true"
+      aria-label={props.label}
+    >
+      <Spinner class="size-14 text-muted-foreground" decorative />
+      <span class="sr-only">{props.label}</span>
+    </div>
+  );
+}
+const loadWalletPage = loadOnce(() => import("./wallet-page.tsx"));
+const LazyWalletPage = lazy(loadWalletPage, { export: "WalletPage" });
+const practiceOpening = loadOnce(() => import("./practice-opening.tsx"));
+const LazyPracticeOpening = lazy(practiceOpening, { export: "PracticeOpening" });
+const LazyPracticeAuth = lazy(practiceOpening, { export: "StudyAuthRequiredState" });
+const loadHandleRuntime = loadOnce(() => import("./handle-runtime.ts"));
 const loadChooseHandle = loadOnce(() => import("../shell/choose-handle.tsx"));
 const LazyChooseHandle = lazy(loadChooseHandle, {
   export: "ChooseHandle",
@@ -1497,8 +1519,8 @@ function CommunityPage(props: {
     joinIntent++;
     membership.clear();
     profileIntegration.controller()?.clear();
-    handleDisplayNameSync.reset();
-    savedKaraokeHistory.clear();
+    handleRuntime?.resetDisplayNameSync();
+    savedLearningHistory()?.karaoke.clear();
     offersRequest++;
     setRewardOffers(null);
     setHistoryGeneration((value) => value + 1);
@@ -2441,9 +2463,17 @@ function CommunityPage(props: {
   // An address that names a practice, a dance or the wallet needs that page's
   // code, whatever the server answers.
   const early = (load: () => Promise<unknown>) => void load().catch(() => undefined);
-  if (location.pathname === "/wallet") early(loadRewardWallet);
-  else if (initialDance.kind === "dance") early(dancePages);
-  else if (opening()) early(learningPages);
+  if (walletPage) {
+    early(loadWalletPage);
+    if (location.pathname === "/wallet")
+      void loadWalletPage().then((mod) => mod.loadRewardWallet()).catch(() => undefined);
+  } else if (initialDance.kind === "dance") {
+    early(dancePages);
+    early(practiceOpening);
+  } else if (opening()) {
+    early(learningPages);
+    early(practiceOpening);
+  }
   else if (location.pathname === "/") {
     if (
       ((!publicService || memberGeneration) && publicProfileAuthor(fragment())) ||
@@ -2578,32 +2608,50 @@ function CommunityPage(props: {
         }
       : null;
   };
-  const savedStudyHistory = createSavedStudyHistory(historySession, () => {
-    const auth = historySession(),
-      state = profileIntegration.state().view;
-    return auth &&
-      state.kind === "ready" &&
-      state.owner.communityId === auth.communityId &&
-      state.owner.profile.authorId === auth.authorId
-      ? { ...auth, accountId: state.owner.accountId }
-      : null;
-  });
-  const savedKaraokeHistory = createSavedKaraokeHistory(() => {
-    const auth = historySession(),
-      state = profileIntegration.state().view;
-    return auth
-      ? {
-          ...auth,
-          generation: historyGeneration(),
-          accountId:
+  // One application Solid owner for lazily loaded controllers.
+  const appOwner = getOwner();
+  const [savedLearningHistory, setSavedLearningHistory] =
+    createSignal<SavedLearningHistory | null>(null, { ownedWrite: true });
+  let savedLearningHistoryFactory: CreateSavedLearningHistory | null = null;
+  function ensureSavedLearningHistory() {
+    const existing = savedLearningHistory();
+    if (existing) return existing;
+    if (!savedLearningHistoryFactory || !appOwner) return null;
+    const create = savedLearningHistoryFactory;
+    const created = runWithOwner(appOwner, () =>
+      create(
+        historySession,
+        () => {
+          const auth = historySession(),
+            state = profileIntegration.state().view;
+          return auth &&
             state.kind === "ready" &&
             state.owner.communityId === auth.communityId &&
             state.owner.profile.authorId === auth.authorId
-              ? state.owner.accountId
-              : null,
-        }
-      : null;
-  });
+            ? { ...auth, accountId: state.owner.accountId }
+            : null;
+        },
+        () => {
+          const auth = historySession(),
+            state = profileIntegration.state().view;
+          return auth
+            ? {
+                ...auth,
+                generation: historyGeneration(),
+                accountId:
+                  state.kind === "ready" &&
+                  state.owner.communityId === auth.communityId &&
+                  state.owner.profile.authorId === auth.authorId
+                    ? state.owner.accountId
+                    : null,
+              }
+            : null;
+        },
+      ),
+    );
+    setSavedLearningHistory(created);
+    return created;
+  }
   const canPublishSong = () => {
     const config = boot(),
       caps = capabilities(),
@@ -2850,8 +2898,6 @@ function CommunityPage(props: {
     }
     return null;
   };
-  // One application Solid owner, lazily loaded when publishing is needed.
-  const appOwner = getOwner();
   type ComposerFeatureModule = typeof import("./composer-feature.tsx");
   const [composerModule, setComposerModule] =
     createSignal<ComposerFeatureModule | null>(null);
@@ -3037,7 +3083,7 @@ function CommunityPage(props: {
     authLost: () => {
       joinIntent++; sessionRead++;
       invalidateDance(); composerRuntime.invalidate(); actionOwner.clear();
-      profileIntegration.controller()?.clear(); handleDisplayNameSync.reset(); savedKaraokeHistory.clear();
+      profileIntegration.controller()?.clear(); handleRuntime?.resetDisplayNameSync(); savedLearningHistory()?.karaoke.clear();
       setHistoryGeneration(value => value + 1);
       setSession(null); sessionLost();
     },
@@ -3092,24 +3138,7 @@ function CommunityPage(props: {
       ? JSON.stringify([config.communityId, current.authorId]) : null;
   };
   const [handleState, setHandleState] = createSignal<HandleStepState>(
-    emptyHandleStep(null), { ownedWrite: true });
-  const handleOfferedKey = (owner: string) => "pirate.handle-offered/1:" + owner;
-  const handleStep = createHandleStep({
-    owner: handleOwner,
-    names: createPirateNamesHttp({
-      fetch: (input, init) => fetch(input, init),
-      csrf: () => session()?.csrf ?? null,
-    }),
-    newKey: () => crypto.randomUUID(),
-    changed: setHandleState,
-    offered: (owner) => {
-      try { return localStorage.getItem(handleOfferedKey(owner)) !== null; } catch { return true; }
-    },
-    markOffered: (owner) => {
-      try { localStorage.setItem(handleOfferedKey(owner), "1"); } catch { /* offer stays once per load */ }
-    },
-  });
-  createEffect(() => handleOwner(), () => handleStep.sync());
+    EMPTY_HANDLE_STATE, { ownedWrite: true });
   // Posting or going live (the composer), Study, Karaoke and a Dance take are
   // public. Entering one without a handle opens the sheet with no close.
   const publicFlow = () => {
@@ -3117,42 +3146,60 @@ function CommunityPage(props: {
     return view() === "publish" || studying() !== null || singing() !== null ||
       (dance.kind === "dance" && (dance.route.kind === "song" || dance.route.kind === "post"));
   };
-  createEffect(
-    () => [publicFlow(), needsHandle(handleState())] as const,
-    ([flow, needed]) => {
-      if (flow && needed) void handleStep.open("required");
-      else if (!flow) handleStep.release();
-    },
-  );
-  onCleanup(() => handleStep.dispose());
-
   const [authorProfileRefresh, setAuthorProfileRefresh] = createSignal(0);
-  const handleDisplayNameSync = createHandleDisplayNameSync({
-    onSynced: () => setAuthorProfileRefresh((value) => value + 1),
-  });
+  let handleRuntime: HandleRuntime | null = null;
+  let handleRuntimeLoading = false;
+  let handleRuntimeDisposed = false;
   createEffect(
-    () => ({
-      communityId: boot()?.communityId ?? "",
-      identity:
-        !settling() && session()
-          ? {
-              authorId: session()!.authorId,
-              csrf: session()!.csrf,
-              scopeKey: session()!.csrf,
-            }
-          : null,
-      handleOwner: handleOwner(),
-      handle: handleState(),
-      profile: profileIntegration.state(),
-    }),
-    (input) => {
-      void handleDisplayNameSync.sync({
-        ...input,
-        controller: profileIntegration.controller(),
-      });
+    () => handleOwner(),
+    (owner) => {
+      if (handleRuntime) {
+        handleRuntime.sync();
+        return;
+      }
+      if (!owner || handleRuntimeLoading) return;
+      handleRuntimeLoading = true;
+      void loadHandleRuntime().then(
+        ({ createHandleRuntime }) => {
+          handleRuntimeLoading = false;
+          if (handleRuntimeDisposed || handleRuntime || !appOwner) return;
+          handleRuntime = runWithOwner(appOwner, () =>
+            createHandleRuntime({
+              owner: handleOwner,
+              csrf: () => session()?.csrf ?? null,
+              changed: setHandleState,
+              state: handleState,
+              publicFlow,
+              onDisplayNameSynced: () => setAuthorProfileRefresh((value) => value + 1),
+              displayNameInput: () => ({
+                communityId: boot()?.communityId ?? "",
+                identity:
+                  !settling() && session()
+                    ? {
+                        authorId: session()!.authorId,
+                        csrf: session()!.csrf,
+                        scopeKey: session()!.csrf,
+                      }
+                    : null,
+                handleOwner: handleOwner(),
+                handle: handleState(),
+                profile: profileIntegration.state(),
+              }),
+              controller: () => profileIntegration.controller(),
+            }),
+          );
+          handleRuntime.sync();
+        },
+        () => {
+          handleRuntimeLoading = false;
+        },
+      );
     },
   );
-  onCleanup(() => handleDisplayNameSync.reset());
+  onCleanup(() => {
+    handleRuntimeDisposed = true;
+    handleRuntime?.dispose();
+  });
 
   const profileSignIn = async () => {
     await startFreshSignIn();
@@ -3179,8 +3226,8 @@ function CommunityPage(props: {
     composerRuntime.invalidate();
     joinIntent++; membership.clear();
     profileIntegration.controller()?.clear();
-    handleDisplayNameSync.reset();
-    savedKaraokeHistory.clear();
+    handleRuntime?.resetDisplayNameSync();
+    savedLearningHistory()?.karaoke.clear();
     try {
       toast.clear();
       await signOut(current.csrf);
@@ -3419,10 +3466,11 @@ function CommunityPage(props: {
         : undefined;
     },
     get privateHistory() {
-      return savedKaraokeHistory.available()
-        ? savedKaraokeHistory.download
-        : savedStudyHistory.available()
-          ? savedStudyHistory.download
+      const history = savedLearningHistory();
+      return history?.karaoke.available()
+        ? history.karaoke.download
+        : history?.study.available()
+          ? history.study.download
           : undefined;
     },
     get publicResults() {
@@ -3652,7 +3700,7 @@ function CommunityPage(props: {
           onError={() => queueMicrotask(() => setChooseHandleLoaded(false))}
           onExit={() => {
             setChooseHandleLoaded(false);
-            handleStep.close();
+            handleRuntime?.close();
             restoreFocus(handleReturnFocus);
           }}
           class="fixed inset-0 z-50 flex items-center justify-center bg-background/95 px-5 py-8"
@@ -3660,9 +3708,9 @@ function CommunityPage(props: {
           <LazyChooseHandle
             state={handleState()}
             returnFocus={() => handleReturnFocus?.isConnected ? handleReturnFocus : undefined}
-            onInput={(label) => handleStep.input(label)}
-            onSubmit={() => void handleStep.submit()}
-            onClose={() => handleStep.close()}
+            onInput={(label) => handleRuntime?.input(label)}
+            onSubmit={() => void handleRuntime?.submit()}
+            onClose={() => handleRuntime?.close()}
           />
         </DeferredFeatureBoundary>
       </Show>
@@ -3688,18 +3736,27 @@ function CommunityPage(props: {
         />
       </Show>
       <Show when={walletPage && showsPage()}>
-        <WalletPage
-          pathname={location.pathname}
-          session={settling() ? null : session()}
-          ready={sessionReady()}
-          rewards={shownCapabilities()?.rewardsPage || capabilities()?.rewards || (capabilities() ? false : null)}
-          rewardsReady={capabilitiesReady()}
-          canSignIn={signInAvailable()}
-          busy={busy() || settling()}
-          onSignIn={() => void startFreshSignIn()}
-          checkSession={recheckWalletSession}
-          accountInDoubt={accountInDoubt()}
-        />
+        <DeferredFeatureBoundary
+          feature={location.pathname === "/operator/rewards" ? "Reward controls" : "Wallet"}
+          asMain
+          loadingLabel="Loading wallet…"
+          exitLabel={location.pathname === "/operator/rewards" ? "Back to wallet" : "Back to community"}
+          exitHref={location.pathname === "/operator/rewards" ? "/wallet" : "/"}
+          class="live-main"
+        >
+          <LazyWalletPage
+            pathname={location.pathname}
+            session={settling() ? null : session()}
+            ready={sessionReady()}
+            rewards={shownCapabilities()?.rewardsPage || capabilities()?.rewards || (capabilities() ? false : null)}
+            rewardsReady={capabilitiesReady()}
+            canSignIn={signInAvailable()}
+            busy={busy() || settling()}
+            onSignIn={() => void startFreshSignIn()}
+            checkSession={recheckWalletSession}
+            accountInDoubt={accountInDoubt()}
+          />
+        </DeferredFeatureBoundary>
       </Show>
       <Show when={practiceOpen() && chainWaiting() && !error() && !canShow()}>
         <p role="status" class="fixed inset-x-4 bottom-8 z-50 text-center text-sm text-muted-foreground"
@@ -3717,19 +3774,15 @@ function CommunityPage(props: {
           feature="Dance"
           asMain
           loadingFallback={
-            <div class="live-study-overlay overflow-y-auto">
-              <DancePageLoading
-                kind={danceLoadingKind(dancing())}
-                onBack={closeDance}
-              />
-            </div>
+            <PracticeLoadingStatus label={danceLoadingLabel(dancing())} />
           }
           exitLabel="Back to community"
           onExit={closeDance}
+          class="live-study-overlay flex items-center justify-center px-5 py-8"
         >
-          <DanceCommunityName value={name}>
-          <DancePublicationAvailable value={videoPublishing}>
-            <LazyDancePageMount
+          <LazyDancePageMount
+            communityName={name}
+            publicationAvailable={videoPublishing}
               communityId={boot()?.communityId ?? ""}
               route={dancing()}
               session={danceSession}
@@ -3755,27 +3808,36 @@ function CommunityPage(props: {
                   danceId: review.capture.reference?.id ?? null,
                 })
               }
-              onAccessLost={danceAccessLost}
-            />
-          </DancePublicationAvailable>
-          </DanceCommunityName>
+            onAccessLost={danceAccessLost}
+          />
         </DeferredFeatureBoundary>
       </Show>
       <Show when={practiceSignIn()}>
         {(screen) => (
-          <div class="live-study-overlay">
-            <StudyAuthRequiredState
-              heading={screen().heading}
-              exitLabel={screen().exitLabel}
-              onExit={screen().exit}
-              art={screen().art !== undefined}
-              artworkSrc={signInArtwork()}
-              title={screen().title}
-              ctaLabel={screen().button}
-              busy={busy() || settling()}
-              onConnect={signInAvailable() ? () => void startFreshSignIn() : undefined}
-            />
-          </div>
+          <DeferredFeatureBoundary
+            feature={screen().heading}
+            asMain
+            exitLabel={screen().exitLabel}
+            onExit={screen().exit}
+            class="live-study-overlay flex items-center justify-center px-5 py-8"
+            loadingFallback={
+              <PracticeLoadingStatus label={`Loading ${screen().heading}`} />
+            }
+          >
+            <div class="live-study-overlay">
+              <LazyPracticeAuth
+                heading={screen().heading}
+                exitLabel={screen().exitLabel}
+                onExit={screen().exit}
+                art={screen().art !== undefined}
+                artworkSrc={signInArtwork()}
+                title={screen().title}
+                ctaLabel={screen().button}
+                busy={busy() || settling()}
+                onConnect={signInAvailable() ? () => void startFreshSignIn() : undefined}
+              />
+            </div>
+          </DeferredFeatureBoundary>
         )}
       </Show>
       <Show when={learningRoute() && !practiceSignIn()}>
@@ -3786,22 +3848,9 @@ function CommunityPage(props: {
           onExit={closeStudy}
           class="live-study-overlay flex items-center justify-center px-5 py-8"
           loadingFallback={
-            <div class="live-study-overlay">
-              <Show
-                when={learningRoute()?.kind === "sing"}
-                fallback={
-                  <StudyRouteLoadingState
-                    label="Loading Study"
-                    onExit={closeStudy}
-                  />
-                }
-              >
-                <KaraokeRouteLoadingState
-                  label="Loading karaoke"
-                  onExit={closeStudy}
-                />
-              </Show>
-            </div>
+            <PracticeLoadingStatus
+              label={learningRoute()?.kind === "sing" ? "Loading karaoke" : "Loading Study"}
+            />
           }
         >
           <LazyLearningPageMount
@@ -3821,10 +3870,13 @@ function CommunityPage(props: {
             signInPermission={learningPermission()}
             actions={actionOwner}
             historyGeneration={historyGeneration()}
+            onHistoryFactory={(create) => {
+              savedLearningHistoryFactory = create;
+            }}
             onKaraokeHistory={(ticket, generation) => {
               if (generation !== historyGeneration()) return;
-              if (ticket) savedKaraokeHistory.remember(ticket, generation);
-              else savedKaraokeHistory.clear();
+              if (ticket) ensureSavedLearningHistory()?.karaoke.remember(ticket, generation);
+              else savedLearningHistory()?.karaoke.clear();
             }}
             onExit={closeStudy}
             onConnect={() => void startFreshSignIn()}
@@ -3842,8 +3894,8 @@ function CommunityPage(props: {
               const current = studying();
               const previous = activityRoute(new URL(location.href));
               if (!current || previous.kind !== "study" || previous.postId !== current.postId) return;
-              savedKaraokeHistory.clear();
-              savedStudyHistory.remember(lessonId, current.postId);
+              savedLearningHistory()?.karaoke.clear();
+              ensureSavedLearningHistory()?.study.remember(lessonId, current.postId);
               if (previous.lessonId === lessonId) return;
               const url = activityUrl(
                 new URL(location.href),
@@ -3863,14 +3915,27 @@ function CommunityPage(props: {
         </DeferredFeatureBoundary>
       </Show>
       <Show when={opening() && !studying() && !singing()}>
-        <div class="live-study-overlay">
-          <PracticeOpening
-            karaoke={activityRoute(new URL(location.href)).kind === "sing"}
-            failed={openingFailed()}
-            offline={offline()}
-            onExit={closeStudy}
-          />
-        </div>
+        <DeferredFeatureBoundary
+          feature={activityRoute(new URL(location.href)).kind === "sing" ? "Karaoke" : "Study"}
+          asMain
+          exitLabel="Back to community"
+          onExit={closeStudy}
+          class="live-study-overlay flex items-center justify-center px-5 py-8"
+          loadingFallback={
+            <PracticeLoadingStatus
+              label={activityRoute(new URL(location.href)).kind === "sing" ? "Loading karaoke" : "Loading Study"}
+            />
+          }
+        >
+          <div class="live-study-overlay">
+            <LazyPracticeOpening
+              karaoke={activityRoute(new URL(location.href)).kind === "sing"}
+              failed={openingFailed()}
+              offline={offline()}
+              onExit={closeStudy}
+            />
+          </div>
+        </DeferredFeatureBoundary>
       </Show>
       <Show when={!walletPage && !practiceOpen() && showsPage() && paymentPage()} keyed>
         {page => <DeferredFeatureBoundary feature="Live storage" loadingFallback={null}
@@ -3920,8 +3985,12 @@ function CommunityPage(props: {
           canSignIn={signInAvailable()}
           publicVideo={boot()?.publicVideo === true}
           canSignOut={!!session() && !settling()}
-          canGetHandle={canGetHandle(handleState())}
-          getHandle={() => void handleStep.open("profile")}
+          canGetHandle={
+            handleState().owner !== null &&
+            handleState().service === "on" &&
+            handleState().claim?.state !== "consumed"
+          }
+          getHandle={() => void handleRuntime?.open("profile")}
           learningPolicy={shownCapabilities()?.learningPolicy}
           onProfileSaved={() => setAuthorProfileRefresh((value) => value + 1)}
           services={settingsServices}
@@ -4029,7 +4098,7 @@ function CommunityPage(props: {
                   composerRuntime.invalidate();
                   offersRequest++;
                   setRewardOffers(null);
-                  savedKaraokeHistory.clear();
+                  savedLearningHistory()?.karaoke.clear();
                   toast.clear();
                   await signOut(current.csrf);
                   setSession(null);

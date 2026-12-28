@@ -8,9 +8,11 @@ import { backup, DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { settleCommunity } from "../deploy/linux/community-return-settle.ts";
 import { sqliteD1 } from "../deploy/linux/d1-sqlite.ts";
-import { hashText } from "../packages/community/common.ts";
+import { hashJson, hashText } from "../packages/community/common.ts";
 import { communityFetch, type CommunityEnv } from "../services/community-application.ts";
 import { publicSongs } from "../services/community-public.ts";
+import { HELD_WORK } from "../services/return-hold.ts";
+import { RETURN_HOLD } from "../services/return-hold-file.ts";
 import type { SongVerification } from "../services/song-engagement.ts";
 import { discussionSite } from "./fixtures/returned-comments.ts";
 
@@ -237,5 +239,144 @@ test("a return holds only copied threads and keeps song votes independent", asyn
     } finally {
       again.close();
     }
+  }
+});
+
+test("durable return evidence withholds song votes across public, ordinary, named and vote-only reads without affecting restarts", async t => {
+  const folder = await mkdtemp(join(tmpdir(), "returned-song-votes-"));
+  const copy = join(folder, "copy.sqlite"), normal = join(folder, "normal.sqlite");
+  const original = new DatabaseSync(":memory:");
+  t.after(async () => {
+    if (original.isOpen) original.close();
+    await rm(folder, { recursive: true, force: true });
+  });
+  const { ports, config, origin, member, song, control } = await discussionSite(original);
+  const { communityId } = config, { authorId } = member;
+  const namedOrigin = "https://discussion.eth.limo";
+  const namedConfig = { ...config, configurationRevision: 2, app: { ...config.app, memberOrigins: [namedOrigin] } };
+  const namedPorts = {
+    ...ports,
+    configuration: async () => namedConfig,
+    freshConfiguration: async () => namedConfig,
+    settledConfiguration: async () => namedConfig,
+    publicReads: { ...ports.publicReads!, configurationHistory: async () => [config, namedConfig] },
+  };
+  const namedScope = "named-member:" + hashJson([ports.deployment!.planId, namedConfig, namedOrigin]);
+  const memberWallet = "0x" + "6".repeat(40);
+  const verify: SongVerification = async scope => ({ ...scope, subject: scope.accountId, expiresAt: Date.now() + 60_000 });
+  const up = { kind: "vote", commentId: null, vote: "up", version: 0 };
+  const withdraw = { kind: "vote", commentId: null, vote: null, version: 1 };
+  const absentHold = { fetch: async () => new Response(null, { status: 404 }) } as unknown as Fetcher;
+
+  function client(db: DatabaseSync, upgradeHold: Fetcher, headers = member.headers, namedToken?: string) {
+    const env = { DB: sqliteD1(db) as unknown as D1Database, COMMUNITY_NAME: "Discussion", UPGRADE_HOLD: upgradeHold } as CommunityEnv;
+    const path = (post: string) => "/posts/" + post + "/engagement";
+    return {
+      guest: (post: string, suffix = "") =>
+        communityFetch(new Request(origin + "/api/public" + path(post) + suffix), env, ports),
+      ordinary: (post: string, suffix = "") =>
+        communityFetch(new Request(origin + "/api" + path(post) + suffix, { headers }), { ...env, SONG_ENGAGEMENT: verify }, ports),
+      named: (post: string, suffix = "") =>
+        communityFetch(new Request(origin + "/api/named/actions" + path(post) + suffix, {
+          headers: { origin: namedOrigin, authorization: "Bearer " + namedToken },
+        }), { ...env, SONG_ENGAGEMENT: verify }, namedPorts),
+      send: (post: string, action: object, requestId = crypto.randomUUID()) =>
+        communityFetch(new Request(origin + "/api" + path(post), {
+          method: "POST", headers, body: JSON.stringify({ communityId, authorId, requestId, ...action }),
+        }), { ...env, SONG_ENGAGEMENT: verify }, ports),
+    };
+  }
+  function seedSessions(db: DatabaseSync, label: string) {
+    const ordinaryToken = hashText("ordinary-" + label).slice(2);
+    const namedToken = hashText("named-" + label).slice(2);
+    const until = Date.now() + 300_000;
+    db.prepare("INSERT INTO community_sessions VALUES(?,?,?,'member','member',?,?)")
+      .run(hashText(ordinaryToken), communityId, origin, member.headers["x-csrf-token"], until);
+    db.prepare("INSERT INTO community_sessions VALUES(?,?,?,'member','member',?,?)")
+      .run(hashText(namedToken), communityId, namedScope, `until:${until}:${memberWallet}`, until);
+    return { headers: { ...member.headers, cookie: "__Host-community_session=" + ordinaryToken }, namedToken };
+  }
+
+  // Commented song and vote-only song both hold upvotes at copy time.
+  const live = client(original, absentHold);
+  for (const [postId, action] of [
+    [song.postId, { kind: "comment", parentId: null, body: "Copied comment" }],
+    [song.postId, up],
+    [control.postId, up],
+  ] as const) assert.equal((await live.send(postId, action)).status, 200);
+  await backup(original, copy);
+  // After the copy, the member withdraws the upvote on the vote-only song.
+  assert.equal((await live.send(control.postId, withdraw)).status, 200);
+  await backup(original, normal);
+  original.close();
+
+  // Ordinary restart without return files keeps exact authoritative scores.
+  const restarted = new DatabaseSync(normal);
+  try {
+    const { headers, namedToken } = seedSessions(restarted, "restart");
+    const ok = client(restarted, absentHold, headers, namedToken);
+    for (const read of [
+      () => ok.guest(control.postId),
+      () => ok.guest(control.postId, "?view=vote"),
+      () => ok.ordinary(control.postId, "?view=vote"),
+      () => ok.named(control.postId, "?view=vote"),
+    ]) {
+      const response = await read();
+      assert.equal(response.status, 200, await response.clone().text());
+      assert.equal((await response.json() as { score: number }).score, 0);
+    }
+    const kept = await ok.guest(song.postId, "?view=vote");
+    assert.equal(kept.status, 200);
+    assert.equal((await kept.json() as { score: number }).score, 1);
+  } finally {
+    restarted.close();
+  }
+
+  settleCommunity(copy);
+  const returnId = "b".repeat(64);
+  const holdBody = { schema: "pirate.community-return-hold/1", copySha256: "c".repeat(64), returnId };
+  const modes: [string, Fetcher][] = [
+    ["return-hold", { fetch: async (url: string) => url.endsWith("/" + RETURN_HOLD)
+      ? Response.json(holdBody) : new Response(null, { status: 404 }) } as unknown as Fetcher],
+    ["return-permit-only", { fetch: async (url: string) => url.endsWith("/web2-return.json")
+      ? Response.json({ schema: "pirate.community-return/1" }) : new Response(null, { status: 404 }) } as unknown as Fetcher],
+    ["corrupt-return-hold", { fetch: async () => Response.json({ bad: true }) } as unknown as Fetcher],
+    ["unreadable-hold", { fetch: async () => { throw new Error("unreadable"); } } as unknown as Fetcher],
+  ];
+  const restored = new DatabaseSync(copy);
+  try {
+    // Ordinary return releases for broadcasts, payouts and drawings must not release song votes.
+    for (const work of HELD_WORK)
+      restored.prepare("INSERT OR REPLACE INTO karaoke_state(key,value) VALUES(?,?)")
+        .run(`communityReturn:${returnId}:${work}`, JSON.stringify({ releasedAt: Date.now() }));
+    const beforeVotes = restored.prepare("SELECT * FROM song_votes ORDER BY rowid").all();
+    const { headers, namedToken } = seedSessions(restored, "returned");
+    async function expectHeld(pending: Promise<Response>, label: string) {
+      const response = await pending;
+      assert.equal(response.status, 503, label);
+      assert.equal(response.headers.get("cache-control"), "no-store", label);
+      assert.deepEqual(await response.json(), { error: "song_discussion_temporarily_unavailable" }, label);
+    }
+    for (const [label, hold] of modes) {
+      const returned = client(restored, hold, headers, namedToken);
+      for (const postId of [song.postId, control.postId]) {
+        await expectHeld(returned.guest(postId), `${label}:guest:${postId}`);
+        await expectHeld(returned.guest(postId, "?view=vote"), `${label}:guest-vote:${postId}`);
+        await expectHeld(returned.ordinary(postId), `${label}:ordinary:${postId}`);
+        await expectHeld(returned.ordinary(postId, "?view=vote"), `${label}:ordinary-vote:${postId}`);
+        await expectHeld(returned.named(postId), `${label}:named:${postId}`);
+        await expectHeld(returned.named(postId, "?view=vote"), `${label}:named-vote:${postId}`);
+        await expectHeld(returned.send(postId, withdraw), `${label}:post:${postId}`);
+      }
+    }
+    assert.deepEqual(restored.prepare("SELECT * FROM song_votes ORDER BY rowid").all(), beforeVotes);
+    // Even with zero copied votes or uninstalled tables, a returned site must not claim zero.
+    restored.exec("DELETE FROM song_votes; DROP TABLE song_memberships; DROP TABLE song_commands;");
+    const emptyReturned = client(restored, modes[0]![1], headers, namedToken);
+    await expectHeld(emptyReturned.guest(control.postId), "empty-guest");
+    await expectHeld(emptyReturned.guest(control.postId, "?view=vote"), "empty-guest-vote");
+    await expectHeld(emptyReturned.named(control.postId, "?view=vote"), "empty-named-vote");
+  } finally {
+    restored.close();
   }
 });

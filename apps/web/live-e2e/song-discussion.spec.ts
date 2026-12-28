@@ -58,6 +58,79 @@ async function checkLayout(page: Page) {
   })).toBe(true);
 }
 
+for (const action of ["Delete", "Remove", "Block"]) {
+  test(`an answer still identifies the earlier survivor after ${action} hides the root`, async ({ page }) => {
+    await serveCommunity(page, true, false, false, "strict-origin", { songs: true, operator: true });
+    const root = { ...first, authorId: action === "Delete" ? ownerAuthorId : "0x" + "b".repeat(64),
+      handle: action === "Delete" ? first.handle : "original poster",
+      moderation: action === "Block" ? null : action.toLowerCase() };
+    const other = { ...first, id: "other", body: "Intro" };
+    const earlier = { ...second, parentId: null, authorId: "0x" + "c".repeat(64) };
+    const later = { ...earlier, id: "sibling", body: "Third verse" };
+    const answer = { ...first, id: "answer", parentId: earlier.id, body: "Encore" };
+    const before = [other, root, { ...earlier, parentId: root.id }, { ...later, parentId: root.id }];
+    const paged = action !== "Delete";
+    let hidden = false, answered = false;
+    const writes: unknown[] = [];
+    await page.route(origin + post + "**", route => {
+      const request = route.request();
+      if (request.method() === "POST") {
+        const command = request.postDataJSON();
+        writes.push(command);
+        if (command.kind === "comment") answered = true;
+        else hidden = true;
+        return route.fulfill({ json: { requestId: command.requestId, targetId: answered ? answer.id : root.id } });
+      }
+      const cursor = new URL(request.url()).searchParams.get("cursor");
+      if (cursor) expect(cursor).toBe(later.id);
+      const rows = !hidden ? before : answered ? [other, earlier, later, answer] : [other, earlier, later];
+      const more = paged && answered && !cursor;
+      const comments = more ? rows.slice(0, 3) : cursor ? [answer] : rows;
+      return route.fulfill({ json: { ...member, canRemoveOthers: action === "Remove",
+        comments, commentCount: rows.length, nextCursor: more ? later.id : null } });
+    });
+    await page.goto(songUrl);
+    const region = page.getByRole("region", { name: "Comments", exact: true });
+    const reply = region.getByRole("button", { name: "Reply", exact: true });
+    await expect(reply).toHaveCount(2);
+    if (action === "Block") {
+      hidden = true; // The author was blocked elsewhere.
+      await page.reload();
+    } else {
+      await region.getByRole("button", { name: "Comment options" }).click();
+      await page.getByRole("menuitem", { name: action }).click();
+    }
+    await expect(reply).toHaveCount(3);
+    if (action !== "Block") expect(writes[0]).toMatchObject({ kind: action.toLowerCase(), commentId: root.id });
+    await reply.nth(1).click();
+    await region.getByRole("textbox", { name: "Add a reply" }).fill(answer.body);
+    await region.getByRole("button", { name: "Send reply" }).click();
+    if (paged) await region.getByRole("button", { name: "More comments" }).click();
+    await expect(region.getByRole("heading")).toHaveText([
+      "Comment 1", "Comment 2", "Comment 3", "Comment 4 in reply to comment 2",
+    ], { useInnerText: true });
+    await expect(region.getByRole("heading", { name: "Comment 4 in reply to comment 2" })).toBeVisible();
+    await expect(region).toMatchAriaSnapshot(`
+      - article:
+        - heading "Comment 1"
+        - paragraph: Intro
+      - article:
+        - heading "Comment 2"
+        - paragraph: Second verse
+      - article:
+        - heading "Comment 3"
+        - paragraph: Third verse
+      - article:
+        - heading "Comment 4 in reply to comment 2"
+        - paragraph: Encore
+    `);
+    await expect(region).not.toContainText(root.body);
+    if (action !== "Delete") await expect(region).not.toContainText(root.handle);
+    await expect(reply).toHaveCount(3);
+    expect(writes.at(-1)).toMatchObject({ kind: "comment", parentId: earlier.id, body: answer.body });
+  });
+}
+
 test("visitor reads replies, signs in from a vote and waits for verified readback", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await serveAccounts(page);
@@ -354,7 +427,7 @@ test("only permitted moderation is shown and deletion waits for the server", asy
   await page.route(origin + post, route => {
     const request = route.request();
     if (request.method() === "GET")
-      return route.fulfill({ json: { ...member, commentCount: rows.length, comments: rows } });
+      return route.fulfill({ json: { ...member, canRemoveOthers: true, commentCount: rows.length, comments: rows } });
     const command = request.postDataJSON();
     writes.push(command);
     const targetId = rows.pop()!.id;
@@ -374,18 +447,428 @@ test("only permitted moderation is shown and deletion waits for the server", asy
   await expect(page.getByRole("button", { name: "Comments, 0" })).toBeVisible();
 });
 
+for (const scenario of ["vote", "delete", "revoked", "version", "author", "hold", "later", "later without verification"]) {
+  test(`acting before More after a lost deletion checks the tapped row (${scenario})`, async ({ page }) => {
+    const hook = scenario !== "later without verification";
+    const later = scenario.startsWith("later");
+    const moderator = scenario === "revoked";
+    await serveCommunity(page, true, false, false, "strict-origin", {
+      songs: true, operator: moderator, boundedSession: hook,
+    });
+    const other = "0x" + "b".repeat(64);
+    const rows = Array.from({ length: 75 }, (_, i) => ({
+      ...first, id: (i + 1).toString(16).padStart(64, "0"), body: "Row " + (i + 1),
+      handle: "member " + (i + 1), voteVersion: 2,
+      authorId: i === 51 && moderator ? other : ownerAuthorId,
+    }));
+    const replies = ["d", "e"].map(digit => ({
+      ...rows[25]!, id: digit.repeat(64), parentId: rows[25]!.id, body: "New reply " + digit,
+    }));
+    const target = rows[later ? 74 : 51]!;
+    const kind = moderator ? "remove" : scenario === "delete" ? "delete" : "vote";
+    const events: string[] = [], opens: Record<string, unknown>[] = [], writes: Record<string, unknown>[] = [];
+    let held = scenario === "hold";
+    await page.route(origin + post + "**", route => {
+      const request = route.request();
+      if (request.method() === "POST") {
+        const command = request.postDataJSON();
+        if (command.verification) {
+          events.push(command.verification);
+          opens.push(command);
+          return route.fulfill({ json: { state: "complete" } });
+        }
+        events.push("write");
+        writes.push(command);
+        if (writes.length === 1) return route.abort("failed");
+        return route.fulfill({ json: { requestId: command.requestId, targetId: target.id } });
+      }
+      const url = new URL(request.url());
+      if (url.searchParams.has("receipt")) {
+        events.push("receipt");
+        return route.fulfill({ json: { communityId, postId: catalogPostId, authorId: ownerAuthorId,
+          kind: "delete", targetId: rows[26]!.id, requestId: writes[0]!.requestId } });
+      }
+      const cursor = url.searchParams.get("cursor");
+      events.push(url.search);
+      if (url.search === "?view=vote") return route.fulfill({ json: {
+        communityId, postId: catalogPostId, viewer: member.viewer, score: 8, viewerVote: null, voteVersion: 0,
+      } });
+      const checking = cursor === rows[48]!.id && writes.length === 1;
+      if (checking && held)
+        return route.fulfill({ status: 503, json: { error: "song_discussion_temporarily_unavailable" } });
+      const visible = writes.length ? [...rows.slice(0, 26), ...replies, ...rows.slice(27)]
+        .filter(row => !(writes.length === 2 && kind === "delete" && row === target)) : rows;
+      const start = cursor ? visible.findIndex(row => row.id === cursor) + 1 : 0;
+      const canRemoveOthers = moderator && !checking;
+      const comments = visible.slice(start, start + 25).map(row => {
+        const voted = row === target && writes.length === 2 && kind === "vote";
+        const authorId = checking && row === target && scenario === "author" ? other : row.authorId;
+        return { ...row, authorId, moderation: authorId === ownerAuthorId ? "delete" : canRemoveOthers ? "remove" : null,
+          viewerVote: voted ? "up" : null,
+          voteVersion: voted || (checking && row === target && scenario === "version") ? 3 : 2 };
+      });
+      return route.fulfill({ json: { ...member, canRemoveOthers, comments, commentCount: visible.length,
+        nextCursor: start + 25 < visible.length ? comments.at(-1)!.id : null } });
+    });
+    await page.goto(songUrl);
+    const button = (name: string) => page.getByRole("button", { name, exact: true });
+    const row = (n: number) => page.getByText("Row " + n, { exact: true });
+    const options = (n: number) => page.getByRole("article").filter({ has: row(n) })
+      .getByRole("button", { name: "Comment options" });
+    const remove = async (n: number, name: string) => {
+      await options(n).click();
+      await page.getByRole("menuitem", { name }).click();
+    };
+    const root = page.getByRole("textbox", { name: "Add a comment" });
+    const reply = page.getByRole("textbox", { name: "Add a reply" });
+    const more = button("More comments");
+    const up = votes(page, "comment by " + target.handle).getByRole("button", { name: "Upvote" });
+    const after = (n: number) => "?cursor=" + rows[n - 1]!.id;
+    await root.fill("Root draft");
+    await more.click();
+    await more.click();
+    await expect(row(75)).toBeVisible();
+    await button("Reply").nth(25).click();
+    await reply.fill("  Keep this reply  ");
+    await remove(27, "Delete");
+    await expect(row(27)).toHaveCount(0);
+    await expect(button("Send reply")).toBeEnabled();
+    expect(writes).toEqual([{ communityId, authorId: ownerAuthorId, kind: "delete",
+      commentId: rows[26]!.id, requestId: expect.any(String) }]);
+    expect(opens).toEqual(hook ? [{ ...writes[0], verification: "open" }] : []);
+    expect(events.slice(-3)).toEqual(["write", "receipt", after(25)]);
+    events.length = 0;
+    if (kind === "vote") await up.click();
+    else await remove(52, moderator ? "Remove" : "Delete");
+    const command = { communityId, authorId: ownerAuthorId, kind, commentId: target.id,
+      requestId: expect.any(String), ...(kind === "vote" ? { vote: "up", version: 2 } : {}) };
+    const checked = [...(hook ? ["open"] : []), after(49)];
+    if (scenario === "hold") {
+      await expect(page.getByText("Comments are temporarily unavailable.")).toBeVisible();
+      await expect(row(26)).toHaveCount(0);
+      expect(events).toEqual([...checked, "?view=vote"]);
+      held = false;
+      await button("Retry comments").click();
+    } else if (later) {
+      await expect(page.getByText("Choose More comments, then try again.")).toBeVisible();
+      await expect(row(75)).toHaveCount(1);
+      await expect(reply).toHaveValue("  Keep this reply  ");
+      expect(events).toEqual(checked);
+      await more.click();
+      await expect(more).toHaveCount(0);
+      expect(events).toEqual([...checked, after(74)]);
+      expect(writes).toHaveLength(1);
+      await up.click();
+    } else if (scenario === "version" || scenario === "revoked" || scenario === "author") {
+      await expect(page.getByText(scenario === "version" ? "Your vote has changed since this request."
+        : "This action is no longer available.")).toBeVisible();
+      if (moderator) await expect(options(52)).toHaveCount(0);
+      expect(events).toEqual(checked);
+    } else {
+      await expect(button("Send reply")).toBeEnabled();
+      expect(events).toEqual([...checked, "write", "", after(25), after(49)]);
+    }
+    await expect(button("Send reply")).toBeEnabled();
+    await expect(page.getByText("Replying to member 26")).toBeVisible();
+    await expect(reply).toHaveValue("  Keep this reply  ");
+    const sent = later || scenario === "vote" || scenario === "delete";
+    expect(writes).toHaveLength(sent ? 2 : 1);
+    expect(opens).toHaveLength(hook ? later ? 3 : 2 : 0);
+    if (hook) expect(opens[1]).toEqual({ ...command, verification: "open" });
+    if (sent) {
+      expect(writes[1]).toEqual(command);
+      if (hook) expect(opens.at(-1)).toEqual({ ...writes[1], verification: "open" });
+      if (kind === "delete") await expect(row(52)).toHaveCount(0);
+      else await expect(up).toHaveAttribute("aria-pressed", "true");
+    }
+    await button("Cancel").click();
+    await expect(root).toHaveValue("Root draft");
+  });
+}
+
 for (const label of ["Delete", "Remove"]) {
+  for (const [total, shift, authority] of [
+    [27, false, true], [53, false, true], [50, true, true], [53, true, true], [75, true, true],
+    ...(label === "Remove" ? [[27, false, false], [27, false, undefined]] as const : []),
+  ] as const) {
+    test(`lost ${label} on row 27 keeps the reply to 26 across receipt checks (${total} rows, shift ${shift}, authority ${authority})`, async ({ page }) => {
+      await serveCommunity(page, true, false, false, "strict-origin", { songs: true, operator: true });
+      const kind = label.toLowerCase();
+      const rows = Array.from({ length: total }, (_, i) => ({
+        ...first, id: (i + 1).toString(16).padStart(64, "0"), body: "Row " + (i + 1), handle: "member " + (i + 1),
+        authorId: (i === 0 || i === 26) && label === "Remove" ? "0x" + "b".repeat(64) : ownerAuthorId,
+        viewerVote: [0, 25, 49].includes(i) ? "up" : null, voteVersion: 2,
+      }));
+      const target = rows[26]!, reads: string[] = [], writes: string[] = [];
+      const replies = ["d", "e"].map(digit => ({
+        ...first, id: digit.repeat(64), parentId: rows[25]!.id, body: "New reply " + digit,
+      }));
+      const pendingVote = shift && total === 53 && label === "Delete";
+      const votesSent: string[] = [];
+      let saved = total === 27 || shift, allowed = true;
+      await page.route(origin + post + "**", route => {
+        const request = route.request();
+        if (request.method() === "POST") {
+          if (request.postDataJSON().kind === "vote") votesSent.push(request.postData()!);
+          else writes.push(request.postData()!);
+          return route.abort("failed");
+        }
+        const url = new URL(request.url());
+        if (writes.length) reads.push(url.search);
+        if (url.searchParams.has("receipt")) {
+          if (!allowed) return route.fulfill({ status: 403, json: {} });
+          return route.fulfill({ json: saved ? { communityId, postId: catalogPostId, authorId: ownerAuthorId,
+            kind, targetId: target.id, requestId: JSON.parse(writes[0]!).requestId } : {} });
+        }
+        const cursor = url.searchParams.get("cursor");
+        const changed = saved && writes.length > 0;
+        const visible = changed ? [...rows.slice(0, 26), ...(shift ? replies : []), ...rows.slice(27)] : rows;
+        const start = cursor ? visible.findIndex(row => row.id === cursor) + 1 : 0;
+        const canRemoveOthers = label === "Remove" && (changed ? authority : allowed);
+        const comments = visible.slice(start, start + 25).map(row => ({
+          ...row, moderation: row === target ? allowed ? kind : null
+            : row.authorId === ownerAuthorId ? "delete" : canRemoveOthers ? "remove" : null,
+          score: changed && row === rows[49] ? 9 : row.score,
+          voteVersion: changed && row === rows[49] ? 4 : row.voteVersion,
+        }));
+        return route.fulfill({ json: { ...member, canRemoveOthers, comments, commentCount: visible.length,
+          nextCursor: start + 25 < visible.length ? comments.at(-1)!.id : null } });
+      });
+      await page.goto(songUrl);
+      const button = (name: string) => page.getByRole("button", { name, exact: true });
+      const root = page.getByRole("textbox", { name: "Add a comment" });
+      const reply = page.getByRole("textbox", { name: "Add a reply" });
+      const more = button("More comments"), retry = button("Retry comments");
+      const row = (n: number) => page.getByText("Row " + n, { exact: true });
+      await root.fill("Keep the root draft");
+      await more.click();
+      if (total === 75) {
+        await more.click();
+        await expect(row(75)).toBeVisible();
+      }
+      const options = (n: number) => page.getByRole("article").filter({ has: row(n) })
+        .getByRole("button", { name: "Comment options" });
+      const vote50 = votes(page, "comment by member 50");
+      if (total >= 50) await expect(vote50.getByRole("button", { name: "Upvote" })).toHaveAttribute("aria-pressed", "true");
+      if (pendingVote) {
+        await vote50.getByRole("button", { name: "Downvote" }).click();
+        await expect(retry).toBeEnabled();
+        expect(JSON.parse(votesSent[0]!)).toMatchObject({ commentId: rows[49]!.id, version: 2, vote: "down" });
+      }
+      await button("Reply").nth(25).click();
+      await reply.fill("  Keep this reply  ");
+      await options(27).click();
+      await page.getByRole("menuitem", { name: label }).click();
+      await expect.poll(() => writes.length).toBe(1);
+      const { requestId } = JSON.parse(writes[0]!);
+      expect(JSON.parse(writes[0]!)).toEqual({ kind, communityId, authorId: ownerAuthorId, commentId: target.id,
+        requestId: expect.any(String) });
+      const query = `?receipt=${requestId}&kind=${kind}&commentId=${target.id}&communityId=${communityId}&authorId=${ownerAuthorId}`;
+      const check = async () => {
+        await expect.poll(() => reads.length).toBe(2);
+        await expect(button("Send reply")).toBeEnabled();
+        await expect(reply).toHaveValue("  Keep this reply  ");
+        await expect(reply).toBeEditable();
+        await expect(page.getByText("Replying to member 26")).toBeVisible();
+        for (const n of [1, 26]) {
+          await expect(row(n)).toBeVisible();
+          await expect(votes(page, "comment by member " + n).getByRole("button", { name: "Upvote" }))
+            .toHaveAttribute("aria-pressed", "true");
+        }
+        await expect(row(27)).toHaveCount(saved ? 0 : 1);
+        await expect(options(27)).toHaveCount(!saved && allowed ? 1 : 0);
+        if (label === "Remove") {
+          await expect(options(1)).toHaveCount(allowed && authority ? 1 : 0);
+          await expect(options(26)).toHaveCount(1);
+        }
+        await expect(retry).toHaveCount(saved && authority && !pendingVote ? 0 : 1);
+        expect(reads).toEqual([query, "?cursor=" + rows[24]!.id]);
+        expect(writes).toHaveLength(1);
+        reads.length = 0;
+      };
+      await check();
+      if (shift) {
+        await expect(row(50)).toHaveCount(1);
+        await expect(vote50.getByRole("button", { name: "Upvote" })).toHaveAttribute("aria-pressed", "true");
+        await more.click();
+        await expect(vote50).toHaveText("9");
+        await expect(retry).toHaveCount(0);
+        if (pendingVote) await expect(page.getByText("Your vote has changed since this request.")).toBeVisible();
+        expect(reads).toEqual(["?cursor=" + rows[48]!.id]);
+        if (total === 75) {
+          await expect(row(75)).toHaveCount(1);
+          await more.click();
+          await expect(more).toHaveCount(0);
+          expect(reads).toEqual(["?cursor=" + rows[48]!.id, "?cursor=" + rows[73]!.id]);
+        }
+        await expect(page.getByRole("region", { name: "Comments", exact: true }).locator("article > p")).toHaveText([
+          ...rows.slice(0, 26), ...replies, ...rows.slice(27),
+        ].map(item => item.body));
+        await expect(vote50.getByRole("button", { name: "Upvote" })).toHaveAttribute("aria-pressed", "true");
+        await expect(reply).toHaveValue("  Keep this reply  ");
+        await expect(button("Send reply")).toBeEnabled();
+      } else if (total === 53) {
+        for (allowed of [false, true]) {
+          await retry.click();
+          await check();
+        }
+        if (label === "Remove") {
+          await page.evaluate(() => { location.hash = "/songs"; });
+          await expect(page.getByRole("heading", { name: "Your songs" })).toBeVisible();
+          await page.goBack();
+          await expect(reply).toHaveValue("  Keep this reply  ");
+          await expect(button("Send reply")).toBeDisabled();
+          expect(reads).toEqual([query, ""]);
+          await button("Load next page").click();
+          await expect(button("Send reply")).toBeEnabled();
+          expect(reads).toEqual([query, "", "?cursor=" + rows[24]!.id]);
+          reads.length = 0;
+        }
+        saved = true;
+        await retry.click();
+        await check();
+        await expect(row(50)).toBeVisible();
+        await more.click();
+        await expect(row(53)).toBeVisible();
+        expect(reads).toEqual(["?cursor=" + rows[49]!.id]);
+      }
+      await expect(more).toHaveCount(0);
+      if (total === 27 && label === "Remove" && authority) {
+        await options(1).click();
+        await expect(page.getByRole("menuitem", { name: "Remove" })).toBeEnabled();
+        await page.keyboard.press("Escape");
+      }
+      await button("Cancel").click();
+      await expect(root).toHaveValue("Keep the root draft");
+      expect(writes).toHaveLength(1);
+      expect(votesSent).toHaveLength(pendingVote ? 1 : 0);
+    });
+  }
+
+  test(`lost ${label} uses only its receipt and one fresh page, even after More`, async ({ page }) => {
+    await serveCommunity(page, true, false, false, "strict-origin", { songs: true, operator: true });
+    const kind = label.toLowerCase();
+    const target = { ...first, id: "f".repeat(64), moderation: kind,
+      authorId: label === "Delete" ? ownerAuthorId : "0x" + "b".repeat(64) };
+    const rows = Array.from({ length: 2500 }, (_, i) => ({
+      ...first, id: (i + 1).toString(16).padStart(64, "0"), body: "Verse " + (i + 1),
+      parentId: i === 35 ? target.id : null,
+    }));
+    const reads: string[] = [], writes: string[] = [];
+    let visible = [target, ...rows], outcome = label === "Delete" ? "saved" : "missing";
+    await page.route(origin + post + "**", route => {
+      const request = route.request();
+      if (request.method() === "POST") {
+        writes.push(request.postData()!);
+        if (request.postDataJSON().kind === kind) visible = rows;
+        return route.abort("failed");
+      }
+      const url = new URL(request.url());
+      if (visible === rows) reads.push(url.search);
+      if (url.searchParams.has("receipt")) {
+        if (outcome === "held") return route.fulfill({ status: 503, json: { error: "song_discussion_temporarily_unavailable" } });
+        const { requestId } = JSON.parse(writes.at(-1)!);
+        const receipt = { communityId, postId: catalogPostId, authorId: ownerAuthorId, kind, requestId, targetId: target.id };
+        return route.fulfill({ json: outcome === "missing" ? {} : outcome === "wrong target"
+          ? { ...receipt, targetId: rows[0]!.id } : receipt });
+      }
+      if (url.search === "?view=vote") return route.fulfill({ json: {
+        communityId, postId: catalogPostId, viewer: member.viewer, score: 8, viewerVote: null, voteVersion: 0,
+      } });
+      const cursor = url.searchParams.get("cursor");
+      const start = cursor ? visible.findIndex(row => row.id === cursor) + 1 : 0;
+      const comments = visible.slice(start, start + 25).map(row =>
+        visible === rows && row.parentId === target.id ? { ...row, parentId: null } : row);
+      const viewer = outcome === "revoked" ? { ...member.viewer, access: "blocked" } : member.viewer;
+      return route.fulfill({ json: { ...member, viewer, canRemoveOthers: label === "Remove" && outcome !== "revoked",
+        comments, commentCount: visible.length,
+        nextCursor: start + 25 < visible.length ? comments.at(-1)!.id : null } });
+    });
+    await page.goto(songUrl);
+    const button = (name: string) => page.getByRole("button", { name, exact: true });
+    const retry = button("Retry comments");
+    const root = page.getByRole("textbox", { name: "Add a comment" });
+    const reply = page.getByRole("textbox", { name: "Add a reply" });
+    await root.fill("Keep this draft");
+    if (label === "Delete") {
+      await button("Reply").first().click();
+      await reply.fill("  Still unconfirmed  ");
+      await button("Send reply").click();
+      await expect(button("Send reply again")).toBeEnabled();
+      expect(JSON.parse(writes[0]!)).toMatchObject({ kind: "comment", parentId: target.id, body: "Still unconfirmed" });
+    }
+    await button("More comments").click();
+    await expect(page.getByText("Verse 49", { exact: true })).toBeVisible();
+    await button("Comment options").click();
+    await page.getByRole("menuitem", { name: label }).click();
+    await expect(page.getByText(target.body, { exact: true })).toHaveCount(0);
+    await expect(page.getByText("Verse 25", { exact: true })).toBeVisible();
+    await expect(page.getByText("Verse 49", { exact: true })).toBeVisible();
+    await expect(retry).toBeEnabled();
+    expect(writes).toHaveLength(label === "Delete" ? 2 : 1);
+    const original = writes.slice();
+    const { requestId } = JSON.parse(original.at(-1)!);
+    const query = `?receipt=${requestId}&kind=${kind}&commentId=${target.id}&communityId=${communityId}&authorId=${ownerAuthorId}`;
+    expect(reads).toEqual([query, ""]);
+    if (label === "Remove") {
+      for (outcome of ["wrong target", "revoked", "held", "revoked", "saved"]) {
+        await expect(page.getByText("Couldn’t confirm your change.")).toBeVisible();
+        reads.length = 0;
+        await retry.click();
+        await expect.poll(() => reads.length).toBe(2);
+        if (outcome === "saved") {
+          await expect(page.getByText("Change saved.")).toBeVisible();
+          await expect(retry).toHaveCount(0);
+        } else {
+          await expect(retry).toBeEnabled();
+          if (outcome === "held") {
+            await expect(page.getByText("Comments are temporarily unavailable.")).toBeVisible();
+            await expect(page.getByText("Verse 49", { exact: true })).toHaveCount(0);
+            await expect(root).toHaveCount(0);
+          }
+          if (outcome === "revoked") {
+            await expect(root).toHaveCount(0);
+            await expect(page.getByText("Verse 49", { exact: true })).toHaveCount(0);
+            await expect(button("Comment options")).toHaveCount(0);
+          }
+        }
+        expect(reads).toEqual([query, outcome === "held" ? "?view=vote" : ""]);
+      }
+    } else {
+      await expect(page.getByText(/You can copy your reply/)).toBeVisible();
+      await expect(button("Reply")).toHaveCount(49);
+      await expect(page.getByRole("group", { name: "Votes on reply by member", exact: true })).toHaveCount(0);
+      // Only the reply remains pending. Its parent cannot trigger a scan or another receipt check.
+      for (let i = 0; i < 2; i++) {
+        reads.length = 0;
+        await retry.click();
+        await expect.poll(() => reads.length).toBe(1);
+        await expect(retry).toBeEnabled();
+        await expect(reply).toHaveValue("  Still unconfirmed  ");
+        await expect(button("Load next page")).toHaveCount(0);
+        await expect(reply).not.toBeEditable();
+        await expect(button("Send reply again")).toBeDisabled();
+        expect(reads).toEqual([""]);
+      }
+      await button("Cancel").click();
+    }
+    await expect(root).toHaveValue("Keep this draft");
+    expect(writes).toEqual(original);
+  });
+
   test(`lost ${label} waits for the same permission without locking the draft`, async ({ page }) => {
     await serveCommunity(page, true, false, false, "strict-origin", { songs: true, operator: true });
     const kind = label.toLowerCase();
     const row = { ...second, authorId: label === "Delete" ? ownerAuthorId : "0x" + "b".repeat(64) };
     const writes: string[] = [];
     let state = "allowed";
-    await page.route(origin + post, route => {
+    await page.route(origin + post + "**", route => {
       const request = route.request();
+      if (new URL(request.url()).searchParams.has("receipt")) return route.fulfill({ json: {} });
       if (request.method() === "GET") {
         const comments = state === "missing" ? [first] : [first, { ...row, moderation: state === "allowed" ? kind : null }];
-        return route.fulfill({ json: { ...member, comments, commentCount: comments.length } });
+        return route.fulfill({ json: { ...member, canRemoveOthers: state === "allowed" && label === "Remove",
+          comments, commentCount: comments.length } });
       }
       writes.push(request.postData()!);
       if (writes.length === 1) {
@@ -446,10 +929,11 @@ for (const initial of ["Remove", "Delete"]) {
     const [earlier, later] = initial === "Remove" ? [remove, own] : [own, remove];
     let visible = earlier;
     const writes: string[] = [];
-    await page.route(origin + post, route => {
+    await page.route(origin + post + "**", route => {
       const request = route.request();
+      if (new URL(request.url()).searchParams.has("receipt")) return route.fulfill({ json: {} });
       if (request.method() === "GET")
-        return route.fulfill({ json: { ...member, commentCount: 1, comments: [visible] } });
+        return route.fulfill({ json: { ...member, canRemoveOthers: true, commentCount: 1, comments: [visible] } });
       writes.push(request.postData()!);
       if (writes.length === 1) visible = later;
       if (writes.length <= 2) return route.abort("failed");
@@ -971,7 +1455,8 @@ test("More detects a changed account cookie and keeps an uncertain reply with it
     if (holdFresh) await fresh;
     const row = authorId === verified.viewer.authorId
       ? { ...first, moderation: "remove" } : { ...first, body: "Fresh page" };
-    return route.fulfill({ json: { ...thread, viewer, comments: [row], nextCursor: "next" } });
+    return route.fulfill({ json: { ...thread, viewer, canRemoveOthers: authorId === verified.viewer.authorId,
+      comments: [row], nextCursor: "next" } });
   });
   await page.goto(accountSong);
   const root = page.getByRole("textbox", { name: "Add a comment" });

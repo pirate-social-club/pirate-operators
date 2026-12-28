@@ -407,6 +407,21 @@ test("missing or redirecting community pictures keep the normal fallback", async
 
 import { clip, posting, title } from "./fixtures/member-actions.ts";
 import { chooseRelease } from "./community-controls.ts";
+import { memberDiscussion } from "./fixtures/member-discussion.ts";
+
+for (const stage of ["vote refresh", "comment transport", "lost reply", "cancel scan"] as const)
+  test("packed discussion deadline at " + stage, async ({ page }) => {
+    await page.clock.install();
+    const trial: Trial = {};
+    const visitor = await phone(page, host, undefined, false, trial);
+    await memberDiscussion(page, { host, origin, canonicalOrigin, communityId }, stage, wait => {
+      const count = () => visitor.reads.filter(path => path === proof).length;
+      const before = count();
+      trial.holdProof = wait;
+      return () => count() > before;
+    });
+    expect(visitor.refused).toEqual([]);
+  });
 
 test("packed phone posts a song with stems, artist and cover and opens its named link", async ({ page }) => {
   const visitor = await phone(page, host);

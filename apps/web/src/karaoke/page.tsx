@@ -8,7 +8,7 @@
 // standing enrollment or, in a V4 community, by the learner's sign-in alone.
 // A reload resumes an open take or shows its canonical completion screen.
 import { memberFetch, publicService } from "../live/member-service.ts";
-import { practiceReadSignal } from "../live/practice-read.ts";
+import { readTrack } from "../media/track-read.ts";
 import { songGoneWords, songIsGone } from "../study/closed-lesson.ts";
 import { memberTake } from "./member-take.ts";
 import type { JSX } from "@solidjs/web";
@@ -451,15 +451,11 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       if (!loaded.lines.length)
         throw new ShownError("This song does not have scorable lyrics yet.");
       if (publicService) {
-        const reply = await memberFetch("/api/karaoke/posts/" + owner.postId + "/instrumental", {
-          signal: practiceReadSignal(media.signal), headers: { "x-csrf-token": owner.csrf },
-        });
-        if (!reply.ok) {
-          const error = await reply.json().catch(() => ({}));
-          throw Object.assign(new Error(), { status: reply.status, code: error.error });
-        }
-        if (reply.headers.get("content-type") !== "audio/mpeg") throw Error();
-        const file = await reply.blob();
+        const file = await readTrack("instrumental", media.signal, (signal) =>
+          memberFetch("/api/karaoke/posts/" + owner.postId + "/instrumental", {
+            signal, headers: { "x-csrf-token": owner.csrf },
+          }),
+        );
         if (!isCurrentOwner() || mine !== loads) return;
         if (backing) URL.revokeObjectURL(backing);
         backing = URL.createObjectURL(file);
