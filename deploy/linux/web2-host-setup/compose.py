@@ -147,7 +147,7 @@ class ComposeSteps(WriterSteps):
                     next=f"The community had the {label} name {old}, and the new site would not have it. Correct the choices file and run setup again.")
         require(not ens or now["ens"], "return_name_missing", kind="ens", old=None, now=None,
                 next="The community had an .eth name, and the copy does not say which. Add ensName and ensKey to the choices file and run setup again.")
-        said = []
+        said, warning = [], {}
         if hns:
             said.append(f"Point the A record of {hns['name']} at this server. " + (
                 "The copy has no key that fits its certificate, so setup made a new one: publish the new TLSA record as well."
@@ -163,14 +163,17 @@ class ComposeSteps(WriterSteps):
                 said.append(again + "If the signed page, original key and current target are verified and no write is pending, "
                             "the page is then renewed by itself.")
             elif "mirrors" in mirror and (published not in mirror["mirrors"] or mirror.get("returnedRootCid") != published):
-                said.append(f"Setup could not verify the published page of {now['ens']}. "
-                            "Check the copy and the key before relying on renewal or changing the page.")
+                warning = {"warning": "ens_page_not_verified"}
+                said.append(f"Setup could not verify the published page of {now['ens']}, and goes on without it. On this server that page is "
+                            "not renewed and the owner cannot publish another one, so at most seven days after its last renewal the name "
+                            "stops opening the community. Do not approve before you have decided about that. Another copy may still have the "
+                            "proof: place it on an empty server.")
             else:
                 said.append(again + "The owner publishes it once in the Wizard only if the same key still points to the old page, "
                             "both pages are verified and listed, and no earlier write is awaiting confirmation. "
                             "Otherwise check the copy and Filebase first." +
                             (" Until then, phones that open this name try the old server." if ens.get("member") else ""))
-        print(json.dumps({"status": "names_returned", **now, **({"hnsRecords": self.redirect()["records"]} if self.redirect() else {}),
+        print(json.dumps({"status": "names_returned", **now, **warning, **({"hnsRecords": self.redirect()["records"]} if self.redirect() else {}),
                           **({"speechUnits": self.done["returned"]["speechUnits"]} if self.done["returned"].get("speechUnits") else {}),
                           "next": " ".join(said) or "The community had no Handshake or .eth name."}), flush=True)
 

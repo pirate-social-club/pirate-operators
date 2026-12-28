@@ -242,8 +242,11 @@ export async function returnedEnsPublication(state: string, keys: string, trust:
 export async function returnedEnsSource(state: string, trust: TrustAnchor, current: Web2RuntimeBindingPolicy,
   admissionFile: string, preparing?: Web2BootstrapRelease) {
   const saved = savedEnsMirror(await readPrivateJSON(join(state, "wizard/ens-mirror/web2-ens-mirror-original.json"), 65_536));
-  const { published, publicationPin, ens, communityId } = saved;
-  assert(published && publicationPin && ens && communityId && !saved.pendingWrite && !saved.targetConflict && !saved.transition);
+  const { published, publicationPin, ens, communityId, transition } = saved;
+  assert(published && publicationPin && ens && communityId && !saved.pendingWrite && !saved.targetConflict);
+  // The mirror keeps a finished switch for good. One that is not settled proves nothing.
+  assert(!transition || (!transition.pending && !transition.observedOnly && !transition.unresolved &&
+    transition.to === published.rootCid));
   const { installationId, origin, publisherCustody, ensMirrorAdmissionSha256 } = current;
   const { ipns, rootCid } = published, limit = 16 * 1024 ** 2;
   assert(current.schema === "pirate.web2-runtime-binding-policy/1" && current.target.stateRoot === state &&
@@ -255,8 +258,21 @@ export async function returnedEnsSource(state: string, trust: TrustAnchor, curre
   const bootstrap = preparing ?? verifyRecord(await readPrivateJSON<SignedRecord<Web2BootstrapRelease>>(
     join(keys, "signed/bootstrap.json"), limit), trust);
   assert(bootstrap.schema === "pirate.linux-web2-bootstrap-release/1" &&
-    bootstrap.artifactDigest === "0x" + canonicalDigest(bootstrap.files) &&
-    current.bootstrapArtifactDigest === bootstrap.artifactDigest && current.bootstrapSourceDigest === bootstrap.sourceDigest);
+    bootstrap.artifactDigest === "0x" + canonicalDigest(bootstrap.files));
+  const runs = (policy: Web2RuntimeBindingPolicy) => policy.bootstrapArtifactDigest === bootstrap.artifactDigest &&
+    policy.bootstrapSourceDigest === bootstrap.sourceDigest;
+  if (!runs(current)) {
+    // An upgrade before Publish signs another release, and leaves in place what the return
+    // signed. The page still waits under that policy, which must be of this same site.
+    assert(!preparing);
+    const made = verifyRecord(await readPrivateJSON<SignedRecord<Web2RuntimeBindingPolicy>>(
+      join(keys, "signed/binding-policy.json"), limit), trust);
+    assert(runs(made) && made.schema === current.schema && made.generation < current.generation &&
+      made.installationId === installationId && made.origin === origin && made.target.stateRoot === state &&
+      made.hostFingerprint === current.hostFingerprint && made.graph.durableScope === current.graph.durableScope &&
+      made.preassignedCommunityKey === current.preassignedCommunityKey &&
+      made.ensMirrorAdmissionSha256 === ensMirrorAdmissionSha256 && isDeepStrictEqual(made.publisherCustody, publisherCustody));
+  }
   const next = await setupPage(admissionFile, ensMirrorAdmissionSha256, trust, installationId, origin);
   assert(next.receipt.rootCid !== rootCid && next.receipt.expectedCommunityId === communityId &&
     next.receipt.sourceCommit === bootstrap.sourceHead && next.ensConfig.ens === ens &&
@@ -277,7 +293,7 @@ export async function returnedEnsSource(state: string, trust: TrustAnchor, curre
   }
   // A second copy nests the previous placement. Descend only past the same
   // authenticated waiting page. Never search for a policy that happens to fit.
-  let later = receiptMember(next.receipt);
+  let later = receiptMember(next.receipt), { sourceHead } = bootstrap;
   for (;;) {
     const service = join(returned, "state/service");
     const old = await readPrivateJSON<{ bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy>; ensMirrorAdmissionFile: string }>(
@@ -285,39 +301,55 @@ export async function returnedEnsSource(state: string, trust: TrustAnchor, curre
     const prior = verifyRecord(old.bindingPolicy, trust), digest = prior.ensMirrorAdmissionSha256;
     const release = verifyRecord((await readPrivateJSON<{ release: SignedRecord<Web2BootstrapRelease> }>(
       join(service, "web2-local-installation.json"), limit)).release, trust);
-    assert(release.schema === bootstrap.schema && release.sourceHead === bootstrap.sourceHead &&
-      release.artifactDigest === bootstrap.artifactDigest && release.sourceDigest === bootstrap.sourceDigest &&
+    assert(release.schema === bootstrap.schema && release.sourceHead === sourceHead &&
+      (sourceHead !== bootstrap.sourceHead || runs(prior)) && release.artifactDigest === "0x" + canonicalDigest(release.files) &&
       prior.schema === current.schema && prior.installationId === installationId && prior.origin === origin &&
-      prior.bootstrapArtifactDigest === bootstrap.artifactDigest && prior.bootstrapSourceDigest === bootstrap.sourceDigest &&
+      prior.bootstrapArtifactDigest === release.artifactDigest && prior.bootstrapSourceDigest === release.sourceDigest &&
       prior.graph.installationId === installationId && prior.graph.durableScope === current.graph.durableScope &&
       prior.preassignedCommunityKey === current.preassignedCommunityKey && isDeepStrictEqual(prior.publisherCustody, publisherCustody) &&
       digest && extractConfiguredMirrors(prior.graph).includes(rootCid));
     // The signed absolute path identifies the layout on the lost machine.
     // Use just the checked folder name below the private placement.
-    const folder = basename(dirname(old.ensMirrorAdmissionFile));
-    assert(/^[0-9a-f]{16}$/.test(folder) && old.ensMirrorAdmissionFile.endsWith("/ens/" + folder + "/admission.json"));
-    const local = join(returned, "keys/ens", folder), file = join(local, "admission.json");
-    const page = await setupPage(file, digest, trust, installationId, origin);
-    assert(page.carFile === join(dirname(old.ensMirrorAdmissionFile), "page/car/site.car") &&
-      page.receipt.expectedCommunityId === communityId && page.ensConfig.ens === ens &&
-      isDeepStrictEqual(next.ensConfig, { ...page.ensConfig, allowCreate: false, expectedIpns: ipns }));
-    const carFile = join(local, "page/car/site.car"), member = receiptMember(page.receipt);
+    const copied = async (path: string, sha256: string) => {
+      const folder = basename(dirname(path));
+      assert(/^[0-9a-f]{16}$/.test(folder) && path.endsWith("/ens/" + folder + "/admission.json"));
+      const local = join(returned, "keys/ens", folder), file = join(local, "admission.json");
+      const page = await setupPage(file, sha256, trust, installationId, origin);
+      assert(page.carFile === join(dirname(path), "page/car/site.car") &&
+        page.receipt.expectedCommunityId === communityId && page.ensConfig.ens === ens &&
+        isDeepStrictEqual(next.ensConfig, { ...page.ensConfig, allowCreate: false, expectedIpns: ipns }));
+      return { page, member: receiptMember(page.receipt), file, carFile: join(local, "page/car/site.car"), sha256 };
+    };
+    let source = await copied(old.ensMirrorAdmissionFile, digest);
+    const { page, member } = source;
     // Every return moves a member page, so a waiting one has a root of its own.
     // It must still be the exact page that the later one followed.
     assert(member ? later && isDeepStrictEqual(later, nextMember(member, later, later.phone.ipv4)) : !later);
-    if (page.receipt.rootCid === next.receipt.rootCid || (member && page.receipt.rootCid !== rootCid)) {
-      assert((member || isDeepStrictEqual(page.receipt, next.receipt)) && isDeepStrictEqual(page.ensConfig, next.ensConfig) &&
-        extractConfiguredMirrors(prior.graph).includes(page.receipt.rootCid));
-      await readAdmittedCar({ ...page, carFile });
-      later = member;
-      returned = join(returned, "state/returned");
-      continue;
+    if (page.receipt.rootCid !== rootCid) {
+      assert(extractConfiguredMirrors(prior.graph).includes(page.receipt.rootCid));
+      await readAdmittedCar({ ...page, carFile: source.carFile });
+      const change = prior.target.ensPageChange;
+      if (change?.from.rootCid !== rootCid) {
+        // It waited since a return, which packs the release that the site before it ran.
+        assert(isDeepStrictEqual(page.ensConfig, next.ensConfig));
+        later = member;
+        ({ sourceCommit: sourceHead } = page.receipt);
+        returned = join(returned, "state/returned");
+        continue;
+      }
+      // It waited since an upgrade. The controller signed which page it follows, in this same copy.
+      assert(change.to.sha256 === digest && change.to.rootCid === page.receipt.rootCid && change.ens === ens &&
+        change.ipns === ipns && change.communityId === communityId && change.publicationPin === publicationPin);
+      source = await copied(change.from.file, change.from.sha256);
+      assert(isDeepStrictEqual(source.member?.phone, member?.phone));
     }
-    assert(page.receipt.rootCid === rootCid && page.receipt.carSha256 === published.carSha256 &&
-      page.receipt.sourceCommit === published.sourceCommit &&
-      (page.ensConfig.allowCreate ? !page.ensConfig.expectedIpns && saved.createdIpns === ipns : page.ensConfig.expectedIpns === ipns) &&
-      canonicalDigest({ identity, ensMirrorAdmissionSha256: digest, ipns }) === publicationPin);
-    if (preparing) await readAdmittedCar({ ...page, carFile });
-    return { rootCid, policy: old.bindingPolicy, admissionFile: file, carFile };
+    const { receipt, ensConfig } = source.page;
+    assert(receipt.rootCid === rootCid && receipt.carSha256 === published.carSha256 &&
+      receipt.sourceCommit === published.sourceCommit &&
+      (ensConfig.allowCreate ? !ensConfig.expectedIpns && saved.createdIpns === ipns : ensConfig.expectedIpns === ipns) &&
+      canonicalDigest({ identity, ensMirrorAdmissionSha256: source.sha256, ipns }) === publicationPin);
+    const { file: sourceFile, carFile, sha256 } = source;
+    if (preparing) await readAdmittedCar({ ...source.page, carFile });
+    return { rootCid, policy: old.bindingPolicy, admissionFile: sourceFile, sha256, carFile };
   }
 }

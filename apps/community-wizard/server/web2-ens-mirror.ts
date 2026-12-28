@@ -215,8 +215,9 @@ export interface Web2EnsMirrorInputs {
     trust: TrustAnchor;
     installed: ListenerPolicy;
     retained?: ListenerPolicy;
-    /** A placed copy has its own archive path. Only the host can resolve it. */
-    readReturned?: () => Promise<ListenerPolicy & { carFile: string }>;
+    /** A placed copy has its own archive path. Only the host can resolve it. The page
+     * that is published need not be the one that the lost site's policy names. */
+    readReturned?: () => Promise<ListenerPolicy & { sha256: string; carFile: string }>;
     verifyFirst?: () => Promise<void>;
   };
   directory: string;
@@ -811,7 +812,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         ((ensConfig.expectedIpns === published.ipns && !ensConfig.allowCreate) ||
           (approved?.action === "previous" && ensConfig.allowCreate && state.createdIpns === published.ipns)),
         INVALID_POLICY, 409);
-      const old = await checked(retained, approved?.from);
+      const old = await checked(retained, approved?.from ?? (returned && { file: returned.admissionFile, sha256: returned.sha256 }));
       const { receipt: original, ensConfig: previous } = old.admission;
       // Cancelling a proposal signs the destination that stayed published.
       const change = installedTransition();

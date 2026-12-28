@@ -78,7 +78,8 @@ function sameVerification(old: Pick<Policy, "graph">, next: Pick<Policy, "graph"
 /** Compared while the services file can still be corrected: before setup prepares what is signed. */
 export async function checkReturnedVerification(state: string, issuerDir: string, next: Pick<Policy, "graph">) {
   const prior = await signedPolicy(join(state, "returned/state"), issuerDir);
-  if (prior) sameVerification(prior, next);
+  assert(prior, "community_return_copy_incomplete");
+  sameVerification(prior, next);
 }
 
 export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, "addresses" | "port" | "timeoutMs"> = {}) {
@@ -211,11 +212,10 @@ export async function permitHostReturn(input: { state: string; plans: string; is
     originalDigest: plan.digest, hostFingerprint: policy.hostFingerprint };
   const issuer = await readWeb2HostIssuerPublic(input.issuerDir);
   const prior = await signedPolicy(join(input.state, "returned/state"), input.issuerDir);
-  if (prior) {
-    const live = selectsPaidLive(policy.live) ? policy.live : undefined;
-    newWriter(prior.live, { ...live?.privateWriter, paidOwner: live?.paidOwner });
-    sameVerification(prior, policy);
-  }
+  assert(prior, "community_return_copy_incomplete");
+  const live = selectsPaidLive(policy.live) ? policy.live : undefined;
+  newWriter(prior.live, { ...live?.privateWriter, paidOwner: live?.paidOwner });
+  sameVerification(prior, policy);
   const file = join(input.plans, "web2-return.json");
   const saved = await readPrivateJSON<SignedRecord<CommunityReturn>>(file).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return undefined;
