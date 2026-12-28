@@ -1,10 +1,10 @@
 // Planned. Claiming a handle with more than one TLD, after Paper Names/Claim
 // (a2R3C). The choosing step of ChooseHandle with a line for each TLD; waiting,
 // done and failed stay as they are there.
-import { For, Show, createSignal, createUniqueId, untrack } from "solid-js";
-import { Button, IconGift, IconPlus, Modal, ModalContent, ModalTitle } from "../../design-system.ts";
+import { For, Show, createUniqueId } from "solid-js";
+import { Button, IconArrowSquareOut, IconPlus, Modal, ModalContent, ModalTitle } from "../../design-system.ts";
 import { dollars, yearly } from "./names-model.ts";
-import { ChoiceRow, GiftTo, NameField, Row, Rows, focusSheet, type FindRecipient } from "./names-parts.tsx";
+import { ChoiceRow, NameField, Row, Rows } from "./names-parts.tsx";
 
 export type NameAnswer =
   | { readonly kind: "empty" | "available" | "taken" | "reserved" | "emoji" }
@@ -97,70 +97,32 @@ export function ChooseHandleOnTld(props: {
   );
 }
 
-/** A member's names, one free on each TLD, and which one their posts show. */
+/** A member's names on this community's TLDs. The marked one is on their posts. */
 export function HandlesList(props: {
   names: readonly string[];
-  /** Names somebody gave them, with who it was. */
-  gifts?: Readonly<Record<string, string>>;
   shown: string;
-  /** TLDs where this member has no name yet. */
-  open: readonly string[];
   onShow: (name: string) => void;
-  onClaim: (tld: string) => void;
-  onGift?: () => void;
+  /** Missing once the member has a free name on every TLD. */
+  onAdd?: () => void;
+  /** Where names are sold and sent. The app has no page for that. */
+  market: string;
 }) {
   const group = createUniqueId();
   return (
-    <Rows label="Handles">
-      <For each={props.names}>
-        {(name) => (
-          <ChoiceRow group={group} label={name} checked={name === props.shown}
-            detail={name === props.shown ? "Shown on your posts" : props.gifts?.[name] ? `From ${props.gifts[name]}` : undefined} onChoose={() => props.onShow(name)} />
-        )}
-      </For>
-      <For each={props.open}>
-        {(tld) => (
-          <Row label={`Claim on .${tld}`} left={<IconPlus class="size-5 shrink-0" />} noArrow onOpen={() => props.onClaim(tld)} />
-        )}
-      </For>
-      <Show when={props.onGift && props.names.length}>
-        <Row label="Gift a name" left={<IconGift class="size-5 shrink-0" />} noArrow onOpen={() => props.onGift?.()} />
-      </Show>
-    </Rows>
-  );
-}
-
-/** Gives one of the member's names to somebody else. */
-export function GiftNameSheet(props: {
-  open: boolean;
-  names: readonly string[];
-  find: FindRecipient;
-  /** Stories only. */
-  name?: string;
-  to?: string;
-  forceMobile?: boolean;
-  onGift: (name: string, to: string) => void;
-  onClose: () => void;
-}) {
-  const group = createUniqueId();
-  const [picked, setPicked] = createSignal<string | null>(untrack(() => props.name ?? null));
-  const [to, setTo] = createSignal(untrack(() => props.to ?? ""));
-  const name = () => props.names.find((one) => one === picked()) ?? (props.names.length === 1 ? props.names[0]! : "");
-  const ready = () => Boolean(name() && props.find(to().trim()));
-  return (
-    <Modal open={props.open} forceMobile={props.forceMobile} onOpenChange={(open) => { if (!open) props.onClose(); }}>
-      <ModalContent mobileSide="bottom" hideCloseButtonOnMobile onOpenAutoFocus={focusSheet} class="flex w-full outline-none max-w-[440px] flex-col gap-5 px-5 py-8 max-md:max-w-none">
-        <ModalTitle class="text-start text-xl font-semibold leading-7">Gift a name</ModalTitle>
-        <form class="flex flex-col gap-5" onSubmit={(event) => { event.preventDefault(); if (ready()) props.onGift(name(), to().trim()); }}>
-          <Rows framed label="Name">
-            <For each={props.names}>
-              {(one) => <ChoiceRow compact group={group} label={one} checked={one === name()} onChoose={() => setPicked(one)} />}
-            </For>
-          </Rows>
-          <GiftTo value={to()} find={props.find} onInput={setTo} />
-          <Button size="lg" type="submit" class="w-full" disabled={!ready()}>Gift</Button>
-        </form>
-      </ModalContent>
-    </Modal>
+    <>
+      <Rows label="Handles">
+        <For each={props.names}>
+          {(name) => <ChoiceRow group={group} label={name} checked={name === props.shown} onChoose={() => props.onShow(name)} />}
+        </For>
+        <Show when={props.onAdd}>
+          {(add) => <Row label="Add handle" left={<IconPlus class="size-5 shrink-0" />} noArrow onOpen={() => add()()} />}
+        </Show>
+      </Rows>
+      <a href={props.market} target="_blank" rel="noopener noreferrer"
+        class="flex min-h-11 items-center gap-1.5 self-start rounded font-medium text-primary-text underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        Sell on OpenSea
+        <IconArrowSquareOut aria-hidden="true" class="size-4 shrink-0" />
+      </a>
+    </>
   );
 }

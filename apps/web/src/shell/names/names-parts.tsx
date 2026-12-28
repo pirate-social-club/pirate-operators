@@ -261,7 +261,7 @@ export function GiftTo(props: { value: string; find: FindRecipient; onInput: (va
         <span class="text-sm text-muted-foreground">Username or wallet address</span>
       </span>
       <NameField label="To, username or wallet address" value={props.value} invalid={found() === null} describedBy={id} onInput={props.onInput} />
-      <p id={id} role="status" class={cn("min-h-6 text-sm leading-6", found() === null ? "text-destructive-text" : "text-muted-foreground")}>
+      <p id={id} role="status" class={cn("min-h-6 text-sm leading-6 [overflow-wrap:anywhere]", found() === null ? "text-destructive-text" : "text-muted-foreground")}>
         <bdi>{line()}</bdi>
       </p>
     </div>

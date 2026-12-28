@@ -62,7 +62,7 @@ function Manage(props: {
   const [open, setOpen] = createSignal(start.tld);
   const [tlds, setTlds] = createSignal(start.tlds);
   const [prices, setPrices] = createSignal(start.prices);
-  const [percents, setPercents] = createSignal({ discount: "10", resale: "5" });
+  const [percents, setPercents] = createSignal({ discount: "10", royalty: "5" });
   const [premium, setPremium] = createSignal(PREMIUM);
   const [reserved, setReserved] = createSignal<readonly string[]>(["support", "admin"]);
   const tld = () => tlds().find((item) => item.name === open());
@@ -182,7 +182,7 @@ export const GiftName: Story = {
     await expect(gift).toBeEnabled();
     await userEvent.clear(to);
     await userEvent.type(to, "tidal.harbor");
-    await expect(page.getByText("0x41d7…b08e")).toBeVisible();
+    await expect(page.getByText("0x41d70e5cb29f3681a7d4c05e92fb163870c9b08e")).toBeVisible();
     to.blur();
   },
 };

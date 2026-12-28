@@ -247,7 +247,7 @@ export interface NamePercents {
   /** Off the price for whoever pays with the community's coin, at its exchange rate. */
   readonly discount: string;
   /** What the TLD gets when a member sells their name. */
-  readonly resale: string;
+  readonly royalty: string;
 }
 
 export function PricePage(props: {
@@ -264,7 +264,7 @@ export function PricePage(props: {
   const [prices, setPrices] = createSignal<LengthPrices>(start.prices);
   const [percents, setPercents] = createSignal(start.percents);
   const wrong = (value: string) => value.trim() !== "" && !isPercent(value);
-  const blocked = () => priceProblem(prices()) !== null || wrong(percents().discount) || wrong(percents().resale);
+  const blocked = () => priceProblem(prices()) !== null || wrong(percents().discount) || wrong(percents().royalty);
   return (
     <>
       <Group label="Per year, in $USDm">
@@ -279,9 +279,9 @@ export function PricePage(props: {
                 invalid={wrong(percents().discount)} onInput={(discount) => setPercents((now) => ({ ...now, discount }))} />} />
           )}
         </Show>
-        <Row label="Resale fee" detail="When a name is resold" right={
-          <AmountInput percent label="Resale fee, percent" placeholder="0" value={percents().resale}
-            invalid={wrong(percents().resale)} onInput={(resale) => setPercents((now) => ({ ...now, resale }))} />} />
+        <Row label="Royalty" detail="When a name is resold" right={
+          <AmountInput percent label="Royalty, percent" placeholder="0" value={percents().royalty}
+            invalid={wrong(percents().royalty)} onInput={(royalty) => setPercents((now) => ({ ...now, royalty }))} />} />
       </Rows>
       <PageActions>
         <Button size="lg" class="w-full md:w-auto md:px-7" disabled={blocked()} onClick={() => props.onSave(prices(), percents())}>Save</Button>

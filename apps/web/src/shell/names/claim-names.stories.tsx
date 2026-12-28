@@ -2,9 +2,8 @@ import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { createSignal, untrack } from "solid-js";
 import { expect, userEvent, within } from "storybook/test";
 import { CommunityPageShell } from "../reference/community-page-shell.tsx";
-import { ChooseHandleOnTld, HandlesList, GiftNameSheet, type NameAnswer } from "./claim-names.tsx";
+import { ChooseHandleOnTld, HandlesList, type NameAnswer } from "./claim-names.tsx";
 import { NamesPage } from "./names-parts.tsx";
-import { findPerson } from "./names-story-people.ts";
 import emojiPicture from "./pictures/emoji.svg";
 import expiredPicture from "./pictures/expired.svg";
 import longPicture from "./pictures/long-name.svg";
@@ -92,27 +91,16 @@ export const OneEmoji: Story = { name: "Later: one emoji costs the same as one l
 export const EmojiRefused: Story = { name: "An emoji joined from several", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="👨‍👩‍👧" /> };
 export const Desktop: Story = { name: "On a computer", render: () => <Claim label="nightowl" desktop /> };
 
-function Handles(props: { gifting?: boolean }) {
-  const start = untrack(() => props.gifting ?? false);
+function Handles() {
   const [shown, setShown] = createSignal("nightowl.harbor");
-  const [names, setNames] = createSignal<readonly string[]>(["nightowl.harbor", "nightowl.lights", "dj.harbor"]);
-  const [gifting, setGifting] = createSignal(start);
-  const gift = (name: string) => {
-    setNames((list) => list.filter((one) => one !== name));
-    setShown((now) => (now === name ? names().find((one) => one !== name) ?? "" : now));
-    setGifting(false);
-  };
   return (
     <NamesPage title="Handles" onBack={() => {}}>
-      <HandlesList names={names()} gifts={{ "dj.harbor": "tidal.harbor" }} shown={shown()} open={["tide"]}
-        onShow={setShown} onClaim={() => {}} onGift={() => setGifting(true)} />
-      <GiftNameSheet open={gifting()} names={names()} find={findPerson}
-        name={start ? "dj.harbor" : undefined} to={start ? "wavemaker.harbor" : undefined} onGift={gift} onClose={() => setGifting(false)} />
+      <HandlesList names={["nightowl.harbor", "nightowl.lights", "dj.harbor"]} shown={shown()} onShow={setShown} onAdd={() => {}} market="https://opensea.io" />
     </NamesPage>
   );
 }
 export const YourHandles: Story = {
-  name: "One free handle on every TLD",
+  name: "A member’s handles",
   globals: { viewport: { value: "phone", isRotated: false } },
   render: () => <Handles />,
   play: async ({ canvasElement }) => {
@@ -123,7 +111,6 @@ export const YourHandles: Story = {
     (document.activeElement as HTMLElement | null)?.blur();
   },
 };
-export const GiftName: Story = { name: "Gifting a name", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Handles gifting /> };
 /** These four files are what the contract itself draws. */
 export const Pictures: Story = {
   name: "The picture a wallet shows",
