@@ -19,6 +19,7 @@ from base import (
     DOCKER, HEX, KEPT_SOCKETS, KEYS, LOCK, PYTHON, RECORDS, RUN, RUNTIME, SETUP, SOCKETS, SPACE_MARGIN, SYSTEM, WANTS, Stop, canonical_digest, discard_mounts, plain_path, require,
     require_space, same, say, sha256, sync_dir, write,
 )
+import live
 from machine import Machine
 from names import hns_name
 
@@ -28,11 +29,11 @@ SITE_WAIT = 300  # Seconds until a started site must answer.
 STOP_WAIT = 310  # Seconds until a stopping unit must settle, past terminate's TimeoutStopSec=300.
 SHOW_WAIT = 15  # Seconds for one systemd state query; settled_active caps it by what is left of STOP_WAIT.
 PAGE = "web2-upgrade-approval-cli.ts"  # The release's own page, and the only way in for the owner.
-WRITER_FILES = ("bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py")
+WRITER_FILES = live.WRITER_FILES
 WRITER_LIB, WRITER_ETC, WRITER_STATE = Path("/opt/pirate-writer"), Path("/etc/pirate-writer"), Path("/var/lib/pirate-writer-setup")
 WRITER_UNIT, WRITER_PORT = "pirate-writer-proxy.service", 17633
 # In order. All of them rest on the installed site, and from `candidate` on they rest on one attempt.
-AFTER_COPY = ("facts", "bind", "measure", "window", "candidate", "first", "owner", "issue", "second", "operation", "agent", "web", "plan")
+AFTER_COPY = ("facts", "live", "bind", "measure", "window", "candidate", "first", "owner", "issue", "second", "operation", "agent", "web", "plan")
 
 # Work that only the running version finishes, web2-live-paid-state.ts and web2-reward-payment-state.ts.
 UNFINISHED = {
@@ -255,35 +256,40 @@ def private_units(h, stage, pins):
                     and h.show(unit, "NeedDaemonReload") == "no" and not h.show(unit, "DropInPaths"), reason)
 
 
-def private_proofs(h, generation):
+def private_proofs(h, generation, preparing=False):
+    """Both boots, and the writer's files that the installed reader and author accept."""
     incompatible, unavailable = "private_live_writer_incompatible", "private_live_playback_unavailable"
-    expected = h.done.get("release", {}).get("writerFiles") or {}
-    require(set(expected) == set(WRITER_FILES), incompatible)
+    incoming = h.done.get("release", {}).get("writerFiles") or {}
+    require(set(incoming) == set(WRITER_FILES), incompatible)
     try:
-        journal = json.loads((SETUP / h.id / "steps.json").read_bytes())
-        stage, pins = journal["prepare"]["host"], journal["playback"]["files"]
-        require(stage == journal["playback"]["host"] and set(pins) == {
+        chosen = live.running(h)
+        stage, pins = chosen["host"], chosen["files"]
+        renewed = Path(stage).parent == live.stages(h)
+        require(set(pins) == {
             "private-live.json", "private-live-units.json", "private-author.json", "private-author-units.json"
         } and all(HEX.fullmatch(pin) for pin in pins.values()), unavailable)
         private_units(h, Path(stage), pins)
+        expected = json.loads(h.get(live.settings(h), pins[live.READER], unavailable))["writerFiles"]
+        require(set(expected) == set(WRITER_FILES), unavailable)
         answer = h.helper("private-playback", current=h.facts["service"], stage=stage, pins=pins,
                           originalBootstrap=str(KEYS / h.id / "signed/bootstrap.json"), generation=generation,
-                          liveSha256=h.facts["primaryPlacement"]["liveSha256"], writerFiles=expected)
+                          liveSha256=h.facts["primaryPlacement"]["liveSha256"], writerFiles=expected, renewed=renewed)
     except (Stop, OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
         raise Stop(unavailable) from None
-    require(answer != {"code": incompatible}, incompatible,
+    # A new writer comes only with both sides, which `live.prepare` makes.
+    require(answer != {"code": incompatible} and (preparing or same(incoming, expected) or h.done.get("live")), incompatible,
             next="Keep the current writer. This release cannot use the same writer on upgrade and return.")
     require(isinstance(answer, dict) and set(answer) == {"code", "application", "reader"} and answer["code"] is None
             and all(isinstance(answer[k], str) and HEX.fullmatch(answer[k]) for k in ("application", "reader"))
             and answer["application"] != answer["reader"], unavailable)
-    return [answer["application"], answer["reader"]]
+    return [answer["application"], answer["reader"]], expected
 
 
 def check_private_boot(h, stage):
     facts = h.facts or {}
     if facts.get("hostnameMode") == "hns-primary" and facts.get("writer") == "here":
         generation = facts["nextGeneration" if stage == "done" else "generation"]
-        fresh = private_proofs(h, generation)
+        fresh, _ = private_proofs(h, generation)
         require(h.done.get("privateBoot") and not set(fresh).intersection(h.done["privateBoot"]),
                 "private_live_playback_unavailable", 5)
 
@@ -384,6 +390,9 @@ class Host(Machine):
         elif low:
             say(warning="little_room_for_new_posts", leftBytes=left, next=f"After the upgrade about {words(left)} are left for new posts. "
                 f"Then new posts and new Lives stop. The upgrade goes on. {out}")
+
+    def place_live(self, side):
+        live.place(self, side)
 
     def check_live(self):
         """While the site runs, so that it can finish the work and nobody has to
@@ -664,21 +673,25 @@ class Host(Machine):
         command = getattr(self, "command", ())
         source = folder or (Path(command[4]) if len(command) > 4 else None)
         archive = shlex.quote(str(Path(source).resolve() / "release-primary.tar")) if source else "/path/to/release-primary.tar"
+        primary, which = self.facts.get("hostnameMode") == "hns-primary", ""
+        if primary:
+            # The reader and the author accept only their own writer. A newer one comes with the upgrade itself.
+            archive, which = "/path/to/running-release/release-primary.tar", "Use the release that this site runs, not the new one. "
         update = (f"sudo tar -xf {archive} --strip-components=4 release/source/deploy/bee-writer && "
                   "sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json .")
         expected = self.done.get("release", {}).get("writerFiles") or {}
-        if self.facts.get("hostnameMode") == "hns-primary":
-            self.done["privateBoot"] = private_proofs(self, self.facts["generation"])
+        if primary:
+            self.done["privateBoot"], expected = private_proofs(self, self.facts["generation"], folder is not None)
         if set(expected) != set(WRITER_FILES) or any(writer_digest(WRITER_LIB / name) != expected[name] for name in WRITER_FILES):
             raise Stop("live_writer_outdated", cause="files_differ", command=update,
-                       next="Update the storage writer on this server first, when no Live is running and no replay is still being prepared: "
+                       next=which + "Update the storage writer on this server first, when no Live is running and no replay is still being prepared: "
                             f'in a separate empty folder (not the release folder) run `{update}`, wait for exit 0 with "status": "installed", then repeat this command. The site was not stopped.')
         if not self.writer_running():
             raise Stop("live_writer_not_running", cause="proxy_not_running", command=update,
-                       next="The storage writer proxy on this server is not running, did not answer, or is not listening on port 17633. "
+                       next=which + "The storage writer proxy on this server is not running, did not answer, or is not listening on port 17633. "
                             f"When no Live is running and no replay is still being prepared, run `{update}` in a separate empty folder (not the release folder, or check journalctl -u {WRITER_UNIT}), "
                             "then repeat this command. The site was not stopped.")
-        if self.facts.get("hostnameMode") == "hns-primary":
+        if primary:
             try:
                 admitted = json.loads((WRITER_ETC / "sites.json").read_bytes())
                 public = json.loads((WRITER_ETC / "public.json").read_bytes())
@@ -690,7 +703,7 @@ class Host(Machine):
                 raise Stop("live_writer_admission_changed") from None
         if not writer_stamp_matches():
             raise Stop("live_writer_outdated", cause="proxy_outdated", command=update,
-                       next="The storage writer on this server still runs an older program. When no Live is running and no replay is still being prepared, "
+                       next=which + "The storage writer on this server still runs an older program. When no Live is running and no replay is still being prepared, "
                             f'in a separate empty folder (not the release folder) run `{update}`, wait for exit 0 with "status": "installed", then repeat this command. The site was not stopped.')
 
     def approval_expired(self):

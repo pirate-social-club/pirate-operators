@@ -304,6 +304,11 @@ class Switch:
             if state["state"] == "completed" and self.h.tool("upgrade", *wait):
                 return "forward"
             try:
+                self.h.place_live("new")
+            except Stop as failure:
+                say(status="private_live_does_not_change", reason=failure.reason)
+                continue
+            try:
                 self.replace(self.agent, "new")
                 if not self.h.active(self.agent):
                     self.start(self.agent, "new")
@@ -366,6 +371,7 @@ class Switch:
         raise Stop("going_back_incomplete", 5, journalPhase=found.get("journalPhase"), next="Repeat the command. Both services stay stopped until then.")
 
     def settle(self, side, allow_down=False):
+        self.h.place_live(side)  # Before anything of this side can start.
         if not self.matches(side):
             self.disable()
             self.replace(self.agent, side)

@@ -7,10 +7,11 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 
 // Only this process sees the fault. The host sees the same bytes and startup stamp.
-const { open, realpath, lstat, readFile } = fs;
+const { access, open, realpath, lstat, readFile } = fs;
 const root = process.env.FIXTURE_ROOT;
 const [fault, target] = JSON.parse(process.env.FIXTURE_FAULT);
 const localPath = path => path.replace(/^\/opt\/pirate-writer\//, root + "/lib/")
+  .replace(/^\/opt\/pirate-live-author\/[^/]+\//, root + "/author/")
   .replace(/^\/etc\/pirate-writer\//, root + "/etc/")
   .replace(/^\/etc\/systemd\/system\//, root + "/system/");
 // A link in a parent directory changes resolution but leaves opens and reads intact.
@@ -19,6 +20,7 @@ fs.realpath = async (path, ...args) => {
   if (local === path) return realpath(path, ...args);
   return local === target && fault === "relocated" ? local : path;
 };
+fs.access = (path, ...args) => access(localPath(path), ...args);
 fs.open = async (path, ...args) => {
   const local = localPath(path);
   if (local === target && (fault === "ENOENT" || fault === "EACCES"))

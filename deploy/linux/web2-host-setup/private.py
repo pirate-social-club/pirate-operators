@@ -107,8 +107,8 @@ class PrivateLiveSteps(Record):
         return self.h.identity().get("user", os.geteuid())
 
     def staged(self, name):
-        """A file with the digest that the journal keeps since before the review."""
-        made = self.done["playback"]
+        """A file with the digest that the journal keeps since before the review, or since the upgrade that renewed it."""
+        made = self.done.get("playback_running") or self.done["playback"]
         data = content(Path(made["host"]) / name, self.service_uid())
         require(data is not None and hashlib.sha256(data).hexdigest() == made["files"][name], "private_live_preparation_changed")
         return data

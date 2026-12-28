@@ -12,7 +12,8 @@ from unittest.mock import patch
 
 model = runpy.run_path(str(Path(__file__).with_name("web2-upgrade-host-model.py")))
 base, host, command = (model[k] for k in ("base", "host", "command"))
-prior, successor, third, changed, site = json.loads(sys.argv[2])
+account, live = model["account"], host.live
+prior, successor, third, fourth, changed, site = json.loads(sys.argv[2])
 root = Path(sys.argv[1])
 host.SYSTEM, host.WRITER_LIB, host.WRITER_ETC, host.WRITER_STATE = (root / p for p in ("system", "lib", "etc", "state"))
 for folder in (host.SYSTEM, host.WRITER_LIB, host.WRITER_ETC, host.WRITER_STATE):
@@ -39,7 +40,7 @@ def private(path, value):
 
 # The root-owned preparation record names the staged receipt. The peer
 # reads a different file under the site's state directory on every boot.
-host.SETUP = root / "setup"
+host.SETUP = live.SETUP = root / "setup"
 setup = host.SETUP / prior["installationId"]
 stage = setup / "public/host-abc"
 playback = Path(prior["stateRoot"]) / "private-playback"
@@ -121,11 +122,15 @@ def publish(facts):
 
 
 class Installed(model["Server"]):
-    installed_facts = host.Host.installed_facts
+    installed_facts, get = host.Host.installed_facts, host.Host.get
     id = prior["installationId"]
 
     piece = "whole piece"
     fault = (None, None)
+
+    def as_service(self, args, *_, **__):
+        with patch.object(account, "UID", os.getuid()):
+            return account.files([str(a) for a in args])
 
     def completed_generation(self, binding=None):
         generation = self.facts["generation"] + self.boot - 1
@@ -162,7 +167,7 @@ class Installed(model["Server"]):
 
 def server(rollback=False, current=prior):
     s = Installed(phases=model["ROTATED"], fail_at="starting" if rollback else None, always=True)
-    incoming = successor if current is prior else third
+    incoming = successor if current is prior else third if current is successor else fourth
     s.answers, s.facts = [current, incoming], None
     s.lifetime = publish(current)
     s.done["facts"] = s.facts = s.installed_facts(current["service"])
@@ -178,7 +183,8 @@ def refuses(s, reason):
 proxy = lib / "bee-proxy.mjs"
 good = proxy.read_bytes()
 proxy.write_bytes(b"old")
-refuses(server(), "live_writer_outdated")
+refuses(damaged := server(), "live_writer_outdated")
+assert "not the new one" in damaged.said and "/path/to/running-release/" in damaged.said, damaged.said
 proxy.write_bytes(good)
 stopped = server()
 stopped.writer_ok = False
@@ -299,6 +305,79 @@ for current in (prior, successor):
             if not (code == 1 and "private_live_playback_unavailable" in s.said and not s.trace
                     and s.boot == 1 and s.running == model["WHOLE"][0] and s.site_answers()):
                 failures.append((current["generation"], checkpoint, fault[0], Path(fault[1]).name, code, s.trace[:5]))
+# A changed writer crosses the switch only with both sides prepared. Each check here is
+# the real one: the files on the disk, the installed settings and the running reader.
+newer = {name: b"newer " + name.encode() for name in ("bee-proxy.mjs", "writer_binding.py")}
+incoming_writer = {**expected, **{name: base.digest(data) for name, data in newer.items()}}
+older = {name: (lib / name).read_bytes() for name in newer}
+stages = live.stages(server()) / "new"
+row = {"host": str(stage), "files": pins}
+stages.mkdir(parents=True, mode=0o700)
+renewed = {**json.loads(raw), "writerFiles": incoming_writer}
+new_pins = {**pins, config.name: base.digest(json.dumps(renewed).encode())}
+private(stages / "receipt.json", {"files": new_pins})
+
+
+def stamped():
+    parts[1] = host.writer_digest(lib / "bee-proxy.mjs")
+    stamp.write_text(json.dumps(base.digest("".join(parts))))
+
+
+for path in (node, program, author_program):  # Root's own copy, from which a renewed reader starts.
+    (root / "author" / path).parent.mkdir(parents=True, exist_ok=True)
+    (root / "author" / path).write_bytes(b"program")
+    (root / "author" / path).chmod(0o755)
+
+
+class Renewing(Installed):
+    def place_live(self, side):
+        assert model["WEB"] not in self.running
+        self.placed.append(side)
+        if side == "new" and self.broken_programs:
+            raise base.Stop("private_live_programs_not_placed")
+        for name in newer:
+            (lib / name).write_bytes(newer[name] if side == "new" else older[name])
+        stamped()
+        private(config, json.dumps(renewed) if side == "new" else raw)
+        chosen = {"host": str(stages), "files": new_pins} if side == "new" else row
+        record = json.loads((setup / "steps.json").read_bytes())
+        private(setup / "steps.json", {**record, live.ROW: chosen})
+        self.live_side = side
+
+
+def units_of_either(h, stage_path, selected):
+    assert (stage_path, selected) in ((stage, pins), (stages, new_pins))
+
+
+host.private_units = units_of_either
+Installed, plain = Renewing, Installed
+for broken, rollback, code, boot in ((False, False, 0, 2), (False, True, 4, 1), (True, False, 4, 1)):
+    s = server(rollback, third)
+    s.placed, s.broken_programs = [], broken
+    s.done["release"]["writerFiles"] = incoming_writer
+    refuses(s, "private_live_writer_incompatible")  # Nothing prepared, so nothing stops.
+    s = server(rollback, third)
+    s.placed, s.broken_programs = [], broken
+    s.done["release"]["writerFiles"], s.done["live"] = incoming_writer, {"writer": True}
+    assert command(s) == code and s.boot == boot and s.site_answers(), (broken, rollback, s.said)
+    assert s.placed[-1] == ("new" if boot == 2 else "old"), s.placed
+    if boot == 2:  # The next upgrade asks the renewed reader, which needs root's copy and no older release.
+        s.boot, held = 2, root / "author" / program
+        host.private_proofs(s, fourth["generation"])
+        held.rename(root / "held-program")
+        try:
+            host.private_proofs(s, fourth["generation"])
+            raise AssertionError("the reader's own program is missing")
+        except base.Stop as stop:
+            assert stop.reason == "private_live_playback_unavailable", stop.reason
+        (root / "held-program").rename(held)
+    assert (lib / "bee-proxy.mjs").read_bytes() == (newer if boot == 2 else older)["bee-proxy.mjs"]
+    # The next case begins with the first release's programs again.
+    for name in older:
+        (lib / name).write_bytes(older[name])
+    stamped()
+    private(config, raw)
+    private(setup / "steps.json", {"prepare": {"host": str(stage)}, "playback": row})
 listener.shutdown()
 listener.server_close()
 print(f"{len(durations)} private playback helpers, slowest {max(durations):.3f}s", file=sys.stderr)

@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import time
 
+import live
 from base import RESTING, SYSTEM, remove, say, write
 from download import HOME, private
 from host import AFTER_COPY, healthy
@@ -67,6 +68,7 @@ class Clean:
         self.copies(kept, {facts["priorRoot"], *(rows[s]["place"]["root"] for s in kept if s and "place" in rows[s])}, before)
         if self.alone:
             self.downloads()
+        live.clear(h)
         say(status="old_versions_removed", removed=self.removed, **({
             "imagesLeft": self.left, "next": "Docker has not removed these images. The next run of the command tries again."} if self.left else {}))
         return True

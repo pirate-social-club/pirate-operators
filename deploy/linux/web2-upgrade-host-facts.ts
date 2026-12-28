@@ -22,7 +22,7 @@ import { verifyWeb2BootstrapRelease, type Web2BootstrapRelease } from "./install
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { requireNoFreeLive, requireSettledPaidLive } from "./web2-live-paid-state.ts";
-import { requirePrivateWriter, selectsPaidLive, validateWeb2LivePolicy } from "./web2-live-release.ts";
+import { authorPaths, requirePrivateWriter, selectsPaidLive, validateWeb2LivePolicy } from "./web2-live-release.ts";
 import { requireNoOldRewardPayment } from "./web2-reward-payment-state.ts";
 import { renderSystemdSystemUnit, resolveSystemdBootExecStart } from "./web2-host-provision.ts";
 import { UPGRADE_DATABASE_COPIES } from "../../packages/community-media/room.ts";
@@ -56,7 +56,7 @@ const why = (error: unknown) => {
 // The current reader can still answer after its control path disappears.
 // Inspect the listener without taking the socket's only connection.
 async function requirePlaybackRestart(runtime: string, original: Web2RuntimeBindingPolicy,
-  bootstrapFile: string, trust: TrustAnchor) {
+  bootstrapFile: string, trust: TrustAnchor, renewed: boolean) {
   const control = join(runtime, "private-live.sock");
   assert.equal(await realpath(control), control);
   const socket = await lstat(control);
@@ -69,13 +69,17 @@ async function requirePlaybackRestart(runtime: string, original: Web2RuntimeBind
 
   // A running reader may have loaded modules that have since disappeared.
   // Check setup's signed tree afresh, even when both upgrade releases are newer.
-  const release = original.graph.releaseRoot;
-  // Refuse extra links before the private record reader can recover a temporary name.
-  assert.equal((await lstat(bootstrapFile)).nlink, 1);
-  const record = await readPrivateJSON<SignedRecord<Web2BootstrapRelease>>(bootstrapFile, MAX);
-  assert(record.body.root === release && record.body.artifactDigest === original.bootstrapArtifactDigest &&
-    record.body.sourceDigest === original.bootstrapSourceDigest);
-  await verifyWeb2BootstrapRelease(record, trust);
+  // Once an upgrade has renewed the programs, the reader starts from root's own
+  // copy, and root has just checked each of its files.
+  const release = renewed ? authorPaths(original.installationId).root : original.graph.releaseRoot;
+  if (!renewed) {
+    // Refuse extra links before the private record reader can recover a temporary name.
+    assert.equal((await lstat(bootstrapFile)).nlink, 1);
+    const record = await readPrivateJSON<SignedRecord<Web2BootstrapRelease>>(bootstrapFile, MAX);
+    assert(record.body.root === release && record.body.artifactDigest === original.bootstrapArtifactDigest &&
+      record.body.sourceDigest === original.bootstrapSourceDigest);
+    await verifyWeb2BootstrapRelease(record, trust);
+  }
 
   const node = join(release, "toolchain/node");
   for (const path of [node, join(release, "source/deploy/bee-writer/private-live-service.ts"),
@@ -198,7 +202,7 @@ const actions = {
   // A running peer has already read its token. Check the next boot's
   // files as the service account, then ask the current peer for the piece.
   async "private-playback"(input: { current: string; stage: string; generation: number; liveSha256: string;
-    originalBootstrap: string; pins: Record<string, string>; writerFiles: Record<string, string> }) {
+    originalBootstrap: string; pins: Record<string, string>; writerFiles: Record<string, string>; renewed: boolean }) {
     try {
       const { boot, backend, bootstrap, policy } = await installed(input.current);
       const { live, nativeRuntimeDirectory, installationId, generation, graph } = policy;
@@ -251,7 +255,7 @@ const actions = {
         paidOwner: live.paidOwner.toLowerCase(), hostWallet: live.hostWallet.toLowerCase(),
       };
       const check = await probePrivatePlayback(directory, reader, writer);
-      await requirePlaybackRestart(nativeRuntimeDirectory, peer.policy, input.originalBootstrap, boot.trust);
+      await requirePlaybackRestart(nativeRuntimeDirectory, peer.policy, input.originalBootstrap, boot.trust, input.renewed);
       const bootIdApp = await authorBoot(nativeRuntimeDirectory, reader, bootstrap.artifactDigest);
       await check();
       return { code: null, application: bootIdApp, reader: bootId };

@@ -70,6 +70,11 @@ test("a finished upgrade deletes only what no way back needs", { timeout: 300_00
   assert.match(stderr, /^Ran [1-9][0-9]* tests[^]*\nOK\n$/m);
 });
 
+test("either side of private Live comes back whole after a stop at any point", { timeout: 60_000 }, async () => {
+  const { stderr } = await run(python, ["-I", "-B", join(import.meta.dirname, "fixtures/web2-upgrade-live.py")]);
+  assert.match(stderr, /^Ran [1-9][0-9]* tests[^]*\nOK\n$/m);
+});
+
 test("both units are the ones that the release renders", async () => {
   const id = "site-1", root = "/srv/site/gen-2/release", config = "/srv/site/state/service.json";
   const line = (program: string, rest: string) => `${root}/toolchain/node --import ${root}/toolchain/node_modules/tsx/dist/loader.mjs ${root}/source/deploy/linux/${program} ${rest}`;
@@ -691,6 +696,9 @@ test("primary Handshake paid Live verifies its local writer before outage and on
   assert.equal(next.writer, "here");
   const third = await askFacts(live, false, ingress, origin, 3, files);
   assert.equal(third.writer, "here");
+  const renewed = { ...files };
+  for (const name of ["bee-proxy.mjs", "writer_binding.py"]) renewed["source/deploy/bee-writer/" + name] = "newer " + name;
+  const fourth = await askFacts(live, false, ingress, origin, 4, renewed);
   const changed = await askFacts({ ...paid, privateWriter: { ...privateWriter, playbackHash: "6".repeat(64) } }, false, ingress, origin, 2);
   await assert.rejects(askFacts(paid, false, ingress, origin), /hns_primary_live_refused/);
   await assert.rejects(askFacts(live, false, { ...ingress, writer: {} }, origin), /hns_primary_selection_invalid/);
@@ -698,7 +706,7 @@ test("primary Handshake paid Live verifies its local writer before outage and on
   const site = { id: "site-hns-test", serviceIP, serviceHash: privateWriter.serviceHash, playbackHash: privateWriter.playbackHash,
     feedOwner: privateWriter.feedOwner.slice(2), allowedOrigins: [origin] };
   const { stdout, stderr } = await run(python, ["-I", "-B", join(import.meta.dirname, "fixtures/private-live-upgrade.py"),
-    base, JSON.stringify([prior, next, third, changed, site]), process.execPath]);
+    base, JSON.stringify([prior, next, third, fourth, changed, site]), process.execPath]);
   t.diagnostic(stderr.trim());
   assert.equal(stdout.trim(), "writer checked before stop, upgrade, restart, rollback and identity change");
 });

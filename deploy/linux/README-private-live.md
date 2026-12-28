@@ -67,17 +67,17 @@ one test Live with a spending limit before anybody sells one.
    generation and writer choices. Record the result of
    `sudo /usr/bin/python3 -I -B /opt/pirate-writer/install-writer.py --status`.
    Check the running site for outstanding purchases, quotes, capture and
-   replay preparation. Wait for all of them to settle. The writer update
-   can restart the proxy and interrupt a running Live. It does not drain or
-   resume a broadcast. The site upgrade refuses unfinished work before
+   replay preparation. Wait for all of them to settle. The site upgrade
+   refuses unfinished work before
    stopping and checks again after the stop.
-2. Keep the existing writer and all paid records. The original peer
-   configuration, running release and incoming release must agree on
-   all five writer file digests. The reviewed `bee-proxy.mjs` SHA-256 is
-   `760a795faf722248c3aef28b1a79e8e8b1670c4cdc0eaf9461ecb8cc0aa56459`.
-   A writer change needs a separate plan
-   that works on both upgrade and return. Do not replace the writer to
-   satisfy an incompatible shipment.
+2. Do not install the writer by hand. The upgrade brings the release's
+   own programs of the proxy, the reader and the author if they changed.
+   Before the stop it checks each file against the release that the owner
+   approves and keeps a copy of the installed programs. While the site is
+   stopped it puts the new ones in place, and the old ones again if the
+   upgrade goes back. Bee keeps running. The node's key, both rights, the
+   wallet, the storage and every other setting stay as they are, and no
+   transaction is sent. If nothing changed, nothing is touched.
 3. Run the [site upgrade checks](../../docs/self-hosting/upgrade.md) before
    requesting approval. Preparation and the last check before shutdown
    read the peer configuration against the setup receipt, verify the
@@ -93,8 +93,8 @@ one test Live with a spending limit before anybody sells one.
    successful local identity probe alone is insufficient.
 5. If the site upgrade fails, let the upgrade command finish its recorded
    return or recovery direction. Never force a rollback past the forward
-   boundary. Keep the same writer through the return. An old proxy
-   cannot read a dual-role entry. Never replace the binding ledger
+   boundary. It also brings back the programs of the old version. An old
+   proxy cannot read a dual-role entry. Never replace the binding ledger
    with an older copy.
 
 ## After a move
