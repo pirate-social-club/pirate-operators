@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { X509Certificate } from "node:crypto";
 import { once } from "node:events";
-import { chmod, mkdir, mkdtemp, rm, symlink, truncate, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, truncate, utimes, writeFile } from "node:fs/promises";
 import { request as http } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +12,7 @@ import { openCommunityPinExecutor } from "../deploy/linux/community-publication-
 import { communityPinSocket } from "../deploy/linux/community-release-path.ts";
 import { listenCommunityRelease } from "../deploy/linux/community-release-socket.ts";
 import { ensRenewalOverdue } from "../deploy/linux/community-ens-overdue.ts";
+import { phoneCertificateLateAt } from "../deploy/linux/phone-certificate.ts";
 import { backupCopyOverdue, COPY_FUTURE_MS, COPY_OVERDUE_MS, LAST_COMPLETE_COPY, readBackupCopy, recordCompleteCopy } from "../deploy/linux/community-copy-status.ts";
 import { postRoomAfterUpgrade, readPostRoom } from "../deploy/linux/community-post-room.ts";
 import { readFilesystemSpace } from "../deploy/linux/web2-upgrade-space.ts";
@@ -301,6 +304,48 @@ test("the host says that the .eth page was not renewed for two days", async (t) 
   assert.equal(await overdue(false), false);
   await writeFile(file, "{");
   assert.equal(await overdue(true), true);
+});
+
+// Ways to fail: the owner is told of phones when none are configured, before the first certificate, or of a renewal that
+// is merely due; is not told while the old certificate still works; is still told after the renewal; or a damaged file
+// takes the whole answer about the disk with it.
+test("the host says since when the certificate for phones should have been renewed", async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "phone-certificate-"));
+  t.after(() => rm(folder, { recursive: true }));
+  const origin = "https://fixture.test", key = join(folder, "readback"), data = join(folder, "caddy"), ip = "192.0.2.1";
+  let now = Date.now();
+  const ask = async (phones = true) => {
+    const listener = await listenCommunityRelease(key, origin, async () => new Response(null, { status: 503 }), undefined, folder,
+      false, undefined, undefined, undefined, undefined, undefined, undefined,
+      phones ? () => phoneCertificateLateAt(data, ip, now) : undefined);
+    try {
+      const disk = await readMediaDisk({ fetch: (request: Request) => socketFetch(communityPinSocket(key), request) } as Fetcher, origin);
+      assert(disk, "the host answered");
+      return disk.phoneCertificateLateAt;
+    } finally { await listener.close(); }
+  };
+  const issue = async (issuer: string, days: number) => {
+    const at = join(data, "certificates", issuer, ip);
+    await mkdir(at, { recursive: true });
+    execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-subj", "/CN=fixture",
+      "-days", String(days), "-keyout", join(folder, "key"), "-out", join(at, ip + ".crt")], { stdio: "pipe" });
+    return new X509Certificate(await readFile(join(at, ip + ".crt"))).validFromDate.getTime();
+  };
+  const day = 86_400_000;
+  assert.equal(await ask(), undefined, "no certificate yet");
+  const start = await issue("first", 6);
+  assert.equal(await ask(), undefined);
+  now = start + 3.5 * day;
+  assert.equal(await ask(), undefined, "the renewal is only due");
+  now = start + 4.5 * day;
+  assert.equal(await ask(), start + 4 * day, "a day and a half before the end");
+  assert.equal(await ask(false), undefined, "no phones");
+  now = start + 7 * day;
+  assert.equal(await ask(), start + 4 * day, "after the end");
+  await issue("second", 30);
+  assert.equal(await ask(), undefined, "renewed");
+  await writeFile(join(data, "certificates/second", ip, ip + ".crt"), "damaged");
+  assert.equal(await ask(), start + 4 * day);
 });
 
 // Ways to fail: the owner is told of a fresh site or a copy from 48 hours ago,

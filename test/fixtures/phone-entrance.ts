@@ -24,6 +24,7 @@ import { phoneParts } from "./phone-parts.ts";
 import { phoneActions } from "./phone-actions.ts";
 import { phoneResume } from "./phone-resume.ts";
 import { phoneIssuer } from "./phone-issuer.ts";
+import { phoneCertificateLateAt } from "../../deploy/linux/phone-certificate.ts";
 
 const ip = "192.0.2.1", page = "https://page.example", name = "upstream.test";
 const api = "/api/feed", post = "0x" + "ab".repeat(32);
@@ -351,6 +352,11 @@ async function exercise() {
       await until(async () => ca.state.issued === 2 && (renewed = (await read()).serial) !== first);
       assert.equal((await named()).body, "named page");
       await until(async () => (await status()).phone?.status === "enabled");
+      // The notice reads the leaf where Caddy itself put it: 21 hours long, 20 of them left.
+      assert.equal(await phoneCertificateLateAt(p.dataDirectory, ip), null);
+      const later = Date.now() + 15 * 3600000;
+      const lateAt = await phoneCertificateLateAt(p.dataDirectory, ip, later);
+      assert(lateAt && lateAt < later);
     });
     let metrics;
     const failures: unknown[] = [];
