@@ -701,7 +701,10 @@ export async function resolveSharedNamesV4(
     enumerateFromChain?: boolean;
     /** Pre-discovered complete label set from the canonical holdings index (avoids deployment-to-head log rescan). */
     indexedLabels?: readonly string[];
-    /** When `indexedLabels` is supplied, scan only blocks `[indexedDeltaFromBlock .. safeBlock]` to pick up
+    /** Saved index tip block number & hash; verified against the live chain BEFORE trusting `indexedLabels`. */
+    indexedCursorBlock?: bigint;
+    indexedCursorBlockHash?: Hex;
+    /** When `indexedLabels` is verified against chain, scan only `[indexedDeltaFromBlock .. safeBlock]` to pick up
      * any brand-new names minted after the holdings index cursor without rescanning from deployment. */
     indexedDeltaFromBlock?: bigint;
     logChunkBlocks?: bigint;
@@ -724,7 +727,28 @@ export async function resolveSharedNamesV4(
   const { namespaceId } = ns.context;
   if (input.onAfterOpen) await input.onAfterOpen(v.reader.block);
 
-  const useIndexedLabels = input.indexedLabels !== undefined;
+  let useIndexedLabels = false;
+  if (input.indexedLabels !== undefined) {
+    if (input.indexedCursorBlock !== undefined && input.indexedCursorBlockHash !== undefined) {
+      if (input.indexedCursorBlock <= v.reader.block.number) {
+        if (input.indexedCursorBlock === v.reader.block.number) {
+          useIndexedLabels =
+            input.indexedCursorBlockHash.toLowerCase() === v.reader.block.hash.toLowerCase();
+        } else {
+          const liveHdr = (await v.reader.client.request({
+            method: "eth_getBlockByNumber",
+            params: [`0x${input.indexedCursorBlock.toString(16)}`, false],
+          } as never)) as { hash?: string } | null;
+          useIndexedLabels =
+            liveHdr !== null &&
+            typeof liveHdr.hash === "string" &&
+            liveHdr.hash.toLowerCase() === input.indexedCursorBlockHash.toLowerCase();
+        }
+      }
+    } else if (input.indexedCursorBlock === undefined && input.indexedCursorBlockHash === undefined) {
+      useIndexedLabels = true;
+    }
+  }
   const enumerate = !useIndexedLabels && (input.enumerateFromChain ?? input.labels === undefined);
   let coveredLabels: string[];
   let coverage: "complete" | "partial";

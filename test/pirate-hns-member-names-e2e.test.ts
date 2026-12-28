@@ -937,6 +937,7 @@ test("Full E2E journey: 2 TLDs (with club.<tld>), claims, DNSSEC + DANE TLS 1.3 
       mode: "once",
       intervalSeconds: 30,
       claimsDbPath,
+      publishedDnsDbPath: join(tmpDir, "published-dns.sqlite"),
       rpcUrl: stack.rpcUrl,
       source: stack.source,
       expectedSourceSha256: stack.expectedSourceSha256,

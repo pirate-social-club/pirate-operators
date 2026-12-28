@@ -27,6 +27,7 @@ import { parseWeb2RegistrationTransaction } from "../packages/community/web2-reg
 import { hashJson, jsonBody } from "../packages/community/common.ts";
 import {
   applyClaimAttachedPrimaryChoiceV5,
+  primaryChoiceDecisionDigest,
   PrimaryHandleError,
   readCurrentSelectionRevisionV5,
   type MemberHoldingsViewV5,
@@ -93,6 +94,7 @@ export interface PirateClaimServiceConfig {
   submitterAddress: Address;
   signSubmitterTx: (tx: TransactionSerializableEIP1559) => Promise<TransactionSerializedEIP1559>;
   afterBroadcast?: (txHash: Hex) => Promise<void>;
+  isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
   nowMs?: () => number;
   /** Open-list per-label special rules (e.g. `reserved` or future kinds). Any unknown rule kind fails closed as unavailable. */
   specialNameRules?: readonly SpecialNameRule[];
@@ -401,33 +403,75 @@ function guardId(): string {
   return `g_${randomBytes(16).toString("hex")}`;
 }
 
+export function safePublic5xxMessage(code: string): string {
+  switch (code) {
+    case "stale_state":
+      return "chain state is temporarily stale";
+    case "authority_stale":
+    case "v4_claim_window_insufficient":
+      return "namespace authority is temporarily unavailable";
+    case "rpc_error":
+    case "rpc_unsupported":
+      return "upstream chain RPC is temporarily unavailable";
+    case "indexer_scope_mismatch":
+      return "database scope mismatch";
+    case "suggestion_unavailable":
+      return "name suggestion is temporarily unavailable";
+    case "authority_changed":
+      return "namespace policy changed repeatedly during claim";
+    default:
+      return "service_unavailable";
+  }
+}
+
+/** Sanitize ANY HTTP error message so RPC URLs (which may contain API keys), JSON-RPC
+ * request bodies, and upstream network diagnostics NEVER reach clients on any route. */
+export function sanitizePublicErrorMessage(status: number, code: string, message: string): string {
+  if (status >= 500) {
+    return safePublic5xxMessage(code);
+  }
+  if (/https?:\/\/|request body|jsonrpc|eth_/i.test(message)) {
+    return code;
+  }
+  return message;
+}
+
 function mapError(error: unknown): PirateClaimServiceError {
-  if (error instanceof PirateClaimServiceError) return error;
+  if (error instanceof PirateClaimServiceError) {
+    return new PirateClaimServiceError(
+      error.code,
+      error.status,
+      sanitizePublicErrorMessage(error.status, error.code, error.message),
+      error.retryAfterSeconds,
+    );
+  }
   if (error instanceof V4RegistryError) {
     switch (error.code) {
       case "label_invalid":
       case "invalid_label":
-        return new PirateClaimServiceError("invalid_label", 422, error.message);
+        return new PirateClaimServiceError("invalid_label", 422, sanitizePublicErrorMessage(422, "invalid_label", error.message));
       case "name_taken":
-        return new PirateClaimServiceError("name_taken", 409, error.message);
+        return new PirateClaimServiceError("name_taken", 409, sanitizePublicErrorMessage(409, "name_taken", error.message));
       case "name_reserved":
-        return new PirateClaimServiceError("name_reserved", 409, error.message);
+        return new PirateClaimServiceError("name_reserved", 409, sanitizePublicErrorMessage(409, "name_reserved", error.message));
       case "name_unavailable":
-        return new PirateClaimServiceError("name_unavailable", 409, error.message);
+        return new PirateClaimServiceError("name_unavailable", 409, sanitizePublicErrorMessage(409, "name_unavailable", error.message));
       case "not_free":
-        return new PirateClaimServiceError("not_free", 409, error.message);
+        return new PirateClaimServiceError("not_free", 409, sanitizePublicErrorMessage(409, "not_free", error.message));
       case "budget_exhausted":
-        return new PirateClaimServiceError("budget_exhausted", 409, error.message);
+        return new PirateClaimServiceError("budget_exhausted", 409, sanitizePublicErrorMessage(409, "budget_exhausted", error.message));
       case "stale_state":
-        return new PirateClaimServiceError("stale_state", 503, error.message, 15);
+        return new PirateClaimServiceError("stale_state", 503, safePublic5xxMessage("stale_state"), 15);
       case "authority_stale":
       case "v4_claim_window_insufficient":
-        return new PirateClaimServiceError("authority_stale", 503, error.message);
+        return new PirateClaimServiceError("authority_stale", 503, safePublic5xxMessage("authority_stale"));
+      case "indexer_scope_mismatch":
+        return new PirateClaimServiceError("indexer_scope_mismatch", 500, safePublic5xxMessage("indexer_scope_mismatch"));
       default:
-        return new PirateClaimServiceError(error.code, 503, error.message);
+        return new PirateClaimServiceError(error.code, 503, safePublic5xxMessage(error.code));
     }
   }
-  return new PirateClaimServiceError("service_unavailable", 503, error instanceof Error ? error.message : String(error));
+  return new PirateClaimServiceError("service_unavailable", 503, safePublic5xxMessage("service_unavailable"));
 }
 
 const DEFAULT_SUGGEST_RATE_LIMIT: SuggestRateLimitConfig = Object.freeze({
@@ -1941,6 +1985,17 @@ export class PirateNameClaimService {
         return await this.#drivePersistedClaim(existing, subject.subjectId);
       }
 
+      // Review-13 point 1: read selection_revision at the VERY START of the original request,
+      // BEFORE any slow async quote/release checks, so clearing while the quote is in flight
+      // advances the revision past this baseline and is never undone when the claim confirms.
+      const claimTimeSelectionRevision = requestedSelectAsPrimary
+        ? await readCurrentSelectionRevisionV5(
+            this.config.db,
+            this.config.authorization.communityId,
+            subject.subjectId,
+          )
+        : undefined;
+
       const recheckSameKey = async (): Promise<StoredClaimRow | null> => {
         const winner = await this.#findByIdempotency(subject.subjectId, input.idempotencyKey);
         if (winner) assertSameKeyCompatible(winner);
@@ -2059,13 +2114,6 @@ export class PirateNameClaimService {
         quoted.observedAt,
         this.config.timing,
       );
-      const claimTimeSelectionRevision = requestedSelectAsPrimary
-        ? await readCurrentSelectionRevisionV5(
-            this.config.db,
-            this.config.authorization.communityId,
-            subject.subjectId,
-          )
-        : undefined;
       const { row } = await this.#persistOriginal(
         { subjectId: subject.subjectId, ...(subject.authorId ? { authorId: subject.authorId } : {}), recipient },
         input.idempotencyKey,
@@ -2196,9 +2244,9 @@ export class PirateNameClaimService {
         )
         .bind(row.request_id, obsDigest, result.state, obsJson, this.#nowMs())
         .run();
-      // Correction #4: if `selectAsPrimary: true` was explicitly stored on this claim (and carries a
-      // `claimTimeSelectionRevision` + `author_id`), apply it ONCE on confirmed consumption only if
-      // the member still has no valid choice and did not clear or change one since clicking claim.
+      // Correction #4 + Review-13 Point 1: decide `selectAsPrimary: true` STRICTLY ONCE on the first
+      // confirmed consumption, storing `"applied"` or `"skipped"` durably so later reads never reconsider it.
+      // If chain checks are transiently unreadable, decide nothing so later reconciliation / background loop retries.
       if (
         result.state === "consumed" &&
         envelope.selectAsPrimary === true &&
@@ -2219,9 +2267,11 @@ export class PirateNameClaimService {
           generation: result.original.generation,
           claimTimeSelectionRevision: envelope.claimTimeSelectionRevision,
           sourceOptions: this.config.sourceOptions,
+          isWalletLinked: this.config.isWalletLinked,
           nowMs: () => this.#nowMs(),
-        }).catch(() => {
-          // Never fail claim confirmation because of an optional post-confirm selection check.
+        }).catch((err) => {
+          if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") throw err;
+          // Never fail claim confirmation because of an optional post-confirm selection error.
         });
       }
       return {
@@ -2256,6 +2306,57 @@ export class PirateNameClaimService {
       throw mapError(error);
     }
   }
+
+  /** Finish any pending or undecided claims with `selectAsPrimary: true` on this TLD
+   * automatically in the background once the safe block catches up, without requiring the
+   * member to keep the page open. */
+  async reconcilePendingPrimaryChoiceClaims(): Promise<number> {
+    const namespaceId = sharedNamespaceIdFor(this.config.tld);
+    const candidates = (
+      await this.config.db
+        .prepare(
+          `SELECT c.request_id, c.prepared_json
+           FROM pirate_v4_claims c
+           WHERE c.namespace_id = ?
+             AND c.prepared_json LIKE '%"selectAsPrimary":true%'
+             AND NOT EXISTS (
+               SELECT 1 FROM pirate_v4_claim_observations o
+               WHERE o.request_id = c.request_id AND o.state = 'expired-unconsumed'
+             )
+           ORDER BY c.created_at_ms ASC`,
+        )
+        .bind(namespaceId)
+        .all<{ request_id: Hex; prepared_json: string }>()
+    ).results;
+
+    let reconciled = 0;
+    for (const row of candidates) {
+      const digest = primaryChoiceDecisionDigest(row.request_id);
+      const decided = await this.config.db
+        .prepare(
+          "SELECT 1 AS ok FROM pirate_v4_claim_observations WHERE request_id = ? AND observation_digest = ? LIMIT 1",
+        )
+        .bind(row.request_id.toLowerCase(), digest)
+        .first<{ ok: number }>();
+      if (decided?.ok === 1) continue;
+      let envelope: StoredPreparedEnvelope;
+      try {
+        envelope = deserializeWithBigInt<StoredPreparedEnvelope>(row.prepared_json);
+      } catch {
+        continue;
+      }
+      if (envelope.selectAsPrimary !== true) continue;
+      try {
+        await this.reconcileClaim(row.request_id);
+        reconciled += 1;
+      } catch (err) {
+        if (err instanceof PirateClaimServiceError && err.code === "indexer_scope_mismatch") throw err;
+        if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") throw err;
+        // Transient RPC/stale errors retry on the next background tick.
+      }
+    }
+    return reconciled;
+  }
 }
 
 export interface PirateTldRouteEntry {
@@ -2270,6 +2371,8 @@ export interface PirateHandlesApiPort {
   listReceived(subject: PirateClaimSubject): Promise<MemberReceivedViewV5>;
   getPrimary(subject: PirateClaimSubject): Promise<{
     schema: "pirate.v5-primary-handle/1";
+    indexUpToDate: boolean;
+    indexedBlockNumber: string | null;
     selectionRevision: number;
     primary: MemberPrimarySelectionViewV5 | null;
   }>;
@@ -2526,6 +2629,15 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
         const mine = await entry.service.getMyClaim(subject);
         return reply(mine, 200);
       }
+      if (entries.length === 0) {
+        const view: PirateNameMineView = {
+          schema: "pirate.v4-name-mine/1",
+          tld: "",
+          claim: null,
+          tlds: [],
+        };
+        return reply(view, 200);
+      }
       if (entries.length === 1) {
         const mine = await entries[0]!.service.getMyClaim(subject);
         return reply(mine, 200);
@@ -2630,7 +2742,7 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
   } catch (error) {
     const mapped = mapError(error);
     return reply(
-      { error: mapped.code, message: mapped.message },
+      { error: mapped.code, message: sanitizePublicErrorMessage(mapped.status, mapped.code, mapped.message) },
       mapped.status,
       mapped.retryAfterSeconds !== undefined ? { "retry-after": String(mapped.retryAfterSeconds) } : undefined,
     );

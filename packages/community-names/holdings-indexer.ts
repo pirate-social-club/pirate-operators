@@ -17,7 +17,9 @@
 import type { D1Database, D1PreparedStatement } from "@cloudflare/workers-types";
 import {
   getAddress,
+  keccak256,
   parseEventLogs,
+  stringToHex,
   type Address,
   type Hex,
   type Log,
@@ -25,6 +27,7 @@ import {
 } from "viem";
 import { formatShownName, parseNameLabel, parseTldLabel } from "./name-label.ts";
 import {
+  ensureClaimsDbScopeBound,
   listSelectedHandlesForName,
   listSelectedHandlesForTld,
   listStoredTlds,
@@ -47,8 +50,8 @@ import {
 } from "./v4-source.ts";
 
 export const V5_GRACE_PERIOD_SECONDS = 30n * 86400n;
-export const DEFAULT_INDEXER_CHUNK_BLOCKS = 250n;
-export const DEFAULT_INDEXER_RETAIN_BLOCKS = 256n;
+export const DEFAULT_INDEXER_CHUNK_BLOCKS = 2000n;
+export const DEFAULT_INDEXER_RETAIN_BLOCKS = 64n;
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000" as Address;
 
 const TRACKED_INDEXER_EVENTS = new Set<string>([
@@ -345,12 +348,11 @@ interface DecodedTrackedLog {
   logIndex: number;
 }
 
-function decodeAndSortChunkLogs(
+function parseAndSortChunkLogs(
   abi: readonly unknown[],
   rawLogs: readonly Log[],
   fromBlock: bigint,
   toBlock: bigint,
-  headersByBlock: ReadonlyMap<bigint, IndexedBlockHeader>,
 ): DecodedTrackedLog[] {
   const verifiedRaw: Log[] = [];
   for (const log of rawLogs) {
@@ -362,10 +364,6 @@ function decodeAndSortChunkLogs(
     }
     if (log.blockNumber < fromBlock || log.blockNumber > toBlock) {
       throw new V4RegistryError("rpc_error", "log blockNumber outside requested chunk bounds");
-    }
-    const header = headersByBlock.get(log.blockNumber);
-    if (!header || header.hash.toLowerCase() !== log.blockHash.toLowerCase()) {
-      throw new V4RegistryError("reorg_detected", `log blockHash mismatch at block ${log.blockNumber}`);
     }
     verifiedRaw.push(log);
   }
@@ -399,6 +397,18 @@ function decodeAndSortChunkLogs(
     return a.logIndex - b.logIndex;
   });
   return tracked;
+}
+
+function verifyDecodedLogsAgainstHeaders(
+  decoded: readonly DecodedTrackedLog[],
+  headersByBlock: ReadonlyMap<bigint, IndexedBlockHeader>,
+): void {
+  for (const entry of decoded) {
+    const header = headersByBlock.get(entry.blockNumber);
+    if (!header || header.hash.toLowerCase() !== entry.blockHash.toLowerCase()) {
+      throw new V4RegistryError("reorg_detected", `log blockHash mismatch at block ${entry.blockNumber}`);
+    }
+  }
 }
 
 /** Apply decoded logs grouped by transaction in two passes per tx:
@@ -705,39 +715,42 @@ async function loadExistingTokensMap(
   return map;
 }
 
+/** Fetch block headers ONLY for the end of the chunk (`toBlock`) and for blocks containing
+ * tracked logs — NEVER walking empty blocks one by one. Reuses `safeBlock` directly when
+ * `toBlock === safeBlock.number` and `safeBlock.parentHash` is already known. */
 async function fetchChunkHeaders(
   client: PublicClient,
   fromBlock: bigint,
   toBlock: bigint,
-  retainWindow: bigint,
-  rawLogs: readonly Log[],
+  trackedLogs: readonly DecodedTrackedLog[],
+  safeBlock: PinnedBlock,
   expectedParentHashOfFrom: Hex | null,
 ): Promise<Map<bigint, IndexedBlockHeader>> {
   const headers = new Map<bigint, IndexedBlockHeader>();
-  const span = toBlock - fromBlock + 1n;
-  const blocksToFetch = new Set<bigint>();
-  if (span <= retainWindow) {
-    for (let b = fromBlock; b <= toBlock; b += 1n) blocksToFetch.add(b);
-  } else {
-    blocksToFetch.add(fromBlock);
-    blocksToFetch.add(toBlock);
-    const tailStart = toBlock - retainWindow + 1n;
-    for (let b = tailStart; b <= toBlock; b += 1n) blocksToFetch.add(b);
-    for (const log of rawLogs) {
-      if (log.blockNumber !== null) blocksToFetch.add(log.blockNumber);
-    }
+  const blocksToFetch = new Set<bigint>([toBlock]);
+  for (const log of trackedLogs) {
+    blocksToFetch.add(log.blockNumber);
   }
   const sortedBlocks = Array.from(blocksToFetch).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   for (const b of sortedBlocks) {
+    if (b === safeBlock.number && safeBlock.parentHash) {
+      headers.set(b, {
+        number: safeBlock.number,
+        hash: safeBlock.hash.toLowerCase() as Hex,
+        parentHash: safeBlock.parentHash.toLowerCase() as Hex,
+        timestamp: safeBlock.timestamp,
+      });
+      continue;
+    }
     const hdr = await fetchBlockHeaderByNumber(client, b);
     if (!hdr || hdr.number !== b) {
       throw new V4RegistryError("reorg_detected", `unable to fetch canonical header for block ${b}`);
     }
     headers.set(b, hdr);
   }
-  if (expectedParentHashOfFrom !== null) {
-    const firstHdr = headers.get(fromBlock);
-    if (!firstHdr || firstHdr.parentHash.toLowerCase() !== expectedParentHashOfFrom.toLowerCase()) {
+  if (expectedParentHashOfFrom !== null && headers.has(fromBlock)) {
+    const firstHdr = headers.get(fromBlock)!;
+    if (firstHdr.parentHash.toLowerCase() !== expectedParentHashOfFrom.toLowerCase()) {
       throw new V4RegistryError("reorg_detected", `parentHash mismatch at block ${fromBlock}`);
     }
   }
@@ -798,27 +811,17 @@ export async function syncHoldingsIndexV5(
   const deploymentBlock = BigInt(v.source.deployment.blockNumber);
   const deploymentBlockStr = deploymentBlock.toString();
 
-  // 1. Enforce strict DB scope binding to one (communityId, chainId, registry, deploymentBlock).
-  const existingScopes = (
-    await options.db
-      .prepare(
-        "SELECT DISTINCT community_id, chain_id, registry, deployment_block FROM pirate_v5_indexed_blocks LIMIT 2",
-      )
-      .all<{ community_id: string; chain_id: number; registry: string; deployment_block: string }>()
-  ).results;
-  for (const sc of existingScopes) {
-    if (
-      sc.community_id.toLowerCase() !== communityIdLower ||
-      Number(sc.chain_id) !== chainId ||
-      sc.registry.toLowerCase() !== registryLower ||
-      String(sc.deployment_block) !== deploymentBlockStr
-    ) {
-      throw new V4RegistryError(
-        "indexer_scope_mismatch",
-        `claims DB is already bound to (${sc.community_id}, chain ${sc.chain_id}, ${sc.registry}, deploy ${sc.deployment_block})`,
-      );
-    }
-  }
+  // 1. Enforce strict durable DB scope binding to one (communityId, chainId, registry, deploymentBlock).
+  await ensureClaimsDbScopeBound(
+    options.db,
+    {
+      communityId: options.communityId,
+      chainId,
+      registry: v.source.registry,
+      deploymentBlock,
+    },
+    nowMs(),
+  );
 
   // 2. Verify saved block window against live canonical headers (even when no new block arrived,
   //    on same-height hash replacement, or when safe head dropped lower after a reorg).
@@ -918,8 +921,9 @@ export async function syncHoldingsIndexV5(
               fromBlock: fromB,
               toBlock: toB,
             });
-            const hdrs = await fetchChunkHeaders(client, fromB, toB, retainWindow, rawLogs, null);
-            const decoded = decodeAndSortChunkLogs(v.abi, rawLogs, fromB, toB, hdrs);
+            const decoded = parseAndSortChunkLogs(v.abi, rawLogs, fromB, toB);
+            const hdrs = await fetchChunkHeaders(client, fromB, toB, decoded, safeBlock, null);
+            verifyDecodedLogsAgainstHeaders(decoded, hdrs);
             applyLogsToWorkingTokens(decoded, hdrs, replayNamespaces, restoredTokens, restoredDirty, restrictIds);
           }
         }
@@ -995,8 +999,9 @@ export async function syncHoldingsIndexV5(
             fromBlock: fromB,
             toBlock: toB,
           });
-          const hdrs = await fetchChunkHeaders(client, fromB, toB, retainWindow, rawLogs, null);
-          const decoded = decodeAndSortChunkLogs(v.abi, rawLogs, fromB, toB, hdrs);
+          const decoded = parseAndSortChunkLogs(v.abi, rawLogs, fromB, toB);
+          const hdrs = await fetchChunkHeaders(client, fromB, toB, decoded, safeBlock, null);
+          verifyDecodedLogsAgainstHeaders(decoded, hdrs);
           const dirty = new Set<string>();
           applyLogsToWorkingTokens(decoded, hdrs, targetNs, workingTokens, dirty);
           await v.finish();
@@ -1006,7 +1011,7 @@ export async function syncHoldingsIndexV5(
           }
           stmts.push(
             options.db
-              .prepare("UPDATE pirate_v4_tlds SET backfilled_block = ?, updated_at_ms = ? WHERE tld = ?")
+              .prepare("UPDATE pirate_v4_tlds SET backfilled_block = ?, updated_at_ms = ? WHERE tld = ? AND retired = 0")
               .bind(toB.toString(), nowMs(), tldRow.tld),
           );
           await options.db.batch(stmts);
@@ -1033,8 +1038,9 @@ export async function syncHoldingsIndexV5(
         fromBlock: fromB,
         toBlock: toB,
       });
-      const hdrs = await fetchChunkHeaders(client, fromB, toB, retainWindow, rawLogs, cursorHash);
-      const decoded = decodeAndSortChunkLogs(v.abi, rawLogs, fromB, toB, hdrs);
+      const decoded = parseAndSortChunkLogs(v.abi, rawLogs, fromB, toB);
+      const hdrs = await fetchChunkHeaders(client, fromB, toB, decoded, safeBlock, cursorHash);
+      verifyDecodedLogsAgainstHeaders(decoded, hdrs);
       const dirty = new Set<string>();
       if (activeNamespaceToTld.size > 0) {
         applyLogsToWorkingTokens(decoded, hdrs, activeNamespaceToTld, workingTokens, dirty);
@@ -1072,21 +1078,38 @@ export async function syncHoldingsIndexV5(
             ),
         );
       }
-      const pruneBefore = toB >= retainWindow ? toB - retainWindow + 1n : 0n;
-      if (pruneBefore > 0n) {
-        batch.push(
-          options.db
-            .prepare(
-              "DELETE FROM pirate_v5_indexed_blocks WHERE community_id=? AND chain_id=? AND registry=? AND block_number < ?",
-            )
-            .bind(communityIdLower, chainId, registryLower, Number(pruneBefore)),
-        );
-      }
+      // Retain the latest `retainWindow` saved chunk ends / log-block checkpoints as rewind points.
       batch.push(
         options.db
-          .prepare("UPDATE pirate_v4_tlds SET backfilled_block = ? WHERE retired = 0")
-          .bind(toB.toString()),
+          .prepare(
+            `DELETE FROM pirate_v5_indexed_blocks
+             WHERE community_id=? AND chain_id=? AND registry=?
+               AND block_number NOT IN (
+                 SELECT block_number FROM pirate_v5_indexed_blocks
+                 WHERE community_id=? AND chain_id=? AND registry=?
+                 ORDER BY block_number DESC
+                 LIMIT ?
+               )`,
+          )
+          .bind(
+            communityIdLower,
+            chainId,
+            registryLower,
+            communityIdLower,
+            chainId,
+            registryLower,
+            Number(retainWindow),
+          ),
       );
+      // Advance `backfilled_block` ONLY for the exact TLDs that were read in this chunk (never
+      // for a TLD added concurrently while the chunk was running!).
+      for (const processedTld of activeTlds) {
+        batch.push(
+          options.db
+            .prepare("UPDATE pirate_v4_tlds SET backfilled_block = ? WHERE tld = ? AND retired = 0")
+            .bind(toB.toString(), processedTld.tld),
+        );
+      }
       await options.db.batch(batch);
 
       const endHdr = hdrs.get(toB)!;
@@ -1147,8 +1170,49 @@ export interface MemberPrimarySelectionViewV5 {
   readonly chosenAtMs: number;
 }
 
+export interface HoldingsIndexStatusV5 {
+  readonly indexedBlockNumber: bigint | null;
+  readonly indexedBlockHash: Hex | null;
+  readonly unbackfilledTlds: string[];
+}
+
+export async function readHoldingsIndexStatusV5(
+  db: D1Database,
+  communityId: Hex,
+  chainId: number,
+  registry: Address,
+): Promise<HoldingsIndexStatusV5> {
+  const tip = await db
+    .prepare(
+      `SELECT block_number, block_hash FROM pirate_v5_indexed_blocks
+       WHERE community_id=? AND chain_id=? AND registry=?
+       ORDER BY block_number DESC LIMIT 1`,
+    )
+    .bind(communityId.toLowerCase(), chainId, getAddress(registry).toLowerCase())
+    .first<{ block_number: number; block_hash: string }>();
+  const activeTlds = await listStoredTlds(db, { includeRetired: false });
+  if (!tip) {
+    return {
+      indexedBlockNumber: null,
+      indexedBlockHash: null,
+      unbackfilledTlds: activeTlds.map((t) => t.tld),
+    };
+  }
+  const indexedBlockNumber = BigInt(tip.block_number);
+  const unbackfilledTlds = activeTlds
+    .filter((t) => t.backfilledBlock === null || t.backfilledBlock < indexedBlockNumber)
+    .map((t) => t.tld);
+  return {
+    indexedBlockNumber,
+    indexedBlockHash: tip.block_hash.toLowerCase() as Hex,
+    unbackfilledTlds,
+  };
+}
+
 export interface MemberHoldingsViewV5 {
   readonly schema: "pirate.v5-member-holdings/1";
+  readonly indexUpToDate: boolean;
+  readonly indexedBlockNumber: string | null;
   readonly wallets: Address[];
   readonly selectionRevision: number;
   readonly primary: MemberPrimarySelectionViewV5 | null;
@@ -1174,6 +1238,8 @@ export interface MemberReceivedItemV5 {
 
 export interface MemberReceivedViewV5 {
   readonly schema: "pirate.v5-member-received/1";
+  readonly indexUpToDate: boolean;
+  readonly indexedBlockNumber: string | null;
   readonly wallets: Address[];
   readonly items: MemberReceivedItemV5[];
 }
@@ -1301,7 +1367,9 @@ async function queryMemberTokenRows(
 }
 
 /** Check whether a subject's stored selection currently counts (matching chain safe+latest if
- * `sourceOptions` is provided, active non-retired TLD, linked wallet, and earliest-chooser tie-break). */
+ * `sourceOptions` is provided, active non-retired TLD, linked wallet, and earliest-chooser tie-break).
+ * STRICTLY READ-ONLY: a GET never clears or mutates `pirate_v5_selected_handles`. If the chain
+ * is unreachable, falls back cleanly to the indexed token state and marks `liveUnavailable = true`. */
 async function evaluateSubjectPrimaryChoice(options: {
   db: D1Database;
   communityId: Hex;
@@ -1310,16 +1378,9 @@ async function evaluateSubjectPrimaryChoice(options: {
   nowSec: bigint;
   sourceOptions?: () => Promise<SharedV4SourceOptions>;
   isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
-  nowMs?: number;
-}): Promise<{ selectionRevision: number; primary: MemberPrimarySelectionViewV5 | null }> {
-  await reconcileMemberUnlinkedWalletsV5(options.db, {
-    communityId: options.communityId,
-    subjectId: options.subjectId,
-    linkedWallets: options.wallets,
-    nowMs: options.nowMs,
-  });
+}): Promise<{ selectionRevision: number; primary: MemberPrimarySelectionViewV5 | null; liveUnavailable: boolean }> {
   const sel = await readSubjectSelectionRow(options.db, options.communityId, options.subjectId);
-  if (!sel) return { selectionRevision: 0, primary: null };
+  if (!sel) return { selectionRevision: 0, primary: null, liveUnavailable: false };
   if (
     sel.status !== "selected" ||
     !sel.tld ||
@@ -1330,44 +1391,62 @@ async function evaluateSubjectPrimaryChoice(options: {
     !sel.expectedRecordVersion ||
     !sel.chosenWallet
   ) {
-    return { selectionRevision: sel.selectionRevision, primary: null };
+    return { selectionRevision: sel.selectionRevision, primary: null, liveUnavailable: false };
   }
   const walletSet = new Set(options.wallets.map((w) => w.toLowerCase()));
   if (!walletSet.has(sel.chosenWallet.toLowerCase())) {
-    return { selectionRevision: sel.selectionRevision, primary: null };
+    // Wallet is not in this request's server-proven list: choice simply does not count (no DB mutation on GET).
+    return { selectionRevision: sel.selectionRevision, primary: null, liveUnavailable: false };
   }
-  const candidates = await listSelectedHandlesForName(options.db, sel.tld, sel.label);
+  const candidates = await listSelectedHandlesForName(options.db, sel.tld, sel.label, options.communityId);
   if (candidates.length === 0) {
     // TLD retired or removed.
-    return { selectionRevision: sel.selectionRevision, primary: null };
+    return { selectionRevision: sel.selectionRevision, primary: null, liveUnavailable: false };
   }
 
-  let liveState: { active: boolean; holder?: Address; tokenId?: bigint; recordVersion?: bigint };
-  if (options.sourceOptions) {
-    const live = await observeLiveNameSafeAndLatestV5(await options.sourceOptions(), sel.tld, sel.label);
-    liveState = live;
-  } else {
-    // Fallback to indexed token row when caller did not pass RPC sourceOptions.
+  const readFromIndex = async (): Promise<{
+    active: boolean;
+    holder?: Address;
+    tokenId?: bigint;
+    recordVersion?: bigint;
+  }> => {
     const tok = await options.db
       .prepare("SELECT * FROM pirate_v5_tokens WHERE token_id = ?")
       .bind(sel.tokenId)
       .first<IndexedTokenRow>();
     if (!tok || classifyIndexedTokenStatus(tok, options.nowSec) !== "active") {
-      return { selectionRevision: sel.selectionRevision, primary: null };
+      return { active: false };
     }
-    liveState = {
+    return {
       active: true,
       holder: getAddress(tok.owner),
       tokenId: BigInt(tok.token_id),
       recordVersion: BigInt(tok.record_version),
     };
+  };
+
+  let liveState: { active: boolean; holder?: Address; tokenId?: bigint; recordVersion?: bigint };
+  let liveUnavailable = false;
+  if (options.sourceOptions) {
+    try {
+      const live = await observeLiveNameSafeAndLatestV5(await options.sourceOptions(), sel.tld, sel.label);
+      liveState = live;
+    } catch (err) {
+      if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") throw err;
+      liveUnavailable = true;
+      liveState = await readFromIndex();
+    }
+  } else {
+    liveState = await readFromIndex();
   }
+
   const winner = await resolveWinningSelectedHandleV5(candidates, liveState, options.isWalletLinked);
   if (!winner || winner.subjectId !== options.subjectId) {
-    return { selectionRevision: sel.selectionRevision, primary: null };
+    return { selectionRevision: sel.selectionRevision, primary: null, liveUnavailable };
   }
   return {
     selectionRevision: sel.selectionRevision,
+    liveUnavailable,
     primary: {
       tld: winner.tld,
       label: winner.label,
@@ -1383,8 +1462,15 @@ async function evaluateSubjectPrimaryChoice(options: {
   };
 }
 
+async function readFallbackIndexedBlockNumber(db: D1Database): Promise<string | null> {
+  const tip = await db
+    .prepare("SELECT MAX(block_number) AS max_block FROM pirate_v5_indexed_blocks")
+    .first<{ max_block: number | null }>();
+  return tip?.max_block !== null && tip?.max_block !== undefined ? String(tip.max_block) : null;
+}
+
 /** List every Active and private Grace name held across all of a member's server-proven wallets
- * on this community's own active (non-retired) TLDs. Never lists foreign TLDs. */
+ * on this community's own active (non-retired) TLDs. Never lists foreign TLDs. Strictly read-only. */
 export async function listMemberHoldingsV5(options: {
   db: D1Database;
   communityId: Hex;
@@ -1394,11 +1480,12 @@ export async function listMemberHoldingsV5(options: {
   nowSec: bigint;
   sourceOptions?: () => Promise<SharedV4SourceOptions>;
   isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
-  nowMs?: number;
+  indexUpToDate?: boolean;
+  indexedBlockNumber?: string | null;
 }): Promise<MemberHoldingsViewV5> {
   const wallets = normalizeServerWallets(options.recipient, options.wallets);
   const walletsLower = wallets.map((w) => w.toLowerCase());
-  const { selectionRevision, primary } = await evaluateSubjectPrimaryChoice({
+  const { selectionRevision, primary, liveUnavailable } = await evaluateSubjectPrimaryChoice({
     db: options.db,
     communityId: options.communityId,
     subjectId: options.subjectId,
@@ -1406,8 +1493,12 @@ export async function listMemberHoldingsV5(options: {
     nowSec: options.nowSec,
     sourceOptions: options.sourceOptions,
     isWalletLinked: options.isWalletLinked,
-    nowMs: options.nowMs,
   });
+  const indexedBlockNumber =
+    options.indexedBlockNumber !== undefined
+      ? options.indexedBlockNumber
+      : await readFallbackIndexedBlockNumber(options.db);
+  const indexUpToDate = (options.indexUpToDate ?? indexedBlockNumber !== null) && !liveUnavailable;
   const rows = await queryMemberTokenRows(options.db, walletsLower);
   const holdings: MemberHoldingItemV5[] = [];
   for (const tok of rows) {
@@ -1439,6 +1530,8 @@ export async function listMemberHoldingsV5(options: {
   }
   return {
     schema: "pirate.v5-member-holdings/1",
+    indexUpToDate,
+    indexedBlockNumber,
     wallets,
     selectionRevision,
     primary,
@@ -1457,12 +1550,13 @@ export async function listMemberReceivedNamesV5(options: {
   nowSec: bigint;
   sourceOptions?: () => Promise<SharedV4SourceOptions>;
   isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
-  nowMs?: number;
+  indexUpToDate?: boolean;
+  indexedBlockNumber?: string | null;
 }): Promise<MemberReceivedViewV5> {
   const wallets = normalizeServerWallets(options.recipient, options.wallets);
   const walletsLower = wallets.map((w) => w.toLowerCase());
   const walletSet = new Set(walletsLower);
-  const { primary } = await evaluateSubjectPrimaryChoice({
+  const { primary, liveUnavailable } = await evaluateSubjectPrimaryChoice({
     db: options.db,
     communityId: options.communityId,
     subjectId: options.subjectId,
@@ -1470,8 +1564,12 @@ export async function listMemberReceivedNamesV5(options: {
     nowSec: options.nowSec,
     sourceOptions: options.sourceOptions,
     isWalletLinked: options.isWalletLinked,
-    nowMs: options.nowMs,
   });
+  const indexedBlockNumber =
+    options.indexedBlockNumber !== undefined
+      ? options.indexedBlockNumber
+      : await readFallbackIndexedBlockNumber(options.db);
+  const indexUpToDate = (options.indexUpToDate ?? indexedBlockNumber !== null) && !liveUnavailable;
   const rows = await queryMemberTokenRows(options.db, walletsLower);
   const items: MemberReceivedItemV5[] = [];
   for (const tok of rows) {
@@ -1533,6 +1631,8 @@ export async function listMemberReceivedNamesV5(options: {
   items.sort((a, b) => b.receivedAtMs - a.receivedAtMs || a.name.localeCompare(b.name));
   return {
     schema: "pirate.v5-member-received/1",
+    indexUpToDate,
+    indexedBlockNumber,
     wallets,
     items,
   };
@@ -1620,6 +1720,23 @@ export async function selectPrimaryHandleV5(options: {
     throw new PrimaryHandleError("selection_conflict", 409, "selection revision changed concurrently");
   }
 
+  // Review-13 point 12: If another account sharing this wallet already holds the winning choice
+  // for this exact name, report that explicitly instead of returning it as the caller's primary!
+  const existingCandidates = await listSelectedHandlesForName(
+    options.db,
+    normalizedTld,
+    normalizedLabel,
+    options.communityId,
+  );
+  const existingWinner = await resolveWinningSelectedHandleV5(existingCandidates, live, options.isWalletLinked);
+  if (existingWinner !== null && existingWinner.subjectId !== options.subjectId) {
+    throw new PrimaryHandleError(
+      "name_already_chosen",
+      409,
+      "another account using this wallet already chose this name",
+    );
+  }
+
   // Idempotent re-selection of the exact same active choice preserves `chosen_at_ms` tie-break position.
   if (
     existing &&
@@ -1678,9 +1795,11 @@ export async function selectPrimaryHandleV5(options: {
         options.db
           .prepare(
             `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
-             SELECT ?, CASE WHEN changes()=1 THEN 1 ELSE 0 END`,
+             SELECT ?, CASE WHEN changes()=1 AND EXISTS(
+               SELECT 1 FROM pirate_v4_tlds WHERE lower(namespace_id)=? AND retired=0
+             ) THEN 1 ELSE 0 END`,
           )
-          .bind(guardId),
+          .bind(guardId, namespaceLower),
         options.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id=?").bind(guardId),
       ]);
     } else {
@@ -1712,18 +1831,44 @@ export async function selectPrimaryHandleV5(options: {
         options.db
           .prepare(
             `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
-             SELECT ?, CASE WHEN changes()=1 THEN 1 ELSE 0 END`,
+             SELECT ?, CASE WHEN changes()=1 AND EXISTS(
+               SELECT 1 FROM pirate_v4_tlds WHERE lower(namespace_id)=? AND retired=0
+             ) THEN 1 ELSE 0 END`,
           )
-          .bind(guardId),
+          .bind(guardId, namespaceLower),
         options.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id=?").bind(guardId),
       ]);
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.includes("CHECK constraint failed") || msg.includes("UNIQUE constraint failed")) {
+      const stillActiveTld = await options.db
+        .prepare("SELECT retired FROM pirate_v4_tlds WHERE lower(namespace_id)=?")
+        .bind(namespaceLower)
+        .first<{ retired: number }>();
+      if (!stillActiveTld || Number(stillActiveTld.retired) === 1) {
+        throw new PrimaryHandleError("unknown_tld", 404, `tld .${normalizedTld} is not an active community TLD`);
+      }
       throw new PrimaryHandleError("selection_conflict", 409, "selection revision changed concurrently");
     }
     throw err;
+  }
+
+  // Post-write check against concurrent shared-wallet chooser race: never report as caller's primary
+  // if another account with an earlier `chosen_at_ms` won the same wallet + name simultaneously.
+  const postCandidates = await listSelectedHandlesForName(
+    options.db,
+    normalizedTld,
+    normalizedLabel,
+    options.communityId,
+  );
+  const postWinner = await resolveWinningSelectedHandleV5(postCandidates, live, options.isWalletLinked);
+  if (postWinner !== null && postWinner.subjectId !== options.subjectId) {
+    throw new PrimaryHandleError(
+      "name_already_chosen",
+      409,
+      "another account using this wallet already chose this name",
+    );
   }
 
   return {
@@ -1831,11 +1976,60 @@ export async function readCurrentSelectionRevisionV5(
   return row?.selectionRevision ?? 0;
 }
 
-/** Correction #4: apply an explicit claim-attached primary choice ONCE when the claim succeeds,
- * ONLY if `selectAsPrimary` was explicitly stored on that claim AND the member has no valid
- * choice by then AND did not clear or change a choice since clicking claim (`selection_revision`
- * still matches `claimTimeSelectionRevision`). Never overwrites a later clear or choice, and
- * never activates an already-transferred token. */
+export function primaryChoiceDecisionDigest(requestId: Hex): Hex {
+  return keccak256(stringToHex(`pirate.v5-primary-choice-decision/1:${requestId.toLowerCase()}`));
+}
+
+export async function readClaimPrimaryChoiceDecision(
+  db: D1Database,
+  requestId: Hex,
+): Promise<"applied" | "skipped" | null> {
+  const digest = primaryChoiceDecisionDigest(requestId);
+  const row = await db
+    .prepare(
+      "SELECT observation_json FROM pirate_v4_claim_observations WHERE request_id = ? AND observation_digest = ?",
+    )
+    .bind(requestId.toLowerCase(), digest)
+    .first<{ observation_json: string }>();
+  if (!row) return null;
+  try {
+    const parsed = JSON.parse(row.observation_json) as { decision?: unknown };
+    if (parsed.decision === "applied" || parsed.decision === "skipped") return parsed.decision;
+  } catch {}
+  return "skipped";
+}
+
+async function recordClaimChoiceSkipped(
+  db: D1Database,
+  requestId: Hex,
+  reason: string,
+  now: number,
+): Promise<void> {
+  const digest = primaryChoiceDecisionDigest(requestId);
+  const payload = JSON.stringify({
+    kind: "pirate.v5-primary-choice-decision/1",
+    decision: "skipped",
+    reason,
+    decidedAtMs: now,
+  });
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO pirate_v4_claim_observations(request_id, observation_digest, state, observation_json, created_at_ms)
+       VALUES(?, ?, 'consumed', ?, ?)`,
+    )
+    .bind(requestId.toLowerCase(), digest, payload, now)
+    .run();
+}
+
+export type ClaimPrimaryChoiceOutcome =
+  | { readonly outcome: "applied"; readonly reason: "applied" }
+  | { readonly outcome: "skipped"; readonly reason: string }
+  | { readonly outcome: "uncertain"; readonly reason: string };
+
+/** Correction #4 + Review-13 Point 1: decide a claim's explicit `selectAsPrimary` wish STRICTLY ONCE
+ * with the first confirmed result, recording `"applied"` or `"skipped"` durably in `pirate_v4_claim_observations`
+ * so later reads never reconsider it. If the chain cannot be read (or safe and latest disagree), decide
+ * NOTHING (`uncertain`) so a later reconciliation / server background tick tries again. */
 export async function applyClaimAttachedPrimaryChoiceV5(options: {
   db: D1Database;
   communityId: Hex;
@@ -1851,18 +2045,36 @@ export async function applyClaimAttachedPrimaryChoiceV5(options: {
   sourceOptions: () => Promise<SharedV4SourceOptions>;
   isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
   nowMs?: () => number;
-}): Promise<boolean> {
+}): Promise<ClaimPrimaryChoiceOutcome> {
+  const now = (options.nowMs ?? Date.now)();
+  const reqLower = options.requestId.toLowerCase() as Hex;
+
+  // Already decided once on an earlier confirmed observation -> never reconsider!
+  const priorDecision = await readClaimPrimaryChoiceDecision(options.db, reqLower);
+  if (priorDecision !== null) {
+    return { outcome: "skipped", reason: `already_decided_${priorDecision}` };
+  }
+
   const activeTlds = await listStoredTlds(options.db, { includeRetired: false });
   const tldEntry = activeTlds.find((t) => t.tld === options.tld.toLowerCase());
-  if (!tldEntry) return false;
+  if (!tldEntry) {
+    await recordClaimChoiceSkipped(options.db, reqLower, "tld_retired", now);
+    return { outcome: "skipped", reason: "tld_retired" };
+  }
 
   const existing = await readSubjectSelectionRow(options.db, options.communityId, options.subjectId);
   const currentRev = existing?.selectionRevision ?? 0;
-  // Member cleared or changed their choice since clicking claim (or this claim was already applied!).
-  if (currentRev !== options.claimTimeSelectionRevision) return false;
-  if (existing?.sourceRequestId?.toLowerCase() === options.requestId.toLowerCase()) return false;
+  if (currentRev !== options.claimTimeSelectionRevision) {
+    await recordClaimChoiceSkipped(options.db, reqLower, "selection_revision_changed", now);
+    return { outcome: "skipped", reason: "selection_revision_changed" };
+  }
+  if (existing?.sourceRequestId?.toLowerCase() === reqLower) {
+    await recordClaimChoiceSkipped(options.db, reqLower, "already_applied", now);
+    return { outcome: "skipped", reason: "already_applied" };
+  }
 
-  // If the member already has a valid active choice right now on a non-retired TLD with a still-linked wallet, do not overwrite it!
+  // If the member has an existing selected handle on an active TLD, verify it on chain WITHOUT
+  // treating an unreadable/failing chain check as absence!
   if (
     existing &&
     existing.status === "selected" &&
@@ -1871,111 +2083,206 @@ export async function applyClaimAttachedPrimaryChoiceV5(options: {
     existing.chosenWallet &&
     activeTlds.some((t) => t.tld === existing.tld)
   ) {
-    const existingWalletStillLinked = options.isWalletLinked
-      ? await options.isWalletLinked(options.subjectId, existing.chosenWallet)
-      : true;
+    let existingWalletStillLinked = true;
+    if (options.isWalletLinked) {
+      try {
+        existingWalletStillLinked = await options.isWalletLinked(options.subjectId, existing.chosenWallet);
+      } catch {
+        return { outcome: "uncertain", reason: "wallet_link_unreadable" };
+      }
+    }
     if (existingWalletStillLinked) {
-      const existingLive = await observeLiveNameSafeAndLatestV5(
-        await options.sourceOptions(),
-        existing.tld,
-        existing.label,
-      ).catch(() => null);
+      let existingLive: LiveTokenAgreementV5;
+      try {
+        existingLive = await observeLiveNameSafeAndLatestV5(
+          await options.sourceOptions(),
+          existing.tld,
+          existing.label,
+        );
+      } catch (err) {
+        if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") throw err;
+        return { outcome: "uncertain", reason: "existing_choice_chain_unreadable" };
+      }
+      if (existingLive.disagreement) {
+        return { outcome: "uncertain", reason: "existing_choice_unsettled" };
+      }
       if (
-        existingLive &&
         existingLive.active &&
         existingLive.holder &&
         getAddress(existingLive.holder) === getAddress(existing.chosenWallet) &&
         existingLive.tokenId?.toString() === existing.tokenId &&
         existingLive.recordVersion?.toString() === existing.expectedRecordVersion
       ) {
-        return false;
+        await recordClaimChoiceSkipped(options.db, reqLower, "existing_valid_choice", now);
+        return { outcome: "skipped", reason: "existing_valid_choice" };
       }
     }
   }
 
   // Verify the newly claimed token is STILL active, held by `recipient`, at `recordVersion === 0n`
-  // with safe+latest agreement (never publish a token already transferred away before reconciliation!).
-  const live = await observeLiveNameSafeAndLatestV5(
-    await options.sourceOptions(),
-    options.tld,
-    options.label,
-  ).catch(() => null);
+  // with safe+latest agreement (and if chain is unreadable or unsettled, decide nothing!).
+  let live: LiveTokenAgreementV5;
+  try {
+    live = await observeLiveNameSafeAndLatestV5(
+      await options.sourceOptions(),
+      options.tld,
+      options.label,
+    );
+  } catch (err) {
+    if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") throw err;
+    return { outcome: "uncertain", reason: "claimed_token_chain_unreadable" };
+  }
+  if (live.disagreement) {
+    return { outcome: "uncertain", reason: "claimed_token_unsettled" };
+  }
   if (
-    !live ||
     !live.active ||
     !live.holder ||
     getAddress(live.holder) !== getAddress(options.recipient) ||
     live.tokenId !== options.tokenId ||
     live.recordVersion !== 0n
   ) {
-    return false;
+    await recordClaimChoiceSkipped(options.db, reqLower, "claimed_token_ineligible", now);
+    return { outcome: "skipped", reason: "claimed_token_ineligible" };
   }
 
-  const now = (options.nowMs ?? Date.now)();
+  // Verify recipient wallet is still linked when a live wallet checker is wired.
+  if (options.isWalletLinked) {
+    let recipientLinked: boolean;
+    try {
+      recipientLinked = await options.isWalletLinked(options.subjectId, options.recipient);
+    } catch {
+      return { outcome: "uncertain", reason: "wallet_link_unreadable" };
+    }
+    if (!recipientLinked) {
+      await recordClaimChoiceSkipped(options.db, reqLower, "recipient_wallet_unlinked", now);
+      return { outcome: "skipped", reason: "recipient_wallet_unlinked" };
+    }
+  }
+
+  // Do not overwrite if another account using this wallet already chose this name first.
+  const existingForName = await listSelectedHandlesForName(
+    options.db,
+    tldEntry.tld,
+    options.label.toLowerCase(),
+    options.communityId,
+  );
+  const currentWinner = await resolveWinningSelectedHandleV5(existingForName, live, options.isWalletLinked);
+  if (currentWinner !== null && currentWinner.subjectId !== options.subjectId) {
+    await recordClaimChoiceSkipped(options.db, reqLower, "name_already_chosen", now);
+    return { outcome: "skipped", reason: "name_already_chosen" };
+  }
+
   const communityLower = options.communityId.toLowerCase();
   const namespaceLower = tldEntry.namespaceId.toLowerCase();
   const labelLower = options.label.toLowerCase();
   const holderLower = options.recipient.toLowerCase();
   const authorLower = options.authorId.toLowerCase();
-  const reqLower = options.requestId.toLowerCase();
+  const decisionDigest = primaryChoiceDecisionDigest(reqLower);
+  const appliedPayload = JSON.stringify({
+    kind: "pirate.v5-primary-choice-decision/1",
+    decision: "applied",
+    reason: "applied",
+    decidedAtMs: now,
+  });
+  const g1 = `cc1:${reqLower.slice(2, 18)}:${now}:${Math.random().toString(16).slice(2)}`;
+  const g2 = `cc2:${reqLower.slice(2, 18)}:${now}:${Math.random().toString(16).slice(2)}`;
 
-  if (options.claimTimeSelectionRevision === 0) {
-    const res = await options.db
-      .prepare(
-        `INSERT OR IGNORE INTO pirate_v5_selected_handles(
-           community_id, subject_id, author_id, status, tld, namespace_id, label,
-           token_id, generation, expected_record_version, chosen_wallet,
-           selection_revision, chosen_at_ms, updated_at_ms, source_request_id
-         ) VALUES(?,?,?,'selected',?,?,?,?,?,?,?,1,?,?,?)`,
-      )
-      .bind(
-        communityLower,
-        options.subjectId,
-        authorLower,
-        tldEntry.tld,
-        namespaceLower,
-        labelLower,
-        options.tokenId.toString(),
-        options.generation.toString(),
-        "0",
-        holderLower,
-        now,
-        now,
-        reqLower,
-      )
-      .run();
-    return (res.meta?.changes ?? 0) === 1;
+  // Atomically commit BOTH the primary selection write AND the immutable `"applied"` decision
+  // observation in ONE batch so a claim can NEVER apply twice or apply after a concurrent clear/retire.
+  try {
+    const selectionStmt =
+      options.claimTimeSelectionRevision === 0
+        ? options.db
+            .prepare(
+              `INSERT OR IGNORE INTO pirate_v5_selected_handles(
+                 community_id, subject_id, author_id, status, tld, namespace_id, label,
+                 token_id, generation, expected_record_version, chosen_wallet,
+                 selection_revision, chosen_at_ms, updated_at_ms, source_request_id
+               ) VALUES(?,?,?,'selected',?,?,?,?,?,?,?,1,?,?,?)`,
+            )
+            .bind(
+              communityLower,
+              options.subjectId,
+              authorLower,
+              tldEntry.tld,
+              namespaceLower,
+              labelLower,
+              options.tokenId.toString(),
+              options.generation.toString(),
+              "0",
+              holderLower,
+              now,
+              now,
+              reqLower,
+            )
+        : options.db
+            .prepare(
+              `UPDATE pirate_v5_selected_handles
+               SET author_id=?, status='selected', tld=?, namespace_id=?, label=?,
+                   token_id=?, generation=?, expected_record_version='0', chosen_wallet=?,
+                   selection_revision = selection_revision + 1, chosen_at_ms=?, updated_at_ms=?,
+                   source_request_id=?
+               WHERE community_id=? AND subject_id=? AND selection_revision=?`,
+            )
+            .bind(
+              authorLower,
+              tldEntry.tld,
+              namespaceLower,
+              labelLower,
+              options.tokenId.toString(),
+              options.generation.toString(),
+              holderLower,
+              now,
+              now,
+              reqLower,
+              communityLower,
+              options.subjectId,
+              options.claimTimeSelectionRevision,
+            );
+
+    await options.db.batch([
+      selectionStmt,
+      options.db
+        .prepare(
+          `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
+           SELECT ?, CASE WHEN changes()=1 AND EXISTS(
+             SELECT 1 FROM pirate_v4_tlds WHERE lower(namespace_id)=? AND retired=0
+           ) THEN 1 ELSE 0 END`,
+        )
+        .bind(g1, namespaceLower),
+      options.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id=?").bind(g1),
+      options.db
+        .prepare(
+          `INSERT OR IGNORE INTO pirate_v4_claim_observations(request_id, observation_digest, state, observation_json, created_at_ms)
+           VALUES(?, ?, 'consumed', ?, ?)`,
+        )
+        .bind(reqLower, decisionDigest, appliedPayload, now),
+      options.db
+        .prepare(
+          `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
+           SELECT ?, CASE WHEN changes()=1 THEN 1 ELSE 0 END`,
+        )
+        .bind(g2),
+      options.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id=?").bind(g2),
+    ]);
+    return { outcome: "applied", reason: "applied" };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes("CHECK constraint failed") || msg.includes("UNIQUE constraint failed")) {
+      const already = await readClaimPrimaryChoiceDecision(options.db, reqLower);
+      if (already !== null) {
+        return { outcome: "skipped", reason: `already_decided_${already}` };
+      }
+      await recordClaimChoiceSkipped(options.db, reqLower, "concurrent_selection_or_retire", now);
+      return { outcome: "skipped", reason: "concurrent_selection_or_retire" };
+    }
+    throw err;
   }
-
-  const res = await options.db
-    .prepare(
-      `UPDATE pirate_v5_selected_handles
-       SET author_id=?, status='selected', tld=?, namespace_id=?, label=?,
-           token_id=?, generation=?, expected_record_version='0', chosen_wallet=?,
-           selection_revision = selection_revision + 1, chosen_at_ms=?, updated_at_ms=?,
-           source_request_id=?
-       WHERE community_id=? AND subject_id=? AND selection_revision=?`,
-    )
-    .bind(
-      authorLower,
-      tldEntry.tld,
-      namespaceLower,
-      labelLower,
-      options.tokenId.toString(),
-      options.generation.toString(),
-      holderLower,
-      now,
-      now,
-      reqLower,
-      communityLower,
-      options.subjectId,
-      options.claimTimeSelectionRevision,
-    )
-    .run();
-  return (res.meta?.changes ?? 0) === 1;
 }
 
-/** Read current active primary selection for a member (verified live if `sourceOptions` is supplied). */
+/** Read current active primary selection for a member (verified live if `sourceOptions` is supplied;
+ * falls back cleanly to index with `indexUpToDate: false` if chain is unreachable). */
 export async function getMemberPrimaryHandleV5(options: {
   db: D1Database;
   communityId: Hex;
@@ -1985,14 +2292,17 @@ export async function getMemberPrimaryHandleV5(options: {
   nowSec: bigint;
   sourceOptions?: () => Promise<SharedV4SourceOptions>;
   isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
-  nowMs?: number;
+  indexUpToDate?: boolean;
+  indexedBlockNumber?: string | null;
 }): Promise<{
   schema: "pirate.v5-primary-handle/1";
+  indexUpToDate: boolean;
+  indexedBlockNumber: string | null;
   selectionRevision: number;
   primary: MemberPrimarySelectionViewV5 | null;
 }> {
   const wallets = normalizeServerWallets(options.recipient, options.wallets);
-  const { selectionRevision, primary } = await evaluateSubjectPrimaryChoice({
+  const { selectionRevision, primary, liveUnavailable } = await evaluateSubjectPrimaryChoice({
     db: options.db,
     communityId: options.communityId,
     subjectId: options.subjectId,
@@ -2000,10 +2310,16 @@ export async function getMemberPrimaryHandleV5(options: {
     nowSec: options.nowSec,
     sourceOptions: options.sourceOptions,
     isWalletLinked: options.isWalletLinked,
-    nowMs: options.nowMs,
   });
+  const indexedBlockNumber =
+    options.indexedBlockNumber !== undefined
+      ? options.indexedBlockNumber
+      : await readFallbackIndexedBlockNumber(options.db);
+  const indexUpToDate = (options.indexUpToDate ?? true) && !liveUnavailable;
   return {
     schema: "pirate.v5-primary-handle/1",
+    indexUpToDate,
+    indexedBlockNumber,
     selectionRevision,
     primary,
   };

@@ -170,6 +170,18 @@ CREATE TABLE IF NOT EXISTS pirate_v4_tlds (
   updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms>=0)
 );
 -- @statement
+-- Table 0 (Delivery 2): durable singleton binding this claims database strictly to one
+-- (community_id, chain_id, registry, deployment_block) from process startup, surviving empty
+-- index windows and deep reorg resets.
+CREATE TABLE IF NOT EXISTS pirate_v5_db_scope (
+  id INTEGER NOT NULL PRIMARY KEY CHECK(id=1),
+  community_id TEXT NOT NULL CHECK(length(community_id)=66 AND substr(community_id,1,2)='0x' AND community_id=lower(community_id)),
+  chain_id INTEGER NOT NULL CHECK(chain_id IN (31337,6343,4326)),
+  registry TEXT NOT NULL CHECK(length(registry)=42 AND registry=lower(registry)),
+  deployment_block TEXT NOT NULL CHECK(length(deployment_block) BETWEEN 1 AND 20 AND deployment_block NOT GLOB '*[^0-9]*'),
+  bound_at_ms INTEGER NOT NULL CHECK(bound_at_ms>=0)
+);
+-- @statement
 -- Table 1 (Delivery 2): canonical safe-block cursor and rolling parent-linked hash window,
 -- binding this claims database strictly to one (community_id, chain_id, registry, deployment_block).
 CREATE TABLE IF NOT EXISTS pirate_v5_indexed_blocks (
@@ -315,3 +327,7 @@ CREATE TRIGGER IF NOT EXISTS pirate_v4_recipient_claims_revision BEFORE UPDATE O
 CREATE TRIGGER IF NOT EXISTS pirate_v4_account_claim_releases_no_update BEFORE UPDATE ON pirate_v4_account_claim_releases BEGIN SELECT RAISE(ABORT,'v4_account_claim_release_immutable'); END;
 -- @statement
 CREATE TRIGGER IF NOT EXISTS pirate_v4_account_claim_releases_no_delete BEFORE DELETE ON pirate_v4_account_claim_releases BEGIN SELECT RAISE(ABORT,'v4_account_claim_release_immutable'); END;
+-- @statement
+CREATE TRIGGER IF NOT EXISTS pirate_v5_db_scope_no_update BEFORE UPDATE ON pirate_v5_db_scope BEGIN SELECT RAISE(ABORT,'v5_db_scope_immutable'); END;
+-- @statement
+CREATE TRIGGER IF NOT EXISTS pirate_v5_db_scope_no_delete BEFORE DELETE ON pirate_v5_db_scope BEGIN SELECT RAISE(ABORT,'v5_db_scope_immutable'); END;

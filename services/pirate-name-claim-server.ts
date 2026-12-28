@@ -28,12 +28,14 @@ import {
   requireNonzeroBytes32,
   requireUint64,
   sharedNamespaceIdFor,
+  V4RegistryError,
 } from "../packages/community-names/v4-codec.ts";
 import {
   clearPrimaryHandleV5,
   getMemberPrimaryHandleV5,
   listMemberHoldingsV5,
   listMemberReceivedNamesV5,
+  readHoldingsIndexStatusV5,
   reconcileMemberUnlinkedWalletsV5,
   selectPrimaryHandleV5,
   syncHoldingsIndexV5,
@@ -41,6 +43,7 @@ import {
 } from "../packages/community-names/holdings-indexer.ts";
 import {
   assertClaimsSchemaUpToDate,
+  ensureClaimsDbScopeBound,
   listStoredTlds,
   retireStoredTld,
   seedStoredTld,
@@ -52,6 +55,7 @@ import {
   sharedRegistryV4Build,
   sharedSourceSha256V4,
   v4RegistryArtifact,
+  verifySharedSourceV4,
   type SharedRegistrySourceV4,
   type SharedV4SourceOptions,
 } from "../packages/community-names/v4-source.ts";
@@ -68,6 +72,7 @@ import {
   pirateNameClaimApi,
   PirateClaimServiceError,
   PirateNameClaimService,
+  sanitizePublicErrorMessage,
   type PirateClaimGasConfig,
   type PirateClaimSubject,
   type PirateHandlesApiPort,
@@ -78,6 +83,7 @@ import {
 import type { SpecialNameRule } from "../packages/community-names/tld-admission.ts";
 
 export const DEFAULT_CLAIM_MAX_SOURCE_AGE_SECONDS = 900;
+export const DEFAULT_INDEXER_INTERVAL_SECONDS = 15;
 const MEGAETH_CHAIN_IDS = new Set<number>([6343, 4326]);
 
 export {
@@ -290,6 +296,8 @@ export interface PirateClaimServerConfig {
   hsd?: HsdProofConfig;
   suggestMaxAttempts: number;
   suggestRateLimit?: SuggestRateLimitConfig;
+  /** Background holdings-index & pending-claim catch-up interval in seconds (default 15; 0 disables timer). */
+  indexerIntervalSeconds?: number;
 }
 
 function assertObject(value: unknown, label: string): Record<string, unknown> {
@@ -574,6 +582,15 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     suggestRateLimit = parseRateLimit(obj.suggestRateLimit, "suggestRateLimit");
   }
 
+  let indexerIntervalSeconds: number | undefined;
+  if (obj.indexerIntervalSeconds !== undefined) {
+    const parsedInterval = Number(obj.indexerIntervalSeconds);
+    if (!Number.isSafeInteger(parsedInterval) || parsedInterval < 0 || parsedInterval > 3600) {
+      throw new Error("invalid_config: indexerIntervalSeconds must be an integer between 0 and 3600");
+    }
+    indexerIntervalSeconds = parsedInterval;
+  }
+
   let parsedTlds: PirateClaimServerTldConfig[] | undefined;
   if (obj.tlds !== undefined) {
     if (!Array.isArray(obj.tlds) || obj.tlds.length === 0) {
@@ -641,6 +658,7 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     ...(hsd ? { hsd } : {}),
     suggestMaxAttempts,
     ...(suggestRateLimit ? { suggestRateLimit } : {}),
+    ...(indexerIntervalSeconds !== undefined ? { indexerIntervalSeconds } : {}),
   };
 }
 
@@ -682,10 +700,12 @@ export interface StartClaimServerOptions {
   sourceOptions?: () => Promise<SharedV4SourceOptions>;
   afterBroadcast?: (txHash: Hex) => Promise<void>;
   suggestGenerateCandidate?: (attempt: number) => string;
-  /** Optional bounded chunk size for the single holdings-index catch-up loop (default 250). */
+  /** Optional bounded chunk size for the single holdings-index catch-up loop (default 2000). */
   indexerChunkBlocks?: bigint;
-  /** Optional background catch-up loop interval in seconds (0 or omitted disables background timer). */
+  /** Background catch-up loop interval in seconds (default 15; pass 0 to disable periodic timer). */
   indexerIntervalSeconds?: number;
+  /** Start an immediate non-blocking holdings catch-up at launch (default true). */
+  startIndexerOnLaunch?: boolean;
   nowMs?: () => number;
   logError?: (line: string) => void;
 }
@@ -778,6 +798,7 @@ export interface RunningClaimServer {
   setClaimsEnabled: (tld: string, enabled: boolean) => Promise<void>;
   retireTld: (tld: string) => Promise<void>;
   syncHoldingsIndex: (overrides?: { chunkBlocks?: bigint; retainBlockWindow?: bigint }) => Promise<SyncHoldingsIndexResult>;
+  reconcilePendingPrimaryChoices: () => Promise<number>;
   reconcileWalletUnlink: (subjectId: string, linkedWallets: readonly Address[]) => Promise<boolean>;
   addTld: (
     tldConfig: PirateClaimServerTldConfig,
@@ -792,6 +813,18 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
   const db = options.db ?? ownedSqlite!.db;
   try {
     await bootstrapClaimsSchema(db);
+    // Review-13 point 6: durably bind & verify (communityId, chainId, registry, deploymentBlock)
+    // at process startup, refusing to start immediately on any mismatch.
+    await ensureClaimsDbScopeBound(
+      db,
+      {
+        communityId: config.authorization.communityId,
+        chainId: config.source.chainId,
+        registry: config.source.registry,
+        deploymentBlock: config.source.deployment.blockNumber,
+      },
+      options.nowMs?.() ?? Date.now(),
+    );
     const authenticate =
       options.authenticate ??
       (config.auth
@@ -870,6 +903,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         signSubmitterTx,
         ...(entryCfg.specialNameRules ? { specialNameRules: entryCfg.specialNameRules } : {}),
         ...(options.afterBroadcast ? { afterBroadcast: options.afterBroadcast } : {}),
+        ...(options.isWalletLinked ? { isWalletLinked: options.isWalletLinked } : {}),
         ...(options.nowMs ? { nowMs: options.nowMs } : {}),
         suggest: {
           maxAttempts: entryCfg.suggestMaxAttempts ?? config.suggestMaxAttempts,
@@ -953,7 +987,15 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     }
     const service = tldEntries[0]?.service as PirateNameClaimService;
 
-    // Single serialized catch-up loop for the holdings index on this claim server.
+    const reconcilePendingPrimaryChoices = async (): Promise<number> => {
+      let total = 0;
+      for (const entry of [...tldEntries]) {
+        total += await entry.service.reconcilePendingPrimaryChoiceClaims();
+      }
+      return total;
+    };
+
+    // Single serialized catch-up loop for the holdings index + pending claim-attached choices.
     let activeSyncPromise: Promise<SyncHoldingsIndexResult> | null = null;
     const syncHoldingsIndex = (overrides?: {
       chunkBlocks?: bigint;
@@ -962,7 +1004,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       if (activeSyncPromise) return activeSyncPromise;
       activeSyncPromise = (async () => {
         try {
-          return await syncHoldingsIndexV5({
+          const result = await syncHoldingsIndexV5({
             db,
             communityId: config.authorization.communityId,
             sourceOptions: await defaultSourceOptions(),
@@ -972,6 +1014,8 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
             ...(overrides?.retainBlockWindow ? { retainBlockWindow: overrides.retainBlockWindow } : {}),
             nowMs: options.nowMs,
           });
+          await reconcilePendingPrimaryChoices();
+          return result;
         } finally {
           activeSyncPromise = null;
         }
@@ -985,11 +1029,92 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       return BigInt(Math.floor((options.nowMs?.() ?? Date.now()) / 1000));
     };
 
+    const logError =
+      options.logError ??
+      ((line: string) => {
+        console.error(line);
+      });
+
+    const triggerBackgroundCatchUp = () => {
+      if (shuttingDown || activeSyncPromise) return;
+      void syncHoldingsIndex().catch((err) => {
+        if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") {
+          logError(JSON.stringify({ event: "claim_server_scope_mismatch", code: err.code }));
+          return;
+        }
+        logError(
+          JSON.stringify({
+            event: "claim_server_holdings_sync_error",
+            code: err instanceof V4RegistryError ? err.code : "sync_failed",
+          }),
+        );
+      });
+    };
+
+    /** Assess index freshness without EVER waiting for a long catch-up and without EVER
+     * returning 503 when the chain is unreachable (still rethrowing `indexer_scope_mismatch`!). */
+    const assessIndexFreshnessNonBlocking = async (): Promise<{
+      indexUpToDate: boolean;
+      indexedBlockNumber: string | null;
+      liveSourceOptions?: () => Promise<SharedV4SourceOptions>;
+    }> => {
+      await ensureClaimsDbScopeBound(
+        db,
+        {
+          communityId: config.authorization.communityId,
+          chainId: config.source.chainId,
+          registry: config.source.registry,
+          deploymentBlock: config.source.deployment.blockNumber,
+        },
+        options.nowMs?.() ?? Date.now(),
+      );
+      const status = await readHoldingsIndexStatusV5(
+        db,
+        config.authorization.communityId,
+        config.source.chainId,
+        config.source.registry,
+      );
+      const indexedBlockStr = status.indexedBlockNumber !== null ? status.indexedBlockNumber.toString() : null;
+
+      let liveSafe: { number: bigint; hash: Hex } | null = null;
+      try {
+        const baseOpts = await defaultSourceOptions();
+        const v = await verifySharedSourceV4({
+          ...baseOpts,
+          cacheVerifiedDeployment: true,
+          rpcRetry: { maxRetries: 0, attemptTimeoutMs: 2_000, maxTotalMs: 2_500 },
+        });
+        liveSafe = { number: v.reader.block.number, hash: v.reader.block.hash.toLowerCase() as Hex };
+        await v.finish();
+      } catch (err) {
+        if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") throw err;
+        // Chain unreachable or stale: answer from the index with `indexUpToDate: false` (NEVER 503).
+        return { indexUpToDate: false, indexedBlockNumber: indexedBlockStr };
+      }
+
+      const caughtUp =
+        status.indexedBlockNumber !== null &&
+        status.indexedBlockHash !== null &&
+        status.unbackfilledTlds.length === 0 &&
+        status.indexedBlockNumber === liveSafe.number &&
+        status.indexedBlockHash === liveSafe.hash;
+
+      if (!caughtUp) {
+        triggerBackgroundCatchUp();
+      }
+      return {
+        indexUpToDate: caughtUp,
+        indexedBlockNumber: indexedBlockStr,
+        liveSourceOptions: async () => ({
+          ...(await defaultSourceOptions()),
+          rpcRetry: { maxRetries: 0, attemptTimeoutMs: 2_000, maxTotalMs: 2_500 },
+        }),
+      };
+    };
+
     const handlesPort: PirateHandlesApiPort = {
       async listHoldings(subject) {
-        await syncHoldingsIndex().catch(() => {
-          // If safe block is transiently unreachable, serve latest indexed holdings cleanly.
-        });
+        const freshness = await assessIndexFreshnessNonBlocking();
         return listMemberHoldingsV5({
           db,
           communityId: config.authorization.communityId,
@@ -997,13 +1122,14 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           recipient: subject.recipient,
           wallets: subject.wallets,
           nowSec: await currentChainTimeSec(),
-          sourceOptions: defaultSourceOptions,
+          ...(freshness.liveSourceOptions ? { sourceOptions: freshness.liveSourceOptions } : {}),
           isWalletLinked: options.isWalletLinked,
-          nowMs: options.nowMs?.(),
+          indexUpToDate: freshness.indexUpToDate,
+          indexedBlockNumber: freshness.indexedBlockNumber,
         });
       },
       async listReceived(subject) {
-        await syncHoldingsIndex().catch(() => {});
+        const freshness = await assessIndexFreshnessNonBlocking();
         return listMemberReceivedNamesV5({
           db,
           communityId: config.authorization.communityId,
@@ -1011,12 +1137,14 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           recipient: subject.recipient,
           wallets: subject.wallets,
           nowSec: await currentChainTimeSec(),
-          sourceOptions: defaultSourceOptions,
+          ...(freshness.liveSourceOptions ? { sourceOptions: freshness.liveSourceOptions } : {}),
           isWalletLinked: options.isWalletLinked,
-          nowMs: options.nowMs?.(),
+          indexUpToDate: freshness.indexUpToDate,
+          indexedBlockNumber: freshness.indexedBlockNumber,
         });
       },
       async getPrimary(subject) {
+        const freshness = await assessIndexFreshnessNonBlocking();
         return getMemberPrimaryHandleV5({
           db,
           communityId: config.authorization.communityId,
@@ -1024,9 +1152,10 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           recipient: subject.recipient,
           wallets: subject.wallets,
           nowSec: await currentChainTimeSec(),
-          sourceOptions: defaultSourceOptions,
+          ...(freshness.liveSourceOptions ? { sourceOptions: freshness.liveSourceOptions } : {}),
           isWalletLinked: options.isWalletLinked,
-          nowMs: options.nowMs?.(),
+          indexUpToDate: freshness.indexUpToDate,
+          indexedBlockNumber: freshness.indexedBlockNumber,
         });
       },
       async selectPrimary(subject, input) {
@@ -1060,11 +1189,6 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     let shuttingDown = false;
     let inFlight = 0;
     let drainResolve: (() => void) | null = null;
-    const logError =
-      options.logError ??
-      ((line: string) => {
-        console.error(line);
-      });
     const emitHttp5xxLog = (route: string, status: number, code: string) => {
       if (status < 500) return;
       logError(
@@ -1179,7 +1303,8 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       } catch (error) {
         const status = error instanceof PirateClaimServiceError ? error.status : 500;
         const code = error instanceof PirateClaimServiceError ? error.code : "internal_error";
-        const message = error instanceof Error ? error.message : String(error);
+        const rawMessage = error instanceof Error ? error.message : String(error);
+        const message = sanitizePublicErrorMessage(status, code, rawMessage);
         if (!res.headersSent) {
           await sendResponse(
             res,
@@ -1219,19 +1344,19 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       throw new Error("claim_server_bind_failed");
     }
 
+    const resolvedIndexerIntervalSec =
+      options.indexerIntervalSeconds ?? config.indexerIntervalSeconds ?? DEFAULT_INDEXER_INTERVAL_SECONDS;
+    const shouldStartOnLaunch =
+      options.startIndexerOnLaunch ?? (resolvedIndexerIntervalSec > 0);
     let indexerTimer: ReturnType<typeof setInterval> | null = null;
-    if (options.indexerIntervalSeconds && options.indexerIntervalSeconds > 0) {
+    if (shouldStartOnLaunch) {
+      triggerBackgroundCatchUp();
+    }
+    if (resolvedIndexerIntervalSec > 0) {
       indexerTimer = setInterval(() => {
         if (shuttingDown) return;
-        void syncHoldingsIndex().catch((err) => {
-          logError(
-            JSON.stringify({
-              event: "claim_server_holdings_sync_error",
-              message: err instanceof Error ? err.message : String(err),
-            }),
-          );
-        });
-      }, options.indexerIntervalSeconds * 1000);
+        triggerBackgroundCatchUp();
+      }, resolvedIndexerIntervalSec * 1000);
       indexerTimer.unref?.();
     }
 
@@ -1286,6 +1411,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         servicesMap.delete(normalized);
       },
       syncHoldingsIndex,
+      reconcilePendingPrimaryChoices,
       reconcileWalletUnlink: (subjectId: string, linkedWallets: readonly Address[]) =>
         reconcileMemberUnlinkedWalletsV5(db, {
           communityId: config.authorization.communityId,

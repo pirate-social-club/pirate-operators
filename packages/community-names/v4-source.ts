@@ -97,6 +97,7 @@ export interface PinnedBlock {
   tag: PinnedReadBlockTag;
   number: bigint;
   hash: Hex;
+  parentHash?: Hex;
   timestamp: bigint;
 }
 
@@ -325,7 +326,7 @@ export class PinnedV4Reader {
     const policy = normalizeRpcRetryOptions(rpcRetry);
     const client = createPublicClient({ transport: createBoundedReadTransport(rpcUrl, policy), cacheTime: 0 });
     let chainId: number;
-    let raw: { number: Hex; hash: Hex; timestamp: Hex } | null;
+    let raw: { number: Hex; hash: Hex; parentHash?: Hex; timestamp: Hex } | null;
     try {
       chainId = await client.getChainId();
       raw = (await client.request({ method: "eth_getBlockByNumber", params: [tag, false] } as never)) as typeof raw;
@@ -338,7 +339,15 @@ export class PinnedV4Reader {
       `RPC reports chain ${chainId}, source names ${expectedChainId}`,
     );
     requireV4(raw !== null, "rpc_error", `${rpcUrl} returned no ${tag} block`);
-    const block: PinnedBlock = { tag, number: BigInt(raw.number), hash: raw.hash, timestamp: BigInt(raw.timestamp) };
+    const block: PinnedBlock = {
+      tag,
+      number: BigInt(raw.number),
+      hash: raw.hash,
+      ...(typeof raw.parentHash === "string" && /^0x[0-9a-fA-F]{64}$/.test(raw.parentHash)
+        ? { parentHash: raw.parentHash.toLowerCase() as Hex }
+        : {}),
+      timestamp: BigInt(raw.timestamp),
+    };
     return new PinnedV4Reader(client, block, rpcUrl);
   }
 

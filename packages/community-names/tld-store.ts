@@ -7,7 +7,21 @@ import { DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
 import { getAddress, type Address, type Hex } from "viem";
 import { parseTldLabel } from "./name-label.ts";
-import { sharedNameKeyFor, sharedNamespaceIdFor, sharedTokenIdFor } from "./v4-codec.ts";
+import { sharedNameKeyFor, sharedNamespaceIdFor, sharedTokenIdFor, V4RegistryError } from "./v4-codec.ts";
+
+export interface ClaimsDbScopeExpectation {
+  readonly communityId?: Hex;
+  readonly chainId: number;
+  readonly registry: Address;
+  readonly deploymentBlock: bigint | string;
+}
+
+export interface BoundClaimsDbScope {
+  readonly communityId: Hex;
+  readonly chainId: number;
+  readonly registry: Address;
+  readonly deploymentBlock: string;
+}
 
 export interface StoredTldRecord {
   readonly tld: string;
@@ -160,6 +174,7 @@ export async function assertClaimsSchemaUpToDate(db: D1Database): Promise<void> 
            'pirate_v4_nonce_releases',
            'pirate_v4_account_claim_releases',
            'pirate_v4_tlds',
+           'pirate_v5_db_scope',
            'pirate_v5_indexed_blocks',
            'pirate_v5_tokens',
            'pirate_v5_selected_handles',
@@ -205,6 +220,7 @@ export async function assertClaimsSchemaUpToDate(db: D1Database): Promise<void> 
     if (!tldsSql.includes("retired")) problems.push("pirate_v4_tlds missing retired column");
     if (!tldsSql.includes("backfilled_block")) problems.push("pirate_v4_tlds missing backfilled_block column");
   }
+  if (!byName.has("pirate_v5_db_scope")) problems.push("pirate_v5_db_scope table missing");
   if (!byName.has("pirate_v5_indexed_blocks")) problems.push("pirate_v5_indexed_blocks table missing");
   if (!byName.has("pirate_v5_tokens")) problems.push("pirate_v5_tokens table missing");
   if (!byName.has("pirate_v5_selected_handles")) problems.push("pirate_v5_selected_handles table missing");
@@ -214,6 +230,120 @@ export async function assertClaimsSchemaUpToDate(db: D1Database): Promise<void> 
       `claims_schema_outdated: existing claims database uses older table constraints (${problems.join("; ")}); migrate the database before starting`,
     );
   }
+}
+
+function checkScopeMatch(
+  actual: { community_id?: string; chain_id?: number; registry?: string; deployment_block?: string },
+  expected: ClaimsDbScopeExpectation,
+  sourceLabel: string,
+): void {
+  const expectedCommunity = expected.communityId?.toLowerCase();
+  const expectedRegistry = getAddress(expected.registry).toLowerCase();
+  const expectedDeploy = String(expected.deploymentBlock);
+  if (
+    (expectedCommunity !== undefined &&
+      actual.community_id !== undefined &&
+      actual.community_id.toLowerCase() !== expectedCommunity) ||
+    (actual.chain_id !== undefined && Number(actual.chain_id) !== expected.chainId) ||
+    (actual.registry !== undefined && actual.registry.toLowerCase() !== expectedRegistry) ||
+    (actual.deployment_block !== undefined && String(actual.deployment_block) !== expectedDeploy)
+  ) {
+    throw new V4RegistryError(
+      "indexer_scope_mismatch",
+      `claims DB (${sourceLabel}) is bound to a different community, chain, registry, or deployment block`,
+    );
+  }
+}
+
+/** Verify an existing D1/SQLite claims DB matches `(communityId?, chainId, registry, deploymentBlock)`
+ * across `pirate_v5_db_scope`, `pirate_v5_indexed_blocks`, `pirate_v4_claims`, `pirate_v5_selected_handles`,
+ * and `pirate_v4_tlds`. Throws `V4RegistryError("indexer_scope_mismatch")` on any mismatch. */
+export async function assertClaimsDbScopeMatches(
+  db: D1Database,
+  expected: ClaimsDbScopeExpectation,
+): Promise<BoundClaimsDbScope | null> {
+  const scopeRow = await db
+    .prepare("SELECT community_id, chain_id, registry, deployment_block FROM pirate_v5_db_scope WHERE id=1")
+    .first<{ community_id: string; chain_id: number; registry: string; deployment_block: string }>();
+  if (scopeRow) {
+    checkScopeMatch(scopeRow, expected, "pirate_v5_db_scope");
+  }
+  const blockScopes = (
+    await db
+      .prepare(
+        "SELECT DISTINCT community_id, chain_id, registry, deployment_block FROM pirate_v5_indexed_blocks LIMIT 2",
+      )
+      .all<{ community_id: string; chain_id: number; registry: string; deployment_block: string }>()
+  ).results;
+  for (const row of blockScopes) {
+    checkScopeMatch(row, expected, "pirate_v5_indexed_blocks");
+  }
+  if (expected.communityId) {
+    const claimCommunities = (
+      await db.prepare("SELECT DISTINCT community_id FROM pirate_v4_claims LIMIT 2").all<{ community_id: string }>()
+    ).results;
+    for (const row of claimCommunities) {
+      checkScopeMatch({ community_id: row.community_id }, expected, "pirate_v4_claims");
+    }
+    const handleCommunities = (
+      await db
+        .prepare("SELECT DISTINCT community_id FROM pirate_v5_selected_handles LIMIT 2")
+        .all<{ community_id: string }>()
+    ).results;
+    for (const row of handleCommunities) {
+      checkScopeMatch({ community_id: row.community_id }, expected, "pirate_v5_selected_handles");
+    }
+    const tldAuths = (
+      await db
+        .prepare("SELECT authorization_json FROM pirate_v4_tlds WHERE authorization_json IS NOT NULL")
+        .all<{ authorization_json: string }>()
+    ).results;
+    for (const row of tldAuths) {
+      try {
+        const parsed = JSON.parse(row.authorization_json) as { communityId?: unknown };
+        if (typeof parsed.communityId === "string" && parsed.communityId.length === 66) {
+          checkScopeMatch({ community_id: parsed.communityId }, expected, "pirate_v4_tlds");
+        }
+      } catch {
+        // Ignore malformed legacy metadata; schema check handles JSON validity.
+      }
+    }
+  }
+  if (!scopeRow) return null;
+  return {
+    communityId: scopeRow.community_id.toLowerCase() as Hex,
+    chainId: Number(scopeRow.chain_id),
+    registry: getAddress(scopeRow.registry),
+    deploymentBlock: String(scopeRow.deployment_block),
+  };
+}
+
+/** Durably bind a writable claims DB to `(communityId, chainId, registry, deploymentBlock)` at startup
+ * (inserting `pirate_v5_db_scope` row 1 if absent, or refusing with `indexer_scope_mismatch` on mismatch). */
+export async function ensureClaimsDbScopeBound(
+  db: D1Database,
+  expected: { communityId: Hex; chainId: number; registry: Address; deploymentBlock: bigint | string },
+  nowMs = Date.now(),
+): Promise<BoundClaimsDbScope> {
+  const existing = await assertClaimsDbScopeMatches(db, expected);
+  const communityLower = expected.communityId.toLowerCase() as Hex;
+  const registryLower = getAddress(expected.registry).toLowerCase();
+  const deployStr = String(expected.deploymentBlock);
+  if (!existing) {
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO pirate_v5_db_scope(id, community_id, chain_id, registry, deployment_block, bound_at_ms)
+         VALUES(1, ?, ?, ?, ?, ?)`,
+      )
+      .bind(communityLower, expected.chainId, registryLower, deployStr, nowMs)
+      .run();
+    const verified = await assertClaimsDbScopeMatches(db, expected);
+    if (!verified) {
+      throw new V4RegistryError("indexer_scope_mismatch", "failed to bind claims DB scope");
+    }
+    return verified;
+  }
+  return existing;
 }
 
 export async function listStoredTlds(
@@ -297,6 +427,10 @@ export async function upsertStoredTld(
          sort_order = excluded.sort_order,
          claims_enabled = excluded.claims_enabled,
          retired = COALESCE(?, pirate_v4_tlds.retired),
+         backfilled_block = CASE
+           WHEN pirate_v4_tlds.retired = 1 AND COALESCE(?, pirate_v4_tlds.retired) = 0 THEN NULL
+           ELSE pirate_v4_tlds.backfilled_block
+         END,
          authorization_json = COALESCE(excluded.authorization_json, pirate_v4_tlds.authorization_json),
          zone_policy_json = COALESCE(excluded.zone_policy_json, pirate_v4_tlds.zone_policy_json),
          special_rules_json = COALESCE(excluded.special_rules_json, pirate_v4_tlds.special_rules_json),
@@ -312,6 +446,7 @@ export async function upsertStoredTld(
       input.zonePolicyJson ?? null,
       input.specialRulesJson ?? null,
       input.nowMs ?? Date.now(),
+      retiredParam,
       retiredParam,
     )
     .run();
@@ -334,8 +469,9 @@ export async function setStoredTldClaimsEnabled(
   }
 }
 
-/** Permanently retire a community TLD (survives restarts): disables claims, marks retired=1,
- * ends its chosen handles on the profile host, and causes DNS sync to remove managed defaults. */
+/** Permanently retire a community TLD (survives restarts): atomically disables claims,
+ * marks retired=1, AND clears all chosen handles on that TLD in the same DB transaction so
+ * re-adding the TLD later never brings old choices back. */
 export async function retireStoredTld(
   db: D1Database,
   tld: string,
@@ -343,13 +479,36 @@ export async function retireStoredTld(
 ): Promise<void> {
   const normalized = parseTldLabel(tld);
   if (!normalized) throw new Error(`invalid_tld: ${tld}`);
-  const res = await db
-    .prepare("UPDATE pirate_v4_tlds SET retired=1, claims_enabled=0, updated_at_ms=? WHERE tld=?")
-    .bind(nowMs, normalized)
-    .run();
-  if ((res.meta?.changes ?? 0) === 0) {
+  const namespaceId = sharedNamespaceIdFor(normalized).toLowerCase();
+  const existing = await db
+    .prepare("SELECT tld FROM pirate_v4_tlds WHERE tld=?")
+    .bind(normalized)
+    .first<{ tld: string }>();
+  if (!existing) {
     throw new Error(`unknown_tld: ${tld}`);
   }
+  const guardId = `retire:${normalized}:${nowMs}:${Math.random().toString(16).slice(2)}`;
+  await db.batch([
+    db
+      .prepare("UPDATE pirate_v4_tlds SET retired=1, claims_enabled=0, updated_at_ms=? WHERE tld=?")
+      .bind(nowMs, normalized),
+    db
+      .prepare(
+        `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
+         SELECT ?, CASE WHEN changes()=1 THEN 1 ELSE 0 END`,
+      )
+      .bind(guardId),
+    db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id=?").bind(guardId),
+    db
+      .prepare(
+        `UPDATE pirate_v5_selected_handles
+         SET status='cleared', tld=NULL, namespace_id=NULL, label=NULL, token_id=NULL,
+             generation=NULL, expected_record_version=NULL, chosen_wallet=NULL,
+             selection_revision = selection_revision + 1, updated_at_ms = ?, source_request_id = NULL
+         WHERE lower(namespace_id) = ? AND status = 'selected'`,
+      )
+      .bind(nowMs, namespaceId),
+  ]);
 }
 
 export async function setStoredTldBackfilledBlock(
@@ -372,25 +531,41 @@ export async function listSelectedHandlesForName(
   db: D1Database,
   tld: string,
   label: string,
+  communityId?: Hex,
 ): Promise<ActiveSelectedHandleRecord[]> {
   const normalizedTld = parseTldLabel(tld);
   if (!normalizedTld) return [];
   const normalizedLabel = label.trim().toLowerCase();
   const namespaceId = sharedNamespaceIdFor(normalizedTld).toLowerCase();
-  const rows = (
-    await db
-      .prepare(
-        `SELECT h.community_id, h.subject_id, h.author_id, h.status, h.tld, h.namespace_id,
-                h.label, h.token_id, h.generation, h.expected_record_version, h.chosen_wallet,
-                h.selection_revision, h.chosen_at_ms, h.updated_at_ms, h.source_request_id
-         FROM pirate_v5_selected_handles h
-         JOIN pirate_v4_tlds t ON lower(t.namespace_id) = h.namespace_id
-         WHERE t.retired = 0 AND h.status = 'selected' AND h.namespace_id = ? AND h.label = ?
-         ORDER BY h.chosen_at_ms ASC, h.selection_revision ASC, h.subject_id ASC`,
-      )
-      .bind(namespaceId, normalizedLabel)
-      .all<RawSelectedHandleRow>()
-  ).results;
+  const rows = communityId
+    ? (
+        await db
+          .prepare(
+            `SELECT h.community_id, h.subject_id, h.author_id, h.status, h.tld, h.namespace_id,
+                    h.label, h.token_id, h.generation, h.expected_record_version, h.chosen_wallet,
+                    h.selection_revision, h.chosen_at_ms, h.updated_at_ms, h.source_request_id
+             FROM pirate_v5_selected_handles h
+             JOIN pirate_v4_tlds t ON lower(t.namespace_id) = h.namespace_id
+             WHERE t.retired = 0 AND h.status = 'selected' AND h.community_id = ? AND h.namespace_id = ? AND h.label = ?
+             ORDER BY h.chosen_at_ms ASC, h.selection_revision ASC, h.subject_id ASC`,
+          )
+          .bind(communityId.toLowerCase(), namespaceId, normalizedLabel)
+          .all<RawSelectedHandleRow>()
+      ).results
+    : (
+        await db
+          .prepare(
+            `SELECT h.community_id, h.subject_id, h.author_id, h.status, h.tld, h.namespace_id,
+                    h.label, h.token_id, h.generation, h.expected_record_version, h.chosen_wallet,
+                    h.selection_revision, h.chosen_at_ms, h.updated_at_ms, h.source_request_id
+             FROM pirate_v5_selected_handles h
+             JOIN pirate_v4_tlds t ON lower(t.namespace_id) = h.namespace_id
+             WHERE t.retired = 0 AND h.status = 'selected' AND h.namespace_id = ? AND h.label = ?
+             ORDER BY h.chosen_at_ms ASC, h.selection_revision ASC, h.subject_id ASC`,
+          )
+          .bind(namespaceId, normalizedLabel)
+          .all<RawSelectedHandleRow>()
+      ).results;
   return rows.map(mapSelectedHandleRow).filter(isActiveSelected);
 }
 
@@ -398,24 +573,40 @@ export async function listSelectedHandlesForName(
 export async function listSelectedHandlesForTld(
   db: D1Database,
   tld: string,
+  communityId?: Hex,
 ): Promise<ActiveSelectedHandleRecord[]> {
   const normalizedTld = parseTldLabel(tld);
   if (!normalizedTld) return [];
   const namespaceId = sharedNamespaceIdFor(normalizedTld).toLowerCase();
-  const rows = (
-    await db
-      .prepare(
-        `SELECT h.community_id, h.subject_id, h.author_id, h.status, h.tld, h.namespace_id,
-                h.label, h.token_id, h.generation, h.expected_record_version, h.chosen_wallet,
-                h.selection_revision, h.chosen_at_ms, h.updated_at_ms, h.source_request_id
-         FROM pirate_v5_selected_handles h
-         JOIN pirate_v4_tlds t ON lower(t.namespace_id) = h.namespace_id
-         WHERE t.retired = 0 AND h.status = 'selected' AND h.namespace_id = ?
-         ORDER BY h.label ASC, h.chosen_at_ms ASC, h.selection_revision ASC, h.subject_id ASC`,
-      )
-      .bind(namespaceId)
-      .all<RawSelectedHandleRow>()
-  ).results;
+  const rows = communityId
+    ? (
+        await db
+          .prepare(
+            `SELECT h.community_id, h.subject_id, h.author_id, h.status, h.tld, h.namespace_id,
+                    h.label, h.token_id, h.generation, h.expected_record_version, h.chosen_wallet,
+                    h.selection_revision, h.chosen_at_ms, h.updated_at_ms, h.source_request_id
+             FROM pirate_v5_selected_handles h
+             JOIN pirate_v4_tlds t ON lower(t.namespace_id) = h.namespace_id
+             WHERE t.retired = 0 AND h.status = 'selected' AND h.community_id = ? AND h.namespace_id = ?
+             ORDER BY h.label ASC, h.chosen_at_ms ASC, h.selection_revision ASC, h.subject_id ASC`,
+          )
+          .bind(communityId.toLowerCase(), namespaceId)
+          .all<RawSelectedHandleRow>()
+      ).results
+    : (
+        await db
+          .prepare(
+            `SELECT h.community_id, h.subject_id, h.author_id, h.status, h.tld, h.namespace_id,
+                    h.label, h.token_id, h.generation, h.expected_record_version, h.chosen_wallet,
+                    h.selection_revision, h.chosen_at_ms, h.updated_at_ms, h.source_request_id
+             FROM pirate_v5_selected_handles h
+             JOIN pirate_v4_tlds t ON lower(t.namespace_id) = h.namespace_id
+             WHERE t.retired = 0 AND h.status = 'selected' AND h.namespace_id = ?
+             ORDER BY h.label ASC, h.chosen_at_ms ASC, h.selection_revision ASC, h.subject_id ASC`,
+          )
+          .bind(namespaceId)
+          .all<RawSelectedHandleRow>()
+      ).results;
   return rows.map(mapSelectedHandleRow).filter(isActiveSelected);
 }
 
@@ -461,34 +652,37 @@ export async function readSelectionRevisionDigestForTld(db: D1Database, tld: str
   });
 }
 
-/** Query indexed labels for one TLD when the holdings index has caught up through a canonical block. */
+/** Query indexed labels for one TLD when the holdings index has caught up through a canonical block,
+ * returning both the saved block number and saved block hash so DNS verifies the hash against chain. */
 export async function readIndexedLabelsForTld(
   db: D1Database,
   tld: string,
-): Promise<{ ready: boolean; cursorBlock: bigint | null; labels: string[] }> {
+): Promise<{ ready: boolean; cursorBlock: bigint | null; cursorBlockHash: Hex | null; labels: string[] }> {
   const normalizedTld = parseTldLabel(tld);
-  if (!normalizedTld) return { ready: false, cursorBlock: null, labels: [] };
+  if (!normalizedTld) return { ready: false, cursorBlock: null, cursorBlockHash: null, labels: [] };
   const namespaceId = sharedNamespaceIdFor(normalizedTld).toLowerCase();
   const tldRow = await db
     .prepare("SELECT retired, backfilled_block FROM pirate_v4_tlds WHERE lower(namespace_id)=?")
     .bind(namespaceId)
     .first<{ retired: number; backfilled_block: string | null }>();
   const tipRow = await db
-    .prepare("SELECT MAX(block_number) AS max_block FROM pirate_v5_indexed_blocks")
-    .first<{ max_block: number | null }>();
+    .prepare(
+      "SELECT block_number, block_hash FROM pirate_v5_indexed_blocks ORDER BY block_number DESC LIMIT 1",
+    )
+    .first<{ block_number: number; block_hash: string }>();
   if (
     !tldRow ||
-    tipRow?.max_block === null ||
-    tipRow?.max_block === undefined ||
+    !tipRow ||
     !tldRow.backfilled_block ||
     !/^\d+$/.test(tldRow.backfilled_block)
   ) {
-    return { ready: false, cursorBlock: null, labels: [] };
+    return { ready: false, cursorBlock: null, cursorBlockHash: null, labels: [] };
   }
-  const cursorBlock = BigInt(tipRow.max_block);
+  const cursorBlock = BigInt(tipRow.block_number);
+  const cursorBlockHash = tipRow.block_hash.toLowerCase() as Hex;
   const backfilled = BigInt(tldRow.backfilled_block);
   if (backfilled < cursorBlock) {
-    return { ready: false, cursorBlock, labels: [] };
+    return { ready: false, cursorBlock, cursorBlockHash, labels: [] };
   }
   const rows = (
     await db
@@ -499,6 +693,7 @@ export async function readIndexedLabelsForTld(
   return {
     ready: true,
     cursorBlock,
+    cursorBlockHash,
     labels: rows.map((r) => String(r.label).toLowerCase()),
   };
 }
@@ -517,12 +712,18 @@ export async function readHostedOwnersFromClaimsDb(db: D1Database, tld: string):
 }
 
 export interface ReadOnlyClaimsDbHandle {
+  assertScopeMatches(expected: ClaimsDbScopeExpectation): BoundClaimsDbScope | null;
   listTlds(options?: { includeRetired?: boolean }): StoredTldRecord[];
   readHostedOwners(tld: string): Map<string, string>;
-  listSelectedHandlesForName(tld: string, label: string): ActiveSelectedHandleRecord[];
-  listSelectedHandlesForTld(tld: string): ActiveSelectedHandleRecord[];
+  listSelectedHandlesForName(tld: string, label: string, communityId?: Hex): ActiveSelectedHandleRecord[];
+  listSelectedHandlesForTld(tld: string, communityId?: Hex): ActiveSelectedHandleRecord[];
   readSelectionRevisionDigestForTld(tld: string): string;
-  readIndexedLabelsForTld(tld: string): { ready: boolean; cursorBlock: bigint | null; labels: string[] };
+  readIndexedLabelsForTld(tld: string): {
+    ready: boolean;
+    cursorBlock: bigint | null;
+    cursorBlockHash: Hex | null;
+    labels: string[];
+  };
   findClaimedName(tld: string, label: string): {
     tld: string;
     label: string;
@@ -539,6 +740,7 @@ const REQUIRED_READONLY_TABLES = [
   "pirate_v4_claims",
   "pirate_v4_active_slots",
   "pirate_v4_claim_observations",
+  "pirate_v5_db_scope",
   "pirate_v5_indexed_blocks",
   "pirate_v5_tokens",
   "pirate_v5_selected_handles",
@@ -561,7 +763,7 @@ export function openReadOnlyClaimsDb(sqlitePath: string): ReadOnlyClaimsDbHandle
           .prepare(
             `SELECT name FROM sqlite_master WHERE type='table' AND name IN (
                'pirate_v4_tlds','pirate_v4_claims','pirate_v4_active_slots','pirate_v4_claim_observations',
-               'pirate_v5_indexed_blocks','pirate_v5_tokens','pirate_v5_selected_handles'
+               'pirate_v5_db_scope','pirate_v5_indexed_blocks','pirate_v5_tokens','pirate_v5_selected_handles'
              )`,
           )
           .all() as Array<{ name: string }>
@@ -579,25 +781,87 @@ export function openReadOnlyClaimsDb(sqlitePath: string): ReadOnlyClaimsDbHandle
   }
   let closed = false;
 
-  const listSelectedHandlesForTldSync = (tld: string): ActiveSelectedHandleRecord[] => {
+  const listSelectedHandlesForTldSync = (tld: string, communityId?: Hex): ActiveSelectedHandleRecord[] => {
     const normalizedTld = parseTldLabel(tld);
     if (!normalizedTld) return [];
     const namespaceId = sharedNamespaceIdFor(normalizedTld).toLowerCase();
-    const rows = sqlite
-      .prepare(
-        `SELECT h.community_id, h.subject_id, h.author_id, h.status, h.tld, h.namespace_id,
-                h.label, h.token_id, h.generation, h.expected_record_version, h.chosen_wallet,
-                h.selection_revision, h.chosen_at_ms, h.updated_at_ms, h.source_request_id
-         FROM pirate_v5_selected_handles h
-         JOIN pirate_v4_tlds t ON lower(t.namespace_id) = h.namespace_id
-         WHERE t.retired = 0 AND h.status = 'selected' AND h.namespace_id = ?
-         ORDER BY h.label ASC, h.chosen_at_ms ASC, h.selection_revision ASC, h.subject_id ASC`,
-      )
-      .all(namespaceId) as unknown as RawSelectedHandleRow[];
+    const rows = (
+      communityId
+        ? sqlite
+            .prepare(
+              `SELECT h.community_id, h.subject_id, h.author_id, h.status, h.tld, h.namespace_id,
+                      h.label, h.token_id, h.generation, h.expected_record_version, h.chosen_wallet,
+                      h.selection_revision, h.chosen_at_ms, h.updated_at_ms, h.source_request_id
+               FROM pirate_v5_selected_handles h
+               JOIN pirate_v4_tlds t ON lower(t.namespace_id) = h.namespace_id
+               WHERE t.retired = 0 AND h.status = 'selected' AND h.community_id = ? AND h.namespace_id = ?
+               ORDER BY h.label ASC, h.chosen_at_ms ASC, h.selection_revision ASC, h.subject_id ASC`,
+            )
+            .all(communityId.toLowerCase(), namespaceId)
+        : sqlite
+            .prepare(
+              `SELECT h.community_id, h.subject_id, h.author_id, h.status, h.tld, h.namespace_id,
+                      h.label, h.token_id, h.generation, h.expected_record_version, h.chosen_wallet,
+                      h.selection_revision, h.chosen_at_ms, h.updated_at_ms, h.source_request_id
+               FROM pirate_v5_selected_handles h
+               JOIN pirate_v4_tlds t ON lower(t.namespace_id) = h.namespace_id
+               WHERE t.retired = 0 AND h.status = 'selected' AND h.namespace_id = ?
+               ORDER BY h.label ASC, h.chosen_at_ms ASC, h.selection_revision ASC, h.subject_id ASC`,
+            )
+            .all(namespaceId)
+    ) as unknown as RawSelectedHandleRow[];
     return rows.map((r) => mapSelectedHandleRow(Object.assign({}, r))).filter(isActiveSelected);
   };
 
   return {
+    assertScopeMatches(expected: ClaimsDbScopeExpectation): BoundClaimsDbScope | null {
+      const scopeRow = sqlite
+        .prepare("SELECT community_id, chain_id, registry, deployment_block FROM pirate_v5_db_scope WHERE id=1")
+        .get() as { community_id: string; chain_id: number; registry: string; deployment_block: string } | undefined;
+      if (scopeRow) {
+        checkScopeMatch(scopeRow, expected, "pirate_v5_db_scope");
+      }
+      const blockScopes = sqlite
+        .prepare(
+          "SELECT DISTINCT community_id, chain_id, registry, deployment_block FROM pirate_v5_indexed_blocks LIMIT 2",
+        )
+        .all() as Array<{ community_id: string; chain_id: number; registry: string; deployment_block: string }>;
+      for (const row of blockScopes) {
+        checkScopeMatch(row, expected, "pirate_v5_indexed_blocks");
+      }
+      if (expected.communityId) {
+        const claimCommunities = sqlite
+          .prepare("SELECT DISTINCT community_id FROM pirate_v4_claims LIMIT 2")
+          .all() as Array<{ community_id: string }>;
+        for (const row of claimCommunities) {
+          checkScopeMatch({ community_id: row.community_id }, expected, "pirate_v4_claims");
+        }
+        const handleCommunities = sqlite
+          .prepare("SELECT DISTINCT community_id FROM pirate_v5_selected_handles LIMIT 2")
+          .all() as Array<{ community_id: string }>;
+        for (const row of handleCommunities) {
+          checkScopeMatch({ community_id: row.community_id }, expected, "pirate_v5_selected_handles");
+        }
+        const tldAuths = sqlite
+          .prepare("SELECT authorization_json FROM pirate_v4_tlds WHERE authorization_json IS NOT NULL")
+          .all() as Array<{ authorization_json: string }>;
+        for (const row of tldAuths) {
+          try {
+            const parsed = JSON.parse(row.authorization_json) as { communityId?: unknown };
+            if (typeof parsed.communityId === "string" && parsed.communityId.length === 66) {
+              checkScopeMatch({ community_id: parsed.communityId }, expected, "pirate_v4_tlds");
+            }
+          } catch {}
+        }
+      }
+      if (!scopeRow) return null;
+      return {
+        communityId: scopeRow.community_id.toLowerCase() as Hex,
+        chainId: Number(scopeRow.chain_id),
+        registry: getAddress(scopeRow.registry),
+        deploymentBlock: String(scopeRow.deployment_block),
+      };
+    },
     listTlds(options: { includeRetired?: boolean } = {}): StoredTldRecord[] {
       const where = options.includeRetired ? "" : "WHERE retired = 0";
       const rows = sqlite
@@ -609,22 +873,36 @@ export function openReadOnlyClaimsDb(sqlitePath: string): ReadOnlyClaimsDbHandle
         .all() as unknown as RawTldRow[];
       return rows.map((r) => mapRow(Object.assign({}, r)));
     },
-    listSelectedHandlesForName(tld: string, label: string): ActiveSelectedHandleRecord[] {
+    listSelectedHandlesForName(tld: string, label: string, communityId?: Hex): ActiveSelectedHandleRecord[] {
       const normalizedTld = parseTldLabel(tld);
       if (!normalizedTld) return [];
       const normalizedLabel = label.trim().toLowerCase();
       const namespaceId = sharedNamespaceIdFor(normalizedTld).toLowerCase();
-      const rows = sqlite
-        .prepare(
-          `SELECT h.community_id, h.subject_id, h.author_id, h.status, h.tld, h.namespace_id,
-                  h.label, h.token_id, h.generation, h.expected_record_version, h.chosen_wallet,
-                  h.selection_revision, h.chosen_at_ms, h.updated_at_ms, h.source_request_id
-           FROM pirate_v5_selected_handles h
-           JOIN pirate_v4_tlds t ON lower(t.namespace_id) = h.namespace_id
-           WHERE t.retired = 0 AND h.status = 'selected' AND h.namespace_id = ? AND h.label = ?
-           ORDER BY h.chosen_at_ms ASC, h.selection_revision ASC, h.subject_id ASC`,
-        )
-        .all(namespaceId, normalizedLabel) as unknown as RawSelectedHandleRow[];
+      const rows = (
+        communityId
+          ? sqlite
+              .prepare(
+                `SELECT h.community_id, h.subject_id, h.author_id, h.status, h.tld, h.namespace_id,
+                        h.label, h.token_id, h.generation, h.expected_record_version, h.chosen_wallet,
+                        h.selection_revision, h.chosen_at_ms, h.updated_at_ms, h.source_request_id
+                 FROM pirate_v5_selected_handles h
+                 JOIN pirate_v4_tlds t ON lower(t.namespace_id) = h.namespace_id
+                 WHERE t.retired = 0 AND h.status = 'selected' AND h.community_id = ? AND h.namespace_id = ? AND h.label = ?
+                 ORDER BY h.chosen_at_ms ASC, h.selection_revision ASC, h.subject_id ASC`,
+              )
+              .all(communityId.toLowerCase(), namespaceId, normalizedLabel)
+          : sqlite
+              .prepare(
+                `SELECT h.community_id, h.subject_id, h.author_id, h.status, h.tld, h.namespace_id,
+                        h.label, h.token_id, h.generation, h.expected_record_version, h.chosen_wallet,
+                        h.selection_revision, h.chosen_at_ms, h.updated_at_ms, h.source_request_id
+                 FROM pirate_v5_selected_handles h
+                 JOIN pirate_v4_tlds t ON lower(t.namespace_id) = h.namespace_id
+                 WHERE t.retired = 0 AND h.status = 'selected' AND h.namespace_id = ? AND h.label = ?
+                 ORDER BY h.chosen_at_ms ASC, h.selection_revision ASC, h.subject_id ASC`,
+              )
+              .all(namespaceId, normalizedLabel)
+      ) as unknown as RawSelectedHandleRow[];
       return rows.map((r) => mapSelectedHandleRow(Object.assign({}, r))).filter(isActiveSelected);
     },
     listSelectedHandlesForTld: listSelectedHandlesForTldSync,
@@ -666,27 +944,27 @@ export function openReadOnlyClaimsDb(sqlitePath: string): ReadOnlyClaimsDbHandle
     },
     readIndexedLabelsForTld(tld: string) {
       const normalizedTld = parseTldLabel(tld);
-      if (!normalizedTld) return { ready: false, cursorBlock: null, labels: [] };
+      if (!normalizedTld) return { ready: false, cursorBlock: null, cursorBlockHash: null, labels: [] };
       const namespaceId = sharedNamespaceIdFor(normalizedTld).toLowerCase();
       const tldRow = sqlite
         .prepare("SELECT retired, backfilled_block FROM pirate_v4_tlds WHERE lower(namespace_id)=?")
         .get(namespaceId) as { retired: number; backfilled_block: string | null } | undefined;
       const tipRow = sqlite
-        .prepare("SELECT MAX(block_number) AS max_block FROM pirate_v5_indexed_blocks")
-        .get() as { max_block: number | null } | undefined;
+        .prepare("SELECT block_number, block_hash FROM pirate_v5_indexed_blocks ORDER BY block_number DESC LIMIT 1")
+        .get() as { block_number: number; block_hash: string } | undefined;
       if (
         !tldRow ||
-        tipRow?.max_block === null ||
-        tipRow?.max_block === undefined ||
+        !tipRow ||
         !tldRow.backfilled_block ||
         !/^\d+$/.test(tldRow.backfilled_block)
       ) {
-        return { ready: false, cursorBlock: null, labels: [] };
+        return { ready: false, cursorBlock: null, cursorBlockHash: null, labels: [] };
       }
-      const cursorBlock = BigInt(tipRow.max_block);
+      const cursorBlock = BigInt(tipRow.block_number);
+      const cursorBlockHash = tipRow.block_hash.toLowerCase() as Hex;
       const backfilled = BigInt(tldRow.backfilled_block);
       if (backfilled < cursorBlock) {
-        return { ready: false, cursorBlock, labels: [] };
+        return { ready: false, cursorBlock, cursorBlockHash, labels: [] };
       }
       const rows = sqlite
         .prepare("SELECT DISTINCT label FROM pirate_v5_tokens WHERE namespace_id = ? ORDER BY label ASC")
@@ -694,6 +972,7 @@ export function openReadOnlyClaimsDb(sqlitePath: string): ReadOnlyClaimsDbHandle
       return {
         ready: true,
         cursorBlock,
+        cursorBlockHash,
         labels: rows.map((r) => String(r.label).toLowerCase()),
       };
     },

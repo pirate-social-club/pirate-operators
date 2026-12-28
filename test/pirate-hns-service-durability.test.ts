@@ -286,6 +286,8 @@ test("Claim server logs one concise structured JSON line per HTTP 5xx without le
     logError: (line) => {
       loggedLines.push(line);
     },
+    startIndexerOnLaunch: false,
+    indexerIntervalSeconds: 0,
   });
 
   try {
@@ -372,6 +374,8 @@ test("Claim server logs one concise structured JSON line per HTTP 5xx without le
     sourceOptions: async () => {
       throw new V4RegistryError("rpc_error", secretRpcMessage);
     },
+    startIndexerOnLaunch: false,
+    indexerIntervalSeconds: 0,
   });
   try {
     const res = await fetch(`${defaultLogServer.url}/api/pirate-names/quote?label=alpha1234`, {

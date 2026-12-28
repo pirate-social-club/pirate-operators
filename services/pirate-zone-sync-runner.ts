@@ -45,12 +45,14 @@ import {
 } from "../packages/community-names/pirate-zone-publisher.ts";
 import type { V4NamespaceProofPort } from "../packages/community-names/v4-claims.ts";
 import {
+  assertClaimsDbScopeMatches,
   listSelectedHandlesForTld,
   listStoredTlds,
   openReadOnlyClaimsDb,
   readIndexedLabelsForTld,
   readSelectionRevisionDigestForTld,
   type ActiveSelectedHandleRecord,
+  type ClaimsDbScopeExpectation,
 } from "../packages/community-names/tld-store.ts";
 import {
   isCanonicalTldLabel,
@@ -98,6 +100,8 @@ export interface ZoneSyncConfig {
   mode: "once" | "interval";
   intervalSeconds: number;
   tld: string;
+  /** Optional communityId scope bound into the shared claims DB. */
+  communityId?: Hex;
   /** Path to the claims SQLite database (required when `zonePolicy.defaultProfileHost` is configured and no hostedOwners/claimsDb port is injected). */
   claimsDbPath?: string;
   /** Optional writable SQLite path owned by `pirate-dns` for `pirate_v5_published_dns` reconciliation state.
@@ -143,6 +147,7 @@ export interface ZoneSyncCycleResult {
 export interface MultiTldZoneSyncConfig {
   mode: "once" | "interval";
   intervalSeconds: number;
+  communityId?: Hex;
   claimsDbPath?: string;
   publishedDnsDbPath?: string;
   zones: ZoneSyncConfig[];
@@ -408,10 +413,15 @@ export function parseZoneSyncConfig(raw: unknown): ZoneSyncConfig {
       : {}),
   };
 
+  const communityId =
+    obj.communityId === undefined
+      ? undefined
+      : (requireNonzeroBytes32(obj.communityId, "invalid_config"), String(obj.communityId).toLowerCase() as Hex);
   return {
     mode,
     intervalSeconds,
     tld,
+    ...(communityId ? { communityId } : {}),
     ...(claimsDbPath !== undefined ? { claimsDbPath } : {}),
     ...(publishedDnsDbPath !== undefined ? { publishedDnsDbPath } : {}),
     rpcUrl,
@@ -493,9 +503,14 @@ export function parseMultiZoneSyncConfig(raw: unknown): MultiTldZoneSyncConfig {
   if (publishedDnsDbPath !== undefined && publishedDnsDbPath.length === 0) {
     throw new Error("invalid_config: publishedDnsDbPath cannot be empty");
   }
+  const communityId =
+    obj.communityId === undefined
+      ? undefined
+      : (requireNonzeroBytes32(obj.communityId, "invalid_config"), String(obj.communityId).toLowerCase() as Hex);
   const shared: Record<string, unknown> = {
     mode,
     intervalSeconds,
+    ...(communityId ? { communityId } : {}),
     ...(claimsDbPath !== undefined ? { claimsDbPath } : {}),
     ...(publishedDnsDbPath !== undefined ? { publishedDnsDbPath } : {}),
     ...(obj.rpcUrl !== undefined ? { rpcUrl: obj.rpcUrl } : {}),
@@ -530,6 +545,7 @@ export function parseMultiZoneSyncConfig(raw: unknown): MultiTldZoneSyncConfig {
   return {
     mode,
     intervalSeconds,
+    ...(communityId ? { communityId } : {}),
     ...(claimsDbPath !== undefined ? { claimsDbPath } : {}),
     ...(publishedDnsDbPath !== undefined ? { publishedDnsDbPath } : {}),
     zones,
@@ -854,12 +870,22 @@ export class SignedZoneSyncRunner {
     this.#claimsDbPath = this.config.claimsDbPath;
     this.#isWalletLinked = ports.isWalletLinked;
     this.#beforePatch = ports.beforePatch;
+    const expectedScope: ClaimsDbScopeExpectation = {
+      ...(this.config.communityId ? { communityId: this.config.communityId } : {}),
+      chainId: this.config.source.chainId,
+      registry: this.config.source.registry,
+      deploymentBlock: this.config.source.deployment.blockNumber,
+    };
     if (ports.hostedOwners) {
       this.#hostedOwners = ports.hostedOwners;
     } else if (this.#claimsDbPath && !this.#claimsDb) {
-      // Validate read-only access and required claims tables (including Delivery 2 tables) at startup.
+      // Validate read-only access, required tables, and durable DB scope binding at startup!
       const startupCheck = openReadOnlyClaimsDb(this.#claimsDbPath);
-      startupCheck.close();
+      try {
+        startupCheck.assertScopeMatches(expectedScope);
+      } finally {
+        startupCheck.close();
+      }
     }
     if (
       this.config.zonePolicy.defaultProfileHost &&
@@ -881,6 +907,11 @@ export class SignedZoneSyncRunner {
     } else if (this.config.dsLifecycle.stateFilePath) {
       this.#publishedDnsStore = createSqlitePublishedDnsStore(
         join(dirname(this.config.dsLifecycle.stateFilePath), "published-dns.sqlite"),
+      );
+    } else if (this.config.zonePolicy.defaultProfileHost) {
+      // Review-13 point 11: refuse to start DNS hosting without durable storage for published labels.
+      throw new Error(
+        "published_dns_storage_required: DNS hosting (zonePolicy.defaultProfileHost) requires publishedDnsDbPath, dsLifecycle.stateFilePath, claimsDb, or an explicit publishedDnsStore",
       );
     } else {
       this.#publishedDnsStore = createInMemoryPublishedDnsStore();
@@ -977,12 +1008,19 @@ export class SignedZoneSyncRunner {
     retired: boolean;
     selectedHandles: ActiveSelectedHandleRecord[];
     selectionDigest: string;
-    indexed: { ready: boolean; cursorBlock: bigint | null; labels: string[] };
+    indexed: { ready: boolean; cursorBlock: bigint | null; cursorBlockHash: Hex | null; labels: string[] };
   } | null> {
+    const expectedScope: ClaimsDbScopeExpectation = {
+      ...(this.config.communityId ? { communityId: this.config.communityId } : {}),
+      chainId: this.config.source.chainId,
+      registry: this.config.source.registry,
+      deploymentBlock: this.config.source.deployment.blockNumber,
+    };
     if (this.#claimsDb) {
+      await assertClaimsDbScopeMatches(this.#claimsDb, expectedScope);
       const [allTlds, selectedHandles, selectionDigest, indexed] = await Promise.all([
         listStoredTlds(this.#claimsDb, { includeRetired: true }),
-        listSelectedHandlesForTld(this.#claimsDb, this.config.tld),
+        listSelectedHandlesForTld(this.#claimsDb, this.config.tld, this.config.communityId),
         readSelectionRevisionDigestForTld(this.#claimsDb, this.config.tld),
         readIndexedLabelsForTld(this.#claimsDb, this.config.tld),
       ]);
@@ -997,12 +1035,13 @@ export class SignedZoneSyncRunner {
     if (this.#claimsDbPath) {
       const handle = openReadOnlyClaimsDb(this.#claimsDbPath);
       try {
+        handle.assertScopeMatches(expectedScope);
         const allTlds = handle.listTlds({ includeRetired: true });
         const tldRow = allTlds.find((t) => t.tld === this.config.tld);
         const retired = tldRow?.retired === true;
         return {
           retired,
-          selectedHandles: retired ? [] : handle.listSelectedHandlesForTld(this.config.tld),
+          selectedHandles: retired ? [] : handle.listSelectedHandlesForTld(this.config.tld, this.config.communityId),
           selectionDigest: handle.readSelectionRevisionDigestForTld(this.config.tld),
           indexed: handle.readIndexedLabelsForTld(this.config.tld),
         };
@@ -1075,14 +1114,15 @@ export class SignedZoneSyncRunner {
         const dbState = !this.#hostedOwners ? await this.#readClaimsDbState() : null;
         const prePatchDigest = dbState?.selectionDigest ?? null;
 
-        // Reuse the holdings index for label discovery when caught up (scanning only any small
-        // delta above the index cursor instead of rescanning from contract deployment every cycle).
+        // Reuse the holdings index for label discovery when caught up AND its saved tip block hash
+        // matches the live chain (Review-13 point 5: mismatch falls back to full scan).
         const useIndexed =
           this.config.enumerateFromChain &&
           !this.config.labels &&
           dbState !== null &&
           dbState.indexed.ready &&
-          dbState.indexed.cursorBlock !== null;
+          dbState.indexed.cursorBlock !== null &&
+          dbState.indexed.cursorBlockHash !== null;
         const indexedLabels = useIndexed
           ? Array.from(
               new Set([
@@ -1092,6 +1132,8 @@ export class SignedZoneSyncRunner {
               ]),
             )
           : undefined;
+        const indexedCursorBlock = useIndexed ? dbState!.indexed.cursorBlock! : undefined;
+        const indexedCursorBlockHash = useIndexed ? dbState!.indexed.cursorBlockHash! : undefined;
         const indexedDeltaFromBlock =
           useIndexed && dbState!.indexed.cursorBlock !== null
             ? dbState!.indexed.cursorBlock + 1n
@@ -1102,7 +1144,9 @@ export class SignedZoneSyncRunner {
             sourceOptions: sourceOpts,
             tld: this.config.tld,
             ...(this.config.labels ? { labels: this.config.labels } : {}),
-            ...(indexedLabels !== undefined ? { indexedLabels, indexedDeltaFromBlock } : {}),
+            ...(indexedLabels !== undefined
+              ? { indexedLabels, indexedCursorBlock, indexedCursorBlockHash, indexedDeltaFromBlock }
+              : {}),
             extraCoveredLabels: prevPublishedLabels,
             enumerateFromChain: this.config.enumerateFromChain,
             proofs: this.#proofs,
@@ -1485,10 +1529,25 @@ export class MultiTldZoneSyncRunner {
     this.#publishedDnsDbPath = config.publishedDnsDbPath;
     this.#baseConfig = config.zones[0];
     if (this.#claimsDbPath) {
-      // Fail closed at startup if the claims database is unreadable or missing required tables.
+      // Fail closed at startup if the claims database is unreadable, missing required tables,
+      // or bound to a different community/chain/registry/deployment block!
       const startupCheck = openReadOnlyClaimsDb(this.#claimsDbPath);
-      startupCheck.close();
+      try {
+        if (this.#baseConfig) {
+          startupCheck.assertScopeMatches({
+            ...(config.communityId ?? this.#baseConfig.communityId
+              ? { communityId: config.communityId ?? this.#baseConfig.communityId }
+              : {}),
+            chainId: this.#baseConfig.source.chainId,
+            registry: this.#baseConfig.source.registry,
+            deploymentBlock: this.#baseConfig.source.deployment.blockNumber,
+          });
+        }
+      } finally {
+        startupCheck.close();
+      }
     }
+    const anyZoneHostsProfiles = config.zones.some((z) => z.zonePolicy.defaultProfileHost !== undefined);
     if (ports.publishedDnsStore) {
       this.#publishedDnsStore = ports.publishedDnsStore;
     } else if (this.#publishedDnsDbPath) {
@@ -1498,6 +1557,11 @@ export class MultiTldZoneSyncRunner {
     } else if (this.#baseConfig?.dsLifecycle.stateFilePath) {
       this.#publishedDnsStore = createSqlitePublishedDnsStore(
         join(dirname(this.#baseConfig.dsLifecycle.stateFilePath), "published-dns.sqlite"),
+      );
+    } else if (anyZoneHostsProfiles) {
+      // Review-13 point 11: refuse to start DNS hosting without durable storage for published labels.
+      throw new Error(
+        "published_dns_storage_required: DNS hosting (zonePolicy.defaultProfileHost) requires publishedDnsDbPath, dsLifecycle.stateFilePath, claimsDb, or an explicit publishedDnsStore",
       );
     } else {
       this.#publishedDnsStore = createInMemoryPublishedDnsStore();

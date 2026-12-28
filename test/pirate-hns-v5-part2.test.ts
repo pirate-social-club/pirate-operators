@@ -34,8 +34,12 @@ import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
 import { accountSession, loginChallenge, loginVerify } from "../packages/community/accounts.ts";
 import {
+  applyClaimAttachedPrimaryChoiceV5,
   createCommunityDbWalletLinkChecker,
   observeLiveNameSafeAndLatestV5,
+  PrimaryHandleError,
+  readClaimPrimaryChoiceDecision,
+  selectPrimaryHandleV5,
   syncHoldingsIndexV5,
   type MemberHoldingsViewV5,
   type MemberReceivedViewV5,
@@ -53,7 +57,9 @@ import {
 import { generateProfileHostKeyPair } from "../packages/community-names/profile-host-certs.ts";
 import { executePlannedRegistryActions, planOperatorGiftV5 } from "../packages/community-names/tld-admission.ts";
 import {
+  listSelectedHandlesForName,
   openReadOnlyClaimsDb,
+  readIndexedLabelsForTld,
   retireStoredTld,
   upsertStoredTld,
 } from "../packages/community-names/tld-store.ts";
@@ -76,16 +82,20 @@ import {
 } from "../services/pirate-name-claim-server.ts";
 import type { PirateClaimView } from "../services/pirate-name-claim-service.ts";
 import {
+  createCachedProfileChainPort,
   createClaimDbProfileLookup,
   createCommunityApiProfileHostLookup,
   createV4ProfileChainPort,
   resolveProfileHostView,
   startPirateProfileHost,
   type MemberProfileSummary,
+  type OnChainNameOwnership,
 } from "../services/pirate-profile-host.ts";
 import {
   MultiTldZoneSyncRunner,
   parseMultiZoneSyncConfig,
+  parseZoneSyncConfig,
+  SignedZoneSyncRunner,
 } from "../services/pirate-zone-sync-runner.ts";
 import { communityRuntime } from "./community-runtime.ts";
 import { fetchDaneVerifiedHttps } from "./helpers/profile-host-test-helpers.ts";
@@ -336,6 +346,8 @@ test("Part 2.1: chunked outage catch-up, empty blocks, scope binding, newly enro
       signSubmitterTx: async (tx) => (await stack.accounts.submitter.signTransaction(tx)) as TransactionSerializedEIP1559,
       sourceOptions: stack.sourceOptions,
       afterBroadcast: async () => { await stack.settle(); },
+      startIndexerOnLaunch: false,
+      indexerIntervalSeconds: 0,
     });
 
     const mintToken = async (subjectId: string, authorId: Hex, recipient: Address) =>
@@ -407,6 +419,8 @@ test("Part 2.1: chunked outage catch-up, empty blocks, scope binding, newly enro
       const holdings1 = (await (await fetch(`${server.url}/api/pirate-names/holdings`, {
         headers: { authorization: `Bearer ${tokA}` },
       })).json()) as MemberHoldingsViewV5;
+      assert.equal(holdings1.indexUpToDate, true);
+      assert.ok(holdings1.indexedBlockNumber !== null);
       assert.deepEqual(
         holdings1.holdings.map((h) => h.name).sort(),
         ["gifted01.testtld", "sailor01.testtld"],
@@ -460,7 +474,7 @@ test("Part 2.1: chunked outage catch-up, empty blocks, scope binding, newly enro
       await stack.settle();
       await server.syncHoldingsIndex({ chunkBlocks: 3n });
 
-      // Member B now sees "You received a name", and Member A's primary choice no longer counts!
+      // Member B now sees "You received a name", Member A's /holdings no longer lists sailor01, and choice is inactive!
       const recB1 = (await (await fetch(`${server.url}/api/pirate-names/received`, {
         headers: { authorization: `Bearer ${tokB}` },
       })).json()) as MemberReceivedViewV5;
@@ -468,6 +482,15 @@ test("Part 2.1: chunked outage catch-up, empty blocks, scope binding, newly enro
       assert.equal(recB1.items[0]!.name, "sailor01.testtld");
       assert.equal(recB1.items[0]!.message, "You received a name");
       assert.equal(recB1.items[0]!.receivedKind, "transfer");
+
+      const holdingsABeforeReorg = (await (await fetch(`${server.url}/api/pirate-names/holdings`, {
+        headers: { authorization: `Bearer ${tokA}` },
+      })).json()) as MemberHoldingsViewV5;
+      assert.equal(
+        holdingsABeforeReorg.holdings.some((h) => h.name === "sailor01.testtld"),
+        false,
+        "after transfer, Member A's /holdings must not list sailor01.testtld",
+      );
 
       const priA1 = (await (await fetch(`${server.url}/api/pirate-names/primary`, {
         headers: { authorization: `Bearer ${tokA}` },
@@ -483,11 +506,28 @@ test("Part 2.1: chunked outage catch-up, empty blocks, scope binding, newly enro
       assert.equal(syncReorg.reorged, true, "same-height block hash replacement must trigger reorg recovery");
       assert.ok(syncReorg.rewoundToBlock !== null);
 
-      // Member B's received item disappeared; Member A's original valid choice AUTOMATICALLY came back!
+      // Member B's received item disappeared; Member A's /holdings AND original valid choice BOTH came back!
       const recB2 = (await (await fetch(`${server.url}/api/pirate-names/received`, {
         headers: { authorization: `Bearer ${tokB}` },
       })).json()) as MemberReceivedViewV5;
       assert.equal(recB2.items.length, 0, "reorg removing transfer must clear Member B's received item");
+
+      const holdingsAAfterReorg = (await (await fetch(`${server.url}/api/pirate-names/holdings`, {
+        headers: { authorization: `Bearer ${tokA}` },
+      })).json()) as MemberHoldingsViewV5;
+      assert.equal(
+        holdingsAAfterReorg.holdings.some((h) => h.name === "sailor01.testtld"),
+        true,
+        "reorg removing transfer must replay logs so first holder's /holdings lists sailor01.testtld again",
+      );
+      const holdingsBAfterReorg = (await (await fetch(`${server.url}/api/pirate-names/holdings`, {
+        headers: { authorization: `Bearer ${tokB}` },
+      })).json()) as MemberHoldingsViewV5;
+      assert.equal(
+        holdingsBAfterReorg.holdings.some((h) => h.name === "sailor01.testtld"),
+        false,
+        "reorg removing transfer must remove sailor01.testtld from Member B's /holdings",
+      );
 
       const priA2 = (await (await fetch(`${server.url}/api/pirate-names/primary`, {
         headers: { authorization: `Bearer ${tokA}` },
@@ -606,6 +646,8 @@ test("Part 2.2: multi-wallet bindings via proxy, unlink ends publication immedia
       signSubmitterTx: async (tx) => (await stack.accounts.submitter.signTransaction(tx)) as TransactionSerializedEIP1559,
       sourceOptions: stack.sourceOptions,
       afterBroadcast: async () => { await stack.settle(); },
+      startIndexerOnLaunch: false,
+      indexerIntervalSeconds: 0,
     });
 
     const proxyPorts = {
@@ -795,6 +837,27 @@ test("Part 2.2: multi-wallet bindings via proxy, unlink ends publication immedia
         });
         // Note: server uses live `isWalletLinked` on runtime.db where A2 is bound to user1 -> 403 wallet_not_linked!
         assert.equal(selU3.status, 403);
+        // Review-13 point 12: If Account 3 also has wallet A2 linked (shared wallet), PUT /primary MUST say
+        // another account chose `gifted01.testtld` first (`name_already_chosen`, 409) instead of returning it!
+        await assert.rejects(
+          () =>
+            selectPrimaryHandleV5({
+              db: claimsDb.db,
+              communityId,
+              subjectId: `club.testtld:${user3.sess.account_id}`,
+              authorId: user3.sess.author_id as Hex,
+              recipient: stack.accounts.holderC.address,
+              wallets: [stack.accounts.holderC.address, walletA2.address],
+              tld: "testtld",
+              label: "gifted01",
+              sourceOptions: stack.sourceOptions,
+              isWalletLinked: sharedChecker,
+            }),
+          (err: unknown) =>
+            err instanceof PrimaryHandleError && err.code === "name_already_chosen" && err.status === 409,
+          "PUT /primary must refuse 409 name_already_chosen when another account using the same wallet chose it first",
+        );
+
         // Insert Account 3's later choice row (simulating two accounts sharing a wallet in a multi-binding deployment)
         // and verify earliest chooser (Account 1) wins while Account 1 has W2 linked, and Account 3 wins if Account 1 unlinks!
         await claimsDb.db
@@ -845,10 +908,46 @@ test("Part 2.2: multi-wallet bindings via proxy, unlink ends publication immedia
         });
         assert.equal(afterUnlinkView.kind, "plain", "unlinking wallet A2 must end publication immediately");
 
-        // Account 1's next /holdings call sees A2 gone and clears the stale selection!
+        // Review-13 point 8: A GET changes NOTHING in DB! Calling GET /holdings without A2 returns primary: null,
+        // while leaving `pirate_v5_selected_handles` untouched (status still 'selected', revision unchanged).
+        const rowBeforeGet = await claimsDb.db
+          .prepare("SELECT status, selection_revision FROM pirate_v5_selected_handles WHERE subject_id=?")
+          .bind(`club.testtld:${user1.sess.account_id}`)
+          .first<{ status: string; selection_revision: number }>();
         const holdingsAfterUnlink = (await (await proxyReq(user1, "GET", "/api/pirate-names/holdings"))!.json()) as MemberHoldingsViewV5;
         assert.equal(holdingsAfterUnlink.primary, null);
         assert.equal(holdingsAfterUnlink.holdings.some((h) => h.name === "gifted01.testtld"), false);
+        const rowAfterGet = await claimsDb.db
+          .prepare("SELECT status, selection_revision FROM pirate_v5_selected_handles WHERE subject_id=?")
+          .bind(`club.testtld:${user1.sess.account_id}`)
+          .first<{ status: string; selection_revision: number }>();
+        assert.equal(rowAfterGet?.status, "selected", "GET /holdings MUST NOT clear pirate_v5_selected_handles");
+        assert.equal(rowAfterGet?.selection_revision, rowBeforeGet?.selection_revision);
+
+        // Review-13 point 8: `reconcileWalletUnlink` ITSELF clears the choice in DB!
+        const clearedByUnlink = await server.reconcileWalletUnlink(
+          `club.testtld:${user1.sess.account_id}`,
+          [stack.accounts.memberA.address],
+        );
+        assert.equal(clearedByUnlink, true, "reconcileWalletUnlink must clear unlinked wallet's choice directly");
+        const rowAfterReconcile = await claimsDb.db
+          .prepare("SELECT status, selection_revision FROM pirate_v5_selected_handles WHERE subject_id=?")
+          .bind(`club.testtld:${user1.sess.account_id}`)
+          .first<{ status: string; selection_revision: number }>();
+        assert.equal(rowAfterReconcile?.status, "cleared");
+        assert.equal(rowAfterReconcile?.selection_revision, (rowBeforeGet?.selection_revision ?? 0) + 1);
+
+        // Even if wallet A2 is re-bound later, the cleared choice stays cleared!
+        await runtime.db
+          .prepare(
+            "INSERT INTO credential_bindings(binding_id, account_id, namespace, network, subject, created_at) VALUES(?,?,?,?,?,?)",
+          )
+          .bind("binding-a2-u1-rebound", user1.sess.account_id, "moss", 6343, walletA2.address.toLowerCase(), Math.floor(Date.now() / 1000))
+          .run();
+        const priAfterRelink = (await (await proxyReq(user1, "GET", "/api/pirate-names/primary"))!.json()) as {
+          primary: unknown;
+        };
+        assert.equal(priAfterRelink.primary, null, "cleared choice after reconcileWalletUnlink must stay cleared even if wallet re-links");
 
         // Advance chain 366 days -> `mariner2.testtld` enters 30-day Grace period:
         // listed privately as renewable=true, selectable=false; PUT /primary refused 409!
@@ -1264,6 +1363,8 @@ test("Part 2.4: profile post-lookup clear recheck, 60s outage cap to plain page,
       signSubmitterTx: async (tx) => (await stack.accounts.submitter.signTransaction(tx)) as TransactionSerializedEIP1559,
       sourceOptions: stack.sourceOptions,
       afterBroadcast: async () => { await stack.settle(); },
+      startIndexerOnLaunch: false,
+      indexerIntervalSeconds: 0,
     });
 
     const mint = (subjectId: string, authorId: Hex, recipient: Address) =>
@@ -1573,6 +1674,1131 @@ test("Part 2.4: profile post-lookup clear recheck, 60s outage cap to plain page,
       await server.close();
     }
   } finally {
+    await pdns.close();
+    await stack.dispose();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Part 2.5 (REVIEW-13 points 1, 2, 3, 4): claim choice decided once, uncertainty retry, pre-quote clear, server background finisher, 1000-block RPC budget, mid-catchup TLD enrollment, and non-blocking /holdings", { timeout: 120_000 }, async () => {
+  const stack = await startLocalV4Stack();
+  const tmpDir = makeTempDir("pirate-v5-p2-r13a-");
+  const sqlitePath = join(tmpDir, "claims.sqlite");
+
+  // Programmable JSON-RPC proxy to count calls, freeze safe block, inject mid-catchup hooks, and gate getLogs!
+  const counts = { eth_getBlockByNumber: 0, eth_getLogs: 0 };
+  let frozenSafeHex: Hex | null = null;
+  let onGetLogsHook: (() => Promise<void>) | null = null;
+  let failAllEthCalls = false;
+  let getLogsGate: Promise<void> | null = null;
+  const rpcServer = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+    const rawBody = Buffer.concat(chunks).toString("utf8");
+    const parsed = JSON.parse(rawBody) as
+      | { id: unknown; method: string; params?: unknown[] }
+      | Array<{ id: unknown; method: string; params?: unknown[] }>;
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    for (const item of list) {
+      if (item.method === "eth_getBlockByNumber") counts.eth_getBlockByNumber += 1;
+      if (item.method === "eth_getLogs") {
+        counts.eth_getLogs += 1;
+        if (onGetLogsHook) {
+          const hook = onGetLogsHook;
+          onGetLogsHook = null;
+          await hook();
+        }
+        if (getLogsGate) await getLogsGate;
+      }
+    }
+    if (failAllEthCalls && list.some((i) => i.method === "eth_call")) {
+      res.writeHead(502, { "content-type": "application/json" }).end(JSON.stringify({ error: "injected_rpc_failure" }));
+      return;
+    }
+    const rewritten = list.map((item) => {
+      if (frozenSafeHex && item.method === "eth_getBlockByNumber" && Array.isArray(item.params) && item.params[0] === "safe") {
+        return { ...item, params: [frozenSafeHex, item.params[1] ?? false] };
+      }
+      return item;
+    });
+    const upstream = await fetch(stack.rpcUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(Array.isArray(parsed) ? rewritten : rewritten[0]),
+    });
+    const text = await upstream.text();
+    res.writeHead(upstream.status, { "content-type": "application/json" }).end(text);
+  });
+  await new Promise<void>((r) => rpcServer.listen(0, "127.0.0.1", r));
+  const rpcAddr = rpcServer.address();
+  assert.ok(rpcAddr && typeof rpcAddr !== "string");
+  const proxyRpcUrl = `http://127.0.0.1:${rpcAddr.port}`;
+  const proxySourceOptions = async () => ({ ...(await stack.sourceOptions()), rpcUrl: proxyRpcUrl });
+
+  try {
+    const tld1 = await stack.admitTld({ tld: "testtld", authTag: "r13a-t1", scopeTag: "r13a-s1" });
+    const tld2 = await stack.admitTld({ tld: "secondtld", authTag: "r13a-t2", scopeTag: "r13a-s2" });
+    const communityId = tld1.scopeAuth.communityId;
+    const keys = makeEd25519PemPair();
+    const authorA = `0x${"a1".repeat(32)}` as Hex;
+    const authorB = `0x${"b2".repeat(32)}` as Hex;
+    const authorC = `0x${"c3".repeat(32)}` as Hex;
+
+    let onQuoteHook: (() => Promise<void>) | null = null;
+    const makeProofs = (authHash: Hex, evidenceHash: Hex): V4ScopeProofPort => ({
+      async verifyNamespace() {
+        return { namespaceAuthorizationHash: authHash, validUntil: (await stack.currentNow()) + 7200n, finish: async () => {} };
+      },
+      async verifyScope() {
+        if (onQuoteHook) {
+          const fn = onQuoteHook;
+          onQuoteHook = null;
+          await fn();
+        }
+        return { evidenceHash, validUntil: (await stack.currentNow()) + 7200n, finish: async () => {} };
+      },
+    });
+
+    // Mint an early gift `midgift.secondtld` BEFORE `secondtld` is enrolled (for Point 3!).
+    const chain = makeChain(stack.rpcUrl);
+    const wAdmin = createWalletClient({ chain, account: stack.accounts.admin, transport: http(stack.rpcUrl) });
+    const wMemberA = createWalletClient({ chain, account: stack.accounts.memberA, transport: http(stack.rpcUrl) });
+    const giftPlan = await planOperatorGiftV5(await stack.sourceOptions(), {
+      tld: "secondtld",
+      label: "midgift1",
+      recipient: stack.accounts.memberA.address,
+    });
+    assert.equal(giftPlan.status, "gift_ready");
+    await executePlannedRegistryActions(giftPlan.actions, async (action) => {
+      const hash = await wAdmin.sendTransaction({ to: action.to, data: action.calldata, value: 0n });
+      await stack.publicClient.waitForTransactionReceipt({ hash });
+      return hash;
+    });
+    await stack.settle();
+
+    // Start claim server with ONLY `testtld` enrolled and default startup+timer indexer (Point 4: 1s timer).
+    const server = await startPirateNameClaimServer({
+      config: {
+        host: "127.0.0.1",
+        port: 0,
+        tld: "testtld",
+        tlds: [{ tld: "testtld", authorization: tld1.scopeAuth, claimsEnabled: true }],
+        sqlitePath,
+        rpcUrl: proxyRpcUrl,
+        source: stack.source,
+        expectedSourceSha256: sharedSourceSha256V4(stack.source),
+        maxSourceAgeSeconds: 900,
+        authorization: tld1.scopeAuth,
+        timing: { signingMarginSeconds: 30, inclusionMarginSeconds: 30 },
+        gas: {
+          gasLimit: 500_000n,
+          maxFeePerGas: 2_000_000_000n,
+          maxPriorityFeePerGas: 1_000_000_000n,
+          budgetBucket: keccak256(stringToHex("p2-r13a-budget")),
+          budgetLimitWei: 10n * 10n ** 18n,
+        },
+        auth: {
+          audience: "pirate-claim-r13a",
+          maxTokenLifetimeSeconds: 300,
+          clockSkewSeconds: 30,
+          issuers: [{ issuer: "club.local", communityId, keyId: "k1", publicKeyPem: keys.publicKeyPem }],
+        },
+        suggestMaxAttempts: 5,
+        indexerIntervalSeconds: 1,
+      },
+      proofsByTld: new Map([
+        ["testtld", makeProofs(tld1.authHash, tld1.scopeAuth.evidenceHash)],
+        ["secondtld", makeProofs(tld2.authHash, tld2.scopeAuth.evidenceHash)],
+      ]),
+      signGrant: (td) => stack.accounts.grantSigner.signTypedData(td as never),
+      submitterAddress: stack.accounts.submitter.address,
+      signSubmitterTx: async (tx) => (await stack.accounts.submitter.signTransaction(tx)) as TransactionSerializedEIP1559,
+      sourceOptions: proxySourceOptions,
+      afterBroadcast: async () => { await stack.settle(); },
+    });
+
+    const mintToken = async (subjectId: string, authorId: Hex, recipient: Address) =>
+      signEd25519ClaimAuthToken(
+        keys.privateKeyPem,
+        {
+          iss: "club.local",
+          aud: "pirate-claim-r13a",
+          communityId,
+          subjectId,
+          authorId,
+          recipient,
+          wallets: [recipient],
+          iat: Math.floor(Date.now() / 1000),
+          exp: Math.floor(Date.now() / 1000) + 240,
+        },
+        "k1",
+      );
+
+    try {
+      const tokA = await mintToken("acct-a", authorA, stack.accounts.memberA.address);
+      const tokB = await mintToken("acct-b", authorB, stack.accounts.memberB.address);
+      const tokC = await mintToken("acct-c", authorC, stack.accounts.holderC.address);
+
+      // Point 4 (startup catch-up): wait briefly for launch catch-up to settle on initial blocks.
+      for (let i = 0; i < 30; i++) {
+        const h = (await (await fetch(`${server.url}/api/pirate-names/holdings`, {
+          headers: { authorization: `Bearer ${tokA}` },
+        })).json()) as MemberHoldingsViewV5;
+        if (h.indexUpToDate) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+
+      // --- Point 3: TLD added DURING chunked catch-up MUST NOT lose its history! ---
+      await stack.testClient.mine({ blocks: 8 });
+      let addedMidChunk = false;
+      onGetLogsHook = async () => {
+        if (addedMidChunk) return;
+        addedMidChunk = true;
+        await server.addTld(
+          { tld: "secondtld", authorization: tld2.scopeAuth, claimsEnabled: true },
+          { proofs: makeProofs(tld2.authHash, tld2.scopeAuth.evidenceHash) },
+        );
+      };
+      await server.syncHoldingsIndex({ chunkBlocks: 2n });
+      assert.equal(addedMidChunk, true, "secondtld must have been enrolled mid-catchup");
+      const checkMidDb = openReadOnlyClaimsDb(sqlitePath);
+      try {
+        const midState = checkMidDb.readIndexedLabelsForTld("secondtld");
+        assert.equal(
+          midState.ready,
+          false,
+          "TLD added mid-catchup must NOT have backfilled_block falsely advanced before backfill",
+        );
+      } finally {
+        checkMidDb.close();
+      }
+      // Next sync MUST backfill secondtld from deploymentBlock and discover `midgift1.secondtld`!
+      const backfillRes = await server.syncHoldingsIndex();
+      assert.ok(backfillRes.backfilledTlds.includes("secondtld"));
+      const checkAfterDb = openReadOnlyClaimsDb(sqlitePath);
+      try {
+        const afterState = checkAfterDb.readIndexedLabelsForTld("secondtld");
+        assert.equal(afterState.ready, true);
+        assert.ok(afterState.labels.includes("midgift1"), "earlier gift on mid-catchup TLD must be recovered");
+      } finally {
+        checkAfterDb.close();
+      }
+
+      // --- Point 2: 1,000 empty blocks MUST NOT ask for every block! ---
+      await stack.testClient.mine({ blocks: 1000 });
+      counts.eth_getBlockByNumber = 0;
+      counts.eth_getLogs = 0;
+      const sync1000 = await server.syncHoldingsIndex();
+      assert.equal(sync1000.chunksProcessed, 1, "1000 empty blocks must fit inside one 2000-block chunk");
+      assert.equal(counts.eth_getLogs, 1, "1000 empty blocks must need only 1 eth_getLogs call");
+      assert.ok(
+        counts.eth_getBlockByNumber <= 5,
+        `1000 empty blocks must NOT fetch every block (got ${counts.eth_getBlockByNumber} eth_getBlockByNumber calls)`,
+      );
+
+      // --- Point 4 (non-blocking /holdings and /received while catch-up is blocked/slow!) ---
+      await stack.testClient.mine({ blocks: 5 });
+      let releaseLogs!: () => void;
+      getLogsGate = new Promise<void>((r) => { releaseLogs = r; });
+      const tStart = Date.now();
+      const [nonBlockHoldingsRes, nonBlockReceivedRes] = await Promise.all([
+        fetch(`${server.url}/api/pirate-names/holdings`, { headers: { authorization: `Bearer ${tokA}` } }),
+        fetch(`${server.url}/api/pirate-names/received`, { headers: { authorization: `Bearer ${tokA}` } }),
+      ]);
+      const elapsedMs = Date.now() - tStart;
+      assert.equal(nonBlockHoldingsRes.status, 200);
+      assert.equal(nonBlockReceivedRes.status, 200);
+      const nbHoldings = (await nonBlockHoldingsRes.json()) as MemberHoldingsViewV5;
+      const nbReceived = (await nonBlockReceivedRes.json()) as MemberReceivedViewV5;
+      assert.equal(nbHoldings.indexUpToDate, false, "/holdings while behind must immediately report indexUpToDate=false");
+      assert.equal(nbReceived.indexUpToDate, false, "/received while behind must immediately report indexUpToDate=false");
+      assert.ok(elapsedMs < 3000, `/holdings must not wait for blocked catch-up (took ${elapsedMs}ms)`);
+      releaseLogs();
+      getLogsGate = null;
+      await server.syncHoldingsIndex();
+
+      // --- Point 1a (proven bug): claim choice is decided ONCE! ---
+      // Choose `firstpick.testtld`, claim `secondpk.secondtld` with selectAsPrimary: true (skipped),
+      // transfer `firstpick.testtld` away, then read `secondpk` status & /mine -> `secondpk` stays private!
+      const cFirst = (await (await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+        body: JSON.stringify({ idempotencyKey: "r13-p1-first-00001", label: "firstpick", tld: "testtld", selectAsPrimary: true }),
+      })).json()) as PirateClaimView;
+      assert.equal(cFirst.state, "consumed");
+      const cSecond = (await (await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+        body: JSON.stringify({ idempotencyKey: "r13-p1-second-0001", label: "secondpk", tld: "secondtld", selectAsPrimary: true }),
+      })).json()) as PirateClaimView;
+      assert.equal(cSecond.state, "consumed");
+      const checkDecDb = openClaimsSqliteD1(sqlitePath);
+      try {
+        assert.equal(await readClaimPrimaryChoiceDecision(checkDecDb.db, cFirst.requestId), "applied");
+        assert.equal(await readClaimPrimaryChoiceDecision(checkDecDb.db, cSecond.requestId), "skipped");
+      } finally {
+        checkDecDb.close();
+      }
+      // Send `firstpick.testtld` away!
+      const firstTokenId = sharedTokenIdFor(sharedNameKeyFor(tld1.namespaceId, "firstpick"), 1n);
+      await stack.publicClient.waitForTransactionReceipt({
+        hash: await wMemberA.writeContract({
+          address: stack.registry,
+          abi: sharedRegistryV4Abi,
+          functionName: "transferFrom",
+          args: [stack.accounts.memberA.address, stack.accounts.memberB.address, firstTokenId],
+        }),
+      });
+      await stack.settle();
+      // Read the old `secondpk` claim status AND `/mine`!
+      const readOldClaim = await fetch(`${server.url}/api/pirate-names/claims/${cSecond.requestId}`, {
+        headers: { authorization: `Bearer ${tokA}` },
+      });
+      assert.equal(readOldClaim.status, 200);
+      const readMine = await fetch(`${server.url}/api/pirate-names/mine`, {
+        headers: { authorization: `Bearer ${tokA}` },
+      });
+      assert.equal(readMine.status, 200);
+      const priAfterOldRead = (await (await fetch(`${server.url}/api/pirate-names/primary`, {
+        headers: { authorization: `Bearer ${tokA}` },
+      })).json()) as { primary: unknown };
+      assert.equal(priAfterOldRead.primary, null, "reading a previously skipped claim must NEVER publish secondpk");
+
+      // --- Point 1b: unreadable existing choice during first confirmation decides NOTHING and retries later! ---
+      const cB1 = (await (await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokB}`, "content-type": "application/json" },
+        body: JSON.stringify({ idempotencyKey: "r13-p1b-first-0001", label: "betaone1", tld: "testtld", selectAsPrimary: true }),
+      })).json()) as PirateClaimView;
+      assert.equal(cB1.state, "consumed");
+      const cB2 = (await (await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokB}`, "content-type": "application/json" },
+        body: JSON.stringify({ idempotencyKey: "r13-p1b-second-001", label: "betatwo2", tld: "secondtld", selectAsPrimary: false }),
+      })).json()) as PirateClaimView;
+      assert.equal(cB2.state, "consumed");
+      // Simulate unreadable chain during decision of a synthetic wish for `betatwo2`:
+      const decDb = openClaimsSqliteD1(sqlitePath);
+      try {
+        failAllEthCalls = true;
+        const uncertain = await applyClaimAttachedPrimaryChoiceV5({
+          db: decDb.db,
+          communityId,
+          subjectId: "club.local:acct-b",
+          authorId: authorB,
+          requestId: cB2.requestId,
+          tld: "secondtld",
+          label: "betatwo2",
+          recipient: stack.accounts.memberB.address,
+          tokenId: BigInt(cB2.receipt!.tokenId),
+          generation: BigInt(cB2.receipt!.generation),
+          claimTimeSelectionRevision: 1,
+          sourceOptions: proxySourceOptions,
+        });
+        assert.equal(uncertain.outcome, "uncertain", "unreadable chain must return uncertain and decide nothing");
+        assert.equal(
+          await readClaimPrimaryChoiceDecision(decDb.db, cB2.requestId),
+          null,
+          "uncertain check must not record applied or skipped",
+        );
+        // Existing choice `betaone1` must still be intact!
+        failAllEthCalls = false;
+        const priB = (await (await fetch(`${server.url}/api/pirate-names/primary`, {
+          headers: { authorization: `Bearer ${tokB}` },
+        })).json()) as { primary: { name: string } | null };
+        assert.equal(priB.primary?.name, "betaone1.testtld", "unreadable existing choice must not be overwritten");
+        // Retry once chain is reachable -> now conclusively skipped!
+        const decidedLater = await applyClaimAttachedPrimaryChoiceV5({
+          db: decDb.db,
+          communityId,
+          subjectId: "club.local:acct-b",
+          authorId: authorB,
+          requestId: cB2.requestId,
+          tld: "secondtld",
+          label: "betatwo2",
+          recipient: stack.accounts.memberB.address,
+          tokenId: BigInt(cB2.receipt!.tokenId),
+          generation: BigInt(cB2.receipt!.generation),
+          claimTimeSelectionRevision: 1,
+          sourceOptions: proxySourceOptions,
+        });
+        assert.equal(decidedLater.outcome, "skipped");
+        assert.equal(await readClaimPrimaryChoiceDecision(decDb.db, cB2.requestId), "skipped");
+      } finally {
+        failAllEthCalls = false;
+        decDb.close();
+      }
+
+      // --- Point 1c: clear DURING initial quote BEFORE claim persists is honored (revision read before quote)! ---
+      onQuoteHook = async () => {
+        const del = await fetch(`${server.url}/api/pirate-names/primary`, {
+          method: "DELETE",
+          headers: { authorization: `Bearer ${tokC}` },
+        });
+        assert.equal(del.status, 200);
+      };
+      const cClearDuringQuote = (await (await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokC}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          idempotencyKey: "r13-p1c-quote-0001",
+          label: "clearquote",
+          tld: "testtld",
+          selectAsPrimary: true,
+        }),
+      })).json()) as PirateClaimView;
+      assert.equal(cClearDuringQuote.state, "consumed");
+      const priCAfterQuoteClear = (await (await fetch(`${server.url}/api/pirate-names/primary`, {
+        headers: { authorization: `Bearer ${tokC}` },
+      })).json()) as { primary: unknown };
+      assert.equal(
+        priCAfterQuoteClear.primary,
+        null,
+        "clearing during initial quote must advance revision past pre-quote baseline so claim choice is skipped",
+      );
+
+      // --- Point 1d: server finishes pending claim with wish ITSELF via background timer (member never polls)! ---
+      const currentBlock = await stack.publicClient.getBlockNumber({ cacheTime: 0 });
+      frozenSafeHex = `0x${currentBlock.toString(16)}` as Hex;
+      const pendingClaimRes = await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokC}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          idempotencyKey: "r13-p1d-bg-000001",
+          label: "bgfinish1",
+          tld: "secondtld",
+          selectAsPrimary: true,
+        }),
+      });
+      assert.equal(pendingClaimRes.status, 200);
+      const pendingClaim = (await pendingClaimRes.json()) as PirateClaimView;
+      assert.equal(pendingClaim.state, "pending", "claim must return pending while safe block is behind");
+
+      // Unfreeze safe block (member NEVER calls GET /claims/:id or GET /mine!).
+      frozenSafeHex = null;
+      let autoApplied = false;
+      for (let i = 0; i < 40; i++) {
+        const priAuto = (await (await fetch(`${server.url}/api/pirate-names/primary`, {
+          headers: { authorization: `Bearer ${tokC}` },
+        })).json()) as { primary: { name: string } | null };
+        if (priAuto.primary?.name === "bgfinish1.secondtld") {
+          autoApplied = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      assert.equal(
+        autoApplied,
+        true,
+        "server background loop must finish pending selectAsPrimary claim without member keeping page open",
+      );
+    } finally {
+      frozenSafeHex = null;
+      failAllEthCalls = false;
+      getLogsGate = null;
+      await server.close();
+    }
+  } finally {
+    await new Promise<void>((r) => rpcServer.close(() => r()));
+    await stack.dispose();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Part 2.6 (REVIEW-13 points 5, 6, 7, 9, 10, 11 + mutation gaps): DNS index hash fallback & orphan cleanup, startup scope refusal, chain-down /holdings without RPC URL leak, atomic TLD retirement & empty /mine, profile sequential check + expiry + 15s cache + recordVersion + 60s cap, and mandatory DNS storage", { timeout: 120_000 }, async () => {
+  const stack = await startLocalV4Stack();
+  const pdns = await startToggleablePowerDnsApi("p2-r13b-key");
+  const tmpDir = makeTempDir("pirate-v5-p2-r13b-");
+  const sqlitePath = join(tmpDir, "claims.sqlite");
+  const publishedDnsDbPath = join(tmpDir, "published-dns.sqlite");
+
+  // RPC proxy with a SECRET path segment (Point 7: MUST NEVER leak in any HTTP error response!).
+  let rpcDown = false;
+  const secretRpcPath = "/v2/SECRET-RPC-KEY-999";
+  const secretRpcServer = createServer(async (req, res) => {
+    if (rpcDown) {
+      req.socket.destroy();
+      return;
+    }
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+    const upstream = await fetch(stack.rpcUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: Buffer.concat(chunks),
+    });
+    const text = await upstream.text();
+    res.writeHead(upstream.status, { "content-type": "application/json" }).end(text);
+  });
+  await new Promise<void>((r) => secretRpcServer.listen(0, "127.0.0.1", r));
+  const secretRpcAddr = secretRpcServer.address();
+  assert.ok(secretRpcAddr && typeof secretRpcAddr !== "string");
+  const secretRpcUrl = `http://127.0.0.1:${secretRpcAddr.port}${secretRpcPath}`;
+  const secretSourceOptions = async () => ({ ...(await stack.sourceOptions()), rpcUrl: secretRpcUrl });
+
+  try {
+    const tld1 = await stack.admitTld({ tld: "testtld", authTag: "r13b-t1", scopeTag: "r13b-s1" });
+    const tld2 = await stack.admitTld({ tld: "secondtld", authTag: "r13b-t2", scopeTag: "r13b-s2" });
+    const communityId = tld1.scopeAuth.communityId;
+    const keys = makeEd25519PemPair();
+    const keyMaterial = generateProfileHostKeyPair();
+    const authorA = `0x${"a1".repeat(32)}` as Hex;
+    const makeProofs = (authHash: Hex, evidenceHash: Hex): V4ScopeProofPort => ({
+      async verifyNamespace() {
+        return { namespaceAuthorizationHash: authHash, validUntil: (await stack.currentNow()) + 7200n, finish: async () => {} };
+      },
+      async verifyScope() {
+        return { evidenceHash, validUntil: (await stack.currentNow()) + 7200n, finish: async () => {} };
+      },
+    });
+
+    const baseServerConfig = {
+      host: "127.0.0.1",
+      port: 0,
+      tld: "testtld",
+      tlds: [
+        { tld: "testtld", authorization: tld1.scopeAuth, claimsEnabled: true },
+        { tld: "secondtld", authorization: tld2.scopeAuth, claimsEnabled: true },
+      ],
+      sqlitePath,
+      rpcUrl: secretRpcUrl,
+      source: stack.source,
+      expectedSourceSha256: sharedSourceSha256V4(stack.source),
+      maxSourceAgeSeconds: 900,
+      authorization: tld1.scopeAuth,
+      timing: { signingMarginSeconds: 30, inclusionMarginSeconds: 30 },
+      gas: {
+        gasLimit: 500_000n,
+        maxFeePerGas: 2_000_000_000n,
+        maxPriorityFeePerGas: 1_000_000_000n,
+        budgetBucket: keccak256(stringToHex("p2-r13b-budget")),
+        budgetLimitWei: 10n * 10n ** 18n,
+      },
+      auth: {
+        audience: "pirate-claim-r13b",
+        maxTokenLifetimeSeconds: 300,
+        clockSkewSeconds: 30,
+        issuers: [{ issuer: "club.local", communityId, keyId: "k1", publicKeyPem: keys.publicKeyPem }],
+      },
+      suggestMaxAttempts: 5,
+    };
+
+    const server = await startPirateNameClaimServer({
+      config: baseServerConfig,
+      proofsByTld: new Map([
+        ["testtld", makeProofs(tld1.authHash, tld1.scopeAuth.evidenceHash)],
+        ["secondtld", makeProofs(tld2.authHash, tld2.scopeAuth.evidenceHash)],
+      ]),
+      signGrant: (td) => stack.accounts.grantSigner.signTypedData(td as never),
+      submitterAddress: stack.accounts.submitter.address,
+      signSubmitterTx: async (tx) => (await stack.accounts.submitter.signTransaction(tx)) as TransactionSerializedEIP1559,
+      sourceOptions: secretSourceOptions,
+      afterBroadcast: async () => { await stack.settle(); },
+      startIndexerOnLaunch: false,
+      indexerIntervalSeconds: 0,
+    });
+
+    const tokA = await signEd25519ClaimAuthToken(
+      keys.privateKeyPem,
+      {
+        iss: "club.local",
+        aud: "pirate-claim-r13b",
+        communityId,
+        subjectId: "acct-a",
+        authorId: authorA,
+        recipient: stack.accounts.memberA.address,
+        wallets: [stack.accounts.memberA.address],
+        iat: Math.floor(Date.now() / 1000),
+        exp: Math.floor(Date.now() / 1000) + 240,
+      },
+      "k1",
+    );
+
+    try {
+      // --- Point 6: startup scope check refuses mismatched community/registry/deployBlock across ALL processes! ---
+      const wrongCommunity = keccak256(stringToHex("wrong-community-scope"));
+      await assert.rejects(
+        () =>
+          startPirateNameClaimServer({
+            config: {
+              ...baseServerConfig,
+              authorization: { ...tld1.scopeAuth, communityId: wrongCommunity },
+              tlds: [{ tld: "testtld", authorization: { ...tld1.scopeAuth, communityId: wrongCommunity }, claimsEnabled: true }],
+              auth: {
+                audience: "pirate-claim-r13b",
+                maxTokenLifetimeSeconds: 300,
+                clockSkewSeconds: 30,
+                issuers: [{ issuer: "club.local", communityId: wrongCommunity, keyId: "k1", publicKeyPem: keys.publicKeyPem }],
+              },
+            },
+            proofsByTld: new Map([["testtld", makeProofs(tld1.authHash, tld1.scopeAuth.evidenceHash)]]),
+            signGrant: (td) => stack.accounts.grantSigner.signTypedData(td as never),
+            submitterAddress: stack.accounts.submitter.address,
+            signSubmitterTx: async (tx) => (await stack.accounts.submitter.signTransaction(tx)) as TransactionSerializedEIP1559,
+            sourceOptions: secretSourceOptions,
+            startIndexerOnLaunch: false,
+            indexerIntervalSeconds: 0,
+          }),
+        /indexer_scope_mismatch/,
+        "claim server must refuse to start when claims DB is bound to a different communityId",
+      );
+
+      await assert.rejects(
+        () =>
+          startPirateProfileHost({
+            mode: "caddy-loopback",
+            host: "127.0.0.1",
+            communityName: "Harbor",
+            communityOrigin: "https://club.testtld",
+            claimsDbPath: sqlitePath,
+            expectedScope: {
+              communityId: wrongCommunity,
+              chainId: stack.source.chainId,
+              registry: stack.source.registry,
+              deploymentBlock: stack.source.deployment.blockNumber,
+            },
+            keyMaterial,
+            lookup: createCommunityApiProfileHostLookup({
+              claimsDbPath: sqlitePath,
+              communityOrigin: "https://club.testtld",
+              fetch: async () => new Response("{}", { status: 200 }),
+            }),
+            chain: createV4ProfileChainPort(secretSourceOptions, { freshTtlMs: 0, staleGraceMs: 0 }),
+          }),
+        /indexer_scope_mismatch/,
+        "profile host must refuse to start on DB scope mismatch",
+      );
+
+      assert.throws(
+        () =>
+          new MultiTldZoneSyncRunner({
+            config: parseMultiZoneSyncConfig({
+              mode: "once",
+              intervalSeconds: 60,
+              communityId: wrongCommunity,
+              claimsDbPath: sqlitePath,
+              publishedDnsDbPath,
+              rpcUrl: secretRpcUrl,
+              source: stack.source,
+              expectedSourceSha256: sharedSourceSha256V4(stack.source),
+              pdns: { apiBaseUrl: pdns.baseUrl, apiKey: "p2-r13b-key" },
+              publishOptions: { deletionPolicy: "managed-only" },
+              zones: [
+                {
+                  tld: "testtld",
+                  zonePolicy: {
+                    zone: "testtld.",
+                    nameservers: ["ns1.testtld."],
+                    glue: [{ name: "ns1.testtld.", type: "A", address: "198.51.100.10" }],
+                    defaultProfileHost: { ipv4Addresses: ["198.51.100.10"], tlsaSpkiSha256: [keyMaterial.spkiSha256], ttl: 300 },
+                  },
+                },
+              ],
+            }),
+            proofsForTld: () => makeProofs(tld1.authHash, tld1.scopeAuth.evidenceHash),
+          }),
+        /indexer_scope_mismatch/,
+        "DNS zone runner must refuse to start on DB scope mismatch",
+      );
+
+      // --- Point 11: refuse to start DNS hosting without durable storage for published labels! ---
+      const zonePolicyHosting = {
+        zone: "testtld.",
+        nameservers: ["ns1.testtld."],
+        glue: [{ name: "ns1.testtld.", type: "A" as const, address: "198.51.100.10" }],
+        defaultProfileHost: { ipv4Addresses: ["198.51.100.10"], tlsaSpkiSha256: [keyMaterial.spkiSha256], ttl: 300 },
+      };
+      assert.throws(
+        () =>
+          new SignedZoneSyncRunner({
+            config: parseZoneSyncConfig({
+              mode: "once",
+              intervalSeconds: 60,
+              tld: "testtld",
+              claimsDbPath: sqlitePath,
+              rpcUrl: secretRpcUrl,
+              source: stack.source,
+              expectedSourceSha256: sharedSourceSha256V4(stack.source),
+              pdns: { apiBaseUrl: pdns.baseUrl, apiKey: "p2-r13b-key" },
+              publishOptions: { deletionPolicy: "managed-only" },
+              zonePolicy: zonePolicyHosting,
+            }),
+            proofs: makeProofs(tld1.authHash, tld1.scopeAuth.evidenceHash),
+          }),
+        /published_dns_storage_required/,
+        "SignedZoneSyncRunner must refuse DNS hosting without durable publishedDnsDbPath/stateFilePath/claimsDb",
+      );
+      assert.throws(
+        () =>
+          new MultiTldZoneSyncRunner({
+            config: parseMultiZoneSyncConfig({
+              mode: "once",
+              intervalSeconds: 60,
+              claimsDbPath: sqlitePath,
+              rpcUrl: secretRpcUrl,
+              source: stack.source,
+              expectedSourceSha256: sharedSourceSha256V4(stack.source),
+              pdns: { apiBaseUrl: pdns.baseUrl, apiKey: "p2-r13b-key" },
+              publishOptions: { deletionPolicy: "managed-only" },
+              zones: [{ tld: "testtld", zonePolicy: zonePolicyHosting }],
+            }),
+            proofsForTld: () => makeProofs(tld1.authHash, tld1.scopeAuth.evidenceHash),
+          }),
+        /published_dns_storage_required/,
+        "MultiTldZoneSyncRunner must refuse DNS hosting without durable publishedDnsDbPath/stateFilePath/claimsDb",
+      );
+
+      // Claim and select `sailor01.testtld`, sync index, and publish in DNS.
+      const claim1 = (await (await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+        body: JSON.stringify({ idempotencyKey: "r13b-claim-sailor1", label: "sailor01", tld: "testtld", selectAsPrimary: true }),
+      })).json()) as PirateClaimView;
+      assert.equal(claim1.state, "consumed");
+      await server.syncHoldingsIndex();
+
+      const makeDnsRunner = () =>
+        new MultiTldZoneSyncRunner({
+          config: parseMultiZoneSyncConfig({
+            mode: "once",
+            intervalSeconds: 60,
+            communityId,
+            claimsDbPath: sqlitePath,
+            publishedDnsDbPath,
+            rpcUrl: secretRpcUrl,
+            source: stack.source,
+            expectedSourceSha256: sharedSourceSha256V4(stack.source),
+            pdns: { apiBaseUrl: pdns.baseUrl, apiKey: "p2-r13b-key" },
+            publishOptions: { deletionPolicy: "managed-only" },
+            zones: [{ tld: "testtld", zonePolicy: zonePolicyHosting }],
+          }),
+          proofsForTld: () => makeProofs(tld1.authHash, tld1.scopeAuth.evidenceHash),
+          sourceOptionsForTld: () => secretSourceOptions,
+        });
+
+      const dnsRunner = makeDnsRunner();
+      await dnsRunner.runOnce("testtld");
+      assert.equal(pdns.hasRr("testtld.", "sailor01.testtld.", "A", "198.51.100.10"), true);
+
+      // --- Point 5: DNS compares saved index block hash with chain; mismatch falls back to full scan! ---
+      const snapBranch = (await stack.testClient.request({ method: "evm_snapshot" as never })) as Hex;
+      await stack.testClient.mine({ blocks: 3 });
+      await server.syncHoldingsIndex();
+      // Revert to snapshot and gift `branchnew.testtld` at the EXACT same safe height (new block hash!),
+      // WITHOUT syncing the index -> index still holds the old branch's block_hash and does NOT know `branchnew`!
+      assert.equal(await stack.testClient.request({ method: "evm_revert" as never, params: [snapBranch] as never }), true);
+      const chain = makeChain(stack.rpcUrl);
+      const wAdmin = createWalletClient({ chain, account: stack.accounts.admin, transport: http(stack.rpcUrl) });
+      const branchGift = await planOperatorGiftV5(await stack.sourceOptions(), {
+        tld: "testtld",
+        label: "branchnew",
+        recipient: stack.accounts.memberB.address,
+      });
+      assert.equal(branchGift.status, "gift_ready");
+      await executePlannedRegistryActions(branchGift.actions, async (action) => {
+        const hash = await wAdmin.sendTransaction({ to: action.to, data: action.calldata, value: 0n });
+        await stack.publicClient.waitForTransactionReceipt({ hash });
+        return hash;
+      });
+      // Set an on-chain A record on `branchnew.testtld` so DNS publishes it ONLY if full scan discovers `branchnew`!
+      const branchTokenId = sharedTokenIdFor(sharedNameKeyFor(tld1.namespaceId, "branchnew"), 1n);
+      const wMemberB = createWalletClient({ chain, account: stack.accounts.memberB, transport: http(stack.rpcUrl) });
+      await stack.publicClient.waitForTransactionReceipt({
+        hash: await wMemberB.writeContract({
+          address: stack.registry,
+          abi: sharedRegistryV4Abi,
+          functionName: "setRecord",
+          args: [branchTokenId, dnsKey("", RRTYPE.A), encodeRRset({ ttl: 300, rdatas: [encodeA("203.0.113.77")] })],
+        }),
+      });
+      await stack.settle();
+      // Verify index genuinely does NOT list `branchnew` yet!
+      const roIdx = openReadOnlyClaimsDb(sqlitePath);
+      try {
+        assert.equal(roIdx.readIndexedLabelsForTld("testtld").labels.includes("branchnew"), false);
+      } finally {
+        roIdx.close();
+      }
+      await dnsRunner.runOnce("testtld");
+      assert.equal(
+        pdns.hasRr("testtld.", "branchnew.testtld.", "A", "203.0.113.77"),
+        true,
+        "DNS must detect saved index hash mismatch and fall back to full scan to discover branchnew.testtld",
+      );
+
+      // Re-sync index cleanly to canonical branch.
+      await server.syncHoldingsIndex();
+
+      // --- Mutation Gap #4: DNS removes a label it published earlier that is NO LONGER in the index! ---
+      const mutDb = openClaimsSqliteD1(sqlitePath);
+      try {
+        await mutDb.db.prepare("DELETE FROM pirate_v5_tokens WHERE label = 'sailor01'").run();
+        await mutDb.db
+          .prepare("UPDATE pirate_v5_selected_handles SET status='cleared', tld=NULL, namespace_id=NULL, label=NULL, token_id=NULL, generation=NULL, expected_record_version=NULL, chosen_wallet=NULL, selection_revision=selection_revision+1 WHERE subject_id='club.local:acct-a'")
+          .run();
+      } finally {
+        mutDb.close();
+      }
+      await dnsRunner.runOnce("testtld");
+      assert.equal(
+        pdns.hasRr("testtld.", "sailor01.testtld.", "A"),
+        false,
+        "DNS must remove a previously published label even when it is no longer in pirate_v5_tokens",
+      );
+      assert.equal(pdns.hasRr("testtld.", "_443._tcp.sailor01.testtld.", "TLSA"), false);
+
+      // Re-sync & re-select `sailor01.testtld` for Points 7 & 9!
+      const fixDb = openClaimsSqliteD1(sqlitePath);
+      try {
+        await fixDb.db.prepare("DELETE FROM pirate_v5_indexed_blocks").run();
+      } finally {
+        fixDb.close();
+      }
+      await server.syncHoldingsIndex();
+      const reSel = await fetch(`${server.url}/api/pirate-names/primary`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+        body: JSON.stringify({ tld: "testtld", label: "sailor01" }),
+      });
+      assert.equal(reSel.status, 200);
+
+      // --- Point 7: unreachable chain -> /holdings & /received return 200 with indexUpToDate=false;
+      //     AND 503 on other routes NEVER leaks RPC URL or request body! ---
+      rpcDown = true;
+      const downHoldingsRes = await fetch(`${server.url}/api/pirate-names/holdings`, {
+        headers: { authorization: `Bearer ${tokA}` },
+      });
+      assert.equal(downHoldingsRes.status, 200, "chain unreachable must NOT 503 member's /holdings");
+      const downHoldings = (await downHoldingsRes.json()) as MemberHoldingsViewV5;
+      assert.equal(downHoldings.indexUpToDate, false);
+      assert.equal(downHoldings.holdings.some((h) => h.name === "sailor01.testtld"), true);
+      assert.equal(downHoldings.primary?.name, "sailor01.testtld");
+
+      const downReceivedRes = await fetch(`${server.url}/api/pirate-names/received`, {
+        headers: { authorization: `Bearer ${tokA}` },
+      });
+      assert.equal(downReceivedRes.status, 200, "chain unreachable must NOT 503 member's /received");
+      const downReceived = (await downReceivedRes.json()) as MemberReceivedViewV5;
+      assert.equal(downReceived.indexUpToDate, false);
+
+      // Check 503 responses on chain-dependent routes leak ZERO RPC URL / secret / request body!
+      const leakChecks = await Promise.all([
+        fetch(`${server.url}/api/pirate-names/primary`, {
+          method: "PUT",
+          headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+          body: JSON.stringify({ tld: "testtld", label: "sailor01" }),
+        }),
+        fetch(`${server.url}/api/pirate-names/quote?tld=testtld&label=anothername`, {
+          headers: { authorization: `Bearer ${tokA}` },
+        }),
+        fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+          body: JSON.stringify({ idempotencyKey: "r13b-down-claim-01", label: "anothername", tld: "secondtld" }),
+        }),
+      ]);
+      for (const r of leakChecks) {
+        assert.equal(r.status, 503);
+        const bodyText = await r.text();
+        assert.equal(bodyText.includes("SECRET-RPC-KEY-999"), false, `503 leaked secret RPC key: ${bodyText}`);
+        assert.equal(bodyText.includes("127.0.0.1"), false, `503 leaked RPC host: ${bodyText}`);
+        assert.equal(/https?:\/\//i.test(bodyText), false, `503 leaked URL: ${bodyText}`);
+        assert.equal(/request body/i.test(bodyText), false, `503 leaked request body: ${bodyText}`);
+      }
+      rpcDown = false;
+
+      // --- Point 9 + Mutation Gap #5: closing claims keeps choices; retiring clears choices atomically so
+      //     re-adding does NOT bring them back; choice on retired TLD does not count; /mine works with 0 TLDs! ---
+      await server.setClaimsEnabled("testtld", false);
+      const priWhileClosed = (await (await fetch(`${server.url}/api/pirate-names/primary`, {
+        headers: { authorization: `Bearer ${tokA}` },
+      })).json()) as { primary: { name: string } | null };
+      assert.equal(priWhileClosed.primary?.name, "sailor01.testtld", "closing claims must keep chosen handles intact");
+
+      // Mutation gap #6: server has NO `isWalletLinked` callback; `reconcileWalletUnlink` itself clears
+      // the choice directly, and profile/primary both drop immediately even without a separate link check!
+      const unlinkNoLinkCheck = await server.reconcileWalletUnlink("club.local:acct-a", [
+        stack.accounts.memberB.address,
+      ]);
+      assert.equal(unlinkNoLinkCheck, true, "reconcileWalletUnlink must clear choice without isWalletLinked");
+      const priAfterDirectUnlink = (await (await fetch(`${server.url}/api/pirate-names/primary`, {
+        headers: { authorization: `Bearer ${tokA}` },
+      })).json()) as { primary: unknown };
+      assert.equal(priAfterDirectUnlink.primary, null, "cleared choice must not return even when original wallet is still in token");
+      // Re-select sailor01.testtld so retirement clearing test below verifies atomic clear on retireTld!
+      const reSelBeforeRetire = await fetch(`${server.url}/api/pirate-names/primary`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+        body: JSON.stringify({ tld: "testtld", label: "sailor01" }),
+      });
+      assert.equal(reSelBeforeRetire.status, 200);
+
+      await server.retireTld("testtld");
+      // Verify DB row itself was cleared atomically on retirement!
+      const retDb = openClaimsSqliteD1(sqlitePath);
+      try {
+        const selRow = await retDb.db
+          .prepare("SELECT status, tld FROM pirate_v5_selected_handles WHERE subject_id='club.local:acct-a'")
+          .first<{ status: string; tld: string | null }>();
+        assert.equal(selRow?.status, "cleared", "retiring a TLD must clear its chosen handles in the same DB step");
+
+        // Mutation gap #5: even if a row directly points at a retired TLD, it MUST NOT count!
+        await retDb.db
+          .prepare(
+            `UPDATE pirate_v5_selected_handles
+             SET status='selected', tld='testtld', namespace_id=?, label='sailor01',
+                 token_id=?, generation='1', expected_record_version='0', chosen_wallet=?
+             WHERE subject_id='club.local:acct-a'`,
+          )
+          .bind(
+            tld1.namespaceId.toLowerCase(),
+            sharedTokenIdFor(sharedNameKeyFor(tld1.namespaceId, "sailor01"), 1n).toString(),
+            stack.accounts.memberA.address.toLowerCase(),
+          )
+          .run();
+        const handlesOnRetired = await listSelectedHandlesForName(retDb.db, "testtld", "sailor01", communityId);
+        assert.equal(handlesOnRetired.length, 0, "choice on retired TLD must never count");
+        const priRetired = (await (await fetch(`${server.url}/api/pirate-names/primary`, {
+          headers: { authorization: `Bearer ${tokA}` },
+        })).json()) as { primary: unknown };
+        assert.equal(priRetired.primary, null, "/primary must not count a choice on a retired TLD");
+        // Now re-run retireStoredTld so DB row is cleared again before re-adding!
+        await retireStoredTld(retDb.db, "testtld");
+      } finally {
+        retDb.close();
+      }
+
+      // Re-add `testtld`: old choice MUST NOT come back!
+      await server.addTld(
+        { tld: "testtld", authorization: tld1.scopeAuth, claimsEnabled: true },
+        { proofs: makeProofs(tld1.authHash, tld1.scopeAuth.evidenceHash) },
+      );
+      const priAfterReadd = (await (await fetch(`${server.url}/api/pirate-names/primary`, {
+        headers: { authorization: `Bearer ${tokA}` },
+      })).json()) as { primary: unknown };
+      assert.equal(priAfterReadd.primary, null, "re-adding a retired TLD must NOT bring back old choices");
+
+      // Retire ALL remaining TLDs -> `/mine` MUST return 200 with empty list (not crash on empty array)!
+      await server.retireTld("testtld");
+      await server.retireTld("secondtld");
+      assert.equal(server.listTlds().length, 0);
+      const mineEmptyRes = await fetch(`${server.url}/api/pirate-names/mine`, {
+        headers: { authorization: `Bearer ${tokA}` },
+      });
+      assert.equal(mineEmptyRes.status, 200, "/mine must work with no TLD left");
+      const mineEmpty = (await mineEmptyRes.json()) as { claim: unknown; tlds: unknown[] };
+      assert.equal(mineEmpty.claim, null);
+      assert.deepEqual(mineEmpty.tlds, []);
+
+      // --- Point 10 + Mutation Gaps #2 & #3: profile host sequential recheck, expiry cap, 15s second check,
+      //     recordVersion mismatch -> plain, and staleGraceMs > 60s cut to 60s! ---
+      let fakeClockMs = 1_800_000_000_000;
+      const baseExpirySec = BigInt(Math.floor(fakeClockMs / 1000)) + 20n; // expires in 20s
+      let mockChainCalls = 0;
+      let mockChainDown = false;
+      let mockRecordVersion = 0n;
+      let onChainCall: ((callNum: number) => void) | null = null;
+      let mockCandidatePresent = true;
+      let mockSelectionRev = 1;
+
+      const innerChain = {
+        async observeOwnership(): Promise<OnChainNameOwnership> {
+          mockChainCalls += 1;
+          onChainCall?.(mockChainCalls);
+          if (mockChainDown) throw new Error("rpc_down");
+          return {
+            active: true,
+            holder: stack.accounts.memberA.address,
+            tokenId: 123n,
+            generation: 1n,
+            expiresAt: baseExpirySec,
+            recordVersion: mockRecordVersion,
+          };
+        },
+      };
+      // Configure staleGraceMs ABOVE 60s (120s) AND freshTtlMs ABOVE 15s (30s) to test BOTH caps!
+      const cappedChain = createCachedProfileChainPort(innerChain, {
+        freshTtlMs: 30_000,
+        staleGraceMs: 120_000,
+        outageCooldownMs: 0,
+        nowMs: () => fakeClockMs,
+      });
+      let profileFetchAdvancesMs = 0;
+      const mockLookup = {
+        async findSelectedHandles() {
+          if (!mockCandidatePresent) return [];
+          return [
+            {
+              tld: "testtld",
+              label: "sailor01",
+              claimedWallet: stack.accounts.memberA.address,
+              authorId: authorA,
+              tokenId: "123",
+              subjectId: "acct-a",
+              expectedRecordVersion: "0",
+              selectionRevision: mockSelectionRev,
+              chosenAtMs: 1000,
+            },
+          ];
+        },
+        async findClaimedName() {
+          const list = await this.findSelectedHandles();
+          return list[0] ?? null;
+        },
+        async readPublicProfile(): Promise<MemberProfileSummary | null> {
+          fakeClockMs += profileFetchAdvancesMs;
+          return { displayName: "Harbor Host", bio: "Live", posts: [] };
+        },
+      };
+
+      // 10a. Second check reuses <=15s cached answer: 1st visit = 1 chain call, 2nd visit at +5s = 0 chain calls!
+      const v1 = await resolveProfileHostView({
+        tld: "testtld",
+        label: "sailor01",
+        communityName: "Harbor",
+        communityOrigin: "https://club.testtld",
+        lookup: mockLookup,
+        chain: cappedChain,
+      });
+      assert.equal(v1.kind, "profile");
+      assert.equal(mockChainCalls, 1, "second check within 15s must reuse cached answer (1 chain call total on visit 1)");
+      fakeClockMs += 5_000;
+      const v2 = await resolveProfileHostView({
+        tld: "testtld",
+        label: "sailor01",
+        communityName: "Harbor",
+        communityOrigin: "https://club.testtld",
+        lookup: mockLookup,
+        chain: cappedChain,
+      });
+      assert.equal(v2.kind, "profile");
+      assert.equal(mockChainCalls, 1, "repeat visit within 15s must make 0 additional chain calls");
+
+      // 10b. If profile fetch makes the cached answer > 15s old (even though freshTtlMs=30s!), second check refreshes,
+      //      AND a clear arriving DURING that second chain check is caught because readCandidates runs AFTER it!
+      cappedChain.clearCache();
+      mockChainCalls = 0;
+      fakeClockMs = 1_800_000_000_000;
+      profileFetchAdvancesMs = 16_000; // > 15s maxAgeMs on second check, still < 20s expiry!
+      onChainCall = (callNum) => {
+        if (callNum === 2) {
+          // Member clears choice WHILE the second chain check is in flight!
+          mockCandidatePresent = false;
+        }
+      };
+      const vClearDuringSecondChain = await resolveProfileHostView({
+        tld: "testtld",
+        label: "sailor01",
+        communityName: "Harbor",
+        communityOrigin: "https://club.testtld",
+        lookup: mockLookup,
+        chain: cappedChain,
+      });
+      assert.equal(mockChainCalls, 2, "second check must refresh when cache age exceeds 15s");
+      assert.equal(
+        vClearDuringSecondChain.kind,
+        "plain",
+        "choice read AFTER second chain check must catch clear arriving during chain call",
+      );
+      onChainCall = null;
+      mockCandidatePresent = true;
+      profileFetchAdvancesMs = 0;
+
+      // 10c. Never reuse a saved answer PAST the name's expiry (even within 15s fresh TTL AND 60s outage grace)!
+      cappedChain.clearCache();
+      mockChainCalls = 0;
+      fakeClockMs = Number(baseExpirySec) * 1000 - 5_000; // 5s before expiry
+      const vBeforeExp = await resolveProfileHostView({
+        tld: "testtld",
+        label: "sailor01",
+        communityName: "Harbor",
+        communityOrigin: "https://club.testtld",
+        lookup: mockLookup,
+        chain: cappedChain,
+      });
+      assert.equal(vBeforeExp.kind, "profile");
+      // Advance 6s -> now 1s PAST expiry (still within 15s fresh TTL and 60s outage grace!) and bring chain down!
+      fakeClockMs += 6_000;
+      mockChainDown = true;
+      const vPastExp = await resolveProfileHostView({
+        tld: "testtld",
+        label: "sailor01",
+        communityName: "Harbor",
+        communityOrigin: "https://club.testtld",
+        lookup: mockLookup,
+        chain: cappedChain,
+      });
+      assert.equal(vPastExp.kind, "plain", "saved answer MUST NEVER be reused past the name's expiry");
+      mockChainDown = false;
+
+      // 10d. Mutation Gap #2: same holder and same tokenId, different recordVersion -> plain page!
+      cappedChain.clearCache();
+      fakeClockMs = 1_800_000_000_000;
+      mockRecordVersion = 1n; // expectedRecordVersion is "0"
+      const vBadVersion = await resolveProfileHostView({
+        tld: "testtld",
+        label: "sailor01",
+        communityName: "Harbor",
+        communityOrigin: "https://club.testtld",
+        lookup: mockLookup,
+        chain: cappedChain,
+      });
+      assert.equal(vBadVersion.kind, "plain", "same holder + tokenId with different recordVersion must show plain page");
+      mockRecordVersion = 0n;
+
+      // 10e. Mutation Gap #3: configured staleGraceMs = 120s (> 60s) MUST still be cut to 60s!
+      const farExpiryChain = createCachedProfileChainPort(
+        {
+          async observeOwnership(): Promise<OnChainNameOwnership> {
+            if (mockChainDown) throw new Error("rpc_down");
+            return {
+              active: true,
+              holder: stack.accounts.memberA.address,
+              tokenId: 123n,
+              generation: 1n,
+              expiresAt: BigInt(Math.floor(fakeClockMs / 1000)) + 86400n,
+              recordVersion: 0n,
+            };
+          },
+        },
+        { freshTtlMs: 15_000, staleGraceMs: 120_000, outageCooldownMs: 0, nowMs: () => fakeClockMs },
+      );
+      const vWarm = await resolveProfileHostView({
+        tld: "testtld",
+        label: "sailor01",
+        communityName: "Harbor",
+        communityOrigin: "https://club.testtld",
+        lookup: mockLookup,
+        chain: farExpiryChain,
+      });
+      assert.equal(vWarm.kind, "profile");
+      mockChainDown = true;
+      fakeClockMs += 55_000; // within 60s cap -> still serves profile
+      const vAt55 = await resolveProfileHostView({
+        tld: "testtld",
+        label: "sailor01",
+        communityName: "Harbor",
+        communityOrigin: "https://club.testtld",
+        lookup: mockLookup,
+        chain: farExpiryChain,
+      });
+      assert.equal(vAt55.kind, "profile");
+      fakeClockMs += 10_000; // 65s total (> 60s cap, even though configured 120s!) -> plain page!
+      const vAt65 = await resolveProfileHostView({
+        tld: "testtld",
+        label: "sailor01",
+        communityName: "Harbor",
+        communityOrigin: "https://club.testtld",
+        lookup: mockLookup,
+        chain: farExpiryChain,
+      });
+      assert.equal(vAt65.kind, "plain", "configured staleGraceMs > 60s must be cut to 60s");
+    } finally {
+      rpcDown = false;
+      await server.close();
+    }
+  } finally {
+    await new Promise<void>((r) => secretRpcServer.close(() => r()));
     await pdns.close();
     await stack.dispose();
     rmSync(tmpDir, { recursive: true, force: true });

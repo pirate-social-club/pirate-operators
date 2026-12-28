@@ -458,6 +458,8 @@ export async function projectV4ClaimsForZone(options: {
   tld: string;
   labels?: readonly string[];
   indexedLabels?: readonly string[];
+  indexedCursorBlock?: bigint;
+  indexedCursorBlockHash?: Hex;
   indexedDeltaFromBlock?: bigint;
   extraCoveredLabels?: readonly string[];
   enumerateFromChain?: boolean;
@@ -470,6 +472,8 @@ export async function projectV4ClaimsForZone(options: {
       tld: options.tld,
       labels: options.labels,
       indexedLabels: options.indexedLabels,
+      indexedCursorBlock: options.indexedCursorBlock,
+      indexedCursorBlockHash: options.indexedCursorBlockHash,
       indexedDeltaFromBlock: options.indexedDeltaFromBlock,
       enumerateFromChain: options.enumerateFromChain ?? (options.labels === undefined && options.indexedLabels === undefined),
       dnsTypes: ["A", "AAAA", "TXT", "CNAME", "TLSA"],

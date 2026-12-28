@@ -43,6 +43,7 @@ import {
 import {
   listSelectedHandlesForName,
   openReadOnlyClaimsDb,
+  type ClaimsDbScopeExpectation,
 } from "../packages/community-names/tld-store.ts";
 import { formatShownName } from "../packages/community-names/name-label.ts";
 import {
@@ -134,7 +135,7 @@ export interface ProfileHostChainPort {
   observeOwnership(
     tld: string,
     label: string,
-    options?: { bypassFreshCache?: boolean },
+    options?: { bypassFreshCache?: boolean; maxAgeMs?: number },
   ): Promise<OnChainNameOwnership>;
 }
 
@@ -155,6 +156,8 @@ export interface ProfileHostConfig {
   allowedTlds?: readonly string[];
   /** Optional path to the shared claims SQLite DB to read `pirate_v4_tlds` dynamically. */
   claimsDbPath?: string;
+  /** Optional expected DB scope `(communityId?, chainId, registry, deploymentBlock)` verified at startup. */
+  expectedScope?: ClaimsDbScopeExpectation;
   /** Exact `<label>.<tld>` hostnames excluded from profile serving (e.g. `club.<tld>`). */
   excludedHostnames?: readonly string[];
   keyMaterial: ProfileHostKeyMaterial;
@@ -335,6 +338,11 @@ export function createCachedProfileChainPort(
   const cache = new Map<string, { value: OnChainNameOwnership; confirmedAtMs: number }>();
   let outageUntilMs = 0;
 
+  const isWithinExpiry = (value: OnChainNameOwnership, atMs: number): boolean => {
+    if (!value.active || value.expiresAt === undefined) return true;
+    return BigInt(atMs) < value.expiresAt * 1000n;
+  };
+
   return {
     clearCache() {
       cache.clear();
@@ -343,16 +351,19 @@ export function createCachedProfileChainPort(
     async observeOwnership(
       tld: string,
       label: string,
-      callOptions?: { bypassFreshCache?: boolean },
+      callOptions?: { bypassFreshCache?: boolean; maxAgeMs?: number },
     ): Promise<OnChainNameOwnership> {
       const key = `${tld.trim().toLowerCase()}|${label.trim().toLowerCase()}`;
       const now = nowMs();
       const existing = cache.get(key);
+      const effectiveFreshTtlMs =
+        callOptions?.maxAgeMs !== undefined ? Math.min(freshTtlMs, Math.max(0, callOptions.maxAgeMs)) : freshTtlMs;
       if (
         !callOptions?.bypassFreshCache &&
         existing &&
-        freshTtlMs > 0 &&
-        now - existing.confirmedAtMs < freshTtlMs
+        effectiveFreshTtlMs > 0 &&
+        now - existing.confirmedAtMs < effectiveFreshTtlMs &&
+        isWithinExpiry(existing.value, now)
       ) {
         return existing.value;
       }
@@ -361,7 +372,8 @@ export function createCachedProfileChainPort(
         now < outageUntilMs &&
         existing &&
         staleGraceMs > 0 &&
-        now - existing.confirmedAtMs <= staleGraceMs
+        now - existing.confirmedAtMs <= staleGraceMs &&
+        isWithinExpiry(existing.value, now)
       ) {
         return existing.value;
       }
@@ -379,7 +391,12 @@ export function createCachedProfileChainPort(
         if (outageCooldownMs > 0) {
           outageUntilMs = failNow + outageCooldownMs;
         }
-        if (existing && staleGraceMs > 0 && failNow - existing.confirmedAtMs <= staleGraceMs) {
+        if (
+          existing &&
+          staleGraceMs > 0 &&
+          failNow - existing.confirmedAtMs <= staleGraceMs &&
+          isWithinExpiry(existing.value, failNow)
+        ) {
           return existing.value;
         }
         throw error;
@@ -418,6 +435,7 @@ export function createV4ProfileChainPort(
  * Unchosen names NEVER resolve to a profile. Candidates are ordered earliest-chooser-first (`chosen_at_ms ASC`). */
 export function createClaimDbProfileLookup(options: {
   db: D1Database;
+  communityId?: Hex;
   resolveAuthorIdBySubject?: (subjectId: string) => Promise<string | null>;
   isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
   readPublicProfile: (authorId: string) => Promise<MemberProfileSummary | null>;
@@ -428,7 +446,7 @@ export function createClaimDbProfileLookup(options: {
     if (!isCanonicalTldLabel(normalizedTld) || !isCanonicalSharedLabel(normalizedLabel, 1, { allowEmojiPunycode: true })) {
       return [];
     }
-    const rows = await listSelectedHandlesForName(options.db, normalizedTld, normalizedLabel);
+    const rows = await listSelectedHandlesForName(options.db, normalizedTld, normalizedLabel, options.communityId);
     const out: ClaimedNameLink[] = [];
     for (const row of rows) {
       const authorId =
@@ -796,6 +814,7 @@ export function createCachedCommunityProfileReader(
  * request coalescing, and at most 60s outage fallback. Never opens the community DB. */
 export function createCommunityApiProfileHostLookup(options: {
   claimsDbPath: string;
+  communityId?: Hex;
   communityOrigin: string;
   siteUpstream?: CommunitySiteUpstreamConfig;
   siteBaseUrl?: string;
@@ -827,7 +846,7 @@ export function createCommunityApiProfileHostLookup(options: {
   const findSelectedHandles = async (tld: string, label: string): Promise<readonly ClaimedNameLink[]> => {
     const claims = openReadOnlyClaimsDb(options.claimsDbPath);
     try {
-      const rows = claims.listSelectedHandlesForName(tld, label);
+      const rows = claims.listSelectedHandlesForName(tld, label, options.communityId);
       return rows
         .filter((hit) => hit.authorId !== null)
         .map((hit) => ({
@@ -867,12 +886,13 @@ async function selectEligibleProfileCandidate(
   for (const candidate of candidates) {
     if (getAddress(candidate.claimedWallet) !== liveHolder) continue;
     if (candidate.tokenId !== undefined && ownership.tokenId?.toString() !== candidate.tokenId) continue;
-    if (
-      candidate.expectedRecordVersion !== undefined &&
-      ownership.recordVersion !== undefined &&
-      ownership.recordVersion.toString() !== candidate.expectedRecordVersion
-    ) {
-      continue;
+    if (candidate.expectedRecordVersion !== undefined) {
+      if (
+        ownership.recordVersion === undefined ||
+        ownership.recordVersion.toString() !== candidate.expectedRecordVersion
+      ) {
+        continue;
+      }
     }
     if (candidate.subjectId && isWalletLinked && !(await isWalletLinked(candidate.subjectId, candidate.claimedWallet))) {
       continue;
@@ -944,15 +964,17 @@ export async function resolveProfileHostView(options: {
   }
   if (!profile) return plain;
 
-  // Post-lookup recheck: discard snapshot and show plain page if choice revision, wallet link,
-  // or live ownership changed while the asynchronous profile request was in flight!
-  let afterCandidates: readonly ClaimedNameLink[];
+  // Post-lookup recheck (Review-13 point 10):
+  //  1) Second chain check may use a cached answer at most 15s old (and never past expiry).
+  //  2) Read the choice AFTER the last chain check finishes (sequential, not parallel),
+  //     so a clear arriving while the chain check is in flight is always caught.
   let ownershipAfter: OnChainNameOwnership;
+  let afterCandidates: readonly ClaimedNameLink[];
   try {
-    [afterCandidates, ownershipAfter] = await Promise.all([
-      readCandidates(),
-      options.chain.observeOwnership(tld, label, { bypassFreshCache: true }),
-    ]);
+    ownershipAfter = await options.chain.observeOwnership(tld, label, {
+      maxAgeMs: DEFAULT_OWNERSHIP_CACHE_TTL_MS,
+    });
+    afterCandidates = await readCandidates();
   } catch {
     return plain;
   }
@@ -1039,6 +1061,9 @@ export async function startPirateProfileHost(config: ProfileHostConfig): Promise
       try {
         const handle = openReadOnlyClaimsDb(config.claimsDbPath);
         try {
+          if (strict && config.expectedScope) {
+            handle.assertScopeMatches(config.expectedScope);
+          }
           const nextDbTlds = new Set<string>();
           const nextRetiredTlds = new Set<string>();
           for (const row of handle.listTlds({ includeRetired: true })) {
@@ -1382,6 +1407,17 @@ async function runCli(): Promise<void> {
     }
   }
 
+  const communityId =
+    typeof raw.communityId === "string" && /^0x[0-9a-fA-F]{64}$/.test(raw.communityId)
+      ? (raw.communityId.toLowerCase() as Hex)
+      : undefined;
+  const expectedScope: ClaimsDbScopeExpectation = {
+    ...(communityId ? { communityId } : {}),
+    chainId: source.chainId,
+    registry: source.registry,
+    deploymentBlock: source.deployment.blockNumber,
+  };
+
   const running = await startPirateProfileHost({
     mode,
     host: typeof raw.host === "string" ? raw.host : "127.0.0.1",
@@ -1392,10 +1428,12 @@ async function runCli(): Promise<void> {
     communityOrigin,
     ...(Array.isArray(raw.allowedTlds) ? { allowedTlds: raw.allowedTlds.map(String) } : {}),
     claimsDbPath,
+    expectedScope,
     ...(Array.isArray(raw.excludedHostnames) ? { excludedHostnames: raw.excludedHostnames.map(String) } : {}),
     keyMaterial,
     lookup: createCommunityApiProfileHostLookup({
       claimsDbPath,
+      ...(communityId ? { communityId } : {}),
       communityOrigin,
       siteUpstream,
       profileCache: {

@@ -156,6 +156,11 @@ async function resolveEnrolledTlds(config: TldRefreshRunnerConfig): Promise<TldR
   if (config.claimsDbPath) {
     const handle = openReadOnlyClaimsDb(config.claimsDbPath);
     try {
+      handle.assertScopeMatches({
+        chainId: config.source.chainId,
+        registry: config.source.registry,
+        deploymentBlock: config.source.deployment.blockNumber,
+      });
       const stored = handle.listTlds();
       for (const row of stored) {
         if (!byTld.has(row.tld)) {

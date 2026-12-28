@@ -396,6 +396,7 @@ test("Slice 1: multi-TLD zone publisher synthesizes default A/AAAA/TLSA, cleans 
     const pdnsClient = new PowerDnsClient({ apiBaseUrl: pdnsServer.baseUrl, apiKey: "multi-zone-key" });
     const multiRunner = new MultiTldZoneSyncRunner({
       config: multiConfig,
+      claimsDb: stack.db,
       proofsForTld: (tld) => proofsByTld.get(tld),
       sourceOptionsForTld: () => sourceOptionsForTest,
       pdnsClientForTld: () => pdnsClient,
