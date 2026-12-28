@@ -173,6 +173,7 @@ export async function web2FirstSongFixture(options: { member?: MemberInstallatio
     ])
       await apply(managedDb, `apps/managed-moderation/migrations/${name}`);
     await apply(recognitionDb, "packages/recognition/schema.sql");
+    await apply(recognitionDb, "packages/recognition/operations-schema.sql");
     const signer = privateKeyToAccount(`0x${"73".repeat(32)}`),
       namespace = hashText("actual Web2 first-song recognition"),
       credentials = {

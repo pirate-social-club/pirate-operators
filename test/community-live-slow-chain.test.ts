@@ -202,14 +202,15 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
       slowestMs: Object.fromEntries(["piece", "playlist", "pulse", "viewer"].map((kind) => [kind, slowest(kind)])),
     };
   t.diagnostic(JSON.stringify(summary));
-  // CI keeps the log but not the local request file. Show the worst playlist
-  // beside overlapping requests and the next scheduled piece, even on failure.
-  const peak = results.find(r => r.kind === "playlist" && r.ms === summary.slowestMs.playlist);
-  if (peak) {
+  // CI keeps the log but not the local request file. Show the worst playlist and
+  // the worst piece, each beside overlapping requests, even on failure.
+  for (const slow of ["playlist", "piece"]) {
+    const peak = results.find(r => r.kind === slow && r.ms === summary.slowestMs[slow]);
+    if (!peak) continue;
     const window = results.filter(r => r.start + r.ms >= peak.start - 1_000 && r.start <= peak.start + peak.ms + 1_000)
       .map(({ kind, second, start, headersMs, ms, readsBefore, readsAfter }) =>
         ({ kind, second, startMs: Math.round(start - began), headersMs, ms, readsBefore, readsAfter }));
-    t.diagnostic(JSON.stringify({ playlistSecond: peak.second, window }));
+    t.diagnostic(JSON.stringify({ [`${slow}Second`]: peak.second, window }));
   }
   await mkdir(".local", { recursive: true });
   await writeFile(".local/live-slow-chain.json", JSON.stringify({ summary,
