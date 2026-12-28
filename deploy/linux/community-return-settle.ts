@@ -3,7 +3,6 @@ import { VIDEO_CONSENT } from "../../packages/community-media/contracts.ts";
 import { PUBLIC_RETENTION_MS } from "../../packages/community-media/validation.ts";
 import { LOST_LIVE, REVIEW_LIVE } from "../../services/return-hold-file.ts";
 import { profileMediaHoldKey } from "../../packages/community-profile/store.ts";
-import { discussionHoldKey } from "../../services/song-thread.ts";
 
 /** What the lost server had begun and nobody can finish. It runs on the databases
  * of a copy while no site has them open. Each part is one transaction and changes
@@ -71,7 +70,11 @@ function holdWaitingVideos(db: DatabaseSync, now: number) {
 
 /** The paid Live that this site is signed for now, the copy it came from, and the
  * orders that the lost server had closed as too short. */
-export interface PaidLiveNow { paidOwner: string; hostWallet: string; copySha256: string; closed?: string[] }
+export interface PaidLiveNow {
+  paidOwner: string; hostWallet: string; copySha256: string; closed?: string[];
+  /** Recordings are read through a writer beside the site, and that one is gone. */
+  private?: true;
+}
 
 /** A copied choice is historical. Leave receipts, intents and any winning
  * rendition intact. An unfinished publication needs this return's consent. */
@@ -214,6 +217,10 @@ export function settleCommunity(file: string, now = Date.now(), live?: PaidLiveN
         broadcast_json=json_set(json_remove(broadcast_json,'$.replayPending'),'$.state','ended',
           '$.endedAtMs',COALESCE(json_extract(broadcast_json,'$.endedAtMs'),:now),'$.updatedAtMs',:now,'$.replayLostAtMs',:now)
         WHERE ${open} RETURNING broadcast_id AS id`).all({ now }) as { id: string }[]).map((row) => row.id);
+      // The post stays and says that the Live ended.
+      if (live?.private) db.prepare(`UPDATE live_broadcasts SET revision=revision+1,updated_at_ms=:now,
+        broadcast_json=json_set(broadcast_json,'$.updatedAtMs',:now,'$.replayLostAtMs',:now)
+        WHERE admission_state='ended' AND json_valid(broadcast_json) AND json_type(broadcast_json,'$.replayLostAtMs') IS NULL`).run({ now });
       if (has(db, "live_paid_orders")) paidWithoutBroadcast = (db.prepare(`SELECT o.setup_id AS id FROM live_paid_orders o
         WHERE o.tx IS NOT NULL AND NOT EXISTS(SELECT 1 FROM live_broadcasts b WHERE b.community_id=o.community_id
           AND b.setup_id=o.setup_id AND b.admission_state<>'unpublished') ORDER BY o.setup_id`).all() as { id: string }[])
@@ -227,11 +234,6 @@ export function settleCommunity(file: string, now = Date.now(), live?: PaidLiveN
       payouts = (db.prepare("SELECT payment_id AS id FROM reward_payments WHERE state='review_required' ORDER BY payment_id")
         .all() as { id: string }[]).map((row) => row.id);
     }
-    // The old writer could have acknowledged a removal after the snapshot.
-    // Keep the original rows and reply positions for independent reconciliation.
-    if (has(db, "song_comments")) db.prepare(`INSERT INTO karaoke_state(key,value)
-      SELECT DISTINCT ${discussionHoldKey("community_id", "post_id")}, '1' FROM song_comments WHERE true
-      ON CONFLICT(key) DO NOTHING`).run();
     // Copied profile pictures may have been removed after the snapshot. Keep the
     // stored bytes and profile rows reversible, and withhold them until revalidated
     // or replaced by a fresh member upload.

@@ -137,11 +137,6 @@ test("only a live discussion boot can enroll, retry or change a vote", async t =
   const dormant = { ...graph, allowedOrigins: [] };
   assert.equal(discussionRequest(dormant, { dormant: true }), profile);
   assert.throws(() => discussionRequest(dormant), /discussion_official_transport_required/);
-  assert.equal(requireDiscussionContinuity(dormant, structuredClone(dormant), { dormant: true }), profile);
-  assert.throws(() => requireDiscussionContinuity(dormant, empty, { dormant: true }), /discussion_request_changed/);
-  assert.throws(() => requireDiscussionContinuity(empty, dormant, { dormant: true }), /discussion_request_changed/);
-  assert.throws(() => requireDiscussionContinuity(dormant, graph, { dormant: true }), /discussion_request_changed/);
-  assert.throws(() => requireDiscussionContinuity(graph, dormant, { dormant: true }), /discussion_request_changed/);
   const dormantRendered = renderFullNativeConfig(dormant, "serve", "f".repeat(64), "/fixture/original",
     "/run/site/boot-123456/serve.sock", true, false, false, false, undefined, "/plans", undefined, undefined);
   assert(dormantRendered.includes('(name="SONG_ENGAGEMENT_PROFILE_JSON",text=' + JSON.stringify(profile) + ")"));

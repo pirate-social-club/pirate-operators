@@ -3,7 +3,7 @@ import { isBlocked } from "../packages/community/blocks.ts";
 import { CommunityError, exact, hashJson, hashText, insist, integer, jsonBody, text, token } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { moderationReceiptQuery, replyReceiptQuery, voteReceiptQuery } from "../packages/community/member-actions.ts";
-import { returnHold } from "./return-hold.ts";
+import { heldAfterReturn } from "./return-hold.ts";
 import { songShownFence } from "./song-changes.ts";
 import { songMembership } from "./song-membership.ts";
 import { membershipStore } from "./song-verification.ts";
@@ -97,21 +97,6 @@ interface Thread {
   published: () => Promise<{ controller: string; transaction: string; pageApproved: boolean }>;
 }
 
-// Reuse existing durable return files in the read-only plans binding.
-// Neither file exists on a fresh site or ordinary restart. Fail closed on
-// presence or any unreadable answer until authoritative vote reconciliation.
-async function votesHeldOnReturn(upgradeHold: UpgradeHold["UPGRADE_HOLD"]) {
-  if (!upgradeHold) return false;
-  try {
-    if (await returnHold({ UPGRADE_HOLD: upgradeHold }) !== null) return true;
-    const permit = await upgradeHold.fetch("http://upgrade-hold/web2-return.json");
-    await permit.body?.cancel().catch(() => {});
-    return permit.status !== 404;
-  } catch {
-    return true;
-  }
-}
-
 const receiptSearch = new RegExp("^" + moderationReceiptQuery + "$");
 const voteReceiptSearch = new RegExp("^" + voteReceiptQuery + "$");
 const replyReceiptSearch = new RegExp("^" + replyReceiptQuery + "$");
@@ -158,9 +143,14 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const { controller, transaction, pageApproved } = await thread.published();
   const owner = session?.wallet.toLowerCase() === controller.toLowerCase();
   if (action?.kind === "remove") insist(owner, "song_operator_required", 403);
+  // After a return all of this waits for "Start comments". Until then the owner
+  // reads and removes, because the copy can hold what was deleted since.
+  const cleaning = owner && (!write || action?.kind === "remove" || action?.kind === "delete");
+  const requireReleasedComments = async () =>
+    requireDiscussion(cleaning || !await heldAfterReturn({ DB: db, UPGRADE_HOLD: thread.upgradeHold }, "comments") ? 1 : 0);
   // Check before participation or verification, including commands that look
   // up a parent directly, vote-only songs, ?view=vote reads and replays.
-  if (await votesHeldOnReturn(thread.upgradeHold)) requireDiscussion(0);
+  await requireReleasedComments();
   const discussion = voteRead || (action?.kind === "vote" && action.commentId === null)
     ? { sql: "1", values: [] } : { sql: discussionOpen, values: [communityId, postId] };
   const schema = await db.prepare(`SELECT ${discussion.sql} AS discussionOpen,
@@ -205,7 +195,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
     insist(member?.valid !== false, "membership_inactive", 403);
     const confirm = async () => {
       await authority();
-      if (await votesHeldOnReturn(thread.upgradeHold)) requireDiscussion(0);
+      await requireReleasedComments();
       const live = liveSession(context, session, now());
       const guard = member?.guard ?? { sql: "1", values: [] };
       const state = await db.prepare(`SELECT (${visible.sql}) AS visible, (${live.sql}) AS live,
@@ -233,7 +223,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   const at = now();
   const grant = checked.subject && (checked.expiresAt <= at || checked.current?.() === false)
     ? { access: "unavailable", subject: undefined } : checked;
-  if (await votesHeldOnReturn(thread.upgradeHold)) requireDiscussion(0);
+  await requireReleasedComments();
   const viewer = session ? { authorId: session.author_id, access: grant.access } : null;
   if (!installed) {
     insist(!write, "verification_unavailable", 503);

@@ -8,7 +8,6 @@ import {
   RESTORE_JOURNAL,
   classifyUpgradeJournal,
   discussionRenewalFiles,
-  discussionReturnFiles,
   discussionUpgradeStaging,
   mergeRenewalExpectation,
   renewalCutoverPinFromBytes,
@@ -102,7 +101,6 @@ async function freshPlans(
     nativeDigest(JSON.parse(await required("web2-start-intent.json"))) === nativeDigest({
       installationId: plan.installationId, targetDigest: plan.targetDigest, planId: plan.planId, planDigest,
     }), unavailable, 503);
-  for (const name of discussionReturnFiles) await absent(name);
   const launchCanonicalDigest = nativeDigest(launch);
   const loadPredecessor = (priorDigest: string) =>
     optional("web2-upgrade-predecessor-" + priorDigest + ".json");
@@ -459,7 +457,6 @@ async function freshPlans(
       }
     }
   }
-  for (const name of discussionReturnFiles) await absent(name);
   await absent(RESTORE_JOURNAL);
   return { state: "ready" };
 }

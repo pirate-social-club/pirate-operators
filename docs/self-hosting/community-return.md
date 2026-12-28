@@ -24,7 +24,8 @@ You need:
 - an empty server for the site, with room for the media twice while setup runs;
 - the community owner's wallet;
 - 0.0001 test ETH on the account that pays for the posts, or the `publisherMinimumWei` of `services.json` if that is less. This is enough for about 260 posts at the price that was measured, about 0.00000038 test ETH each. A site that has only posted usually still has it. If it is short, setup says `awaiting_funding` with the address, the chain (6343) and the missing amount in `missingWei` and in words. Send at least that much from any account. Setup goes on by itself once it is there. It waits for an hour, and after that you run the same command again;
-- with paid Live and the storage writer on the lost server, a new writer on the new one, [installed](../BARE-SERVER-GUIDE.md#for-live-only-install-the-storage-writer) before setup. Give it the same two names, or replays from before stop playing.
+- with paid Live and the storage writer on the lost server, a new writer on the new one, [installed](../BARE-SERVER-GUIDE.md#for-live-only-install-the-storage-writer) before setup. Give it the same two names, or replays from before stop playing;
+- with private Live, a new writer on the new server with a new paying account. Setup compares it with the policy that the old site had signed. If the account or a right of the old writer is used again, it stops with `private_live_writer_reused`, before anything is placed. Recordings from before do not play again: they could only be read through the old writer.
 
 This cannot bring back a site whose publishing permission was renewed. The copy says so itself, under `notComplete`, and setup refuses it with `community_return_after_renewal_unsupported`. A community that uses Study, Karaoke or Dance comes back with them. The permission for them lasts ten years from the day it was given, and cannot be renewed after a return yet.
 
@@ -96,7 +97,11 @@ The page of the `.eth` name lives for seven days after its last renewal, and the
 
 If the lost site had [a separate token file for the `.eth` name](listener-publication.md#optional-ens-mirror-host-setup), the key of the name is in the account of that token, not in the one under “Connect storage”. The copy leaves this file out, like every token. Put it on the new server again, in the same place, with a new token of the same account and bucket. Without it the renewal fails, and the page is gone seven days after the last one. The key itself is not lost: it stays in that Filebase account, and the page comes back once the file is there and the name is renewed or published again.
 
-Live broadcasts, prize payouts and drawings stay on hold, because the old server may have done some of that after the copy was made. The owner signs in on the community's site with their wallet, opens Settings and starts each of them. Nobody else sees this or can do it. Whoever has root on the server could still go around it.
+Live broadcasts, comments and votes, prize payouts and drawings stay on hold, because the old server may have done some of that after the copy was made. The owner signs in on the community's site with their wallet, opens Settings and starts each of them. Nobody else sees this or can do it. Whoever has root on the server could still go around it.
+
+The site keeps two files about the return beside its plan: the permit for the return and the record of what is on hold. If the record is gone or does not match the permit, Settings says so. Everything in this list then stays on hold, also what the owner had started before, and the owner cannot start it. There is no tested way to repair the record yet. If both files are gone, the running site cannot tell that it came back and holds nothing.
+
+Comments and votes come back as they were when the copy was made. Settings shows that time if the copy names it. A comment that was deleted after the copy shows again, and somebody who was blocked after it can write again. So before starting comments, open the songs and look: until then only the owner sees the comments, and can remove them and block people. Nobody can write or vote yet, the owner included. After the start, memberships from the copy count as before and nobody has to prove again that they are human. For this the site must use the same verification app as before; otherwise setup stops with `community_return_other_verification`.
 
 Before starting payouts, compare the history of every wallet that was used to pay prizes with the date of the copy. A prize that was paid after the copy is not in the records, and the site cannot enter it afterwards.
 
@@ -145,7 +150,7 @@ This list records withdrawals and ended jobs. It cannot tell you whether another
 
 ## What is lost
 
-Everything after the copy: new accounts, posts that are not on the chain, lessons, results and entries. Broadcasts that were running have ended, and what was not yet stored of their recordings is gone. Telegram messages that were waiting are not sent.
+Everything after the copy: new accounts, posts that are not on the chain, comments, votes, blocks, lessons, results and entries. Broadcasts that were running have ended, and what was not yet stored of their recordings is gone. Telegram messages that were waiting are not sent.
 
 If the storage writer was on the lost server, a new one has a new key, and nobody can use what was paid to the lost one. A Live that was paid but had not begun can no longer start, with or without a copy made after the payment. The site cannot give that payment back. Its old links ask nobody to pay, and the owner sees in Settings who paid. A payment that was not yet final when the copy was made is missing from that list: the owner learns of it only from the payer, whose wallet shows the transaction, and can look that transaction up in a block explorer for Gnosis. A payment that is confirmed after the return, in a wallet window that was opened before the loss, is lost too, also if its order was in the copy. A new Live is a new reservation with its own payment. Replays that were already stored keep playing for as long as Swarm has them.
 

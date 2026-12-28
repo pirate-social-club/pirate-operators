@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
 import { DATABASES, RENEWED, type CopyRoot } from "./community-copy-files.ts";
+import { REPORT } from "./community-copy-format.ts";
 import { saveReturnedPins, PIN_JOURNAL } from "./community-copy-video.ts";
 import { RETURNED_TOKENS, type ReturnedTokens } from "./community-media-storage.ts";
 import { RETURN_GUARD } from "./maintenance-guard.ts";
@@ -317,6 +318,14 @@ const readOr = async (path: string) => readFile(path, "utf8").catch((error: Node
   throw error;
 });
 
+/** When the copy was made. It is only shown, so an older copy without it comes back too. */
+async function copyTime(opened: string) {
+  try {
+    const { createdAt } = JSON.parse(await readFile(join(opened, REPORT), "utf8")) as { createdAt?: unknown };
+    return typeof createdAt === "string" && new Date(createdAt).toISOString() === createdAt ? createdAt : undefined;
+  } catch { return undefined; }
+}
+
 /** Puts an opened copy into the folders that a fresh setup just made. The guard
  * is first, so nothing starts on a half placed community, and the identities are
  * last, because setup takes their presence for a complete set. A cut run goes on
@@ -325,6 +334,8 @@ const readOr = async (path: string) => readFile(path, "utf8").catch((error: Node
 export async function placeCommunityReturn(input: {
   /** The opened copy: `state`, `keys` and `setup`. */
   opened: string; copySha256: string; state: string; keys: string; setup: string;
+  /** With private Live, the right that was reserved at the new writer. */
+  writer?: { serviceHash: string };
 }) {
   const { opened, copySha256 } = input, maintenance = join(input.state, "maintenance");
   assert(/^[a-f0-9]{64}$/.test(copySha256), "community_return_copy_invalid");
@@ -334,7 +345,7 @@ export async function placeCommunityReturn(input: {
   const mark = JSON.stringify({ schema: RETURN_GUARD, copySha256 }) + "\n";
   const finished = await readOr(placed);
   if (finished !== undefined) {
-    const result = JSON.parse(finished) as { copySha256: string; placed: number; kept: string[]; storageWarning?: string };
+    const result = JSON.parse(finished) as { copySha256: string; copiedAt?: string; placed: number; kept: string[]; storageWarning?: string };
     assert(result.copySha256 === copySha256, "community_return_other_copy");
     await syncNames(input.state, [placed]); // The run that wrote it can have ended right after.
     return result;
@@ -392,14 +403,19 @@ export async function placeCommunityReturn(input: {
     written.state.push(target);
   }
   // The old token is revoked and is not in the copy. The storage node gets a new one.
-  const token = await readOr(join(input.state, TOKEN)) ?? randomBytes(32).toString("hex");
-  await write(join(input.state, TOKEN), { text: token });
-  written.state.push(join(input.state, TOKEN));
+  // A private writer has its own right instead, and then no token may lie here.
+  let swarmTokenSha256 = input.writer?.serviceHash;
+  if (swarmTokenSha256 === undefined) {
+    const token = await readOr(join(input.state, TOKEN)) ?? randomBytes(32).toString("hex");
+    await write(join(input.state, TOKEN), { text: token });
+    written.state.push(join(input.state, TOKEN));
+    swarmTokenSha256 = createHash("sha256").update(token).digest("hex");
+  }
   for (const root of ["state", "keys", "setup"] as const) await syncNames(input[root], written[root]);
-  await write(join(input.setup, IDENTITIES), { text: JSON.stringify({ ...identities,
-    swarmTokenSha256: createHash("sha256").update(token).digest("hex") }) + "\n" });
+  await write(join(input.setup, IDENTITIES), { text: JSON.stringify({ ...identities, swarmTokenSha256 }) + "\n" });
   await syncNames(input.setup, [join(input.setup, IDENTITIES)]);
-  const result = { copySha256, ...warning, placed: count + 1, kept, identitiesSha256: hash(await readFile(join(input.setup, IDENTITIES))) };
+  const copiedAt = await copyTime(opened);
+  const result = { copySha256, ...(copiedAt && { copiedAt }), ...warning, placed: count + 1, kept, identitiesSha256: hash(await readFile(join(input.setup, IDENTITIES))) };
   await write(placed, { text: JSON.stringify(result) });
   await syncNames(input.state, [placed]);
   return result;

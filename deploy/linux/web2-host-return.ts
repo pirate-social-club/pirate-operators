@@ -13,10 +13,11 @@ import { otherSites, type OtherSite } from "./community-return-other-site.ts";
 import { checkReturnRelease, readReturnedPlan, type CommunityReturn, type ReturnMigrationPlan, type ReturnReleaseCheck } from "./community-return-plan.ts";
 import { openSqliteD1, sqliteD1 } from "./d1-sqlite.ts";
 import { canonicalDigest, readPrivateJSON, readPrivateText, signRecord, verifyRecord, type SignedRecord } from "./installed-records.ts";
-import { checkPrivateLiveDisposition } from "./private-live-return.ts";
 import { requireRegistrarPins } from "./primary-admission.ts";
 import { verifiedPrimaryIdentity } from "./shared-ingress.ts";
 import { RETURN_GUARD } from "./maintenance-guard.ts";
+import { selectsPaidLive } from "./web2-live-release.ts";
+import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import type { Web2HostProvisionConfig } from "./web2-host-provision.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
 import { readWeb2HostIssuerPublic, withIssuerKey } from "./web2-host-issuer.ts";
@@ -35,10 +36,43 @@ export interface PlaceReturn {
   hostnameMode?: "hns-primary";
   /** The Handshake name in the choices file. */
   hnsHostname?: string;
+  /** For private Live: what setup reserved at the storage writer of this server. */
+  writer?: { serviceHash: string; paidOwner: string };
 }
 /** The digest of the copy, beside what was in it. */
 const SENT = "copy-sha256";
 const LIMIT = 16 * 1024 ** 2;
+const BACKEND = "service/service-secrets/backend.json";
+
+type Policy = Web2RuntimeBindingPolicy;
+/** The policy that the lost server ran with. The site's own issuer signed it. */
+async function signedPolicy(state: string, issuerDir: string): Promise<Policy | undefined> {
+  const saved = await readPrivateJSON<{ bindingPolicy: SignedRecord<Policy> }>(join(state, BACKEND), LIMIT)
+    .catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+  return saved && verifyRecord(saved.bindingPolicy, (await readWeb2HostIssuerPublic(issuerDir)).trust);
+}
+
+/** The old writer can still run, and who has its key can spend its batches. So
+ * nothing of it may serve again: not the account that pays, and neither right. */
+function newWriter(old: Policy["live"], next: { serviceHash?: string; playbackHash?: string; paidOwner?: string }) {
+  if (!selectsPaidLive(old) || !old.privateWriter) return;
+  const { serviceHash, playbackHash } = old.privateWriter;
+  assert(next.paidOwner?.toLowerCase() !== old.paidOwner.toLowerCase() &&
+    ![next.serviceHash, next.playbackHash].some(right => right === serviceHash || right === playbackHash), "private_live_writer_reused");
+}
+
+/** Members proved that they are human to one app. Under another one the site
+ * would not know their copied memberships, and could not make new ones. */
+function sameVerification(old: Policy, next: Policy) {
+  const [before, now] = [old, next].map(({ graph }) => {
+    const text = graph?.applicationBindings?.find(({ name }) => name === "SONG_ENGAGEMENT_PROFILE_JSON")?.text;
+    return text === undefined ? undefined : (JSON.parse(text) as { appId?: string }).appId;
+  });
+  assert(before === undefined || now === undefined || before === now, "community_return_other_verification");
+}
 
 export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, "addresses" | "port" | "timeoutMs"> = {}) {
   // The receiving script wrote it. A choices file of an earlier return names another one.
@@ -49,11 +83,10 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
   // A refused return must not switch the opened copy to WAL mode.
   const fileToCheck = await returnedDatabase(join(input.opened, "state/data/db"));
   const db = sqliteD1(new DatabaseSync(fileToCheck, { readOnly: true }));
-  let release: ReturnReleaseCheck, releaseSha256: string;
+  let release: ReturnReleaseCheck;
   try {
     const d1 = db as unknown as D1Database;
     const plan = JSON.parse(await readFile(input.migrationPlan, "utf8")) as ReturnMigrationPlan;
-    releaseSha256 = plan.releaseSha256;
     release = await checkReturnRelease(
       d1, plan,
       { copyRelease: releaseNote.commit, copyReleaseState, thisRelease: input.sourceHead },
@@ -77,16 +110,20 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
   const hosts = await Promise.all((await readdir(publicFiles)).filter((name) => /^host-[a-f0-9]{16}$/.test(name))
     .map(async (name) => {
       const raw = await readPrivateText(join(publicFiles, name, "provision.json"), LIMIT);
-      const { bindingPolicyBody: policy, dns } = JSON.parse(raw);
-      if (policy?.live?.privateWriter || (policy?.live?.enabled && policy?.ingress?.tls?.kind === "hns-primary")) {
-        // Neither the copy nor setup supplies independently verified history or a decision.
-        checkPrivateLiveDisposition({ input, policy, savedIpv4: dns?.serverIpv4, release, releaseSha256 },
-          undefined, undefined);
-        // Even matching history cannot enter the direct-token placement path.
-        assert.fail("private_live_return_refused");
-      }
-      return returnedHost(raw);
+      const { live, ingress } = (JSON.parse(raw) as Partial<Web2HostProvisionConfig>).bindingPolicyBody ?? {};
+      return { ...returnedHost(raw), privateLive: Boolean(live?.enabled &&
+        (selectsPaidLive(live) && live.privateWriter || ingress?.tls.kind === "hns-primary")) };
     }));
+  // What setup saved is not signed, so it can only ask for a writer, not say which one was used.
+  const { writer } = input;
+  if (writer || hosts.some(({ privateLive }) => privateLive)) {
+    const live = (await signedPolicy(join(input.opened, "state"), join(input.opened, "keys/issuer")))?.live;
+    assert(selectsPaidLive(live) && live.privateWriter, "private_live_return_refused");
+    assert(writer, "private_live_writer_required");
+    assert(/^(?!0{64}$)[a-f0-9]{64}$/.test(writer.serviceHash) && /^0x(?!0{40}$)[a-fA-F0-9]{40}$/.test(writer.paidOwner),
+      "private_live_writer_invalid");
+    newWriter(live, writer);
+  }
   const host = hosts.find((row) => row.dns.serverIpv4 === input.oldServer);
   assert(host, "community_return_old_server_not_confirmed");
   const identities = await readPrivateJSON<HostIdentities>(join(publicFiles, "identities.json"));
@@ -166,6 +203,12 @@ export async function permitHostReturn(input: { state: string; plans: string; is
     durableScope: policy.graph.durableScope, communityId: old.draft.enrollment.communityId, copySha256: placed.copySha256,
     originalDigest: plan.digest, hostFingerprint: policy.hostFingerprint };
   const issuer = await readWeb2HostIssuerPublic(input.issuerDir);
+  const prior = await signedPolicy(join(input.state, "returned/state"), input.issuerDir);
+  if (prior) {
+    const live = selectsPaidLive(policy.live) ? policy.live : undefined;
+    newWriter(prior.live, { ...live?.privateWriter, paidOwner: live?.paidOwner });
+    sameVerification(prior, policy);
+  }
   const file = join(input.plans, "web2-return.json");
   const saved = await readPrivateJSON<SignedRecord<CommunityReturn>>(file).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return undefined;

@@ -93,5 +93,10 @@ one test Live with a spending limit before anybody sells one.
 
 ## After a move
 
-A return to a new address with private Live is not supported yet. Setup refuses
-it with `private_live_return_refused`.
+A site that comes back from a copy on another server gets a new writer beside it,
+with a new paying account and two new rights. Setup reserves them before it places
+anything, and refuses a copy whose own signed policy does not name a private writer
+(`private_live_return_refused`), a missing writer (`private_live_writer_required`)
+and one that uses the account or a right of the old one (`private_live_writer_reused`).
+Live stays off until the owner presses "Start broadcasts". What was paid to the old
+writer is lost with it, and copied recordings do not play again.

@@ -88,18 +88,9 @@ export function discussionRequest(g: PolicyGraph, { dormant = false }: { dormant
   return text;
 }
 
-export function requireDiscussionContinuity(
-  prior: PolicyGraph,
-  next: PolicyGraph,
-  options?: { dormant?: boolean },
-) {
-  const request = discussionRequest(prior, options);
-  assert(request === discussionRequest(next, options), "discussion_request_changed");
-  if (request !== undefined && options?.dormant) {
-    assert(discussionOrigins.every(origin =>
-      prior.allowedOrigins.includes(origin) === next.allowedOrigins.includes(origin)),
-      "discussion_request_changed");
-  }
+export function requireDiscussionContinuity(prior: PolicyGraph, next: PolicyGraph) {
+  const request = discussionRequest(prior);
+  assert(request === discussionRequest(next), "discussion_request_changed");
   return request;
 }
 
