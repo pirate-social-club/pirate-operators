@@ -214,7 +214,7 @@ export async function loadMigrationAndSchemaPlan(
         // The closed copy starts with a fresh install. Both paid Live upgrade generations predate 0033.
         .filter((name) =>
           (name.endsWith(".sql") && name < "0033") ||
-          (options.livePaid === true && !options.pre0033 && name === "0033_song_engagement.sql")
+          (options.livePaid === true && !options.pre0033 && /^003[34]_song_/.test(name))
         )
         .sort();
   const files = communityMigrations(allFiles, {

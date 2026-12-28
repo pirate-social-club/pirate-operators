@@ -1,7 +1,8 @@
 import { z } from "zod";
+import { CommunityError } from "../../packages/community/common.ts";
 import { readBoundedStream } from "../../packages/community/ipfs.ts";
 import { requireJob, TriviaFault } from "../../services/song-trivia-machine.ts";
-import { openTriviaHost, type Command, type TriviaInstallation } from "./trivia-host.ts";
+import { openTriviaHost, type Command, type Service, type TriviaInstallation } from "./trivia-host.ts";
 
 export interface PrivateInstallation extends TriviaInstallation {
   origin: string;
@@ -20,13 +21,18 @@ const command = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("release"), revision, hold: revision }),
 ]);
 
-async function parse(request: Request): Promise<Command> {
-  if (request.method === "GET") return { op: "inspect" };
+// The connection itself checks the other fields of each action.
+const setting = z.looseObject({ op: z.string(), page: requestId });
+// Refusals a settings page can act on. All others stay without a reason.
+const reasons = new Set(["trivia_generation_changed", "trivia_check_expired", "trivia_request_invalid",
+  "trivia_key_invalid", "trivia_key_required"]);
+
+async function parse<T>(request: Request, schema: z.ZodType<T>): Promise<T> {
   requireJob(request.method === "POST" && request.body &&
     request.headers.get("content-type")?.split(";")[0].trim() === "application/json", "invalid");
   try {
     const bytes = await readBoundedStream(request.body, 4096);
-    return command.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+    return schema.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
   } catch { throw new TriviaFault("invalid"); }
 }
 
@@ -41,27 +47,36 @@ export async function openPrivateTrivia(installation?: PrivateInstallation) {
   requireJob(new URL(origin).origin === origin && origin.startsWith("https://"), "invalid");
   const host = await openTriviaHost(input);
   async function handle(request: Request) {
+    let service: Service | undefined;
     try {
       const target = new URL(request.url);
       const match = /^\/private\/trivia\/([A-Za-z0-9_-]{1,160})$/.exec(target.pathname);
-      if (!match || target.search || target.hash) return reply({}, 404);
+      service = (["genius", "openrouter"] as const).find(kind => target.pathname === "/private/trivia-connections/" + kind);
+      if (!(match || service) || target.search || target.hash) return reply({}, 404);
       const write = request.method !== "GET";
       const from = request.headers.get("origin"), site = request.headers.get("sec-fetch-site");
       requireJob(target.origin === origin && (site === null || site === "same-origin") &&
         (from === origin || (!write && from === null)), "denied");
       const principal = input.authenticate(request, write);
       requireJob(principal && principal === input.owner(), "denied");
-      const action = await parse(request);
       const session = () => input.authenticate(request, write) === principal ? principal : undefined;
-      const result = await host.command(match[1], session, action);
+      if (service) {
+        if (!write) return reply(await host.settings.read(service, session));
+        const { page, ...body } = await parse(request, setting);
+        return reply(await host.settings.act(service, session, page, body));
+      }
+      const action: Command = write ? await parse(request, command) : { op: "inspect" };
+      const result = await host.command(match![1], session, action);
       return reply(result);
     } catch (error) {
+      if (service && error instanceof CommunityError && error.status < 500)
+        return reply(reasons.has(error.code) ? { error: error.code } : {}, error.status);
       const code = error instanceof TriviaFault ? error.code : "storage";
       if (code === "denied") return reply({}, 403);
       if (code === "invalid") return reply({}, 400);
-      if (code === "busy") return reply({ state: "held" }, 409);
+      if (code === "busy") return reply(service ? {} : { state: "held" }, 409);
       return reply({ state: "unconfirmed" }, 503);
     }
   }
-  return { handle, close: host.close, settings: host.settings, wake: host.wake };
+  return { handle, close: host.close, wake: host.wake };
 }

@@ -15,6 +15,7 @@ import {
   object,
   text,
 } from "../packages/community/common.ts";
+import { acceptedChange, keepsPublicationOrder } from "../packages/community/publication-order.ts";
 import { editableSongDraft, sameSongRevision } from "../packages/community/song-artwork-version.ts";
 import { ownedSubmission } from "../packages/community/submissions.ts";
 import type { DanceFence } from "../packages/dance/contracts.ts";
@@ -167,8 +168,9 @@ export async function songChangeApi(
     change: SongChange = renaming
       ? { title, titledAt: at, ...(artist === undefined ? {} : { artist: artist || null }) }
       : { withdrawnAt: at },
-    result = await db
-      .prepare(
+    ordered = await keepsPublicationOrder(db),
+    [result] = await db.batch([
+      db.prepare(
         `INSERT INTO karaoke_state(key,value) SELECT ?,?
        WHERE EXISTS (SELECT 1 FROM public_post_revisions
            WHERE community_id=? AND post_id=? AND quarantined=0)
@@ -198,9 +200,10 @@ export async function songChangeApi(
         context.origin,
         at,
         controller,
-      )
-      .run();
-  if (!result.meta.changes) {
+      ),
+      ...(ordered ? [acceptedChange(db, context.communityId, postId)] : []),
+    ]);
+  if (!result!.meta.changes) {
     await authenticatedWrite(request, db, context);
     insist(false, "public_song_not_found", 404);
   }

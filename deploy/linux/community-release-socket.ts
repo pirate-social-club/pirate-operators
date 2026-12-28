@@ -35,6 +35,8 @@ export async function listenCommunityRelease(
   storagePlanFullAt?: () => Promise<number | null>,
   /** Earliest time posts began waiting on unreachable or refusing storage. */
   storageWaitingAt?: () => Promise<number | null>,
+  /** When the certificate for phones became late. Absent without phones. */
+  phoneCertificateLateAt?: () => Promise<number | null>,
 ) {
   const file = communityPinSocket(readbackKeyFile);
   await privateDirectory(dirname(file));
@@ -59,6 +61,7 @@ export async function listenCommunityRelease(
           const writer = await writerRoom(origin.hostname, writerRoomFile);
           const fullAt = await storagePlanFullAt?.();
           const waitAt = await storageWaitingAt?.();
+          const lateAt = await phoneCertificateLateAt?.();
           res
             .writeHead(200, { "content-type": "application/json", "cache-control": "no-store" })
             .end(JSON.stringify({ ...disk, ...(writer === "full" ? { writerFull: true } : {}),
@@ -66,7 +69,8 @@ export async function listenCommunityRelease(
               ...(await ensOverdue?.() ? { ensOverdue: true } : {}),
               ...(await copyOverdue?.() ? { copyOverdue: true } : {}),
               ...(typeof fullAt === "number" && Number.isSafeInteger(fullAt) && fullAt > 0 ? { storagePlanFullAt: fullAt } : {}),
-              ...(typeof waitAt === "number" && Number.isSafeInteger(waitAt) && waitAt > 0 ? { storageWaitingAt: waitAt } : {}) }));
+              ...(typeof waitAt === "number" && Number.isSafeInteger(waitAt) && waitAt > 0 ? { storageWaitingAt: waitAt } : {}),
+              ...(typeof lateAt === "number" ? { phoneCertificateLateAt: lateAt } : {}) }));
           return;
         }
         if (

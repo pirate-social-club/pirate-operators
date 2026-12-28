@@ -74,6 +74,25 @@ The `reviewer` accepts these open risks in writing. The command that creates the
 | Speech allowance | For example `400` units a day, `130` of them kept for Study and at most `150` for Telegram guests | Operator |
 | Dance texts | Rules, judging text, consent text and publicity text. Step 5 has a sample | Owner |
 
+### Votes and comments
+
+Votes and comments on songs are off unless the owner asks for them before the first signature, and setup says nothing when the choice is missing. It cannot be added later, not even by an upgrade. To have them, the operator adds this line to `services.json` in [step 5](#step-5-describe-the-services-to-the-server), next to `funding`:
+
+```json
+"songEngagement": { "requested": true, "veryAppId": "<Very app ID>" }
+```
+
+Members prove once with a palm scan in the Very app that they are human, and the app ID belongs to that check. It is signed with the rest and cannot be changed, so try it with one real palm scan before step 6. In a source checkout, `npm run very:probe -- --live --app-id "$VERY_APP_ID"` opens a test page for that, and the verifier must answer `valid`. Without that answer, do not sign.
+
+When setup stops at `awaiting_review` in step 6, and before the reviewer approves, the administrator looks at what will be signed:
+
+```sh
+. "$HOME/server.env"
+sudo jq '[.bindingPolicyBody.graph.applicationBindings[] | select(.name == "SONG_ENGAGEMENT_PROFILE_JSON").text | fromjson | {requested, appId}]' "$HOST_FILES/provision.json"
+```
+
+It must show one entry with `"requested": true` and the app ID that was tried. An empty list `[]` means that votes and comments are off: stop and do not approve.
+
 ### What can never be changed
 
 Decide these before step 2. They are signed or stored once, and no upgrade, page or command changes them later. The way out of a wrong value is a new community, which starts empty.
