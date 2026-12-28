@@ -47,6 +47,11 @@ function validComment(row: Comment, anonymous: boolean) {
 }
 
 export class DiscussionSessionExpired extends Error {}
+/** A palm scan that can no longer succeed: refused by Very.org, or over. */
+export class ScanEnded extends Error {
+  readonly refused: boolean;
+  constructor(refused: boolean) { super("Scan ended"); this.refused = refused; }
+}
 
 type RequestScope = { signal: AbortSignal; current?: () => boolean };
 

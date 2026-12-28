@@ -1,9 +1,10 @@
 import { createSignal, onCleanup, Show } from "solid-js";
-import { deviceRunsVerifierApp, verifierAppStore } from "../lib/verifier-device.ts";
+import { deviceRunsVerifierApp, verifierAppStore, type VerifierAppStore } from "../lib/verifier-device.ts";
+import { liveStatusLocale } from "../live-status-locale.ts";
 import { memberFetch } from "../live/member-service.ts";
 import type { VerifyDevice } from "../verification/verify-sheet.tsx";
 import type { ShellIntegrations } from "./interfaces.ts";
-import { commentWait, DiscussionSessionExpired, discussionTransport } from "./song-discussion-client.ts";
+import { commentWait, DiscussionSessionExpired, discussionTransport, ScanEnded } from "./song-discussion-client.ts";
 
 type Sheet = typeof import("../verification/verify-sheet.tsx").VerifySheet;
 type Verify = NonNullable<ShellIntegrations["verifySongEngagement"]>;
@@ -13,6 +14,12 @@ export interface SongVerificationFixture {
   transport: typeof fetch;
   simulateOpenApp?: (url: string) => void;
 }
+
+const askEvery = 1500, askAtMost = 12_000;
+/** Longer than the server gives the provider and its verifier together. */
+const answerLimit = 35_000;
+/** An app that opens covers the page well before this, as for a prize. */
+const appOpenLimit = 2500;
 
 // Accept only the native URI emitted by the song provider. Keep it in this
 // sheet, render codes locally and never use a launch as proof of membership.
@@ -45,12 +52,16 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
     if (stop || !scope.current() || (source !== "member" && !source.transport)) return resolve(false);
     const controller = new AbortController();
     let poll: ReturnType<typeof setTimeout> | undefined;
+    // The question under way. A newer one takes its place, and its late answer counts for nothing.
+    let asking: AbortController | undefined;
+    let missed = 0;
     // The submitting tap owns the deadline, including lazy loading and readback.
     let cancelTimer: ReturnType<typeof setTimeout> | undefined;
     let cancelUntil = Infinity;
     const finish = () => {
       clearTimeout(cancelTimer);
       clearTimeout(poll);
+      asking?.abort();
       scope.signal.removeEventListener("abort", abandon);
       controller.abort();
       stop = undefined;
@@ -82,6 +93,7 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
       if (stop !== abandon || controller.signal.aborted) return;
       controller.abort();
       clearTimeout(poll);
+      asking?.abort();
       setWaiting(undefined);
       // Ignore the outstanding poll even if the transport ignores abort.
       // The cancel response can still tell us that the session ended.
@@ -92,8 +104,36 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
         else abandon();
       }, abandon);
     };
-    const step = async (action: "open" | "poll") => {
-      const response = await request(action, controller.signal);
+    const complete = () => { finish(); resolve(true); };
+    // A question that got no answer says nothing about the scan, so it is asked again
+    // until the server ends the scan or the member does.
+    const ask = async () => {
+      clearTimeout(poll);
+      asking?.abort();
+      const question = asking = new AbortController();
+      const limit = setTimeout(() => question.abort(), answerLimit);
+      let status = 0, body: { state?: unknown; error?: unknown } | undefined;
+      try {
+        const response = await request("poll", question.signal);
+        status = response.status;
+        body = await response.json();
+      } catch { /* lost, or cut off part-way */ }
+      clearTimeout(limit);
+      if (asking !== question || controller.signal.aborted || !scope.current()) return;
+      if (status === 401) return fail(new DiscussionSessionExpired());
+      if (status === 200 && body?.state === "complete") return complete();
+      const pending = status === 200 && body?.state === "pending";
+      const unanswered = !body || status >= 500 || [408, 425, 429].includes(status) ||
+        (status === 409 && body.error === "verification_pending");
+      if (!pending && !unanswered) {
+        const over = body?.error === "verification_changed", refused = body?.error === "verification_refused";
+        return fail(over || refused ? new ScanEnded(refused) : new Error("Verification unavailable"));
+      }
+      missed = pending ? 0 : missed + 1;
+      poll = setTimeout(() => void ask(), Math.min(askEvery * 2 ** missed, askAtMost));
+    };
+    const open = async () => {
+      const response = await request("open", controller.signal);
       if (controller.signal.aborted || !scope.current()) return;
       if (response.status === 401) throw new DiscussionSessionExpired();
       if (response.status !== 200)
@@ -101,47 +141,63 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
       const result = await response.json();
       if (controller.signal.aborted || !scope.current()) return;
       // An active membership completes at open, without showing a scan or polling.
-      if (result.state === "complete") {
-        finish();
-        resolve(true);
-        return;
-      }
+      if (result.state === "complete") return complete();
       if (result.state !== "pending") throw new Error("Invalid verification response");
-      if (action === "open") {
-        const [{ VerifySheet }, presentation] = await Promise.all([
-          import("../verification/verify-sheet.tsx"),
-          fixture?.simulateOpenApp && import("./song-scan.ts"),
-        ]);
-        if (controller.signal.aborted || !scope.current()) return;
-        const scan = source === "member" ? await memberScan(result.launchUrl)
-          : await presentation?.songScan(result.launchUrl, source.device);
-        if (controller.signal.aborted || !scope.current()) return;
-        setWaiting({ cancel, VerifySheet, scan, signal: controller.signal, current: scope.current });
-        await step("poll");
-      } else {
-        poll = setTimeout(() => void step("poll").catch(failedStep), 1500);
-      }
+      const [{ VerifySheet }, presentation] = await Promise.all([
+        import("../verification/verify-sheet.tsx"),
+        fixture?.simulateOpenApp && import("./song-scan.ts"),
+      ]);
+      if (controller.signal.aborted || !scope.current()) return;
+      const scan = source === "member" ? await memberScan(result.launchUrl)
+        : await presentation?.songScan(result.launchUrl, source.device);
+      if (controller.signal.aborted || !scope.current()) return;
+      setWaiting({ cancel, VerifySheet, scan, signal: controller.signal, current: scope.current });
+      // A phone that comes back from Very.org, or online again, asks at once.
+      const again = () => {
+        if (document.visibilityState === "hidden") return;
+        missed = 0;
+        void ask();
+      };
+      document.addEventListener("visibilitychange", again, { signal: controller.signal });
+      window.addEventListener("online", again, { signal: controller.signal });
+      await ask();
     };
-    const failedStep = (error: unknown) => { if (!controller.signal.aborted) fail(error); };
-    void step("open").catch(failedStep);
+    void open().catch((error: unknown) => { if (!controller.signal.aborted) fail(error); });
   });
 
   const Sheet = () => (
     <Show when={waiting()} keyed>
       {({ VerifySheet, cancel, scan, signal, current }) => {
-        const [opened, setOpened] = createSignal(false);
-        let launch = source === "member" ? (url: string) => location.assign(url) : source.simulateOpenApp;
+        const [step, setStep] = createSignal<"scan" | "waiting" | "notOpened">(scan ? "scan" : "waiting");
+        const [gettingApp, setGettingApp] = createSignal<VerifierAppStore | null>(null);
+        const launch = source === "member" ? (url: string) => location.assign(url) : source.simulateOpenApp;
+        // `asked`: for Very.org, and for no store since. `opening`: until the page stayed in view.
+        let asked = false, opening = false, unopened: ReturnType<typeof setTimeout> | undefined;
+        onCleanup(() => clearTimeout(unopened));
         const openApp = () => {
-          if (!scan || scan.device === "desktop" || !launch || signal.aborted || !current()) return;
-          const send = launch;
-          launch = undefined;
-          setOpened(true);
-          try { send(scan.url); } catch { cancel(); }
+          if (!scan || scan.device === "desktop" || !launch || opening || signal.aborted || !current()) return;
+          opening = asked = true;
+          setStep("waiting");
+          unopened = setTimeout(() => { opening = false; setStep("notOpened"); }, appOpenLimit);
+          try { launch(scan.url); } catch { cancel(); }
+        };
+        // Also after a system question that took longer to answer.
+        const covered = () => {
+          if (document.visibilityState !== "hidden" || !asked) return;
+          clearTimeout(unopened);
+          opening = true;
+          setStep("waiting");
+        };
+        document.addEventListener("visibilitychange", covered, { signal });
+        const getApp = (store: VerifierAppStore) => {
+          asked = false;
+          if (scan?.device === "desktop") setGettingApp(store);
         };
         return (
           <VerifySheet device={scan?.device ?? fixture?.device ?? "desktop"} qrSrc={scan?.qrSrc}
-            state={{ step: scan && !opened() ? "scan" : "waiting", method: "palm" }}
-            onClose={cancel} onCancel={cancel} onBack={cancel}
+            locale={liveStatusLocale()} state={{ step: step(), method: "palm" }}
+            gettingApp={gettingApp()} onGetApp={getApp}
+            onClose={cancel} onCancel={cancel} onBack={() => gettingApp() ? setGettingApp(null) : cancel()}
             onChoose={cancel} onRetry={cancel} onOpenApp={openApp} />
         );
       }}

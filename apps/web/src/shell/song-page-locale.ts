@@ -17,6 +17,10 @@ const en = {
   replyOutside: "Comment {n} in reply to a comment outside this view",
   tooManyComments: "Too many comments in the last hour. Try again after {time}.",
   linkCopied: "Link copied",
+  notVerified: "Couldn’t verify your account. Please try again.",
+  scanRefused: "Very.org didn’t confirm the scan. Please try again.",
+  scanOver: "The scan ended before it was confirmed. Please try again.",
+  palmTaken: "This palm belongs to another account, or your account to another palm.",
   copyFailed: "Couldn’t copy the link.",
   oneWallet: "Use one wallet; a second wallet can’t claim another share.",
 } as const;
@@ -37,6 +41,10 @@ const ar: MessageCatalog<Key> = {
   replyOutside: "التعليق {n} ردًا على تعليق خارج هذا العرض",
   tooManyComments: "التعليقات كثيرة خلال آخر 60 دقيقة. أعد المحاولة بعد الساعة {time}.",
   linkCopied: "تم نسخ الرابط",
+  notVerified: "تعذّر التحقّق من حسابك. حاول مرة أخرى.\u200f",
+  scanRefused: "لم يؤكّد Very.org المسح. حاول مرة أخرى.\u200f",
+  scanOver: "انتهى المسح قبل تأكيده. حاول مرة أخرى.\u200f",
+  palmTaken: "راحة اليد هذه مرتبطة بحساب آخر، أو حسابك مرتبط براحة يد أخرى.\u200f",
   copyFailed: "تعذّر نسخ الرابط.\u200f",
   oneWallet: "استخدم محفظة واحدة؛ لا يمكن لمحفظة ثانية المطالبة بحصة أخرى.",
 };

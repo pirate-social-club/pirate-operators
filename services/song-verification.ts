@@ -4,7 +4,8 @@ import { SCALAR_FIELD } from "../packages/rewards/very-proof.ts";
 import type { SongVerification } from "./song-engagement.ts";
 
 const purpose = "song-engagement";
-const lifetime = 120_000;
+/** Time to get the app and scan. Shorter than the provider keeps a session open. */
+const lifetime = 300_000;
 type Scope = Parameters<SongVerification>[0];
 
 export function songEngagementScope(communityId: string) {
@@ -22,10 +23,13 @@ const stores = new WeakMap<SongVerification, Readonly<{ database: D1Database; is
 export const membershipStore = (check: SongVerification) => stores.get(check);
 
 interface Operation {
+  accountId: string;
   command: string;
   expiresAt: number;
   pending?: { id: string; launchUrl: string; challenge: string; key: Uint8Array };
   polling?: boolean;
+  /** Proved by the provider, but no request has confirmed its authority since. */
+  proved?: string;
   subject?: string;
   confirmed?: boolean;
 }
@@ -75,7 +79,10 @@ export function songVerification(
     const id = slot(s);
     let op = active(id);
     if (step === "open" && op?.command !== s.command) {
-      op = { command: s.command, expiresAt: now() + lifetime };
+      // One open scan for each member, on whatever song or device.
+      for (const [key, other] of operations)
+        if (other.accountId === s.accountId && !other.subject) operations.delete(key);
+      op = { accountId: s.accountId, command: s.command, expiresAt: now() + lifetime };
       operations.set(id, op);
       // Bound retention even when the caller never comes back.
       const created = op;
@@ -91,43 +98,54 @@ export function songVerification(
       insist(op.subject || (op.pending && !op.polling), "verification_pending", 409);
     }
 
-    const invalidate = () => { if (operations.get(id) === op) operations.delete(id); };
-    signal.addEventListener("abort", invalidate, { once: true });
+    const held = op;
+    const invalidate = () => { if (operations.get(id) === held) operations.delete(id); };
+    // Nobody has seen the link of a first opening that fails, so the next one starts again.
+    // After that a lost request or an outage ends nothing: the member may be scanning.
+    const opening = step === "open" && !op.pending && !op.subject;
+    const asking = step === "poll" && !op.subject;
+    let ended = opening;
+    if (opening) signal.addEventListener("abort", invalidate, { once: true });
     try {
-      let opened: Operation["pending"], subject: string | null = null;
+      let opened: Operation["pending"];
       try {
-        if (step === "open" && !op.pending && !op.subject) {
+        if (opening) {
           provider.assertConfigured?.();
           const challenge = BigInt("0x" + token().slice(0, 32)).toString();
           const key = crypto.getRandomValues(new Uint8Array(32));
           const launch = await provider.open(appId, scope, challenge, key, op.expiresAt);
           insist(launch.id && launch.launchUrl, "invalid_launch");
           opened = { id: launch.id, launchUrl: launch.launchUrl, challenge, key };
-        } else if (step === "poll" && !op.subject) {
+        } else if (asking && !op.proved) {
           op.polling = true;
           const pending = op.pending!;
-          subject = await provider.subject(pending.id, pending.key, scope, pending.challenge, op.expiresAt);
+          const subject = await provider.subject(pending.id, pending.key, scope, pending.challenge, op.expiresAt);
           insist(subject === null || (typeof subject === "string" && /^[1-9][0-9]{0,76}$/.test(subject) &&
             BigInt(subject) < SCALAR_FIELD), "invalid_subject");
+          if (subject !== null) op.proved = subject;
         }
-      } catch {
-        throw new CommunityError("verification_unavailable", 503);
+      } catch (error) {
+        if (opening || (error instanceof Error && error.message === "provider_unavailable_or_invalid"))
+          throw new CommunityError("verification_unavailable", 503);
+        throw new CommunityError("verification_refused", 403);
       }
       await confirm();
-      insist(!signal.aborted && active(id) === op && available(s.communityId), "verification_changed", 409);
+      insist(active(id) === op && available(s.communityId), "verification_changed", 409);
+      if (signal.aborted) throw new CommunityError("request_cancelled", 409);
+      ended = false;
       // A poll may have completed while a repeated open was confirming.
       if (op.subject) return { state: "complete" };
       if (opened) op.pending = opened;
       if (step === "open") return { state: "pending", launchUrl: op.pending!.launchUrl };
-      op.polling = false;
-      if (subject === null) return { state: "pending" };
+      if (!op.proved) return { state: "pending" };
       delete op.pending;
-      op.subject = subject;
+      op.subject = op.proved;
       return { state: "complete" };
     } catch (error) {
-      invalidate();
+      if (ended || (error instanceof CommunityError && error.status < 500 && error.code !== "request_cancelled")) invalidate();
       throw error;
     } finally {
+      if (asking) op.polling = false;
       signal.removeEventListener("abort", invalidate);
     }
   };

@@ -9,6 +9,8 @@ import {
 } from "../design-system.ts";
 import { liveStatusLocaleAttrs } from "../live-status-locale.ts";
 import type { LocaleCode } from "../locale.ts";
+import type { VerifierAppStore } from "../lib/verifier-device.ts";
+import { STORES, StoreButtons, StoreCode, StoreLink } from "./get-app.tsx";
 import { HumanCheckBody, ScanCode, type HumanCheckMark } from "./human-check.tsx";
 import { humanCheckMessage, type HumanCheckKey } from "./human-check-locale.ts";
 import { verifyMessage, type VerifyKey } from "./verify-sheet-locale.ts";
@@ -18,7 +20,9 @@ export type VerifyMethod = "palm" | "id";
 export type VerifyState =
   | { readonly step: "start" }
   | { readonly step: "scan" | "waiting" | "linked"; readonly method: VerifyMethod }
-  | { readonly step: "unchecked" | "expired" };
+  | { readonly step: "unchecked" | "expired" }
+  /** Phone only: Very.org was asked to open, and this page stayed in view. */
+  | { readonly step: "notOpened"; readonly method: "palm" };
 
 export interface VerifySheetProps {
   readonly state: VerifyState;
@@ -30,6 +34,10 @@ export interface VerifySheetProps {
   readonly onChoose: (method: VerifyMethod) => void;
   /** "Open Very.org app", "Open ZKPassport" or, on iPhone, "Continue". */
   readonly onOpenApp: (method: VerifyMethod) => void;
+  /** With it, a palm scan also leads to the Very.org app in the stores. */
+  readonly onGetApp?: (store: VerifierAppStore) => void;
+  /** Desktop only: the store whose code stands in place of the scan's. */
+  readonly gettingApp?: VerifierAppStore | null;
   readonly onBack: () => void;
   readonly onCancel: () => void;
   readonly onRetry: () => void;
@@ -49,8 +57,13 @@ export function VerifySheet(props: VerifySheetProps) {
   const method = () => ("method" in props.state ? props.state.method : undefined);
   const h = (key: HumanCheckKey, values?: Record<string, string>) => humanCheckMessage(locale(), key, values);
   const palm = () => method() === "palm";
+  const getsApp = () => !!props.onGetApp && palm() && props.state.step === "scan";
+  const store = () => (getsApp() && !phone() ? props.gettingApp : null);
   const view = (): { mark?: HumanCheckMark; title: string; line?: string } => {
+    const app = store();
+    if (app) return { title: h(STORES[app].view.title), line: h(STORES[app].view.line) };
     switch (props.state.step) {
+      case "notOpened": return { mark: "warning", title: h("notOpened"), line: h("haveApp") };
       case "start": return { mark: "scan", title: h("title"), line: t("start") };
       case "scan":
         return phone()
@@ -84,18 +97,20 @@ export function VerifySheet(props: VerifySheetProps) {
             <div aria-hidden="true" class="mx-auto h-1.5 w-12 rounded-full bg-border" />
           </Show>
           <HumanCheckBody
-            step={`${props.state.step}:${method() ?? ""}`}
+            step={`${props.state.step}:${method() ?? ""}:${store() ?? ""}`}
             mark={view().mark}
             title={view().title}
             line={view().line}
             code={
               <Show when={!phone() && props.state.step === "scan"}>
-                <ScanCode
+                <Show when={store()} fallback={<ScanCode
                   src={props.qrSrc}
                   alt={t(palm() ? "palmCode" : "idCode")}
                   loading={h("loadingCode")}
                   caption={palm() ? h("scanWithApp") : undefined}
-                />
+                />}>
+                  {(app) => <StoreCode locale={locale()} store={app()} />}
+                </Show>
               </Show>
             }
           >
@@ -112,10 +127,22 @@ export function VerifySheet(props: VerifySheetProps) {
                 {openLabel()}
               </Button>
             </Show>
+            <Show when={props.state.step === "notOpened"}>
+              <StoreLink locale={locale()} main onGetApp={props.onGetApp} />
+              <Button class="w-full" size="lg" variant="outline" onClick={() => props.onOpenApp("palm")}>
+                {h("openAgain")}
+              </Button>
+            </Show>
+            <Show when={getsApp() && phone()}>
+              <StoreLink locale={locale()} onGetApp={props.onGetApp} />
+            </Show>
+            <Show when={getsApp() && !phone() && !store()}>
+              <StoreButtons locale={locale()} onGetApp={props.onGetApp} />
+            </Show>
             <Show when={props.state.step === "unchecked" || props.state.step === "expired"}>
               <Button class="w-full" size="lg" onClick={() => props.onRetry()}>{h("tryAgain")}</Button>
             </Show>
-            <Show when={["scan", "unchecked", "expired"].includes(props.state.step)}>
+            <Show when={["scan", "notOpened", "unchecked", "expired"].includes(props.state.step)}>
               <Button class="w-full" size="lg" variant="outline" onClick={() => props.onBack()}>
                 {h("back")}
               </Button>
