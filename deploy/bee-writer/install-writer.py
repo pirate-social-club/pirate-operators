@@ -30,14 +30,14 @@ PROGRAMS = {
     "bee": "a2a5ab6245100e08fdfaa56d2f75a38b07cb286e5ff3d7fd5143775c48e3bedd",  # 2.8.5, linux-amd64
     "caddy": "a563843e11cbce39c557bd429ebb787d56f49d51d9bbb3292cd9b36b37a60cdf",  # 2.11.9
     "node": "f3432a45b03b2da0d270095fdd8813dc34cbea73f5fc8b18c7a384b7cf9b333a",  # 24.18.1
-    "bee-proxy.mjs": "97518ef02497b661e9ecc091bc2d5b10cdb8d0033cad10b6902bd851974a7c21",
+    "bee-proxy.mjs": "8147d90f5cc9267e748d3e6206513209f2acc2e76ada6bba6de8772907317841",
     "viewer-pieces.mjs": "1ae604e9c962d7a78094fac5b9b54400a3b5fb71db242af02bd2cfbfda8011c7",
 }
 BEE, TLS, PROXY = "pirate-writer-bee", "pirate-writer-tls", "pirate-writer-proxy"
 PORTS = {BEE: 1633, TLS: 443, PROXY: 17633}
 NEEDED = {BEE: (1633, 1634), TLS: (80, 443), PROXY: (17633,)}  # Caddy opens 80 only to prove the names.
 KEYS = ("swarm.key", "libp2p_v2.key", "pss.key")
-DNS = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
+DNS = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?!0x[0-9a-f]*\Z)(?=[0-9-]*[a-z])[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 RPC = re.compile(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~/?=&:-]*)?")
 BEE_FLAGS = ("--node-mode=light", "--mainnet=true", "--network-id=1", "--api-addr=127.0.0.1:1633",
              "--swap-enable=false", "--swap-initial-deposit=0")

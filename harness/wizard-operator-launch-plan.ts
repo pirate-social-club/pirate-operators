@@ -23,6 +23,7 @@ import { createJSON, hash, installationReference, rawDigest } from "../deploy/li
 import { readPrivateText, verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
 import type { ProvisioningInputsBundle } from "../deploy/linux/web2-provisioning-preflight.ts";
 import { exact, insist, integer, MAX_AUDIO_BYTES, object, text } from "../packages/community/common.ts";
+import { namedHost } from "../packages/community/named-host.ts";
 import { directoryInstanceId, sharedBytes32 } from "../packages/community/shared-identity.ts";
 import type { LaunchSong } from "./wizard-operator-launch-drive.ts";
 import { OperatorRefusal } from "./wizard-operator-pair-browser.ts";
@@ -48,7 +49,7 @@ function httpsOrigin(value: unknown): string {
   const url = new URL(value);
   // Comparing with the parsed origin refuses a path, a login and any other spelling.
   insist(url.protocol === "https:" && url.origin === value && url.port === "" &&
-    /^[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z][a-z0-9-]*$/.test(url.hostname) && !url.hostname.endsWith(".eth"), "launch_origin_invalid");
+    url.hostname.includes(".") && namedHost(url.hostname) && !url.hostname.endsWith(".eth"), "launch_origin_invalid");
   return value;
 }
 

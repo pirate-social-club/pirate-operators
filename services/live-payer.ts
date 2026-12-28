@@ -7,11 +7,11 @@
 // for. A member sign-in looks only under the plain origin and a payer only under
 // its own link, so neither can ever use the other's challenge or session.
 import { getAddress, isAddress, verifyMessage, type Address, type Hex } from "viem";
-import { createSiweMessage } from "viem/siwe";
 import type { AuthContext } from "../packages/community/accounts.ts";
 import {
   CommunityError, hashText, insist, jsonBody, requestOrigin, text, token,
 } from "../packages/community/common.ts";
+import { signInText } from "../packages/community/ordinary-sign-in.ts";
 import { equalTokens } from "../packages/community/token-comparison.ts";
 
 export type PayerLink = { kind: "live-invite" | "live-payment"; handle: string };
@@ -130,7 +130,7 @@ export async function livePayerApi(
     insist(typeof address === "string" && isAddress(address, { strict: false }), "invalid_wallet");
     insist(await titleOf(link) !== null, "live_payment_not_found", 404);
     const at = now(), id = token();
-    const message = createSiweMessage({
+    const message = signInText({
       address: getAddress(address),
       chainId: 100,
       domain: new URL(grant?.page ?? context.origin).host,

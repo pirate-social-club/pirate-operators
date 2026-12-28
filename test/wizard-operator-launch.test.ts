@@ -132,7 +132,7 @@ test("a plan is refused unless it is the reviewed file with a live policy from t
 
 test("only one exact HTTPS origin is accepted, with no pattern or fallback", async (t) => {
   for (const origin of ["http://launch.example.test", SITE + "/", SITE + ":8443", SITE + "/path", "https://*.example.test",
-    "https://LAUNCH.example.test", "https://user@launch.example.test", "https://launch", "https://203.0.113.10",
+    "https://LAUNCH.example.test", "https://user@launch.example.test", "https://launch", "https://203.0.113.10", "https://club.7", "https://club.0x1",
     "https://name.eth", [SITE], "", undefined]) {
     const saved = await savedPlan(t, planBody({}, { origin }));
     await refuses(readLaunchPlan(saved.path, saved.approval), "identity_mismatch", String(origin));

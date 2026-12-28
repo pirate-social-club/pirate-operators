@@ -30,7 +30,8 @@ const bzz = /^\/bzz\/[0-9a-f]{64}\/$/
 const chunk = /^\/chunks\/[0-9a-f]{64}$/
 const media = /^\/bzz\?name=(?:init(?:-r[0-9]+)?|segment-[1-9][0-9]*)\.m4s$/
 // Lowercase DNS name only: no wildcard, port, path, userinfo or IP address.
-const dnsName = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/
+// A Handshake ending may hold digits, but the last label is never a number.
+const dnsName = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?!0x[0-9a-f]*$)(?=[0-9-]*[a-z])[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
 const httpsOrigin = new RegExp('^https://' + dnsName.source.slice(1))
 const playlist = /^\/bzz\?name=playlist-[0-9]+\.m3u8$/
 const siteId = /^[a-z0-9][a-z0-9-]{0,53}$/

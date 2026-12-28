@@ -176,6 +176,7 @@ test("the V4 text matches MOSS's strict SIWE pattern and parses field for field"
   for (const c of [
     { ...ctx, origin: "https://study.example:8443", chainId: 31337 },
     { ...ctx, origin: "https://pirate-first-song-20261105.piratesocialclub.workers.dev" },
+    { ...ctx, origin: "https://club.77c" },
   ])
     for (const who of [learner, getAddress("0xabcdefabcdefabcdefabcdefabcdefabcdefabcd"), getAddress("0x1234567890123456789012345678901234567890")]) {
       const t = signInMessageV4(c, { ...signIn, learner: who });
