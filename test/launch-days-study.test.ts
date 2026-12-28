@@ -19,6 +19,7 @@ import { fallbackUserName } from "../packages/community/fallback-name.ts";
 import { CATALOG_OWNER_POLICY_HASH, CATALOG_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
 import { directoryV3Build } from "../packages/community/web2-directory.ts";
 import { digest } from "../packages/protocol/index.ts";
+import { RECORDS_EPOCH_START, RECORDS_PERIOD_SECONDS } from "../packages/protocol/records.ts";
 import type { StudyAttempt } from "../packages/study/contracts.ts";
 import type { StudyLesson, StudyLessonSubmission } from "../packages/study/lesson.ts";
 import { communityFetch, communityScheduled, type CommunityEnv } from "../services/community-application.ts";
@@ -46,7 +47,7 @@ test("a finished lesson earns its day once and keeps it after the thirty-day cle
   Object.assign(f.operatorEnv, { SIGNATURE_CHAIN_ID: "6343" });
   const communityId = f.config.communityId as Hex, { origin } = f.config.app;
   const directoryProfile = {
-    schema: "pirate.web2-directory/3" as const, chainId: 6343 as const, directory: wallet("21"),
+    schema: "pirate.web2-directory/3" as const, chainId: 6343 as const, directory: f.config.directory as Address,
     directoryCodeHash: directoryV3Build.runtimeCodeHash, directoryAbiSha256: directoryV3Build.abiSha256,
     sourceCommit: "d".repeat(40), deploymentBlock: "1", communityId, communityKey: word("65"), installationId: word("66"),
   };
@@ -119,6 +120,10 @@ test("a finished lesson earns its day once and keeps it after the thirty-day cle
   for (const statement of profiles.replace(/--[^\n]*/g, "").split(";").map(part => part.trim()).filter(Boolean))
     await f.db.prepare(statement).run();
   await f.db.prepare("INSERT OR IGNORE INTO application_identity VALUES(1,?,?)").bind(communityId, origin).run();
+
+  // The day changes at 17:00 UTC. Never start so late that it changes on the way.
+  const left = RECORDS_PERIOD_SECONDS - (Math.floor(f.clock() / 1000) - RECORDS_EPOCH_START) % RECORDS_PERIOD_SECONDS;
+  if (left < 1200) f.advance((left + 1) * 1000);
 
   const auth = await f.login();
   const before = await lesson(auth);
