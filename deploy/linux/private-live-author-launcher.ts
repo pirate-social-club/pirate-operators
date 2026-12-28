@@ -118,13 +118,13 @@ type Connection = Awaited<ReturnType<typeof connectAuthor>>;
 /** One connected author process, until it is lost. */
 function openChannel({ socket, check }: Connection, bootId: string) {
   const lost = new AbortController(), operations = new Set<Promise<unknown>>();
-  let serial = 0, nonce = "", away = Promise.withResolvers<void>();
+  let serial = 0, nonce = "", left = () => {};
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
   const fail = () => {
     channel.ready = false;
     socket.destroy();
     lost.abort();
-    away.resolve();
+    left();
     for (const request of pending.values()) request.reject(Error("private_live_author_lost"));
     pending.clear();
   };
@@ -140,7 +140,7 @@ function openChannel({ socket, check }: Connection, bootId: string) {
   });
   // After a failed or cancelled operation the author takes no other until it
   // has answered ready again. Its whole channel stays.
-  const unready = () => { channel.ready = false; away.resolve(); };
+  const unready = () => { channel.ready = false; left(); };
   async function call(command: string, args: unknown, signal = AbortSignal.timeout(10_000)) {
     signal.throwIfAborted();
     lost.signal.throwIfAborted();
@@ -183,10 +183,10 @@ function openChannel({ socket, check }: Connection, bootId: string) {
           continue;
         }
         lost.signal.throwIfAborted();
-        away = Promise.withResolvers();
+        const away = new Promise<void>(resolve => { left = resolve; });
         channel.ready = true;
         worked();
-        await away.promise;
+        await away;
         // A failure ends the author's other actions too. Let each settle
         // before asking, so that a late one cannot undo the new answer.
         await Promise.allSettled(operations);
