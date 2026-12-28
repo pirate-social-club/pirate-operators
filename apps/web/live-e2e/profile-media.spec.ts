@@ -202,15 +202,15 @@ test("a chosen picture can be saved at once, a lost reply reconciles, and remova
   await expect(page.getByText("Profile saved.")).toBeVisible();
   expect(writes).toHaveLength(1);
 
-  const readBack = async () => {
-    // Edit was opened on the profile, so its cross leads back there.
-    if (await button(page, "Close").isVisible()) await button(page, "Close").click();
-    else await button(page, "View profile").click();
+  const readBack = async (from: "profile" | "settings") => {
+    // The cross leads back to where the page was opened.
+    await button(page, "Close").click();
+    if (from === "settings") await button(page, "View profile").click();
     const layout = page.locator("[data-profile-layout]");
     await expect(layout).toBeVisible();
     return layout.locator("img");
   };
-  const images = await readBack();
+  const images = await readBack("profile");
   await expect
     .poll(() =>
       images.evaluateAll((nodes: HTMLImageElement[]) =>
@@ -239,7 +239,7 @@ test("a chosen picture can be saved at once, a lost reply reconciles, and remova
     ...text,
     ...empty,
   });
-  await expect(await readBack()).toHaveCount(0);
+  await expect(await readBack("settings")).toHaveCount(0);
   await page.screenshot({ path: test.info().outputPath("removed.png") });
 });
 
