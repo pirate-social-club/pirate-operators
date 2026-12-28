@@ -39,6 +39,17 @@ function selectedPrimary(primary: OriginPorts["primary"], ingress: unknown, orig
   return null;
 }
 
+// The registrar claims a registration first and compares the server afterwards.
+// After a refusal no command releases that claim, so compare before opening.
+// Without an entry it refuses before the claim.
+function approvesHost(primary: OriginPorts["primary"], ingress: unknown, origin: string) {
+  const site = primary?.installations?.find(row => row.origin === origin);
+  if (!site) return true;
+  const { tls } = publicIngressFrom(ingress);
+  return tls.kind === "hns-primary" && tls.placement?.ipv4 === site.ipv4 && tls.placement.ipv6 === site.ipv6 &&
+    tls.placement.hostFingerprint === site.hostFingerprint && tls.entrance.allowedSpkiSha256.includes(site.spkiSha256);
+}
+
 async function selection(value: unknown, io: OriginPorts) {
   const v = object(value), body = object(v.preparation), p = io.policy;
   exact(v, ["hostInstallationId", "hostPolicy", "trust", "preparation"]);
@@ -76,7 +87,8 @@ async function selection(value: unknown, io: OriginPorts) {
       typeof host.expiresAt === "number" && Number.isSafeInteger(host.expiresAt) && host.expiresAt > now,
       "host_policy_inactive");
   }
-  return { binding, plan, enrollmentId, live, primary: selectedPrimary(io.primary, host.ingress, config.app.origin) };
+  return { binding, plan, enrollmentId, live, primary: selectedPrimary(io.primary, host.ingress, config.app.origin),
+    approved: () => approvesHost(io.primary, host.ingress, config.app.origin) };
 }
 
 type Binding = Awaited<ReturnType<typeof selection>>["binding"];
@@ -121,6 +133,7 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
     "origin_action_invalid");
   const selected = await selection(input, io), { binding } = selected;
   if (action !== "disarm") insist(selected.primary !== null, "host_selection_changed");
+  if (action === "plan" || action === "arm-service") insist(selected.approved(), "approved_site_mismatch");
   async function read<T>(name: string) {
     try { return await readPrivateJSON<T>(join(directory, name + ".json")); }
     catch (error) {

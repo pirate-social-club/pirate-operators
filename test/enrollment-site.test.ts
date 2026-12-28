@@ -126,6 +126,18 @@ test("the approved site of a running registrar is set, read back and set again",
     assert.deepEqual((await readdir(join(folder, "deployment"))).sort(), (await readdir(join(start, "deployment"))).sort());
   }
 
+  // A recheck that was planned and not applied. Both cases below start from a copy.
+  const recheck = async () => {
+    const folder = await copy(planned, "recheck"), { target } = await run(folder, apply(folder));
+    sql(folder, "INSERT INTO hosted_enrollments(id,community_id,installation_id) VALUES(?,?,?)", e.id, communityId, installationId);
+    for (const sequence of [0, 1]) sql(folder, "INSERT INTO hosted_primary VALUES(?,?,?,?,?)", installationId, e.id, sequence, publicId(), "{}");
+    const step = { journal: await journal(folder), site: { ...site, previousSequence: 1, ipv4: "192.0.2.2" }, packageDigest: target.packageDigest };
+    const second = await run(folder, step);
+    assert.equal(second.phase, "planned", JSON.stringify(second));
+    return { folder, step: { ...step, review: second.review as string }, digest: second.packageDigest as string };
+  };
+  let shared: ReturnType<typeof recheck> | undefined;
+
   const journeys = {
     "a first approval, the opening after it, and a later recheck": async (name: string) => {
       const folder = await copy(planned, name), result = await run(folder, apply(folder));
@@ -146,7 +158,8 @@ test("the approved site of a running registrar is set, read back and set again",
       sql(folder, "INSERT INTO hosted_enrollments(id,community_id,installation_id) VALUES(?,?,?)", e.id, communityId, installationId);
       for (const sequence of [0, 1]) sql(folder, "INSERT INTO hosted_primary VALUES(?,?,?,?,?)", installationId, e.id, sequence, publicId(), "{}");
       const stored = await readFile(join(folder, "cloud.json.sqlite"));
-      assert.deepEqual(await run(folder, { ...step, site: { ...next, previousSequence: 0 } }), { error: "site_sequence_outdated" });
+      assert.deepEqual(await run(folder, { ...step, site: { ...next, previousSequence: 0 } }),
+        { error: "site_sequence_outdated", newestSequence: 1 });
       const second = await run(folder, step);
       assert.deepEqual([second.phase, second.change, second.previous], ["planned", "change", [entry(site)]], JSON.stringify(second));
       await only(folder, next, await run(folder, { ...step, review: second.review }));
@@ -201,6 +214,19 @@ test("the approved site of a running registrar is set, read back and set again",
       const sent = (await cloud(folder)).log.length;
       await only(folder, site, await run(folder, apply(folder)));
       assert.equal((await cloud(folder)).log.length, 1 + Number(uploads), "sent before the repetition: " + (sent - 1));
+    }])),
+    // The new list serves although its answer was lost, so the site gets its next approval first.
+    ...Object.fromEntries(["after-upload", "lost-upload"].map(cut => [`a recheck goes on after its approval was signed: ${cut}`, async (name: string) => {
+      const base = await (shared ??= recheck()), folder = await copy(base.folder, name);
+      const step = { ...base.step, journal: join(folder, base.step.journal.slice(base.folder.length + 1)) };
+      await run(folder, step, cut);
+      sql(folder, "INSERT INTO hosted_primary VALUES(?,?,?,?,?)", installationId, e.id, 2, publicId(), "{}");
+      const stored = await readFile(join(folder, "cloud.json.sqlite"));
+      await only(folder, step.site, await run(folder, step));
+      // The registrar can be changed again, from its newest approval.
+      const later = { journal: await journal(folder), site: { ...step.site, previousSequence: 2 }, packageDigest: base.digest };
+      assert.equal((await run(folder, later)).phase, "planned");
+      assert.deepEqual(await readFile(join(folder, "cloud.json.sqlite")), stored);
     }])),
   };
   const evidence: string[] = [];

@@ -112,7 +112,9 @@ if (import.meta.main) {
   } catch (error) {
     const code = error instanceof CommunityError && /^[a-z0-9_]{1,96}$/.test(error.code)
       ? error.code : "origin_unconfirmed_preserve_journal";
-    write(JSON.stringify({ error: code }) + "\n");
+    // The number that the next request needs. Nothing else is passed on.
+    const newestSequence = code === "site_sequence_outdated" ? (error as CommunityError).details?.newestSequence : undefined;
+    write(JSON.stringify({ error: code, newestSequence }) + "\n");
     process.exitCode = 2;
   }
 }

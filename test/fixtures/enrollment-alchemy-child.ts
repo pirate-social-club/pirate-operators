@@ -146,7 +146,7 @@ if (action === "site") {
     // As the command does: a fixed code, or an unknown error.
     results.push(await runSite(directory, journal, { accountId, workerId, databaseId, projectId, registrarReference, packageDigest }, site,
       (selected, rebuild) => originProvider(directory, selected, rebuild, { openCustody: async () => custody }), review)
-      .catch(error => ({ error: error.code ?? String(error.stack) })));
+      .catch(error => ({ error: error.code ?? String(error.stack), ...error.details })));
   }
   writeFileSync(file + ".states", JSON.stringify(results));
 }

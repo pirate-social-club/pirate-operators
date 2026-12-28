@@ -10,7 +10,8 @@
 // - the registrar's key is bound, and a new version would leave its journal
 //   unable to close it;
 // - the program ends between the file, the upload and the record;
-// - the answer to the upload is lost, or a repetition writes without looking.
+// - the answer to the upload is lost, or a repetition writes without looking;
+// - the site gets its next approval before a lost answer is repeated.
 import { open, readdir, rename } from "node:fs/promises";
 import { isIPv4 } from "node:net";
 import { join } from "node:path";
@@ -73,7 +74,8 @@ async function checkRecorded(io: SitePorts, site: Site) {
   const row = object(rows[0]), { id, plan } = parseEnrollment(JSON.parse(text(row.body, 2 ** 20)));
   insist(id === site.enrollmentId && plan.config.app.origin === site.origin && plan.profile.communityId === site.communityId &&
     plan.profile.installationId === site.installationId, "site_preparation_mismatch");
-  insist((row.sequence ?? 0) === site.previousSequence, "site_sequence_outdated");
+  const newestSequence = row.sequence ?? 0;
+  if (newestSequence !== site.previousSequence) throw new CommunityError("site_sequence_outdated", 409, { newestSequence });
 }
 
 // The unfinished file waits in `.alchemy`. A cut there leaves an installed
@@ -127,6 +129,10 @@ export async function runSite(directory: string, journal: string, target: Record
     canonical(intended(from, input)) === canonical(plan.site), "site_review_changed");
   const current = { ...target, packageDigest: plan.packageDigest };
   const io = await connect({ ...target, packageDigest: digest }, false);
+  // Once the new package is installed, its list may already serve and the site may
+  // have its next approval. Finishing is then the only way on. An outdated
+  // sequence approves nothing, and the next plan corrects it.
+  const recorded = async () => { if (digest !== plan.packageDigest) await checkRecorded(io, plan.site); };
   const look = async () => closed(await io.look([from, to]));
   const settled = (state: SiteState, pkg: StockPackage) =>
     !state.interrupted && state.serves === pkg && state.stored === pkg && (state.versionId === plan.versionId) === (pkg === from);
@@ -146,7 +152,7 @@ export async function runSite(directory: string, journal: string, target: Record
   // recorded this same change as unfinished. Both then lead to the same list.
   insist(!names.includes("complete.json") && (settled(before, from) ||
     digest === plan.packageDigest && before.interrupted === "broken" && before.stored === to), "site_change_unconfirmed");
-  await checkRecorded(io, plan.site);
+  await recorded();
   if (!names.includes("intent.json")) await createJSON(journal, "intent", { review: reviewed });
   if (digest !== plan.packageDigest) await install(directory, to);
   let sent = false;
@@ -155,7 +161,7 @@ export async function runSite(directory: string, journal: string, target: Record
       const now = await look();
       insist(now.versionId === before.versionId && now.serves === before.serves && now.stored === before.stored &&
         now.interrupted === before.interrupted, "enrollment_worker_changed");
-      await checkRecorded(io, plan.site);
+      await recorded();
       sent = true;
     });
   } catch (error) {
