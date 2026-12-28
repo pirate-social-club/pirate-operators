@@ -1,8 +1,12 @@
 import { createEffect, createSignal, onCleanup, Show, untrack } from "solid-js";
-import type { OwnerProfile } from "../../../../../packages/community-profile/contracts.ts";
+import type {
+  OwnerProfile,
+  PublicProfile,
+} from "../../../../../packages/community-profile/contracts.ts";
 import {
   Button,
   FormFieldLabel,
+  FormNote,
   Input,
   Textarea,
   Type,
@@ -72,6 +76,85 @@ export function validateProfileMetadataDraft(draft: {
   };
 }
 
+type HiddenReturnField = "display name" | "bio" | "avatar" | "cover";
+
+function hiddenReturnFields(profile: PublicProfile): HiddenReturnField[] {
+  if (profile.returnHeld !== true) return [];
+  const fields: HiddenReturnField[] = [];
+  // Server holds display_name and bio under one text-hold key; when either is
+  // visible on the owner read, text is not held.
+  if (profile.displayName === null && profile.bio === null) {
+    fields.push("display name", "bio");
+  }
+  if (profile.avatarRef === null) fields.push("avatar");
+  if (profile.coverRef === null) fields.push("cover");
+  return fields;
+}
+
+function formatFieldList(fields: readonly string[]): string {
+  if (fields.length === 0) return "";
+  if (fields.length === 1) return fields[0]!;
+  return `${fields.slice(0, -1).join(", ")} and ${fields.at(-1)}`;
+}
+
+function returnHeldWarningCopy(fields: readonly HiddenReturnField[]): string {
+  const list = formatFieldList(fields);
+  if (fields.length === 0) {
+    return "This community came back from a copy. Saving replaces your restored profile on this server.";
+  }
+  if (fields.length === 1) {
+    return `This community came back from a copy. Any restored ${list} is hidden and appears blank here. Saving replaces that hidden ${list} and clears it if left blank.`;
+  }
+  return `This community came back from a copy. Any restored ${list} are hidden and appear blank here. Saving replaces those hidden fields and clears any you leave blank.`;
+}
+
+function returnReplaceConfirmCopy(
+  fields: readonly HiddenReturnField[],
+  filled: {
+    displayName: boolean;
+    bio: boolean;
+    avatar: boolean;
+    cover: boolean;
+  },
+): { title: string; body: string } {
+  if (fields.length === 0) {
+    return {
+      title: "Replace restored profile?",
+      body: "Saving will replace your restored profile on this server.",
+    };
+  }
+  const isFilled = (field: HiddenReturnField) =>
+    field === "display name"
+      ? filled.displayName
+      : field === "bio"
+        ? filled.bio
+        : field === "avatar"
+          ? filled.avatar
+          : filled.cover;
+  const replaced = fields.filter(isFilled);
+  const cleared = fields.filter((field) => !isFilled(field));
+  const title =
+    fields.length === 1
+      ? `Replace hidden ${fields[0]}?`
+      : "Replace hidden profile fields?";
+  if (replaced.length > 0 && cleared.length > 0) {
+    return {
+      title,
+      body: `Saving will replace any hidden ${formatFieldList(replaced)} with your new ${replaced.length === 1 ? "entry" : "entries"} and clear any hidden ${formatFieldList(cleared)}.`,
+    };
+  }
+  if (cleared.length > 0) {
+    return {
+      title,
+      body: `Saving will clear any hidden ${formatFieldList(cleared)}.`,
+    };
+  }
+  return {
+    title,
+    body: `Saving will replace any hidden ${formatFieldList(replaced)} with your new ${replaced.length === 1 ? "entry" : "entries"}.`,
+  };
+}
+
 export interface CommunityProfileEditorProps {
   integration: CommunityProfileIntegration;
   owner: OwnerProfile;
@@ -91,14 +174,20 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
   const [bio, setBio] = createSignal(initial.bio ?? "");
   const [validationError, setValidationError] = createSignal("");
   const [savedNotice, setSavedNotice] = createSignal("");
+  const [confirmingReplace, setConfirmingReplace] = createSignal(false);
 
-  const media = createProfileMedia(() => setSavedNotice(""));
+  const media = createProfileMedia(() => {
+    setSavedNotice("");
+    setConfirmingReplace(false);
+  });
   let active = true;
   onCleanup(() => {
     active = false;
   });
   let trackedRevision = initial.revision;
   let trackedAuthor = initial.authorId;
+  let trackedReturnHeld = initial.returnHeld === true;
+  let trackedHiddenKey = hiddenReturnFields(initial).join(",");
 
   createEffect(
     () =>
@@ -109,24 +198,50 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
         props.owner.profile.bio,
         props.owner.profile.avatarRef,
         props.owner.profile.coverRef,
+        props.owner.profile.returnHeld === true,
+        hiddenReturnFields(props.owner.profile).join(","),
       ] as const,
-    ([authorId, revision, nextName, nextBio]) => {
+    ([authorId, revision, nextName, nextBio, , , nextReturnHeld, nextHiddenKey]) => {
       if (authorId !== trackedAuthor || revision !== trackedRevision) {
         trackedAuthor = authorId;
         trackedRevision = revision;
+        trackedReturnHeld = nextReturnHeld;
+        trackedHiddenKey = nextHiddenKey;
         setDisplayName(nextName ?? "");
         setBio(nextBio ?? "");
         media.reset();
         setValidationError("");
+        setConfirmingReplace(false);
+        return;
+      }
+      if (
+        nextReturnHeld !== trackedReturnHeld ||
+        nextHiddenKey !== trackedHiddenKey
+      ) {
+        trackedReturnHeld = nextReturnHeld;
+        trackedHiddenKey = nextHiddenKey;
+        setConfirmingReplace(false);
       }
     },
   );
+
+  const returnHeld = () => props.owner.profile.returnHeld === true;
+  const hiddenFields = () => hiddenReturnFields(props.owner.profile);
+  const confirmCopy = () =>
+    returnReplaceConfirmCopy(hiddenFields(), {
+      displayName: displayName().trim().length > 0,
+      bio: bio().trim().length > 0,
+      avatar: Boolean(media.avatar.draft()),
+      cover: Boolean(media.cover.draft()),
+    });
 
   const mutation = () => props.integration.state().mutation;
   const saving = () => mutation() === "saving";
   const unknownOutcome = () => mutation() === "unknown";
   const conflictOutcome = () => mutation() === "conflict";
   const locked = () => saving() || unknownOutcome() || conflictOutcome();
+  const showReplaceConfirm = () =>
+    returnHeld() && confirmingReplace() && !locked();
 
   const currentEditor = () => active && props.integration.authorityKey() === authority;
   const checkSavedRevision = (previousRevision: number) => {
@@ -144,9 +259,7 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
     }
   };
 
-  const handleSubmit = async (event: SubmitEvent) => {
-    event.preventDefault();
-    if (!currentEditor() || locked() || media.busy()) return;
+  const prepareSave = () => {
     setValidationError("");
     setSavedNotice("");
 
@@ -155,18 +268,28 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
       bio: bio(),
     });
     if (!validated.ok) {
+      setConfirmingReplace(false);
       setValidationError(validated.error);
-      return;
+      return null;
     }
 
     const controller = props.integration.controller();
     if (!controller || controller.hasPending) {
+      setConfirmingReplace(false);
       setValidationError(
         "Still working. You can leave and come back.",
       );
-      return;
+      return null;
     }
 
+    return { validated, controller };
+  };
+
+  const executeSave = async (
+    validated: Extract<ValidatedProfileDraft, { ok: true }>,
+    controller: NonNullable<ReturnType<CommunityProfileIntegration["controller"]>>,
+  ) => {
+    setConfirmingReplace(false);
     const previousRevision = props.owner.profile.revision;
     try {
       await controller.save({
@@ -183,6 +306,25 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
         setValidationError("Couldn’t save. Try again.");
       }
     }
+  };
+
+  const handleSubmit = async (event: SubmitEvent) => {
+    event.preventDefault();
+    if (!currentEditor() || locked() || media.busy()) return;
+    const ready = prepareSave();
+    if (!ready) return;
+    if (returnHeld()) {
+      setConfirmingReplace(true);
+      return;
+    }
+    await executeSave(ready.validated, ready.controller);
+  };
+
+  const handleConfirmSave = async () => {
+    if (!currentEditor() || locked() || media.busy() || !confirmingReplace()) return;
+    const ready = prepareSave();
+    if (!ready) return;
+    await executeSave(ready.validated, ready.controller);
   };
 
   const handleRetryStatus = async () => {
@@ -221,6 +363,18 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
         </Type>
       </div>
 
+      <Show when={returnHeld()}>
+        <div
+          data-return-held-warning
+          role="note"
+          class="rounded-xl border border-border-soft bg-muted px-3 py-2.5"
+        >
+          <FormNote tone="warning">
+            {returnHeldWarningCopy(hiddenFields())}
+          </FormNote>
+        </div>
+      </Show>
+
       <div class="flex flex-col gap-2">
         <FormFieldLabel
           htmlFor="profile-display-name"
@@ -238,6 +392,7 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
             setDisplayName(event.currentTarget.value);
             setValidationError("");
             setSavedNotice("");
+            setConfirmingReplace(false);
           }}
         />
       </div>
@@ -258,6 +413,7 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
             setBio(event.currentTarget.value);
             setValidationError("");
             setSavedNotice("");
+            setConfirmingReplace(false);
           }}
         />
       </div>
@@ -329,24 +485,72 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
         </Type>
       </Show>
 
-      <div class="flex flex-wrap items-center gap-3 pt-1">
-        <Button type="submit" disabled={locked() || media.busy()}>
-          {saving() ? "Saving…" : props.onClose ? "Save profile" : "Save"}
-        </Button>
-        <Show when={props.onClose}>
-          <Button
-            type="button"
-            variant="ghost"
-            disabled={saving()}
-            onClick={() => {
-              active = false;
-              props.onClose?.();
-            }}
-          >
-            Cancel
-          </Button>
-        </Show>
-      </div>
+      <Show
+        when={showReplaceConfirm()}
+        fallback={
+          <div class="flex flex-wrap items-center gap-3 pt-1">
+            <Button type="submit" disabled={locked() || media.busy()}>
+              {saving() ? "Saving…" : props.onClose ? "Save profile" : "Save"}
+            </Button>
+            <Show when={props.onClose}>
+              <Button
+                type="button"
+                variant="ghost"
+                disabled={saving()}
+                onClick={() => {
+                  active = false;
+                  props.onClose?.();
+                }}
+              >
+                Cancel
+              </Button>
+            </Show>
+          </div>
+        }
+      >
+        <section
+          data-return-replace-confirm
+          aria-label="Confirm profile replacement"
+          class="flex flex-col gap-3 rounded-xl border border-border-soft bg-muted p-3"
+        >
+          <div class="space-y-1">
+            <Type as="p" variant="body-strong">
+              {confirmCopy().title}
+            </Type>
+            <FormNote tone="warning">{confirmCopy().body}</FormNote>
+          </div>
+          <div class="flex flex-wrap items-center gap-3">
+            <Button
+              type="button"
+              disabled={locked() || media.busy()}
+              onClick={() => void handleConfirmSave()}
+            >
+              Replace and save
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={saving()}
+              onClick={() => setConfirmingReplace(false)}
+            >
+              Keep editing
+            </Button>
+            <Show when={props.onClose}>
+              <Button
+                type="button"
+                variant="ghost"
+                disabled={saving()}
+                onClick={() => {
+                  active = false;
+                  props.onClose?.();
+                }}
+              >
+                Cancel
+              </Button>
+            </Show>
+          </div>
+        </section>
+      </Show>
     </form>
   );
 }

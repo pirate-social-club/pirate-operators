@@ -151,8 +151,9 @@ function createSimulatedProfileServer(options: SimulatedServerOptions = {}) {
         return json("put", { error: "profile_media_unavailable" }, { status: 409 });
       }
 
+      const { returnHeld: _clearedReturnHeld, ...base } = current;
       const next: OwnerProfile["profile"] = {
-        ...current,
+        ...base,
         revision: current.revision + 1,
         displayName: body.displayName,
         bio: body.bio,
@@ -190,11 +191,12 @@ function createSimulatedProfileServer(options: SimulatedServerOptions = {}) {
 
     if (url.pathname.startsWith("/api/public/authors/") && url.pathname.endsWith("/activity")) {
       const id = url.pathname.split("/")[4]!;
+      const { returnHeld: _omitted, ...publicProfile } = profiles.get(id)!;
       return Response.json({
         schema: "pirate.community-profile-activity/1",
         communityId,
         authorId: id,
-        profile: profiles.get(id)!,
+        profile: publicProfile,
         items: [],
         nextCursor: null,
         window: "current-public-catalogue",
@@ -235,13 +237,21 @@ function createSimulatedProfileServer(options: SimulatedServerOptions = {}) {
       activeAuthor = authorId;
       activeAccount = accountId;
     },
-    bumpRemoteRevision(displayName: string) {
+    bumpRemoteRevision(
+      displayName: string | null,
+      patch?: Partial<OwnerProfile["profile"]>,
+    ) {
       const current = profiles.get(activeAuthor)!;
-      profiles.set(activeAuthor, {
+      const next: OwnerProfile["profile"] = {
         ...current,
         revision: current.revision + 1,
         displayName,
-      });
+        ...patch,
+      };
+      if (patch && "returnHeld" in patch && patch.returnHeld === undefined) {
+        delete next.returnHeld;
+      }
+      profiles.set(activeAuthor, next);
     },
   };
 }
@@ -800,5 +810,384 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
       expect(f.settingsHost().textContent).toContain("Other member");
       expect(f.settingsHost().textContent).not.toContain("Private Unsaved Draft");
     });
+  });
+});
+
+describe("Returned profile replacement warning and confirmation", () => {
+  test.each([false, true])(
+    "warns which hidden fields will be replaced, requires deliberate confirmation, preserves drafts on Keep editing/Back/Cancel, and clears after confirmed save (page %s)",
+    async (page) => {
+      const f = mountSettingsAndProfile(
+        {
+          publicMedia: false,
+          initialProfile: {
+            revision: 2,
+            displayName: null,
+            bio: null,
+            avatarRef: null,
+            coverRef: null,
+            returnHeld: true,
+          },
+        },
+        page,
+      );
+      const ui = within(f.settingsHost());
+      const saveLabel = page ? "Save" : "Save profile";
+
+      const edit = await ui.findByRole("button", { name: "Edit profile" });
+      edit.click();
+      await ui.findByRole("textbox", { name: /Display name/ });
+
+      const editor = await vi.waitFor(() => {
+        const node = f.settingsHost().querySelector<HTMLElement>("[data-profile-editor]");
+        expect(node).not.toBeNull();
+        return node!;
+      });
+
+      const warning = editor.querySelector<HTMLElement>("[data-return-held-warning]");
+      expect(warning).not.toBeNull();
+      expect(warning!.textContent).toContain("display name, bio, avatar and cover");
+      expect(editor.querySelector("[data-return-replace-confirm]")).toBeNull();
+
+      const name = () => ui.getByRole("textbox", { name: /Display name/ }) as HTMLInputElement;
+      const bio = () => ui.getByRole("textbox", { name: /Bio/ }) as HTMLTextAreaElement;
+
+      await f.setInputValue(name(), "Returned Member");
+      ui.getByRole("button", { name: saveLabel }).click();
+
+      await ui.findByRole("button", { name: "Replace and save" });
+      const confirmBox = editor.querySelector<HTMLElement>("[data-return-replace-confirm]")!;
+      expect(confirmBox).not.toBeNull();
+      expect(confirmBox.textContent).toContain("replace any hidden display name");
+      expect(confirmBox.textContent).toContain("clear any hidden bio, avatar and cover");
+      expect(f.server.writes).toHaveLength(0);
+      expect(f.onProfileSaved).not.toHaveBeenCalled();
+
+      // Submitting the form again (e.g. pressing Enter) must not bypass deliberate confirmation.
+      name().form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(f.server.writes).toHaveLength(0);
+
+      // Keep editing dismisses confirmation with no writes and preserves drafts.
+      ui.getByRole("button", { name: "Keep editing" }).click();
+      await vi.waitFor(() => {
+        expect(editor.querySelector("[data-return-replace-confirm]")).toBeNull();
+      });
+      expect(name().value).toBe("Returned Member");
+      expect(f.server.writes).toHaveLength(0);
+
+      // Editing a field after opening confirmation resets confirmation until Save is clicked again.
+      ui.getByRole("button", { name: saveLabel }).click();
+      await ui.findByRole("button", { name: "Replace and save" });
+      await f.setInputValue(bio(), "Fresh returned bio");
+      expect(editor.querySelector("[data-return-replace-confirm]")).toBeNull();
+      expect(f.server.writes).toHaveLength(0);
+
+      ui.getByRole("button", { name: saveLabel }).click();
+      await ui.findByRole("button", { name: "Replace and save" });
+      expect(editor.querySelector("[data-return-replace-confirm]")!.textContent).toContain(
+        "replace any hidden display name and bio",
+      );
+      expect(editor.querySelector("[data-return-replace-confirm]")!.textContent).toContain(
+        "clear any hidden avatar and cover",
+      );
+      expect(f.server.writes).toHaveLength(0);
+
+      if (page) {
+        // Back leaves the editor page with no writes and preserves the draft on reopen.
+        ui.getByRole("button", { name: "Back" }).click();
+        await vi.waitFor(() => expect(document.activeElement).toBe(edit));
+        expect(f.server.writes).toHaveLength(0);
+        edit.click();
+        await ui.findByRole("textbox", { name: /Display name/ });
+        await ui.findByRole("button", { name: "Replace and save" });
+        expect(name().value).toBe("Returned Member");
+        expect(bio().value).toBe("Fresh returned bio");
+        expect(f.server.writes).toHaveLength(0);
+      } else {
+        // Cancel closes the inline editor with no writes.
+        ui.getByRole("button", { name: "Cancel" }).click();
+        await vi.waitFor(() => {
+          expect(f.settingsHost().querySelector("[data-profile-editor]")).toBeNull();
+        });
+        expect(f.server.writes).toHaveLength(0);
+        edit.click();
+        await ui.findByRole("textbox", { name: /Display name/ });
+        await vi.waitFor(() => {
+          expect(f.settingsHost().querySelector("[data-return-held-warning]")).not.toBeNull();
+        });
+        await f.setInputValue(name(), "Returned Member");
+        await f.setInputValue(bio(), "Fresh returned bio");
+        ui.getByRole("button", { name: saveLabel }).click();
+        await ui.findByRole("button", { name: "Replace and save" });
+      }
+
+      ui.getByRole("button", { name: "Replace and save" }).click();
+      await ui.findByText("Profile saved.");
+
+      expect(f.server.writes).toHaveLength(1);
+      expect(f.server.writes[0]!.body).toMatchObject({
+        expectedRevision: 2,
+        displayName: "Returned Member",
+        bio: "Fresh returned bio",
+        avatarRef: null,
+        coverRef: null,
+      });
+      expect(f.onProfileSaved).toHaveBeenCalledTimes(1);
+      expect(f.profileHost().textContent).toContain("Returned Member");
+      expect(f.settingsHost().querySelector("[data-return-held-warning]")).toBeNull();
+      expect(f.settingsHost().querySelector("[data-return-replace-confirm]")).toBeNull();
+
+      // Once returnHeld clears, subsequent edits save directly in one click.
+      await f.setInputValue(name(), "Follow-up Edit");
+      ui.getByRole("button", { name: saveLabel }).click();
+      await ui.findByText("Profile saved.");
+      expect(f.server.writes).toHaveLength(2);
+      expect(f.server.writes[1]!.body).toMatchObject({
+        expectedRevision: 3,
+        displayName: "Follow-up Edit",
+        bio: "Fresh returned bio",
+      });
+    },
+  );
+
+  test("warns about a hidden avatar and validates drafts before confirmation", async () => {
+    const mediaOnly = mountSettingsAndProfile({
+      publicMedia: true,
+      initialProfile: {
+        revision: 3,
+        displayName: "Visible Name",
+        bio: null,
+        avatarRef: null,
+        coverRef: "/api/public/profile-media/cover-1.png",
+        returnHeld: true,
+      },
+    });
+    const ui = within(mediaOnly.settingsHost());
+    (await ui.findByRole("button", { name: "Edit profile" })).click();
+    await ui.findByRole("textbox", { name: /Display name/ });
+    const editor = await vi.waitFor(() => {
+      const node = mediaOnly.settingsHost().querySelector<HTMLElement>("[data-profile-editor]");
+      expect(node).not.toBeNull();
+      return node!;
+    });
+
+    const warning = editor.querySelector<HTMLElement>("[data-return-held-warning]")!;
+    expect(warning.textContent).toContain("avatar");
+    expect(warning.textContent).not.toContain("display name");
+    expect(warning.textContent).not.toContain("bio");
+    expect(warning.textContent).not.toContain("cover");
+
+    // Validation errors block confirmation with zero writes.
+    const name = ui.getByRole("textbox", { name: /Display name/ }) as HTMLInputElement;
+    await mediaOnly.setInputValue(name, "a".repeat(81));
+    ui.getByRole("button", { name: "Save profile" }).click();
+    await vi.waitFor(() => {
+      expect(editor.querySelector('[role="alert"]')?.textContent).toContain("80");
+    });
+    expect(editor.querySelector("[data-return-replace-confirm]")).toBeNull();
+    expect(mediaOnly.server.writes).toHaveLength(0);
+
+    await mediaOnly.setInputValue(name, "Visible Name");
+    ui.getByRole("button", { name: "Save profile" }).click();
+    await ui.findByRole("button", { name: "Replace and save" });
+    const confirmBox = editor.querySelector<HTMLElement>("[data-return-replace-confirm]")!;
+    expect(confirmBox.textContent).toContain("Replace hidden avatar?");
+    expect(confirmBox.textContent).toContain("clear any hidden avatar");
+    expect(confirmBox.textContent).not.toContain("cover");
+    expect(mediaOnly.server.writes).toHaveLength(0);
+
+    // Changing a visible picture resets confirmation until Save is clicked again.
+    ui.getByRole("button", { name: "Remove cover" }).click();
+    await ui.findByRole("button", { name: "Keep cover" });
+    expect(editor.querySelector("[data-return-replace-confirm]")).toBeNull();
+    expect(mediaOnly.server.writes).toHaveLength(0);
+  });
+
+  test("warns about hidden text and cover when the avatar is visible", async () => {
+    const textAndCover = mountSettingsAndProfile({
+      publicMedia: true,
+      initialProfile: {
+        revision: 3,
+        displayName: null,
+        bio: null,
+        avatarRef: "/api/public/profile-media/avatar-1.png",
+        coverRef: null,
+        returnHeld: true,
+      },
+    });
+    const ui2 = within(textAndCover.settingsHost());
+    (await ui2.findByRole("button", { name: "Edit profile" })).click();
+    await ui2.findByRole("textbox", { name: /Display name/ });
+    const editor2 = await vi.waitFor(() => {
+      const node = textAndCover.settingsHost().querySelector<HTMLElement>("[data-profile-editor]");
+      expect(node).not.toBeNull();
+      return node!;
+    });
+    const warning2 = editor2.querySelector<HTMLElement>("[data-return-held-warning]")!;
+    expect(warning2.textContent).toContain("display name, bio and cover");
+    expect(warning2.textContent).not.toContain("avatar");
+    ui2.getByRole("button", { name: "Save profile" }).click();
+    await ui2.findByRole("button", { name: "Replace and save" });
+    const confirmBox2 = editor2.querySelector<HTMLElement>("[data-return-replace-confirm]")!;
+    expect(confirmBox2.textContent).toContain("clear any hidden display name, bio and cover");
+    expect(confirmBox2.textContent).not.toContain("avatar");
+    expect(textAndCover.server.writes).toHaveLength(0);
+  });
+
+  test("updates the warning after a still-held conflict reload and isolates account changes", async () => {
+    const conflictFixture = mountSettingsAndProfile(
+      {
+        publicMedia: true,
+        failNextPutWith: "conflict",
+        initialProfile: {
+          revision: 2,
+          displayName: null,
+          bio: null,
+          avatarRef: null,
+          coverRef: null,
+          returnHeld: true,
+        },
+      },
+      true,
+    );
+    const conflictUi = within(conflictFixture.settingsHost());
+    (await conflictUi.findByRole("button", { name: "Edit profile" })).click();
+    await conflictUi.findByRole("textbox", { name: /Display name/ });
+    const conflictName = () =>
+      conflictUi.getByRole("textbox", { name: /Display name/ }) as HTMLInputElement;
+    await conflictFixture.setInputValue(conflictName(), "Stale Return Draft");
+    conflictUi.getByRole("button", { name: "Save" }).click();
+    (await conflictUi.findByRole("button", { name: "Replace and save" })).click();
+
+    const reload = await conflictUi.findByRole("button", { name: "Reload profile" });
+    expect(conflictFixture.settingsHost().querySelector("[data-return-replace-confirm]")).toBeNull();
+    expect(conflictName().value).toBe("Stale Return Draft");
+    expect(conflictName().disabled).toBe(true);
+    expect(conflictFixture.server.writes).toHaveLength(1);
+
+    // Remote revision still holds avatar, while text and cover are now visible.
+    conflictFixture.server.bumpRemoteRevision("Partially Released", {
+      bio: null,
+      avatarRef: null,
+      coverRef: "/api/public/profile-media/cover-1.png",
+      returnHeld: true,
+    });
+    reload.click();
+    await vi.waitFor(() => expect(conflictName().value).toBe("Partially Released"));
+    expect(conflictName().disabled).toBe(false);
+    const updatedWarning = conflictFixture.settingsHost().querySelector("[data-return-held-warning]")!;
+    expect(updatedWarning.textContent).toContain("avatar");
+    expect(updatedWarning.textContent).not.toContain("display name");
+    conflictUi.getByRole("button", { name: "Save" }).click();
+    await conflictUi.findByRole("button", { name: "Replace and save" });
+    expect(conflictFixture.server.writes).toHaveLength(1);
+
+    // Account switch to a fresh owner clears the editor, warning, and confirmation with zero extra writes.
+    conflictFixture.server.switchAccount(authorB, "private-account-b");
+    conflictFixture.setIdentity({
+      authorId: authorB,
+      csrf: "csrf-token-b",
+      scopeKey: "scope-b",
+    });
+    await vi.waitFor(() => {
+      expect(conflictFixture.settingsHost().querySelector("[data-profile-editor]")).toBeNull();
+      expect(conflictFixture.settingsHost().textContent).toContain("Other member");
+    });
+    (await conflictUi.findByRole("button", { name: "Edit profile" })).click();
+    await conflictUi.findByRole("textbox", { name: /Display name/ });
+    expect(conflictFixture.settingsHost().querySelector("[data-return-held-warning]")).toBeNull();
+    expect(conflictFixture.settingsHost().querySelector("[data-return-replace-confirm]")).toBeNull();
+    await conflictFixture.setInputValue(conflictName(), "Fresh Owner Edit");
+    conflictUi.getByRole("button", { name: "Save" }).click();
+    await conflictUi.findByText("Profile saved.");
+    expect(conflictFixture.server.writes).toHaveLength(2);
+  });
+
+  test("restores direct saves when a conflict reload clears the hold", async () => {
+    const clearedFixture = mountSettingsAndProfile(
+      {
+        publicMedia: false,
+        failNextPutWith: "conflict",
+        initialProfile: {
+          revision: 2,
+          displayName: null,
+          bio: null,
+          avatarRef: null,
+          coverRef: null,
+          returnHeld: true,
+        },
+      },
+      false,
+    );
+    const clearedUi = within(clearedFixture.settingsHost());
+    (await clearedUi.findByRole("button", { name: "Edit profile" })).click();
+    await clearedUi.findByRole("textbox", { name: /Display name/ });
+    const clearedName = () =>
+      clearedUi.getByRole("textbox", { name: /Display name/ }) as HTMLInputElement;
+    await clearedFixture.setInputValue(clearedName(), "Stale Held Draft");
+    clearedUi.getByRole("button", { name: "Save profile" }).click();
+    (await clearedUi.findByRole("button", { name: "Replace and save" })).click();
+    const clearedReload = await clearedUi.findByRole("button", { name: "Reload profile" });
+    clearedFixture.server.bumpRemoteRevision("Replaced Elsewhere", {
+      bio: null,
+      avatarRef: null,
+      coverRef: null,
+      returnHeld: undefined,
+    });
+    clearedReload.click();
+    await vi.waitFor(() => expect(clearedName().value).toBe("Replaced Elsewhere"));
+    expect(clearedFixture.settingsHost().querySelector("[data-return-held-warning]")).toBeNull();
+    expect(clearedFixture.settingsHost().querySelector("[data-return-replace-confirm]")).toBeNull();
+    await clearedFixture.setInputValue(clearedName(), "Direct After Reload");
+    clearedUi.getByRole("button", { name: "Save profile" }).click();
+    await clearedUi.findByText("Profile saved.");
+    expect(clearedFixture.server.writes).toHaveLength(2);
+  });
+
+  test("recovers a confirmed replacement from its receipt after a lost reply", async () => {
+    const retryFixture = mountSettingsAndProfile(
+      {
+        publicMedia: false,
+        failNextPutWith: "network-after-commit",
+        initialProfile: {
+          revision: 2,
+          displayName: null,
+          bio: null,
+          avatarRef: null,
+          coverRef: null,
+          returnHeld: true,
+        },
+      },
+      true,
+    );
+    const retryUi = within(retryFixture.settingsHost());
+    const retryEdit = await retryUi.findByRole("button", { name: "Edit profile" });
+    retryEdit.click();
+    await retryUi.findByRole("textbox", { name: /Display name/ });
+    const retryName = () =>
+      retryUi.getByRole("textbox", { name: /Display name/ }) as HTMLInputElement;
+    await retryFixture.setInputValue(retryName(), "Recovered Returned Name");
+    retryUi.getByRole("button", { name: "Save" }).click();
+    (await retryUi.findByRole("button", { name: "Replace and save" })).click();
+
+    await retryUi.findByRole("button", { name: "Check save status" });
+    expect(retryFixture.settingsHost().querySelector("[data-return-replace-confirm]")).toBeNull();
+    expect(retryName().value).toBe("Recovered Returned Name");
+    expect(retryName().disabled).toBe(true);
+    expect(retryFixture.server.writes).toHaveLength(1);
+
+    retryUi.getByRole("button", { name: "Back" }).click();
+    await vi.waitFor(() => expect(document.activeElement).toBe(retryEdit));
+    retryEdit.click();
+    await retryUi.findByRole("textbox", { name: /Display name/ });
+    (await retryUi.findByRole("button", { name: "Check save status" })).click();
+
+    await retryUi.findByText("Profile saved.");
+    expect(retryFixture.server.writes).toHaveLength(1);
+    expect(retryFixture.server.receiptReads).toBeGreaterThanOrEqual(2);
+    expect(retryFixture.onProfileSaved).toHaveBeenCalledTimes(1);
+    expect(retryFixture.profileHost().textContent).toContain("Recovered Returned Name");
+    expect(retryFixture.settingsHost().querySelector("[data-return-held-warning]")).toBeNull();
   });
 });
