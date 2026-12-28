@@ -689,7 +689,17 @@ test("primary Handshake preparation keeps the opened copy and distinguishes a ch
   const check = (change = {}) => placeHostReturn({ ...request, ...change }, { addresses: async () => assert.fail("no DNS fallback") });
   await assert.rejects(check({ oldServer: serverIpv4 }), /community_return_old_server_not_confirmed/);
   await assert.rejects(check({ copySha256: "b".repeat(64) }), /community_return_other_copy/);
-  const reply = await check();
+  // This release has the registrar pin, so the return goes on to the chain, which does not answer here.
+  await assert.rejects(check(), /community_return_chain_unreadable/);
+  assert.equal(existsSync(target), false);
+  // A release without the pin only reports the identity that it checked.
+  const reply = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", `
+import { registerHooks } from "node:module";
+registerHooks({ load: (url, context, next) => url.endsWith("/primary-registrar.ts") ? { shortCircuit: true, format: "module",
+  source: "export const primaryRegistrarKeys = []" } : next(url, context) });
+const { placeHostReturn } = await import(${JSON.stringify(new URL("../deploy/linux/web2-host-return.ts", import.meta.url).href)});
+console.log(JSON.stringify(await placeHostReturn(${JSON.stringify(request)}, { addresses: async () => { throw Error("no DNS fallback"); } })));`],
+    { encoding: "utf8" })) as Extract<Awaited<ReturnType<typeof check>>, { primary: unknown }>;
   assert("primary" in reply && !("placed" in reply));
   const { tlsCertSha256, allowedSpkiSha256 } = entrance;
   const identity = { name, tlsCertSha256, allowedSpkiSha256, origin: "https://" + name };
