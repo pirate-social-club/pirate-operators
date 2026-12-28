@@ -99,6 +99,10 @@ test(destroyed ? "a destroyed host with an unreachable former address allows pla
       WHERE o.singleton=1 AND b.community_id=json_extract(o.original_json,'$.record.body.draft.enrollment.communityId')`)
       .run(lessonId, f.member.accountId, "lesson-request-half");
     assert.equal(Number(boundLesson.changes), 1, "expected native learning binding for half-finished lesson");
+    // Counted streak days and the moment counting began. Nothing can count them again.
+    for (const [key, value] of [["launchDayStart:v1:" + communityId, '{"at":1794000000}'],
+      ["launchDay:v1:6343:0x1:" + communityId + ":study:day", '{"kept":true}'], ["launchDayCounted:lesson", '{"version":1}']])
+      db.prepare("INSERT OR REPLACE INTO karaoke_state(key,value) VALUES(?,?)").run(key!, value!);
     db.close();
   }
   const rows = await f.storedRows();
@@ -367,6 +371,7 @@ test(destroyed ? "a destroyed host with an unreachable former address allows pla
     value: JSON.stringify({ heldRevision: 1, active: 1 }),
   })).sort();
   assert.deepEqual(settled.community_profiles, rows.community_profiles);
+  assert.equal(settled.karaoke_state!.filter(row => String(row).includes("launchDay")).length, 3, "counted days were lost");
   assert.deepEqual(settled.karaoke_state, [...(rows.karaoke_state ?? []), ...expectedTextHolds].sort());
   assert.equal(await readFile(join(root, "returned/plan.json"), "utf8"), keptPlan);
   t.diagnostic("replacement committed with the original guard intact and no start");

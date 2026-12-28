@@ -38,6 +38,7 @@ const jobNamesEn = {
   study_history: "Removing old Study history",
   study: "Study",
   karaoke: "Karaoke timing",
+  leaderboard: "Counting streaks",
   rewards: "Checking prize payments",
 } as const satisfies Partial<Record<MaintenanceJob, string>>;
 type JobNameKey = keyof typeof jobNamesEn;
@@ -56,6 +57,7 @@ const jobNamesAr: MessageCatalog<JobNameKey> = {
   study_history: "مسح سجل التعلّم القديم",
   study: "التعلّم",
   karaoke: "توقيت الكاريوكي",
+  leaderboard: "احتساب الأيام المتتالية",
   rewards: "التحقّق من مدفوعات الجوائز",
 };
 const jobNames: Record<LocaleCode, Partial<Record<MaintenanceJob, string>>> = {

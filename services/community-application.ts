@@ -8,6 +8,7 @@ import { memberAccess, namedAction, namedMember, namedSocket } from "./named-mem
 import { supportsOrdinarySignIn } from "../packages/community/ordinary-sign-in.ts";
 import { freeOutdatedNonce } from "./outdated-publisher-nonce.ts";
 import { earlierQuicknetPublisher, requireQuicknetAuthority } from "./quicknet-offchain-authority.ts";
+import { countLaunchDays, lessonStreak, songBoardAuthority } from "./launch-days.ts";
 import { launchSongBoard, type LaunchAuthority } from "./launch-leaderboard-host.ts";
 import { publicReport } from "../packages/community/public-report.ts";
 import {
@@ -436,7 +437,7 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv, UpgradeHold
 }
 export interface CommunityDependencies {
   deployment?: CommunityDeploymentProfile;
-  /** No installed source. Only a private verified replay can supply this route. */
+  /** Tests only. An installed site reads the days that it has counted itself. */
   launchLeaderboard?: LaunchAuthority;
   /** Fresh canonical read for asynchronous publication fences; no request memo. */
   freshConfiguration?(check?: CollectorCheck):Promise<CommunityConfig>;
@@ -1784,16 +1785,6 @@ async function communityFetchBusiness(
       communityId: deployment.directoryProfile.communityId,
       origin: deployment.origin,
     };
-    const board = web2 && /^\/api\/posts\/(0x[0-9a-f]{64})\/leaderboard$/.exec(url.pathname);
-    if (web2 && board) {
-      insist(ports.launchLeaderboard, "not_found", 404);
-      insist(request.method === "GET", "method_not_allowed", 405);
-      insist(!url.search && !request.body, "invalid_request", 400);
-      const origin = request.headers.get("origin");
-      insist(origin === null || origin === deployment.origin, "wrong_origin", 403);
-      return reply(await launchSongBoard(request, env.DB, deployment, bytes32(board[1]),
-        ports.launchLeaderboard, ports.now ?? Date.now));
-    }
     const publicReads = ports.publicReads ?? {
       client: megaethReadClient(undefined, deployment.rpcUrl),
       profile: publicPostsProfile(deployment),
@@ -1803,6 +1794,32 @@ async function communityFetchBusiness(
       checkedConfiguration(
         await (web2 && fresh ? freshAuthority(ports, deployment)() : ports.configuration()),
       );
+    const board = web2 && /^\/api\/posts\/(0x[0-9a-f]{64})\/leaderboard$/.exec(url.pathname);
+    // Song reads prove their song this way too, so the board shows no other.
+    const boardAuthority = async (postId: string) => ports.launchLeaderboard ??
+      (web2 ? await songBoardAuthority(env.DB, deployment, bytes32(postId), async id =>
+        (await publicSongs(env.DB, await configuration(), publicReads, id)).length === 1) : undefined);
+    if (web2 && board) {
+      const authority = await boardAuthority(board[1]);
+      insist(authority, "not_found", 404);
+      insist(request.method === "GET", "method_not_allowed", 405);
+      insist(!url.search && !request.body, "invalid_request", 400);
+      const origin = request.headers.get("origin");
+      insist(origin === null || origin === deployment.origin, "wrong_origin", 403);
+      return reply(await launchSongBoard(request, env.DB, deployment, bytes32(board[1]),
+        authority, ports.now ?? Date.now));
+    }
+    const streak = web2 && /^\/api\/study\/lessons\/([a-zA-Z0-9_-]{16,128})\/streak$/.exec(url.pathname);
+    if (web2 && streak) {
+      insist(env.KARAOKE_OPERATOR_ADDRESS, "not_found", 404);
+      insist(request.method === "GET", "method_not_allowed", 405);
+      insist(!url.search && !request.body, "invalid_request", 400);
+      const origin = request.headers.get("origin");
+      insist(origin === null || origin === deployment.origin, "wrong_origin", 403);
+      const now = ports.now ?? Date.now, session = await accountSession(request, env.DB, context, now());
+      return reply(await lessonStreak(env.DB, deployment,
+        { operator: env.KARAOKE_OPERATOR_ADDRESS as Address }, session.wallet, streak[1], now));
+    }
     const hostAvailable = (wallet: string, sessionConfig: CommunityConfig | null) => {
       if (!livePaymentSelected(env, ports)) return isLiveHost(env, wallet);
       const owner = env.LIVE_PAID_OWNER;
@@ -1826,7 +1843,8 @@ async function communityFetchBusiness(
       return current;
     };
     if (web2 && url.pathname.startsWith(actionPrefix)) {
-      const host = ports.launchLeaderboard, now = ports.now ?? Date.now;
+      const named = /^posts\/(0x[0-9a-f]{64})\/leaderboard$/.exec(url.pathname.slice(actionPrefix.length));
+      const host = named ? await boardAuthority(named[1]) : undefined, now = ports.now ?? Date.now;
       return await namedAction(request, env.DB, deployment.planId, security, settledMember, now,
         inner => communityFetch(inner, env, providedPorts, { timing, discussion }),
         host && (async (postId, origin, recheck) => reply(await launchSongBoard(
@@ -3973,6 +3991,24 @@ async function recoverLivePublications(env: CommunityEnv) {
     transport.close();
   }
 }
+/** The days for the song leaderboards, from results that members have finished. */
+async function countWeb2LaunchDays(
+  env: CommunityEnv,
+  deployment: CommunityDeploymentProfile,
+  ports: CommunityDependencies,
+  config: CommunityConfig,
+) {
+  const activities = communityPrivatePractice(env, deployment)?.activities;
+  if (!isWeb2Deployment(deployment) || !activities || !env.KARAOKE_OPERATOR_ADDRESS) return;
+  // Results are checked against the site's own chain, and a refusal is final. A site
+  // that signs for another chain does not count, instead of losing every day.
+  if (Number(env.KARAOKE_SIGNATURE_CHAIN_ID ?? config.chainId) !== config.chainId) return;
+  await countLaunchDays(env.DB, deployment, {
+    operator: env.KARAOKE_OPERATOR_ADDRESS as Address,
+    ...(activities.karaoke ? { issuer: config.publisher } : {}),
+    dance: !!activities.dance,
+  }, ports.now);
+}
 /** Study recovery and Study Rewards of a Web2 community. */
 async function maintainWeb2Study(
   env: CommunityEnv,
@@ -4537,6 +4573,8 @@ async function maintainWeb2Community(
               await alignWeb2Karaoke(env, deployment, ports, config, karaokeSyncIdle);
               if (karaokeSyncIdle) onKaraokeIdleSynced?.();
             }),
+            // Beside the others: what Study has just repaired is counted next time.
+            run("leaderboard", () => countWeb2LaunchDays(env, deployment, ports, config)),
           ])).flat() }),
         ])(),
       ])).flat(),
