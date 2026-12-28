@@ -73,12 +73,20 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
     client.end("x");
     return result;
   }
+  // A refused upload closes its socket. If Caddy is still writing the body, it
+  // answers 502 itself. The page then repeats the part, so repeat here as well
+  // and require the entrance's own answer.
+  async function refused(attempt: () => Promise<number>) {
+    let status = await attempt();
+    for (let i = 0; i < 4 && status === 502; i++) status = await attempt();
+    return status;
+  }
   for (const target of ["/api/uploads", prefix + "operator", prefix + "future", path + "?extra", path + "/new"])
     assert.ok((await send(target)) >= 400);
   for (const fields of [{ Cookie: "x=1" }, { "X-Pirate-Future": "y" }, { "X-Media-Account": id }])
     assert.ok((await send(path, fields)) >= 400);
   assert.equal(calls, 0);
-  assert.equal(await start("0").result, 401);
+  assert.equal(await refused(() => start("0").result), 401);
   assert.equal(uploads, 0);
   const first = start("a");
   first.client.write("x");
@@ -88,12 +96,12 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
   second.client.write("y");
   for (let i = 0; i < 30 && received < 2; i++) await delay(20);
   assert.equal(received, 2);
-  assert.equal(await send(path), 429, "same account, two sessions, site still has room");
+  assert.equal(await refused(() => send(path)), 429, "same account, two sessions, site still has room");
   const held = [second, start("b"), start("b")];
   for (const { client } of held.slice(1)) client.write("y");
   for (let i = 0; i < 30 && received < 4; i++) await delay(20);
   assert.equal(received, 4);
-  assert.equal(await send(path), 429);
+  assert.equal(await refused(() => send(path)), 429);
   const pending = async (token: string, serial: number) => {
     const partId = serial + id.slice(1);
     const { client, result } = start(token, path, { "X-Pirate-Upload": partId + " 0 2" });
@@ -101,9 +109,11 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
     return result;
   };
   for (const [i, token] of ["e", "e", "f", "f"].entries()) assert.equal(await pending(token, i), 204);
-  const full = start("c");
-  full.client.end("z");
-  assert.equal(await full.result, 429);
+  assert.equal(await refused(() => {
+    const full = start("c");
+    full.client.end("z");
+    return full.result;
+  }), 429);
   first.client.destroy();
   for (const { client } of held) client.end();
   for (const { result } of held) assert.equal(await result, 200);
@@ -121,8 +131,8 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
     return result;
   };
   assert.equal(await part("a", 0), 204);
-  assert.equal(await part("d", 1), 409);
-  assert.equal(await part("a", 2), 409);
+  assert.equal(await refused(() => part("d", 1)), 409);
+  assert.equal(await refused(() => part("a", 2)), 409);
   assert.equal(await part("a", 1), 204);
   assert.equal(await part("a", 2), 200);
   assert.equal(uploads, before + 1);
@@ -145,7 +155,7 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
   for (let i = 0; i < 30 && !old.destroyed; i++) await delay(20);
   assert(old.destroyed);
   const beforeClosed = calls;
-  assert.ok([502, 503].includes(await send(path)));
+  assert.equal(await refused(() => send(path)), 503);
   assert.equal(calls, beforeClosed);
   assert(members.openMembers);
   members.openMembers();
@@ -174,7 +184,7 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
   members.closeMembers();
   replay.client.end("y");
   assert.ok([0, 502, 503].includes(await replay.result), "closed replay received a receipt");
-  assert.ok([502, 503].includes(await complete()));
+  assert.equal(await refused(complete), 503);
   members.openMembers();
   assert.equal(await complete(), 200);
   assert.equal(uploads, saved + 1, "authorized replay wrote the file twice");
@@ -197,7 +207,7 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
     assert.equal(feed?.status, 200, "old bodies held the reopened peer's slots");
     assert.equal(await pending("a", 0), 204);
     assert.equal(await pending("a", 1), 204);
-    assert.equal(await send(path), 429);
+    assert.equal(await refused(() => send(path)), 429);
   } finally {
     for (const { client } of stalled) client.end("y");
   }
@@ -212,8 +222,8 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
   const media = { "Content-Type": "application/octet-stream", "X-Live-Capture": id, "X-Live-Upload-Order": "contiguous",
     "X-Live-Capture-Completed-At-Ms": "1798372800000", "X-Live-Segment-Timing": timing };
   const piece = (offset: number) => ({ ...media, "X-Pirate-Upload": id + " " + offset + " 2" });
-  assert.equal(await send(segment, { ...piece(0), "X-Live-Payer": "1" }), 403);
-  assert.equal(await send(segment, { ...piece(0), "X-Pirate-Upload": id + " 0 16777217" }), 413);
+  assert.equal(await refused(() => send(segment, { ...piece(0), "X-Live-Payer": "1" })), 403);
+  assert.equal(await refused(() => send(segment, { ...piece(0), "X-Pirate-Upload": id + " 0 16777217" })), 413);
   assert.equal(await send(segment, piece(0)), 204);
   assert.equal(await send(segment, piece(1)), 200);
   assert.equal(await send(segment, piece(1)), 200);
