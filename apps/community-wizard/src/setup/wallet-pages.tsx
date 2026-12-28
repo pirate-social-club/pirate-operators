@@ -8,7 +8,6 @@ import { SetupAction, SetupHeading, SetupShell } from "./setup-shell.tsx";
 export function RegisterApprovalPage(props: {
   rows: ApprovalPageProps["rows"];
   total: number;
-  countInRail?: boolean;
   error?: ApprovalPageProps["error"];
   busy?: boolean;
   onApprove?: () => void;
@@ -17,11 +16,9 @@ export function RegisterApprovalPage(props: {
   /** Absent once the wallet can no longer be changed. */
   onUseAnother?: () => void;
 }) {
-  const count = () => `1 of ${props.total}`;
   return (
-    <SetupShell step="approve" approvalCount={props.countInRail ? count() : undefined}>
+    <SetupShell step="approve" approvalCount={`1 of ${props.total}`}>
       <SetupHeading
-        count={props.countInRail ? undefined : count()}
         error={props.error && APPROVAL_ERRORS[props.error]}
         line={APPROVALS.register.effect}
         onBack={props.busy ? undefined : props.onBack}

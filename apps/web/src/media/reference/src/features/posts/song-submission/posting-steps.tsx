@@ -8,7 +8,7 @@ import type { PostingStep } from "../../../../../../api-contract.ts";
 import type { MessageCatalog } from "../../../../../../locale.ts";
 import { StatusGlyph } from "../../../../../../ui/error-state.tsx";
 
-// Paper Flows/Posts/Song steps (a2JJ3-0). The list has the look of setup's.
+// Paper Flows/Posts/Song steps (a2JJ3). The list has the look of setup's.
 const en = {
   posting: "Posting your song",
   postingVideo: "Posting your video",

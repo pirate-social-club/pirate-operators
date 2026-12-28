@@ -83,7 +83,7 @@ async function checkApprovalCount(root: HTMLElement, expected: string) {
 }
 
 export const RegisterRailCount: Story = {
-  render: () => <RegisterApprovalPage countInRail total={3} rows={registerRows} onBack={back} error="not-finished" />,
+  render: () => <RegisterApprovalPage total={3} rows={registerRows} onBack={back} error="not-finished" />,
   play: async ({ canvasElement }) => {
     await checkApprovalCount(canvasElement, "1 of 3");
     const canvas = within(canvasElement);
@@ -92,7 +92,7 @@ export const RegisterRailCount: Story = {
   },
 };
 export const ActivateRailCount: Story = {
-  render: () => <ApprovalPage countInRail total={4} kind="activate" rows={registerRows} terms={activateTerms} />,
+  render: () => <ApprovalPage total={4} kind="activate" rows={registerRows} terms={activateTerms} />,
   play: async ({ canvasElement }) => {
     await checkApprovalCount(canvasElement, "4 of 4");
     const canvas = within(canvasElement);

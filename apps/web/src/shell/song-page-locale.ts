@@ -12,6 +12,9 @@ const en = {
   report: "Report",
   replyingTo: "Replying to",
   comment: "comment",
+  commentNumber: "Comment {n}",
+  replyNumber: "Comment {n} in reply to comment {parent}",
+  replyOutside: "Comment {n} in reply to a comment outside this view",
   tooManyComments: "Too many comments in the last hour. Try again after {time}.",
   linkCopied: "Link copied",
   copyFailed: "Couldn’t copy the link.",
@@ -29,6 +32,9 @@ const ar: MessageCatalog<Key> = {
   report: "إبلاغ",
   replyingTo: "ردًا على",
   comment: "التعليق",
+  commentNumber: "التعليق {n}",
+  replyNumber: "التعليق {n} ردًا على التعليق {parent}",
+  replyOutside: "التعليق {n} ردًا على تعليق خارج هذا العرض",
   tooManyComments: "التعليقات كثيرة خلال آخر 60 دقيقة. أعد المحاولة بعد الساعة {time}.",
   linkCopied: "تم نسخ الرابط",
   copyFailed: "تعذّر نسخ الرابط.\u200f",
@@ -38,6 +44,10 @@ const ar: MessageCatalog<Key> = {
 export const songPageCatalog = (locale: LocaleCode): MessageCatalog<Key> =>
   locale === "ar" ? ar : en;
 export const songPageText = (key: Key): string => songPageCatalog(liveStatusLocale())[key];
+/** The heading of a comment. `parent` is the number of the comment it answers, if that one is on the page. */
+export const commentHeading = (n: number, reply: boolean, parent?: number, locale = liveStatusLocale()) =>
+  songPageCatalog(locale)[!reply ? "commentNumber" : parent ? "replyNumber" : "replyOutside"]
+    .replace("{n}", String(n)).replace("{parent}", String(parent));
 /** Names the first full minute after the wait, which stays true while it is on the page. */
 export const tooManyComments = (untilMs: number, locale = liveStatusLocale()) =>
   songPageCatalog(locale).tooManyComments.replace("{time}",

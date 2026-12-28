@@ -6,7 +6,7 @@ import {
 import { ContentOverflowMenu } from "./reference/content-overflow-menu.tsx";
 import { liveStatusLocale, liveStatusLocaleAttrs } from "../live-status-locale.ts";
 import { compactRelativeTime } from "./reference/relative-time.ts";
-import { songPageText, tooManyComments } from "./song-page-locale.ts";
+import { commentHeading, songPageText, tooManyComments } from "./song-page-locale.ts";
 import type { Discussion } from "./song-discussion.ts";
 import type { Comment, Vote } from "./song-discussion-client.ts";
 
@@ -69,18 +69,14 @@ function Message(props: {
   const discussion = props.discussion;
   const handle = () => handleOf(props.row);
   const date = () => new Date(props.row.createdAt).toISOString();
-  const heading = () => {
-    const label = "Comment " + props.numbers.get(props.row.id);
-    if (!props.row.parentId) return label;
-    const parent = props.numbers.get(props.row.parentId);
-    return parent ? label + " in reply to comment " + parent : label + " in reply to a comment outside this view";
-  };
+  const heading = () => commentHeading(props.numbers.get(props.row.id)!, !!props.row.parentId,
+    props.row.parentId ? props.numbers.get(props.row.parentId) : undefined);
   const headingShown = () => props.cited || (!!props.row.parentId && !props.numbers.has(props.row.parentId));
   return (
     <article class={cn("flex min-w-0 flex-col gap-2", props.row.parentId && "border-s-2 border-border-soft ps-4")}>
       {/* The indent under its comment shows what a reply answers. The heading is drawn when that comment is not loaded,
           and on a comment whose number another reply gives. */}
-      <h2 class={headingShown() ? "text-sm text-muted-foreground" : "sr-only"}>{heading()}</h2>
+      <h2 class={headingShown() ? "text-sm text-muted-foreground" : "sr-only"} {...liveStatusLocaleAttrs(liveStatusLocale())}>{heading()}</h2>
       <div class="flex items-center gap-2 text-sm">
         <CommunityAvatar communityId={props.row.authorId} displayName={handle()} size="xs" />
         <span class="truncate font-medium" dir="auto">{handle()}</span>
