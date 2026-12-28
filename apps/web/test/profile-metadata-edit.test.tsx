@@ -257,6 +257,32 @@ function createSimulatedProfileServer(options: SimulatedServerOptions = {}) {
   };
 }
 
+const pressKey = (target: Element, name: string) => {
+  for (const type of ["keydown", "keyup"])
+    target.dispatchEvent(new KeyboardEvent(type, { key: name, bubbles: true, cancelable: true }));
+};
+const pictureActions = () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+/** Opens the menu of a picture and gives the words it offers. */
+async function openPictureMenu(editor: HTMLElement, label: string) {
+  await vi.waitFor(() => expect(pictureActions()).toHaveLength(0));
+  const button = await within(editor).findByRole("button", { name: label });
+  button.focus();
+  pressKey(button, "ArrowDown");
+  await vi.waitFor(() => expect(pictureActions().length).toBeGreaterThan(0));
+  // The menu takes the focus after its next paint.
+  await new Promise((settled) => setTimeout(settled, 100));
+  return pictureActions().map((item) => item.textContent?.trim());
+}
+async function choosePictureAction(label: string) {
+  for (let step = 0; document.activeElement?.textContent?.trim() !== label; step++) {
+    expect(step, `Expected "${label}" in the menu`).toBeLessThan(3);
+    pressKey(document.activeElement!, "ArrowDown");
+    await new Promise((settled) => setTimeout(settled, 0));
+  }
+  pressKey(document.activeElement!, "Enter");
+  await new Promise((settled) => setTimeout(settled, 0));
+}
+
 function mountSettingsAndProfile(options: SimulatedServerOptions = {}) {
   const server = createSimulatedProfileServer(options);
   const host = document.createElement("div");
@@ -415,25 +441,84 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
     });
 
     expect(editor.querySelectorAll('input[type="file"]')).toHaveLength(0);
-    // The board has no Remove. It is there once the community refuses the picture.
+    // The page itself has no Remove. Pressing a picture offers it, and nothing
+    // else where the community takes no new ones.
     expect(within(editor).queryByRole("button", { name: /^Remove/ })).toBeNull();
-    await f.clickButton(editor, "Save");
-    await within(editor).findByRole("button", { name: "Remove avatar" });
-    await f.clickButton(editor, "Remove avatar");
-    await f.clickButton(editor, "Remove cover");
+    expect(await openPictureMenu(editor, "Change avatar")).toEqual(["Remove"]);
+    await choosePictureAction("Remove");
+    await within(editor).findByRole("button", { name: "Keep avatar" });
+    expect(await openPictureMenu(editor, "Cover")).toEqual(["Remove"]);
+    await choosePictureAction("Remove");
+    await within(editor).findByRole("button", { name: "Keep cover" });
     await f.clickButton(editor, "Save");
 
     await vi.waitFor(() => {
-      expect(f.server.writes).toHaveLength(2);
+      expect(f.server.writes).toHaveLength(1);
       expect(f.profileHost().querySelectorAll("img")).toHaveLength(0);
     });
 
-    const write = f.server.writes[1]!;
+    const write = f.server.writes[0]!;
     expect(write.body.expectedRevision).toBe(2);
     expect(write.body.avatarRef).toBeNull();
     expect(write.body.coverRef).toBeNull();
     expect(write.body.displayName).toBe("Harbor Listener");
     expect(write.body.bio).toBe("Initial bio");
+  });
+
+  test.each([
+    { lang: "en", edit: "Edit profile", avatar: "Change avatar", cover: "Cover", choices: ["New picture", "Remove"], keep: "Keep avatar" },
+    { lang: "ar", edit: "Edit profile", avatar: "تغيير الصورة الشخصية", cover: "الغلاف", choices: ["صورة جديدة", "إزالة"], keep: "إبقاء الصورة الشخصية" },
+  ])("pressing a picture offers a new one or none ($lang)", async ({ lang, edit, avatar, cover, choices, keep }) => {
+    const address = location.href;
+    history.replaceState(null, "", "?lang=" + lang);
+    try {
+      const f = mountSettingsAndProfile({
+        publicMedia: true,
+        initialProfile: {
+          revision: 2,
+          avatarRef: "/api/public/profile-media/avatar-1.png",
+          coverRef: "/api/public/profile-media/cover-1.png",
+        },
+      });
+      (await within(f.settingsHost()).findByRole("button", { name: edit })).click();
+      const editor = await vi.waitFor(() => {
+        const node = f.settingsHost().querySelector<HTMLElement>("[data-profile-editor]");
+        expect(node).not.toBeNull();
+        return node!;
+      });
+      const [avatarInput, coverInput] = [...editor.querySelectorAll<HTMLInputElement>('input[type="file"]')];
+      for (const [label, input] of [[avatar, avatarInput!], [cover, coverInput!]] as const) {
+        const choose = vi.spyOn(input, "click").mockImplementation(() => {});
+        expect(await openPictureMenu(editor, label)).toEqual(choices);
+        expect(choose).not.toHaveBeenCalled();
+        await choosePictureAction(choices[0]!);
+        await vi.waitFor(() => expect(choose).toHaveBeenCalledTimes(1));
+      }
+      await openPictureMenu(editor, avatar);
+      await choosePictureAction(choices[1]!);
+      await within(editor).findByRole("button", { name: keep });
+      expect(f.server.writes).toHaveLength(0);
+    } finally {
+      history.replaceState(null, "", address);
+    }
+  });
+
+  test("without a picture, pressing opens the file choice at once", async () => {
+    const f = mountSettingsAndProfile({ publicMedia: true });
+    (await within(f.settingsHost()).findByRole("button", { name: "Edit profile" })).click();
+    const editor = await vi.waitFor(() => {
+      const node = f.settingsHost().querySelector<HTMLElement>("[data-profile-editor]");
+      expect(node).not.toBeNull();
+      return node!;
+    });
+    const inputs = [...editor.querySelectorAll<HTMLInputElement>('input[type="file"]')];
+    for (const [index, label] of ["Add avatar", "Add cover"].entries()) {
+      const choose = vi.spyOn(inputs[index]!, "click").mockImplementation(() => {});
+      within(editor).getByRole("button", { name: label }).click();
+      expect(choose).toHaveBeenCalledTimes(1);
+      expect(document.querySelector('[role="menu"]')).toBeNull();
+    }
+    expect(within(editor).queryByRole("button", { name: "Cover" })).toBeNull();
   });
 
   test("Profile Edit opens once, ordinary Settings starts closed", async () => {

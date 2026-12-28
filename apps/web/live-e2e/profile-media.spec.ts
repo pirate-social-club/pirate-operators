@@ -223,11 +223,17 @@ test("a chosen picture can be saved at once, a lost reply reconciles, and remova
     .toEqual([origin + avatarRef, origin + coverRef]);
   await page.goto(origin + "/#/settings");
   await button(page, "Edit profile").click();
-  // The page has no Remove until the community cannot keep a saved picture.
-  await expect(button(page, "Remove avatar")).toHaveCount(0);
+  // The page itself has no Remove; pressing the picture offers it.
+  await expect(page.getByText(/^Remove/)).toHaveCount(0);
+  await button(page, "Change avatar").click();
+  await expect(page.getByRole("menuitem")).toHaveText(["New picture", "Remove"]);
+  await page.screenshot({ path: test.info().outputPath("menu.png") });
+  await page.getByRole("menuitem", { name: "Remove", exact: true }).click();
+  await expect(page.getByText("Avatar will be removed on save.")).toBeVisible();
+  await expect(button(page, "Add avatar")).toBeFocused();
+  // A picture that the community cannot keep has its own Remove.
   respond("gone");
   await save.click();
-  await button(page, "Remove avatar").click();
   await button(page, "Remove cover").click();
   respond("saved");
   await save.click();
@@ -257,7 +263,10 @@ test("bad files stay local and a rejected upload keeps the saved profile", async
   await input.setInputFiles({ ...file, buffer: file.buffer.subarray(0, 16) });
   await expect(page.getByText(/That image didn’t work/)).toBeVisible();
   expect(writes).toHaveLength(0);
-  await input.setInputFiles(file);
+  await button(page, "Change avatar").click();
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByRole("menuitem", { name: "New picture", exact: true }).click();
+  await (await chooser).setFiles(file);
   await expect(page.getByText(/That image didn’t work/)).toHaveCount(0);
   await save.click();
   await expect(button(page, "Reload profile")).toBeVisible();

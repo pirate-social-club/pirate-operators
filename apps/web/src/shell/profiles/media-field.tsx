@@ -1,6 +1,11 @@
 import { createMemberPicture } from "../../live/member-picture.ts";
-import { Show } from "solid-js";
+import { Show, type JSX } from "solid-js";
+import { liveStatusLocale, liveStatusLocaleAttrs } from "../../live-status-locale.ts";
 import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
   FormNote,
   IconCamera,
   Type,
@@ -10,6 +15,50 @@ import { editProfileText } from "./edit-profile-locale.ts";
 import type { createProfileMedia } from "./profile-media.ts";
 
 type Media = ReturnType<typeof createProfileMedia>;
+
+/** A saved or chosen picture. Pressing it offers a new one or none. */
+function PictureMenu(props: {
+  label: string;
+  class: string;
+  locked: boolean;
+  /** Absent where the community takes no pictures. */
+  onNew?: () => void;
+  onRemove: () => void;
+  children?: JSX.Element;
+}) {
+  let trigger: HTMLButtonElement | undefined;
+  return (
+    <DropdownMenu modal={false} placement="bottom-start">
+      <DropdownMenuTrigger
+        ref={(button: HTMLButtonElement) => { trigger = button; }}
+        aria-label={props.label}
+        disabled={props.locked}
+        class={props.class}
+      >
+        {props.children}
+      </DropdownMenuTrigger>
+      <DropdownMenuContent
+        {...liveStatusLocaleAttrs(liveStatusLocale())}
+        onEscapeKeyDown={() => {
+          // As in ContentOverflowMenu: a menu opened by pointer can leave
+          // focus on the page.
+          requestAnimationFrame(() => {
+            if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+          });
+        }}
+      >
+        <Show when={props.onNew}>
+          <DropdownMenuItem as="button" onSelect={() => props.onNew?.()}>
+            {editProfileText("newPicture")}
+          </DropdownMenuItem>
+        </Show>
+        <DropdownMenuItem as="button" onSelect={() => props.onRemove()}>
+          {editProfileText("removePicture")}
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
 
 // Member version of the community identity picker, with the profile's own
 // initial, same-origin saved images.
@@ -40,6 +89,14 @@ export function ProfileMediaField(props: {
   const hasCover = () => cover.draft() === undefined ? !!props.coverRef : !!cover.draft();
   let avatarInput: HTMLInputElement | undefined;
   let coverInput: HTMLInputElement | undefined;
+  let avatarButton: HTMLButtonElement | undefined;
+  let coverButton: HTMLButtonElement | undefined;
+  const remove = (slot: "avatar" | "cover") => {
+    // Without a saved picture there is nothing left to save.
+    props.media[slot].reset(props[`${slot}Ref`] ? null : undefined);
+    // The pressed picture is gone, so focus goes to the way to add one.
+    setTimeout(() => (slot === "avatar" ? avatarButton : coverButton)?.focus({ preventScroll: true }));
+  };
 
   const text = editProfileText;
   const picker = (
@@ -71,6 +128,33 @@ export function ProfileMediaField(props: {
     </button>
   );
 
+  const avatarClass =
+    "absolute bottom-0 start-4 rounded-full ring-4 ring-background enabled:cursor-pointer focus-visible:ring-ring";
+  const avatarFace = () => (
+    <>
+      <span class="grid size-20 place-items-center overflow-hidden rounded-full bg-secondary text-2xl font-semibold">
+        <Show when={currentAvatar()}>
+          {(src) => (
+            <img
+              src={src()}
+              alt={text("currentAvatar")}
+              class="size-full object-cover"
+            />
+          )}
+        </Show>
+        {avatar.draft()?.canvas}
+        <Show when={!avatar.draft() && !currentAvatar()}>
+          {props.name.trim().slice(0, 1).toUpperCase()}
+        </Show>
+      </span>
+      <Show when={props.available}>
+        <span class="absolute -bottom-1 -end-1 grid size-8 place-items-center rounded-full border-2 border-background bg-secondary">
+          <IconCamera class="size-4" />
+        </span>
+      </Show>
+    </>
+  );
+
   return (
     <section
       aria-label={text("media")}
@@ -100,8 +184,18 @@ export function ProfileMediaField(props: {
               )}
             </Show>
             {cover.draft()?.canvas}
+            <Show when={hasCover()}>
+              <PictureMenu
+                label={text("coverOptions")}
+                class="absolute inset-0 rounded-xl enabled:cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                locked={props.locked}
+                onNew={props.available ? () => coverInput?.click() : undefined}
+                onRemove={() => remove("cover")}
+              />
+            </Show>
             <Show when={props.available}>
               <button
+                ref={(button) => { coverButton = button; }}
                 type="button"
                 class="absolute bottom-3 end-3 grid size-9 cursor-pointer place-items-center rounded-full bg-black/60 text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 aria-label={text(hasCover() ? "changeCover" : "addCover")}
@@ -112,34 +206,31 @@ export function ProfileMediaField(props: {
               </button>
             </Show>
           </div>
-          <button
-            type="button"
-            aria-label={text(hasAvatar() ? "changeAvatar" : "addAvatar")}
-            disabled={props.locked || !props.available}
-            class="absolute bottom-0 start-4 rounded-full ring-4 ring-background enabled:cursor-pointer focus-visible:ring-ring"
-            onClick={() => avatarInput?.click()}
+          <Show
+            when={hasAvatar()}
+            fallback={
+              <button
+                ref={(button) => { avatarButton = button; }}
+                type="button"
+                aria-label={text("addAvatar")}
+                disabled={props.locked || !props.available}
+                class={avatarClass}
+                onClick={() => avatarInput?.click()}
+              >
+                {avatarFace()}
+              </button>
+            }
           >
-            <span class="grid size-20 place-items-center overflow-hidden rounded-full bg-secondary text-2xl font-semibold">
-              <Show when={currentAvatar()}>
-                {(src) => (
-                  <img
-                    src={src()}
-                    alt={text("currentAvatar")}
-                    class="size-full object-cover"
-                  />
-                )}
-              </Show>
-              {avatar.draft()?.canvas}
-              <Show when={!avatar.draft() && !currentAvatar()}>
-                {props.name.trim().slice(0, 1).toUpperCase()}
-              </Show>
-            </span>
-            <Show when={props.available}>
-              <span class="absolute -bottom-1 -end-1 grid size-8 place-items-center rounded-full border-2 border-background bg-secondary">
-                <IconCamera class="size-4" />
-              </span>
-            </Show>
-          </button>
+            <PictureMenu
+              label={text("changeAvatar")}
+              class={avatarClass}
+              locked={props.locked}
+              onNew={props.available ? () => avatarInput?.click() : undefined}
+              onRemove={() => remove("avatar")}
+            >
+              {avatarFace()}
+            </PictureMenu>
+          </Show>
         </div>
       </Show>
 
