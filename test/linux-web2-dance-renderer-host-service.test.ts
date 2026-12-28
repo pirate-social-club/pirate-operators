@@ -1615,8 +1615,9 @@ test("packaged install with zero fixtureTransport proves real launcher, globalOu
         if (request.method === "PUT" && url.pathname === "/r2") {
           const key = url.searchParams.get("key");
           const bytes = new Uint8Array(await request.arrayBuffer());
-          await env.MEDIA.put(key, bytes);
-          return Response.json({ ok: true, key, bytes: bytes.byteLength });
+          const options = JSON.parse(request.headers.get("x-r2-options") ?? "{}");
+          const stored = await env.MEDIA.put(key, bytes, options);
+          return Response.json(stored && { key: stored.key, size: stored.size, etag: stored.etag });
         }
         if (request.method === "GET" && url.pathname === "/r2") {
           const key = url.searchParams.get("key");
@@ -1821,14 +1822,24 @@ const config :Workerd.Config = (
   } as unknown as D1Database;
 
   const remoteR2 = {
-    async put(key: string, value: Uint8Array | ArrayBuffer) {
+    // The real bucket decides: the stored object, or null for a refused write.
+    async put(key: string, value: Uint8Array | ArrayBuffer, options?: R2PutOptions) {
       const body =
         value instanceof Uint8Array ? new Uint8Array(value) : new Uint8Array(value);
+      const checksum = options?.sha256;
+      const sha256 = typeof checksum === "object"
+        ? Buffer.from(checksum as Uint8Array).toString("hex")
+        : checksum;
       const res = await fetch(
         `${driverOrigin}/r2?key=${encodeURIComponent(key)}`,
-        { method: "PUT", body },
+        {
+          method: "PUT",
+          headers: { "x-r2-options": JSON.stringify({ ...options, sha256 }) },
+          body,
+        },
       );
       assert.ok(res.ok);
+      return (await res.json()) as R2Object | null;
     },
     async get(key: string) {
       const res = await fetch(
