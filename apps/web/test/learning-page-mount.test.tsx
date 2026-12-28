@@ -175,9 +175,9 @@ test("a finished lesson asks the site for the streak it earned", async () => {
   const http = transport();
   const view = mount();
   view.setScope((scope) => ({ ...scope, route: { ...scope.route!, lessonId: "lesson-done" } }));
-  await vi.waitFor(() => expect(http.requests.some(({ url }) =>
-    url.pathname === "/api/study/lessons/lesson-done/streak")).toBe(true));
-  expect(new Headers(http.requests.at(-1)!.init?.headers).get("x-study-account")).toBe("account-a");
+  const asked = () => http.requests.find(({ url }) => url.pathname === "/api/study/lessons/lesson-done/streak");
+  await vi.waitFor(() => expect(asked()).toBeDefined());
+  expect(new Headers(asked()!.init?.headers).get("x-study-account")).toBe("account-a");
 });
 
 test.each(["lesson", "account", "community", "csrf", "closed"] as const)(

@@ -22,6 +22,7 @@ import { digest } from "../packages/protocol/index.ts";
 import type { StudyAttempt } from "../packages/study/contracts.ts";
 import type { StudyLesson, StudyLessonSubmission } from "../packages/study/lesson.ts";
 import { communityFetch, communityScheduled, type CommunityEnv } from "../services/community-application.ts";
+import { publicSongs } from "../services/community-public.ts";
 import type { Web2CommunityDeploymentProfile } from "../services/community-deployment-profile.ts";
 import { json, path, privateStudyV5Fixture, recording } from "./study-private-v5-runtime-fixture.ts";
 
@@ -84,9 +85,11 @@ test("a finished lesson earns its day once and keeps it after the thirty-day cle
       return new URL(request.url).pathname === "/practice-cleanup" ? Response.json({}) : f.operatorCall(request);
     } },
   } as unknown as CommunityEnv;
+  // The song was published under the fixture's own configuration.
+  const publicReads = { ...f.ports.publicReads!, configurationHistory: async () => [f.config, config] };
   const ports = {
     deployment, configuration: async () => config, freshConfiguration: async () => config,
-    verifyLogin: async () => true, creatorHealth: async () => false, publicReads: f.ports.publicReads, now: f.clock,
+    verifyLogin: async () => true, creatorHealth: async () => false, publicReads, now: f.clock,
   };
   const tick = () => communityScheduled(env, ports);
   type Auth = Record<string, string>;
@@ -119,6 +122,7 @@ test("a finished lesson earns its day once and keeps it after the thirty-day cle
 
   const auth = await f.login();
   const before = await lesson(auth);
+  assert.equal((await publicSongs(f.db, config, publicReads, before.postId)).length, 1, "the song can be read");
   assert.equal((await get(before.board, auth)).status, 404, "nothing has been counted yet");
   assert.deepEqual((await streak(before.id, auth)).body, { kind: "none" });
   f.advance(5_000);

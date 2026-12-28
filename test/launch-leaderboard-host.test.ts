@@ -464,7 +464,7 @@ test("the board shows a member's name, never an address, and leaves a blocked me
   assert.equal(await shown("me 0x" + "ab".repeat(20)), fallbackUserName(word(83)));
   await put("blocked:" + entry.accountId, {});
   // The only member here is blocked, and a blocked member has no board at all.
-  assert.deepEqual(await f.board(), unavailable);
+  assert.deepEqual(await (await f.get()).json(), unavailable);
 });
 
 test("Karaoke days count from the signed takes, one a day, and a silent or forged take earns none", async t => {
