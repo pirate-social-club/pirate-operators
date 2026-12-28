@@ -50,6 +50,7 @@ export const SetupNav = createContext<{
 export interface SetupShellProps {
   /** Current step in the left list. Omit for centred pages (code, waits, status). */
   step?: RailStep;
+  /** Where an approval is in its set, such as "3 of 4". */
   approvalCount?: string;
   /** Draw content over the page, such as the wallet window. */
   overlay?: JSX.Element;
@@ -188,8 +189,6 @@ export interface SetupHeadingProps {
   /** At most one line. An error takes its place. */
   line?: string | SetupLinkLine | SetupNameLine;
   error?: string | SetupLinkLine;
-  /** Where this page is in its set, such as "3 of 4". */
-  count?: string;
   onBack?: () => void;
   /** Accessible name of the back button when localized. */
   backLabel?: string;
@@ -279,13 +278,12 @@ function LineText(props: { line: string | SetupLinkLine | SetupNameLine }) {
 export function SetupHeading(props: SetupHeadingProps) {
   return (
     <div class="flex flex-col gap-5">
-      <Show when={props.count || props.onBack}>
+      <Show when={props.onBack}>
         {/* Below lg this row lies on the bar that names the step. */}
         <div class="flex min-h-10 items-center justify-between max-lg:[nav~main_&]:pointer-events-none max-lg:[nav~main_&]:absolute max-lg:[nav~main_&]:inset-x-5 max-lg:[nav~main_&]:top-0 max-lg:[nav~main_&]:h-14 max-lg:[nav~main_&]:*:pointer-events-auto">
           <span class="max-lg:-ms-2.5">
             <SetupBack label={props.backLabel} lang={props.lang} onBack={props.onBack} />
           </span>
-          <span class="text-sm leading-5 text-muted-foreground">{props.count}</span>
         </div>
       </Show>
       <div

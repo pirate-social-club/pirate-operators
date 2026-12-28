@@ -1897,7 +1897,7 @@ for (const failure of ["throw", "ignore", "read-only", "read"]) {
       await expect(root).toBeEditable();
       expect(await page.evaluate(() => performance.getEntriesByName("cleanup-read-failed").length)).toBe(1);
       // Reopen the song on a new history entry before losing the in-memory guard.
-      await page.locator("[data-post-page-header]").getByRole("link").click();
+      await page.getByRole("region", { name: "Communities", exact: true }).getByRole("link").click();
       await expect(page).toHaveURL(origin + "/#/community");
       await page.getByRole("link", { name: "Published fixture song", exact: true }).click();
       await expect(page).toHaveURL(songUrl);
