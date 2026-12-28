@@ -15,7 +15,7 @@ test("setup installs private Live after a stop at any point and refuses anything
   assert(JSON.parse(stdout).stops > 25, stdout);
 });
 
-test("the author loads from a copy that holds only its listed files", async t => {
+test("author and reader load from a copy that holds only the listed files", async t => {
   const folder = await mkdtemp(join(tmpdir(), "author-files-"));
   t.after(() => rm(folder, { recursive: true, force: true }));
   const copy = join(folder, "copy"), { release, metafile, files } = await listedAuthorFiles(folder);
@@ -23,8 +23,10 @@ test("the author loads from a copy that holds only its listed files", async t =>
   assert(files.includes(AUTHOR_SOURCE) && files.includes("source/packages/community-names/v4-registry-artifact.json") && files.includes("source/package.json"));
   assert(!files.some(path => path.startsWith("source/test/")));
   await copyAuthorFiles(release, copy, files.filter(path => path !== "toolchain/node"));
-  const load = () => run(process.execPath, ["-e", `await import(${JSON.stringify(join(copy, AUTHOR_SOURCE))})`], { cwd: folder, env: {} });
+  const load = (source = AUTHOR_SOURCE) => run(process.execPath, ["-e", `await import(${JSON.stringify(join(copy, source))})`], { cwd: folder, env: {} });
   await load();
+  await load("source/deploy/bee-writer/private-live-service.ts");
+  await load("source/deploy/linux/private-live-installed.ts");
   // The copy has to stand alone. Without a listed file the author does not start.
   await rm(join(copy, "source/packages/community-names/v4-registry-artifact.json"));
   await assert.rejects(load(), /v4-registry-artifact/);

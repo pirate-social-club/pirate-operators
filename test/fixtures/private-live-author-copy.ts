@@ -15,7 +15,7 @@ export async function listedAuthorFiles(folder: string) {
   await symlink(process.execPath, join(release, "toolchain/node"));
   // Stands in for the release tree, where nothing is a link.
   await run(join(root, "node_modules/@esbuild/linux-x64/bin/esbuild"),
-    [...authorGraph(graph, join(folder, "bundle.mjs")), "--preserve-symlinks"], { cwd: release });
+    [...authorGraph(graph, join(folder, "bundles")), "--preserve-symlinks"], { cwd: release });
   const metafile = JSON.parse(await readFile(graph, "utf8")) as { inputs: Record<string, unknown> };
   return { release, metafile, files: await authorFiles(release, metafile, path => existsSync(join(release, path))) };
 }

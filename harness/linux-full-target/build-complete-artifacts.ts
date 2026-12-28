@@ -201,7 +201,7 @@ export async function buildCompleteLinuxArtifacts(input:{
  if(web2 && Object.hasOwn(files,AUTHOR_SOURCE)){
   const graph=join(input.rawOutputDirectory,"private-live-author.json");
   await runOwnedCommand({lease:input.lease,executable:input.esbuildNative,executableSha256:input.esbuildNativeSha256,
-   argv:authorGraph(graph,join(input.rawOutputDirectory,"private-live-author.mjs")),
+   argv:authorGraph(graph,join(input.rawOutputDirectory,"private-live-programs")),
    environment:input.environment,cwd:input.output,outputDirectory:input.rawOutputDirectory,
    name:"private-live-author-files",seconds:90,signal:input.signal,completedArtifactChild:true});
   const list=await authorFiles(input.output,JSON.parse(await readFile(graph,"utf8")),path=>Object.hasOwn(files,path));

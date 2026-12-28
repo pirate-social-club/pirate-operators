@@ -214,6 +214,14 @@ async function proxy(op: Operation, signal: AbortSignal, site: { serviceIP: stri
   } finally { socket.destroy(); }
 }
 
+/** The programs come from setup's own release, or from the one that the owner approved
+ * last. Only root writes the settings that name it, and only an upgrade does. */
+export function requireListed({ policy, bootstrap, approved }: Pick<Installation, "policy"> & { bootstrap: Web2BootstrapRelease; approved?: string }) {
+  assert(bootstrap.artifactDigest === "0x" + canonicalDigest(bootstrap.files) && bootstrap.sourceDigest === "0x" + canonicalDigest(bootstrap.sourceHashes));
+  assert(approved === undefined ? bootstrap.root === policy.graph.releaseRoot && bootstrap.artifactDigest === policy.bootstrapArtifactDigest &&
+    bootstrap.sourceDigest === policy.bootstrapSourceDigest : approved === bootstrap.artifactDigest);
+}
+
 async function installed() {
   assert(process.argv.length === 5 && process.argv[4] === "--installed" && process.geteuid!() === authorUid);
   const path = process.argv[2]!, digest = process.argv[3]!;
@@ -222,17 +230,16 @@ async function installed() {
   assert(bytes.length <= 32 * 1024 ** 2 && hash(bytes) === digest);
   const selected = JSON.parse(bytes.toString("utf8")) as Installation & {
     role: string; schema: string; installationId: string; uid: number; bootstrap: Web2BootstrapRelease; site: object;
-    files: Record<string, string>;
+    files: Record<string, string>; approved?: string;
   };
-  exact(object(selected), ["schema", "role", "installationId", "uid", "policy", "identities", "trust", "writerFiles", "bootstrap", "files", "site"]);
+  exact(object(selected), ["schema", "role", "installationId", "uid", "policy", "identities", "trust", "writerFiles", "bootstrap", "files", "site",
+    ...(Object.hasOwn(selected, "approved") ? ["approved"] : [])]);
   const { installationId, policy, bootstrap } = selected;
   const { live } = policy;
   const paths = authorPaths(installationId);
   assert(selected.schema === "pirate.private-live-author/1" && selected.role === "author" && selected.uid === authorUid &&
     paths.config === path && policy.installationId === installationId && selectsPaidLive(live) && live.privateWriter);
-  assert(bootstrap.root === policy.graph.releaseRoot && bootstrap.artifactDigest === policy.bootstrapArtifactDigest &&
-    bootstrap.sourceDigest === policy.bootstrapSourceDigest && bootstrap.artifactDigest === "0x" + canonicalDigest(bootstrap.files) &&
-    bootstrap.sourceDigest === "0x" + canonicalDigest(bootstrap.sourceHashes));
+  requireListed(selected);
   for (const [key, pin] of Object.entries(selected.writerFiles))
     assert(bootstrap.files["source/deploy/bee-writer/" + key] === pin);
   for (const [key, pin] of Object.entries(object(selected.files))) assert(bootstrap.files[key] === pin);

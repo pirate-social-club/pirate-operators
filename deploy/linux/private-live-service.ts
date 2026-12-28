@@ -123,12 +123,13 @@ export function preparePrivateLiveService(input: VerifiedInstallation, generatio
 interface Program { node: string; program: string; configPath: string }
 
 /** Stage only. No enablement, credential creation or fallback to a public listener.
- * The first setup release stays on disk when the upgrade command retires copies. */
-export function playbackUnits(policy: Web2RuntimeBindingPolicy, digest: string) {
-  const { nativeRuntimeDirectory: runtime, target, live, graph } = policy;
+ * The first setup release stays on disk when the upgrade command retires copies.
+ * An upgrade that replaces the programs names root's own copy instead. */
+export function playbackUnits(policy: Web2RuntimeBindingPolicy, digest: string, root = policy.graph.releaseRoot) {
+  const { nativeRuntimeDirectory: runtime, target, live } = policy;
   assert(selectsPaidLive(live) && live.privateWriter && !live.nodeAuthTokenFile && /^[a-f0-9]{64}$/.test(digest));
-  const paths = { node: join(graph.releaseRoot, "toolchain/node"),
-    program: join(graph.releaseRoot, "source/deploy/bee-writer/private-live-service.ts"),
+  const paths = { node: join(root, "toolchain/node"),
+    program: join(root, "source/deploy/bee-writer/private-live-service.ts"),
     configPath: join(target.stateRoot, "private-playback/private-live.json") };
   const inputs = dirname(live.feedKeyFile);
   assert(inputs === join(target.stateRoot, "inputs"));

@@ -5,6 +5,7 @@
 // 3. A node that accepts and never answers ends the author, or keeps the question open for good.
 // 4. An operation that arrives too early ends the connection.
 // 5. A changed custody, or a request outside the fixed list, no longer ends it.
+// 6. Programs of a release that is neither setup's nor the last approved one are taken.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
@@ -13,7 +14,8 @@ import { connect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { fixedErrors, serveAuthor } from "../deploy/bee-writer/private-live-author.ts";
+import { fixedErrors, requireListed, serveAuthor } from "../deploy/bee-writer/private-live-author.ts";
+import { canonicalDigest } from "../deploy/linux/installed-records.ts";
 import { framed, type Operation } from "../deploy/linux/private-live-author-launcher.ts";
 
 const owner = "5".repeat(40), bootId = "1".repeat(64), hex = (c: string) => c.repeat(64);
@@ -122,4 +124,20 @@ test("only a refused first message says so, once, and never why", async t => {
   `], (_, stdout, stderr) => resolve(stdout + stderr));
   assert.equal(await promise, "private_live_author_refused\n");
   assert.equal(child.exitCode, 1);
+});
+
+test("only setup's release or the one approved last supplies the programs", () => {
+  const release = (word: string) => {
+    const files = { program: hex(word) }, sourceHashes = { source: hex(word) };
+    return { root: "/srv/" + word, files, sourceHashes, artifactDigest: "0x" + canonicalDigest(files), sourceDigest: "0x" + canonicalDigest(sourceHashes) };
+  };
+  const first = release("a"), later = release("b");
+  const policy = { graph: { releaseRoot: first.root }, bootstrapArtifactDigest: first.artifactDigest, bootstrapSourceDigest: first.sourceDigest };
+  const check = (bootstrap: object, approved?: string) => () => requireListed({ policy, bootstrap, ...(approved && { approved }) } as never);
+  check(first)();
+  check(later, later.artifactDigest)();
+  assert.throws(check(later));
+  assert.throws(check(later, first.artifactDigest));
+  assert.throws(check({ ...later, files: first.files }, later.artifactDigest));
+  assert.throws(check({ ...first, root: later.root }));
 });

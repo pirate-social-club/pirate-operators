@@ -3,15 +3,17 @@ import { readFile } from "node:fs/promises";
 import { join, posix } from "node:path";
 
 export const AUTHOR_SOURCE = "source/deploy/bee-writer/private-live-author.ts";
+const READER_SOURCE = "source/deploy/bee-writer/private-live-service.ts";
 
 /** The import graph as Node sees it. It has no "module" condition, and an import
  * that names only types still loads its file. */
-export const authorGraph = (metafile: string, bundle: string) => [
-  AUTHOR_SOURCE, "--bundle", "--platform=node", "--format=esm", "--conditions=", "--main-fields=main", "--tree-shaking=false",
-  '--tsconfig-raw={"compilerOptions":{"verbatimModuleSyntax":true}}', "--log-level=error", "--outfile=" + bundle, "--metafile=" + metafile];
+export const authorGraph = (metafile: string, bundles: string) => [
+  AUTHOR_SOURCE, READER_SOURCE, "--bundle", "--platform=node", "--format=esm", "--conditions=", "--main-fields=main", "--tree-shaking=false",
+  '--tsconfig-raw={"compilerOptions":{"verbatimModuleSyntax":true}}', "--log-level=error", "--outdir=" + bundles, "--metafile=" + metafile];
 
 /** Every release file that the author of private Live can load. Setup copies only
- * these for its own account, so a missing one stops the author. */
+ * these for its own account, so a missing one stops the author. After an upgrade
+ * the reader runs from the same copy. */
 export async function authorFiles(release: string, graph: { inputs: Record<string, unknown> }, has: (path: string) => boolean) {
   const found = new Set(["toolchain/node", ...Object.keys(graph.inputs)]);
   for (const path of [...found].filter(path => path.startsWith("source/") && !path.includes("/node_modules/"))) {
@@ -26,6 +28,6 @@ export async function authorFiles(release: string, graph: { inputs: Record<strin
   for (const path of [...found])
     for (let folder = posix.dirname(path); folder !== "."; folder = posix.dirname(folder))
       if (has(folder + "/package.json")) found.add(folder + "/package.json");
-  assert(found.has(AUTHOR_SOURCE) && [...found].every(has), "private_live_author_files_missing");
+  assert(found.has(AUTHOR_SOURCE) && found.has(READER_SOURCE) && [...found].every(has), "private_live_author_files_missing");
   return [...found].sort();
 }
