@@ -88,6 +88,8 @@ export async function communityNotificationsApi(
     storagePlanFull?: () => Promise<number | null>;
     /** Earliest time posts began waiting on unreachable or refusing storage. */
     storageWaiting?: () => Promise<number | null>;
+    /** Since when the host's certificate for phones should have been renewed. */
+    phoneCertificateLate?: () => Promise<number | null>;
     controller?: () => Promise<string>;
     now?: () => number;
   },
@@ -106,7 +108,7 @@ export async function communityNotificationsApi(
     rewardStore = ports.rewards ? new RewardStore(db, ports.rewards) : null,
     ordinary = !isMemberAction(request),
     rewardsOperator = ordinary && ports.rewards !== null && wallet === ports.rewards.operatorWallet.toLowerCase();
-  const [prizes, claimedPrizes, dances, videos, removals, waiting, songFunds, videoFunds, speechAt, storageFullAt, rawStorageWaitAt, songCheckAt] =
+  const [prizes, claimedPrizes, dances, videos, removals, waiting, songFunds, videoFunds, speechAt, storageFullAt, rawStorageWaitAt, songCheckAt, phoneLateAt] =
     await Promise.all([
       rewardStore ? rewardStore.claimable(session.account_id, wallet, now, LIMIT) : [],
       rewardStore && rewardsOperator ? rewardStore.claimedUnpaid(CLAIMED_UNPAID_LIMIT) : [],
@@ -122,6 +124,7 @@ export async function communityNotificationsApi(
       ports.storagePlanFull ? ports.storagePlanFull().catch(() => null) : null,
       ports.storageWaiting ? ports.storageWaiting().catch(() => null) : null,
       songsWaitingForCheck(db, context.communityId, checkLate),
+      ports.phoneCertificateLate ? ports.phoneCertificateLate().catch(() => null) : null,
     ]);
   const storageWaitAt =
     rawStorageWaitAt !== null && rawStorageWaitAt < storageLate
@@ -131,7 +134,7 @@ export async function communityNotificationsApi(
     failing = ports.failing?.() ?? [],
     operator = ordinary && (failing.length + removals.length > 0 || waiting !== null ||
       fundsAt !== null || speechAt !== null || storageFullAt !== null ||
-      storageWaitAt !== null || songCheckAt !== null) &&
+      storageWaitAt !== null || songCheckAt !== null || phoneLateAt !== null) &&
       (await ports.controller?.().catch(() => undefined))?.toLowerCase() === wallet;
   // The first two kinds are the ones Telegram notices already use.
   const items: CommunityNotification[] = [
@@ -212,6 +215,11 @@ export async function communityNotificationsApi(
       kind: "song_check_waiting" as const,
       id: String(songCheckAt),
       at: songCheckAt,
+    }] : []),
+    ...(operator && phoneLateAt !== null ? [{
+      kind: "phone_certificate_late" as const,
+      id: String(phoneLateAt),
+      at: phoneLateAt,
     }] : []),
   ].sort((a, b) => b.at - a.at);
   const value: CommunityNotifications = {

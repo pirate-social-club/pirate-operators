@@ -1455,7 +1455,9 @@ test("host checks and .eth IPNS renewal continue while the chain cannot be read 
 //  4. A song stuck in catalog_reserve scans publication_jobs, fires at <= 1h,
 //     matches catalog_confirm or permission-ended rows, leaks to a member, or
 //     stays after advancing past catalog_reserve.
-test("bell notices cover claimed prizes, low drawing ETH, full storage plan, and songs waiting over an hour for check", async (t) => {
+//  5. The host's late phone certificate does not reach /api/notifications, leaks
+//     to a member, or stays after the host stops reporting it.
+test("bell notices cover claimed prizes, low drawing ETH, full storage plan, songs waiting over an hour for check, and a late phone certificate", async (t) => {
   const runtime = await communityRuntime({ installed: true });
   t.after(() => runtime.dispose());
   const { db, media } = runtime;
@@ -1696,8 +1698,9 @@ test("bell notices cover claimed prizes, low drawing ETH, full storage plan, and
   });
   let pinServiceCalls = 0;
   const waitingStartedAt = clock - STORAGE_WAIT_LATE_MS - 1;
-  const mountedReply = await communityFetch(
-    new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: owner.cookie } }),
+  let phoneLateAt: number | undefined = clock - 60 * MINUTE;
+  const mounted = (cookie: string) => communityFetch(
+    new Request(`${ORIGIN}/api/notifications`, { headers: { cookie } }),
     {
       DB: db,
       MEDIA: media,
@@ -1713,6 +1716,7 @@ test("bell notices cover claimed prizes, low drawing ETH, full storage plan, and
             below: 0,
             storagePlanFullAt: storageFullAt,
             storageWaitingAt: waitingStartedAt,
+            phoneCertificateLateAt: phoneLateAt,
           });
         },
       },
@@ -1726,12 +1730,19 @@ test("bell notices cover claimed prizes, low drawing ETH, full storage plan, and
       now: () => clock,
     },
   );
+  const mountedReply = await mounted(owner.cookie);
   assert.equal(mountedReply.status, 200);
-  assert.equal(pinServiceCalls, 1, "storagePlanFull and storageWaiting must share one /v1/media-room call");
+  assert.equal(pinServiceCalls, 1, "all notices of the host must share one /v1/media-room call");
   assert.deepEqual(((await mountedReply.json()) as CommunityNotifications).items, [
     { kind: "storage_plan_full", id: String(storageFullAt), at: storageFullAt },
     { kind: "storage_waiting", id: String(waitingStartedAt), at: waitingStartedAt },
+    { kind: "phone_certificate_late", id: String(phoneLateAt), at: phoneLateAt },
   ]);
+  const kinds = async (cookie: string) =>
+    ((await (await mounted(cookie)).json()) as CommunityNotifications).items.map((item) => item.kind);
+  assert.deepEqual(await kinds(member.cookie), []);
+  phoneLateAt = undefined;
+  assert.deepEqual(await kinds(owner.cookie), ["storage_plan_full", "storage_waiting"]);
   storageFullAt = null;
   assert.deepEqual(await read(owner.cookie), []);
 

@@ -12,6 +12,7 @@ import { preparePin } from "../../packages/community/ipfs.ts";
 import { UNREGISTERED_OWNER_POLICY_HASH, UNREGISTERED_OWNER_POLICY_VERSION } from "../../packages/community/owner-policy.ts";
 import { validatePost } from "../../packages/community/post-manifest.ts";
 import { triviaFixture } from "./trivia-manual.ts";
+import { ownerPorts } from "./trivia-owner-ports.ts";
 
 const origin = "https://fixture.invalid";
 const owner = "operator";
@@ -33,7 +34,7 @@ export async function privateFixture(t: TestContext, connected = true, community
   const audio = await preparePin(new TextEncoder().encode("simulation"), "audio/mpeg");
   const profile = { chainId: 31337, communityId: community, postsContract: "0x" + "1".repeat(40), configurationRevision: 1 };
   const state = {
-    owner, held: true, channel: true, reads: 0, emptyTransaction: false, active: true, visible: true, ordinal: 1, title: f.host.post.title, proof: true, credit: 500,
+    owner, controllerRevision: 1n, checks: 0, held: true, channel: true, reads: 0, emptyTransaction: false, active: true, visible: true, ordinal: 1, title: f.host.post.title, proof: true, credit: 500,
     quarantined: false, invalidHash: false, priorDay: false, expires: Date.UTC(2026, 11, 27, 1), input: 8000, now: Date.UTC(2026, 11, 27), custody: true, verified: true, fail: false, calls: 0,
   };
   let pause: (() => Promise<void>) | undefined;
@@ -54,11 +55,15 @@ export async function privateFixture(t: TestContext, connected = true, community
           return use(key);
         },
       },
-      verifyToken: async () => "ok",
-      verifyKey: async () => ({ balanceCents: 500, allowanceCents: 500,
-        models: [{ id: model, name: "Simulated", maxCents: 72, questionCents: 22 }] }),
+      verifyToken: async () => { state.checks++; return "ok"; },
+      verifyKey: async () => {
+        state.checks++;
+        return { balanceCents: 500, allowanceCents: 500,
+          models: [{ id: model, name: "Simulated", maxCents: 72, questionCents: 22 }] };
+      },
     },
     owner: () => state.owner,
+    controllerRevision: () => state.controllerRevision,
     authenticate: (request, write) => state.active && (!write || request.headers.get("x-fixture-action") === "yes")
       ? request.headers.get("x-fixture-principal") ?? undefined : undefined,
     publication: id => {
@@ -109,15 +114,23 @@ export async function privateFixture(t: TestContext, connected = true, community
   await reopen();
   const headers = { origin, "content-type": "application/json", "x-fixture-action": "yes", "x-fixture-principal": owner };
   const path = origin + "/private/trivia/";
-  async function save(kind: "genius" | "openrouter", dailyCents = 100) {
-    const session = await opened!.settings(kind, () => state.active ? owner : undefined);
-    try {
-      const { generation } = await session.read();
-      const { checkId } = await session.act({ op: "check", generation, secret: "simulated-input" });
-      const result = await session.act({ op: "save", generation, checkId, requestId: randomBytes(16).toString("hex"),
-        ...(kind === "genius" ? {} : { model, dailyCents, maxCents: 72 }) });
-      assert.equal(result.state, "connection-saved");
-    } finally { await session.dispose(); }
+  async function connect(kind: "genius" | "openrouter", body?: object, extra = {}) {
+    const response = await opened!.handle(new Request(origin + "/private/trivia-connections/" + kind, {
+      headers: { ...headers, ...extra }, method: body ? "POST" : "GET", body: body ? JSON.stringify(body) : undefined,
+    }));
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const content = await response.text();
+    assert.doesNotMatch(content, /simulated-input|ciphertext|operator|successor|controller/);
+    return { status: response.status, ...JSON.parse(content) };
+  }
+  async function save(kind: "genius" | "openrouter", dailyCents = 100, extra = {}) {
+    const page = randomBytes(16).toString("hex");
+    const { generation } = await connect(kind, undefined, extra);
+    const { checkId } = await connect(kind, { op: "check", page, generation, secret: "simulated-input" }, extra);
+    const result = await connect(kind, { op: "save", page, generation, checkId, requestId: randomBytes(16).toString("hex"),
+      ...(kind === "genius" ? {} : { model, dailyCents, maxCents: 72 }) }, extra);
+    assert.equal(result.state, "connection-saved");
+    await connect(kind, { op: "close", page }, extra);
   }
   if (connected) { await save("openrouter"); await save("genius"); }
   async function request(body?: object, id = "post", extra = {}) {
@@ -129,10 +142,17 @@ export async function privateFixture(t: TestContext, connected = true, community
     assert.doesNotMatch(content, /simulated-input|private-field-marker|poster|operator|genius\.com|simulator|inputNanoUsd/);
     return { status: response.status, ...JSON.parse(content) };
   }
-  const prepare = async (id = "post", refresh = false) => {
-    const { revision } = await request(undefined, id);
+  // Hands the community over as the Directory does, and returns the new
+  // controller's session. Every handover counts, including one back.
+  function transfer(to: string) {
+    state.owner = to;
+    state.controllerRevision++;
+    return { "x-fixture-principal": to };
+  }
+  const prepare = async (id = "post", refresh = false, extra = {}) => {
+    const { revision } = await request(undefined, id, extra);
     const action = { revision, ...(!refresh ? { url: f.link } : {}) };
-    const result = await request({ op: "prepare", ...action }, id);
+    const result = await request({ op: "prepare", ...action }, id, extra);
     assert.equal(result.state, "prepared");
     return { ...action, request: result.request };
   };
@@ -148,5 +168,5 @@ export async function privateFixture(t: TestContext, connected = true, community
       return { ...row };
     } finally { db.close(); }
   }
-  return { installation, state, f, pauseRead(fn: () => Promise<void>) { pause = fn; }, request, save, ledger, phase, prepare, reopen, host: () => opened! };
+  return { installation, state, f, file, transfer, pauseRead(fn: () => Promise<void>) { pause = fn; }, request, connect, ports: ownerPorts(connect), save, ledger, phase, prepare, reopen, host: () => opened! };
 }

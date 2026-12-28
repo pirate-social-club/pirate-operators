@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, within } from "storybook/test";
+import { inArabic } from "../../test/story-language.ts";
 import type { CommunityFeed, CommunitySessionView } from "../api-contract.ts";
 import { CommunityAppShell } from "../live/app-shell.tsx";
 import { CommunityPages } from "./community-pages.tsx";
@@ -227,6 +228,22 @@ export const ReplyAfterHiddenRootSamePerson: Story = {
     ],
     target: 2, numbered: true, replyButtons: 3,
   }),
+};
+
+/** The number on the comment and the number in the line that names it are in the same language. */
+export const ReplyAfterHiddenRootArabic: Story = {
+  args: { rows: "hiddenRootSamePerson" },
+  beforeEach: inArabic,
+  play: async ({ canvasElement }) => {
+    const region = await thread(canvasElement);
+    const cited = await region.findByRole("heading", { name: "التعليق 3" });
+    await expect(cited).toHaveAttribute("lang", "ar");
+    await expect(cited).toHaveAttribute("dir", "rtl");
+    await expect(cited.getBoundingClientRect().height).toBeGreaterThan(10);
+    await expect(region.getByText(/^ردًا على/)).toHaveTextContent("ردًا على harbor.8s28 · التعليق 3");
+    await expect(region.getByRole("heading", { name: "التعليق 5 ردًا على التعليق 3" })).toBeInTheDocument();
+    await expect(region.queryByRole("heading", { name: /^Comment/ })).toBeNull();
+  },
 };
 
 /** The comment it answers is not among the loaded ones, so nobody can be named. */

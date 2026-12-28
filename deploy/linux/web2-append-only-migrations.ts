@@ -126,6 +126,12 @@ export const REVIEWED_APPEND_ONLY_MIGRATIONS: readonly ReviewedMigration[] = [
     feature: [REWARDS],
   },
   SONG_ENGAGEMENT_MIGRATION,
+  {
+    name: "0034_song_publication_order.sql",
+    sha256: "7d70bc927955c585b1c5e6ac932f249156d80391a5b598212cd05bded6524987",
+    statements: 1,
+    needs: ["0002_first_song.sql"],
+  },
 ];
 
 /** Names that signed approvals and saved receipts already use. Any other tail
