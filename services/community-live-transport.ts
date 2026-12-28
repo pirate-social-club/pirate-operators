@@ -45,6 +45,9 @@ export interface LivePublicationJournal {
   readonly feedTopic: string;
   readonly events: readonly LivePublicationJournalEvent[];
 }
+/** Runs the read, or gives the bytes that another viewer's read of the same piece brought. */
+export type SharePiece = (reference: string, read: () => Promise<Uint8Array>) => Promise<Uint8Array>;
+
 export interface LiveMediaTransport {
   readonly mode: "swarm";
   readonly playback: "direct-gateway";
@@ -52,7 +55,7 @@ export interface LiveMediaTransport {
   accept(input: LiveTransportUpload): Promise<void>;
   /** `withinMs` can shorten the transport's own limit for a viewer's read. */
   readPlaylist(broadcast: LiveBroadcastView, withinMs?: number, relative?: boolean): Promise<Uint8Array | null>;
-  readMedia(broadcast: LiveBroadcastView, path: string): Promise<Uint8Array | null>;
+  readMedia(broadcast: LiveBroadcastView, path: string, share?: SharePiece): Promise<Uint8Array | null>;
   status(broadcast: LiveBroadcastView): Promise<LivePublicationView>;
   journal?(broadcast: LiveBroadcastView): Promise<LivePublicationJournal>;
   /** True once a non-closing confirmed playlist references confirmed initialization and first contiguous media. */

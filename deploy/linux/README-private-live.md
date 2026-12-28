@@ -59,7 +59,9 @@ contains `probeReference` and `probeSha256` for a known whole piece.
 The private token belongs in the host state directory under
 `private-playback/token`, outside every container mount. Never copy it
 into the runtime directory. The private socket template accepts one
-connection per serve boot. The manager owns the disposable child and
+connection at a time. The site starts without its reader or author,
+answers Live with 503 while either is away, and keeps connecting. Each
+new connection is checked in full. One failed read or upload ends alone. The manager owns the disposable child and
 keeps the mounted parent. After a crash, upgrade or permitted return,
 the next boot verifies the installed records again. A move also requires
 fencing the old writer, preserving paid bindings, fresh placement and

@@ -211,19 +211,22 @@ test("ordinary playback on a private primary site", { timeout: 60_000 }, async t
     await db.prepare("UPDATE live_broadcasts SET admission_state=?,broadcast_json=? WHERE broadcast_id=?")
       .bind(state, JSON.stringify({ ...broadcast, ...change }), broadcast.id).run();
   }
-  const pieces = ["initialization", "first piece", "second piece"];
-  const names = ["init.m4s", "segment-1.m4s", "segment-2.m4s"];
+  // The last four are stored, but no playlist names them. Each case that
+  // needs a first read takes one that nobody has asked for yet.
+  const pieces = ["initialization", "first piece", "second piece", "popular piece", "crowded piece", "hidden piece", "late piece"];
+  const names = ["init.m4s", ...pieces.slice(1).map((_, i) => "segment-" + (i + 1) + ".m4s")];
   const object = (i: number) => "/bzz/" + digest(pieces[i]!) + "/";
   let sequence = 0;
+  async function store(i: number) {
+    if (files.has(object(i))) return;
+    files.set(object(i), pieces[i]!);
+    await db.prepare(`INSERT INTO live_swarm_publication_events
+      (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,reference)
+      VALUES (?,?,?,?,'media','confirmed',?,?,?)`).bind(communityId, broadcast.id, ++sequence,
+        names[i], pieces[i]!.length, now, digest(pieces[i]!)).run();
+  }
   async function publish(count: number, end = false) {
-    for (let i = 0; i <= count; i++) {
-      if (files.has(object(i))) continue;
-      files.set(object(i), pieces[i]!);
-      await db.prepare(`INSERT INTO live_swarm_publication_events
-        (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,reference)
-        VALUES (?,?,?,?,'media','confirmed',?,?,?)`).bind(communityId, broadcast.id, ++sequence,
-          names[i], pieces[i]!.length, now, digest(pieces[i]!)).run();
-    }
+    for (let i = 0; i <= count; i++) await store(i);
     const playlist = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n' +
       names.slice(1, count + 1).map(name => "#EXTINF:2,\n" + name + "\n").join("") + (end ? "#EXT-X-ENDLIST\n" : "");
     payload = names.reduce((text, name, i) => text.replace(name, gateway + object(i)), playlist);
@@ -296,16 +299,35 @@ test("ordinary playback on a private primary site", { timeout: 60_000 }, async t
           const start = reads.length, piece = await get(url.href);
           assert.equal(piece.status, 200, url.href + " returned " + piece.status + " " + piece.body);
           assert.equal(piece.body, pieces[i]);
-          assert.deepEqual(reads.slice(start), [object(i)]);
+          // Another viewer's read of the same piece can serve this one.
+          assert.ok(reads.slice(start).every(path => path === object(i)) && reads.length <= start + 1);
         }
         assert.equal(response.body, expected);
       });
     }
-    return new URL(uris(phone.body)[count]!, manifest).href;
   }
+  for (const i of [3, 4, 5, 6]) await store(i);
+  const stored = (i: number) => new URL(names[i]!, manifest).href;
   await viewers("first Live", await publish(1), 1);
   index++;
-  const piece = await viewers("advanced Live", await publish(2), 2);
+  await viewers("advanced Live", await publish(2), 2);
+
+  await t.test("many viewers cause one read of a piece, and each is still checked", async () => {
+    const start = reads.length, body = files.get(object(3))!;
+    files.delete(object(3));
+    assert.equal((await get(stored(3))).status, 503);
+    files.set(object(3), body);
+    assert.deepEqual(reads.slice(start), [object(3)], "a failure must not be shared");
+    hold = () => new Promise(resolve => setTimeout(resolve, 200));
+    try {
+      const replies = await Promise.all(Array.from({ length: 30 }, () => get(stored(3))));
+      assert.deepEqual(replies, Array(30).fill({ status: 200, body }));
+    } finally { hold = undefined; }
+    assert.deepEqual(reads.slice(start), [object(3), object(3)]);
+    await visibility("unpublished");
+    try { assert.equal((await get(stored(3))).status, 404); } finally { await visibility("live"); }
+    assert.equal(reads.length, start + 2);
+  });
 
   await t.test("a different payload at the same index fails both attempts for each viewer", async () => {
     const saved = payload, before = reads.length;
@@ -329,7 +351,7 @@ test("ordinary playback on a private primary site", { timeout: 60_000 }, async t
     const held = Promise.allSettled(Array.from({ length: 16 }, () => wire(object(1), "GET", stop.signal)));
     try {
       await Promise.race([full.promise, held.then(() => assert.fail("reader slots did not fill"))]);
-      assert.equal((await get(piece)).status, 503);
+      assert.equal((await get(stored(4))).status, 503);
       assert.equal(active, 16);
     } finally {
       stop.abort();
@@ -337,15 +359,15 @@ test("ordinary playback on a private primary site", { timeout: 60_000 }, async t
       hold = undefined;
     }
     await empty.promise;
-    assert.deepEqual(await get(piece), { status: 200, body: pieces[2] });
+    assert.deepEqual(await get(stored(4)), { status: 200, body: pieces[4] });
   });
 
   await t.test("withdrawal before release hides bytes already read", async () => {
     afterMedia = () => visibility("unpublished");
     try {
-      const reply = await get(piece);
+      const reply = await get(stored(5));
       assert.equal(reply.status, 404);
-      assert.ok(!reply.body.includes(pieces[2]!));
+      assert.ok(!reply.body.includes(pieces[5]!));
     } finally { afterMedia = undefined; await visibility("live"); }
   });
 
@@ -360,12 +382,14 @@ test("ordinary playback on a private primary site", { timeout: 60_000 }, async t
       peer = await startPrivateLivePeer(directory, JSON.stringify({ ...JSON.parse(identity), bootId: digest("next") }), source);
     };
     try {
-      const stale = await get(piece);
+      const stale = await get(stored(6));
       assert.equal(stale.status, 503, stale.body);
-      assert.ok(!stale.body.includes(pieces[2]!));
+      assert.ok(!stale.body.includes(pieces[6]!));
     } finally { afterMedia = undefined; }
+    // Bytes kept from an earlier read need this viewer's own reader proof too.
+    assert.equal((await get(stored(5))).status, 503);
     for (const phone of [false, true]) assert.equal((await get(manifest, phone)).status, 503);
-    assert.deepEqual(reads.slice(before), [object(2)]);
+    assert.deepEqual(reads.slice(before), [object(6)]);
   });
   assert.ok(!outside.includes(nodeUrl) && !outside.includes(gateway));
 });
