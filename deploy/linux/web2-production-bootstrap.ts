@@ -43,6 +43,7 @@ import { acceptImport, firstImport, installedPublishingTerms, publishingDelivery
 import { createWeb2ManagedServiceInputs, type InstalledWeb2ManagedServiceInputs } from "./web2-managed-service-inputs.ts";
 import { createWeb2PublisherProofSigner } from "./web2-publisher-proof.ts";
 import { openCommunityMediaVault } from "./community-media-bootstrap.ts";
+import { discussionRequest } from "./full-native-config.ts";
 import { openCommunitySpeechVault } from "./community-speech-bootstrap.ts";
 import { communitySpeechSocket } from "./community-release-path.ts";
 import { fetchCommunitySpeechSocket } from "./community-speech-socket.ts";
@@ -1098,6 +1099,7 @@ export async function createProductionWeb2BootstrapInputs(
           waitingSongs: (communityId) => songsWaitingToPost(bindingPolicy.graph.stateRoots.database!, communityId),
           postRoom: () => readPostRoom(bindingPolicy),
           backupCopy: () => readBackupCopy(bindingPolicy.target.stateRoot),
+          comments: discussionRequest(bindingPolicy.graph, { dormant: true }) !== undefined,
           ...(existsSync(join(bindingPolicy.bindingDirectory, "web2-return.json")) ? { returned: true } : {}),
           // The site runs without it, but Status must not hide that.
           ensMirrorDown,

@@ -50,11 +50,11 @@ for name, method in {**{n: n for n in ("shipment", "engine", "caddy", "verify", 
         "identities", "measure", "prepare", "review", "temporary_agent", "provisioned", "credential", "ready")},
         "install": "layout", "signed": "sign", "agent_unit": "agent", "units": "install_units"}.items():
     setattr(Invented, method, work(name, values.get(name, found)))
-Invented.check = lambda self: None
+Invented.check = Invented.discussion = lambda self: None
 m.Setup = Invented
 m.load_choices = lambda path: {"hostname": "a.example", "serverIpv4": "203.0.113.10", "features": [], "drawingSender": False,
     "serviceUser": secret, "ports": {}, "shipment": {"sha256": "0" * 64}, **({"services": {}} if services else {})}
-sys.exit(m.main(["choices"], Machine()))
+sys.exit(m.main(["choices", "--without-comments"], Machine()))
 `;
 
 async function host(t: TestContext) {

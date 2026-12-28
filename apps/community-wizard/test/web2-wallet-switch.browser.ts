@@ -5,6 +5,7 @@
 // 4. Closing the window leaves the old wallet chosen, or leaves no way forward.
 // 5. A wallet that the services file does not name is prepared, or the owner sees a code.
 // 6. The button stays after the approval is signed.
+// 7. A site is signed without comments for good, and the owner was not told.
 // The setup, journal, HTTP server, page and signing helper are real. MOSS is a
 // stand-in that remembers its account until it is told to disconnect.
 import { test, expect, type BrowserContext, type Page } from "@playwright/test";
@@ -148,6 +149,30 @@ test("Approval 1 shows the connected wallet and one click connects another", asy
     await expect.poll(async () => (await f.read()).controllerSignature).toBe("0x01");
     expect(wallet.signed).toEqual([secondWallet]);
     await expect(button(page, "Use another wallet")).toHaveCount(0);
+  } finally {
+    await t.run();
+  }
+});
+
+for (const [comments, lang, label, value] of [
+  [true, "en", "Votes and comments", "On"],
+  [false, "en", "Votes and comments", "Off, can’t be added later"],
+  [true, "ar", "التصويت والتعليقات", "مفعّلة"],
+  [false, "ar", "التصويت والتعليقات", "غير مفعّلة، ولا يمكن إضافتها لاحقًا"],
+] as const)
+test(`Approval 1 says that votes and comments are ${comments ? "on" : "off"} (${lang})`, async ({ page, context }, info) => {
+  const t = cleanups();
+  try {
+    const f = await walletSwitchFixture(t);
+    const setup = await f.open({ comments });
+    await moss(context);
+    await page.goto((await f.serve(setup, dist)) + "/?setup=linux-web2&lang=" + lang);
+    await button(page, "Connect wallet").click();
+    await expect(heading(page, "Register your community")).toBeVisible();
+    await expect(row(page, label)).toHaveText(value);
+    await page.setViewportSize({ width: 390, height: 900 });
+    expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+    await page.screenshot({ path: info.outputPath("comments.png"), fullPage: true });
   } finally {
     await t.run();
   }

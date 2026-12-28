@@ -101,7 +101,7 @@ test("the six release files alone take a bare host to the attended Wizard", { ti
   // A changed program stops before Node or anything else from the release runs.
   const other = join(host, "other.py");
   await writeFile(other, code + "\n");
-  assert.deepEqual((await setup({}, [], {}, other)).error, { error: "setup_program_not_from_this_release" });
+  assert.deepEqual((await setup({}, ["--without-comments"], {}, other)).error, { error: "setup_program_not_from_this_release" });
   // One failed step leaves the finished ones alone, and the same command continues.
   const broken = await setup({}, [], { fail: "image.tar" });
   assert.deepEqual(broken.error, { error: "injected_failure" });
