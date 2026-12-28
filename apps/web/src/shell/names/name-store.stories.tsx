@@ -27,7 +27,7 @@ const NAMES: readonly NameForSale[] = [
   { name: "radio.harbor", price: "$90" },
   { name: "tide.lights", price: "$60" },
 ];
-const RENEWAL = ["Renewal", "$0.10 a year"] as const;
+const RENEWAL = ["Renewal", "$25 a year"] as const;
 const PAID_IN = ["Paid in", "USDm"] as const;
 const image = (src: string) => <img src={src} alt="" class="size-full" />;
 const tokens = () => [
