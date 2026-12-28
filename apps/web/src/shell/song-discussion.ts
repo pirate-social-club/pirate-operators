@@ -541,6 +541,21 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   });
   onCleanup(() => { joining = undefined; current?.stop.abort(); });
 
+  // The message names an hour without a date, so it goes once the wait is over.
+  // A sleeping device can delay the timer. The refused command stays.
+  const [waiting, setWaiting] = createSignal<Drafts["tooFast"]>();
+  createEffect(() => [draft().tooFast, data()] as const, ([tooFast]) => {
+    const check = () => { setWaiting(tooFast && Date.now() < tooFast.until ? tooFast : undefined); };
+    check();
+    if (!tooFast) return;
+    const timer = setTimeout(check, tooFast.until - Date.now() + 1000);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", check);
+    };
+  });
+
   const load = async (mode: LoadMode = "retry") => {
     const scope = current;
     if (!scope || !active(scope) || busy()) return;
@@ -840,8 +855,8 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     savedOffPage: () => !!thread() && !!feedback().offPageId,
     verify: () => request(),
     tooFastUntil: () => {
-      const { tooFast, target } = draft();
-      return tooFast?.command.parentId === target ? tooFast.until : undefined;
+      const tooFast = waiting();
+      return tooFast?.command.parentId === draft().target ? tooFast.until : undefined;
     },
     inputLocked, pendingComment: () => !!pendingComment(), uncertain: () => !!draft().uncertain?.length,
     bind: (element: HTMLInputElement) => { input = element; },

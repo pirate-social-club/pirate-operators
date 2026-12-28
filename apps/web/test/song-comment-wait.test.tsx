@@ -123,6 +123,28 @@ test("a refused comment stays editable and asks for the same verification until 
   expect(writes[3]!.requestId).not.toBe(writes[0]!.requestId);
 });
 
+test("the waiting time goes once it has passed and the refused comment keeps its identity", async () => {
+  const { writes } = open([tooFast, saved]);
+  await write("Written before midnight");
+  await send();
+  await vi.waitFor(() => expect(alerts()).toContain(wait));
+  await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+  const showAgain = (time: Date) => {
+    vi.setSystemTime(time);
+    document.dispatchEvent(new Event("visibilitychange"));
+    flush();
+  };
+  showAgain(new Date(2026, 0, 5, 10, 30, 0));
+  expect(alerts()).toContain(wait);
+  showAgain(new Date(2026, 0, 6, 8, 0, 0));
+  expect(page()).not.toContain("Too many comments");
+  expect(input()!.value).toBe("Written before midnight");
+
+  await send();
+  await vi.waitFor(() => expect(input()?.value).toBe(""));
+  expect(writes[1]).toEqual(writes[0]);
+});
+
 test("a comment refused before the scan was never sent and keeps its words", async () => {
   const complete = () => Response.json({ state: "complete" });
   const { writes, opened } = open([saved], { opening: [tooFast, complete] });
