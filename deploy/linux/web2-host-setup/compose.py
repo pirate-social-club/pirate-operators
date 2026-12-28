@@ -161,7 +161,8 @@ class ComposeSteps(WriterSteps):
             else:
                 said.append(again + "The owner publishes it once in the Wizard only if the same key still points to the old page, "
                             "both pages are verified and listed, and no earlier write is awaiting confirmation. "
-                            "Otherwise check the copy and Filebase first.")
+                            "Otherwise check the copy and Filebase first." +
+                            (" Until then, phones that open this name try the old server." if ens.get("member") else ""))
         print(json.dumps({"status": "names_returned", **now, **({"hnsRecords": self.redirect()["records"]} if self.redirect() else {}),
                           **({"speechUnits": self.done["returned"]["speechUnits"]} if self.done["returned"].get("speechUnits") else {}),
                           "next": " ".join(said) or "The community had no Handshake or .eth name."}), flush=True)
@@ -389,6 +390,9 @@ class ComposeSteps(WriterSteps):
             "installationId": self.id, "hostname": self.c["hostname"], **chosen, "identities": str(self.root / "public/identities.json"),
             "release": str(self.release), "bootstrap": str(self.inbox / "bootstrap-body.json"), "issuerDir": str(self.keys / "issuer"),
             "directory": str(self.directory(self.keys / "ens"))}
+        phones = (self.brought("ens") or {}).get("member")
+        if phones:  # The page keeps its key and moves to this server.
+            request["next"] = {"previous": phones, "returned": {"state": str(self.state), "serverIpv4": self.c["serverIpv4"]}}
         if "hostnameMode" in chosen:
             # Verify before pinning, then bind every retry before archive publication.
             request["selection"] = {"state": str(self.state), "serverIpv4": self.c["serverIpv4"],
@@ -518,6 +522,8 @@ class ComposeSteps(WriterSteps):
             facts["ensMirrorRootCid"] = self.done["ens"]["rootCid"]
         if "member" in self.done:
             facts["memberSha256"] = self.done["member"]["digest"]
+        elif "memberSha256" in self.done.get("ens", {}):
+            facts["memberSha256"] = self.done["ens"]["memberSha256"]
         services, text = self.root / "requests" / "services.json", self.services()
         if "primary" in facts and "live" in facts["features"]:
             # Never send the legacy --site request: it has no place for the playback right.

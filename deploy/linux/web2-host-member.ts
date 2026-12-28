@@ -5,13 +5,13 @@ import { parseMemberInstall } from "../../apps/community-wizard/server/web2-ens-
 import { bytes32, insist } from "../../packages/community/common.ts";
 import { privateDirectory, writePrivateFileOnce } from "./backend-state.ts";
 import { canonicalDigest } from "./installed-records.ts";
-import { createPhoneKey, installedPhonePublicKey } from "./phone-address.ts";
+import { createPhoneKey, installedPhonePublicKey, requirePhoneKey } from "./phone-address.ts";
 import { requireRegistrarPins } from "./primary-admission.ts";
 import { requireRedirectName } from "./shared-ingress.ts";
 import { signApprovedMember } from "./web2-ens-mirror-admission-issuer.ts";
 import type { HostIssuer } from "./web2-host-compose.ts";
-import { validateHostEnsConfig } from "./web2-host-ens-name.ts";
-import { checkHostEnsRelease, type HostEnsRequest } from "./web2-host-ens-setup.ts";
+import { validateHostEnsConfig, type HostEnsName, type HostEnsNameRequest } from "./web2-host-ens-name.ts";
+import { checkHostEnsRelease, nextMember, prepareHostEns, type HostEnsRequest } from "./web2-host-ens-setup.ts";
 import { readWeb2HostIssuerPublic } from "./web2-host-issuer.ts";
 
 type Member = ReturnType<typeof parseMemberInstall>;
@@ -61,4 +61,21 @@ export async function setupMember(action: "member-proposal" | "issue-member", re
   const signed = await signApprovedMember(issuerDir, issuer.issuerDigest, approved, digest);
   await writePrivateFileOnce(join(directory, "member.json"), Buffer.from(JSON.stringify(signed) + "\n"));
   return { digest };
+}
+
+/** The next page of an installed member. The owner approves an upgrade with the
+ * page in it, and a return with the new address. Neither publishes this page. */
+export async function prepareNextMember(request: HostEnsRequest,
+  input: { previous: unknown; returned?: { state: string; serverIpv4: string } },
+  readName?: (request: HostEnsNameRequest) => Promise<HostEnsName>) {
+  const { returned } = input, { issuerDir } = request;
+  const { bootstrap, checkRelease, inventorySha256, packerSha256 } = await checkHostEnsRelease(request, "member");
+  const member = nextMember(parseMemberInstall(input.previous),
+    { sourceCommit: bootstrap.sourceHead, version: await checkRelease(), inventorySha256, packerSha256 }, returned?.serverIpv4);
+  // A page for another key would leave every phone without an answer.
+  if (returned) await requirePhoneKey(join(returned.state, "ingress-data"), member.phone.publicKey);
+  const { issuerDigest } = await readWeb2HostIssuerPublic(issuerDir), memberSha256 = canonicalDigest(member);
+  const signed = await signApprovedMember(issuerDir, issuerDigest, member, memberSha256);
+  const made = await prepareHostEns({ ...request, hostnameMode: "hns-primary", member: signed }, readName);
+  return made.state === "ready" ? { ...made, memberSha256 } : made;
 }
