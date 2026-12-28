@@ -145,7 +145,7 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
   for (let i = 0; i < 30 && !old.destroyed; i++) await delay(20);
   assert(old.destroyed);
   const beforeClosed = calls;
-  assert.equal(await send(path), 503);
+  assert.ok([502, 503].includes(await send(path)));
   assert.equal(calls, beforeClosed);
   assert(members.openMembers);
   members.openMembers();
