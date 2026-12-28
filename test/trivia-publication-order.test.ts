@@ -37,6 +37,21 @@ test("accepted edits, even identical or reverted within a tick, fence earlier ow
     assert.equal(edit.title, "Edited");
     assert.equal(edit.order, 2);
     assert.notEqual(edit.postRevision, initial.postRevision);
+    // Sealing the same upload again is not an edit and cannot move the order.
+    await f.retrySeal();
+    assert.equal(await f.count(), 2);
+    assert.deepEqual(bind(), edit);
+    // A seal without a published job or a confirmed post is not a publication.
+    for (const [table, column, value, prior] of [
+      ["publication_jobs", "phase", "publication", "published"],
+      ["external_operations", "status", "uncertain", "confirmed"],
+    ]) {
+      const set = `UPDATE ${table} SET ${column}=? WHERE ${column}=?` + (column === "status" ? " AND step='publication'" : "");
+      await f.db.prepare(set).bind(value, prior).run();
+      assert.equal(f.read(), undefined);
+      await f.db.prepare(set).bind(prior, value).run();
+      assert.deepEqual(bind(), edit);
+    }
     const row = await f.stored();
     assert.ok(row && Number.isSafeInteger(JSON.parse(row).titledAt));
     await f.change({ title: "Edited" });

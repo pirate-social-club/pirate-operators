@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import { Miniflare } from "miniflare";
+import type { CommunityConfig } from "../../packages/community/config-manifest.ts";
 import { filesLostGuard } from "../../packages/community/lost-files.ts";
+import { directoryV3Abi } from "../../packages/community/web2-directory.ts";
 import { songChangeApi } from "../../services/song-changes.ts";
 import { orderJournal, readAcceptedPublication, type AcceptedChange, type AcceptedTip } from "../../services/trivia-publication-order.ts";
 import { web2Other } from "./web2-first-song-chain.ts";
@@ -104,6 +106,20 @@ export async function orderFixture(t: TestContext, mode: "artist" | "empty" | "l
       withdrawn: !renaming,
     });
   }
+  // The Directory's own count of handovers, from one safe block that also
+  // names the controller and revision of the given configuration.
+  async function controllerRevision(config: CommunityConfig) {
+    const { client, profile } = app.chain;
+    const { number: blockNumber } = await client.getBlock({ blockTag: "safe" });
+    const at = { address: profile.directory, abi: directoryV3Abi, args: [community], blockNumber } as const;
+    const [row, state] = await Promise.all([
+      client.readContract({ ...at, functionName: "getCommunity" }),
+      client.readContract({ ...at, functionName: "getOrigin" }),
+    ]);
+    assert.equal(row.configuration.controller.toLowerCase(), config.controller.toLowerCase());
+    assert.equal(row.configurationRevision, BigInt(config.configurationRevision));
+    return state.controllerRevision;
+  }
   async function retrySeal() {
     const result = await owner.write("/api/uploads/" + published.submissionId + "/seal", "POST", "{}", headers);
     assert.equal(result.status, 202, await result.clone().text());
@@ -112,7 +128,9 @@ export async function orderFixture(t: TestContext, mode: "artist" | "empty" | "l
     origin, controller, member, deployment, configuration, liveConfiguration: app.application.liveConfiguration,
     signInController: () => app.login("controller"),
     reader: () => reader!,
+    controllerRevision,
     transfer: () => app.chain.transferController(web2Other),
+    reconfigure: () => app.chain.nextRevision(),
     revokePublisher: async () => {
       const { postsContract, publisher } = issued;
       await app.chain.nextRevision({
