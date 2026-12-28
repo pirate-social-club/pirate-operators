@@ -363,6 +363,25 @@ async function exercise() {
         failures.push(error);
       }
     }
+    // The paced viewers alone take 40 s. They follow the same renewal in their
+    // own namespace, so the checks below do not share their time limit.
+    if (process.argv[2] === "audience") {
+      let refused = 0, audience: Awaited<ReturnType<typeof phoneLive>> | undefined;
+      await part("overload", () => start(async release => {
+        release();
+        refused = await phoneOverload(f, read);
+      }));
+      timings = upstreamTimings();
+      await part("Live audience", () => start(async (release, pid) => {
+        release();
+        audience = await phoneLive(f, read, ca.ca, pid, timings!);
+      }));
+      if (failures.length) throw new AggregateError(failures, "phone audience");
+      assert.equal(ca.state.issued, 2);
+      assert.equal(ca.state.challenges, 2);
+      process.stdout.write(JSON.stringify({ ...audience, refused }));
+      return;
+    }
     await part("phone restart and pool closure", () => start(async release => {
       release();
       assert.equal((await named()).body, "named page");
@@ -470,20 +489,9 @@ async function exercise() {
       console.error("named header probes", JSON.stringify({ selected: selected.large, ordinary: ordinary.large }));
       assert.deepEqual(selected, ordinary);
     });
-    await writeFile(p.configurationFile, config);
-    let refused = 0, audience: Awaited<ReturnType<typeof phoneLive>> | undefined;
-    await part("overload", () => start(async release => {
-      release();
-      refused = await phoneOverload(f, read);
-    }));
-    timings = upstreamTimings();
-    await part("Live audience", () => start(async (release, pid) => {
-      release();
-      audience = await phoneLive(f, read, ca.ca, pid, timings!);
-    }));
     if (failures.length) throw new AggregateError(failures, "phone entrance");
     process.stdout.write(JSON.stringify({ issued: ca.state.issued, challenges: ca.state.challenges, persisted: true,
-      metrics, large: selected.large, audience: { ...audience, refused } }));
+      metrics, large: selected.large }));
   } finally { ca.close(); }
 }
 try { await exercise(); } finally {

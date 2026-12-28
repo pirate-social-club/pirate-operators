@@ -7,11 +7,20 @@ test("one primary and anonymous phone entrance orders, renews, reports failure a
   { timeout: 100000 }, async t => {
     const run = await lowPortNamespace(t, 90000);
     if (!run) return t.skip("this host does not allow a private network namespace");
-    const { large, audience, metrics, ...result } = await run(80, join(import.meta.dirname, "fixtures/phone-entrance.ts"));
+    const { large, metrics, ...result } = await run(80, join(import.meta.dirname, "fixtures/phone-entrance.ts"));
     assert.deepEqual(result, { issued: 2, challenges: 2, persisted: true });
     t.diagnostic("Phone transfer " + JSON.stringify(metrics));
     t.diagnostic(JSON.stringify(result));
-    t.diagnostic(JSON.stringify({ large, audience }));
+    t.diagnostic(JSON.stringify({ large }));
+  });
+
+test("the phone entrance refuses excess viewers and serves fifty paced Live viewers on time",
+  { timeout: 100000 }, async t => {
+    const run = await lowPortNamespace(t, 90000);
+    if (!run) return t.skip("this host does not allow a private network namespace");
+    const audience = await run(80, join(import.meta.dirname, "fixtures/phone-entrance.ts"), "audience");
+    t.diagnostic(JSON.stringify({ audience }));
+    assert.deepEqual([audience.viewers, audience.pieces], [50, 1000]);
   });
 
 test("paid Live Resume gets one late answer through the phone before the client deadline",

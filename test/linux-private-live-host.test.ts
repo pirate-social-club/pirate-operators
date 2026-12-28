@@ -103,6 +103,7 @@ async function installation(page?: string) {
       builder.onLoad({ filter: /web2-native-business-binding\.ts$/ }, () => ({ contents: `
         export const web2NativeOriginal = async raw => JSON.parse(raw);
         export const web2NativeUpgrade = async () => { throw Error("unexpected upgrade"); };
+        export const web2ApplicationReleaseBody = () => { throw Error("unexpected discussion recovery"); };
       ` }));
       builder.onLoad({ filter: /community-web2-configuration-cache\.ts$/ }, () => ({ contents: `
         export const readAndCacheWeb2Configuration = async () => ({

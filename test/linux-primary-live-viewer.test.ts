@@ -89,7 +89,9 @@ async function installation() {
     target: "es2024", external: ["node:*"], write: false,
     plugins: [{ name: "fixture", setup(builder) {
       builder.onLoad({ filter: /web2-native-business-binding\.ts$/ }, () => ({ contents:
-        'export const web2NativeOriginal = async raw => JSON.parse(raw); export const web2NativeUpgrade = () => { throw Error() }' }));
+        `export const web2NativeOriginal = async raw => JSON.parse(raw);
+         export const web2NativeUpgrade = () => { throw Error() };
+         export const web2ApplicationReleaseBody = () => { throw Error("unexpected discussion recovery") };` }));
       builder.onLoad({ filter: /community-web2-configuration-cache\.ts$/ }, () => ({ contents:
         `export const readAndCacheWeb2Configuration = async () => ({
           eligibility: {status:"available"}, history: [${JSON.stringify(directory)}],

@@ -21,7 +21,14 @@ function openRemovals(root: string) {
     const kept = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='view' AND name='kept_storage'").get()
       ? `UNION SELECT uri FROM kept_storage k WHERE role<>'purchase' OR NOT EXISTS
         (SELECT 1 FROM kept_storage a WHERE a.operation_id=k.operation_id AND a.role<>'purchase')` : "";
-    return db.prepare(`SELECT DISTINCT json_extract(f.intent_json,'$.uri') AS uri FROM video_pin_removals r
+    // A return makes these records before this server buys its first file. Only that
+    // may lack funded_pins: an open removal or a rest of a purchase journal still fails.
+    const unbought = !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='funded_pins'").get() &&
+      db.prepare(`SELECT 1 FROM pin_returned_files WHERE operation_id='!'
+        AND NOT EXISTS(SELECT 1 FROM video_pin_removals WHERE completed IS NOT 1)
+        AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('pin_credentials','pin_installation'))`).get();
+    const none = unbought ? "WITH funded_pins(operation_id,intent_json,state) AS (SELECT NULL,NULL,NULL WHERE 0)" : "";
+    return db.prepare(`${none} SELECT DISTINCT json_extract(f.intent_json,'$.uri') AS uri FROM video_pin_removals r
       JOIN funded_pins f ON f.operation_id=r.operation_id WHERE r.completed=0 AND f.state<>'prepared'
       ${kept} LIMIT 100`).all()
       .map(row => String(row.uri));

@@ -2455,6 +2455,37 @@ test("published video withdrawal reports the original address even when a replac
   assert.deepEqual(await offlineRemovals(first), [1, 0, 0]);
 });
 
+// Ways to fail: placement makes the removal records before this server has bought a file,
+// and the first key cannot be saved; the owner does not read which files stay; a removal
+// of an unknown file, or a journal that lost its purchases, passes for a new one.
+for (const keeps of [false, true])
+  test(`the first storage key after a return needs no purchase here, ${keeps ? "with" : "without"} kept files`, async t => {
+    const { folder, database } = await smallSite(t);
+    await database("state/wizard/web2-configuration-pins/configuration-pins.sqlite",
+      `CREATE TABLE setup_pins(operation_id TEXT,uri TEXT,generation INTEGER,state TEXT,created_at INTEGER);
+      INSERT INTO setup_pins VALUES('rev1','ipfs://bafyrev1',1,'confirmed',1)`);
+    if (keeps) changeDb(join(folder, mediaDb), db =>
+      videoRows(db, "withdrawn", { ...published, kept: "community_return", hiddenBefore: 1 }));
+    const site = await returnedVideo(t, (await copyAndOpen(folder, roomy)).opened);
+    const forget = "DELETE FROM video_pin_removals WHERE operation_id='unknown'";
+    for (const [damage, repair] of [
+      ["INSERT INTO video_pin_removals VALUES('unknown',0)", forget],
+      ["INSERT INTO video_pin_removals VALUES('unknown',2)", forget],
+      ["CREATE TABLE pin_credentials(operation_id TEXT PRIMARY KEY,generation INTEGER)", "DROP TABLE pin_credentials"],
+      ["DELETE FROM pin_returned_files WHERE operation_id='!'",
+        "INSERT INTO pin_returned_files(operation_id,uri,source,role) VALUES('!','','','')"],
+    ] as const) {
+      changeDb(site.file, db => db.exec(damage));
+      await assert.rejects(site.replace(), Error, damage);
+      assert.equal(await site.vault.activeGeneration(), null, damage);
+      changeDb(site.file, db => db.exec(repair));
+    }
+    // Saved once each damage is undone, so nothing else refused it.
+    const saved = await site.replace();
+    assert.equal(saved.state, "saved");
+    assert.deepEqual([...saved.notRemoved ?? []].sort(), keeps ? [published.video.uri, published.manifest.uri].sort() : []);
+  });
+
 // Way to fail: the site wrote into its new index by itself, so the index is not empty
 // and the copy says that nothing is missing. This is its own test, because an older
 // program already fails the one above at another place.

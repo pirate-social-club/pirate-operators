@@ -10,11 +10,13 @@
  *   or cannot name the reason for the refusal;
  * - an upgrade cut after its receipt, whose container is then lost, can neither
  *   finish nor go back, although the service never opened over its journal;
+ * - the old journal of an upgrade that did open the site is put back, and a
+ *   restore then erases what was paid since;
  * - a backup from before the upgrade rewinds purchases already spent on chain;
  * - a site that came back with a new writer is refused every upgrade. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmod, readFile, readdir, writeFile } from "node:fs/promises";
+import { chmod, lstat, readFile, readdir, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it, type TestContext } from "node:test";
@@ -26,12 +28,13 @@ import { settleCommunity } from "../deploy/linux/community-return-settle.ts";
 import { canonicalDigest, readPrivateJSON, signRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
 import { optionalWeb2Record, type Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import type { Web2LaunchConfiguration } from "../deploy/linux/web2-launch.ts";
-import type { Web2UpgradeJournal } from "../deploy/linux/web2-state-preserving-upgrade.ts";
+import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
+import { executeWeb2StatePreservingUpgrade, type Web2UpgradeJournal } from "../deploy/linux/web2-state-preserving-upgrade.ts";
 import { prepareWeb2UpgradeCandidate, type Web2UpgradeSigningRequest } from "../deploy/linux/web2-upgrade-prepare.ts";
 import { hashJson } from "../packages/community/common.ts";
 import { shipRelease } from "./fixtures/web2-synthetic-shipment.ts";
 import { createInstalledBootEntry } from "./fixtures/web2-upgrade-boot-entry.ts";
-import { createDisposableInstallationFixture, OVERLAY_PATHS, runOperatorCli } from "./fixtures/web2-upgrade-installation.ts";
+import { createDisposableInstallationFixture, OVERLAY_PATHS, runOperatorCli, waitForUpstreamReady } from "./fixtures/web2-upgrade-installation.ts";
 
 const community = "0x" + "aa".repeat(32);
 const feedOwner = privateKeyToAccount(`0x${"11".repeat(32)}`).address.slice(2).toLowerCase();
@@ -92,7 +95,41 @@ async function installation(t: TestContext, gen2ExtraFiles?: Record<string, stri
       (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms)
       VALUES (?,'b',1,'segment-1.m4s','media',?,1,1)`).run(community, status);
   });
-  return { f, live, state, history, journal, feedWrite };
+  // Someone pays on the running version, after the backup of its upgrade.
+  const buy = (setup: string) => sql(db => {
+    db.prepare(`INSERT INTO live_paid_orders VALUES (?,?,'account',?,?,?,?,'1','1',1,2048,1,?,?,?,?)`)
+      .run(community, setup, live.hostWallet, live.paidOwner, "0x" + "66".repeat(20), "nonce-" + setup,
+        "0x" + "07".repeat(32), 7, "0x" + "08".repeat(32), 0);
+  });
+  return { f, live, state, history, journal, feedWrite, buy };
+}
+
+type Fixture = Awaited<ReturnType<typeof installation>>["f"];
+
+/** Cut a real upgrade after its receipt and before the record that it opened the
+ * site: before the journal says completed, or right after it does. */
+async function cutBeforeOpening(f: Fixture, phase: "starting" | "completed") {
+  const control = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
+  const sign = async <T>(body: T) => signRecord(body, f.trust, f.signingKey);
+  const cut = (): never => { throw new Error("cut_before_opening"); };
+  try {
+    await assert.rejects(executeWeb2StatePreservingUpgrade({
+      lease: { ...control.lease, record: async (name, facts) =>
+        phase === "starting" && name === "web2-state-preserving-upgrade-completed" ? cut() : control.lease.record(name, facts) },
+      trust: f.trust, chain: f.chain, now: Date.now,
+      priorPolicy: f.priorPolicy, successorBootstrap: f.gen2Bootstrap, successorPolicy: f.successorPolicy,
+      controllerApproval: f.gen2Approval, allowHeadlessWithoutServiceBoot: true,
+      readback: { expectedPostId: f.postId, timeoutMs: 25_000 },
+      onPhasePersisted(reached) { if (reached === "completed") cut(); },
+      signRelease: sign, signApplicationRelease: sign, signAdmission: sign, signProfile: sign,
+    }), /cut_before_opening/);
+  } finally { await control.closeControl(); }
+}
+
+async function loseContainer(f: Fixture) {
+  const docker = await f.docker.readState();
+  for (const { State } of docker.containers) if (State.Running && State.Pid > 0) process.kill(State.Pid, "SIGKILL");
+  await f.docker.writeState({ ...docker, containers: [] });
 }
 
 describe("installed paid Live upgrade", { concurrency: 2 }, () => {
@@ -178,17 +215,10 @@ describe("installed paid Live upgrade", { concurrency: 2 }, () => {
       const { f, state, history, journal } = await installation(t);
       state("ended");
       const before = history();
-      await f.docker.writeState({ ...await f.docker.readState(), injectLostReply: "start" });
-      assert.notEqual((await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode, 0);
-      const cut = await journal();
-      assert.equal(cut?.phase, "starting");
-      const upgraded = await runOperatorCli(f.cliConfigPath, "upgrade");
-      assert.equal(upgraded.exitCode, 0, upgraded.stderr);
-
-      await writeFile(join(f.dirs.plan, "web2-upgrade-journal.json"), JSON.stringify({ ...cut, phase }), { mode: 0o600 });
-      const docker = await f.docker.readState();
-      for (const { State } of docker.containers) if (State.Running && State.Pid > 0) process.kill(State.Pid, "SIGKILL");
-      await f.docker.writeState({ ...docker, containers: [] });
+      await cutBeforeOpening(f, phase);
+      assert.equal((await journal())?.phase, phase);
+      assert.ok((await lstat(join(f.dirs.plan, "web2-upgrade-completed.json"))).isFile());
+      await loseContainer(f);
       assert.notEqual((await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode, 0);
 
       const begun = await runOperatorCli(f.cliConfigPath, "restore-backup", ["--successor-never-opened"]);
@@ -201,6 +231,39 @@ describe("installed paid Live upgrade", { concurrency: 2 }, () => {
       assert.deepEqual((await f.docker.readState()).containers.map(c => [c.Name, c.State.Running]),
         [["/" + f.priorPolicy.body.target.containers[0]!.name, true]]);
     });
+
+  it("never goes back once the new version has served, although its old journal is there again and its container is lost", async t => {
+    const { f, state, history, journal, buy } = await installation(t);
+    state("ended");
+    await f.docker.writeState({ ...await f.docker.readState(), injectLostReply: "start" });
+    assert.notEqual((await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode, 0);
+    const cut = await journal();
+    assert.equal(cut?.phase, "starting");
+    const upgraded = await runOperatorCli(f.cliConfigPath, "upgrade");
+    assert.equal(upgraded.exitCode, 0, upgraded.stderr);
+    assert.equal(await journal(), null);
+    await waitForUpstreamReady(f.upstreamPort, f.upstreamCa, f.upstreamServerName, f.originHost, 60_000);
+    buy("later");
+    const before = history();
+    assert.ok(before[0]!.some(order => order.setup_id === "later"));
+    await loseContainer(f);
+
+    for (const phase of ["starting", "completed"] as const) {
+      await writeFile(join(f.dirs.plan, "web2-upgrade-journal.json"), JSON.stringify({ ...cut, phase }), { mode: 0o600 });
+      assert.notEqual((await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode, 0);
+      for (const [flags, code] of [
+        [[], /web2_restore_paid_live_forward_only/],
+        [["--successor-never-opened"], /web2_restore_successor_was_opened/],
+        [["--successor-never-opened", "--allow-absent-pre-swap-successor"], /web2_restore_successor_was_opened/],
+      ] as const) {
+        const refused = await runOperatorCli(f.cliConfigPath, "restore-backup", [...flags]);
+        assert.notEqual(refused.exitCode, 0);
+        assert.match(refused.stderr, code);
+        await assert.rejects(lstat(join(f.dirs.plan, "web2-restore-journal.json")), { code: "ENOENT" });
+        assert.deepEqual(history(), before);
+      }
+    }
+  });
 
   it("keeps the Live settings through preparation, the way back and the switch with a release known only by its digest", async t => {
     const extra: Record<string, string> = { "source/package-lock.json": "{}\n" };

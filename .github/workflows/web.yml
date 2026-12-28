@@ -7,7 +7,7 @@ permissions:
 jobs:
   web:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     defaults:
       run:
         working-directory: apps/web
@@ -137,7 +137,7 @@ jobs:
           if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
       - name: Retain failed live or listener browser evidence
         uses: actions/upload-artifact@v4
-        if: failure()
+        if: failure() || cancelled()
         with:
           name: live-browser-failure
           path: apps/web/test-results
@@ -145,7 +145,7 @@ jobs:
           if-no-files-found: warn
       - name: Retain failed owner UI browser evidence
         uses: actions/upload-artifact@v4
-        if: failure()
+        if: failure() || cancelled()
         with:
           name: owner-ui-browser-failure
           path: .local/owner-ui-browser-20261111/results

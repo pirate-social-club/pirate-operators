@@ -172,6 +172,7 @@ test("private Live installed media read, restart, replacement and retirement thr
           return { upgrade: JSON.parse(raw), originalDigest: "${selected.originalDigest}",
             upgradeDigest: "${nativeDigest(upgrade)}" };
         };
+        export const web2ApplicationReleaseBody = () => { throw Error("unexpected discussion recovery"); };
       ` }));
       builder.onLoad({ filter: /community-web2-configuration-cache\.ts$/ }, () => ({ contents: `
         export const readAndCacheWeb2Configuration = async () => ({ eligibility: {status:"available"},
