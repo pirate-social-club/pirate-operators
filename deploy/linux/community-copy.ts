@@ -797,7 +797,7 @@ export async function writeCommunityCopy(input: {
         ...(pins?.carried ? { carriedVideoHolds: pins.carried } : {}),
         ...(pins?.carriedSongs ? { carriedSongHolds: pins.carriedSongs } : {}),
       };
-      const report = { notComplete, leftOut: [...leftOut, ...removed] }, text = Buffer.from(JSON.stringify({ ...report, ...holds }));
+      const report = { notComplete, leftOut: [...leftOut, ...removed] }, text = Buffer.from(JSON.stringify({ ...report, ...holds, createdAt: writer.header.createdAt }));
       await writer.file(REPORT, text.length, [text]); count++;
       // The machine that pulls reads a short answer, in which no list of media hides a file
       // that the site needs. The copy has the whole lists.

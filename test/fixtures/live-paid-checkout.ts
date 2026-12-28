@@ -12,6 +12,7 @@ import { liveOrders, type LiveOrderQuote } from "../../services/community-live-e
 import { SECOND_STORAGE_MARGIN_MS } from "../../services/live-payment-hold.ts";
 import { batchCall, batchCreatedTopic, request, type Order } from "../../services/community-live-receipt.ts";
 import { publicationConfiguration, createSwarmLiveTransport } from "../../services/community-live-swarm.ts";
+import { plansFolder, returnFiles } from "./return-files.ts";
 
 type Login = { cookie: string; origin: string; "x-csrf-token": string; accountId: string;
   account: { address: string; signMessage(input: { message: string }): Promise<string> } };
@@ -559,8 +560,8 @@ export async function checkPaidOrders(
     assert.equal(new URL(request.url).pathname, "/v1/media-room");
     return bytes === undefined ? new Response(null, { status: 503 }) : Response.json({ bytes, below, ...(writerFull ? { writerFull } : {}),
       ...(writerUnknown ? { writerUnknown } : {}) });
-  } }, UPGRADE_HOLD: { fetch: async () => returned ? Response.json({ schema: "pirate.community-return-hold/1",
-    copySha256: "a".repeat(64), returnId: "b".repeat(64) }) : new Response(null, { status: 404 }) } } as unknown as CommunityEnv;
+  } }, UPGRADE_HOLD: plansFolder(name => returned ? returnFiles({ schema: "pirate.community-return-hold/1",
+    copySha256: "a".repeat(64), returnId: "b".repeat(64) })(name) : undefined) } as unknown as CommunityEnv;
   const full = async (response: Response) =>
     assert.deepEqual([response.status, await response.json()], [503, { error: "live_disk_full" }]);
   const unknown = [503, { error: "live_disk_unknown" }];

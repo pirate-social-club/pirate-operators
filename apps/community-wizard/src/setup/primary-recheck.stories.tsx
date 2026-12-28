@@ -8,11 +8,12 @@ type Story = StoryObj<typeof meta>;
 const destination = { hostname: "studio.example", ipv4: "192.0.2.10" };
 const approve = () => {};
 export const Moved: Story = {
-  render: () => <PrimaryRecheckPage {...destination} state="required" onApprove={approve} />,
+  render: () => <PrimaryRecheckPage {...destination} phones state="required" onApprove={approve} />,
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(canvas.getByText(destination.hostname)).toBeVisible();
     await expect(canvas.getByText(destination.ipv4)).toBeVisible();
+    await expect(canvas.getByText(/\.eth page will send phones to this address/)).toBeVisible();
     await expect(canvas.getByRole("button", { name: "Approve this server" })).toBeEnabled();
   },
 };

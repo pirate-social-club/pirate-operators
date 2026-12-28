@@ -12,7 +12,7 @@ import {
 import { liveStatusLocale, liveStatusLocaleAttrs } from "../live-status-locale.ts";
 import { CommunityRequestError, get, post } from "./api.ts";
 
-type Work = "broadcasts" | "payouts" | "drawings";
+type Work = "broadcasts" | "comments" | "payouts" | "drawings";
 interface Returned {
   held: Work[];
   drawings: {
@@ -20,17 +20,24 @@ interface Returned {
     cutoffAt: number | null;
     entries: { accountId: string; wallet: string }[] | null;
   }[];
+  /** When the copy was made. Older copies do not say it. */
+  copiedAt?: string;
   /** The copy had Rewards, and this server has not switched it on yet. */
   rewardsOff?: true;
   /** Interrupted orders from this or an earlier return. */
   lostLives?: { payer: string; paid: boolean; orderRef: string; lateTx?: string; spent?: true }[];
 }
-const path = "/api/operator/return";
+const path = "/api/operator/return", unconfirmedHold = "community_return_hold_unconfirmed";
 const words: Record<Work, { name: string; start: string; before: string }> = {
   broadcasts: {
     name: "Live broadcasts",
     start: "Start broadcasts",
     before: "Members can go live again. A broadcast that was running when the old server was lost has ended.",
+  },
+  comments: {
+    name: "Comments and votes",
+    start: "Start comments",
+    before: "", // It names the time of the copy, see `comments` below.
   },
   payouts: {
     name: "Prize payouts",
@@ -52,8 +59,18 @@ export function ReturnRelease(props: { csrf: string }) {
   const warning = ar
     ? "قد تكون طلبات البث المباشر التي أُجريت بعد إنشاء هذه النسخة مفقودة. لا تطلب من أحد الدفع مرة أخرى."
     : "Live orders placed after this copy may be missing. Don’t ask anyone to pay again.";
+  const lost = ar
+    ? "عاد هذا المجتمع من نسخة، لكن سجل ما هو متوقف مفقود أو غير مطابق. يبقى البث والتعليقات ودفع الجوائز والسحوبات متوقفة."
+    : "This community came back from a copy, but the record of what is on hold is missing or doesn’t match. Broadcasts, comments, prize payouts and drawings stay on hold.";
+  const comments = () => {
+    const at = view()?.copiedAt, time = at ? ` (${new Date(at).toLocaleString(ar ? "ar" : undefined)})` : "";
+    return ar
+      ? `تعود التعليقات والأصوات كما كانت في آخر نسخة${time}. يظهر من جديد كل ما حُذف وكل من حُظر بعد ذلك. راجع هذا أولًا. إلى أن تبدأها، أنت وحدك ترى التعليقات، ويمكنك إزالتها وحظر الأشخاص.`
+      : `Comments and votes come back as they were at the last copy${time}. Anything deleted or anyone blocked after that shows again. Check this first. Until you start them, only you see the comments, and you can remove them and block people.`;
+  };
   const [view, setView] = createSignal<Returned | null>(null),
     [unread, setUnread] = createSignal(false),
+    [unconfirmed, setUnconfirmed] = createSignal(false),
     [asked, setAsked] = createSignal<Work | null>(null),
     [pending, setPending] = createSignal(false),
     [error, setError] = createSignal("");
@@ -67,8 +84,12 @@ export function ReturnRelease(props: { csrf: string }) {
       const next = await get<Returned>(path, { timeoutMs: 15000 });
       if (active) setView(next);
     } catch (failure) {
-      const absent = failure instanceof CommunityRequestError && failure.status === 404;
-      if (active && !absent) setUnread(true);
+      const known = failure instanceof CommunityRequestError ? failure : null;
+      if (!active || known?.status === 404) return;
+      setUnconfirmed(known?.code === unconfirmedHold);
+      // What was shown before cannot be started any more.
+      if (known?.code === unconfirmedHold) setView(null);
+      setUnread(true);
     }
   }
   onSettled(() => {
@@ -92,7 +113,7 @@ export function ReturnRelease(props: { csrf: string }) {
     } catch (failure) {
       if (!active) return;
       const known = failure instanceof CommunityRequestError ? failure : null;
-      if (known?.code === "community_return_rewards_off") {
+      if (known?.code === "community_return_rewards_off" || known?.code === unconfirmedHold) {
         await load();
         if (active) setAsked(null);
       } else if (known?.code === "community_return_drawing_changed") {
@@ -115,7 +136,12 @@ export function ReturnRelease(props: { csrf: string }) {
     <>
       <Show when={unread()}>
         <div class="flex items-center justify-between gap-3 py-3">
-          <Type class="text-muted-foreground">Couldn’t check what is on hold.</Type>
+          <Show
+            when={unconfirmed()}
+            fallback={<Type class="text-muted-foreground">Couldn’t check what is on hold.</Type>}
+          >
+            <p {...liveStatusLocaleAttrs(locale)} class="text-muted-foreground">{lost}</p>
+          </Show>
           <Button variant="outline" onClick={() => void load()}>
             Check again
           </Button>
@@ -209,7 +235,9 @@ export function ReturnRelease(props: { csrf: string }) {
               <ModalHeader>
                 <ModalTitle>{words[work].start}</ModalTitle>
                 <ModalDescription>
-                  {words[work].before}
+                  <Show when={work === "comments"} fallback={words[work].before}>
+                    <span {...liveStatusLocaleAttrs(locale)}>{comments()}</span>
+                  </Show>
                   <Show when={work === "broadcasts"}>
                     <span class="block" {...liveStatusLocaleAttrs(locale)}>{warning}</span>
                   </Show>

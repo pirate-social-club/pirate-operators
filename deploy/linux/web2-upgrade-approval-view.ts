@@ -323,6 +323,7 @@ export function describeUpgrade(input: {
     add("ENS page", keepPublished
       ? `Keep the published page for ${words(page.ens, "ens")} and cancel the waiting update. No Publish is needed.`
       : `Prepare the ${action === "previous" ? "previous" : "new"} page for ${words(page.ens, "ens")}. The current page keeps renewing until you choose Publish.`);
+    if (next.ingress.phone) add("Phones", `The page keeps its key and address, ${words(next.ingress.phone.ipv4, "ingress.phone")}.`);
     details.push({ label: "IPNS", text: words(page.ipns, "ipns") });
     for (const [label, record] of [[keepPublished ? "Waiting" : "Current", from], [keepPublished ? "Published" : "Proposed", to]] as const)
       for (const [field, value] of [["root", record.rootCid], ["admission SHA-256", record.sha256],

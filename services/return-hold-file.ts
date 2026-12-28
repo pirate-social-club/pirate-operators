@@ -2,6 +2,8 @@
  * copy is not known here. The control service writes this file beside the plan;
  * the site reads it. */
 export const RETURN_HOLD = "web2-return-hold.json";
+/** The community's issuer signed this for the same return. It stays beside the hold. */
+export const RETURN_PERMIT = "web2-return.json";
 /** An open paid Live whose storage belonged to a writer that is gone, by order. The
  * return writes it into karaoke_state, beside its releases. */
 export const LOST_LIVE = "communityReturn:lostLive:";
@@ -21,4 +23,6 @@ export interface ReturnHold {
    * releases are in the database, and so in the next copy: there they must not
    * count for the return after this one, whatever digest setup was given. */
   returnId: string;
+  /** When the copy was made, as the copy itself says. An older one does not. */
+  copiedAt?: string;
 }
