@@ -12,7 +12,7 @@ These are not part of the time. Finish them first, because a missing key costs m
 2. `services.json` and `terms.json`, by [step 5](../BARE-SERVER-GUIDE.md#step-5-describe-the-services-to-the-server). The owner agrees to the terms, and confirms that the song catalog belongs to this site alone.
 3. The owner’s MOSS account, Filebase key and ElevenLabs key. The owner can sign in to the DNS provider.
 4. The A record of the hostname points to the server.
-5. For a v1 site, the public Very app ID for song discussion, agreed in writing with the `service_operator`, apart from `services.json`. A second person has compared it. Without it, do not start.
+5. For a site with votes and comments, the public Very app ID for song discussion, agreed in writing with the `service_operator`, apart from `services.json`. A second person has compared it. Without it, do not start such a site. A site started with `--without-comments` needs none.
 6. An SSH alias for the administrator, with a checked host key. It works without a password, and so does `sudo`:
 
    ```sh
@@ -91,7 +91,7 @@ rsync -p --chmod=F600 choices.json services.json recognition-binding.json "$ADMI
 mark 05-copy end
 ```
 
-On the server, in the home folder. The three digests come from the release builder. For a v1 site, set `DISCUSSION_APP_ID` from the written agreement, never from `services.json`, and `SITE` to the hostname with hyphens in place of dots.
+On the server, in the home folder. The three digests come from the release builder. For a site with votes and comments, set `DISCUSSION_APP_ID` from the written agreement, never from `services.json`, and `SITE` to the hostname with hyphens in place of dots.
 
 ```sh
 umask 077
@@ -111,7 +111,7 @@ sudo jq -e --arg app "$DISCUSSION_APP_ID" '.choices.discussionAppId == $app' "/v
   mark 06-first-run end
 ```
 
-For a v1 site, setup must print `requiredDiscussionAppId` with the agreed ID, and `jq` must print `true` for the saved record. If a run stops before that, repeat both commands with the option. Do not go on without it, not even to the names page. If the ID is different or setup answers `choices_changed`, stop and follow [the guide](../BARE-SERVER-GUIDE.md#run-setup-for-the-first-time). A site that shall never have comments uses `--without-comments` in place of the option and its ID, leaves out the `jq` command, and sets the end mark by itself.
+For a site with votes and comments, setup must print `requiredDiscussionAppId` with the agreed ID, and `jq` must print `true` for the saved record. If a run stops before that, repeat both commands with the option. Do not go on without it, not even to the names page. If the ID is different or setup answers `choices_changed`, stop and follow [the guide](../BARE-SERVER-GUIDE.md#run-setup-for-the-first-time). A site that shall never have comments uses `--without-comments` in place of the option and its ID, leaves out the `jq` command, and sets the end mark by itself.
 
 It ends with `awaiting_services`. For Dance, first install `ffmpeg` 6.1. If `ufw` is on, open ports 80 and 443. For a Handshake or ENS name, run [the names page](../BARE-SERVER-GUIDE.md#choose-the-names) now. Then make `$HOME/server.env` as [the guide](../BARE-SERVER-GUIDE.md#choose-the-names) shows, load it and create its folders.
 
@@ -142,7 +142,7 @@ sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json </dev/null
 mark 09-prepare end
 ```
 
-It stops at `awaiting_review`. Compare the values with your record. For a v1 site, the same output must show `requiredDiscussionAppId` with the agreed ID, and the prepared file must pass the discussion check in [step 6](../BARE-SERVER-GUIDE.md#step-6-review-sign-and-open-the-setup-page) of the guide. If either is absent or different, stop: no commitment is approved, and nothing is funded or signed. Then send 0.01 test ETH to `addresses.publisher`, once. Prepare the operator’s settings below before you go on.
+It stops at `awaiting_review`. Compare the values with your record. For a site with votes and comments, the same output must show `requiredDiscussionAppId` with the agreed ID, and the prepared file must pass the discussion check in [step 6](../BARE-SERVER-GUIDE.md#step-6-review-sign-and-open-the-setup-page) of the guide. If either is absent or different, stop: no commitment is approved, and nothing is funded or signed. Then send 0.01 test ETH to `addresses.publisher`, once. Prepare the operator’s settings below before you go on.
 
 ## Settings for the one start
 

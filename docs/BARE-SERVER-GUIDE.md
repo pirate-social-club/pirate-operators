@@ -28,7 +28,7 @@ Collect everything in this table before you rent a server. Each item has a role,
 | First song | `community_owner` | Three MP3 files of up to 25 MB each: the full song, the instrumental and the vocals. For Study and Telegram also the lyrics, with at least four different lines | After setup | Music you have the right to publish. One ordinary MP3 is not enough |
 | Acceptance and approvals | `reviewer` | Written acceptance of the open risks below, and a check of every digest before a signature or a send | All steps | A person other than the one who prepared the file. Nobody is named for outside teams |
 | Swarm writer and gateway, for Live only | `service_operator` | An HTTPS address for Gnosis, and two more DNS names that point to the server. A site whose main address is a Handshake name needs no such names | Before step 5 | [Installed on the site’s own server](#for-live-only-install-the-storage-writer). It needs no money of its own |
-| Very app ID for song discussion | `service_operator` | The public application ID agreed for this community. Record it in writing with the community ID, separately from the setup files | Before the first run of setup in step 3 | Every fresh v1 site needs it, even with songs only. No supplier is confirmed for outside teams. Stop if it is missing or unconfirmed |
+| Very app ID for song discussion | `service_operator` | The public application ID agreed for this community. Record it in writing with the community ID, separately from the setup files | Before the first run of setup in step 3 | Needed only for a site with votes and comments. A site started with `--without-comments` needs none, also with songs. No supplier is confirmed for outside teams. Do not start a site with votes and comments while the ID is missing or unconfirmed |
 | Very app ID and wallet checks for Rewards only | `service_operator` | The agreed prize app ID, which may be the same as the discussion ID, and a second site on which both wallets were tried | Before step 5 | Without both, leave Rewards out |
 
 The six release files are `shipment.json`, `release-primary.tar`, `image.tar`, `release-build-manifest.json`, `bootstrap-body.json` and `web2-release-shipment-cli.py`. A shipment with a seventh file is another kind, and the setup program refuses it.
@@ -36,7 +36,7 @@ The six release files are `shipment.json`, `release-primary.tar`, `image.tar`, `
 Ask the `release_builder` to confirm these points in writing.
 
 1. Both archives come from the same commit. `sourceHead` and `sourceTree` are equal in `operator-tools.json` and `release-build-manifest.json`.
-2. The release was built from `e5454a19c41fd0e71038403be0e03e968a166fd1` or a later commit that contains it. Earlier commits lack parts that this guide uses. They also refuse the [publishing terms](#publishing-terms) shown here with `invalid_integer`, because their largest numbers were smaller. The [builder document](BARE-SERVER-BUILDER.md#what-the-release-commit-contains) lists them. For v1, also confirm that the release includes `0033_song_engagement.sql`, host setup for `songEngagement`, `services/linux-discussion-policy.ts`, `services/linux-song-engagement.ts` and the setup option `--require-discussion`. A release without that option cannot be used for a v1 site. The commit floor alone does not establish this.
+2. The release was built from `e5454a19c41fd0e71038403be0e03e968a166fd1` or a later commit that contains it. Earlier commits lack parts that this guide uses. They also refuse the [publishing terms](#publishing-terms) shown here with `invalid_integer`, because their largest numbers were smaller. The [builder document](BARE-SERVER-BUILDER.md#what-the-release-commit-contains) lists them. For v1, also confirm that the release includes `0033_song_engagement.sql`, host setup for `songEngagement`, `services/linux-discussion-policy.ts`, `services/linux-song-engagement.ts` and the setup options `--require-discussion` and `--without-comments`. A release without them does not ask about votes and comments, so do not use it for a new site. The commit floor alone does not establish this.
 3. The release was built for exactly the activities you want, with Live and Rewards only if you selected them. They cannot be added later. If the release does not exist yet, ask for a date. The recorded build and packing took 12:39 on the builder’s machine, and making the Worker file was not timed.
 4. The operator tools hold the [26 commands](#the-26-operator-commands) listed below, and the start test of that exact archive passed. The release build does this test itself. For an archive packed by hand, ask for its table, `COMMAND-SMOKE.md`.
 
@@ -668,7 +668,7 @@ Setup also writes `/etc/needrestart/conf.d/50-pirate-web2-<site>.conf`. With it 
 
 Every site needs this step, with or without a Handshake name. The administrator runs it in the home folder, where `choices.json` is.
 
-A fresh v1 site must open with song discussion, because comments cannot be added later. So the first run names the agreed ID. The administrator takes `DISCUSSION_APP_ID` from the written agreement with the `service_operator`, never from a services file, and a second person compares it with the agreement. A wrong ID cannot be changed later. `services` must not be in `choices.json` yet. `SITE` is the hostname with hyphens in place of dots.
+Votes and comments cannot be added later, so the first run says whether the site has them. For a site with votes and comments it names the agreed ID. The administrator takes `DISCUSSION_APP_ID` from the written agreement with the `service_operator`, never from a services file, and a second person compares it with the agreement. A wrong ID cannot be changed later. `services` must not be in `choices.json` yet. `SITE` is the hostname with hyphens in place of dots.
 
 ```sh
 sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --require-discussion "$DISCUSSION_APP_ID"
@@ -677,7 +677,7 @@ sudo jq -e --arg app "$DISCUSSION_APP_ID" '.choices.discussionAppId == $app' "/v
 
 Setup must print `requiredDiscussionAppId` with exactly the agreed ID, and the second command must print `true`. It reads the saved record, because setup prints the ID shortly before it saves it. A run can stop earlier, for example with `disk_space_insufficient` or `system_update_running`, and then nothing is saved. Repeat both commands, always with the option, until both show the agreed ID. Do not open the names page or go on to step 5 before that. Without the option setup stops with `comments_choice_required` and changes nothing. Afterwards the option is no longer needed, and repeating it with the same ID does no harm.
 
-If setup answers `choices_changed`, first undo any edit of the other recorded choices. If it still does, or the saved ID is different, stop. This setup record cannot become a v1 site. That needs a new or emptied server, with new server keys.
+If setup answers `choices_changed`, first undo any edit of the other recorded choices. If it still does, or the saved ID is different, stop. This setup record cannot become a site with the agreed ID. That needs a new or emptied server, with new server keys.
 
 Only a new site that shall never have comments starts with this command instead. Setup saves that too, and then refuses a services file with `songEngagement`.
 
@@ -702,7 +702,7 @@ It ends with exit code 3 and the status `awaiting_services`. The output is publi
 
 ### Choose the names
 
-Skip this if the community will have neither a Handshake name nor an ENS name. Do it any time between the first run of setup, for a v1 site with its saved discussion ID checked, and [step 6](#step-6-review-sign-and-open-the-setup-page), for example while the operator does step 4. Nobody has used this page on a server yet.
+Skip this if the community will have neither a Handshake name nor an ENS name. Do it any time between the first run of setup, for a site with votes and comments with its saved discussion ID checked, and [step 6](#step-6-review-sign-and-open-the-setup-page), for example while the operator does step 4. Nobody has used this page on a server yet.
 
 1. The administrator starts the page. The command waits until the owner has finished, so keep the terminal open.
 
@@ -1137,7 +1137,7 @@ Where the example shows a text for `policy`, `recognition` or `source`, put the 
 
 ### Check song discussion before sending the files
 
-For a fresh v1 site, replace `<VERY_APP_ID>` with the agreed public discussion ID. Keep `requested` set to `true` and include only those two fields in `songEngagement`. For songs only (`"features": []`), remove `learning` and `dance` and keep `songEngagement`. For Rewards, also follow [Prepare Rewards](BARE-SERVER-REFERENCE.md#prepare-rewards), including the drawing sender and minimum. Rewards alone leaves discussion off.
+After `--without-comments`, remove the whole `songEngagement` entry and skip this check. Setup itself refuses a file that still has the entry. For a new site with votes and comments, replace `<VERY_APP_ID>` with the agreed public discussion ID. Keep `requested` set to `true` and include only those two fields in `songEngagement`. For songs only (`"features": []`), remove `learning` and `dance` and keep `songEngagement`. For Rewards, also follow [Prepare Rewards](BARE-SERVER-REFERENCE.md#prepare-rewards), including the drawing sender and minimum. Rewards alone leaves discussion off.
 
 The operator and reviewer take `DISCUSSION_APP_ID` from the independent agreement with the `service_operator`, `COMMUNITY_ID` from step 2 and `REWARDS_APP_ID` from the agreed prize settings (set `REWARDS_APP_ID=''` without Rewards). Never read these expected values from the files under review. Use 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `_` and `-` for each app ID. Confirm with the issuer that the discussion ID is usable for this site. Matching text cannot prove that.
 
@@ -1246,7 +1246,7 @@ Redirecting stdin from `/dev/null` makes setup stop cleanly at `awaiting_review`
 
 At `awaiting_review` it prints a `review` object and a `commitment`. The recorded preflight took 10 seconds and the preparation about 5. The reviewer compares every value with the launch record, including installation ID, origin, server address, community ID, all addresses, source commit, image, registrar, signing origin, allowed origins and dates. For Rewards, also run [the two checks before approval](BARE-SERVER-REFERENCE.md#check-the-payout-account).
 
-Before the reviewer approves the commitment or anyone funds or signs, the administrator reloads `. "$HOME/server.env"` and sets the same three variables from the independent records in step 5. Compare `review.servicesSha256` with the checked digest and `review.provisionSha256` with `sudo sha256sum "$HOST_FILES/provision.json"`. For a v1 site, the reviewer gets the whole output of this run, because `requiredDiscussionAppId` is printed before the `review` object. If it is absent or differs from the agreed ID, stop here. The reviewer approves no commitment, and nobody funds or signs. The summary omits the discussion binding. Rewards alone can explain both Very origins. Check the prepared file itself.
+Before the reviewer approves the commitment or anyone funds or signs, the administrator reloads `. "$HOME/server.env"` and sets the same three variables from the independent records in step 5. Compare `review.servicesSha256` with the checked digest and `review.provisionSha256` with `sudo sha256sum "$HOST_FILES/provision.json"`. After `--without-comments`, the short check in [Votes and comments](#votes-and-comments) must show `[]`, and the rest of this check does not apply. For a new site with votes and comments, the reviewer gets the whole output of this run, because `requiredDiscussionAppId` is printed before the `review` object. If it is absent or differs from the agreed ID, stop here. The reviewer approves no commitment, and nobody funds or signs. The summary omits the discussion binding. Rewards alone can explain both Very origins. Check the prepared file itself.
 
 ```sh discussion-policy
 sudo jq -es --arg app "$DISCUSSION_APP_ID" --arg community "$COMMUNITY_ID" --arg prize "$REWARDS_APP_ID" '
@@ -1397,7 +1397,7 @@ There are four approvals. For each one the owner compares what the page shows wi
 
 | Approval | The page shows |
 | --- | --- |
-| 1 | Community, address and the full address of the connected wallet |
+| 1 | Community, address, “Votes and comments” and the full address of the connected wallet |
 | 2 | Community, address and “This server” |
 | 3 | The full address of the owner’s wallet, “This server” as publisher, the dates and the limits |
 | 4 | Community and address |
@@ -1437,6 +1437,8 @@ The owner chooses “Connect wallet” and checks the signing origin, account an
 If the page says “This server is set up for a different wallet.”, nothing was approved. It shows the connected wallet and, under “Wallet to use”, the `controller` from step 5. Choose “Use another wallet” and connect that one. If the wallet under “Wallet to use” is itself wrong, stop and call the operator.
 
 ### Approval 1, “Register your community”
+
+Before approving, the owner reads the row “Votes and comments”. It shows “On” or “Off, can’t be added later”. If that is not what the owner chose, stop: do not approve, and call the operator. Votes and comments cannot be added later, not even by an upgrade.
 
 The operator runs `setup`. Then the owner reviews and approves. Until then “Use another wallet” on this page changes the wallet. Once the plan is ready, the server requests the certificate for the public address, so that it can arrive before approval 2. Until the installation the address answers with an error. The recorded approval took 4 seconds. Registration stays closed until this is done.
 
@@ -2028,7 +2030,7 @@ It must report `closed`. Until then no other community can be registered with th
 3. Use music you have the right to publish. Add the full MP3 mix, the instrumental and the vocals in their own fields, enter a title, review and choose Post once. Add the lyrics too if the site has Study or Telegram, one sung line per line. A song with fewer than four different lines does not appear in the bot, which then says “No songs are ready yet.” Keep the post’s address.
 4. Open that address in a second browser. Play the song and move to another place in it. The home page alone proves nothing.
 5. Open `/health?firstSong=wait` on the site. `firstSong` should become `ready`. The time for a first song was not measured. Look once a minute. A song check without a usable answer is repeated after 1, 2, 4, 8, 16 and 30 minutes and then hourly, for about a day. After one hour, tell the operator and do not post again.
-6. Steps 6 through 8 are for fresh v1 sites only. Check the saved song from outside the server’s network. With Rewards, wait for approval 4 and the restart that activates the prize profile. Set `SONG_URL` to the full saved address from step 3. Use the agreed site hostname and the community ID from step 2. The feed can change and playback can start before publication finishes.
+6. Steps 6 through 8 are only for new sites with votes and comments. Check the saved song from outside the server’s network. With Rewards, wait for approval 4 and the restart that activates the prize profile. Set `SONG_URL` to the full saved address from step 3. Use the agreed site hostname and the community ID from step 2. The feed can change and playback can start before publication finishes.
 
    ```sh discussion-public
    (
