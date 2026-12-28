@@ -982,7 +982,7 @@ test("return review and reopening after release: " + history, async t => {
         assert.deepEqual(await ownerView(await fresh(settled + 3)), seen);
       }
       const success = await again.read(await submit(again));
-      assert.deepEqual(success, { held: body.work === "drawings" ? ["broadcasts", "payouts"] : ["payouts", "drawings"],
+      assert.deepEqual(success, { held: body.work === "drawings" ? ["broadcasts", "comments", "payouts"] : ["comments", "payouts", "drawings"],
         drawings: [], lostLives: expected });
       const retry = await fresh(settled + 4);
       assert.deepEqual(await ownerView(retry), success);
