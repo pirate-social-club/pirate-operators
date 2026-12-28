@@ -65,7 +65,7 @@ for path in (Machine.tmpfiles, Machine.runtime):
 choices = sys.argv[1]
 if typed != "--permit":
     setup.Setup = Server
-    sys.exit(setup.main([choices], Machine()))
+    sys.exit(setup.main([choices, *([typed] if typed == "--without-comments" else [])], Machine()))
 server = Server(Machine(), setup.load_choices(choices))
 server.recorded()
 server.h.home = str(server.state)
