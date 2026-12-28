@@ -31,7 +31,7 @@ export interface CopiedNames {
   hns: { name: string; folder: string | null; primary?: never } |
     { name: string; folder: string; primary: Pick<HnsRedirectTls, "tlsCertSha256" | "allowedSpkiSha256"> & { records?: string[] } } | null;
   /** As setup asks for it. `ensName` is null if the copy does not say the name. */
-  ens: { ensName: string | null; ensKey?: { label: string; ipns: string }; ensRpcUrl?: string; publishedRootCid?: string;
+  ens: { ensName: string | null; ensKey?: { label: string; ipns: string }; ensRpcUrl?: string; publishedRootCid?: string; neverConfirmed?: true;
     /** The installed page is one for phones. Its successor keeps the key. */
     member?: NonNullable<ReturnType<typeof receiptMember>> } | null;
 }
@@ -138,7 +138,8 @@ async function copiedEns(opened: string, policy: Web2RuntimeBindingPolicy, trust
     // Without the label setup cannot find the key, and says so itself.
     ...(config && ipns ? { ensKey: { label: config.keyLabel, ipns } } : {}),
     ...(config ? { ensRpcUrl: config.rpcUrl } : {}),
-    ...(saved?.published ? { publishedRootCid: saved.published.rootCid } : {}),
+    // With a key and a signed page, a server that comes back cannot tell what the name showed.
+    ...(saved?.published ? { publishedRootCid: saved.published.rootCid } : policy.ensMirrorAdmissionSha256 ? { neverConfirmed: true as const } : {}),
     ...(admission.member ? { member: admission.member } : {}),
   };
 }
