@@ -236,8 +236,8 @@ test("a comment without a place is refused before a scan is opened", async t => 
   await prove(reader, other);
   const saved = await site.saved(reader, other);
   fill("busy", 600, clock.time);
-  clock.time += 120_000;
-  await site.refused(reader, { ...site.comment(reader, "New"), verification: "open" }, 3480);
+  clock.time += 300_000;
+  await site.refused(reader, { ...site.comment(reader, "New"), verification: "open" }, 3300);
   await prove(reader, other);
   assert.deepEqual(await site.saved(reader, other), saved);
   t.diagnostic("no scan for a full hour; votes, saved requests and members unaffected");
