@@ -224,6 +224,9 @@ for (const [name, from, to, count, shown] of [
   ["several pictures before a key picture", 3.7, 4.02, 9, 1],
   ["several pictures inside a second", 3.3, 3.6, 9, 0],
   ["the last pictures of the take", 7.8, 8.02, 6, 1],
+  ["most of a second", 3.05, 3.95, 27, 0],
+  ["most of a second before a key picture", 3.1, 4.02, 27, 1],
+  ["more than a second", 3.5, 5.02, 45, 1],
 ] as const)
   test(`a take that skipped ${name} keeps every other packet and holds the picture before them`, async () => {
     const take = await withSkipped(
@@ -254,16 +257,11 @@ for (const [name, from, to, count, shown] of [
       });
     }
   });
-for (const [name, from, to] of [
-  ["before a key picture", 3.4, 4.02],
-  ["inside a second", 3.2, 3.8],
-] as const)
-  test(`a picture held longer than half a second ${name} ends the take`, async () => {
-    const take = await withSkipped(
-      (kind, t) => kind === "video" && t > from && t < to,
-    );
-    await assert.rejects(bound(take.file), /incomplete/);
-  });
+test("a microphone that starts more than 250 ms late still ends the take", async () => {
+  const take = await withSkipped((kind, t) => kind === "audio" && t < 0.27);
+  assert.ok(take.missing > 0);
+  await assert.rejects(bound(take.file), /^Error: dance_capture_incomplete$/);
+});
 test("one missing piece of sound still ends the take", async () => {
   const near = (await packets(await fixture())).audio.filter(
     (p) => p.timestamp > 3.9 && p.timestamp < 4.1,

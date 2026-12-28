@@ -12,7 +12,6 @@ import {
 } from "mediabunny";
 import type { DanceSession } from "./dance-preparation-api.ts";
 import {
-  DANCE_PICTURE_HOLD_LIMIT_MS,
   DANCE_SOURCE_START_LIMIT_MS,
   isNoPoseDanceWindow,
   validDanceCaptureWindow,
@@ -153,16 +152,10 @@ export async function boundDanceRecording(input: {
           // The recorder skips pictures while the encoder is behind. Inside a
           // file fragment it already writes the picture before them as lasting
           // until the next one; the last picture of a fragment it does not.
-          // Give both the same meaning and the same limit. Sound has no such
-          // stand-in, so a hole in it always ends the take.
-          if (
-            kind === "video" &&
-            Math.round(
-              (Math.min(packet.timestamp, end) - held.timestamp) * 1e6,
-            ) >
-              DANCE_PICTURE_HOLD_LIMIT_MS * 1000
-          )
-            throw refused();
+          // Give both the same meaning. A person grades the take, and the
+          // server only asks that each picture lasts until the next one
+          // (video-timing.ts), so the length of a hold is no reason to refuse.
+          // Sound has no such stand-in, so a hole in it always ends the take.
           if (coveredUntil < end && packet.timestamp - coveredUntil > 0.000001) {
             if (kind === "audio") throw refused();
             lasts = packet.timestamp - held.timestamp;
