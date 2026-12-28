@@ -35,6 +35,7 @@ PROGRAMS = {
 }
 BEE, TLS, PROXY = "pirate-writer-bee", "pirate-writer-tls", "pirate-writer-proxy"
 PORTS = {BEE: 1633, TLS: 443, PROXY: 17633}
+RENEWED, PROXY_UNIT, KEPT = ("node", "bee-proxy.mjs", "viewer-pieces.mjs"), PROXY + ".service", "kept.json"
 NEEDED = {BEE: (1633, 1634), TLS: (80, 443), PROXY: (17633,)}  # Caddy opens 80 only to prove the names.
 KEYS = ("swarm.key", "libp2p_v2.key", "pss.key")
 DNS = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?!0x[0-9a-f]*\Z)(?=[0-9-]*[a-z])[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -180,32 +181,49 @@ class Setup(OneServer, BindingFile):
         self.start(PROXY, "bee-proxy.mjs", "viewer-pieces.mjs", "public.json", "node")
 
     def renew(self):
-        """`--programs`: this release's proxy, on the settings, rights and records that are there. Bee keeps running.
-        After a stop anywhere the same command finishes it, or another release's takes it back."""
+        """`--programs`: this release's proxy, or the one that `--keep` put into the folder, on the settings, rights and
+        records that are there. Bee keeps running. After a stop anywhere either one can follow."""
         with self.locked():
             rows = list(self.listed())
             require(len(rows) == 2 and rows[0] and rows[0] == rows[1], "writer_not_installed")
-            self.proxy, names = self.h.account(PROXY), ("node", "bee-proxy.mjs", "viewer-pieces.mjs")
-            for name in names:
-                require(self.digest(self.payload / name) == PROGRAMS[name], "payload_digest_mismatch", file=name)
+            info, kept = os.lstat(self.payload), self.payload / KEPT
+            require((info.st_uid, info.st_gid) == self.root and not info.st_mode & 0o022, "payload_folder_unsafe")
+            pins = strict_json(kept.read_bytes(), "payload_invalid") if kept.exists() else {name: PROGRAMS[name] for name in RENEWED}
+            require(set(pins) == {*RENEWED, *((*OWN_FILES, PROXY_UNIT) if kept.exists() else ())}, "payload_invalid")
+            for name, pin in pins.items():
+                require(self.digest(self.payload / name) == pin, "payload_digest_mismatch", file=name)
+            self.proxy, own = self.h.account(PROXY), self.payload if kept.exists() else Path(__file__).parent
             # A proxy that refuses these settings never replaces the one that runs with them.
             self.h.check_settings([str(self.payload / "node"), "--input-type=module", "-e", CHECK, str(self.payload / "bee-proxy.mjs"),
                                    str(self.h.etc / "public.json")], self.proxy)
             self.binding_file()
-            self.programs(names)
+            self.programs(RENEWED, pins)
             for name in OWN_FILES:
-                self.put_file(self.h.library, name, (Path(__file__).parent / name).read_text())
-            self.put_unit(PROXY, self.proxy_unit(len(rows[0])))
+                self.put_file(self.h.library, name, (own / name).read_text())
+            self.put_unit(PROXY, (own / PROXY_UNIT).read_text() if kept.exists() else self.proxy_unit(len(rows[0])))
             self.start(PROXY, "bee-proxy.mjs", "viewer-pieces.mjs", "public.json", "node")
         return {"status": "renewed"}
 
+    def keep_programs(self):
+        """`--keep`: the installed proxy with its unit, for the way back. An installer from before `--programs` could
+        not bring its own proxy back, so the newer one does it from this folder. The list is written last."""
+        with self.locked():
+            require(list(self.listed()), "writer_not_installed")
+            files, pins = {name: self.h.library / name for name in (*RENEWED, *OWN_FILES)}, {}
+            for name, path in {**files, PROXY_UNIT: self.h.system / PROXY_UNIT}.items():
+                data = path.read_bytes()
+                self.put_file(self.payload, name, data, 0o755 if name in RENEWED else 0o644)
+                pins[name] = hashlib.sha256(data).hexdigest()
+            self.put_file(self.payload, KEPT, compact(pins))
+        return {"status": "kept"}
+
     # Programs, node identity and services.
 
-    def programs(self, names):
+    def programs(self, names, pins=None):
         at = self.directory(self.h.library, self.root, 0o755)
         try:
             for name in names:
-                pin = PROGRAMS[name]
+                pin = (pins or PROGRAMS)[name]
                 if self.digest(self.h.library / name) != pin:
                     try:
                         with open(self.payload / name, "rb") as source:

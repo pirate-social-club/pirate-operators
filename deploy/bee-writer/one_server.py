@@ -267,7 +267,7 @@ Options=loop,nodev,nosuid,noexec,noatime,nofail
     def put_file(self, folder, name, text, mode=0o644):
         at = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            self.replace(at, name, [text.encode()], mode, self.root)
+            self.replace(at, name, [text if type(text) is bytes else text.encode()], mode, self.root)
         finally:
             os.close(at)
 
@@ -730,8 +730,8 @@ def watch(host, run=Path("/run/pirate-writer"), now=time.time):
 
 def command(args, host, setup, load):
     """`--status`, `--watch`, `--site FILE`, `--reserve-playback SITE IPV4 STATE` and `--bind-playback SITE IPV4
-    STATE SERVICE_DIGEST FEED_OWNER`, run from the installed copy. `--programs PAYLOAD` runs from the copy that an
-    upgrade has checked. None for any other use."""
+    STATE SERVICE_DIGEST FEED_OWNER`, run from the installed copy. `--keep FOLDER` and `--programs FOLDER` run from the
+    copy that an upgrade has checked. None for any other use."""
     if args == ["--status"] or args == ["--watch"]:
         require(os.geteuid() == 0, "root_required")
         seen = status(host) if args == ["--status"] else watch(host)
@@ -742,10 +742,11 @@ def command(args, host, setup, load):
         require(kept.exists(), "writer_not_installed")
         print(json.dumps(setup(host, load(kept), host.library).join(args[1])))
         return 0
-    if len(args) == 2 and args[0] == "--programs":
+    if len(args) == 2 and args[0] in ("--keep", "--programs"):
         kept = host.etc / CHOICES
         require(kept.exists(), "writer_not_installed")
-        print(compact(setup(host, load(kept), args[1]).renew()))
+        chosen = setup(host, load(kept), args[1])
+        print(compact(chosen.keep_programs() if args[0] == "--keep" else chosen.renew()))
         return 0
     if len(args) == 4 and args[0] == "--reserve-playback":
         kept = host.etc / CHOICES

@@ -1081,6 +1081,15 @@ class BesideSite(Case):
                 self.assertEqual(osv.command(["--programs", str(payload)], host, iw.Setup, iw.load_choices), 0)
         return run
 
+    def keeping(self, host):
+        """The installed proxy, kept by the newer installer for the way back."""
+        folder = Path(tempfile.mkdtemp(dir="/tmp/work"))
+        def run(option):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(osv.command([option, str(folder)], host, iw.Setup, iw.load_choices), 0)
+        run("--keep")
+        return folder, lambda host: run("--programs")
+
     def kept(self, host):
         """Everything except the programs, the proxy's unit and its start record, times and inodes included."""
         own = (str(host.library), str(host.system), str(host.state / f"started-{iw.PROXY}.json"), str(host.state))
@@ -1114,6 +1123,43 @@ class BesideSite(Case):
             if whole:
                 break
         self.assertGreater(n, 10)
+
+    def test_an_older_writer_that_knows_no_renewal_comes_back_to_the_byte(self):
+        """Its unit and its Python programs differ from what this installer would write."""
+        new, crashed = self.renewal(b"another proxy"), 0
+        for n in itertools.count():
+            root = fresh()
+            host = Beside(root)
+            self.waits(host)
+            self.joined(host)
+            unit = host.system / f"{iw.PROXY}.service"
+            unit.write_bytes(b"# older\n" + unit.read_bytes())
+            for name in osv.OWN_FILES:
+                (host.library / name).write_text("# older " + name)
+            programs = lambda: {p.name: (p.read_bytes(), p.stat().st_mode) for p in (*host.library.iterdir(), unit)}
+            before, others = programs(), self.kept(host)
+            folder, back = self.keeping(host)
+            new(host)
+            self.assertNotEqual(programs(), before)
+            host.calls.clear()
+            with on(Disk(root, stop_after=n)):
+                try:
+                    back(host)
+                    whole = True
+                except Crash:
+                    whole, crashed = False, crashed + 1
+            back(host)
+            self.assertEqual((programs(), self.kept(host)), (before, others))
+            self.assertEqual({call[-1] for call in host.calls if call[0] == "restart"}, {iw.PROXY + ".service"})
+            if whole:
+                break
+        self.assertGreater(crashed, 10)
+        for spoil in (lambda: (folder / "one_server.py").write_text("changed"), lambda: folder.chmod(0o777), lambda: (folder / "kept.json").write_text("{}")):
+            spoil()
+            with self.assertRaises(wb.Stop):
+                back(host)
+            self.assertEqual(programs(), before)
+            folder.chmod(0o700)
 
     def test_a_new_proxy_that_refuses_the_settings_or_is_not_whole_replaces_nothing(self):
         host = Beside(fresh())
