@@ -131,6 +131,25 @@ export function discussionTurnedOff(profile: unknown, communityId: string, rewar
   }
 }
 
+// New comments and replies in any one hour, on all songs of the community.
+// The amounts are first estimates. Nothing stored depends on them.
+const COMMENT_WINDOW = 3_600_000;
+const MEMBER_COMMENTS = 30;
+const COMMUNITY_COMMENTS = 600;
+
+/** Whether one more comment fits, for the batch that accepts it. Comments of the
+ * hour are always among the newest COMMUNITY_COMMENTS rows, so a long history
+ * costs nothing: the plus sign keeps SQLite on the row order. A deleted comment
+ * keeps its row and its place. A time far ahead comes from a wrong clock. */
+function commentPlace(communityId: string, account: string, at: number) {
+  return {
+    sql: `(SELECT count(*)<${COMMUNITY_COMMENTS} AND coalesce(sum(account_id=?),0)<${MEMBER_COMMENTS}
+      FROM (SELECT account_id, created_at FROM song_comments WHERE +community_id=?
+        ORDER BY seq DESC LIMIT ${COMMUNITY_COMMENTS}) WHERE created_at>? AND created_at<?)`,
+    values: [account, communityId, at - COMMENT_WINDOW, at + COMMENT_WINDOW],
+  };
+}
+
 const receiptSearch = new RegExp("^" + moderationReceiptQuery + "$");
 const voteReceiptSearch = new RegExp("^" + voteReceiptQuery + "$");
 const replyReceiptSearch = new RegExp("^" + replyReceiptQuery + "$");
@@ -377,6 +396,11 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
     sql: `coalesce((SELECT version FROM song_votes WHERE community_id=? AND post_id=? AND target_id=? AND account_id=?),0)=?`,
     values: [communityId, postId, target, account, action.version],
   });
+  const place = action.kind === "comment" ? commentPlace(communityId, account, at) : undefined;
+  // True only when every other condition holds. A saved receipt comes first.
+  const tooFast = place && db.prepare(`SELECT 1 WHERE ${guards.map(g => g.sql).join(" AND ")} AND NOT ${place.sql}`)
+    .bind(...guards.flatMap(g => g.values), ...place.values);
+  if (place) guards.push(place);
   // Only the attempt that inserted the receipt can mutate. Replays read that
   // same receipt even after the target was removed or the vote was replaced.
   const accepted = "EXISTS (SELECT 1 FROM song_commands WHERE request_id=? AND attempt=?)";
@@ -398,6 +422,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
       .bind(communityId, account, subject, requestId, attempt),
     ...(enrollment ? [enrollment] : []),
     effect,
+    ...(tooFast ? [tooFast] : []),
     db.prepare("SELECT payload_hash,target_id FROM song_commands WHERE request_id=?").bind(requestId),
   ]);
   const status = results[0], receipt = results.at(-1)!;
@@ -406,6 +431,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   requireDiscussion(status.results[0].discussionOpen);
   const saved = receipt.results[0];
   insist(!status.results[0].conflict, "engagement_conflict", 409);
+  insist(saved || !tooFast || !results.at(-2)!.results.length, "song_comments_too_fast", 429);
   if (!saved && action.kind === "delete") insist(false, "comment_author_required", 403);
   insist(saved?.payload_hash === payload, "engagement_conflict", 409);
   return { requestId, targetId: saved.target_id };
