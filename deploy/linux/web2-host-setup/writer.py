@@ -7,6 +7,8 @@ from web2_host_setup_record import Record
 
 # What only a services file for a writer somewhere else names.
 ELSEWHERE = {"swarmNodeUrl", "swarmGatewayUrl", "paidOwner", "postageBatchId"}
+# All that the writer tells about two rights which it only reserved.
+PAIR = {"site", "serviceIP", "writerHost", "gatewayHost", "paidOwner", "serviceHash", "playbackHash", "probeReference", "probeSha256"}
 
 
 class WriterSteps(Record):
@@ -34,14 +36,42 @@ class WriterSteps(Record):
             raise Stop("live_writer_unreadable")
         return status, row
 
-    def writer_ready(self):
-        """The writer's public values, or a stop until it can sell a Live for this site."""
+    def writer_ready(self, published=False, reviewed=False):
+        """The writer's public values, or a stop until it can sell a Live for this site.
+        After the review its node may be away. The values still have to be the reviewed ones."""
         status, seen = self.writer_command("--status")
-        require(status == 0 and seen.get("status") == "ready", "live_writer_not_ready", writer=seen.get("status"),
+        require(reviewed and "public" in seen or status == 0 and seen.get("status") == "ready", "live_writer_not_ready", writer=seen.get("status"),
                 next=f"{seen.get('say', '')} Paid Live can only be chosen now, so setup waits for it. "
                      "Run setup again when the writer is ready.".strip())
         require(seen["site"] == self.c["hostname"], "live_writer_for_another_site", site=seen["site"])
+        # An ordinary site sends its viewers to these names, so they have to exist.
+        require(not published or seen.get("names") != "inside", "live_writer_names_missing",
+                next="This site publishes both names of its writer. Add writerHost and gatewayHost to the writer's choices, "
+                     "run its installer again, and then run setup again.")
         return seen["public"]
+
+    def private_command(self, *args):
+        """One command about the two rights. A refusal keeps the writer's own reason."""
+        try:
+            return self.writer_command(*args)
+        except Stop as stop:
+            said = {"reason": str(stop), **stop.report}
+            raise Stop("hns_primary_live_refused", **{k: said[k] for k in ("reason", "next") if k in said}) from None
+
+    def reserve(self, hostname, ipv4):
+        """The public pair of the two rights on this server. The writer makes them and
+        keeps the pair. Setup sees neither right, and no site is admitted yet."""
+        status, pair = self.private_command("--reserve-playback", hostname, ipv4, str(self.state))
+        require(status == 0 and type(pair) is dict and pair.keys() == PAIR and (pair["site"], pair["serviceIP"]) == (hostname, ipv4)
+                and pair["serviceHash"] != pair["playbackHash"], "live_writer_refused")
+        return pair
+
+    def bind(self, hostname, ipv4, pair, service, owner):
+        """Admit this site with both reserved rights. The writer repeats and compares, and never replaces."""
+        status, bound = self.private_command("--bind-playback", hostname, ipv4, str(self.state), service, owner)
+        require(status == 0 and type(bound) is dict and {k: bound.get(k) for k in ("writerHost", "gatewayHost", "paidOwner")}
+                == {k: pair[k] for k in ("writerHost", "gatewayHost", "paidOwner")}, "live_writer_refused")
+        return bound
 
     def writer(self, services):
         """The writer's public values for the policy, once it can sell a Live.
@@ -52,7 +82,7 @@ class WriterSteps(Record):
         if "prepare" in self.done:
             require("writer" in self.done, "inputs_changed_after_prepare")
             return self.done["writer"]
-        public = self.writer_ready()
+        public = self.writer_ready(published=True)
         networks = json.loads(self.docker("network", "inspect", self.done["measure"]["network"])[1])
         ranges = [row["Subnet"] for row in networks[0]["IPAM"]["Config"] if ":" not in row["Subnet"]]
         require(len(ranges) == 1, "docker_network_conflict")

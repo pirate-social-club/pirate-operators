@@ -67,7 +67,7 @@ async function run() {
   stage = "mount";
   const masked = await lstat(writerInputs);
   assert(masked.isDirectory() && (masked.mode & 0o777) === 0);
-  // Fail closed even if the manager ignored PrivatePIDs or the original
+  // Fail closed even if the unit made no process namespace or the original
   // directory was chmod 000. procfs must show this namespace's init.
   stage = "pid";
   assert(process.pid === 1 || (process.pid === 2 && process.ppid === 1));

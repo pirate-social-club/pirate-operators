@@ -30,7 +30,7 @@ AGENT, WEB = f"pirate-web2-agent-{SITE}.service", f"pirate-web2-{SITE}.service"
 ATTENDED, UPGRADE = "pirate-web2-attended.service", f"community-upgrade-{SITE}.service"
 DAILY = "apt-daily-upgrade.service"
 RULES = updates.Updates().rules / f"50-pirate-web2-{SITE}.conf"
-WRITER = ("pirate-writer-bee.service", "pirate-writer-proxy.service")
+WRITER = ("pirate-writer-bee.service", "pirate-writer-proxy.service", "pirate-live@1-0-0.service", "pirate-live-author@1-0-0.service")
 WRITER_RULES = RULES.with_name(one_server.RULES_FILE)
 # needrestart takes the first rule that fits, in no fixed order. This one fits nothing
 # of ours, and keeps the test away from the other services of this machine.
@@ -158,7 +158,7 @@ class Updates(unittest.TestCase):
             run("systemd-run", "--unit=" + unit, ROOT / "toolchain/node", "-e", "setInterval(() => {}, 1000)")
             self.addCleanup(run, "systemctl", "stop", unit)
         units = (AGENT, WEB, ATTENDED, UPGRADE, *WRITER)
-        OTHERS.write_text('$nrconf{override_rc}->{qr(^(?!pirate-web2-|pirate-writer-|community-upgrade-))} = 0;\n')
+        OTHERS.write_text('$nrconf{override_rc}->{qr(^(?!pirate-web2-|pirate-writer-|pirate-live|community-upgrade-))} = 0;\n')
         self.addCleanup(OTHERS.unlink)
         self.addCleanup(RULES.unlink, missing_ok=True)
         self.addCleanup(WRITER_RULES.unlink, missing_ok=True)

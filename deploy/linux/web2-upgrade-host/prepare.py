@@ -11,6 +11,7 @@ from base import (
     IMAGE, HEX, KEYS, SETUP, SRV, Stop, canonical_digest, digest, give, plain_path, require, require_space, same, say, utc,
 )
 from host import PAGE, WRITER_FILES
+import live
 
 WEEK = 7 * 24 * 3600 * 1000  # An approval is for this week, not for any later time.
 
@@ -277,6 +278,7 @@ class Copy:
                 self.room(self.check_space)
             h.step(name, action)
         self.look()
+        h.step("live", lambda: live.prepare(h, self.folder))
         names, units = self.names(ask), self.speech_units(speech_units)
         for name in ("bind", "measure", "window"):
             h.step(name, getattr(self, name))

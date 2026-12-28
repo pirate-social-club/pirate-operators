@@ -15,6 +15,8 @@ What could go wrong, and what each case below proves:
 11. Beside a site: a lost record of paid storage is not told, or a broken firewall stops the report.
 12. Beside a site: a Live is sold although the proxy cannot write the record of it, or the proof
     leaves a file, or changes the record.
+13. Beside a site: a new proxy touches a key, right, setting or record of storage, restarts Bee, or
+    cannot be finished or taken back after a stop.
 Every name, hash, owner and batch here is synthetic. Root is only root of this namespace.
 """
 import contextlib
@@ -38,7 +40,9 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 assert [name for _, name in socket.if_nameindex()] == ["lo"], "run inside bwrap --unshare-net"
 HERE = Path(__file__).resolve().parent
@@ -213,13 +217,17 @@ class StandIn(iw.Host):
     """Single-user namespace: every account is its root. Services are flags, except a real proxy."""
     def __init__(self, root, real=False):
         super().__init__(root)
-        self.real, self.active, self.calls, self.process, self.inits = real, set(), [], None, 0
+        self.real, self.active, self.calls, self.process, self.inits, self.accounts = real, set(), [], None, 0, []
 
     def check(self):
         pass
 
     def account(self, name):
+        self.accounts.append(name)
         return 0, 0
+
+    def author_account(self):
+        self.accounts.append(osv.AUTHOR)
 
     def initialize_node(self, argv, password):
         self.inits += 1
@@ -736,6 +744,7 @@ class WholeInstallation(Case):
                 path.write_text(text)
                 self.stops("choices_invalid", lambda: iw.load_choices(path))
 
+    @unittest.skipUnless((TOOLS / "bee").exists(), "needs the real Bee, Caddy and Node of run-installer-offline.sh")
     def test_real_programs_from_first_run_to_upload_check_and_loss(self):
         """The packaged Bee, Node, Caddy and proxy. Only systemd, accounts and Bee's network are stood in."""
         root = fresh()
@@ -962,6 +971,74 @@ class BesideSite(Case):
         path.write_text(json.dumps({**CHOICES, "lineMbit": 500}))  # A server of its own has no site to protect.
         self.stops("choices_invalid", lambda: iw.load_choices(path))
 
+    def test_names_left_out_exist_only_inside_the_server(self):
+        host, path = Beside(fresh()), Path("/tmp/work/choices.json")
+        base = {"gnosisRpcUrl": CHOICES["gnosisRpcUrl"], "site": self.SITE, "lineMbit": 500}
+        path.write_text(json.dumps(base))
+        for _ in range(2):  # The second run reads the choices that the first one kept.
+            with self.assertRaises(wb.Stop) as caught:
+                iw.Setup(host, iw.load_choices(path), self.small).main()
+            self.assertEqual(caught.exception.report["public"]["swarmNodeUrl"], "https://writer." + self.SITE)
+            self.assertEqual(json.loads((host.etc / osv.CHOICES).read_bytes()), base)
+            path = host.etc / osv.CHOICES
+        self.assertEqual(osv.status(host)["names"], "inside")
+        self.joined(host)
+        settings = json.loads((host.etc / "public.json").read_bytes())
+        self.assertEqual((settings["writerHost"], settings["gatewayHost"]), ("writer." + self.SITE, "gateway." + self.SITE))
+        named = Beside(fresh())
+        self.waits(named)
+        self.assertNotIn("names", osv.status(named))
+        path = Path("/tmp/work/choices.json")
+        for change in ({"writerHost": "writer.example.test"}, {"gatewayHost": "gateway.example.test"}, {"namesInside": True}):
+            with self.subTest(change):
+                path.write_text(json.dumps({**base, **change}))
+                self.stops("choices_invalid", lambda: iw.load_choices(path))
+        path.write_text(json.dumps({"gnosisRpcUrl": CHOICES["gnosisRpcUrl"]}))  # A server of its own has to be found.
+        self.stops("choices_invalid", lambda: iw.load_choices(path))
+
+    def test_the_author_account_comes_first_and_never_shares_its_number(self):
+        host, path = Beside(fresh()), Path("/tmp/work/choices.json")
+        path.write_text(json.dumps({"gnosisRpcUrl": CHOICES["gnosisRpcUrl"], "site": self.SITE, "lineMbit": 500}))
+        with self.assertRaises(wb.Stop) as caught:
+            iw.Setup(host, iw.load_choices(path), self.small).main()
+        self.assertEqual(caught.exception.report["status"], "awaiting_site")
+        self.assertEqual(host.accounts[:3], [osv.AUTHOR, iw.BEE, iw.PROXY])
+        # An ordinary site never uses the account, so a taken number cannot stop its writer or an update of it.
+        ordinary = Beside(fresh())
+        for _ in range(2):
+            self.waits(ordinary)
+        self.assertNotIn(osv.AUTHOR, ordinary.accounts)
+        with contextlib.suppress(wb.Stop):  # There is no site here to make a right for. The account still comes first.
+            iw.Setup(ordinary, {**CHOICES, "site": self.SITE, "lineMbit": 500}, self.small).reserve_playback(self.SITE, "203.0.113.10", "/tmp/work/no-site")
+        self.assertEqual(ordinary.accounts[-1], osv.AUTHOR)
+        alone = StandIn(fresh())
+        with contextlib.suppress(wb.Stop):
+            iw.Setup(alone, dict(CHOICES), self.small).main()
+        self.assertNotIn(osv.AUTHOR, alone.accounts)
+
+        users, groups, made = [], [], []
+        row = lambda name, uid=986, gid=986, shell="/usr/sbin/nologin": SimpleNamespace(pw_name=name, pw_uid=uid, pw_gid=gid, pw_shell=shell)
+        group = lambda name, gid=986: SimpleNamespace(gr_name=name, gr_gid=gid)
+        class Accounts(iw.Host):
+            def run(self, argv, code, **options):
+                made.append(argv)
+                users.append(row(argv[-1]))
+                groups.append(group(argv[-1]))
+        find = lambda rows, key, value: next(r for r in rows if getattr(r, key) == value)
+        with mock.patch.object(osv, "pwd", SimpleNamespace(getpwall=lambda: users, getpwnam=lambda n: find(users, "pw_name", n))), \
+                mock.patch.object(osv, "grp", SimpleNamespace(getgrall=lambda: groups, getgrgid=lambda n: find(groups, "gr_gid", n))):
+            for _ in range(2):
+                Accounts("/tmp/work").author_account()
+            self.assertEqual(len(made), 1)
+            self.assertEqual(made[0][made[0].index("--uid") + 1], "986")
+            good = group(osv.AUTHOR)
+            for users[:], groups[:] in (([row("docker")], [good]), ([], [group("docker")]), ([row(osv.AUTHOR, uid=985)], [good]),
+                                        ([row(osv.AUTHOR, gid=100)], [good]), ([row(osv.AUTHOR, shell="/bin/bash")], [good]),
+                                        ([row(osv.AUTHOR), row("other")], [good]), ([row(osv.AUTHOR)], [good, group("other")])):
+                with self.subTest([*users, *groups]):
+                    self.stops("author_account_taken", Accounts("/tmp/work").author_account)
+            self.assertEqual(len(made), 1)
+
     def test_a_server_that_is_too_small_is_refused_before_a_key_exists(self):
         for change, code in (({"memory": 4 * osv.GIB}, "server_too_small"), ({"free": 26 * osv.GIB - 1}, "disk_space_insufficient")):
             host = Beside(fresh(), **change)
@@ -992,6 +1069,111 @@ class BesideSite(Case):
                 if before is not None:
                     self.assertEqual(key.read_bytes(), before)
         self.assertGreater(n, 60)
+
+    def renewal(self, text):
+        """Another release's proxy in a folder of its own, as an upgrade makes it."""
+        payload = Path(tempfile.mkdtemp(dir="/tmp/work"))
+        for name in ("node", "bee-proxy.mjs", "viewer-pieces.mjs"):
+            (payload / name).write_bytes(text if name == "bee-proxy.mjs" else name.encode())
+        pins = {**iw.PROGRAMS, "bee-proxy.mjs": hashlib.sha256(text).hexdigest()}
+        def run(host):
+            with mock.patch.object(iw, "PROGRAMS", pins), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(osv.command(["--programs", str(payload)], host, iw.Setup, iw.load_choices), 0)
+        return run
+
+    def keeping(self, host):
+        """The installed proxy, kept by the newer installer for the way back."""
+        folder = Path(tempfile.mkdtemp(dir="/tmp/work"))
+        def run(option):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(osv.command([option, str(folder)], host, iw.Setup, iw.load_choices), 0)
+        run("--keep")
+        return folder, lambda host: run("--programs")
+
+    def kept(self, host):
+        """Everything except the programs, the proxy's unit and its start record, times and inodes included."""
+        own = (str(host.library), str(host.system), str(host.state / f"started-{iw.PROXY}.json"), str(host.state))
+        return {path: row for path, row in picture(host.etc.parent.parent).items()
+                if not path.startswith(own[:2]) and path not in own[2:] and row[-1] is not None}
+
+    def test_a_new_proxy_changes_nothing_else_and_goes_back_after_a_stop_at_every_write(self):
+        new, old = self.renewal(b"another proxy"), self.renewal(b"bee-proxy.mjs")
+        for n in itertools.count():
+            root = fresh()
+            host = Beside(root)
+            self.waits(host)
+            self.joined(host)
+            before, unit = self.kept(host), (host.system / f"{iw.PROXY}.service").read_bytes()
+            self.assertTrue(any(path.endswith("keys/swarm.key") for path in before) and any(path.endswith("bee.password") for path in before))
+            host.calls.clear()
+            with on(Disk(root, stop_after=n)) as disk:
+                try:
+                    new(host)
+                    whole = True
+                except Crash:
+                    whole = False
+            for again, text in ((new, b"another proxy"), (old, b"bee-proxy.mjs")):
+                with self.subTest(after=disk.log[-1:], text=text):
+                    again(host)
+                    self.assertEqual((host.library / "bee-proxy.mjs").read_bytes(), text)
+                    self.assertEqual((host.system / f"{iw.PROXY}.service").read_bytes(), unit)
+                    self.assertEqual(self.kept(host), before)
+            self.assertEqual({call[-1] for call in host.calls if call[0] == "restart"}, {iw.PROXY + ".service"})
+            self.assertEqual((host.inits, host.disks), (1, 1))
+            if whole:
+                break
+        self.assertGreater(n, 10)
+
+    def test_an_older_writer_that_knows_no_renewal_comes_back_to_the_byte(self):
+        """Its unit and its Python programs differ from what this installer would write."""
+        new, crashed = self.renewal(b"another proxy"), 0
+        for n in itertools.count():
+            root = fresh()
+            host = Beside(root)
+            self.waits(host)
+            self.joined(host)
+            unit = host.system / f"{iw.PROXY}.service"
+            unit.write_bytes(b"# older\n" + unit.read_bytes())
+            for name in osv.OWN_FILES:
+                (host.library / name).write_text("# older " + name)
+            programs = lambda: {p.name: (p.read_bytes(), p.stat().st_mode) for p in (*host.library.iterdir(), unit)}
+            before, others = programs(), self.kept(host)
+            folder, back = self.keeping(host)
+            new(host)
+            self.assertNotEqual(programs(), before)
+            host.calls.clear()
+            with on(Disk(root, stop_after=n)):
+                try:
+                    back(host)
+                    whole = True
+                except Crash:
+                    whole, crashed = False, crashed + 1
+            back(host)
+            self.assertEqual((programs(), self.kept(host)), (before, others))
+            self.assertEqual({call[-1] for call in host.calls if call[0] == "restart"}, {iw.PROXY + ".service"})
+            if whole:
+                break
+        self.assertGreater(crashed, 10)
+        for spoil in (lambda: (folder / "one_server.py").write_text("changed"), lambda: folder.chmod(0o777), lambda: (folder / "kept.json").write_text("{}")):
+            spoil()
+            with self.assertRaises(wb.Stop):
+                back(host)
+            self.assertEqual(programs(), before)
+            folder.chmod(0o700)
+
+    def test_a_new_proxy_that_refuses_the_settings_or_is_not_whole_replaces_nothing(self):
+        host = Beside(fresh())
+        self.waits(host)
+        self.stops("writer_not_installed", lambda: self.renewal(b"another proxy")(host))
+        self.joined(host)
+        before = picture(host.library)
+        with mock.patch.object(host, "check_settings", side_effect=wb.Stop("proxy_settings_refused")):
+            self.stops("proxy_settings_refused", lambda: self.renewal(b"another proxy")(host))
+        with mock.patch.object(iw.Setup, "digest", return_value="0" * 64):
+            self.stops("payload_digest_mismatch", lambda: self.renewal(b"another proxy")(host))
+        (host.bindings / "batch-bindings.json").unlink()
+        self.stops("binding_file_lost", lambda: self.renewal(b"another proxy")(host))
+        self.assertEqual(picture(host.library), before)
 
     def test_a_lost_disk_never_makes_a_second_key(self):
         host = Beside(fresh())
@@ -1194,6 +1376,8 @@ class BesideSite(Case):
             subprocess.run(["/usr/sbin/nft", "-f", host.etc / "network.nft"], check=True)
         shown = subprocess.run(["/usr/sbin/nft", "list", "ruleset"], check=True, capture_output=True, text=True).stdout
         self.assertEqual(shown.count("limit rate over 5 mbytes/second"), 2)
+        self.assertRegex(shown, r'oifname "lo" tcp dport 1633 meta skuid != [^\n]*reject with tcp reset\n\s*oifname "lo" accept')
+        self.assertIn("meta skuid != { 0, 995 } reject", osv.network_rules(996, 995))
         self.left_alone_by_updates(host)
 
 

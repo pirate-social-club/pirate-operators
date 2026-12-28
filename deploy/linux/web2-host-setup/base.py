@@ -1,5 +1,7 @@
 """Refusals and digests that every part of host setup shares."""
+import ctypes
 import hashlib
+import os
 
 ID = 1000  # The receiver accepts only images that run as 1000:1000.
 MIB = 1024 ** 2
@@ -24,3 +26,14 @@ def sha256(path):
         while chunk := f.read(MIB):
             h.update(chunk)
     return h.hexdigest()
+
+
+def settle(path):
+    """Put the finished work of a step on the disk before the step counts as done. A power
+    cut could otherwise leave the record and lose the files. Covers the filesystem of `path`."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if ctypes.CDLL(None, use_errno=True).syncfs(fd):
+            raise OSError(ctypes.get_errno(), "syncfs")
+    finally:
+        os.close(fd)

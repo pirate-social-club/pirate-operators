@@ -31,20 +31,21 @@ PRIMARY_REGISTRAR_SHA256 = "093f32f4110221df89b29c7e3bd04e0f9b31820dceeb701046e4
 # In load order. The digest of this file, which the operator compares, covers
 # every part. test/web2-host-setup-attended.test.ts prints the current values.
 PARTS = {
-    "base": "acb14b3a131d5a824a61c727ad0237039ab8ce89aff431a26cbd415bc211a302",
-    "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
+    "base": "596b472d44bac61869b29210496d9505bcdfa574b0c2bc05d8c7d35af5d5c60a",
+    "download": "5fed2527823107c4bd9bfb44161cd188375f78ae392f70ecf68dc39e3288392b",
     "updates": "85ee3be9c5c8a7609c5b1c75874b515b9d51082ed22165135f9ff62ace2e5040",
     "choices": "4ebc5f46a3945814a2d3ba0d5ed07a1c65539d978cc00d488d662e3ffc9325bb",
-    "host": "140bcf139e8670dfe3da5cd7787e1b7ca7f30d2d3f07cb2813463e9781a0c5ab",
-    "record": "ca0d05d07531d69cd539da87f5a7a216562578966a56359f96c99942e418c51b",
+    "host": "03e68cf33cd274bb25f255f3450a4cb46870b0d7e0a0f43992e56ee0c1df1d56",
+    "record": "36424f88829258eb60e2a2e220bc19f6a98ed5b9eeb7340b32baa69ea4735bb3",
     "room": "892f0ab71c04e0486f6f625853acbe768156811450d06617413f7edcaa7147f1",
     "space": "7fb04ef72eb9d38fed74bd5172d58dbdc115cce60b0dca787dc1bda9c1bb51b3",
-    "release": "ee80c3b54eeaf2ce781bdd6f8c8bac3754806615f90c8e69c95980fcba898d3d",
+    "release": "003a645138731fb69f62756c0772d9d45e0d232bce84cba76648293a0d8aae8d",
     "names": "3c0b9cac0f85622f2928a4893267febc802196d0d1be49167c2e915cad5d6fff",
-    "writer": "07a0799338cb73023593f1b80628f5fe2b6ff894ac45ef8edc7b9cf12cf8f4d3",
-    "compose": "f8eda8dcc5445614a4efcab8584eca8d5125ecfdcb5ea06cce289de6829768d7",
+    "writer": "f06c1ac01a43b0f12dfa1d2d3992cd67c11dfe4c6611fe5e530b03197c84ea7d",
+    "compose": "d40ef4c0b1c7378a1c85d6c68cc9352e997bff279efc1f9642a35cd89fb85b4b",
     "approval": "df2b110076b172bf99f55f83eb09e94b98f731e13155a1fd6a8c2be4d334167b",
     "units": "f0642f10ef22ae0f4253244084c5111d1b8b8defec6eca3dc3069e39dc765e2a",
+    "private": "4ba9e9b4310cb3c5110c9f71b20a6342770d19ee8ba1861a073c272f923a3eeb",
     "attended": "f87b13d115adfcf9cee494820e998a9b91d278c3517d0ba3a31e1510699f7934",
 }
 STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
@@ -77,10 +78,11 @@ from web2_host_setup_choices import KEY_AGAIN, load_choices, pinned, service_use
 from web2_host_setup_compose import ComposeSteps  # noqa: E402
 from web2_host_setup_host import Host  # noqa: E402
 from web2_host_setup_names import NamesSteps  # noqa: E402
+from web2_host_setup_private import PrivateLiveSteps  # noqa: E402
 from web2_host_setup_release import ReleaseSteps  # noqa: E402
 
 
-class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps):
+class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, PrivateLiveSteps, AttendedSteps):
     """The order of the steps. Each part holds the steps themselves."""
     asking = False  # Whether this run opens the names page.
 
@@ -190,6 +192,8 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
                 shown["hnsRecords"] = self.redirect()["records"]
             raise Stop("awaiting_services", 3, public=shown)
         self.saved = self.compose()  # Rechecked on every run.
+        if "playback" in self.done and "prepare" not in self.done:
+            self.private_start()
         if "returning" in self.c and "prepare" not in self.done:
             self.names_back()
         if "signed" not in self.done:
@@ -216,15 +220,14 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
         self.step("temporary_agent", self.temporary_agent)
         self.step("provisioned", self.provisioned)
         if "playback" in self.done:
-            # Staging cannot prove that either launch path has a working reader.
-            raise Stop("private_live_installation_required", ready=False,
-                       next="The site is closed. Setup still needs to install and verify the private playback right, "
-                            "author runtime, configurations, sockets and services before the Wizard can start.")
+            self.private_live()
         self.step("credential", self.credential)
         self.step("agent_unit", lambda: self.agent("emit-unit"))
         self.step("units", self.install_units)
         self.step("ready", self.ready)
         self.end_session()  # Nothing after setup may rely on its check.
+        if "playback" in self.done:
+            self.private_ready()  # On every run. A program or unit can have changed since.
         self.attend()
 
 

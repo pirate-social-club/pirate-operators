@@ -10,6 +10,8 @@ import {SONG_ENGAGEMENT_MIGRATION} from "../../deploy/linux/web2-append-only-mig
 import type {Web2SchemaPlan} from "../../deploy/linux/web2-initialization.ts";
 import {web2PrivatePracticeActorModules,type Web2PrivatePracticeActivityFlags} from "../../deploy/linux/web2-private-practice-release.ts";
 import {sealReleaseTree} from "./release-tree-modes.ts";
+import {AUTHOR_SOURCE,authorFiles,authorGraph} from "./private-live-author-files.ts";
+import {authorFileList} from "../../deploy/linux/private-live-service.ts";
 /** Build real owning bytes; no Docker/provider execution or simulated consumer.
  * Root materializes the exact accepted source/prerequisites before this gate. */
 export async function buildCompleteLinuxArtifacts(input:{
@@ -195,6 +197,15 @@ export async function buildCompleteLinuxArtifacts(input:{
   assert.equal(sha(body),digest.replace(/^0x/,""));
   const output="source/"+relative;
   if(Object.hasOwn(files,output))assert.equal(files[output],sha(body));else await write(output,body);
+ }
+ if(web2 && Object.hasOwn(files,AUTHOR_SOURCE)){
+  const graph=join(input.rawOutputDirectory,"private-live-author.json");
+  await runOwnedCommand({lease:input.lease,executable:input.esbuildNative,executableSha256:input.esbuildNativeSha256,
+   argv:authorGraph(graph,join(input.rawOutputDirectory,"private-live-programs")),
+   environment:input.environment,cwd:input.output,outputDirectory:input.rawOutputDirectory,
+   name:"private-live-author-files",seconds:90,signal:input.signal,completedArtifactChild:true});
+  const list=await authorFiles(input.output,JSON.parse(await readFile(graph,"utf8")),path=>Object.hasOwn(files,path));
+  await write(authorFileList,Buffer.from(JSON.stringify(list)));
  }
  for(const name of ["source/backend.ts","source/package.json","source/deploy/linux/local-install-main.ts",
   ...(web2?["source/deploy/linux/web2-local-installation.ts","source/deploy/linux/web2-launch.ts",

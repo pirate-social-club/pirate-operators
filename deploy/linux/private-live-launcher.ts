@@ -260,7 +260,7 @@ export async function startPrivatePlayback(scratch: string, runtime: string, boo
         current();
         const own = (held: boolean) => { if (!held) throw new ForeignReply("private_live_reader_changed"); };
         own(reply.headers["x-pirate-writer-lifetime"] === readerLifetime);
-        own([200, 400, 404, 409, 413, 416, 429, 502, 503, 504].includes(status) && !reply.headers["content-encoding"]);
+        own([200, 400, 401, 403, 404, 409, 413, 416, 429, 502, 503, 504].includes(status) && !reply.headers["content-encoding"]);
         if (status === 200 && feed) for (const name of ["swarm-feed-index", "swarm-feed-index-next"]) {
           const value = reply.headers[name];
           own(typeof value === "string" && /^[a-f0-9]{16}$/.test(value));

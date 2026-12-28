@@ -23,18 +23,19 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # Isolated mode leaves this folder out.
-from one_server import OneServer, OneServerHost, command, status  # noqa: E402
+from one_server import OWN_FILES, OneServer, OneServerHost, command, status  # noqa: E402
 from writer_binding import BINDINGS, MIB, READ, BindingFile, Stop, compact, require, strict_json  # noqa: E402
 
 PROGRAMS = {
     "bee": "a2a5ab6245100e08fdfaa56d2f75a38b07cb286e5ff3d7fd5143775c48e3bedd",  # 2.8.5, linux-amd64
     "caddy": "a563843e11cbce39c557bd429ebb787d56f49d51d9bbb3292cd9b36b37a60cdf",  # 2.11.9
     "node": "f3432a45b03b2da0d270095fdd8813dc34cbea73f5fc8b18c7a384b7cf9b333a",  # 24.18.1
-    "bee-proxy.mjs": "8147d90f5cc9267e748d3e6206513209f2acc2e76ada6bba6de8772907317841",
+    "bee-proxy.mjs": "760a795faf722248c3aef28b1a79e8e8b1670c4cdc0eaf9461ecb8cc0aa56459",
     "viewer-pieces.mjs": "1ae604e9c962d7a78094fac5b9b54400a3b5fb71db242af02bd2cfbfda8011c7",
 }
 BEE, TLS, PROXY = "pirate-writer-bee", "pirate-writer-tls", "pirate-writer-proxy"
 PORTS = {BEE: 1633, TLS: 443, PROXY: 17633}
+RENEWED, PROXY_UNIT, KEPT = ("node", "bee-proxy.mjs", "viewer-pieces.mjs"), PROXY + ".service", "kept.json"
 NEEDED = {BEE: (1633, 1634), TLS: (80, 443), PROXY: (17633,)}  # Caddy opens 80 only to prove the names.
 KEYS = ("swarm.key", "libp2p_v2.key", "pss.key")
 DNS = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?!0x[0-9a-f]*\Z)(?=[0-9-]*[a-z])[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -140,6 +141,8 @@ class Setup(OneServer, BindingFile):
     def steps(self):
         self.mode()
         beside = "site" in self.c
+        if self.c.get("namesInside"):  # Only such a site has private Live.
+            self.h.author_account()  # Its number is fixed, so it comes before the two others.
         self.bee, self.proxy = self.h.account(BEE), self.h.account(PROXY)
         self.binding_file()  # First, so a lost file stops everything else too.
         self.etc = self.directory(self.h.etc, self.root, 0o755)
@@ -177,13 +180,50 @@ class Setup(OneServer, BindingFile):
         self.put_unit(PROXY, self.proxy_unit(len(sites)))
         self.start(PROXY, "bee-proxy.mjs", "viewer-pieces.mjs", "public.json", "node")
 
+    def renew(self):
+        """`--programs`: this release's proxy, or the one that `--keep` put into the folder, on the settings, rights and
+        records that are there. Bee keeps running. After a stop anywhere either one can follow."""
+        with self.locked():
+            rows = list(self.listed())
+            require(len(rows) == 2 and rows[0] and rows[0] == rows[1], "writer_not_installed")
+            info, kept = os.lstat(self.payload), self.payload / KEPT
+            require((info.st_uid, info.st_gid) == self.root and not info.st_mode & 0o022, "payload_folder_unsafe")
+            pins = strict_json(kept.read_bytes(), "payload_invalid") if kept.exists() else {name: PROGRAMS[name] for name in RENEWED}
+            require(set(pins) == {*RENEWED, *((*OWN_FILES, PROXY_UNIT) if kept.exists() else ())}, "payload_invalid")
+            for name, pin in pins.items():
+                require(self.digest(self.payload / name) == pin, "payload_digest_mismatch", file=name)
+            self.proxy, own = self.h.account(PROXY), self.payload if kept.exists() else Path(__file__).parent
+            # A proxy that refuses these settings never replaces the one that runs with them.
+            self.h.check_settings([str(self.payload / "node"), "--input-type=module", "-e", CHECK, str(self.payload / "bee-proxy.mjs"),
+                                   str(self.h.etc / "public.json")], self.proxy)
+            self.binding_file()
+            self.programs(RENEWED, pins)
+            for name in OWN_FILES:
+                self.put_file(self.h.library, name, (own / name).read_text())
+            self.put_unit(PROXY, (own / PROXY_UNIT).read_text() if kept.exists() else self.proxy_unit(len(rows[0])))
+            self.start(PROXY, "bee-proxy.mjs", "viewer-pieces.mjs", "public.json", "node")
+        return {"status": "renewed"}
+
+    def keep_programs(self):
+        """`--keep`: the installed proxy with its unit, for the way back. An installer from before `--programs` could
+        not bring its own proxy back, so the newer one does it from this folder. The list is written last."""
+        with self.locked():
+            require(list(self.listed()), "writer_not_installed")
+            files, pins = {name: self.h.library / name for name in (*RENEWED, *OWN_FILES)}, {}
+            for name, path in {**files, PROXY_UNIT: self.h.system / PROXY_UNIT}.items():
+                data = path.read_bytes()
+                self.put_file(self.payload, name, data, 0o755 if name in RENEWED else 0o644)
+                pins[name] = hashlib.sha256(data).hexdigest()
+            self.put_file(self.payload, KEPT, compact(pins))
+        return {"status": "kept"}
+
     # Programs, node identity and services.
 
-    def programs(self, names):
+    def programs(self, names, pins=None):
         at = self.directory(self.h.library, self.root, 0o755)
         try:
             for name in names:
-                pin = PROGRAMS[name]
+                pin = (pins or PROGRAMS)[name]
                 if self.digest(self.h.library / name) != pin:
                     try:
                         with open(self.payload / name, "rb") as source:
@@ -361,7 +401,11 @@ def load_choices(path):
     require(len(data) <= 16384, "choices_invalid")
     c = strict_json(data, "choices_invalid")
     needed, optional = {"writerHost", "gatewayHost", "gnosisRpcUrl"}, {"sites", "deniedBatches", "retainedBatches", "site", "lineMbit"}
-    require(type(c) is dict and needed <= set(c) <= needed | optional, "choices_invalid")
+    require(type(c) is dict, "choices_invalid")
+    inside = type(c.get("site")) is str and not {"writerHost", "gatewayHost"} & set(c)
+    if inside:  # A site that plays its own Lives needs no public name for its writer.
+        c.update(writerHost="writer." + c["site"], gatewayHost="gateway." + c["site"])
+    require(needed <= set(c) <= needed | optional, "choices_invalid")
     for name in ("writerHost", "gatewayHost"):
         require(type(c[name]) is str and len(c[name]) <= 253 and DNS.fullmatch(c[name]), "choices_invalid", field=name)
     require(c["writerHost"] != c["gatewayHost"], "choices_invalid", field="gatewayHost")
@@ -376,7 +420,7 @@ def load_choices(path):
             "choices_invalid", field="lineMbit")
     for name in (optional - {"site", "lineMbit"}) & set(c):
         require(type(c[name]) is list, "choices_invalid", field=name)
-    return c
+    return {**c, "namesInside": True} if inside else c
 
 
 if __name__ == "__main__":

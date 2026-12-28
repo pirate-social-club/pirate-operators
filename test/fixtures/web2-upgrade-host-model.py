@@ -72,6 +72,7 @@ class Server:
         self.expired, self.refuse, self.lost_container, self.left = False, set(), False, []
         self.live, self.payment, self.until, self.drawing_warnings, self.why, self.said, self.copies, self.late = None, None, None, [], None, "", 0, None
         self.container_running, self.last_check_drawings, self.last_upgrade_flags = True, None, None
+        self.live_side = "old"
 
     def effect(self, name, change):
         self.count += 1
@@ -84,6 +85,7 @@ class Server:
             # Nothing may ever run from a stale or mismatched definition.
             assert (web, agent, self.boot) in (("web-1", "agent-1", 1), ("web-2", "agent-2", 2), ("web-1", None, 1)), (web, agent, self.boot)
             assert self.journal is None, "the site runs over an open journal"
+            assert self.live_side == ("old" if web == "web-1" else "new"), "the site runs with the other release's Live programs"
         if self.count == self.cut:
             raise Cut(name)
 
@@ -161,6 +163,11 @@ class Server:
                     **({"why": self.why} if self.why else {})}
         return {"code": self.live, **({"why": self.why} if self.why else {})}
     def check_docker(self): pass
+    def place_live(self, side):
+        assert WEB not in self.running or side == self.live_side, "Live programs changed under a running site"
+        if side != self.live_side:
+            self.effect("Live programs moving", lambda: setattr(self, "live_side", "moving"))
+            self.effect("Live programs " + side, lambda: setattr(self, "live_side", side))
     check_writer = host.Host.check_writer
     writer_noted = False
     writer_ok = True
@@ -1811,6 +1818,7 @@ class Upgrade(unittest.TestCase):
                     def owner_approved(self): return "owner" in self.done
                     def verify_owner(self): pass
                     def check_docker(self): pass
+                    def place_live(self, side): pass
                     def check_writer(self, folder=None): pass
                     def check_space(self):
                         if cluster.space_error:

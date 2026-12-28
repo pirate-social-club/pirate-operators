@@ -123,12 +123,13 @@ export function preparePrivateLiveService(input: VerifiedInstallation, generatio
 interface Program { node: string; program: string; configPath: string }
 
 /** Stage only. No enablement, credential creation or fallback to a public listener.
- * The first setup release stays on disk when the upgrade command retires copies. */
-export function playbackUnits(policy: Web2RuntimeBindingPolicy, digest: string) {
-  const { nativeRuntimeDirectory: runtime, target, live, graph } = policy;
+ * The first setup release stays on disk when the upgrade command retires copies.
+ * An upgrade that replaces the programs names root's own copy instead. */
+export function playbackUnits(policy: Web2RuntimeBindingPolicy, digest: string, root = policy.graph.releaseRoot) {
+  const { nativeRuntimeDirectory: runtime, target, live } = policy;
   assert(selectsPaidLive(live) && live.privateWriter && !live.nodeAuthTokenFile && /^[a-f0-9]{64}$/.test(digest));
-  const paths = { node: join(graph.releaseRoot, "toolchain/node"),
-    program: join(graph.releaseRoot, "source/deploy/bee-writer/private-live-service.ts"),
+  const paths = { node: join(root, "toolchain/node"),
+    program: join(root, "source/deploy/bee-writer/private-live-service.ts"),
     configPath: join(target.stateRoot, "private-playback/private-live.json") };
   const inputs = dirname(live.feedKeyFile);
   assert(inputs === join(target.stateRoot, "inputs"));
@@ -137,6 +138,14 @@ export function playbackUnits(policy: Web2RuntimeBindingPolicy, digest: string) 
     "Accept=yes", "MaxConnections=1", "RemoveOnStop=yes", ""].join("\n");
   return { socket, service: playbackUnit(paths, runtime, inputs, 1000, digest, true) };
 }
+
+// Ubuntu 24.04 has systemd 255, which ignores PrivatePIDs. So "!" starts unshare as
+// root inside the unit's other limits. It makes the namespace with a /proc of its own,
+// and setpriv gives up root and every capability before Node runs.
+const isolation = ["CapabilityBoundingSet=CAP_SETGID CAP_SETPCAP CAP_SETUID CAP_SYS_ADMIN", "RestrictNamespaces=mnt pid",
+  "NoNewPrivileges=yes"];
+const isolate = (uid: number) => "ExecStart=!/usr/bin/unshare --pid --fork --mount-proc " +
+  `/usr/bin/setpriv --reuid=${uid} --regid=${uid} --clear-groups --bounding-set=-all `;
 
 function playbackUnit(paths: Program, runtime: string, writerInputs: string, uid: number, digest: string, paired: boolean) {
   const { node, program, configPath } = paths;
@@ -149,6 +158,7 @@ function playbackUnit(paths: Program, runtime: string, writerInputs: string, uid
     "After=pirate-writer-proxy.service",
     ...(paired ? ["BindsTo=pirate-writer-proxy.service"] : []),
     "ConditionPathIsDirectory=" + runtime,
+    "CollectMode=inactive-or-failed",
     "",
     "[Service]",
     "User=" + uid,
@@ -164,26 +174,27 @@ function playbackUnit(paths: Program, runtime: string, writerInputs: string, uid
     // other processes' filesystem views from the peer using that UID.
     "InaccessiblePaths=" + writerInputs,
     "InaccessiblePaths=-/var/lib/pirate-web2-keys -/var/lib/pirate-web2-setup -/run/docker.sock",
-    "PrivatePIDs=yes",
     "ProtectSystem=strict",
-    "RestrictNamespaces=yes",
-    "CapabilityBoundingSet=",
-    "NoNewPrivileges=yes",
+    ...isolation,
     "RestrictAddressFamilies=AF_UNIX AF_INET",
     "IPAddressDeny=any",
     "IPAddressAllow=127.0.0.1/32",
     "UnsetEnvironment=NODE_DEBUG NODE_DEBUG_NATIVE NODE_OPTIONS",
-    "ExecStart=" + [node, program, configPath, digest, ...(paired ? ["--installed"] : [])].join(" "),
+    isolate(uid) + [node, program, configPath, digest, ...(paired ? ["--installed"] : [])].join(" "),
     "StandardOutput=null",
     "StandardError=journal",
     // Only the launcher can replace both processes with a fresh shared boot.
     "Restart=no",
+    // The first process of a namespace ignores SIGTERM until its handler is there, and the proxy waits for this stop.
+    "TimeoutStopSec=5",
     "",
   ].join("\n");
 }
 
 // Reserved for a dedicated system account. No account or unit is installed here.
 export const authorUid = 986;
+/** The release files that the author loads. The release build makes this list. */
+export const authorFileList = "toolchain/private-live-author.json";
 // The receiver's ordinary tree belongs to the launcher. Verify a different,
 // root-owned copy with the system interpreter BEFORE executing even Node.
 // Only the reviewed unit supplies the config digest. No application imports.
@@ -203,7 +214,9 @@ for p in (*root.parents,*config.parents,root):
     trusted(p,True)
     require(not os.path.lexists(p/'node_modules'))
 require(digest(config)==sys.argv[3])
-files=json.loads(config.read_bytes())['bootstrap']['files']
+record=json.loads(config.read_bytes())
+files=record['files']
+require(all(record['bootstrap']['files'][k]==v for k,v in files.items()))
 seen=set()
 def fail(error): sys.exit(1)
 for folder,dirs,names in os.walk(root,onerror=fail):
@@ -231,17 +244,20 @@ export function authorUnits(policy: Web2RuntimeBindingPolicy, digest: string) {
       "ListenStream=" + socket, "SocketUser=1000", "SocketMode=0600", "DirectoryMode=0755",
       "Accept=yes", "MaxConnections=1", "RemoveOnStop=yes", ""].join("\n"),
     service: ["[Unit]", "Description=Private Live author", "After=pirate-writer-proxy.service",
-      "BindsTo=pirate-writer-proxy.service", "", "[Service]", "User=" + authorUid, "Group=" + authorUid,
-      "StandardInput=socket", "Restart=no", "UMask=0077", "LimitCORE=0", "PrivatePIDs=yes", "PrivateTmp=yes",
-      "ProtectSystem=strict", "ProtectHome=yes", "RestrictNamespaces=yes", "CapabilityBoundingSet=", "NoNewPrivileges=yes",
+      "BindsTo=pirate-writer-proxy.service", "CollectMode=inactive-or-failed", "", "[Service]", "User=" + authorUid, "Group=" + authorUid,
+      "StandardInput=socket", "Restart=no", "UMask=0077", "LimitCORE=0", "PrivateTmp=yes",
+      // The first process of a namespace ignores SIGTERM. The author keeps nothing that a stop could lose.
+      "KillSignal=SIGKILL",
+      "ProtectSystem=strict", "ProtectHome=yes", ...isolation,
       "InaccessiblePaths=" + target.stateRoot + " " + nativeRuntimeDirectory + " " + policy.graph.releaseRoot,
       "InaccessiblePaths=-/var/lib/pirate-web2-keys -/var/lib/pirate-web2-setup -/run/docker.sock",
-      "ReadOnlyPaths=" + authorStore + " " + root,
+      // systemd drops ReadOnlyPaths below a system that is read-only already. The program checks for these mounts.
+      "BindReadOnlyPaths=" + authorStore + " " + root,
       "LoadCredential=started:/var/lib/pirate-writer-setup/started-pirate-writer-proxy.json",
       "RestrictAddressFamilies=AF_UNIX AF_INET", "IPAddressDeny=any", "IPAddressAllow=127.0.0.1/32",
       "UnsetEnvironment=NODE_DEBUG NODE_DEBUG_NATIVE NODE_OPTIONS NODE_PATH NODE_V8_COVERAGE NODE_COMPILE_CACHE LD_PRELOAD LD_LIBRARY_PATH",
       "ExecStartPre=/usr/bin/python3 -I -B -c " + JSON.stringify(preflight) + " " + root + " " + args,
-      "ExecStart=" + root + "/toolchain/node " + root + "/source/deploy/bee-writer/private-live-author.ts " + args + " --installed",
-      "StandardOutput=null", "StandardError=null", ""].join("\n"),
+      isolate(authorUid) + root + "/toolchain/node " + root + "/source/deploy/bee-writer/private-live-author.ts " + args + " --installed",
+      "StandardOutput=null", "StandardError=journal", ""].join("\n"),
   };
 }

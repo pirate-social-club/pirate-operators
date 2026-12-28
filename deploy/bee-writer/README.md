@@ -58,6 +58,8 @@ Before the file is finished, any other entry in its directory also counts as unk
 
 Name the site in the choices as `site`, and leave out `sites`. [The guide](../../docs/BARE-SERVER-GUIDE.md#for-live-only-install-the-storage-writer) has the steps. The payload then needs no `caddy`: the site's own Caddy is the only one on ports 80 and 443, and hands the two names to the proxy on `127.0.0.1:17633`. A writer cannot change between its own server and the site's (`writer_mode_fixed`).
 
+Leave out `writerHost` and `gatewayHost` when the site's main address is a Handshake name. The installer then uses `writer.<site>` and `gateway.<site>`. Nobody registers, resolves or sees them: the site itself carries uploads and playback, and both names are only labels on `127.0.0.1`. Status shows `"names": "inside"`. An ordinary site publishes both names, so setup refuses it without them (`live_writer_names_missing`).
+
 This is only for a new installation of the site. Its first signed policy names the writer, and an upgrade keeps those names but cannot add or change them.
 
 The site always comes first:
@@ -115,4 +117,4 @@ If the marker is missing or damaged but the file is known to be the latest one, 
 
 `run-offline.sh <node binary>` runs the suite in a sandbox without network access. It needs `bwrap` and `flock`. The suite is not part of `npm test` or CI, because it needs that sandbox.
 
-`run-installer-offline.sh <node binary> <caddy binary> <bee binary>` runs the installer's suite the same way. It stops the installer after every write, simulates a power loss at each of those points, and checks the result with the real programs. It does not cover systemd starting the units, real accounts, a mounted disk, a public certificate or a synchronized node.
+`run-installer-offline.sh <node binary> <caddy binary> <bee binary>` runs the installer's suite the same way. It stops the installer after every write, simulates a power loss at each of those points, and checks the result with the real programs. `test/writer-installer.test.ts` runs the same suite in the ordinary checks, without the one case that needs the real Bee and Caddy. It does not cover systemd starting the units, real accounts, a mounted disk, a public certificate or a synchronized node.

@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { PrivateKey } from "@ethersphere/bee-js";
 import { build } from "esbuild";
 import { Miniflare, Response as LocalResponse, type Request as LocalRequest } from "miniflare";
@@ -93,10 +93,8 @@ test("private Live native configuration reserves the socket for the application 
 // Simulate the already verified original, Directory answer and unrelated
 // publisher ports. Keep the D1 original check, Linux entry, installed Live
 // composition, HTTP handlers, publication journal and service fetch real.
-// This takes 99 to 106 seconds on GitHub. The next batch splits it.
-test("private Live installed media read, restart, replacement and retirement through body completion",
-  { timeout: 240_000 }, async t => {
-  const { render, selected, config, origin, communityId, original } = await installation();
+async function bundle() {
+  const site = await installation(), { selected, config, original } = site;
   const upgrade = { originalDigest: selected.originalDigest, record: { body: { generation: 2 } },
     releaseSha256: "e".repeat(64) };
   const upgraded = { ...selected, generation: 2 };
@@ -256,6 +254,13 @@ test("private Live installed media read, restart, replacement and retirement thr
       ` }));
     } }],
   });
+  return { ...site, upgrade, upgraded, replacement, script: app.outputFiles[0]!.text };
+}
+let bundled: ReturnType<typeof bundle> | undefined;
+
+/** Each test has its own database, peers and workers. Only the bundle is shared. */
+async function playback(t: TestContext) {
+  const { render, selected, origin, communityId, original, upgrade, upgraded, replacement, script } = await (bundled ??= bundle());
   const root = await mkdtemp(join(tmpdir(), "private-live-"));
   let worker: Miniflare | undefined, current = "", active = "", publicRead = false;
   t.after(async () => { await worker?.dispose(); await rm(root, { recursive: true, force: true }); });
@@ -335,6 +340,9 @@ test("private Live installed media read, restart, replacement and retirement thr
   async function boot(id: string, mode: "private" | "missing" | "public" = "private", override = {}, option = selected,
       upgradeFile?: string, bootLocal?: unknown) {
     await worker?.dispose();
+    // A test that ran out of time has already cleaned up. Another worker
+    // would never be closed, and would keep the whole process alive.
+    t.signal.throwIfAborted();
     const rendered = render(id.repeat(64), mode === "public" ? undefined : option, undefined, upgradeFile);
     const application = rendered.split('(name="application",worker=(')[1]!.split("globalOutbound=")[0]!;
     const bindings: Record<string, string> = { LIVE_SWARM_FEED_PRIVATE_KEY: feed,
@@ -353,7 +361,7 @@ test("private Live installed media read, restart, replacement and retirement thr
       bindings.NATIVE_LIVE_WRITER_JSON = JSON.stringify({ ...applicationIdentity, bootLocal });
     }
     worker = new Miniflare({
-      cf: false, modules: true, script: app.outputFiles[0]!.text, compatibilityDate: "2026-08-06",
+      cf: false, modules: true, script, compatibilityDate: "2026-08-06",
       compatibilityFlags: ["nodejs_compat"], d1Databases: { DB: "site" }, d1Persist: root, r2Buckets: ["MEDIA"],
       bindings: { ...bindings, ...override },
       serviceBindings: {
@@ -400,6 +408,7 @@ test("private Live installed media read, restart, replacement and retirement thr
     VALUES (?,?,1,'segment-1.m4s','media','confirmed',5,?,?)`).bind(communityId, broadcast.id, now, reference).run();
   const path = "/api/public/live/" + postId + "/segment-1.m4s";
   async function read(expected: number, body = "piece", route = path, method = "GET") {
+    t.signal.throwIfAborted();
     const response = await worker!.dispatchFetch(origin + route, { method, headers: { [header]: current, [readerHeader]: h("7"), cookie: "test=1" } });
     const text = await response.text();
     assert.equal(response.status, expected, text);
@@ -424,27 +433,7 @@ test("private Live installed media read, restart, replacement and retirement thr
     return { policy, exposed: page.headers.has("x-fixture-writer") };
   }
   const document = await viewer();
-  await t.test("only playback directives admit the exact configured gateway origin", () => {
-    assert.deepEqual(document.policy.split(";").map(d => d.trim().split(/\s+/))
-      .filter(d => d.includes(gatewayOrigin)).map(d => d[0]).sort(), ["connect-src", "media-src"]);
-  });
-  await t.test("the application page receives no private writer", () => assert.equal(document.exposed, false));
-
   const dance = "/dance/" + communityId;
-  await t.test("Dance and viewer documents have the same installed playback policy", async () => {
-    for (const route of ["/", "/index.html", broadcast.postPath.slice(0, -1), "/dance", "/dance/",
-      dance + "/posts/" + postId, dance + "/songs/" + postId, dance + "/queue",
-      dance + "/reviews/fixture", dance + "/reviews/fixture/recording"]) {
-      const shell = await viewer(route);
-      assert.deepEqual(shell, document, route);
-      assert.deepEqual(shell.policy.split(";").map(d => d.trim()).filter(d => d.includes(gatewayOrigin)),
-        playbackDirectives, route);
-    }
-    for (const route of ["/dance-other", "/wallet", "/verify/very", "/operator/rewards", "/unrelated"]) {
-      const other = await viewer(route);
-      assert(!other.policy.includes(gatewayOrigin) && !other.exposed, route);
-    }
-  });
 
   // An acknowledged feed update can be visible before its journal status
   // advances. Serve its real inline bytes and reconstruct them from R2 and D1.
@@ -460,32 +449,19 @@ test("private Live installed media read, restart, replacement and retirement thr
   const versionKey = `live/${communityId}/broadcast/${broadcast.id}/swarm-version/00000002/live.m3u8`;
   await runtime.media.put(versionKey, playlist);
   const manifest = "/api/public/live/" + postId + "/live.m3u8";
-  await t.test("ordinary private playback uses the original relative playlist", async () => {
-    await read(200, playlist, manifest);
-    assert.equal(feedReads, 1);
-  });
-  await t.test("the phone playlist names the installed reader's own file", async () => {
-    const phone = await worker!.dispatchFetch(origin + manifest, { headers: { "x-pirate-live-playlist": "relative" } });
-    assert.equal(phone.status, 200);
-    assert.equal(await phone.text(), playlist);
-  });
-  for (status of [201, 202, 203, 206]) {
-    await t.test("refuse inline playlist with status " + status, async () => {
-      const before = feedReads;
-      await read(503, "", manifest);
-      assert.ok(feedReads > before);
-    });
+
+  const upgradeFile = "/fixture/upgrade";
+  let installed: Awaited<ReturnType<Miniflare["getD1Database"]>>, firstReader = "", nextReader = "";
+  async function install(value: typeof upgrade) {
+    await installed.prepare("INSERT OR REPLACE INTO _pirate_web2_active_release VALUES(1,?,?,?,?,?)")
+      .bind(selected.originalDigest, value.record.body.generation, nativeDigest(value), value.releaseSha256, canonical(value)).run();
   }
-  for (status of [203, 200]) {
-    await t.test("retirement during playlist body with status " + status, async () => {
-      delay = "body";
-      arrived = Promise.withResolvers<void>(); hold = Promise.withResolvers<void>();
-      const pending = read(503, "", manifest);
-      await Promise.race([arrived.promise, pending.then(() => assert.fail("feed not reached"))]);
-      active = "retired";
-      hold.resolve();
-      try { await pending; } finally { active = current; delay = undefined; }
-    });
+  async function activate() {
+    installed = await worker!.getD1Database("DB");
+    await installed.prepare(`CREATE TABLE _pirate_web2_active_release(singleton INTEGER PRIMARY KEY,
+      original_digest TEXT,generation INTEGER,upgrade_digest TEXT,release_sha256 TEXT,upgrade_json TEXT)`).run();
+    await install(upgrade);
+    await (await worker!.getR2Bucket("MEDIA")).put(versionKey, playlist);
   }
   // Keep the first body open until the slow-feed retry passes its own EOF
   // checks. Hold the retry's R2 read across the first body's final checks.
@@ -533,398 +509,471 @@ test("private Live installed media read, restart, replacement and retirement thr
       }
     });
   }
-  for (const method of ["GET", "HEAD"]) {
-    await overlap(method, "current");
-    await overlap(method, "retired");
-  }
-  for (const method of ["GET", "HEAD"]) for (const outcome of ["late", "cancel"]) {
-    await t.test(method + " direct losing HEAD after version release, " + outcome, async () => {
-      const initial = probes, attempts = feedReads;
-      const losing = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>();
-      const completion = Promise.withResolvers<void>();
-      arrived = Promise.withResolvers<void>(); hold = Promise.withResolvers<void>();
-      versionRead = Promise.withResolvers<void>(); releaseVersion = Promise.withResolvers<void>();
-      delay = "body";
-      const pending = worker!.dispatchFetch(origin + manifest, { method, headers: { "x-fixture-overlap": outcome } });
-      const early = pending.then(() => assert.fail("winner released before completion proof"));
-      try {
-        await Promise.race([arrived.promise, early]);
-        delay = undefined;
-        await Promise.race([versionRead.promise, early]);
-        assert.equal(probes - initial, 3);
-        finalProbe = () => {
-          if (probes - initial === 4) {
-            losing.resolve();
-            return reply.promise;
-          }
-          completion.resolve();
-        };
-        hold.resolve();
-        await Promise.race([losing.promise, early]);
-        releaseVersion.resolve();
-        await Promise.race([completion.promise, early]);
-        reply.resolve();
-        const response = await pending, body = await response.text();
-        assert.equal(response.status, outcome === "late" ? 503 : 200, body);
-        assert.equal(probes - initial, 5);
-        assert.equal(feedReads - attempts, 2);
-        if (method === "HEAD") assert.equal(body, "");
-        else if (outcome === "cancel") assert.equal(body, playlist);
-        else assert(!body.includes("#EXTM3U") && !body.includes(reference));
-      } finally {
-        hold.resolve(); releaseVersion.resolve(); reply.resolve();
-        finalProbe = undefined; delay = undefined;
-      }
-    });
-  }
-  const admission = db.prepare("UPDATE live_broadcasts SET admission_state=?,broadcast_json=? WHERE broadcast_id=?");
-  for (const [state, expected, method] of [["unpublished", 404, "GET"], ["ended", 410, "HEAD"]] as const) {
-    await t.test(method + " rechecks " + state + " broadcast after playlist read", async () => {
-      delay = "body";
-      arrived = Promise.withResolvers<void>(); hold = Promise.withResolvers<void>();
-      const pending = read(expected, "", manifest, method);
-      try {
-        await Promise.race([arrived.promise, pending.then(() => assert.fail("feed not reached"))]);
-        const changed = state === "ended" ? { ...broadcast, state, endedAtMs: now, replayUntilMs: now } : broadcast;
-        await admission.bind(state, JSON.stringify(changed), broadcast.id).run();
-        hold.resolve();
-        await pending;
-      } finally {
-        hold.resolve(); delay = undefined;
-        await admission.bind("live", JSON.stringify(broadcast), broadcast.id).run();
-      }
-    });
-  }
-  await boot("2");
-  assert.notEqual(current, active);
-  await read(503);
-  assert.equal(reads.length, 1);
-  active = current;
-  await read(200);
-  for (delay of ["headers", "body"] as const) {
-    arrived = Promise.withResolvers<void>(); hold = Promise.withResolvers<void>();
-    const pending = read(503);
-    await Promise.race([arrived.promise, pending.then(() => assert.fail("peer not reached"))]);
-    active = "retired";
-    hold.resolve();
-    await pending;
-    active = current;
-  }
-  delay = undefined;
-  await read(503, "", "/api/live/setup");
-  await read(503, "", "/api/live/setup", "POST");
-  await read(503, "", "/api/public/live-payment/" + reference);
-  await boot("3", "missing");
-  await read(503);
-  await read(503, "", "/api/live/setup", "POST");
-  await boot("4", "private", { LIVE_PAID_OWNER: a("3") });
-  active = current;
-  await read(503);
-  await read(503, "", "/api/live/setup", "POST");
-  const off = await viewer();
-  assert(!off.policy.includes(gatewayOrigin));
-  await boot("a", "private", { LIVE_SWARM_GATEWAY_URL: "https://other.invalid" });
-  assert.equal((await viewer()).policy, off.policy);
-  assert.deepEqual(await viewer(dance + "/posts/" + postId), off);
-  await read(503);
-  await boot("5", "private", { NATIVE_LIVE_WRITER_JSON: "" });
-  await read(503);
-  await boot("8", "private", {}, { ...selected, generation: 2 });
-  active = current;
-  await read(503);
-  await boot("9", "private", {}, { ...selected, feedOwner: a("9").slice(2) });
-  active = current;
-  await read(503);
-  assert.deepEqual(await viewer(), off);
-  await boot("6");
-  active = current;
-  const restarted = await worker!.getD1Database("DB");
-  await restarted.prepare("UPDATE native_application_original SET original_digest='changed'").run();
-  await read(503);
-  await restarted.prepare("UPDATE native_application_original SET original_digest=?").bind(nativeDigest(original)).run();
-  assert.equal(await restarted.prepare("SELECT count(*) FROM live_paid_orders").first("count(*)"), 0);
-  assert.equal(reads.length, 4);
-  assert.deepEqual(denied, []);
-  assert.deepEqual(outside, []);
-  await boot("7", "public");
-  await read(200, "public");
-  const ordinary = await viewer();
-  await t.test("private and ordinary playback allow identical origins", () => assert.equal(document.policy, ordinary.policy));
-  assert.equal(ordinary.policy.replaceAll(" " + gatewayOrigin, ""), off.policy);
-  assert.deepEqual(outside, ["GET " + nodeUrl + object]);
 
-  const upgradeFile = "/fixture/upgrade";
-  await boot("b", "private", {}, upgraded, upgradeFile);
-  active = current;
-  await read(503);
-  const installed = await worker!.getD1Database("DB");
-  await installed.prepare(`CREATE TABLE _pirate_web2_active_release(singleton INTEGER PRIMARY KEY,
-    original_digest TEXT,generation INTEGER,upgrade_digest TEXT,release_sha256 TEXT,upgrade_json TEXT)`).run();
-  async function install(value: typeof upgrade) {
-    await installed.prepare("INSERT OR REPLACE INTO _pirate_web2_active_release VALUES(1,?,?,?,?,?)")
-      .bind(selected.originalDigest, value.record.body.generation, nativeDigest(value), value.releaseSha256, canonical(value)).run();
-  }
-  await install(upgrade);
-  await (await worker!.getR2Bucket("MEDIA")).put(versionKey, playlist);
-  for (const method of ["GET", "HEAD"]) {
-    await overlap(method, "changed");
-    await overlap(method, "replacement");
-    await overlap(method, "unchanged");
-  }
-  await read(200);
-  await read(503, "", "/api/live/setup", "POST");
-  await read(503, "", "/api/live/broadcasts", "POST");
-  await read(503, "", "/api/live/setup/" + broadcast.setupId + "/go-live", "POST");
-  await read(503, "", "/api/live/broadcast/" + broadcast.id + "/file/segment-2.m4s", "PUT");
-  await read(503, "", "/api/public/live-payment/" + reference);
-  assert.deepEqual(await viewer(), document);
-  delay = "body";
-  arrived = Promise.withResolvers<void>(); hold = Promise.withResolvers<void>();
-  const pending = read(503);
-  await Promise.race([arrived.promise, pending.then(() => assert.fail("upgraded peer not reached"))]);
-  await installed.prepare("UPDATE _pirate_web2_active_release SET generation=3").run();
-  hold.resolve();
-  await pending;
-  delay = undefined;
-  await read(503);
-  await installed.prepare("UPDATE _pirate_web2_active_release SET generation=2").run();
-  assert.equal(await installed.prepare("SELECT original_digest FROM native_application_original").first("original_digest"),
-    selected.originalDigest);
-  assert.equal(await installed.prepare("SELECT count(*) FROM live_paid_orders").first("count(*)"), 0);
-  for (const option of [selected, { ...upgraded, originalDigest: nativeDigest(upgrade) }]) {
-    await boot("c", "private", {}, option, upgradeFile);
-    active = current;
-    await read(503);
-  }
-  await boot("d");
-  active = current;
-  await read(503);
-  assert.equal(reads.length, 6);
-  assert.deepEqual(denied, []);
-  assert.deepEqual(outside, ["GET " + nodeUrl + object]);
+  async function direct() {
+    await t.test("only playback directives admit the exact configured gateway origin", () => {
+      assert.deepEqual(document.policy.split(";").map(d => d.trim().split(/\s+/))
+        .filter(d => d.includes(gatewayOrigin)).map(d => d[0]).sort(), ["connect-src", "media-src"]);
+    });
+    await t.test("the application page receives no private writer", () => assert.equal(document.exposed, false));
 
-  // The supervised socket keeps its application boot across reader restarts.
-  // Its independent reader proof must not change within a single selection.
-  await boot("e", "private", {}, upgraded, upgradeFile, true);
-  active = current;
-  const supervised = await worker!.getD1Database("DB");
-  await (await worker!.getR2Bucket("MEDIA")).put(versionKey, playlist);
-  const firstReader = hashJson({ ...applicationIdentity, bootId: "4".repeat(64) });
-  const nextReader = hashJson({ ...applicationIdentity, bootId: "5".repeat(64) });
-  readerProof = firstReader;
-  await t.test("supervised reader and author use unchanged application identity", async () => {
-    await read(200);
-    assert.deepEqual(await viewer(), document);
-    const payment = await worker!.dispatchFetch(origin + "/api/public/live-payment/" + reference);
-    assert.equal(payment.status, 404);
-    assert.deepEqual(await payment.json(), { error: "live_payment_not_found" });
-    assert(authorProbes > 0);
-  });
-  await t.test("a selector hashed into the application proof cannot replace reader evidence", async () => {
-    active = hashJson({ ...applicationIdentity, bootLocal: true });
-    readerProof = undefined;
-    try { await read(503); } finally { active = current; readerProof = firstReader; }
-  });
-  for (const [step, label] of ["opening HEAD", "media GET", "final HEAD"].entries()) {
-    await t.test("supervised reader proof on " + label, async () => {
-      for (const fault of [undefined, "bad", "0x" + "A".repeat(64), firstReader + ", " + firstReader,
-          ...(step ? [nextReader] : [])]) {
-        let turn = 0;
-        evidence = () => turn++ === step ? fault : firstReader;
-        try {
-          await read(503);
-          assert.equal(turn, step + 1);
-        } finally { evidence = undefined; }
+    await t.test("Dance and viewer documents have the same installed playback policy", async () => {
+      for (const route of ["/", "/index.html", broadcast.postPath.slice(0, -1), "/dance", "/dance/",
+        dance + "/posts/" + postId, dance + "/songs/" + postId, dance + "/queue",
+        dance + "/reviews/fixture", dance + "/reviews/fixture/recording"]) {
+        const shell = await viewer(route);
+        assert.deepEqual(shell, document, route);
+        assert.deepEqual(shell.policy.split(";").map(d => d.trim()).filter(d => d.includes(gatewayOrigin)),
+          playbackDirectives, route);
+      }
+      for (const route of ["/dance-other", "/wallet", "/verify/very", "/operator/rewards", "/unrelated"]) {
+        const other = await viewer(route);
+        assert(!other.policy.includes(gatewayOrigin) && !other.exposed, route);
       }
     });
-  }
-  await t.test("reader evidence does not override a conflicting application lifetime", async () => {
-    active = firstReader;
-    try { await read(503); } finally { active = current; }
-  });
-  await t.test("a new request may bind the replacement reader", async () => {
-    readerProof = nextReader;
-    await read(200);
-    readerProof = firstReader;
-    await read(200);
-  });
-  await t.test("raw selection change during a media reply retires the reader", async () => {
-    const before = reads.length;
-    const changed = await worker!.dispatchFetch(origin + path, { headers: { "x-fixture-change": "raw" } });
-    assert.equal(changed.status, 503, await changed.text());
-    assert.equal(reads.length, before + 1);
-  });
-  await t.test("a refused feed GET without reader evidence cannot retry as another reader", async () => {
-    const before = feedReads;
-    let step = 0;
-    evidence = () => {
-      if (++step === 2) { status = 503; return undefined; }
-      status = 200;
-      return step > 2 ? nextReader : firstReader;
-    };
-    try {
-      await read(503, "", manifest);
-      assert.equal(feedReads, before + 1);
-    } finally { status = 200; evidence = undefined; }
-  });
-  // Final HEAD runs after the asynchronous release check. A second
-  // response may have already passed its own checks and be waiting on R2.
-  await overlap("GET", "reader");
-  await overlap("HEAD", "reader");
-  const visibility = supervised.prepare("UPDATE live_broadcasts SET admission_state=?,broadcast_json=? WHERE broadcast_id=?");
-  async function afterEOF(method: string, route: string, change: "loss" | "swap" | "release" | "unpublished" | "ended") {
-    const media = route === manifest ? "playlist" : "file";
-    await t.test(method + " supervised " + media + " during final visibility check with " + change, async () => {
-      const before = probes, attempts = feedReads + reads.length;
-      versionRead = Promise.withResolvers<void>(); releaseVersion = Promise.withResolvers<void>();
-      const pending = worker!.dispatchFetch(origin + route, { method, headers: { "x-fixture-visibility": "1" } });
-      try {
-        await Promise.race([versionRead.promise, pending.then(() => assert.fail("visibility check not reached"))]);
-        assert.equal(probes - before, 2);
-        assert.equal(feedReads + reads.length - attempts, 1);
-        if (change === "release") await supervised.prepare("UPDATE _pirate_web2_active_release SET generation=3").run();
-        else readerProof = change === "swap" ? nextReader : undefined;
-        if (change === "unpublished" || change === "ended") {
-          const changed = change === "ended" ? { ...broadcast, state: change, endedAtMs: now, replayUntilMs: now } : broadcast;
-          await visibility.bind(change, JSON.stringify(changed), broadcast.id).run();
-        }
-        releaseVersion.resolve();
-        const response = await pending, body = await response.text();
-        assert.equal(response.status, change === "unpublished" ? 404 : change === "ended" ? 410 : 503, body);
-        assert(!body.includes("piece") && !body.includes("#EXTM3U") && !body.includes(reference));
-        if (method === "HEAD") assert.equal(body, "");
-        assert.equal(feedReads + reads.length - attempts, 1);
-        if (change === "swap") await read(200, route === manifest ? playlist : "piece", route);
-        if (change === "loss") assert.deepEqual(await viewer(), document);
-      } finally {
-        releaseVersion.resolve();
-        readerProof = firstReader;
-        if (change === "release") await supervised.prepare("UPDATE _pirate_web2_active_release SET generation=2").run();
-        if (change === "unpublished" || change === "ended")
-          await visibility.bind("live", JSON.stringify(broadcast), broadcast.id).run();
-      }
+
+    await t.test("ordinary private playback uses the original relative playlist", async () => {
+      await read(200, playlist, manifest);
+      assert.equal(feedReads, 1);
     });
-  }
-  for (const method of ["GET", "HEAD"]) {
-    for (const route of [manifest, path]) {
-      await afterEOF(method, route, "loss");
-      await afterEOF(method, route, "swap");
+    await t.test("the phone playlist names the installed reader's own file", async () => {
+      const phone = await worker!.dispatchFetch(origin + manifest, { headers: { "x-pirate-live-playlist": "relative" } });
+      assert.equal(phone.status, 200);
+      assert.equal(await phone.text(), playlist);
+    });
+    for (status of [201, 202, 203, 206]) {
+      await t.test("refuse inline playlist with status " + status, async () => {
+        const before = feedReads;
+        await read(503, "", manifest);
+        assert.ok(feedReads > before);
+      });
     }
-  }
-  await afterEOF("GET", path, "release");
-  await afterEOF("GET", manifest, "unpublished");
-  await afterEOF("HEAD", path, "ended");
-  for (const method of ["GET", "HEAD"]) for (const route of [manifest, path]) {
-    for (const change of ["withdrawal", "expiry"]) {
-      const media = route === manifest ? "playlist" : "file";
-      await t.test(method + " supervised " + media + " " + change + " during last identity HEAD", async () => {
-        const before = probes, attempts = feedReads + reads.length;
-        const reached = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
-        const replayUntilMs = Date.now() + 600;
-        if (change === "expiry") {
-          const replay = { ...broadcast, state: "ended", endedAtMs: now, replayUntilMs };
-          await visibility.bind("ended", JSON.stringify(replay), broadcast.id).run();
-        }
-        finalProbe = async () => {
-          if (probes - before !== 3) return;
-          reached.resolve();
-          await resume.promise;
-        };
+    for (status of [203, 200]) {
+      await t.test("retirement during playlist body with status " + status, async () => {
+        delay = "body";
+        arrived = Promise.withResolvers<void>(); hold = Promise.withResolvers<void>();
+        const pending = read(503, "", manifest);
+        await Promise.race([arrived.promise, pending.then(() => assert.fail("feed not reached"))]);
+        active = "retired";
+        hold.resolve();
+        try { await pending; } finally { active = current; delay = undefined; }
+      });
+    }
+    for (const method of ["GET", "HEAD"]) {
+      await overlap(method, "current");
+      await overlap(method, "retired");
+    }
+    for (const method of ["GET", "HEAD"]) for (const outcome of ["late", "cancel"]) {
+      await t.test(method + " direct losing HEAD after version release, " + outcome, async () => {
+        const initial = probes, attempts = feedReads;
+        const losing = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>();
+        const completion = Promise.withResolvers<void>();
+        arrived = Promise.withResolvers<void>(); hold = Promise.withResolvers<void>();
+        versionRead = Promise.withResolvers<void>(); releaseVersion = Promise.withResolvers<void>();
+        delay = "body";
+        const pending = worker!.dispatchFetch(origin + manifest, { method, headers: { "x-fixture-overlap": outcome } });
+        const early = pending.then(() => assert.fail("winner released before completion proof"));
         try {
-          const pending = worker!.dispatchFetch(origin + route, { method });
-          await Promise.race([reached.promise, pending.then(() => assert.fail("last HEAD not reached"))]);
-          assert.equal(feedReads + reads.length - attempts, 1);
-          if (change === "withdrawal") {
-            await visibility.bind("unpublished", JSON.stringify(broadcast), broadcast.id).run();
-          } else {
-            assert.ok(Date.now() < replayUntilMs);
-            while (Date.now() < replayUntilMs)
-              await new Promise(resolve => setTimeout(resolve, replayUntilMs - Date.now()));
-          }
-          resume.resolve();
+          await Promise.race([arrived.promise, early]);
+          delay = undefined;
+          await Promise.race([versionRead.promise, early]);
+          assert.equal(probes - initial, 3);
+          finalProbe = () => {
+            if (probes - initial === 4) {
+              losing.resolve();
+              return reply.promise;
+            }
+            completion.resolve();
+          };
+          hold.resolve();
+          await Promise.race([losing.promise, early]);
+          releaseVersion.resolve();
+          await Promise.race([completion.promise, early]);
+          reply.resolve();
           const response = await pending, body = await response.text();
-          assert.equal(probes - before, 3);
-          assert.equal(feedReads + reads.length - attempts, 1);
-          assert.equal(response.status, change === "withdrawal" ? 404 : 410, body);
-          assert(!body.includes("piece") && !body.includes("#EXTM3U") && !body.includes(reference));
+          assert.equal(response.status, outcome === "late" ? 503 : 200, body);
+          assert.equal(probes - initial, 5);
+          assert.equal(feedReads - attempts, 2);
           if (method === "HEAD") assert.equal(body, "");
-          else assert.equal(JSON.parse(body).error, change === "withdrawal" ? "live_broadcast_not_found" : "live_replay_expired");
+          else if (outcome === "cancel") assert.equal(body, playlist);
+          else assert(!body.includes("#EXTM3U") && !body.includes(reference));
         } finally {
-          resume.resolve();
-          finalProbe = undefined;
-          await visibility.bind("live", JSON.stringify(broadcast), broadcast.id).run();
+          hold.resolve(); releaseVersion.resolve(); reply.resolve();
+          finalProbe = undefined; delay = undefined;
         }
       });
     }
+    const admission = db.prepare("UPDATE live_broadcasts SET admission_state=?,broadcast_json=? WHERE broadcast_id=?");
+    for (const [state, expected, method] of [["unpublished", 404, "GET"], ["ended", 410, "HEAD"]] as const) {
+      await t.test(method + " rechecks " + state + " broadcast after playlist read", async () => {
+        delay = "body";
+        arrived = Promise.withResolvers<void>(); hold = Promise.withResolvers<void>();
+        const pending = read(expected, "", manifest, method);
+        try {
+          await Promise.race([arrived.promise, pending.then(() => assert.fail("feed not reached"))]);
+          const changed = state === "ended" ? { ...broadcast, state, endedAtMs: now, replayUntilMs: now } : broadcast;
+          await admission.bind(state, JSON.stringify(changed), broadcast.id).run();
+          hold.resolve();
+          await pending;
+        } finally {
+          hold.resolve(); delay = undefined;
+          await admission.bind("live", JSON.stringify(broadcast), broadcast.id).run();
+        }
+      });
+    }
+    assert.deepEqual(denied, []);
+    assert.deepEqual(outside, []);
   }
-  for (const method of ["GET", "HEAD"]) for (const route of [manifest, path]) {
-    await t.test(method + " loses the pinned reader during the last broadcast lookup " + route, async () => {
-      const before = watches, attempts = feedReads + reads.length, authors = authorProbes;
-      versionRead = Promise.withResolvers<void>(); releaseVersion = Promise.withResolvers<void>();
-      const pending = worker!.dispatchFetch(origin + route, { method, headers: { "x-fixture-visibility": "last" } });
-      try {
-        await Promise.race([versionRead.promise, pending.then(() => assert.fail("last lookup not reached"))]);
-        assert.equal(watches - before, 1);
-        readerProof = nextReader;
-        endWatch!();
-        releaseVersion.resolve();
-        const response = await pending, body = await response.text();
-        assert.equal(response.status, 503, body);
-        assert.equal(response.headers.get("x-fixture-lookup"), "after-eof");
-        assert(!body.includes("piece") && !body.includes("#EXTM3U") && !body.includes(reference));
-        if (method === "HEAD") assert.equal(body, "");
-        assert.equal(feedReads + reads.length - attempts, 1);
-        assert.equal(authorProbes, authors);
-        await read(200, route === manifest ? playlist : "piece", route);
-      } finally {
-        releaseVersion.resolve();
-        readerProof = firstReader;
-      }
+
+  async function selection() {
+    await boot("2");
+    assert.notEqual(current, active);
+    await read(503);
+    assert.equal(reads.length, 1);
+    active = current;
+    await read(200);
+    for (delay of ["headers", "body"] as const) {
+      arrived = Promise.withResolvers<void>(); hold = Promise.withResolvers<void>();
+      const pending = read(503);
+      await Promise.race([arrived.promise, pending.then(() => assert.fail("peer not reached"))]);
+      active = "retired";
+      hold.resolve();
+      await pending;
+      active = current;
+    }
+    delay = undefined;
+    await read(503, "", "/api/live/setup");
+    await read(503, "", "/api/live/setup", "POST");
+    await read(503, "", "/api/public/live-payment/" + reference);
+    await boot("3", "missing");
+    await read(503);
+    await read(503, "", "/api/live/setup", "POST");
+    await boot("4", "private", { LIVE_PAID_OWNER: a("3") });
+    active = current;
+    await read(503);
+    await read(503, "", "/api/live/setup", "POST");
+    const off = await viewer();
+    assert(!off.policy.includes(gatewayOrigin));
+    await boot("a", "private", { LIVE_SWARM_GATEWAY_URL: "https://other.invalid" });
+    assert.equal((await viewer()).policy, off.policy);
+    assert.deepEqual(await viewer(dance + "/posts/" + postId), off);
+    await read(503);
+    await boot("5", "private", { NATIVE_LIVE_WRITER_JSON: "" });
+    await read(503);
+    await boot("8", "private", {}, { ...selected, generation: 2 });
+    active = current;
+    await read(503);
+    await boot("9", "private", {}, { ...selected, feedOwner: a("9").slice(2) });
+    active = current;
+    await read(503);
+    assert.deepEqual(await viewer(), off);
+    await boot("6");
+    active = current;
+    const restarted = await worker!.getD1Database("DB");
+    await restarted.prepare("UPDATE native_application_original SET original_digest='changed'").run();
+    await read(503);
+    await restarted.prepare("UPDATE native_application_original SET original_digest=?").bind(nativeDigest(original)).run();
+    assert.equal(await restarted.prepare("SELECT count(*) FROM live_paid_orders").first("count(*)"), 0);
+    assert.equal(reads.length, 4);
+    assert.deepEqual(denied, []);
+    assert.deepEqual(outside, []);
+    await boot("7", "public");
+    await read(200, "public");
+    const ordinary = await viewer();
+    await t.test("private and ordinary playback allow identical origins", () => assert.equal(document.policy, ordinary.policy));
+    assert.equal(ordinary.policy.replaceAll(" " + gatewayOrigin, ""), off.policy);
+    assert.deepEqual(outside, ["GET " + nodeUrl + object]);
+  }
+
+  async function upgrades() {
+    await boot("b", "private", {}, upgraded, upgradeFile);
+    active = current;
+    await read(503);
+    await activate();
+    for (const method of ["GET", "HEAD"]) {
+      await overlap(method, "changed");
+      await overlap(method, "replacement");
+      await overlap(method, "unchanged");
+    }
+    await read(200);
+    await read(503, "", "/api/live/setup", "POST");
+    await read(503, "", "/api/live/broadcasts", "POST");
+    await read(503, "", "/api/live/setup/" + broadcast.setupId + "/go-live", "POST");
+    await read(503, "", "/api/live/broadcast/" + broadcast.id + "/file/segment-2.m4s", "PUT");
+    await read(503, "", "/api/public/live-payment/" + reference);
+    assert.deepEqual(await viewer(), document);
+    delay = "body";
+    arrived = Promise.withResolvers<void>(); hold = Promise.withResolvers<void>();
+    const pending = read(503);
+    await Promise.race([arrived.promise, pending.then(() => assert.fail("upgraded peer not reached"))]);
+    await installed.prepare("UPDATE _pirate_web2_active_release SET generation=3").run();
+    hold.resolve();
+    await pending;
+    delay = undefined;
+    await read(503);
+    await installed.prepare("UPDATE _pirate_web2_active_release SET generation=2").run();
+    assert.equal(await installed.prepare("SELECT original_digest FROM native_application_original").first("original_digest"),
+      selected.originalDigest);
+    assert.equal(await installed.prepare("SELECT count(*) FROM live_paid_orders").first("count(*)"), 0);
+    for (const option of [selected, { ...upgraded, originalDigest: nativeDigest(upgrade) }]) {
+      await boot("c", "private", {}, option, upgradeFile);
+      active = current;
+      await read(503);
+    }
+    await boot("d");
+    active = current;
+    await read(503);
+    assert.equal(reads.length, 3);
+    assert.deepEqual(denied, []);
+    assert.deepEqual(outside, []);
+  }
+
+  // The supervised socket keeps its application boot across reader restarts.
+  // Its independent reader proof must not change within a single selection.
+  async function supervise() {
+    await boot("e", "private", {}, upgraded, upgradeFile, true);
+    active = current;
+    await activate();
+    firstReader = hashJson({ ...applicationIdentity, bootId: "4".repeat(64) });
+    nextReader = hashJson({ ...applicationIdentity, bootId: "5".repeat(64) });
+    readerProof = firstReader;
+    return installed.prepare("UPDATE live_broadcasts SET admission_state=?,broadcast_json=? WHERE broadcast_id=?");
+  }
+
+  async function readers() {
+    const visibility = await supervise();
+    await t.test("supervised reader and author use unchanged application identity", async () => {
+      await read(200);
+      assert.deepEqual(await viewer(), document);
+      const payment = await worker!.dispatchFetch(origin + "/api/public/live-payment/" + reference);
+      assert.equal(payment.status, 404);
+      assert.deepEqual(await payment.json(), { error: "live_payment_not_found" });
+      assert(authorProbes > 0);
     });
-  }
-  for (const fault of ["empty", "wrong", "extra", "timeout"] as const) {
-    await t.test("refuse " + fault + " lifetime evidence without another media read", async () => {
+    await t.test("a selector hashed into the application proof cannot replace reader evidence", async () => {
+      active = hashJson({ ...applicationIdentity, bootLocal: true });
+      readerProof = undefined;
+      try { await read(503); } finally { active = current; readerProof = firstReader; }
+    });
+    for (const [step, label] of ["opening HEAD", "media GET", "final HEAD"].entries()) {
+      await t.test("supervised reader proof on " + label, async () => {
+        for (const fault of [undefined, "bad", "0x" + "A".repeat(64), firstReader + ", " + firstReader,
+            ...(step ? [nextReader] : [])]) {
+          let turn = 0;
+          evidence = () => turn++ === step ? fault : firstReader;
+          try {
+            await read(503);
+            assert.equal(turn, step + 1);
+          } finally { evidence = undefined; }
+        }
+      });
+    }
+    await t.test("reader evidence does not override a conflicting application lifetime", async () => {
+      active = firstReader;
+      try { await read(503); } finally { active = current; }
+    });
+    await t.test("a new request may bind the replacement reader", async () => {
+      readerProof = nextReader;
+      await read(200);
+      readerProof = firstReader;
+      await read(200);
+    });
+    await t.test("raw selection change during a media reply retires the reader", async () => {
       const before = reads.length;
-      watchFault = fault;
-      try { await read(503); } finally { watchFault = undefined; }
+      const changed = await worker!.dispatchFetch(origin + path, { headers: { "x-fixture-change": "raw" } });
+      assert.equal(changed.status, 503, await changed.text());
       assert.equal(reads.length, before + 1);
     });
-  }
-  await t.test("a replacement cannot supply the original reader's lifetime stream", async () => {
-    const before = reads.length;
-    watchProof = nextReader;
-    try { await read(503); } finally { watchProof = undefined; }
-    assert.equal(reads.length, before + 1);
-    assert.equal(await supervised.prepare("SELECT count(*) FROM live_paid_orders").first("count(*)"), 0);
-  });
-  await t.test("a playlist pointer and its referenced bytes require one reader", async () => {
-    pointer = JSON.stringify({ schema: "pirate.live-playlist-reference/1", reference: playlistReference });
-    await supervised.prepare("UPDATE live_swarm_publication_events SET payload_sha256=? WHERE sequence=2")
-      .bind(digest(pointer)).run();
-    await read(200, playlist, manifest);
-    const before = pointerReads;
-    let step = 0;
-    evidence = () => ++step <= 3 ? firstReader : nextReader;
-    try {
-      await read(503, "", manifest);
-      assert.equal(step, 4);
-      assert.equal(pointerReads, before);
-    } finally { evidence = undefined; }
-    readerProof = nextReader;
-    await read(200, playlist, manifest);
-    assert.equal(pointerReads, before + 1);
-  });
-  for (const selector of [false, null, "true", 1]) {
-    await t.test("refuse explicit bootLocal " + JSON.stringify(selector), async () => {
-      await boot("f", "private", {}, upgraded, upgradeFile, selector);
-      active = current;
-      const before = [probes, authorProbes];
-      await read(503);
-      await read(503, "", "/api/live/setup", "POST");
-      assert.deepEqual([probes, authorProbes], before);
-      assert.equal((await viewer("/")).exposed, false);
+    await t.test("a refused feed GET without reader evidence cannot retry as another reader", async () => {
+      const before = feedReads;
+      let step = 0;
+      evidence = () => {
+        if (++step === 2) { status = 503; return undefined; }
+        status = 200;
+        return step > 2 ? nextReader : firstReader;
+      };
+      try {
+        await read(503, "", manifest);
+        assert.equal(feedReads, before + 1);
+      } finally { status = 200; evidence = undefined; }
     });
+    // Final HEAD runs after the asynchronous release check. A second
+    // response may have already passed its own checks and be waiting on R2.
+    await overlap("GET", "reader");
+    await overlap("HEAD", "reader");
+    async function afterEOF(method: string, route: string, change: "loss" | "swap" | "release" | "unpublished" | "ended") {
+      const media = route === manifest ? "playlist" : "file";
+      await t.test(method + " supervised " + media + " during final visibility check with " + change, async () => {
+        const before = probes, attempts = feedReads + reads.length;
+        versionRead = Promise.withResolvers<void>(); releaseVersion = Promise.withResolvers<void>();
+        const pending = worker!.dispatchFetch(origin + route, { method, headers: { "x-fixture-visibility": "1" } });
+        try {
+          await Promise.race([versionRead.promise, pending.then(() => assert.fail("visibility check not reached"))]);
+          assert.equal(probes - before, 2);
+          assert.equal(feedReads + reads.length - attempts, 1);
+          if (change === "release") await installed.prepare("UPDATE _pirate_web2_active_release SET generation=3").run();
+          else readerProof = change === "swap" ? nextReader : undefined;
+          if (change === "unpublished" || change === "ended") {
+            const changed = change === "ended" ? { ...broadcast, state: change, endedAtMs: now, replayUntilMs: now } : broadcast;
+            await visibility.bind(change, JSON.stringify(changed), broadcast.id).run();
+          }
+          releaseVersion.resolve();
+          const response = await pending, body = await response.text();
+          assert.equal(response.status, change === "unpublished" ? 404 : change === "ended" ? 410 : 503, body);
+          assert(!body.includes("piece") && !body.includes("#EXTM3U") && !body.includes(reference));
+          if (method === "HEAD") assert.equal(body, "");
+          assert.equal(feedReads + reads.length - attempts, 1);
+          if (change === "swap") await read(200, route === manifest ? playlist : "piece", route);
+          if (change === "loss") assert.deepEqual(await viewer(), document);
+        } finally {
+          releaseVersion.resolve();
+          readerProof = firstReader;
+          if (change === "release") await installed.prepare("UPDATE _pirate_web2_active_release SET generation=2").run();
+          if (change === "unpublished" || change === "ended")
+            await visibility.bind("live", JSON.stringify(broadcast), broadcast.id).run();
+        }
+      });
+    }
+    for (const method of ["GET", "HEAD"]) {
+      for (const route of [manifest, path]) {
+        await afterEOF(method, route, "loss");
+        await afterEOF(method, route, "swap");
+      }
+    }
+    await afterEOF("GET", path, "release");
+    await afterEOF("GET", manifest, "unpublished");
+    await afterEOF("HEAD", path, "ended");
+    assert.deepEqual(denied, []);
+    assert.deepEqual(outside, []);
   }
-  assert.deepEqual(denied, []);
-  assert.deepEqual(outside, ["GET " + nodeUrl + object]);
-});
+
+  async function release() {
+    const visibility = await supervise();
+    for (const method of ["GET", "HEAD"]) for (const route of [manifest, path]) {
+      for (const change of ["withdrawal", "expiry"]) {
+        const media = route === manifest ? "playlist" : "file";
+        await t.test(method + " supervised " + media + " " + change + " during last identity HEAD", async () => {
+          const before = probes, attempts = feedReads + reads.length;
+          const reached = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+          const replayUntilMs = Date.now() + 600;
+          if (change === "expiry") {
+            const replay = { ...broadcast, state: "ended", endedAtMs: now, replayUntilMs };
+            await visibility.bind("ended", JSON.stringify(replay), broadcast.id).run();
+          }
+          finalProbe = async () => {
+            if (probes - before !== 3) return;
+            reached.resolve();
+            await resume.promise;
+          };
+          try {
+            const pending = worker!.dispatchFetch(origin + route, { method });
+            await Promise.race([reached.promise, pending.then(() => assert.fail("last HEAD not reached"))]);
+            assert.equal(feedReads + reads.length - attempts, 1);
+            if (change === "withdrawal") {
+              await visibility.bind("unpublished", JSON.stringify(broadcast), broadcast.id).run();
+            } else {
+              assert.ok(Date.now() < replayUntilMs);
+              while (Date.now() < replayUntilMs)
+                await new Promise(resolve => setTimeout(resolve, replayUntilMs - Date.now()));
+            }
+            resume.resolve();
+            const response = await pending, body = await response.text();
+            assert.equal(probes - before, 3);
+            assert.equal(feedReads + reads.length - attempts, 1);
+            assert.equal(response.status, change === "withdrawal" ? 404 : 410, body);
+            assert(!body.includes("piece") && !body.includes("#EXTM3U") && !body.includes(reference));
+            if (method === "HEAD") assert.equal(body, "");
+            else assert.equal(JSON.parse(body).error, change === "withdrawal" ? "live_broadcast_not_found" : "live_replay_expired");
+          } finally {
+            resume.resolve();
+            finalProbe = undefined;
+            await visibility.bind("live", JSON.stringify(broadcast), broadcast.id).run();
+          }
+        });
+      }
+    }
+    for (const method of ["GET", "HEAD"]) for (const route of [manifest, path]) {
+      await t.test(method + " loses the pinned reader during the last broadcast lookup " + route, async () => {
+        const before = watches, attempts = feedReads + reads.length, authors = authorProbes;
+        versionRead = Promise.withResolvers<void>(); releaseVersion = Promise.withResolvers<void>();
+        const pending = worker!.dispatchFetch(origin + route, { method, headers: { "x-fixture-visibility": "last" } });
+        try {
+          await Promise.race([versionRead.promise, pending.then(() => assert.fail("last lookup not reached"))]);
+          assert.equal(watches - before, 1);
+          readerProof = nextReader;
+          endWatch!();
+          releaseVersion.resolve();
+          const response = await pending, body = await response.text();
+          assert.equal(response.status, 503, body);
+          assert.equal(response.headers.get("x-fixture-lookup"), "after-eof");
+          assert(!body.includes("piece") && !body.includes("#EXTM3U") && !body.includes(reference));
+          if (method === "HEAD") assert.equal(body, "");
+          assert.equal(feedReads + reads.length - attempts, 1);
+          assert.equal(authorProbes, authors);
+          await read(200, route === manifest ? playlist : "piece", route);
+        } finally {
+          releaseVersion.resolve();
+          readerProof = firstReader;
+        }
+      });
+    }
+    for (const fault of ["empty", "wrong", "extra", "timeout"] as const) {
+      await t.test("refuse " + fault + " lifetime evidence without another media read", async () => {
+        const before = reads.length;
+        watchFault = fault;
+        try { await read(503); } finally { watchFault = undefined; }
+        assert.equal(reads.length, before + 1);
+      });
+    }
+    await t.test("a replacement cannot supply the original reader's lifetime stream", async () => {
+      const before = reads.length;
+      watchProof = nextReader;
+      try { await read(503); } finally { watchProof = undefined; }
+      assert.equal(reads.length, before + 1);
+      assert.equal(await installed.prepare("SELECT count(*) FROM live_paid_orders").first("count(*)"), 0);
+    });
+    await t.test("a playlist pointer and its referenced bytes require one reader", async () => {
+      pointer = JSON.stringify({ schema: "pirate.live-playlist-reference/1", reference: playlistReference });
+      await installed.prepare("UPDATE live_swarm_publication_events SET payload_sha256=? WHERE sequence=2")
+        .bind(digest(pointer)).run();
+      await read(200, playlist, manifest);
+      const before = pointerReads;
+      let step = 0;
+      evidence = () => ++step <= 3 ? firstReader : nextReader;
+      try {
+        await read(503, "", manifest);
+        assert.equal(step, 4);
+        assert.equal(pointerReads, before);
+      } finally { evidence = undefined; }
+      readerProof = nextReader;
+      await read(200, playlist, manifest);
+      assert.equal(pointerReads, before + 1);
+    });
+    for (const selector of [false, null, "true", 1]) {
+      await t.test("refuse explicit bootLocal " + JSON.stringify(selector), async () => {
+        await boot("f", "private", {}, upgraded, upgradeFile, selector);
+        active = current;
+        const before = [probes, authorProbes];
+        await read(503);
+        await read(503, "", "/api/live/setup", "POST");
+        assert.deepEqual([probes, authorProbes], before);
+        assert.equal((await viewer("/")).exposed, false);
+      });
+    }
+    assert.deepEqual(denied, []);
+    assert.deepEqual(outside, []);
+  }
+  return { direct, selection, upgrades, readers, release };
+}
+
+const limits = { timeout: 120_000 };
+test("private Live serves its page and playlist, and refuses a retired reader or a withdrawn broadcast", limits,
+  async t => (await playback(t)).direct());
+test("private Live media needs this boot's own reader and an unchanged selection", limits,
+  async t => (await playback(t)).selection());
+test("private Live follows an installed upgrade through body completion", limits,
+  async t => (await playback(t)).upgrades());
+test("private Live pins one supervised reader, also when it changes after the last byte", limits,
+  async t => (await playback(t)).readers());
+test("private Live decides at the last moment, with the pinned reader's own lifetime", limits,
+  async t => (await playback(t)).release());
