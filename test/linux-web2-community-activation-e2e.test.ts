@@ -4993,12 +4993,15 @@ test(
         const returnedOwner = await signIn(controllerAccount);
         const held = await callIngress("/api/operator/return", { headers: { cookie: returnedOwner.cookie } });
         const { createdAt } = JSON.parse(await readFile(join(sandbox, "opened/copy-result.json"), "utf8")) as { createdAt: string };
-        assert.deepEqual(await held.json(), { held: ["broadcasts", "comments", "payouts", "drawings"], drawings: [], copiedAt: createdAt });
+        // This community never had comments, so it is offered no start for them and no time of the copy.
+        assert.deepEqual(await held.json(), { held: ["broadcasts", "payouts", "drawings"], drawings: [] });
+        const record = JSON.parse(await readFile(join(planDir, "web2-return-hold.json"), "utf8")) as { copiedAt: string };
+        assert.equal(record.copiedAt, new Date(createdAt).toISOString());
         const lostBot = await newTelegram.setup.read();
         assert.equal(lostBot.state, "disconnected");
         assert.equal((await connectBot(newTelegram, lostBot.generation)).state, "connected");
         console.log(JSON.stringify({ event: "activated-community-returned", communityId: expectedCommunityId,
-          activation: finished.activation?.transactionHash, study, dance: dance?.version, held: 4, telegram: "connected again" }));
+          activation: finished.activation?.transactionHash, study, dance: dance?.version, held: 3, telegram: "connected again" }));
       }
     } finally {
       for (const cleanup of cleanups.reverse()) {

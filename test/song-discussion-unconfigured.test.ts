@@ -8,15 +8,16 @@ import { createInstalledLinuxCommunity, type LinuxCommunityEnv } from "../servic
 import { songEngagementScope } from "../services/song-verification.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 import { h, hostServicesFixture } from "./fixtures/web2-host-setup.ts";
-import { plansFolder, returnFiles } from "./fixtures/return-files.ts";
+import { plansFolder, returnFiles, returnPermit } from "./fixtures/return-files.ts";
 import { rewardTestProfile } from "./manual-rewards-fixture.ts";
 
 // The page hides votes and comments only when the installed server says that the
 // route is absent. That answer can fail by: staying 200 on a site that never asked
 // for discussion or turned it off; hiding a profile that is not exactly the disabled
 // one from setup; missing the headers a named page needs; depending on the account
-// or the song; hiding a requested discussion that is only refused at the moment;
-// replacing the hold of a returned site; or weakening the refusal of a write.
+// or the song; hiding a requested discussion that is only refused at the moment, or
+// held after a return; calling comments held, or offering to start them, on a returned
+// site that never had them; or weakening the refusal of a write.
 test("only a site without discussion, or with it turned off, answers that the route is absent", { timeout: 180_000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), "no-discussion-"));
   let close: (() => Promise<void>) | undefined;
@@ -101,19 +102,40 @@ test("only a site without discussion, or with it turned off, answers that the ro
   assert.equal(await db.prepare(`SELECT (SELECT count(*) FROM song_commands) + (SELECT count(*) FROM song_participants) +
     (SELECT count(*) FROM song_votes) + (SELECT count(*) FROM song_comments) AS n`).first("n"), 0);
 
-  // A returned site stays on hold, also when its files cannot be read.
+  // Setup gives a returned site the choice of the lost one. So this site never had
+  // comments: a return holds none back, whatever its files say or whether they can be read.
   for (const name of ["web2-return-hold.json", "web2-return.json"]) for (const status of [200, 503]) {
     files.set(name, status);
     for (const bindings of unselected) for (const [path, init] of [reads[0]!, reads[1]!, reads[3]!])
-      await refused(await send(bindings, path, init), "song_discussion_temporarily_unavailable", 503);
+      await absent(bindings, path, init);
     files.delete(name);
   }
-  // Once its owner started comments, a returned site without discussion is like any other.
-  const hold = { schema: "pirate.community-return-hold/1" as const, copySha256: "a".repeat(64), returnId: "b".repeat(64) };
-  const back = { ...never, UPGRADE_HOLD: plansFolder(returnFiles(hold)) } as LinuxCommunityEnv;
-  await refused(await send(back, guestPath()), "song_discussion_temporarily_unavailable", 503);
-  await db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,'{}')").bind(`communityReturn:${hold.returnId}:comments`).run();
-  await absent(back, guestPath());
+  const hold = { schema: "pirate.community-return-hold/1" as const, copySha256: "a".repeat(64), returnId: "b".repeat(64),
+    copiedAt: "2026-12-28T03:00:00.000Z" };
+  const returned = (bindings: LinuxCommunityEnv, plans = returnFiles(hold)) =>
+    ({ ...bindings, UPGRADE_HOLD: plansFolder(plans) }) as LinuxCommunityEnv;
+  const owner = await f.login("controller"), operatorPath = "/api/operator/return";
+  const settings = async (bindings: LinuxCommunityEnv, work?: string) => {
+    const answer = await send(bindings, operatorPath + (work ? "/release" : ""), work ? { method: "POST", body: JSON.stringify({ work }),
+      headers: { cookie: owner.cookie, origin: deployment.origin, "x-csrf-token": owner.session.csrf, "content-type": "application/json" } }
+      : { headers: { cookie: owner.cookie } });
+    return [answer.status, await answer.json()];
+  };
+  for (const bindings of unselected) {
+    // The right record, a lost one and the one of another copy.
+    for (const plans of [returnFiles(hold), returnFiles(undefined, returnPermit(hold)),
+      returnFiles({ ...hold, copySha256: "d".repeat(64) }, returnPermit(hold))]) {
+      for (const [path, init] of reads) await absent(returned(bindings, plans), path, init);
+      assert.equal((await write(returned(bindings, plans), vote)).status, 503);
+    }
+    assert.deepEqual(await settings(returned(bindings)), [200, { held: ["broadcasts", "payouts", "drawings"], drawings: [] }]);
+    assert.deepEqual(await settings(returned(bindings), "comments"), [400, { error: "invalid_return_release" }]);
+  }
+  // With comments the same return holds them, and says so.
+  const chosen = returned({ ...never, SONG_ENGAGEMENT_PROFILE_JSON: requested });
+  await refused(await send(chosen, guestPath()), "song_discussion_temporarily_unavailable", 503);
+  assert.deepEqual(await settings(chosen), [200,
+    { held: ["broadcasts", "comments", "payouts", "drawings"], drawings: [], copiedAt: hold.copiedAt }]);
   for (const { UPGRADE_HOLD: _, ...unbound } of unselected) {
     assert.equal((await view(unbound, guestPath())).viewer, null);
     assert.equal((await view(unbound, memberPath, member)).viewer?.access, "unavailable");
@@ -151,5 +173,5 @@ test("only a site without discussion, or with it turned off, answers that the ro
     assert.deepEqual([own.viewer?.access, own.comments.map(row => row.body)], ["unavailable", ["Kept"]]);
   }
   t.diagnostic(JSON.stringify({ absentReads: 2 * unselected.length * (reads.length + 2) + 2,
-    heldReads: 12 * unselected.length, configuredStates: configured.length }));
+    returnedReads: (12 + 3 * reads.length) * unselected.length, configuredStates: configured.length }));
 });
