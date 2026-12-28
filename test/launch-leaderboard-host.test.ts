@@ -516,3 +516,42 @@ test("one song's board is unchanged among fifty thousand days of other songs", a
   await count();
   t.diagnostic(`minute job with nothing new: ${Math.round(performance.now() - again)} ms`);
 });
+
+test("a Dance on a withdrawn song waits without failing the round or holding up other dances", async t => {
+  const { count, board, put, db, song, warnings } = await installed(t);
+  await count(launchAt * 1000);
+  const change = `publicSong:${song.communityId}:${song.postId}`;
+  await put(change, { withdrawnAt: friday });
+  for (let round = 0; round < 3; round++) await count();
+  const marks = "SELECT count(*) AS n FROM karaoke_state WHERE key LIKE 'launchDayCounted:dance:%'";
+  assert.equal(await db.prepare(marks).first("n"), 0, "it is not counted while the song is away");
+  await db.prepare("DELETE FROM karaoke_state WHERE key=?").bind(change).run();
+  await count();
+  assert.equal(await db.prepare(marks).first("n"), 1);
+  assert.equal((await board()).rows.length, 1, "the day counts once the song is back");
+  assert.deepEqual(warnings, []);
+});
+
+test("many members cost the board no more questions than one", async t => {
+  const { count, board, db, sqlite } = await installed(t);
+  await count(launchAt * 1000);
+  await count();
+  const questions = async () => {
+    const prepare = sqlite.prepare;
+    let asked = 0;
+    sqlite.prepare = sql => { asked++; return prepare.call(sqlite, sql); };
+    try { return { ...await board(), asked }; } finally { sqlite.prepare = prepare; }
+  };
+  const one = await questions();
+  for (let i = 1; i <= 40; i++) {
+    const wallet = "0x" + i.toString(16).padStart(40, "c");
+    await db.prepare("INSERT INTO community_accounts VALUES(?,?,0)").bind("many-" + i, word(1000 + i)).run();
+    await db.prepare("INSERT INTO credential_bindings VALUES(?,?,'moss',6343,?,0)").bind("tie-" + i, "many-" + i, wallet).run();
+    await db.prepare(`INSERT INTO karaoke_state SELECT substr(key,1,length(key)-64)||printf('%064x',?),
+      json_set(value,'$.learner',?,'$.id','0x'||printf('%064x',?)) FROM karaoke_state WHERE key LIKE 'launchDay:v1:%' LIMIT 1`)
+      .bind(i, wallet, i).run();
+  }
+  const many = await questions();
+  assert.equal(many.rows.length, 8);
+  assert.equal(many.asked, one.asked);
+});
