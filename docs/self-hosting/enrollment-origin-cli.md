@@ -79,9 +79,13 @@ The CLI never calls prepare, redeem or a top-up endpoint.
    service armed over a pause. The Wizard offers Approval 2 by itself once
    the service answers that registration is open. Wait for `armed` before letting the Wizard redeem. Alchemy must plan
    only the registrar key and its end time, and leave D1 unchanged. The
-   service refuses to use the key 15 minutes after arming. To go on later,
-   disarm and make a new plan in a new journal. The Wizard
-   and Worker verify the controller authorization and publisher's live
+   service refuses to use the key 15 minutes after arming. Disarm before
+   pausing. For an ordinary web address, make a new plan in a new journal
+   only after the original has been accounted for. For a Handshake main
+   address (`hostnameMode` is `hns-primary`), keep the original journal.
+   A request can remain in progress even when `observe` says `prepared`.
+   Follow [If registration is unresolved](launch-setup.md#if-registration-is-unresolved).
+   The Wizard and Worker verify the controller authorization and publisher's live
    HTTPS installation proof. They own signing and transaction submission.
 3. Run `node harness/enrollment-origin-cli.ts observe "$REQUEST" "$REVIEW"`.
    The command is a single observation. Use the Wizard's authenticated
@@ -156,8 +160,11 @@ a new nonce. A receipt that was settled at a safe block never changes.
 
 ## Interrupted work
 
-Keep the service exclusively owned through removal. Repeat the same action
-with the same arguments after a disconnect. If an apply intent exists the
+Keep the service exclusively owned through removal and review of the
+original request. For an unresolved Handshake registration, close first
+and [preserve the original attempt](launch-setup.md#if-registration-is-unresolved).
+Keep the closed Worker unchanged, including for other sites. For other
+interruptions, repeat the same action with the same arguments. If an apply intent exists the
 command checks live and encrypted versions without applying a second time.
 If they disagree, the result is unknown. Stop the Wizard, preserve the
 journal, retain service supervision and reconcile the exact Alchemy update
@@ -167,7 +174,10 @@ An error exits 2 and can follow a real provider effect.
 A disarmed redeem fails before it reserves a nonce or budget, so it does not
 block arming. A registrar deployed before this check could leave a `planned`
 row, and so can a failure between reservation and signing. An exact `planned`
-row can be reviewed for activation with the original nonce. A
+row can be reviewed for activation with the original nonce, but only for
+an ordinary web address. For a Handshake main address, do not plan or arm
+again for a `planned` row. Keep the original journal and wait for the
+[reviewer's reconciliation](launch-setup.md#if-registration-is-unresolved). A
 different pending registrar operation blocks activation. A signed original
 can still be dispatched without the key. Removing the binding cannot cancel
 a signed or dispatched transaction. For a retained original, keep the same

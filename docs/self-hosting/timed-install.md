@@ -217,7 +217,7 @@ The owner runs `ssh -N -L "localhost:$PORT:127.0.0.1:$PORT" <their login>`, with
 | `16-registration` | approval 2 given | “Waiting for publishing” |
 | `21-approval-3` | approval 3 given | the page offers approval 4, or is finished |
 
-Between approval 1 and approval 2 the program opens the registration, and the page offers approval 2 by itself. After approval 2 the program closes it, signs, deploys and delivers. The page then offers approval 3. Nobody types a command in between. If the program stops, start the same command again.
+Between approval 1 and approval 2 the program opens the registration, and the page offers approval 2 by itself. After approval 2 the program closes it, signs, deploys and delivers. The page then offers approval 3. Nobody types a command in between. If the program stops, first follow any printed instruction to close registration. After `registration_work_unresolved` or `registration_claim_unresolved`, do not start it again. Keep the whole `DIRECTORY`, leave the closed registration service unchanged and wait for the reviewer, as in [If registration is unresolved](launch-setup.md#if-registration-is-unresolved). After any other stop, start the same command again with the same files.
 
 Unless the site has songs only, do approval 4 while the program waits. Its restart also starts publishing. The program then ends with “Publishing health confirmed”. The administrator:
 
