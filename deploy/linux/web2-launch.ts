@@ -54,16 +54,22 @@ import {
 } from "./community-dance-renderer-socket.ts";
 import { waitForCommunityTelegramSocket } from "./community-telegram-socket.ts";
 import {
+  RESTORE_COMPLETED,
+  RESTORE_JOURNAL,
   classifyUpgradeJournal,
-  discussionRecovery,
+  discussionBlockingRecovery,
   discussionReturnFiles,
   discussionUpgradeStaging,
   mergeRenewalExpectation,
   renewalCutoverPinFromBytes,
   verifyBootActivationDigest,
+  verifyPrivatePracticeRestartIntent,
   verifyPublishingActivationApplied,
   verifyPublishingRestartIntent,
   verifyRenewalPromotion,
+  verifyStartupPriorRestoreReceipt,
+  verifyUnopenedRestoreJournal,
+  verifyUnopenedRestoreReceipt,
   type RenewalExpectation,
 } from "../../services/linux-discussion-policy.ts";
 import { discussionBinding, discussionRequest, renderFullNativeConfig, type DiscussionLaunch } from "./full-native-config.ts";
@@ -112,10 +118,11 @@ import { setTimeout as delay } from "node:timers/promises";
 const verifiedPostOpenUnlink = Symbol("verified_post_open_unlink");
 
 async function readOptionalTransientPlan(path: string, maxBytes = 2 ** 20): Promise<string | null> {
-  assert(Number.isSafeInteger(maxBytes) && maxBytes > 0 && maxBytes <= 16 * 1024 ** 2, "private_record_bound_invalid");
+  const unlimited = maxBytes === Number.POSITIVE_INFINITY;
+  assert(unlimited || (Number.isSafeInteger(maxBytes) && maxBytes > 0 && maxBytes <= 16 * 1024 ** 2), "private_record_bound_invalid");
   const uid = process.getuid!();
   const uidBig = BigInt(uid);
-  const maxBig = BigInt(maxBytes);
+  const maxBig = unlimited ? 0n : BigInt(maxBytes);
   for (let attempt = 0; attempt < 2; attempt++) {
     let before: Awaited<ReturnType<typeof dropUnfinishedName>>;
     let handle: Awaited<ReturnType<typeof open>>;
@@ -148,7 +155,7 @@ async function readOptionalTransientPlan(path: string, maxBytes = 2 ** 20): Prom
     try {
       const a = await handle.stat({ bigint: true });
       const sameBefore = a.dev === BigInt(before.dev) && a.ino === BigInt(before.ino) &&
-        a.isFile() && a.size <= maxBig && a.uid === uidBig && (a.mode & 0o077n) === 0n;
+        a.isFile() && (unlimited || a.size <= maxBig) && a.uid === uidBig && (a.mode & 0o077n) === 0n;
       if (sameBefore && a.nlink === 0n) {
         if (attempt === 0) throw verifiedPostOpenUnlink;
         assert(false, "backend_file_changed");
@@ -157,7 +164,7 @@ async function readOptionalTransientPlan(path: string, maxBytes = 2 ** 20): Prom
       const bytes = await handle.readFile();
       const b = await handle.stat({ bigint: true });
       const sameRead = a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
-        a.mtimeNs === b.mtimeNs && b.isFile() && b.size <= maxBig &&
+        a.mtimeNs === b.mtimeNs && b.isFile() && (unlimited || b.size <= maxBig) &&
         b.size === BigInt(bytes.byteLength) && b.uid === uidBig && (b.mode & 0o077n) === 0n;
       if (sameRead && b.nlink === 0n) {
         if (attempt === 0) throw verifiedPostOpenUnlink;
@@ -198,17 +205,640 @@ async function readOptionalStrictPlan(path: string, maxBytes = 2 ** 20): Promise
   }
 }
 
-export interface DiscussionLaunchHandlerOptions {
-  digest: string;
+const DISCUSSION_HEX64 = /^[a-f0-9]{64}$/;
+
+async function requirePrivateSubpath(rootDir: string, targetPath: string, expectDirectory: boolean) {
+  assert(typeof rootDir === "string" && rootDir.startsWith("/") &&
+    typeof targetPath === "string" && targetPath.startsWith("/"));
+  const resolvedRoot = await realpath(rootDir);
+  await privateDirectory(resolvedRoot);
+  const entry = await lstat(targetPath);
+  assert(!entry.isSymbolicLink() && (expectDirectory ? entry.isDirectory() : entry.isFile()));
+  const resolvedTarget = await realpath(targetPath);
+  assert(resolvedTarget === targetPath && resolvedTarget.startsWith(resolvedRoot + "/"));
+  if (expectDirectory) {
+    await privateDirectory(resolvedTarget);
+  } else {
+    await privateDirectory(dirname(resolvedTarget));
+  }
+}
+
+async function assertUpgradeNotOpenedMarker(maintenanceDirectory: string, upgradeDigest: string) {
+  assert(DISCUSSION_HEX64.test(upgradeDigest));
+  const markerPath = join(
+    maintenanceDirectory,
+    "backups",
+    "upgrade-opened",
+    `web2-upgrade-opened-${upgradeDigest}.json`,
+  );
+  try {
+    await lstat(markerPath);
+    assert(false, "web2_restore_successor_was_opened");
+  } catch (error) {
+    assert((error as NodeJS.ErrnoException)?.code === "ENOENT");
+  }
+}
+
+async function verifyHostRestoreEvidence(options: {
+  maintenanceDirectory: string;
+  planDirectory: string;
+  verified: {
+    restoreId: string;
+    installationId: string;
+    durableScope: string;
+    originalDigest: string;
+    restoredGeneration: number;
+    targetGeneration: number;
+    priorPolicyDigest: string;
+    successorPolicyDigest: string;
+    upgradeDigest: string;
+    backupManifestPath: string;
+    backupManifestSha256: string;
+    preservedSuccessorDir: string;
+    preservedSuccessorManifestSha256: string;
+    restoredLaunchDigest?: string;
+    predecessorDigest?: string;
+    restoredReceiptDigest?: string;
+    preUpgradeObjectsVerified?: number;
+    postUpgradeAddedObjects?: unknown[];
+    failedUpgrade?: Web2NativeUpgrade;
+  };
+  rawReceiptBytes?: Buffer;
+  rollbackExpectedPinReceiptDigests?: { before: string; after: string };
+}) {
+  const { maintenanceDirectory, planDirectory, verified, rawReceiptBytes, rollbackExpectedPinReceiptDigests } = options;
+  assert(typeof maintenanceDirectory === "string" && maintenanceDirectory.startsWith("/"));
+  await privateDirectory(maintenanceDirectory);
+  await assertUpgradeNotOpenedMarker(maintenanceDirectory, verified.upgradeDigest);
+
+  // 1. Verify backup manifest strictly inside <maintenanceDirectory>/backups.
+  const backupsRoot = join(maintenanceDirectory, "backups");
+  await requirePrivateSubpath(backupsRoot, verified.backupManifestPath, false);
+  const backupDir = dirname(verified.backupManifestPath);
+  // One record for each stored object, so its size has no limit. The digest is pinned.
+  const manifestBytes = await readPrivateBytes(verified.backupManifestPath, Number.POSITIVE_INFINITY);
+  assert(hash(manifestBytes) === verified.backupManifestSha256);
+  const manifest = object(JSON.parse(manifestBytes.toString("utf8")));
+  assert(
+    manifest.schema === "pirate.web2-pre-migration-backup/1" &&
+      manifest.installationId === verified.installationId &&
+      manifest.durableScope === verified.durableScope &&
+      manifest.originalDigest === verified.originalDigest &&
+      manifest.previousGeneration === verified.restoredGeneration &&
+      manifest.priorPolicyDigest === verified.priorPolicyDigest &&
+      manifest.targetGeneration === verified.targetGeneration &&
+      manifest.successorPolicyDigest === verified.successorPolicyDigest &&
+      manifest.upgradeDigest === verified.upgradeDigest &&
+      (!verified.failedUpgrade ||
+        (manifest.previousReleaseSha256 === verified.failedUpgrade.previousReleaseSha256 &&
+          manifest.targetReleaseSha256 === verified.failedUpgrade.releaseSha256)),
+  );
+  const preservedControls = Array.isArray(manifest.preservedControlFiles) ? manifest.preservedControlFiles : [];
+  const launchCtrl = preservedControls.find(
+    (entry: unknown) => typeof entry === "object" && entry !== null && (entry as Record<string, unknown>).key === "web2Launch",
+  ) as Record<string, unknown> | undefined;
+  assert(
+    launchCtrl !== undefined &&
+      launchCtrl.originalPath === join(planDirectory, "web2-launch.json") &&
+      launchCtrl.backupRelPath === "control-files/web2Launch.json" &&
+      typeof launchCtrl.size === "number" &&
+      typeof launchCtrl.sha256 === "string" && DISCUSSION_HEX64.test(launchCtrl.sha256),
+  );
+  const backupLaunchPath = join(backupDir, "control-files/web2Launch.json");
+  await requirePrivateSubpath(backupDir, backupLaunchPath, false);
+  const backupLaunchBytes = await readPrivateBytes(backupLaunchPath, 16 * 1024 ** 2);
+  assert(backupLaunchBytes.byteLength === launchCtrl.size && hash(backupLaunchBytes) === launchCtrl.sha256);
+  if (verified.restoredLaunchDigest !== undefined) {
+    assert(canonicalDigest(JSON.parse(backupLaunchBytes.toString("utf8"))) === verified.restoredLaunchDigest);
+  }
+  if (verified.predecessorDigest !== undefined) {
+    assert(manifest.predecessor !== undefined && canonicalDigest(manifest.predecessor) === verified.predecessorDigest);
+  }
+
+  // 2. Verify preserved successor manifest strictly inside <maintenanceDirectory>/restore-preserved.
+  const preservedRoot = join(maintenanceDirectory, "restore-preserved");
+  await requirePrivateSubpath(preservedRoot, verified.preservedSuccessorDir, true);
+  const preservedManifestPath = join(verified.preservedSuccessorDir, "web2-preserved-successor.json");
+  await requirePrivateSubpath(verified.preservedSuccessorDir, preservedManifestPath, false);
+  const preservedBytes = await readPrivateBytes(preservedManifestPath, Number.POSITIVE_INFINITY);
+  assert(hash(preservedBytes) === verified.preservedSuccessorManifestSha256);
+  const preserved = object(JSON.parse(preservedBytes.toString("utf8")));
+  assert(
+    preserved.schema === "pirate.web2-restore-preserved-successor/1" &&
+      preserved.restoreId === verified.restoreId &&
+      preserved.installationId === verified.installationId &&
+      preserved.backupManifestSha256 === verified.backupManifestSha256,
+  );
+  const preservedFiles = Array.isArray(preserved.controlFiles) ? preserved.controlFiles : [];
+  const upgradeEntry = preservedFiles.find(
+    (entry: unknown) => typeof entry === "object" && entry !== null && (entry as Record<string, unknown>).label === "web2-upgrade",
+  ) as Record<string, unknown> | undefined;
+  assert(
+    upgradeEntry !== undefined &&
+      upgradeEntry.backupRelPath === "control-files/web2-upgrade.json" &&
+      typeof upgradeEntry.size === "number" &&
+      typeof upgradeEntry.sha256 === "string" && DISCUSSION_HEX64.test(upgradeEntry.sha256),
+  );
+  const preservedUpgradePath = join(verified.preservedSuccessorDir, "control-files/web2-upgrade.json");
+  await requirePrivateSubpath(verified.preservedSuccessorDir, preservedUpgradePath, false);
+  const preservedUpgradeBytes = await readPrivateBytes(preservedUpgradePath, 16 * 1024 ** 2);
+  assert(
+    preservedUpgradeBytes.byteLength === upgradeEntry.size &&
+      hash(preservedUpgradeBytes) === upgradeEntry.sha256 &&
+      nativeDigest(object(JSON.parse(preservedUpgradeBytes.toString("utf8")))) === verified.upgradeDigest,
+  );
+  const journalEntry = preservedFiles.find(
+    (entry: unknown) => typeof entry === "object" && entry !== null && (entry as Record<string, unknown>).label === "web2-upgrade-journal",
+  ) as Record<string, unknown> | undefined;
+  assert(
+    journalEntry !== undefined &&
+      journalEntry.backupRelPath === "control-files/web2-upgrade-journal.json" &&
+      typeof journalEntry.size === "number" &&
+      typeof journalEntry.sha256 === "string" && DISCUSSION_HEX64.test(journalEntry.sha256),
+  );
+  const preservedJournalPath = join(verified.preservedSuccessorDir, "control-files/web2-upgrade-journal.json");
+  await requirePrivateSubpath(verified.preservedSuccessorDir, preservedJournalPath, false);
+  const preservedJournalBytes = await readPrivateBytes(preservedJournalPath, 16 * 1024 ** 2);
+  assert(preservedJournalBytes.byteLength === journalEntry.size && hash(preservedJournalBytes) === journalEntry.sha256);
+  const preservedJournal = object(JSON.parse(preservedJournalBytes.toString("utf8")));
+  assert(
+    preservedJournal.schema === "pirate.web2-state-preserving-upgrade-journal/1" &&
+      (preservedJournal.phase === "starting" || preservedJournal.phase === "completed") &&
+      preservedJournal.installationId === verified.installationId &&
+      preservedJournal.durableScope === verified.durableScope &&
+      preservedJournal.originalNativeDigest === verified.originalDigest &&
+      preservedJournal.previousGeneration === verified.restoredGeneration &&
+      preservedJournal.targetGeneration === verified.targetGeneration &&
+      preservedJournal.priorPolicyDigest === verified.priorPolicyDigest &&
+      preservedJournal.successorPolicyDigest === verified.successorPolicyDigest &&
+      preservedJournal.upgradeDigest === verified.upgradeDigest &&
+      preservedJournal.backupManifestPath === verified.backupManifestPath &&
+      preservedJournal.backupManifestSha256 === verified.backupManifestSha256 &&
+      !Object.hasOwn(preservedJournal, "rollbackFromPhase") &&
+      !Object.hasOwn(preservedJournal, "rollbackEffectsApplied") &&
+      !Object.hasOwn(preservedJournal, "rollbackContainers"),
+  );
+  if (rawReceiptBytes !== undefined) {
+    const accounting = object(preserved.objectStorageAccounting);
+    assert(
+      accounting.preUpgradeObjectsVerified === verified.preUpgradeObjectsVerified &&
+        accounting.postUpgradeObjectsRetainedOnDisk === true &&
+        Array.isArray(accounting.postUpgradeAddedObjects) &&
+        canonicalDigest(accounting.postUpgradeAddedObjects) === canonicalDigest(verified.postUpgradeAddedObjects),
+    );
+    // 3. Verify independently maintained current restore pin (prevents archived receipt replay).
+    const pinPath = join(backupsRoot, "restore-pin", "web2-restore-current.json");
+    await requirePrivateSubpath(backupsRoot, pinPath, false);
+    const pin = object(JSON.parse(await readPrivateText(pinPath, 2 ** 20)));
+    const receiptHash = hash(rawReceiptBytes);
+    assert(
+      pin.schema === "pirate.web2-restore-pin/1" &&
+        pin.state === "active" &&
+        pin.installationId === verified.installationId &&
+        pin.durableScope === verified.durableScope &&
+        pin.originalDigest === verified.originalDigest &&
+        pin.restoreId === verified.restoreId &&
+        pin.restoredGeneration === verified.restoredGeneration &&
+        pin.targetGeneration === verified.targetGeneration &&
+        pin.upgradeDigest === verified.upgradeDigest &&
+        pin.backupManifestPath === verified.backupManifestPath &&
+        pin.backupManifestSha256 === verified.backupManifestSha256 &&
+        pin.preservedSuccessorDir === verified.preservedSuccessorDir &&
+        pin.preservedSuccessorManifestSha256 === verified.preservedSuccessorManifestSha256 &&
+        pin.restoredLaunchDigest === verified.restoredLaunchDigest &&
+        pin.successorNeverOpened === true &&
+        pin.predecessorDigest === verified.predecessorDigest,
+    );
+    if (pin.receiptSha256 !== receiptHash) {
+      assert(
+        rollbackExpectedPinReceiptDigests !== undefined &&
+          pin.restoredReceiptDigest === rollbackExpectedPinReceiptDigests.before &&
+          verified.restoredReceiptDigest === rollbackExpectedPinReceiptDigests.after,
+      );
+    } else {
+      assert(pin.restoredReceiptDigest === verified.restoredReceiptDigest);
+    }
+  }
+}
+
+async function readVerifiedCurrentUpgradeReceipt(options: {
   planDirectory: string;
   generation: number;
   originalPlan: Web2InstallPlan;
   originalPlanDigest: string;
   originalDigest: string;
   durableScope: string;
+  upgradeDigest: string;
+  upgradeReleaseSha256?: string;
+}) {
+  const {
+    planDirectory, generation, originalPlan, originalPlanDigest, originalDigest,
+    durableScope, upgradeDigest, upgradeReleaseSha256,
+  } = options;
+  assert(DISCUSSION_HEX64.test(upgradeDigest));
+  const receiptRaw = await readPrivateText(join(planDirectory, "web2-upgrade-completed.json"), 16 * 1024 ** 2);
+  const receipt = object(JSON.parse(receiptRaw));
+  assert(
+    receipt.schema === "pirate.web2-state-preserving-upgrade-completed/1" &&
+      receipt.generation === generation &&
+      receipt.previousGeneration === generation - 1 &&
+      receipt.installationId === originalPlan.installationId &&
+      receipt.durableScope === durableScope &&
+      receipt.originalDigest === originalDigest &&
+      receipt.originalPlanDigest === originalPlanDigest &&
+      receipt.upgradeDigest === upgradeDigest &&
+      (upgradeReleaseSha256 === undefined || receipt.releaseSha256 === upgradeReleaseSha256) &&
+      [receipt.priorPolicyDigest, receipt.successorPolicyDigest, receipt.successorBootstrapDigest, receipt.controllerApprovalDigest]
+        .every(v => typeof v === "string" && DISCUSSION_HEX64.test(v)),
+  );
+  return receipt;
+}
+
+async function verifyPlanDirectoryRestoreReceipt(options: {
+  planDirectory: string;
+  maintenanceDirectory?: string;
+  generation: number;
+  original?: Web2NativeOriginal;
+  originalPlan: Web2InstallPlan;
+  originalPlanDigest: string;
+  originalDigest: string;
+  durableScope: string;
   trust: TrustAnchor;
+  launchCanonicalDigest?: string;
+  originalReleaseDigest?: string;
   upgradeDigest?: string;
   upgradeReleaseSha256?: string;
+  previousUpgradeDigest?: string;
+  startupJournal?: Record<string, unknown>;
+  rollbackJournal?: Record<string, unknown>;
+  allowStartupRemoval?: boolean;
+}) {
+  const {
+    planDirectory, maintenanceDirectory, generation, original, originalPlan, originalPlanDigest,
+    originalDigest, durableScope, trust, launchCanonicalDigest, originalReleaseDigest,
+    upgradeDigest, upgradeReleaseSha256, previousUpgradeDigest, startupJournal, rollbackJournal,
+    allowStartupRemoval,
+  } = options;
+  const restorePath = join(planDirectory, RESTORE_COMPLETED);
+  const restoreRaw = allowStartupRemoval
+    ? await readOptionalTransientPlan(restorePath, Number.POSITIVE_INFINITY)
+    : await readPrivateText(restorePath, Number.POSITIVE_INFINITY);
+  if (restoreRaw === null) {
+    const after = await readdir(planDirectory);
+    assert(!discussionBlockingRecovery.some(name => after.includes(name)) && !after.includes(RESTORE_COMPLETED));
+    assert(generation > 1 && typeof upgradeDigest === "string" && typeof maintenanceDirectory === "string" && maintenanceDirectory.startsWith("/"));
+    await readVerifiedCurrentUpgradeReceipt({
+      planDirectory, generation, originalPlan, originalPlanDigest, originalDigest,
+      durableScope, upgradeDigest, upgradeReleaseSha256,
+    });
+    const backupsRoot = join(maintenanceDirectory, "backups");
+    const pinPath = join(backupsRoot, "restore-pin", "web2-restore-current.json");
+    await requirePrivateSubpath(backupsRoot, pinPath, false);
+    const pin = object(JSON.parse(await readPrivateText(pinPath, 2 ** 20)));
+    assert(
+      pin.schema === "pirate.web2-restore-pin/1" &&
+        pin.installationId === originalPlan.installationId &&
+        pin.durableScope === durableScope &&
+        pin.originalDigest === originalDigest &&
+        ((pin.state === "cleared" &&
+          pin.clearedAtGeneration === generation &&
+          pin.clearedByUpgradeDigest === upgradeDigest) ||
+          (pin.state === "active" && pin.restoredGeneration === generation - 1)),
+    );
+    return;
+  }
+  assert(original !== undefined && typeof maintenanceDirectory === "string" && maintenanceDirectory.startsWith("/"));
+  const loadPredecessor = (digest: string) =>
+    readOptionalStrictPlan(join(planDirectory, "web2-upgrade-predecessor-" + digest + ".json"), 16 * 1024 ** 2);
+
+  if (startupJournal) {
+    assert(generation > 1 && typeof originalReleaseDigest === "string");
+    const priorLaunchRaw = await readOptionalTransientPlan(
+      join(planDirectory, "web2-upgrade-prior-launch.json"),
+      16 * 1024 ** 2,
+    );
+    if (priorLaunchRaw === null) {
+      assert(allowStartupRemoval === true);
+      const after = await readdir(planDirectory);
+      assert(!discussionBlockingRecovery.some(name => after.includes(name)) && !after.includes(RESTORE_COMPLETED));
+      assert(typeof upgradeDigest === "string");
+      await readVerifiedCurrentUpgradeReceipt({
+        planDirectory, generation, originalPlan, originalPlanDigest, originalDigest,
+        durableScope, upgradeDigest, upgradeReleaseSha256,
+      });
+      return;
+    }
+    const verified = await verifyStartupPriorRestoreReceipt(restoreRaw, priorLaunchRaw, {
+      installationId: originalPlan.installationId,
+      durableScope,
+      original,
+      originalDigest,
+      originalPlanDigest,
+      originalReleaseDigest,
+      trust,
+      generation,
+      activeJournalSuccessorPolicyDigest:
+        typeof startupJournal.successorPolicyDigest === "string" ? startupJournal.successorPolicyDigest : undefined,
+      previousUpgradeDigest,
+      activePredecessorDigest: startupJournal.predecessorDigest,
+      loadPredecessor,
+    });
+    await verifyHostRestoreEvidence({
+      maintenanceDirectory,
+      planDirectory,
+      verified,
+      rawReceiptBytes: Buffer.from(restoreRaw, "utf8"),
+    });
+    return;
+  }
+
+  assert(typeof launchCanonicalDigest === "string" && DISCUSSION_HEX64.test(launchCanonicalDigest));
+  if (generation === 1) {
+    const verified = await verifyUnopenedRestoreReceipt(restoreRaw, {
+      installationId: originalPlan.installationId,
+      durableScope,
+      original,
+      originalDigest,
+      originalPlanDigest,
+      generation: 1,
+      launchDigest: launchCanonicalDigest,
+    });
+    await verifyHostRestoreEvidence({
+      maintenanceDirectory,
+      planDirectory,
+      verified,
+      rawReceiptBytes: Buffer.from(restoreRaw, "utf8"),
+    });
+    return;
+  }
+  assert(typeof upgradeDigest === "string" && DISCUSSION_HEX64.test(upgradeDigest));
+  const receipt = await readVerifiedCurrentUpgradeReceipt({
+    planDirectory, generation, originalPlan, originalPlanDigest, originalDigest,
+    durableScope, upgradeDigest, upgradeReleaseSha256,
+  });
+  const rollbackPredecessorDigest =
+    rollbackJournal && typeof rollbackJournal.predecessorDigest === "string"
+      ? rollbackJournal.predecessorDigest
+      : undefined;
+  const verified = await verifyUnopenedRestoreReceipt(restoreRaw, {
+    installationId: originalPlan.installationId,
+    durableScope,
+    original,
+    originalDigest,
+    originalPlanDigest,
+    generation,
+    launchDigest: launchCanonicalDigest,
+    currentReceipt: receipt,
+    currentUpgradeDigest: upgradeDigest,
+    ...(rollbackPredecessorDigest ? { rollbackPredecessorDigest } : {}),
+    loadPredecessor,
+  });
+  let rollbackExpectedPinReceiptDigests: { before: string; after: string } | undefined;
+  if (rollbackPredecessorDigest && DISCUSSION_HEX64.test(rollbackPredecessorDigest)) {
+    const rawRollbackPred = await loadPredecessor(rollbackPredecessorDigest);
+    if (rawRollbackPred !== null) {
+      const rollbackSaved = object(JSON.parse(rawRollbackPred));
+      if (rollbackSaved.receipt && typeof rollbackSaved.receipt === "object") {
+        rollbackExpectedPinReceiptDigests = {
+          before: nativeDigest(rollbackSaved.receipt),
+          after: nativeDigest(receipt),
+        };
+      }
+    }
+  }
+  await verifyHostRestoreEvidence({
+    maintenanceDirectory,
+    planDirectory,
+    verified,
+    rawReceiptBytes: Buffer.from(restoreRaw, "utf8"),
+    rollbackExpectedPinReceiptDigests,
+  });
+}
+
+async function verifyPlanDirectoryRestoreJournal(options: {
+  planDirectory: string;
+  maintenanceDirectory?: string;
+  generation: number;
+  original?: Web2NativeOriginal;
+  originalPlan: Web2InstallPlan;
+  originalPlanDigest: string;
+  originalDigest: string;
+  durableScope: string;
+  launchCanonicalDigest?: string;
+  upgradeDigest?: string;
+  upgradeReleaseSha256?: string;
+  restoreJournalRaw: string;
+  upgradeJournalRaw: string | null;
+}) {
+  const {
+    planDirectory, maintenanceDirectory, generation, original, originalPlan, originalPlanDigest,
+    originalDigest, durableScope, launchCanonicalDigest, upgradeDigest, upgradeReleaseSha256,
+    restoreJournalRaw, upgradeJournalRaw,
+  } = options;
+  assert(
+    original !== undefined &&
+      typeof maintenanceDirectory === "string" && maintenanceDirectory.startsWith("/") &&
+      typeof launchCanonicalDigest === "string" && DISCUSSION_HEX64.test(launchCanonicalDigest),
+  );
+  const loadPredecessor = (digest: string) =>
+    readOptionalStrictPlan(join(planDirectory, "web2-upgrade-predecessor-" + digest + ".json"), 16 * 1024 ** 2);
+  let currentReceipt: Record<string, unknown> | undefined;
+  if (generation > 1) {
+    assert(typeof upgradeDigest === "string" && DISCUSSION_HEX64.test(upgradeDigest));
+    currentReceipt = await readVerifiedCurrentUpgradeReceipt({
+      planDirectory, generation, originalPlan, originalPlanDigest, originalDigest,
+      durableScope, upgradeDigest, upgradeReleaseSha256,
+    });
+  }
+  const restoreCompletedRaw = await readOptionalTransientPlan(
+    join(planDirectory, RESTORE_COMPLETED),
+    Number.POSITIVE_INFINITY,
+  );
+  const expectation = {
+    installationId: originalPlan.installationId,
+    durableScope,
+    original,
+    originalDigest,
+    originalPlanDigest,
+    generation,
+    launchDigest: launchCanonicalDigest,
+    ...(currentReceipt && upgradeDigest
+      ? { currentReceipt, currentUpgradeDigest: upgradeDigest, loadPredecessor }
+      : {}),
+  };
+  let effectiveRestoreJournalRaw = restoreJournalRaw;
+  if (upgradeJournalRaw === null) {
+    const again = await readOptionalTransientPlan(join(planDirectory, RESTORE_JOURNAL), Number.POSITIVE_INFINITY);
+    if (again === null) {
+      assert(restoreCompletedRaw !== null);
+      const verifiedCompleted = await verifyUnopenedRestoreReceipt(restoreCompletedRaw, expectation);
+      await verifyHostRestoreEvidence({
+        maintenanceDirectory,
+        planDirectory,
+        verified: verifiedCompleted,
+        rawReceiptBytes: Buffer.from(restoreCompletedRaw, "utf8"),
+      });
+      return;
+    }
+    effectiveRestoreJournalRaw = again;
+  }
+  const verifiedJournal = await verifyUnopenedRestoreJournal(
+    effectiveRestoreJournalRaw,
+    upgradeJournalRaw,
+    restoreCompletedRaw,
+    expectation,
+  );
+  await verifyHostRestoreEvidence({
+    maintenanceDirectory,
+    planDirectory,
+    verified: {
+      ...verifiedJournal,
+      restoredLaunchDigest: launchCanonicalDigest,
+    },
+  });
+}
+
+async function verifyGen1OriginalNativeIfPresent(
+  planDirectory: string,
+  entries: readonly string[],
+  generation: number,
+  originalDigest: string,
+) {
+  if (generation !== 1 || !entries.includes("web2-original-native.json")) return;
+  const raw = await readPrivateText(join(planDirectory, "web2-original-native.json"), 16 * 1024 ** 2);
+  assert(nativeDigest(object(JSON.parse(raw))) === originalDigest);
+}
+
+/** Shared boot-time serve-phase recovery gate for web2-launch.ts and test harnesses. */
+export async function verifyDiscussionServeRecovery(options: {
+  planDirectory: string;
+  maintenanceDirectory: string;
+  entries: readonly string[];
+  generation: number;
+  original: Web2NativeOriginal;
+  trust: TrustAnchor;
+  launchCanonicalDigest: string;
+  upgradeDigest?: string;
+  upgradeReleaseSha256?: string;
+  previousUpgradeDigest?: string;
+}): Promise<boolean> {
+  const {
+    planDirectory, maintenanceDirectory, entries, generation, original, trust,
+    launchCanonicalDigest, upgradeDigest, upgradeReleaseSha256, previousUpgradeDigest,
+  } = options;
+  if (discussionReturnFiles.some(name => entries.includes(name))) return false;
+  try {
+    await privateDirectory(planDirectory);
+    const originalPlan = original.record.body;
+    const originalPlanDigest = canonicalDigest(originalPlan);
+    const originalDigest = nativeDigest(original);
+    await verifyGen1OriginalNativeIfPresent(planDirectory, entries, generation, originalDigest);
+    if (entries.includes(RESTORE_JOURNAL)) {
+      const restoreJournalRaw = await readOptionalTransientPlan(
+        join(planDirectory, RESTORE_JOURNAL),
+        Number.POSITIVE_INFINITY,
+      );
+      if (restoreJournalRaw !== null) {
+        const upgradeJournalRaw = await readOptionalTransientPlan(join(planDirectory, "web2-upgrade-journal.json"));
+        await verifyPlanDirectoryRestoreJournal({
+          planDirectory,
+          maintenanceDirectory,
+          generation,
+          original,
+          originalPlan,
+          originalPlanDigest,
+          originalDigest,
+          durableScope: original.durableScope,
+          launchCanonicalDigest,
+          upgradeDigest,
+          upgradeReleaseSha256,
+          restoreJournalRaw,
+          upgradeJournalRaw,
+        });
+        return true;
+      }
+      const after = await readdir(planDirectory);
+      if (discussionBlockingRecovery.some(name => after.includes(name))) return false;
+      if (after.includes(RESTORE_COMPLETED)) {
+        await verifyPlanDirectoryRestoreReceipt({
+          planDirectory,
+          maintenanceDirectory,
+          generation,
+          original,
+          originalPlan,
+          originalPlanDigest,
+          originalDigest,
+          durableScope: original.durableScope,
+          trust,
+          launchCanonicalDigest,
+          originalReleaseDigest: nativeDigest(original.release),
+          upgradeDigest,
+          upgradeReleaseSha256,
+          previousUpgradeDigest,
+        });
+      }
+      return true;
+    }
+    if (entries.includes(RESTORE_COMPLETED)) {
+      let startupJournal: Record<string, unknown> | undefined;
+      let rollbackJournal: Record<string, unknown> | undefined;
+      const journalRaw = await readOptionalTransientPlan(join(planDirectory, "web2-upgrade-journal.json"));
+      if (journalRaw !== null) {
+        const pending = object(JSON.parse(journalRaw));
+        const kind = classifyUpgradeJournal(pending, {
+          installationId: originalPlan.installationId,
+          durableScope: original.durableScope,
+          originalPlanDigest,
+          originalNativeDigest: originalDigest,
+          generation,
+          upgradeDigest,
+          releaseSha256: upgradeReleaseSha256,
+        });
+        if (kind === "startup") startupJournal = pending;
+        else if (kind === "rollback_startup") rollbackJournal = pending;
+      }
+      await verifyPlanDirectoryRestoreReceipt({
+        planDirectory,
+        maintenanceDirectory,
+        generation,
+        original,
+        originalPlan,
+        originalPlanDigest,
+        originalDigest,
+        durableScope: original.durableScope,
+        trust,
+        launchCanonicalDigest,
+        originalReleaseDigest: nativeDigest(original.release),
+        upgradeDigest,
+        upgradeReleaseSha256,
+        previousUpgradeDigest,
+        startupJournal,
+        rollbackJournal,
+        allowStartupRemoval: generation > 1,
+      });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface DiscussionLaunchHandlerOptions {
+  digest: string;
+  planDirectory: string;
+  maintenanceDirectory?: string;
+  generation: number;
+  original?: Web2NativeOriginal;
+  originalPlan: Web2InstallPlan;
+  originalPlanDigest: string;
+  originalDigest: string;
+  durableScope: string;
+  trust: TrustAnchor;
+  launchCanonicalDigest?: string;
+  originalReleaseDigest?: string;
+  upgradeDigest?: string;
+  upgradeReleaseSha256?: string;
+  previousUpgradeDigest?: string;
   bootActivationBytes?: string;
   ready: () => boolean;
   stopped: () => boolean;
@@ -217,9 +847,10 @@ export interface DiscussionLaunchHandlerOptions {
 
 export function createDiscussionLaunchHandler(options: DiscussionLaunchHandlerOptions) {
   const {
-    digest, planDirectory, generation, originalPlan, originalPlanDigest, originalDigest,
-    durableScope, trust, upgradeDigest, upgradeReleaseSha256, bootActivationBytes,
-    ready, stopped, admission,
+    digest, planDirectory, maintenanceDirectory, generation, original, originalPlan,
+    originalPlanDigest, originalDigest, durableScope, trust, launchCanonicalDigest,
+    originalReleaseDigest, upgradeDigest, upgradeReleaseSha256, previousUpgradeDigest,
+    bootActivationBytes, ready, stopped, admission,
   } = options;
   const readTransient = (name: string, limit = 2 ** 20) =>
     readOptionalTransientPlan(join(planDirectory, name), limit);
@@ -244,14 +875,44 @@ export function createDiscussionLaunchHandler(options: DiscussionLaunchHandlerOp
         assert(ready() && !stopped() && live.generation === generation);
         await privateDirectory(planDirectory);
         const initialEntries = await readdir(planDirectory);
-        assert(!discussionRecovery.some(name => initialEntries.includes(name)));
+        assert(!discussionReturnFiles.some(name => initialEntries.includes(name)));
+        const restoreJournalRaw = await readTransient(RESTORE_JOURNAL, Number.POSITIVE_INFINITY);
         let journalRaw = await readTransient("web2-upgrade-journal.json");
         const cutoverRaw = await readTransient("web2-renewal-cutover.json", 4096);
         const promotionRaw = await readTransient("web2-renewal-promotion.json", 16 * 1024 ** 2);
         const restartRaw = await readTransient("web2-publishing-activation-restart.json");
+        const practiceRestartRaw = await readTransient("web2-private-practice-activation-restart.json");
+        if (restoreJournalRaw !== null) {
+          assert(
+            !discussionOpened &&
+              cutoverRaw === null && promotionRaw === null &&
+              restartRaw === null && practiceRestartRaw === null &&
+              pendingRenewal === undefined,
+          );
+          await verifyGen1OriginalNativeIfPresent(planDirectory, initialEntries, generation, originalDigest);
+          await verifyPlanDirectoryRestoreJournal({
+            planDirectory,
+            maintenanceDirectory,
+            generation,
+            original,
+            originalPlan,
+            originalPlanDigest,
+            originalDigest,
+            durableScope,
+            launchCanonicalDigest,
+            upgradeDigest,
+            upgradeReleaseSha256,
+            restoreJournalRaw,
+            upgradeJournalRaw: journalRaw,
+          });
+          const finalEntries = await readdir(planDirectory);
+          assert(!discussionReturnFiles.some(name => finalEntries.includes(name)));
+          assert(!discussionOpened && ready() && !stopped());
+          return { status: 425 as const };
+        }
         if (journalRaw === null) {
           const currentEntries = await readdir(planDirectory);
-          assert(!discussionRecovery.some(name => currentEntries.includes(name)));
+          assert(!discussionBlockingRecovery.some(name => currentEntries.includes(name)));
           if (discussionUpgradeStaging.some(name => currentEntries.includes(name))) {
             journalRaw = await readTransient("web2-upgrade-journal.json");
             assert(journalRaw !== null);
@@ -260,7 +921,6 @@ export function createDiscussionLaunchHandler(options: DiscussionLaunchHandlerOp
         let hold = false;
         let nextPendingRenewal = pendingRenewal;
         if (journalRaw !== null) {
-          const practiceRestartRaw = await readTransient("web2-private-practice-activation-restart.json");
           assert(cutoverRaw === null && promotionRaw === null && restartRaw === null &&
             practiceRestartRaw === null && nextPendingRenewal === undefined);
           const pending = object(JSON.parse(journalRaw));
@@ -275,11 +935,37 @@ export function createDiscussionLaunchHandler(options: DiscussionLaunchHandlerOp
           });
           if (kind === "startup" || kind === "rollback_startup") {
             const finalEntries = await readdir(planDirectory);
-            assert(!discussionRecovery.some(name => finalEntries.includes(name)));
+            assert(!discussionBlockingRecovery.some(name => finalEntries.includes(name)));
+            await verifyGen1OriginalNativeIfPresent(planDirectory, finalEntries, generation, originalDigest);
+            if (finalEntries.includes(RESTORE_COMPLETED)) {
+              await verifyPlanDirectoryRestoreReceipt({
+                planDirectory,
+                maintenanceDirectory,
+                generation,
+                original,
+                originalPlan,
+                originalPlanDigest,
+                originalDigest,
+                durableScope,
+                trust,
+                launchCanonicalDigest,
+                originalReleaseDigest,
+                upgradeDigest,
+                upgradeReleaseSha256,
+                previousUpgradeDigest,
+                startupJournal: kind === "startup" ? pending : undefined,
+                rollbackJournal: kind === "rollback_startup" ? pending : undefined,
+                allowStartupRemoval: kind === "startup",
+              });
+            }
             assert(!discussionOpened && ready() && !stopped());
             return { status: 425 as const };
           }
           assert(kind === "pre_stop");
+          hold = true;
+        } else if (practiceRestartRaw !== null) {
+          assert(cutoverRaw === null && promotionRaw === null && restartRaw === null && nextPendingRenewal === undefined);
+          verifyPrivatePracticeRestartIntent(practiceRestartRaw, originalPlan);
           hold = true;
         } else if (cutoverRaw !== null) {
           assert(restartRaw === null);
@@ -350,7 +1036,29 @@ export function createDiscussionLaunchHandler(options: DiscussionLaunchHandlerOp
           nextPendingRenewal = undefined;
         }
         const finalEntries = await readdir(planDirectory);
-        assert(!discussionRecovery.some(name => finalEntries.includes(name)));
+        assert(!discussionBlockingRecovery.some(name => finalEntries.includes(name)));
+        await verifyGen1OriginalNativeIfPresent(planDirectory, finalEntries, generation, originalDigest);
+        if (journalRaw === null) {
+          assert(!initialEntries.includes(RESTORE_COMPLETED) || finalEntries.includes(RESTORE_COMPLETED));
+        }
+        if (finalEntries.includes(RESTORE_COMPLETED)) {
+          await verifyPlanDirectoryRestoreReceipt({
+            planDirectory,
+            maintenanceDirectory,
+            generation,
+            original,
+            originalPlan,
+            originalPlanDigest,
+            originalDigest,
+            durableScope,
+            trust,
+            launchCanonicalDigest,
+            originalReleaseDigest,
+            upgradeDigest,
+            upgradeReleaseSha256,
+            previousUpgradeDigest,
+          });
+        }
         assert(ready() && !stopped());
         pendingRenewal = nextPendingRenewal;
         if (hold) {
@@ -1147,7 +1855,22 @@ async function launch(
     const plans = dormantRequest && await readdir(graph.stateRoots.configuration!);
     const returned = Boolean(plans && discussionReturnFiles.some(name => plans.includes(name)));
     const request = dormantRequest && !returned ? discussionRequest(graph) : undefined;
-    if (request && plans && !discussionRecovery.some(name => plans.includes(name)) &&
+    const parsedUpgradeForDiscussion = upgradeRaw ? (JSON.parse(upgradeRaw) as Web2NativeUpgrade) : undefined;
+    const recoveryVerified = Boolean(
+      request && plans && await verifyDiscussionServeRecovery({
+        planDirectory: graph.stateRoots.configuration!,
+        maintenanceDirectory: config.maintenanceDirectory,
+        entries: plans,
+        generation: plan.generation,
+        original,
+        trust: config.trust,
+        launchCanonicalDigest: canonicalDigest(config),
+        upgradeDigest: config.upgradeDigest,
+        upgradeReleaseSha256: parsedUpgradeForDiscussion?.releaseSha256,
+        previousUpgradeDigest: parsedUpgradeForDiscussion?.previousUpgradeDigest,
+      }),
+    );
+    if (request && plans && recoveryVerified &&
         (JSON.parse(request).rewardsAppId === null ||
           graph.applicationBindings.some(b => b.name === "REWARDS_PROFILE_JSON"))) {
       assert(configPath === join(graph.stateRoots.configuration!, "web2-launch.json") &&
@@ -1230,7 +1953,7 @@ async function launch(
       const originalPlan = original.record.body;
       const originalPlanDigest = canonicalDigest(originalPlan);
       const originalDigest = nativeDigest(original);
-      const upgradeReleaseSha256 = upgradeRaw ? (JSON.parse(upgradeRaw) as Web2NativeUpgrade).releaseSha256 : undefined;
+      const upgradeReleaseSha256 = parsedUpgradeForDiscussion?.releaseSha256;
       const activationBinding = graph.applicationBindings.find(b => b.name === "WEB2_PUBLISHING_ACTIVATION_JSON");
       const bootActivationBytes = activationBinding
         ? (activationBinding.text ?? (activationBinding.file ? await readPrivateText(activationBinding.file, 2 ** 20) : undefined))
@@ -1238,14 +1961,19 @@ async function launch(
       const handle = createDiscussionLaunchHandler({
         digest,
         planDirectory,
+        maintenanceDirectory: config.maintenanceDirectory,
         generation: plan.generation,
+        original,
         originalPlan,
         originalPlanDigest,
         originalDigest,
         durableScope: original.durableScope,
         trust: config.trust,
+        launchCanonicalDigest: canonicalDigest(config),
+        originalReleaseDigest: nativeDigest(original.release),
         upgradeDigest: config.upgradeDigest,
         upgradeReleaseSha256,
+        previousUpgradeDigest: parsedUpgradeForDiscussion?.previousUpgradeDigest,
         bootActivationBytes,
         ready: () => discussionReady,
         stopped: () => stopped,

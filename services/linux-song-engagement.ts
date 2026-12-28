@@ -4,16 +4,22 @@ import { web2ApplicationRelease } from "./application-native-readback.ts";
 import type { SongDispatch } from "./community-application.ts";
 import type { LinuxCommunityEnv } from "./linux-community.ts";
 import {
+  RESTORE_COMPLETED,
+  RESTORE_JOURNAL,
   classifyUpgradeJournal,
-  discussionRecovery,
   discussionRenewalFiles,
+  discussionReturnFiles,
   discussionUpgradeStaging,
   mergeRenewalExpectation,
   renewalCutoverPinFromBytes,
   verifyBootActivationDigest,
+  verifyPrivatePracticeRestartIntent,
   verifyPublishingActivationApplied,
   verifyPublishingRestartIntent,
   verifyRenewalPromotion,
+  verifyStartupPriorRestoreReceipt,
+  verifyUnopenedRestoreJournal,
+  verifyUnopenedRestoreReceipt,
   type RenewalExpectation,
 } from "./linux-discussion-policy.ts";
 import { songEngagementVerifier, type SongServeAdmission } from "./song-engagement-verifier.ts";
@@ -96,7 +102,11 @@ async function freshPlans(
     nativeDigest(JSON.parse(await required("web2-start-intent.json"))) === nativeDigest({
       installationId: plan.installationId, targetDigest: plan.targetDigest, planId: plan.planId, planDigest,
     }), unavailable, 503);
-  for (const name of discussionRecovery) await absent(name);
+  for (const name of discussionReturnFiles) await absent(name);
+  const launchCanonicalDigest = nativeDigest(launch);
+  const loadPredecessor = (priorDigest: string) =>
+    optional("web2-upgrade-predecessor-" + priorDigest + ".json");
+  const restoreJournalRaw = await optional(RESTORE_JOURNAL, Number.POSITIVE_INFINITY);
 
   let currentReleaseSha256: string | undefined;
   let currentUpgradeDigest: string | undefined;
@@ -104,7 +114,65 @@ async function freshPlans(
   if (generation === 1) {
     insist(!Object.hasOwn(launch, "upgradeDigest") &&
       nativeDigest(launch.applicationRelease) === nativeDigest(original.release), unavailable, 503);
-    for (const name of ["web2-upgrade.json", "web2-original-native.json", "web2-upgrade-completed.json"]) await absent(name);
+    for (const name of ["web2-upgrade.json", "web2-upgrade-completed.json"]) await absent(name);
+    const originalNativeRaw = await optional("web2-original-native.json");
+    if (originalNativeRaw !== null) {
+      insist(nativeDigest(object(JSON.parse(originalNativeRaw))) === boot.originalDigest, unavailable, 503);
+    }
+    if (restoreJournalRaw !== null) {
+      insist(!pendingRenewal, unavailable, 503);
+      for (const name of discussionRenewalFiles) await absent(name);
+      const ujRaw = await optional(UPGRADE_JOURNAL);
+      const rcRaw = await optional(RESTORE_COMPLETED, Number.POSITIVE_INFINITY);
+      if (ujRaw === null) {
+        const restoreJournalAgain = await optional(RESTORE_JOURNAL, Number.POSITIVE_INFINITY);
+        if (restoreJournalAgain === null) {
+          insist(rcRaw !== null, unavailable, 503);
+          await verifyUnopenedRestoreReceipt(rcRaw, {
+            installationId: plan.installationId,
+            durableScope: original.durableScope,
+            original,
+            originalDigest: boot.originalDigest,
+            originalPlanDigest: planDigest,
+            generation: 1,
+            launchDigest: launchCanonicalDigest,
+          });
+          return { state: "starting" };
+        }
+        await verifyUnopenedRestoreJournal(restoreJournalAgain, null, rcRaw, {
+          installationId: plan.installationId,
+          durableScope: original.durableScope,
+          original,
+          originalDigest: boot.originalDigest,
+          originalPlanDigest: planDigest,
+          generation: 1,
+          launchDigest: launchCanonicalDigest,
+        });
+        return { state: "starting" };
+      }
+      await verifyUnopenedRestoreJournal(restoreJournalRaw, ujRaw, rcRaw, {
+        installationId: plan.installationId,
+        durableScope: original.durableScope,
+        original,
+        originalDigest: boot.originalDigest,
+        originalPlanDigest: planDigest,
+        generation: 1,
+        launchDigest: launchCanonicalDigest,
+      });
+      return { state: "starting" };
+    }
+    const restoreCompletedRaw = await optional(RESTORE_COMPLETED, Number.POSITIVE_INFINITY);
+    if (restoreCompletedRaw !== null) {
+      await verifyUnopenedRestoreReceipt(restoreCompletedRaw, {
+        installationId: plan.installationId,
+        durableScope: original.durableScope,
+        original,
+        originalDigest: boot.originalDigest,
+        originalPlanDigest: planDigest,
+        generation: 1,
+        launchDigest: launchCanonicalDigest,
+      });
+    }
   } else {
     // web2ApplicationRelease verified these exact signed bytes and the active
     // row together. Compare the independent plans view, including the receipt.
@@ -118,7 +186,7 @@ async function freshPlans(
       nativeDigest(JSON.parse(await required("web2-original-native.json"))) === boot.originalDigest &&
       nativeDigest(JSON.parse(await required("web2-upgrade.json"))) === digest, unavailable, 503);
     journalRaw = await optional(UPGRADE_JOURNAL);
-    if (journalRaw !== null) {
+    if (restoreJournalRaw === null && journalRaw !== null) {
       const pending = object(JSON.parse(journalRaw));
       const kind = classifyUpgradeJournal(pending, {
         installationId: plan.installationId,
@@ -132,6 +200,42 @@ async function freshPlans(
       if (kind === "startup") {
         insist(!pendingRenewal, unavailable, 503);
         for (const name of discussionRenewalFiles) await absent(name);
+        const restoreCompletedRaw = await optional(RESTORE_COMPLETED, Number.POSITIVE_INFINITY);
+        if (restoreCompletedRaw !== null) {
+          const priorLaunchRaw = await optional("web2-upgrade-prior-launch.json");
+          if (priorLaunchRaw === null) {
+            // Stage-5 completion may remove RESTORE_COMPLETED and prior launch concurrently.
+            insist((await optional(RESTORE_COMPLETED, Number.POSITIVE_INFINITY)) === null, unavailable, 503);
+            const completedNow = object(JSON.parse(await required("web2-upgrade-completed.json")));
+            insist(
+              completedNow.schema === "pirate.web2-state-preserving-upgrade-completed/1" &&
+                completedNow.generation === generation &&
+                completedNow.installationId === plan.installationId &&
+                completedNow.durableScope === original.durableScope &&
+                completedNow.originalDigest === boot.originalDigest &&
+                completedNow.originalPlanDigest === planDigest &&
+                completedNow.upgradeDigest === digest,
+              unavailable,
+              503,
+            );
+            return { state: "starting" };
+          }
+          await verifyStartupPriorRestoreReceipt(restoreCompletedRaw, priorLaunchRaw, {
+            installationId: plan.installationId,
+            durableScope: original.durableScope,
+            original,
+            originalDigest: boot.originalDigest,
+            originalPlanDigest: planDigest,
+            originalReleaseDigest: nativeDigest(original.release),
+            trust: original.trust,
+            generation,
+            activeJournalSuccessorPolicyDigest:
+              typeof pending.successorPolicyDigest === "string" ? pending.successorPolicyDigest : undefined,
+            previousUpgradeDigest: upgrade.previousUpgradeDigest,
+            activePredecessorDigest: pending.predecessorDigest,
+            loadPredecessor,
+          });
+        }
         return { state: "starting" };
       }
     }
@@ -176,12 +280,74 @@ async function freshPlans(
       curGen--;
     }
     insist(!Object.hasOwn(curReceipt, "predecessorDigest"), unavailable, 503);
+    if (restoreJournalRaw !== null) {
+      insist(!pendingRenewal, unavailable, 503);
+      for (const name of discussionRenewalFiles) await absent(name);
+      const rcRaw = await optional(RESTORE_COMPLETED, Number.POSITIVE_INFINITY);
+      const restoreExpectation = {
+        installationId: plan.installationId,
+        durableScope: original.durableScope,
+        original,
+        originalDigest: boot.originalDigest,
+        originalPlanDigest: planDigest,
+        generation,
+        launchDigest: launchCanonicalDigest,
+        currentReceipt: receipt,
+        currentUpgradeDigest: digest,
+        loadPredecessor,
+      };
+      if (journalRaw === null) {
+        const restoreJournalAgain = await optional(RESTORE_JOURNAL, Number.POSITIVE_INFINITY);
+        if (restoreJournalAgain === null) {
+          insist(rcRaw !== null, unavailable, 503);
+          await verifyUnopenedRestoreReceipt(rcRaw, restoreExpectation);
+          return { state: "starting" };
+        }
+        await verifyUnopenedRestoreJournal(restoreJournalAgain, null, rcRaw, restoreExpectation);
+        return { state: "starting" };
+      }
+      await verifyUnopenedRestoreJournal(restoreJournalRaw, journalRaw, rcRaw, restoreExpectation);
+      return { state: "starting" };
+    }
+    let rollbackPredecessorDigest: string | undefined;
+    if (journalRaw !== null) {
+      const pending = object(JSON.parse(journalRaw));
+      const kind = classifyUpgradeJournal(pending, {
+        installationId: plan.installationId,
+        durableScope: original.durableScope,
+        originalPlanDigest: planDigest,
+        originalNativeDigest: boot.originalDigest,
+        generation,
+        upgradeDigest: digest,
+        releaseSha256: currentReleaseSha256,
+      });
+      if (kind === "rollback_startup" && typeof pending.predecessorDigest === "string") {
+        rollbackPredecessorDigest = pending.predecessorDigest;
+      }
+    }
+    const restoreCompletedRaw = await optional(RESTORE_COMPLETED, Number.POSITIVE_INFINITY);
+    if (restoreCompletedRaw !== null) {
+      await verifyUnopenedRestoreReceipt(restoreCompletedRaw, {
+        installationId: plan.installationId,
+        durableScope: original.durableScope,
+        original,
+        originalDigest: boot.originalDigest,
+        originalPlanDigest: planDigest,
+        generation,
+        launchDigest: launchCanonicalDigest,
+        currentReceipt: receipt,
+        currentUpgradeDigest: digest,
+        ...(rollbackPredecessorDigest ? { rollbackPredecessorDigest } : {}),
+        loadPredecessor,
+      });
+    }
   }
 
   if (journalRaw === undefined) journalRaw = await optional(UPGRADE_JOURNAL);
   const cutoverRaw = await optional("web2-renewal-cutover.json", 4096);
   const promotionRaw = await optional("web2-renewal-promotion.json");
   const restartRaw = await optional("web2-publishing-activation-restart.json");
+  const practiceRestartRaw = await optional("web2-private-practice-activation-restart.json");
 
   if (journalRaw === null) {
     let stagingPresent = false;
@@ -202,8 +368,7 @@ async function freshPlans(
   }
 
   if (journalRaw !== null) {
-    insist(cutoverRaw === null && promotionRaw === null && restartRaw === null && !pendingRenewal, unavailable, 503);
-    await absent("web2-private-practice-activation-restart.json");
+    insist(cutoverRaw === null && promotionRaw === null && restartRaw === null && practiceRestartRaw === null && !pendingRenewal, unavailable, 503);
     const pending = object(JSON.parse(journalRaw));
     const kind = classifyUpgradeJournal(pending, {
       installationId: plan.installationId,
@@ -216,6 +381,12 @@ async function freshPlans(
     });
     if (kind === "startup" || kind === "rollback_startup") return { state: "starting" };
     insist(kind === "pre_stop", unavailable, 503);
+    return { state: "cutover" };
+  }
+
+  if (practiceRestartRaw !== null) {
+    insist(cutoverRaw === null && promotionRaw === null && restartRaw === null && !pendingRenewal, unavailable, 503);
+    verifyPrivatePracticeRestartIntent(practiceRestartRaw, plan);
     return { state: "cutover" };
   }
 
@@ -288,6 +459,8 @@ async function freshPlans(
       }
     }
   }
+  for (const name of discussionReturnFiles) await absent(name);
+  await absent(RESTORE_JOURNAL);
   return { state: "ready" };
 }
 
