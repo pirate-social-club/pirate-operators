@@ -293,6 +293,8 @@ export interface Web2WizardView {
   /** Secret-free community ElevenLabs speech credential state. Null when no
    * speech vault is configured on this host. */
   speechCredential: Web2SpeechCredentialView | null;
+  /** Song trivia is installed here, so Settings offers its two connections. */
+  trivia?: true;
   /** Secret-free community Telegram bot state. Null when no Telegram setup
    * adapter is configured on this host. */
   telegram: Web2TelegramBotView | null;
@@ -335,12 +337,14 @@ export interface Web2WizardView {
 /** What an action reply adds to the view: storage, speech and Telegram
  * actions carry their typed outcome alongside the composed snapshot, so the
  * browser never casts. */
+export interface Web2TriviaOutcome { action: "trivia-connection"; answer: object }
 export type Web2ActionView = Web2WizardView & {
   renewalConsent?: RenewalConsentView;
   renewalRetry?: { retryDigest: Hex };
   outcome?:
     | Web2StorageOutcome
     | Web2SpeechOutcome
+    | Web2TriviaOutcome
     | Web2TelegramOutcome
     | Web2EnsMirrorOutcome
     | Web2HandshakeOutcome;
@@ -404,6 +408,12 @@ export interface Web2SetupInputs {
   mediaStorage?: CommunityMediaStorage;
   /** Community-owned ElevenLabs speech key custody for Study and Karaoke. */
   speechCredential?: CommunitySpeechCredential;
+  /** The two trivia connections, for the paired owner. The host checks every
+   * action and keeps the keys; `page` names one open settings page. */
+  trivia?: {
+    read(service: "genius" | "openrouter"): Promise<object>;
+    act(service: "genius" | "openrouter", page: string, body: Record<string, unknown>): Promise<object>;
+  };
   /** Host speech proxy transport for reading live refusal state (/status). */
   speechService?: (request: Request) => Promise<Response>;
   /** Community-owned Telegram bot connection and 0600 secret custody. */
@@ -521,7 +531,7 @@ export async function createWeb2Setup(
   const planning = input.primaryPlanning;
   if (planning?.kind === "local")
     insist(!input.installation && !input.publishing && !input.publishingDelivery && !input.activation &&
-      !input.mediaStorage && !input.speechCredential && !input.speechService && !input.telegram &&
+      !input.mediaStorage && !input.trivia && !input.speechCredential && !input.speechService && !input.telegram &&
       !input.ensMirror && !input.ensMirrorDown && !input.dns && !input.signingOrigin,
       "web2_primary_local_only", 409);
   const readMemberPage = planning?.kind === "local" ? planning.readMemberPage :
@@ -1464,6 +1474,7 @@ export async function createWeb2Setup(
       activation: activation.snapshot(),
       mediaStorage: storageCache,
       speechCredential: speechCache,
+      ...(input.trivia ? { trivia: true as const } : {}),
       telegram: telegramCache,
       ...(publishingView?.live && postingWallet?.snapshot() ? { postingWallet: postingWallet.snapshot()! } : {}),
       ...(publishingView?.live && room ? { postRoom: room } : {}),
@@ -2594,6 +2605,16 @@ export async function createWeb2Setup(
     const view: Web2ActionView = Object.assign(snapshot(), { outcome });
     return view;
   }
+  /** Changes no setup record, so it neither waits for setup nor holds it up. */
+  async function runTrivia(value: unknown): Promise<Web2ActionView> {
+    insist(input.trivia, "trivia_unavailable", 503);
+    const { service, page, revision: _, ...body } = object(value);
+    insist(service === "genius" || service === "openrouter", "invalid_fields");
+    if (body.op === "read") exact(body, ["op"]);
+    else insist(typeof page === "string" && /^[a-f0-9]{32}$/.test(page), "invalid_fields");
+    const answer = body.op === "read" ? await input.trivia.read(service) : await input.trivia.act(service, page as string, body);
+    return Object.assign(snapshot(), { outcome: { action: "trivia-connection" as const, answer } });
+  }
   async function runTelegram(action: string, value: unknown) {
     insist(input.telegram, "web2_telegram_unavailable", 503);
     const telegram = input.telegram;
@@ -2812,6 +2833,7 @@ export async function createWeb2Setup(
     if (paused() && action !== "identity-save" && action !== "selection-clear")
       return Promise.reject(new CommunityError("web2_primary_review_required", 409));
     if (action === "signing-preflight") return runSigningPreflight(value);
+    if (action === "trivia-connection") return runTrivia(value);
     if (busy)
       return Promise.reject(new CommunityError("web2_revision_changed", 409));
     const dispatch = () => action === "installation-reselect" ? reselectInstallation(value) : action.startsWith("storage-")

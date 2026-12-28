@@ -33,7 +33,7 @@ import {
   type SongReleaseInput,
 } from "./community-song-controller.ts";
 import type { SongUploadProgress } from "./reference/src/features/posts/post-composer/types.ts";
-import { savedGeniusLink, withTriviaDraft } from "./trivia-draft.ts";
+import { linkToSend, markLinkSent, savedGeniusLink, withTriviaDraft } from "./trivia-draft.ts";
 import { CoverError } from "./community-song-cover.ts";
 import { communityHttp, CommunityPortError } from "./community-http.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
@@ -43,8 +43,9 @@ import { SONG_NOT_UPLOADED, SONG_REPLY_LOST_TEXT, songSavedReason } from "./refe
 export interface CommunityRuntimeOptions {
   current(): CommunityHostContext | null;
   refreshFeed(): Promise<void>;
-  /** Opt-in form preview only. There is no delivery or generation port. */
-  trivia?: { ready(): boolean };
+  /** The optional Genius link. `keep` hands it over once the song is accepted;
+   * a post never waits for it and never fails on it. */
+  trivia?: { ready(): boolean; keep?(submission: string, url: string): Promise<void> };
   /** Explicit native-browser harness seams; defaults are actual platform/HTTP. */
   platform?: () => BrowserStoragePlatform;
   transport?: typeof fetch;
@@ -336,6 +337,22 @@ export function createCommunityComposerRuntime(
         document.removeEventListener("visibilitychange", readNow);
       });
     }
+    // The server can say that trivia is ready after a saved form was opened.
+    createEffect(triviaReady, ready => {
+      if (ready && !geniusLink()) restoreLink(selected());
+    });
+    const handing = new Set<string>();
+    createEffect(
+      () => options.trivia?.keep && triviaReady() ? savedSongs() : [],
+      (songs) => {
+        for (const draft of songs) {
+          const id = draft.submissionId, url = linkToSend(draft);
+          if (!id || !url || handing.has(id)) continue;
+          handing.add(id);
+          options.trivia!.keep!(id, url).then(() => markLinkSent(draft, url), () => handing.delete(id));
+        }
+      },
+    );
     const bind = (draft: CommunitySongDraft) => {
       const id = draft.submissionId!;
       seen(id);

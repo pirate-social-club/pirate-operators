@@ -3,6 +3,8 @@
 // The title is prefilled from the recording's tags or its file name and stays
 // editable. Language is not asked.
 
+import { triviaText } from "../../shell/trivia-locale.ts";
+import { wordsAttrs } from "../../live-status-locale.ts";
 import { geniusURL } from "../../../../../packages/community/trivia-jobs.ts";
 import { createSignal, onCleanup, Show } from "solid-js";
 
@@ -356,16 +358,16 @@ export function SongStep(props: {
 function GeniusLinkField(props: { binding: NonNullable<CommunityReleaseUI["trivia"]>; locked: boolean }) {
   const [left, setLeft] = createSignal(false);
   const wrong = () => left() && props.binding.value().trim() !== "" && !geniusURL(props.binding.value());
-  return <section>
-    <FieldLabel htmlFor="song-genius" label="Genius.com URL" />
-    <Input id="song-genius" inputmode="url" autocomplete="off" maxlength={1024}
+  return <section {...wordsAttrs(triviaText("url"))}>
+    <FieldLabel htmlFor="song-genius" label={triviaText("url")} />
+    <Input id="song-genius" dir="ltr" inputmode="url" autocomplete="off" maxlength={1024}
       disabled={props.locked} value={props.binding.value()} onBlur={() => setLeft(true)}
       aria-invalid={wrong() ? "true" : undefined} aria-describedby={wrong() ? "song-genius-error" : undefined}
       class={wrong() ? "border-destructive" : undefined}
       onInput={event => { setLeft(false); props.binding.change(event.currentTarget.value); }} />
     <Show when={wrong()}>
       <Type as="p" id="song-genius-error" variant="caption" class="mt-2 text-destructive-text" role="alert">
-        Use the URL of one song on Genius.com.
+        {triviaText("urlWrong")}
       </Type>
     </Show>
   </section>;

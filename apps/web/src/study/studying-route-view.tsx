@@ -1,4 +1,5 @@
 // Independently owned copy of pirate-web-solid c7cb87835a1858a1955c820b03d566365e6d42db src/features/studying/studying-route-view.tsx.
+import { triviaText } from "../shell/trivia-locale.ts";
 import type { JSX } from "@solidjs/web";
 import { createMemo, createSignal, onCleanup, Show } from "solid-js";
 
@@ -62,7 +63,7 @@ const STUDY_CORRECT_SHOWN_MS = 1_000;
 export interface StudyTrivia {
   postId: string;
   lessonId: string;
-  /** Opaque per profile, song and quiz revision. Never an account identifier. */
+  /** Opaque per song and quiz revision. Never an account identifier. */
   rotationKey: string;
   questions: readonly Pick<StudyingMultipleChoiceExercise, "id" | "prompt" | "options" | "correctOptionId">[];
 }
@@ -686,7 +687,7 @@ function LoadedStudyingLesson(
     const state = (): MultipleChoiceSurfaceState => ({
       kind: "multiple_choice", trivia: true, attemptNumber: 1,
       exercise: {
-        id: card.id, lineNumber: 0, maxAttempts: 1, question: "Trivia:",
+        id: card.id, lineNumber: 0, maxAttempts: 1, question: triviaText("question"),
         prompt: card.prompt, options: card.options, correctOptionId: card.correctOptionId,
       },
       selectedOptionId: choice(),

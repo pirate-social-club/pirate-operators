@@ -1,4 +1,5 @@
 // Adopted from pirate-web-solid c7cb87835a1858a1955c820b03d566365e6d42db src/features/studying/studying-surface.tsx; independently owned Paper/owner corrections recorded in the 2026-11-12 packet.
+import { triviaText } from "../../shell/trivia-locale.ts";
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 
@@ -124,7 +125,7 @@ function StudyNote(props: { error?: boolean; text: string }) {
   );
 }
 
-function StudyResultBox(props: { correct: boolean; heard?: string }) {
+function StudyResultBox(props: { correct: boolean; heard?: string; trivia?: boolean }) {
   return (
     <div
       class={cn(
@@ -146,7 +147,7 @@ function StudyResultBox(props: { correct: boolean; heard?: string }) {
               class={cn("text-base font-semibold leading-6", props.correct ? "text-success" : "text-destructive-text")}
               variant="body-strong"
             >
-              {props.correct ? "Correct" : "Incorrect"}
+              {props.trivia ? triviaText(props.correct ? "studyCorrect" : "studyIncorrect") : props.correct ? "Correct" : "Incorrect"}
             </Type>
           </div>
         }
@@ -260,7 +261,7 @@ function MultipleChoiceState(props: {
       {/* Show only the authoritative result. Both outcomes wait for Next;
           submission remains an internal lock, not a separate checking screen. */}
       <Show when={props.state.result}>
-        {result => <StudyResultBox correct={result() === "correct"} />}
+        {result => <StudyResultBox correct={result() === "correct"} trivia={props.state.trivia} />}
       </Show>
 
       <Show when={props.state.submitError}>

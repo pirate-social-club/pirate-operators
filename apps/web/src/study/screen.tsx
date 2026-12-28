@@ -5,6 +5,7 @@ import { Type } from "../design-system.ts";
 import type { StudyClient } from "./client.ts";
 import { createOperatorStudyingClient } from "./operator-studying-adapter.ts";
 import { createStudyingBrowserRecorder } from "./studying-browser-recorder.ts";
+import type { SongQuestions } from "./song-trivia.ts";
 import { StudyingRouteView } from "./studying-route-view.tsx";
 import type { StudyingRecorder } from "./studying-route-model.ts";
 import { StudyRouteLoadingState } from "./presentation/studying-route-states.tsx";
@@ -26,6 +27,8 @@ export interface StudyScreenProps {
   lessonId?: string;
   onLessonCleared?: () => void;
   completionCapability?: StudyCompletionCapability;
+  /** The song's own questions, asked between the lines and never graded. */
+  questions?: SongQuestions;
 }
 export function StudyScreen(props: StudyScreenProps) {
   const scope = createMemo(() => ({
@@ -62,10 +65,16 @@ function OwnedStudyScreen(
     props.lessonId === owner.lessonId;
   const recorder = props.recorder ?? createStudyingBrowserRecorder();
   const [completed, setCompleted] = createSignal<StudyLesson>();
+  const [lessonId, setLessonId] = createSignal<string>();
+  const trivia = createMemo(() => {
+    const id = lessonId(), song = props.questions;
+    return id && song && song.expires > Date.now() ? { ...song, lessonId: id } : undefined;
+  });
   const client = createOperatorStudyingClient(
     owner.client,
     (lesson) => {
       if (!current()) return;
+      setLessonId(lesson.lessonId);
       setCompleted(lesson.status === "completed" ? lesson : undefined);
       onLesson?.(lesson);
     },
@@ -102,6 +111,7 @@ function OwnedStudyScreen(
     <StudyingRouteView
       postId={owner.postId ?? "owned-lesson-port"}
       client={client}
+      trivia={trivia()}
       recorder={recorder}
       onExit={exit}
       onConnect={props.onConnect}

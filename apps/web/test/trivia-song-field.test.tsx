@@ -239,6 +239,54 @@ test("another tab cannot replace an interrupted request's URL or revive a stale 
   expect((await open()).geniusLink()).toBe("");
 });
 
+test("an accepted song's URL is handed over once, after the post and again only if it failed", async () => {
+  const { options, open, server, song } = fixture();
+  const kept: string[][] = [];
+  let offline = true;
+  const keep = vi.fn(async (submission: string, url: string) => {
+    if (offline) throw Error("Offline");
+    kept.push([submission, url]);
+  });
+  Object.assign(options.trivia, { keep });
+  const page = await open();
+  page.setGeniusLink(first);
+  flush();
+  expect(keep).not.toHaveBeenCalled();
+  server.state.phase = "published";
+  // The post neither waits for this nor fails with it.
+  expect((await page.post(song)).view.status).toBe("published");
+  await until(() => keep.mock.calls.length > 0, "the first attempt");
+  const submission = page.record()?.submissionId ?? keep.mock.calls[0]![0];
+  page.dispose();
+  offline = false;
+  await open();
+  await until(() => kept.length > 0, "the second attempt");
+  await open();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  expect(kept).toEqual([[submission, first]]);
+  expect(server.publishes()).toBe(1);
+});
+
+test("the URL field and its error follow Arabic, with the address itself left to right", async () => {
+  history.replaceState(null, "", "/?lang=ar");
+  cleanup.push(() => history.replaceState(null, "", "/"));
+  const { options } = fixture();
+  const host = document.body.appendChild(document.createElement("div"));
+  cleanup.push(render(() => <CommunityComposerHost open scope={createCommunityComposerScope(options)} onOpenChange={() => {}} />, host));
+  const field = () => host.querySelector<HTMLInputElement>("#song-genius");
+  await until(() => field() && !field()!.disabled);
+  field()!.value = "123";
+  field()!.dispatchEvent(new Event("input", { bubbles: true }));
+  field()!.focus();
+  field()!.blur();
+  flush();
+  const section = field()!.closest("section")!;
+  expect(field()!.dir).toBe("ltr");
+  expect(section.dir).toBe("rtl");
+  expect(section.textContent).toMatch(/[\u0600-\u06ff]/);
+  expect(section.textContent).not.toContain("Use the URL");
+});
+
 for (const mode of ["empty", "invalid", "unavailable", "corrupt", "blocked"]) {
   test(`a single verified post survives an optional field that is ${mode}`, async () => {
     const { options, open, server, wire, song, store } = fixture();

@@ -1,74 +1,67 @@
-// Isolated receipt preview. Only the inspector and the exact receipt read are
-// available here. Closing, saving a link and checking cannot admit a job.
-import { Show } from "solid-js";
+// The song menu and windows beside a stand-in for the owner's trivia service.
+// It keeps the server's promises: one request starts and pays at most once.
 import type { JSX } from "@solidjs/web";
-import { geniusURL } from "../../../packages/community/trivia-jobs.ts";
-import { IconX, Spinner } from "../src/design-system.ts";
-import { createTriviaReceipt, TriviaStatusDialog, type PendingCheck } from "../src/shell/trivia-action.tsx";
-import type { ContentAction } from "../src/shell/reference/content-overflow-menu.tsx";
 import { songPageText } from "../src/shell/song-page-locale.ts";
 import { SongDetailScreen } from "../src/shell/song-detail-screen.tsx";
+import type { ContentAction } from "../src/shell/reference/content-overflow-menu.tsx";
+import {
+  createSongTrivia, TriviaWindows, type SongTriviaPort, type SongTriviaTarget, type TriviaAnswer, type TriviaState,
+} from "../src/shell/trivia-action.tsx";
 
-export type { PendingCheck };
 export const harborArt = "data:image/svg+xml," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><defs><linearGradient id="s" x2="0" y2="1"><stop stop-color="#1b2a4a"/><stop offset="1" stop-color="#d98a5b"/></linearGradient><linearGradient id="w" x2="0" y2="1"><stop stop-color="#8a5a4a"/><stop offset="1" stop-color="#0d1830"/></linearGradient></defs><path fill="url(#s)" d="M0 0h96v54H0z"/><path fill="url(#w)" d="M0 54h96v42H0z"/><path fill="#0d1526" d="M0 46h30l4 8H0zM66 40h6v14h-6zM62 54h34v-6H70z"/><circle cx="69" cy="36" r="5" fill="#ffd98a"/><path fill="#ffd98a" opacity=".75" d="M66 58h6v5h-6zM64 66h10v4H64zM67 74h5v4h-5z"/></svg>`);
 
-// A saved edit is a separate, in-memory draft. It cannot change the frozen
-// receipt coordinates. The caller discards this adapter on a viewer change.
-export function isolatedLink(current: () => PendingCheck | undefined) {
-  let saved: { target: PendingCheck; url: string } | undefined;
-  return {
-    save(target: PendingCheck, value: string) {
-      const url = geniusURL(value);
-      if (!url || target !== current()) return false;
-      saved = { target, url };
-      return true;
-    },
-    value: () => saved && saved.target === current() ? saved.url : undefined,
+export function triviaStandIn(start: { state?: TriviaState; linked?: boolean; added?: number } = {}) {
+  const song = {
+    revision: "a".repeat(64), state: start.state ?? "none" as TriviaState, linked: start.linked ?? false,
+    request: undefined as string | undefined, added: start.added,
+    /** Requests that reached the server. Each of them was paid once. */
+    paid: [] as string[], url: undefined as string | undefined,
+    /** Refuses the next request with this answer. */
+    refuse: undefined as TriviaAnswer | undefined,
   };
+  const answer = (): TriviaAnswer => ({
+    status: 200, revision: song.revision, state: song.state, linked: song.linked,
+    ...(song.request ? { request: song.request } : {}), ...(song.state === "done" ? { added: song.added } : {}),
+  });
+  const port: SongTriviaPort = {
+    async read(_, request) {
+      return request && !song.paid.includes(request)
+        ? { status: 200, revision: song.revision, state: "unconfirmed" } : answer();
+    },
+    async generate(_, body) {
+      const refused = song.refuse;
+      song.refuse = undefined;
+      if (refused) return refused;
+      if (song.paid.includes(body.request)) return answer();
+      if (body.revision !== song.revision) return { status: 409, error: "trivia_song_changed" };
+      if (song.state === "running") return { status: 409, error: "trivia_busy" };
+      if (!song.linked && !body.url) return { status: 400, error: "invalid_fields" };
+      song.url ??= body.url;
+      song.linked = true;
+      song.request = body.request;
+      song.paid.push(body.request);
+      song.state = "running";
+      return answer();
+    },
+  };
+  return { song, port, finish(state: TriviaState, added?: number) { song.state = state; song.added = added; } };
 }
 
 type Page = (menu: () => ContentAction[]) => JSX.Element;
 const noop = () => {};
-const base = [
-  { label: songPageText("makeVideo"), run: noop },
-  { label: songPageText("share"), run: noop },
-  { label: songPageText("copyCid"), run: noop },
-];
 const preview: Page = menu => <SongDetailScreen communityName="Harbor Collective"
   post={{ id: "post", kind: "song", authorHandle: "wavemaker", title: "Harbor Lights", body: "",
     readPlayback: async () => { throw Error("No media in this fixture"); } }}
   menuActions={menu()} onBack={noop} onOpenCommunity={noop} />;
 
-export function UnconfirmedSong(props: { owner?: PendingCheck; page?: Page }) {
-  const page = props.page ?? preview;
-  return <Show when={props.owner} keyed fallback={page(() => base)}>
-    {owner => <OwnerCheck owner={owner} page={page} current={() => props.owner === owner} />}
-  </Show>;
-}
-
-function OwnerCheck(props: { owner: PendingCheck; page: Page; current: () => boolean }) {
-  const receipt = createTriviaReceipt(props.owner, props.current);
-  const { access, phase, message } = receipt;
-  function menu(): ContentAction[] {
-    if (!access()) return base;
-    const actions: ContentAction[] = [...base, { label: "Edit song", run: noop }];
-    if (phase() === "held") actions.push({ label: "Check trivia", run: receipt.show });
-    if (phase() === "running") actions.push({ label: "Generating trivia…", busy: true, run: noop });
-    return [...actions, { label: "Withdraw song", run: noop }];
-  }
-
+export function TriviaSong(props: { target?: SongTriviaTarget; page?: Page }) {
+  const trivia = createSongTrivia(() => props.target);
+  const menu = (): ContentAction[] => [
+    { label: songPageText("share"), run: noop }, { label: "Edit song", run: noop },
+    ...trivia.menu(), { label: "Withdraw song", run: noop },
+  ];
   return <>
-    {props.page(menu)}
-    <TriviaStatusDialog receipt={receipt} />
-    <Show when={message()}>
-      <div class="fixed inset-x-4 bottom-[calc(env(safe-area-inset-bottom)+5.25rem)] md:bottom-4 z-40 mx-auto flex max-w-md items-center gap-3 rounded-xl border border-border-soft bg-card p-4 shadow-lg">
-        <Show when={phase() === "running"} fallback={
-          <span aria-hidden="true" class={"size-2 shrink-0 rounded-full " + (phase() === "failed" ? "bg-destructive" : "bg-muted-foreground")} />
-        }><Spinner decorative class="size-5 shrink-0 text-muted-foreground" /></Show>
-        <span class="min-w-0 flex-1 break-words font-semibold" role="status">{message()}</span>
-        <button type="button" aria-label="Dismiss trivia message" onClick={receipt.dismiss}
-          class="grid size-10 shrink-0 place-items-center rounded-full hover:bg-muted focus-visible:ring-2"><IconX class="size-4" /></button>
-      </div>
-    </Show>
+    {(props.page ?? preview)(menu)}
+    <TriviaWindows trivia={trivia} />
   </>;
 }

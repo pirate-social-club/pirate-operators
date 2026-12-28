@@ -52,22 +52,15 @@ const supportPaths = [
   "src/telegram/guest-trial-boundary.ts",
   "src/telegram/guest-trial-contract.ts",
   "src/telegram/guest-trial-route.tsx",
-  // Receipt inspection and independent connection previews have no installed host.
-  "src/shell/trivia-action.tsx",
-  "src/shell/management/provider-flow.ts",
+  // A simulated owner under the installed connection pages.
   "src/shell/management/provider-preview.ts",
   "src/shell/management/provider-management-fixture.tsx",
-  "src/shell/management/provider-screen.tsx",
-  "src/shell/trivia-model-picker.tsx",
-  "src/shell/connection-key.tsx",
-  "../../packages/community/trivia-settings.ts",
-  // Management is drawn but not mounted, apart from its review queue and winners.
+  // Management is drawn but not mounted, apart from its review queue, winners and trivia connections.
   "src/shell/management/account-pages.tsx",
   "src/shell/management/community-management.fixtures.ts",
   "src/shell/management/community-management.tsx",
   "src/shell/management/community-settings.ts",
   "src/shell/management/copy-value.tsx",
-  "src/shell/management/management-shell.tsx",
   "src/shell/management/payment-holds.ts",
   "src/shell/management/reward-payment.tsx",
   "src/shell/management/rewards-pages.tsx",

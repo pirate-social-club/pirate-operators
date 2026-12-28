@@ -1,5 +1,5 @@
 import { readSongAudioCid } from "./song-proof-client.ts";
-import { createSignal, For, onCleanup, Show, type Accessor } from "solid-js";
+import { createMemo, createSignal, For, onCleanup, Show, type Accessor } from "solid-js";
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import { Button, buttonVariants, toast } from "../design-system.ts";
 import { wordsAttrs } from "../live-status-locale.ts";
@@ -21,6 +21,7 @@ import {
 import { createSongDiscussion } from "./song-discussion.ts";
 import { songLeader } from "./song-leader-row.tsx";
 import { SongActions, SongThread } from "./song-thread.tsx";
+import { createSongTrivia, TriviaWindows } from "./trivia-action.tsx";
 import { songPageText } from "./song-page-locale.ts";
 
 /** "1 in 2", in lowest terms. Nothing from 99 in 100: "999999 in 1000000" helps nobody. */
@@ -156,6 +157,12 @@ export function SongPage(
         artist: song.artist,
       });
   };
+  // Kept by value, so that a new feed or session read does not start over.
+  const triviaTarget = createMemo(() => {
+    const port = props.integrations?.songTrivia, postId = cardPost()?.id;
+    return port && postId && props.session && !props.settling ? { port, postId } : undefined;
+  }, { equals: (a, b) => a?.port === b?.port && a?.postId === b?.postId });
+  const trivia = createSongTrivia(triviaTarget);
   const membership = () => props.integrations?.communityMembership;
   const canPost = () =>
     !props.settling &&
@@ -319,6 +326,7 @@ export function SongPage(
               ...(props.integrations?.songOperator
                 ? [
                     { label: "Edit song", run: () => editSong("title") },
+                    ...trivia.menu(),
                     { label: "Withdraw song", run: () => editSong("withdraw") },
                   ]
                 : []),
@@ -343,6 +351,7 @@ export function SongPage(
               />
             )}
           </Show>
+          <TriviaWindows trivia={trivia} />
           <Show when={karaokeNotice()}>
             {(words) => (
               <p

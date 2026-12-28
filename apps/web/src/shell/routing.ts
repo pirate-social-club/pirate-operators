@@ -8,6 +8,7 @@ export type AppView =
   | "publish"
   | "settings"
   | "song"
+  | "manage"
   | "missing";
 export type ActivityRoute =
   | { kind: "none" }
@@ -27,6 +28,7 @@ export function appView(hash: string): AppView {
   if (!hash || hash === "#/" || linkedVideo(hash)) return "home";
   if (hash === "#/join") return "community";
   if (hash.startsWith("#song-")) return "song";
+  if (/^#\/manage(?:\/(?:genius|openrouter))?$/.test(hash)) return "manage";
   const view = hash.slice(2);
   return hash.startsWith("#/") &&
     [
@@ -108,7 +110,7 @@ export function fragmentNavigationHref(href: string, current?: URL): string {
     target.origin !== current.origin ||
     target.pathname !== current.pathname ||
     !(
-      /^#\/(?:community|songs|notifications|account|publish|settings|join)?$/.test(
+      /^#\/(?:community|songs|notifications|account|publish|settings|join|manage(?:\/(?:genius|openrouter))?)?$/.test(
         target.hash,
       ) ||
       target.hash.startsWith("#song-") ||

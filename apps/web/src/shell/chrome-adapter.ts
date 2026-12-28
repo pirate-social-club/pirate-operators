@@ -16,6 +16,7 @@ export function communityChrome(
     return resolveApplicationChrome("/posts/current/study");
   if (pathname.startsWith("/verify")) return resolveApplicationChrome(pathname);
   if (pathname === "/wallet") return resolveApplicationChrome("/wallet");
+  if (view === "manage") return resolveApplicationChrome("/c/current/settings/connections");
   if (publicAuthor)
     return resolveApplicationChrome(
       "/p/" + publicAuthor,
