@@ -143,7 +143,8 @@ test("communityFetch serves /terms and /privacy for Web2 deployments and rejects
     terms.headers.get("content-type"),
     "text/plain; charset=utf-8",
   );
-  assert.equal(await terms.text(), web2Terms);
+  const termsText = await terms.text();
+  assert.equal(termsText, web2Terms);
 
   const privacy = await communityFetch(
     new Request(`${origin}/privacy`),
@@ -155,7 +156,31 @@ test("communityFetch serves /terms and /privacy for Web2 deployments and rejects
     privacy.headers.get("content-type"),
     "text/plain; charset=utf-8",
   );
-  assert.equal(await privacy.text(), web2Privacy);
+  const privacyText = await privacy.text();
+  assert.equal(privacyText, web2Privacy);
+
+  // A palm scan is needed to take part, not only to claim, and is then reused.
+  assert.equal(/verification is required only/i.test(termsText), false);
+  assert.match(termsText, /To vote, comment or reply on a song, .* scanning your palm in the Very\.org app\./);
+  assert.match(termsText, /After your first vote or comment is saved, this account does not need to scan again/);
+  assert.match(termsText, /Claiming winnings has its own check\./);
+  assert.match(termsText, /بمسح راحة يدك في تطبيق Very\.org\. .* لا يحتاج هذا الحساب إلى المسح مرة أخرى/);
+  assert.match(termsText, /وللمطالبة بالجوائز تحقّق خاص بها\./);
+  // Votes are counted in public but stored by account.
+  assert.match(privacyText, /The pages do not show who voted, but the site stores each vote with the account that cast it\./);
+  assert.match(privacyText, /لا تُظهر الصفحات من شارك في التصويت، لكن الموقع يحفظ كل تصويت مع الحساب الذي أجراه\./);
+  // Removal clears the text, not the replies or earlier copies.
+  assert.match(privacyText, /other people's replies stay, and copies made earlier, such as a backup, can still have the text\./);
+  assert.match(privacyText, /وردود الآخرين فتبقى، وقد يبقى النص في نسخ أُخذت من قبل/);
+  // The replay is counted from the start of the Live, and the chat is not in it.
+  for (const text of [termsText, privacyText]) {
+    assert.match(text, /up to 72 hours from the start of the Live\./);
+    assert.match(text, /لمدة تصل إلى 72 ساعة من بداية البث\./);
+  }
+  assert.match(privacyText, /copies can remain after the replay ends\. Chat messages are public while the Live runs/);
+  assert.match(privacyText, /وقد تبقى نسخ منه بعد انتهاء مدة إعادة البث\. رسائل الدردشة علنية أثناء البث/);
+  assert.match(privacyText, /shows only the latest 50 and does not save them with the replay\./);
+  assert.match(privacyText, /آخر 50 رسالة فقط ولا يحفظها مع إعادة البث\./);
 
   const v4Terms = await communityFetch(
     new Request(`${origin}/learning/v4/terms`),
