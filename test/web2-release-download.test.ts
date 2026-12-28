@@ -55,6 +55,8 @@ async function publicRelease(t: TestContext) {
   const line = { breaksAfter: [] as number[], redirect: "" };
   // The free space of the disk, if it is not the real one.
   const disk = { free: undefined as number | undefined };
+  // Node can look localhost up differently to listen and to connect, so the test's
+  // own connection uses the address. The downloader tries every address of the name.
   const server = createServer({ key: await readFile(join(base, "key")), cert: await readFile(join(base, "cert")) }, (request, reply) => {
     const name = request.url!.split("/").at(-1)!, body = offered[name];
     asked.push(name + (request.headers.range ? " " + request.headers.range : ""));
@@ -66,7 +68,7 @@ async function publicRelease(t: TestContext) {
     const cut = name === "image.tar" ? line.breaksAfter.shift() : undefined;
     if (cut === undefined) return void reply.end(body.subarray(from));
     reply.write(body.subarray(from, from + cut), () => setTimeout(() => reply.destroy(), 50));
-  }).listen(0, "localhost");
+  }).listen(0, "127.0.0.1");
   await once(server, "listening");
   const { port } = server.address() as AddressInfo;
   const stop = () => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
@@ -146,7 +148,7 @@ test("TLS and connection errors are tried again after a growing pause", async t 
     if (fault === "reset") return void client.resetAndDestroy();
     if (fault === "no TLS") return void client.end("not a TLS answer");
     if (fault === "silence") return;
-    const server = connect(r.port, "localhost");
+    const server = connect(r.port, "127.0.0.1");
     server.on("error", () => client.destroy()).on("end", () => client.end());
     client.on("close", () => server.destroy());
     client.pipe(server);
