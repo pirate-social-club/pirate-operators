@@ -164,7 +164,7 @@ def refused(current, code, action="private_ready"):
         getattr(current, action)()
     except setup.Stop as stop:
         assert str(stop) == code, (str(stop), code, stop.report)
-        return
+        return stop.report
     raise AssertionError("expected " + code)
 
 
@@ -289,8 +289,10 @@ def refuses(folder):
     host = current.h
     good = host.answer
     for host.answer in (b"", b"{}", b"[]", b"nothing", good.replace(b"installed", b"other")):
-        refused(resume(host) if "private_sockets" in current.done else current, "private_live_author_refused", "private_live")
+        stopped = refused(resume(host) if "private_sockets" in current.done else current, "private_live_author_refused", "private_live")
         assert "private_author" not in json.loads((current.root / "steps.json").read_bytes())
+        # Live is a fixed choice by now, so a repeat alone is no way out.
+        assert all(part in stopped["next"] for part in ("new or emptied server", "systemctl status pirate-writer-proxy.service", "journalctl")), stopped
     host.answer = good
     resume(host).private_live()
 

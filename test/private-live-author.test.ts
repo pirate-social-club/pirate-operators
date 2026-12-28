@@ -6,13 +6,14 @@
 // 4. An operation that arrives too early ends the connection.
 // 5. A changed custody, or a request outside the fixed list, no longer ends it.
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { connect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { serveAuthor } from "../deploy/bee-writer/private-live-author.ts";
+import { fixedErrors, serveAuthor } from "../deploy/bee-writer/private-live-author.ts";
 import { framed, type Operation } from "../deploy/linux/private-live-author-launcher.ts";
 
 const owner = "5".repeat(40), bootId = "1".repeat(64), hex = (c: string) => c.repeat(64);
@@ -24,9 +25,9 @@ const hang: Forward = (_, signal) => new Promise((_, reject) => signal.addEventL
 const health = () => Response.json({ status: "ok" });
 
 async function author(t: TestContext, forward: Forward, bind = true) {
-  const folder = await mkdtemp(join(tmpdir(), "author-")), state = { custody: true };
+  const folder = await mkdtemp(join(tmpdir(), "author-")), state = { custody: true, refused: 0 };
   const server = createServer(socket => serveAuthor(socket, async () => ({ identity: { feedOwner: owner } as never,
-    async custody() { assert(state.custody); }, forward }), async () => { assert(state.custody); }));
+    async custody() { assert(state.custody); }, forward }), async () => { assert(state.custody, "secret"); }, () => { state.refused++; }));
   await once(server.listen(join(folder, "s")), "listening");
   const socket: Socket = connect(join(folder, "s"));
   t.after(async () => { socket.destroy(); server.close(); await rm(folder, { recursive: true, force: true }); });
@@ -102,4 +103,23 @@ test("setup can ask what needs no record, and gets nothing else on that connecti
   state.custody = false;
   void call("check").then(() => assert.fail("a failed check has no answer"));
   await closed;
+  assert.equal(state.refused, 1);
+});
+
+test("only a refused first message says so, once, and never why", async t => {
+  const bound = await author(t, async () => health()), closed = once(bound.socket, "close");
+  bound.state.custody = false;
+  void bound.call("custody");
+  await closed;
+  assert.equal(bound.state.refused, 0, "a lost connection is not a refused start");
+  const { promise, resolve } = Promise.withResolvers<string>();
+  const child = execFile(process.execPath, ["--input-type=module", "-e", `
+    const { fixedErrors } = await import(${JSON.stringify(import.meta.resolve("../deploy/bee-writer/private-live-author.ts"))});
+    fixedErrors();
+    process.emitWarning("secret");
+    setTimeout(() => ${"Promise.reject(Error('secret /var/lib/pirate-live-author/x/token'))"}, 20);
+    setTimeout(() => {}, 5000);
+  `], (_, stdout, stderr) => resolve(stdout + stderr));
+  assert.equal(await promise, "private_live_author_refused\n");
+  assert.equal(child.exitCode, 1);
 });

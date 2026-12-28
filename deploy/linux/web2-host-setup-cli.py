@@ -45,7 +45,7 @@ PARTS = {
     "compose": "d40ef4c0b1c7378a1c85d6c68cc9352e997bff279efc1f9642a35cd89fb85b4b",
     "approval": "df2b110076b172bf99f55f83eb09e94b98f731e13155a1fd6a8c2be4d334167b",
     "units": "f0642f10ef22ae0f4253244084c5111d1b8b8defec6eca3dc3069e39dc765e2a",
-    "private": "54febc2cf5594ecf714cce47a493ba6d18a182d73c806ebd0664263c939afe8a",
+    "private": "7ce8b207a52bcf59e550c63347e6f245b00bf5a8aa9939161cf9a743ea4a9c7c",
     "attended": "f87b13d115adfcf9cee494820e998a9b91d278c3517d0ba3a31e1510699f7934",
 }
 STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)

@@ -5,6 +5,7 @@
 // 4. A stop hangs because the first process of a namespace ignores SIGTERM.
 // 5. A start that failed stays behind in systemd.
 // 6. The author refuses because it cannot even look at the masked release, below the folder that setup closes.
+// 7. A program refuses, and its one line of reason reaches nobody.
 // Both programs are the real isolation check, behind the real sockets and start lines.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -84,7 +85,7 @@ sys.modules["web2_host_setup_record"].Record.directory(SimpleNamespace(h=host), 
       try {
         await isolated(JSON.parse(await readFile(process.argv[2]!, "utf8")).policy, "${role}");
         socket.write(JSON.stringify([process.getuid!(), process.getgid!(), process.getgroups!()]) + "\\n");
-        socket.on("data", () => process.exit(1));
+        socket.on("data", () => { process.stderr.write("one fixed line\\n"); process.exit(1); });
       } catch (error) {
         socket.end(String((error as Error).stack) + "\\n", () => process.exit(1));
       }
@@ -155,6 +156,9 @@ except setup.Stop as stop:
       await first.closed;
       for (let i = 0; i < 50 && await left(name); i++) await new Promise(resolve => setTimeout(resolve, 100));
       assert.equal(await left(name), "", "a failed start stays behind");
+      const said = async () => (await run("journalctl", ["-b", "--no-pager", "-o", "cat", "-u", name + "@*"])).stdout;
+      for (let i = 0; i < 50 && !(await said()).includes("one fixed line\n"); i++) await new Promise(resolve => setTimeout(resolve, 100));
+      assert.match(await said(), /^one fixed line$/m, "the program's reason is lost");
       const second = ask(path);
       assert.equal(await second.answer, `[${uid},${uid},[${uid}]]\n`);
       // The unit stops with the writer's proxy, and the proxy waits for that. This program has no handler for the stop.

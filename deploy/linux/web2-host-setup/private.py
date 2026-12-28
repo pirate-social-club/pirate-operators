@@ -216,7 +216,9 @@ class PrivateLiveSteps(Record):
         name = "pirate-live-author.socket"
         path, = (self.listens(data) for unit, data, _ in self.unit_files() if unit == name)
         require(ask_author(path) == "installed", "private_live_author_refused", unit=name,
-                next="Run setup again. If it stops here again, no Live can work with this installation, so do not go on with it.")
+                next="Run systemctl status pirate-writer-proxy.service. The author needs that writer. Once it runs, run setup again. If setup still "
+                     "stops here, no Live can work with this installation. Paid Live is a fixed choice by now, so begin again on a new or "
+                     "emptied server. journalctl -u 'pirate-live-author@*' shows whether the author started.")
         print(json.dumps({"status": "private_live_author_checked", "notTried": ["bind", "reader", "upload"],
                           "next": "These need the records of the Apply. Run one test Live with a spending limit before anybody sells one."}), flush=True)
         return True

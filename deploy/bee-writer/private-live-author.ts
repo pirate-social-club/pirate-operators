@@ -97,7 +97,7 @@ async function result(op: Operation, response: Response): Promise<Result> {
 }
 
 /** `installed` checks all that needs no record. Setup asks for it before the site has any. */
-export function serveAuthor(socket: Socket, admit: (records: LiveRecords) => Promise<Peer>, installed: () => Promise<unknown>) {
+export function serveAuthor(socket: Socket, admit: (records: LiveRecords) => Promise<Peer>, installed: () => Promise<unknown>, refused = () => {}) {
   const nonce = randomBytes(32).toString("hex");
   const end = new AbortController();
   const operations = new Map<number, AbortController>();
@@ -159,7 +159,10 @@ export function serveAuthor(socket: Socket, admit: (records: LiveRecords) => Pro
       }
       return signal.aborted ? null : reply ?? null;
     };
-    void run().then(result => send({ id, nonce, result })).catch(stop).finally(() => {
+    void run().then(result => send({ id, nonce, result })).catch(() => {
+      if (id === 1 && !socket.destroyed) refused();
+      stop();
+    }).finally(() => {
       clearTimeout(timeout);
       operations.delete(id);
       active--;
@@ -259,10 +262,17 @@ async function installed() {
     await checkWriter(selected.writerFiles);
     await trusted();
     await right();
-  });
+  }, refuse);
 }
 
-if (import.meta.main) void installed().catch(() => {
-  process.stderr.write("private_live_author_refused\n");
-  process.exitCode = 1;
-});
+// The journal gets this one line. An error's own text could name a path or a value.
+const refuse = () => { process.stderr.write("private_live_author_refused\n"); };
+export function fixedErrors() {
+  process.removeAllListeners("warning");
+  process.on("uncaughtException", () => { refuse(); process.exit(1); });
+}
+
+if (import.meta.main) {
+  fixedErrors();
+  void installed().catch(() => { refuse(); process.exitCode = 1; });
+}

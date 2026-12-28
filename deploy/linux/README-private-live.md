@@ -48,7 +48,7 @@ anything that changed:
 | `installed_release_changed` | A file of the installed release differs from the reviewed release |
 | `private_live_installation_changed` | An installed program, setting or unit differs. `path` names it |
 | `private_live_socket_not_ready` | A socket does not listen. `next` has the command |
-| `private_live_author_refused` | The installed author does not start or refuses this server, so no Live could work |
+| `private_live_author_refused` | The installed author does not start or refuses this server, so no Live could work. Look first at `systemctl status pirate-writer-proxy.service`, because the author needs that writer. If a repeat does not help, begin again on a new or emptied server, because paid Live is a fixed choice by then. The author writes only `private_live_author_refused` to the journal, never a reason that could name a secret |
 | `unit_name_in_use` | Another unit already has one of the four names |
 
 If the author, the reader, the writer or Bee is away, the site stays open and

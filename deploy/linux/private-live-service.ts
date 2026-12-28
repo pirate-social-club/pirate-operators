@@ -257,6 +257,6 @@ export function authorUnits(policy: Web2RuntimeBindingPolicy, digest: string) {
       "UnsetEnvironment=NODE_DEBUG NODE_DEBUG_NATIVE NODE_OPTIONS NODE_PATH NODE_V8_COVERAGE NODE_COMPILE_CACHE LD_PRELOAD LD_LIBRARY_PATH",
       "ExecStartPre=/usr/bin/python3 -I -B -c " + JSON.stringify(preflight) + " " + root + " " + args,
       isolate(authorUid) + root + "/toolchain/node " + root + "/source/deploy/bee-writer/private-live-author.ts " + args + " --installed",
-      "StandardOutput=null", "StandardError=null", ""].join("\n"),
+      "StandardOutput=null", "StandardError=journal", ""].join("\n"),
   };
 }
