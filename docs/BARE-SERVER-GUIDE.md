@@ -636,22 +636,24 @@ Setup also writes `/etc/needrestart/conf.d/50-pirate-web2-<site>.conf`. With it 
 
 Every site needs this step, with or without a Handshake name. The administrator runs it in the home folder, where `choices.json` is.
 
-A fresh v1 site must open with song discussion, and setup requires that only if the first run names the agreed ID. Do not start without it. The administrator takes `DISCUSSION_APP_ID` from the written agreement with the `service_operator`, never from a services file, and a second person compares it with the agreement. A wrong ID cannot be changed later. `services` must not be in `choices.json` yet. `SITE` is the hostname with hyphens in place of dots.
+A fresh v1 site must open with song discussion, because comments cannot be added later. So the first run names the agreed ID. The administrator takes `DISCUSSION_APP_ID` from the written agreement with the `service_operator`, never from a services file, and a second person compares it with the agreement. A wrong ID cannot be changed later. `services` must not be in `choices.json` yet. `SITE` is the hostname with hyphens in place of dots.
 
 ```sh
 sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --require-discussion "$DISCUSSION_APP_ID"
 sudo jq -e --arg app "$DISCUSSION_APP_ID" '.choices.discussionAppId == $app' "/var/lib/pirate-web2-setup/$SITE/steps.json"
 ```
 
-Setup must print `requiredDiscussionAppId` with exactly the agreed ID, and the second command must print `true`. It reads the saved record, because setup prints the ID shortly before it saves it. A run can stop earlier, for example with `disk_space_insufficient` or `system_update_running`, and then nothing is saved. Repeat both commands, always with the option, until both show the agreed ID. Do not run setup without the option, open the names page or go on to step 5 before that. Afterwards the option is no longer needed, and repeating it with the same ID does no harm.
+Setup must print `requiredDiscussionAppId` with exactly the agreed ID, and the second command must print `true`. It reads the saved record, because setup prints the ID shortly before it saves it. A run can stop earlier, for example with `disk_space_insufficient` or `system_update_running`, and then nothing is saved. Repeat both commands, always with the option, until both show the agreed ID. Do not open the names page or go on to step 5 before that. Without the option setup stops with `comments_choice_required` and changes nothing. Afterwards the option is no longer needed, and repeating it with the same ID does no harm.
 
 If setup answers `choices_changed`, first undo any edit of the other recorded choices. If it still does, or the saved ID is different, stop. This setup record cannot become a v1 site. That needs a new or emptied server, with new server keys.
 
-Any other new installation leaves the option out, and discussion stays its own choice.
+Only a new site that shall never have comments starts with this command instead. Setup saves that too, and then refuses a services file with `songEngagement`.
 
 ```sh
-sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json
+sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --without-comments
 ```
+
+Once either choice is saved, continue with `sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json`. A returning community starts with that command, without either option.
 
 This creates the service account, verifies the shipment again, loads the image, makes the host issuer, the server’s keys and certificates, measures the container and imports the release. It prints each step’s name. Each completed step appends its duration to `$SETUP/timing.jsonl`, and each release command and receiver part appends its breakdown to `$SETUP/timing-parts.jsonl`. In the recorded run the image load took 24 seconds, the container measurement 4 seconds and the import 75 seconds, so allow 5 minutes, and more if Docker must be installed. A single release command is given at most 15 minutes, and the import and image load an hour. Every stop is safe. Run the same command again to continue. It keeps finished steps and never replaces a key.
 

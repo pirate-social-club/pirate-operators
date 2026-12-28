@@ -3,10 +3,13 @@
 // 1. A missing, disabled or mistyped request is prepared and signed.
 // 2. A later run forgets the requirement, or takes the ID from the file that it checks.
 // 3. A refused file cannot be corrected, although nothing was prepared.
-// 4. Any other installation, or a return, gets a requirement that nobody asked for.
+// 4. An installation begun by an older setup, or a return, is asked for a choice.
+// 5. A fresh setup goes on although nobody said whether the site has comments, or
+//    has already taken the provider key or made a folder when it stops.
+// 6. A site without comments gets them from its services file, or forgets its choice.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -17,7 +20,7 @@ import { h, hostServicesFixture } from "./fixtures/web2-host-setup.ts";
 
 const run = promisify(execFile);
 const program = join(import.meta.dirname, "../deploy/linux/web2-host-setup-cli.py");
-const agreed = "agreed-discussion", option = ["--require-discussion", agreed];
+const agreed = "agreed-discussion", option = ["--require-discussion", agreed], without = "--without-comments";
 
 /** The real arguments, choices file, record, order and services digest. The
  * steps that need a server only note that they ran. */
@@ -59,11 +62,13 @@ async function machine(t: TestContext) {
   const choices = join(base, "choices.json"), file = join(base, "services.json");
   const chosen = { schema: "pirate.web2-host-setup/1", hostname: "a.example", serverIpv4: "203.0.113.10", features: [], serviceUser: "pirate",
     shipment: { directory: join(base, "shipment"), sha256: "0".repeat(64) } };
+  let next: string | undefined;
   const setup = async (change: object, ...args: string[]) => {
     await writeFile(choices, JSON.stringify({ ...chosen, ...change }));
     const done = await run("/usr/bin/python3", ["-I", "-B", "-c", DRIVER, program, base, choices, ...args])
       .then(o => ({ ...o, code: 0 }), (e: { stdout: string; stderr: string; code: number }) => e);
     const rows = done.stdout.split("\n").filter(Boolean).map(row => JSON.parse(row));
+    if (done.stderr) next = JSON.parse(done.stderr).next;
     return { code: done.code, error: done.stderr ? JSON.parse(done.stderr).error : undefined, status: rows.at(-1)?.status,
       required: rows.find(row => "requiredDiscussionAppId" in row)?.requiredDiscussionAppId };
   };
@@ -76,7 +81,7 @@ async function machine(t: TestContext) {
   const text = (path: string) => readFile(join(base, path), "utf8").catch(() => "");
   const journal = () => text("s/a-example/steps.json");
   const trace = async () => (await text("trace")).split("\n").filter(Boolean);
-  return { setup, services, journal, trace };
+  return { base, choices, setup, services, journal, trace, next: () => next };
 }
 const frozen = ["compose", "recognition", "prepare", "review", "signed"];
 
@@ -123,13 +128,72 @@ test("the agreed ID must be usable text and come before any services file", asyn
   assert.deepEqual([await journal(), await trace()], ["", []]);
 });
 
-test("an installation without the option keeps its own choice about discussion", async t => {
-  const { setup, services, journal } = await machine(t);
-  assert.deepEqual(await setup({}), { code: 3, error: undefined, status: "awaiting_services", required: undefined });
-  const saved = await journal();
-  assert(!("discussionAppId" in JSON.parse(saved).choices));
-  // It is not turned into a first v1 site halfway.
+test("a fresh setup changes nothing until somebody says whether the site has comments", async t => {
+  const { base, choices, setup, services, journal, trace, next } = await machine(t), key = join(base, "recognition-key.json");
+  await writeFile(key, "{}", { mode: 0o600 });
+  const given = { ...await services({}), recognition: { binding: join(base, "binding.json"), credentials: key } };
+  const before = (await readdir(base)).sort();
+  for (const change of [{}, given]) for (const args of [[], ["--names"], ["--approve", "a".repeat(64)]]) {
+    assert.equal((await setup(change, ...args)).error, "comments_choice_required", args.join(" "));
+    assert.deepEqual((await readdir(base)).sort(), [...new Set([...before, "choices.json"])].sort());
+  }
+  const command = "sudo /usr/bin/python3 -I -B web2-host-setup-cli.py " + choices;
+  assert(next()?.includes("cannot be added later") && next()?.includes(`${command} --require-discussion APP_ID`)
+    && next()?.includes(`${command} ${without}`), next());
+  for (const args of [[without, without], [...option, without], [without, "x"]])
+    assert.match((await setup({}, ...args)).error, /^usage: /);
+  assert.deepEqual([await journal(), await trace()], ["", []]);
+});
+
+test("a site without comments keeps that choice and refuses a services file that has them", async t => {
+  const { setup, services, journal, trace } = await machine(t);
+  const request = { requested: true, veryAppId: agreed };
+  const wrong = [request, { enabled: false, veryAppId: agreed }, null, false].map(songEngagement => ({ songEngagement }));
+  // It may come with its services file, and a wrong one stops the very first run.
+  assert.equal((await setup(await services(wrong[0]), without)).error, "comments_not_chosen");
+  assert.deepEqual([await journal(), await trace()], ["", []]);
+  assert.deepEqual(await setup({}, without), { code: 3, error: undefined, status: "awaiting_services", required: undefined });
+  const saved = await journal(), before = await trace();
+  assert.equal(JSON.parse(saved).choices.withoutComments, true);
+  for (const [index, value] of [...wrong, [], "{"].entries()) for (const args of [[], [without], ["--approve", "a".repeat(64)]]) {
+    assert.equal((await setup(await services(value), ...args)).error, "comments_not_chosen", index + " " + args.join(" "));
+    assert.deepEqual([await journal(), await trace()], [saved, before]);
+  }
   assert.equal((await setup({}, ...option)).error, "choices_changed");
   assert.equal(await journal(), saved);
-  assert.deepEqual(await setup(await services({})), { code: 0, error: undefined, status: undefined, required: undefined });
+  assert.equal((await setup(await services({}), without)).code, 0);
+  assert.equal((await setup(await services({}))).code, 0);
+});
+
+test("the other choice cannot replace the agreed app", async t => {
+  const { setup, journal } = await machine(t);
+  await setup({}, ...option);
+  const saved = await journal();
+  assert.equal((await setup({}, without)).error, "choices_changed");
+  assert.equal(await journal(), saved);
+});
+
+test("a return is not asked and takes neither word", async t => {
+  const { setup, journal } = await machine(t);
+  const returning = { returning: { directory: "/nonexistent/opened", copySha256: "1".repeat(64) } };
+  assert.equal((await setup(returning, without)).error, "discussion_requirement_return_refused");
+  assert.equal(await journal(), "");
+  assert.notEqual((await setup(returning)).error, "comments_choice_required");
+  const { choices } = JSON.parse(await journal());
+  assert(!("discussionAppId" in choices) && !("withoutComments" in choices));
+});
+
+test("an installation begun by an older setup goes on as before", async t => {
+  const { base, setup, services, journal } = await machine(t);
+  await setup({}, without);
+  // What an older setup saved has neither word.
+  const older = JSON.parse(await journal());
+  delete older.choices.withoutComments;
+  const saved = JSON.stringify(older);
+  await writeFile(join(base, "s/a-example/steps.json"), saved);
+  assert.deepEqual(await setup({}), { code: 3, error: undefined, status: "awaiting_services", required: undefined });
+  // It is not turned into a site with a recorded choice halfway.
+  for (const args of [option, [without]]) assert.equal((await setup({}, ...args)).error, "choices_changed");
+  assert.deepEqual(JSON.parse(await journal()).choices, older.choices);
+  assert.equal((await setup(await services({ songEngagement: { requested: true, veryAppId: "own-app" } }))).code, 0);
 });

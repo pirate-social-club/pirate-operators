@@ -111,19 +111,27 @@ With this name the permanent unit also gets `CAP_NET_BIND_SERVICE`. If the floor
 
 ## 3. Run it
 
+Comments cannot be added to a site later, so the first run must say whether it has them. For a site with comments, the first v1 site included, start with this command, before `services` is in the choices:
+
+```sh
+sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --require-discussion "$DISCUSSION_APP_ID"
+```
+
+Only for a site that shall never have comments, start with this one:
+
+```sh
+sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --without-comments
+```
+
+A fresh setup with neither stops with `comments_choice_required` before it changes anything, also with `--names` or `--approve`. A returning community gives neither. Once the choice is saved, the plain command continues, and so does a setup that an older version began:
+
 ```sh
 sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json
 ```
 
 Every stop is safe. Run the same command again to continue. Setup keeps finished steps, never replaces a key and refuses changed choices.
 
-For the first v1 site, start with this command instead, before `services` is in the choices:
-
-```sh
-sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --require-discussion "$DISCUSSION_APP_ID"
-```
-
-Take the ID from the written agreement with the `service_operator`, never from the services file. Setup records it with the fixed choices and prints `requiredDiscussionAppId` on every run that continues setup. A first run can stop before anything is saved, so repeat the option until that line shows the agreed ID and `.choices.discussionAppId` in `/var/lib/pirate-web2-setup/<SITE>/steps.json` is the same. Only then can later runs, `--names` included, leave it out. Repeating the same ID is harmless. A services file that does not request song discussion (`songEngagement`) with exactly this ID stops with `discussion_requirement_unmet` before anything is prepared or signed. Do not continue a first v1 site that does not print the agreed ID, and do not approve its commitment. Without the option nothing is required, so other installations stay as they are. It cannot be added, changed or removed later on the same server (`choices_changed`), and a returning community cannot use it. Setup cannot check who agreed the ID or whether the provider accepts it.
+Take the ID from the written agreement with the `service_operator`, never from the services file. Setup records it with the fixed choices and prints `requiredDiscussionAppId` on every run that continues setup. A first run can stop before anything is saved, so repeat the option until that line shows the agreed ID and `.choices.discussionAppId` in `/var/lib/pirate-web2-setup/<SITE>/steps.json` is the same. Only then can later runs, `--names` included, leave it out. Repeating the same ID is harmless. A services file that does not request song discussion (`songEngagement`) with exactly this ID stops with `discussion_requirement_unmet` before anything is prepared or signed. Do not continue a first v1 site that does not print the agreed ID, and do not approve its commitment. With `--without-comments`, setup saves that as `.choices.withoutComments`, prints `withoutComments` on every run that continues, and stops with `comments_not_chosen` if the services file has any `songEngagement`. Neither choice can be added, changed or removed later on the same server (`choices_changed`), and a returning community can use neither (`discussion_requirement_return_refused`). Setup cannot check who agreed the ID or whether the provider accepts it.
 
 At `awaiting_services` the release is installed and the server's keys exist. The output has their public addresses. Write the services file, add it to the choices, and run the command again.
 

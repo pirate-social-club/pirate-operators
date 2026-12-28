@@ -669,7 +669,7 @@ if way == "reading":
     def slow(*args): print("ready", flush=True); time.sleep(0.7); return real(*args)
     os.path.samestat = slow
 if way != "root": m.Setup = Ends
-sys.exit(m.main([choices], m.Host() if way == "root" else Machine()))
+sys.exit(m.main([choices, "--without-comments"], m.Host() if way == "root" else Machine()))
 `;
 
 test("setup removes the provider key file on every exit", async t => {
@@ -796,7 +796,7 @@ class Begins(m.Setup):
     def space(self): pass
     def together(self, *names): raise m.Stop("reached_shipment", user=self.fixed["serviceUser"], made=made)
 m.Setup = Begins
-sys.exit(m.main([str(base / "choices.json")], Machine()))
+sys.exit(m.main([str(base / "choices.json"), "--without-comments"], Machine()))
 `;
 
 test("setup uses the account that has user ID 1000, and creates one only if there is none", async t => {

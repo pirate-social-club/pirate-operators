@@ -111,7 +111,7 @@ sudo jq -e --arg app "$DISCUSSION_APP_ID" '.choices.discussionAppId == $app' "/v
   mark 06-first-run end
 ```
 
-For a v1 site, setup must print `requiredDiscussionAppId` with the agreed ID, and `jq` must print `true` for the saved record. If a run stops before that, repeat both commands with the option. Do not go on without it, not even to the names page. If the ID is different or setup answers `choices_changed`, stop and follow [the guide](../BARE-SERVER-GUIDE.md#run-setup-for-the-first-time). Any other installation leaves out the option and the `jq` command, and sets the end mark by itself.
+For a v1 site, setup must print `requiredDiscussionAppId` with the agreed ID, and `jq` must print `true` for the saved record. If a run stops before that, repeat both commands with the option. Do not go on without it, not even to the names page. If the ID is different or setup answers `choices_changed`, stop and follow [the guide](../BARE-SERVER-GUIDE.md#run-setup-for-the-first-time). A site that shall never have comments uses `--without-comments` in place of the option and its ID, leaves out the `jq` command, and sets the end mark by itself.
 
 It ends with `awaiting_services`. For Dance, first install `ffmpeg` 6.1. If `ufw` is on, open ports 80 and 443. For a Handshake or ENS name, run [the names page](../BARE-SERVER-GUIDE.md#choose-the-names) now. Then make `$HOME/server.env` as [the guide](../BARE-SERVER-GUIDE.md#choose-the-names) shows, load it and create its folders.
 

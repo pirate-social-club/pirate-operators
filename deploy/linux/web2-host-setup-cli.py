@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prepare one fresh Linux host for a Web2 community, up to the attended Wizard.
 
-    sudo /usr/bin/python3 -I -B web2-host-setup-cli.py CHOICES [--require-discussion APP_ID | --approve DIGEST | --names | --stop-attended]
+    sudo /usr/bin/python3 -I -B web2-host-setup-cli.py CHOICES [--require-discussion APP_ID | --without-comments | --approve DIGEST | --names | --stop-attended]
 
 Pin this file before running it. It pins its own parts in `web2-host-setup/`, and
 runs none of them if one has changed. It needs only the Python standard library.
@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import stat
 import subprocess
@@ -84,7 +85,8 @@ from web2_host_setup_release import ReleaseSteps  # noqa: E402
 class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps):
     """The order of the steps. Each part holds the steps themselves."""
     asking = False  # Whether this run opens the names page.
-    agreed = None  # The discussion app ID that the first run of a v1 site names.
+    agreed = None  # The app ID for comments that the first run names,
+    without = False  # or its word that the site has none.
 
     def program(self):
         folder = SELF.removesuffix("-cli.py")
@@ -132,8 +134,11 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
         if "returning" in self.c:
             fixed["returning"] = self.c["returning"]["copySha256"]
         agreed = self.agreed or self.done.get("choices", {}).get("discussionAppId")
+        without = self.without or "withoutComments" in self.done.get("choices", {})
+        require(not (agreed or without) or "returning" not in self.c, "discussion_requirement_return_refused")
+        if without:
+            fixed["withoutComments"] = True
         if agreed:
-            require("returning" not in self.c, "discussion_requirement_return_refused")
             # Record the ID before a services file is named, so a mismatch cannot be settled by restating it.
             require("choices" in self.done or "services" not in self.c, "discussion_requirement_after_services")
             fixed["discussionAppId"] = agreed
@@ -153,6 +158,16 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
         """Compare the services file with the ID recorded before it. This cannot
         prove who agreed the ID, or that the provider accepts it."""
         agreed = self.fixed.get("discussionAppId")
+        if "withoutComments" in self.fixed:
+            if "services" in self.c:
+                try:
+                    chosen = json.loads(self.services())
+                except ValueError:
+                    chosen = None
+                require(type(chosen) is dict and "songEngagement" not in chosen, "comments_not_chosen",
+                        next="Nothing was prepared in this run. The first run said that this site has no comments, so the services file "
+                             "must be valid and have no songEngagement. Ask the service operator for the right file.")
+            print(json.dumps({"withoutComments": True}), flush=True)
         if agreed is None:
             return
         if "services" in self.c:
@@ -283,6 +298,16 @@ def check_return_choice(choices):
         os.close(folder)
 
 
+def require_comments_choice(choices, host, file):
+    """Comments cannot be added to a site later, so the first run must say. A return has the answer of the lost site, and
+    an installation begun by an older setup goes on without one. Before the provider key is taken or a folder is made."""
+    if "returning" in choices or os.path.lexists(host.setup / choices["hostname"].replace(".", "-") / "steps.json"):
+        return
+    command = f"sudo /usr/bin/python3 -I -B web2-host-setup-cli.py {shlex.quote(str(file))}"
+    raise Stop("comments_choice_required", next=f"Comments cannot be added later, so start with one of these two commands: "
+               f"{command} --require-discussion APP_ID (with comments, APP_ID is the agreed app) or {command} --without-comments")
+
+
 def main(args, host):
     key = setup = None
     try:
@@ -294,7 +319,8 @@ def main(args, host):
             naming = args[1:] == ["--names"]
             agreed = args[2] if len(args) == 3 and args[1] == "--require-discussion" else None
             require(agreed is None or re.fullmatch("[A-Za-z0-9_-]{1,128}", agreed), "discussion_app_id_invalid")
-            choices = load_choices(args[0]) if len(args) in (1, 3) or stopping or naming else None
+            without = args[1:] == ["--without-comments"]
+            choices = load_choices(args[0]) if len(args) in (1, 3) or stopping or naming or without else None
             if choices:
                 check_return_choice(choices)
             # Never take a recognition credential without its services file.
@@ -303,6 +329,8 @@ def main(args, host):
                 require(PRIMARY_REGISTRAR_SHA256
                         and ("recognition" not in choices or "services" in choices),
                         "hns_primary_trust_unavailable")
+            if choices and (len(args) == 1 or naming or args[1] == "--approve"):
+                require_comments_choice(choices, host, args[0])
             key = take_key(choices["recognition"]["credentials"]) if choices and "recognition" in choices else None
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, held)
@@ -310,10 +338,10 @@ def main(args, host):
         if len(args) == 3 and args[1] == "--approve":
             approve = pinned(args[2])
         else:
-            require(len(args) == 1 or stopping or naming or agreed,
-                    "usage: web2-host-setup-cli.py CHOICES [--require-discussion APP_ID | --approve DIGEST | --names | --stop-attended]")
+            require(len(args) == 1 or stopping or naming or agreed or without,
+                    "usage: web2-host-setup-cli.py CHOICES [--require-discussion APP_ID | --without-comments | --approve DIGEST | --names | --stop-attended]")
         setup = Setup(host, choices, approve, key)
-        setup.asking, setup.agreed = naming, agreed
+        setup.asking, setup.agreed, setup.without = naming, agreed, without
         setup.main(stopping)
         return 0
     except Stop as stop:
