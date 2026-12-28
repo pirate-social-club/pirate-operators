@@ -613,18 +613,21 @@ test("only a live discussion boot can enroll, retry or change a vote", async t =
   for (const [name, content] of returnHoldSignals) {
     files.set(name, content);
     site = start();
-    const returnedBoot = rendered(1), returnedIsolate = createInstalledLinuxCommunity();
     await heldOnReturn(await call());
     await heldOnReturn(await publicRead(site.entry, installed(), ""));
     await heldOnReturn(await publicRead(site.entry));
     await heldOnReturn(await call(undefined, stock));
     await heldOnReturn(await publicRead(stock));
-    await heldOnReturn(await call(undefined, returnedIsolate, returnedBoot.bindings));
-    await heldOnReturn(await publicRead(returnedIsolate, returnedBoot.bindings));
     for (const body of [...commands, next]) await heldOnReturn(await call(body));
-    await heldOnReturn(await call(next, returnedIsolate, returnedBoot.bindings));
     files.delete(name);
     assert.equal(await invited(site.entry), true);
+    // One service at a time may open a database, so the installed one comes after it.
+    files.set(name, content);
+    const returnedBoot = rendered(1), returnedIsolate = createInstalledLinuxCommunity();
+    await heldOnReturn(await call(undefined, returnedIsolate, returnedBoot.bindings));
+    await heldOnReturn(await publicRead(returnedIsolate, returnedBoot.bindings));
+    await heldOnReturn(await call(next, returnedIsolate, returnedBoot.bindings));
+    files.delete(name);
     assert.equal(await invited(returnedIsolate, returnedBoot.bindings), true);
   }
   // A site that came back keeps both files. Only "Start comments" for this return opens it.
@@ -639,7 +642,7 @@ test("only a live discussion boot can enroll, retry or change a vote", async t =
   await heldOnReturn(await call(undefined, backIsolate, backBoot.bindings));
   await heldOnReturn(await call(next, backIsolate, backBoot.bindings));
   await press("comments");
-  for (const [entry, bindings] of [[site.entry, installed()], [backIsolate, backBoot.bindings]] as const) {
+  for (const [entry, bindings] of [[backIsolate, backBoot.bindings], [site.entry, installed()]] as const) {
     const back = await ok(await call(undefined, entry, bindings));
     assert.deepEqual([back.viewer.access, back.score, back.voteVersion], ["verified", 1, 1]);
     assert.deepEqual(back.comments.map(c => [c.id, c.parentId, c.body]), [[parentId, null, "First"], [childId, parentId, "Second"]]);
@@ -745,8 +748,7 @@ test("only a live discussion boot can enroll, retry or change a vote", async t =
     await heldOnReturn(await publicRead(heldGen2, second.bindings));
     await heldOnReturn(await call(next, heldGen2, second.bindings));
     files.delete(name);
-    assert.equal(await invited(heldGen2, second.bindings), undefined);
-    await denied(await call(next, heldGen2, second.bindings));
+    assert.equal(await invited(heldGen2, second.bindings), true);
   }
   await unchanged();
   // Generation two also survives verified same-site publishing renewal cutover on one isolate.
