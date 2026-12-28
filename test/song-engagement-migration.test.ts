@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import {
+  REVIEWED_APPEND_ONLY_MIGRATIONS,
   SONG_ENGAGEMENT_MIGRATION,
   validateAppendOnlyMigrationTransition,
   type MigrationPlanEntry,
@@ -23,7 +24,7 @@ import { makeUpMigration } from "./fixtures/web2-next-migration.ts";
 // schema, fill a historical gap, or lose an entry after the song migration.
 const directory = "apps/community-wizard/infra/migrations";
 const files = readdirSync(directory);
-const song = "0033_song_engagement.sql";
+const song = "0033_song_engagement.sql", order = "0034_song_publication_order.sql";
 const base = { rewards: true, ownerPublishing: true, v4: true, rewardClosure: true, media: true, dance: true };
 const web2 = installationMigrationSelection(base, { profile: "web2-first-song/1" });
 
@@ -35,16 +36,17 @@ test("the shared directory preserves the exact rewards and publishing inventorie
   assert.deepEqual(communityMigrations(files, { ...rewards, ownerPublishing: true }),
     [...common, "0011_manual_rewards.sql", "0012_owner_budget_windows.sql", ...shared]);
   for (const selected of [base, { ...base, studyGraderV5: false }, { ...base, liveSwarm: true }])
-    assert(!communityMigrations(files, selected).includes(song));
+    assert(!communityMigrations(files, selected).some(name => name === song || name === order));
 });
 
-test("fresh Web2 without optional services selects one reviewed song migration but cannot retrofit earlier options", async () => {
+test("fresh Web2 without optional services selects the reviewed song migrations but cannot retrofit earlier options", async () => {
   const historical = plan(communityMigrations(files.filter(name => name < "0033"), web2));
   assert.equal(historical.at(-1)?.name, "0028_study_grader_v5.sql");
   const fresh = plan(communityMigrations(files, web2));
-  const rows = fresh.filter(row => row.name.startsWith("0033_"));
+  const rows = fresh.filter(row => row.name >= "0033");
   assert.deepEqual(rows.map(row => [row.name, row.sha256, row.statements.length]),
-    [[song, SONG_ENGAGEMENT_MIGRATION.sha256, 6]]);
+    [[song, SONG_ENGAGEMENT_MIGRATION.sha256, 6],
+      [order, REVIEWED_APPEND_ONLY_MIGRATIONS.find(row => row.name === order)?.sha256, 1]]);
   assert.deepEqual(fresh, [...historical, ...rows]);
   assert.equal((await validateAppendOnlyMigrationTransition(fresh, fresh)).mode, "same_schema");
   await assert.rejects(validateAppendOnlyMigrationTransition(historical, fresh),
@@ -109,8 +111,8 @@ test("a populated 0032 installation gains only empty song tables and retains the
   assert.equal(prior.at(-1)?.name, "0032_drawing_sender.sql");
   const current = plan(communityMigrations(files, full));
   const step = await validateAppendOnlyMigrationTransition(prior, current);
-  assert.equal(step.profileId, "append-0033-v1");
-  assert.deepEqual(step.appended.map(row => row.name), [song]);
+  assert.equal(step.profileId, "append-0033-0034-v1");
+  assert.deepEqual(step.appended.map(row => row.name), [song, order]);
   await assert.rejects(validateAppendOnlyMigrationTransition(prior, [...current, ...step.appended]),
     /web2_upgrade_migration_not_pure_append/);
 
@@ -120,7 +122,7 @@ test("a populated 0032 installation gains only empty song tables and retains the
   db.exec("INSERT INTO community_accounts VALUES ('existing','author',1)");
   const accounts = db.prepare("SELECT * FROM community_accounts");
   const saved = accounts.all();
-  for (const sql of step.appended[0]!.statements) db.exec(sql);
+  for (const sql of step.appended.flatMap(row => row.statements)) db.exec(sql);
   assert.deepEqual(accounts.all(), saved);
   assert.deepEqual(db.prepare("SELECT * FROM song_memberships").all(), []);
   assert.deepEqual(db.prepare("SELECT * FROM song_participants").all(), []);
