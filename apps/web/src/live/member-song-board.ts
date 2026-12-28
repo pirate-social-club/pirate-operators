@@ -1,13 +1,14 @@
+import { createMemo } from "solid-js";
 import type { SongLeaderboardScope } from "../shell/interfaces.ts";
 import type { Leaderboard, Standing } from "../shell/leaderboard/projection.ts";
-import { sameSongLeaderboardScope } from "../shell/song-leader-row.tsx";
+import { sameSongLeaderboardScope, songLeaderboardScope } from "../shell/song-leader-row.tsx";
 import { expectedCommunityId, memberFetch, namedChatLease, namedGrant, publicService } from "./member-service.ts";
 import type { CreateSongBoard } from "./song-actions.tsx";
 import { createSongLeaderboard } from "./song-leaderboard.tsx";
 
-/** Independent, immutable evidence for this named tab and publication. The
- * issuer must replace or withdraw it reactively, including on consent loss.
- * Neither a feed entry nor the standings response supplies this grant. */
+/** What this tab may ask for: one publication, for one sign-in. It is replaced
+ * or withdrawn reactively. It proves nothing about the publication: the server
+ * checks that, the member and every counted day again on each read. */
 export interface SongBoardAdmission {
   readonly verified: true;
   readonly scope: SongLeaderboardScope;
@@ -54,7 +55,47 @@ function board(value: unknown): Leaderboard {
   return { kind, rows, viewer: { ...viewer, best: viewer.best, days: viewer.days, week: viewer.week } };
 }
 
-/** Only an explicitly admitted mount can supply this factory. */
+async function readBoard(postId: string, signal: AbortSignal): Promise<Leaderboard> {
+  const response = await memberFetch("/api/posts/" + postId + "/leaderboard", { signal });
+  if (response.status === 401) return { kind: "signed-out" };
+  if (response.status !== 200 || response.redirected ||
+      !/^application\/json(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "")) return unavailable;
+  return board(await response.json());
+}
+
+/** The board of the open song, for a site under its own name or a Handshake one. */
+export const songBoard: CreateSongBoard = (selection, shell) => {
+  if (!publicService) return ownSongBoard(selection, shell);
+  const admission = createMemo((): SongBoardAdmission | undefined => {
+    const page = selection(), session = page?.session;
+    const song = page?.feed?.posts.find(post => post.manifest.postId === page.fragment.slice(6));
+    const scope = page && song && songLeaderboardScope(page, song);
+    if (!scope || !session?.csrf || !count(session.expiresAt)) return;
+    return { verified: true, scope, authority: namedGrant(), marker: session.csrf,
+      sessionGeneration: page.sessionGeneration, expiresAt: session.expiresAt };
+  });
+  return memberSongBoard(admission)(selection, shell);
+};
+
+/** A site under its own name signs in with its cookie. */
+const ownSongBoard: CreateSongBoard = (selection, shell) => {
+  let refused: string | undefined;
+  return createSongLeaderboard((scope, { session }) => {
+    if (session?.authenticated !== true || session.communityId !== scope.communityId ||
+        !session.csrf || refused === session.csrf || !count(session.expiresInMs)) return;
+    return {
+      scope, verified: true, expiresAt: Date.now() + session.expiresInMs,
+      recheck() {
+        // A session refresh can return the same marker. Never loop on a refusal.
+        refused = session.csrf;
+        shell.recheckSession();
+      },
+      read: signal => readBoard(scope.postId, signal),
+    };
+  }, selection, shell);
+};
+
+/** The board of a named site. */
 export function memberSongBoard(admission: () => SongBoardAdmission | undefined): CreateSongBoard {
   return (selection, shell) => {
     let refused: string | undefined;
@@ -95,11 +136,7 @@ export function memberSongBoard(admission: () => SongBoardAdmission | undefined)
         },
         async read(signal): Promise<Leaderboard> {
           if (!current() || signal.aborted) return unavailable;
-          const response = await memberFetch("/api/posts/" + scope.postId + "/leaderboard", { signal });
-          if (response.status === 401) return { kind: "signed-out" };
-          if (response.status !== 200 || response.redirected ||
-              !/^application\/json(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "")) return unavailable;
-          return board(await response.json());
+          return readBoard(scope.postId, signal);
         },
       };
     }, selection, shell);

@@ -58,6 +58,29 @@ async function checkLayout(page: Page) {
   })).toBe(true);
 }
 
+test("the first place above the comments leads to the song's leaderboard and back", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await serveCommunity(page, true, false, false, "strict-origin",
+    { songs: true, boundedSession: true, songContract: "0x" + "4".repeat(40) });
+  await page.route(origin + post + "**", route => route.fulfill({ json: member }));
+  const own = { rank: 2, current: 1, handle: "port.pirate" };
+  await page.route(origin + "/api/posts/" + catalogPostId + "/leaderboard", route => route.fulfill({ json: {
+    kind: "ready", rows: [{ rank: 1, current: 3, handle: "crew.pirate" }, own],
+    viewer: { ...own, best: 2, days: 4, week: [true, false, false, false, false, false, false] },
+  } }));
+  await page.goto(songUrl);
+  const row = page.getByRole("button", { name: "Leaderboard, number 1 is crew.pirate, 3 day streak" });
+  await row.click();
+  const board = page.getByRole("dialog", { name: "Song leaderboard" });
+  await expect(board).toContainText("port.pirate");
+  await page.screenshot({ path: test.info().outputPath("song-leaderboard.png") });
+  await board.getByRole("button", { name: "Back" }).click();
+  await expect(board).toHaveCount(0);
+  await expect(row).toBeFocused();
+  await expect(page).toHaveURL(songUrl);
+  await expect(page.getByText("First verse")).toBeVisible();
+});
+
 for (const action of ["Delete", "Remove", "Block"]) {
   test(`an answer still identifies the earlier survivor after ${action} hides the root`, async ({ page }) => {
     await serveCommunity(page, true, false, false, "strict-origin", { songs: true, operator: true });

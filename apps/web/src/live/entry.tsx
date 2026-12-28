@@ -199,6 +199,7 @@ const loadSignInSheet = loadOnce(() => import("./sign-in-sheet.tsx"));
 const LazySignInSheet = lazy(loadSignInSheet, {
   export: "SignInSheet",
 });
+const loadSongBoard = loadOnce(() => import("./member-song-board.ts"));
 const LazySongActions = lazy(() => import("./song-actions.tsx"), {
   export: "SongActions",
 });
@@ -278,7 +279,6 @@ function studyAvailable(
 interface CommunityIntegrations {
   integrations?: ShellIntegrations;
   songLeaderboardSource?: SongLeaderboardSource;
-  createMemberBoard?: CreateSongBoard;
 }
 
 export function App(props: CommunityIntegrations & { songVerification?: SongVerificationFixture } = {}) {
@@ -311,7 +311,7 @@ export function App(props: CommunityIntegrations & { songVerification?: SongVeri
   }
   const songVerification = props.songVerification;
   if (!songVerification && !props.songLeaderboardSource)
-    return <CommunityPage integrations={props.integrations} createMemberBoard={props.createMemberBoard} />;
+    return <CommunityPage integrations={props.integrations} memberBoard />;
   return (
     <DeferredFeatureBoundary feature="Song actions" asMain>
       <LazySongActions Page={CommunityPage} integrations={props.integrations}
@@ -323,7 +323,8 @@ export function App(props: CommunityIntegrations & { songVerification?: SongVeri
 function CommunityPage(props: {
   integrations?: ShellIntegrations;
   createBoard?: CreateSongBoard;
-  createMemberBoard?: CreateSongBoard;
+  /** The installed site's own board, loaded when a member opens a song. */
+  memberBoard?: boolean;
   onChatAuth?: (auth: ChatAuth) => void;
 }) {
   const walletPage = isWalletPage(location.pathname);
@@ -1139,9 +1140,11 @@ function CommunityPage(props: {
   }
   /** Where Back went while a broadcast held this page. */
   let heldAt: string | undefined;
-  let songBoard: ReturnType<CreateSongBoard> | undefined;
+  let givenBoard: ReturnType<CreateSongBoard> | undefined;
+  const [loadedBoard, setLoadedBoard] = createSignal<ReturnType<CreateSongBoard>>();
+  const songBoard = () => givenBoard ?? loadedBoard();
   const syncLocation = () => {
-    songBoard?.syncLocation();
+    songBoard()?.syncLocation();
     clearPendingLearning();
     // A fragment history traversal emits both events. Reconcile it once so a
     // resumed capture never mounts twice for one browser action.
@@ -3643,25 +3646,35 @@ function CommunityPage(props: {
     setSongCheck(check);
     return check.verify(scope);
   };
-  const createBoard = props.createBoard ?? props.createMemberBoard;
-  if (createBoard) {
-    songBoard = createBoard(() => {
-      if (view() !== "song" || walletPage || practiceOpen() || paymentPage() || !showsPage() ||
-          routeNotice() || liveWatchPostId() || !boot() || notOpen()) return;
-      return {
-        fragment: fragment(), communityId: boot()!.communityId, feed: feed(),
-        session: session(), sessionGeneration: historyGeneration(),
-        pending: !!songLookup() || !!publicLinkedSong() || bootPending() || publicRefreshing() ||
-          settling() || sessionStatus() === "pending" || isCheckingAccountRestricted(),
-        unavailable: sessionStatus() === "unavailable" || accountInDoubt() || error() ||
-          isAccountRestricted() || (!!publicService && !namedReady()),
-      };
-    }, {
-      depth: () => navDepth, setDepth: value => { navDepth = value; },
-      recheckSession: () => void refreshSession({ timeoutMs: SIGN_IN_REQUEST_TIMEOUT_MS }),
-      signIn: () => void startFreshSignIn(),
-    });
-  }
+  const boardOf = (create: CreateSongBoard) => create(() => {
+    if (view() !== "song" || walletPage || practiceOpen() || paymentPage() || !showsPage() ||
+        routeNotice() || liveWatchPostId() || !boot() || notOpen()) return;
+    return {
+      fragment: fragment(), communityId: boot()!.communityId, feed: feed(),
+      session: session(), sessionGeneration: historyGeneration(),
+      pending: !!songLookup() || !!publicLinkedSong() || bootPending() || publicRefreshing() ||
+        settling() || sessionStatus() === "pending" || isCheckingAccountRestricted(),
+      unavailable: sessionStatus() === "unavailable" || accountInDoubt() || error() ||
+        isAccountRestricted() || (!!publicService && !namedReady()),
+    };
+  }, {
+    depth: () => navDepth, setDepth: value => { navDepth = value; },
+    recheckSession: () => void refreshSession({ timeoutMs: SIGN_IN_REQUEST_TIMEOUT_MS }),
+    signIn: () => void startFreshSignIn(),
+  });
+  if (props.createBoard) givenBoard = boardOf(props.createBoard);
+  // The board is not part of the first download. A visitor has none, and a
+  // failed download only leaves its row away until the next song is opened.
+  let boardGone = false;
+  onCleanup(() => { boardGone = true; });
+  createEffect(() => props.memberBoard && view() === "song" && session() ? fragment() : undefined, opened => {
+    if (!opened || songBoard()) return;
+    void loadSongBoard().then(({ songBoard: create }) => {
+      if (boardGone || songBoard() || !appOwner) return;
+      const board = runWithOwner(appOwner, () => boardOf(create));
+      setLoadedBoard(() => board);
+    }).catch(() => undefined);
+  });
   const appShell = () => (
     <CommunityAppShell
       storeComingSoon
@@ -4062,8 +4075,8 @@ function CommunityPage(props: {
                 danceSongSwitch: danceSongSwitch(),
                 songOperator: songOperator(),
                 verifySongEngagement: props.integrations?.verifySongEngagement ??
-                  (!props.createBoard && songCheckReady() ? verifyMemberSong : undefined),
-                songLeaderboard: songBoard?.navigation,
+                  (props.memberBoard && songCheckReady() ? verifyMemberSong : undefined),
+                songLeaderboard: songBoard()?.navigation,
                 useSong: videoPublishing() ? (postId) => openVideoComposer(postId) : undefined,
                 communityMembership: shellMembership(),
                 ...(videoPublishing() &&
@@ -4319,7 +4332,9 @@ function CommunityPage(props: {
     <Show when={!notOpen()} fallback={
       <NotOpenYet slow={notOpenSlow()} checking={publicRefreshing()} onCheck={() => void refresh()} />
     }>
-      {songBoard ? <songBoard.Surfaces>{appShell()}</songBoard.Surfaces> : appShell()}
+      {/* The page stays mounted when its board arrives. */}
+      <div class="contents" inert={!!songBoard()?.opened()}>{appShell()}</div>
+      <Show when={songBoard()} keyed>{board => <board.Dialog />}</Show>
       <Show when={songCheck()} keyed>{check => <check.Sheet />}</Show>
     </Show>
   );

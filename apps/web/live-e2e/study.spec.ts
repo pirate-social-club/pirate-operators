@@ -415,6 +415,29 @@ for (const status of ["expired", "abandoned"] as const) {
   });
 }
 
+test("the streak earned today follows the result of a finished lesson", async ({ page }) => {
+  const state = await serveStudy(page);
+  const postId = /0x[0-9a-f]{64}/.exec(state.url)![0];
+  await page.route(origin + "/api/study/lessons/*/streak", (route) => route.fulfill({ json: {
+    kind: "earned", lessonId: new URL(route.request().url()).pathname.split("/")[4], postId,
+    current: 3, today: 2, week: [true, true, true, false, false, false, false],
+  } }));
+  await page.goto(state.url);
+  await expect(studyHeading(page)).toBeVisible();
+  state.complete();
+  const streak = page.waitForResponse((response) => response.url().endsWith("/streak"));
+  await page.reload();
+  await (await streak).finished();
+  await expect(page.getByRole("heading", { name: "Great work!" })).toBeVisible();
+  const next = page.getByRole("button", { name: "Continue", exact: true });
+  await next.click();
+  await expect(page.getByText("day streak")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "3", exact: true })).toBeVisible();
+  await page.screenshot({ path: test.info().outputPath("study-streak.png") });
+  await next.click();
+  await expect(page).toHaveURL(origin + "/");
+});
+
 test("leaving a completed lesson cancels its background publication polling", async ({
   page,
 }) => {

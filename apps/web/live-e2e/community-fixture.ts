@@ -161,6 +161,8 @@ export async function serveCommunity(
     songs?: boolean;
     /** Enable ordinary member verification on this community. */
     boundedSession?: boolean;
+    /** The catalog song names its contract, as an installed site's songs do. */
+    songContract?: string;
     rewards?: boolean;
     feedOutage?: boolean;
     profile?: "loaded" | "unavailable";
@@ -290,6 +292,7 @@ export async function serveCommunity(
     postUrl: `/#song-${catalogPostId}`,
     transactionHash: "0x" + "5".repeat(64),
     lyricsText: "A fixture lyric line",
+    ...(options.songContract ? { practice: { chainId: 6343, postsContract: options.songContract } } : {}),
   };
   const publicRelease = (release: Release): PublicSongView => ({
     manifest: {
