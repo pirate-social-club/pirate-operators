@@ -184,6 +184,8 @@ function playbackUnit(paths: Program, runtime: string, writerInputs: string, uid
 
 // Reserved for a dedicated system account. No account or unit is installed here.
 export const authorUid = 986;
+/** The release files that the author loads. The release build makes this list. */
+export const authorFileList = "toolchain/private-live-author.json";
 // The receiver's ordinary tree belongs to the launcher. Verify a different,
 // root-owned copy with the system interpreter BEFORE executing even Node.
 // Only the reviewed unit supplies the config digest. No application imports.
@@ -203,7 +205,9 @@ for p in (*root.parents,*config.parents,root):
     trusted(p,True)
     require(not os.path.lexists(p/'node_modules'))
 require(digest(config)==sys.argv[3])
-files=json.loads(config.read_bytes())['bootstrap']['files']
+record=json.loads(config.read_bytes())
+files=record['files']
+require(all(record['bootstrap']['files'][k]==v for k,v in files.items()))
 seen=set()
 def fail(error): sys.exit(1)
 for folder,dirs,names in os.walk(root,onerror=fail):

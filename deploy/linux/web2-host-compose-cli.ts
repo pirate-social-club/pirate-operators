@@ -3,12 +3,12 @@
  * private request file, so no value reaches the command line, and prints one
  * line of public JSON. Errors are fixed codes without paths or contents. */
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
-import { authorUnits, authorUid, playbackUnits } from "./private-live-service.ts";
+import { authorFileList, authorUnits, authorUid, playbackUnits } from "./private-live-service.ts";
 import { checkPrimaryIngress } from "./shared-ingress.ts";
 import { requireRegistrarPins } from "./primary-admission.ts";
 import assert from "node:assert/strict";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -91,6 +91,20 @@ async function composeInputs(request: ComposeRequest, now: number) {
   return { files, identities, bootstrap };
 }
 
+/** What the author's own copy holds, with the digests of the reviewed release. */
+async function selectedAuthorFiles(tools: string, bootstrap: Web2BootstrapRelease) {
+  const missing = "private_live_writer_inventory_missing";
+  const text = await readFile(join(tools, authorFileList), "utf8").catch(() => assert.fail(missing));
+  assert(hash(text) === bootstrap.files[authorFileList], missing);
+  const names = JSON.parse(text) as string[];
+  for (const name of ["toolchain/node", "source/deploy/bee-writer/private-live-author.ts"]) assert(names.includes(name), missing);
+  return Object.fromEntries(names.map(name => {
+    const pin = bootstrap.files[name];
+    assert(pin && /^[0-9a-f]{64}$/.test(pin) && name.split("/").every(part => part && part !== "." && part !== ".."), missing);
+    return [name, pin];
+  }));
+}
+
 /** A finished set is checked and reused, so its approval window cannot move. */
 async function compose(request: ComposeRequest) {
   const { facts, output } = request;
@@ -156,11 +170,10 @@ async function compose(request: ComposeRequest) {
   })) digests[name] = await stageFile(name, value);
   const policy = files.provision.bindingPolicyBody;
   if (facts.playback) {
-    for (const key of ["toolchain/node", "source/deploy/bee-writer/private-live-author.ts"])
-      assert(/^[0-9a-f]{64}$/.test(bootstrap.files[key] ?? ""), "private_live_writer_inventory_missing");
+    const authorFiles = await selectedAuthorFiles(facts.paths.tools, bootstrap);
     digests["private-author.json"] = await stageFile("private-author.json", {
       schema: "pirate.private-live-author/1", role: "author", uid: authorUid, installationId: facts.installationId,
-      policy, identities, trust: request.issuer.trust, writerFiles, bootstrap, site: facts.playback,
+      policy, identities, trust: request.issuer.trust, writerFiles, bootstrap, files: authorFiles, site: facts.playback,
     });
     digests["private-author-units.json"] = await stageFile("private-author-units.json",
       authorUnits(policy as Web2RuntimeBindingPolicy, digests["private-author.json"]));

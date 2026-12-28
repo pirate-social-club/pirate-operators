@@ -36,7 +36,7 @@ PARTS = {
     "download": "5fed2527823107c4bd9bfb44161cd188375f78ae392f70ecf68dc39e3288392b",
     "updates": "85ee3be9c5c8a7609c5b1c75874b515b9d51082ed22165135f9ff62ace2e5040",
     "choices": "4ebc5f46a3945814a2d3ba0d5ed07a1c65539d978cc00d488d662e3ffc9325bb",
-    "host": "140bcf139e8670dfe3da5cd7787e1b7ca7f30d2d3f07cb2813463e9781a0c5ab",
+    "host": "03e68cf33cd274bb25f255f3450a4cb46870b0d7e0a0f43992e56ee0c1df1d56",
     "record": "36424f88829258eb60e2a2e220bc19f6a98ed5b9eeb7340b32baa69ea4735bb3",
     "room": "892f0ab71c04e0486f6f625853acbe768156811450d06617413f7edcaa7147f1",
     "space": "7fb04ef72eb9d38fed74bd5172d58dbdc115cce60b0dca787dc1bda9c1bb51b3",
@@ -46,6 +46,7 @@ PARTS = {
     "compose": "af771c1e82f82a2311750b2e55e442669549c66e4034f023757d95b963fc7998",
     "approval": "df2b110076b172bf99f55f83eb09e94b98f731e13155a1fd6a8c2be4d334167b",
     "units": "f0642f10ef22ae0f4253244084c5111d1b8b8defec6eca3dc3069e39dc765e2a",
+    "private": "c397c66e054ee7ce33b5ca6c567efba25543a3a3eb155c521b82471026deaff0",
     "attended": "f87b13d115adfcf9cee494820e998a9b91d278c3517d0ba3a31e1510699f7934",
 }
 STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
@@ -78,10 +79,11 @@ from web2_host_setup_choices import KEY_AGAIN, load_choices, pinned, service_use
 from web2_host_setup_compose import ComposeSteps  # noqa: E402
 from web2_host_setup_host import Host  # noqa: E402
 from web2_host_setup_names import NamesSteps  # noqa: E402
+from web2_host_setup_private import PrivateLiveSteps  # noqa: E402
 from web2_host_setup_release import ReleaseSteps  # noqa: E402
 
 
-class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps):
+class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, PrivateLiveSteps, AttendedSteps):
     """The order of the steps. Each part holds the steps themselves."""
     asking = False  # Whether this run opens the names page.
     agreed = None  # The discussion app ID that the first run of a v1 site names.
@@ -242,15 +244,14 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
         self.step("temporary_agent", self.temporary_agent)
         self.step("provisioned", self.provisioned)
         if "playback" in self.done:
-            # Staging cannot prove that either launch path has a working reader.
-            raise Stop("private_live_installation_required", ready=False,
-                       next="The site is closed. Setup still needs to install and verify the private playback right, "
-                            "author runtime, configurations, sockets and services before the Wizard can start.")
+            self.private_live()
         self.step("credential", self.credential)
         self.step("agent_unit", lambda: self.agent("emit-unit"))
         self.step("units", self.install_units)
         self.step("ready", self.ready)
         self.end_session()  # Nothing after setup may rely on its check.
+        if "playback" in self.done:
+            self.private_ready()  # On every run. A program or unit can have changed since.
         self.attend()
 
 

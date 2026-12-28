@@ -109,7 +109,7 @@ export function serveAuthor(socket: Socket, admit: (records: LiveRecords) => Pro
     const { id, command, args } = message;
     assert(typeof id === "number" && id === ++last && message.nonce === (id === 1 ? "" : nonce) && ++active <= 32);
     const timeout = setTimeout(stop, id === 1 ? 60_000 : 21_000);
-    async function run() {
+    const run = async () => {
       if (id === 1) {
         clearTimeout(first);
         assert(command === "bind");
@@ -152,7 +152,7 @@ export function serveAuthor(socket: Socket, admit: (records: LiveRecords) => Pro
         return ready ? lifetime : null;
       }
       return signal.aborted ? null : reply ?? null;
-    }
+    };
     void run().then(result => send({ id, nonce, result })).catch(stop).finally(() => {
       clearTimeout(timeout);
       operations.delete(id);
@@ -213,8 +213,9 @@ async function installed() {
   assert(bytes.length <= 32 * 1024 ** 2 && hash(bytes) === digest);
   const selected = JSON.parse(bytes.toString("utf8")) as Installation & {
     role: string; schema: string; installationId: string; uid: number; bootstrap: Web2BootstrapRelease; site: object;
+    files: Record<string, string>;
   };
-  exact(object(selected), ["schema", "role", "installationId", "uid", "policy", "identities", "trust", "writerFiles", "bootstrap", "site"]);
+  exact(object(selected), ["schema", "role", "installationId", "uid", "policy", "identities", "trust", "writerFiles", "bootstrap", "files", "site"]);
   const { installationId, policy, bootstrap } = selected;
   const { live } = policy;
   const paths = authorPaths(installationId);
@@ -225,6 +226,7 @@ async function installed() {
     bootstrap.sourceDigest === "0x" + canonicalDigest(bootstrap.sourceHashes));
   for (const [key, pin] of Object.entries(selected.writerFiles))
     assert(bootstrap.files["source/deploy/bee-writer/" + key] === pin);
+  for (const [key, pin] of Object.entries(object(selected.files))) assert(bootstrap.files[key] === pin);
   const site = { writerHost: new URL(live.swarmNodeUrl).host, gatewayHost: new URL(live.swarmGatewayUrl).host,
     paidOwner: live.paidOwner, privateWriter: live.privateWriter };
   assert.deepEqual(selected.site, site);

@@ -101,12 +101,15 @@ const NEVER = {
   "keys/roles/new-provider.bin": "unknown",
   "keys/new-folder/note": "unknown",
   "setup/public/new-record.json": "unknown",
+  "setup/public/host-0123456789abcdef/private-author.json": "made again",
+  "setup/public/host-0123456789abcdef/private-live-units.json": "made again",
   // Only like the folder that setup unpacks its tools into.
   "setup/tools-note.json": "unknown",
   "setup/tools-k3_x9ab2-old/record.json": "unknown",
   "setup/tmp-note.json": "unknown",
 };
 const NEVER_FOLDERS = {
+  "state/private-playback": "made again",
   "state/wizard/community-media-vault": "token",
   "state/wizard/community-speech-vault": "token",
   "state/maintenance/backups": "older database",
@@ -715,6 +718,7 @@ class Setup(m.Setup):
 s = Setup(Machine(), {"hostname": r["hostname"], "hostnameMode": r["hostnameMode"], "serverIpv4": r["serverIpv4"],
     "features": [], "serviceUser": "u", "returning": {"directory": r["opened"], "copySha256": r["copySha256"]}})
 s.state, s.fixed, s.sent = Path(r["state"]), {}, {}
+sys.modules["web2_host_setup_record"].settle = lambda path: None  # This machine makes no folder to sync.
 s.done = {"verify": {}, "clear": True, "tools": str(Path(r["migrationPlan"]).parent)}
 if resume: s.done["returned"] = answer
 try:

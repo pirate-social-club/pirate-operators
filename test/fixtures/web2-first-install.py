@@ -52,6 +52,12 @@ class Host:
     def interactive(self): return False
 
 
+# A private primary after its approval, and each later run. Both programs are
+# installed before the site's own units and checked again before every Wizard.
+LAST = ["private_live", "credential", "agent_unit", "units", "ready", "private_ready", "attend"]
+AGAIN = ["compose", "private_live", "private_ready", "attend"]
+
+
 class Order(setup.Setup):
     interrupt = False
 
@@ -166,6 +172,10 @@ class Order(setup.Setup):
                 return True
             return super().step(name, marker)
         return super().step(name, action)
+
+    # test/web2-private-live-install.test.ts has the real ones.
+    def private_live(self): self.trace.append("private_live")
+    def private_ready(self): self.trace.append("private_ready")
 
     def attend(self):
         self.trace.append("attend")
@@ -306,9 +316,6 @@ def witness(root, primary, live, mode):
             current.report = stop.report
             if result == "private_live_attempt_incomplete":
                 assert stop.report["ready"] is False and "setup-1" in stop.report["next"]
-            if result == "private_live_installation_required":
-                assert stop.report["ready"] is False and "playback" in stop.report["next"]
-                assert not {"credential", "agent_unit", "units", "ready"} & current.done.keys()
         if expected == "ens_mirror_config_invalid":
             assert "issuing" not in json.loads(journal.read_bytes()).get("member", {}), (result, current.trace, "reserved")
         assert (result, current.trace) == (expected, trace), (result, current.trace)
@@ -886,8 +893,7 @@ def witness(root, primary, live, mode):
         first.save("recognition", {"checkedSha256": first.saved["files"]["provision.json"]})
         paused = run("awaiting_review", ["compose", "check", "preflight", "setup-1"])
         prepared = paused.done["prepare"]
-        stopped = run("private_live_installation_required", ["compose", "signed", "temporary_agent", "provisioned"],
-                      prepared["commitment"])
+        stopped = run("returned", ["compose", "signed", "temporary_agent", "provisioned", *LAST], prepared["commitment"])
         saved = journal.read_bytes()
         assert stopped.done["attempts"] == 1 and stopped.done["review"] == prepared["commitment"]
 
@@ -901,7 +907,7 @@ def witness(root, primary, live, mode):
         assert setup.sha256(config) == first.saved["files"][config.name]
         print(json.dumps(dict(playbackConfig=str(config))), file=sys.__stdout__, flush=True)
         assert json.loads(input()) == {"closed": True}
-        run("private_live_installation_required", ["compose"])
+        run("returned", AGAIN)
         assert journal.read_bytes() == saved and not list(wizard.iterdir())
         assert not list((state / "plans").iterdir()) and (folder / "token").read_bytes() == fixture_right
         return
@@ -997,6 +1003,8 @@ def witness(root, primary, live, mode):
         assert author["policy"] == policy and author["identities"] == ids
         assert author["bootstrap"]["files"] == inventory["files"] | {
             "source/deploy/bee-writer/viewer-pieces.mjs": layout["bootstrap"]["files"]["source/deploy/bee-writer/viewer-pieces.mjs"]}
+        assert author["files"] == {name: inventory["files"][name] for name in (
+            "source/deploy/bee-writer/private-live-author.ts", "toolchain/node")}
         units = json.loads((output / "private-author-units.json").read_bytes())
         control = "/run/pirate-live-author/" + initial.id
         assert {"source": control, "target": control, "readOnly": True} in policy["target"]["containers"][0]["mounts"]
@@ -1075,15 +1083,15 @@ def witness(root, primary, live, mode):
         decision.unlink()
         run("fixture_before_signing", ["compose"], interrupt=True)
         assert journal.read_bytes() == reviewed
-        stopped = run("private_live_installation_required", ["compose", "signed", "temporary_agent", "provisioned"])
+        stopped = run("returned", ["compose", "signed", "temporary_agent", "provisioned", *LAST])
         assert stopped.done["review"] == prepared["commitment"] and stopped.done["prepare"] == prepared
-        assert stopped.done["attempts"] == 1 and not {"credential", "agent_unit", "units", "ready"} & stopped.done.keys()
+        assert stopped.done["attempts"] == 1
         reviewed = journal.read_bytes()
         initial.write(decision, json.dumps({"body": {"sequence": 1}}))
-        run("private_live_installation_required", ["compose"])
+        run("returned", AGAIN)
         assert json.loads(decision.read_bytes()) == {"body": {"sequence": 1}}
         decision.unlink()
-        run("private_live_installation_required", ["compose"])
+        run("returned", AGAIN)
         assert journal.read_bytes() == reviewed and receipt.read_bytes() == saved and not list(wizard.iterdir())
         return
 

@@ -23,6 +23,7 @@ import type { HostIdentities } from "../../deploy/linux/web2-host-keys.ts";
 const { composeHostIngress } = await import("../../deploy/linux/web2-host-compose.ts");
 const { hostComposeError, runHostCompose } = await import("../../deploy/linux/web2-host-compose-cli.ts");
 const { h, hostServicesFixture } = await import("./web2-host-setup.ts");
+const { authorFileList } = await import("../../deploy/linux/private-live-service.ts");
 
 // Supply only disposable release inputs. The installer and composer own the
 // request, receipt, policy, playback configuration and paired unit descriptions.
@@ -35,8 +36,11 @@ async function layout(root: string, hostname: string, communityId = h("c")) {
   const migrations = JSON.parse(stdout) as { name: string; sha256: string }[];
   const plan = JSON.stringify({ schema: "pirate.linux-migration-plan/1", migrations });
   await writeFile(join(root, "migration-plan.json"), plan);
+  const author = JSON.stringify(["source/deploy/bee-writer/private-live-author.ts", "toolchain/node"]);
+  await mkdir(join(root, "toolchain"), { recursive: true });
+  await writeFile(join(root, authorFileList), author);
   const files = Object.fromEntries([...migrations.map(m => ["sql/" + m.name, m.sha256]),
-    ["migration-plan.json", hash(plan)], ...["application.mjs", "source/services/community-application.ts", "toolchain/node",
+    ["migration-plan.json", hash(plan)], [authorFileList, hash(author)], ...["application.mjs", "source/services/community-application.ts", "toolchain/node",
       "source/deploy/bee-writer/private-live-author.ts",
       ...["bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py"]
         .map(name => "source/deploy/bee-writer/" + name)].map(name => [name, hash(name)])]);

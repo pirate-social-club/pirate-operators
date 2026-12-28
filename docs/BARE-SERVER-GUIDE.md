@@ -399,7 +399,7 @@ printf '%s  %s\n' "$SETUP_SHA256" web2-host-setup-cli.py | sha256sum --check -
 
 Do this before the setup program, because the writer first reads the Gnosis chain. That took 20 minutes in the run of 24 December 2026, and setup refuses paid Live until it is done. Paid Live can only be chosen in this first setup, never later.
 
-1. The owner adds two more A records at the registrar that point to this server, one name for uploads and one for viewers. The first signed policy names both, and [they can never be changed](#what-can-never-be-changed). If `ufw` is active, run `sudo ufw allow 1634/tcp`. If the provider has a firewall of its own, open TCP `1634` there too.
+1. The owner adds two more A records at the registrar that point to this server, one name for uploads and one for viewers. The first signed policy names both, and [they can never be changed](#what-can-never-be-changed). A site whose main address is a Handshake name needs neither: skip these two records, because its own address carries uploads and playback. If `ufw` is active, run `sudo ufw allow 1634/tcp`. If the provider has a firewall of its own, open TCP `1634` there too.
 2. Unpack the writer from the release that you just checked, and download Bee. The installer checks every program.
 
    ```sh
@@ -420,6 +420,8 @@ Do this before the setup program, because the writer first reads the Gnosis chai
      "lineMbit": 500
    }
    ```
+
+   If the main address is a Handshake name, leave out `writerHost` and `gatewayHost`. The installer then uses two names that exist only inside this server, and says so in its status.
 
 4. Install it. It ends with exit code 3 and `awaiting_site`, because the site does not exist yet.
 
