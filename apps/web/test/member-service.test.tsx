@@ -80,6 +80,28 @@ test("the static destination stays fixed across answers, paths, storage and late
   expect(() => publicPlaybackAccess(audio, "0x" + "b".repeat(64))).toThrow();
 });
 
+// Anybody can open the .eth page. The Handshake address needs a browser that knows it.
+test.each([undefined, service])("a shared link uses the page the server names, only on the site itself — %s", async origin => {
+  await load(origin);
+  const { keepShareOrigin, loadShareOrigin, shareLink } = await import("../src/live/member-service.ts");
+  const page = "https://community.eth.gateway.invalid", own = location.origin;
+  const links = () => ["/#song-" + postId, "/posts/first-show", location.origin + "/?lang=ar#/community"].map(shareLink);
+  const at = (base: string) => [base + "/#song-" + postId, base + "/posts/first-show", base + "/?lang=ar#/community"];
+  expect(links()).toEqual(at(own));
+  const caps = { shareOrigin: page };
+  expect(keepShareOrigin(caps)).toBe(caps);
+  expect(links()).toEqual(at(origin ? own : page));
+  keepShareOrigin({});
+  expect(links()).toEqual(at(own));
+  if (!origin) send.mockResolvedValueOnce(Response.json(caps));
+  await loadShareOrigin();
+  expect(send.mock.calls.map(([path]) => path)).toEqual(origin ? [] : ["/api/capabilities/opening"]);
+  expect(links()).toEqual(at(origin ? own : page));
+  if (!origin) send.mockResolvedValueOnce(Response.json({ error: "unavailable" }, { status: 503 }));
+  await loadShareOrigin();
+  expect(links()).toEqual(at(origin ? own : page));
+});
+
 // Returning a generic status at headers would lose the distinction between
 // a missing song and a gateway 404, or a policy conflict and a missing clip.
 test("a packed public refusal keeps its structured code when the body arrives", async () => {

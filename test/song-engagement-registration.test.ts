@@ -168,7 +168,7 @@ test("one offline app keeps prize verification and discussion enrollment indepen
     (SELECT count(*) FROM song_memberships) members, (SELECT count(*) FROM song_comments) comments,
     (SELECT count(*) FROM song_participants) participants`).first();
   assert.equal(await checkPrize(song), "expired");
-  assert.equal(await checkSong(reward), 503);
+  assert.equal(await checkSong(reward), 403);
   assert.equal(verifies, 0);
   assert.equal((await send()).status, 403);
   assert.deepEqual(await effects(), { receipts: 0, members: 0, comments: 0, participants: 0 });

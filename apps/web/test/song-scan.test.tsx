@@ -5,6 +5,8 @@
 // 4. somebody without the app gets no way to it, or loses the scan on the way.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+// Loaded on the first scan. Here before the cases, so that none waits for a cold import.
+import "../src/verification/verify-sheet.tsx";
 import { createSongVerification } from "../src/shell/song-verification.tsx";
 import { ScanEnded } from "../src/shell/song-discussion-client.ts";
 
