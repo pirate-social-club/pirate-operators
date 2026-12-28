@@ -25,7 +25,7 @@ import {
   type TldRefreshPlanV5,
 } from "../packages/community-names/tld-admission.ts";
 import { openReadOnlyClaimsDb } from "../packages/community-names/tld-store.ts";
-import { isCanonicalTldLabel } from "../packages/community-names/v4-codec.ts";
+import { isCanonicalTldLabel, requireNonzeroBytes32 } from "../packages/community-names/v4-codec.ts";
 import {
   parseSharedRegistrySourceV4,
   sharedSourceSha256V4,
@@ -50,6 +50,8 @@ export interface TldRefreshRunnerConfig {
   maxSourceAgeSeconds: number;
   checkerUrls: string[];
   checkerTimeoutMs?: number;
+  /** Expected community ID when reading enrolled TLDs from `claimsDbPath`. */
+  communityId?: Hex;
   /** Optional SQLite claims DB path; all enrolled TLDs from `pirate_v4_tlds` are checked on every cycle. */
   claimsDbPath?: string;
   tlds: TldRefreshEntryConfig[];
@@ -107,6 +109,10 @@ export function parseRefreshRunnerConfig(raw: unknown): TldRefreshRunnerConfig {
   }
   const claimsDbPath =
     typeof obj.claimsDbPath === "string" && obj.claimsDbPath.trim().length > 0 ? obj.claimsDbPath.trim() : undefined;
+  const communityId =
+    obj.communityId === undefined
+      ? undefined
+      : (requireNonzeroBytes32(obj.communityId, "invalid_config"), String(obj.communityId).toLowerCase() as Hex);
 
   const tlds: TldRefreshEntryConfig[] = [];
   if (Array.isArray(obj.tlds)) {
@@ -143,6 +149,7 @@ export function parseRefreshRunnerConfig(raw: unknown): TldRefreshRunnerConfig {
     maxSourceAgeSeconds,
     checkerUrls,
     ...(typeof obj.checkerTimeoutMs === "number" ? { checkerTimeoutMs: obj.checkerTimeoutMs } : {}),
+    ...(communityId ? { communityId } : {}),
     ...(claimsDbPath ? { claimsDbPath } : {}),
     tlds,
   };
@@ -157,6 +164,7 @@ async function resolveEnrolledTlds(config: TldRefreshRunnerConfig): Promise<TldR
     const handle = openReadOnlyClaimsDb(config.claimsDbPath);
     try {
       handle.assertScopeMatches({
+        ...(config.communityId ? { communityId: config.communityId } : {}),
         chainId: config.source.chainId,
         registry: config.source.registry,
         deploymentBlock: config.source.deployment.blockNumber,
@@ -335,12 +343,35 @@ async function runCli(): Promise<void> {
     );
   }
   const raw = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
+  if (process.env.PIRATE_CLAIMS_DB_PATH && !raw.claimsDbPath) {
+    raw.claimsDbPath = process.env.PIRATE_CLAIMS_DB_PATH;
+  }
+  if (process.env.PIRATE_COMMUNITY_ID && raw.communityId === undefined) {
+    raw.communityId = process.env.PIRATE_COMMUNITY_ID;
+  }
   if (values.once) raw.mode = "once";
   if (values.interval) {
     raw.mode = "interval";
     raw.intervalSeconds = Number(values.interval);
   }
   const config = parseRefreshRunnerConfig(raw);
+  if (config.claimsDbPath) {
+    if (!config.communityId) {
+      throw new Error("invalid_config: communityId is required when claimsDbPath is configured");
+    }
+    // Fail closed at startup on any claims DB scope mismatch or unreadable DB.
+    const startupCheck = openReadOnlyClaimsDb(config.claimsDbPath);
+    try {
+      startupCheck.assertScopeMatches({
+        communityId: config.communityId,
+        chainId: config.source.chainId,
+        registry: config.source.registry,
+        deploymentBlock: config.source.deployment.blockNumber,
+      });
+    } finally {
+      startupCheck.close();
+    }
+  }
   if (
     config.source.chainId === 4326 &&
     (values.execute || process.env.PIRATE_REGISTRY_SUBMITTER_KEY || process.env.PIRATE_REGISTRY_REFRESHER_KEY)

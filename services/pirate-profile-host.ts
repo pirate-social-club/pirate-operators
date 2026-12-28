@@ -49,6 +49,7 @@ import { formatShownName } from "../packages/community-names/name-label.ts";
 import {
   isCanonicalSharedLabel,
   isCanonicalTldLabel,
+  requireNonzeroBytes32,
   V4RegistryError,
 } from "../packages/community-names/v4-codec.ts";
 import {
@@ -1062,6 +1063,9 @@ export async function startPirateProfileHost(config: ProfileHostConfig): Promise
         const handle = openReadOnlyClaimsDb(config.claimsDbPath);
         try {
           if (strict && config.expectedScope) {
+            if (config.expectedScope.communityId !== undefined) {
+              requireNonzeroBytes32(config.expectedScope.communityId, "invalid_config");
+            }
             handle.assertScopeMatches(config.expectedScope);
           }
           const nextDbTlds = new Set<string>();
@@ -1407,12 +1411,15 @@ async function runCli(): Promise<void> {
     }
   }
 
-  const communityId =
-    typeof raw.communityId === "string" && /^0x[0-9a-fA-F]{64}$/.test(raw.communityId)
-      ? (raw.communityId.toLowerCase() as Hex)
-      : undefined;
+  const rawCommunityId = raw.communityId ?? process.env.PIRATE_COMMUNITY_ID;
+  if (typeof rawCommunityId !== "string" || !rawCommunityId.trim()) {
+    throw new Error("invalid_config: communityId is required when claimsDbPath is configured");
+  }
+  const trimmedCommunityId = rawCommunityId.trim();
+  requireNonzeroBytes32(trimmedCommunityId, "invalid_config");
+  const communityId = trimmedCommunityId.toLowerCase() as Hex;
   const expectedScope: ClaimsDbScopeExpectation = {
-    ...(communityId ? { communityId } : {}),
+    communityId,
     chainId: source.chainId,
     registry: source.registry,
     deploymentBlock: source.deployment.blockNumber,

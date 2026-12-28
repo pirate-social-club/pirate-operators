@@ -27,7 +27,6 @@ import { parseWeb2RegistrationTransaction } from "../packages/community/web2-reg
 import { hashJson, jsonBody } from "../packages/community/common.ts";
 import {
   applyClaimAttachedPrimaryChoiceV5,
-  primaryChoiceDecisionDigest,
   PrimaryHandleError,
   readCurrentSelectionRevisionV5,
   type MemberHoldingsViewV5,
@@ -223,6 +222,8 @@ interface StoredPreparedEnvelope {
   selectAsPrimary?: boolean;
   /** Subject's `selection_revision` at claim creation time so later clears/choices are never overwritten. */
   claimTimeSelectionRevision?: number;
+  /** TLD's `enrollment_epoch` at claim creation time so retiring & re-adding a TLD cancels prior wishes. */
+  claimTimeTldEpoch?: number;
 }
 
 const MAX_UINT128 = (1n << 128n) - 1n;
@@ -1087,6 +1088,7 @@ export class PirateNameClaimService {
       explicitRenewalToken?: Address;
       selectAsPrimary?: boolean;
       claimTimeSelectionRevision?: number;
+      claimTimeTldEpoch?: number;
     },
   ): Promise<{ row: StoredClaimRow; created: boolean }> {
     const maxGasWei = this.config.gas.gasLimit * this.config.gas.maxFeePerGas;
@@ -1102,6 +1104,9 @@ export class PirateNameClaimService {
         ? {
             selectAsPrimary: true,
             claimTimeSelectionRevision: acceptedTerms?.claimTimeSelectionRevision ?? 0,
+            ...(acceptedTerms?.claimTimeTldEpoch !== undefined
+              ? { claimTimeTldEpoch: acceptedTerms.claimTimeTldEpoch }
+              : {}),
           }
         : {}),
     };
@@ -1799,6 +1804,9 @@ export class PirateNameClaimService {
           ? {
               selectAsPrimary: true,
               claimTimeSelectionRevision: envelope.claimTimeSelectionRevision ?? 0,
+              ...(envelope.claimTimeTldEpoch !== undefined
+                ? { claimTimeTldEpoch: envelope.claimTimeTldEpoch }
+                : {}),
             }
           : {}),
       },
@@ -1985,16 +1993,25 @@ export class PirateNameClaimService {
         return await this.#drivePersistedClaim(existing, subject.subjectId);
       }
 
-      // Review-13 point 1: read selection_revision at the VERY START of the original request,
-      // BEFORE any slow async quote/release checks, so clearing while the quote is in flight
-      // advances the revision past this baseline and is never undone when the claim confirms.
-      const claimTimeSelectionRevision = requestedSelectAsPrimary
-        ? await readCurrentSelectionRevisionV5(
-            this.config.db,
-            this.config.authorization.communityId,
-            subject.subjectId,
-          )
-        : undefined;
+      // Review-13 point 1 & Review-14 point 4: read BOTH `selection_revision` AND the TLD's
+      // `enrollment_epoch` at the VERY START of the original request (BEFORE any slow async quote),
+      // so clearing OR retiring+re-adding the TLD while the claim is in flight cancels the wish!
+      let claimTimeSelectionRevision: number | undefined;
+      let claimTimeTldEpoch: number | undefined;
+      if (requestedSelectAsPrimary) {
+        claimTimeSelectionRevision = await readCurrentSelectionRevisionV5(
+          this.config.db,
+          this.config.authorization.communityId,
+          subject.subjectId,
+        );
+        const tldEpochRow = await this.config.db
+          .prepare("SELECT enrollment_epoch FROM pirate_v4_tlds WHERE lower(namespace_id)=? AND retired=0")
+          .bind(this.namespaceId.toLowerCase())
+          .first<{ enrollment_epoch: number }>();
+        if (tldEpochRow && typeof tldEpochRow.enrollment_epoch === "number") {
+          claimTimeTldEpoch = Number(tldEpochRow.enrollment_epoch);
+        }
+      }
 
       const recheckSameKey = async (): Promise<StoredClaimRow | null> => {
         const winner = await this.#findByIdempotency(subject.subjectId, input.idempotencyKey);
@@ -2133,7 +2150,11 @@ export class PirateNameClaimService {
             ? { explicitRenewalToken: requestedTerms.renewalToken }
             : {}),
           ...(requestedSelectAsPrimary
-            ? { selectAsPrimary: true, claimTimeSelectionRevision }
+            ? {
+                selectAsPrimary: true,
+                claimTimeSelectionRevision,
+                ...(claimTimeTldEpoch !== undefined ? { claimTimeTldEpoch } : {}),
+              }
             : {}),
         },
       );
@@ -2266,6 +2287,9 @@ export class PirateNameClaimService {
           tokenId: result.original.tokenId,
           generation: result.original.generation,
           claimTimeSelectionRevision: envelope.claimTimeSelectionRevision,
+          ...(envelope.claimTimeTldEpoch !== undefined
+            ? { claimTimeTldEpoch: envelope.claimTimeTldEpoch }
+            : {}),
           sourceOptions: this.config.sourceOptions,
           isWalletLinked: this.config.isWalletLinked,
           nowMs: () => this.#nowMs(),
@@ -2309,7 +2333,7 @@ export class PirateNameClaimService {
 
   /** Finish any pending or undecided claims with `selectAsPrimary: true` on this TLD
    * automatically in the background once the safe block catches up, without requiring the
-   * member to keep the page open. */
+   * member to keep the page open. Selects ONLY undecided requests directly in SQL. */
   async reconcilePendingPrimaryChoiceClaims(): Promise<number> {
     const namespaceId = sharedNamespaceIdFor(this.config.tld);
     const candidates = (
@@ -2321,7 +2345,11 @@ export class PirateNameClaimService {
              AND c.prepared_json LIKE '%"selectAsPrimary":true%'
              AND NOT EXISTS (
                SELECT 1 FROM pirate_v4_claim_observations o
-               WHERE o.request_id = c.request_id AND o.state = 'expired-unconsumed'
+               WHERE o.request_id = c.request_id
+                 AND (
+                   o.state = 'expired-unconsumed'
+                   OR json_extract(o.observation_json, '$.kind') = 'pirate.v5-primary-choice-decision/1'
+                 )
              )
            ORDER BY c.created_at_ms ASC`,
         )
@@ -2331,14 +2359,6 @@ export class PirateNameClaimService {
 
     let reconciled = 0;
     for (const row of candidates) {
-      const digest = primaryChoiceDecisionDigest(row.request_id);
-      const decided = await this.config.db
-        .prepare(
-          "SELECT 1 AS ok FROM pirate_v4_claim_observations WHERE request_id = ? AND observation_digest = ? LIMIT 1",
-        )
-        .bind(row.request_id.toLowerCase(), digest)
-        .first<{ ok: number }>();
-      if (decided?.ok === 1) continue;
       let envelope: StoredPreparedEnvelope;
       try {
         envelope = deserializeWithBigInt<StoredPreparedEnvelope>(row.prepared_json);

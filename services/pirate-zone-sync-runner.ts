@@ -477,6 +477,7 @@ export function parseMultiZoneSyncConfig(raw: unknown): MultiTldZoneSyncConfig {
     return {
       mode: single.mode,
       intervalSeconds: single.intervalSeconds,
+      ...(single.communityId ? { communityId: single.communityId } : {}),
       ...(single.claimsDbPath ? { claimsDbPath: single.claimsDbPath } : {}),
       ...(single.publishedDnsDbPath ? { publishedDnsDbPath: single.publishedDnsDbPath } : {}),
       zones: [single],
@@ -1890,10 +1891,22 @@ async function runCli(): Promise<void> {
   if (process.env.PIRATE_CLAIMS_DB_PATH && !merged.claimsDbPath) {
     merged.claimsDbPath = process.env.PIRATE_CLAIMS_DB_PATH;
   }
+  if (process.env.PIRATE_COMMUNITY_ID && merged.communityId === undefined) {
+    merged.communityId = process.env.PIRATE_COMMUNITY_ID;
+  }
 
   // Always run through MultiTldZoneSyncRunner (for both single-TLD and multi-TLD configs)
   // so newly admitted TLDs in `pirate_v4_tlds` are picked up automatically on every round.
   const multiConfig = parseMultiZoneSyncConfig(merged);
+  const hasClaimsDb = Boolean(multiConfig.claimsDbPath || multiConfig.zones.some((z) => z.claimsDbPath));
+  if (hasClaimsDb) {
+    if (
+      (multiConfig.claimsDbPath && !multiConfig.communityId) ||
+      multiConfig.zones.some((z) => z.claimsDbPath && !z.communityId)
+    ) {
+      throw new Error("invalid_config: communityId is required when claimsDbPath is configured");
+    }
+  }
   const multiRunner = new MultiTldZoneSyncRunner({ config: multiConfig });
   if (multiConfig.mode === "once") {
     const results = await multiRunner.runOnceAll();

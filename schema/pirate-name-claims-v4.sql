@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS pirate_v4_tlds (
   sort_order INTEGER NOT NULL CHECK(sort_order>=0),
   claims_enabled INTEGER NOT NULL CHECK(claims_enabled IN (0,1)),
   retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0,1)),
+  enrollment_epoch INTEGER NOT NULL DEFAULT 1 CHECK(enrollment_epoch>=1),
   backfilled_block TEXT CHECK(backfilled_block IS NULL OR (length(backfilled_block) BETWEEN 1 AND 20 AND backfilled_block NOT GLOB '*[^0-9]*')),
   authorization_json TEXT CHECK(authorization_json IS NULL OR json_valid(authorization_json)),
   zone_policy_json TEXT CHECK(zone_policy_json IS NULL OR json_valid(zone_policy_json)),

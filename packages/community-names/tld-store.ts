@@ -4,10 +4,14 @@
 // and holdings-index backfill progress in one durable table (`pirate_v4_tlds`) read by the claim
 // server, the DNS updater, and the profile host.
 import { DatabaseSync } from "node:sqlite";
-import type { D1Database } from "@cloudflare/workers-types";
-import { getAddress, type Address, type Hex } from "viem";
+import type { D1Database, D1PreparedStatement } from "@cloudflare/workers-types";
+import { getAddress, keccak256, stringToHex, type Address, type Hex } from "viem";
 import { parseTldLabel } from "./name-label.ts";
 import { sharedNameKeyFor, sharedNamespaceIdFor, sharedTokenIdFor, V4RegistryError } from "./v4-codec.ts";
+
+export function primaryChoiceDecisionDigest(requestId: Hex): Hex {
+  return keccak256(stringToHex(`pirate.v5-primary-choice-decision/1:${requestId.toLowerCase()}`));
+}
 
 export interface ClaimsDbScopeExpectation {
   readonly communityId?: Hex;
@@ -29,6 +33,7 @@ export interface StoredTldRecord {
   readonly sortOrder: number;
   readonly claimsEnabled: boolean;
   readonly retired: boolean;
+  readonly enrollmentEpoch: number;
   readonly backfilledBlock: bigint | null;
   readonly authorizationJson: string | null;
   readonly zonePolicyJson: string | null;
@@ -71,6 +76,7 @@ interface RawTldRow {
   sort_order: number;
   claims_enabled: number;
   retired: number;
+  enrollment_epoch: number;
   backfilled_block: string | null;
   authorization_json: string | null;
   zone_policy_json: string | null;
@@ -103,6 +109,7 @@ function mapRow(row: RawTldRow): StoredTldRecord {
     sortOrder: Number(row.sort_order),
     claimsEnabled: Number(row.claims_enabled) === 1,
     retired: Number(row.retired ?? 0) === 1,
+    enrollmentEpoch: Number(row.enrollment_epoch ?? 1),
     backfilledBlock:
       typeof row.backfilled_block === "string" && /^\d+$/.test(row.backfilled_block)
         ? BigInt(row.backfilled_block)
@@ -218,6 +225,7 @@ export async function assertClaimsSchemaUpToDate(db: D1Database): Promise<void> 
     problems.push("pirate_v4_tlds table missing");
   } else {
     if (!tldsSql.includes("retired")) problems.push("pirate_v4_tlds missing retired column");
+    if (!tldsSql.includes("enrollment_epoch")) problems.push("pirate_v4_tlds missing enrollment_epoch column");
     if (!tldsSql.includes("backfilled_block")) problems.push("pirate_v4_tlds missing backfilled_block column");
   }
   if (!byName.has("pirate_v5_db_scope")) problems.push("pirate_v5_db_scope table missing");
@@ -299,13 +307,14 @@ export async function assertClaimsDbScopeMatches(
         .all<{ authorization_json: string }>()
     ).results;
     for (const row of tldAuths) {
+      let parsed: { communityId?: unknown } | null = null;
       try {
-        const parsed = JSON.parse(row.authorization_json) as { communityId?: unknown };
-        if (typeof parsed.communityId === "string" && parsed.communityId.length === 66) {
-          checkScopeMatch({ community_id: parsed.communityId }, expected, "pirate_v4_tlds");
-        }
+        parsed = JSON.parse(row.authorization_json) as { communityId?: unknown };
       } catch {
         // Ignore malformed legacy metadata; schema check handles JSON validity.
+      }
+      if (parsed && typeof parsed.communityId === "string" && parsed.communityId.length === 66) {
+        checkScopeMatch({ community_id: parsed.communityId }, expected, "pirate_v4_tlds");
       }
     }
   }
@@ -354,7 +363,7 @@ export async function listStoredTlds(
   const rows = (
     await db
       .prepare(
-        `SELECT tld, namespace_id, sort_order, claims_enabled, retired, backfilled_block,
+        `SELECT tld, namespace_id, sort_order, claims_enabled, retired, enrollment_epoch, backfilled_block,
                 authorization_json, zone_policy_json, special_rules_json, updated_at_ms
          FROM pirate_v4_tlds ${where} ORDER BY sort_order ASC, tld ASC`,
       )
@@ -470,8 +479,9 @@ export async function setStoredTldClaimsEnabled(
 }
 
 /** Permanently retire a community TLD (survives restarts): atomically disables claims,
- * marks retired=1, AND clears all chosen handles on that TLD in the same DB transaction so
- * re-adding the TLD later never brings old choices back. */
+ * marks retired=1, increments `enrollment_epoch`, clears all chosen handles on that TLD,
+ * AND cancels all undecided claim-attached primary wishes on that TLD in the same DB
+ * transaction so re-adding the TLD later never brings old choices or wishes back. */
 export async function retireStoredTld(
   db: D1Database,
   tld: string,
@@ -487,10 +497,35 @@ export async function retireStoredTld(
   if (!existing) {
     throw new Error(`unknown_tld: ${tld}`);
   }
+  const undecidedWishes = (
+    await db
+      .prepare(
+        `SELECT c.request_id
+         FROM pirate_v4_claims c
+         WHERE lower(c.namespace_id) = ?
+           AND c.prepared_json LIKE '%"selectAsPrimary":true%'
+           AND NOT EXISTS (
+             SELECT 1 FROM pirate_v4_claim_observations o
+             WHERE o.request_id = c.request_id
+               AND json_extract(o.observation_json, '$.kind') = 'pirate.v5-primary-choice-decision/1'
+           )`,
+      )
+      .bind(namespaceId)
+      .all<{ request_id: Hex }>()
+  ).results;
+
   const guardId = `retire:${normalized}:${nowMs}:${Math.random().toString(16).slice(2)}`;
-  await db.batch([
+  const cancelledPayload = JSON.stringify({
+    kind: "pirate.v5-primary-choice-decision/1",
+    decision: "skipped",
+    reason: "tld_retired",
+    decidedAtMs: nowMs,
+  });
+  const stmts: D1PreparedStatement[] = [
     db
-      .prepare("UPDATE pirate_v4_tlds SET retired=1, claims_enabled=0, updated_at_ms=? WHERE tld=?")
+      .prepare(
+        "UPDATE pirate_v4_tlds SET retired=1, claims_enabled=0, enrollment_epoch = enrollment_epoch + 1, updated_at_ms=? WHERE tld=?",
+      )
       .bind(nowMs, normalized),
     db
       .prepare(
@@ -508,7 +543,19 @@ export async function retireStoredTld(
          WHERE lower(namespace_id) = ? AND status = 'selected'`,
       )
       .bind(nowMs, namespaceId),
-  ]);
+  ];
+  for (const row of undecidedWishes) {
+    const reqLower = row.request_id.toLowerCase() as Hex;
+    stmts.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO pirate_v4_claim_observations(request_id, observation_digest, state, observation_json, created_at_ms)
+           VALUES(?, ?, 'pending', ?, ?)`,
+        )
+        .bind(reqLower, primaryChoiceDecisionDigest(reqLower), cancelledPayload, nowMs),
+    );
+  }
+  await db.batch(stmts);
 }
 
 export async function setStoredTldBackfilledBlock(
@@ -846,12 +893,13 @@ export function openReadOnlyClaimsDb(sqlitePath: string): ReadOnlyClaimsDbHandle
           .prepare("SELECT authorization_json FROM pirate_v4_tlds WHERE authorization_json IS NOT NULL")
           .all() as Array<{ authorization_json: string }>;
         for (const row of tldAuths) {
+          let parsed: { communityId?: unknown } | null = null;
           try {
-            const parsed = JSON.parse(row.authorization_json) as { communityId?: unknown };
-            if (typeof parsed.communityId === "string" && parsed.communityId.length === 66) {
-              checkScopeMatch({ community_id: parsed.communityId }, expected, "pirate_v4_tlds");
-            }
+            parsed = JSON.parse(row.authorization_json) as { communityId?: unknown };
           } catch {}
+          if (parsed && typeof parsed.communityId === "string" && parsed.communityId.length === 66) {
+            checkScopeMatch({ community_id: parsed.communityId }, expected, "pirate_v4_tlds");
+          }
         }
       }
       if (!scopeRow) return null;
@@ -866,7 +914,7 @@ export function openReadOnlyClaimsDb(sqlitePath: string): ReadOnlyClaimsDbHandle
       const where = options.includeRetired ? "" : "WHERE retired = 0";
       const rows = sqlite
         .prepare(
-          `SELECT tld, namespace_id, sort_order, claims_enabled, retired, backfilled_block,
+          `SELECT tld, namespace_id, sort_order, claims_enabled, retired, enrollment_epoch, backfilled_block,
                   authorization_json, zone_policy_json, special_rules_json, updated_at_ms
            FROM pirate_v4_tlds ${where} ORDER BY sort_order ASC, tld ASC`,
         )

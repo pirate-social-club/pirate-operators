@@ -328,8 +328,10 @@ export class PinnedV4Reader {
     let chainId: number;
     let raw: { number: Hex; hash: Hex; parentHash?: Hex; timestamp: Hex } | null;
     try {
-      chainId = await client.getChainId();
-      raw = (await client.request({ method: "eth_getBlockByNumber", params: [tag, false] } as never)) as typeof raw;
+      [chainId, raw] = await Promise.all([
+        client.getChainId(),
+        client.request({ method: "eth_getBlockByNumber", params: [tag, false] } as never) as Promise<typeof raw>,
+      ]);
     } catch (error) {
       throw new V4RegistryError("rpc_error", `${rpcUrl}: ${(error as Error).message}`);
     }

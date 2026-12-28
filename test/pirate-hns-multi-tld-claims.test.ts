@@ -985,6 +985,7 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
         tld: "xn--qg8h",
         authTag: "emoji-tld-epoch-1",
         scopeTag: "emoji-tld-scope-1",
+        communityId,
       });
       const emojiProofs = makeProofs(emojiTld.authHash, emojiTld.scopeAuth.evidenceHash);
       await server.addTld(

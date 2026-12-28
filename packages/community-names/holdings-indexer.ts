@@ -17,9 +17,7 @@
 import type { D1Database, D1PreparedStatement } from "@cloudflare/workers-types";
 import {
   getAddress,
-  keccak256,
   parseEventLogs,
-  stringToHex,
   type Address,
   type Hex,
   type Log,
@@ -31,6 +29,7 @@ import {
   listSelectedHandlesForName,
   listSelectedHandlesForTld,
   listStoredTlds,
+  primaryChoiceDecisionDigest,
   type ActiveSelectedHandleRecord,
   type SelectedHandleRecord,
 } from "./tld-store.ts";
@@ -43,6 +42,7 @@ import {
   V4RegistryError,
 } from "./v4-codec.ts";
 import {
+  parseSharedRegistrySourceV4,
   PinnedV4Reader,
   verifySharedSourceV4,
   type PinnedBlock,
@@ -52,6 +52,8 @@ import {
 export const V5_GRACE_PERIOD_SECONDS = 30n * 86400n;
 export const DEFAULT_INDEXER_CHUNK_BLOCKS = 2000n;
 export const DEFAULT_INDEXER_RETAIN_BLOCKS = 64n;
+export const DEFAULT_MAX_REORG_REPLAY_CHUNKS = 20;
+const LIVE_BATCH_LABEL_CONCURRENCY = 16;
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000" as Address;
 
 const TRACKED_INDEXER_EVENTS = new Set<string>([
@@ -143,13 +145,16 @@ export async function observeLiveNameSafeAndLatestV5(
     throw new V4RegistryError("label_invalid", "invalid tld or label");
   }
   const namespaceId = sharedNamespaceIdFor(normalizedTld);
-  const v = await verifySharedSourceV4({ ...sourceOptions, cacheVerifiedDeployment: true });
-  const latest = await PinnedV4Reader.open(
-    sourceOptions.rpcUrl,
-    "latest",
-    BigInt(v.source.chainId),
-    sourceOptions.rpcRetry,
-  );
+  const parsedSource = parseSharedRegistrySourceV4(sourceOptions.source);
+  const [v, latest] = await Promise.all([
+    verifySharedSourceV4({ ...sourceOptions, cacheVerifiedDeployment: true }),
+    PinnedV4Reader.open(
+      sourceOptions.rpcUrl,
+      "latest",
+      BigInt(parsedSource.chainId),
+      sourceOptions.rpcRetry,
+    ),
+  ]);
   const safeNow = v.checkTime();
   const latestNow = latest.block.timestamp > safeNow ? latest.block.timestamp : safeNow;
   const [safeState, latestState] = await Promise.all([
@@ -205,57 +210,75 @@ export async function observeLiveLabelsSafeAndLatestBatchV5(
   const normalizedTld = parseTldLabel(tld);
   if (!normalizedTld) throw new V4RegistryError("label_invalid", "invalid tld");
   const namespaceId = sharedNamespaceIdFor(normalizedTld);
-  const v = await verifySharedSourceV4({ ...sourceOptions, cacheVerifiedDeployment: true });
-  const latest = await PinnedV4Reader.open(
-    sourceOptions.rpcUrl,
-    "latest",
-    BigInt(v.source.chainId),
-    sourceOptions.rpcRetry,
-  );
+  const parsedSource = parseSharedRegistrySourceV4(sourceOptions.source);
+  const [v, latest] = await Promise.all([
+    verifySharedSourceV4({ ...sourceOptions, cacheVerifiedDeployment: true }),
+    PinnedV4Reader.open(
+      sourceOptions.rpcUrl,
+      "latest",
+      BigInt(parsedSource.chainId),
+      sourceOptions.rpcRetry,
+    ),
+  ]);
   const safeNow = v.checkTime();
   const latestNow = latest.block.timestamp > safeNow ? latest.block.timestamp : safeNow;
   const uniqueLabels = Array.from(new Set(labels.map((l) => l.trim().toLowerCase()).filter(Boolean)));
   const byLabel = new Map<string, LiveTokenAgreementV5>();
 
-  for (const label of uniqueLabels) {
-    const [safeState, latestState] = await Promise.all([
-      readSingleBlockTokenState(v.reader, v.source.registry, v.abi, namespaceId, label, safeNow),
-      readSingleBlockTokenState(latest, v.source.registry, v.abi, namespaceId, label, latestNow),
-    ]);
-    if (!safeState.active || !latestState.active) {
-      byLabel.set(label, {
-        active: false,
-        disagreement: safeState.active !== latestState.active,
-        safeBlock: v.reader.block,
-        latestBlock: latest.block,
-      });
-      continue;
+  for (let start = 0; start < uniqueLabels.length; start += LIVE_BATCH_LABEL_CONCURRENCY) {
+    const slice = uniqueLabels.slice(start, start + LIVE_BATCH_LABEL_CONCURRENCY);
+    const results = await Promise.all(
+      slice.map(async (label) => {
+        const [safeState, latestState] = await Promise.all([
+          readSingleBlockTokenState(v.reader, v.source.registry, v.abi, namespaceId, label, safeNow),
+          readSingleBlockTokenState(latest, v.source.registry, v.abi, namespaceId, label, latestNow),
+        ]);
+        if (!safeState.active || !latestState.active) {
+          return [
+            label,
+            {
+              active: false,
+              disagreement: safeState.active !== latestState.active,
+              safeBlock: v.reader.block,
+              latestBlock: latest.block,
+            } satisfies LiveTokenAgreementV5,
+          ] as const;
+        }
+        const agreed =
+          safeState.tokenId === latestState.tokenId &&
+          safeState.generation === latestState.generation &&
+          safeState.holder === latestState.holder &&
+          safeState.recordVersion === latestState.recordVersion;
+        if (!agreed) {
+          return [
+            label,
+            {
+              active: false,
+              disagreement: true,
+              safeBlock: v.reader.block,
+              latestBlock: latest.block,
+            } satisfies LiveTokenAgreementV5,
+          ] as const;
+        }
+        return [
+          label,
+          {
+            active: true,
+            disagreement: false,
+            holder: safeState.holder,
+            tokenId: safeState.tokenId,
+            generation: safeState.generation,
+            expiresAt: safeState.expiresAt! < latestState.expiresAt! ? safeState.expiresAt : latestState.expiresAt,
+            recordVersion: safeState.recordVersion,
+            safeBlock: v.reader.block,
+            latestBlock: latest.block,
+          } satisfies LiveTokenAgreementV5,
+        ] as const;
+      }),
+    );
+    for (const [label, agreement] of results) {
+      byLabel.set(label, agreement);
     }
-    const agreed =
-      safeState.tokenId === latestState.tokenId &&
-      safeState.generation === latestState.generation &&
-      safeState.holder === latestState.holder &&
-      safeState.recordVersion === latestState.recordVersion;
-    if (!agreed) {
-      byLabel.set(label, {
-        active: false,
-        disagreement: true,
-        safeBlock: v.reader.block,
-        latestBlock: latest.block,
-      });
-      continue;
-    }
-    byLabel.set(label, {
-      active: true,
-      disagreement: false,
-      holder: safeState.holder,
-      tokenId: safeState.tokenId,
-      generation: safeState.generation,
-      expiresAt: safeState.expiresAt! < latestState.expiresAt! ? safeState.expiresAt : latestState.expiresAt,
-      recordVersion: safeState.recordVersion,
-      safeBlock: v.reader.block,
-      latestBlock: latest.block,
-    });
   }
   await Promise.all([v.finish(), latest.verifyCanonical()]);
   return { safeBlock: v.reader.block, latestBlock: latest.block, byLabel };
@@ -774,6 +797,8 @@ export interface SyncHoldingsIndexOptions {
   sourceOptions: SharedV4SourceOptions;
   chunkBlocks?: bigint;
   retainBlockWindow?: bigint;
+  /** Maximum chunk span for in-place reorg log replay before switching to resumable full rebuild (default 20). */
+  maxReorgReplayChunks?: number;
   nowMs?: () => number;
 }
 
@@ -798,8 +823,12 @@ export async function syncHoldingsIndexV5(
   requireNonzeroBytes32(options.communityId, "invalid_community_id");
   const chunkBlocks = options.chunkBlocks ?? DEFAULT_INDEXER_CHUNK_BLOCKS;
   const retainWindow = options.retainBlockWindow ?? DEFAULT_INDEXER_RETAIN_BLOCKS;
+  const maxReorgReplayChunks = options.maxReorgReplayChunks ?? DEFAULT_MAX_REORG_REPLAY_CHUNKS;
   if (chunkBlocks < 1n) throw new V4RegistryError("source_invalid", "chunkBlocks must be >= 1");
   if (retainWindow < 1n) throw new V4RegistryError("source_invalid", "retainBlockWindow must be >= 1");
+  if (!Number.isSafeInteger(maxReorgReplayChunks) || maxReorgReplayChunks < 1) {
+    throw new V4RegistryError("source_invalid", "maxReorgReplayChunks must be a positive integer");
+  }
   const nowMs = options.nowMs ?? Date.now;
 
   const v = await verifySharedSourceV4({ ...options.sourceOptions, cacheVerifiedDeployment: true });
@@ -892,8 +921,11 @@ export async function syncHoldingsIndexV5(
         const ancestorHash = ancestor.block_hash.toLowerCase() as Hex;
         rewoundToBlock = ancestorNum;
 
-        // Correction #2: replay contract logs from `minted_block` up to `ancestorNum` for any
-        // older token (minted <= ancestorNum) whose state changed after `ancestorNum`.
+        // Correction #2 + Review-14 Point 2: replay contract logs from `minted_block` up to `ancestorNum`
+        // for any older token (minted <= ancestorNum) whose state changed after `ancestorNum`.
+        // If the earliest affected mint is more than `maxReorgReplayChunks` chunks back (default 20),
+        // switch to the full resumable rebuild from `deploymentBlock` instead so every chunk is saved
+        // atomically and carries on cleanly across ticks even if the safe pin ages past maxAgeSeconds.
         const affectedOlder = (
           await options.db
             .prepare(
@@ -903,69 +935,90 @@ export async function syncHoldingsIndexV5(
             .all<{ token_id: string; namespace_id: string; tld: string; minted_block: number }>()
         ).results;
 
-        const restoredTokens = new Map<string, IndexedTokenRow>();
-        const restoredDirty = new Set<string>();
-        if (affectedOlder.length > 0) {
-          const restrictIds = new Set<string>(affectedOlder.map((r) => String(r.token_id)));
-          const replayNamespaces = new Map<string, string>();
-          let minMintedBlock = ancestorNum;
-          for (const r of affectedOlder) {
-            replayNamespaces.set(r.namespace_id.toLowerCase(), r.tld.toLowerCase());
-            const mb = BigInt(r.minted_block);
-            if (mb < minMintedBlock) minMintedBlock = mb;
-          }
-          for (let fromB = minMintedBlock; fromB <= ancestorNum; fromB += chunkBlocks) {
-            const toB = fromB + chunkBlocks - 1n <= ancestorNum ? fromB + chunkBlocks - 1n : ancestorNum;
-            const rawLogs = await client.getLogs({
-              address: v.source.registry,
-              fromBlock: fromB,
-              toBlock: toB,
-            });
-            const decoded = parseAndSortChunkLogs(v.abi, rawLogs, fromB, toB);
-            const hdrs = await fetchChunkHeaders(client, fromB, toB, decoded, safeBlock, null);
-            verifyDecodedLogsAgainstHeaders(decoded, hdrs);
-            applyLogsToWorkingTokens(decoded, hdrs, replayNamespaces, restoredTokens, restoredDirty, restrictIds);
-          }
-        }
-
-        // Confirm ancestor and safeBlock are still canonical before committing the rewind.
-        const verifyAncestor = await fetchBlockHeaderByNumber(client, ancestorNum);
-        if (!verifyAncestor || verifyAncestor.hash.toLowerCase() !== ancestorHash) {
-          throw new V4RegistryError("reorg_detected", "ancestor moved during reorg rewind");
-        }
-        await v.finish();
-
-        const rewindBatch: D1PreparedStatement[] = [
-          options.db
-            .prepare(
-              "DELETE FROM pirate_v5_indexed_blocks WHERE community_id=? AND chain_id=? AND registry=? AND block_number > ?",
-            )
-            .bind(communityIdLower, chainId, registryLower, Number(ancestorNum)),
-          options.db
-            .prepare("DELETE FROM pirate_v5_tokens WHERE minted_block > ?")
-            .bind(Number(ancestorNum)),
-          options.db
-            .prepare(
-              "UPDATE pirate_v4_tlds SET backfilled_block = ? WHERE backfilled_block IS NOT NULL AND CAST(backfilled_block AS INTEGER) > ?",
-            )
-            .bind(ancestorNum.toString(), Number(ancestorNum)),
-        ];
-        for (const tid of restoredDirty) {
-          const tok = restoredTokens.get(tid);
-          if (tok) rewindBatch.push(buildTokenUpsertStatement(options.db, tok));
-        }
-        // Delete any affected older token that no longer exists on the canonical history at ancestorNum.
+        let minMintedBlock = ancestorNum;
         for (const r of affectedOlder) {
-          if (!restoredTokens.has(String(r.token_id))) {
-            rewindBatch.push(
-              options.db.prepare("DELETE FROM pirate_v5_tokens WHERE token_id = ?").bind(String(r.token_id)),
-            );
-          }
+          const mb = BigInt(r.minted_block);
+          if (mb < minMintedBlock) minMintedBlock = mb;
         }
-        await options.db.batch(rewindBatch);
-        tokensUpdated += restoredDirty.size;
-        cursorBlock = ancestorNum;
-        cursorHash = ancestorHash;
+        const replayChunks =
+          affectedOlder.length > 0
+            ? (ancestorNum - minMintedBlock + chunkBlocks) / chunkBlocks
+            : 0n;
+
+        if (replayChunks > BigInt(maxReorgReplayChunks)) {
+          await v.finish();
+          await options.db.batch([
+            options.db
+              .prepare("DELETE FROM pirate_v5_indexed_blocks WHERE community_id=? AND chain_id=? AND registry=?")
+              .bind(communityIdLower, chainId, registryLower),
+            options.db.prepare("DELETE FROM pirate_v5_tokens"),
+            options.db.prepare("UPDATE pirate_v4_tlds SET backfilled_block = NULL"),
+          ]);
+          cursorBlock = deploymentBlock - 1n;
+          cursorHash = null;
+          rewoundToBlock = null;
+        } else {
+          const restoredTokens = new Map<string, IndexedTokenRow>();
+          const restoredDirty = new Set<string>();
+          if (affectedOlder.length > 0) {
+            const restrictIds = new Set<string>(affectedOlder.map((r) => String(r.token_id)));
+            const replayNamespaces = new Map<string, string>();
+            for (const r of affectedOlder) {
+              replayNamespaces.set(r.namespace_id.toLowerCase(), r.tld.toLowerCase());
+            }
+            for (let fromB = minMintedBlock; fromB <= ancestorNum; fromB += chunkBlocks) {
+              const toB = fromB + chunkBlocks - 1n <= ancestorNum ? fromB + chunkBlocks - 1n : ancestorNum;
+              const rawLogs = await client.getLogs({
+                address: v.source.registry,
+                fromBlock: fromB,
+                toBlock: toB,
+              });
+              const decoded = parseAndSortChunkLogs(v.abi, rawLogs, fromB, toB);
+              const hdrs = await fetchChunkHeaders(client, fromB, toB, decoded, safeBlock, null);
+              verifyDecodedLogsAgainstHeaders(decoded, hdrs);
+              applyLogsToWorkingTokens(decoded, hdrs, replayNamespaces, restoredTokens, restoredDirty, restrictIds);
+            }
+          }
+
+          // Confirm ancestor and safeBlock are still canonical before committing the rewind.
+          const verifyAncestor = await fetchBlockHeaderByNumber(client, ancestorNum);
+          if (!verifyAncestor || verifyAncestor.hash.toLowerCase() !== ancestorHash) {
+            throw new V4RegistryError("reorg_detected", "ancestor moved during reorg rewind");
+          }
+          await v.finish();
+
+          const rewindBatch: D1PreparedStatement[] = [
+            options.db
+              .prepare(
+                "DELETE FROM pirate_v5_indexed_blocks WHERE community_id=? AND chain_id=? AND registry=? AND block_number > ?",
+              )
+              .bind(communityIdLower, chainId, registryLower, Number(ancestorNum)),
+            options.db
+              .prepare("DELETE FROM pirate_v5_tokens WHERE minted_block > ?")
+              .bind(Number(ancestorNum)),
+            options.db
+              .prepare(
+                "UPDATE pirate_v4_tlds SET backfilled_block = ? WHERE backfilled_block IS NOT NULL AND CAST(backfilled_block AS INTEGER) > ?",
+              )
+              .bind(ancestorNum.toString(), Number(ancestorNum)),
+          ];
+          for (const tid of restoredDirty) {
+            const tok = restoredTokens.get(tid);
+            if (tok) rewindBatch.push(buildTokenUpsertStatement(options.db, tok));
+          }
+          // Delete any affected older token that no longer exists on the canonical history at ancestorNum.
+          for (const r of affectedOlder) {
+            if (!restoredTokens.has(String(r.token_id))) {
+              rewindBatch.push(
+                options.db.prepare("DELETE FROM pirate_v5_tokens WHERE token_id = ?").bind(String(r.token_id)),
+              );
+            }
+          }
+          await options.db.batch(rewindBatch);
+          tokensUpdated += restoredDirty.size;
+          cursorBlock = ancestorNum;
+          cursorHash = ancestorHash;
+        }
       }
     }
   }
@@ -1346,169 +1399,392 @@ function classifyIndexedTokenStatus(tok: IndexedTokenRow, nowSec: bigint): "acti
   return "released";
 }
 
-async function queryMemberTokenRows(
-  db: D1Database,
-  walletsLower: readonly string[],
-): Promise<IndexedTokenRow[]> {
-  if (walletsLower.length === 0) return [];
-  const placeholders = walletsLower.map(() => "?").join(",");
-  return (
-    await db
-      .prepare(
-        `SELECT tok.*
-         FROM pirate_v5_tokens tok
-         JOIN pirate_v4_tlds t ON lower(t.namespace_id) = tok.namespace_id
-         WHERE t.retired = 0 AND tok.exported = 0 AND tok.superseded = 0 AND tok.owner IN (${placeholders})
-         ORDER BY t.sort_order ASC, tok.tld ASC, tok.label ASC`,
-      )
-      .bind(...walletsLower)
-      .all<IndexedTokenRow>()
-  ).results;
+export interface HoldingsWorkerFreshnessV5 {
+  readonly lastSyncOk: boolean;
+  readonly lastSyncCompletedAtMs: number | null;
+  readonly lastSyncedBlockNumber: bigint | null;
+  readonly lastSyncedBlockHash: Hex | null;
+  readonly maxAgeMs: number;
+  readonly nowMs: number;
 }
 
-/** Check whether a subject's stored selection currently counts (matching chain safe+latest if
- * `sourceOptions` is provided, active non-retired TLD, linked wallet, and earliest-chooser tie-break).
- * STRICTLY READ-ONLY: a GET never clears or mutates `pirate_v5_selected_handles`. If the chain
- * is unreachable, falls back cleanly to the indexed token state and marks `liveUnavailable = true`. */
-async function evaluateSubjectPrimaryChoice(options: {
+export interface HoldingsDbScopeExpectationV5 {
+  readonly chainId: number;
+  readonly registry: Address;
+  readonly deploymentBlock: bigint | string;
+}
+
+interface RawSelectedHandleDbRow {
+  community_id: string;
+  subject_id: string;
+  author_id: string | null;
+  status: string;
+  tld: string | null;
+  namespace_id: string | null;
+  label: string | null;
+  token_id: string | null;
+  generation: string | null;
+  expected_record_version: string | null;
+  chosen_wallet: string | null;
+  selection_revision: number;
+  chosen_at_ms: number;
+  updated_at_ms: number;
+  source_request_id: string | null;
+}
+
+function mapRawSelectedHandle(row: RawSelectedHandleDbRow): SelectedHandleRecord {
+  return {
+    communityId: row.community_id.toLowerCase() as Hex,
+    subjectId: String(row.subject_id),
+    authorId: row.author_id ? (row.author_id.toLowerCase() as Hex) : null,
+    status: row.status === "selected" ? "selected" : "cleared",
+    tld: row.tld ? row.tld.toLowerCase() : null,
+    namespaceId: row.namespace_id ? (row.namespace_id.toLowerCase() as Hex) : null,
+    label: row.label ? row.label.toLowerCase() : null,
+    tokenId: row.token_id !== null && row.token_id !== undefined ? String(row.token_id) : null,
+    generation: row.generation !== null && row.generation !== undefined ? String(row.generation) : null,
+    expectedRecordVersion:
+      row.expected_record_version !== null && row.expected_record_version !== undefined
+        ? String(row.expected_record_version)
+        : null,
+    chosenWallet: row.chosen_wallet ? getAddress(row.chosen_wallet) : null,
+    selectionRevision: Number(row.selection_revision),
+    chosenAtMs: Number(row.chosen_at_ms),
+    updatedAtMs: Number(row.updated_at_ms),
+    sourceRequestId: row.source_request_id ? (row.source_request_id.toLowerCase() as Hex) : null,
+  };
+}
+
+function isActiveSelectedRow(row: SelectedHandleRecord): row is ActiveSelectedHandleRecord {
+  return (
+    row.status === "selected" &&
+    row.tld !== null &&
+    row.namespaceId !== null &&
+    row.label !== null &&
+    row.tokenId !== null &&
+    row.generation !== null &&
+    row.expectedRecordVersion !== null &&
+    row.chosenWallet !== null
+  );
+}
+
+interface AtomicMemberHoldingsSnapshot {
+  readonly indexedBlockNumber: bigint | null;
+  readonly indexedBlockHash: Hex | null;
+  readonly indexedBlockTimestamp: bigint | null;
+  readonly unbackfilledTlds: string[];
+  readonly indexUpToDate: boolean;
+  readonly effectiveNowSec: bigint;
+  readonly selectionRevision: number;
+  readonly primary: MemberPrimarySelectionViewV5 | null;
+  readonly tokenRows: IndexedTokenRow[];
+}
+
+/** Read DB scope, indexed cursor, active TLD backfill progress, member selection + candidates,
+ * chosen token row, and member token rows in ONE atomic `db.batch([...])` snapshot with ZERO
+ * chain/RPC calls. Closes the snapshot race between rows, backfill progress, and cursor. */
+async function readAtomicMemberHoldingsSnapshotV5(options: {
   db: D1Database;
   communityId: Hex;
   subjectId: string;
   wallets: readonly Address[];
-  nowSec: bigint;
-  sourceOptions?: () => Promise<SharedV4SourceOptions>;
+  includeTokenRows: boolean;
+  scope?: HoldingsDbScopeExpectationV5;
+  workerFreshness?: HoldingsWorkerFreshnessV5;
+  nowSec?: bigint;
+  nowMs?: number;
   isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
-}): Promise<{ selectionRevision: number; primary: MemberPrimarySelectionViewV5 | null; liveUnavailable: boolean }> {
-  const sel = await readSubjectSelectionRow(options.db, options.communityId, options.subjectId);
-  if (!sel) return { selectionRevision: 0, primary: null, liveUnavailable: false };
-  if (
-    sel.status !== "selected" ||
-    !sel.tld ||
-    !sel.namespaceId ||
-    !sel.label ||
-    !sel.tokenId ||
-    !sel.generation ||
-    !sel.expectedRecordVersion ||
-    !sel.chosenWallet
-  ) {
-    return { selectionRevision: sel.selectionRevision, primary: null, liveUnavailable: false };
-  }
-  const walletSet = new Set(options.wallets.map((w) => w.toLowerCase()));
-  if (!walletSet.has(sel.chosenWallet.toLowerCase())) {
-    // Wallet is not in this request's server-proven list: choice simply does not count (no DB mutation on GET).
-    return { selectionRevision: sel.selectionRevision, primary: null, liveUnavailable: false };
-  }
-  const candidates = await listSelectedHandlesForName(options.db, sel.tld, sel.label, options.communityId);
-  if (candidates.length === 0) {
-    // TLD retired or removed.
-    return { selectionRevision: sel.selectionRevision, primary: null, liveUnavailable: false };
+  indexUpToDateOverride?: boolean;
+  indexedBlockNumberOverride?: string | null;
+}): Promise<AtomicMemberHoldingsSnapshot> {
+  const communityLower = options.communityId.toLowerCase() as Hex;
+  const walletsLower = options.wallets.map((w) => w.toLowerCase());
+  const stmts: D1PreparedStatement[] = [
+    // 0: singleton DB scope binding
+    options.db.prepare("SELECT community_id, chain_id, registry, deployment_block FROM pirate_v5_db_scope WHERE id=1"),
+    // 1: indexed block cursor tip
+    options.scope
+      ? options.db
+          .prepare(
+            `SELECT block_number, block_hash, block_timestamp FROM pirate_v5_indexed_blocks
+             WHERE community_id=? AND chain_id=? AND registry=?
+             ORDER BY block_number DESC LIMIT 1`,
+          )
+          .bind(communityLower, options.scope.chainId, getAddress(options.scope.registry).toLowerCase())
+      : options.db
+          .prepare(
+            `SELECT block_number, block_hash, block_timestamp FROM pirate_v5_indexed_blocks
+             WHERE community_id=?
+             ORDER BY block_number DESC LIMIT 1`,
+          )
+          .bind(communityLower),
+    // 2: active (non-retired) enrolled TLDs and backfill progress
+    options.db.prepare(
+      `SELECT tld, namespace_id, backfilled_block, authorization_json
+       FROM pirate_v4_tlds WHERE retired = 0 ORDER BY sort_order ASC, tld ASC`,
+    ),
+    // 3: member's selection row
+    options.db
+      .prepare(
+        `SELECT community_id, subject_id, author_id, status, tld, namespace_id, label, token_id,
+                generation, expected_record_version, chosen_wallet, selection_revision, chosen_at_ms,
+                updated_at_ms, source_request_id
+         FROM pirate_v5_selected_handles
+         WHERE community_id = ? AND subject_id = ?`,
+      )
+      .bind(communityLower, options.subjectId),
+    // 4: ordered active candidates for the member's chosen (namespace_id, label) on a non-retired TLD
+    options.db
+      .prepare(
+        `SELECT h.community_id, h.subject_id, h.author_id, h.status, h.tld, h.namespace_id,
+                h.label, h.token_id, h.generation, h.expected_record_version, h.chosen_wallet,
+                h.selection_revision, h.chosen_at_ms, h.updated_at_ms, h.source_request_id
+         FROM pirate_v5_selected_handles self_h
+         JOIN pirate_v5_selected_handles h
+           ON h.community_id = self_h.community_id
+          AND h.namespace_id = self_h.namespace_id
+          AND h.label = self_h.label
+          AND h.status = 'selected'
+         JOIN pirate_v4_tlds t
+           ON lower(t.namespace_id) = h.namespace_id
+          AND t.retired = 0
+         WHERE self_h.community_id = ?
+           AND self_h.subject_id = ?
+           AND self_h.status = 'selected'
+         ORDER BY h.chosen_at_ms ASC, h.selection_revision ASC, h.subject_id ASC`,
+      )
+      .bind(communityLower, options.subjectId),
+    // 5: indexed token row for the member's chosen token_id
+    options.db
+      .prepare(
+        `SELECT tok.*
+         FROM pirate_v5_selected_handles self_h
+         JOIN pirate_v5_tokens tok ON tok.token_id = self_h.token_id
+         WHERE self_h.community_id = ?
+           AND self_h.subject_id = ?
+           AND self_h.status = 'selected'`,
+      )
+      .bind(communityLower, options.subjectId),
+  ];
+
+  const includeTokensQuery = options.includeTokenRows && walletsLower.length > 0;
+  if (includeTokensQuery) {
+    const placeholders = walletsLower.map(() => "?").join(",");
+    stmts.push(
+      options.db
+        .prepare(
+          `SELECT tok.*
+           FROM pirate_v5_tokens tok
+           JOIN pirate_v4_tlds t ON lower(t.namespace_id) = tok.namespace_id
+           WHERE t.retired = 0 AND tok.exported = 0 AND tok.superseded = 0 AND tok.owner IN (${placeholders})
+           ORDER BY t.sort_order ASC, tok.tld ASC, tok.label ASC`,
+        )
+        .bind(...walletsLower),
+    );
   }
 
-  const readFromIndex = async (): Promise<{
-    active: boolean;
-    holder?: Address;
-    tokenId?: bigint;
-    recordVersion?: bigint;
-  }> => {
-    const tok = await options.db
-      .prepare("SELECT * FROM pirate_v5_tokens WHERE token_id = ?")
-      .bind(sel.tokenId)
-      .first<IndexedTokenRow>();
-    if (!tok || classifyIndexedTokenStatus(tok, options.nowSec) !== "active") {
-      return { active: false };
+  const batchResults = await options.db.batch(stmts);
+  const scopeRows = (batchResults[0]?.results ?? []) as Array<{
+    community_id: string;
+    chain_id: number;
+    registry: string;
+    deployment_block: string;
+  }>;
+  if (scopeRows.length > 0 && options.scope) {
+    const sr = scopeRows[0]!;
+    if (
+      sr.community_id.toLowerCase() !== communityLower ||
+      Number(sr.chain_id) !== options.scope.chainId ||
+      sr.registry.toLowerCase() !== getAddress(options.scope.registry).toLowerCase() ||
+      String(sr.deployment_block) !== String(options.scope.deploymentBlock)
+    ) {
+      throw new V4RegistryError(
+        "indexer_scope_mismatch",
+        "claims DB (pirate_v5_db_scope) is bound to a different community, chain, registry, or deployment block",
+      );
     }
-    return {
-      active: true,
-      holder: getAddress(tok.owner),
-      tokenId: BigInt(tok.token_id),
-      recordVersion: BigInt(tok.record_version),
-    };
-  };
+  }
 
-  let liveState: { active: boolean; holder?: Address; tokenId?: bigint; recordVersion?: bigint };
-  let liveUnavailable = false;
-  if (options.sourceOptions) {
-    try {
-      const live = await observeLiveNameSafeAndLatestV5(await options.sourceOptions(), sel.tld, sel.label);
-      liveState = live;
-    } catch (err) {
-      if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") throw err;
-      liveUnavailable = true;
-      liveState = await readFromIndex();
+  const tipRows = (batchResults[1]?.results ?? []) as Array<{
+    block_number: number;
+    block_hash: string;
+    block_timestamp: number;
+  }>;
+  const tip = tipRows[0] ?? null;
+  const indexedBlockNumber = tip ? BigInt(tip.block_number) : null;
+  const indexedBlockHash = tip ? (tip.block_hash.toLowerCase() as Hex) : null;
+  const indexedBlockTimestamp = tip ? BigInt(tip.block_timestamp) : null;
+
+  const activeTldRows = (batchResults[2]?.results ?? []) as Array<{
+    tld: string;
+    namespace_id: string;
+    backfilled_block: string | null;
+    authorization_json: string | null;
+  }>;
+  for (const row of activeTldRows) {
+    if (row.authorization_json) {
+      let parsed: { communityId?: unknown } | null = null;
+      try {
+        parsed = JSON.parse(row.authorization_json) as { communityId?: unknown };
+      } catch {}
+      if (
+        parsed &&
+        typeof parsed.communityId === "string" &&
+        parsed.communityId.length === 66 &&
+        parsed.communityId.toLowerCase() !== communityLower
+      ) {
+        throw new V4RegistryError(
+          "indexer_scope_mismatch",
+          "claims DB (pirate_v4_tlds) contains a TLD bound to another community",
+        );
+      }
     }
+  }
+  const unbackfilledTlds =
+    indexedBlockNumber === null
+      ? activeTldRows.map((t) => t.tld)
+      : activeTldRows
+          .filter(
+            (t) =>
+              t.backfilled_block === null ||
+              !/^\d+$/.test(t.backfilled_block) ||
+              BigInt(t.backfilled_block) < indexedBlockNumber,
+          )
+          .map((t) => t.tld);
+
+  let indexUpToDate: boolean;
+  if (options.workerFreshness) {
+    const wf = options.workerFreshness;
+    const workerRecent =
+      wf.lastSyncOk &&
+      wf.lastSyncCompletedAtMs !== null &&
+      wf.nowMs >= wf.lastSyncCompletedAtMs &&
+      wf.nowMs - wf.lastSyncCompletedAtMs <= wf.maxAgeMs;
+    indexUpToDate =
+      workerRecent &&
+      indexedBlockNumber !== null &&
+      indexedBlockHash !== null &&
+      wf.lastSyncedBlockNumber !== null &&
+      wf.lastSyncedBlockHash !== null &&
+      indexedBlockNumber === wf.lastSyncedBlockNumber &&
+      indexedBlockHash === wf.lastSyncedBlockHash.toLowerCase() &&
+      unbackfilledTlds.length === 0;
   } else {
-    liveState = await readFromIndex();
+    indexUpToDate = options.indexUpToDateOverride ?? (indexedBlockNumber !== null && unbackfilledTlds.length === 0);
   }
 
-  const winner = await resolveWinningSelectedHandleV5(candidates, liveState, options.isWalletLinked);
-  if (!winner || winner.subjectId !== options.subjectId) {
-    return { selectionRevision: sel.selectionRevision, primary: null, liveUnavailable };
+  const wallNowSec = BigInt(Math.floor((options.nowMs ?? options.workerFreshness?.nowMs ?? Date.now()) / 1000));
+  const effectiveNowSec =
+    options.nowSec !== undefined
+      ? options.nowSec
+      : indexedBlockTimestamp !== null && indexedBlockTimestamp > wallNowSec
+        ? indexedBlockTimestamp
+        : wallNowSec;
+
+  const selRows = (batchResults[3]?.results ?? []) as RawSelectedHandleDbRow[];
+  const sel = selRows[0] ? mapRawSelectedHandle(selRows[0]) : null;
+  const selectionRevision = sel?.selectionRevision ?? 0;
+
+  let primary: MemberPrimarySelectionViewV5 | null = null;
+  if (sel && isActiveSelectedRow(sel)) {
+    const walletSet = new Set(walletsLower);
+    if (walletSet.has(sel.chosenWallet.toLowerCase())) {
+      const candidateRows = ((batchResults[4]?.results ?? []) as RawSelectedHandleDbRow[])
+        .map(mapRawSelectedHandle)
+        .filter(isActiveSelectedRow);
+      const chosenTok = ((batchResults[5]?.results ?? []) as IndexedTokenRow[])[0] ?? null;
+      if (
+        candidateRows.length > 0 &&
+        chosenTok !== null &&
+        classifyIndexedTokenStatus(chosenTok, effectiveNowSec) === "active"
+      ) {
+        const indexedState = {
+          active: true,
+          holder: getAddress(chosenTok.owner),
+          tokenId: BigInt(chosenTok.token_id),
+          recordVersion: BigInt(chosenTok.record_version),
+        };
+        const winner = await resolveWinningSelectedHandleV5(candidateRows, indexedState, options.isWalletLinked);
+        if (winner && winner.subjectId === options.subjectId) {
+          primary = {
+            tld: winner.tld,
+            label: winner.label,
+            name: `${winner.label}.${winner.tld}`,
+            shownName: formatShownName(winner.label, winner.tld),
+            tokenId: winner.tokenId,
+            generation: winner.generation,
+            expectedRecordVersion: winner.expectedRecordVersion,
+            chosenWallet: winner.chosenWallet,
+            selectionRevision: winner.selectionRevision,
+            chosenAtMs: winner.chosenAtMs,
+          };
+        }
+      }
+    }
   }
+
+  const tokenRows = includeTokensQuery ? ((batchResults[6]?.results ?? []) as IndexedTokenRow[]) : [];
+
   return {
-    selectionRevision: sel.selectionRevision,
-    liveUnavailable,
-    primary: {
-      tld: winner.tld,
-      label: winner.label,
-      name: `${winner.label}.${winner.tld}`,
-      shownName: formatShownName(winner.label, winner.tld),
-      tokenId: winner.tokenId,
-      generation: winner.generation,
-      expectedRecordVersion: winner.expectedRecordVersion,
-      chosenWallet: winner.chosenWallet,
-      selectionRevision: winner.selectionRevision,
-      chosenAtMs: winner.chosenAtMs,
-    },
+    indexedBlockNumber,
+    indexedBlockHash,
+    indexedBlockTimestamp,
+    unbackfilledTlds,
+    indexUpToDate,
+    effectiveNowSec,
+    selectionRevision,
+    primary,
+    tokenRows,
   };
-}
-
-async function readFallbackIndexedBlockNumber(db: D1Database): Promise<string | null> {
-  const tip = await db
-    .prepare("SELECT MAX(block_number) AS max_block FROM pirate_v5_indexed_blocks")
-    .first<{ max_block: number | null }>();
-  return tip?.max_block !== null && tip?.max_block !== undefined ? String(tip.max_block) : null;
 }
 
 /** List every Active and private Grace name held across all of a member's server-proven wallets
- * on this community's own active (non-retired) TLDs. Never lists foreign TLDs. Strictly read-only. */
+ * on this community's own active (non-retired) TLDs. Answers strictly from ONE atomic database
+ * batch (ZERO chain RPC requests). Never lists foreign TLDs. Strictly read-only. */
 export async function listMemberHoldingsV5(options: {
   db: D1Database;
   communityId: Hex;
   subjectId: string;
   recipient: Address;
   wallets?: readonly Address[];
-  nowSec: bigint;
-  sourceOptions?: () => Promise<SharedV4SourceOptions>;
+  nowSec?: bigint;
+  nowMs?: number;
+  scope?: HoldingsDbScopeExpectationV5;
+  workerFreshness?: HoldingsWorkerFreshnessV5;
   isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
   indexUpToDate?: boolean;
   indexedBlockNumber?: string | null;
 }): Promise<MemberHoldingsViewV5> {
   const wallets = normalizeServerWallets(options.recipient, options.wallets);
-  const walletsLower = wallets.map((w) => w.toLowerCase());
-  const { selectionRevision, primary, liveUnavailable } = await evaluateSubjectPrimaryChoice({
+  const snapshot = await readAtomicMemberHoldingsSnapshotV5({
     db: options.db,
     communityId: options.communityId,
     subjectId: options.subjectId,
     wallets,
+    includeTokenRows: true,
+    scope: options.scope,
+    workerFreshness: options.workerFreshness,
     nowSec: options.nowSec,
-    sourceOptions: options.sourceOptions,
+    nowMs: options.nowMs,
     isWalletLinked: options.isWalletLinked,
+    indexUpToDateOverride: options.indexUpToDate,
+    indexedBlockNumberOverride: options.indexedBlockNumber,
   });
   const indexedBlockNumber =
     options.indexedBlockNumber !== undefined
       ? options.indexedBlockNumber
-      : await readFallbackIndexedBlockNumber(options.db);
-  const indexUpToDate = (options.indexUpToDate ?? indexedBlockNumber !== null) && !liveUnavailable;
-  const rows = await queryMemberTokenRows(options.db, walletsLower);
+      : snapshot.indexedBlockNumber !== null
+        ? snapshot.indexedBlockNumber.toString()
+        : null;
   const holdings: MemberHoldingItemV5[] = [];
-  for (const tok of rows) {
-    const status = classifyIndexedTokenStatus(tok, options.nowSec);
+  for (const tok of snapshot.tokenRows) {
+    const status = classifyIndexedTokenStatus(tok, snapshot.effectiveNowSec);
     if (status === "released") continue;
     const isChosen =
-      primary !== null &&
-      primary.tld === tok.tld &&
-      primary.label === tok.label &&
-      primary.tokenId === String(tok.token_id) &&
+      snapshot.primary !== null &&
+      snapshot.primary.tld === tok.tld &&
+      snapshot.primary.label === tok.label &&
+      snapshot.primary.tokenId === String(tok.token_id) &&
       status === "active";
     holdings.push({
       tld: tok.tld,
@@ -1530,50 +1806,57 @@ export async function listMemberHoldingsV5(options: {
   }
   return {
     schema: "pirate.v5-member-holdings/1",
-    indexUpToDate,
+    indexUpToDate: snapshot.indexUpToDate,
     indexedBlockNumber,
     wallets,
-    selectionRevision,
-    primary,
+    selectionRevision: snapshot.selectionRevision,
+    primary: snapshot.primary,
     holdings,
   };
 }
 
 /** Derive "You received a name" notifications from `pirate_v5_tokens` (one item per current
- * ownership period where the name arrived via external transfer, operator gift, or paid-by-other). */
+ * ownership period where the name arrived via external transfer, operator gift, or paid-by-other).
+ * Answers strictly from ONE atomic database batch (ZERO chain RPC requests). */
 export async function listMemberReceivedNamesV5(options: {
   db: D1Database;
   communityId: Hex;
   subjectId: string;
   recipient: Address;
   wallets?: readonly Address[];
-  nowSec: bigint;
-  sourceOptions?: () => Promise<SharedV4SourceOptions>;
+  nowSec?: bigint;
+  nowMs?: number;
+  scope?: HoldingsDbScopeExpectationV5;
+  workerFreshness?: HoldingsWorkerFreshnessV5;
   isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
   indexUpToDate?: boolean;
   indexedBlockNumber?: string | null;
 }): Promise<MemberReceivedViewV5> {
   const wallets = normalizeServerWallets(options.recipient, options.wallets);
-  const walletsLower = wallets.map((w) => w.toLowerCase());
-  const walletSet = new Set(walletsLower);
-  const { primary, liveUnavailable } = await evaluateSubjectPrimaryChoice({
+  const walletSet = new Set(wallets.map((w) => w.toLowerCase()));
+  const snapshot = await readAtomicMemberHoldingsSnapshotV5({
     db: options.db,
     communityId: options.communityId,
     subjectId: options.subjectId,
     wallets,
+    includeTokenRows: true,
+    scope: options.scope,
+    workerFreshness: options.workerFreshness,
     nowSec: options.nowSec,
-    sourceOptions: options.sourceOptions,
+    nowMs: options.nowMs,
     isWalletLinked: options.isWalletLinked,
+    indexUpToDateOverride: options.indexUpToDate,
+    indexedBlockNumberOverride: options.indexedBlockNumber,
   });
   const indexedBlockNumber =
     options.indexedBlockNumber !== undefined
       ? options.indexedBlockNumber
-      : await readFallbackIndexedBlockNumber(options.db);
-  const indexUpToDate = (options.indexUpToDate ?? indexedBlockNumber !== null) && !liveUnavailable;
-  const rows = await queryMemberTokenRows(options.db, walletsLower);
+      : snapshot.indexedBlockNumber !== null
+        ? snapshot.indexedBlockNumber.toString()
+        : null;
   const items: MemberReceivedItemV5[] = [];
-  for (const tok of rows) {
-    const status = classifyIndexedTokenStatus(tok, options.nowSec);
+  for (const tok of snapshot.tokenRows) {
+    const status = classifyIndexedTokenStatus(tok, snapshot.effectiveNowSec);
     if (status === "released") continue;
 
     let receivedKind: "transfer" | "gift" | "paid_for_you" | null = null;
@@ -1606,10 +1889,10 @@ export async function listMemberReceivedNamesV5(options: {
 
     if (!receivedKind || !fromAddr) continue;
     const isChosen =
-      primary !== null &&
-      primary.tld === tok.tld &&
-      primary.label === tok.label &&
-      primary.tokenId === String(tok.token_id) &&
+      snapshot.primary !== null &&
+      snapshot.primary.tld === tok.tld &&
+      snapshot.primary.label === tok.label &&
+      snapshot.primary.tokenId === String(tok.token_id) &&
       status === "active";
     items.push({
       periodId,
@@ -1631,7 +1914,7 @@ export async function listMemberReceivedNamesV5(options: {
   items.sort((a, b) => b.receivedAtMs - a.receivedAtMs || a.name.localeCompare(b.name));
   return {
     schema: "pirate.v5-member-received/1",
-    indexUpToDate,
+    indexUpToDate: snapshot.indexUpToDate,
     indexedBlockNumber,
     wallets,
     items,
@@ -1976,9 +2259,7 @@ export async function readCurrentSelectionRevisionV5(
   return row?.selectionRevision ?? 0;
 }
 
-export function primaryChoiceDecisionDigest(requestId: Hex): Hex {
-  return keccak256(stringToHex(`pirate.v5-primary-choice-decision/1:${requestId.toLowerCase()}`));
-}
+export { primaryChoiceDecisionDigest };
 
 export async function readClaimPrimaryChoiceDecision(
   db: D1Database,
@@ -2042,6 +2323,7 @@ export async function applyClaimAttachedPrimaryChoiceV5(options: {
   tokenId: bigint;
   generation: bigint;
   claimTimeSelectionRevision: number;
+  claimTimeTldEpoch?: number;
   sourceOptions: () => Promise<SharedV4SourceOptions>;
   isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
   nowMs?: () => number;
@@ -2058,6 +2340,10 @@ export async function applyClaimAttachedPrimaryChoiceV5(options: {
   const activeTlds = await listStoredTlds(options.db, { includeRetired: false });
   const tldEntry = activeTlds.find((t) => t.tld === options.tld.toLowerCase());
   if (!tldEntry) {
+    await recordClaimChoiceSkipped(options.db, reqLower, "tld_retired", now);
+    return { outcome: "skipped", reason: "tld_retired" };
+  }
+  if (options.claimTimeTldEpoch !== undefined && tldEntry.enrollmentEpoch !== options.claimTimeTldEpoch) {
     await recordClaimChoiceSkipped(options.db, reqLower, "tld_retired", now);
     return { outcome: "skipped", reason: "tld_retired" };
   }
@@ -2248,9 +2534,10 @@ export async function applyClaimAttachedPrimaryChoiceV5(options: {
           `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
            SELECT ?, CASE WHEN changes()=1 AND EXISTS(
              SELECT 1 FROM pirate_v4_tlds WHERE lower(namespace_id)=? AND retired=0
+               AND (? IS NULL OR enrollment_epoch = ?)
            ) THEN 1 ELSE 0 END`,
         )
-        .bind(g1, namespaceLower),
+        .bind(g1, namespaceLower, options.claimTimeTldEpoch ?? null, options.claimTimeTldEpoch ?? null),
       options.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id=?").bind(g1),
       options.db
         .prepare(
@@ -2281,16 +2568,18 @@ export async function applyClaimAttachedPrimaryChoiceV5(options: {
   }
 }
 
-/** Read current active primary selection for a member (verified live if `sourceOptions` is supplied;
- * falls back cleanly to index with `indexUpToDate: false` if chain is unreachable). */
+/** Read current active primary selection for a member strictly from ONE atomic database
+ * batch (ZERO chain RPC requests). */
 export async function getMemberPrimaryHandleV5(options: {
   db: D1Database;
   communityId: Hex;
   subjectId: string;
   recipient: Address;
   wallets?: readonly Address[];
-  nowSec: bigint;
-  sourceOptions?: () => Promise<SharedV4SourceOptions>;
+  nowSec?: bigint;
+  nowMs?: number;
+  scope?: HoldingsDbScopeExpectationV5;
+  workerFreshness?: HoldingsWorkerFreshnessV5;
   isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
   indexUpToDate?: boolean;
   indexedBlockNumber?: string | null;
@@ -2302,26 +2591,32 @@ export async function getMemberPrimaryHandleV5(options: {
   primary: MemberPrimarySelectionViewV5 | null;
 }> {
   const wallets = normalizeServerWallets(options.recipient, options.wallets);
-  const { selectionRevision, primary, liveUnavailable } = await evaluateSubjectPrimaryChoice({
+  const snapshot = await readAtomicMemberHoldingsSnapshotV5({
     db: options.db,
     communityId: options.communityId,
     subjectId: options.subjectId,
     wallets,
+    includeTokenRows: false,
+    scope: options.scope,
+    workerFreshness: options.workerFreshness,
     nowSec: options.nowSec,
-    sourceOptions: options.sourceOptions,
+    nowMs: options.nowMs,
     isWalletLinked: options.isWalletLinked,
+    indexUpToDateOverride: options.indexUpToDate,
+    indexedBlockNumberOverride: options.indexedBlockNumber,
   });
   const indexedBlockNumber =
     options.indexedBlockNumber !== undefined
       ? options.indexedBlockNumber
-      : await readFallbackIndexedBlockNumber(options.db);
-  const indexUpToDate = (options.indexUpToDate ?? true) && !liveUnavailable;
+      : snapshot.indexedBlockNumber !== null
+        ? snapshot.indexedBlockNumber.toString()
+        : null;
   return {
     schema: "pirate.v5-primary-handle/1",
-    indexUpToDate,
+    indexUpToDate: snapshot.indexUpToDate,
     indexedBlockNumber,
-    selectionRevision,
-    primary,
+    selectionRevision: snapshot.selectionRevision,
+    primary: snapshot.primary,
   };
 }
 

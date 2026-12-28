@@ -35,10 +35,10 @@ import {
   getMemberPrimaryHandleV5,
   listMemberHoldingsV5,
   listMemberReceivedNamesV5,
-  readHoldingsIndexStatusV5,
   reconcileMemberUnlinkedWalletsV5,
   selectPrimaryHandleV5,
   syncHoldingsIndexV5,
+  type HoldingsWorkerFreshnessV5,
   type SyncHoldingsIndexResult,
 } from "../packages/community-names/holdings-indexer.ts";
 import {
@@ -55,7 +55,6 @@ import {
   sharedRegistryV4Build,
   sharedSourceSha256V4,
   v4RegistryArtifact,
-  verifySharedSourceV4,
   type SharedRegistrySourceV4,
   type SharedV4SourceOptions,
 } from "../packages/community-names/v4-source.ts";
@@ -704,7 +703,9 @@ export interface StartClaimServerOptions {
   indexerChunkBlocks?: bigint;
   /** Background catch-up loop interval in seconds (default 15; pass 0 to disable periodic timer). */
   indexerIntervalSeconds?: number;
-  /** Start an immediate non-blocking holdings catch-up at launch (default true). */
+  /** Maximum age in ms since the last clean worker sync before `indexUpToDate` flips false. */
+  indexFreshnessMaxAgeMs?: number;
+  /** Start an immediate non-blocking holdings catch-up & pending-choice pass at launch (default true). */
   startIndexerOnLaunch?: boolean;
   nowMs?: () => number;
   logError?: (line: string) => void;
@@ -797,7 +798,11 @@ export interface RunningClaimServer {
   listTlds: () => PirateTldSummaryView[];
   setClaimsEnabled: (tld: string, enabled: boolean) => Promise<void>;
   retireTld: (tld: string) => Promise<void>;
-  syncHoldingsIndex: (overrides?: { chunkBlocks?: bigint; retainBlockWindow?: bigint }) => Promise<SyncHoldingsIndexResult>;
+  syncHoldingsIndex: (overrides?: {
+    chunkBlocks?: bigint;
+    retainBlockWindow?: bigint;
+    maxReorgReplayChunks?: number;
+  }) => Promise<SyncHoldingsIndexResult>;
   reconcilePendingPrimaryChoices: () => Promise<number>;
   reconcileWalletUnlink: (subjectId: string, linkedWallets: readonly Address[]) => Promise<boolean>;
   addTld: (
@@ -878,6 +883,13 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       const normalizedTld = entryCfg.tld.trim().toLowerCase();
       if (!isCanonicalTldLabel(normalizedTld)) {
         throw new Error(`invalid_config: invalid tld ${entryCfg.tld}`);
+      }
+      requireNonzeroBytes32(entryCfg.authorization.communityId, "invalid_config");
+      if (entryCfg.authorization.communityId.toLowerCase() !== config.authorization.communityId.toLowerCase()) {
+        throw new V4RegistryError(
+          "indexer_scope_mismatch",
+          `authorization.communityId for .${normalizedTld} does not match this server's communityId`,
+        );
       }
       if (servicesMap.has(normalizedTld)) {
         throw new Error(`invalid_config: duplicate tld ${normalizedTld}`);
@@ -987,19 +999,75 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     }
     const service = tldEntries[0]?.service as PirateNameClaimService;
 
-    const reconcilePendingPrimaryChoices = async (): Promise<number> => {
-      let total = 0;
-      for (const entry of [...tldEntries]) {
-        total += await entry.service.reconcilePendingPrimaryChoiceClaims();
-      }
-      return total;
+    const resolvedIndexerIntervalSec =
+      options.indexerIntervalSeconds ?? config.indexerIntervalSeconds ?? DEFAULT_INDEXER_INTERVAL_SECONDS;
+    const resolvedIndexFreshnessMaxAgeMs =
+      options.indexFreshnessMaxAgeMs ??
+      (resolvedIndexerIntervalSec > 0 ? Math.max(5_000, resolvedIndexerIntervalSec * 4 * 1000) : 60_000);
+    const dbScope = {
+      chainId: config.source.chainId,
+      registry: config.source.registry,
+      deploymentBlock: config.source.deployment.blockNumber,
+    } as const;
+
+    // Remember the worker's last clean holdings sync so `/holdings`, `/received`, and `GET /primary`
+    // answer strictly from ONE atomic DB batch with ZERO chain requests.
+    const workerState: {
+      lastSyncOk: boolean;
+      lastSyncCompletedAtMs: number | null;
+      lastSyncedBlockNumber: bigint | null;
+      lastSyncedBlockHash: Hex | null;
+    } = {
+      lastSyncOk: false,
+      lastSyncCompletedAtMs: null,
+      lastSyncedBlockNumber: null,
+      lastSyncedBlockHash: null,
     };
 
-    // Single serialized catch-up loop for the holdings index + pending claim-attached choices.
+    const currentWorkerFreshness = (): HoldingsWorkerFreshnessV5 => ({
+      lastSyncOk: workerState.lastSyncOk,
+      lastSyncCompletedAtMs: workerState.lastSyncCompletedAtMs,
+      lastSyncedBlockNumber: workerState.lastSyncedBlockNumber,
+      lastSyncedBlockHash: workerState.lastSyncedBlockHash,
+      maxAgeMs: resolvedIndexFreshnessMaxAgeMs,
+      nowMs: options.nowMs?.() ?? Date.now(),
+    });
+
+    // Review-14 Point 3: Pending claim-attached wishes run in their own serialized step,
+    // independent of holdings-index log reads, after checking DB scope.
+    let activePendingChoicePromise: Promise<number> | null = null;
+    const reconcilePendingPrimaryChoices = (): Promise<number> => {
+      if (activePendingChoicePromise) return activePendingChoicePromise;
+      activePendingChoicePromise = (async () => {
+        try {
+          await ensureClaimsDbScopeBound(
+            db,
+            {
+              communityId: config.authorization.communityId,
+              chainId: config.source.chainId,
+              registry: config.source.registry,
+              deploymentBlock: config.source.deployment.blockNumber,
+            },
+            options.nowMs?.() ?? Date.now(),
+          );
+          let total = 0;
+          for (const entry of [...tldEntries]) {
+            total += await entry.service.reconcilePendingPrimaryChoiceClaims();
+          }
+          return total;
+        } finally {
+          activePendingChoicePromise = null;
+        }
+      })();
+      return activePendingChoicePromise;
+    };
+
+    // Single serialized catch-up loop for the holdings index.
     let activeSyncPromise: Promise<SyncHoldingsIndexResult> | null = null;
     const syncHoldingsIndex = (overrides?: {
       chunkBlocks?: bigint;
       retainBlockWindow?: bigint;
+      maxReorgReplayChunks?: number;
     }): Promise<SyncHoldingsIndexResult> => {
       if (activeSyncPromise) return activeSyncPromise;
       activeSyncPromise = (async () => {
@@ -1012,21 +1080,24 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
               ? { chunkBlocks: overrides?.chunkBlocks ?? options.indexerChunkBlocks }
               : {}),
             ...(overrides?.retainBlockWindow ? { retainBlockWindow: overrides.retainBlockWindow } : {}),
+            ...(overrides?.maxReorgReplayChunks !== undefined
+              ? { maxReorgReplayChunks: overrides.maxReorgReplayChunks }
+              : {}),
             nowMs: options.nowMs,
           });
-          await reconcilePendingPrimaryChoices();
+          workerState.lastSyncOk = true;
+          workerState.lastSyncCompletedAtMs = options.nowMs?.() ?? Date.now();
+          workerState.lastSyncedBlockNumber = result.safeBlockNumber;
+          workerState.lastSyncedBlockHash = result.safeBlockHash.toLowerCase() as Hex;
           return result;
+        } catch (err) {
+          workerState.lastSyncOk = false;
+          throw err;
         } finally {
           activeSyncPromise = null;
         }
       })();
       return activeSyncPromise;
-    };
-
-    const currentChainTimeSec = async (): Promise<bigint> => {
-      const opts = await defaultSourceOptions();
-      if (opts.now) return opts.now();
-      return BigInt(Math.floor((options.nowMs?.() ?? Date.now()) / 1000));
     };
 
     const logError =
@@ -1035,7 +1106,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         console.error(line);
       });
 
-    const triggerBackgroundCatchUp = () => {
+    const triggerHoldingsSync = () => {
       if (shuttingDown || activeSyncPromise) return;
       void syncHoldingsIndex().catch((err) => {
         if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") {
@@ -1051,111 +1122,66 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       });
     };
 
-    /** Assess index freshness without EVER waiting for a long catch-up and without EVER
-     * returning 503 when the chain is unreachable (still rethrowing `indexer_scope_mismatch`!). */
-    const assessIndexFreshnessNonBlocking = async (): Promise<{
-      indexUpToDate: boolean;
-      indexedBlockNumber: string | null;
-      liveSourceOptions?: () => Promise<SharedV4SourceOptions>;
-    }> => {
-      await ensureClaimsDbScopeBound(
-        db,
-        {
-          communityId: config.authorization.communityId,
-          chainId: config.source.chainId,
-          registry: config.source.registry,
-          deploymentBlock: config.source.deployment.blockNumber,
-        },
-        options.nowMs?.() ?? Date.now(),
-      );
-      const status = await readHoldingsIndexStatusV5(
-        db,
-        config.authorization.communityId,
-        config.source.chainId,
-        config.source.registry,
-      );
-      const indexedBlockStr = status.indexedBlockNumber !== null ? status.indexedBlockNumber.toString() : null;
+    const triggerPendingChoiceReconcile = () => {
+      if (shuttingDown || activePendingChoicePromise) return;
+      void reconcilePendingPrimaryChoices().catch((err) => {
+        if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") {
+          logError(JSON.stringify({ event: "claim_server_scope_mismatch", code: err.code }));
+          return;
+        }
+        logError(
+          JSON.stringify({
+            event: "claim_server_pending_choice_error",
+            code: err instanceof V4RegistryError ? err.code : "reconcile_failed",
+          }),
+        );
+      });
+    };
 
-      let liveSafe: { number: bigint; hash: Hex } | null = null;
-      try {
-        const baseOpts = await defaultSourceOptions();
-        const v = await verifySharedSourceV4({
-          ...baseOpts,
-          cacheVerifiedDeployment: true,
-          rpcRetry: { maxRetries: 0, attemptTimeoutMs: 2_000, maxTotalMs: 2_500 },
-        });
-        liveSafe = { number: v.reader.block.number, hash: v.reader.block.hash.toLowerCase() as Hex };
-        await v.finish();
-      } catch (err) {
-        if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") throw err;
-        // Chain unreachable or stale: answer from the index with `indexUpToDate: false` (NEVER 503).
-        return { indexUpToDate: false, indexedBlockNumber: indexedBlockStr };
-      }
-
-      const caughtUp =
-        status.indexedBlockNumber !== null &&
-        status.indexedBlockHash !== null &&
-        status.unbackfilledTlds.length === 0 &&
-        status.indexedBlockNumber === liveSafe.number &&
-        status.indexedBlockHash === liveSafe.hash;
-
-      if (!caughtUp) {
-        triggerBackgroundCatchUp();
-      }
-      return {
-        indexUpToDate: caughtUp,
-        indexedBlockNumber: indexedBlockStr,
-        liveSourceOptions: async () => ({
-          ...(await defaultSourceOptions()),
-          rpcRetry: { maxRetries: 0, attemptTimeoutMs: 2_000, maxTotalMs: 2_500 },
-        }),
-      };
+    const runWorkerTick = () => {
+      if (shuttingDown) return;
+      triggerHoldingsSync();
+      triggerPendingChoiceReconcile();
     };
 
     const handlesPort: PirateHandlesApiPort = {
       async listHoldings(subject) {
-        const freshness = await assessIndexFreshnessNonBlocking();
         return listMemberHoldingsV5({
           db,
           communityId: config.authorization.communityId,
           subjectId: subject.subjectId,
           recipient: subject.recipient,
           wallets: subject.wallets,
-          nowSec: await currentChainTimeSec(),
-          ...(freshness.liveSourceOptions ? { sourceOptions: freshness.liveSourceOptions } : {}),
+          scope: dbScope,
+          workerFreshness: currentWorkerFreshness(),
+          nowMs: options.nowMs?.(),
           isWalletLinked: options.isWalletLinked,
-          indexUpToDate: freshness.indexUpToDate,
-          indexedBlockNumber: freshness.indexedBlockNumber,
         });
       },
       async listReceived(subject) {
-        const freshness = await assessIndexFreshnessNonBlocking();
         return listMemberReceivedNamesV5({
           db,
           communityId: config.authorization.communityId,
           subjectId: subject.subjectId,
           recipient: subject.recipient,
           wallets: subject.wallets,
-          nowSec: await currentChainTimeSec(),
-          ...(freshness.liveSourceOptions ? { sourceOptions: freshness.liveSourceOptions } : {}),
+          scope: dbScope,
+          workerFreshness: currentWorkerFreshness(),
+          nowMs: options.nowMs?.(),
           isWalletLinked: options.isWalletLinked,
-          indexUpToDate: freshness.indexUpToDate,
-          indexedBlockNumber: freshness.indexedBlockNumber,
         });
       },
       async getPrimary(subject) {
-        const freshness = await assessIndexFreshnessNonBlocking();
         return getMemberPrimaryHandleV5({
           db,
           communityId: config.authorization.communityId,
           subjectId: subject.subjectId,
           recipient: subject.recipient,
           wallets: subject.wallets,
-          nowSec: await currentChainTimeSec(),
-          ...(freshness.liveSourceOptions ? { sourceOptions: freshness.liveSourceOptions } : {}),
+          scope: dbScope,
+          workerFreshness: currentWorkerFreshness(),
+          nowMs: options.nowMs?.(),
           isWalletLinked: options.isWalletLinked,
-          indexUpToDate: freshness.indexUpToDate,
-          indexedBlockNumber: freshness.indexedBlockNumber,
         });
       },
       async selectPrimary(subject, input) {
@@ -1344,18 +1370,15 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       throw new Error("claim_server_bind_failed");
     }
 
-    const resolvedIndexerIntervalSec =
-      options.indexerIntervalSeconds ?? config.indexerIntervalSeconds ?? DEFAULT_INDEXER_INTERVAL_SECONDS;
     const shouldStartOnLaunch =
       options.startIndexerOnLaunch ?? (resolvedIndexerIntervalSec > 0);
     let indexerTimer: ReturnType<typeof setInterval> | null = null;
     if (shouldStartOnLaunch) {
-      triggerBackgroundCatchUp();
+      runWorkerTick();
     }
     if (resolvedIndexerIntervalSec > 0) {
       indexerTimer = setInterval(() => {
-        if (shuttingDown) return;
-        triggerBackgroundCatchUp();
+        runWorkerTick();
       }, resolvedIndexerIntervalSec * 1000);
       indexerTimer.unref?.();
     }
@@ -1371,6 +1394,9 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       closePromise = (async () => {
         if (activeSyncPromise) {
           await activeSyncPromise.catch(() => {});
+        }
+        if (activePendingChoicePromise) {
+          await activePendingChoicePromise.catch(() => {});
         }
         server.closeIdleConnections();
         const serverClosed = new Promise<void>((resolveClose, rejectClose) => {
@@ -1423,6 +1449,13 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         tldConfig: PirateClaimServerTldConfig,
         overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions> },
       ) {
+        requireNonzeroBytes32(tldConfig.authorization.communityId, "invalid_config");
+        if (tldConfig.authorization.communityId.toLowerCase() !== config.authorization.communityId.toLowerCase()) {
+          throw new V4RegistryError(
+            "indexer_scope_mismatch",
+            `authorization.communityId for .${tldConfig.tld} does not match this server's communityId`,
+          );
+        }
         const nextOrder = tldEntries.length > 0 ? Math.max(...tldEntries.map((e) => e.order)) + 1 : 0;
         const svc = registerTldEntry(tldConfig, { ...overrides, sortOrder: nextOrder });
         await upsertStoredTld(db, {

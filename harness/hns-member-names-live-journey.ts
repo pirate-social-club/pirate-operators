@@ -806,6 +806,7 @@ async function main(): Promise<void> {
       parseMultiZoneSyncConfig({
         mode: "interval",
         intervalSeconds: 1,
+        communityId,
         claimsDbPath,
         rpcUrl: stack.rpcUrl,
         source: stack.source,
@@ -876,10 +877,17 @@ async function main(): Promise<void> {
       communityName: "Sound Harbor",
       communityOrigin,
       claimsDbPath,
+      expectedScope: {
+        communityId,
+        chainId: stack.source.chainId,
+        registry: stack.source.registry,
+        deploymentBlock: stack.source.deployment.blockNumber,
+      },
       excludedHostnames: ["club.testtld"],
       keyMaterial: profileKey,
       lookup: createCommunityApiProfileHostLookup({
         claimsDbPath,
+        communityId,
         communityOrigin,
         siteUpstream,
       }),
