@@ -3758,6 +3758,9 @@ test("Part 2.8 (REVIEW-15 points 1-3 + age limit): PUT /primary refuses concurre
   let onEthCallHitGate: (() => void) | null = null;
   let rangeLogsGate: Promise<void> | null = null;
   let onRangeLogsHitGate: (() => void) | null = null;
+  let failRangeLogsCount = 0;
+  let failEffectiveOwnerCalls = false;
+  const effectiveOwnerSelector = keccak256(stringToHex("effectiveOwner(uint256)")).slice(0, 10).toLowerCase();
 
   const rpcServer = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
@@ -3766,15 +3769,35 @@ test("Part 2.8 (REVIEW-15 points 1-3 + age limit): PUT /primary refuses concurre
     const body = JSON.parse(rawText) as { id?: unknown; method?: string; params?: unknown[] };
     totalRpcCalls += 1;
 
-    if (body.method === "eth_call" && ethCallGate) {
-      onEthCallHitGate?.();
-      await ethCallGate;
+    if (body.method === "eth_call") {
+      if (failEffectiveOwnerCalls) {
+        const callObj = (body.params?.[0] ?? {}) as { data?: string };
+        if (typeof callObj.data === "string" && callObj.data.toLowerCase().startsWith(effectiveOwnerSelector)) {
+          res
+            .writeHead(200, { "content-type": "application/json" })
+            .end(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 1, error: { code: -32000, message: "simulated_effective_owner_error" } }));
+          return;
+        }
+      }
+      if (ethCallGate) {
+        onEthCallHitGate?.();
+        await ethCallGate;
+      }
     }
-    if (body.method === "eth_getLogs" && rangeLogsGate) {
+    if (body.method === "eth_getLogs") {
       const filter = (body.params?.[0] ?? {}) as { fromBlock?: string; toBlock?: string };
       if (filter.fromBlock !== undefined || filter.toBlock !== undefined) {
-        onRangeLogsHitGate?.();
-        await rangeLogsGate;
+        if (rangeLogsGate) {
+          onRangeLogsHitGate?.();
+          await rangeLogsGate;
+        }
+        if (failRangeLogsCount > 0) {
+          failRangeLogsCount -= 1;
+          res
+            .writeHead(200, { "content-type": "application/json" })
+            .end(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 1, error: { code: -32000, message: "simulated_held_run_failure" } }));
+          return;
+        }
       }
     }
 
@@ -3830,6 +3853,7 @@ test("Part 2.8 (REVIEW-15 points 1-3 + age limit): PUT /primary refuses concurre
       );
 
     let fakeNowMs = Date.now();
+    const loggedErrors: string[] = [];
     const server = await startPirateNameClaimServer({
       config: {
         host: "127.0.0.1",
@@ -3874,7 +3898,7 @@ test("Part 2.8 (REVIEW-15 points 1-3 + age limit): PUT /primary refuses concurre
       indexerIntervalSeconds: 0,
       indexFreshnessMaxAgeMs: 10_000,
       nowMs: () => fakeNowMs,
-      logError: () => {},
+      logError: (line) => { loggedErrors.push(line); },
     });
 
     const tokA = await mintToken("acct-a", authorA, stack.accounts.memberA.address);
@@ -4203,11 +4227,123 @@ test("Part 2.8 (REVIEW-15 points 1-3 + age limit): PUT /primary refuses concurre
       assert.equal(hAfterReorgA.holdings.some((item) => item.name === "fastclm01.testtld"), true);
       assert.equal(hAfterReorgB.holdings.some((item) => item.name === "fastclm01.testtld"), false);
       assert.equal(pAfterReorgA.primary?.name, "fastclm01.testtld");
+
+      // =========================================================================
+      // REVIEW-16: When a held index run FAILS once while a claim confirmed during
+      // it (timer OFF), log the failure and run the queued follow-up ONCE so the
+      // new name appears in `/holdings` without calling the index by hand!
+      // =========================================================================
+      const tld3 = await stack.admitTld({ tld: "thirdtld", authTag: "r16-t3", scopeTag: "r16-s3", communityId });
+      await server.addTld(
+        { tld: "thirdtld", authorization: tld3.scopeAuth, claimsEnabled: true },
+        { proofs: makeProofs(tld3.authHash, tld3.scopeAuth.evidenceHash) },
+      );
+      await server.syncHoldingsIndex();
+      await stack.testClient.mine({ blocks: 1 });
+
+      const errCountBefore = loggedErrors.length;
+      let hitFailGate!: () => void;
+      const failGateReached = new Promise<void>((r) => { hitFailGate = r; });
+      let releaseFailGate!: () => void;
+      rangeLogsGate = new Promise<void>((r) => { releaseFailGate = r; });
+      onRangeLogsHitGate = () => { hitFailGate(); };
+
+      const heldFailedRun = server.syncHoldingsIndex();
+      await failGateReached;
+
+      // Confirm a claim on `thirdtld` WHILE the index run is held!
+      const cFailFollowUp = (await (await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          idempotencyKey: "r16-fail-followup-01",
+          label: "afterfail1",
+          tld: "thirdtld",
+          selectAsPrimary: false,
+        }),
+      })).json()) as PirateClaimView;
+      assert.equal(cFailFollowUp.state, "consumed");
+
+      // Let the held run FAIL ONCE -> the queued follow-up must still run once automatically!
+      failRangeLogsCount = 1;
+      onRangeLogsHitGate = null;
+      rangeLogsGate = null;
+      releaseFailGate();
+      await assert.rejects(() => heldFailedRun, /simulated_held_run_failure/);
+      assert.ok(
+        loggedErrors.slice(errCountBefore).some((line) => line.includes("claim_server_holdings_sync_error")),
+        "failed held run must still be logged before running the queued follow-up",
+      );
+
+      let foundAfterFail = false;
+      for (let i = 0; i < 60; i++) {
+        const hAfterFail = (await (await fetch(`${server.url}/api/pirate-names/holdings`, {
+          headers: { authorization: `Bearer ${tokA}` },
+        })).json()) as MemberHoldingsViewV5;
+        if (hAfterFail.indexUpToDate && hAfterFail.holdings.some((item) => item.name === "afterfail1.thirdtld")) {
+          foundAfterFail = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.equal(
+        foundAfterFail,
+        true,
+        "claim confirmed during a failing index run must still appear in /holdings via the single follow-up run",
+      );
+
+      // =========================================================================
+      // REVIEW-16 Optional (`|| choiceApplied` coverage): claim is ALREADY
+      // consumed on chain & in DB, while choice was deferred; ONLY the worker
+      // saves the choice later (timer OFF), triggering immediate holdings sync!
+      // =========================================================================
+      // Fail `effectiveOwner` (called ONLY by observeLiveNameSafeAndLatestV5 inside
+      // applyClaimAttachedPrimaryChoiceV5) so POST /claims confirms `consumed` (recording
+      // `alreadyConsumed = true`) while leaving the wish undecided; also fail range eth_getLogs
+      // so the claim-confirm sync fails and `workeronly2` is NOT in `pirate_v5_tokens` yet!
+      failEffectiveOwnerCalls = true;
+      failRangeLogsCount = 2;
+      const cBWorkerRes = await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokB}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          idempotencyKey: "r16-worker-only-b02",
+          label: "workeronly2",
+          tld: "thirdtld",
+          selectAsPrimary: true,
+        }),
+      });
+      assert.equal(cBWorkerRes.status, 200);
+      const cBWorker = (await cBWorkerRes.json()) as PirateClaimView;
+      assert.equal(cBWorker.state, "consumed");
+      // Give the failing claim-confirm sync a moment to finish rejecting cleanly.
+      await new Promise((r) => setTimeout(r, 150));
+
+      // Verify `workeronly2` is NOT indexed yet and NOT decided yet (yet `consumed` IS recorded -> `alreadyConsumed = true`!).
+      const hBNotYet = (await (await fetch(`${server.url}/api/pirate-names/holdings`, {
+        headers: { authorization: `Bearer ${tokB}` },
+      })).json()) as MemberHoldingsViewV5;
+      assert.equal(hBNotYet.indexUpToDate, false);
+      assert.equal(hBNotYet.holdings.some((item) => item.name === "workeronly2.thirdtld"), false);
+
+      // Restore RPC, then run ONLY the worker's pending-choice pass (timer OFF, NO `syncHoldingsIndex()` call!):
+      // `alreadyConsumed` is true, ONLY `choiceApplied` is true -> triggers immediate holdings sync!
+      failEffectiveOwnerCalls = false;
+      failRangeLogsCount = 0;
+      const workerCount = await server.reconcilePendingPrimaryChoices();
+      assert.ok(workerCount >= 1);
+      assert.equal(
+        await waitForPrimaryAndHolding(tokB, "workeronly2.thirdtld"),
+        true,
+        "when only the worker saves the choice on an already-consumed claim, || choiceApplied must trigger holdings sync",
+      );
     } finally {
       ethCallGate = null;
       onEthCallHitGate = null;
       rangeLogsGate = null;
       onRangeLogsHitGate = null;
+      failRangeLogsCount = 0;
+      failEffectiveOwnerCalls = false;
       await server.close();
     }
   } finally {

@@ -1065,19 +1065,46 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       return activePendingChoicePromise;
     };
 
+    const logError =
+      options.logError ??
+      ((line: string) => {
+        console.error(line);
+      });
+
+    const logHoldingsSyncError = (err: unknown) => {
+      if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") {
+        logError(JSON.stringify({ event: "claim_server_scope_mismatch", code: err.code }));
+        return;
+      }
+      logError(
+        JSON.stringify({
+          event: "claim_server_holdings_sync_error",
+          code: err instanceof V4RegistryError ? err.code : "sync_failed",
+        }),
+      );
+    };
+
     // Single serialized catch-up loop for the holdings index.
     // Review-15 Point 2: invalidate `lastSyncOk` immediately when a replaced tip is found.
-    // Review-15 Point 3: queue one follow-up run if a claim confirms or choice saves mid-run.
+    // Review-15 Point 3 + Review-16: queue one follow-up run if a claim confirms or choice saves
+    // mid-run; if the in-flight run fails (other than scope mismatch) while a follow-up was asked
+    // for, log the failure and run that one follow-up once (no further retries).
     let activeSyncPromise: Promise<SyncHoldingsIndexResult> | null = null;
     let resyncRequested = false;
 
-    const runHoldingsSyncLoop = (overrides?: {
-      chunkBlocks?: bigint;
-      retainBlockWindow?: bigint;
-      maxReorgReplayChunks?: number;
-    }): Promise<SyncHoldingsIndexResult> => {
+    const runHoldingsSyncLoop = (
+      overrides?: {
+        chunkBlocks?: bigint;
+        retainBlockWindow?: bigint;
+        maxReorgReplayChunks?: number;
+      },
+      afterFailureFollowUp = false,
+      logFailureInLoop = false,
+    ): Promise<SyncHoldingsIndexResult> => {
       if (activeSyncPromise) return activeSyncPromise;
-      activeSyncPromise = (async () => {
+      let thisRun!: Promise<SyncHoldingsIndexResult>;
+      thisRun = (async () => {
+        let followUpStarted = false;
         try {
           let nextOverrides = overrides;
           while (true) {
@@ -1109,13 +1136,29 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           }
         } catch (err) {
           workerState.lastSyncOk = false;
+          const isScopeMismatch =
+            err instanceof V4RegistryError && err.code === "indexer_scope_mismatch";
+          const shouldFollowUp =
+            resyncRequested && !afterFailureFollowUp && !shuttingDown && !isScopeMismatch;
+          if (shouldFollowUp || logFailureInLoop) {
+            logHoldingsSyncError(err);
+          }
+          if (shouldFollowUp) {
+            followUpStarted = true;
+            resyncRequested = false;
+            activeSyncPromise = null;
+            void runHoldingsSyncLoop(undefined, true, true).catch(() => {});
+          }
           throw err;
         } finally {
-          resyncRequested = false;
-          activeSyncPromise = null;
+          if (!followUpStarted && activeSyncPromise === thisRun) {
+            resyncRequested = false;
+            activeSyncPromise = null;
+          }
         }
       })();
-      return activeSyncPromise;
+      activeSyncPromise = thisRun;
+      return thisRun;
     };
 
     const syncHoldingsIndex = async (overrides?: {
@@ -1129,12 +1172,6 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       return runHoldingsSyncLoop(overrides);
     };
 
-    const logError =
-      options.logError ??
-      ((line: string) => {
-        console.error(line);
-      });
-
     const triggerHoldingsSync = (queueFollowUpIfRunning = false) => {
       if (shuttingDown) return;
       if (activeSyncPromise) {
@@ -1143,18 +1180,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         }
         return;
       }
-      void runHoldingsSyncLoop().catch((err) => {
-        if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") {
-          logError(JSON.stringify({ event: "claim_server_scope_mismatch", code: err.code }));
-          return;
-        }
-        logError(
-          JSON.stringify({
-            event: "claim_server_holdings_sync_error",
-            code: err instanceof V4RegistryError ? err.code : "sync_failed",
-          }),
-        );
-      });
+      void runHoldingsSyncLoop(undefined, false, true).catch(() => {});
     };
 
     const triggerPendingChoiceReconcile = () => {
