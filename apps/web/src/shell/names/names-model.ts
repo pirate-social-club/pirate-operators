@@ -10,6 +10,13 @@ export const LENGTHS = [
   "1 character",
 ] as const;
 
+/** A dollar sign goes before a number, and never before Free. */
+export const dollars = (price: string): string => (/^\s*[\d.]/u.test(price) ? `$${price.trim()}` : price);
+
+/** What a name costs, in one line. The contract has one renewal price for each TLD. */
+export const yearly = (first: string, renewal: string): string =>
+  first === renewal ? `${dollars(first)} a year.` : `${dollars(first)}, then ${dollars(renewal)} a year.`;
+
 const amount = (price: string): number | null => {
   const text = price.trim().replaceAll(",", "");
   if (/^free$/iu.test(text)) return 0;
@@ -18,27 +25,27 @@ const amount = (price: string): number | null => {
 
 /** The first price that can't be saved. The contract refuses a shorter name that
  * costs less than a longer one; a length that is Off is skipped. */
-export function priceProblem(prices: LengthPrices): { index: number; line: string } | null {
+export function priceProblem(prices: LengthPrices, coin = false): { index: number; line: string } | null {
   let most = 0;
   let shown = "";
   for (const [index, price] of prices.entries()) {
     if (!price.trim() || /^off$/iu.test(price.trim())) continue;
     const value = amount(price);
     if (value === null || (value === 0 && index > 0)) return { index, line: "Enter a price, or leave it empty." };
-    if (value < most) return { index, line: `At least ${shown}. Shorter names can’t cost less.` };
+    if (value < most) return { index, line: `At least ${coin ? shown : dollars(shown)}. Shorter names can’t cost less.` };
     most = value;
     shown = price.trim();
   }
   return null;
 }
 
-/** Such as "Free–500 USDm". */
-export function priceRange(prices: LengthPrices, currency: string): string {
+/** Such as "Free–$500". */
+export function priceRange(prices: LengthPrices): string {
   const known = prices.filter((price) => amount(price) !== null);
   if (!known.length) return "Off";
   const [first, last] = [known[0]!, known.at(-1)!];
-  if (first === last) return first === "Free" ? "Free" : `${first} ${currency}`;
-  return `${first}–${last} ${currency}`;
+  if (first === last) return dollars(first);
+  return `${dollars(first)}–${dollars(last)}`;
 }
 
 export type TldState = "working" | "confirming" | "not-working" | "off";

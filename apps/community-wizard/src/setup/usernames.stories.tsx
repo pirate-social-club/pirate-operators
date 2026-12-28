@@ -27,7 +27,7 @@ function Journey() {
   return (
     <>
       {at() === "tld" ? <UsernameTldPage name={open()} claims={claims()} reserved={reserved().length + 1}
-          price={last() === "Free" ? "Free" : `Free–${last()} USDm`} onBack={() => setAt("list")} onClaims={setClaims}
+          price={last() === "Free" ? "Free" : `Free–$${last()}`} onBack={() => setAt("list")} onClaims={setClaims}
           onPrice={() => setAt("price")} onReserved={() => setAt("reserved")} onDone={() => setAt("list")} />
         : at() === "price" ? <UsernamePricePage prices={prices()} yearly={yearly()} onBack={() => setAt("tld")} onSave={() => setAt("tld")}
             onYearly={setYearly} onPrice={(index, price) => setPrices((list) => list.map((one, place) => (place === index ? price : one)))} />

@@ -3,7 +3,7 @@ import { projectSongPosts } from "../decentralized-adapter.ts";
 import { SongPlaybackProvider } from "../player/playback-context.tsx";
 import { CommunityPostCard } from "../reference/community-post-card.tsx";
 import { NameSite, NameSiteEmpty } from "./name-site.tsx";
-import cover from "./pictures/cover.svg?no-inline";
+import cover from "./pictures/cover.svg";
 
 const meta = {
   title: "Community/Screens/A name as its own site (planned)",
@@ -20,7 +20,7 @@ type Story = StoryObj<typeof meta>;
 const community = { communityName: "Harbor Collective", communityHref: "https://club.harbor/" };
 const hours = (count: number) => new Date(Date.now() - count * 3_600_000).toISOString();
 
-function Site(props: { name: string }) {
+function Site(props: { name: string; way?: "link" | "button" }) {
   const [song] = projectSongPosts({
     schema: "pirate.community-feed/1",
     communityId: "harbor-collective",
@@ -33,7 +33,7 @@ function Site(props: { name: string }) {
   }, { communityId: "harbor-collective", rows: [{ authorId: "nightowl", publicHandle: props.name, profileHref: "/" }] });
   if (!song) throw new Error("Missing song fixture");
   return (
-    <NameSite {...community} name={props.name} bio="Late-night loops." coverRef={cover}>
+    <NameSite {...community} name={props.name} bio="Late-night loops." coverSrc={cover} way={props.way}>
       <SongPlaybackProvider scopeKey="story:name-site">
         <CommunityPostCard post={{ ...song, publishedAt: hours(2) }} titleHref="https://club.harbor/#song-harbor-lights" nativeNavigation />
         <CommunityPostCard titleHref="https://club.harbor/#weekly-listening" nativeNavigation post={{
@@ -48,5 +48,6 @@ function Site(props: { name: string }) {
 
 export const Phone: Story = { name: "On a phone", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Site name="nightowl.harbor" /> };
 export const Desktop: Story = { name: "On a computer", render: () => <Site name="nightowl.harbor" /> };
+export const WithButton: Story = { name: "Other choice: a button to the community", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Site name="nightowl.harbor" way="button" /> };
 export const Emoji: Story = { name: "An emoji name", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Site name="🌊.harbor" /> };
 export const NoProfile: Story = { name: "A name without a profile", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <NameSiteEmpty {...community} name="nightowl.harbor" /> };

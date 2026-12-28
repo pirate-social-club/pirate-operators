@@ -124,15 +124,50 @@ export function TldPage(props: {
   );
 }
 
+/** An idea to talk about: the contract has one renewal price for a whole TLD, so
+ * a renewal price for every length needs a change there first. */
+export function RenewalByLengthPage(props: { first: LengthPrices; after: LengthPrices }) {
+  const start = untrack(() => ({ first: props.first, after: props.after }));
+  const [first, setFirst] = createSignal(start.first);
+  const [after, setAfter] = createSignal(start.after);
+  const put = (list: LengthPrices, index: number, value: string) => list.map((one, at) => (at === index ? value : one));
+  return (
+    <>
+      <Group label="In USDm">
+        <div class="overflow-hidden rounded-xl bg-card">
+          <div aria-hidden="true" class="grid grid-cols-[minmax(0,1fr)_6rem_6rem] gap-2 px-4 pt-3 text-sm text-muted-foreground">
+            <span>Characters</span><span>First year</span><span>Renewal</span>
+          </div>
+          <ul aria-label="Prices in USDm" class="flex flex-col divide-y divide-border-soft">
+            <For each={LENGTHS}>
+              {(length, index) => (
+                <li class="grid grid-cols-[minmax(0,1fr)_6rem_6rem] items-center gap-2 px-4 py-2">
+                  <span class="font-medium"><span class="sr-only">{length}</span><span aria-hidden="true">{index() === 0 ? "8 or more" : 8 - index()}</span></span>
+                  <AmountInput fill dollar label={`${length}, first year, USDm`} placeholder="Off" value={first()[index()] ?? ""}
+                    onInput={(value) => setFirst((now) => put(now, index(), value))} />
+                  <AmountInput fill dollar label={`${length}, renewal, USDm`} placeholder="Off" value={after()[index()] ?? ""}
+                    onInput={(value) => setAfter((now) => put(now, index(), value))} />
+                </li>
+              )}
+            </For>
+          </ul>
+        </div>
+      </Group>
+      <PageActions><Button size="lg" class="w-full md:w-auto md:px-7">Save</Button></PageActions>
+    </>
+  );
+}
+
 /** The fields themselves, so setup can show the same list. */
 export function PriceFields(props: {
   prices: LengthPrices;
-  currency: string;
+  /** The community's own coin, which has no $. */
+  coin?: string;
   onPrice: (index: number, value: string) => void;
 }) {
-  const problem = () => priceProblem(props.prices);
+  const problem = () => priceProblem(props.prices, props.coin !== undefined);
   return (
-    <Rows label={`Prices in ${props.currency}`}>
+    <Rows label={`Prices in ${props.coin ?? "USDm"}`}>
       <For each={LENGTHS}>
         {(length, index) => (
           <Row
@@ -140,7 +175,8 @@ export function PriceFields(props: {
             note={problem()?.index === index() ? problem()!.line : undefined}
             right={
               <AmountInput
-                label={`${length}, ${props.currency}`}
+                label={`${length}, ${props.coin ?? "USDm"}`}
+                dollar={props.coin === undefined}
                 value={props.prices[index()] ?? ""}
                 placeholder="Off"
                 invalid={problem()?.index === index()}
@@ -169,20 +205,21 @@ export function PricePage(props: {
   const [coinTab, setCoinTab] = createSignal(start.coin?.open ?? false);
   const put = (list: LengthPrices, index: number, value: string) =>
     list.map((price, at) => (at === index ? value : price));
-  const blocked = () => priceProblem(prices()) !== null || (props.coin ? priceProblem(coinPrices()) !== null : false);
+  const blocked = () => priceProblem(prices()) !== null || (props.coin ? priceProblem(coinPrices(), true) !== null : false);
   const usdm = () => (
     <>
-      <PriceFields prices={prices()} currency="USDm"
-        onPrice={(index, value) => setPrices((now) => put(now, index, value))} />
+      <Group label="In USDm">
+        <PriceFields prices={prices()} onPrice={(index, value) => setPrices((now) => put(now, index, value))} />
+      </Group>
       <Rows>
         <Row label="Every year after the first"
-          right={<AmountInput label="Every year after the first, USDm" value={yearly()} onInput={setYearly} />} />
+          right={<AmountInput dollar label="Every year after the first, USDm" value={yearly()} onInput={setYearly} />} />
       </Rows>
     </>
   );
   return (
     <>
-      <Show when={props.coin} fallback={<Group label="In USDm"><div class="flex flex-col gap-6">{usdm()}</div></Group>}>
+      <Show when={props.coin} fallback={usdm()}>
         {(coin) => (
           <>
             <FlatTabBar columns={2}>
@@ -190,8 +227,10 @@ export function PricePage(props: {
               <FlatTabButton active={coinTab()} onClick={() => setCoinTab(true)}>{coin().symbol}</FlatTabButton>
             </FlatTabBar>
             <Show when={coinTab()} fallback={usdm()}>
-              <PriceFields prices={coinPrices()} currency={coin().symbol}
-                onPrice={(index, value) => setCoinPrices((now) => put(now, index, value))} />
+              <Group label={`In ${coin().symbol}`}>
+                <PriceFields prices={coinPrices()} coin={coin().symbol}
+                  onPrice={(index, value) => setCoinPrices((now) => put(now, index, value))} />
+              </Group>
               <Rows>
                 <Row label="One name per member"
                   right={<Switch aria-label="One name per member" checked={once()} onChange={setOnce} />} />
@@ -233,27 +272,29 @@ export function SingleNamesPage(props: {
   };
   return (
     <>
-      <Rows label="Single names">
-        <For each={names()} keyed={(item) => item.label}>
-          {(item) => (
-            <Row
-              label={`${item().label}.${props.tld}`}
-              right={
-                <span class="flex shrink-0 items-center gap-1">
-                  <AmountInput label={`Price of ${item().label}.${props.tld}`} value={item().price} unit="USDm"
-                    onInput={(price) => setNames((list) => list.map((one) => one.label === item().label ? { ...one, price } : one))} />
-                  <IconButton aria-label={`Remove ${item().label}.${props.tld}`} class="-me-2" variant="ghost"
-                    onClick={() => setNames((list) => list.filter((one) => one.label !== item().label))}>
-                    <IconX class="size-5 text-muted-foreground" />
-                  </IconButton>
-                </span>
-              }
-            />
-          )}
-        </For>
-        <Row label="Add name" left={<IconPlus class="size-5 shrink-0" />} noArrow
-          onOpen={() => setDraft({ label: "", price: "" })} />
-      </Rows>
+      <Group label="In USDm">
+        <Rows label="Single names">
+          <For each={names()} keyed={(item) => item.label}>
+            {(item) => (
+              <Row
+                label={`${item().label}.${props.tld}`}
+                right={
+                  <span class="flex shrink-0 items-center gap-1">
+                    <AmountInput label={`Price of ${item().label}.${props.tld}`} value={item().price} dollar
+                      onInput={(price) => setNames((list) => list.map((one) => one.label === item().label ? { ...one, price } : one))} />
+                    <IconButton aria-label={`Remove ${item().label}.${props.tld}`} class="-me-2" variant="ghost"
+                      onClick={() => setNames((list) => list.filter((one) => one.label !== item().label))}>
+                      <IconX class="size-5 text-muted-foreground" />
+                    </IconButton>
+                  </span>
+                }
+              />
+            )}
+          </For>
+          <Row label="Add name" left={<IconPlus class="size-5 shrink-0" />} noArrow
+            onOpen={() => setDraft({ label: "", price: "" })} />
+        </Rows>
+      </Group>
       <PageActions>
         <Button size="lg" class="w-full md:w-auto md:px-7" onClick={() => props.onSave(names())}>Save</Button>
       </PageActions>
@@ -268,7 +309,7 @@ export function SingleNamesPage(props: {
             </div>
             <div class="flex flex-col gap-1.5">
               <span aria-hidden="true" class="font-medium">First year</span>
-              <AmountInput wide label="First year, USDm" unit="USDm" value={draft()?.price ?? ""}
+              <AmountInput fill dollar label="First year, USDm" value={draft()?.price ?? ""}
                 onInput={(price) => setDraft((now) => ({ label: now?.label ?? "", price }))} />
             </div>
             <Button size="lg" type="submit" class="w-full" disabled={!ready()}>Add</Button>

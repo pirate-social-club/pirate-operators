@@ -16,7 +16,7 @@ export const List: Story = { name: "usernames", render: () => (
   ) };
 export const Tld: Story = {
   name: "usernames-tld",
-  render: () => <UsernameTldPage claims name="harbor" onBack={back} price="Free–500 USDm" reserved={3} />,
+  render: () => <UsernameTldPage claims name="harbor" onBack={back} price="Free–$500" reserved={3} />,
 };
 export const Price: Story = { name: "usernames-price", render: () => <UsernamePricePage onBack={back} prices={PRICES} yearly="0.10" /> };
 export const Reserved: Story = {

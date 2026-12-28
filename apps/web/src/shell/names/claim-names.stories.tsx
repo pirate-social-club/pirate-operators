@@ -27,13 +27,13 @@ const TAKEN: Record<string, readonly string[]> = { nightowls: ["harbor"], tidewa
 const RESERVED = ["harbormaster", "support", "admin"];
 
 /** Stands in for the claim service. One emoji counts as one character. */
-function answerFor(label: string, tld: string, tlds: readonly string[]): NameAnswer {
+function answerFor(label: string, tld: string): NameAnswer {
   if (!label) return { kind: "empty" };
   if (label.includes("\u200d")) return { kind: "emoji" };
   if (RESERVED.includes(label)) return { kind: "reserved" };
-  if (TAKEN[label]?.includes(tld)) return { kind: "taken", free: tlds.find((one) => !TAKEN[label]!.includes(one)) };
+  if (TAKEN[label]?.includes(tld)) return { kind: "taken" };
   const length = [...new Intl.Segmenter("en").segment(label)].length;
-  return length >= 8 ? { kind: "available" } : { kind: "priced", price: PRICES[length - 1]! + " USDm" };
+  return length >= 8 ? { kind: "available" } : { kind: "priced", price: PRICES[length - 1]! };
 }
 
 function Claim(props: { label: string; tld?: string; tlds?: readonly string[]; desktop?: boolean }) {
@@ -41,11 +41,18 @@ function Claim(props: { label: string; tld?: string; tlds?: readonly string[]; d
   const [label, setLabel] = createSignal(start.label);
   const [tld, setTld] = createSignal(start.tld);
   const [open, setOpen] = createSignal(true);
+  const can = (name: string, on: string) => ["available", "priced"].includes(answerFor(name, on).kind);
+  // Moves to a TLD where the name can be had, so a taken one is never in the way.
+  const write = (next: string) => {
+    const name = next.toLowerCase();
+    setLabel(name);
+    setTld((now) => (can(name, now) ? now : start.tlds.find((one) => can(name, one)) ?? now));
+  };
   return (
     <>
       <CommunityPageShell community={{ id: "harbor-collective", name: "Harbor Collective", posts: [] }} />
       <ChooseHandleOnTld open={open()} forceMobile={!start.desktop} label={label()} tld={tld()} tlds={start.tlds}
-        answer={answerFor(label(), tld(), start.tlds)} onLabel={(next) => setLabel(next.toLowerCase())} onTld={setTld}
+        answer={(on) => answerFor(label(), on)} renewal={() => "0.10"} onLabel={write} onTld={setTld}
         onSubmit={() => setOpen(false)} onClose={() => setOpen(false)} />
     </>
   );
@@ -55,28 +62,28 @@ const body = (canvasElement: HTMLElement) => within(canvasElement.ownerDocument.
 /** Type a name of any length, with emoji too, and change the ending. */
 export const TryIt: Story = { name: "Try it", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="" /> };
 export const ChooseTld: Story = {
-  name: "Choosing the TLD",
+  name: "Every TLD on its own line",
   globals: { viewport: { value: "phone", isRotated: false } },
-  render: () => <Claim label="nightowl" />,
+  render: () => <Claim label="nightowl" tlds={["harbor", "lights", "tide"]} />,
   play: async ({ canvasElement }) => {
     const page = body(canvasElement);
-    await userEvent.click(await page.findByRole("button", { name: "Ending .harbor" }));
-    await userEvent.click(await page.findByRole("menuitem", { name: ".lights" }));
-    await expect(await page.findByRole("button", { name: "Ending .lights" })).toBeVisible();
+    await userEvent.click(await page.findByRole("radio", { name: /nightowl\.lights/u }));
+    await expect(page.getByRole("radio", { name: /nightowl\.lights/u })).toBeChecked();
+    await expect(page.getByText("Free, then $0.10 a year.")).toBeVisible();
   },
 };
 export const OneTld: Story = { name: "With one TLD, as approved", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="nightowl" tlds={["harbor"]} /> };
 export const TakenHere: Story = {
   name: "Taken on one TLD, free on another",
   globals: { viewport: { value: "phone", isRotated: false } },
-  render: () => <Claim label="nightowls" />,
+  render: () => <Claim label="nightowls" tld="lights" />,
   play: async ({ canvasElement }) => {
     const page = body(canvasElement);
-    await expect(await page.findByText("Taken.")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Claim handle" })).toBeDisabled();
-    await expect(page.getByRole("button", { name: "Use nightowls.lights" })).toBeVisible();
+    await expect(await page.findByRole("radio", { name: /nightowls\.harbor/u })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Claim handle" })).toBeEnabled();
   },
 };
+export const TakenEverywhere: Story = { name: "Taken everywhere", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="tidewater" /> };
 export const Reserved: Story = { name: "Reserved", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="harbormaster" /> };
 export const Priced: Story = { name: "Later: a short name with a price", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="tidal" /> };
 export const Emoji: Story = { name: "Emoji in the name and as a TLD", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="nightowl🌊" tlds={["harbor", "🌊"]} /> };

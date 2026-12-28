@@ -3,14 +3,9 @@
 import type { JSX } from "@solidjs/web";
 import { For, Show } from "solid-js";
 import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
   IconArrowLeft,
   IconButton,
   IconCaretRight,
-  IconCheck,
   Input,
   MobilePageHeader,
   Type,
@@ -20,14 +15,18 @@ import {
 const focusRing =
   "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 
-export function Rows(props: { children: JSX.Element; label?: string }) {
+/** `framed` for a list inside a sheet, which has the lists' own colour. */
+export function Rows(props: { children: JSX.Element; label?: string; framed?: boolean }) {
   return (
-    <ul aria-label={props.label} class="flex flex-col divide-y divide-border-soft overflow-hidden rounded-xl bg-card">
+    <ul aria-label={props.label} class={cn("flex flex-col divide-y divide-border-soft overflow-hidden rounded-xl",
+      props.framed ? "border border-input bg-background" : "bg-card")}>
       {props.children}
     </ul>
   );
 }
 
+/** A small heading. Above prices it is the one place that names the currency; the
+ * amounts themselves only have a $. */
 export function Group(props: { label: string; children: JSX.Element }) {
   return (
     <section class="flex flex-col gap-2">
@@ -110,14 +109,17 @@ export function ChoiceRow(props: {
   right?: JSX.Element;
   checked: boolean;
   disabled?: boolean;
+  /** One line high, inside a sheet. */
+  compact?: boolean;
   onChoose: () => void;
 }) {
   return (
     <li>
       <label
         class={cn(
-          "flex min-h-16 items-center gap-3 px-4 py-3 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-inset has-[:focus-visible]:ring-ring",
-          props.disabled ? "cursor-not-allowed" : "cursor-pointer hover:bg-muted/60",
+          "flex items-center gap-3 px-4 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-inset has-[:focus-visible]:ring-ring",
+          props.compact ? "min-h-12 py-2.5" : "min-h-16 py-3",
+          props.disabled ? "cursor-not-allowed text-muted-foreground" : "cursor-pointer hover:bg-muted/60",
         )}
       >
         <input
@@ -145,25 +147,27 @@ export function ChoiceRow(props: {
   );
 }
 
-/** A short field at the end of a line, with its currency or unit inside. */
+/** A short field at the end of a line. `dollar` puts a $ before a number. */
 export function AmountInput(props: {
   label: string;
   value: string;
-  unit?: string;
+  dollar?: boolean;
   placeholder?: string;
   invalid?: boolean;
-  wide?: boolean;
+  /** As wide as its place. */
+  fill?: boolean;
   onInput: (value: string) => void;
 }) {
   return (
     <span
       dir="ltr"
       class={cn(
-        "flex h-11 shrink-0 items-center gap-2 rounded-[var(--radius-lg)] border bg-background px-4 focus-within:ring-2",
-        props.wide ? "w-full" : props.unit ? "w-[120px]" : "w-28",
+        "flex h-11 shrink-0 items-center rounded-[var(--radius-lg)] border bg-background px-4 focus-within:ring-2",
+        props.fill ? "w-full" : "w-28",
         props.invalid ? "border-destructive focus-within:ring-destructive" : "border-input focus-within:ring-ring",
       )}
     >
+      <Show when={props.dollar && /^\s*[\d.]/u.test(props.value)}><span aria-hidden="true" class="shrink-0">$</span></Show>
       <Input
         variant="flat"
         class="h-full min-w-0"
@@ -175,30 +179,27 @@ export function AmountInput(props: {
         value={props.value}
         onInput={(event) => props.onInput(event.currentTarget.value)}
       />
-      <Show when={props.unit}><span class="shrink-0 text-muted-foreground">{props.unit}</span></Show>
     </span>
   );
 }
 
-/** A name and its TLD in one field. The TLD is a choice once there is more than one. */
+/** A field for a name, with its TLD at the end when there is only one. */
 export function NameField(props: {
   id?: string;
   label: string;
   value: string;
   placeholder?: string;
-  tld: string;
-  tlds?: readonly string[];
+  tld?: string;
   invalid?: boolean;
   describedBy?: string;
   ref?: (element: HTMLInputElement) => void;
   onInput: (value: string) => void;
-  onTld?: (tld: string) => void;
 }) {
   return (
     <div
       dir="ltr"
       class={cn(
-        "flex h-11 items-center rounded-[var(--radius-lg)] border bg-background ps-4 focus-within:ring-2",
+        "flex h-11 items-center rounded-[var(--radius-lg)] border bg-background px-4 focus-within:ring-2",
         props.invalid ? "border-destructive focus-within:ring-destructive" : "border-input focus-within:ring-ring",
       )}
     >
@@ -218,32 +219,7 @@ export function NameField(props: {
         value={props.value}
         onInput={(event) => props.onInput(event.currentTarget.value)}
       />
-      <Show
-        when={(props.tlds?.length ?? 0) > 1}
-        fallback={<span class="shrink-0 pe-4 text-muted-foreground">.{props.tld}</span>}
-      >
-        <DropdownMenu placement="top-end" gutter={8}>
-          <DropdownMenuTrigger
-            aria-label={`Ending .${props.tld}`}
-            class={cn("flex h-full shrink-0 items-center gap-1.5 rounded-e-[var(--radius-lg)] ps-3 pe-4", focusRing)}
-          >
-            .{props.tld}
-            <IconCaretRight class="size-4 rotate-90 text-muted-foreground" />
-          </DropdownMenuTrigger>
-          <DropdownMenuContent aria-label="Endings">
-            <For each={props.tlds}>
-              {(tld) => (
-                <DropdownMenuItem onSelect={() => props.onTld?.(tld)}>
-                  <span dir="ltr">.{tld}</span>
-                  <Show when={tld === props.tld}>
-                    <IconCheck aria-label="Chosen" class="absolute end-3 size-4 text-primary-text" />
-                  </Show>
-                </DropdownMenuItem>
-              )}
-            </For>
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </Show>
+      <Show when={props.tld}><span class="shrink-0 text-muted-foreground">.{props.tld}</span></Show>
     </div>
   );
 }

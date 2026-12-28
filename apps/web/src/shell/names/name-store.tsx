@@ -14,18 +14,14 @@ export interface NameForSale {
 }
 
 export function NamesForSale(props: {
-  tld: string;
-  tlds: readonly string[];
   names: readonly NameForSale[];
-  onTld: (tld: string) => void;
   onOpen: (name: string) => void;
 }) {
   const [search, setSearch] = createSignal("");
   const found = () => props.names.filter((item) => item.name.includes(search().trim().toLowerCase()));
   return (
     <>
-      <NameField label="Name" placeholder="name" value={search()} tld={props.tld} tlds={props.tlds}
-        onInput={setSearch} onTld={(tld) => props.onTld(tld)} />
+      <NameField label="Search names" placeholder="Search names" value={search()} onInput={setSearch} />
       <Group label="For sale">
         <Rows label="Names for sale">
           <For each={found()}>
@@ -137,8 +133,8 @@ export function BidSheet(props: {
               <span aria-hidden="true" class="font-medium">Amount</span>
               <span class="text-sm text-muted-foreground">{props.available} available</span>
             </span>
-            <AmountInput wide label="Amount, USDm" unit="USDm" value={bid()} onInput={setBid} />
-            <p class="text-muted-foreground">At least {props.least} USDm.</p>
+            <AmountInput fill label="Amount, USDm" dollar value={bid()} onInput={setBid} />
+            <p class="text-muted-foreground">At least ${props.least}.</p>
           </div>
           <Button size="lg" type="submit" class="w-full" disabled={!ready()}>Bid</Button>
         </form>
@@ -177,9 +173,13 @@ export function NewAuction(props: { tld: string; label: string; onStart: (kind: 
           </For>
         </Rows>
       </Group>
+      <Group label="In USDm">
+        <Rows>
+          <Row label="Starts at" right={<AmountInput label="Starts at, USDm" dollar value={start()} onInput={setStart} />} />
+        </Rows>
+      </Group>
       <Rows>
-        <Row label="Starts at" right={<AmountInput label="Starts at, USDm" unit="USDm" value={start()} onInput={setStart} />} />
-        <Row label="Runs for" right={<AmountInput label="Runs for, days" unit="days" value={days()} onInput={setDays} />} />
+        <Row label="Days" right={<AmountInput label="Days" value={days()} onInput={setDays} />} />
       </Rows>
       <PageActions>
         <Button size="lg" class="w-full md:w-auto md:px-7" disabled={!label().trim()} onClick={() => props.onStart(kind())}>Start</Button>

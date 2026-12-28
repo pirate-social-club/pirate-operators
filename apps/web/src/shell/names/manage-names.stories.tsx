@@ -3,7 +3,7 @@ import { createSignal, untrack } from "solid-js";
 import { expect, userEvent, within } from "storybook/test";
 import { ManagementShell, type ManagementSection } from "../management/management-shell.tsx";
 import {
-  NoTld, PricePage, RecordsPage, ReservedNamesPage, SingleNamesPage, TldList, TldPage, type TldRecord,
+  NoTld, PricePage, RecordsPage, RenewalByLengthPage, ReservedNamesPage, SingleNamesPage, TldList, TldPage, type TldRecord,
 } from "./manage-names.tsx";
 import { priceRange, type LengthPrices, type PricedName, type UsernameTld } from "./names-model.ts";
 
@@ -41,9 +41,9 @@ const records = (wrong: boolean): readonly TldRecord[] => [
   { type: "DS", value: "41712 13 2 5d21…dcc8", state: "ok" },
 ];
 
-type Page = "list" | "tld" | "price" | "single" | "reserved" | "records";
+type Page = "both" | "list" | "tld" | "price" | "single" | "reserved" | "records";
 const TITLES: Partial<Record<Page, string>> = {
-  price: "Price", single: "Single names", reserved: "Reserved names", records: "Handshake records",
+  price: "Price", both: "Price", single: "Single names", reserved: "Reserved names", records: "Handshake records",
 };
 
 /** Works like the finished pages, and forgets everything on reload. */
@@ -71,11 +71,12 @@ function Manage(props: {
         : page() === "price" ? <PricePage prices={prices()} yearly={yearly()}
             coin={props.coin ? { symbol: "HARBOR", prices: COIN_PRICES, onePerMember: true, open: true } : undefined}
             onSave={(next) => { setPrices(next.prices); setYearly(next.yearly); setPage("tld"); }} />
+        : page() === "both" ? <RenewalByLengthPage first={PRICES} after={["Free", "10", "10", "50", "50", "100", "200", "1,000"]} />
         : page() === "single" ? <SingleNamesPage tld={open()} names={single()} adding={props.adding}
             onSave={(names) => { setSingle(names); setPage("tld"); }} />
         : page() === "reserved" ? <ReservedNamesPage tld={open()} own="club" names={reserved()} onChange={setReserved} />
         : page() === "records" ? <RecordsPage records={records(tld()?.state === "not-working")} onCheck={() => {}} />
-        : <TldPage tld={tld()!} price={priceRange(prices(), "USDm")} single={single().length}
+        : <TldPage tld={tld()!} price={priceRange(prices())} single={single().length}
             reserved={reserved().length + 1} auctions={props.auctions}
             onClaims={(on) => setTlds((list) => list.map((item) =>
               item.name === open() ? { ...item, state: on ? "working" as const : "off" as const } : item))}
@@ -98,7 +99,7 @@ export const PriceTooLow: Story = {
     const field = page.getByRole("textbox", { name: "3 characters, USDm" });
     await userEvent.clear(field);
     await userEvent.type(field, "20");
-    await expect(page.getByText("At least 25. Shorter names can’t cost less.")).toBeVisible();
+    await expect(page.getByText("At least $25. Shorter names can’t cost less.")).toBeVisible();
     await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
   },
 };
@@ -137,3 +138,9 @@ export const Desktop: Story = { name: "On a computer", render: () => <Manage /> 
 export const DesktopTld: Story = { name: "A TLD on a computer", render: () => <Manage page="tld" /> };
 export const PriceInCoin: Story = { name: "Later: prices in the community’s coin", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" coin /> };
 export const WithAuctions: Story = { name: "Later: a TLD with auctions", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="tld" auctions={1} /> };
+/** Needs a change in the contract first: today one renewal price counts for all names on a TLD. */
+export const RenewalByLength: Story = {
+  name: "To discuss: a renewal price for every length",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <Manage page="both" />,
+};

@@ -21,15 +21,14 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-const NAMES: Record<string, readonly NameForSale[]> = {
-  harbor: [
-    { name: "dj.harbor", price: "250 USDm" },
-    { name: "echo.harbor", price: "120 USDm", detail: "Auction, 2 days left" },
-    { name: "radio.harbor", price: "90 USDm" },
-  ],
-  lights: [{ name: "tide.lights", price: "60 USDm" }],
-};
-const RENEWAL = ["Renewal", "0.10 USDm a year"] as const;
+const NAMES: readonly NameForSale[] = [
+  { name: "dj.harbor", price: "$250" },
+  { name: "echo.harbor", price: "$120", detail: "Auction, 2 days left" },
+  { name: "radio.harbor", price: "$90" },
+  { name: "tide.lights", price: "$60" },
+];
+const RENEWAL = ["Renewal", "$0.10 a year"] as const;
+const PAID_IN = ["Paid in", "USDm"] as const;
 const image = (src: string) => <img src={src} alt="" class="size-full" />;
 const tokens = () => [
   { symbol: "USDm", name: "MegaUSD", amount: "25", worth: "$25.00", enough: true, icon: image(usdm) },
@@ -51,23 +50,22 @@ function Highest(props: { bidding?: boolean; outbid?: boolean }) {
   const [open, setOpen] = createSignal(start.bidding);
   const [top, setTop] = createSignal(start.outbid ? 140 : 120);
   const [bids, setBids] = createSignal(start.outbid ? 11 : 9);
-  const [outbid, setOutbid] = createSignal(start.outbid ? "130 USDm is back in your wallet" : undefined);
+  const [outbid, setOutbid] = createSignal(start.outbid ? "$130 is back in your wallet" : undefined);
   return (
     <NamesPage title="echo.harbor" onBack={() => {}}>
-      <NameAuction amount={top() + " USDm"} caption="Highest bid" outbid={outbid()} action="Bid" onAction={() => setOpen(true)}
-        facts={[["Bids", String(bids())], ["Ends in", start.outbid ? "1 day" : "2 days"], ["If you’re outbid", "Money back right away"], RENEWAL]} />
-      <BidSheet open={open()} name="echo.harbor" least={top() + 5} available="412.40 USDm" onClose={() => setOpen(false)}
+      <NameAuction amount={"$" + top()} caption="Highest bid" outbid={outbid()} action="Bid" onAction={() => setOpen(true)}
+        facts={[["Bids", String(bids())], ["Ends in", start.outbid ? "1 day" : "2 days"], ["If you’re outbid", "Money back right away"], RENEWAL, PAID_IN]} />
+      <BidSheet open={open()} name="echo.harbor" least={top() + 5} available="$412.40" onClose={() => setOpen(false)}
         onBid={(amount) => { setTop(Number(amount)); setBids((count) => count + 1); setOutbid(undefined); setOpen(false); }} />
     </NamesPage>
   );
 }
 
 function Store() {
-  const [tld, setTld] = createSignal("harbor");
   const [open, setOpen] = createSignal<string | null>(null);
   return <>{open() === null
     ? <NamesPage title="Names" onBack={() => {}}>
-        <NamesForSale tld={tld()} tlds={["harbor", "lights"]} names={NAMES[tld()]!} onTld={setTld} onOpen={setOpen} />
+        <NamesForSale names={NAMES} onOpen={setOpen} />
       </NamesPage>
     : open() === "echo.harbor" ? <Highest /> : <Buy name={open()!} />}</>;
 }
@@ -105,8 +103,8 @@ export const PriceDrops: Story = {
   globals: { viewport: { value: "phone", isRotated: false } },
   render: () => (
     <NamesPage title="echo.harbor" onBack={() => {}}>
-      <NameAuction amount="340 USDm" caption="Price now" action="Buy" onAction={() => {}}
-        facts={[["In 2 hours", "300 USDm"], ["Lowest price", "20 USDm"], ["If you’re too late", "You pay nothing"], RENEWAL]} />
+      <NameAuction amount="$340" caption="Price now" action="Buy" onAction={() => {}}
+        facts={[["In 2 hours", "$300"], ["Lowest price", "$20"], ["If you’re too late", "You pay nothing"], RENEWAL, PAID_IN]} />
     </NamesPage>
   ),
 };
@@ -116,7 +114,7 @@ export const Sealed: Story = {
   render: () => (
     <NamesPage title="echo.harbor" onBack={() => {}}>
       <NameAuction amount="9 bids" caption="Hidden until 30 Dec" action="Bid" onAction={() => {}}
-        facts={[["Lowest bid", "20 USDm"], ["Ends in", "2 days"], ["If you lose", "Money back on 30 Dec"], RENEWAL]} />
+        facts={[["Lowest bid", "$20"], ["Ends in", "2 days"], ["If you lose", "Money back on 30 Dec"], RENEWAL, PAID_IN]} />
     </NamesPage>
   ),
 };

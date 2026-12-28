@@ -175,7 +175,7 @@ function tooLow(prices: readonly string[]) {
     if (!price.trim()) continue;
     const now = value(price);
     if (Number.isNaN(now) || (now <= 0 && index > 0)) return { index, line: "Enter a price, or leave it empty." };
-    if (now < most) return { index, line: `At least ${shown}. Shorter names can’t cost less.` };
+    if (now < most) return { index, line: `At least $${shown}. Shorter names can’t cost less.` };
     most = now;
     shown = price.trim();
   }
@@ -191,21 +191,26 @@ export function UsernamePricePage(props: {
   onSave?: () => void;
 }) {
   const problem = () => tooLow(props.prices);
-  const field = (label: string, price: string, wrong: boolean, change: (price: string) => void) => (
-    <input
-      aria-invalid={wrong ? "true" : undefined}
-      aria-label={`${label}, USDm`}
-      autocomplete="off"
+  const field = (label: string, price: () => string, wrong: () => boolean, change: (price: string) => void) => (
+    <span
       class={cn(
-        "h-11 w-28 shrink-0 rounded-[var(--radius-lg)] border bg-background px-4 text-base outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring",
-        wrong ? "border-destructive" : "border-input",
+        "flex h-11 w-28 shrink-0 items-center rounded-[var(--radius-lg)] border bg-background px-4 focus-within:ring-2 focus-within:ring-ring",
+        wrong() ? "border-destructive" : "border-input",
       )}
       dir="ltr"
-      inputmode="decimal"
-      onInput={(event) => change(event.currentTarget.value)}
-      placeholder="Off"
-      value={price}
-    />
+    >
+      <Show when={/^\s*[\d.]/u.test(price())}><span aria-hidden="true">$</span></Show>
+      <input
+        aria-invalid={wrong() ? "true" : undefined}
+        aria-label={`${label}, USDm`}
+        autocomplete="off"
+        class="h-full w-full min-w-0 bg-transparent text-base outline-none placeholder:text-muted-foreground"
+        inputmode="decimal"
+        onInput={(event) => change(event.currentTarget.value)}
+        placeholder="Off"
+        value={price()}
+      />
+    </span>
   );
   return (
     <Page>
@@ -218,7 +223,7 @@ export function UsernamePricePage(props: {
               <li class="px-4 py-2 lg:py-1">
                 <div class="flex items-center gap-3">
                   <span class="min-w-0 flex-1 font-medium">{label}</span>
-                  {field(label, props.prices[index()] ?? "", problem()?.index === index(), (price) => props.onPrice?.(index(), price))}
+                  {field(label, () => props.prices[index()] ?? "", () => problem()?.index === index(), (price) => props.onPrice?.(index(), price))}
                 </div>
                 <Show when={problem()?.index === index()}>
                   <p class="pt-1 text-sm text-destructive-text" role="alert">{problem()!.line}</p>
@@ -231,7 +236,7 @@ export function UsernamePricePage(props: {
       <List>
         <li class="flex items-center gap-3 px-4 py-2 lg:py-1">
           <span class="min-w-0 flex-1 font-medium">Every year after the first</span>
-          {field("Every year after the first", props.yearly, false, (price) => props.onYearly?.(price))}
+          {field("Every year after the first", () => props.yearly, () => false, (price) => props.onYearly?.(price))}
         </li>
       </List>
       <Actions><Button class={action} disabled={problem() !== null} onClick={props.onSave} size="lg">Save</Button></Actions>
