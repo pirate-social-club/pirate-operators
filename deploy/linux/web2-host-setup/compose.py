@@ -62,8 +62,14 @@ class ComposeSteps(WriterSteps):
         require(opened is not None, "return_folder_unsafe")
         require(self.h.interactive(), "return_needs_a_terminal")  # A script must not be able to confirm this.
         # It can take half an hour, so it is looked at before anybody answers and before the copy is in place.
-        if "services" in self.c and self.writer_here(self.services()):
-            self.writer_ready()
+        public = self.writer_ready() if "services" in self.c and self.writer_here(self.services()) else None
+        writer = None
+        if "hostnameMode" in self.c and "live" in self.c["features"]:
+            # Placement saves the site's identities, and after that no pair can be made.
+            require(public, "hns_primary_live_refused",
+                    next="Private Live needs a storage writer on this server, and the services file in the choices, before the copy "
+                         "is put in place. Nothing is in place yet.")
+            writer = {"serviceHash": self.playback_pair()["serviceHash"], "paidOwner": public["paidOwner"]}
         typed = self.h.ask(CONFIRM)
         self.h.own(opened)
         original = opened.lstat()
@@ -81,6 +87,7 @@ class ComposeSteps(WriterSteps):
                 "migrationPlan": str(Path(self.done["tools"]) / "migration-plan.json"),
                 **({"sourceHead": this_release} if this_release else {}),
                 **({"hostnameMode": self.c["hostnameMode"]} if "hostnameMode" in self.c else {}),
+                **({"writer": writer} if writer else {}),
                 **({"hnsHostname": self.c["hnsHostname"]} if "hnsHostname" in self.c else {})}), seconds=900 + size // SLOWEST_DISK)
         except Stop as stop:
             if stop.report.get("reason") == "community_return_chain_unreadable":
@@ -256,33 +263,36 @@ class ComposeSteps(WriterSteps):
         require(hashlib.sha256(data).hexdigest() == self.c["services"]["sha256"], "services_digest_mismatch")
         return data
 
+    def playback_pair(self):
+        """The local writer makes and reserves both rights. `compose` binds them."""
+        admission = getattr(self.h, "playback_admission", self)
+        try:
+            pair = admission.reserve(self.c["hostname"], self.c["serverIpv4"])
+        except (OSError, ValueError):
+            raise Stop("hns_primary_live_refused") from None
+        if "playback_pair" not in self.done:
+            require(not os.path.lexists(self.root / "public/identities.json"), "live_writer_admission_changed")
+            self.save("playback_pair", pair)
+        require(self.done["playback_pair"] == pair, "live_writer_admission_changed")
+        # Sync the journal rename before identities exist, including on a retry.
+        directory = os.open(self.root, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        return pair
+
     def identities(self):
         key = {k: self.c[k] for k in ("communityKey",) if k in self.c}
         row = {"record": str(self.root / "public"), "inputs": str(self.state / "inputs"), "roles": str(self.keys / "roles"),
                "hostname": self.c["hostname"], **key}
         if "hostnameMode" in self.c and "live" in self.c["features"]:
-            # The local writer makes and reserves both rights. `compose` binds them.
-            admission = getattr(self.h, "playback_admission", self)
             require(not any(os.path.lexists(self.h.writer_etc / name) for name in ("sites.json", "public.json")),
                     "live_writer_admission_changed")
-            try:
-                pair = admission.reserve(self.c["hostname"], self.c["serverIpv4"])
-            except (OSError, ValueError):
-                raise Stop("hns_primary_live_refused") from None
             require(not self.done.keys() & {"measure", "install", "playback_intent", "playback", "attempts",
                                             "prepare", "review", "signed", "temporary_agent", "provisioned"},
                     "live_writer_admission_changed")
-            if "playback_pair" not in self.done:
-                require(not os.path.lexists(self.root / "public/identities.json"), "live_writer_admission_changed")
-                self.save("playback_pair", pair)
-            require(self.done["playback_pair"] == pair, "live_writer_admission_changed")
-            # Sync the journal rename before identity creation, including on a retry.
-            directory = os.open(self.root, os.O_DIRECTORY | os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-            row["serviceHash"] = pair["serviceHash"]
+            row["serviceHash"] = self.playback_pair()["serviceHash"]
         if self.c["drawingSender"]:
             row["drawing"] = {"directory": str(self.keys / "drawing"), "stateRoots": [str(self.state), str(self.release)]}
         if ("hnsHostname" in self.c or "hostnameMode" in self.c) and not self.brought("hns"):
@@ -550,7 +560,6 @@ class ComposeSteps(WriterSteps):
         prior = self.done.get("prepare")
         require(prior is None or prior["host"] == str(output), "inputs_changed_after_prepare")
         private = "playback" in facts
-        require(not private or "returning" not in facts, "private_live_return_refused")
         pinned = self.done.get("playback")
         require(pinned is None or private and pinned["host"] == str(output), "inputs_changed_after_prepare")
         request = {

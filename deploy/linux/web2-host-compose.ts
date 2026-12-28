@@ -352,7 +352,7 @@ async function describeIngress(facts: HostIngressFacts, identities: IngressIdent
     if (refusal === "hns_primary_approval_mismatch" && prepareReturn) await prepareReturn(ingress, "prior");
     else if (refusal) throw Error(refusal);
     // A new placement approval cannot authorize dropping the old Live policy.
-    else if (!privateLive && prepareReturn) await prepareReturn(ingress, "current");
+    else if (prepareReturn) await prepareReturn(ingress, "current");
   }
   return ingress;
 }
@@ -369,7 +369,6 @@ export async function composeHost(input: {
 }): Promise<HostFiles> {
   const { facts, identities, issuer, bootstrap } = input;
   if (Object.hasOwn(facts, "primary")) requireRegistrarPins();
-  assert(!facts.playback || !facts.returning, "private_live_return_refused");
   const { paths, ports, installationId, hostname } = facts;
   insist(facts.schema === "pirate.web2-host-facts/1" && identities.hostname === hostname, "host_setup_facts_invalid");
   refusePlaceholders(input.services);
@@ -482,8 +481,7 @@ export async function composeHost(input: {
   insist(Boolean(drawing) === (services.drawingMinimumWei !== undefined), "host_setup_funding_invalid");
   // The release refuses this too, but only after the host policy is signed.
   insist(drawing?.drawingWallet.toLowerCase() !== services.controller, "reward_drawing_wallet_role", 409);
-  // A return keeps the request dormant. Only prizes can require these origins then.
-  if (has("rewards") || (facts.returning === undefined && songEngagement && Object.hasOwn(songEngagement, "requested")))
+  if (has("rewards") || (songEngagement && Object.hasOwn(songEngagement, "requested")))
     origins.push("https://bridge.very.org", "https://verify.very.org");
   if (has("rewards")) {
     const rewards = fields(row.rewards, ["token", "decimals", "operatorWallet", "payoutWallet", "veryAppId", "rpcUrl", "group"]);

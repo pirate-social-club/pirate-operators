@@ -42,7 +42,7 @@ PARTS = {
     "release": "003a645138731fb69f62756c0772d9d45e0d232bce84cba76648293a0d8aae8d",
     "names": "3c0b9cac0f85622f2928a4893267febc802196d0d1be49167c2e915cad5d6fff",
     "writer": "f06c1ac01a43b0f12dfa1d2d3992cd67c11dfe4c6611fe5e530b03197c84ea7d",
-    "compose": "b0bd2bbe41634262c3639068177f55cd670752d5ea8102f577d343e9d68c8fff",
+    "compose": "75f8729275a4baa3afd123df91df0a6e07de743fb58627902f8558ea6a7be18f",
     "approval": "df2b110076b172bf99f55f83eb09e94b98f731e13155a1fd6a8c2be4d334167b",
     "units": "f0642f10ef22ae0f4253244084c5111d1b8b8defec6eca3dc3069e39dc765e2a",
     "private": "ac18044aaced58ae6d779493b1aa6cfe427739a54e82c3ecd20dcfd4a2878f4c",
@@ -146,9 +146,6 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, PrivateLiveSt
     def steps(self):
         # A Unix socket path is limited to 107 bytes. Check before keys exist.
         require(len(str(self.keys / "agent/socket/temporary")) < 104, "choices_hostname_too_long")
-        if "returning" in self.c and "returned" in self.done:
-            require("playback" not in self.done and "playback_intent" not in self.done
-                    and not ("hostnameMode" in self.c and "live" in self.c["features"]), "private_live_return_refused")
         if self.asking:
             self.names_open()
         if "choices" in self.done:
@@ -174,7 +171,6 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, PrivateLiveSt
             trust = self.node("web2-host-compose-cli.ts", "--action", "primary-trust", "--request", self.root / "steps.json")
             require(trust == {"state": "challenge-only"}, "hns_primary_trust_unavailable")
         if "returning" in self.c:
-            require(not ("hostnameMode" in self.c and "live" in self.c["features"]), "private_live_return_refused")
             self.remove_opened()
         self.step("issuer", self.issuer)
         public = self.step("identities", self.identities)
