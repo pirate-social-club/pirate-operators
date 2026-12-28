@@ -591,7 +591,8 @@ test("primary Handshake return asks for the missing mode before taking credentia
   await put(opened, { "copy-sha256": copySha256 });
   await writeFile(marker, "untouched", { mode: 0o600 });
   const before = await stat(join(opened, backend));
-  const run = async (mode: string | undefined, ...args: string[]) => {
+  const run = async (mode: string | undefined, ...args: string[]) => load(mode, "", args);
+  const load = async (mode: string | undefined, pin: string, args: string[] = []) => {
     await writeFile(file, JSON.stringify({ schema: "pirate.web2-host-setup/1", hostname: name, hostnameMode: mode,
       serviceUser: "operator", serverIpv4: "192.0.2.10", features: [],
       shipment: { directory: folder, sha256: "1".repeat(64) }, returning: { directory: opened, copySha256 },
@@ -606,6 +607,7 @@ class Machine(m.Host):
     setup = keys = library = runtime = Path(sys.argv[2]).parent
     def check(self): raise m.Stop("host_touched")
     def own(self, path): raise AssertionError("ownership changed")
+${pin}
 with contextlib.redirect_stderr(io.StringIO()) as output:
     assert m.main(sys.argv[2:], Machine()) == 1
 print(output.getvalue())`, join(root, "deploy/linux/web2-host-setup-cli.py"), file, ...args], { encoding: "utf8" }));
@@ -616,9 +618,11 @@ print(output.getvalue())`, join(root, "deploy/linux/web2-host-setup-cli.py"), fi
     assert.match(refused.next, /hostnameMode.*hns-primary/);
     assert.equal(await readFile(marker, "utf8"), "untouched");
   }
-  // The corrected repeat reaches this release's trust check.
-  assert.equal((await run("hns-primary")).error, "hns_primary_trust_unavailable");
+  // The corrected repeat needs the registrar pin before it takes the key or reaches the host.
+  assert.equal((await load("hns-primary", "m.PRIMARY_REGISTRAR_SHA256 = None")).error, "hns_primary_trust_unavailable");
   assert.equal(await readFile(marker, "utf8"), "untouched");
+  assert.equal((await run("hns-primary")).error, "host_touched");
+  assert.equal(existsSync(marker), false);
   assert.equal((await stat(join(opened, backend))).ctimeMs, before.ctimeMs);
   assert(!existsSync(join(folder, name.replaceAll(".", "-"), "steps.json")));
 });
@@ -685,7 +689,17 @@ test("primary Handshake preparation keeps the opened copy and distinguishes a ch
   const check = (change = {}) => placeHostReturn({ ...request, ...change }, { addresses: async () => assert.fail("no DNS fallback") });
   await assert.rejects(check({ oldServer: serverIpv4 }), /community_return_old_server_not_confirmed/);
   await assert.rejects(check({ copySha256: "b".repeat(64) }), /community_return_other_copy/);
-  const reply = await check();
+  // This release has the registrar pin, so the return goes on to the chain, which does not answer here.
+  await assert.rejects(check(), /community_return_chain_unreadable/);
+  assert.equal(existsSync(target), false);
+  // A release without the pin only reports the identity that it checked.
+  const reply = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", `
+import { registerHooks } from "node:module";
+registerHooks({ load: (url, context, next) => url.endsWith("/primary-registrar.ts") ? { shortCircuit: true, format: "module",
+  source: "export const primaryRegistrarKeys = []" } : next(url, context) });
+const { placeHostReturn } = await import(${JSON.stringify(new URL("../deploy/linux/web2-host-return.ts", import.meta.url).href)});
+console.log(JSON.stringify(await placeHostReturn(${JSON.stringify(request)}, { addresses: async () => { throw Error("no DNS fallback"); } })));`],
+    { encoding: "utf8" })) as Extract<Awaited<ReturnType<typeof check>>, { primary: unknown }>;
   assert("primary" in reply && !("placed" in reply));
   const { tlsCertSha256, allowedSpkiSha256 } = entrance;
   const identity = { name, tlsCertSha256, allowedSpkiSha256, origin: "https://" + name };

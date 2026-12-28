@@ -20,7 +20,7 @@ cannot serve this loopback connection.
 2. Keep the existing writer and all paid records. The original peer
    configuration, running release and incoming release must agree on
    all five writer file digests. The reviewed `bee-proxy.mjs` SHA-256 is
-   `97518ef02497b661e9ecc091bc2d5b10cdb8d0033cad10b6902bd851974a7c21`.
+   `8147d90f5cc9267e748d3e6206513209f2acc2e76ada6bba6de8772907317841`.
    A writer change needs a separate plan
    that works on both upgrade and return. Do not replace the writer to
    satisfy an incompatible shipment.
@@ -59,7 +59,9 @@ contains `probeReference` and `probeSha256` for a known whole piece.
 The private token belongs in the host state directory under
 `private-playback/token`, outside every container mount. Never copy it
 into the runtime directory. The private socket template accepts one
-connection per serve boot. The manager owns the disposable child and
+connection at a time. The site starts without its reader or author,
+answers Live with 503 while either is away, and keeps connecting. Each
+new connection is checked in full. One failed read or upload ends alone. The manager owns the disposable child and
 keeps the mounted parent. After a crash, upgrade or permitted return,
 the next boot verifies the installed records again. A move also requires
 fencing the old writer, preserving paid bindings, fresh placement and

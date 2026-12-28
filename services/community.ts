@@ -1,4 +1,4 @@
-import { createSiweMessage } from "viem/siwe";
+import { signInText } from "../packages/community/ordinary-sign-in.ts";
 import { verifyMessage, isAddress, type Address, type Hex } from "viem";
 import {
   check,
@@ -43,7 +43,7 @@ export async function community(request: Request, env: Env, store: AsyncStore) {
     check(isAddress(wallet), "invalid_wallet");
     const nonce = crypto.randomUUID().replaceAll("-", "");
     const now = await store.now();
-    const message = createSiweMessage({
+    const message = signInText({
       address: wallet,
       chainId: signatureChainId(env),
       domain: env.COMMUNITY_DOMAIN,

@@ -1125,7 +1125,7 @@ sudo sha256sum /var/lib/pirate-web2-operator/*.json
 
 Those are two more fields of the same object in `choices.json`. Change nothing else there except the ENS fields, because setup refuses other changed choices.
 
-Before sending the recognition key, check the address mode in `choices.json`. The optional `hnsHostname` above redirects to `hostname`. If `hostnameMode` is `hns-primary`, stop here and do not send the key. This release lacks the trusted registrar pin for a primary Handshake name. Even with `services`, setup refuses with `hns_primary_trust_unavailable` before it touches the key file. Wait for a release with independently reviewed registrar trust. Do not change the mode to get past the check.
+Before sending the recognition key, check the address mode in `choices.json`. The optional `hnsHostname` above redirects to `hostname`. If `hostnameMode` is `hns-primary`, add `services` before you send the key. Without it, setup refuses with `hns_primary_trust_unavailable` before it touches the key file. A release without the registrar’s pinned approval key refuses the same way. In that case wait for a release that has it. The pin does not open the site. A primary site stays closed to visitors until the registrar’s signed approval arrives. Do not change the mode to get past the check.
 
 Setup compares the recognition key with the profile before anything is signed. A mistake there could not be corrected after registration. The administrator logs in to the server with the account in `ADMIN_DESTINATION`, checks that `/dev/shm/recognition-key.json` is absent (even a broken symbolic link counts as occupied) and keeps the login open through cleanup. If the path is occupied, stop. The operator then sends the key straight from Infisical to the server’s memory. `IDENTIFY_HOST` is the host in the binding.
 
@@ -1325,7 +1325,24 @@ The operator runs `setup`. Then the owner reviews and approves. Until then “Us
 
 ### Approval 2, “Install on this server”
 
-Plan and arm only now, when the owner is present for approval 2. The owner may take a break of days before this. Never leave registration open over a pause. The service refuses to register 15 minutes after `arm-service`. If the owner stops after `armed`, or the 15 minutes have passed, run `disarm`. To go on later, use a new empty `ORIGIN_JOURNAL`, run `plan` again, have its `review` approved and arm once. That is allowed only if no registration was sent. The old journal cannot arm again.
+Plan and arm only now, when the owner is present for approval 2. The owner may take a break of days before this. Never leave registration open over a pause. The service refuses to register 15 minutes after `arm-service`. If the owner stops after `armed`, or the 15 minutes have passed, run `disarm` and require `contained` or `closed`. After `disarm_outcome_unknown_do_not_retry`, do not repeat it, and call the reviewer. Closing removes the key from the service. It does not cancel a request that the service already accepted, or a registration that is already signed. Keep `REQUEST`, `REVIEW` and the whole `ORIGIN_JOURNAL`. The old journal cannot arm again.
+
+The next step depends on the main address.
+
+- With an ordinary web address, use a new empty `ORIGIN_JOURNAL`, run `plan` again, have its `review` approved and arm once. That is allowed only if no registration was sent. First run `observe` with the old `REQUEST` and `REVIEW`. If it says `signed`, `dispatched`, `confirming`, `safe` or `closed`, follow that original instead. An error settles nothing.
+- With a Handshake name as the main address (`hostnameMode` is `hns-primary`), a request that the service accepted before it was closed can still claim the registration until the end time of that opening, 15 minutes after `arm-service` started. An earlier `prepared` therefore proves nothing. After `disarm` answers `contained`, wait until 20 minutes after the last `arm-service` command ended, then run `observe` with the old `REQUEST` and `REVIEW`: only if it says `prepared` may you correct the list with `site-apply` if needed and open once more with a new journal and a new `plan`; after any other answer do not open again and ask the reviewer. Leave the closed service unchanged until then, even for other sites.
+
+  ```sh
+  node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"
+  ```
+
+  When the 20 minutes have passed:
+
+  ```sh
+  node harness/enrollment-origin-cli.ts observe "$REQUEST" "$REVIEW"
+  ```
+
+  After `prepared`, [the reference](BARE-SERVER-REFERENCE.md#open-registration-again-for-a-primary-handshake-site) has the commands for the list and the new opening. Keep the old `REQUEST` under another name. After any other answer, the reviewer follows [If registration is unresolved](self-hosting/launch-setup.md#if-registration-is-unresolved). This does not lift the stop for `hns-primary` in step 6.
 
 1. The administrator exports the plan, which exists only now, and sends it to the operator as `PREPARATION`.
 
@@ -1334,7 +1351,7 @@ Plan and arm only now, when the owner is present for approval 2. The owner may t
    sudo jq -e '.plan | {profile, config, uri}' "$STATE/wizard/web2-wizard-original.json" > "$OUT/preparation.json"
    ```
 
-2. The operator writes `REQUEST`. `COMPLETE` is `complete.json` from step 4, `ENROLLMENT_POLICY` the policy from step 4 as its own file, and `ORIGIN_JOURNAL` a new empty private folder. `SITE` is the installation ID.
+2. The operator writes `REQUEST`. `COMPLETE` is `complete.json` from step 4, `ENROLLMENT_POLICY` the policy from step 4 as its own file, and `ORIGIN_JOURNAL` a new empty private folder. `SITE` is the installation ID. A site whose own address is a Handshake name must [be approved first](BARE-SERVER-REFERENCE.md#approve-a-primary-handshake-site), and then takes `target` from that answer.
 
    ```sh
    jq -n --slurpfile complete "$COMPLETE" --slurpfile trust "$HOST_TRUST" --slurpfile host "$HOST_POLICY" \

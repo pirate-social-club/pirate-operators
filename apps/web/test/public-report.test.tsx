@@ -23,11 +23,12 @@ test("only explicit public HTTPS locations survive projection", () => {
     undefined, null, 1, {}, "", "/report", "//reports.invalid", "http://reports.invalid",
     "javascript:void(0)", "data:,test", "https:reports.invalid", "https:///reports.invalid",
     "https://@reports.invalid", "https://role:pass@reports.invalid", "https://bad..invalid",
-    "https://reports.invalid:99999", "https://reports.invalid\\path", "https://reports.invalid/%3F",
+    "https://club.7/report", "https://club.0x1/report", "https://reports.invalid:99999", "https://reports.invalid\\path", "https://reports.invalid/%3F",
     "https://reports.invalid/../other", "https://reports.invalid/;session=id",
     destination + "?", destination + "?id=1", destination + "#", destination + "#state",
     " " + destination, destination + "\n", destination + "/a b", destination + "x".repeat(2048),
   ]) expect(JSON.stringify(publicReport(value))).toBe("{}");
+  expect(publicReport("https://club.77c/report")).toEqual({ reportUrl: "https://club.77c/report" });
   expect(publicReport("https://REPORTS.invalid")).toEqual({ reportUrl: "https://reports.invalid/" });
 });
 

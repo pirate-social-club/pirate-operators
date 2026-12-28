@@ -93,8 +93,9 @@ test("private Live native configuration reserves the socket for the application 
 // Simulate the already verified original, Directory answer and unrelated
 // publisher ports. Keep the D1 original check, Linux entry, installed Live
 // composition, HTTP handlers, publication journal and service fetch real.
+// This takes 99 to 106 seconds on GitHub. The next batch splits it.
 test("private Live installed media read, restart, replacement and retirement through body completion",
-  { timeout: 120_000 }, async t => {
+  { timeout: 240_000 }, async t => {
   const { render, selected, config, origin, communityId, original } = await installation();
   const upgrade = { originalDigest: selected.originalDigest, record: { body: { generation: 2 } },
     releaseSha256: "e".repeat(64) };

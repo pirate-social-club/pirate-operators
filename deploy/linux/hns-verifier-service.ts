@@ -10,6 +10,7 @@ import { pathToFileURL } from "node:url";
 import { privateDirectory } from "./backend-state.ts";
 import { readPrivateJSON } from "./installed-records.ts";
 import { createHnsVerifier } from "./hns-verifier.ts";
+import { writeHnsVerifierSettings } from "./hns-verifier-settings.ts";
 
 type Site = Parameters<typeof createHnsVerifier>[0]["site"];
 type Configuration = {
@@ -115,7 +116,16 @@ export async function startHnsVerifierService(file: string, connectTls: NonNulla
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+const main = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (main && process.argv[2] === "--settings") {
+  try {
+    assert(process.argv.length === 4, "hns_settings_refused arguments");
+    console.log(JSON.stringify(await writeHnsVerifierSettings(process.argv[3]!, file => listeners(file, connect))));
+  } catch (error) {
+    console.error((error as Error).message);
+    process.exitCode = 1;
+  }
+} else if (main) {
   try {
     assert(process.argv.length === 3);
     const service = await startHnsVerifierService(process.argv[2]!);

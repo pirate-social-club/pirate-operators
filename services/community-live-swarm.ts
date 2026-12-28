@@ -2696,18 +2696,22 @@ export function createSwarmLiveTransport(
         controller.abort();
       }
     },
-    async readMedia(broadcast, path) {
+    async readMedia(broadcast, path, share) {
       checkSite(broadcast);
       const rows = await events(broadcast);
       const row = [...rows].reverse().find((event) => event.kind === "media" && event.path === path && event.reference);
-      if (!row?.reference) return null;
-      try {
-        const response = await readObject(row.reference, AbortSignal.timeout(VIEWER_READ_TIMEOUT_MS));
-        if (response.status === 200 && !response.redirected) return new Uint8Array(await response.arrayBuffer());
-      } catch {
-        // A transport or body timeout does not invalidate a published reference.
-      }
-      throw new CommunityError("live_media_unavailable", 503);
+      const reference = row?.reference;
+      if (!reference) return null;
+      const read = async () => {
+        try {
+          const response = await readObject(reference, AbortSignal.timeout(VIEWER_READ_TIMEOUT_MS));
+          if (response.status === 200 && !response.redirected) return new Uint8Array(await response.arrayBuffer());
+        } catch {
+          // A transport or body timeout does not invalidate a published reference.
+        }
+        throw new CommunityError("live_media_unavailable", 503);
+      };
+      return share ? share(reference, read) : read();
     },
     async status(broadcast) {
       await checkPublication(broadcast);

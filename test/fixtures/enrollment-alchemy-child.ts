@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 
 process.umask(0o077);
 const [action, input] = process.argv.slice(2);
-const { directory, file, target, state, key, cut, primary, replacement } = JSON.parse(input!);
+const { directory, file, target, state, key, cut, primary, replacement, steps } = JSON.parse(input!);
 interface Cloud { database?: boolean; subdomain?: unknown; version: number; bindings: Record<string, unknown>[]; tags: string[]; ledger: unknown[]; log: string[] }
 const cloud: Cloud = JSON.parse(readFileSync(file, "utf8"));
 const save = () => writeFileSync(file, JSON.stringify(cloud));
@@ -15,7 +15,7 @@ const reply = (result: unknown, status = 200, info?: object) => new Response(JSO
   ? { success: true, errors: [], messages: [], result, ...(info ? { result_info: info } : {}) }
   : { success: false, errors: [{ code: result, message: "refused" }], messages: [], result: null }),
   { status, headers: { "content-type": "application/json" } });
-const time = "2026-12-01T00:00:00.000000Z", script = "/workers/scripts/" + target.prefix;
+const time = "2026-12-01T00:00:00.000000Z", script = "/workers/scripts/" + target.prefix, worker = "/workers/workers/" + target.workerId;
 const uuid = (n: number) => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
 function answer(method: string, path: string, body: string, form?: FormData) {
   const db = { uuid: target.databaseId, name: target.prefix + "-hosted-db", version: "production", created_at: time };
@@ -23,12 +23,17 @@ function answer(method: string, path: string, body: string, form?: FormData) {
     if (method === "POST") { cloud.database = true; return reply(db); }
     return reply(cloud.database ? [db] : [], 200, { page: 1, per_page: 100, count: 1, total_count: 1 });
   }
+  if (path === "/tokens/verify") return reply({ id: "fixture", status: "active" });
   if (path === "/d1/database/" + target.databaseId) return reply(db);
+  if (path === worker) return reply({ id: target.workerId, name: target.prefix });
+  if (path.startsWith(worker + "/versions/")) return reply({ id: path.slice((worker + "/versions/").length), main_module: "worker.mjs",
+    bindings: cloud.bindings, modules: [{ name: "worker.mjs", content_type: "application/javascript+module",
+      content_base64: readFileSync(join(directory, "worker/worker.mjs")).toString("base64") }] });
   if (path.endsWith("/query")) {
-    const sqlite = new DatabaseSync(file + ".sqlite"), { sql } = JSON.parse(body);
+    const sqlite = new DatabaseSync(file + ".sqlite"), { sql, params = [] } = JSON.parse(body);
     try {
       let results: unknown[] = [];
-      if (/^\s*(select|pragma)/i.test(sql)) results = sqlite.prepare(sql).all(); else sqlite.exec(sql);
+      if (/^\s*(select|pragma)/i.test(sql)) results = sqlite.prepare(sql).all(...params); else sqlite.exec(sql);
       return reply([{ success: true, results, meta: { served_by_primary: true } }]);
     } finally { sqlite.close(); }
   }
@@ -69,6 +74,9 @@ function answer(method: string, path: string, body: string, form?: FormData) {
   }
   return reply(10007, 404);
 }
+const installed = () => readFileSync(join(directory, "managed-web2-package.json"), "utf8");
+const original = installed();
+let lost = false;
 globalThis.fetch = async (url, init) => {
   const request = new Request(url as string, init), at = new URL(request.url);
   const path = at.pathname.replace("/client/v4/accounts/" + target.accountId, "");
@@ -77,9 +85,15 @@ globalThis.fetch = async (url, init) => {
   // The program ends at this request: before it arrives, or after its effect.
   const point = request.method === "PUT" ? "upload" : request.method === "DELETE" ? "delete" : "";
   if (cut === "before-" + point) process.exit(9);
+  // The new package is in its place, and nothing was sent for it yet.
+  if (cut === "installed" && installed() !== original) process.exit(9);
+  if (lost) return reply(10000, 403);
   const response = answer(request.method, path, body, form);
   save();
   if (cut === "after-" + point) process.exit(9);
+  // The effect stays and its answer is lost. A refusal ends at once, where
+  // Alchemy would ask a dead network again for minutes.
+  if (cut === "lost-" + point) { lost = true; return reply(10000, 403); }
   return response;
 };
 const env = { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, HOME: directory, ALCHEMY_HOME: directory, CI: "true", NO_COLOR: "1", DO_NOT_TRACK: "1",
@@ -118,4 +132,21 @@ if (action === "arm" || action === "disarm") {
     } } });
   while (states.push(await inspect()) < 4 && states.at(-1)!.interrupted);
   writeFileSync(file + ".states", JSON.stringify(states));
+}
+if (action === "site") {
+  const [{ runSite }, { originProvider }] = await Promise.all([
+    import("../../harness/enrollment-site.ts"), import("../../harness/enrollment-origin-provider.ts")]);
+  const { accountId, workerId, databaseId, projectId, registrarReference } = target;
+  const custody = { state, read: async (_path: string, name: string) => {
+    if (name !== "CLOUDFLARE_API_TOKEN") throw Error("a site change reads no key");
+    return "fixture-cloudflare-token-of-32-characters";
+  } };
+  const results: unknown[] = [];
+  for (const { journal, site, packageDigest, review } of steps) {
+    // As the command does: a fixed code, or an unknown error.
+    results.push(await runSite(directory, journal, { accountId, workerId, databaseId, projectId, registrarReference, packageDigest }, site,
+      (selected, rebuild) => originProvider(directory, selected, rebuild, { openCustody: async () => custody }), review)
+      .catch(error => ({ error: error.code ?? String(error.stack), ...error.details })));
+  }
+  writeFileSync(file + ".states", JSON.stringify(results));
 }

@@ -122,11 +122,13 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
   }
   if (scenario === 68) return refused(/private_live_runtime_path/);
   if (scenario === "playback") {
-    await writeFile(authorFile, "e".repeat(64));
+    // The site's own feed key decides its start. The author's right does not.
+    await writeFile(feedKeyFile, "0x" + "52".repeat(32));
     await refused(/private_live_custody_changed/);
-    await writeFile(authorFile, writer);
+    await writeFile(feedKeyFile, feed);
     await assert.rejects(lstat(join(runtime, "private-live.sock")), { code: "ENOENT" });
-    t.diagnostic("Changed writer custody prevented serve.");
+    await writeFile(authorFile, "e".repeat(64));
+    t.diagnostic("A changed feed key prevented serve.");
   }
 
   const media = "/bzz/" + "a".repeat(64) + "/", check = "/pirate-writer/identity";
@@ -229,6 +231,13 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
             });
           }).once("error", reject).end();
         });
+        const author = () => new Promise<{ status: number; proof?: string }>((resolve, reject) => {
+          request({ socketPath: join(dirname(socket), "author.sock"), method: "HEAD", path: check,
+            headers: { host: new URL(nodeUrl).host }, agent: false, signal: AbortSignal.timeout(2000) }, res => {
+            res.resume();
+            resolve({ status: res.statusCode!, proof: res.headers["x-pirate-writer-lifetime"] as string });
+          }).once("error", reject).end();
+        });
         async function closed() {
           assert.equal((await read()).status, 503);
           assert.equal((await read("GET", media)).status, 503);
@@ -246,6 +255,11 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
           return { headReader, mediaReader, expected: hashJson({ ...identity, bootId: reader }) };
         }
         await closed();
+        if (!restart && scenario === "playback") {
+          assert.deepEqual(await author(), { status: 503, proof: undefined });
+          await writeFile(authorFile, writer);
+          t.diagnostic("The site served without its author, with Live closed.");
+        }
         if (!restart) await once(supervisor.listen(join(runtime, "private-live.sock")), "listening");
         if (!restart && scenario === "playback") {
           for (const mode of ["stall", "wrong"] as const) {
@@ -258,14 +272,9 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
         }
         let blocked: Promise<number> | undefined;
         const first = await recover();
-        const author = () => new Promise<{ status: number; proof?: string }>((resolve, reject) => {
-          request({ socketPath: join(dirname(socket), "author.sock"), method: "HEAD", path: check,
-            headers: { host: new URL(nodeUrl).host }, agent: false, signal: AbortSignal.timeout(2000) }, res => {
-            res.resume();
-            resolve({ status: res.statusCode!, proof: res.headers["x-pirate-writer-lifetime"] as string });
-          }).once("error", reject).end();
-        });
-        assert.deepEqual(await author(), { status: 204, proof: hashJson({ ...identity, bootId: app.bootId, role: "author" }) });
+        const authorProof = { status: 204, proof: hashJson({ ...identity, bootId: app.bootId, role: "author" }) };
+        await until(async () => (await author()).status === 204, "author did not answer");
+        assert.deepEqual(await author(), authorProof);
         if (scenario === "replacement") {
           // Simulate the application holding the completed bytes at its release
           // check. The next HEAD and referenced GET must reveal replacement.
@@ -275,7 +284,7 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
           control!.destroy();
           await until(async () => (await read()).status === 503, "reader not retired");
           const next = await recover();
-          assert.deepEqual(await author(), { status: 503, proof: undefined });
+          assert.deepEqual(await author(), authorProof, "the author did not accept the new reader");
           const final = await read(), referenced = await read("GET", feedReply.body);
           assert.equal(final.status, 204);
           assert.equal(referenced.status, 200);
@@ -316,12 +325,14 @@ export async function playbackOutage(t: TestContext, path: string, config: Web2L
             partial = false;
             await recover();
             assert([0, 503].includes(await blocked));
+            const held = control, before = await read();
             failed = true;
-            assert.equal((await read("GET", media)).status, 503);
-            await closed();
+            assert.deepEqual(await read("GET", media), { ...before, status: 503 });
             failed = false;
-            await recover();
-            t.diagnostic("Lost reader and failed Bee read each required a fresh probe on the same application boot.");
+            assert.equal((await read("GET", media)).status, 200);
+            assert.deepEqual(await read(), before);
+            assert.equal(control, held);
+            t.diagnostic("A lost reader required a fresh probe. A failed Bee read ended alone.");
           }
         }
         run.child.kill("SIGTERM");

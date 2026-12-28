@@ -585,6 +585,8 @@ test("an answer conflict never repeats the same reservation or answer", { timeou
 
 // Capture real Node fetch and viem failures before song() blocks fetch.
 // Loopback is the only interface in the hosted root test network.
+// The name localhost can mean ::1 to listen and 127.0.0.1 to connect while
+// another test holds an extra address there, so both sides use the address.
 async function interruptedRead(t: TestContext, contract: boolean, reset = true) {
   let cuts = 0;
   const listener = createServer(socket => {
@@ -593,13 +595,13 @@ async function interruptedRead(t: TestContext, contract: boolean, reset = true) 
       if (reset) socket.resetAndDestroy();
       else socket.destroy();
     });
-  }).listen(0, "localhost");
+  }).listen(0, "127.0.0.1");
   await once(listener, "listening");
   try {
     const address = listener.address();
     assert.ok(address && typeof address !== "string");
     const client = createPublicClient({
-      transport: http("http://localhost:" + address.port, { retryCount: 0, timeout: 3_000 }),
+      transport: http("http://127.0.0.1:" + address.port, { retryCount: 0, timeout: 3_000 }),
     });
     const failure = await (contract ? client.readContract({
       address: zeroAddress, functionName: "configuration",

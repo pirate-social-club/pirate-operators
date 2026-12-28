@@ -1,4 +1,4 @@
-# Example only. No installation target and no community service dependency.
+# For one registrar on a machine that serves no community site.
 [Unit]
 Description=Private registrar Handshake verifier
 Wants=network-online.target
@@ -11,7 +11,7 @@ Type=simple
 User=registrar-verifier
 Group=registrar-verifier
 WorkingDirectory=/opt/registrar-verifier
-ExecStart=/usr/bin/node deploy/linux/hns-verifier-service.ts /etc/registrar-verifier/service.json
+ExecStart=/opt/registrar-verifier/node --max-old-space-size=96 /opt/registrar-verifier/verifier.mjs /etc/registrar-verifier/service.json
 Restart=on-failure
 RestartSec=15
 TimeoutStopSec=15
@@ -25,5 +25,10 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 CapabilityBoundingSet=
 LimitCORE=0
 LimitNOFILE=1024
-MemoryMax=512M
+MemoryMax=192M
+MemorySwapMax=0
+OOMScoreAdjust=900
 TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

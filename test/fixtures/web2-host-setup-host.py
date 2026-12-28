@@ -20,6 +20,8 @@ spec = importlib.util.spec_from_file_location("setup", sys.argv[2])
 setup = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(setup)
 root = Path(settings["root"])
+if settings.get("unpinned"):
+    setup.PRIMARY_REGISTRAR_SHA256 = None
 if "caddySha256" in settings:
     sys.modules["web2_host_setup_release"].CADDY = settings["caddySha256"]
 RECEIVER_FILE = sys.modules["web2_host_setup_record"].RECEIVER

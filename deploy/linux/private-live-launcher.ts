@@ -26,6 +26,27 @@ function localRead(directory: string, host: string, method: string, path: string
   });
 }
 
+/** Joins callers of one check. All who ask share the next run, which starts
+ * only after they asked, so an older answer never stands in for a new one. */
+export function joined<T>(run: () => Promise<T>) {
+  let running: Promise<T> | undefined, next: Promise<T> | undefined;
+  return () => next ??= (async () => {
+    await running?.catch(() => {});
+    next = undefined;
+    return running = run();
+  })();
+}
+
+function until<T>(result: Promise<T>, signal?: AbortSignal) {
+  if (!signal) return result;
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(signal.reason);
+    if (signal.aborted) stop();
+    signal.addEventListener("abort", stop, { once: true });
+    void result.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+  });
+}
+
 export async function openPrivatePlayback(runtime: string, identity: Identity,
   probe: Probe, signal?: AbortSignal) {
   const directory = join(runtime, "private-live");
@@ -65,7 +86,9 @@ export async function openPrivatePlayback(runtime: string, identity: Identity,
     const check = await probePrivatePlayback(directory, { ...identity, bootId }, probe, () => {
       assert(!control.destroyed && !control.readableEnded, "private_live_peer_lost");
     }, lifetime.signal);
-    return { bootId, lost, check, close, signal: lifetime.signal };
+    // Many viewers ask at once. One caller's cancellation ends only its wait.
+    const shared = joined(() => check());
+    return { bootId, lost, check: (cancel?: AbortSignal) => until(shared(), cancel), close, signal: lifetime.signal };
   } catch (error) {
     await close();
     throw error;
@@ -113,20 +136,33 @@ export async function probePrivatePlayback(directory: string, reader: Identity &
 
 type Reader = Awaited<ReturnType<typeof openPrivatePlayback>>;
 
+/** The answer cannot belong to the checked reader. Any other failure is
+ * only that read's own, as long as the reader can still prove itself. */
+class ForeignReply extends Error {}
+const MAX_READS = 16;
+
 // The immutable application sees only its own boot. A GET belongs to one
 // checked reader through EOF. Never resume or replay it on a replacement.
 export async function startPrivatePlayback(scratch: string, runtime: string, bootId: string,
-  identity: Identity, probe: Probe, custody: () => Promise<void>) {
+  identity: Identity, probe: Probe, custody: () => Promise<boolean | void>) {
   const directory = join(runtime, "private-live"), host = new URL(identity.nodeUrl).host;
   const lifetime = hashJson({ ...identity, bootId });
   const feedPath = new RegExp("^/feeds/" + identity.feedOwner + "/[a-f0-9]{64}$");
   const shutdown = new AbortController();
-  let active: Reader | undefined, worker: Promise<void> | undefined;
+  let active: Reader | undefined, worker: Promise<void> | undefined, reads = 0;
 
   // A changed authority retires the selection until a new application
-  // boot. Transport failures instead retire only the affected reader.
+  // boot. False means that the author is away: refuse now, ask again later.
   async function authorized() {
-    try { await custody(); } catch (error) { shutdown.abort(); throw error; }
+    let held: boolean | void;
+    try { held = await custody(); } catch (error) { shutdown.abort(); throw error; }
+    assert(held !== false, "private_live_author_unavailable");
+  }
+
+  function replace(reader: Reader) {
+    if (active !== reader) return;
+    active = undefined;
+    void reader.close();
   }
 
   async function supervise(signal: AbortSignal) {
@@ -134,6 +170,9 @@ export async function startPrivatePlayback(scratch: string, runtime: string, boo
     while (!signal.aborted) {
       let reader: Reader | undefined;
       try {
+        // Do not start a reader that nobody could use yet.
+        await authorized();
+        signal.throwIfAborted();
         reader = await openPrivatePlayback(runtime, identity, probe, signal);
         assert(reader.bootId !== previous && reader.bootId !== bootId);
         previous = reader.bootId;
@@ -192,6 +231,7 @@ export async function startPrivatePlayback(scratch: string, runtime: string, boo
       caller.abort();
     });
     const readerLifetime = hashJson({ ...identity, bootId: reader.bootId });
+    let reading = false;
     const out: Record<string, string> = {
       "x-pirate-writer-lifetime": lifetime, "x-pirate-reader-lifetime": readerLifetime,
     };
@@ -207,26 +247,34 @@ export async function startPrivatePlayback(scratch: string, runtime: string, boo
         res.write(Buffer.of(1));
         return;
       }
+      // The peer has as many places. Answer with proof, never by dropping
+      // the connection, so that the caller keeps its reader and asks again.
+      if (reads >= MAX_READS) return res.writeHead(429, { ...out, "content-length": "0" }).end();
+      reading = true;
+      reads++;
       const reply = await localRead(directory, host, method, url, signal);
-      const status = reply.statusCode!;
+      let status = reply.statusCode!;
       const chunks: Buffer[] = [];
       let size = 0;
       try {
         current();
-        assert(reply.headers["x-pirate-writer-lifetime"] === readerLifetime);
-        assert([200, 400, 404, 409, 413, 416, 429].includes(status) && !reply.headers["content-encoding"]);
+        const own = (held: boolean) => { if (!held) throw new ForeignReply("private_live_reader_changed"); };
+        own(reply.headers["x-pirate-writer-lifetime"] === readerLifetime);
+        own([200, 400, 404, 409, 413, 416, 429, 502, 503, 504].includes(status) && !reply.headers["content-encoding"]);
         if (status === 200 && feed) for (const name of ["swarm-feed-index", "swarm-feed-index-next"]) {
           const value = reply.headers[name];
-          assert(typeof value === "string" && /^[a-f0-9]{16}$/.test(value));
-          out[name] = value;
+          own(typeof value === "string" && /^[a-f0-9]{16}$/.test(value));
+          out[name] = String(value);
         }
         for await (const chunk of reply) {
           size += chunk.length;
-          assert(status === 200 && size <= (media ? 16 : 1) * 1024 * 1024);
+          own(status === 200 && size <= (media ? 16 : 1) * 1024 * 1024);
           chunks.push(chunk);
         }
         assert(reply.complete && (status !== 200 || size > 0));
       } finally { reply.destroy(); }
+      // The peer's own refusal of one slow or failed read.
+      if (status > 500) status = 503;
       await reader.check(signal);
       await authorized();
       current();
@@ -234,13 +282,13 @@ export async function startPrivatePlayback(scratch: string, runtime: string, boo
       res.writeHead(200, { ...out, "content-type": "application/octet-stream" });
       for (const chunk of chunks) res.write(chunk);
       res.end();
-    } catch {
-      if (!caller.signal.aborted && active === reader) {
-        active = undefined;
-        void reader.close();
-      }
+    } catch (error) {
       if (!res.destroyed && !res.headersSent) refuse(503);
-    }
+      // One failed read never ends playback for the others. Replace the
+      // reader only if it sent a foreign answer or cannot prove itself now.
+      if (error instanceof ForeignReply) replace(reader);
+      else if (!caller.signal.aborted) void reader.check().catch(() => replace(reader));
+    } finally { if (reading) reads--; }
   }
 
   const path = join(scratch, "live.sock");
@@ -252,7 +300,9 @@ export async function startPrivatePlayback(scratch: string, runtime: string, boo
   });
   server.on("checkContinue", (_req, res) => res.writeHead(417, { connection: "close" }).end());
   server.on("error", () => shutdown.abort());
-  server.maxConnections = 16;
+  // Every viewer needs a few short connections beside the reads above. They
+  // share their checks, so only the reads need the smaller limit.
+  server.maxConnections = 512;
   server.maxRequestsPerSocket = 1;
   server.setTimeout(10_000);
   await once(server.listen(path), "listening");
@@ -267,6 +317,8 @@ export async function startPrivatePlayback(scratch: string, runtime: string, boo
       return active;
     },
     retire() { shutdown.abort(); },
+    /** Close the present reader. The supervisor checks a new one in full. */
+    renew() { if (active) replace(active); },
     start(signal: AbortSignal) {
       worker = supervise(AbortSignal.any([signal, shutdown.signal]));
     },

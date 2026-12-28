@@ -81,6 +81,7 @@ const lazyModules: Record<string, Record<string, string[]>> = {
   // The provider brings in the Alchemy, package and runner token files. They are named so that each is checked.
   "harness/enrollment-origin-cli.ts": {
     "harness/enrollment-origin-provider.ts": ["originProvider"],
+    "harness/enrollment-site.ts": ["runSite"],
     "harness/enrollment-origin-alchemy.ts": ["changeRegistrar", "managedCustody"],
     "harness/enrollment-origin-package.ts": ["verifyStockPackage"],
     "harness/cloudflare-runner-token.ts": ["runnerCloudflareToken"],
@@ -196,7 +197,7 @@ test("the deep check names every module that a deployment command loads late", a
   assert.deepEqual(await found("harness/managed-package.ts", /\b(?:wizard|cloud)\.resolve\("([^"]+)"/g), [...resolvedPackages].sort());
   assert.deepEqual(await found("harness/launch-managed-login.ts", /new URL\("([^"]+\.ts)", readerDirectory/g),
     Object.keys(lazyModules["harness/launch-managed-login.ts"]!).map(path => path.startsWith("harness/") ? path.slice(8) : "../" + path).sort());
-  assert.deepEqual(await found("harness/enrollment-origin-cli.ts", /await import\("\.\/([^"]+)"\)/g), ["enrollment-origin-provider.ts"]);
+  assert.deepEqual(await found("harness/enrollment-origin-cli.ts", /await import\("\.\/([^"]+)"\)/g), ["enrollment-origin-provider.ts", "enrollment-site.ts"]);
   assert.deepEqual(await found("harness/managed-package.ts", /await import\("\.\.\/([^"]+)"\)/g), Object.keys(lazyModules["harness/managed-package.ts"]!));
   // A command file with a new late import of its own must be added above.
   const known = [...Object.keys(lazyModules), ...Object.keys(lazyPackages)].sort(), late: string[] = [];

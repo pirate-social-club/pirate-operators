@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { open } from "node:fs/promises";
 import { isIPv4 } from "node:net";
 import { exact, object } from "../../packages/community/common.ts";
+import { namedHost } from "../../packages/community/named-host.ts";
 import type { PublicIngress } from "./public-ingress.ts";
 
 /** Where the writer's proxy listens, on 127.0.0.1 only. */
@@ -17,8 +18,6 @@ export interface WriterIngress {
   /** The one address that the writer accepts for this site. */
   siteIpv4: string;
 }
-
-const NAME = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 /** One private Docker network, written with its own first address. */
 function siteNetwork(value: unknown): string {
@@ -37,7 +36,7 @@ export function writerIngressFrom(value: unknown, p: PublicIngress): WriterIngre
   const { writerHost, gatewayHost, siteIpv4 } = row;
   const used = [new URL(p.origin).hostname, p.upstreamServerName, p.hnsRedirect?.hnsHostname];
   for (const name of [writerHost, gatewayHost])
-    assert(typeof name === "string" && NAME.test(name) && !used.includes(name), "writer_name_invalid");
+    assert(typeof name === "string" && name.includes(".") && namedHost(name) && !used.includes(name), "writer_name_invalid");
   assert(writerHost !== gatewayHost, "writer_name_invalid");
   assert(typeof siteIpv4 === "string" && isIPv4(siteIpv4), "writer_site_address_invalid");
   assert(new URL(p.upstream).port !== String(WRITER_PORT) && ![p.httpPort, p.httpsPort].includes(WRITER_PORT),

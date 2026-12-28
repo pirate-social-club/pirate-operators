@@ -1834,7 +1834,7 @@ async function launch(
       hash(await readFile(executable)) === release.files.workerd,
     "web2_native_binary_changed",
   );
-  let author: Awaited<ReturnType<typeof openAuthor>> | undefined;
+  let author: ReturnType<typeof openAuthor> | undefined, liveCustody: (() => Promise<void>) | undefined;
   let playback: Awaited<ReturnType<typeof startPrivatePlayback>> | undefined;
   let discussionOwner: ReturnType<typeof createServer> | undefined;
   let discussionReady = false;
@@ -1910,7 +1910,8 @@ async function launch(
         nodeUrl: setting("LIVE_SWARM_NODE_URL"), gatewayUrl: setting("LIVE_SWARM_GATEWAY_URL"),
         paidOwner: setting("LIVE_PAID_OWNER"), hostWallet: setting("LIVE_HOST_WALLET"),
       };
-      author = await openAuthor(await connectAuthor(plan.installationId), { ...identity, bootId }, records, custody);
+      liveCustody = custody;
+      author = openAuthor(() => connectAuthor(plan.installationId), { ...identity, bootId }, records, custody);
       playback = await startPrivatePlayback(scratch, config.privateRuntimeDirectory, bootId, identity, placement, author.custody);
       await author.listen(scratch, playback);
     }
@@ -2144,7 +2145,8 @@ async function launch(
       await current("post-ready", mode === "serve"
         ? (authenticate, wait) => waitBesideWeb2App(authenticate, terminal, wait)
         : undefined);
-      await author?.custody();
+      // The site's own records decide its start, never an absent author.
+      await liveCustody?.();
       progress.step = "readback";
       await writeExclusive(
         join(scratch, mode + "-readback.json"),

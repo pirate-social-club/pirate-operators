@@ -5,6 +5,7 @@ import { web2ApplicationRelease } from "./application-native-readback.ts";
 import { privatePlaybackOrigin } from "./private-playback-origin.ts";
 import { publicationConfiguration } from "./community-live-swarm.ts";
 import { invalidPaidWriter } from "./community-live-writer.ts";
+import { sharePieceRead } from "./community-live-playlist-share.ts";
 import type { PrivateFileRelease } from "./community-live.ts";
 import type { LinuxCommunityEnv } from "./linux-community.ts";
 import type { PrivateLiveWriter } from "./live-private-writer.ts";
@@ -129,7 +130,15 @@ function privateReader(env: LinuxCommunityEnv, request: Request, release?: Relea
   }
   // Both kinds of private file need a visibility decision after the last
   // proof. Metadata and already refused responses keep their own status.
-  const fileRelease: PrivateFileRelease = {};
+  const fileRelease: PrivateFileRelease = {
+    share: (database, waitUntil) => async (reference, read) => {
+      const bytes = await sharePieceRead({ database, waitUntil, reference, version: lifetime, budgetMs: 5_000, read });
+      // Another viewer's proof is not this one's. Require the whole release
+      // check below, as for a read of its own.
+      readFile = true;
+      return bytes;
+    },
+  };
   async function finishRead(answer: Response) {
     if (!answer.ok || !readFile) return answer;
     const stop = new AbortController();

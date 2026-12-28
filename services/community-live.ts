@@ -48,12 +48,13 @@ import {
   type LiveConfigEnvironment,
 } from "./community-live-swarm.ts";
 import { sharePlaylistRead } from "./community-live-playlist-share.ts";
-import { localPublication, type LiveMediaTransport } from "./community-live-transport.ts";
+import { localPublication, type LiveMediaTransport, type SharePiece } from "./community-live-transport.ts";
 
 // Only the installed, supervised reader supplies this request-local handoff.
 export const privateFileRelease = Symbol("privateFileRelease");
 export interface PrivateFileRelease {
   refresh?: () => Promise<() => void>;
+  share?: (database: object, waitUntil: (promise: Promise<unknown>) => void) => SharePiece;
 }
 interface LiveEnv extends LiveConfigEnvironment, UpgradeHold {
   [privateFileRelease]?: PrivateFileRelease;
@@ -1428,7 +1429,8 @@ export async function communityLiveApi(
     if (playbackTransport) {
       const bytes = path.endsWith(".m3u8")
         ? await playbackTransport.readPlaylist(stored, undefined, privateRead || request.headers.get("x-pirate-live-playlist") === "relative")
-        : await playbackTransport.readMedia(stored, path);
+        : await playbackTransport.readMedia(stored, path, privateRead && env.LIVE_WAIT_UNTIL
+          ? env[privateFileRelease]?.share?.(env.DB, env.LIVE_WAIT_UNTIL) : undefined);
       insist(bytes, "live_media_not_found", 404);
       if (privateRead) {
         const release = env[privateFileRelease];

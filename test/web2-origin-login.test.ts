@@ -12,7 +12,12 @@ import { a, h, web2DirectoryFixture } from "./fixtures/web2-directory.ts";
 import { hostedOriginFixture } from "./fixtures/web2-hosted-origin.ts";
 
 for (const [host, available] of [
-  ["site.hns-test", false],
+  // A URL can hold an underscore, a community name cannot.
+  ["site_test.example", false],
+  ["site.hns-test", true],
+  ["club.jazleeuw", true],
+  ["club.77c", true],
+  ["club.18p", true],
   ["site-test.example", true],
   ["site.example", true],
   // Challenge construction only. No numeric DNS or installation claim.
@@ -84,14 +89,14 @@ test("Web2 refuses an incompatible replacement before saving a DNS challenge", a
   await f.restart();
   const saved = await f.send("dns-select", { name: "Audio", hostname: " Site-Test.Example. " });
   assert.equal(saved.dns?.selection?.hostname, "site-test.example");
-  await assert.rejects(f.send("dns-select", { name: "Audio", hostname: " Site.Hns-Test. " }),
+  await assert.rejects(f.send("dns-select", { name: "Audio", hostname: " Site.0x1. " }),
     /web2_sign_in_origin_unsupported/);
   assert.deepEqual((await createWeb2DnsSetup({ directory: f.directory })).snapshot(), saved.dns);
 });
 
 test("a previously verified incompatible selection stops before wallet or enrollment and can be cleared", async (t) => {
   const f = await hostedOriginFixture(t);
-  const hostname = "site.hns-test";
+  const hostname = "site.0x1";
   const path = join(f.directory, "web2-dns-original.json");
   const dns = await createWeb2DnsSetup({
     directory: f.directory,
@@ -119,7 +124,10 @@ test("a previously verified incompatible selection stops before wallet or enroll
 
 test("provisioning checks the bound sign-in origin independently of a matching DNS answer", async () => {
   for (const [origin, status] of [
-    ["https://site.hns-test", "REFUSE_MISMATCH"],
+    ["https://club.7", "REFUSE_MISMATCH"],
+    ["https://club.0x1", "REFUSE_MISMATCH"],
+    ["https://club", "REFUSE_MISMATCH"],
+    ["https://club.77c", "PASS"],
     ["https://site-test.example/path", "REFUSE_MISMATCH"],
     ["https://site-test.example", "PASS"],
   ]) {
@@ -136,8 +144,8 @@ for (const pinned of [true, false]) {
   test(`an incompatible ${pinned ? "pinned" : "dynamic"} application origin stops before reserving a name`, async (t) => {
     const f = await hostedOriginFixture(t);
     const ports = f.inputs.hostedOrigin!;
-    ports.issuer.zone = "hosted.hns-test";
-    f.state.origin = "https://site-17.hosted.hns-test";
+    ports.issuer.zone = "hosted.0x1";
+    f.state.origin = "https://site-17.hosted.0x1";
     if (pinned) ports.expectedOrigin = f.state.origin;
     f.inputs.signingOrigin = "https://signing.example";
     let probes = 0;
@@ -146,10 +154,12 @@ for (const pinned of [true, false]) {
     const preflight = await f.send("signing-preflight", { openerOrigin: "http://127.0.0.1:4173" })
       .catch((error) => error.code);
     const prepared = await f.prepare({ kind: "ens", name: "sound.eth" }).catch((error) => error.code);
-    assert.deepEqual({ probes, reservations: f.attempts.length, pins: f.pins.length, enrollments: f.preparations.length },
-      { probes: 0, reservations: 0, pins: 0, enrollments: 0 });
-    assert.equal(preflight, "web2_sign_in_origin_unsupported");
-    assert.equal(prepared, "web2_sign_in_origin_unsupported");
+    assert.deepEqual({ reservations: f.attempts.length, pins: f.pins.length, enrollments: f.preparations.length },
+      { reservations: 0, pins: 0, enrollments: 0 });
+    // Every name a pinned origin can hold is one that a sign-in text can name,
+    // so this one already fails as an address of the zone.
+    assert.equal(prepared, pinned ? "web2_origin_zone_invalid" : "web2_sign_in_origin_unsupported");
+    if (!pinned) assert.deepEqual({ probes, preflight }, { probes: 0, preflight: "web2_sign_in_origin_unsupported" });
     assert.equal((await f.restart()).communityAddress, null);
   });
 }
