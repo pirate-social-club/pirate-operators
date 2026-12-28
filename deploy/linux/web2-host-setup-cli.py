@@ -27,7 +27,7 @@ SELF = "source/deploy/linux/web2-host-setup-cli.py"
 FOLDER = "web2-host-setup"
 # The standalone launcher has no Node runtime or release files yet. A release
 # with reviewed registrar pins must bind their module here as part of setup.
-PRIMARY_REGISTRAR_SHA256 = None
+PRIMARY_REGISTRAR_SHA256 = "093f32f4110221df89b29c7e3bd04e0f9b31820dceeb701046e4d003e996c2a4"
 # In load order. The digest of this file, which the operator compares, covers
 # every part. test/web2-host-setup-attended.test.ts prints the current values.
 PARTS = {

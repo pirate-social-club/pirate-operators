@@ -73,18 +73,24 @@ test("one community selects a Handshake primary, its .eth page and Live before i
   // accepting a redirect or returning success would all be unsafe.
   const before = (await readdir(root)).sort();
   const loaded = await selection(file);
-  const command = await run("/usr/bin/python3", ["-I", "-B", machine, settings, program, file], { cwd: root }).then(
+  const attempt = () => run("/usr/bin/python3", ["-I", "-B", machine, settings, program, file], { cwd: root }).then(
     () => assert.fail("setup proceeded without independent evidence"),
     (failure: { code: number; stderr: string; stdout: string }) => {
       assert.equal(failure.code, 1);
       assert.equal(failure.stdout, "");
       return JSON.parse(failure.stderr);
     });
+  const pinned = await readFile(settings, "utf8");
+  await writeFile(settings, JSON.stringify({ ...JSON.parse(pinned), unpinned: true }));
+  const command = await attempt();
+  await writeFile(settings, pinned);
   assert.deepEqual((await readdir(root)).sort(), before);
   assert.deepEqual({ command, loaded }, {
     command: { error: "hns_primary_trust_unavailable" },
     loaded: { ...together, hostname, mode: "hns-primary", redirect: null, page: { ...page, hostnameMode: "hns-primary" } },
   });
+  // The pinned release goes on and stops only at the shipment that is not there.
+  assert.deepEqual(await attempt(), { error: "shipment_file_missing", file: "shipment.json" });
 });
 
 test("ordinary setup keeps the .eth page and local Live writer without selecting Handshake", async t => {

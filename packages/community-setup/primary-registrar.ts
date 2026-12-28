@@ -1,7 +1,9 @@
 // Release pins for the hosted registrar's dedicated Ed25519 approval key and
 // one successor. Keep the old key for saved approvals. Never load from setup,
 // an enrollment reply, the community issuer or the transaction signer.
-export const primaryRegistrarKeys: readonly { keyId: string; spki: string }[] = Object.freeze([]);
+export const primaryRegistrarKeys: readonly { keyId: string; spki: string }[] = Object.freeze([
+  { keyId: "primary-v1-20261228-01", spki: "MCowBQYDK2VwAyEARVoE2QIjWmz0KLqUFz1Ee8+ogZBRb7IEujkf+oXd7Zg=" },
+]);
 
 /** A controller requests a fresh observation, never supplies the observed
  * address or certificate key. The site generates a random nonce per request.

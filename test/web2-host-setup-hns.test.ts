@@ -1,20 +1,23 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHash, X509Certificate } from "node:crypto";
+import { createHash, generateKeyPairSync, X509Certificate } from "node:crypto";
 import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
+import { signRecord } from "../deploy/linux/installed-records.ts";
+import { acceptPrimaryApproval, primaryAdmission } from "../deploy/linux/primary-admission.ts";
 import { requireCanonicalTrust } from "../deploy/linux/shared-ingress.ts";
-import { publicIngressFrom, renderPublicIngress } from "../deploy/linux/public-ingress.ts";
+import { publicIngressFrom, renderPublicIngress, type PublicIngress } from "../deploy/linux/public-ingress.ts";
 import { runHostCompose } from "../deploy/linux/web2-host-compose-cli.ts";
 import { composeHost, composeHostIngress, composeLayout, type HostFacts } from "../deploy/linux/web2-host-compose.ts";
 import { handshakeRecords } from "../apps/community-wizard/server/web2-handshake-records.ts";
 import { createHostIdentities, createRedirectLeaf, redirectRecords } from "../deploy/linux/web2-host-keys.ts";
 import { writeSongPlan } from "./fixtures/web2-song-migrations.ts";
 import { h, hostServicesFixture } from "./fixtures/web2-host-setup.ts";
+import { primaryRegistrarKeys } from "../packages/community-setup/primary-registrar.ts";
 
 const run = promisify(execFile);
 const program = join(import.meta.dirname, "../deploy/linux/web2-host-setup-cli.py");
@@ -137,24 +140,89 @@ for (const [label, selection] of [
   });
 }
 
-test("an unpinned primary release refuses before taking credentials or preparing the host", async t => {
+test("only a pinned primary release may take credentials and prepare the host", async t => {
   const base = await root(t), file = join(base, "choices.json"), marker = join(base, "recognition-key.json");
   const services = { file: join(base, "services"), sha256: "2".repeat(64) };
   for (const recognition of [undefined, { binding: join(base, "binding"), credentials: marker }]) {
     await writeFile(file, JSON.stringify({ ...primaryChoice, services, recognition }));
     for (const args of [[], ["--names"], ["--approve", "1".repeat(64)], ["--stop-attended"]]) {
-      await writeFile(marker, "untouched", { mode: 0o600 });
-      const result = await python(`
+      const attempt = async (pin: string) => {
+        await writeFile(marker, "untouched", { mode: 0o600 });
+        return python(`
 import contextlib, io
-class Machine:
+class Machine(m.Host):
+    setup = keys = library = runtime = Path(sys.argv[2]).parent
     def check(self): raise m.Stop("host_preparation_started")
+${pin}
 with contextlib.redirect_stderr(io.StringIO()) as output:
     code = m.main(sys.argv[2:], Machine())
-print(json.dumps([code, json.loads(output.getvalue()), Path(sys.argv[2]).with_name("recognition-key.json").exists()]))`, file, ...args);
-      assert.deepEqual(result, [1, { error: "hns_primary_trust_unavailable" }, true]);
+print(json.dumps([code, json.loads(output.getvalue())["error"], Path(sys.argv[2]).with_name("recognition-key.json").exists()]))`, file, ...args);
+      };
+      assert.deepEqual(await attempt("m.PRIMARY_REGISTRAR_SHA256 = None"), [1, "hns_primary_trust_unavailable", true]);
       assert.equal(await readFile(marker, "utf8"), "untouched");
+      assert.deepEqual(await attempt(""), [1, "host_preparation_started", !recognition]);
     }
   }
+});
+
+// The pin could name another file, a release could carry a changed one, or a
+// site could accept an approval that only claims the pinned key ID.
+test("the shipped registrar pin is exact and trusts no other key", async t => {
+  const module = "packages/community-setup/primary-registrar.ts";
+  const actual = createHash("sha256").update(await readFile(join(import.meta.dirname, "..", module))).digest("hex");
+  const verify = (mode: string | null, digest: string | null) => python(`
+mode, path, digest = json.loads(sys.argv[2])
+s = object.__new__(m.Setup)
+s.c = {"drawingSender": False, **({"hostnameMode": mode} if mode else {})}
+s.inbox = Path(sys.argv[3])
+own = {name: pin for name, pin in s.program().items() if name != path}
+(s.inbox / "bootstrap-body.json").write_text(json.dumps({"root": "/release", "files": {**own, **({path: digest} if digest else {})}}))
+(s.inbox / "release-build-manifest.json").write_text(json.dumps({"oci": {"planDirectory": "/plans"}}))
+s.receiver = lambda action: (None, "{}")
+try: print(json.dumps(s.verify()))
+except m.Stop as stop: print(json.dumps(stop.report))`, JSON.stringify([mode, "source/" + module, digest]), base);
+  const base = await root(t, "wizard"), verified = { release: "/release", plans: "/plans" };
+  const refused = { error: "setup_program_not_from_this_release" };
+  assert.deepEqual(await verify("hns-primary", actual), verified);
+  assert.deepEqual(await verify("hns-primary", "0".repeat(64)), refused);
+  assert.deepEqual(await verify("hns-primary", null), refused);
+  assert.deepEqual(await verify(null, "0".repeat(64)), verified);
+  assert.deepEqual(await runHostCompose("primary-trust", join(base, "unused")), { state: "challenge-only" });
+
+  const ids = { communityId: h("1"), installationId: h("2"), enrollmentId: h("3") };
+  const placement = { ipv4: serverIpv4, ipv6: null, hostFingerprint: "4".repeat(64) };
+  const entrance = await createRedirectLeaf(base, primaryChoice.hostname), origin = "https://" + primaryChoice.hostname;
+  const ingress = { origin, configurationFile: join(base, "Caddyfile"),
+    tls: { kind: "hns-primary", entrance, placement } } as unknown as PublicIngress;
+  assert.deepEqual(requireCanonicalTrust(ingress), placement);
+  const body = { schema: "pirate.hns-primary-approval/1", origin, ...ids, ...placement,
+    spkiSha256: entrance.allowedSpkiSha256[0], issuedAt: 1, sequence: 1 };
+  for (const { keyId } of primaryRegistrarKeys) {
+    const other = generateKeyPairSync("ed25519");
+    const approval = signRecord(body, { keyId, spki: other.publicKey.export({ type: "spki", format: "der" }).toString("base64") },
+      other.privateKey.export({ type: "pkcs8", format: "der" }));
+    await assert.rejects(acceptPrimaryApproval(ingress, ids, approval), /signature/);
+  }
+  assert.equal(await primaryAdmission(ingress, ids), "hns_primary_approval_missing");
+});
+
+// An emptied list, a third key or a successor that repeats the first one
+// could leave a release without the trust that its checksum appears to give.
+test("a release trusts one registrar key or two different ones and nothing else", async () => {
+  const spki = () => generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "der" }).toString("base64");
+  const [first, second, third] = ["first", "second", "third"].map(keyId => ({ keyId, spki: spki() }));
+  const admitted = async (keys: object[]) => JSON.parse((await run(process.execPath, ["--input-type=module", "-e", `
+import { registerHooks } from "node:module";
+registerHooks({ load: (url, context, next) => url.endsWith("/primary-registrar.ts") ? { shortCircuit: true, format: "module",
+  source: "export const primaryRegistrarKeys = " + process.argv[1] } : next(url, context) });
+const { requireRegistrarPins } = await import(process.argv[2]);
+try { console.log(JSON.stringify(requireRegistrarPins().length)); }
+catch (error) { console.log(JSON.stringify(error.message)); }`, JSON.stringify(keys),
+    new URL("../deploy/linux/primary-admission.ts", import.meta.url).href])).stdout);
+  const cases: [object[], unknown][] = [[[first], 1], [[first, second], 2]];
+  for (const keys of [[], [first, second, third], [first, { ...second, keyId: "first" }], [first, { ...first, keyId: "second" }]])
+    cases.push([keys, "hns_primary_trust_unavailable"]);
+  assert.deepEqual(await Promise.all(cases.map(([keys]) => admitted(keys))), cases.map(([, expected]) => expected));
 });
 
 test("interrupted setup keeps the exact hostname and mode and treats old records as ordinary", async t => {
@@ -339,7 +407,13 @@ test("a chosen name composes into the signed ingress, and without one nothing ch
   const now = Date.now();
   const compose = (change: Partial<HostFacts>) => composeHost({ facts: { ...facts, ...change }, services, identities, bootstrap, now,
     issuer: { issuerDigest: "4".repeat(64), trust: { keyId: "host", spki: "spki" } } });
-  await assert.rejects(compose({ primary: redirect.tls }), /hns_primary_trust_unavailable/);
+  // The pin admits only the leaf of this hostname, and only at this server.
+  await assert.rejects(compose({ primary: redirect.tls }), /hns_primary_selection_invalid/);
+  await mkdir(at("keys/primary"), { mode: 0o700 });
+  const chosen = await compose({ primary: await createRedirectLeaf(at("keys/primary"), facts.hostname) });
+  const { tls } = chosen.provision.bindingPolicyBody.ingress!;
+  assert(tls.kind === "hns-primary");
+  assert.equal(tls.placement?.ipv4, serverIpv4);
   const plain = await compose({}), named = await compose({ redirect: redirect.tls });
   const ingress = named.provision.bindingPolicyBody.ingress!;
   assert.deepEqual(ingress.hnsRedirect, redirect.tls);
