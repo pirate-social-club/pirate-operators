@@ -8,7 +8,7 @@ import { memberAccess, namedAction, namedMember, namedSocket } from "./named-mem
 import { supportsOrdinarySignIn } from "../packages/community/ordinary-sign-in.ts";
 import { freeOutdatedNonce } from "./outdated-publisher-nonce.ts";
 import { earlierQuicknetPublisher, requireQuicknetAuthority } from "./quicknet-offchain-authority.ts";
-import { countLaunchDays, lessonStreak, songBoardAuthority } from "./launch-days.ts";
+import { countLaunchDays, lessonStreak, songBoardAuthority, takeStreak } from "./launch-days.ts";
 import { launchSongBoard, type LaunchAuthority } from "./launch-leaderboard-host.ts";
 import { publicReport } from "../packages/community/public-report.ts";
 import {
@@ -1809,7 +1809,8 @@ async function communityFetchBusiness(
       return reply(await launchSongBoard(request, env.DB, deployment, bytes32(board[1]),
         authority, ports.now ?? Date.now));
     }
-    const streak = web2 && /^\/api\/study\/lessons\/([a-zA-Z0-9_-]{16,128})\/streak$/.exec(url.pathname);
+    const streak = web2 &&
+      /^\/api\/(?:study\/lessons\/([a-zA-Z0-9_-]{16,128})|karaoke\/tickets\/(0x[0-9a-f]{64}))\/streak$/.exec(url.pathname);
     if (web2 && streak) {
       insist(env.KARAOKE_OPERATOR_ADDRESS, "not_found", 404);
       insist(request.method === "GET", "method_not_allowed", 405);
@@ -1817,8 +1818,11 @@ async function communityFetchBusiness(
       const origin = request.headers.get("origin");
       insist(origin === null || origin === deployment.origin, "wrong_origin", 403);
       const now = ports.now ?? Date.now, session = await accountSession(request, env.DB, context, now());
-      return reply(await lessonStreak(env.DB, deployment,
-        { operator: env.KARAOKE_OPERATOR_ADDRESS as Address }, session.wallet, streak[1], now));
+      const operator = env.KARAOKE_OPERATOR_ADDRESS as Address;
+      return reply(streak[1]
+        ? await lessonStreak(env.DB, deployment, { operator }, session.wallet, streak[1], now)
+        : await takeStreak(env.DB, deployment, { operator, issuer: (await configuration()).publisher },
+          session.wallet, bytes32(streak[2]), now));
     }
     const hostAvailable = (wallet: string, sessionConfig: CommunityConfig | null) => {
       if (!livePaymentSelected(env, ports)) return isLiveHost(env, wallet);

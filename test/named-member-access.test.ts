@@ -528,6 +528,7 @@ test("named posting authenticates before reading, retains ownership and never di
   for (const [path, method, names] of [
     ["study/lessons", "POST", "authorization,content-type,x-study-account"],
     ["karaoke/attempt?postId=" + h("a"), "GET", "authorization,x-study-account"],
+    ["karaoke/tickets/" + h("a") + "/streak", "GET", "authorization,x-study-account"],
     ["dance/captures", "POST", "authorization,content-type,x-dance-account"],
     ["media", "POST", "authorization,content-type,x-dance-account,x-dance-capture-id,x-dance-capture-hash"],
     ["media/" + id + "/upload", "PUT", "authorization,content-type,x-dance-account"],

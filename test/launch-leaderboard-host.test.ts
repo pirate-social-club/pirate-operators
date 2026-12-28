@@ -12,7 +12,7 @@ import { danceSourceHash } from "../packages/dance-chain/v2/wire.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { communityFetch, type CommunityDependencies, type CommunityEnv } from "../services/community-application.ts";
 import type { Web2CommunityDeploymentProfile } from "../services/community-deployment-profile.ts";
-import { countLaunchDays, songBoardAuthority } from "../services/launch-days.ts";
+import { countLaunchDays, songBoardAuthority, takeStreak } from "../services/launch-days.ts";
 import { recordLaunchDays, type LaunchAuthority, type LaunchReplay } from "../services/launch-leaderboard-host.ts";
 import { danceCaptureV2Fixture, word } from "./fixtures/dance-capture-v2.ts";
 import { a, web2DirectoryFixture } from "./fixtures/web2-directory.ts";
@@ -420,7 +420,7 @@ async function installed(t: TestContext) {
     .bind(key, JSON.stringify(value)).run();
   const warnings: string[] = [];
   t.mock.method(console, "warn", (line: string) => { warnings.push(line); });
-  return { ...f, count, board, put, warnings, operator, operatorSeed, issuerSeed };
+  return { ...f, count, board, put, warnings, operator, issuer, operatorSeed, issuerSeed };
 }
 
 test("the site counts a canonical Dance pass once and takes the day back when it is orphaned", async t => {
@@ -498,6 +498,64 @@ test("Karaoke days count from the signed takes, one a day, and a silent or forge
   assert.deepEqual([viewer.best, viewer.days], [2, 2]);
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /launch_day_refused/);
+});
+
+test("the take that earned the day answers its streak, and no other take does", async t => {
+  const f = await installed(t);
+  const { db, song, entry, put, count, board, deployment, ports, cookie, initial, profile } = f;
+  const at = friday / 1000, time = friday + 100000, learner = entry.learner;
+  const { retain } = await offchainFixture({
+    db, song, operator: f.operator, community: a("4"), token: a("5"),
+    issuerSeed: f.issuerSeed, operatorSeed: f.operatorSeed, opensAt: friday - 3 * 86400000, cutoffAt: friday + 86400000,
+  });
+  let n = 0;
+  const sing = async (endedAt: number, assessed = true) => {
+    const take = await retain(learner, ++n, endedAt, assessed);
+    await put(["publicKaraokeResult", learner, song.postId, take.body.ticketId].join(":"), { postId: song.postId, result: take });
+    return take.body.ticketId;
+  };
+  const source = { operator: f.operator, issuer: f.issuer };
+  const ask = (ticketId: `0x${string}`, who = learner) => takeStreak(db, deployment, source, who, ticketId, () => time);
+  const none = { kind: "none" };
+  const yesterday = await sing(at - 600), silent = await sing(at + 20, false), first = await sing(at + 40), second = await sing(at + 80);
+  assert.deepEqual(await ask(first), none, "nothing is counted before the first round");
+  await count(launchAt * 1000 - 86400000, false);
+  assert.deepEqual(await ask(yesterday), none);
+  assert.deepEqual(await ask(silent), none);
+  assert.deepEqual(await ask(first, a("9")), none);
+  // The answer does not wait for the round, which then counts nothing twice.
+  const earned = { kind: "earned", ticketId: first, postId: song.postId, current: 2, today: 4,
+    week: [false, false, false, true, true, false, false] };
+  assert.deepEqual(await ask(first), earned);
+  assert.deepEqual(await ask(second), none);
+  await count(time, false);
+  assert.deepEqual(await ask(first), earned);
+  ports.now = () => time;
+  assert.equal((await board()).viewer.days, 2);
+
+  const config = validateWeb2Configuration({ ...initial, publisher: f.issuer.toLowerCase() as `0x${string}` }, profile);
+  // Karaoke is on for this site. The streak itself calls none of these services.
+  const { communityId, installationId } = deployment.directoryProfile;
+  const env = {
+    DB: db, KARAOKE_SERVICE_MODE: "internal", KARAOKE_OPERATOR_ADDRESS: f.operator, KARAOKE_OPERATOR: {},
+    KARAOKE_OPERATOR_ORIGIN: "https://operator.example", KARAOKE_SIGNER_PRIVATE_KEY: f.issuerSeed,
+    STUDY_PRIVATE_V5_PROFILE: "{}", SPEECH_ADMISSION_CONFIG: "{}", SPEECH_BUDGET: {},
+    COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: JSON.stringify({
+      schema: "pirate.community-private-practice/1", communityId, installationId, deploymentDigest: hashJson(deployment),
+      activities: { study: null, karaoke: { kind: "private-v5", profileHash: word(90) }, dance: null, rewards: null },
+    }),
+  } as unknown as CommunityEnv;
+  const get = (ticketId: string, init: RequestInit = { headers: { cookie } }) => communityFetch(
+    new Request(origin + "/api/karaoke/tickets/" + ticketId + "/streak", init), env, { ...ports, configuration: async () => config });
+  const answer = await get(first);
+  assert.equal(answer.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await answer.json(), earned);
+  assert.deepEqual(await (await get(second)).json(), none);
+  assert.equal((await get(first, {})).status, 401);
+  assert.equal((await get(first, { headers: { cookie, origin: "https://other.example" } })).status, 403);
+
+  await put(`publicSong:${song.communityId}:${song.postId}`, { withdrawnAt: friday });
+  assert.deepEqual(await ask(first), none);
 });
 
 test("one song's board is unchanged among fifty thousand days of other songs", async t => {

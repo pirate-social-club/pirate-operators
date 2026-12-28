@@ -258,29 +258,55 @@ export async function countLaunchDays(
   if (failures.length) throw failures[0];
 }
 
-/** The streak screen after Study. Counts this one lesson if the round has not
- * done it yet, and answers only for the lesson that earned the member's day. */
+/** The streak screen after a lesson or a Karaoke take. Counts this one result if
+ * the round has not done it yet, and answers only for the one that earned the day. */
+async function resultStreak(
+  db: D1Database, deployment: Web2CommunityDeploymentProfile,
+  { activity, sourceId, prefix, id, read }: {
+    activity: "study" | "karaoke"; sourceId: string; prefix: string; id: string;
+    read(value: string, chainId: number, key: string): Found;
+  },
+  learner: Address, now: () => number,
+) {
+  const authority = await launchAuthority(db, deployment, () => ({ entries: [] }));
+  if (!authority) return;
+  const { chainId, communityId } = songOf(deployment);
+  const row = await db.prepare(
+    `SELECT r.key,r.value,EXISTS(SELECT 1 FROM karaoke_state c WHERE c.key='${counted}'||r.key) AS done
+     FROM karaoke_state r WHERE r.key>=? AND r.key<? AND json_extract(r.value,'$.${id}')=?`,
+  ).bind(...range(prefix + learner.toLowerCase() + ":"), sourceId)
+    .first<{ key: string; value: string; done: number }>();
+  if (!row) return;
+  const found = read(row.value, chainId, row.key);
+  const gone = await db.prepare(
+    `SELECT 1 AS gone FROM karaoke_state WHERE key=${songChangeKey("?", "?")} AND json_type(value,'$.withdrawnAt') IS NOT NULL`,
+  ).bind(communityId, found.postId).first();
+  if (gone) return;
+  if (!row.done) await count(db, deployment, found, now);
+  return await launchLeaderboard(db, authority.config, async () => { throw new Error("read_only_leaderboard"); })
+    .earned({ activity, id: hashJson({ activity, sourceId }) as Hex }, learner, Math.floor(now() / 1000)) ?? undefined;
+}
+
+const none = { kind: "none" } as const;
+
 export async function lessonStreak(
   db: D1Database, deployment: Web2CommunityDeploymentProfile, source: LaunchSource,
   learner: Address, lessonId: string, now = Date.now,
 ) {
-  const none = { kind: "none" } as const;
-  const authority = await launchAuthority(db, deployment, () => ({ entries: [] }));
-  if (!authority) return none;
-  const { chainId, communityId } = songOf(deployment);
-  const row = await db.prepare(
-    `SELECT r.key,r.value,EXISTS(SELECT 1 FROM karaoke_state c WHERE c.key='${counted}'||r.key) AS done
-     FROM karaoke_state r WHERE r.key>=? AND r.key<? AND json_extract(r.value,'$.lessonId')=?`,
-  ).bind(...range(STUDY_V5_REWARD_RESULT_PREFIX + learner + ":"), lessonId)
-    .first<{ key: string; value: string; done: number }>();
-  if (!row) return none;
-  const found = study(row.value, source, chainId, row.key);
-  const gone = await db.prepare(
-    `SELECT 1 AS gone FROM karaoke_state WHERE key=${songChangeKey("?", "?")} AND json_type(value,'$.withdrawnAt') IS NOT NULL`,
-  ).bind(communityId, found.postId).first();
-  if (gone) return none;
-  if (!row.done) await count(db, deployment, found, now);
-  const day = await launchLeaderboard(db, authority.config, async () => { throw new Error("read_only_leaderboard"); })
-    .earned({ activity: "study", id: hashJson({ activity: "study", sourceId: lessonId }) as Hex }, learner, Math.floor(now() / 1000));
+  const day = await resultStreak(db, deployment, {
+    activity: "study", sourceId: lessonId, prefix: STUDY_V5_REWARD_RESULT_PREFIX, id: "lessonId",
+    read: (value, chainId, key) => study(value, source, chainId, key),
+  }, learner, now);
   return day ? { kind: "earned" as const, lessonId, ...day } : none;
+}
+
+export async function takeStreak(
+  db: D1Database, deployment: Web2CommunityDeploymentProfile, source: LaunchSource,
+  learner: Address, ticketId: Hex, now = Date.now,
+) {
+  const day = await resultStreak(db, deployment, {
+    activity: "karaoke", sourceId: ticketId, prefix: karaokePrefix, id: "result.body.ticketId",
+    read: (value, chainId, key) => karaoke(db, value, source, chainId, key),
+  }, learner, now);
+  return day ? { kind: "earned" as const, ticketId, ...day } : none;
 }

@@ -71,6 +71,7 @@ const practice = [
     answer: { ...jsonAnswer, type: "audio/mpeg", limit: 25 * mib },
   }),
   rule("GET", "karaoke/attempt", { query: songQuery, request: study }),
+  rule("GET", "karaoke/tickets/" + post + "/streak", { request: study }),
   rule("POST", "karaoke/(tickets|enrollment|purchases|history)", studyWrite),
   rule("GET", "dance/catalogue", { query: "\\?songKey=" + post + "(?:&cursor=" + encoded + "{1,2048})?", request: dance }),
   rule("GET", "dance/(reference|latest)", { query: "\\?target=" + encoded + "{1,2048}", request: dance }),

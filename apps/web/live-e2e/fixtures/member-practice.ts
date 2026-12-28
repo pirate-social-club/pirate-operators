@@ -200,6 +200,11 @@ export async function practice(page: Page, host: string, origin: string, canonic
     if (action === "karaoke/posts/" + postId + "/instrumental")
       return activity === "missing" ? json({ error: "public_song_not_found" }, 404)
         : route.fulfill({ contentType: "audio/mpeg", body: fixtureInstrumentalWav(4000), headers });
+    if (action === "karaoke/tickets/" + ticketId + "/streak") {
+      expect(h["x-study-account"]).toBe(address);
+      expect([counts.scores, counts.finishes]).toEqual([1, 1]);
+      return json({ kind: "earned", ticketId, postId, current: 3, today: 2, week: [true, true, true, false, false, false, false] });
+    }
     if (action === "karaoke/tickets") {
       expect(req.postDataJSON()).toEqual({ postId });
       counts.tickets++;
@@ -354,6 +359,11 @@ export async function practice(page: Page, host: string, origin: string, canonic
         await expect.poll(() => page.locator(".live-karaoke-overlay audio").first().evaluate((a: HTMLAudioElement) => a.currentTime)).toBeGreaterThan(0.1);
         await expect(page.getByText("Great work!", { exact: true }).first()).toBeVisible({ timeout: 15000 });
         expect([counts.tickets, counts.sockets, counts.scores, counts.finishes]).toEqual([1, 1, 1, 1]);
+        await button("Continue").click();
+        await expect(page.getByText("day streak")).toBeVisible();
+        await expect(page.getByText("Great work!", { exact: true })).toHaveCount(0);
+        await button("Continue").click();
+        await expect(page.locator(".live-karaoke-overlay")).toHaveCount(0);
       }
     }
   } finally {
