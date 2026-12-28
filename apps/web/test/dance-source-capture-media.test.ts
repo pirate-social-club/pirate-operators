@@ -1,5 +1,5 @@
-/** UNRUN. Actual original c7 packet-copy controller and exact encoded fixture.
- * Confirms file-prefix semantics when run; never physical camera acceptance. */
+/** Actual original c7 packet-copy controller and exact encoded fixture.
+ * Confirms file-prefix semantics; never physical camera acceptance. */
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
