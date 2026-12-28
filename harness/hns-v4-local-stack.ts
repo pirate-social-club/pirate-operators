@@ -97,24 +97,57 @@ function resolveAnvilBin(): string {
   return "anvil";
 }
 
-async function startAnvil(port: number): Promise<ChildProcess> {
+async function startAnvil(): Promise<{ child: ChildProcess; port: number; rpcUrl: string }> {
   const anvilBin = resolveAnvilBin();
   const child = spawn(
     anvilBin,
-    ["--port", String(port), "--accounts", "15", "--slots-in-an-epoch", "1", "--code-size-limit", "524288", "--silent"],
-    { stdio: "ignore" },
+    ["--port", "0", "--accounts", "15", "--slots-in-an-epoch", "1", "--code-size-limit", "524288"],
+    { stdio: ["ignore", "pipe", "ignore"] },
   );
+  let stdoutBuf = "";
+  const port = await new Promise<number>((resolvePort, rejectPort) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        child.kill("SIGTERM");
+        rejectPort(new Error("timed out waiting for ephemeral anvil listening port"));
+      }
+    }, 20_000);
+    child.once("exit", (code) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        rejectPort(new Error(`ephemeral anvil exited prematurely with code ${String(code)}`));
+      }
+    });
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      stdoutBuf += chunk.toString("utf8");
+      const m = /Listening on 127\.0\.0\.1:(\d+)/.exec(stdoutBuf);
+      if (m) {
+        settled = true;
+        clearTimeout(timer);
+        // Keep draining stdout so anvil never blocks on a full pipe buffer.
+        child.stdout?.resume();
+        resolvePort(Number(m[1]));
+      }
+    });
+  });
   const rpcUrl = `http://127.0.0.1:${port}`;
   const client = createPublicClient({ transport: http(rpcUrl, { retryCount: 0 }) });
   const deadline = Date.now() + 20_000;
   while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      throw new Error(`ephemeral anvil exited with code ${child.exitCode}`);
+    }
     try {
-      if ((await client.getChainId()) === 31337) return child;
+      if ((await client.getChainId()) === 31337) return { child, port, rpcUrl };
     } catch {}
-    await sleep(100);
+    await sleep(50);
   }
   child.kill("SIGTERM");
-  throw new Error("timed out waiting for ephemeral anvil");
+  throw new Error("timed out waiting for ephemeral anvil RPC");
 }
 
 export async function createClaimsD1(): Promise<{ db: D1Database; dispose: () => Promise<void> }> {
@@ -141,16 +174,14 @@ export async function createClaimsD1(): Promise<{ db: D1Database; dispose: () =>
 }
 
 export async function startLocalV4Stack() {
-  const port = await findFreeTcpPort();
-  const rpcUrl = `http://127.0.0.1:${port}`;
-  const anvil = await startAnvil(port);
+  const { child: anvil, port, rpcUrl } = await startAnvil();
   const d1 = await createClaimsD1();
   const dispose = async () => {
     await d1.dispose();
     if (anvil.pid && anvil.exitCode === null) anvil.kill("SIGTERM");
   };
   try {
-    const publicClient = createPublicClient({ transport: http(rpcUrl, { retryCount: 0 }) });
+    const publicClient = createPublicClient({ transport: http(rpcUrl, { retryCount: 0 }), cacheTime: 0 });
     const chain = defineChain({
       id: 31337,
       name: "pirate-v5-local",

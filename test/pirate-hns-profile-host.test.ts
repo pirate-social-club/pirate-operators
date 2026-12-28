@@ -160,10 +160,12 @@ test("Standalone profile host serves verified app-claimed profiles over DANE TLS
     const svc2 = makeClaimService("secondtld", tld2);
     const svc3 = makeClaimService("thirdtld", tld3);
 
-    // Member 1 claims sailor01 on testtld and secondtld; Member 2 claims mariner2 on testtld.
+    // Member 1 claims sailor01 on testtld (explicitly choosing it as primary) and secondtld; Member 2 claims mariner2 on testtld.
+    await upsertStoredTld(sqlite.db, { tld: "testtld", sortOrder: 0, claimsEnabled: true });
+    const author1Hex = `0x${"a1".repeat(32)}` as Hex;
     const c1 = await svc1.claimFreeName(
-      { subjectId: "member-1", recipient: stack.accounts.memberA.address },
-      { idempotencyKey: "ph-claim-m1-tld1-01", label: "sailor01" },
+      { subjectId: "member-1", authorId: author1Hex, recipient: stack.accounts.memberA.address },
+      { idempotencyKey: "ph-claim-m1-tld1-01", label: "sailor01", selectAsPrimary: true },
     );
     const c2 = await svc2.claimFreeName(
       { subjectId: "member-1", recipient: stack.accounts.memberA.address },
@@ -211,15 +213,13 @@ test("Standalone profile host serves verified app-claimed profiles over DANE TLS
       tokenId: c3.receipt!.tokenId,
     });
 
-    // Also verify createClaimDbProfileLookup reads directly from schema/pirate-name-claims-v4.sql.
-    const subjectToAuthor = new Map([["member-1", "author-rand-01"], ["member-2", "author-rand-02"]]);
+    // Also verify createClaimDbProfileLookup reads directly from `pirate_v5_selected_handles`.
     const dbLookup = createClaimDbProfileLookup({
       db: sqlite.db,
-      resolveAuthorIdBySubject: async (sub) => subjectToAuthor.get(sub) ?? null,
       readPublicProfile: (authorId) => lookup.readPublicProfile(authorId),
     });
     const dbLink = await dbLookup.findClaimedName("testtld", "sailor01");
-    assert.equal(dbLink?.authorId, "author-rand-01");
+    assert.equal(dbLink?.authorId, author1Hex);
     assert.equal(dbLink?.tokenId, c1.receipt!.tokenId);
 
     let simulateStale = false;
@@ -232,7 +232,7 @@ test("Standalone profile host serves verified app-claimed profiles over DANE TLS
         }
         return { ...base, maxAgeSeconds: 900 };
       },
-      { freshTtlMs: 60_000, staleGraceMs: 15 * 60_000, nowMs: () => chainNowMs },
+      { freshTtlMs: 15_000, staleGraceMs: 60_000, nowMs: () => chainNowMs },
     );
 
     const keyMaterial = generateProfileHostKeyPair();
@@ -415,8 +415,7 @@ test("Standalone profile host serves verified app-claimed profiles over DANE TLS
       assert.ok(!blockedRes.body.includes("Harbor DJ"));
       lookup.setBlocked("author-rand-01", false);
 
-      // 7. Point 6: 60s fresh cache + 15m stale grace fallback during chain outage, then 503 Retry-After past 15m!
-      // First confirm `sailor01.secondtld` fresh into cache at chainNowMs.
+      // 7. Delivery 2 outage cap: up to 60s stale grace fallback during chain outage, then plain page past 60s!
       chain.clearCache();
       const confirmedFresh = await fetchDaneVerifiedHttps({
         connectHost: profileHost.host,
@@ -427,28 +426,29 @@ test("Standalone profile host serves verified app-claimed profiles over DANE TLS
       assert.equal(confirmedFresh.status, 200);
       assert.match(confirmedFresh.body, /Harbor DJ/);
 
-      // Chain goes stale/unreachable: within 15m grace (+5m), last confirmed profile stays live!
+      // Chain goes stale/unreachable: within 60s grace (+30s), last confirmed profile stays live!
       simulateStale = true;
-      chainNowMs += 5 * 60_000;
+      chainNowMs += 30_000;
       const graceRes = await fetchDaneVerifiedHttps({
         connectHost: profileHost.host,
         connectPort: profileHost.port,
         hostname: "sailor01.secondtld",
         expectedTlsaRecords: [profileHost.tlsaRecord],
       });
-      assert.equal(graceRes.status, 200, "confirmed ownership must survive outage up to 15 minutes");
+      assert.equal(graceRes.status, 200, "confirmed ownership must survive outage up to 60 seconds");
       assert.match(graceRes.body, /Harbor DJ/);
 
-      // Past 15m grace (+16m total), fail closed with 503 Retry-After!
-      chainNowMs += 11 * 60_000;
+      // Past 60s grace (+65s total), serve the neutral plain page!
+      chainNowMs += 35_000;
       const staleRes = await fetchDaneVerifiedHttps({
         connectHost: profileHost.host,
         connectPort: profileHost.port,
         hostname: "sailor01.secondtld",
         expectedTlsaRecords: [profileHost.tlsaRecord],
       });
-      assert.equal(staleRes.status, 503);
-      assert.equal(staleRes.headers["retry-after"], "20");
+      assert.equal(staleRes.status, 200);
+      assert.match(staleRes.body, /data-profile-kind="plain"/);
+      assert.ok(!staleRes.body.includes("Harbor DJ"), "past 60s outage cap, profile must fall back to plain page");
       simulateStale = false;
       chain.clearCache();
 
@@ -583,7 +583,7 @@ test("Standalone profile host serves verified app-claimed profiles over DANE TLS
 });
 
 test("Profile host reads public community author API (real migrations + blocks), works read-only on 0444/0555 claims DB, refuses missing pirate_v4_tlds, and applies 30s outage cooldown", async () => {
-  // Point 10: Verify 30s immediate-fallback circuit breaker during chain outages!
+  // Delivery 2: Verify immediate-fallback outage cooldown within 60s cap!
   let fakeClockMs = 1_000_000;
   let chainCalls = 0;
   let chainDown = false;
@@ -595,30 +595,30 @@ test("Profile host reads public community author API (real migrations + blocks),
         return { active: true, holder: "0x1111111111111111111111111111111111111111", tokenId: 1n };
       },
     },
-    { freshTtlMs: 60_000, staleGraceMs: 15 * 60_000, outageCooldownMs: 30_000, nowMs: () => fakeClockMs },
+    { freshTtlMs: 15_000, staleGraceMs: 60_000, outageCooldownMs: 10_000, nowMs: () => fakeClockMs },
   );
   // Seed cache for two names.
   await cachedPort.observeOwnership("testtld", "sailor01");
   await cachedPort.observeOwnership("testtld", "mariner2");
   assert.equal(chainCalls, 2);
-  // Expire 60s fresh TTL, bring chain down: first request hits chain once and sets 30s outage cooldown.
-  fakeClockMs += 65_000;
+  // Expire 15s fresh TTL (staying within 60s stale grace), bring chain down: first request hits chain once and sets 10s cooldown.
+  fakeClockMs += 20_000;
   chainDown = true;
   const fallback1 = await cachedPort.observeOwnership("testtld", "sailor01");
   assert.equal(fallback1.active, true);
   assert.equal(chainCalls, 3);
-  // Second name during the 30s cooldown MUST return saved answer immediately WITHOUT calling chain again!
+  // Second name during the 10s cooldown MUST return saved answer immediately WITHOUT calling chain again!
   fakeClockMs += 5_000;
   const fallback2 = await cachedPort.observeOwnership("testtld", "mariner2");
   assert.equal(fallback2.active, true);
-  assert.equal(chainCalls, 3, "during 30s outage cooldown, cached answer must be returned immediately without probing down chain");
-  // After 30s cooldown expires, it probes again (and recovers when chain comes back).
-  fakeClockMs += 31_000;
+  assert.equal(chainCalls, 3, "during outage cooldown, cached answer must be returned immediately without probing down chain");
+  // After 10s cooldown expires, it probes again (and recovers when chain comes back).
+  fakeClockMs += 11_000;
   chainDown = false;
   await cachedPort.observeOwnership("testtld", "sailor01");
   assert.equal(chainCalls, 4);
 
-  // Review-3 Item 5: Verify 30s profile cache, concurrent request coalescing, 15m outage fallback,
+  // Verify 30s profile cache, concurrent request coalescing, 60s outage fallback cap,
   // and immediate 404 (null) cache update so blocked/missing members disappear immediately!
   let profClockMs = 2_000_000;
   let profCalls = 0;
@@ -641,7 +641,7 @@ test("Profile host reads public community author API (real migrations + blocks),
       if (prof404) return null;
       return { displayName: "Coalesced DJ", bio: "Live", posts: [] };
     },
-    { freshTtlMs: 30_000, staleGraceMs: 15 * 60_000, outageCooldownMs: 30_000, nowMs: () => profClockMs },
+    { freshTtlMs: 30_000, staleGraceMs: 60_000, outageCooldownMs: 10_000, nowMs: () => profClockMs },
   );
   // Concurrent visitors share ONE upstream request.
   releasePending = () => {};
@@ -658,17 +658,17 @@ test("Profile host reads public community author API (real migrations + blocks),
   profClockMs += 15_000;
   assert.equal((await cachedProfileReader("0x" + "11".repeat(32)))?.displayName, "Coalesced DJ");
   assert.equal(profCalls, 1);
-  // During site outage after 30s TTL expires, falls back to last confirmed profile for up to 15m.
+  // During site outage after 30s TTL expires (at 35s <= 60s cap), falls back to last confirmed profile.
   profClockMs += 20_000;
   profDown = true;
   assert.equal((await cachedProfileReader("0x" + "11".repeat(32)))?.displayName, "Coalesced DJ");
   assert.equal(profCalls, 2);
-  // During 30s outage cooldown, returns cached profile immediately without probing down site.
+  // During 10s outage cooldown (at 40s <= 60s), returns cached profile immediately without probing down site.
   profClockMs += 5_000;
   assert.equal((await cachedProfileReader("0x" + "11".repeat(32)))?.displayName, "Coalesced DJ");
   assert.equal(profCalls, 2);
   // Once site returns 404 (null) after cooldown, 404 applies immediately (no stale non-null fallback!).
-  profClockMs += 31_000;
+  profClockMs += 11_000;
   profDown = false;
   prof404 = true;
   assert.equal(await cachedProfileReader("0x" + "11".repeat(32)), null);
@@ -884,6 +884,27 @@ test("Profile host reads public community author API (real migrations + blocks),
         `INSERT INTO pirate_v4_claim_observations(request_id, observation_digest, state, observation_json, created_at_ms) VALUES(?,?,?,?,?)`,
       )
       .bind(reqId, keccak256(stringToHex("obs-ro-0001")), "consumed", '{"state":"consumed"}', nowMs)
+      .run();
+    const roTokenId = sharedTokenIdFor(sharedNameKeyFor(nsId, "sailor01"), 1n).toString();
+    await writer.db
+      .prepare(
+        `INSERT INTO pirate_v5_selected_handles(
+           community_id, subject_id, author_id, status, tld, namespace_id, label,
+           token_id, generation, expected_record_version, chosen_wallet,
+           selection_revision, chosen_at_ms, updated_at_ms, source_request_id
+         ) VALUES(?,?,?,'selected','testtld',?,'sailor01',?,'1','0',?,1,?,?,?)`,
+      )
+      .bind(
+        communityId.toLowerCase(),
+        `community-issuer:${sess.account_id}`,
+        sess.author_id.toLowerCase(),
+        nsId.toLowerCase(),
+        roTokenId,
+        memberWallet.address.toLowerCase(),
+        nowMs,
+        nowMs,
+        reqId,
+      )
       .run();
 
     // Create a DB missing `pirate_v4_tlds` and verify startup refuses it loudly!

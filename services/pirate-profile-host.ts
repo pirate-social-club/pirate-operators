@@ -37,29 +37,32 @@ import {
   parseProfileHostname,
   type ProfileHostKeyMaterial,
 } from "../packages/community-names/profile-host-certs.ts";
-import { openReadOnlyClaimsDb } from "../packages/community-names/tld-store.ts";
+import {
+  observeLiveNameSafeAndLatestV5,
+} from "../packages/community-names/holdings-indexer.ts";
+import {
+  listSelectedHandlesForName,
+  openReadOnlyClaimsDb,
+} from "../packages/community-names/tld-store.ts";
 import { formatShownName } from "../packages/community-names/name-label.ts";
 import {
   isCanonicalSharedLabel,
   isCanonicalTldLabel,
-  sharedNameKeyFor,
-  sharedNamespaceIdFor,
-  sharedTokenIdFor,
   V4RegistryError,
 } from "../packages/community-names/v4-codec.ts";
 import {
   parseSharedRegistrySourceV4,
   sharedSourceSha256V4,
-  verifySharedSourceV4,
   type SharedV4SourceOptions,
 } from "../packages/community-names/v4-source.ts";
 
-export const DEFAULT_OWNERSHIP_CACHE_TTL_MS = 60_000;
-export const DEFAULT_OWNERSHIP_STALE_GRACE_MS = 15 * 60_000;
-export const DEFAULT_OWNERSHIP_OUTAGE_COOLDOWN_MS = 30_000;
+export const DEFAULT_OWNERSHIP_CACHE_TTL_MS = 15_000;
+export const MAX_OUTAGE_STALE_GRACE_MS = 60_000;
+export const DEFAULT_OWNERSHIP_STALE_GRACE_MS = 60_000;
+export const DEFAULT_OWNERSHIP_OUTAGE_COOLDOWN_MS = 10_000;
 export const DEFAULT_PROFILE_CACHE_TTL_MS = 30_000;
-export const DEFAULT_PROFILE_STALE_GRACE_MS = 15 * 60_000;
-export const DEFAULT_PROFILE_OUTAGE_COOLDOWN_MS = 30_000;
+export const DEFAULT_PROFILE_STALE_GRACE_MS = 60_000;
+export const DEFAULT_PROFILE_OUTAGE_COOLDOWN_MS = 10_000;
 export const DEFAULT_PROFILE_HOST_MAX_SOURCE_AGE_SECONDS = 900;
 const MAX_COMMUNITY_API_RESPONSE_BYTES = 2 * 1024 * 1024;
 
@@ -99,12 +102,20 @@ export interface ClaimedNameLink {
   readonly claimedWallet: Address;
   readonly authorId: string;
   readonly tokenId?: string;
+  readonly subjectId?: string;
+  readonly expectedRecordVersion?: string;
+  readonly selectionRevision?: number;
+  readonly chosenAtMs?: number;
 }
 
 /** Lookup boundary isolating the profile host from v1-owned community DB/profile files.
  * Lookup takes `(tld, label)` and NEVER a wallet address. */
 export interface ProfileHostLookupPort {
   findClaimedName(tld: string, label: string): Promise<ClaimedNameLink | null>;
+  /** Ordered chosen-handle candidates (`chosen_at_ms ASC`) for `(tld, label)` (Delivery 2). */
+  findSelectedHandles?(tld: string, label: string): Promise<readonly ClaimedNameLink[]>;
+  /** Optional live wallet-linkage check so unlinking a wallet ends publication immediately. */
+  isWalletLinked?(subjectId: string, wallet: Address): Promise<boolean>;
   /** Same public profile read boundary as the main site: returns null for blocked, removed, or missing members. */
   readPublicProfile(authorId: string): Promise<MemberProfileSummary | null>;
 }
@@ -115,10 +126,16 @@ export interface OnChainNameOwnership {
   readonly tokenId?: bigint;
   readonly generation?: bigint;
   readonly expiresAt?: bigint;
+  readonly recordVersion?: bigint;
+  readonly disagreement?: boolean;
 }
 
 export interface ProfileHostChainPort {
-  observeOwnership(tld: string, label: string): Promise<OnChainNameOwnership>;
+  observeOwnership(
+    tld: string,
+    label: string,
+    options?: { bypassFreshCache?: boolean },
+  ): Promise<OnChainNameOwnership>;
 }
 
 export type ProfileHostMode = "standalone-tls" | "caddy-loopback";
@@ -290,25 +307,28 @@ function renderProfilePageHtml(view: ProfileHostResolution): string {
 }
 
 export interface ProfileChainCacheOptions {
-  /** Freshness window per `(tld, label)` in ms (default 60s). Set 0 to disable caching. */
+  /** Freshness window per `(tld, label)` in ms (default 15s). Set 0 to disable caching. */
   freshTtlMs?: number;
-  /** Maximum age of a prior confirmed answer served during a chain outage in ms (default 15m). */
+  /** Maximum age of a prior confirmed answer served during a chain outage in ms (default and hard cap 60s). */
   staleGraceMs?: number;
   /** Cooldown window after an upstream failure during which saved answers are served immediately
-   * without waiting for another failed RPC call (default 30s). */
+   * without waiting for another failed RPC call (default 10s). */
   outageCooldownMs?: number;
   maxEntries?: number;
   nowMs?: () => number;
 }
 
-/** Wrap any ProfileHostChainPort with a 60s fresh cache, 15m outage grace fallback,
- * and 30s immediate-fallback circuit-breaker cooldown after an upstream failure. */
+/** Wrap any ProfileHostChainPort with a bounded fresh cache, at most 60s outage grace fallback
+ * (past 60s callers serve the plain page), and a short immediate-fallback outage cooldown. */
 export function createCachedProfileChainPort(
   inner: ProfileHostChainPort,
   options: ProfileChainCacheOptions = {},
 ): ProfileHostChainPort & { clearCache(): void } {
   const freshTtlMs = options.freshTtlMs ?? DEFAULT_OWNERSHIP_CACHE_TTL_MS;
-  const staleGraceMs = options.staleGraceMs ?? DEFAULT_OWNERSHIP_STALE_GRACE_MS;
+  const staleGraceMs = Math.min(
+    Math.max(0, options.staleGraceMs ?? DEFAULT_OWNERSHIP_STALE_GRACE_MS),
+    MAX_OUTAGE_STALE_GRACE_MS,
+  );
   const outageCooldownMs = options.outageCooldownMs ?? DEFAULT_OWNERSHIP_OUTAGE_COOLDOWN_MS;
   const maxEntries = options.maxEntries ?? 4096;
   const nowMs = options.nowMs ?? Date.now;
@@ -320,11 +340,20 @@ export function createCachedProfileChainPort(
       cache.clear();
       outageUntilMs = 0;
     },
-    async observeOwnership(tld: string, label: string): Promise<OnChainNameOwnership> {
+    async observeOwnership(
+      tld: string,
+      label: string,
+      callOptions?: { bypassFreshCache?: boolean },
+    ): Promise<OnChainNameOwnership> {
       const key = `${tld.trim().toLowerCase()}|${label.trim().toLowerCase()}`;
       const now = nowMs();
       const existing = cache.get(key);
-      if (existing && freshTtlMs > 0 && now - existing.confirmedAtMs < freshTtlMs) {
+      if (
+        !callOptions?.bypassFreshCache &&
+        existing &&
+        freshTtlMs > 0 &&
+        now - existing.confirmedAtMs < freshTtlMs
+      ) {
         return existing.value;
       }
       if (
@@ -337,19 +366,20 @@ export function createCachedProfileChainPort(
         return existing.value;
       }
       try {
-        const fresh = await inner.observeOwnership(tld, label);
+        const fresh = await inner.observeOwnership(tld, label, callOptions);
         outageUntilMs = 0;
         if (cache.size >= maxEntries) {
           const oldest = cache.keys().next().value;
           if (oldest !== undefined) cache.delete(oldest);
         }
-        cache.set(key, { value: fresh, confirmedAtMs: now });
+        cache.set(key, { value: fresh, confirmedAtMs: nowMs() });
         return fresh;
       } catch (error) {
+        const failNow = nowMs();
         if (outageCooldownMs > 0) {
-          outageUntilMs = now + outageCooldownMs;
+          outageUntilMs = failNow + outageCooldownMs;
         }
-        if (existing && staleGraceMs > 0 && now - existing.confirmedAtMs <= staleGraceMs) {
+        if (existing && staleGraceMs > 0 && failNow - existing.confirmedAtMs <= staleGraceMs) {
           return existing.value;
         }
         throw error;
@@ -358,102 +388,74 @@ export function createCachedProfileChainPort(
   };
 }
 
-/** Real SharedNameRegistryV4 ownership reader for the profile host (safe block verified,
- * with per-name 60s cache and 15m outage fallback by default). */
+/** Real SharedNameRegistryV5 ownership reader for the profile host: verifies BOTH `safe` and `latest`
+ * blocks agree on `(Active, holder, tokenId, generation, recordVersion)` with at most 60s outage grace. */
 export function createV4ProfileChainPort(
   sourceOptions: () => Promise<SharedV4SourceOptions>,
   cacheOptions: ProfileChainCacheOptions = {},
 ): ProfileHostChainPort & { clearCache(): void } {
   const rawPort: ProfileHostChainPort = {
     async observeOwnership(tld: string, label: string): Promise<OnChainNameOwnership> {
-      const normalizedTld = tld.trim().toLowerCase();
-      const normalizedLabel = label.trim().toLowerCase();
-      const namespaceId = sharedNamespaceIdFor(normalizedTld);
-      const v = await verifySharedSourceV4({ ...(await sourceOptions()), cacheVerifiedDeployment: true });
-      const [tokenId, generation, status] = (await v.reader.read(
-        v.source.registry,
-        v.abi,
-        "currentToken",
-        [namespaceId, normalizedLabel],
-      )) as readonly [bigint, bigint, number];
-      if (status !== 1 || generation === 0n) {
-        await v.finish();
-        return { active: false };
-      }
-      const expectedTokenId = sharedTokenIdFor(sharedNameKeyFor(namespaceId, normalizedLabel), generation);
-      if (tokenId !== expectedTokenId) {
-        throw new V4RegistryError("identity_mismatch", "V4 token identity differs");
-      }
-      const [holder, expiry, tokenNamespace] = (await Promise.all([
-        v.reader.read(v.source.registry, v.abi, "effectiveOwner", [tokenId]),
-        v.reader.read(v.source.registry, v.abi, "expiresAt", [tokenId]),
-        v.reader.read(v.source.registry, v.abi, "namespaceOf", [tokenId]),
-      ])) as [Address, bigint, Hex];
-      await v.finish();
-      const now = v.checkTime();
-      if (
-        tokenNamespace !== namespaceId ||
-        holder === "0x0000000000000000000000000000000000000000" ||
-        now >= expiry
-      ) {
-        return { active: false };
+      const live = await observeLiveNameSafeAndLatestV5(await sourceOptions(), tld, label);
+      if (!live.active) {
+        return { active: false, disagreement: live.disagreement };
       }
       return {
         active: true,
-        holder: getAddress(holder),
-        tokenId,
-        generation,
-        expiresAt: expiry,
+        disagreement: false,
+        holder: live.holder,
+        tokenId: live.tokenId,
+        generation: live.generation,
+        expiresAt: live.expiresAt,
+        recordVersion: live.recordVersion,
       };
     },
   };
   return createCachedProfileChainPort(rawPort, cacheOptions);
 }
 
-/** Adapter bridging `schema/pirate-name-claims-v4.sql` active claims with a public profile reader.
- * Uses `pirate_v4_claims.author_id` directly when stored by the claim proxy, falling back to an
- * optional injected `resolveAuthorIdBySubject` only for legacy rows without `author_id`. */
+/** Adapter bridging `pirate_v5_selected_handles` (Delivery 2 explicit choices) with a public profile reader.
+ * Unchosen names NEVER resolve to a profile. Candidates are ordered earliest-chooser-first (`chosen_at_ms ASC`). */
 export function createClaimDbProfileLookup(options: {
   db: D1Database;
   resolveAuthorIdBySubject?: (subjectId: string) => Promise<string | null>;
+  isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
   readPublicProfile: (authorId: string) => Promise<MemberProfileSummary | null>;
 }): ProfileHostLookupPort {
-  return {
-    async findClaimedName(tld: string, label: string): Promise<ClaimedNameLink | null> {
-      const normalizedTld = tld.trim().toLowerCase();
-      const normalizedLabel = label.trim().toLowerCase();
-      if (!isCanonicalTldLabel(normalizedTld) || !isCanonicalSharedLabel(normalizedLabel, 1, { allowEmojiPunycode: true })) {
-        return null;
-      }
-      const namespaceId = sharedNamespaceIdFor(normalizedTld);
-      const row = await options.db
-        .prepare(
-          `SELECT c.subject_id, c.author_id, c.recipient, c.generation, o.state
-           FROM pirate_v4_active_slots s
-           JOIN pirate_v4_claims c ON c.request_id = s.request_id
-           LEFT JOIN pirate_v4_claim_observations o ON o.request_id = c.request_id AND o.state = 'consumed'
-           WHERE s.namespace_id = ? AND s.label = ?
-           LIMIT 1`,
-        )
-        .bind(namespaceId, normalizedLabel)
-        .first<{ subject_id: string; author_id: string | null; recipient: string; generation: string; state: string | null }>();
-      if (!row || row.state !== "consumed") return null;
+  const findSelectedHandles = async (tld: string, label: string): Promise<readonly ClaimedNameLink[]> => {
+    const normalizedTld = tld.trim().toLowerCase();
+    const normalizedLabel = label.trim().toLowerCase();
+    if (!isCanonicalTldLabel(normalizedTld) || !isCanonicalSharedLabel(normalizedLabel, 1, { allowEmojiPunycode: true })) {
+      return [];
+    }
+    const rows = await listSelectedHandlesForName(options.db, normalizedTld, normalizedLabel);
+    const out: ClaimedNameLink[] = [];
+    for (const row of rows) {
       const authorId =
-        (typeof row.author_id === "string" && row.author_id.length > 0 ? row.author_id : null) ??
-        (options.resolveAuthorIdBySubject ? await options.resolveAuthorIdBySubject(row.subject_id) : null);
-      if (!authorId) return null;
-      const tokenId = sharedTokenIdFor(
-        sharedNameKeyFor(namespaceId, normalizedLabel),
-        BigInt(row.generation),
-      ).toString();
-      return {
-        tld: normalizedTld,
-        label: normalizedLabel,
-        claimedWallet: getAddress(row.recipient),
+        row.authorId ??
+        (options.resolveAuthorIdBySubject ? await options.resolveAuthorIdBySubject(row.subjectId) : null);
+      if (!authorId) continue;
+      out.push({
+        tld: row.tld,
+        label: row.label,
+        claimedWallet: row.chosenWallet,
         authorId,
-        tokenId,
-      };
+        tokenId: row.tokenId,
+        subjectId: row.subjectId,
+        expectedRecordVersion: row.expectedRecordVersion,
+        selectionRevision: row.selectionRevision,
+        chosenAtMs: row.chosenAtMs,
+      });
+    }
+    return out;
+  };
+  return {
+    findSelectedHandles,
+    async findClaimedName(tld: string, label: string): Promise<ClaimedNameLink | null> {
+      const candidates = await findSelectedHandles(tld, label);
+      return candidates[0] ?? null;
     },
+    ...(options.isWalletLinked ? { isWalletLinked: options.isWalletLinked } : {}),
     readPublicProfile: options.readPublicProfile,
   };
 }
@@ -706,23 +708,26 @@ export async function fetchCommunityPublicProfile(
 export interface ProfileCacheOptions {
   /** Freshness window per `authorId` in ms (default 30s). Set 0 to disable caching. */
   freshTtlMs?: number;
-  /** Maximum age of a prior confirmed answer served during a site outage in ms (default 15m). */
+  /** Maximum age of a prior confirmed answer served during a site outage in ms (default and hard cap 60s). */
   staleGraceMs?: number;
-  /** Cooldown window after an upstream site failure during which cached answers return immediately (default 30s). */
+  /** Cooldown window after an upstream site failure during which cached answers return immediately (default 10s). */
   outageCooldownMs?: number;
   maxEntries?: number;
   nowMs?: () => number;
 }
 
 /** Cache public member profiles per `authorId` for 30s, coalesce concurrent visitors onto one
- * upstream request, fall back to the last confirmed profile for up to 15m during site outages,
+ * upstream request, fall back to the last confirmed profile for at most 60s during site outages,
  * and apply `404` (`null`) immediately so missing/removed members disappear at once. */
 export function createCachedCommunityProfileReader(
   inner: (authorId: string) => Promise<MemberProfileSummary | null>,
   options: ProfileCacheOptions = {},
 ): ((authorId: string) => Promise<MemberProfileSummary | null>) & { clearCache(): void } {
   const freshTtlMs = options.freshTtlMs ?? DEFAULT_PROFILE_CACHE_TTL_MS;
-  const staleGraceMs = options.staleGraceMs ?? DEFAULT_PROFILE_STALE_GRACE_MS;
+  const staleGraceMs = Math.min(
+    Math.max(0, options.staleGraceMs ?? DEFAULT_PROFILE_STALE_GRACE_MS),
+    MAX_OUTAGE_STALE_GRACE_MS,
+  );
   const outageCooldownMs = options.outageCooldownMs ?? DEFAULT_PROFILE_OUTAGE_COOLDOWN_MS;
   const maxEntries = options.maxEntries ?? 4096;
   const nowMs = options.nowMs ?? Date.now;
@@ -785,10 +790,10 @@ export function createCachedCommunityProfileReader(
   return reader;
 }
 
-/** Production profile-host lookup: reads claimed `(tld, label) -> (claimedWallet, authorId, tokenId)`
+/** Production profile-host lookup: reads explicitly chosen handles (`pirate_v5_selected_handles`)
  * read-only from the claims SQLite DB and reads public profile/posts from the community site's
  * private loopback HTTPS upstream (`/api/public/authors/<author>` and `/activity`) with 30s caching,
- * request coalescing, and 15m outage fallback. Never opens the community DB. */
+ * request coalescing, and at most 60s outage fallback. Never opens the community DB. */
 export function createCommunityApiProfileHostLookup(options: {
   claimsDbPath: string;
   communityOrigin: string;
@@ -797,6 +802,7 @@ export function createCommunityApiProfileHostLookup(options: {
   fetch?: typeof fetch;
   timeoutMs?: number;
   profileCache?: ProfileCacheOptions;
+  isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
 }): ProfileHostLookupPort & { clearProfileCache(): void } {
   const communityOrigin = normalizeOrigin(options.communityOrigin);
   // Fail fast at construction if neither siteUpstream nor test-injected fetch is provided.
@@ -818,29 +824,68 @@ export function createCommunityApiProfileHostLookup(options: {
       }),
     options.profileCache,
   );
-  return {
-    clearProfileCache: () => cachedRead.clearCache(),
-    async findClaimedName(tld: string, label: string): Promise<ClaimedNameLink | null> {
-      const claims = openReadOnlyClaimsDb(options.claimsDbPath);
-      try {
-        const hit = claims.findClaimedName(tld, label);
-        if (!hit || !hit.authorId) return null;
-        return {
+  const findSelectedHandles = async (tld: string, label: string): Promise<readonly ClaimedNameLink[]> => {
+    const claims = openReadOnlyClaimsDb(options.claimsDbPath);
+    try {
+      const rows = claims.listSelectedHandlesForName(tld, label);
+      return rows
+        .filter((hit) => hit.authorId !== null)
+        .map((hit) => ({
           tld: hit.tld,
           label: hit.label,
-          claimedWallet: hit.claimedWallet,
-          authorId: hit.authorId,
+          claimedWallet: hit.chosenWallet,
+          authorId: hit.authorId!,
           tokenId: hit.tokenId,
-        };
-      } finally {
-        claims.close();
-      }
+          subjectId: hit.subjectId,
+          expectedRecordVersion: hit.expectedRecordVersion,
+          selectionRevision: hit.selectionRevision,
+          chosenAtMs: hit.chosenAtMs,
+        }));
+    } finally {
+      claims.close();
+    }
+  };
+  return {
+    clearProfileCache: () => cachedRead.clearCache(),
+    findSelectedHandles,
+    async findClaimedName(tld: string, label: string): Promise<ClaimedNameLink | null> {
+      const candidates = await findSelectedHandles(tld, label);
+      return candidates[0] ?? null;
     },
+    ...(options.isWalletLinked ? { isWalletLinked: options.isWalletLinked } : {}),
     readPublicProfile: cachedRead,
   };
 }
 
-/** Resolve `(tld, label)` to either a verified member profile or a plain page. */
+async function selectEligibleProfileCandidate(
+  candidates: readonly ClaimedNameLink[],
+  ownership: OnChainNameOwnership,
+  isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>,
+): Promise<ClaimedNameLink | null> {
+  if (!ownership.active || !ownership.holder) return null;
+  const liveHolder = getAddress(ownership.holder);
+  for (const candidate of candidates) {
+    if (getAddress(candidate.claimedWallet) !== liveHolder) continue;
+    if (candidate.tokenId !== undefined && ownership.tokenId?.toString() !== candidate.tokenId) continue;
+    if (
+      candidate.expectedRecordVersion !== undefined &&
+      ownership.recordVersion !== undefined &&
+      ownership.recordVersion.toString() !== candidate.expectedRecordVersion
+    ) {
+      continue;
+    }
+    if (candidate.subjectId && isWalletLinked && !(await isWalletLinked(candidate.subjectId, candidate.claimedWallet))) {
+      continue;
+    }
+    return candidate;
+  }
+  return null;
+}
+
+/** Resolve `(tld, label)` to either a verified member profile or a plain page.
+ * Verifies chosen-handle eligibility against live ownership (safe+latest) before fetching
+ * the profile, then rechecks BOTH choice revision and ownership freshness AFTER the async
+ * profile lookup completes; on any change, mismatch, or uncertainty past 60s, serves the plain page. */
 export async function resolveProfileHostView(options: {
   tld: string;
   label: string;
@@ -861,16 +906,72 @@ export async function resolveProfileHostView(options: {
     communityName: options.communityName,
     communityOrigin: options.communityOrigin,
   };
-  const claimed = await options.lookup.findClaimedName(tld, label);
-  if (!claimed) return plain;
+  const readCandidates = async (): Promise<readonly ClaimedNameLink[]> => {
+    if (options.lookup.findSelectedHandles) {
+      return options.lookup.findSelectedHandles(tld, label);
+    }
+    const single = await options.lookup.findClaimedName(tld, label);
+    return single ? [single] : [];
+  };
 
-  const ownership = await options.chain.observeOwnership(tld, label);
-  if (!ownership.active || !ownership.holder) return plain;
-  if (getAddress(ownership.holder) !== getAddress(claimed.claimedWallet)) return plain;
-  if (claimed.tokenId !== undefined && ownership.tokenId?.toString() !== claimed.tokenId) return plain;
+  let beforeCandidates: readonly ClaimedNameLink[];
+  try {
+    beforeCandidates = await readCandidates();
+  } catch {
+    return plain;
+  }
+  if (beforeCandidates.length === 0) return plain;
 
-  const profile = await options.lookup.readPublicProfile(claimed.authorId);
+  let ownershipBefore: OnChainNameOwnership;
+  try {
+    ownershipBefore = await options.chain.observeOwnership(tld, label);
+  } catch {
+    // Past the 60s outage cap (or on RPC/stale uncertainty), show the plain page.
+    return plain;
+  }
+  const winnerBefore = await selectEligibleProfileCandidate(
+    beforeCandidates,
+    ownershipBefore,
+    options.lookup.isWalletLinked,
+  );
+  if (!winnerBefore) return plain;
+
+  let profile: MemberProfileSummary | null;
+  try {
+    profile = await options.lookup.readPublicProfile(winnerBefore.authorId);
+  } catch {
+    return plain;
+  }
   if (!profile) return plain;
+
+  // Post-lookup recheck: discard snapshot and show plain page if choice revision, wallet link,
+  // or live ownership changed while the asynchronous profile request was in flight!
+  let afterCandidates: readonly ClaimedNameLink[];
+  let ownershipAfter: OnChainNameOwnership;
+  try {
+    [afterCandidates, ownershipAfter] = await Promise.all([
+      readCandidates(),
+      options.chain.observeOwnership(tld, label, { bypassFreshCache: true }),
+    ]);
+  } catch {
+    return plain;
+  }
+  const winnerAfter = await selectEligibleProfileCandidate(
+    afterCandidates,
+    ownershipAfter,
+    options.lookup.isWalletLinked,
+  );
+  if (
+    !winnerAfter ||
+    winnerAfter.authorId !== winnerBefore.authorId ||
+    getAddress(winnerAfter.claimedWallet) !== getAddress(winnerBefore.claimedWallet) ||
+    winnerAfter.tokenId !== winnerBefore.tokenId ||
+    winnerAfter.expectedRecordVersion !== winnerBefore.expectedRecordVersion ||
+    winnerAfter.selectionRevision !== winnerBefore.selectionRevision ||
+    winnerAfter.subjectId !== winnerBefore.subjectId
+  ) {
+    return plain;
+  }
 
   return {
     ...plain,
@@ -929,8 +1030,9 @@ export async function startPirateProfileHost(config: ProfileHostConfig): Promise
   }
 
   // Merge static allowedTlds with live TLDs persisted in `pirate_v4_tlds` (when claimsDbPath is configured).
-  // Startup validates schema & read access strictly; runtime refreshes retain the last known DB TLD set on transient errors.
+  // Retired TLDs (`retired = 1`) are ALWAYS excluded — even if present in staticAllowedTlds or across restarts.
   let lastKnownDbTlds = new Set<string>();
+  let lastKnownRetiredTlds = new Set<string>();
   const readAllowedTlds = (strict = false): Set<string> => {
     const merged = new Set<string>(staticAllowedTlds);
     if (config.claimsDbPath) {
@@ -938,17 +1040,25 @@ export async function startPirateProfileHost(config: ProfileHostConfig): Promise
         const handle = openReadOnlyClaimsDb(config.claimsDbPath);
         try {
           const nextDbTlds = new Set<string>();
-          for (const row of handle.listTlds()) {
-            nextDbTlds.add(row.tld);
-            merged.add(row.tld);
+          const nextRetiredTlds = new Set<string>();
+          for (const row of handle.listTlds({ includeRetired: true })) {
+            if (row.retired) {
+              nextRetiredTlds.add(row.tld);
+            } else {
+              nextDbTlds.add(row.tld);
+              merged.add(row.tld);
+            }
           }
+          for (const retired of nextRetiredTlds) merged.delete(retired);
           lastKnownDbTlds = nextDbTlds;
+          lastKnownRetiredTlds = nextRetiredTlds;
         } finally {
           handle.close();
         }
       } catch (err) {
         if (strict) throw err;
         for (const tld of lastKnownDbTlds) merged.add(tld);
+        for (const retired of lastKnownRetiredTlds) merged.delete(retired);
       }
     }
     return merged;

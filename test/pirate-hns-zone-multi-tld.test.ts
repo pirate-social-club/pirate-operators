@@ -546,8 +546,9 @@ test("Slice 1: multi-TLD zone publisher synthesizes default A/AAAA/TLSA, cleans 
     });
     proofsByTld.set("fourthtld", makeProofs(tld4.authHash, tld4.scopeAuth.evidenceHash));
     const svc4 = makeClaimSvc("fourthtld", tld4.scopeAuth);
+    const authorM1 = `0x${"11".repeat(32)}` as Hex;
     const claimFourth = await svc4.claimFreeName(
-      { subjectId: "member-1", recipient: stack.accounts.memberA.address },
+      { subjectId: "member-1", authorId: authorM1, recipient: stack.accounts.memberA.address },
       { idempotencyKey: "slice1-tld4-member-a", label: "anchor04" },
     );
     assert.equal(claimFourth.state, "consumed");
@@ -601,6 +602,25 @@ test("Slice 1: multi-TLD zone publisher synthesizes default A/AAAA/TLSA, cleans 
            VALUES(?,?,?,?,?,?)`,
         )
         .bind("fourthtld", tld4.namespaceId, 1, 1, null, Date.now())
+        .run();
+      await stack.db
+        .prepare(
+          `INSERT INTO pirate_v5_selected_handles(
+             community_id, subject_id, author_id, status, tld, namespace_id, label,
+             token_id, generation, expected_record_version, chosen_wallet,
+             selection_revision, chosen_at_ms, updated_at_ms, source_request_id
+           ) VALUES(?,?,?,'selected','fourthtld',?,'anchor04',?,'1','0',?,1,?,?,NULL)`,
+        )
+        .bind(
+          tld4.scopeAuth.communityId.toLowerCase(),
+          "member-1",
+          authorM1,
+          tld4.namespaceId.toLowerCase(),
+          claimFourth.receipt!.tokenId,
+          stack.accounts.memberA.address.toLowerCase(),
+          Date.now(),
+          Date.now(),
+        )
         .run();
       const deadline = Date.now() + 8_000;
       while (!syncedDynamic.has("fourthtld") && Date.now() < deadline) {

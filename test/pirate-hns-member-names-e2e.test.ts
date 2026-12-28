@@ -825,7 +825,13 @@ test("Full E2E journey: 2 TLDs (with club.<tld>), claims, DNSSEC + DANE TLS 1.3 
       },
     };
 
-    const proxyPostClaim = async (sess: typeof session1, idempotencyKey: string, label: string, tld: string) => {
+    const proxyPostClaim = async (
+      sess: typeof session1,
+      idempotencyKey: string,
+      label: string,
+      tld: string,
+      selectAsPrimary = false,
+    ) => {
       const res = await pirateNamesCommunityProxyApi(
         new Request(`${firstSong.origin}/api/pirate-names/claims`, {
           method: "POST",
@@ -835,11 +841,35 @@ test("Full E2E journey: 2 TLDs (with club.<tld>), claims, DNSSEC + DANE TLS 1.3 
             "x-csrf-token": sess.csrf,
             "content-type": "application/json",
           },
-          body: JSON.stringify({ idempotencyKey, label, tld }),
+          body: JSON.stringify({
+            idempotencyKey,
+            label,
+            tld,
+            ...(selectAsPrimary ? { selectAsPrimary: true } : {}),
+          }),
         }),
         proxyPorts,
       );
       assert.ok(res);
+      return res;
+    };
+
+    const proxySelectPrimary = async (sess: typeof session1, label: string, tld: string) => {
+      const res = await pirateNamesCommunityProxyApi(
+        new Request(`${firstSong.origin}/api/pirate-names/primary`, {
+          method: "PUT",
+          headers: {
+            origin: firstSong.origin,
+            cookie: sess.cookie,
+            "x-csrf-token": sess.csrf,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ label, tld }),
+        }),
+        proxyPorts,
+      );
+      assert.ok(res);
+      assert.equal(res.status, 200);
       return res;
     };
 
@@ -962,8 +992,9 @@ test("Full E2E journey: 2 TLDs (with club.<tld>), claims, DNSSEC + DANE TLS 1.3 
     };
 
     {
-      // --- STAGE 2 & 3: Member 1 claims 8L names on BOTH TLDs, syncs, and opens BOTH over DNSSEC + DANE TLS 1.3 ---
-      const claim1Res = await proxyPostClaim(session1, "e2e-m1-tld1-00001", "sailor01", "testtld");
+      // --- STAGE 2 & 3: Member 1 claims 8L names on BOTH TLDs (choosing sailor01.testtld on claim),
+      //     syncs, opens sailor01.testtld, switches choice to mariner2.secondtld, then back to sailor01.testtld ---
+      const claim1Res = await proxyPostClaim(session1, "e2e-m1-tld1-00001", "sailor01", "testtld", true);
       assert.equal(claim1Res.status, 200);
       const claim1 = (await claim1Res.json()) as PirateClaimView;
       assert.equal(claim1.state, "consumed");
@@ -976,7 +1007,7 @@ test("Full E2E journey: 2 TLDs (with club.<tld>), claims, DNSSEC + DANE TLS 1.3 
       const sync1 = await zoneRunner.runOnceAll();
       assert.equal(Object.values(sync1).every((r) => r.status === "synced"), true);
 
-      // Verify BOTH names resolve via DNSSEC UDP and open Member 1's profile over DANE TLS 1.3 with exact-name certs!
+      // Verify sailor01.testtld resolves via DNSSEC UDP and opens Member 1's profile over DANE TLS 1.3!
       const page1 = await openViaHandshakeDnsAndDane("sailor01", "testtld");
       assert.equal(page1.status, 200);
       assert.equal(page1.tlsProtocol, "TLSv1.3");
@@ -987,12 +1018,19 @@ test("Full E2E journey: 2 TLDs (with club.<tld>), claims, DNSSEC + DANE TLS 1.3 
       assert.match(page1.body, /Coastal Selector/);
       assert.match(page1.body, /https:\/\/club\.testtld/);
 
+      // Switch Member 1's single chosen handle to mariner2.secondtld, sync, and verify it opens!
+      await proxySelectPrimary(session1, "mariner2", "secondtld");
+      await zoneRunner.runOnceAll();
       const page2 = await openViaHandshakeDnsAndDane("mariner2", "secondtld");
       assert.equal(page2.status, 200);
       assert.equal(page2.peerSan, "DNS:mariner2.secondtld");
       assert.equal(page2.peerSpkiSha256, profileHost.spkiSha256);
       assert.match(page2.body, /data-profile-kind="profile"/);
       assert.match(page2.body, /Coastal Selector/);
+
+      // Switch back to sailor01.testtld before testing close-one-TLD and transfer cleanup!
+      await proxySelectPrimary(session1, "sailor01", "testtld");
+      await zoneRunner.runOnceAll();
 
       // Confirm `club.testtld` A and `_443._tcp.club.testtld` TLSA are completely intact!
       const clubA = await resolveDnssecVerifiedRecord({
@@ -1148,10 +1186,11 @@ test("Full E2E journey: 2 TLDs (with club.<tld>), claims, DNSSEC + DANE TLS 1.3 
       assert.equal(lapsedA.rcode, "NXDOMAIN", "lapsed name must leave zero A records behind");
       assert.equal(lapsedTlsa.rcode, "NXDOMAIN", "lapsed name must leave zero _443._tcp TLSA records behind");
 
-      // Member 1 reclaims a fresh name on `secondtld` now that their lapsed allowance is freed!
+      // Member 1 reclaims a fresh name on `secondtld` now that their lapsed allowance is freed, and chooses it!
       const reclaimRes = await proxyPostClaim(session1, "e2e-m1-reclaim-01", "voyage09", "secondtld");
       assert.equal(reclaimRes.status, 200);
       assert.equal(((await reclaimRes.json()) as PirateClaimView).state, "consumed");
+      await proxySelectPrimary(session1, "voyage09", "secondtld");
       await zoneRunner.runOnce("secondtld");
       const reclaimedPage = await openViaHandshakeDnsAndDane("voyage09", "secondtld");
       assert.equal(reclaimedPage.peerSan, "DNS:voyage09.secondtld");
@@ -1182,6 +1221,7 @@ test("Full E2E journey: 2 TLDs (with club.<tld>), claims, DNSSEC + DANE TLS 1.3 
       const claim3Res = await proxyPostClaim(session1, "e2e-m1-tld3-00001", "captain3", "thirdtld");
       assert.equal(claim3Res.status, 200);
       assert.equal(((await claim3Res.json()) as PirateClaimView).state, "consumed");
+      await proxySelectPrimary(session1, "captain3", "thirdtld");
       const sync3 = await zoneRunner.runOnceAll();
       assert.equal(sync3.thirdtld?.status, "synced");
 

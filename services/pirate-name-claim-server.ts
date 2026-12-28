@@ -30,8 +30,19 @@ import {
   sharedNamespaceIdFor,
 } from "../packages/community-names/v4-codec.ts";
 import {
+  clearPrimaryHandleV5,
+  getMemberPrimaryHandleV5,
+  listMemberHoldingsV5,
+  listMemberReceivedNamesV5,
+  reconcileMemberUnlinkedWalletsV5,
+  selectPrimaryHandleV5,
+  syncHoldingsIndexV5,
+  type SyncHoldingsIndexResult,
+} from "../packages/community-names/holdings-indexer.ts";
+import {
   assertClaimsSchemaUpToDate,
   listStoredTlds,
+  retireStoredTld,
   seedStoredTld,
   setStoredTldClaimsEnabled,
   upsertStoredTld,
@@ -59,6 +70,7 @@ import {
   PirateNameClaimService,
   type PirateClaimGasConfig,
   type PirateClaimSubject,
+  type PirateHandlesApiPort,
   type PirateTldRouteEntry,
   type PirateTldSummaryView,
   type SuggestRateLimitConfig,
@@ -662,12 +674,18 @@ export interface StartClaimServerOptions {
   /** Optional per-TLD proof ports keyed by lowercase TLD name. */
   proofsByTld?: ReadonlyMap<string, V4ScopeProofPort> | Record<string, V4ScopeProofPort>;
   authenticate?: (request: Request) => Promise<PirateClaimSubject | null>;
+  /** Optional live wallet-linkage verifier for multi-wallet selection & unlink enforcement. */
+  isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
   signGrant?: (typedData: unknown) => Promise<Hex>;
   submitterAddress?: Address;
   signSubmitterTx?: (tx: TransactionSerializableEIP1559) => Promise<TransactionSerializedEIP1559>;
   sourceOptions?: () => Promise<SharedV4SourceOptions>;
   afterBroadcast?: (txHash: Hex) => Promise<void>;
   suggestGenerateCandidate?: (attempt: number) => string;
+  /** Optional bounded chunk size for the single holdings-index catch-up loop (default 250). */
+  indexerChunkBlocks?: bigint;
+  /** Optional background catch-up loop interval in seconds (0 or omitted disables background timer). */
+  indexerIntervalSeconds?: number;
   nowMs?: () => number;
   logError?: (line: string) => void;
 }
@@ -681,6 +699,9 @@ function normalizeClaimRoute(pathname: string): string {
     case "/api/pirate-names/quote":
     case "/api/pirate-names/suggest":
     case "/api/pirate-names/mine":
+    case "/api/pirate-names/holdings":
+    case "/api/pirate-names/received":
+    case "/api/pirate-names/primary":
     case "/api/pirate-names/claims":
       return pathname;
     default:
@@ -755,6 +776,9 @@ export interface RunningClaimServer {
   services: ReadonlyMap<string, PirateNameClaimService>;
   listTlds: () => PirateTldSummaryView[];
   setClaimsEnabled: (tld: string, enabled: boolean) => Promise<void>;
+  retireTld: (tld: string) => Promise<void>;
+  syncHoldingsIndex: (overrides?: { chunkBlocks?: bigint; retainBlockWindow?: bigint }) => Promise<SyncHoldingsIndexResult>;
+  reconcileWalletUnlink: (subjectId: string, linkedWallets: readonly Address[]) => Promise<boolean>;
   addTld: (
     tldConfig: PirateClaimServerTldConfig,
     overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions> },
@@ -900,7 +924,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       });
     }
 
-    const storedTlds = await listStoredTlds(db);
+    const storedTlds = await listStoredTlds(db, { includeRetired: false });
     for (const row of storedTlds) {
       const cfgMatch = configByTld.get(row.tld);
       if (cfgMatch) {
@@ -927,7 +951,110 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         );
       }
     }
-    const service = tldEntries[0]!.service;
+    const service = tldEntries[0]?.service as PirateNameClaimService;
+
+    // Single serialized catch-up loop for the holdings index on this claim server.
+    let activeSyncPromise: Promise<SyncHoldingsIndexResult> | null = null;
+    const syncHoldingsIndex = (overrides?: {
+      chunkBlocks?: bigint;
+      retainBlockWindow?: bigint;
+    }): Promise<SyncHoldingsIndexResult> => {
+      if (activeSyncPromise) return activeSyncPromise;
+      activeSyncPromise = (async () => {
+        try {
+          return await syncHoldingsIndexV5({
+            db,
+            communityId: config.authorization.communityId,
+            sourceOptions: await defaultSourceOptions(),
+            ...(overrides?.chunkBlocks ?? options.indexerChunkBlocks
+              ? { chunkBlocks: overrides?.chunkBlocks ?? options.indexerChunkBlocks }
+              : {}),
+            ...(overrides?.retainBlockWindow ? { retainBlockWindow: overrides.retainBlockWindow } : {}),
+            nowMs: options.nowMs,
+          });
+        } finally {
+          activeSyncPromise = null;
+        }
+      })();
+      return activeSyncPromise;
+    };
+
+    const currentChainTimeSec = async (): Promise<bigint> => {
+      const opts = await defaultSourceOptions();
+      if (opts.now) return opts.now();
+      return BigInt(Math.floor((options.nowMs?.() ?? Date.now()) / 1000));
+    };
+
+    const handlesPort: PirateHandlesApiPort = {
+      async listHoldings(subject) {
+        await syncHoldingsIndex().catch(() => {
+          // If safe block is transiently unreachable, serve latest indexed holdings cleanly.
+        });
+        return listMemberHoldingsV5({
+          db,
+          communityId: config.authorization.communityId,
+          subjectId: subject.subjectId,
+          recipient: subject.recipient,
+          wallets: subject.wallets,
+          nowSec: await currentChainTimeSec(),
+          sourceOptions: defaultSourceOptions,
+          isWalletLinked: options.isWalletLinked,
+          nowMs: options.nowMs?.(),
+        });
+      },
+      async listReceived(subject) {
+        await syncHoldingsIndex().catch(() => {});
+        return listMemberReceivedNamesV5({
+          db,
+          communityId: config.authorization.communityId,
+          subjectId: subject.subjectId,
+          recipient: subject.recipient,
+          wallets: subject.wallets,
+          nowSec: await currentChainTimeSec(),
+          sourceOptions: defaultSourceOptions,
+          isWalletLinked: options.isWalletLinked,
+          nowMs: options.nowMs?.(),
+        });
+      },
+      async getPrimary(subject) {
+        return getMemberPrimaryHandleV5({
+          db,
+          communityId: config.authorization.communityId,
+          subjectId: subject.subjectId,
+          recipient: subject.recipient,
+          wallets: subject.wallets,
+          nowSec: await currentChainTimeSec(),
+          sourceOptions: defaultSourceOptions,
+          isWalletLinked: options.isWalletLinked,
+          nowMs: options.nowMs?.(),
+        });
+      },
+      async selectPrimary(subject, input) {
+        return selectPrimaryHandleV5({
+          db,
+          communityId: config.authorization.communityId,
+          subjectId: subject.subjectId,
+          authorId: subject.authorId,
+          recipient: subject.recipient,
+          wallets: subject.wallets,
+          tld: input.tld,
+          label: input.label,
+          sourceOptions: defaultSourceOptions,
+          expectedSelectionRevision: input.expectedSelectionRevision,
+          isWalletLinked: options.isWalletLinked,
+          nowMs: options.nowMs,
+        });
+      },
+      async clearPrimary(subject, input) {
+        return clearPrimaryHandleV5({
+          db,
+          communityId: config.authorization.communityId,
+          subjectId: subject.subjectId,
+          expectedSelectionRevision: input.expectedSelectionRevision,
+          nowMs: options.nowMs,
+        });
+      },
+    };
 
     const startedAtMs = Date.now();
     let shuttingDown = false;
@@ -1034,6 +1161,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         });
         const response = await pirateNameClaimApi(webRequest, {
           getTlds: () => tldEntries,
+          handles: handlesPort,
           authenticate,
         });
         if (!response) {
@@ -1091,11 +1219,34 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       throw new Error("claim_server_bind_failed");
     }
 
+    let indexerTimer: ReturnType<typeof setInterval> | null = null;
+    if (options.indexerIntervalSeconds && options.indexerIntervalSeconds > 0) {
+      indexerTimer = setInterval(() => {
+        if (shuttingDown) return;
+        void syncHoldingsIndex().catch((err) => {
+          logError(
+            JSON.stringify({
+              event: "claim_server_holdings_sync_error",
+              message: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        });
+      }, options.indexerIntervalSeconds * 1000);
+      indexerTimer.unref?.();
+    }
+
     let closePromise: Promise<void> | null = null;
     const close = () => {
       if (closePromise) return closePromise;
       shuttingDown = true;
+      if (indexerTimer) {
+        clearInterval(indexerTimer);
+        indexerTimer = null;
+      }
       closePromise = (async () => {
+        if (activeSyncPromise) {
+          await activeSyncPromise.catch(() => {});
+        }
         server.closeIdleConnections();
         const serverClosed = new Promise<void>((resolveClose, rejectClose) => {
           server.close((err) => (err ? rejectClose(err) : resolveClose()));
@@ -1127,6 +1278,21 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         await setStoredTldClaimsEnabled(db, normalized, enabled, options.nowMs?.() ?? Date.now());
         entry.claimsEnabled = enabled;
       },
+      async retireTld(targetTld: string) {
+        const normalized = targetTld.trim().toLowerCase();
+        await retireStoredTld(db, normalized, options.nowMs?.() ?? Date.now());
+        const idx = tldEntries.findIndex((e) => e.tld === normalized);
+        if (idx >= 0) tldEntries.splice(idx, 1);
+        servicesMap.delete(normalized);
+      },
+      syncHoldingsIndex,
+      reconcileWalletUnlink: (subjectId: string, linkedWallets: readonly Address[]) =>
+        reconcileMemberUnlinkedWalletsV5(db, {
+          communityId: config.authorization.communityId,
+          subjectId,
+          linkedWallets,
+          nowMs: options.nowMs?.(),
+        }),
       async addTld(
         tldConfig: PirateClaimServerTldConfig,
         overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions> },
@@ -1137,6 +1303,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           tld: tldConfig.tld,
           sortOrder: nextOrder,
           claimsEnabled: tldConfig.claimsEnabled ?? true,
+          retired: false,
           authorizationJson: serializeAuthForStore(tldConfig.authorization),
           specialRulesJson: tldConfig.specialNameRules ? JSON.stringify(tldConfig.specialNameRules) : null,
           nowMs: options.nowMs?.() ?? Date.now(),

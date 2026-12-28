@@ -91,9 +91,10 @@ export const sharedRegistryV4InitCode: Hex = rawArtifact.initCode;
 
 export type V4ChainId = 31337 | 6343 | 4326;
 export type BlockTag = "safe" | "finalized";
+export type PinnedReadBlockTag = BlockTag | "latest";
 
 export interface PinnedBlock {
-  tag: BlockTag;
+  tag: PinnedReadBlockTag;
   number: bigint;
   hash: Hex;
   timestamp: bigint;
@@ -317,12 +318,12 @@ export class PinnedV4Reader {
 
   static async open(
     rpcUrl: string,
-    tag: BlockTag,
+    tag: PinnedReadBlockTag,
     expectedChainId: bigint,
     rpcRetry?: V4RpcRetryOptions,
   ): Promise<PinnedV4Reader> {
     const policy = normalizeRpcRetryOptions(rpcRetry);
-    const client = createPublicClient({ transport: createBoundedReadTransport(rpcUrl, policy) });
+    const client = createPublicClient({ transport: createBoundedReadTransport(rpcUrl, policy), cacheTime: 0 });
     let chainId: number;
     let raw: { number: Hex; hash: Hex; timestamp: Hex } | null;
     try {
@@ -365,6 +366,19 @@ export class PinnedV4Reader {
     const data = encodeFunctionData({ abi, functionName, args } as never);
     const result = await this.request<Hex>("eth_call", [{ to: address, data }, this.blockIdentifier]);
     return decodeFunctionResult({ abi, functionName, data: result } as never) as unknown;
+  }
+
+  /** Re-verify that this pinned block hash is still canonical at `this.block.number`. */
+  async verifyCanonical(): Promise<void> {
+    const raw = (await this.request<{ hash: Hex } | null>("eth_getBlockByNumber", [
+      `0x${this.block.number.toString(16)}`,
+      false,
+    ])) as { hash: Hex } | null;
+    requireV4(
+      raw !== null && raw.hash.toLowerCase() === this.block.hash.toLowerCase(),
+      "reorg_detected",
+      `pinned ${this.block.tag} block ${this.block.number} (${this.block.hash}) is no longer canonical`,
+    );
   }
 }
 

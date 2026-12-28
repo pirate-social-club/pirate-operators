@@ -4,11 +4,16 @@
 // preserving pre-existing signed zone DNSSEC keys, apex/NS/glue, static hosts,
 // and separately delegated subzones.
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import type { D1Database } from "@cloudflare/workers-types";
-import type { Hex } from "viem";
+import type { Address, Hex } from "viem";
+import {
+  observeLiveLabelsSafeAndLatestBatchV5,
+  resolveWinningSelectedHandleV5,
+} from "../packages/community-names/holdings-indexer.ts";
 import {
   applyParentAndZoneObservation,
   createInitialDsLifecycle,
@@ -24,26 +29,33 @@ import {
 import { HsdRpcClient, type QueryDnsType } from "../packages/community-names/hns-regtest-dns.ts";
 import { createHsdResolutionNamespaceProofPort } from "../packages/community-names/hns-binding.ts";
 import {
+  buildSignedZonePlan,
   normalizeFqdn,
   PowerDnsClient,
   probeAuthoritativeZoneHealth,
   projectV4ClaimsForZone,
   publishSignedZone,
   type DefaultProfileHostPolicy,
+  type HostedChoiceExpectation,
   type PowerDnsConfig,
+  type PublishedDefaultHostLabel,
   type PublishZoneOptions,
   type StaticZonePolicy,
   type ZonePublishReceipt,
 } from "../packages/community-names/pirate-zone-publisher.ts";
 import type { V4NamespaceProofPort } from "../packages/community-names/v4-claims.ts";
 import {
+  listSelectedHandlesForTld,
   listStoredTlds,
   openReadOnlyClaimsDb,
-  readHostedOwnersFromClaimsDb,
+  readIndexedLabelsForTld,
+  readSelectionRevisionDigestForTld,
+  type ActiveSelectedHandleRecord,
 } from "../packages/community-names/tld-store.ts";
 import {
   isCanonicalTldLabel,
   requireNonzeroBytes32,
+  sharedNamespaceIdFor,
   V4RegistryError,
 } from "../packages/community-names/v4-codec.ts";
 import {
@@ -88,6 +100,9 @@ export interface ZoneSyncConfig {
   tld: string;
   /** Path to the claims SQLite database (required when `zonePolicy.defaultProfileHost` is configured and no hostedOwners/claimsDb port is injected). */
   claimsDbPath?: string;
+  /** Optional writable SQLite path owned by `pirate-dns` for `pirate_v5_published_dns` reconciliation state.
+   * Defaults to `published-dns.sqlite` next to `dsLifecycle.stateFilePath` when `claimsDb` is not injected. */
+  publishedDnsDbPath?: string;
   rpcUrl: string;
   source: SharedRegistrySourceV4;
   expectedSourceSha256: string;
@@ -129,6 +144,7 @@ export interface MultiTldZoneSyncConfig {
   mode: "once" | "interval";
   intervalSeconds: number;
   claimsDbPath?: string;
+  publishedDnsDbPath?: string;
   zones: ZoneSyncConfig[];
 }
 
@@ -182,6 +198,11 @@ export function parseZoneSyncConfig(raw: unknown): ZoneSyncConfig {
     obj.claimsDbPath === undefined ? undefined : String(obj.claimsDbPath).trim();
   if (claimsDbPath !== undefined && claimsDbPath.length === 0) {
     throw new Error("invalid_config: claimsDbPath cannot be empty");
+  }
+  const publishedDnsDbPath =
+    obj.publishedDnsDbPath === undefined ? undefined : String(obj.publishedDnsDbPath).trim();
+  if (publishedDnsDbPath !== undefined && publishedDnsDbPath.length === 0) {
+    throw new Error("invalid_config: publishedDnsDbPath cannot be empty");
   }
   const rpcUrl = parseHttpUrl(obj.rpcUrl, "rpcUrl");
   const source = parseSharedRegistrySourceV4(obj.source);
@@ -392,6 +413,7 @@ export function parseZoneSyncConfig(raw: unknown): ZoneSyncConfig {
     intervalSeconds,
     tld,
     ...(claimsDbPath !== undefined ? { claimsDbPath } : {}),
+    ...(publishedDnsDbPath !== undefined ? { publishedDnsDbPath } : {}),
     rpcUrl,
     source,
     expectedSourceSha256,
@@ -446,6 +468,7 @@ export function parseMultiZoneSyncConfig(raw: unknown): MultiTldZoneSyncConfig {
       mode: single.mode,
       intervalSeconds: single.intervalSeconds,
       ...(single.claimsDbPath ? { claimsDbPath: single.claimsDbPath } : {}),
+      ...(single.publishedDnsDbPath ? { publishedDnsDbPath: single.publishedDnsDbPath } : {}),
       zones: [single],
     };
   }
@@ -465,10 +488,16 @@ export function parseMultiZoneSyncConfig(raw: unknown): MultiTldZoneSyncConfig {
   if (claimsDbPath !== undefined && claimsDbPath.length === 0) {
     throw new Error("invalid_config: claimsDbPath cannot be empty");
   }
+  const publishedDnsDbPath =
+    obj.publishedDnsDbPath === undefined ? undefined : String(obj.publishedDnsDbPath).trim();
+  if (publishedDnsDbPath !== undefined && publishedDnsDbPath.length === 0) {
+    throw new Error("invalid_config: publishedDnsDbPath cannot be empty");
+  }
   const shared: Record<string, unknown> = {
     mode,
     intervalSeconds,
     ...(claimsDbPath !== undefined ? { claimsDbPath } : {}),
+    ...(publishedDnsDbPath !== undefined ? { publishedDnsDbPath } : {}),
     ...(obj.rpcUrl !== undefined ? { rpcUrl: obj.rpcUrl } : {}),
     ...(obj.source !== undefined ? { source: obj.source } : {}),
     ...(obj.expectedSourceSha256 !== undefined ? { expectedSourceSha256: obj.expectedSourceSha256 } : {}),
@@ -502,7 +531,249 @@ export function parseMultiZoneSyncConfig(raw: unknown): MultiTldZoneSyncConfig {
     mode,
     intervalSeconds,
     ...(claimsDbPath !== undefined ? { claimsDbPath } : {}),
+    ...(publishedDnsDbPath !== undefined ? { publishedDnsDbPath } : {}),
     zones,
+  };
+}
+
+export interface PublishedDnsStoreRow {
+  namespaceId: Hex;
+  label: string;
+  tld: string;
+  ownerFqdn: string;
+  hasA: boolean;
+  hasAaaa: boolean;
+  hasTlsa: boolean;
+  publishedHolder: string;
+  updatedAtMs: number;
+}
+
+/** Crash-safe store for Table 4 (`pirate_v5_published_dns`), backed by either the writable
+ * injected D1 claims DB, a dedicated writable SQLite file owned by `pirate-dns`, or memory. */
+export interface PublishedDnsStore {
+  listByNamespace(namespaceId: Hex): Promise<PublishedDnsStoreRow[]>;
+  upsertIntent(rows: readonly PublishedDnsStoreRow[]): Promise<void>;
+  pruneRemoved(namespaceId: Hex, keptLabels: ReadonlySet<string>): Promise<void>;
+}
+
+const PUBLISHED_DNS_TABLE_DDL = `
+CREATE TABLE IF NOT EXISTS pirate_v5_published_dns (
+  namespace_id TEXT NOT NULL CHECK(length(namespace_id)=66 AND substr(namespace_id,1,2)='0x' AND namespace_id=lower(namespace_id)),
+  label TEXT NOT NULL CHECK(length(label) BETWEEN 1 AND 63),
+  tld TEXT NOT NULL CHECK(length(tld) BETWEEN 1 AND 63),
+  owner_fqdn TEXT NOT NULL,
+  has_a INTEGER NOT NULL CHECK(has_a IN (0,1)),
+  has_aaaa INTEGER NOT NULL CHECK(has_aaaa IN (0,1)),
+  has_tlsa INTEGER NOT NULL CHECK(has_tlsa IN (0,1)),
+  published_holder TEXT NOT NULL CHECK(length(published_holder)=42 AND published_holder=lower(published_holder)),
+  updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms>=0),
+  PRIMARY KEY(namespace_id, label)
+);`;
+
+function createD1PublishedDnsStore(db: D1Database): PublishedDnsStore {
+  return {
+    async listByNamespace(namespaceId: Hex): Promise<PublishedDnsStoreRow[]> {
+      const rows = (
+        await db
+          .prepare(
+            `SELECT namespace_id, label, tld, owner_fqdn, has_a, has_aaaa, has_tlsa, published_holder, updated_at_ms
+             FROM pirate_v5_published_dns WHERE namespace_id = ? ORDER BY label ASC`,
+          )
+          .bind(namespaceId.toLowerCase())
+          .all<{
+            namespace_id: string;
+            label: string;
+            tld: string;
+            owner_fqdn: string;
+            has_a: number;
+            has_aaaa: number;
+            has_tlsa: number;
+            published_holder: string;
+            updated_at_ms: number;
+          }>()
+      ).results;
+      return rows.map((r) => ({
+        namespaceId: r.namespace_id.toLowerCase() as Hex,
+        label: String(r.label).toLowerCase(),
+        tld: String(r.tld).toLowerCase(),
+        ownerFqdn: String(r.owner_fqdn),
+        hasA: Number(r.has_a) === 1,
+        hasAaaa: Number(r.has_aaaa) === 1,
+        hasTlsa: Number(r.has_tlsa) === 1,
+        publishedHolder: String(r.published_holder).toLowerCase(),
+        updatedAtMs: Number(r.updated_at_ms),
+      }));
+    },
+    async upsertIntent(rows: readonly PublishedDnsStoreRow[]): Promise<void> {
+      if (rows.length === 0) return;
+      await db.batch(
+        rows.map((r) =>
+          db
+            .prepare(
+              `INSERT OR REPLACE INTO pirate_v5_published_dns(
+                 namespace_id, label, tld, owner_fqdn, has_a, has_aaaa, has_tlsa, published_holder, updated_at_ms
+               ) VALUES(?,?,?,?,?,?,?,?,?)`,
+            )
+            .bind(
+              r.namespaceId.toLowerCase(),
+              r.label.toLowerCase(),
+              r.tld.toLowerCase(),
+              r.ownerFqdn,
+              r.hasA ? 1 : 0,
+              r.hasAaaa ? 1 : 0,
+              r.hasTlsa ? 1 : 0,
+              r.publishedHolder.toLowerCase(),
+              r.updatedAtMs,
+            ),
+        ),
+      );
+    },
+    async pruneRemoved(namespaceId: Hex, keptLabels: ReadonlySet<string>): Promise<void> {
+      const existing = await this.listByNamespace(namespaceId);
+      const toDelete = existing.filter((r) => !keptLabels.has(r.label));
+      if (toDelete.length === 0) return;
+      await db.batch(
+        toDelete.map((r) =>
+          db
+            .prepare("DELETE FROM pirate_v5_published_dns WHERE namespace_id = ? AND label = ?")
+            .bind(namespaceId.toLowerCase(), r.label),
+        ),
+      );
+    },
+  };
+}
+
+function createSqlitePublishedDnsStore(sqlitePath: string): PublishedDnsStore {
+  mkdirSync(dirname(sqlitePath), { recursive: true });
+  const initDb = new DatabaseSync(sqlitePath);
+  try {
+    initDb.exec("PRAGMA busy_timeout = 5000;");
+    initDb.exec(PUBLISHED_DNS_TABLE_DDL);
+  } finally {
+    initDb.close();
+  }
+  const withDb = <T>(fn: (s: DatabaseSync) => T): T => {
+    const s = new DatabaseSync(sqlitePath);
+    try {
+      s.exec("PRAGMA busy_timeout = 5000;");
+      return fn(s);
+    } finally {
+      s.close();
+    }
+  };
+  return {
+    async listByNamespace(namespaceId: Hex): Promise<PublishedDnsStoreRow[]> {
+      return withDb((s) => {
+        const rows = s
+          .prepare(
+            `SELECT namespace_id, label, tld, owner_fqdn, has_a, has_aaaa, has_tlsa, published_holder, updated_at_ms
+             FROM pirate_v5_published_dns WHERE namespace_id = ? ORDER BY label ASC`,
+          )
+          .all(namespaceId.toLowerCase()) as Array<{
+          namespace_id: string;
+          label: string;
+          tld: string;
+          owner_fqdn: string;
+          has_a: number;
+          has_aaaa: number;
+          has_tlsa: number;
+          published_holder: string;
+          updated_at_ms: number;
+        }>;
+        return rows.map((r) => ({
+          namespaceId: String(r.namespace_id).toLowerCase() as Hex,
+          label: String(r.label).toLowerCase(),
+          tld: String(r.tld).toLowerCase(),
+          ownerFqdn: String(r.owner_fqdn),
+          hasA: Number(r.has_a) === 1,
+          hasAaaa: Number(r.has_aaaa) === 1,
+          hasTlsa: Number(r.has_tlsa) === 1,
+          publishedHolder: String(r.published_holder).toLowerCase(),
+          updatedAtMs: Number(r.updated_at_ms),
+        }));
+      });
+    },
+    async upsertIntent(rows: readonly PublishedDnsStoreRow[]): Promise<void> {
+      if (rows.length === 0) return;
+      withDb((s) => {
+        s.exec("BEGIN IMMEDIATE");
+        try {
+          const stmt = s.prepare(
+            `INSERT OR REPLACE INTO pirate_v5_published_dns(
+               namespace_id, label, tld, owner_fqdn, has_a, has_aaaa, has_tlsa, published_holder, updated_at_ms
+             ) VALUES(?,?,?,?,?,?,?,?,?)`,
+          );
+          for (const r of rows) {
+            stmt.run(
+              r.namespaceId.toLowerCase(),
+              r.label.toLowerCase(),
+              r.tld.toLowerCase(),
+              r.ownerFqdn,
+              r.hasA ? 1 : 0,
+              r.hasAaaa ? 1 : 0,
+              r.hasTlsa ? 1 : 0,
+              r.publishedHolder.toLowerCase(),
+              r.updatedAtMs,
+            );
+          }
+          s.exec("COMMIT");
+        } catch (err) {
+          try { s.exec("ROLLBACK"); } catch {}
+          throw err;
+        }
+      });
+    },
+    async pruneRemoved(namespaceId: Hex, keptLabels: ReadonlySet<string>): Promise<void> {
+      withDb((s) => {
+        const existing = s
+          .prepare("SELECT label FROM pirate_v5_published_dns WHERE namespace_id = ?")
+          .all(namespaceId.toLowerCase()) as Array<{ label: string }>;
+        const toDelete = existing.map((r) => String(r.label).toLowerCase()).filter((l) => !keptLabels.has(l));
+        if (toDelete.length === 0) return;
+        s.exec("BEGIN IMMEDIATE");
+        try {
+          const stmt = s.prepare("DELETE FROM pirate_v5_published_dns WHERE namespace_id = ? AND label = ?");
+          for (const label of toDelete) {
+            stmt.run(namespaceId.toLowerCase(), label);
+          }
+          s.exec("COMMIT");
+        } catch (err) {
+          try { s.exec("ROLLBACK"); } catch {}
+          throw err;
+        }
+      });
+    },
+  };
+}
+
+function createInMemoryPublishedDnsStore(): PublishedDnsStore {
+  const map = new Map<string, PublishedDnsStoreRow>();
+  return {
+    async listByNamespace(namespaceId: Hex): Promise<PublishedDnsStoreRow[]> {
+      const ns = namespaceId.toLowerCase();
+      return Array.from(map.values())
+        .filter((r) => r.namespaceId === ns)
+        .sort((a, b) => a.label.localeCompare(b.label));
+    },
+    async upsertIntent(rows: readonly PublishedDnsStoreRow[]): Promise<void> {
+      for (const r of rows) {
+        map.set(`${r.namespaceId.toLowerCase()}|${r.label.toLowerCase()}`, {
+          ...r,
+          namespaceId: r.namespaceId.toLowerCase() as Hex,
+          label: r.label.toLowerCase(),
+          tld: r.tld.toLowerCase(),
+          publishedHolder: r.publishedHolder.toLowerCase(),
+        });
+      }
+    },
+    async pruneRemoved(namespaceId: Hex, keptLabels: ReadonlySet<string>): Promise<void> {
+      const ns = namespaceId.toLowerCase();
+      for (const [k, v] of map.entries()) {
+        if (v.namespaceId === ns && !keptLabels.has(v.label)) {
+          map.delete(k);
+        }
+      }
+    },
   };
 }
 
@@ -518,8 +789,14 @@ export interface ZoneSyncRunnerPorts {
   ) => Promise<AuthoritativeZoneHealth>;
   /** Optional provider returning app-claimed lowercase label -> lowercase owner wallet for default profile DNS. */
   hostedOwners?: () => Promise<ReadonlyMap<string, string> | undefined>;
-  /** Optional claims D1 database for reading active app-claimed holders directly. */
+  /** Optional claims D1 database for reading active selected handles and holdings index directly. */
   claimsDb?: D1Database;
+  /** Optional live wallet-linkage verifier so unlinking a wallet removes DNS defaults immediately. */
+  isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
+  /** Optional override store for Table 4 (`pirate_v5_published_dns`). */
+  publishedDnsStore?: PublishedDnsStore;
+  /** Optional hook invoked right before patching PowerDNS (tests concurrent choice clear during patch). */
+  beforePatch?: (pass: number) => Promise<void>;
   nowSeconds?: () => number;
   initialLifecycle?: DsLifecycleRecord;
 }
@@ -557,40 +834,56 @@ export class SignedZoneSyncRunner {
     nowSeconds: number,
   ) => Promise<AuthoritativeZoneHealth>;
   readonly #hostedOwners?: () => Promise<ReadonlyMap<string, string> | undefined>;
+  readonly #claimsDb?: D1Database;
+  readonly #claimsDbPath?: string;
+  readonly #isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
+  readonly #publishedDnsStore: PublishedDnsStore;
+  readonly #beforePatch?: (pass: number) => Promise<void>;
   readonly #nowSeconds: () => number;
+  readonly #namespaceId: Hex;
   #lifecycle: DsLifecycleRecord;
   #cycleCounter = 0;
   #inProgress = false;
 
   constructor(ports: ZoneSyncRunnerPorts) {
     this.config = parseZoneSyncConfig(ports.config);
+    this.#namespaceId = sharedNamespaceIdFor(this.config.tld).toLowerCase() as Hex;
     this.#nowSeconds = ports.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
     this.#pdns = ports.pdnsClient ?? new PowerDnsClient(this.config.pdns);
+    this.#claimsDb = ports.claimsDb;
+    this.#claimsDbPath = this.config.claimsDbPath;
+    this.#isWalletLinked = ports.isWalletLinked;
+    this.#beforePatch = ports.beforePatch;
     if (ports.hostedOwners) {
       this.#hostedOwners = ports.hostedOwners;
-    } else if (ports.claimsDb) {
-      const db = ports.claimsDb;
-      const targetTld = this.config.tld;
-      this.#hostedOwners = () => readHostedOwnersFromClaimsDb(db, targetTld);
-    } else if (this.config.claimsDbPath) {
-      const dbPath = this.config.claimsDbPath;
-      const targetTld = this.config.tld;
-      // Validate read-only access and required claims tables (including pirate_v4_tlds) at startup.
-      const startupCheck = openReadOnlyClaimsDb(dbPath);
+    } else if (this.#claimsDbPath && !this.#claimsDb) {
+      // Validate read-only access and required claims tables (including Delivery 2 tables) at startup.
+      const startupCheck = openReadOnlyClaimsDb(this.#claimsDbPath);
       startupCheck.close();
-      this.#hostedOwners = async () => {
-        const handle = openReadOnlyClaimsDb(dbPath);
-        try {
-          return handle.readHostedOwners(targetTld);
-        } finally {
-          handle.close();
-        }
-      };
     }
-    if (this.config.zonePolicy.defaultProfileHost && !this.#hostedOwners) {
+    if (
+      this.config.zonePolicy.defaultProfileHost &&
+      !this.#hostedOwners &&
+      !this.#claimsDb &&
+      !this.#claimsDbPath
+    ) {
       throw new Error(
         "invalid_config: zonePolicy.defaultProfileHost requires claimsDbPath, claimsDb, or hostedOwners port",
       );
+    }
+
+    if (ports.publishedDnsStore) {
+      this.#publishedDnsStore = ports.publishedDnsStore;
+    } else if (this.config.publishedDnsDbPath) {
+      this.#publishedDnsStore = createSqlitePublishedDnsStore(this.config.publishedDnsDbPath);
+    } else if (this.#claimsDb) {
+      this.#publishedDnsStore = createD1PublishedDnsStore(this.#claimsDb);
+    } else if (this.config.dsLifecycle.stateFilePath) {
+      this.#publishedDnsStore = createSqlitePublishedDnsStore(
+        join(dirname(this.config.dsLifecycle.stateFilePath), "published-dns.sqlite"),
+      );
+    } else {
+      this.#publishedDnsStore = createInMemoryPublishedDnsStore();
     }
 
     const hsdClient = this.config.hsd
@@ -680,6 +973,89 @@ export class SignedZoneSyncRunner {
     return [];
   }
 
+  async #readClaimsDbState(): Promise<{
+    retired: boolean;
+    selectedHandles: ActiveSelectedHandleRecord[];
+    selectionDigest: string;
+    indexed: { ready: boolean; cursorBlock: bigint | null; labels: string[] };
+  } | null> {
+    if (this.#claimsDb) {
+      const [allTlds, selectedHandles, selectionDigest, indexed] = await Promise.all([
+        listStoredTlds(this.#claimsDb, { includeRetired: true }),
+        listSelectedHandlesForTld(this.#claimsDb, this.config.tld),
+        readSelectionRevisionDigestForTld(this.#claimsDb, this.config.tld),
+        readIndexedLabelsForTld(this.#claimsDb, this.config.tld),
+      ]);
+      const tldRow = allTlds.find((t) => t.tld === this.config.tld);
+      return {
+        retired: tldRow?.retired === true,
+        selectedHandles: tldRow?.retired === true ? [] : selectedHandles,
+        selectionDigest,
+        indexed,
+      };
+    }
+    if (this.#claimsDbPath) {
+      const handle = openReadOnlyClaimsDb(this.#claimsDbPath);
+      try {
+        const allTlds = handle.listTlds({ includeRetired: true });
+        const tldRow = allTlds.find((t) => t.tld === this.config.tld);
+        const retired = tldRow?.retired === true;
+        return {
+          retired,
+          selectedHandles: retired ? [] : handle.listSelectedHandlesForTld(this.config.tld),
+          selectionDigest: handle.readSelectionRevisionDigestForTld(this.config.tld),
+          indexed: handle.readIndexedLabelsForTld(this.config.tld),
+        };
+      } finally {
+        handle.close();
+      }
+    }
+    return null;
+  }
+
+  async #readSelectionDigestOnly(): Promise<string | null> {
+    if (this.#claimsDb) {
+      return readSelectionRevisionDigestForTld(this.#claimsDb, this.config.tld);
+    }
+    if (this.#claimsDbPath) {
+      const handle = openReadOnlyClaimsDb(this.#claimsDbPath);
+      try {
+        return handle.readSelectionRevisionDigestForTld(this.config.tld);
+      } finally {
+        handle.close();
+      }
+    }
+    return null;
+  }
+
+  async #buildVerifiedHostedChoices(
+    sourceOpts: SharedV4SourceOptions,
+    selectedHandles: readonly ActiveSelectedHandleRecord[],
+  ): Promise<Map<string, HostedChoiceExpectation>> {
+    const out = new Map<string, HostedChoiceExpectation>();
+    if (selectedHandles.length === 0) return out;
+    const byLabel = new Map<string, ActiveSelectedHandleRecord[]>();
+    for (const h of selectedHandles) {
+      const list = byLabel.get(h.label) ?? [];
+      list.push(h);
+      byLabel.set(h.label, list);
+    }
+    const labels = Array.from(byLabel.keys());
+    const liveBatch = await observeLiveLabelsSafeAndLatestBatchV5(sourceOpts, this.config.tld, labels);
+    for (const [label, candidates] of byLabel) {
+      const live = liveBatch.byLabel.get(label);
+      if (!live) continue;
+      const winner = await resolveWinningSelectedHandleV5(candidates, live, this.#isWalletLinked);
+      if (!winner) continue;
+      out.set(label, {
+        wallet: winner.chosenWallet.toLowerCase(),
+        tokenId: winner.tokenId,
+        expectedRecordVersion: winner.expectedRecordVersion,
+      });
+    }
+    return out;
+  }
+
   async runOnce(): Promise<ZoneSyncCycleResult> {
     if (this.#inProgress) {
       throw new Error("sync_already_in_progress");
@@ -688,75 +1064,170 @@ export class SignedZoneSyncRunner {
     const startedMs = Date.now();
     const cycle = ++this.#cycleCounter;
     try {
-      let snapshot;
-      try {
-        snapshot = await projectV4ClaimsForZone({
-          sourceOptions: await this.#sourceOptions(),
-          tld: this.config.tld,
-          ...(this.config.labels ? { labels: this.config.labels } : {}),
-          enumerateFromChain: this.config.enumerateFromChain,
-          proofs: this.#proofs,
-        });
-      } catch (error) {
-        // Stale safe-block answers on MegaETH are a reason to wait, not a fatal sync error.
-        if (error instanceof V4RegistryError && error.code === "stale_state") {
-          const finishedMs = Date.now();
-          return {
-            schema: "pirate.v4-zone-sync-cycle/1",
-            status: "waiting_fresh_source",
-            waitingReason: "stale_state",
-            retryAfterSeconds: this.config.intervalSeconds,
-            cycle,
-            startedAtIso: new Date(startedMs).toISOString(),
-            finishedAtIso: new Date(finishedMs).toISOString(),
-            durationMs: finishedMs - startedMs,
-            projection: {
-              tld: this.config.tld,
-              coverage: this.config.enumerateFromChain ? "complete" : "partial",
-              blockNumber: "0",
-              blockHash: `0x${"0".repeat(64)}`,
-              coveredLabelCount: 0,
-              activeRecordCount: 0,
-            },
-            publish: {
-              zone: this.config.zonePolicy.zone,
-              action: "unchanged",
-              serial: 0,
-              coverage: this.config.enumerateFromChain ? "complete" : "partial",
-              activeKeyTags: [],
-              dsRecords: [],
-              dnskeys: [],
-              publishedClaimedLabels: [],
-              preservedDelegations: [],
-              preservedUnlistedDelegations: [],
-              preservedUncoveredOwners: [],
-              collisionRejections: [],
-              changedRrsetCount: 0,
-            },
-            lifecycle: this.lifecycle,
-          };
-        }
-        throw error;
-      }
+      let snapshot!: Awaited<ReturnType<typeof projectV4ClaimsForZone>>;
+      let publish!: ZonePublishReceipt;
+      const MAX_RECONCILE_PASSES = 3;
 
-      const hostedOwnerByLabel = this.#hostedOwners ? await this.#hostedOwners() : undefined;
-      const effectivePolicy: StaticZonePolicy =
-        this.config.zonePolicy.defaultProfileHost && hostedOwnerByLabel
-          ? {
+      for (let pass = 1; pass <= MAX_RECONCILE_PASSES; pass++) {
+        const sourceOpts = await this.#sourceOptions();
+        const prevPublished = await this.#publishedDnsStore.listByNamespace(this.#namespaceId);
+        const prevPublishedLabels = prevPublished.map((r) => r.label);
+        const dbState = !this.#hostedOwners ? await this.#readClaimsDbState() : null;
+        const prePatchDigest = dbState?.selectionDigest ?? null;
+
+        // Reuse the holdings index for label discovery when caught up (scanning only any small
+        // delta above the index cursor instead of rescanning from contract deployment every cycle).
+        const useIndexed =
+          this.config.enumerateFromChain &&
+          !this.config.labels &&
+          dbState !== null &&
+          dbState.indexed.ready &&
+          dbState.indexed.cursorBlock !== null;
+        const indexedLabels = useIndexed
+          ? Array.from(
+              new Set([
+                ...dbState!.indexed.labels,
+                ...prevPublishedLabels,
+                ...dbState!.selectedHandles.map((h) => h.label),
+              ]),
+            )
+          : undefined;
+        const indexedDeltaFromBlock =
+          useIndexed && dbState!.indexed.cursorBlock !== null
+            ? dbState!.indexed.cursorBlock + 1n
+            : undefined;
+
+        try {
+          snapshot = await projectV4ClaimsForZone({
+            sourceOptions: sourceOpts,
+            tld: this.config.tld,
+            ...(this.config.labels ? { labels: this.config.labels } : {}),
+            ...(indexedLabels !== undefined ? { indexedLabels, indexedDeltaFromBlock } : {}),
+            extraCoveredLabels: prevPublishedLabels,
+            enumerateFromChain: this.config.enumerateFromChain,
+            proofs: this.#proofs,
+          });
+        } catch (error) {
+          // Stale safe-block answers on MegaETH are a reason to wait, not a fatal sync error.
+          if (error instanceof V4RegistryError && error.code === "stale_state") {
+            const finishedMs = Date.now();
+            return {
+              schema: "pirate.v4-zone-sync-cycle/1",
+              status: "waiting_fresh_source",
+              waitingReason: "stale_state",
+              retryAfterSeconds: this.config.intervalSeconds,
+              cycle,
+              startedAtIso: new Date(startedMs).toISOString(),
+              finishedAtIso: new Date(finishedMs).toISOString(),
+              durationMs: finishedMs - startedMs,
+              projection: {
+                tld: this.config.tld,
+                coverage: this.config.enumerateFromChain ? "complete" : "partial",
+                blockNumber: "0",
+                blockHash: `0x${"0".repeat(64)}`,
+                coveredLabelCount: 0,
+                activeRecordCount: 0,
+              },
+              publish: {
+                zone: this.config.zonePolicy.zone,
+                action: "unchanged",
+                serial: 0,
+                coverage: this.config.enumerateFromChain ? "complete" : "partial",
+                activeKeyTags: [],
+                dsRecords: [],
+                dnskeys: [],
+                publishedClaimedLabels: [],
+                preservedDelegations: [],
+                preservedUnlistedDelegations: [],
+                preservedUncoveredOwners: [],
+                collisionRejections: [],
+                changedRrsetCount: 0,
+              },
+              lifecycle: this.lifecycle,
+            };
+          }
+          throw error;
+        }
+
+        // Recheck chosen handles right BEFORE mutating DNS (enforcing safe+latest agreement & live wallet linkage).
+        let effectivePolicy: StaticZonePolicy = this.config.zonePolicy;
+        let currentPrePatchDigest = prePatchDigest;
+        if (this.config.zonePolicy.defaultProfileHost) {
+          if (this.#hostedOwners) {
+            const hostedOwnerByLabel = await this.#hostedOwners();
+            if (hostedOwnerByLabel) {
+              effectivePolicy = {
+                ...this.config.zonePolicy,
+                defaultProfileHost: {
+                  ...this.config.zonePolicy.defaultProfileHost,
+                  hostedOwnerByLabel,
+                },
+              };
+            }
+          } else {
+            const freshDbState = await this.#readClaimsDbState();
+            currentPrePatchDigest = freshDbState?.selectionDigest ?? null;
+            const hostedChoiceByLabel =
+              freshDbState && !freshDbState.retired
+                ? await this.#buildVerifiedHostedChoices(sourceOpts, freshDbState.selectedHandles)
+                : new Map<string, HostedChoiceExpectation>();
+            effectivePolicy = {
               ...this.config.zonePolicy,
               defaultProfileHost: {
                 ...this.config.zonePolicy.defaultProfileHost,
-                hostedOwnerByLabel,
+                hostedChoiceByLabel,
               },
-            }
-          : this.config.zonePolicy;
+            };
+          }
+        }
 
-      const publish = await publishSignedZone(
-        this.#pdns,
-        effectivePolicy,
-        snapshot,
-        this.config.publishOptions,
-      );
+        // Compute the managed-default labels that will be published and write-ahead to Table 4
+        // BEFORE patching PowerDNS so a crash or outage during/after patch never orphans labels.
+        const plannedDefaults: PublishedDefaultHostLabel[] = effectivePolicy.defaultProfileHost
+          ? buildSignedZonePlan(effectivePolicy, snapshot.records).publishedDefaultHostLabels
+          : [];
+        const nowMs = Date.now();
+        if (plannedDefaults.length > 0) {
+          await this.#publishedDnsStore.upsertIntent(
+            plannedDefaults.map((d) => ({
+              namespaceId: this.#namespaceId,
+              label: d.label,
+              tld: this.config.tld,
+              ownerFqdn: d.ownerFqdn,
+              hasA: d.hasA,
+              hasAaaa: d.hasAaaa,
+              hasTlsa: d.hasTlsa,
+              publishedHolder: d.holder,
+              updatedAtMs: nowMs,
+            })),
+          );
+        }
+
+        if (this.#beforePatch) {
+          await this.#beforePatch(pass);
+        }
+
+        publish = await publishSignedZone(
+          this.#pdns,
+          effectivePolicy,
+          snapshot,
+          this.config.publishOptions,
+        );
+
+        // Prune removed labels ONLY AFTER PowerDNS confirmed the patch.
+        const keptLabels = new Set<string>(plannedDefaults.map((d) => d.label));
+        await this.#publishedDnsStore.pruneRemoved(this.#namespaceId, keptLabels);
+
+        // Post-patch choice recheck: if a member changed/cleared their choice while PowerDNS was
+        // being patched, immediately run another reconciliation pass instead of waiting for the next interval!
+        if (!this.#hostedOwners && currentPrePatchDigest !== null && pass < MAX_RECONCILE_PASSES) {
+          const postPatchDigest = await this.#readSelectionDigestOnly();
+          if (postPatchDigest !== null && postPatchDigest !== currentPrePatchDigest) {
+            continue;
+          }
+        }
+        break;
+      }
 
       const nowSec = this.#nowSeconds();
       this.#lifecycle = recordIssuedKeyset(this.#lifecycle, this.config.zonePolicy.zone, publish.dnskeys, nowSec);
@@ -927,6 +1398,9 @@ export interface MultiTldZoneSyncPorts {
   ) => ((requiredPayloads: Array<{ name: string; type: QueryDnsType }>, nowSeconds: number) => Promise<AuthoritativeZoneHealth>) | undefined;
   hostedOwnersForTld?: (tld: string) => Promise<ReadonlyMap<string, string> | undefined>;
   claimsDb?: D1Database;
+  isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
+  publishedDnsStore?: PublishedDnsStore;
+  beforePatchForTld?: (tld: string) => ((pass: number) => Promise<void>) | undefined;
   nowSeconds?: () => number;
 }
 
@@ -994,9 +1468,12 @@ export function deriveZonePolicyForTld(
  * at the start of every round and derived from the community's settings without restarting. */
 export class MultiTldZoneSyncRunner {
   readonly #runners = new Map<string, SignedZoneSyncRunner>();
+  readonly #retiredTlds = new Set<string>();
   readonly #ports: Omit<MultiTldZoneSyncPorts, "config">;
   readonly #intervalSeconds: number;
   readonly #claimsDbPath?: string;
+  readonly #publishedDnsDbPath?: string;
+  readonly #publishedDnsStore: PublishedDnsStore;
   readonly #baseConfig?: ZoneSyncConfig;
   readonly #activeIntervals = new Set<ActiveIntervalSpec>();
 
@@ -1005,31 +1482,44 @@ export class MultiTldZoneSyncRunner {
     this.#ports = rest;
     this.#intervalSeconds = config.intervalSeconds;
     this.#claimsDbPath = config.claimsDbPath;
+    this.#publishedDnsDbPath = config.publishedDnsDbPath;
     this.#baseConfig = config.zones[0];
     if (this.#claimsDbPath) {
-      // Fail closed at startup if the claims database is unreadable or missing required tables (e.g. pirate_v4_tlds).
+      // Fail closed at startup if the claims database is unreadable or missing required tables.
       const startupCheck = openReadOnlyClaimsDb(this.#claimsDbPath);
       startupCheck.close();
+    }
+    if (ports.publishedDnsStore) {
+      this.#publishedDnsStore = ports.publishedDnsStore;
+    } else if (this.#publishedDnsDbPath) {
+      this.#publishedDnsStore = createSqlitePublishedDnsStore(this.#publishedDnsDbPath);
+    } else if (ports.claimsDb) {
+      this.#publishedDnsStore = createD1PublishedDnsStore(ports.claimsDb);
+    } else if (this.#baseConfig?.dsLifecycle.stateFilePath) {
+      this.#publishedDnsStore = createSqlitePublishedDnsStore(
+        join(dirname(this.#baseConfig.dsLifecycle.stateFilePath), "published-dns.sqlite"),
+      );
+    } else {
+      this.#publishedDnsStore = createInMemoryPublishedDnsStore();
     }
     for (const zoneCfg of config.zones) {
       this.addZone(zoneCfg);
     }
   }
 
-  /** Load any newly persisted TLDs from `pirate_v4_tlds`, derive their zone policy from the
-   * community's base settings (merging optional `zone_policy_json` extra records), and attach
-   * them as active zone runners without restarting. One malformed row never stops other TLDs. */
+  /** Load newly persisted active TLDs AND track retired TLDs from `pirate_v4_tlds` across restarts.
+   * Retired TLDs with remaining published defaults stay attached until cleanup succeeds, then detach. */
   async refreshZonesFromClaimsDb(
     onRowError?: (tld: string, error: unknown) => void | Promise<void>,
   ): Promise<string[]> {
     if (!this.#baseConfig) return [];
     let rows;
     if (this.#ports.claimsDb) {
-      rows = await listStoredTlds(this.#ports.claimsDb);
+      rows = await listStoredTlds(this.#ports.claimsDb, { includeRetired: true });
     } else if (this.#claimsDbPath) {
       const handle = openReadOnlyClaimsDb(this.#claimsDbPath);
       try {
-        rows = handle.listTlds();
+        rows = handle.listTlds({ includeRetired: true });
       } finally {
         handle.close();
       }
@@ -1038,7 +1528,23 @@ export class MultiTldZoneSyncRunner {
     }
     const added: string[] = [];
     for (const row of rows) {
-      if (this.#runners.has(row.tld)) continue;
+      if (row.retired) {
+        const remaining = await this.#publishedDnsStore.listByNamespace(row.namespaceId);
+        if (remaining.length === 0) {
+          // Already cleaned up: remove any statically configured or active runner for this retired TLD!
+          if (this.#runners.has(row.tld)) {
+            await this.#detachZoneRunner(row.tld);
+          }
+          this.#retiredTlds.delete(row.tld);
+          continue;
+        }
+        // Needs cleanup pass against PowerDNS before detaching!
+        this.#retiredTlds.add(row.tld);
+        if (this.#runners.has(row.tld)) continue;
+      } else {
+        this.#retiredTlds.delete(row.tld);
+        if (this.#runners.has(row.tld)) continue;
+      }
       try {
         const zonePolicy = deriveZonePolicyForTld(
           this.#baseConfig.zonePolicy,
@@ -1067,7 +1573,6 @@ export class MultiTldZoneSyncRunner {
                 : {}),
             }
           : undefined;
-        // Strip baseTld suffix from base stateFilePath before deriving target TLD's own state file.
         let dsLifecycleCfg = this.#baseConfig.dsLifecycle;
         if (dsLifecycleCfg.stateFilePath) {
           const basePath = dsLifecycleCfg.stateFilePath;
@@ -1088,8 +1593,9 @@ export class MultiTldZoneSyncRunner {
           ...(hsdCfg ? { hsd: hsdCfg } : {}),
           ...(authorityProbe ? { authorityProbe } : {}),
           ...(this.#claimsDbPath ? { claimsDbPath: this.#claimsDbPath } : {}),
+          ...(this.#publishedDnsDbPath ? { publishedDnsDbPath: this.#publishedDnsDbPath } : {}),
         });
-        added.push(row.tld);
+        if (!row.retired) added.push(row.tld);
       } catch (rowError) {
         await onRowError?.(row.tld, rowError);
       }
@@ -1097,11 +1603,23 @@ export class MultiTldZoneSyncRunner {
     return added;
   }
 
+  async #detachZoneRunner(tld: string): Promise<void> {
+    this.#runners.delete(tld);
+    for (const spec of this.#activeIntervals) {
+      const loop = spec.loops.get(tld);
+      if (loop) {
+        spec.loops.delete(tld);
+        await loop.stop().catch(() => {});
+      }
+    }
+  }
+
   addZone(zoneCfg: ZoneSyncConfig): SignedZoneSyncRunner {
-    const mergedCfg =
-      !zoneCfg.claimsDbPath && this.#claimsDbPath
-        ? { ...zoneCfg, claimsDbPath: this.#claimsDbPath }
-        : zoneCfg;
+    const mergedCfg = {
+      ...zoneCfg,
+      ...(!zoneCfg.claimsDbPath && this.#claimsDbPath ? { claimsDbPath: this.#claimsDbPath } : {}),
+      ...(!zoneCfg.publishedDnsDbPath && this.#publishedDnsDbPath ? { publishedDnsDbPath: this.#publishedDnsDbPath } : {}),
+    };
     const rawParsed = parseZoneSyncConfig(mergedCfg);
     const parsed: ZoneSyncConfig = rawParsed.dsLifecycle.stateFilePath
       ? {
@@ -1119,6 +1637,7 @@ export class MultiTldZoneSyncRunner {
     const sourceOptions = this.#ports.sourceOptionsForTld?.(parsed.tld);
     const pdnsClient = this.#ports.pdnsClientForTld?.(parsed.tld);
     const probeZoneHealth = this.#ports.probeZoneHealthForTld?.(parsed.tld);
+    const beforePatch = this.#ports.beforePatchForTld?.(parsed.tld);
     const runner = new SignedZoneSyncRunner({
       config: parsed,
       ...(proofs ? { proofs } : {}),
@@ -1128,6 +1647,9 @@ export class MultiTldZoneSyncRunner {
       ...(probeZoneHealth ? { probeZoneHealth } : {}),
       ...(this.#ports.hostedOwnersForTld ? { hostedOwners: () => this.#ports.hostedOwnersForTld!(parsed.tld) } : {}),
       ...(this.#ports.claimsDb ? { claimsDb: this.#ports.claimsDb } : {}),
+      ...(this.#ports.isWalletLinked ? { isWalletLinked: this.#ports.isWalletLinked } : {}),
+      publishedDnsStore: this.#publishedDnsStore,
+      ...(beforePatch ? { beforePatch } : {}),
       ...(this.#ports.nowSeconds ? { nowSeconds: this.#ports.nowSeconds } : {}),
     });
     this.#runners.set(parsed.tld, runner);
@@ -1162,7 +1684,8 @@ export class MultiTldZoneSyncRunner {
   }
 
   /** Run one sync cycle across every TLD independently; a failure on one TLD (or one malformed
-   * row in `pirate_v4_tlds`) is recorded and never prevents subsequent TLDs from syncing. */
+   * row in `pirate_v4_tlds`) is recorded and never prevents subsequent TLDs from syncing.
+   * Retired TLDs run a cleanup pass and detach automatically once their published defaults are gone. */
   async runOnceAll(): Promise<Record<string, ZoneSyncCycleResult | ZoneSyncErrorResult>> {
     const out: Record<string, ZoneSyncCycleResult | ZoneSyncErrorResult> = {};
     await this.refreshZonesFromClaimsDb((tld, error) => {
@@ -1173,9 +1696,18 @@ export class MultiTldZoneSyncRunner {
         error: error instanceof Error ? error.message : String(error),
       };
     });
-    for (const [tld, runner] of this.#runners) {
+    for (const [tld, runner] of Array.from(this.#runners.entries())) {
       try {
-        out[tld] = await runner.runOnce();
+        const res = await runner.runOnce();
+        out[tld] = res;
+        if (this.#retiredTlds.has(tld) && res.status === "synced") {
+          const nsId = sharedNamespaceIdFor(tld).toLowerCase() as Hex;
+          const remaining = await this.#publishedDnsStore.listByNamespace(nsId);
+          if (remaining.length === 0) {
+            await this.#detachZoneRunner(tld);
+            this.#retiredTlds.delete(tld);
+          }
+        }
       } catch (error) {
         out[tld] = {
           schema: "pirate.v4-zone-sync-cycle/1",

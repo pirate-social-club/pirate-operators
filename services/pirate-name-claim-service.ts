@@ -25,6 +25,14 @@ import {
 } from "viem";
 import { parseWeb2RegistrationTransaction } from "../packages/community/web2-registration-chain.ts";
 import { hashJson, jsonBody } from "../packages/community/common.ts";
+import {
+  applyClaimAttachedPrimaryChoiceV5,
+  PrimaryHandleError,
+  readCurrentSelectionRevisionV5,
+  type MemberHoldingsViewV5,
+  type MemberPrimarySelectionViewV5,
+  type MemberReceivedViewV5,
+} from "../packages/community-names/holdings-indexer.ts";
 import { formatShownName, parseNameLabel } from "../packages/community-names/name-label.ts";
 import { NOT_FOR_SALE, type SpecialNameRule } from "../packages/community-names/tld-admission.ts";
 import {
@@ -56,6 +64,8 @@ export interface PirateClaimSubject {
   subjectId: string;
   authorId?: Hex;
   recipient: Address;
+  /** All EVM wallets proven linked to this account on the community server. */
+  wallets?: Address[];
 }
 
 export interface PirateClaimGasConfig {
@@ -207,6 +217,10 @@ interface StoredPreparedEnvelope {
   acceptedMaxAnnualRenewalPrice?: bigint;
   acceptedRenewalToken?: Address;
   acceptedMaxRoyaltyBps?: number;
+  /** Explicit member choice stored at claim click time (Correction #4). Never defaulted to true. */
+  selectAsPrimary?: boolean;
+  /** Subject's `selection_revision` at claim creation time so later clears/choices are never overwritten. */
+  claimTimeSelectionRevision?: number;
 }
 
 const MAX_UINT128 = (1n << 128n) - 1n;
@@ -1027,16 +1041,25 @@ export class PirateNameClaimService {
       acceptedMaxRoyaltyBps: number;
       explicitMaxAnnualRenewalPrice?: bigint;
       explicitRenewalToken?: Address;
+      selectAsPrimary?: boolean;
+      claimTimeSelectionRevision?: number;
     },
   ): Promise<{ row: StoredClaimRow; created: boolean }> {
     const maxGasWei = this.config.gas.gasLimit * this.config.gas.maxFeePerGas;
     const acceptedMaxRoyaltyBps = acceptedTerms?.acceptedMaxRoyaltyBps ?? 0;
+    const selectAsPrimary = acceptedTerms?.selectAsPrimary === true;
     const envelope: StoredPreparedEnvelope = {
       selectionSha256,
       prepared,
       acceptedMaxAnnualRenewalPrice: acceptedTerms?.acceptedMaxAnnualRenewalPrice ?? prepared.annualRenewalPrice,
       acceptedRenewalToken: getAddress(acceptedTerms?.acceptedRenewalToken ?? prepared.renewalToken),
       acceptedMaxRoyaltyBps,
+      ...(selectAsPrimary
+        ? {
+            selectAsPrimary: true,
+            claimTimeSelectionRevision: acceptedTerms?.claimTimeSelectionRevision ?? 0,
+          }
+        : {}),
     };
     const preparedJson = serializeWithBigInt(envelope);
     const preparedDigest = hashJson(JSON.parse(preparedJson));
@@ -1249,9 +1272,11 @@ export class PirateNameClaimService {
         if (existing.label !== prepared.claim.label || getAddress(existing.recipient) !== canonicalRecipient) {
           throw new PirateClaimServiceError("request_conflict", 409, "idempotency key bound to another claim");
         }
-        const storedTerms = envelopeAcceptedTerms(this.#decodeEnvelope(existing));
+        const storedEnvelope = this.#decodeEnvelope(existing);
+        const storedTerms = envelopeAcceptedTerms(storedEnvelope);
         if (
           storedTerms.acceptedMaxRoyaltyBps !== acceptedMaxRoyaltyBps ||
+          (selectAsPrimary && storedEnvelope.selectAsPrimary !== true) ||
           (acceptedTerms?.explicitMaxAnnualRenewalPrice !== undefined &&
             acceptedTerms.explicitMaxAnnualRenewalPrice !== storedTerms.acceptedMaxAnnualRenewalPrice) ||
           (acceptedTerms?.explicitRenewalToken !== undefined &&
@@ -1260,7 +1285,7 @@ export class PirateNameClaimService {
           throw new PirateClaimServiceError(
             "request_conflict",
             409,
-            "idempotency key already bound to different renewal or royalty terms",
+            "idempotency key already bound to different renewal, royalty, or primary-handle terms",
           );
         }
         return { row: existing, created: false };
@@ -1715,7 +1740,7 @@ export class PirateNameClaimService {
       quoted.observedAt,
       this.config.timing,
     );
-    // Carry the member's original accepted renewal limit and token unchanged — never derive from the new quote.
+    // Carry the member's original accepted renewal limit, royalty ceiling, and primary-choice intent unchanged.
     const { row: newRow } = await this.#persistOriginal(
       { subjectId: row.subject_id, ...(row.author_id ? { authorId: row.author_id } : {}), recipient },
       derivedKey,
@@ -1724,7 +1749,15 @@ export class PirateNameClaimService {
       slotSupersede,
       subjectSupersede,
       recipientSupersede,
-      accepted,
+      {
+        ...accepted,
+        ...(envelope.selectAsPrimary === true
+          ? {
+              selectAsPrimary: true,
+              claimTimeSelectionRevision: envelope.claimTimeSelectionRevision ?? 0,
+            }
+          : {}),
+      },
     );
     return this.#drivePersistedClaim(newRow, subjectId, resignDepth + 1);
   }
@@ -1843,6 +1876,7 @@ export class PirateNameClaimService {
       maxAnnualRenewalPriceAtomic?: string | bigint;
       renewalToken?: string;
       maxRoyaltyBps?: number | string;
+      selectAsPrimary?: boolean;
     },
   ): Promise<PirateClaimView> {
     if (
@@ -1853,11 +1887,15 @@ export class PirateNameClaimService {
     ) {
       throw new PirateClaimServiceError("request_conflict", 400, "invalid idempotencyKey");
     }
+    if (input.selectAsPrimary !== undefined && typeof input.selectAsPrimary !== "boolean") {
+      throw new PirateClaimServiceError("request_conflict", 400, "selectAsPrimary must be a boolean");
+    }
     const parsedInputLabel = parseNameLabel(input.label);
     if (!parsedInputLabel || parsedInputLabel.visualLength < 8) {
       throw new PirateClaimServiceError("invalid_label", 422, "eligible free label requires 8-63 visual chars");
     }
     const requestedTerms = parseAcceptedRenewalTerms(input);
+    const requestedSelectAsPrimary = input.selectAsPrimary === true;
     const canonicalInputLabel = parsedInputLabel.ascii;
     input = { ...input, label: canonicalInputLabel };
     const recipient = requireNonzeroAddress(subject.recipient, "invalid_address");
@@ -1865,12 +1903,20 @@ export class PirateNameClaimService {
       if (winner.label !== input.label || getAddress(winner.recipient) !== recipient) {
         throw new PirateClaimServiceError("request_conflict", 409, "idempotencyKey already bound to another claim");
       }
-      const stored = envelopeAcceptedTerms(this.#decodeEnvelope(winner));
+      const winnerEnvelope = this.#decodeEnvelope(winner);
+      const stored = envelopeAcceptedTerms(winnerEnvelope);
       if (requestedTerms.maxRoyaltyBps !== stored.acceptedMaxRoyaltyBps) {
         throw new PirateClaimServiceError(
           "request_conflict",
           409,
           "idempotencyKey already bound to different royalty limit",
+        );
+      }
+      if (requestedSelectAsPrimary && winnerEnvelope.selectAsPrimary !== true) {
+        throw new PirateClaimServiceError(
+          "request_conflict",
+          409,
+          "retry cannot enable selectAsPrimary on a claim originally submitted without it",
         );
       }
       if (requestedTerms.maxAnnualRenewalPrice !== undefined || requestedTerms.renewalToken !== undefined) {
@@ -2013,6 +2059,13 @@ export class PirateNameClaimService {
         quoted.observedAt,
         this.config.timing,
       );
+      const claimTimeSelectionRevision = requestedSelectAsPrimary
+        ? await readCurrentSelectionRevisionV5(
+            this.config.db,
+            this.config.authorization.communityId,
+            subject.subjectId,
+          )
+        : undefined;
       const { row } = await this.#persistOriginal(
         { subjectId: subject.subjectId, ...(subject.authorId ? { authorId: subject.authorId } : {}), recipient },
         input.idempotencyKey,
@@ -2030,6 +2083,9 @@ export class PirateNameClaimService {
             : {}),
           ...(requestedTerms.renewalToken !== undefined
             ? { explicitRenewalToken: requestedTerms.renewalToken }
+            : {}),
+          ...(requestedSelectAsPrimary
+            ? { selectAsPrimary: true, claimTimeSelectionRevision }
             : {}),
         },
       );
@@ -2140,6 +2196,34 @@ export class PirateNameClaimService {
         )
         .bind(row.request_id, obsDigest, result.state, obsJson, this.#nowMs())
         .run();
+      // Correction #4: if `selectAsPrimary: true` was explicitly stored on this claim (and carries a
+      // `claimTimeSelectionRevision` + `author_id`), apply it ONCE on confirmed consumption only if
+      // the member still has no valid choice and did not clear or change one since clicking claim.
+      if (
+        result.state === "consumed" &&
+        envelope.selectAsPrimary === true &&
+        typeof envelope.claimTimeSelectionRevision === "number" &&
+        typeof row.author_id === "string" &&
+        /^0x[0-9a-f]{64}$/i.test(row.author_id)
+      ) {
+        await applyClaimAttachedPrimaryChoiceV5({
+          db: this.config.db,
+          communityId: row.community_id,
+          subjectId: row.subject_id,
+          authorId: row.author_id.toLowerCase() as Hex,
+          requestId: row.request_id,
+          tld: row.tld,
+          label: row.label,
+          recipient: getAddress(row.recipient),
+          tokenId: result.original.tokenId,
+          generation: result.original.generation,
+          claimTimeSelectionRevision: envelope.claimTimeSelectionRevision,
+          sourceOptions: this.config.sourceOptions,
+          nowMs: () => this.#nowMs(),
+        }).catch(() => {
+          // Never fail claim confirmation because of an optional post-confirm selection check.
+        });
+      }
       return {
         schema: "pirate.v4-name-claim/1",
         requestId: row.request_id,
@@ -2181,6 +2265,32 @@ export interface PirateTldRouteEntry {
   readonly order: number;
 }
 
+export interface PirateHandlesApiPort {
+  listHoldings(subject: PirateClaimSubject): Promise<MemberHoldingsViewV5>;
+  listReceived(subject: PirateClaimSubject): Promise<MemberReceivedViewV5>;
+  getPrimary(subject: PirateClaimSubject): Promise<{
+    schema: "pirate.v5-primary-handle/1";
+    selectionRevision: number;
+    primary: MemberPrimarySelectionViewV5 | null;
+  }>;
+  selectPrimary(
+    subject: PirateClaimSubject,
+    input: { tld: string; label: string; expectedSelectionRevision?: number },
+  ): Promise<{
+    schema: "pirate.v5-primary-handle/1";
+    selectionRevision: number;
+    primary: MemberPrimarySelectionViewV5;
+  }>;
+  clearPrimary(
+    subject: PirateClaimSubject,
+    input: { expectedSelectionRevision?: number },
+  ): Promise<{
+    schema: "pirate.v5-primary-handle/1";
+    selectionRevision: number;
+    primary: null;
+  }>;
+}
+
 export interface PirateClaimHttpPorts {
   /** Single-TLD convenience port (backward compatible). */
   service?: PirateNameClaimService;
@@ -2188,6 +2298,8 @@ export interface PirateClaimHttpPorts {
   tlds?: readonly PirateTldRouteEntry[] | ReadonlyMap<string, PirateTldRouteEntry>;
   /** Dynamic multi-TLD accessor so settings updates (add TLD / close claims) apply immediately. */
   getTlds?: () => readonly PirateTldRouteEntry[];
+  /** Delivery 2 holdings, received-names, and primary-handle selection port. */
+  handles?: PirateHandlesApiPort;
   authenticate: (request: Request) => Promise<PirateClaimSubject | null>;
 }
 
@@ -2227,6 +2339,9 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
   if (
     path !== "/api/pirate-names/tlds" &&
     path !== "/api/pirate-names/mine" &&
+    path !== "/api/pirate-names/holdings" &&
+    path !== "/api/pirate-names/received" &&
+    path !== "/api/pirate-names/primary" &&
     path !== "/api/pirate-names/quote" &&
     path !== "/api/pirate-names/suggest" &&
     path !== "/api/pirate-names/claims" &&
@@ -2279,6 +2394,130 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
     }
     const subject = await ports.authenticate(request);
     if (!subject) return reply({ error: "unauthorized" }, 401);
+    if (path === "/api/pirate-names/holdings") {
+      if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
+      if (!ports.handles) return reply({ error: "not_found" }, 404);
+      // Reject any user-typed wallet/address query params explicitly: only server-proven wallets count.
+      if (url.searchParams.has("wallet") || url.searchParams.has("address") || url.searchParams.has("wallets")) {
+        throw new PirateClaimServiceError(
+          "wallet_parameter_forbidden",
+          400,
+          "wallet addresses cannot be supplied by clients; only server-linked wallets count",
+        );
+      }
+      return reply(await ports.handles.listHoldings(subject), 200);
+    }
+    if (path === "/api/pirate-names/received") {
+      if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
+      if (!ports.handles) return reply({ error: "not_found" }, 404);
+      if (url.searchParams.has("wallet") || url.searchParams.has("address") || url.searchParams.has("wallets")) {
+        throw new PirateClaimServiceError(
+          "wallet_parameter_forbidden",
+          400,
+          "wallet addresses cannot be supplied by clients; only server-linked wallets count",
+        );
+      }
+      return reply(await ports.handles.listReceived(subject), 200);
+    }
+    if (path === "/api/pirate-names/primary") {
+      if (!ports.handles) return reply({ error: "not_found" }, 404);
+      if (request.method === "GET") {
+        return reply(await ports.handles.getPrimary(subject), 200);
+      }
+      if (request.method === "PUT") {
+        const body = (await jsonBody(request, 4096)) as Record<string, unknown>;
+        const keys = Object.keys(body);
+        const allowedKeys = new Set(["tld", "label", "expectedSelectionRevision"]);
+        if (!keys.includes("tld") || !keys.includes("label") || keys.some((k) => !allowedKeys.has(k))) {
+          throw new PirateClaimServiceError(
+            "request_conflict",
+            400,
+            "expected tld, label, and optional expectedSelectionRevision",
+          );
+        }
+        if (typeof body.tld !== "string" || typeof body.label !== "string") {
+          throw new PirateClaimServiceError("request_conflict", 400, "tld and label must be strings");
+        }
+        let expectedSelectionRevision: number | undefined;
+        if (body.expectedSelectionRevision !== undefined) {
+          if (
+            typeof body.expectedSelectionRevision !== "number" ||
+            !Number.isSafeInteger(body.expectedSelectionRevision) ||
+            body.expectedSelectionRevision < 0
+          ) {
+            throw new PirateClaimServiceError(
+              "request_conflict",
+              400,
+              "expectedSelectionRevision must be a non-negative integer",
+            );
+          }
+          expectedSelectionRevision = body.expectedSelectionRevision;
+        }
+        try {
+          return reply(
+            await ports.handles.selectPrimary(subject, {
+              tld: body.tld,
+              label: body.label,
+              ...(expectedSelectionRevision !== undefined ? { expectedSelectionRevision } : {}),
+            }),
+            200,
+          );
+        } catch (err) {
+          if (err instanceof PrimaryHandleError) {
+            throw new PirateClaimServiceError(err.code, err.status, err.message);
+          }
+          throw err;
+        }
+      }
+      if (request.method === "DELETE") {
+        let expectedSelectionRevision: number | undefined;
+        const revParam = url.searchParams.get("expectedSelectionRevision");
+        if (revParam !== null && revParam !== "") {
+          if (!/^(0|[1-9][0-9]*)$/.test(revParam)) {
+            throw new PirateClaimServiceError("request_conflict", 400, "invalid expectedSelectionRevision");
+          }
+          expectedSelectionRevision = Number(revParam);
+        } else {
+          const text = await request.text();
+          if (text.trim().length > 0) {
+            let parsed: Record<string, unknown>;
+            try {
+              parsed = JSON.parse(text) as Record<string, unknown>;
+            } catch {
+              throw new PirateClaimServiceError("request_conflict", 400, "invalid JSON body");
+            }
+            const keys = Object.keys(parsed);
+            if (keys.some((k) => k !== "expectedSelectionRevision")) {
+              throw new PirateClaimServiceError("request_conflict", 400, "unexpected field in DELETE /primary");
+            }
+            if (parsed.expectedSelectionRevision !== undefined) {
+              if (
+                typeof parsed.expectedSelectionRevision !== "number" ||
+                !Number.isSafeInteger(parsed.expectedSelectionRevision) ||
+                parsed.expectedSelectionRevision < 0
+              ) {
+                throw new PirateClaimServiceError("request_conflict", 400, "invalid expectedSelectionRevision");
+              }
+              expectedSelectionRevision = parsed.expectedSelectionRevision;
+            }
+          }
+        }
+        try {
+          return reply(
+            await ports.handles.clearPrimary(subject, {
+              ...(expectedSelectionRevision !== undefined ? { expectedSelectionRevision } : {}),
+            }),
+            200,
+          );
+        } catch (err) {
+          if (err instanceof PrimaryHandleError) {
+            throw new PirateClaimServiceError(err.code, err.status, err.message);
+          }
+          throw err;
+        }
+      }
+      return reply({ error: "method_not_allowed" }, 405);
+    }
     if (path === "/api/pirate-names/mine") {
       if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
       const tldParam = url.searchParams.get("tld");
@@ -2318,6 +2557,7 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
         "maxAnnualRenewalPriceAtomic",
         "renewalToken",
         "maxRoyaltyBps",
+        "selectAsPrimary",
       ]);
       if (
         !keys.includes("idempotencyKey") ||
@@ -2327,11 +2567,14 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
         throw new PirateClaimServiceError(
           "request_conflict",
           400,
-          "expected idempotencyKey, label, and optional tld, maxAnnualRenewalPriceAtomic, renewalToken, maxRoyaltyBps",
+          "expected idempotencyKey, label, and optional tld, maxAnnualRenewalPriceAtomic, renewalToken, maxRoyaltyBps, selectAsPrimary",
         );
       }
       if (body.tld !== undefined && typeof body.tld !== "string") {
         throw new PirateClaimServiceError("request_conflict", 400, "tld must be a string");
+      }
+      if (body.selectAsPrimary !== undefined && typeof body.selectAsPrimary !== "boolean") {
+        throw new PirateClaimServiceError("request_conflict", 400, "selectAsPrimary must be a boolean");
       }
       if (body.maxAnnualRenewalPriceAtomic !== undefined && typeof body.maxAnnualRenewalPriceAtomic !== "string") {
         throw new PirateClaimServiceError("invalid_renewal_limit", 400, "maxAnnualRenewalPriceAtomic must be a string");
@@ -2354,6 +2597,7 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
           : {}),
         ...(body.renewalToken !== undefined ? { renewalToken: body.renewalToken } : {}),
         ...(body.maxRoyaltyBps !== undefined ? { maxRoyaltyBps: body.maxRoyaltyBps } : {}),
+        ...(body.selectAsPrimary !== undefined ? { selectAsPrimary: body.selectAsPrimary } : {}),
       });
       return reply(view, 200);
     }

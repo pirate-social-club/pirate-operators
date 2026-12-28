@@ -699,6 +699,11 @@ export async function resolveSharedNamesV4(
     tld: string;
     labels?: readonly string[];
     enumerateFromChain?: boolean;
+    /** Pre-discovered complete label set from the canonical holdings index (avoids deployment-to-head log rescan). */
+    indexedLabels?: readonly string[];
+    /** When `indexedLabels` is supplied, scan only blocks `[indexedDeltaFromBlock .. safeBlock]` to pick up
+     * any brand-new names minted after the holdings index cursor without rescanning from deployment. */
+    indexedDeltaFromBlock?: bigint;
     logChunkBlocks?: bigint;
     dnsTypes?: DnsType[];
     textKeys?: string[];
@@ -719,16 +724,15 @@ export async function resolveSharedNamesV4(
   const { namespaceId } = ns.context;
   if (input.onAfterOpen) await input.onAfterOpen(v.reader.block);
 
-  const enumerate = input.enumerateFromChain ?? input.labels === undefined;
+  const useIndexedLabels = input.indexedLabels !== undefined;
+  const enumerate = !useIndexedLabels && (input.enumerateFromChain ?? input.labels === undefined);
   let coveredLabels: string[];
   let coverage: "complete" | "partial";
 
-  if (enumerate) {
-    const startBlock = BigInt(v.source.deployment.blockNumber);
-    const endBlock = v.reader.block.number;
+  const scanIssuedLabelsInRange = async (startBlock: bigint, endBlock: bigint, into: Set<string>) => {
+    if (startBlock > endBlock) return;
     const chunkSize = input.logChunkBlocks && input.logChunkBlocks > 0n ? input.logChunkBlocks : DEFAULT_LOG_SCAN_CHUNK_BLOCKS;
     const eventNames = ["FreeNameClaimed", "NameRegistered"] as const;
-    const discovered = new Set<string>();
     for (const eventName of eventNames) {
       const eventAbi = v.abi.find((item) => item.type === "event" && item.name === eventName);
       requireV4(eventAbi?.type === "event", "abi_mismatch", `missing V5 event ${eventName}`);
@@ -748,11 +752,30 @@ export async function resolveSharedNamesV4(
         for (const entry of parsed) {
           if (entry.removed) continue;
           if (entry.args?.namespaceId === namespaceId && typeof entry.args.label === "string") {
-            discovered.add(entry.args.label.toLowerCase());
+            into.add(entry.args.label.toLowerCase());
           }
         }
       }
     }
+  };
+
+  if (useIndexedLabels) {
+    const unique = new Set<string>();
+    for (const raw of input.indexedLabels!) {
+      const normalized = raw.toLowerCase();
+      requireCanonicalSharedLabel(normalized);
+      unique.add(normalized);
+    }
+    if (input.indexedDeltaFromBlock !== undefined && input.indexedDeltaFromBlock <= v.reader.block.number) {
+      await scanIssuedLabelsInRange(input.indexedDeltaFromBlock, v.reader.block.number, unique);
+    }
+    coveredLabels = Array.from(unique).sort();
+    coverage = "complete";
+  } else if (enumerate) {
+    const startBlock = BigInt(v.source.deployment.blockNumber);
+    const endBlock = v.reader.block.number;
+    const discovered = new Set<string>();
+    await scanIssuedLabelsInRange(startBlock, endBlock, discovered);
     coveredLabels = Array.from(discovered).sort();
     coverage = "complete";
   } else {

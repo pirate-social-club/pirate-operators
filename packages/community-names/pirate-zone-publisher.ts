@@ -47,6 +47,12 @@ export interface DelegatedSubzoneSpec {
   ttl?: number;
 }
 
+export interface HostedChoiceExpectation {
+  readonly wallet: string;
+  readonly tokenId?: string;
+  readonly expectedRecordVersion?: string;
+}
+
 export interface DefaultProfileHostPolicy {
   /** Default IPv4 address(es) synthesized for active SLDs without custom A/AAAA/CNAME records. */
   ipv4Addresses?: readonly string[];
@@ -58,10 +64,13 @@ export interface DefaultProfileHostPolicy {
   tlsaRecords?: readonly string[];
   /** Default TTL in seconds (default 300, bounded by remaining usable lifetime when known). */
   ttl?: number;
-  /** Optional map of lowercase label -> lowercase expected holder wallet for app-claimed profile hosting.
-   * When present, only active SLDs whose on-chain holder still matches the app claimant receive default
-   * profile-host A/AAAA/TLSA records; transferred or unlinked names leave no default records behind. */
+  /** Optional map of lowercase label -> lowercase expected holder wallet for profile hosting.
+   * When present without `hostedChoiceByLabel`, only active SLDs matching this wallet receive default
+   * profile-host A/AAAA/TLSA records. */
   hostedOwnerByLabel?: ReadonlyMap<string, string>;
+  /** Full Delivery 2 choice expectations keyed by lowercase label (`wallet`, `tokenId`, `expectedRecordVersion`).
+   * Takes precedence over `hostedOwnerByLabel` and requires exact holder, tokenId, and recordVersion match. */
+  hostedChoiceByLabel?: ReadonlyMap<string, HostedChoiceExpectation>;
 }
 
 export interface StaticZonePolicy {
@@ -132,10 +141,20 @@ export interface PowerDnsCryptokey {
   ds?: string[];
 }
 
+export interface PublishedDefaultHostLabel {
+  readonly label: string;
+  readonly ownerFqdn: string;
+  readonly hasA: boolean;
+  readonly hasAaaa: boolean;
+  readonly hasTlsa: boolean;
+  readonly holder: string;
+}
+
 export interface ZonePlanResult {
   zone: string;
   rrsets: ZoneRrset[];
   publishedClaimedLabels: string[];
+  publishedDefaultHostLabels: PublishedDefaultHostLabel[];
   preservedDelegations: string[];
   collisionRejections: Array<{ label: string; reason: string }>;
 }
@@ -186,6 +205,7 @@ function normalizeDefaultProfileHost(policy?: DefaultProfileHostPolicy): {
   tlsaRecords: string[];
   ttl: number;
   hostedOwnerByLabel?: ReadonlyMap<string, string>;
+  hostedChoiceByLabel?: ReadonlyMap<string, HostedChoiceExpectation>;
 } | null {
   if (!policy) return null;
   const ipv4Addresses = Array.from(
@@ -219,6 +239,7 @@ function normalizeDefaultProfileHost(policy?: DefaultProfileHostPolicy): {
     tlsaRecords,
     ttl,
     ...(policy.hostedOwnerByLabel ? { hostedOwnerByLabel: policy.hostedOwnerByLabel } : {}),
+    ...(policy.hostedChoiceByLabel ? { hostedChoiceByLabel: policy.hostedChoiceByLabel } : {}),
   };
 }
 
@@ -230,9 +251,13 @@ export function buildSignedZonePlan(
 ): ZonePlanResult {
   const zone = normalizeFqdn(policy.zone);
   const defaultProfileHost = normalizeDefaultProfileHost(policy.defaultProfileHost);
-  if (defaultProfileHost && defaultProfileHost.hostedOwnerByLabel === undefined) {
+  if (
+    defaultProfileHost &&
+    defaultProfileHost.hostedOwnerByLabel === undefined &&
+    defaultProfileHost.hostedChoiceByLabel === undefined
+  ) {
     throw new Error(
-      "default_profile_host_requires_hosted_owner_list: hostedOwnerByLabel is required when defaultProfileHost is enabled",
+      "default_profile_host_requires_hosted_owner_list: hostedOwnerByLabel or hostedChoiceByLabel is required when defaultProfileHost is enabled",
     );
   }
   const byKey = new Map<string, ZoneRrset>();
@@ -291,6 +316,7 @@ export function buildSignedZonePlan(
   );
 
   const publishedClaimedLabels: string[] = [];
+  const publishedDefaultHostLabels: PublishedDefaultHostLabel[] = [];
   const collisionRejections: Array<{ label: string; reason: string }> = [];
   const seenLabels = new Set<string>();
 
@@ -350,11 +376,22 @@ export function buildSignedZonePlan(
     }
 
     if (defaultProfileHost && !hasCustomRouting) {
-      const expectedHolder = defaultProfileHost.hostedOwnerByLabel!.get(label)?.toLowerCase();
-      const holderEligible =
-        expectedHolder !== undefined &&
-        entry.holder !== undefined &&
-        entry.holder.toLowerCase() === expectedHolder;
+      let holderEligible = false;
+      if (defaultProfileHost.hostedChoiceByLabel) {
+        const choice = defaultProfileHost.hostedChoiceByLabel.get(label);
+        holderEligible =
+          choice !== undefined &&
+          entry.holder !== undefined &&
+          entry.holder.toLowerCase() === choice.wallet.toLowerCase() &&
+          (choice.tokenId === undefined || entry.tokenId === choice.tokenId) &&
+          (choice.expectedRecordVersion === undefined || entry.recordVersion === choice.expectedRecordVersion);
+      } else {
+        const expectedHolder = defaultProfileHost.hostedOwnerByLabel!.get(label)?.toLowerCase();
+        holderEligible =
+          expectedHolder !== undefined &&
+          entry.holder !== undefined &&
+          entry.holder.toLowerCase() === expectedHolder;
+      }
       if (holderEligible) {
         const rawTtl =
           entry.maxTtlSeconds !== undefined
@@ -364,17 +401,33 @@ export function buildSignedZonePlan(
           collisionRejections.push({ label, reason: "ttl_expired" });
         } else {
           const ttl = Math.min(rawTtl, 86400);
+          let hasA = false;
+          let hasAaaa = false;
+          let hasTlsa = false;
           if (defaultProfileHost.ipv4Addresses.length > 0) {
             addRrset({ name: owner, type: "A", ttl, records: defaultProfileHost.ipv4Addresses });
             emittedAny = true;
+            hasA = true;
           }
           if (defaultProfileHost.ipv6Addresses.length > 0) {
             addRrset({ name: owner, type: "AAAA", ttl, records: defaultProfileHost.ipv6Addresses });
             emittedAny = true;
+            hasAaaa = true;
           }
           if (defaultProfileHost.tlsaRecords.length > 0) {
             addRrset({ name: tlsaOwner, type: "TLSA", ttl, records: defaultProfileHost.tlsaRecords });
             emittedAny = true;
+            hasTlsa = true;
+          }
+          if (hasA || hasAaaa || hasTlsa) {
+            publishedDefaultHostLabels.push({
+              label,
+              ownerFqdn: owner,
+              hasA,
+              hasAaaa,
+              hasTlsa,
+              holder: entry.holder!.toLowerCase(),
+            });
           }
         }
       }
@@ -392,16 +445,21 @@ export function buildSignedZonePlan(
     zone,
     rrsets,
     publishedClaimedLabels: publishedClaimedLabels.sort(),
+    publishedDefaultHostLabels: publishedDefaultHostLabels.sort((a, b) => a.label.localeCompare(b.label)),
     preservedDelegations: delegatedSubzones.sort(),
     collisionRejections,
   };
 }
 
-/** Read V4 claims at ONE single canonical safe block (complete on-chain enumeration by default). */
+/** Read V4 claims at ONE single canonical safe block (complete on-chain enumeration by default,
+ * or reusing canonical holdings-index labels when `indexedLabels` is provided). */
 export async function projectV4ClaimsForZone(options: {
   sourceOptions: SharedV4SourceOptions;
   tld: string;
   labels?: readonly string[];
+  indexedLabels?: readonly string[];
+  indexedDeltaFromBlock?: bigint;
+  extraCoveredLabels?: readonly string[];
   enumerateFromChain?: boolean;
   proofs: V4NamespaceProofPort;
   onAfterOpen?: (block: PinnedBlock) => Promise<void>;
@@ -411,12 +469,19 @@ export async function projectV4ClaimsForZone(options: {
     {
       tld: options.tld,
       labels: options.labels,
-      enumerateFromChain: options.enumerateFromChain ?? options.labels === undefined,
+      indexedLabels: options.indexedLabels,
+      indexedDeltaFromBlock: options.indexedDeltaFromBlock,
+      enumerateFromChain: options.enumerateFromChain ?? (options.labels === undefined && options.indexedLabels === undefined),
       dnsTypes: ["A", "AAAA", "TXT", "CNAME", "TLSA"],
       onAfterOpen: options.onAfterOpen,
     },
     options.proofs,
   );
+  const coveredSet = new Set<string>(resolved.coveredLabels);
+  for (const extra of options.extraCoveredLabels ?? []) {
+    const cleaned = extra.trim().toLowerCase();
+    if (cleaned) coveredSet.add(cleaned);
+  }
   return {
     tld: resolved.tld,
     namespaceId: resolved.namespaceId,
@@ -424,7 +489,7 @@ export async function projectV4ClaimsForZone(options: {
     blockNumber: resolved.block.number.toString(),
     blockHash: resolved.block.hash,
     blockTimestamp: resolved.block.timestamp.toString(),
-    coveredLabels: resolved.coveredLabels,
+    coveredLabels: Array.from(coveredSet).sort(),
     records: resolved.activeEntries.map((entry) => ({
       label: entry.label,
       dns: entry.records.dns,

@@ -922,7 +922,12 @@ async function main(): Promise<void> {
         signingKeyPem: issuerPrivPem,
       },
     };
-    const claimViaProxy = async (idempotencyKey: string, label: string, tld: string): Promise<PirateClaimView> => {
+    const claimViaProxy = async (
+      idempotencyKey: string,
+      label: string,
+      tld: string,
+      selectAsPrimary = false,
+    ): Promise<PirateClaimView> => {
       const res = await pirateNamesCommunityProxyApi(
         new Request(`${communityOrigin}/api/pirate-names/claims`, {
           method: "POST",
@@ -932,7 +937,12 @@ async function main(): Promise<void> {
             "x-csrf-token": ver.csrf,
             "content-type": "application/json",
           },
-          body: JSON.stringify({ idempotencyKey, label, tld }),
+          body: JSON.stringify({
+            idempotencyKey,
+            label,
+            tld,
+            ...(selectAsPrimary ? { selectAsPrimary: true } : {}),
+          }),
         }),
         proxyPorts,
       );
@@ -942,6 +952,25 @@ async function main(): Promise<void> {
       const view = (await res.json()) as PirateClaimView;
       assert.equal(view.state, "consumed");
       return view;
+    };
+
+    const selectPrimaryViaProxy = async (label: string, tld: string): Promise<void> => {
+      const res = await pirateNamesCommunityProxyApi(
+        new Request(`${communityOrigin}/api/pirate-names/primary`, {
+          method: "PUT",
+          headers: {
+            origin: communityOrigin,
+            cookie,
+            "x-csrf-token": ver.csrf,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ label, tld }),
+        }),
+        proxyPorts,
+      );
+      if (!res || res.status !== 200) {
+        throw new Error(`select primary ${label}.${tld} failed: ${res?.status} ${res ? await res.text() : ""}`);
+      }
     };
 
     // Helper: Wait for the running permanent updater to publish the record in PowerDNS 5.1
@@ -1018,8 +1047,8 @@ async function main(): Promise<void> {
     }
     assert.equal(grantSignCount, signCountBeforeOneEmoji, "1-emoji refusal must occur BEFORE anything is signed");
 
-    // --- JOURNEY STEP 1: Claim `sailor01.testtld`, resolve via real hsd (AD=true), open via real Caddy ---
-    await claimViaProxy("live-journey-claim-01", "sailor01", "testtld");
+    // --- JOURNEY STEP 1: Claim `sailor01.testtld` (explicitly choosing it as primary), resolve via real hsd (AD=true), open via real Caddy ---
+    await claimViaProxy("live-journey-claim-01", "sailor01", "testtld", true);
     const visit1 = await resolveHsdAndOpenViaCaddy("sailor01", "testtld");
     assert.equal(visit1.ip, "127.0.0.1");
     assert.equal(visit1.tlsa, profileKey.tlsaRecord);
@@ -1064,6 +1093,7 @@ async function main(): Promise<void> {
       { proofs: proofs2 },
     );
     await claimViaProxy("live-journey-claim-02", "mariner2", "secondtld");
+    await selectPrimaryViaProxy("mariner2", "secondtld");
 
     // Notice: we NEVER touch `zoneRunner`, `profileHost`, or `caddyProc`!
     // The running interval updater discovers `secondtld` from `pirate_v4_tlds` (with zone_policy_json = NULL!),
@@ -1102,6 +1132,7 @@ async function main(): Promise<void> {
       { proofs: proofsEmoji },
     );
     const emojiClaimView = await claimViaProxy("live-journey-claim-emoji-03", emojiLabelInput, emojiTld);
+    await selectPrimaryViaProxy(emojiLabelAscii, emojiTld);
     assert.equal(emojiClaimView.label, emojiLabelAscii);
     assert.equal(emojiClaimView.tld, emojiTld);
     assert.equal(emojiClaimView.shownName, expectedEmojiShown);
@@ -1317,7 +1348,9 @@ async function main(): Promise<void> {
     });
     assert.equal(restoredRun[0]?.status, "fresh");
 
-    // --- JOURNEY STEP 4: Transfer `sailor01.testtld` -> plain page via Caddy & NXDOMAIN (AD=true) in real hsd! ---
+    // --- JOURNEY STEP 4: Switch back to `sailor01.testtld`, confirm live, then transfer -> plain page via Caddy & NXDOMAIN (AD=true) in real hsd! ---
+    await selectPrimaryViaProxy("sailor01", "testtld");
+    await resolveHsdAndOpenViaCaddy("sailor01", "testtld");
     const tokenId1 = sharedTokenIdFor(sharedNameKeyFor(tld1.namespaceId, "sailor01"), 1n);
     const txXfer = await walletFor(member1Wallet).writeContract({
       address: stack.source.registry,
