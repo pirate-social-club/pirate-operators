@@ -82,6 +82,7 @@ export {
   IconFileText,
   IconFire,
   IconHandPalm,
+  IconCamera,
   IconImage,
   IconLink,
   IconLock,

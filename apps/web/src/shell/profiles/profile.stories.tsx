@@ -94,12 +94,14 @@ export const PersonUnavailable: Story = {
     await expect(canvas.queryByRole("button", { name: "Try again" })).toBeNull();
   },
 };
-/** Edit opens the settings with the form. */
+/** Edit is a page of its own with one Save. */
 export const Edit: Story = {
   args: { scenario: "edit" },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await userEvent.click(await canvas.findByRole("button", { name: "Edit profile" }));
+    await expect(await canvas.findByRole("button", { name: "Save" })).toBeVisible();
+    await expect(canvas.queryByRole("button", { name: "Remove avatar" })).toBeNull();
     await expect(await canvas.findByDisplayValue("Songs from the north pier, mostly at night.")).toBeVisible();
   },
 };

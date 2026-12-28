@@ -3805,6 +3805,7 @@ function CommunityPage(props: {
               )}
               loading={!boot() || (!canShow() && !activityCapabilities()) || sessionStatus() === "pending"}
               songNames={songNames}
+              facts={{ songs: () => feed()?.posts, profiles: profileIntegration.client }}
               postingConfirmed={videoPublishing()}
               onCreateDance={newDanceOffered() ? openNewDanceComposer : undefined}
               onOpenQueue={() => openDance({ kind: "queue" })}

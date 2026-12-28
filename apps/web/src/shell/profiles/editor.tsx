@@ -4,13 +4,23 @@ import type {
   PublicProfile,
 } from "../../../../../packages/community-profile/contracts.ts";
 import {
+  ActionFooterShell,
   Button,
   FormFieldLabel,
   FormNote,
+  IconButton,
+  IconX,
   Input,
+  Modal,
+  ModalContent,
+  ModalHeader,
+  ModalTitle,
   Textarea,
   Type,
 } from "../../design-system.ts";
+import { liveStatusLocale, liveStatusLocaleAttrs } from "../../live-status-locale.ts";
+import { holdLive, holdTab } from "../../live/live-hold.ts";
+import { editProfileText } from "./edit-profile-locale.ts";
 import { ProfileMediaField } from "./media-field.tsx";
 import { createProfileMedia } from "./profile-media.ts";
 import { fallbackUserName } from "../fallback-name.ts";
@@ -43,13 +53,13 @@ export function validateProfileMetadataDraft(draft: {
     if (CONTROL_CHAR_RE.test(trimmedName)) {
       return {
         ok: false,
-        error: "Display name contains unsupported characters.",
+        error: editProfileText("nameCharacters"),
       };
     }
     if ([...trimmedName].length > MAX_DISPLAY_NAME) {
       return {
         ok: false,
-        error: `Display name must be ${MAX_DISPLAY_NAME} characters or fewer.`,
+        error: editProfileText("nameLength").replace("{max}", String(MAX_DISPLAY_NAME)),
       };
     }
   }
@@ -58,13 +68,13 @@ export function validateProfileMetadataDraft(draft: {
     if (CONTROL_CHAR_RE.test(trimmedBio)) {
       return {
         ok: false,
-        error: "Bio contains unsupported characters.",
+        error: editProfileText("bioCharacters"),
       };
     }
     if ([...trimmedBio].length > MAX_BIO) {
       return {
         ok: false,
-        error: `Bio must be ${MAX_BIO} characters or fewer.`,
+        error: editProfileText("bioLength").replace("{max}", String(MAX_BIO)),
       };
     }
   }
@@ -97,7 +107,20 @@ function formatFieldList(fields: readonly string[]): string {
   return `${fields.slice(0, -1).join(", ")} and ${fields.at(-1)}`;
 }
 
+const arabicFields: Record<HiddenReturnField, string> = {
+  "display name": "الاسم",
+  bio: "النبذة",
+  avatar: "الصورة الشخصية",
+  cover: "الغلاف",
+};
+const arabicFieldList = (fields: readonly HiddenReturnField[]) =>
+  fields.map((field) => arabicFields[field]).join(" و");
+
 function returnHeldWarningCopy(fields: readonly HiddenReturnField[]): string {
+  if (liveStatusLocale() === "ar")
+    return fields.length === 0
+      ? "عاد هذا المجتمع من نسخة محفوظة. سيستبدل الحفظ ملفك الشخصي المستعاد على هذا الخادم."
+      : `عاد هذا المجتمع من نسخة محفوظة. المحتوى المستعاد هنا مخفي ويظهر فارغًا: ${arabicFieldList(fields)}. سيستبدله الحفظ، ويمسح ما تتركه فارغًا.`;
   const list = formatFieldList(fields);
   if (fields.length === 0) {
     return "This community came back from a copy. Saving replaces your restored profile on this server.";
@@ -117,6 +140,12 @@ function returnReplaceConfirmCopy(
     cover: boolean;
   },
 ): { title: string; body: string } {
+  const arabic = liveStatusLocale() === "ar";
+  if (arabic && fields.length === 0)
+    return {
+      title: "استبدال الملف الشخصي المستعاد؟",
+      body: "سيستبدل الحفظ ملفك الشخصي المستعاد على هذا الخادم.",
+    };
   if (fields.length === 0) {
     return {
       title: "Replace restored profile?",
@@ -133,6 +162,14 @@ function returnReplaceConfirmCopy(
           : filled.cover;
   const replaced = fields.filter(isFilled);
   const cleared = fields.filter((field) => !isFilled(field));
+  if (arabic)
+    return {
+      title: "استبدال المحتوى المخفي؟",
+      body: [
+        replaced.length > 0 && `سيستبدل الحفظ المحتوى المخفي بما أدخلته: ${arabicFieldList(replaced)}.`,
+        cleared.length > 0 && `سيمسح الحفظ المحتوى المخفي: ${arabicFieldList(cleared)}.`,
+      ].filter(Boolean).join(" "),
+    };
   const title =
     fields.length === 1
       ? `Replace hidden ${fields[0]}?`
@@ -158,14 +195,21 @@ function returnReplaceConfirmCopy(
 export interface CommunityProfileEditorProps {
   integration: CommunityProfileIntegration;
   owner: OwnerProfile;
-  /** The inline form has a Cancel action. The page supplies its own Back. */
-  onClose?: () => void;
+  /** Out of sight while a save that was sent is still being answered. */
+  paused: boolean;
+  /** Leaves the page. What was typed is gone. */
+  onClose: () => void;
+  /** Leaves the page while the save goes on. */
+  onPause: () => void;
+  /** Brings the page back, to ask about what was typed. */
+  onResume: () => void;
   onSaved?: () => void;
 }
 
 /**
- * Metadata and images share one revision and one recoverable save.
- * Existing images can still be cleared when uploads are unavailable.
+ * Edit profile (Paper BCK-0): a page of its own with one Save. Metadata and
+ * images share one revision and one recoverable save. A saved picture that the
+ * community can no longer keep can be taken away, so that the save goes through.
  */
 export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
   const initial = untrack(() => props.owner.profile);
@@ -243,6 +287,49 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
   const showReplaceConfirm = () =>
     returnHeld() && confirmingReplace() && !locked();
 
+  /** A save that was sent belongs to this form until it is answered. */
+  const sent = () => saving() || unknownOutcome();
+  const dirty = () =>
+    displayName() !== (props.owner.profile.displayName ?? "") ||
+    bio() !== (props.owner.profile.bio ?? "") ||
+    media.changed();
+  const [asking, setAsking] = createSignal(false);
+  let discarded = false;
+  const unsaved = () => !discarded && dirty() && !sent();
+  const close = () => {
+    if (sent()) props.onPause();
+    else if (unsaved()) setAsking(true);
+    else props.onClose();
+  };
+  const discard = () => {
+    discarded = true;
+    active = false;
+    setAsking(false);
+    props.onClose();
+  };
+  createEffect(unsaved, (held) => {
+    if (!held) {
+      setAsking(false);
+      return;
+    }
+    const letTab = holdTab();
+    const letPage = holdLive(() => {
+      props.onResume();
+      setAsking(true);
+    }, unsaved);
+    return () => {
+      letTab();
+      letPage();
+    };
+  });
+  let heading: HTMLHeadingElement | undefined;
+  createEffect(
+    () => props.paused,
+    (paused) => {
+      if (!paused) queueMicrotask(() => heading?.focus());
+    },
+  );
+
   const currentEditor = () => active && props.integration.authorityKey() === authority;
   const checkSavedRevision = (previousRevision: number) => {
     const controller = props.integration.controller();
@@ -254,7 +341,7 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
       current.view.kind === "ready" &&
       current.view.owner.profile.revision > previousRevision
     ) {
-      setSavedNotice("Profile saved.");
+      setSavedNotice(editProfileText("saved"));
       props.onSaved?.();
     }
   };
@@ -277,7 +364,7 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
     if (!controller || controller.hasPending) {
       setConfirmingReplace(false);
       setValidationError(
-        "Still working. You can leave and come back.",
+        editProfileText("working"),
       );
       return null;
     }
@@ -303,7 +390,7 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
       checkSavedRevision(previousRevision);
     } catch {
       if (currentEditor()) {
-        setValidationError("Couldn’t save. Try again.");
+        setValidationError(editProfileText("failed"));
       }
     }
   };
@@ -345,212 +432,241 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
     await controller.load();
   };
 
+  const text = editProfileText;
   return (
     <form
       data-profile-editor
-      class="flex flex-col gap-5 py-4"
+      hidden={props.paused}
+      class={props.paused ? undefined : "max-md:fixed max-md:inset-0 max-md:z-50 max-md:bg-background"}
+      {...liveStatusLocaleAttrs(liveStatusLocale())}
       onSubmit={(event) => void handleSubmit(event)}
       novalidate
     >
-      <div class="space-y-1">
-        <Show when={props.onClose}>
-          <Type as="h2" variant="body-strong">
-            Edit profile
-          </Type>
-        </Show>
-        <Type as="p" variant="caption">
-          Everyone can see your name, bio and pictures.
-        </Type>
-      </div>
-
-      <Show when={returnHeld()}>
-        <div
-          data-return-held-warning
-          role="note"
-          class="rounded-xl border border-border-soft bg-muted px-3 py-2.5"
-        >
-          <FormNote tone="warning">
-            {returnHeldWarningCopy(hiddenFields())}
-          </FormNote>
-        </div>
-      </Show>
-
-      <div class="flex flex-col gap-2">
-        <FormFieldLabel
-          htmlFor="profile-display-name"
-          label="Display name"
-          counter={`${[...displayName().trim()].length}/${MAX_DISPLAY_NAME}`}
-        />
-        <Input
-          id="profile-display-name"
-          name="displayName"
-          type="text"
-          value={displayName()}
-          disabled={locked()}
-          placeholder="Public display name"
-          onInput={(event) => {
-            setDisplayName(event.currentTarget.value);
-            setValidationError("");
-            setSavedNotice("");
-            setConfirmingReplace(false);
-          }}
-        />
-      </div>
-
-      <div class="flex flex-col gap-2">
-        <FormFieldLabel
-          htmlFor="profile-bio"
-          label="Bio"
-          counter={`${[...bio().trim()].length}/${MAX_BIO}`}
-        />
-        <Textarea
-          id="profile-bio"
-          name="bio"
-          value={bio()}
-          disabled={locked()}
-          placeholder="Short public bio"
-          onInput={(event) => {
-            setBio(event.currentTarget.value);
-            setValidationError("");
-            setSavedNotice("");
-            setConfirmingReplace(false);
-          }}
-        />
-      </div>
-
-      <ProfileMediaField
-        media={media}
-        locked={locked()}
-        available={props.owner.capabilities.publicMedia}
-        name={
-          displayName().trim() || fallbackUserName(props.owner.profile.authorId)
+      <ActionFooterShell
+        class="md:h-auto"
+        header={
+          <div class="flex h-14 items-center justify-between border-b border-border-soft px-5 max-md:mt-[env(safe-area-inset-top)]">
+            <IconButton
+              aria-label={text("close")}
+              class="size-10"
+              type="button"
+              variant="ghost"
+              onClick={close}
+            >
+              <IconX class="size-5" />
+            </IconButton>
+            <h1
+              tabindex={-1}
+              ref={(title) => { heading = title; }}
+              class="min-w-0 text-center text-base font-semibold leading-6 focus:outline-none"
+            >
+              {text("title")}
+            </h1>
+            <span aria-hidden="true" class="size-10 shrink-0" />
+          </div>
         }
-        avatarRef={props.owner.profile.avatarRef}
-        coverRef={props.owner.profile.coverRef}
-      />
-
-      <Show when={validationError()}>
-        <Type role="alert" class="text-destructive-text">
-          {validationError()}
-        </Type>
-      </Show>
-
-      <Show when={mutation() === "media-unavailable"}>
-        <Type role="alert" class="text-destructive-text">
-          {props.owner.capabilities.publicMedia
-            ? "Remove the unavailable picture or replace it, then save again."
-            : "Remove the unavailable picture, then save again."}
-        </Type>
-      </Show>
-
-      <Show when={unknownOutcome()}>
-        <div class="flex flex-col gap-3">
-          <Type role="alert" class="text-destructive-text">
-            Couldn’t confirm it. Check save status before making more changes.
-          </Type>
-          <div>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={saving()}
-              onClick={() => void handleRetryStatus()}
+        bodyClass="px-5 py-5"
+        footerClass="px-5"
+        footer={
+          <Show
+            when={showReplaceConfirm()}
+            fallback={
+              <div class="flex md:justify-end">
+                <Button
+                  type="submit"
+                  size="lg"
+                  class="max-md:w-full md:min-w-[120px]"
+                  disabled={locked() || media.busy()}
+                >
+                  {saving() ? text("saving") : text("save")}
+                </Button>
+              </div>
+            }
+          >
+            <section
+              data-return-replace-confirm
+              aria-label={text("replaceSection")}
+              class="flex flex-col gap-3"
             >
-              Check save status
-            </Button>
-          </div>
-        </div>
-      </Show>
-
-      <Show when={conflictOutcome()}>
-        <div class="flex flex-col gap-3">
-          <Type role="alert" class="text-destructive-text">
-            This changed. Reload to continue.
-          </Type>
-          <div>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={saving()}
-              onClick={() => void handleReloadProfile()}
-            >
-              Reload profile
-            </Button>
-          </div>
-        </div>
-      </Show>
-
-      <Show when={savedNotice()}>
-        <Type role="status" class="text-muted-foreground">
-          {savedNotice()}
-        </Type>
-      </Show>
-
-      <Show
-        when={showReplaceConfirm()}
-        fallback={
-          <div class="flex flex-wrap items-center gap-3 pt-1">
-            <Button type="submit" disabled={locked() || media.busy()}>
-              {saving() ? "Saving…" : props.onClose ? "Save profile" : "Save"}
-            </Button>
-            <Show when={props.onClose}>
-              <Button
-                type="button"
-                variant="ghost"
-                disabled={saving()}
-                onClick={() => {
-                  active = false;
-                  props.onClose?.();
-                }}
-              >
-                Cancel
-              </Button>
-            </Show>
-          </div>
+              <div class="space-y-1">
+                <Type as="p" variant="body-strong">
+                  {confirmCopy().title}
+                </Type>
+                <FormNote tone="warning">{confirmCopy().body}</FormNote>
+              </div>
+              <div class="flex flex-wrap items-center gap-3 md:justify-end">
+                <Button
+                  type="button"
+                  disabled={locked() || media.busy()}
+                  onClick={() => void handleConfirmSave()}
+                >
+                  {text("replaceAndSave")}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={saving()}
+                  onClick={() => setConfirmingReplace(false)}
+                >
+                  {text("keepEditing")}
+                </Button>
+              </div>
+            </section>
+          </Show>
         }
       >
-        <section
-          data-return-replace-confirm
-          aria-label="Confirm profile replacement"
-          class="flex flex-col gap-3 rounded-xl border border-border-soft bg-muted p-3"
-        >
-          <div class="space-y-1">
-            <Type as="p" variant="body-strong">
-              {confirmCopy().title}
+        <div class="flex flex-col gap-6">
+          <Show when={returnHeld()}>
+            <div
+              data-return-held-warning
+              role="note"
+              class="rounded-xl border border-border-soft bg-muted px-3 py-2.5"
+            >
+              <FormNote tone="warning">
+                {returnHeldWarningCopy(hiddenFields())}
+              </FormNote>
+            </div>
+          </Show>
+
+          <ProfileMediaField
+            media={media}
+            locked={locked()}
+            available={props.owner.capabilities.publicMedia}
+            removable={mutation() === "media-unavailable"}
+            name={
+              displayName().trim() || fallbackUserName(props.owner.profile.authorId)
+            }
+            avatarRef={props.owner.profile.avatarRef}
+            coverRef={props.owner.profile.coverRef}
+          />
+
+          <div class="flex flex-col gap-2">
+            <FormFieldLabel htmlFor="profile-display-name" label={text("name")} />
+            <Input
+              id="profile-display-name"
+              name="displayName"
+              type="text"
+              dir="auto"
+              value={displayName()}
+              disabled={locked()}
+              onInput={(event) => {
+                setDisplayName(event.currentTarget.value);
+                setValidationError("");
+                setSavedNotice("");
+                setConfirmingReplace(false);
+              }}
+            />
+          </div>
+
+          <div class="flex flex-col gap-2">
+            <FormFieldLabel htmlFor="profile-bio" label={text("bio")} />
+            <Textarea
+              id="profile-bio"
+              name="bio"
+              dir="auto"
+              value={bio()}
+              disabled={locked()}
+              onInput={(event) => {
+                setBio(event.currentTarget.value);
+                setValidationError("");
+                setSavedNotice("");
+                setConfirmingReplace(false);
+              }}
+            />
+          </div>
+
+          <Show when={validationError()}>
+            <Type role="alert" class="text-destructive-text">
+              {validationError()}
             </Type>
-            <FormNote tone="warning">{confirmCopy().body}</FormNote>
-          </div>
-          <div class="flex flex-wrap items-center gap-3">
-            <Button
-              type="button"
-              disabled={locked() || media.busy()}
-              onClick={() => void handleConfirmSave()}
-            >
-              Replace and save
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={saving()}
-              onClick={() => setConfirmingReplace(false)}
-            >
-              Keep editing
-            </Button>
-            <Show when={props.onClose}>
+          </Show>
+
+          <Show when={mutation() === "media-unavailable"}>
+            <Type role="alert" class="text-destructive-text">
+              {props.owner.capabilities.publicMedia
+                ? text("pictureReplaceOrRemove")
+                : text("pictureRemove")}
+            </Type>
+          </Show>
+
+          <Show when={unknownOutcome()}>
+            <div class="flex flex-col gap-3">
+              <Type role="alert" class="text-destructive-text">
+                {text("unknown")}
+              </Type>
+              <div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={saving()}
+                  onClick={() => void handleRetryStatus()}
+                >
+                  {text("checkStatus")}
+                </Button>
+              </div>
+            </div>
+          </Show>
+
+          <Show when={conflictOutcome()}>
+            <div class="flex flex-col gap-3">
+              <Type role="alert" class="text-destructive-text">
+                {text("conflict")}
+              </Type>
+              <div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={saving()}
+                  onClick={() => void handleReloadProfile()}
+                >
+                  {text("reload")}
+                </Button>
+              </div>
+            </div>
+          </Show>
+
+          <Show when={savedNotice()}>
+            <Type role="status" class="text-muted-foreground">
+              {savedNotice()}
+            </Type>
+          </Show>
+        </div>
+      </ActionFooterShell>
+      <Modal open={asking()} onOpenChange={setAsking}>
+        <ModalContent
+          aria-label={text("discardTitle")}
+          dir={liveStatusLocaleAttrs(liveStatusLocale()).dir}
+          hideCloseButton
+          class="rounded-t-[var(--radius-sheet)] p-6 pb-[calc(env(safe-area-inset-bottom)+1.5rem)] sm:max-w-[440px] sm:rounded-[var(--radius-xl)]"
+        >
+          <div class="grid gap-5" lang={liveStatusLocale()}>
+            <ModalHeader class="max-sm:pe-0 max-sm:text-center">
+              <ModalTitle>{text("discardTitle")}</ModalTitle>
+            </ModalHeader>
+            {/* Keep comes first, so opening this never puts focus on Discard. */}
+            <div class="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
               <Button
+                class="max-sm:w-full"
+                size="lg"
                 type="button"
-                variant="ghost"
-                disabled={saving()}
-                onClick={() => {
-                  active = false;
-                  props.onClose?.();
-                }}
+                variant="outline"
+                onClick={() => setAsking(false)}
               >
-                Cancel
+                {text("keep")}
               </Button>
-            </Show>
+              <Button
+                class="max-sm:w-full sm:min-w-[120px]"
+                size="lg"
+                type="button"
+                variant="destructive"
+                onClick={discard}
+              >
+                {text("discard")}
+              </Button>
+            </div>
           </div>
-        </section>
-      </Show>
+        </ModalContent>
+      </Modal>
     </form>
   );
 }

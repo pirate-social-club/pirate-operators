@@ -116,7 +116,7 @@ export async function profileJourney(page: Page, site: Site) {
   await page.goto(site.host + "/#/account");
   await page.getByRole("link", { name: "Edit", exact: true }).click();
   await page.locator("#profile-display-name").fill("Updated member");
-  await page.getByRole("button", { name: "Save profile" }).click();
+  await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByText("Profile saved.")).toBeVisible();
   await page.goto(site.host + "/#/account");
   await page.reload();
