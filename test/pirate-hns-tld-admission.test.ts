@@ -27,7 +27,7 @@ import {
   type DnskeyRecord,
   type ParentChainObservation,
 } from "../packages/community-names/hns-ds-lifecycle.ts";
-import { encodeHnsBech32Address } from "../packages/community-names/hns-binding.ts";
+import { encodeHnsBech32Address, formatHnsBindingRecordV5 } from "../packages/community-names/hns-binding.ts";
 import { DNS_TYPE_CODES, HsdRpcClient, type DnsQueryResult, type QueryDnsType } from "../packages/community-names/hns-regtest-dns.ts";
 import { PowerDnsClient, type PowerDnsCryptokey } from "../packages/community-names/pirate-zone-publisher.ts";
 import {
@@ -432,6 +432,34 @@ test("Idempotent V5 TLD open locks renewal price, 10 tiers, and special rules at
     });
     assert.notEqual(noCheckersRun.status, 0);
     assert.match(noCheckersRun.stderr, /checkerUrls is required/);
+
+    // Review-11 point 2: string "false" for issuanceEnabled/salesEnabled MUST NOT coerce to true, and malformed reservations must fail!
+    const strIssuancePath = join(tmpDir, "str-issuance.json");
+    writeFileSync(strIssuancePath, JSON.stringify({ ...baseCliPayload, issuanceEnabled: "false" }), "utf8");
+    const strIssuanceRun = spawnSync(process.execPath, [ADMISSION_CLI_SCRIPT, "open", "--config", strIssuancePath], {
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    assert.notEqual(strIssuanceRun.status, 0);
+    assert.match(strIssuanceRun.stderr, /issuanceEnabled must be a boolean/);
+
+    const strSalesPath = join(tmpDir, "str-sales.json");
+    writeFileSync(strSalesPath, JSON.stringify({ ...baseCliPayload, salesEnabled: "false" }), "utf8");
+    const strSalesRun = spawnSync(process.execPath, [ADMISSION_CLI_SCRIPT, "open", "--config", strSalesPath], {
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    assert.notEqual(strSalesRun.status, 0);
+    assert.match(strSalesRun.stderr, /salesEnabled must be a boolean/);
+
+    const badResPath = join(tmpDir, "bad-reservations.json");
+    writeFileSync(badResPath, JSON.stringify({ ...baseCliPayload, reservations: "invalid" }), "utf8");
+    const badResRun = spawnSync(process.execPath, [ADMISSION_CLI_SCRIPT, "open", "--config", badResPath], {
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    assert.notEqual(badResRun.status, 0);
+    assert.match(badResRun.stderr, /reservations must be an array/);
 
     const mainnetConfigPath = join(tmpDir, "mainnet.json");
     writeFileSync(
@@ -981,6 +1009,167 @@ test("Safe live TLD move copies all records + club.<tld>, blocks cutover on mism
       /hns_resource_too_large/,
     );
     assert.equal(pdnsServer.zones.has("toobigtld."), false, "oversized HNS resource must refuse before touching PowerDNS");
+
+    // Review-11 point 5: V5 `prepare` reads live holder from hsd, compares any supplied holder, refuses absent binding
+    // unless `--dns-only` is passed, and keeps an existing valid nonce for the same holder and controller!
+    const liveHolder = encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(0x88));
+    const staleHolder = encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(0x89));
+    const existingNonce = "0x11223344556677889900aabbccddeeff";
+    const prepRegistry = "0x1111111111111111111111111111111111111111" as Address;
+    const prepController = "0x2222222222222222222222222222222222222222" as Address;
+    const existingTxt = formatHnsBindingRecordV5({
+      chainId: 31337,
+      registry: prepRegistry,
+      controller: prepController,
+      holder: liveHolder,
+      nonce: existingNonce,
+      expectedNetwork: "regtest",
+    });
+    let prepHsdTxt: string[][] = [];
+    const prepBlockHash = "f".repeat(64);
+    const prepOwnerHash = "e".repeat(64);
+    const prepHsdServer = createServer(async (req, res) => {
+      if (req.method === "GET") {
+        const m = /^\/coin\/([0-9a-f]{64})\/(\d+)$/.exec(req.url ?? "");
+        if (m && m[1] === prepOwnerHash && Number(m[2]) === 0) {
+          res.writeHead(200, { "content-type": "application/json" }).end(
+            JSON.stringify({
+              version: 0,
+              height: 992,
+              value: 1,
+              address: liveHolder,
+              covenant: { type: 7, action: "UPDATE", items: [] },
+              coinbase: false,
+              hash: prepOwnerHash,
+              index: 0,
+            }),
+          );
+          return;
+        }
+        res.writeHead(404).end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id: number; method: string };
+      const ok = (result: unknown) =>
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
+      if (body.method === "getblockchaininfo") {
+        ok({ chain: "regtest", blocks: 1000, bestblockhash: prepBlockHash, verificationprogress: 1, initialblockdownload: false });
+      } else if (body.method === "getblockheader") {
+        ok({ hash: prepBlockHash, height: 1000, time: Math.floor(Date.now() / 1000) });
+      } else if (body.method === "getnameinfo") {
+        ok({ info: { state: "CLOSED", transfer: 0, owner: { hash: prepOwnerHash, index: 0 }, stats: { renewalPeriodEnd: 51_000 } } });
+      } else if (body.method === "getnameresource") {
+        ok({ records: prepHsdTxt.map((txt) => ({ type: "TXT", txt })) });
+      } else if (body.method === "gettxout") {
+        ok({ bestblock: prepBlockHash, confirmations: 9, value: 1, address: { version: 0, hash: "88".repeat(20), string: liveHolder }, version: 0, coinbase: false });
+      } else {
+        res.writeHead(404).end();
+      }
+    });
+    await new Promise<void>((resolve) => prepHsdServer.listen(0, "127.0.0.1", resolve));
+    const prepHsdAddr = prepHsdServer.address();
+    assert.ok(prepHsdAddr && typeof prepHsdAddr !== "string");
+    const prepHsdUrl = `http://127.0.0.1:${prepHsdAddr.port}`;
+    const prepTmpDir = makeTempDir("pirate-prep-cli-");
+    try {
+      const prepHsdClient = new HsdRpcClient({ nodeUrl: prepHsdUrl, expectedNetwork: "regtest" });
+
+      // 1. CLI without `binding` refuses by default (V5 prepare requires binding + hsd).
+      const noBindingCfg = join(prepTmpDir, "no-binding.json");
+      writeFileSync(
+        noBindingCfg,
+        JSON.stringify({
+          tld: "nobindtld",
+          pdns: { apiBaseUrl: pdnsServer.baseUrl, apiKey: "move-test-key" },
+          nameservers: ["ns1.nobindtld."],
+          glue: [{ name: "ns1.nobindtld.", type: "A", address: "203.0.113.10" }],
+        }),
+      );
+      const noBindingCli = spawnSync(process.execPath, [ADMISSION_CLI_SCRIPT, "prepare", "--config", noBindingCfg], {
+        encoding: "utf8",
+        timeout: 15_000,
+      });
+      assert.notEqual(noBindingCli.status, 0);
+      assert.match(noBindingCli.stderr, /V5 prepare requires config\.binding/);
+
+      // 2. Explicit `--dns-only` produces clearly marked `mode: "dns_only"` output without a binding record.
+      const dnsOnlyCli = spawnSync(
+        process.execPath,
+        [ADMISSION_CLI_SCRIPT, "prepare", "--config", noBindingCfg, "--dns-only"],
+        { encoding: "utf8", timeout: 15_000 },
+      );
+      assert.equal(dnsOnlyCli.status, 0, dnsOnlyCli.stderr);
+      const dnsOnlyParsed = JSON.parse(dnsOnlyCli.stdout) as { mode: string; bindingRecord?: string };
+      assert.equal(dnsOnlyParsed.mode, "dns_only");
+      assert.equal(dnsOnlyParsed.bindingRecord, undefined);
+
+      // 3. Stale supplied `binding.holder` MUST fail against the live hsd holder (even though syntactically valid Bech32!).
+      await assert.rejects(
+        () =>
+          prepareNewTldZone({
+            tld: "livetld",
+            pdns,
+            hsd: prepHsdClient,
+            nameservers: ["ns1.livetld."],
+            glue: [{ name: "ns1.livetld.", type: "A", address: "203.0.113.10" }],
+            binding: {
+              chainId: 31337,
+              registry: prepRegistry,
+              controller: prepController,
+              holder: staleHolder,
+              expectedNetwork: "regtest",
+            },
+          }),
+        /holder_mismatch/,
+      );
+
+      // 4. Existing valid `names-v5=` record on chain for the SAME holder + controller -> KEEP its nonce!
+      prepHsdTxt = [[existingTxt]];
+      const reused = await prepareNewTldZone({
+        tld: "livetld",
+        pdns,
+        hsd: prepHsdClient,
+        nameservers: ["ns1.livetld."],
+        glue: [{ name: "ns1.livetld.", type: "A", address: "203.0.113.10" }],
+        binding: {
+          chainId: 31337,
+          registry: prepRegistry,
+          controller: prepController,
+          holder: liveHolder,
+          expectedNetwork: "regtest",
+        },
+      });
+      assert.equal(reused.mode, "v5_full");
+      assert.equal(reused.observedHolderAddress, liveHolder);
+      assert.equal(reused.reusedExistingNonce, true);
+      assert.equal(reused.bindingNonce, existingNonce);
+      assert.equal(reused.bindingRecord, existingTxt);
+
+      // Passing a DIFFERENT nonce when an active record already exists for the same holder + controller refuses!
+      await assert.rejects(
+        () =>
+          prepareNewTldZone({
+            tld: "livetld",
+            pdns,
+            hsd: prepHsdClient,
+            nameservers: ["ns1.livetld."],
+            glue: [{ name: "ns1.livetld.", type: "A", address: "203.0.113.10" }],
+            binding: {
+              chainId: 31337,
+              registry: prepRegistry,
+              controller: prepController,
+              nonce: "ffeeddccbbaa00998877665544332211",
+              expectedNetwork: "regtest",
+            },
+          }),
+        /binding_nonce_conflict/,
+      );
+    } finally {
+      rmSync(prepTmpDir, { recursive: true, force: true });
+      await new Promise<void>((r) => prepHsdServer.close(() => r()));
+    }
   } finally {
     await pdnsServer.close();
   }

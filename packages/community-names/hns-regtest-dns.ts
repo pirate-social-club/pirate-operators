@@ -521,6 +521,18 @@ export type KnownHnsCovenant = (typeof KNOWN_HNS_COVENANTS)[number];
 
 const KNOWN_HNS_COVENANT_SET = new Set<string>(KNOWN_HNS_COVENANTS);
 
+/** Exact Handshake covenant type numbers matching `hsd/lib/covenants/rules.js`. */
+export const HNS_COVENANT_TYPE_BY_ACTION: Readonly<Record<KnownHnsCovenant, number>> = Object.freeze({
+  CLAIM: 1,
+  REVEAL: 4,
+  REGISTER: 6,
+  UPDATE: 7,
+  RENEW: 8,
+  TRANSFER: 9,
+  FINALIZE: 10,
+  REVOKE: 11,
+});
+
 export interface HnsNameBindingObservation {
   readonly network: "regtest" | "main";
   readonly tld: string;
@@ -856,7 +868,10 @@ export class HsdRpcClient {
           );
           continue;
         }
-        if (utxo.bestblock !== undefined && normalizeBlockHashHex(utxo.bestblock) !== bestHashHex) {
+        if (typeof utxo.bestblock !== "string" || utxo.bestblock.trim().length === 0) {
+          throw new HnsObservationUnavailableError("invalid_response", `gettxout missing bestblock for ${normalized}`);
+        }
+        if (normalizeBlockHashHex(utxo.bestblock) !== bestHashHex) {
           lastTransientError = new HnsObservationUnavailableError("tip_moving", "gettxout bestblock differed from chain tip");
           continue;
         }
@@ -879,7 +894,8 @@ export class HsdRpcClient {
         }
 
         // Read the exact live coin from REST `GET /coin/:hash/:index` within the same tip bracket
-        // (real hsd omits `covenant` from JSON-RPC `gettxout`), and verify identity, holder, and height agree.
+        // (real hsd omits `covenant` from JSON-RPC `gettxout`), and verify identity, holder, height,
+        // covenant type/action, and transfer height agree.
         const coin = await this.getCoin(ownerHash, ownerIndex);
         if (!coin) {
           lastTransientError = new HnsObservationUnavailableError(
@@ -888,21 +904,17 @@ export class HsdRpcClient {
           );
           continue;
         }
-        if (coin.hash !== undefined) {
-          if (typeof coin.hash !== "string" || coin.hash.trim().toLowerCase() !== ownerHash) {
-            throw new HnsObservationUnavailableError(
-              "invalid_response",
-              `coin hash mismatch for ${normalized}: expected ${ownerHash}, got ${String(coin.hash)}`,
-            );
-          }
+        if (typeof coin.hash !== "string" || coin.hash.trim().toLowerCase() !== ownerHash) {
+          throw new HnsObservationUnavailableError(
+            "invalid_response",
+            `coin hash missing or mismatch for ${normalized}: expected ${ownerHash}, got ${String(coin.hash)}`,
+          );
         }
-        if (coin.index !== undefined) {
-          if (typeof coin.index !== "number" || coin.index !== ownerIndex) {
-            throw new HnsObservationUnavailableError(
-              "invalid_response",
-              `coin index mismatch for ${normalized}: expected ${ownerIndex}, got ${String(coin.index)}`,
-            );
-          }
+        if (typeof coin.index !== "number" || !Number.isSafeInteger(coin.index) || coin.index !== ownerIndex) {
+          throw new HnsObservationUnavailableError(
+            "invalid_response",
+            `coin index missing or mismatch for ${normalized}: expected ${ownerIndex}, got ${String(coin.index)}`,
+          );
         }
         const coinAddr = extractHsdAddressField(coin.address);
         if (!coinAddr || coinAddr !== addr) {
@@ -935,10 +947,38 @@ export class HsdRpcClient {
             `unknown or missing HNS covenant action '${rawCovenant}' for ${normalized}`,
           );
         }
+        const knownCov = rawCovenant as KnownHnsCovenant;
+        const expectedCovType = HNS_COVENANT_TYPE_BY_ACTION[knownCov];
+        if (
+          !coin.covenant ||
+          typeof coin.covenant.type !== "number" ||
+          !Number.isSafeInteger(coin.covenant.type) ||
+          coin.covenant.type !== expectedCovType
+        ) {
+          throw new HnsObservationUnavailableError(
+            "invalid_response",
+            `coin covenant type mismatch for ${normalized}: action=${knownCov} expected type=${expectedCovType}, got ${String(coin.covenant?.type)}`,
+          );
+        }
+        // In Handshake consensus (`hsd/lib/blockchain/chain.js`), TRANSFER sets owner and transfer height together;
+        // every non-TRANSFER CLOSED covenant (CLAIM/REVEAL/REGISTER/UPDATE/RENEW/FINALIZE/REVOKE) has transfer === 0.
+        if (knownCov === "TRANSFER") {
+          if (transferHeight <= 0 || transferHeight !== coin.height) {
+            throw new HnsObservationUnavailableError(
+              "invalid_response",
+              `inconsistent TRANSFER observation for ${normalized}: transferHeight=${transferHeight}, coin.height=${coin.height}`,
+            );
+          }
+        } else if (transferHeight > 0) {
+          throw new HnsObservationUnavailableError(
+            "invalid_response",
+            `inconsistent transfer height for ${normalized}: covenant=${knownCov} but info.transfer=${transferHeight}`,
+          );
+        }
         outpoint = `${ownerHash}:${ownerIndex}`;
         holderAddress = addr;
         confirmations = utxo.confirmations;
-        covenant = rawCovenant as KnownHnsCovenant;
+        covenant = knownCov;
       }
 
       try {

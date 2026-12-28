@@ -86,6 +86,7 @@ async function runCli(): Promise<void> {
       execute: { type: "boolean" },
       journal: { type: "string" },
       "save-holder": { type: "string" },
+      "dns-only": { type: "boolean" },
     },
   });
   if (!values.config) {
@@ -101,52 +102,71 @@ async function runCli(): Promise<void> {
     const apiKey = process.env.PIRATE_PDNS_API_KEY ?? pdnsRaw.apiKey ?? "";
     if (!apiKey) throw new Error("pdns apiKey required (config or PIRATE_PDNS_API_KEY)");
     const tld = String(raw.tld ?? "");
+    const dnsOnly = values["dns-only"] === true;
+    let hsdClient: HsdRpcClient | undefined;
     let binding:
       | {
           chainId: number;
           registry: Address;
           controller: Address;
-          holder: string;
+          holder?: string;
           nonce?: string;
           expectedNetwork?: "main" | "regtest";
         }
       | undefined;
-    if (raw.binding && typeof raw.binding === "object" && !Array.isArray(raw.binding)) {
+
+    if (!dnsOnly) {
+      if (!raw.binding || typeof raw.binding !== "object" || Array.isArray(raw.binding)) {
+        throw new Error(
+          "invalid_config: V5 prepare requires config.binding (chainId, registry, controller) and config.hsd; pass --dns-only only for DNS-only zone preparation without a names-v5 binding",
+        );
+      }
+      if (!raw.hsd || typeof raw.hsd !== "object" || Array.isArray(raw.hsd)) {
+        throw new Error(
+          "invalid_config: V5 prepare requires config.hsd so the live Handshake holder and any existing names-v5 nonce are read from the node",
+        );
+      }
+      const hsdRaw = raw.hsd as Record<string, unknown>;
+      if (typeof hsdRaw.nodeUrl !== "string" || hsdRaw.nodeUrl.trim().length === 0) {
+        throw new Error("invalid_config: hsd.nodeUrl is required for V5 prepare");
+      }
+      if (hsdRaw.expectedNetwork !== "main" && hsdRaw.expectedNetwork !== "regtest") {
+        throw new Error("invalid_config: hsd.expectedNetwork must be 'main' or 'regtest'");
+      }
+      hsdClient = new HsdRpcClient({
+        nodeUrl: hsdRaw.nodeUrl,
+        ...(process.env.PIRATE_HSD_API_KEY || hsdRaw.apiKey
+          ? { apiKey: String(process.env.PIRATE_HSD_API_KEY ?? hsdRaw.apiKey) }
+          : {}),
+        expectedNetwork: hsdRaw.expectedNetwork,
+      });
       const b = raw.binding as Record<string, unknown>;
-      let holder = typeof b.holder === "string" && b.holder.trim().length > 0 ? b.holder.trim() : "";
       const expectedNetwork =
         b.expectedNetwork === "main" || b.expectedNetwork === "regtest" ? b.expectedNetwork : undefined;
-      if (!holder && raw.hsd && typeof raw.hsd === "object" && !Array.isArray(raw.hsd)) {
-        const hsdRaw = raw.hsd as Record<string, unknown>;
-        const hsdClient = new HsdRpcClient({
-          nodeUrl: String(hsdRaw.nodeUrl ?? ""),
-          ...(process.env.PIRATE_HSD_API_KEY || hsdRaw.apiKey
-            ? { apiKey: String(process.env.PIRATE_HSD_API_KEY ?? hsdRaw.apiKey) }
-            : {}),
-          expectedNetwork: (hsdRaw.expectedNetwork === "main" ? "main" : "regtest"),
-        });
-        const obs = await hsdClient.observeNameBinding(tld);
-        if (obs.nameState !== "CLOSED" || !obs.holderAddress) {
-          throw new Error(
-            `holder_unavailable: unable to observe live Handshake holder for .${tld} (state=${obs.nameState})`,
-          );
-        }
-        holder = obs.holderAddress;
+      if (b.expectedNetwork !== undefined && !expectedNetwork) {
+        throw new Error("invalid_config: binding.expectedNetwork must be 'main' or 'regtest'");
       }
-      if (!holder) throw new Error("invalid_config: binding.holder (or live hsd config) is required");
+      if (b.holder !== undefined && typeof b.holder !== "string") {
+        throw new Error("invalid_config: binding.holder must be a string when provided");
+      }
+      if (b.nonce !== undefined && typeof b.nonce !== "string") {
+        throw new Error("invalid_config: binding.nonce must be a 32-hex-character string when provided");
+      }
       binding = {
         chainId: Number(b.chainId),
         registry: String(b.registry) as Address,
         controller: String(b.controller) as Address,
-        holder,
+        ...(typeof b.holder === "string" && b.holder.trim().length > 0 ? { holder: b.holder.trim() } : {}),
         ...(typeof b.nonce === "string" ? { nonce: b.nonce } : {}),
         ...(expectedNetwork ? { expectedNetwork } : {}),
       };
     }
+
     const result = await prepareNewTldZone({
       dryRun: !values.execute,
       tld,
       pdns: new PowerDnsClient({ apiBaseUrl: pdnsRaw.apiBaseUrl, apiKey, serverId: pdnsRaw.serverId }),
+      ...(hsdClient ? { hsd: hsdClient } : {}),
       nameservers: (raw.nameservers as string[]) ?? [],
       glue: (raw.glue as never) ?? [],
       ...(Array.isArray(raw.extraStaticRrsets) ? { extraStaticRrsets: raw.extraStaticRrsets as never } : {}),
@@ -231,12 +251,40 @@ async function runCli(): Promise<void> {
     if (values.execute && (!journalPath || journalPath.trim().length === 0)) {
       throw new Error("opening_journal_required: --journal <path.json> (or config.journalPath) is required with --execute");
     }
+    if (raw.issuanceEnabled !== undefined && typeof raw.issuanceEnabled !== "boolean") {
+      throw new Error("invalid_config: issuanceEnabled must be a boolean");
+    }
+    if (raw.salesEnabled !== undefined && typeof raw.salesEnabled !== "boolean") {
+      throw new Error("invalid_config: salesEnabled must be a boolean");
+    }
+    let reservations: Array<{ label: string; claimant: Address }> | undefined;
+    if (raw.reservations !== undefined) {
+      if (!Array.isArray(raw.reservations)) {
+        throw new Error("invalid_config: reservations must be an array of { label, claimant }");
+      }
+      reservations = raw.reservations.map((entry, idx) => {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          throw new Error(`invalid_config: reservations[${idx}] must be an object`);
+        }
+        const rec = entry as Record<string, unknown>;
+        if (typeof rec.label !== "string" || rec.label.trim().length === 0) {
+          throw new Error(`invalid_config: reservations[${idx}].label must be a non-empty string`);
+        }
+        if (typeof rec.claimant !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(rec.claimant)) {
+          throw new Error(`invalid_config: reservations[${idx}].claimant must be a valid EVM address`);
+        }
+        return { label: rec.label, claimant: rec.claimant as Address };
+      });
+    }
     const result = await openTldWithRecoveryV5({
       sourceOptions,
       dryRun: !values.execute,
       journalPath,
       ...(typeof raw.expectedAuthorizationHash === "string"
         ? { expectedAuthorizationHash: raw.expectedAuthorizationHash as Hex }
+        : {}),
+      ...(typeof raw.expectedHolderAddress === "string"
+        ? { expectedHolderAddress: raw.expectedHolderAddress }
         : {}),
       openConfig: {
         tld,
@@ -251,8 +299,8 @@ async function runCli(): Promise<void> {
           : {}),
         namespaceClaimLimit: BigInt(String(raw.namespaceClaimLimit)),
         minFreeLabelLength: raw.minFreeLabelLength !== undefined ? Number(raw.minFreeLabelLength) : 8,
-        ...(raw.issuanceEnabled !== undefined ? { issuanceEnabled: Boolean(raw.issuanceEnabled) } : {}),
-        ...(raw.salesEnabled !== undefined ? { salesEnabled: Boolean(raw.salesEnabled) } : {}),
+        ...(raw.issuanceEnabled !== undefined ? { issuanceEnabled: raw.issuanceEnabled } : {}),
+        ...(raw.salesEnabled !== undefined ? { salesEnabled: raw.salesEnabled } : {}),
         ...(Array.isArray(raw.lengthTiers)
           ? {
               lengthTiers: (raw.lengthTiers as Array<Record<string, unknown>>).map((row) => ({
@@ -280,6 +328,7 @@ async function runCli(): Promise<void> {
               })),
             }
           : {}),
+        ...(reservations ? { reservations } : {}),
         ...(raw.rulesPerBatch !== undefined ? { rulesPerBatch: Number(raw.rulesPerBatch) } : {}),
         ...(scopeRaw
           ? {

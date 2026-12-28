@@ -11,13 +11,14 @@
 //  - Real tip-bracketed HNS issuance & resolution proof ports with live `finish()` rechecks and on-chain pause readback
 //  - Operator-only `gift` planner & mainnet pause warning wording (never promises automatic mainnet pause)
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
   createWalletClient,
   defineChain,
+  encodeFunctionData,
   getAddress,
   http,
   keccak256,
@@ -37,9 +38,14 @@ import {
   HNS_MAX_TXT_STRING_BYTES,
   parseHnsBindingRecordsV5,
 } from "../packages/community-names/hns-binding.ts";
-import { HsdRpcClient } from "../packages/community-names/hns-regtest-dns.ts";
+import {
+  HNS_COVENANT_TYPE_BY_ACTION,
+  HsdRpcClient,
+  type KnownHnsCovenant,
+} from "../packages/community-names/hns-regtest-dns.ts";
 import {
   executePlannedRegistryActions,
+  NOT_FOR_SALE,
   openTldWithRecoveryV5,
   planOperatorGiftV5,
   planTldOpenV5,
@@ -83,8 +89,13 @@ interface MockHsdState {
   coinNull?: boolean;
   coinAddress?: string;
   coinHeight?: number;
+  coinHeightOverride?: number;
   coinHash?: string;
   coinIndex?: number;
+  omitBestBlock?: boolean;
+  omitCoinHash?: boolean;
+  omitCoinIndex?: boolean;
+  overrideCovenantType?: number;
   omitCoinCovenant?: boolean;
   malformedResourceRecord?: boolean;
   moveTipMidSnapshot?: boolean;
@@ -105,26 +116,29 @@ async function startMockHsdServer(getState: () => MockHsdState): Promise<{
     }
 
     // Real hsd 8.0.0 REST `GET /coin/:hash/:index` (hsd/lib/node/http.js:241-257):
-    // exposes covenant, height, address, hash, index; returns 404 if spent/missing.
+    // exposes covenant (with exact hsd type number per action), height, address, hash, index; 404 if missing.
     if (req.method === "GET") {
       const m = /^\/coin\/([0-9a-f]{64})\/(\d+)$/.exec(req.url ?? "");
       if (!m || st.utxoNull || st.coinNull || m[1] !== st.ownerHash || Number(m[2]) !== st.ownerIndex) {
         res.writeHead(404).end();
         return;
       }
-      const height = st.coinHeight ?? st.blocks - st.confirmations + 1;
-      res.writeHead(200, { "content-type": "application/json" }).end(
-        JSON.stringify({
-          version: 0,
-          height,
-          value: 1,
-          address: st.coinAddress ?? st.holderAddress,
-          covenant: st.omitCoinCovenant ? null : { type: 7, action: st.covenantAction, items: [] },
-          coinbase: false,
-          hash: st.coinHash ?? st.ownerHash,
-          index: st.coinIndex ?? st.ownerIndex,
-        }),
-      );
+      const height = st.coinHeightOverride ?? st.coinHeight ?? st.blocks - st.confirmations + 1;
+      const covType =
+        st.overrideCovenantType ??
+        HNS_COVENANT_TYPE_BY_ACTION[st.covenantAction as KnownHnsCovenant] ??
+        99;
+      const coinPayload: Record<string, unknown> = {
+        version: 0,
+        height,
+        value: 1,
+        address: st.coinAddress ?? st.holderAddress,
+        covenant: st.omitCoinCovenant ? null : { type: covType, action: st.covenantAction, items: [] },
+        coinbase: false,
+      };
+      if (!st.omitCoinHash) coinPayload.hash = st.coinHash ?? st.ownerHash;
+      if (!st.omitCoinIndex) coinPayload.index = st.coinIndex ?? st.ownerIndex;
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(coinPayload));
       return;
     }
 
@@ -188,14 +202,15 @@ async function startMockHsdServer(getState: () => MockHsdState): Promise<{
         return;
       }
       // Real hsd 8.0.0 gettxout (hsd/lib/node/rpc.js:947-960) omits `covenant` completely!
-      ok({
-        bestblock: st.bestBlockHash,
-        confirmations: st.confirmations,
+      const txoutPayload: Record<string, unknown> = {
+        confirmations: st.coinHeight !== undefined ? st.blocks - st.coinHeight + 1 : st.confirmations,
         value: 1,
         address: { version: 0, hash: "11".repeat(20), string: st.holderAddress },
         version: 0,
         coinbase: false,
-      });
+      };
+      if (!st.omitBestBlock) txoutPayload.bestblock = st.bestBlockHash;
+      ok(txoutPayload);
       return;
     }
     res.writeHead(404).end();
@@ -567,7 +582,11 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
       sourceOptions: () => stack.sourceOptions(),
       openConfig: {
         ...openConfig,
-        reservedLabels: ["club", "admin", "ns1", "ns2", "mail"],
+        reservedLabels: ["club"],
+        reservations: [
+          { label: "founder1", claimant: stack.accounts.memberA.address },
+          { label: "founder2", claimant: stack.accounts.memberB.address },
+        ],
         rulesPerBatch: 2,
       },
       journalPath: join(tmpDir, "oversized-journal.json"),
@@ -586,9 +605,18 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
       },
     });
     assert.equal(oversizedOpen.status, "blocked");
-    assert.ok(oversizedOpen.reasons.some((r) => r.includes("too_many_reserved_names") && r.includes("2")));
+    assert.ok(
+      oversizedOpen.reasons.some(
+        (r) =>
+          r.includes("too_many_reserved_names") &&
+          r.includes("2") &&
+          r.includes("salesEnabled=false") &&
+          r.includes("no community scope"),
+      ),
+      `oversized refusal must count reservations and explain deferring scope & sales: ${oversizedOpen.reasons.join("; ")}`,
+    );
 
-    // 7b. Opening with `issuanceEnabled: false` plans a single openNamespace action with issuance off.
+    // 7b. Review-11 point 2: opening with `issuanceEnabled: false` MUST refuse before sending if scope or sales is on!
     const pausedInitQuorum = await collectCheckerQuorumV5({
       sourceOptions: await stack.sourceOptions(),
       checkerUrls,
@@ -598,15 +626,163 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
       nowSeconds: () => evmNow,
     });
     assert.equal(pausedInitQuorum.status, "quorum_met");
-    const issuanceOffPlan = await planTldOpenV5(await stack.sourceOptions(), {
+    const issuanceOffWithScope = await planTldOpenV5(await stack.sourceOptions(), {
       ...openConfig,
       issuanceEnabled: false,
+      attestation: pausedInitQuorum.attestation,
+      checkerSignatures: pausedInitQuorum.signatures,
+    });
+    assert.equal(issuanceOffWithScope.status, "blocked");
+    assert.equal(issuanceOffWithScope.actions.length, 0);
+    assert.ok(issuanceOffWithScope.reasons.some((r) => r.includes("issuance_off_forbids_scope_or_sales")));
+
+    const issuanceOffWithSales = await planTldOpenV5(await stack.sourceOptions(), {
+      ...openConfig,
+      scope: undefined,
+      issuanceEnabled: false,
+      salesEnabled: true,
+      attestation: pausedInitQuorum.attestation,
+      checkerSignatures: pausedInitQuorum.signatures,
+    });
+    assert.equal(issuanceOffWithSales.status, "blocked");
+    assert.equal(issuanceOffWithSales.actions.length, 0);
+    assert.ok(issuanceOffWithSales.reasons.some((r) => r.includes("issuance_off_forbids_scope_or_sales")));
+
+    // Valid issuance-off opening (no scope, salesEnabled=false) plans cleanly in 1 tx — and we execute it on real V5 below!
+    const issuanceOffPlan = await planTldOpenV5(await stack.sourceOptions(), {
+      ...openConfig,
+      scope: undefined,
+      issuanceEnabled: false,
+      salesEnabled: false,
       attestation: pausedInitQuorum.attestation,
       checkerSignatures: pausedInitQuorum.signatures,
     });
     assert.equal(issuanceOffPlan.status, "ready");
     assert.equal(issuanceOffPlan.actions.length, 1);
     assert.match(issuanceOffPlan.actions[0]!.reason, /issuance=off/);
+
+    // 7b2. Execute a REAL issuance-off opening on Anvil (`stagedoff`), add another reserved name while off,
+    //      then enable issuance and verify every field directly from V5!
+    const stagedTld = "stagedoff";
+    const stagedNsId = sharedNamespaceIdFor(stagedTld);
+    const stagedJournal = join(tmpDir, "stagedoff-journal.json");
+    const stagedOpen = await openTldWithRecoveryV5({
+      sourceOptions: () => stack.sourceOptions(),
+      openConfig: {
+        ...openConfig,
+        tld: stagedTld,
+        scope: undefined,
+        issuanceEnabled: false,
+        salesEnabled: false,
+        reservedLabels: ["club"],
+      },
+      journalPath: stagedJournal,
+      dryRun: false,
+      collectOpenQuorum: async () =>
+        collectCheckerQuorumV5({
+          sourceOptions: await stack.sourceOptions(),
+          checkerUrls,
+          action: "open",
+          tld: stagedTld,
+          controller: stack.accounts.admin.address,
+          nowSeconds: () => evmNow,
+        }),
+      submitTransaction: async (action) => sendAs(stack.accounts.admin, action),
+      waitForConfirmation: async (hash) => {
+        await waitTx(hash);
+        await stack.settle();
+        evmNow = await stack.currentNow();
+      },
+    });
+    assert.equal(stagedOpen.status, "opened");
+    const stagedAuthBefore = (await stack.publicClient.readContract({
+      address: stack.registry,
+      abi: sharedRegistryV4Abi,
+      functionName: "authority",
+      args: [stagedNsId],
+    })) as { issuanceEnabled: boolean; paused: boolean };
+    const stagedSaleBefore = (await stack.publicClient.readContract({
+      address: stack.registry,
+      abi: sharedRegistryV4Abi,
+      functionName: "saleConfig",
+      args: [stagedNsId],
+    })) as { salesEnabled: boolean };
+    const stagedClubPrice = (await stack.publicClient.readContract({
+      address: stack.registry,
+      abi: sharedRegistryV4Abi,
+      functionName: "premiumPriceOf",
+      args: [stagedNsId, "club"],
+    })) as readonly [boolean, bigint, bigint];
+    assert.equal(stagedAuthBefore.issuanceEnabled, false);
+    assert.equal(stagedSaleBefore.salesEnabled, false);
+    assert.equal(stagedClubPrice[0], true);
+    assert.equal(stagedClubPrice[1], NOT_FOR_SALE);
+    // Add extra reserved name while issuance is off, then enable issuance!
+    await stack.writeReg(7, "setPremiumPrices", [
+      stagedNsId,
+      [{ label: "extrareserved", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n }],
+    ]);
+    await stack.writeReg(0, "setNamespaceIssuance", [stagedNsId, true]);
+    await stack.settle();
+    evmNow = await stack.currentNow();
+    const stagedAuthAfter = (await stack.publicClient.readContract({
+      address: stack.registry,
+      abi: sharedRegistryV4Abi,
+      functionName: "authority",
+      args: [stagedNsId],
+    })) as { issuanceEnabled: boolean };
+    const stagedExtraPrice = (await stack.publicClient.readContract({
+      address: stack.registry,
+      abi: sharedRegistryV4Abi,
+      functionName: "premiumPriceOf",
+      args: [stagedNsId, "extrareserved"],
+    })) as readonly [boolean, bigint, bigint];
+    assert.equal(stagedAuthAfter.issuanceEnabled, true);
+    assert.equal(stagedExtraPrice[0], true);
+    assert.equal(stagedExtraPrice[1], NOT_FOR_SALE);
+
+    // 7b3. Review-11 point 1: Unsent retry with changed nonce MUST refuse with conflict (never adopt new binding or send)!
+    const unsentTld = "unsentnonce";
+    const unsentJournalPath = join(tmpDir, "unsent-nonce-journal.json");
+    const unsentAuthHash1 = computeHnsAuthorizationHashV5({
+      network: "regtest",
+      tld: unsentTld,
+      holder: holderA,
+      nonce: nonce1,
+      controller: stack.accounts.admin.address,
+    });
+    const bindingUnsentNonce2 = formatHnsBindingRecordV5({
+      chainId: 31337,
+      registry: stack.registry,
+      controller: stack.accounts.admin.address,
+      holder: holderA,
+      nonce: nonce2,
+      expectedNetwork: "regtest",
+    });
+    syncAllHsd({ txtRecords: [[bindingUnsentNonce2]] });
+    const changedNonceRetry = await openTldWithRecoveryV5({
+      sourceOptions: () => stack.sourceOptions(),
+      openConfig: { ...openConfig, tld: unsentTld, scope: undefined },
+      expectedAuthorizationHash: unsentAuthHash1,
+      expectedHolderAddress: holderA,
+      journalPath: unsentJournalPath,
+      dryRun: false,
+      collectOpenQuorum: async () =>
+        collectCheckerQuorumV5({
+          sourceOptions: await stack.sourceOptions(),
+          checkerUrls,
+          action: "open",
+          tld: unsentTld,
+          controller: stack.accounts.admin.address,
+          nowSeconds: () => evmNow,
+        }),
+      submitTransaction: async () => {
+        throw new Error("must NEVER send when fresh quorum changed nonce vs intended binding");
+      },
+    });
+    assert.equal(changedNonceRetry.status, "conflict");
+    assert.equal(existsSync(unsentJournalPath), false, "conflict must NEVER be written to journal");
+    syncAllHsd({ txtRecords: [[binding1]] });
 
     // 7c. Durable 1-tx opening with crash AFTER confirmation BEFORE local setup:
     //     First call simulates crash inside completeLocalSetup; restart completes local setup ONCE without opening twice!
@@ -688,48 +864,78 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
     assert.equal(alreadyDone.status, "already_complete");
     assert.equal(localSetupRuns, 1);
 
-    // Recovery with mismatched safe on-chain settings MUST report `conflict` + `settingsDifferences` without mutating chain!
-    const mismatchSettings = await openTldWithRecoveryV5({
+    // Review-11 points 1 & 3:
+    //  a) When our intended binding IS on the safe block, different settings (including scope installationId /
+    //     evidenceHash / namespaceAuthorizationRevision!) are REPORTED in `settingsDifferences`, do NOT mutate chain,
+    //     and DO NOT block local setup (`completed_after_recovery`)!
+    let diffLocalSetupRuns = 0;
+    const diffRecoveryJournal = join(tmpDir, "settings-diff-journal.json");
+    const recoveredWithDiffs = await openTldWithRecoveryV5({
       sourceOptions: await stack.sourceOptions(),
-      openConfig: { ...openConfig, annualRenewalPrice: 999_999n, reservedLabels: ["club", "missinglabel"] },
+      openConfig: {
+        ...openConfig,
+        annualRenewalPrice: 999_999n,
+        reservedLabels: ["club", "missinglabel"],
+        scope: {
+          ...openConfig.scope,
+          installationId: keccak256(stringToHex("different-installation")),
+          evidenceHash: keccak256(stringToHex("different-evidence")),
+        },
+      },
       expectedAuthorizationHash: authHash1,
-      journalPath: join(tmpDir, "settings-diff-journal.json"),
+      journalPath: diffRecoveryJournal,
       dryRun: false,
       collectOpenQuorum: async () => {
-        throw new Error("must not query checkers when safe settings differ");
+        throw new Error("must not query checkers when matching binding is already on safe block");
       },
       submitTransaction: async () => {
         throw new Error("must not mutate chain on settings difference");
       },
       completeLocalSetup: async () => {
-        throw new Error("must not complete local setup on settings difference");
+        diffLocalSetupRuns += 1;
       },
     });
-    assert.equal(mismatchSettings.status, "conflict");
-    assert.ok(mismatchSettings.settingsDifferences && mismatchSettings.settingsDifferences.length >= 2);
-    assert.ok(mismatchSettings.settingsDifferences.some((d) => d.includes("reserved_rule_mismatch(missinglabel)")));
-    assert.ok(mismatchSettings.settingsDifferences.some((d) => d.includes("lengthPrice_tier_")));
+    assert.equal(recoveredWithDiffs.status, "completed_after_recovery");
+    assert.equal(diffLocalSetupRuns, 1);
+    assert.ok(recoveredWithDiffs.settingsDifferences && recoveredWithDiffs.settingsDifferences.length >= 3);
+    assert.ok(recoveredWithDiffs.settingsDifferences.some((d) => d.includes("reserved_rule_mismatch(missinglabel)")));
+    assert.ok(recoveredWithDiffs.settingsDifferences.some((d) => d.includes("lengthPrice_tier_")));
+    assert.ok(
+      recoveredWithDiffs.settingsDifferences.some((d) => d.includes("scope_authorization_hash_mismatch")),
+      `must detect installationId/evidenceHash scope diff: ${recoveredWithDiffs.settingsDifferences.join("; ")}`,
+    );
 
-    // Recovery without recorded expectedAuthorizationHash refuses (never accepts controller match alone without binding hash)!
-    const unknownBindingConflict = await openTldWithRecoveryV5({
-      sourceOptions: await stack.sourceOptions(),
-      openConfig,
-      journalPath: join(tmpDir, "no-binding-journal.json"),
-      dryRun: false,
-      collectOpenQuorum: async () => {
-        throw new Error("must not query checkers on unknown binding conflict");
-      },
-      submitTransaction: async () => {
-        throw new Error("must not broadcast on unknown binding conflict");
-      },
-    });
-    assert.equal(unknownBindingConflict.status, "conflict");
+    //  b) Recovery without recorded expectedAuthorizationHash refuses AND NEVER stores the observed chain hash
+    //     in the journal: repeating the EXACT same call MUST still report `conflict` (never adopt foreign value)!
+    const noBindingJournal = join(tmpDir, "no-binding-journal.json");
+    let noBindingLocalRuns = 0;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const unknownBindingConflict = await openTldWithRecoveryV5({
+        sourceOptions: await stack.sourceOptions(),
+        openConfig,
+        journalPath: noBindingJournal,
+        dryRun: false,
+        collectOpenQuorum: async () => {
+          throw new Error("must not query checkers on unknown binding conflict");
+        },
+        submitTransaction: async () => {
+          throw new Error("must not broadcast on unknown binding conflict");
+        },
+        completeLocalSetup: async () => {
+          noBindingLocalRuns += 1;
+        },
+      });
+      assert.equal(unknownBindingConflict.status, "conflict", `attempt ${attempt + 1} must still be conflict`);
+      assert.equal(existsSync(noBindingJournal), false, "conflict must NEVER write observed hash into journal");
+      assert.equal(noBindingLocalRuns, 0);
+    }
 
-    // Conflict check: different controller trying to open the same TLD stops with `conflict` (never implicitly rebinds).
+    //  c) Conflict check: different controller stops with `conflict` and never writes journal.
+    const conflictControllerJournal = join(tmpDir, "conflict-controller-journal.json");
     const conflictRes = await openTldWithRecoveryV5({
       sourceOptions: await stack.sourceOptions(),
       openConfig: { ...openConfig, controller: stack.accounts.controllerB.address },
-      journalPath: join(tmpDir, "conflict-controller-journal.json"),
+      journalPath: conflictControllerJournal,
       dryRun: false,
       collectOpenQuorum: async () => {
         throw new Error("must not query checkers on conflict");
@@ -739,11 +945,53 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
       },
     });
     assert.equal(conflictRes.status, "conflict");
+    assert.equal(existsSync(conflictControllerJournal), false);
 
     // 8. Refresh while `issuanceEnabled == false` AND WITH ONE OF THREE CHECKERS UNREACHABLE (Review-10 point 2)!
     //    Controller switches issuance off (bumps `revision` to 2 while `bindingRevision` stays 1).
     await stack.writeReg(0, "setNamespaceIssuance", [nsId, false]);
     await stack.settle();
+
+    // Review-11 point 1: A finished opening (`local_setup_complete` in `journalPath`) STAYS finished even after
+    // the owner changed settings on chain (`issuanceEnabled = false`) — never turned into `conflict` or overwritten!
+    const stillFinishedAfterOwnerChange = await openTldWithRecoveryV5({
+      sourceOptions: await stack.sourceOptions(),
+      openConfig,
+      journalPath,
+      dryRun: false,
+      collectOpenQuorum: async () => {
+        throw new Error("must not query checkers when already local_setup_complete");
+      },
+      submitTransaction: async () => {
+        throw new Error("must not submit when already local_setup_complete");
+      },
+      completeLocalSetup: async () => {
+        localSetupRuns += 1;
+      },
+    });
+    assert.equal(stillFinishedAfterOwnerChange.status, "already_complete");
+    assert.equal(JSON.parse(readFileSync(journalPath, "utf8")).status, "local_setup_complete");
+    assert.equal(localSetupRuns, 1);
+
+    // Also verify scope_namespace_revision_mismatch is detected when issuance was toggled off (revision bumped to 2)!
+    const revDiffCheck = await openTldWithRecoveryV5({
+      sourceOptions: await stack.sourceOptions(),
+      openConfig,
+      expectedAuthorizationHash: authHash1,
+      dryRun: true,
+      collectOpenQuorum: async () => {
+        throw new Error("must not query checkers");
+      },
+      submitTransaction: async () => {
+        throw new Error("must not submit");
+      },
+    });
+    assert.equal(revDiffCheck.status, "dry_run");
+    assert.ok(
+      revDiffCheck.settingsDifferences?.some((d) => d.includes("scope_namespace_revision_mismatch")),
+      `must report stale scope namespace revision after issuance toggle: ${revDiffCheck.settingsDifferences?.join("; ")}`,
+    );
+
     await stack.testClient.increaseTime({ seconds: 25 * 86400 });
     await stack.settle();
     evmNow = await stack.currentNow();
@@ -841,23 +1089,51 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
       "owner warning must clarify mainnet never pauses automatically",
     );
 
-    // 10. Out-of-sync, moving tip, null UTXO, 404 /coin, mismatched /coin, unknown covenant,
+    // 10. Out-of-sync, moving tip, null UTXO, 404 /coin, mismatched /coin, omitted bestblock/hash/index,
+    //     mismatched covenant type, contradictory transfer height vs covenant, unknown covenant,
     //     incomplete RPC (missing transfer / malformed resource), and bare absence (info: null)
     //     NEVER sign anything (checkerSignerCalls stays unchanged!) and NEVER pause!
+    const cleanFaultBase: Partial<MockHsdState> = {
+      synced: true,
+      initialBlockDownload: false,
+      moveTipMidSnapshot: false,
+      utxoNull: false,
+      coinNull: false,
+      coinAddress: undefined,
+      coinHeight: undefined,
+      coinHeightOverride: undefined,
+      omitBestBlock: false,
+      omitCoinHash: false,
+      omitCoinIndex: false,
+      overrideCovenantType: undefined,
+      omitTransfer: false,
+      malformedResourceRecord: false,
+      infoNull: false,
+      covenantAction: "UPDATE",
+      transfer: 0,
+      confirmations: 200,
+    };
     const faultCases: Array<Partial<MockHsdState>> = [
       { synced: false, initialBlockDownload: true },
-      { synced: true, initialBlockDownload: false, moveTipMidSnapshot: true },
-      { moveTipMidSnapshot: false, utxoNull: true },
-      { utxoNull: false, coinNull: true },
-      { coinNull: false, coinAddress: holderB },
-      { coinAddress: undefined, coinHeight: 1 },
-      { coinHeight: undefined, covenantAction: "UNKNOWN_COV" },
-      { covenantAction: "UPDATE", omitTransfer: true },
-      { omitTransfer: false, malformedResourceRecord: true },
-      { malformedResourceRecord: false, infoNull: true },
+      { moveTipMidSnapshot: true },
+      { utxoNull: true },
+      { coinNull: true },
+      { coinAddress: holderB },
+      { coinHeightOverride: 1 },
+      { omitBestBlock: true },
+      { omitCoinHash: true },
+      { omitCoinIndex: true },
+      { overrideCovenantType: 9 }, // UPDATE action paired with TRANSFER numeric type (9)
+      { covenantAction: "TRANSFER", transfer: 0 }, // TRANSFER covenant with transferHeight=0
+      { covenantAction: "TRANSFER", transfer: 2630, coinHeight: 2600 }, // TRANSFER height !== coin height
+      { covenantAction: "UPDATE", transfer: 2630 }, // non-TRANSFER covenant with transferHeight > 0
+      { covenantAction: "UNKNOWN_COV" },
+      { omitTransfer: true },
+      { malformedResourceRecord: true },
+      { infoNull: true },
     ];
     for (const fault of faultCases) {
-      syncAllHsd({ confirmations: 200, ...fault });
+      syncAllHsd({ ...cleanFaultBase, ...fault });
       const callsBefore = checkerSignerCalls;
       const faultCycle = await runTldRefreshCycle({
         config: runnerConfig,
@@ -872,20 +1148,14 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
       assert.equal(checkerSignerCalls, callsBefore, `checker must NOT invoke signer on fault: ${JSON.stringify(fault)}`);
     }
 
-    // 11. Proven TRANSFER at 11 confirmations waits (0 signatures); at 12 confirmations signs Pause!
+    // 11. Proven TRANSFER (Review-11 point 4): fix coinHeight = transfer = 2630 and ADVANCE TIP `blocks`
+    //     from 2640 (11 confirmations -> waits, 0 signatures) to 2641 (12 confirmations -> signs Pause)!
     syncAllHsd({
-      synced: true,
-      initialBlockDownload: false,
-      moveTipMidSnapshot: false,
-      utxoNull: false,
-      coinNull: false,
-      coinAddress: undefined,
-      coinHeight: undefined,
-      omitTransfer: false,
-      malformedResourceRecord: false,
-      infoNull: false,
+      ...cleanFaultBase,
       covenantAction: "TRANSFER",
       transfer: 2630,
+      coinHeight: 2630,
+      blocks: 2640, // 2640 - 2630 + 1 = 11 confirmations
       confirmations: 11,
       txtRecords: [[binding1]],
     });
@@ -901,7 +1171,7 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
     assert.ok(xfer11.refusals.every((r) => r.code === "waiting_pause_confirmations"));
     assert.equal(checkerSignerCalls, callsBeforeXfer11);
 
-    syncAllHsd({ confirmations: 12 });
+    syncAllHsd({ blocks: 2641, confirmations: 12 }); // Advance tip by 1 block -> 12 confirmations!
     const xfer12 = await collectCheckerQuorumV5({
       sourceOptions: await stack.sourceOptions(),
       checkerUrls,
@@ -914,8 +1184,9 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
 
     // Also test missing TXT at 144 confirmations pauses on Anvil and verify `authority(nsId).paused === true` on chain!
     syncAllHsd({
-      covenantAction: "UPDATE",
-      transfer: 0,
+      ...cleanFaultBase,
+      blocks: 2784,
+      coinHeight: 2641,
       confirmations: 144,
       txtRecords: [["v=still-missing"]],
     });
@@ -966,6 +1237,7 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
     });
     syncAllHsd({
       blocks: 2700,
+      coinHeight: 2690, // 2700 - 2690 + 1 = 11 confirmations
       bestBlockHash: "7".repeat(64),
       blockTime: Number(evmNow) - 60,
       holderAddress: holderB,
@@ -991,7 +1263,7 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
     });
     assert.equal(rebind11.status, "no_quorum");
 
-    syncAllHsd({ confirmations: 12 });
+    syncAllHsd({ blocks: 2701, confirmations: 12 }); // Advance tip by 1 block -> 12 confirmations!
     const rebind12 = await planTldRebindV5(await stack.sourceOptions(), {
       tld,
       controller: stack.accounts.controllerB.address,
@@ -1038,6 +1310,7 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
     });
     syncAllHsd({
       blocks: 2800,
+      coinHeight: 2799,
       bestBlockHash: "a".repeat(64),
       blockTime: Number(evmNow) - 30,
       holderAddress: holderA,
@@ -1126,6 +1399,27 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
       assert.equal(waitingSafe.status, "waiting_finality");
       assert.equal(pendingBroadcastCount, 1);
       assert.equal(pendingLocalSetupRuns, 0);
+
+      // Review-11 point 1: While `latest` has `pendingtld` and `safe` does NOT yet, a separate caller WITHOUT
+      // an intended authorizationHash MUST get `conflict` (never adopt `latest`'s hash into its journal!),
+      // and repeating the exact same call MUST still get `conflict`!
+      const latestOnlyForeignJournal = join(tmpDir, "latest-only-foreign-journal.json");
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const latestForeignConflict = await openTldWithRecoveryV5({
+          sourceOptions: await stack.sourceOptions(),
+          openConfig: { ...openConfig, tld: tldPending, scope: undefined },
+          journalPath: latestOnlyForeignJournal,
+          dryRun: false,
+          collectOpenQuorum: async () => {
+            throw new Error("must not call checkers on latest-only foreign conflict");
+          },
+          submitTransaction: async () => {
+            throw new Error("must not submit on latest-only foreign conflict");
+          },
+        });
+        assert.equal(latestForeignConflict.status, "conflict");
+        assert.equal(existsSync(latestOnlyForeignJournal), false, "latest-only conflict must not write journal");
+      }
 
       // Mine remaining safe blocks, then restart again: completes local setup ONCE without opening twice!
       await stack.testClient.mine({ blocks: 2 });
@@ -1688,10 +1982,10 @@ test("Royalty ceiling defaults to 0 on every path and every retry, rejects raise
 
     // 6. Live HNS issuance proof port refuses FINALIZE, TRANSFER, changed holder, and missing TXT!
     for (const badState of [
-      { covenantAction: "FINALIZE" },
-      { covenantAction: "TRANSFER", transfer: 4000 },
-      { covenantAction: "UPDATE", transfer: 0, holderAddress: holderB },
-      { covenantAction: "UPDATE", transfer: 0, holderAddress: holderA, txtRecords: [] },
+      { covenantAction: "FINALIZE", transfer: 0 },
+      { covenantAction: "TRANSFER", transfer: 3996, coinHeight: 3996 },
+      { covenantAction: "UPDATE", transfer: 0, coinHeight: undefined, holderAddress: holderB },
+      { covenantAction: "UPDATE", transfer: 0, coinHeight: undefined, holderAddress: holderA, txtRecords: [] },
     ]) {
       hsdState = { ...hsdState, ...badState };
       await assert.rejects(
@@ -1795,6 +2089,131 @@ test("Royalty ceiling defaults to 0 on every path and every retry, rejects raise
     );
     assert.equal(resolved.usable, true);
     assert.equal(getAddress(resolved.token.holder), getAddress(stack.accounts.memberA.address));
+  } finally {
+    await Promise.all(closers.map((fn) => fn().catch(() => {})));
+    await stack.dispose();
+  }
+});
+
+test("Review-11 checker canonical finish guard: safe block changing mid-read refuses without signing", { timeout: 60_000 }, async () => {
+  const stack = await startLocalV4Stack();
+  const holderA = encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(0x91));
+  const nonce1 = "0123456789abcdef0123456789abcdef";
+  const tld = "reorgcheck";
+  const closers: Array<() => Promise<void>> = [];
+
+  try {
+    const evmNow = await stack.currentNow();
+    const bindingTxt = formatHnsBindingRecordV5({
+      chainId: 31337,
+      registry: stack.registry,
+      controller: stack.accounts.admin.address,
+      holder: holderA,
+      nonce: nonce1,
+      expectedNetwork: "regtest",
+    });
+    const hsdState: MockHsdState = {
+      chain: "regtest",
+      blocks: 5000,
+      bestBlockHash: "9".repeat(64),
+      blockTime: Number(evmNow) - 30,
+      synced: true,
+      nameState: "CLOSED",
+      transfer: 0,
+      renewalPeriodEnd: 55_000,
+      ownerHash: "d".repeat(64),
+      ownerIndex: 0,
+      holderAddress: holderA,
+      confirmations: 5,
+      covenantAction: "UPDATE",
+      txtRecords: [[bindingTxt]],
+    };
+    const hsd = await startMockHsdServer(() => hsdState);
+    closers.push(hsd.close);
+
+    // Build an EVM RPC proxy in front of Anvil:
+    // - Passes EVERY deployment check and contract read (`isChecker`, `checkerEpoch`, `authority`) cleanly.
+    // - Arms ONLY when `authority(namespaceId)` (`services/pirate-tld-checker.ts:183`) is called, so ONLY
+    //   `await v.finish()` (`services/pirate-tld-checker.ts:190`) receives the reorged safe block hash!
+    //   Removing `await v.finish()` causes this test to fail immediately (HTTP 200 and reorgSignerCalls === 1).
+    const authorityCalldata = encodeFunctionData({
+      abi: sharedRegistryV4Abi,
+      functionName: "authority",
+      args: [sharedNamespaceIdFor(tld)],
+    }).toLowerCase();
+    let sawAuthorityCall = false;
+    let reorgInjected = false;
+    const rpcProxy = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      const parsed = JSON.parse(rawBody) as { method?: string; params?: Array<{ data?: string }> };
+      const upstream = await fetch(stack.rpcUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: rawBody,
+      });
+      const json = (await upstream.json()) as { result?: Record<string, unknown> };
+      if (
+        parsed.method === "eth_call" &&
+        typeof parsed.params?.[0]?.data === "string" &&
+        parsed.params[0].data.toLowerCase() === authorityCalldata
+      ) {
+        sawAuthorityCall = true;
+      } else if (
+        parsed.method === "eth_getBlockByNumber" &&
+        sawAuthorityCall &&
+        json.result &&
+        typeof json.result === "object" &&
+        typeof json.result.hash === "string"
+      ) {
+        reorgInjected = true;
+        json.result = { ...json.result, hash: `0x${"ba".repeat(32)}` };
+      }
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(json));
+    });
+    await new Promise<void>((resolve) => rpcProxy.listen(0, "127.0.0.1", resolve));
+    closers.push(() => new Promise<void>((r) => rpcProxy.close(() => r())));
+    const proxyAddr = rpcProxy.address();
+    assert.ok(proxyAddr && typeof proxyAddr !== "string");
+    const proxyRpcUrl = `http://127.0.0.1:${proxyAddr.port}`;
+
+    let reorgSignerCalls = 0;
+    const checker = await startPirateTldCheckerServer({
+      config: {
+        host: "127.0.0.1",
+        port: 0,
+        rpcUrl: proxyRpcUrl,
+        source: stack.source,
+        expectedSourceSha256: stack.expectedSourceSha256,
+        maxSourceAgeSeconds: 600,
+        hsd: { nodeUrl: hsd.url, expectedNetwork: "regtest" },
+        checkerAddress: stack.accounts.checker1.address,
+      },
+      signTypedData: (td) => {
+        reorgSignerCalls += 1;
+        return stack.accounts.checker1.signTypedData(td as never);
+      },
+      sourceOptions: async () => ({
+        ...(await stack.sourceOptions()),
+        rpcUrl: proxyRpcUrl,
+        cacheVerifiedDeployment: true,
+      }),
+      nowSeconds: () => evmNow,
+    });
+    closers.push(checker.close);
+
+    const res = await fetch(`${checker.url}/v5/attest/open`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ tld, controller: stack.accounts.admin.address }),
+    });
+    const body = (await res.json()) as { error?: string };
+    assert.equal(sawAuthorityCall, true, "checker must have reached authority() read before v.finish()");
+    assert.equal(reorgInjected, true, "proxy must have injected safe-block hash change during v.finish()");
+    assert.equal(res.status, 503, `expected 503 source_unconfirmed on safe-block change, got ${res.status} ${JSON.stringify(body)}`);
+    assert.equal(body.error, "source_unconfirmed");
+    assert.equal(reorgSignerCalls, 0, "checker MUST NOT invoke signer when safe block changes before v.finish()");
   } finally {
     await Promise.all(closers.map((fn) => fn().catch(() => {})));
     await stack.dispose();

@@ -636,6 +636,15 @@ async function main(): Promise<void> {
       await hsd.node("generatetoaddress", [15, miningAddr]);
       await syncAnvilToHsdTip();
 
+      // 3b) Re-running `prepare` dry-run after publishing MUST read live holder and keep the existing nonce!
+      const rerunPrep = JSON.parse(
+        execFileSync(process.execPath, [ADMISSION_CLI_SCRIPT, "prepare", "--config", prepCfgPath], { encoding: "utf8" }),
+      ) as PrepareNewTldZoneResult;
+      assert.equal(rerunPrep.mode, "v5_full");
+      assert.equal(rerunPrep.reusedExistingNonce, true, `prepare rerun on .${tld} must keep existing live nonce`);
+      assert.equal(rerunPrep.bindingNonce, execOut.bindingNonce);
+      assert.equal(rerunPrep.bindingRecord, execOut.bindingRecord);
+
       // 4) Verify REAL `hsd` holder address (via `gettxout` + `GET /coin/:hash/:index`),
       //    real `hsd.observeParent`, and real PowerDNS 5.1 DNSSEC RRSIG probe!
       const nowSec = Math.floor(Date.now() / 1000);

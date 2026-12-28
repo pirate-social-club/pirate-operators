@@ -1066,11 +1066,19 @@ export function evaluateHnsAttestationV5(input: EvaluateHnsAttestationInput): Ev
         retryable: true,
       };
     }
+    if ((obs.covenant === "TRANSFER") !== (obs.transferHeight > 0)) {
+      return {
+        ok: false,
+        code: "inconsistent_hns_observation",
+        message: `inconsistent HNS transfer observation for .${tld}: covenant=${String(obs.covenant)} transferHeight=${obs.transferHeight}`,
+        retryable: true,
+      };
+    }
     observedConfirmations = obs.confirmations;
     if (obs.covenant === "FINALIZE") {
       lossReason = "covenant_finalize";
       requiredConfirmations = HNS_PAUSE_PROVEN_CHANGE_MIN_CONFIRMATIONS;
-    } else if (obs.covenant === "TRANSFER" || obs.transferHeight > 0) {
+    } else if (obs.covenant === "TRANSFER") {
       lossReason = "covenant_transfer";
       requiredConfirmations = HNS_PAUSE_PROVEN_CHANGE_MIN_CONFIRMATIONS;
     } else if (parsedBinding.status === "valid") {
