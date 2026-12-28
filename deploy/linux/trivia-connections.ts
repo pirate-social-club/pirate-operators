@@ -6,10 +6,14 @@ import { openTriviaVault, secret, type Sealed, type VaultInput } from "./trivia-
 interface TriviaView {
   generation: number;
   requestId: string | null;
+  /** The last four characters of the saved key, if it is long enough to show them. */
+  ending?: string;
   saved: (TriviaPreferences & { check: RouterCheck }) | null;
 }
 interface GeniusView extends Omit<TriviaView, "saved"> { saved: true | null }
-interface Slot<View> { view: View; credential: Sealed | null }
+// The Directory's controllerRevision under which this slot was last written.
+// Records from before it was kept have none. It never leaves the vault.
+interface Slot<View> { view: View; credential: Sealed | null; controller?: string }
 interface Records {
   generation: number;
   genius: Slot<GeniusView>;
@@ -17,6 +21,7 @@ interface Records {
 }
 interface Pending {
   id: string;
+  controller: string;
   generation: number;
   expires: number;
   bytes: Buffer;
@@ -57,6 +62,9 @@ export async function openTriviaConnections(input: VaultInput & {
   verifyToken: (token: string) => Promise<"ok" | Failure>;
   verifyKey: (key: string) => Promise<RouterCheck | Failure>;
   now?: () => number;
+  // The Directory's trusted controllerRevision, read with the controller. Only
+  // a transfer raises it. A key works under the revision it was typed in for.
+  controllerRevision: () => string;
   // The installation rechecks this page's authority after async operations.
   authorize?: () => void;
   beforeReplace?: () => () => void;
@@ -68,15 +76,24 @@ export async function openTriviaConnections(input: VaultInput & {
     insist(!disposed, "trivia_connections_disposed", 409);
     input.authorize?.();
   }
+  function currentController() {
+    const revision = input.controllerRevision();
+    insist(/^[1-9]\d{0,19}$/.test(revision), "trivia_controller_unavailable", 503);
+    return revision;
+  }
 
   async function verify<T>(check: (value: string) => Promise<T>, value: string): Promise<T | "offline"> {
     try { return await check(value); } catch { return "offline"; }
   }
 
+  // Another controller's slot reads as never saved, so no action can open its
+  // key and the next save drops it. Only the generation stays, for ordering.
+  const unowned = (generation: number) => ({ view: { generation, requestId: null, saved: null }, credential: null });
   async function load(): Promise<Records> {
     live();
     const record = await vault.read();
     live();
+    const controller = currentController();
     const generation = record?.generation ?? 0;
     if (record?.format === "independent") {
       const records: Records = JSON.parse(record.json);
@@ -85,22 +102,19 @@ export async function openTriviaConnections(input: VaultInput & {
         insist(Number.isSafeInteger(view.generation) && view.generation >= 0 && view.generation <= generation &&
           !!view.saved === !!credential, invalid, 503);
       }
+      if (records.genius.controller !== controller) records.genius = unowned(records.genius.view.generation);
+      if (records.router.controller !== controller) records.router = unowned(records.router.view.generation);
       return records;
     }
 
-    // Project the old pair without writing or opening either inner credential.
-    // Keep the original authenticated purpose and revision for the untouched
-    // credential, including when the other provider is disconnected first.
-    const pair: { view: TriviaView; genius: Sealed | null; router: Sealed | null } = record
-      ? JSON.parse(record.json)
-      : { view: { generation, requestId: null, saved: null }, genius: null, router: null };
-    insist(pair.view.generation === generation && !!pair.genius === !!pair.view.saved &&
-      !!pair.router === !!pair.view.saved, invalid, 503);
-    return {
-      generation,
-      genius: { view: { generation, requestId: pair.view.requestId, saved: pair.genius ? true : null }, credential: pair.genius },
-      router: { view: pair.view, credential: pair.router },
-    };
+    // The old pair never named a controller. Check it without writing or
+    // opening either inner credential, and keep only its generation.
+    if (record) {
+      const pair: { view: TriviaView; genius: Sealed | null; router: Sealed | null } = JSON.parse(record.json);
+      insist(pair.view.generation === generation && !!pair.genius === !!pair.view.saved &&
+        !!pair.router === !!pair.view.saved, invalid, 503);
+    }
+    return { generation, genius: unowned(generation), router: unowned(generation) };
   }
 
   function connection(kind: "genius" | "router") {
@@ -114,7 +128,8 @@ export async function openTriviaConnections(input: VaultInput & {
       pending = undefined;
     }
     function current(id: unknown, generation: number) {
-      insist(pending && pending.id === id && pending.generation === generation && pending.expires > now(), expired, 409);
+      insist(pending && pending.id === id && pending.generation === generation &&
+        pending.controller === currentController() && pending.expires > now(), expired, 409);
       return pending;
     }
     function offer(draft: Pending, state: "ok" | "review"): Outcome {
@@ -128,6 +143,13 @@ export async function openTriviaConnections(input: VaultInput & {
       const { op, generation, checkId } = body;
       insist(Number.isSafeInteger(generation) && typeof generation === "number" && generation >= 0, stale, 409);
       const turn = sequence, previousCheck = checks;
+      // Taken once. A transfer at any later point ends the action, or leaves
+      // a record that names the earlier controller and is of no use.
+      const controller = currentController();
+      const steady = () => {
+        live();
+        insist(currentController() === controller, stale, 409);
+      };
       if (op === "skip") {
         fields();
         // Check the generation and cancel together under the writer lock.
@@ -140,6 +162,7 @@ export async function openTriviaConnections(input: VaultInput & {
         });
       }
       const slot = (await load())[kind];
+      steady();
       insist(slot.view.generation === generation, stale, 409);
       if (op === "check" || op === "refresh") {
         if (op === "check") fields("secret");
@@ -151,18 +174,21 @@ export async function openTriviaConnections(input: VaultInput & {
         checks++;
         clear();
         const started = sequence;
-        const value = entered ?? await vault.withKey(async key => vault.unseal(key, kind, generation, credential!));
         const ensureCurrent = () => {
-          live();
+          steady();
           insist(started === sequence, expired, 409);
         };
+        const value = entered ?? await vault.withKey(async key => {
+          ensureCurrent();
+          return vault.unseal(key, kind, generation, credential!);
+        });
         ensureCurrent();
         const result = kind === "genius" ? await verify(input.verifyToken, value) : await verify(input.verifyKey, value);
         insist((await load())[kind].view.generation === generation, stale, 409);
         ensureCurrent();
         if (result === "offline" || result === "rejected") return { state: result };
         pending = {
-          id: "", generation, expires: now() + lifetime, bytes: Buffer.from(value),
+          id: "", controller, generation, expires: now() + lifetime, bytes: Buffer.from(value),
           replacement: op === "check", ...(result === "ok" ? {} : { check: result }),
         };
         timer = setTimeout(clear, lifetime);
@@ -207,19 +233,21 @@ export async function openTriviaConnections(input: VaultInput & {
 
       return update(input.lease, async (): Promise<Outcome> => {
         const records = await load();
+        steady();
         insist(records[kind].view.generation === generation, stale, 409);
-        const view = { generation: generation + 1, requestId };
+        const typed = draft?.bytes.toString() ?? "";
+        const view = { generation: generation + 1, requestId, ...(typed.length >= 10 ? { ending: typed.slice(-4) } : {}) };
         records.generation++;
         insist(Number.isSafeInteger(records.generation), invalid, 503);
         function guard() {
-          live();
+          steady();
           if (draft) current(checkId, view.generation - 1);
         }
         const record = await vault.withKey(async key => {
           guard();
           const credential = draft ? vault.seal(key, kind, view.generation, secret(draft.bytes.toString())) : null;
-          if (kind === "genius") records.genius = { view: { ...view, saved: draft ? true : null }, credential };
-          else records.router = { view: { ...view, saved: settings }, credential };
+          if (kind === "genius") records.genius = { view: { ...view, saved: draft ? true : null }, credential, controller };
+          else records.router = { view: { ...view, saved: settings }, credential, controller };
           const format = "independent";
           return {
             generation: records.generation, format,
@@ -244,11 +272,26 @@ export async function openTriviaConnections(input: VaultInput & {
   return {
     async snapshot() {
       // Both slots come from one authenticated version of the settings file.
+      // The caller compares the controller again whenever it uses them.
+      const controller = currentController();
       const { genius, router } = await load();
-      return { genius: genius.view, router: router.view };
+      return { controller, genius: genius.view, router: router.view };
     },
     genius: { read: async () => (await load()).genius.view, act: genius.act },
     openrouter: { read: async () => (await load()).router.view, act: router.act },
+    /** Hands the saved key to one provider request. Only the present controller's own key. */
+    async use<T>(kind: "genius" | "router", generation: number, run: (value: string) => Promise<T>) {
+      const controller = currentController();
+      const { view, credential } = (await load())[kind];
+      const steady = () => insist(!disposed && currentController() === controller, stale, 409);
+      insist(credential && view.generation === generation, stale, 409);
+      const value = await vault.withKey(async key => {
+        steady();
+        return vault.unseal(key, kind, generation, credential);
+      });
+      steady();
+      return run(value);
+    },
     async dispose() {
       disposed = true;
       genius.clear();

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { openPrivateTrivia } from "../deploy/linux/trivia-private.ts";
 import { privateFixture } from "./fixtures/trivia-private-host.ts";
@@ -310,9 +313,8 @@ test("no settings access for receipt lookup, replay or abandoning a prepared int
   const other = await x.prepare("second");
   const admit = { op: "admit", ...one };
   await x.request(admit);
-  const page = await x.host().settings("genius", () => "operator");
-  await page.act({ op: "disconnect", generation: 1, requestId: "c".repeat(32) });
-  await page.dispose();
+  const disconnect = { op: "disconnect", page: "d".repeat(32), generation: 1, requestId: "c".repeat(32) };
+  assert.equal((await x.connect("genius", disconnect)).state, "connection-saved");
   x.state.channel = false;
   const reads = x.state.reads;
   assert.equal((await x.request({ op: "receipt", request: one.request, revision: one.revision })).state, "running");
@@ -483,4 +485,239 @@ test("a restored post cannot inspect or release an intent at a higher saved posi
   assert.equal((await x.request(undefined, "post", session)).status, 403);
   x.state.title = x.f.host.post.title;
   assert.equal((await x.request(undefined, "post", session)).hold, held.hold);
+});
+
+const checked = (page: string, generation = 1) => ({ op: "check", page, generation, secret: "simulated-input" });
+const expired = { status: 409, error: "trivia_check_expired" };
+const services = ["genius", "openrouter"] as const;
+// What a new controller sees where an earlier one had saved a key once.
+const nothing = { status: 200, generation: 1, requestId: null, saved: null };
+
+test("a checked key is not the saved one, and only the page that checked it can save it", async t => {
+  const x = await privateFixture(t);
+  const page = "1".repeat(32), work = await x.prepare();
+  const before = await x.connect("openrouter");
+  const { state, checkId } = await x.connect("openrouter", checked(page));
+  assert.equal(state, "ok");
+  // Neither the saved view nor work under the saved key notices the check.
+  assert.deepEqual(await x.connect("openrouter"), before);
+  assert.equal((await x.request({ op: "admit", ...work })).state, "running");
+  await x.host().wake();
+  assert.equal(x.phase(), "done");
+  const save = { op: "save", generation: 1, checkId, requestId: "a".repeat(32) };
+  const settings = { model: "simulator", dailyCents: 90, maxCents: 72 };
+  assert.deepEqual(await x.connect("openrouter", { ...save, ...settings, page: "2".repeat(32) }), expired);
+  assert.deepEqual(await x.connect("genius", { ...save, page }), expired);
+  await x.reopen();
+  assert.deepEqual(await x.connect("openrouter", { ...save, ...settings, page }), expired);
+  assert.deepEqual(await x.connect("openrouter"), before);
+
+  const again = { ...save, ...settings, page, checkId: (await x.connect("openrouter", checked(page))).checkId };
+  await x.connect("openrouter", again); // The reply is lost with the process.
+  await x.reopen();
+  const { generation, requestId, saved } = await x.connect("openrouter");
+  assert.deepEqual([generation, requestId, saved.dailyCents], [2, again.requestId, 90]);
+  assert.deepEqual(await x.connect("openrouter", again), { status: 409, error: "trivia_generation_changed" });
+  assert.equal((await x.connect("openrouter")).generation, 2);
+  assert.equal((await x.connect("genius")).generation, 1);
+  assert.deepEqual(x.ledger(), { jobs: 1, cents: 34 });
+});
+
+test("connections refuse another origin, a missing write token, another account and malformed input", async t => {
+  const x = await privateFixture(t);
+  const before = await x.connect("genius"), page = "1".repeat(32);
+  for (const extra of [{ origin: "https://other.invalid" }, { "sec-fetch-site": "cross-site" }, { "x-fixture-principal": "poster" }]) {
+    assert.deepEqual(await x.connect("genius", undefined, extra), { status: 403 });
+    assert.deepEqual(await x.connect("genius", checked(page), extra), { status: 403 });
+  }
+  assert.deepEqual(await x.connect("genius", checked(page), { "x-fixture-action": "" }), { status: 403 });
+  for (const body of [checked("guess"), { ...checked(page), role: "owner" }, { op: "check", generation: 1, secret: "simulated-input" }])
+    assert.deepEqual(await x.connect("genius", body), { status: 400 });
+  assert.deepEqual(await x.connect("genius", { ...checked(page), secret: "two words" }), { status: 400, error: "trivia_key_invalid" });
+  assert.deepEqual(await x.connect("genius", { op: "export", page, generation: 1 }), { status: 404 });
+  assert.deepEqual(await x.connect("genius"), before);
+});
+
+test("control that changes hands during a check withholds the answer, even for the same account", async t => {
+  const x = await privateFixture(t);
+  const page = "1".repeat(32), { ending, ...before } = await x.connect("genius");
+  assert.equal(ending, "nput");
+  let during = async () => {};
+  x.installation.connections.verifyToken = async () => { await during(); return "ok"; };
+  during = async () => { assert.deepEqual(await x.connect("genius", checked(page)), { status: 409 }); };
+  assert.equal((await x.connect("genius", checked(page))).state, "ok");
+  during = async () => { x.state.controllerRevision++; };
+  assert.deepEqual(await x.connect("genius", checked(page)), { status: 403 });
+  assert.deepEqual(await x.connect("genius"), { ...before, requestId: null, saved: null });
+});
+
+test("a returned community finds its own requests again, but no key from before the transfer, saved or not", async t => {
+  const x = await privateFixture(t);
+  const page = "1".repeat(32);
+  const { checkId } = await x.connect("genius", checked(page));
+  const sent = await x.prepare("second"), waiting = await x.prepare();
+  await x.request({ op: "admit", ...sent }, "second");
+  x.state.fail = true;
+  await x.host().wake();
+  x.state.fail = false;
+  const session = x.transfer("successor");
+  assert.deepEqual(await x.connect("genius"), { status: 403 });
+  for (const id of ["post", "second"]) {
+    const view = await x.request(undefined, id, session);
+    assert.equal(view.state, "held");
+    assert.equal(view.request, undefined);
+  }
+  x.transfer("operator");
+  // The same process still runs, so only the revision can tell the two apart.
+  assert.deepEqual(await x.connect("genius", { op: "save", page, generation: 1, checkId, requestId: "b".repeat(32) }), expired);
+  assert.deepEqual(await x.connect("genius"), nothing);
+  await x.reopen();
+  const { request, revision } = sent;
+  assert.deepEqual(await x.request({ op: "receipt", request, revision }, "second"), { status: 200, revision, request, state: "uncertain" });
+  assert.equal((await x.request({ op: "prepare", revision, url: x.f.link }, "second")).status, 409);
+  const mine = await x.request();
+  assert.deepEqual([mine.state, mine.request], ["prepared", waiting.request]);
+  assert.equal((await x.request({ op: "admit", ...waiting })).status, 403);
+  for (const kind of services) await x.save(kind);
+  assert.equal((await x.request({ op: "admit", ...waiting })).status, 403);
+  assert.equal((await x.request({ op: "abandon", request: waiting.request, revision: waiting.revision })).state, "abandoned");
+  const fresh = await x.prepare();
+  for (let i = 0; i < 2; i++) assert.equal((await x.request({ op: "admit", ...fresh })).state, "running");
+  await x.host().wake();
+  assert.equal((await x.request({ op: "receipt", request: fresh.request, revision: fresh.revision })).added, 2);
+  assert.equal(x.state.calls, 4);
+  assert.deepEqual(x.ledger(), { jobs: 2, cents: 68 });
+});
+
+test("a closed page forgets its key and abandoned pages make room for new ones", async t => {
+  const x = await privateFixture(t);
+  const page = (n: number) => String(n).padStart(32, "0");
+  const save = (n: number, checkId: string) =>
+    x.connect("genius", { op: "save", page: page(n), generation: 1, checkId, requestId: "c".repeat(32) });
+  const closed = await x.connect("genius", checked(page(0)));
+  assert.equal((await x.connect("genius", { op: "close", page: page(0) })).state, "ok");
+  assert.deepEqual(await save(0, closed.checkId), expired);
+  await x.connect("genius", { op: "close", page: page(0) });
+  const offers: string[] = [];
+  for (let n = 1; n <= 9; n++) offers[n] = (await x.connect("genius", checked(page(n)))).checkId;
+  assert.deepEqual(await save(1, offers[1]!), expired);
+  assert.equal((await save(9, offers[9]!)).state, "connection-saved");
+  assert.equal((await x.connect("genius")).generation, 2);
+});
+
+test("an earlier controller's keys are not shown, checked or used, and a new controller needs both of their own", async t => {
+  const x = await privateFixture(t);
+  const old = await x.prepare();
+  const session = x.transfer("successor");
+  const { checks } = x.state;
+  const page = "1".repeat(32);
+  for (const restart of [false, true]) {
+    if (restart) await x.reopen();
+    for (const kind of services) {
+      const settings = kind === "genius" ? {} : { model: "simulator", dailyCents: 100, maxCents: 72 };
+      const act = (body: object) => x.connect(kind, { page, generation: 1, ...body }, session);
+      assert.deepEqual(await x.connect(kind, undefined, session), nothing);
+      assert.deepEqual(await act({ op: "refresh" }), { status: 409, error: "trivia_key_required" });
+      assert.deepEqual(await act({ op: "save", checkId: "a".repeat(48), requestId: "b".repeat(32), ...settings }), expired);
+      assert.deepEqual(await act({ op: "disconnect", requestId: "c".repeat(32) }), { status: 409, error: "trivia_generation_changed" });
+    }
+  }
+  assert.equal((await x.request({ op: "admit", ...old }, "post", session)).state, "unconfirmed");
+  const { revision, hold } = await x.request(undefined, "post", session);
+  assert.equal((await x.request({ op: "release", revision, hold }, "post", session)).state, "abandoned");
+  const prepare = { op: "prepare", revision, url: x.f.link };
+  assert.equal((await x.request(prepare, "post", session)).status, 403);
+  assert.equal(x.state.checks, checks);
+  await x.save("genius", 100, session);
+  assert.deepEqual(await x.connect("openrouter", undefined, session), nothing);
+  assert.equal((await x.request(prepare, "post", session)).status, 403);
+  assert.deepEqual([x.ledger(), x.state.calls, x.f.requests.length], [{ jobs: 0, cents: 0 }, 0, 0]);
+  await x.save("openrouter", 100, session);
+  const action = await x.prepare("post", false, session);
+  assert.equal((await x.request({ op: "admit", ...action }, "post", session)).state, "running");
+  await x.host().wake();
+  assert.equal(x.phase(), "done");
+  assert.deepEqual(x.ledger(), { jobs: 1, cents: 34 });
+});
+
+// With a new settings file the generations start again, so the same numbers
+// return. Then only the revision kept with the request can tell them apart.
+for (const how of ["in one process", "with a restart at each step", "with a new settings file"] as const)
+  test("an admitted request ends without a call after a transfer there and back, " + how, async t => {
+    const x = await privateFixture(t);
+    const action = await x.prepare();
+    assert.equal((await x.request({ op: "admit", ...action })).state, "running");
+    const restart = async () => { if (how !== "in one process") await x.reopen(); };
+    await restart();
+    x.transfer("successor");
+    await restart();
+    x.transfer("operator");
+    if (how === "with a new settings file") {
+      await x.host().close();
+      await rm(join(x.installation.connections.root, "community-trivia", "connection.json"));
+    }
+    await restart();
+    if (how === "with a new settings file") for (const kind of services) {
+      await x.save(kind);
+      assert.equal((await x.connect(kind)).generation, 1);
+    }
+    await x.host().wake();
+    const { request, revision } = action;
+    assert.equal((await x.request({ op: "receipt", request, revision })).state, "failed");
+    await x.host().wake();
+    assert.deepEqual([x.ledger(), x.state.calls, x.f.requests.length], [{ jobs: 1, cents: 0 }, 0, 0]);
+  });
+
+for (const returned of [false, true])
+  test("a transfer between two calls of one request allows no second call" + (returned ? ", even once handed back" : ""), async t => {
+    const x = await privateFixture(t);
+    const action = await x.prepare();
+    await x.request({ op: "admit", ...action });
+    const complete = x.installation.simulation.complete;
+    let session = {};
+    x.installation.simulation.complete = async request => {
+      const result = await complete(request);
+      session = x.transfer("successor");
+      if (returned) session = x.transfer("operator");
+      return result;
+    };
+    await x.host().wake();
+    x.installation.simulation.complete = complete;
+    await x.reopen();
+    for (const kind of services) await x.save(kind, 100, session);
+    // New keys neither settle the open call nor release the post or the money.
+    assert.equal((await x.request(undefined, "post", session)).state, returned ? "uncertain" : "held");
+    const { revision } = action;
+    assert.equal((await x.request({ op: "prepare", revision, url: x.f.link }, "post", session)).status, 409);
+    await x.host().wake();
+    assert.equal(x.state.calls, 1);
+    assert.deepEqual(x.ledger(), { jobs: 1, cents: 34 });
+  });
+
+test("requests stored before the controller was recorded never run, and an uncertain one still holds its post", async t => {
+  const x = await privateFixture(t);
+  const sent = await x.prepare("second"), queued = await x.prepare("third"), waiting = await x.prepare();
+  await x.request({ op: "admit", ...sent }, "second");
+  x.state.fail = true;
+  await x.host().wake();
+  x.state.fail = false;
+  assert.equal((await x.request({ op: "admit", ...queued }, "third")).state, "running");
+  const sends = x.f.requests.length;
+  await x.host().close();
+  const db = new DatabaseSync(x.file);
+  try { db.exec("ALTER TABLE trivia_intents DROP COLUMN controller"); } finally { db.close(); }
+  for (let i = 0; i < 2; i++) await x.reopen();
+  assert.equal((await x.request({ op: "admit", ...waiting })).status, 403);
+  await x.host().wake();
+  const receipt = ({ request, revision }: typeof sent) => ({ op: "receipt", request, revision });
+  assert.equal((await x.request(receipt(queued), "third")).state, "failed");
+  assert.equal((await x.request(receipt(sent), "second")).state, "uncertain");
+  assert.equal((await x.request({ op: "prepare", revision: sent.revision, url: x.f.link }, "second")).status, 409);
+  assert.equal((await x.request({ ...receipt(waiting), op: "abandon" })).state, "abandoned");
+  assert.deepEqual([x.ledger(), x.state.calls, x.f.requests.length], [{ jobs: 2, cents: 34 }, 1, sends]);
+  // The same controller's keys still match, so a new request works.
+  const fresh = await x.prepare();
+  await x.request({ op: "admit", ...fresh });
+  await x.host().wake();
+  assert.equal((await x.request(receipt(fresh))).state, "done");
 });

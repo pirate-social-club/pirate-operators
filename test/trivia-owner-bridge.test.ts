@@ -49,7 +49,7 @@ test("private inspection uses the current signed-in controller, the witnessed so
   assert.equal((await b.read(controller)).status, 403);
   const fresh = await b.app.signInController();
   assert.equal((await b.read(fresh)).state, "none");
-  await db.prepare("DELETE FROM trivia_edit_history WHERE ordinal=1").run();
+  await db.prepare("DELETE FROM song_publication_order WHERE ordinal=1").run();
   await b.restart();
   assert.equal((await b.read(fresh)).status, 403);
   assert.deepEqual(b.effects(), { jobs: 0, cents: 0, sends: 0, calls: 0 });
@@ -226,7 +226,7 @@ test("a held result cannot cross controller transfer, restart or rename and cann
   await b.wake();
   assert.deepEqual(b.effects(), spent);
 });
-test("a transfer during settings read cannot leave an intent and a lost Directory cannot consume queued work", options, async t => {
+test("a transfer during settings read leaves no intent, only the new controller's own keys work and a lost Directory cannot consume queued work", options, async t => {
   const b = await ownerBridge(t);
   b.app.accept(1);
   const { controller, member } = b.app;
@@ -241,6 +241,10 @@ test("a transfer during settings read cannot leave an intent and a lost Director
   b.server.pauseRead(b.app.transfer);
   assert.equal((await b.read(controller, prepare)).status, 403);
   assert.equal((await b.read(member)).state, "none");
+  assert.equal((await b.read(member, prepare)).status, 403);
+  for (const kind of ["genius", "openrouter"] as const)
+    assert.deepEqual(await b.connect(member, kind), { status: 200, generation: 1, requestId: null, saved: null });
+  await b.enterKeys(member);
   const { request } = await b.read(member, prepare);
   assert.equal((await b.read(member, { ...prepare, op: "admit", request })).state, "running");
   b.offline(true);
@@ -254,4 +258,73 @@ test("a transfer during settings read cannot leave an intent and a lost Director
   assert.deepEqual(b.effects(), { jobs: 1, cents: 0, sends: 0, calls: 0 });
   await b.wake();
   assert.equal((await b.read(member, { op: "receipt", revision, request })).added, 2);
+});
+
+test("an ordinary configuration change keeps the saved keys and a prepared request, a transfer ends both", options, async t => {
+  const b = await ownerBridge(t);
+  b.app.accept(1);
+  const { controller, member } = b.app;
+  const { revision } = await b.read(controller);
+  const saved = await b.connect(controller, "openrouter");
+  assert.ok(saved.saved);
+  const { request } = await b.read(controller, { op: "prepare", revision, url: b.url });
+  await b.app.reconfigure();
+  assert.deepEqual(await b.connect(controller, "openrouter"), saved);
+  assert.equal((await b.read(controller, { op: "admit", revision, request, url: b.url })).state, "running");
+  await b.wake();
+  assert.equal((await b.read(controller, { op: "receipt", revision, request })).added, 2);
+  const spent = b.effects();
+  await b.app.transfer();
+  assert.deepEqual(await b.connect(member, "openrouter"), { status: 200, generation: 1, requestId: null, saved: null });
+  assert.equal((await b.read(member, { op: "prepare", revision })).status, 403);
+  assert.deepEqual(b.effects(), spent);
+});
+
+test("the settings pages answer only the signed-in controller, and a lost save is settled by reading it back", options, async t => {
+  const b = await ownerBridge(t);
+  const { controller, member, community: communityId, origin, db } = b.app;
+  const page = "1".repeat(32), check = { op: "check", page, generation: 1, secret: "simulated-input" };
+  // No song has been accepted. The connections do not depend on one.
+  const before = await b.connect(controller, "genius");
+  assert.deepEqual([before.status, before.generation, before.saved], [200, 1, true]);
+  for (const body of [undefined, check]) {
+    for (const headers of [{ cookie: "" }, { origin: "https://other.invalid" }, { "sec-fetch-site": "cross-site" }])
+      assert.deepEqual(await b.connect(controller, "genius", body, headers), { status: 403 });
+    assert.deepEqual(await b.connect(member, "genius", body, { "x-fixture-principal": "operator" }), { status: 403 });
+  }
+  assert.deepEqual(await b.connect(controller, "genius", check, { "x-csrf-token": "wrong" }), { status: 403 });
+  const context = { communityId, origin };
+  const session = await accountSession(b.request(controller), db, context);
+  for (const named of [undefined, { communityId, origin: "https://member.invalid" }]) {
+    const request = b.request(controller, check, {}, "/private/trivia-connections/genius");
+    bindMemberAction(request, context, session, named);
+    assert.deepEqual(await b.dispatch(request), { status: 403 });
+  }
+  assert.deepEqual(await b.connect(controller, "genius"), before);
+
+  const { checkId } = await b.connect(controller, "genius", check);
+  const save = { op: "save", page, generation: 1, checkId, requestId: "a".repeat(32) };
+  const lost = await b.connect(controller, "genius", save, {}, async () => { b.offline(true); });
+  assert.deepEqual(lost, { status: 503, state: "unconfirmed" });
+  b.offline(false);
+  await b.restart();
+  const settled = { status: 200, generation: 2, requestId: save.requestId, ending: "nput", saved: true };
+  assert.deepEqual(await b.connect(controller, "genius"), settled);
+  assert.deepEqual(await b.connect(controller, "genius", save), { status: 409, error: "trivia_generation_changed" });
+
+  // Control passes on while the next save waits for the key service.
+  const next = await b.connect(controller, "genius", { ...check, generation: 2 });
+  const late = { ...save, generation: 2, checkId: next.checkId, requestId: "b".repeat(32) };
+  b.server.pauseRead(b.app.transfer);
+  assert.deepEqual(await b.connect(controller, "genius", late), { status: 403 });
+  assert.deepEqual(await b.connect(controller, "genius"), { status: 403 });
+  assert.deepEqual(await b.connect(member, "genius"), { status: 200, generation: 2, requestId: null, saved: null });
+  assert.deepEqual(await b.connect(member, "genius", late), { status: 409, error: "trivia_check_expired" });
+  const own = await b.ports(member).genius.open();
+  const offer = await own.act({ op: "check", generation: 2, secret: "simulated-input" });
+  assert.ok(offer.checkId);
+  await own.act({ op: "save", generation: 2, checkId: offer.checkId, requestId: "c".repeat(32) });
+  assert.equal((await own.read()).generation, 3);
+  await own.dispose();
+  assert.deepEqual(b.effects(), { jobs: 0, cents: 0, sends: 0, calls: 0 });
 });

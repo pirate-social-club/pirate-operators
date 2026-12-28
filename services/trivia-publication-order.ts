@@ -1,5 +1,6 @@
-// Private, disabled proof. Only a fresh offline application fixture installs
-// these statements. There is deliberately no backfill or startup migration.
+// The site records its order in song_publication_order. A witness outside that
+// database (deploy/linux/trivia-witness.ts) keeps what trivia has seen of it,
+// and only an order that the witness holds counts as publication evidence.
 import type { DatabaseSync } from "node:sqlite";
 import { bytes32, hashJson, object } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
@@ -8,54 +9,23 @@ import { filesLostGuard, unresolvedKey } from "../packages/community/lost-files.
 import { requireJob } from "./song-trivia-machine.ts";
 import { publicationRevision, type PublicationEvidence } from "./trivia-publication-revision.ts";
 
-function editTrigger(update: boolean) {
-  const before = update ? "OLD.value" : "NULL";
-  return `CREATE TRIGGER trivia_order_${update ? "update" : "insert"}
-    AFTER ${update ? "UPDATE OF value" : "INSERT"} ON karaoke_state
-    WHEN NEW.key LIKE 'publicSong:%' AND json_extract(${before},'$.withdrawnAt') IS NULL
-    BEGIN
-      INSERT INTO trivia_edit_history(song,ordinal,submission,request_hash,input_hash,prior,change)
-      SELECT song,ordinal+1,submission,request_hash,input_hash,${before},NEW.value
-      FROM trivia_edit_history WHERE song=NEW.key AND EXISTS
-        (SELECT 1 FROM trivia_edit_history h WHERE h.song=NEW.key AND h.ordinal=1)
-      ORDER BY ordinal DESC LIMIT 1;
-    END`;
-}
-
-// The successful job insert is in the sealing batch. Its conflict path does
-// nothing. The earlier artist upload is part of row one, never an edit.
-export const orderJournal = [
-  `CREATE TABLE trivia_edit_history(
-     song TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal>0), submission TEXT NOT NULL,
-     request_hash TEXT NOT NULL, input_hash TEXT NOT NULL, prior TEXT, change TEXT,
-     event TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16)))),
-     PRIMARY KEY(song,ordinal))`,
-  `CREATE TRIGGER trivia_order_first AFTER INSERT ON publication_jobs
-    BEGIN
-      INSERT INTO trivia_edit_history(song,ordinal,submission,request_hash,input_hash,prior,change)
-      SELECT 'publicSong:'||json_extract(NEW.authority_json,'$.communityId')||':'||s.post_id,
-        1,s.submission_id,s.request_hash,NEW.input_hash,NULL,k.value
-      FROM media_submissions s LEFT JOIN karaoke_state k
-        ON k.key='publicSong:'||json_extract(NEW.authority_json,'$.communityId')||':'||s.post_id
-      WHERE s.submission_id=NEW.submission_id AND s.upload_state='sealed';
-    END`,
-  editTrigger(false), editTrigger(true),
-];
-
 export interface AcceptedChange { eventId: string; title: string; artist: string | null; withdrawn: boolean }
-// Held outside the restored database. The test installation witnesses actual
-// successful commands. A restored database cannot issue itself this evidence.
-export interface AcceptedTip {
-  issued: CommunityConfig;
-  current: CommunityConfig;
-  visible: boolean;
-  id: string;
+// Held outside the site's database, which cannot issue itself this evidence.
+export interface AcceptedOrder {
+  /** The configuration that the song was published under. */
+  configurationRevision: number;
   submission: string;
   inputHash: string;
   transaction: string;
   blockHash: string;
   blockNumber: string;
   changes: readonly AcceptedChange[];
+}
+export interface AcceptedTip extends AcceptedOrder {
+  issued: CommunityConfig;
+  current: CommunityConfig;
+  visible: boolean;
+  id: string;
 }
 
 interface Row {
@@ -131,11 +101,11 @@ function snapshot(db: DatabaseSync, tip: AcceptedTip): PublicationEvidence {
     confirmed.blockHash === tip.blockHash && confirmed.blockNumber === tip.blockNumber &&
     confirmed.postId === id && confirmed.revision === row.revision, "denied");
 
-  const journal = db.prepare(`SELECT * FROM trivia_edit_history WHERE song=? ORDER BY ordinal`);
+  const journal = db.prepare("SELECT * FROM song_publication_order WHERE community_id=? AND post_id=? ORDER BY ordinal");
   let prior: string | null = null, ordinal = 0, eventId = "";
-  for (const entry of journal.iterate(song)) {
+  for (const entry of journal.iterate(community, id)) {
     const expected = changes[ordinal++];
-    requireJob(expected && entry.ordinal === ordinal && entry.submission === submission &&
+    requireJob(expected && entry.ordinal === ordinal && entry.submission_id === submission &&
       entry.request_hash === row.request_hash && entry.input_hash === row.input_hash &&
       entry.prior === prior && (entry.change === null || typeof entry.change === "string"), "denied");
     const change: Record<string, unknown> = entry.change === null ? {} : object(JSON.parse(entry.change));
@@ -160,6 +130,27 @@ function snapshot(db: DatabaseSync, tip: AcceptedTip): PublicationEvidence {
   };
   publicationRevision(community, id, proof);
   return proof;
+}
+
+/** What the site's database says now, for the witness to compare and keep. It is
+ * no evidence by itself. Undefined until the song is published and in order. */
+export function siteOrder(db: DatabaseSync, community: string, id: string): AcceptedOrder | undefined {
+  const row = db.prepare(`SELECT s.submission_id,j.input_hash,p.manifest_json,p.transaction_hash,p.block_hash,p.block_number,
+      p.configuration_revision,(SELECT json_group_array(json_object('event',event,'change',change)) FROM
+        (SELECT event,change FROM song_publication_order WHERE community_id=p.community_id AND post_id=p.post_id ORDER BY ordinal)) AS changes
+    FROM public_post_revisions p JOIN media_submissions s ON s.post_id=p.post_id
+    JOIN publication_jobs j ON j.submission_id=s.submission_id AND j.phase='published'
+    WHERE p.community_id=? AND p.post_id=? AND p.revision=1 AND p.quarantined=0`).get(community, id);
+  if (!row) return;
+  const { title } = object(JSON.parse(String(row.manifest_json)));
+  const changes = (JSON.parse(String(row.changes)) as { event: string; change: string | null }[]).map(({ event, change }) => {
+    const shown = change === null ? {} : object(JSON.parse(change));
+    return { eventId: event, title: String(shown.title ?? title), artist: (shown.artist ?? null) as string | null,
+      withdrawn: shown.withdrawnAt !== undefined };
+  });
+  if (!changes.length) return;
+  return { submission: String(row.submission_id), inputHash: String(row.input_hash), transaction: String(row.transaction_hash),
+    blockHash: String(row.block_hash), blockNumber: String(row.block_number), configurationRevision: Number(row.configuration_revision), changes };
 }
 
 export function readAcceptedPublication(db: DatabaseSync, tip?: AcceptedTip) {
