@@ -357,7 +357,8 @@ async function describeIngress(facts: HostIngressFacts, identities: IngressIdent
   return ingress;
 }
 
-export async function measuredHostFingerprint({ daemonId, installationId, paths }: HostFacts) {
+export async function measuredHostFingerprint({ daemonId, installationId, paths }:
+  Pick<HostFacts, "daemonId" | "installationId"> & { paths: Pick<HostFacts["paths"], "state"> }) {
   const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
   insist(/^[a-f0-9]{32}$/.test(machineId), "host_setup_machine_id_invalid");
   return canonicalDigest({ machineId, daemonId, installationId, stateRoot: paths.state });

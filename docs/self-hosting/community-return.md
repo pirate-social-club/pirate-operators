@@ -8,6 +8,8 @@ It has been done twice from start to finish on a test server that was emptied fi
 
 The old server must be destroyed. That means it was deleted at its provider together with its disk, or the disk of your own machine was wiped. Nothing here can prove that it is. The command and setup look for a site that still answers under the community's hostname, and for accounts of the site that still send transactions. A server that is only switched off or cut off shows neither. When it comes back, it can pay, post and stream beside the new one, with the same keys.
 
+Your provider may rebuild the server with an empty disk and leave it its address. For a community whose main address is a Handshake name, that counts as another server, and the community can come back on it. Setup refuses the same machine with its old disk, or a snapshot of it, at either address: the registrar's old approval would still fit it. But a snapshot that somebody simply starts runs the old site by itself, and nothing here stops it. So delete the provider's snapshots and backups of the old disk too.
+
 Bring one copy back on one server only. Setup looks for another server only before the first start, and can miss it. Two servers from the same copy would then both pay, post and stream with the same keys.
 
 Revoke the old Telegram, Swarm, Filebase and speech tokens at their providers, and make new ones. At Filebase that means [rotating the key pair of the account](../BARE-SERVER-GUIDE.md#a-filebase-account-for-each-site). They are not in the copy, and setup cannot tell whether the old ones still work.
@@ -33,7 +35,7 @@ A copy that says `copy_report_missing` when it is opened is from an older versio
 
 ## 1. Point the hostname at the new server
 
-Change the DNS record from the old address to the new one, and wait until the old address is gone from it. A Handshake name has its own `A` record in its zone. Change that one too, and leave its `TLSA` record as it is, unless the copy says that the key is missing. An `.eth` name needs no change.
+Change the DNS record from the old address to the new one, and wait until the old address is gone from it. A Handshake name has its own `A` record in its zone. Change that one too, and leave its `TLSA` record as it is, unless the copy says that the key is missing. An `.eth` name needs no change. If the server was rebuilt and kept its address, no record changes.
 
 ## 2. Send the copy
 
@@ -46,6 +48,8 @@ node harness/community-return.ts --copy FILE --private-key community-copy-key \
 
 It opens the copy into `NEW_FOLDER`, sends it and removes that folder. Meanwhile the community's keys lie there in the open, so use a machine that may hold them. The private key itself is not sent.
 
+A rebuilt server has a new SSH host key. Sending then stops with `return_incomplete`, until the old key in `known_hosts` is replaced. Compare the new key's fingerprint with the one in the provider's console first, because the copy holds every key of the community.
+
 Read `notComplete` in the answer. It names what was already missing or damaged when the copy was made. That stays so. Do not use a copy whose reason says that a return stops, or that the site would not start: take an older one without such a reason. If only other things are named, such as media, and an older copy is whole, decide now which of the two you want.
 
 ## 3. Run setup
@@ -53,6 +57,14 @@ Read `notComplete` in the answer. It names what was already missing or damaged w
 Add the `returning` part of that answer to the choices file, in the place of one from an earlier return. Setup refuses with `community_return_other_copy` if it does not name the copy that was sent. Then run [setup](host-setup.md) at a terminal as for a new server. It cannot be confirmed by a script.
 
 On a site with Live and the storage writer on its own server, setup first looks whether that writer is ready. If it stops with `live_writer_not_ready`, wait and run it again. Nothing was asked or placed, unless an earlier run had no `services` in the choices file: then the copy is already in place. Then setup asks for the address of the old server. It is `serverIpv4` in the choices file of the first setup, as it was before you entered the new one, and the provider of the old server may still show it too. By typing it you confirm that the old server is destroyed, that no other server is bringing this community back and that the old tokens are revoked. Setup compares the address with the one in the copy. Before placing anything or asking anybody to sign, it compares both the copy's recorded release commit and its database tables with this server's release. If either differs it stops with `return_other_release` (and the Wizard refuses with `community_return_other_release`), even when both releases have the same tables, and names both releases: `copyRelease`, which is the one you need, and `thisRelease`. That server is already set up for the wrong release, so use an empty one. The opened copy, with every key of the community in the clear, is still on it. Delete it there with the command in `deleteCopy`, and do not give that server away before you have wiped its disk. A copy whose release note is missing or damaged is not refused when its tables match; setup warns and names both releases. Before anything is placed or the opened copy is removed, setup also checks that the site's own chain provider answers for network 6343; if it does not, setup stops with `return_chain_unreadable` and keeps the opened copy. Setup then puts everything in place, removes the opened copy and goes on to the Wizard. The site cannot start yet, also not after a restart of the server.
+
+For a community whose main address is a Handshake name, setup compares this server with the lost one before it places anything. If you type the address that this server has now, it says that it cannot ask the old server whether it still runs, and asks you to confirm that the old server is erased or gone and will not come back. Later the Wizard cannot ask it either. It still compares the transactions of the accounts. In these cases nothing was placed and the opened copy was kept:
+
+| Answer | What to do |
+| --- | --- |
+| `return_not_confirmed` | You did not confirm that the old server is erased or gone. Run setup again when it is. |
+| `community_return_other_machine` | This is the machine that the community was lost from, or a snapshot of it. Have it rebuilt with an empty disk, or take another server, and send the copy again. The address may stay the same. |
+| `community_return_site_invalid` | This server has an address of the old server beside its own `serverIpv4`. Remove that address from the server and run setup again. |
 
 Setup takes the Handshake name and the `.eth` name from the copy, with the keys that their records hold. You enter neither. If the choices file names them, it must name the same ones. Setup prints both under `names_returned` before anybody approves or signs, and says what is left to do for each. If one of them would be missing, it stops:
 
@@ -101,7 +113,7 @@ The site keeps files from before the return in storage, including files bought l
 
 The page of the `.eth` name lives for seven days after its last renewal, and the site cannot renew it without Filebase. So connect Filebase within that time, with a new token of the same account and bucket, because the key of the name is in that account. If that account is gone, the site cannot renew the page with a token of another one, and the page goes away when the seven days are over. The Web2 address and the Handshake name are not affected. If the page was last published with the release that runs now, the renewal then goes on by itself, at the latest an hour later. With a new bucket in the same account it does not, because the page is not in that bucket: after three failures the Wizard offers “Publish update”, and the owner chooses it. If the lost site was upgraded after it last published the page, the new site has a newer page. The owner then chooses “Publish update” once in the Wizard, and the renewal goes on from there. `names_returned` says which of the two it is.
 
-A `.eth` page that opens the community on phones names the address of the server, so it always changes on a return. It keeps its key and its `.eth` addresses. Until the owner chooses “Publish update”, phones that open the `.eth` name try the old address and fail.
+A `.eth` page that opens the community on phones names the address of the server, so it always changes on a return. It keeps its key and its `.eth` addresses. Until the owner chooses “Publish update”, phones that open the `.eth` name try the old address and fail. If the server kept its address, that is still the right one, and the page is published all the same.
 
 If the lost site had [a separate token file for the `.eth` name](listener-publication.md#optional-ens-mirror-host-setup), the key of the name is in the account of that token, not in the one under “Connect storage”. The copy leaves this file out, like every token. Put it on the new server again, in the same place, with a new token of the same account and bucket. Without it the renewal fails, and the page is gone seven days after the last one. The key itself is not lost: it stays in that Filebase account, and the page comes back once the file is there and the name is renewed or published again.
 
