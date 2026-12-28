@@ -76,9 +76,9 @@ The `reviewer` accepts these open risks in writing. The command that creates the
 
 ### Votes and comments
 
-Votes and comments on songs are off unless the owner asks for them before the first signature, and setup says nothing when the choice is missing. It cannot be added later, not even by an upgrade. To have them, the operator adds this line to `services.json` in [step 5](#step-5-describe-the-services-to-the-server), next to `funding`:
+The owner decides about votes and comments on songs before the first run of setup, which [starts only with that choice](#run-setup-for-the-first-time). They cannot be added later, not even by an upgrade. To have them, the first run names the agreed app ID, and the operator adds this line with the same ID to `services.json` in [step 5](#step-5-describe-the-services-to-the-server), next to `funding`:
 
-```json
+```text
 "songEngagement": { "requested": true, "veryAppId": "<Very app ID>" }
 ```
 
