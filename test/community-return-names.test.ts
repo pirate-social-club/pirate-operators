@@ -222,6 +222,10 @@ test("a page for phones is asked for with its old record and this server, and th
   const phones = await setup(f.at("run"), returned(ens), { choices, review, ens: made });
   assert.deepEqual(phones.asked.map((row: { next: unknown }) => row.next), [{ previous: member, returned: { state: "/s", serverIpv4 } }]);
   assert.match(phones.said.next, /publishes it once.*Until then, phones that open this name try the old server/);
+  // A rebuilt server kept its address, so no phone is sent to another one.
+  const kept = await setup(f.at("kept-run"), returned({ ...ens, member: { phone: { ipv4: serverIpv4 } } }), { choices, review, ens: made });
+  assert.match(kept.said.next, /publishes it once/);
+  assert.doesNotMatch(kept.said.next, /phones/);
   const { member: _, ...listener } = ens;
   const other = await setup(f.at("other-run"), returned(listener), { choices, review, ens: made });
   assert.deepEqual(other.asked.map((row: object) => "next" in row), [false]);

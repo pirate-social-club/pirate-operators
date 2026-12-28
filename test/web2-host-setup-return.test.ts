@@ -153,7 +153,7 @@ s = Setup(Machine(), {"hostname": "a.example", "serverIpv4": "203.0.113.10", "hn
     "features": [], "ports": {}, "drawingSender": False, "serviceUser": "u", "shipment": {"sha256": "1" * 64},
     "returning": {"directory": sys.argv[3], "copySha256": sys.argv[4]}})
 (s.root / "requests").mkdir(parents=True, exist_ok=True)
-s.done = {"verify": {}, "clear": True, "tools": str(base)}
+s.done = {"verify": {}, "clear": True, "tools": str(base), "engine": {"daemonId": "ENGINE"}}
 if private:
     del s.c["hnsHostname"]
     s.c.update(hostnameMode="hns-primary", features=["live"], services={})
@@ -345,7 +345,7 @@ class Machine(m.Host):
 s = Checked(Machine(), {"hostname": "a.example", "serverIpv4": "203.0.113.10", "hostnameMode": "hns-primary", "features": ["live"], **json.loads(sys.argv[3])})
 (s.root / "requests").mkdir(parents=True, exist_ok=True)
 if (s.root / "steps.json").exists(): s.done = json.loads((s.root / "steps.json").read_text())
-s.state, s.done["tools"] = base, "/tools"
+s.state, s.done["tools"], s.done["engine"] = base, "/tools", {"daemonId": "ENGINE"}
 try: s.returned(); error = None
 except m.Stop as stop: error = stop.report["error"]
 print(json.dumps([error, calls]))`, program, base, JSON.stringify({ returning: { directory: opened, copySha256: "a".repeat(64) }, ...choices }),
@@ -357,6 +357,55 @@ print(json.dumps([error, calls]))`, program, base, JSON.stringify({ returning: {
   assert.deepEqual(await go(named, "8", true), ["cut", asked]);
   assert.deepEqual(await go(named, "7"), ["live_writer_admission_changed", ["--status", "--reserve-playback"]]);
   assert.deepEqual(await go(named, "8"), [null, asked]);
+});
+
+// Ways to fail: setup seems to have asked the old server when it could not; one typed address passes
+// for a promise that nobody made; a refusal takes the opened copy; an ordinary site is asked more than before.
+test("a primary that keeps its address asks for one more promise, and a refused machine keeps the opened copy", async (t) => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), "setup-return-"))), opened = join(base, "opened");
+  t.after(() => rm(base, { recursive: true, force: true }));
+  await mkdir(opened, { mode: 0o700 });
+  await writeFile(join(opened, "copy-sha256"), "a".repeat(64) + "\n", { mode: 0o600 });
+  const go = async (choices: object, answers: string[], refusal = "") => {
+    const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, json, sys
+from pathlib import Path
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+base, answers, prompts, sent = Path(sys.argv[2]), json.loads(sys.argv[4]), [], []
+class Checked(m.Setup):
+    def node(self, script, *args, **options):
+        sent.append(json.loads(Path(args[3]).read_text()).get("machine"))
+        if sys.argv[5]: raise m.Stop("command_failed", command=script, exit=1, reason=sys.argv[5])
+        return {}
+class Machine(m.Host):
+    setup = keys = library = base
+    def interactive(self): return True
+    def ask(self, prompt): prompts.append(prompt); return answers[len(prompts) - 1]
+    def own(self, path): pass
+s = Checked(Machine(), {"hostname": "a.example", "serverIpv4": "203.0.113.10", "features": [], **json.loads(sys.argv[3])})
+(s.root / "requests").mkdir(parents=True, exist_ok=True)
+s.state, s.done["tools"], s.done["engine"] = base, "/tools", {"daemonId": "ENGINE"}
+try: s.returned(); report = {}
+except m.Stop as stop: report = stop.report
+print(json.dumps({"error": report.get("error"), "next": report.get("next"), "prompts": prompts, "sent": sent}))`, program, base,
+      JSON.stringify({ returning: { directory: opened, copySha256: "a".repeat(64) }, ...choices }), JSON.stringify(answers), refusal]);
+    return JSON.parse(stdout) as { error: string | null; next: string | null; prompts: string[]; sent: unknown[] };
+  };
+  const primary = { hostnameMode: "hns-primary" }, same = "203.0.113.10", machine = { daemonId: "ENGINE", installationId: "a-example" };
+  const unsure = await go(primary, [same, "yes"]);
+  assert.deepEqual([unsure.error, unsure.prompts.length, unsure.sent], ["return_not_confirmed", 2, []]);
+  assert.match(unsure.prompts[1]!, /cannot ask the old server.*erased or gone.*will not come back/s);
+  assert.match(unsure.next!, /Nothing is in place yet.*opened copy was kept/);
+  const sure = await go(primary, [same, "It is gone"]);
+  assert.deepEqual([sure.error, sure.prompts.length, sure.sent], [null, 2, [machine]]);
+  const moved = await go(primary, ["203.0.113.5"]);
+  assert.deepEqual([moved.error, moved.prompts.length, moved.sent], [null, 1, [machine]]);
+  const ordinary = await go({}, [same]);
+  assert.deepEqual([ordinary.error, ordinary.prompts.length, ordinary.sent], [null, 1, [null]]);
+  const refused = await go(primary, ["203.0.113.5"], "community_return_other_machine");
+  assert.equal(refused.error, "community_return_other_machine");
+  assert.match(refused.next!, /Nothing was placed.*opened copy was kept/);
+  assert.deepEqual(await readdir(opened), ["copy-sha256"]);
 });
 
 /** One step of the shipped program, with the answers of the release's checks invented. */

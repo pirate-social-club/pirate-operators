@@ -191,7 +191,7 @@ export async function closedCopy(t: TestContext, privateLive: boolean, phones = 
   const listener = prior.address();
   assert(listener && typeof listener !== "string");
   const look = { port: listener.port, ...(phones && { timeoutMs: 100 }), addresses: async () => assert.fail("no public lookup for a primary") };
-  const request = { opened, hostname, oldServer, serverIpv4, copySha256, migrationPlan, sourceHead,
+  const request = { opened, hostname, oldServer, serverIpv4, copySha256, migrationPlan, sourceHead, machine: { daemonId: "ENGINE", installationId },
     keys: join(target, "keys"), setup: join(target, "setup"), state: join(target, "state") };
   return { request, look, prior, reads, methods, leaf, approval, ids, original, policy, plan, originalDigest, put,
     fresh, replacement, savedProvision, bootstrap, bootstrapFile,
