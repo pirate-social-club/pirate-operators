@@ -2828,7 +2828,7 @@ type RestartEvidenceFiles = Record<string, string>;
 async function buildPracticeRestartEvidence() {
   const { record, applied, live, signed, backend, publishing, admission, activation, rotation, original, practice, published,
     publishingText } = await practiceRestartRecords();
-  const start = "state/plans/web2-start-intent.json", restart = "state/plans/web2-private-practice-activation-restart.json";
+  const start = "state/plans/web2-start-intent.json", restart = "state/plans/web2-private-practice-activation-restart.json" as const;
   const line = practiceLine;
   const { planId, planDigest } = applied;
   const common = { [BACKEND]: backend, "state/plans/web2-original.json": line(record),
