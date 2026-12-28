@@ -4,7 +4,9 @@ import {
   Button, CommentPill, CommunityAvatar, IconArrowUp, IconChatCircle, Input, VotePill, cn,
 } from "../design-system.ts";
 import { ContentOverflowMenu } from "./reference/content-overflow-menu.tsx";
+import { liveStatusLocale, liveStatusLocaleAttrs } from "../live-status-locale.ts";
 import { compactRelativeTime } from "./reference/relative-time.ts";
+import { songPageText } from "./song-page-locale.ts";
 import type { Discussion } from "./song-discussion.ts";
 import type { Comment, Vote } from "./song-discussion-client.ts";
 
@@ -37,9 +39,35 @@ export function SongActions(props: { discussion: Discussion; title: string }) {
   );
 }
 
-function Message(props: { row: Comment; discussion: Discussion; numbers: ReadonlyMap<string, number> }) {
+const handleOf = (row: Comment) => row.handle?.trim() || "Community member";
+
+/**
+ * Replies that do not stand under the comment they answer. When a root is hidden, its replies become comments of
+ * their own but keep their place, so an answer to the first of them comes after the last.
+ */
+function displacedReplies(rows: readonly Comment[], numbers: ReadonlyMap<string, number>) {
+  const displaced = new Map<string, { handle: string; number: number | null }>();
+  let above: string | undefined;
+  for (const row of rows) {
+    if (!row.parentId) { above = row.id; continue; }
+    const number = numbers.get(row.parentId);
+    if (!number || row.parentId === above) continue;
+    const handle = handleOf(rows[number - 1]!);
+    // One person can have several comments here. Then the name alone does not say which.
+    const several = rows.some(other => other.id !== row.id && other.id !== row.parentId && handleOf(other) === handle);
+    displaced.set(row.id, { handle, number: several ? number : null });
+  }
+  return displaced;
+}
+
+function Message(props: {
+  row: Comment; discussion: Discussion; numbers: ReadonlyMap<string, number>;
+  answers: { handle: string; number: number | null } | undefined;
+  /** Another row's "Replying to" line gives this comment's number. */
+  cited: boolean;
+}) {
   const discussion = props.discussion;
-  const handle = () => props.row.handle?.trim() || "Community member";
+  const handle = () => handleOf(props.row);
   const date = () => new Date(props.row.createdAt).toISOString();
   const heading = () => {
     const label = "Comment " + props.numbers.get(props.row.id);
@@ -47,9 +75,12 @@ function Message(props: { row: Comment; discussion: Discussion; numbers: Readonl
     const parent = props.numbers.get(props.row.parentId);
     return parent ? label + " in reply to comment " + parent : label + " in reply to a comment outside this view";
   };
+  const headingShown = () => props.cited || (!!props.row.parentId && !props.numbers.has(props.row.parentId));
   return (
     <article class={cn("flex min-w-0 flex-col gap-2", props.row.parentId && "border-s-2 border-border-soft ps-4")}>
-      <h2 class="text-sm text-muted-foreground">{heading()}</h2>
+      {/* The indent under its comment shows what a reply answers. The heading is drawn when that comment is not loaded,
+          and on a comment whose number another reply gives. */}
+      <h2 class={headingShown() ? "text-sm text-muted-foreground" : "sr-only"}>{heading()}</h2>
       <div class="flex items-center gap-2 text-sm">
         <CommunityAvatar communityId={props.row.authorId} displayName={handle()} size="xs" />
         <span class="truncate font-medium" dir="auto">{handle()}</span>
@@ -66,6 +97,14 @@ function Message(props: { row: Comment; discussion: Discussion; numbers: Readonl
           )}
         </Show>
       </div>
+      <Show when={props.answers}>
+        {parent => (
+          <p class="text-sm text-muted-foreground [overflow-wrap:anywhere]" {...liveStatusLocaleAttrs(liveStatusLocale())}>
+            {songPageText("replyingTo")} <bdi>{parent().handle}</bdi>
+            <Show when={parent().number}>{number => ` · ${songPageText("comment")} ${number()}`}</Show>
+          </p>
+        )}
+      </Show>
       <p dir="auto" class="whitespace-pre-wrap text-base leading-6 [overflow-wrap:anywhere]">{props.row.body}</p>
       <div class="flex items-center gap-2">
         <Votes discussion={discussion} row={props.row} id={props.row.id}
@@ -89,6 +128,8 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
   };
   // Number only the visible rows, including earlier pages. Never copy a parent's text into a reply.
   const numbers = createMemo(() => new Map(discussion.thread()?.comments.map((row, i) => [row.id, i + 1] as const)));
+  const displaced = createMemo(() => displacedReplies(discussion.thread()?.comments ?? [], numbers()));
+  const cited = createMemo(() => new Set([...displaced().values()].map(answers => answers.number)));
   const held = () => discussion.votesHeld() || (!!discussion.songVote() && !discussion.thread());
   const label = () => discussion.replying() ? "Add a reply" : "Add a comment";
   const verifyRetry = () => !discussion.verified() && discussion.pendingComment() && !discussion.missingParent();
@@ -179,7 +220,8 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
         </div>
       </Show>
       <For each={discussion.thread()?.comments} keyed={row => row.id}>
-        {row => <Message row={row()} discussion={discussion} numbers={numbers()} />}
+        {row => <Message row={row()} discussion={discussion} numbers={numbers()} answers={displaced().get(row().id)}
+          cited={cited().has(numbers().get(row().id)!)} />}
       </For>
       <Show when={discussion.thread()?.nextCursor}>
         <Button variant="secondary" disabled={discussion.busy()} onClick={() => void discussion.load("more")}>More comments</Button>
