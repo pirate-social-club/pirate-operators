@@ -253,6 +253,72 @@ test("the writer beside the site must say that it can take a Live, and one that 
   assert.deepEqual([await beside(), await alone()], ["unknown", "room"]);
 });
 
+test("a pending playback pair cannot serve as a site or survive a change of owner or proxy", async () => {
+  const driver = `
+import sys, json
+sys.path.insert(0, sys.argv[1])
+from one_server import PIECE, PlaybackAdmission
+from hashlib import sha256
+
+name, ip = "site.example", "${siteIpv4}"
+owner = "0x" + "4" * 40
+pair = dict(site=name, serviceIP=ip, writerHost="writer.example", gatewayHost="gateway.example",
+            paidOwner="0x" + "7" * 40, serviceHash="2" * 64, playbackHash="3" * 64,
+            **PIECE)
+def raw(value):
+    return json.dumps(value).encode()
+def refused(call):
+    try:
+        call()
+    except ValueError:
+        return
+    raise AssertionError("accepted incomplete or changed admission")
+
+class Witness(PlaybackAdmission):
+    def pending(self): return candidate
+    def current(self): return observed
+
+check = Witness()
+for candidate in (None, raw([pair, pair]), raw(dict(pair, feedOwner=owner)), raw(dict(pair, site="other.example")),
+                  raw(dict(pair, serviceIP="192.0.2.8")), raw(dict(pair, serviceHash="0" * 64)),
+                  raw(dict(pair, playbackHash=pair["serviceHash"])), raw(dict(pair, probeSha256="")),
+                  raw(dict(pair, playbackHash="0" * 64)), raw(dict(pair, extra="bad")),
+                  raw(pair)[:-1] + b', "serviceHash":"' + b"2" * 64 + b'"}'):
+    refused(lambda: check.reserve(name, ip))
+candidate = raw(pair)
+saved = check.reserve(name, ip)
+assert saved == pair
+site = dict(id="site-example", serviceIP=ip, allowedOrigins=["https://" + name], feedOwner=owner[2:],
+            serviceHash="2" * 64, playbackHash="3" * 64)
+proxy = raw(dict(writerHost="writer.example", gatewayHost="gateway.example", sites=[site]))
+files = ("a" * 64, "b" * 64, "c" * 64, sha256(proxy).hexdigest(), "d" * 64)
+stamp = sha256("".join(files).encode()).hexdigest()
+bound = raw(dict(pair, feedOwner=owner))
+def bind():
+    return check.bind(name, ip, saved, "2" * 64, owner)
+for observed in (None, (candidate, raw([site]), proxy, files, stamp),
+                 (raw(dict(pair, feedOwner="0x" + "9" * 40)), raw([site]), proxy, files, stamp),
+                 (bound, raw([site, site]), proxy, files, stamp),
+                 (bound, raw([dict(site, allowedOrigins=[])]), proxy, files, stamp),
+                 (bound, raw([site]), proxy, files, "1" * 64)):
+    refused(bind)
+other = raw(dict(writerHost="other.example", gatewayHost="gateway.example", sites=[site]))
+changed = (*files[:3], sha256(other).hexdigest(), files[4])
+observed = (bound, raw([site]), other, changed, sha256("".join(changed).encode()).hexdigest())
+refused(bind)
+for i in range(5):
+    changed = (*files[:i], "e" * 64, *files[i+1:])
+    observed = (bound, raw([site]), proxy, changed, stamp)
+    refused(bind)
+observed = (bound, raw([site]), proxy, files, stamp)
+refused(lambda: check.bind(name, ip, saved, "9" * 64, owner))
+refused(lambda: check.bind(name, ip, saved, "2" * 64, "0x" + "9" * 40))
+assert bind()["privateWriter"] == dict(PIECE, feedOwner=owner, serviceIP=ip, serviceHash="2" * 64, playbackHash="3" * 64)
+assert saved == pair
+`;
+  await run("/usr/bin/python3", ["-I", "-B", "-c", driver, join(import.meta.dirname, "../deploy/bee-writer")]);
+});
+
 const WRITER_STATUS_DRIVER = `
 import contextlib, hashlib, importlib.util, io, json, os, subprocess, sys
 from pathlib import Path
@@ -282,6 +348,7 @@ class FakeBeside(iw.Host):
         self.answers = {"/readiness": {"status": "ready"}, "/chainstate": {"block": 1000, "chainTip": 1005}, "/peers": {"peers": [{}]}}
     def check(self): pass
     def account(self, name): return os.geteuid(), os.getegid()
+    def author_account(self): pass
     def room(self, path): return 100 * osv.GIB
     def memory(self): return 8 * osv.GIB
     def mounted(self): return self.up

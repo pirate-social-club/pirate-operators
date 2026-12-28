@@ -44,6 +44,8 @@ def download(url, target, pin, size=None, limit=16 * MIB):
                     while chunk := reply.read(MIB):
                         require(out.tell() + len(chunk) <= bound, "download_too_large")
                         out.write(chunk)
+                    out.flush()
+                    os.fsync(out.fileno())  # Before it gets its final name.
             if size is None or part.stat().st_size == size:
                 break
         except OSError:

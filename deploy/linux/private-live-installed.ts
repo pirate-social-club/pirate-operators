@@ -2,7 +2,7 @@
  * installation again inside the isolated peer, before touching its right. */
 import assert from "node:assert/strict";
 import { lstat, readdir, readlink, readFile, realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { nativeDigest } from "../../packages/community/native-business-binding.ts";
 import { web2NativeOriginal, web2NativeUpgrade, web2ApplicationReleaseBody } from "../../packages/community/web2-native-business-binding.ts";
 import { hash } from "./backend-state.ts";
@@ -21,7 +21,7 @@ export interface Installation {
   writerFiles: Record<string, string>;
 }
 
-async function checkWriter(files: Installation["writerFiles"]) {
+export async function checkWriter(files: Installation["writerFiles"]) {
   const lib = "/opt/pirate-writer/", etc = "/etc/pirate-writer/";
   // Rehash once at admission. Check the same inodes, including change
   // times, around that read and on every subsequent custody check.
@@ -138,7 +138,15 @@ export async function isolated(policy: Web2RuntimeBindingPolicy, role: "reader" 
   const masked = reader ? [join(target.stateRoot, "inputs"), "/run/pirate-live-author", "/var/lib/pirate-live-author"]
     : [target.stateRoot, runtime, policy.graph.releaseRoot];
   for (const path of masked) {
-    assert(mounted(path) && ((await lstat(path)).mode & 0o777) === 0);
+    assert(mounted(path));
+    const mask = await lstat(path).catch((e: NodeJS.ErrnoException) => { assert(!reader && e.code === "EACCES"); });
+    if (mask) assert((mask.mode & 0o777) === 0);
+    else {
+      // Setup closes the folder above the release to everybody but the site's account. Then the author cannot
+      // even look at the mask. That counts only while this folder itself shuts the author out.
+      const above = await lstat(dirname(path));
+      assert(above.isDirectory() && above.uid !== authorUid && above.gid !== authorUid && (above.mode & 0o007) === 0);
+    }
     await readdir(path).then(() => assert.fail("private_live_accessible"),
       (e: NodeJS.ErrnoException) => assert(e.code === "EACCES"));
   }

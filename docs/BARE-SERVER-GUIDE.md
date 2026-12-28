@@ -27,7 +27,7 @@ Collect everything in this table before you rent a server. Each item has a role,
 | Hostname, storage key and speech key | `community_owner` | A domain, a Filebase bucket with an IPFS RPC token, and an ElevenLabs key | Steps 3 and 7 | Your own accounts, with [a Filebase account for this site alone](#a-filebase-account-for-each-site). Choose its plan for videos: at the most 200 a day of 32 MiB, which is 6.25 GiB a day, and nothing is removed by itself |
 | First song | `community_owner` | Three MP3 files of up to 25 MB each: the full song, the instrumental and the vocals. For Study and Telegram also the lyrics, with at least four different lines | After setup | Music you have the right to publish. One ordinary MP3 is not enough |
 | Acceptance and approvals | `reviewer` | Written acceptance of the open risks below, and a check of every digest before a signature or a send | All steps | A person other than the one who prepared the file. Nobody is named for outside teams |
-| Swarm writer and gateway, for Live only | `service_operator` | Two more DNS names that point to the server, and an HTTPS address for Gnosis | Before step 5 | [Installed on the site’s own server](#for-live-only-install-the-storage-writer). It needs no money of its own |
+| Swarm writer and gateway, for Live only | `service_operator` | An HTTPS address for Gnosis, and two more DNS names that point to the server. A site whose main address is a Handshake name needs no such names | Before step 5 | [Installed on the site’s own server](#for-live-only-install-the-storage-writer). It needs no money of its own |
 | Very app ID and a test site, for Rewards only | `service_operator` | The public app ID, and a second site on which both wallets were tried | Before step 5 | Nobody is named for either. Without both, leave Rewards out |
 
 The six release files are `shipment.json`, `release-primary.tar`, `image.tar`, `release-build-manifest.json`, `bootstrap-body.json` and `web2-release-shipment-cli.py`. A shipment with a seventh file is another kind, and the setup program refuses it.
@@ -416,7 +416,7 @@ printf '%s  %s\n' "$SETUP_SHA256" web2-host-setup-cli.py | sha256sum --check -
 
 Do this before the setup program, because the writer first reads the Gnosis chain. That took 20 minutes in the run of 24 December 2026, and setup refuses paid Live until it is done. Paid Live can only be chosen in this first setup, never later.
 
-1. The owner adds two more A records at the registrar that point to this server, one name for uploads and one for viewers. The first signed policy names both, and [they can never be changed](#what-can-never-be-changed). If `ufw` is active, run `sudo ufw allow 1634/tcp`. If the provider has a firewall of its own, open TCP `1634` there too.
+1. The owner adds two more A records at the registrar that point to this server, one name for uploads and one for viewers. The first signed policy names both, and [they can never be changed](#what-can-never-be-changed). A site whose main address is a Handshake name needs neither: skip these two records, because its own address carries uploads and playback. If `ufw` is active, run `sudo ufw allow 1634/tcp`. If the provider has a firewall of its own, open TCP `1634` there too.
 2. Unpack the writer from the release that you just checked, and download Bee. The installer checks every program.
 
    ```sh
@@ -437,6 +437,8 @@ Do this before the setup program, because the writer first reads the Gnosis chai
      "lineMbit": 500
    }
    ```
+
+   If the main address is a Handshake name, leave out `writerHost` and `gatewayHost`. The installer then uses two names that exist only inside this server, and says so in its status.
 
 4. Install it. It ends with exit code 3 and `awaiting_site`, because the site does not exist yet.
 

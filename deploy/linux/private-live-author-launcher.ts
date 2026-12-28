@@ -177,7 +177,7 @@ function openChannel({ socket, check }: Connection, bootId: string) {
     /** Ask until the author can work, then wait until it no longer can. */
     async attend(lifetime: string, worked: () => void) {
       while (!lost.signal.aborted) {
-        // The author closes a check that its node never answers, after 21 s.
+        // The author gives its node 5 s, and closes a check that hangs for 21 s.
         if (await call("ready", null, AbortSignal.timeout(25_000)) !== lifetime) {
           await delay(1000, undefined, { signal: lost.signal });
           continue;
@@ -187,8 +187,8 @@ function openChannel({ socket, check }: Connection, bootId: string) {
         channel.ready = true;
         worked();
         await away;
-        // A failure ends the author's other actions too. Let each settle
-        // before asking, so that a late one cannot undo the new answer.
+        // Other actions can still run. Let each settle before asking,
+        // so that a late one cannot undo the new answer.
         await Promise.allSettled(operations);
       }
     },
@@ -285,7 +285,11 @@ export function openAuthor(connection: () => Promise<Connection>,
     } catch { return refuse(403); }
     // This request belongs to one checked reader and one author connection.
     const reader = playback?.reader(), channel = active;
-    if (res.destroyed || !reader || !channel?.ready) return refuse(503);
+    if (res.destroyed || !reader || !channel) return refuse(503);
+    // The identity proves the installed author, not that its node works. A
+    // host's heartbeat, upload and End need no more, so that a node which is
+    // away for a while cannot end a Live on air.
+    if (!head && !channel.ready) return refuse(503);
     const cancel = new AbortController();
     res.once("close", () => { if (!res.writableFinished) cancel.abort(); });
     const signal = AbortSignal.any([cancel.signal, reader.signal, channel.signal, AbortSignal.timeout(head ? 1500 : 20_000)]);
@@ -300,6 +304,9 @@ export function openAuthor(connection: () => Promise<Connection>,
     try {
       await check();
       if (head) return res.writeHead(204, { [proof]: lifetime }).end();
+      // Another operation can have failed during these checks. Nothing waits
+      // between here and sending. A later failure cannot take this answer.
+      assert(channel.ready);
       const result = await channel.operation(op, signal);
       assert(result);
       exact(object(result), ["status", "headers", "body"]);
