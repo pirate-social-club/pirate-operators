@@ -372,6 +372,7 @@ ExecStart=/usr/bin/python3 -I -B {self.h.library / 'install-writer.py'} --watch
         """Keep the public pair of the two rights, once. Rights that are missing are made first."""
         require(hostname == self.c.get("site"), "playback_site_changed")
         with self.locked():
+            self.h.author_account()  # A writer with public names has not made it.
             try:
                 pair = PlaybackReservation(self, ipv4, state).reserve(hostname, ipv4)
             except ValueError:

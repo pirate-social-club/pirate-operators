@@ -26,7 +26,7 @@ import { hostEnsMirror, type HostEnsMirror } from "./web2-host-ens-mirror.ts";
 import { setupMember } from "./web2-host-member.ts";
 import { validateHostEnsConfig } from "./web2-host-ens-name.ts";
 import { checkHostEnsInputs, prepareHostEns, readSetupMember, type HostEnsRequest } from "./web2-host-ens-setup.ts";
-import { permitHostReturn, placeHostReturn, type PlaceReturn } from "./web2-host-return.ts";
+import { checkReturnedVerification, permitHostReturn, placeHostReturn, type PlaceReturn } from "./web2-host-return.ts";
 import { hostRecognitionCheck, type RecognitionRequest } from "./web2-host-recognition.ts";
 
 const LIMIT = 16 * 1024 ** 2;
@@ -88,6 +88,8 @@ async function composeInputs(request: ComposeRequest, now: number) {
   const bootstrap = await readPrivateJSON<Web2BootstrapRelease>(request.bootstrap, LIMIT);
   const files = await composeHost({ facts: request.facts, services: JSON.parse(text), identities, issuer: request.issuer,
     bootstrap, now, firstSetup: request.playbackSetup === "first" });
+  const { returning, paths } = request.facts;
+  if (returning) await checkReturnedVerification(paths.state, paths.issuer, files.provision.bindingPolicyBody);
   return { files, identities, bootstrap };
 }
 

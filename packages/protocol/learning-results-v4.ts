@@ -2,7 +2,8 @@
 // message, is the standing publication permission. The contract rebuilds the
 // exact text on chain. Result, outcome and event shapes are V3's.
 import { getAddress, hashMessage, parseAbi, type Address, type Hex } from "viem";
-import { createSiweMessage, parseSiweMessage } from "viem/siwe";
+import { parseSiweMessage } from "viem/siwe";
+import { signInText } from "../community/ordinary-sign-in.ts";
 import { resultStruct, songStruct } from "./learning-results.ts";
 
 /**
@@ -62,10 +63,10 @@ function constructorOriginRule(origin: string): boolean {
 /**
  * Whether a V4 community may be released with this origin: the constructor's
  * rule above, and signInMessageV4 must build a text for it. The constructor
- * also accepts some origins the builder refuses (a one-letter or numeric top
- * label, a label over 63 characters, an IPv4 form that URL rewrites, invalid
- * punycode). communityOrigin is immutable, so a contract deployed with one of
- * those could never sign anyone in; this check refuses them before release.
+ * also accepts some origins the builder refuses (a numeric top label, a label
+ * over 63 characters, an IPv4 form that URL rewrites, invalid punycode).
+ * communityOrigin is immutable, so a contract deployed with one of those could
+ * never sign anyone in; this check refuses them before release.
  */
 export function canonicalOriginV4(origin: string): boolean {
   if (!constructorOriginRule(origin)) return false;
@@ -102,7 +103,7 @@ const resourcesOf = (ctx: SignInV4Context) => [
 
 /**
  * The exact text the learner signs and the contract's signInMessage renders:
- * viem createSiweMessage with a fixed field set. Hex is lowercase except the
+ * the shared signInText with a fixed field set. Hex is lowercase except the
  * EIP-55 learner; Issued At and Not Before are both issuedAt; there is no
  * Expiration Time or Request ID.
  */
@@ -121,7 +122,7 @@ export function signInMessageV4(ctx: SignInV4Context, s: SignIn): string {
   )
     throw new Error("invalid_sign_in");
   const time = iso(s.issuedAt);
-  return createSiweMessage({
+  return signInText({
     domain: new URL(ctx.origin).host,
     address: getAddress(s.learner),
     statement: SIGN_IN_STATEMENT_V4,

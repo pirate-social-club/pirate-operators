@@ -36,10 +36,11 @@ class WriterSteps(Record):
             raise Stop("live_writer_unreadable")
         return status, row
 
-    def writer_ready(self, published=False):
-        """The writer's public values, or a stop until it can sell a Live for this site."""
+    def writer_ready(self, published=False, reviewed=False):
+        """The writer's public values, or a stop until it can sell a Live for this site.
+        After the review its node may be away. The values still have to be the reviewed ones."""
         status, seen = self.writer_command("--status")
-        require(status == 0 and seen.get("status") == "ready", "live_writer_not_ready", writer=seen.get("status"),
+        require(reviewed and "public" in seen or status == 0 and seen.get("status") == "ready", "live_writer_not_ready", writer=seen.get("status"),
                 next=f"{seen.get('say', '')} Paid Live can only be chosen now, so setup waits for it. "
                      "Run setup again when the writer is ready.".strip())
         require(seen["site"] == self.c["hostname"], "live_writer_for_another_site", site=seen["site"])

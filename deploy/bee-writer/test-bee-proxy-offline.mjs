@@ -526,15 +526,18 @@ test('bee proxy, offline', parallel, async t => {
     for (const key of ['writerHost', 'gatewayHost']) {
       for (const v of ['', 'localhost', 'Writer.example.test', '*.example.test', 'w.example.test.', '.example.test', 'w..test',
         'https://w.example.test', 'w.example.test:443', 'w.example.test/', 'u@w.example.test', 'w .example.test', 'w_x.example.test',
-        '-w.example.test', 'w-.example.test', '192.0.2.1', '::1', hex('a') + '.test', long + 'b', 'w.example.test\n',
+        'w.7', 'w.0x1', '-w.example.test', 'w-.example.test', '192.0.2.1', '::1', hex('a') + '.test', long + 'b', 'w.example.test\n',
         null, 7, ['w.example.test']]) bad[key + ' ' + v] = config({ [key]: v })
       startProxy(config({ [key]: long }), { listenPort: 0 }).close()
     }
+    // A Handshake ending may hold digits.
+    startProxy(config({ writerHost: 'writer.77c', gatewayHost: 'gateway.77c',
+      sites: [{ ...siteA, allowedOrigins: ['https://club.77c'] }, siteB] }), { listenPort: 0 }).close()
     for (const v of ['', hex('0'), hex('A'), hex('g'), hex('1', 63), null, 1]) bad['serviceHash ' + v] = site({ serviceHash: v })
     for (const v of ['', hex('0', 40), hex('A', 40), hex('1', 64), null]) bad['feedOwner ' + v] = site({ feedOwner: v })
     for (const v of ['*', 'null', 'http://a.example.test', 'https://a.example.test/', 'https://a.example.test:443',
       'https://*.example.test', 'https://A.example.test', 'https://user@a.example.test', 'https://192.0.2.1',
-      'https://localhost', 'https://a..test', 'a.example.test', '', null]) bad['origin ' + v] = site({ allowedOrigins: [v] })
+      'https://localhost', 'https://club.7', 'https://club.0x1', 'https://a..test', 'a.example.test', '', null]) bad['origin ' + v] = site({ allowedOrigins: [v] })
     for (const v of ['', 'batch-bindings.json', './x/y', '/top.json', '/a/../b/c', '/a/./b', '/a//b', '/a/b/', '/a b/c',
       '/a/%2e', '/' + 'a'.repeat(300) + '/b', null, 7, ['/a/b']]) bad['bindings file ' + v] = config({ batchBindingsFile: v })
     for (const key of Object.keys(siteA)) bad['missing ' + key] = without(key)

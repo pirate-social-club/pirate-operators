@@ -3,7 +3,7 @@ import { deviceRunsVerifierApp, verifierAppStore } from "../lib/verifier-device.
 import { memberFetch } from "../live/member-service.ts";
 import type { VerifyDevice } from "../verification/verify-sheet.tsx";
 import type { ShellIntegrations } from "./interfaces.ts";
-import { DiscussionSessionExpired, discussionTransport } from "./song-discussion-client.ts";
+import { commentWait, DiscussionSessionExpired, discussionTransport } from "./song-discussion-client.ts";
 
 type Sheet = typeof import("../verification/verify-sheet.tsx").VerifySheet;
 type Verify = NonNullable<ShellIntegrations["verifySongEngagement"]>;
@@ -96,7 +96,8 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
       const response = await request(action, controller.signal);
       if (controller.signal.aborted || !scope.current()) return;
       if (response.status === 401) throw new DiscussionSessionExpired();
-      if (response.status !== 200) throw new Error("Verification unavailable");
+      if (response.status !== 200)
+        throw await commentWait(response) ?? new Error("Verification unavailable");
       const result = await response.json();
       if (controller.signal.aborted || !scope.current()) return;
       // An active membership completes at open, without showing a scan or polling.

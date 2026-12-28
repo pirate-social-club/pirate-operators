@@ -64,14 +64,21 @@ function newWriter(old: Policy["live"], next: { serviceHash?: string; playbackHa
     ![next.serviceHash, next.playbackHash].some(right => right === serviceHash || right === playbackHash), "private_live_writer_reused");
 }
 
-/** Members proved that they are human to one app. Under another one the site
- * would not know their copied memberships, and could not make new ones. */
+/** The lost site chose comments with one app, or none. Under another app it would
+ * not know the copied memberships, and without one the comments would be gone. */
 function sameVerification(old: Pick<Policy, "graph">, next: Pick<Policy, "graph">) {
   const [before, now] = [old, next].map(({ graph }) => {
     const text = graph?.applicationBindings?.find(({ name }) => name === "SONG_ENGAGEMENT_PROFILE_JSON")?.text;
-    return text === undefined ? undefined : (JSON.parse(text) as { appId?: string }).appId;
+    const profile = text === undefined ? undefined : JSON.parse(text) as { requested?: boolean; appId?: string };
+    return profile?.requested ? profile.appId : undefined;
   });
-  assert(before === undefined || now === undefined || before === now, "community_return_other_verification");
+  assert(before === now, "community_return_other_verification");
+}
+
+/** Compared while the services file can still be corrected: before setup prepares what is signed. */
+export async function checkReturnedVerification(state: string, issuerDir: string, next: Pick<Policy, "graph">) {
+  const prior = await signedPolicy(join(state, "returned/state"), issuerDir);
+  if (prior) sameVerification(prior, next);
 }
 
 export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, "addresses" | "port" | "timeoutMs"> = {}) {

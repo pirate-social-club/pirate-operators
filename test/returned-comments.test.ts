@@ -17,7 +17,7 @@ import { publicSongs } from "../services/community-public.ts";
 import { HELD_WORK } from "../services/return-hold.ts";
 import { RETURN_HOLD } from "../services/return-hold-file.ts";
 import type { SongVerification } from "../services/song-engagement.ts";
-import { plansFolder, returnFiles } from "./fixtures/return-files.ts";
+import { plansFolder, returnFiles, returnPermit } from "./fixtures/return-files.ts";
 import { discussionSite } from "./fixtures/returned-comments.ts";
 
 test("copied comments and votes wait for the owner, who can clean up first, and then count as they were", async t => {
@@ -33,10 +33,10 @@ test("copied comments and votes wait for the owner, who can clean up first, and 
   type Page = { viewer: { access: string } | null; score: number; viewerVote: string | null; voteVersion: number; commentCount: number;
     canRemoveOthers?: boolean; comments: { id: string; parentId: string | null; body: string; authorId: string; score: number; moderation: string | null }[] };
   const verify: SongVerification = async scope => ({ ...scope, subject: scope.accountId, expiresAt: Date.now() + 60_000 });
-  function site(db: DatabaseSync, returnId?: string) {
+  function site(db: DatabaseSync, returnId?: string, files = returnFiles(returnId
+    ? { schema: "pirate.community-return-hold/1", copySha256: "c".repeat(64), returnId } : undefined)) {
     const DB = sqliteD1(db) as unknown as D1Database;
-    const env = { DB, COMMUNITY_NAME: "Discussion", SONG_ENGAGEMENT: verify, UPGRADE_HOLD: plansFolder(returnFiles(returnId
-      ? { schema: "pirate.community-return-hold/1", copySha256: "c".repeat(64), returnId } : undefined)) } as CommunityEnv;
+    const env = { DB, COMMUNITY_NAME: "Discussion", SONG_ENGAGEMENT: verify, UPGRADE_HOLD: plansFolder(files) } as CommunityEnv;
     const path = (post: string) => "/posts/" + post + "/engagement";
     const guest = (suffix = "", post = postId) => communityFetch(new Request(origin + "/api/public" + path(post) + suffix), env, ports);
     const signed = ({ headers, authorId }: Account, action?: object, requestId: string = crypto.randomUUID(), post = postId) =>
@@ -44,7 +44,9 @@ test("copied comments and votes wait for the owner, who can clean up first, and 
         ? { method: "POST", headers, body: JSON.stringify({ communityId, authorId, requestId, ...action }) } : { headers }), env, ports);
     const block = ({ headers }: Account, author: string) => communityFetch(new Request(`${origin}/api/profile/operator/block/${author}`,
       { method: "POST", headers, body: JSON.stringify({ blocked: true }) }), env, ports);
-    return { DB, guest, signed, block };
+    const read = ({ headers }: Account, suffix: string, post = postId) =>
+      communityFetch(new Request(origin + "/api" + path(post) + suffix, { headers }), env, ports);
+    return { DB, guest, signed, read, block };
   }
   async function ok<T = Page>(pending: Promise<Response>) {
     const response = await pending;
@@ -84,7 +86,7 @@ test("copied comments and votes wait for the owner, who can clean up first, and 
   const press = (db: DatabaseSync, returnId: string, work = "comments") =>
     db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,?)").run(`communityReturn:${returnId}:${work}`, "{}");
   const shown = (page: Page) => [page.score, page.commentCount, page.comments.map(c => [c.id, c.parentId, c.authorId, c.body, c.score])];
-  const everything = [2, 2, [[parent, null, member.authorId, "Remove this line", 0], [reply, parent, reader.authorId, "Keep this reply", 1]]];
+  const everything = [2, 2, [[parent, null, member.authorId, "Remove this line", 0], [reply, parent, reader.authorId, "Keep this reply", 1]]] as const;
 
   async function closed(db: DatabaseSync, returnId: string) {
     const returned = site(db, returnId), [owner, someone] = [enter(db, "operator", operator), enter(db, "member", member)];
@@ -99,10 +101,24 @@ test("copied comments and votes wait for the owner, who can clean up first, and 
       await held(returned.signed(someone, action, request), JSON.stringify(action));
     // The owner reads and cleans up. Writing and voting wait for the owner too.
     const page = await ok(returned.signed(owner));
-    assert.deepEqual(shown(page), everything);
+    assert.deepEqual(shown(page), [0, 2, everything[2].map(row => [...row.slice(0, 4), 0])], "comments, and no votes");
+    assert.deepEqual([page.viewerVote, page.voteVersion], [null, 0]);
     assert.deepEqual([page.canRemoveOthers, page.comments.map(c => c.moderation)], [true, ["remove", "remove"]]);
     await held(returned.signed(owner, { ...removed, body: "Owner writes" }), "owner writes");
     await held(returned.signed(owner, vote("up", 0)), "owner votes");
+    await held(returned.signed(owner, vote("up", 0, reply)), "owner votes on a comment");
+    await held(returned.read(owner, "?view=vote"), "owner reads votes");
+    await held(returned.read(owner, "?view=vote", control.postId), "owner reads votes of a song without comments");
+    // Without its record, or with the one of another copy, the same stays closed.
+    for (const files of [returnFiles(undefined, returnPermit({ copySha256: "c".repeat(64) })),
+      returnFiles({ schema: "pirate.community-return-hold/1", copySha256: "d".repeat(64), returnId }, returnPermit({ copySha256: "c".repeat(64) }))]) {
+      const lost = site(db, returnId, files);
+      await held(lost.guest("?view=vote"), "guest without the record");
+      await held(lost.read(someone, "?view=vote"), "member without the record");
+      await held(lost.read(owner, "?view=vote"), "owner without the record");
+      await held(lost.signed(someone, vote("down", 1)), "vote without the record");
+      assert.equal((await ok(lost.signed(owner))).score, 0);
+    }
     assert.deepEqual(discussion(db), before);
     return { returned, owner, someone };
   }
@@ -151,6 +167,172 @@ test("copied comments and votes wait for the owner, who can clean up first, and 
     assert.equal((await returned.signed(someone, removed, writing)).status, 200, "a receipt alone brings nothing back");
     assert.equal((await ok(returned.guest())).commentCount, 0);
   } finally { next.close(); }
+});
+
+test("until the start the owner's wallet is enough to remove comments, and for nothing else", async t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const { ports, config: { communityId }, origin, operator, member, song } = await discussionSite(db);
+  const path = "/api/posts/" + song.postId + "/engagement", returnId = "a".repeat(64);
+  // The owner never proved to be human here.
+  const verify: SongVerification = async scope => scope.accountId === "operator" ? null
+    : { ...scope, subject: scope.accountId, expiresAt: Date.now() + 60_000 };
+  const site = (back: boolean) => {
+    const env = { DB: sqliteD1(db) as unknown as D1Database, COMMUNITY_NAME: "Discussion", SONG_ENGAGEMENT: verify,
+      UPGRADE_HOLD: plansFolder(returnFiles(back ? { schema: "pirate.community-return-hold/1", copySha256: "c".repeat(64), returnId } : undefined)) } as CommunityEnv;
+    return async ({ headers, authorId }: typeof member, action?: object | string, requestId: string = crypto.randomUUID()) => {
+      const response = await communityFetch(new Request(origin + path + (typeof action === "string" ? action : ""), typeof action === "object"
+        ? { method: "POST", headers, body: JSON.stringify({ communityId, authorId, requestId, ...action }) } : { headers }), env, ports);
+      return [response.status, await response.json()] as [number, any];
+    };
+  };
+  const comment = { kind: "comment", parentId: null, body: "First" }, vote = { kind: "vote", commentId: null, vote: "up", version: 0 };
+  const ordinary = site(false), returned = site(true);
+  const [first, second] = [(await ordinary(member, comment))[1].targetId, (await ordinary(member, { ...comment, body: "Second" }))[1].targetId];
+  const remove = { kind: "remove", commentId: first }, requestId = crypto.randomUUID();
+  const asked = [403, { error: "verification_required" }], held = [503, { error: "song_discussion_temporarily_unavailable" }];
+  assert.deepEqual(await ordinary(operator, remove), asked, "an ordinary site asks for the proof");
+
+  const [status, page] = await returned(operator);
+  assert.deepEqual([status, page.canRemoveOthers, page.comments.map((c: { id: string; moderation: string }) => [c.id, c.moderation])],
+    [200, true, [[first, "remove"], [second, "remove"]]]);
+  for (const action of [comment, vote, { ...comment, verification: "open" }, "?view=vote"]) assert.deepEqual(await returned(operator, action), held);
+  assert.deepEqual(await returned(member, remove), [403, { error: "song_operator_required" }]);
+  const receipt = `?receipt=${requestId}&kind=remove&commentId=${first}&communityId=${communityId}&authorId=${operator.authorId}`;
+  assert.deepEqual(await returned(operator, receipt), [200, {}], "no receipt yet");
+  for (let i = 0; i < 2; i++) assert.deepEqual(await returned(operator, remove, requestId), [200, { requestId, targetId: first }]);
+  assert.equal((await returned(operator, receipt))[1].targetId, first);
+  assert.deepEqual((await returned(operator))[1].comments.map((c: { id: string }) => c.id), [second]);
+  for (const table of ["song_participants", "song_memberships"])
+    assert.equal(db.prepare(`SELECT 1 FROM ${table} WHERE account_id='operator'`).get(), undefined, "removing makes nobody a member");
+
+  db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,'{}')").run(`communityReturn:${returnId}:comments`);
+  assert.deepEqual(await returned(operator, { ...remove, commentId: second }), asked);
+  const [, open] = await returned(operator);
+  assert.deepEqual([open.viewer.access, open.canRemoveOthers, open.commentCount], ["verify", undefined, 1]);
+});
+
+test("after the press copied votes count for each song by itself, and before it none is shown", async t => {
+  const folder = await mkdtemp(join(tmpdir(), "returned-votes-"));
+  const original = new DatabaseSync(":memory:"), early = join(folder, "early.sqlite"), later = join(folder, "later.sqlite");
+  t.after(async () => {
+    if (original.isOpen) original.close();
+    await rm(folder, { recursive: true, force: true });
+  });
+  const { ports, config: { communityId }, origin, member, song, control } = await discussionSite(original);
+  const { authorId } = member;
+  const verify: SongVerification = async scope => ({ ...scope, subject: scope.accountId, expiresAt: Date.now() + 60_000 });
+  function access(db: DatabaseSync, headers = member.headers, returnId?: string) {
+    const env = { DB: sqliteD1(db) as unknown as D1Database, COMMUNITY_NAME: "Discussion", UPGRADE_HOLD: plansFolder(returnFiles(returnId
+      ? { schema: "pirate.community-return-hold/1", copySha256: "c".repeat(64), returnId } : undefined)) } as CommunityEnv;
+    const path = (post: string) => "/posts/" + post + "/engagement";
+    return {
+      guest: (post: string, suffix = "") =>
+        communityFetch(new Request(origin + "/api/public" + path(post) + suffix), env, ports),
+      read: (post: string, suffix = "") =>
+        communityFetch(new Request(origin + "/api" + path(post) + suffix, { headers }), { ...env, SONG_ENGAGEMENT: verify }, ports),
+      send: (post: string, action: object, requestId = crypto.randomUUID()) =>
+        communityFetch(new Request(origin + "/api" + path(post), { method: "POST", headers,
+          body: JSON.stringify({ communityId, authorId, requestId, ...action }) }), { ...env, SONG_ENGAGEMENT: verify }, ports),
+    };
+  }
+  async function success(pending: Promise<Response>) {
+    const response = await pending;
+    assert.equal(response.status, 200, await response.clone().text());
+    return await response.json() as Record<string, unknown>;
+  }
+  const up = { kind: "vote", commentId: null, vote: "up", version: 0 }, down = { ...up, vote: "down", version: 1 };
+  const comment = { kind: "comment", parentId: null, body: "Copied thread" }, id = crypto.randomUUID();
+  const live = access(original);
+  const root = await success(live.send(song.postId, comment, id));
+  await success(live.send(song.postId, { ...up, commentId: root.targetId }));
+  await success(live.send(song.postId, up));
+  // The earlier copy predates the second publication. Index its fixture receipt only after return.
+  const publication = original.prepare("DELETE FROM public_post_revisions WHERE post_id=? RETURNING *").get(control.postId)!;
+  original.prepare("UPDATE chain_scan_state SET next_block='3',checkpoint_hash=?").run(song.blockHash);
+  function publish(db: DatabaseSync) {
+    db.prepare("INSERT INTO public_post_revisions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)").run(...Object.values(publication));
+    db.prepare("UPDATE chain_scan_state SET next_block='4',checkpoint_hash=?").run(control.blockHash);
+  }
+  await backup(original, early);
+  publish(original);
+  await success(live.send(control.postId, up));
+  // Only another community has a copied comment on this post ID.
+  original.prepare(`INSERT INTO song_comments(id,community_id,post_id,account_id,created_at,body)
+    VALUES(?,?,?,'member',1,'Other community')`).run(hashText("foreign").slice(2), hashText("elsewhere"), control.postId);
+  await backup(original, later);
+  original.close();
+
+  const closed = async (pending: Promise<Response>) => {
+    const response = await pending;
+    assert.deepEqual([response.status, await response.json()], [503, { error: "song_discussion_temporarily_unavailable" }]);
+  };
+  const votes = "?view=vote", viewer = { authorId, access: "verified" };
+  for (const file of [early, later]) {
+    settleCommunity(file);
+    const db = new DatabaseSync(file);
+    try {
+      if (file === early) publish(db);
+      const token = hashText(crypto.randomUUID()).slice(2);
+      db.prepare("INSERT INTO community_sessions VALUES(?,?,?,'member','member',?,?)")
+        .run(hashText(token), communityId, origin, member.headers["x-csrf-token"], Date.now() + 300_000);
+      const returned = access(db, { ...member.headers, cookie: "__Host-community_session=" + token }, "a".repeat(64));
+      for (const { postId } of [song, control]) for (const suffix of ["", votes]) {
+        await closed(returned.guest(postId, suffix));
+        await closed(returned.read(postId, suffix));
+        await closed(returned.send(postId, down));
+      }
+      db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,'{}')").run(`communityReturn:${"a".repeat(64)}:comments`);
+      const postId = control.postId, existing = file === later;
+      assert.deepEqual(await success(returned.guest(postId)), {
+        communityId, postId, viewer: null, score: existing ? 1 : 0, viewerVote: null, voteVersion: 0,
+        commentCount: 0, comments: [], nextCursor: null,
+      });
+      const before = await success(returned.read(postId));
+      assert.deepEqual([before.viewer, before.viewerVote, before.voteVersion], [viewer, existing ? "up" : null, existing ? 1 : 0]);
+      assert.equal((await success(returned.send(postId, existing ? down : up))).targetId, postId);
+      const first = await success(returned.send(postId, { ...comment, body: "First local comment" }));
+      const page = await success(returned.guest(postId));
+      assert.deepEqual([page.score, page.commentCount], [existing ? -1 : 1, 1]);
+      assert.deepEqual((page.comments as { id: string; body: string }[]).map(c => [c.id, c.body]),
+        [[first.targetId, "First local comment"]]);
+
+      if (existing) {
+        const postId = song.postId, request = crypto.randomUUID();
+        assert.deepEqual(await success(returned.guest(postId, votes)),
+          { communityId, postId, viewer: null, score: 1, viewerVote: null, voteVersion: 0 });
+        assert.deepEqual(await success(returned.read(postId, votes)),
+          { communityId, postId, viewer, score: 1, viewerVote: "up", voteVersion: 1 });
+        assert.equal((await returned.guest(postId, votes + "&cursor=" + "0".repeat(64))).status, 400);
+        assert.equal((await returned.send(postId, down, id)).status, 409);
+        assert.equal((await returned.send(postId, up)).status, 409);
+        const receipt = await success(returned.send(postId, down, request));
+        assert.deepEqual(receipt, { requestId: request, targetId: postId });
+        assert.deepEqual(await success(returned.send(postId, down, request)), receipt);
+        assert.deepEqual(await success(returned.read(postId, votes)),
+          { communityId, postId, viewer, score: -1, viewerVote: "down", voteVersion: 2 });
+        const thread = await success(returned.guest(postId));
+        assert.deepEqual([thread.score, (thread.comments as { id: string; score: number }[]).map(c => [c.id, c.score])],
+          [-1, [[root.targetId, 1]]]);
+        db.exec("INSERT INTO karaoke_state(key,value) VALUES('blocked:member','1')");
+        assert.equal((await success(returned.guest(postId, votes))).score, 0);
+        assert.equal((await returned.send(postId, { ...up, version: 2 })).status, 403);
+      }
+    } finally {
+      db.close();
+    }
+    settleCommunity(file);
+    const again = new DatabaseSync(file);
+    try {
+      for (const { postId } of [song, control]) {
+        // The next return has its own record, so the earlier press does not count.
+        await closed(access(again, member.headers, "b".repeat(64)).guest(postId, votes));
+        await closed(access(again, member.headers, "b".repeat(64)).guest(postId));
+      }
+    } finally {
+      again.close();
+    }
+  }
 });
 
 test("durable return evidence withholds song votes across public, ordinary, named and vote-only reads without affecting restarts", async t => {

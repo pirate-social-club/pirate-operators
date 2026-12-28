@@ -25,11 +25,12 @@ import { songEngagementVerifier, type SongServeAdmission } from "./song-engageme
 import { UPGRADE_JOURNAL } from "./upgrade-hold.ts";
 
 type Release = Awaited<ReturnType<typeof web2ApplicationRelease>>;
+type Paused = "cutover" | "stale" | "unreachable";
 type Hold = {
   admission: SongServeAdmission;
   admit?(): boolean | void;
   suspend?(): void;
-  release(): void | "cutover" | "stale" | Promise<void | "cutover" | "stale">;
+  release(): void | Paused | Promise<void | Paused>;
 };
 
 // Only the serve owner can supply this, once per boot. It must bind the verified
@@ -50,7 +51,7 @@ export type LinuxSongBoot = Readonly<{
   epoch?(): number;
   suspend?(): void;
   retire?(): void;
-  acquire(): Promise<Hold | "starting" | "cutover" | "stale" | undefined>;
+  acquire(): Promise<Hold | "starting" | Paused | undefined>;
 }>;
 
 type PlanCheck =
@@ -465,7 +466,7 @@ const consumed = new WeakSet<SongServeAdmission>();
 const refused: SongDispatch = (_now, run) => run(undefined);
 
 export function linuxDiscussion(boot?: LinuxSongBoot) {
-  let retired = false, opened = false, localEpoch = 0;
+  let retired = false, opened = false, localEpoch = 0, losses = 0;
   let pendingRenewal: RenewalExpectation | undefined;
   let activeServe: { epoch: number; serve: SongServeAdmission } | undefined;
   let transition: Promise<void> = Promise.resolve();
@@ -481,6 +482,13 @@ export function linuxDiscussion(boot?: LinuxSongBoot) {
     if (!boot?.epoch) localEpoch++;
     pendingRenewal = undefined;
     activeServe = undefined;
+  };
+  // Before the first opening there is no authority to end, so the start-up
+  // answer stays usable.
+  const loseContact = (from: number) => {
+    losses++;
+    if (activeServe && currentEpoch() === from) advanceEpoch();
+    else activeServe = undefined;
   };
   const runTransition = <T>(work: () => Promise<T>): Promise<T> => {
     const next = transition.then(work, work);
@@ -500,7 +508,8 @@ export function linuxDiscussion(boot?: LinuxSongBoot) {
     env.SONG_ENGAGEMENT_PROFILE_JSON === boot.profile && env.REWARDS_PROFILE_JSON === boot.rewards &&
     env.SONG_ENGAGEMENT === undefined && env.SONG_ENGAGEMENT_VERY === undefined;
 
-  function bind(env: LinuxCommunityEnv, release?: Release): SongDispatch {
+  function bind(env: LinuxCommunityEnv, release?: Release,
+    keep?: (work: Promise<unknown>) => void): SongDispatch {
     if (retired || !boot || !release || release.generation !== host.generation || release.original.record.body.generation !== 1 ||
         (host.generation === 1 ? boot.upgrade !== undefined : !boot.upgrade || !boot.binding) ||
         host.installationId !== release.original.record.body.installationId ||
@@ -508,7 +517,8 @@ export function linuxDiscussion(boot?: LinuxSongBoot) {
       retire();
       return refused;
     }
-    return async (now, run) => {
+    const serveOnce: SongDispatch = async (now, run) => {
+      const known = losses;
       let hold: Hold | undefined;
       let myEpoch = currentEpoch();
       try {
@@ -519,13 +529,17 @@ export function linuxDiscussion(boot?: LinuxSongBoot) {
           const defer = Symbol();
           try {
             insist(!retired && matches(env) && nativeDigest(release.original) === boot.originalDigest, unavailable, 503);
+            // Whoever waited behind a lost check shares its failure. Otherwise each
+            // would spend a whole time limit in turn on a launcher that hangs.
+            if (losses !== known) throw defer;
             const acquired = await boot.acquire();
             if (acquired === "starting") {
               insist(opening, unavailable, 503);
               throw defer;
             }
-            if (acquired === "stale") {
+            if (acquired === "stale" || acquired === "unreachable") {
               insist(!retired && matches(env), unavailable, 503);
+              if (acquired === "unreachable") loseContact(startEpoch);
               throw defer;
             }
             if (acquired === "cutover") {
@@ -588,7 +602,7 @@ export function linuxDiscussion(boot?: LinuxSongBoot) {
         if (hold) {
           const held = hold;
           await runTransition(async () => {
-            let released: void | "cutover" | "stale";
+            let released: void | Paused;
             try { released = await held.release(); }
             catch { retire(); insist(false, unavailable, 503); }
             if (released === "cutover") {
@@ -608,12 +622,20 @@ export function linuxDiscussion(boot?: LinuxSongBoot) {
               if (!valid) retire();
               insist(false, unavailable, 503);
             }
-            if (released === "stale") {
+            if (released === "stale" || released === "unreachable") {
+              if (released === "unreachable") loseContact(myEpoch);
               insist(false, unavailable, 503);
             }
           });
         }
       }
+    };
+    return (now, run) => {
+      const work = serveOnce(now, run);
+      // Others wait behind this check and its release. Register it before it
+      // starts, so that a visitor who leaves cannot stop it half-way.
+      keep?.(work.then(() => {}, () => {}));
+      return work;
     };
   }
   function observe(env: LinuxCommunityEnv) {

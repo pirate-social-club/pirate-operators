@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -11,6 +11,7 @@ import { firstOpeningCheck } from "../harness/launch-setup.ts";
 import { configureBudget, reserveBudget } from "../packages/community/budgets.ts";
 import { loadEnrollment, renewPreparation } from "../packages/community/hosted-enrollment-store.ts";
 import { canonical, hashJson, object, publicId } from "../packages/community/common.ts";
+import { primaryConfiguration } from "../services/hosted-primary-runtime.ts";
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
 import { registrationIngress, signer } from "./fixtures/origin-signer.ts";
 
@@ -98,6 +99,40 @@ test("operator reads the packaged Worker's exact preparation for each signed ent
         await assert.rejects(runOrigin(fresh, input, ports, "plan"), /preparation_changed/);
         assert.deepEqual(changes, [true, false]);
       }
+    });
+    if (primary) await t.test("an approved site that differs from the signed host opens nothing and still closes", async () => {
+      await replace(String(saved));
+      const placement = { ipv4: "192.0.2.1", ipv6: null, hostFingerprint: "b".repeat(64) };
+      const signed = (placed: object) => {
+        const ingress = registrationIngress(origin, true);
+        return { ...input, hostPolicy: host.sign({ ...policy, ingress: { ...ingress, tls: { ...ingress.tls, ...placed } } }) };
+      };
+      const entry = { origin, communityId: binding.communityId, installationId: binding.directoryInstallationId,
+        enrollmentId: binding.enrollmentId, routeHash: hashJson(route), previousSequence: 0, ...placement, spkiSha256: "3".repeat(64) };
+      let service = { versionId: "before", armed: false };
+      const listing = (site: object): OriginPorts => ({ ...ports,
+        primary: primaryConfiguration({ ...pkg.configuration.primary, installations: [site] }),
+        inspect: async () => service,
+        async change(armed, _before, authorize) {
+          await authorize();
+          service = { versionId: randomUUID(), armed };
+        } });
+      const request = signed({ placement }), folder = () => mkdtemp(join(root, "approved-"));
+      const wrong = [{ ipv4: "192.0.2.2" }, { hostFingerprint: "c".repeat(64) }, { spkiSha256: "4".repeat(64) }]
+        .map(row => listing({ ...entry, ...row }));
+      const right = listing(entry), empty = await folder();
+      for (const other of wrong) await assert.rejects(runOrigin(empty, request, other, "plan"), /approved_site_mismatch/);
+      // The registrar approves IPv4 only, and an unplaced server cannot be compared.
+      for (const placed of [{}, { placement: { ...placement, ipv6: "2001:db8::1" } }])
+        await assert.rejects(runOrigin(empty, signed(placed), right, "plan"), /approved_site_mismatch/);
+      assert.deepEqual(await readdir(empty), []);
+      const opening = await folder(), planned = await runOrigin(opening, request, right, "plan");
+      const act = (io: OriginPorts, action: string) => runOrigin(opening, request, io, action, planned.review);
+      for (const other of wrong) await assert.rejects(act(other, "arm-service"), /approved_site_mismatch/);
+      assert.deepEqual([await readdir(opening), service.armed], [["preview.json"], false]);
+      assert.equal((await act(right, "arm-service")).phase, "armed");
+      assert.equal((await act(wrong[0]!, "disarm")).phase, "contained");
+      assert.equal(service.armed, false);
     });
     if (primary) await t.test("a retained primary claim survives removal without an operation", async claim => {
       await replace(String(saved));

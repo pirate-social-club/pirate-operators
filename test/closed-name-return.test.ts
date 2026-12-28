@@ -12,6 +12,8 @@ import type { ReturnedSite } from "../deploy/linux/community-return-finish.ts";
 // Install the disposable public registrar pin before linking the host modules.
 const { closedCopy } = await import("./fixtures/closed-name-return.ts");
 const { permitHostReturn, placeHostReturn } = await import("../deploy/linux/web2-host-return.ts");
+const { runHostCompose } = await import("../deploy/linux/web2-host-compose-cli.ts");
+const { hash } = await import("../deploy/linux/backend-state.ts");
 const { composeHost, composeHostIngress, measuredHostFingerprint } = await import("../deploy/linux/web2-host-compose.ts");
 const { primaryAdmission, acceptPrimaryApproval } = await import("../deploy/linux/primary-admission.ts");
 const { assertStartAllowed, RETURN_GUARD } = await import("../deploy/linux/maintenance-guard.ts");
@@ -99,16 +101,40 @@ test("a copy without private Live takes no writer, and memberships keep the veri
   const asking = (appId: string) => ({ ...policy, graph: { ...policy.graph, applicationBindings: [...policy.graph.applicationBindings,
     { name: "SONG_ENGAGEMENT_PROFILE_JSON", text: JSON.stringify({ requested: true, appId }) }] } });
   await f.put(join(opened, "state/service/service-secrets/backend.json"), { bindingPolicy: f.sign(asking("members")) });
-  await place();
+  const placed = await place();
+  assert("names" in placed && placed.names?.hns && "primary" in placed.names.hns);
+  const { facts, services, issuer, bootstrap } = await f.moved(placed.names.hns.primary.tls);
   const provision = join(request.setup, "provision.json"), plans = join(state, "plans");
+  const setupFile = (name: string) => join(request.setup, name);
+  const compose = async (songEngagement?: object) => {
+    const text = JSON.stringify({ ...services, ...(songEngagement && { songEngagement }) });
+    await f.put(setupFile("services.json"), text);
+    await f.put(setupFile("bootstrap.json"), bootstrap);
+    await f.put(setupFile("compose.json"), { facts, services: setupFile("services.json"), servicesSha256: hash(text), issuer,
+      identities: setupFile("public/identities.json"), bootstrap: setupFile("bootstrap.json"), output: setupFile("public/host-1") });
+    return await runHostCompose("compose", setupFile("compose.json")) as { review: { communityId: string } };
+  };
+  // The services file can be corrected until setup prepares what is signed. So it is refused before that.
+  for (const wrong of [{ requested: true, veryAppId: "others" }, { enabled: false, veryAppId: "members" }, undefined]) {
+    await assert.rejects(compose(wrong), { message: "community_return_other_verification" });
+    assert.deepEqual((await readdir(setupFile("public"))).filter(name => name.startsWith("host-1")), []);
+    assert.deepEqual(await readdir(plans), []);
+  }
   const permit = async (body: object) => {
     await f.put(provision, { bindingPolicyBody: body });
     return permitHostReturn({ state, plans, issuerDir: join(keys, "issuer"), provision });
   };
   // Every copied membership names this app. With another one no member could write again.
-  await assert.rejects(permit(asking("others")), { message: "community_return_other_verification" });
+  for (const wrong of [asking("others"), policy])
+    await assert.rejects(permit(wrong), { message: "community_return_other_verification" });
   assert.deepEqual(await readdir(plans), []);
   await permit(asking("members"));
+  assert.equal((await compose({ requested: true, veryAppId: "members" })).review.communityId, f.original.communityId);
+
+  // A site that had no comments does not get them by the way either.
+  await f.put(join(state, "returned/state/service/service-secrets/backend.json"), { bindingPolicy: f.sign(policy) });
+  await assert.rejects(permit(asking("members")), { message: "community_return_other_verification" });
+  await permit(policy);
 });
 
 test("move an approved primary without Live to a closed replacement", async t => {

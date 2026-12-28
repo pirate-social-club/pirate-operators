@@ -98,8 +98,9 @@ test("only matching installed authority yields an uninstalled peer unit for the 
   const args = { node: "/fixture/node", program: "/fixture/" + program, configPath: "/fixture/service.json" };
   const unit = plan.unit(args).split("\n");
   for (const line of ["User=1000", "RuntimeDirectory=fixture/private-live", "RuntimeDirectoryMode=0700",
-    "RuntimeDirectoryPreserve=no", "Restart=no", "InaccessiblePaths=/run/fixture/inputs", "PrivatePIDs=yes",
-    "ExecStart=" + [args.node, args.program, args.configPath, plan.digest].join(" ")]) assert(unit.includes(line), line);
+    "RuntimeDirectoryPreserve=no", "Restart=no", "InaccessiblePaths=/run/fixture/inputs",
+    "ExecStart=!/usr/bin/unshare --pid --fork --mount-proc /usr/bin/setpriv --reuid=1000 --regid=1000 --clear-groups --bounding-set=-all " +
+      [args.node, args.program, args.configPath, plan.digest].join(" ")]) assert(unit.includes(line), line);
   assert(!unit.includes("[Install]") && !unit.join("").includes(token) && !plan.config.includes(token));
   assert(!unit.join("").includes(writerToken) && !plan.config.includes(writerToken));
   assert.throws(() => plan.unit({ ...args, configPath: "/fixture/a\nUser=root" }));

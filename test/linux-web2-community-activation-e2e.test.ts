@@ -4992,12 +4992,13 @@ test(
         // What the lost server may have done after the copy waits for the owner.
         const returnedOwner = await signIn(controllerAccount);
         const held = await callIngress("/api/operator/return", { headers: { cookie: returnedOwner.cookie } });
-        assert.deepEqual(await held.json(), { held: ["broadcasts", "comments", "payouts", "drawings"], drawings: [] });
+        const { createdAt } = JSON.parse(await readFile(join(sandbox, "opened/copy-result.json"), "utf8")) as { createdAt: string };
+        assert.deepEqual(await held.json(), { held: ["broadcasts", "comments", "payouts", "drawings"], drawings: [], copiedAt: createdAt });
         const lostBot = await newTelegram.setup.read();
         assert.equal(lostBot.state, "disconnected");
         assert.equal((await connectBot(newTelegram, lostBot.generation)).state, "connected");
         console.log(JSON.stringify({ event: "activated-community-returned", communityId: expectedCommunityId,
-          activation: finished.activation?.transactionHash, study, dance: dance?.version, held: 3, telegram: "connected again" }));
+          activation: finished.activation?.transactionHash, study, dance: dance?.version, held: 4, telegram: "connected again" }));
       }
     } finally {
       for (const cleanup of cleanups.reverse()) {

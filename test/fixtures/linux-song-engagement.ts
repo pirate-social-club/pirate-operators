@@ -162,8 +162,9 @@ test("only a live discussion boot can enroll, retry or change a vote", async t =
     const state: {
       status: number; digest: string; expiresAt: number;
       lastNonce?: string; replayNonce?: string; onFetch?: () => void | Promise<void>;
+      transport?: (init?: RequestInit) => Promise<Response>;
     } = { status: 200, digest: hashText(raw).slice(2), expiresAt: Date.now() + 120000 };
-    const local = { async fetch(input: string) {
+    const local = { async fetch(input: string, init?: RequestInit) {
       const parsed = new URL(input);
       assert.equal(parsed.origin, "http://discussion-launch");
       assert.equal(parsed.pathname, "/current");
@@ -176,6 +177,7 @@ test("only a live discussion boot can enroll, retry or change a vote", async t =
       if (commitCheck && ++commitCheck.reads === 2)
         commitCheck.found = await app.db.prepare("SELECT count(*) AS n FROM song_commands WHERE request_id=?")
           .bind(commitCheck.requestId).first<number>("n");
+      if (state.transport) return state.transport(init);
       if (state.status === 423)
         return Response.json({ status: "cutover", digest: state.digest, expiresAt: state.expiresAt, nonce: replyNonce }, { status: 423 });
       if (state.status === 425 || state.status === 503)
@@ -1349,6 +1351,192 @@ test("only a live discussion boot can enroll, retry or change a vote", async t =
     });
     assert.equal(r3.status, 200);
   }
+
+  // 5. A check that got no whole answer is the only temporary failure. It can fail by:
+  // reviving authority or a palm scan from before it; replaying an action whose reply
+  // was lost; turning a real refusal afterwards into something temporary; closing the
+  // site for good when it comes before the first opening; or holding up other visitors
+  // behind a check that hangs or whose visitor has left.
+  let fault: "drop" | "cut" | "hang" = "drop";
+  const unreachable = createServer((_req, res) => {
+    if (fault === "hang") return;
+    if (fault === "drop") return void res.destroy();
+    res.writeHead(200, { "content-type": "application/json", "content-length": "200" });
+    res.write('{"digest":"', () => res.destroy());
+  });
+  await new Promise<void>((resolve, reject) => {
+    unreachable.once("error", reject);
+    unreachable.listen(0, "127.0.0.1", resolve);
+  });
+  t.after(async () => {
+    unreachable.closeAllConnections();
+    await new Promise<void>(resolve => unreachable.close(() => resolve()));
+  });
+  const unreachableAddress = unreachable.address();
+  assert(unreachableAddress && typeof unreachableAddress === "object");
+  const down = (init?: RequestInit) => network("http://127.0.0.1:" + unreachableAddress.port + "/current", init);
+  const lossBoot = rendered(2), lossIsolate = createInstalledLinuxCommunity();
+  const sendLoss = (body?: object) => call(body, lossIsolate, lossBoot.bindings);
+  const saved = async () => (await app.db.prepare(`SELECT (SELECT count(*) FROM song_comments) comments,
+    (SELECT count(*) FROM song_commands) commands`).first<{ comments: number; commands: number }>())!;
+
+  // 5a. Before the first opening, a lost check still leaves the start-up answer usable.
+  lossBoot.state.transport = down;
+  await denied(await sendLoss(next));
+  lossBoot.state.transport = undefined;
+  lossBoot.state.status = 425;
+  await denied(await sendLoss(next));
+  lossBoot.state.status = 200;
+  assert.equal(await invited(lossIsolate, lossBoot.bindings), true);
+
+  // 5b. On entry: dropped, cut off part-way, and never answered within the real limit.
+  for (fault of ["drop", "cut", "hang"] as const) {
+    const pending = otherOpen();
+    installedRequest = true;
+    assert.equal((await ok(await callAs(other, pending, lossIsolate, lossBoot.bindings))).state, "pending");
+    lossBoot.state.transport = down;
+    await denied(await sendLoss(next));
+    const lostNonce = lossBoot.state.lastNonce;
+    lossBoot.state.transport = undefined;
+    await denied(await callAs(other, { ...pending, verification: "poll" }, lossIsolate, lossBoot.bindings),
+      "verification_changed", 409);
+    installedRequest = false;
+    assert.notEqual(lossBoot.state.lastNonce, lostNonce);
+    assert.deepEqual(await ok(await sendLoss(next)), changed);
+  }
+  fault = "drop";
+
+  // 5c. On release, after the comment is saved: no reply, one effect, one receipt.
+  let checks = 0;
+  const beforeLoss = await saved();
+  const lostReply = { ...command(), kind: "comment", body: "Saved once", parentId: null };
+  lossBoot.state.onFetch = () => { if (++checks === 2) lossBoot.state.transport = down; };
+  await denied(await sendLoss(lostReply));
+  assert.equal(checks, 2);
+  lossBoot.state.onFetch = undefined;
+  lossBoot.state.transport = undefined;
+  const afterLoss = { comments: beforeLoss.comments + 1, commands: beforeLoss.commands + 1 };
+  assert.deepEqual(await saved(), afterLoss);
+  const lostReceipt = await ok(await sendLoss(lostReply));
+  assert.equal(lostReceipt.requestId, lostReply.requestId);
+  assert.deepEqual(await ok(await sendLoss(lostReply)), lostReceipt);
+  assert.deepEqual(await saved(), afterLoss);
+
+  // 5d. Someone already admitted when another visitor's check is lost gets no reply either.
+  veryEntered = deferred<void>();
+  veryRelease = deferred<void>();
+  let admittedR1: Promise<Response> | undefined;
+  try {
+    onVeryFetch = async () => { veryEntered.resolve(); await veryRelease.promise; };
+    installedRequest = true;
+    admittedR1 = callAs(other, otherOpen(), lossIsolate, lossBoot.bindings);
+    assert.equal(await Promise.race([
+      veryEntered.promise.then(() => "entered" as const),
+      admittedR1.then(() => "settled" as const, () => "settled" as const),
+    ]), "entered");
+    lossBoot.state.transport = down;
+    assert.equal(await invited(lossIsolate, lossBoot.bindings), undefined);
+    lossBoot.state.transport = undefined;
+    onVeryFetch = undefined;
+    veryRelease.resolve();
+    await denied(await admittedR1);
+  } finally {
+    onVeryFetch = undefined;
+    lossBoot.state.transport = undefined;
+    veryRelease.resolve();
+    await Promise.allSettled([admittedR1]);
+    installedRequest = false;
+  }
+  assert.equal(await invited(lossIsolate, lossBoot.bindings), true);
+
+  // 5e. A visitor leaves during the entry check, then during the release check, with
+  // another waiting behind. The work must already be registered with the runtime, and
+  // the one waiting shares the failure instead of spending a whole limit of its own.
+  // Node keeps abandoned work alive by itself, so this does not prove workerd does.
+  const visit = (body: object) => {
+    const kept: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (work: Promise<unknown>) => { kept.push(work); }, passThroughOnException() {} };
+    const answer = lossIsolate.fetch(new Request(url, { method: "POST", body: JSON.stringify(body), headers: {
+      cookie: account.cookie, origin: deployment.origin, "x-csrf-token": account.session.csrf,
+      "content-type": "application/json" } }), { ...lossBoot.bindings }, ctx as unknown as ExecutionContext);
+    answer.catch(() => {});
+    return { answer, kept };
+  };
+  const left = { ...command(), kind: "comment", body: "Left early", parentId: null };
+  for (const [body, at] of [[next, 1], [left, 2]] as const) {
+    const checkEntered = deferred<void>(), checkRelease = deferred<void>();
+    checks = 0;
+    lossBoot.state.onFetch = async () => {
+      if (++checks !== at) return;
+      lossBoot.state.transport = down;
+      checkEntered.resolve();
+      await checkRelease.promise;
+    };
+    const leaving = visit(body);
+    try {
+      assert.equal(await Promise.race([
+        checkEntered.promise.then(() => "entered" as const),
+        leaving.answer.then(() => "settled" as const, () => "settled" as const),
+      ]), "entered");
+      assert(leaving.kept.length > 0);
+      const waiting = visit(next);
+      for (let i = 0; i < 500 && !waiting.kept.length; i++) await new Promise(resolve => setTimeout(resolve, 10));
+      assert(waiting.kept.length > 0);
+      checkRelease.resolve();
+      await Promise.all(leaving.kept);
+      await denied(await waiting.answer);
+      assert.equal(checks, at);
+    } finally {
+      checkRelease.resolve();
+      await Promise.allSettled([leaving.answer]);
+      lossBoot.state.onFetch = undefined;
+      lossBoot.state.transport = undefined;
+    }
+    assert.deepEqual(await ok(await sendLoss(next)), changed);
+  }
+  const leftReceipt = await ok(await sendLoss(left));
+  assert.equal(leftReceipt.requestId, left.requestId);
+  assert.deepEqual(await saved(), { comments: afterLoss.comments + 1, commands: afterLoss.commands + 1 });
+
+  // 5f. After a lost check, every real refusal is still permanent for this instance.
+  const refusals: ((boot: ReturnType<typeof rendered>) => Partial<LinuxCommunityEnv> | void)[] = [
+    boot => { boot.state.status = 503; },
+    boot => { boot.state.status = 425; },
+    boot => { boot.state.expiresAt = 1; },
+    boot => { boot.state.digest = "a".repeat(64); },
+    boot => { boot.state.replayNonce = boot.state.lastNonce; },
+    boot => { boot.state.transport = async () => new Response("{"); },
+    () => { files.set("web2-restore-journal.json", {}); },
+    () => { files.set("web2-renewal-cutover.json", {}); },
+    () => { files.set("web2-launch.json", launch); },
+    () => ({ REWARDS_PROFILE_JSON: "{}" }),
+    () => ({ NATIVE_DISCUSSION_JSON: rendered(2).bindings.NATIVE_DISCUSSION_JSON }),
+  ];
+  for (const refuse of refusals) {
+    const boot = rendered(2), isolate = createInstalledLinuxCommunity(), { digest } = boot.state;
+    assert.equal(await invited(isolate, boot.bindings), true);
+    boot.state.transport = down;
+    assert.equal(await invited(isolate, boot.bindings), undefined);
+    boot.state.transport = undefined;
+    const change = refuse(boot);
+    assert.equal((await call(next, isolate, { ...boot.bindings, ...change })).status, 503);
+    Object.assign(boot.state, { status: 200, digest, expiresAt: Date.now() + 120000, replayNonce: undefined, transport: undefined });
+    for (const name of ["web2-restore-journal.json", "web2-renewal-cutover.json"]) files.delete(name);
+    files.set("web2-launch.json", successor);
+    assert.equal(await invited(isolate, boot.bindings), undefined);
+    await denied(await call(next, isolate, boot.bindings));
+  }
+  // The hold of a return refuses after a lost check too, but it is not permanent.
+  const holdBoot = rendered(2), holdIsolate = createInstalledLinuxCommunity();
+  assert.equal(await invited(holdIsolate, holdBoot.bindings), true);
+  holdBoot.state.transport = down;
+  assert.equal(await invited(holdIsolate, holdBoot.bindings), undefined);
+  holdBoot.state.transport = undefined;
+  files.set("web2-return-hold.json", validReturnHold);
+  await heldOnReturn(await call(next, holdIsolate, holdBoot.bindings));
+  await heldOnReturn(await publicRead(holdIsolate, holdBoot.bindings));
+  files.delete("web2-return-hold.json");
+  assert.equal(await invited(holdIsolate, holdBoot.bindings), true);
 
   t.diagnostic("One enrollment, serialized cutover continuity, cleanup-race and interleaving checks, three stable replays and one vote change on generation two");
 });

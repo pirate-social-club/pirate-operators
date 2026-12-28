@@ -117,4 +117,4 @@ If the marker is missing or damaged but the file is known to be the latest one, 
 
 `run-offline.sh <node binary>` runs the suite in a sandbox without network access. It needs `bwrap` and `flock`. The suite is not part of `npm test` or CI, because it needs that sandbox.
 
-`run-installer-offline.sh <node binary> <caddy binary> <bee binary>` runs the installer's suite the same way. It stops the installer after every write, simulates a power loss at each of those points, and checks the result with the real programs. It does not cover systemd starting the units, real accounts, a mounted disk, a public certificate or a synchronized node.
+`run-installer-offline.sh <node binary> <caddy binary> <bee binary>` runs the installer's suite the same way. It stops the installer after every write, simulates a power loss at each of those points, and checks the result with the real programs. `test/writer-installer.test.ts` runs the same suite in the ordinary checks, without the one case that needs the real Bee and Caddy. It does not cover systemd starting the units, real accounts, a mounted disk, a public certificate or a synchronized node.

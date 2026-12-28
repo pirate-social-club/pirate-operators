@@ -40,6 +40,7 @@ anything that changed:
 | Stop | Meaning |
 | --- | --- |
 | `author_account_taken` | Another account already has the author's name or its user ID 986 |
+| `private_live_unsupported` | The server cannot start the two programs in a process namespace of their own. This stops before the review |
 | `installed_release_changed` | A file of the installed release differs from the reviewed release |
 | `private_live_installation_changed` | An installed program, setting or unit differs. `path` names it |
 | `private_live_socket_not_ready` | A socket does not listen. `next` has the command |
@@ -68,7 +69,7 @@ one test Live with a spending limit before anybody sells one.
 2. Keep the existing writer and all paid records. The original peer
    configuration, running release and incoming release must agree on
    all five writer file digests. The reviewed `bee-proxy.mjs` SHA-256 is
-   `7dbdbaa0716ccbde8c4d2bf9f494f1a33ae1d4819aceb19cca86a32ee260a09c`.
+   `760a795faf722248c3aef28b1a79e8e8b1670c4cdc0eaf9461ecb8cc0aa56459`.
    A writer change needs a separate plan
    that works on both upgrade and return. Do not replace the writer to
    satisfy an incompatible shipment.

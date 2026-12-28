@@ -742,6 +742,7 @@ class WholeInstallation(Case):
                 path.write_text(text)
                 self.stops("choices_invalid", lambda: iw.load_choices(path))
 
+    @unittest.skipUnless((TOOLS / "bee").exists(), "needs the real Bee, Caddy and Node of run-installer-offline.sh")
     def test_real_programs_from_first_run_to_upload_check_and_loss(self):
         """The packaged Bee, Node, Caddy and proxy. Only systemd, accounts and Bee's network are stood in."""
         root = fresh()
@@ -959,6 +960,12 @@ class BesideSite(Case):
             with self.subTest(change):
                 path.write_text(json.dumps({**CHOICES, "site": self.SITE, **change}))
                 self.stops("choices_invalid", lambda: iw.load_choices(path))
+        for site in ("club.77c", "club.jazleeuw"):  # A Handshake ending may hold digits.
+            path.write_text(json.dumps({**CHOICES, "site": site, "lineMbit": 500}))
+            self.assertEqual(iw.load_choices(path)["site"], site)
+        for site in ("club.7", "club.0x1", "192.0.2.1"):
+            path.write_text(json.dumps({**CHOICES, "site": site, "lineMbit": 500}))
+            self.stops("choices_invalid", lambda: iw.load_choices(path))
         path.write_text(json.dumps({**CHOICES, "lineMbit": 500}))  # A server of its own has no site to protect.
         self.stops("choices_invalid", lambda: iw.load_choices(path))
 
@@ -988,9 +995,20 @@ class BesideSite(Case):
         self.stops("choices_invalid", lambda: iw.load_choices(path))
 
     def test_the_author_account_comes_first_and_never_shares_its_number(self):
-        host = Beside(fresh())
-        self.waits(host)
+        host, path = Beside(fresh()), Path("/tmp/work/choices.json")
+        path.write_text(json.dumps({"gnosisRpcUrl": CHOICES["gnosisRpcUrl"], "site": self.SITE, "lineMbit": 500}))
+        with self.assertRaises(wb.Stop) as caught:
+            iw.Setup(host, iw.load_choices(path), self.small).main()
+        self.assertEqual(caught.exception.report["status"], "awaiting_site")
         self.assertEqual(host.accounts[:3], [osv.AUTHOR, iw.BEE, iw.PROXY])
+        # An ordinary site never uses the account, so a taken number cannot stop its writer or an update of it.
+        ordinary = Beside(fresh())
+        for _ in range(2):
+            self.waits(ordinary)
+        self.assertNotIn(osv.AUTHOR, ordinary.accounts)
+        with contextlib.suppress(wb.Stop):  # There is no site here to make a right for. The account still comes first.
+            iw.Setup(ordinary, {**CHOICES, "site": self.SITE, "lineMbit": 500}, self.small).reserve_playback(self.SITE, "203.0.113.10", "/tmp/work/no-site")
+        self.assertEqual(ordinary.accounts[-1], osv.AUTHOR)
         alone = StandIn(fresh())
         with contextlib.suppress(wb.Stop):
             iw.Setup(alone, dict(CHOICES), self.small).main()

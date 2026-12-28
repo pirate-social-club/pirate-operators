@@ -6,6 +6,7 @@ import { isIPv4 } from "node:net";
 import { dirname, join } from "node:path";
 import { exact, object } from "../../packages/community/common.ts";
 import { httpsOrigin } from "../../packages/community/manifest-core.ts";
+import { namedHost } from "../../packages/community/named-host.ts";
 import { privateDirectory, privateFile, syncDirectory, writePrivateFileOnce } from "./backend-state.ts";
 
 export interface PhoneAddress {
@@ -24,7 +25,8 @@ export function phoneAddressFrom(input: unknown): PhoneAddress {
   assert(Array.isArray(row.origins) && row.origins.length > 0);
   const origins = Array.from(row.origins, value => {
     const origin = httpsOrigin(value);
-    assert(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*$/.test(new URL(origin).hostname));
+    const { hostname } = new URL(origin);
+    assert(hostname.includes(".") && namedHost(hostname));
     return origin;
   });
   assert(new Set(origins).size === origins.length);

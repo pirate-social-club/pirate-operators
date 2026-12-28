@@ -10,6 +10,9 @@ const en = {
   cidCopied: "CID copied",
   cidFailed: "Couldn’t copy the CID.",
   report: "Report",
+  replyingTo: "Replying to",
+  comment: "comment",
+  tooManyComments: "Too many comments in the last hour. Try again after {time}.",
   linkCopied: "Link copied",
   copyFailed: "Couldn’t copy the link.",
   oneWallet: "Use one wallet; a second wallet can’t claim another share.",
@@ -24,6 +27,9 @@ const ar: MessageCatalog<Key> = {
   cidCopied: "تم نسخ معرّف المحتوى",
   cidFailed: "تعذّر نسخ معرّف المحتوى.\u200f",
   report: "إبلاغ",
+  replyingTo: "ردًا على",
+  comment: "التعليق",
+  tooManyComments: "التعليقات كثيرة خلال آخر 60 دقيقة. أعد المحاولة بعد الساعة {time}.",
   linkCopied: "تم نسخ الرابط",
   copyFailed: "تعذّر نسخ الرابط.\u200f",
   oneWallet: "استخدم محفظة واحدة؛ لا يمكن لمحفظة ثانية المطالبة بحصة أخرى.",
@@ -32,3 +38,8 @@ const ar: MessageCatalog<Key> = {
 export const songPageCatalog = (locale: LocaleCode): MessageCatalog<Key> =>
   locale === "ar" ? ar : en;
 export const songPageText = (key: Key): string => songPageCatalog(liveStatusLocale())[key];
+/** Names the first full minute after the wait, which stays true while it is on the page. */
+export const tooManyComments = (untilMs: number, locale = liveStatusLocale()) =>
+  songPageCatalog(locale).tooManyComments.replace("{time}",
+    new Intl.DateTimeFormat(locale === "ar" ? "ar" : "en-GB", { hour: "2-digit", minute: "2-digit" })
+      .format(Math.ceil(untilMs / 60_000) * 60_000));
