@@ -120,6 +120,9 @@ test("production paired setup " + mode + " recovers the registrar's original aft
     request.headers.get("xi-api-key") === speechKey
       ? elevenLabsAccepts(request)
       : new Response("refused", { status: 401 });
+  // What the owner reads before the first approval comes from the signed policy, never from a command.
+  const comments = { DNS: undefined, ENS: { enabled: false }, HNS: { requested: true } }[mode];
+  const applicationBindings = comments ? [{ name: "SONG_ENGAGEMENT_PROFILE_JSON", text: JSON.stringify(comments) }] : [];
   let configPath: string | undefined;
   wizard = await hostedWizardFixture({
     observeInstallationAttempts: true,
@@ -142,7 +145,7 @@ test("production paired setup " + mode + " recovers the registrar's original aft
             bindingPolicy: installed.provisionSigner({
               schema: "pirate.web2-runtime-binding-policy/1", bootstrapArtifactDigest: artifactDigest,
               bootstrapSourceDigest: sourceDigest, installationId: installed.installationId, generation: 1,
-              graph: { installationId: installed.installationId, applicationBindings: [], secretBindings: [], actors: [] },
+              graph: { installationId: installed.installationId, applicationBindings, secretBindings: [], actors: [] },
               target: { installationId: installed.installationId }, origin: "https://" + hostname,
               ...(named ? { ingress: named.ingress } : {}),
               currentAdmissionFile: join(directory, "admission.json"), bindingDirectory: directory,
@@ -173,6 +176,7 @@ test("production paired setup " + mode + " recovers the registrar's original aft
   assert.equal((await f.raw("POST", "/api/web2/dns-select", {}, { csrf: "incorrect" })).status, 403);
   const initial = await f.state();
   assert.equal(initial.phase, "empty");
+  assert.equal(initial.comments, mode === "HNS");
   const preparedInput = { ...f.prepareInput, ...(named ? { communityAddress: named.address } : {}) };
   assert.deepEqual(initial.serverPublisher, {
     address: services.registration.scope.publisher, custodyBindingDigest: services.registration.custody.custodyBindingDigest,

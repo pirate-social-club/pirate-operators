@@ -82,7 +82,7 @@ The owner decides about votes and comments on songs before the first run of setu
 "songEngagement": { "requested": true, "veryAppId": "<Very app ID>" }
 ```
 
-Members prove once with a palm scan in the Very app that they are human, and the app ID belongs to that check. It is signed with the rest and cannot be changed, so try it with one real palm scan before step 6. In a source checkout, `npm run very:probe -- --live --app-id "$VERY_APP_ID"` opens a test page for that, and the verifier must answer `valid`. Without that answer, do not sign.
+Members prove once with a palm scan in the Very app that they are human, and the app ID belongs to that check. It is signed with the rest and cannot be changed, so try it with one real palm scan before the first run of setup in [step 3](#run-setup-for-the-first-time), which already fixes the ID. In a source checkout, `npm run very:probe -- --live --app-id "$VERY_APP_ID"` opens a test page for that, and the verifier must answer `valid`. Without that answer, do not start setup.
 
 When setup stops at `awaiting_review` in step 6, and before the reviewer approves, the administrator looks at what will be signed:
 
@@ -91,7 +91,7 @@ When setup stops at `awaiting_review` in step 6, and before the reviewer approve
 sudo jq '[.bindingPolicyBody.graph.applicationBindings[] | select(.name == "SONG_ENGAGEMENT_PROFILE_JSON").text | fromjson | {requested, appId}]' "$HOST_FILES/provision.json"
 ```
 
-It must show one entry with `"requested": true` and the app ID that was tried. An empty list `[]` means that votes and comments are off: stop and do not approve.
+It must show one entry with `"requested": true` and the app ID that was tried. An empty list `[]` means that votes and comments are off for good. That is right only if setup was started with `--without-comments`. Otherwise stop and do not approve. The owner sees the same choice as “Votes and comments” in Approval 1.
 
 ### What can never be changed
 
@@ -1128,7 +1128,7 @@ jq -es --arg app "$DISCUSSION_APP_ID" --arg community "$COMMUNITY_ID" --arg priz
 ' services.json
 ```
 
-Require `true` and exit code 0. Otherwise stop here. Correct the unprepared file and repeat the check. With the ID saved in step 3, setup refuses any other request with `discussion_requirement_unmet` before it prepares anything. It does not check the prize ID, and without a saved ID it accepts omission and some disabled requests. `launch-setup.ts --check` does not enforce this requirement. Record the checked file’s SHA-256 with `sha256sum services.json` and compare it with the server copy before using its digest in `choices.json`. Use the same bytes for the launch settings. Leave existing installations and returns on their original settings.
+Require `true` and exit code 0. Otherwise stop here. Correct the unprepared file and repeat the check. With the ID saved in step 3, setup refuses any other request with `discussion_requirement_unmet` before it prepares anything. It does not check the prize ID. After `--without-comments` it refuses any request with `comments_not_chosen`. Only a setup that an older version began has neither choice saved, and then it accepts omission and some disabled requests. `launch-setup.ts --check` does not enforce this requirement. Record the checked file’s SHA-256 with `sha256sum services.json` and compare it with the server copy before using its digest in `choices.json`. Use the same bytes for the launch settings. Leave existing installations and returns on their original settings.
 
 ### Publishing terms
 
@@ -1214,6 +1214,7 @@ Redirecting stdin from `/dev/null` makes setup stop cleanly at `awaiting_review`
 | `preflight_refused` | Correct the listed check and rerun. `endpoint_reachability` means that [the registration service](#registration-service) does not answer, normally because it has not been created yet. The missing storage and speech keys are expected and are not listed |
 | `waiting_for_current_block` | The newest block is too old. Rerun after a minute |
 | `discussion_requirement_unmet` | `songEngagement` does not request discussion with the ID saved in step 3. Nothing was prepared. Correct `services.json`, repeat [its check](#check-song-discussion-before-sending-the-files), and change its digest in `choices.json` |
+| `comments_not_chosen` | Setup was started with `--without-comments`, but `services.json` has `songEngagement` or is not valid. Nothing was prepared. Correct `services.json` and change its digest in `choices.json`. The choice itself cannot be changed on this server |
 | `awaiting_review` | This is the normal stop |
 
 At `awaiting_review` it prints a `review` object and a `commitment`. The recorded preflight took 10 seconds and the preparation about 5. The reviewer compares every value with the launch record, including installation ID, origin, server address, community ID, all addresses, source commit, image, registrar, signing origin, allowed origins and dates. For Rewards, also run [the two checks before approval](BARE-SERVER-REFERENCE.md#check-the-payout-account).

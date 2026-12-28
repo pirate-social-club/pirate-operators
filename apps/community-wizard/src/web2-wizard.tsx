@@ -2555,8 +2555,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
       })),
     ];
     const f = failure();
-    if (kind === "register") rows.push({ label: "Connected wallet", value: v.selection!.controller });
-    else if (f?.kind === "approval" && f.error === "wrong-wallet")
+    if (kind === "register") {
+      if (v.comments !== undefined) rows.push(isArabic()
+        ? { label: "التصويت والتعليقات", value: v.comments ? "مفعّلة" : "غير مفعّلة، ولا يمكن إضافتها لاحقًا" }
+        : { label: "Votes and comments", value: v.comments ? "On" : "Off, can’t be added later" });
+      rows.push({ label: "Connected wallet", value: v.selection!.controller });
+    } else if (f?.kind === "approval" && f.error === "wrong-wallet")
       rows.push({ label: "Wallet", value: v.selection!.controller.replace(/^(0x.{4}).*(.{4})$/, "$1…$2") });
     return kind === "install" ? [...rows, { label: "Server", value: "This server" }] : rows;
   };
