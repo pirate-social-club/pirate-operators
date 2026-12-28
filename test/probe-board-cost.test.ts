@@ -3,6 +3,7 @@
 import { build } from "esbuild";
 import { Miniflare } from "miniflare";
 import { launchSongBoard as newBoard } from "../services/probe-new-host.ts";
+import { songBoardAuthority as newAuthority } from "../services/probe-new-days.ts";
 import { launchSongBoard as oldBoard } from "../services/launch-leaderboard-host.ts";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -166,14 +167,16 @@ test("PROBE board cost, old and new", { timeout: 3000000 }, async t => {
     stdin: { resolveDir: new URL("..", import.meta.url).pathname, loader: "ts", contents: `
       import { launchSongBoard as newBoard } from "./services/probe-new-host.ts";
       import { launchSongBoard as oldBoard } from "./services/launch-leaderboard-host.ts";
-      import { songBoardAuthority } from "./services/launch-days.ts";
+      import { songBoardAuthority as oldAuthority } from "./services/launch-days.ts";
+      import { songBoardAuthority as newAuthority } from "./services/probe-new-days.ts";
       const { deployment, postId, cookie, at } = JSON.parse(SETUP);
       export default { async fetch(request, env) {
         const url = new URL(request.url);
         if (url.pathname === "/ping") return new Response("ok");
         if (url.pathname === "/db") return Response.json(await env.DB.prepare("SELECT 1 AS ok").first());
-        const authority = await songBoardAuthority(env.DB, deployment, postId, async () => true);
-        const read = url.searchParams.get("v") === "old" ? oldBoard : newBoard;
+        const old = url.searchParams.get("v") === "old";
+        const authority = await (old ? oldAuthority : newAuthority)(env.DB, deployment, postId, async () => true);
+        const read = old ? oldBoard : newBoard;
         return Response.json(await read(new Request(deployment.origin + "/board", { headers: { cookie } }),
           env.DB, deployment, postId, authority, () => at));
       } };` },
@@ -227,7 +230,7 @@ test("PROBE board cost, old and new", { timeout: 3000000 }, async t => {
           }
           return statement;
         } };
-        const authority = await songBoardAuthority(timed, deployment, song.postId, async () => true);
+        const authority = await (version === "old" ? songBoardAuthority : newAuthority)(timed, deployment, song.postId, async () => true);
         const started = performance.now();
         boards[version] = await read(new Request(deployment.origin + "/board", { headers: { cookie } }), timed, deployment, song.postId, authority, () => at);
         times.push(performance.now() - started);
