@@ -1330,7 +1330,19 @@ Plan and arm only now, when the owner is present for approval 2. The owner may t
 The next step depends on the main address.
 
 - With an ordinary web address, use a new empty `ORIGIN_JOURNAL`, run `plan` again, have its `review` approved and arm once. That is allowed only if no registration was sent. First run `observe` with the old `REQUEST` and `REVIEW`. If it says `signed`, `dispatched`, `confirming`, `safe` or `closed`, follow that original instead. An error settles nothing.
-- With a Handshake name as the main address (`hostnameMode` is `hns-primary`), make no new request, journal or plan, and do not arm again. Neither the 15 minutes nor the answer `prepared` proves that the first request has ended. Leave the closed service unchanged, even for other sites, and wait until the reviewer has reconciled the original, as in [If registration is unresolved](self-hosting/launch-setup.md#if-registration-is-unresolved). This does not lift the stop for `hns-primary` in step 6.
+- With a Handshake name as the main address (`hostnameMode` is `hns-primary`), a request that the service accepted before it was closed can still claim the registration until the end time of that opening, 15 minutes after `arm-service` started. An earlier `prepared` therefore proves nothing. After `disarm` answers `contained`, wait until 20 minutes after the last `arm-service` command ended, then run `observe` with the old `REQUEST` and `REVIEW`: only if it says `prepared` may you correct the list with `site-apply` if needed and open once more with a new journal and a new `plan`; after any other answer do not open again and ask the reviewer. Leave the closed service unchanged until then, even for other sites.
+
+  ```sh
+  node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"
+  ```
+
+  When the 20 minutes have passed:
+
+  ```sh
+  node harness/enrollment-origin-cli.ts observe "$REQUEST" "$REVIEW"
+  ```
+
+  After `prepared`, [the reference](BARE-SERVER-REFERENCE.md#open-registration-again-for-a-primary-handshake-site) has the commands for the list and the new opening. Keep the old `REQUEST` under another name. After any other answer, the reviewer follows [If registration is unresolved](self-hosting/launch-setup.md#if-registration-is-unresolved). This does not lift the stop for `hns-primary` in step 6.
 
 1. The administrator exports the plan, which exists only now, and sends it to the operator as `PREPARATION`.
 

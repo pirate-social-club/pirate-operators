@@ -1615,12 +1615,44 @@ The reviewer compares `site`, `change` and `previous` in the first answer and ap
 | Stop | What to do |
 | --- | --- |
 | `site_sequence_outdated` | Plan again with the printed `newestSequence` and a new `journal` |
-| `site_registrar_open` | The registrar is open. Close it first |
+| `site_registrar_open` | The registrar is open. Nothing was changed. Close it and follow [the order for opening again](#open-registration-again-for-a-primary-handshake-site) |
 | `approved_site_mismatch` from `plan` or `arm-service` | The address, host or key in the list is not the one in the signed policy. Nothing was opened. Correct `site` and run both commands again with a new `journal` |
 
-The list cannot change while the registrar is open. If `observe` says `prepared`, the site has sent nothing: `disarm`, correct the list and open again. If it says `claim-unresolved`, the site has already claimed its registration. No command releases that claim, so stop and ask the reviewer.
-
 For a recheck, first finish `observe` of the earlier opening to `closed`, because its journal names the old package. `harness/launch-setup.ts` does not do these steps and cannot open registration for such a site.
+
+#### Open registration again for a primary Handshake site
+
+The list cannot change while the registrar is open. A request that the service accepted before it was closed can still claim the registration until the end time of that opening, 15 minutes after `arm-service` started. An earlier `prepared` therefore proves nothing.
+
+After `disarm` answers `contained`, wait until 20 minutes after the last `arm-service` command ended, then run `observe` with the old `REQUEST` and `REVIEW`: only if it says `prepared` may you correct the list with `site-apply` if needed and open once more with a new journal and a new `plan`; after any other answer do not open again and ask the reviewer.
+
+1. Close the service. Repeat the same command only after `disarm_outcome_unknown`.
+
+   ```sh
+   node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"
+   ```
+
+2. When the 20 minutes have passed, look once. Do this before any `site-apply`, because the old journal names the old package.
+
+   ```sh
+   node harness/enrollment-origin-cli.ts observe "$REQUEST" "$REVIEW"
+   ```
+
+3. Only after `prepared`, and only if the list is wrong, correct `site` in `SITE_REQUEST` and give it a new `journal`. The reviewer approves the new `review` as `SITE_REVIEW`.
+
+   ```sh
+   node harness/enrollment-origin-cli.ts site-plan "$SITE_REQUEST"
+   node harness/enrollment-origin-cli.ts site-apply "$SITE_REQUEST" "$SITE_REVIEW"
+   ```
+
+4. Keep the old request and its journal. Write a new `REQUEST` with a new empty `journal`, and with the `target` that the last `site-apply` printed. The reviewer approves the new `review` as `REVIEW`.
+
+   ```sh
+   node harness/enrollment-origin-cli.ts plan "$REQUEST"
+   node harness/enrollment-origin-cli.ts arm-service "$REQUEST" "$REVIEW"
+   ```
+
+`claim-unresolved` means that the site has already claimed its registration. No command releases that claim.
 
 ### Registration input
 
