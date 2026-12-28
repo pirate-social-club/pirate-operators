@@ -23,6 +23,10 @@ import type { Hex } from "viem";
 // from the exact unapplied schema. Runtime never repairs or initializes a DB.
 export const HOSTED_SCHEMA_SHA256 =
   "0xc8cd02e64c342f7daedc0a26b8a86ce9801f9aaeffac604de4589c81b2655a61";
+// Optional append-only history. Sequence zero is the checked installation
+// commitment. Keep the original migration and fingerprint byte-for-byte.
+const primaryTable = "CREATE TABLE hosted_primary(installation_id TEXT NOT NULL,enrollment_id TEXT NOT NULL REFERENCES hosted_enrollments(id),sequence INTEGER NOT NULL CHECK(sequence>=0),request_hash TEXT NOT NULL UNIQUE,record TEXT NOT NULL,PRIMARY KEY(installation_id,sequence))";
+export const primaryMigration = { name: "0002_hosted_primary.sql", sql: primaryTable + ";\n" };
 /** Private package context; never part of policy or an HTTP/signature envelope. */
 export interface HostedSchemaContext {
   readonly schema: "pirate.hosted-schema-alchemy/1";
@@ -33,10 +37,11 @@ export function ownHostedSchemaContext(input: unknown): HostedSchemaContext {
   const value = object(structuredClone(input));
   exact(value, ["schema", "table", "migrations"]);
   insist(value.schema === "pirate.hosted-schema-alchemy/1" && value.table === "__alchemy_migrations" &&
-    Array.isArray(value.migrations) && value.migrations.length === 1, "hosted_schema_mismatch", 503);
-  const migrations = value.migrations.map(row => {
+    Array.isArray(value.migrations) && [1, 2].includes(value.migrations.length), "hosted_schema_mismatch", 503);
+  const migrations = value.migrations.map((row, index) => {
     const entry = object(row); exact(entry, ["name", "hash"]);
-    insist(entry.name === "0001_hosted_enrollment.sql" && typeof entry.hash === "string" &&
+    insist(entry.name === (index === 0 ? "0001_hosted_enrollment.sql" : primaryMigration.name) &&
+      (index === 0 || entry.hash === hashText(primaryMigration.sql).slice(2)) && typeof entry.hash === "string" &&
       /^[0-9a-f]{64}(?![\s\S])/.test(entry.hash), "hosted_schema_mismatch", 503);
     return Object.freeze({ name: entry.name, hash: entry.hash });
   });
@@ -75,7 +80,10 @@ export async function assertHostedSchema(db: D1Database, context?: HostedSchemaC
         typeof row.applied_at === "string" && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?![\s\S])/.test(row.applied_at);
     }), "hosted_schema_mismatch", 503);
   }
-  const shape = rows.results.filter(row => !isInternal(row) && (!selected || row.name !== selected.table)).map((r) => ({
+  const primary = selected?.migrations.length === 2 ? rows.results.find(r => r.name === "hosted_primary") : undefined;
+  if (selected?.migrations.length === 2)
+    insist(primary?.type === "table" && primary.sql === primaryTable, "hosted_schema_mismatch", 503);
+  const shape = rows.results.filter(r => r !== primary).filter(row => !isInternal(row) && (!selected || row.name !== selected.table)).map((r) => ({
     name: r.name,
     type: r.type,
     sql: r.sql.replace(/\s+/g, " ").trim(),
@@ -160,6 +168,17 @@ export async function provisionHostedInvite(
     .bind(id, hashText(secret), allowanceId, policyHash(p), expiresAt)
     .run();
 }
+export async function checkBudgetNamespace(db: D1Database, p: HostedPolicy) {
+  const row = await db
+    .prepare("SELECT budget_namespace FROM hosted_schema WHERE version=1")
+    .first<{ budget_namespace: string | null }>();
+  insist(
+    row != null &&
+      (row.budget_namespace === null || row.budget_namespace === p.pilotId),
+    "hosted_budget_namespace_changed",
+    503,
+  );
+}
 export async function assertBudgetNamespace(db: D1Database, p: HostedPolicy) {
   const row = await db
     .prepare("SELECT budget_namespace FROM hosted_schema WHERE version=1")
@@ -222,13 +241,31 @@ export async function savePreparation(
   requestHash: Hex,
   p: HostedPolicy,
 ) {
-  const body = canonical(enrollmentDocument(e));
-  await db
-    .prepare(
-      "INSERT INTO hosted_preparations(id,invite_id,request_hash,body,policy) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",
-    )
-    .bind(e.id, e.inviteId, requestHash, body, canonical(policyDocument(p)))
-    .run();
+  const body = canonical(enrollmentDocument(e)),
+    g = token();
+  try {
+    await db.batch([
+      db
+        .prepare(
+          "UPDATE hosted_schema SET budget_namespace=? WHERE version=1 AND budget_namespace IS NULL",
+        )
+        .bind(p.pilotId),
+      db
+        .prepare(
+          "INSERT INTO transaction_guards(guard_id,valid) VALUES(?,CASE WHEN EXISTS(SELECT 1 FROM hosted_schema WHERE version=1 AND budget_namespace=?) THEN 1 ELSE 0 END)",
+        )
+        .bind(g, p.pilotId),
+      db
+        .prepare(
+          "INSERT INTO hosted_preparations(id,invite_id,request_hash,body,policy) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",
+        )
+        .bind(e.id, e.inviteId, requestHash, body, canonical(policyDocument(p))),
+      db.prepare("DELETE FROM transaction_guards WHERE guard_id=?").bind(g),
+    ]);
+  } catch (error) {
+    await checkBudgetNamespace(db, p);
+    throw error;
+  }
   const row = await db
     .prepare(
       "SELECT request_hash,body FROM hosted_preparations WHERE id=?",
@@ -299,14 +336,46 @@ export async function requireActive(
     .first<{ ok: number }>();
   insist(r?.ok === 1, "enrollment_inactive", 409);
 }
+type Claim = { kind: "ordinary" | "bound" } | { kind: "primary"; until: number; requestHash: Hex };
 export async function redeemEnrollment(
   db: D1Database,
   e: Enrollment,
   now: number,
+  claim: Claim,
 ) {
   const g = token();
+  const active = activeCondition(e, now);
+  let clause = active.clause;
+  const binds: (string | number)[] = [...active.binds];
+  const final: ReturnType<D1Database["prepare"]>[] = [];
+  if (claim.kind === "bound") {
+    clause += " AND EXISTS(SELECT 1 FROM hosted_enrollments WHERE id=? AND community_id=? AND installation_id=?)";
+    binds.push(e.id, e.plan.profile.communityId, e.plan.profile.installationId);
+  } else if (claim.kind === "primary") {
+    const until = claim.until;
+    insist(Number.isSafeInteger(until) && until >= 1_000_000_000 &&
+      until <= 9_999_999_999 && until > now && Number.isSafeInteger(e.expiresAt),
+      "hosted_effect_key_unavailable", 503);
+    // A queued request may outlive either deadline or the exact preparation.
+    // SQLite compares TEXT above numbers, so require numeric storage classes too.
+    clause += ` AND EXISTS(SELECT 1 FROM hosted_preparations
+      WHERE id=? AND request_hash=? AND body=?)
+      AND EXISTS(SELECT 1 FROM (SELECT ? AS expiry, ? AS deadline)
+        WHERE typeof(expiry) IN ('integer','real') AND typeof(deadline) IN ('integer','real')
+          AND expiry > unixepoch() AND deadline > unixepoch())`;
+    binds.push(e.id, claim.requestHash, canonical(enrollmentDocument(e)), e.expiresAt, until);
+    if (e.inviteId !== null) {
+      clause += " AND EXISTS(SELECT 1 FROM hosted_invites WHERE id=? AND expires_at > unixepoch())";
+      binds.push(e.inviteId);
+    }
+    // A second statement samples the database clock after the insert. A
+    // failed CHECK rolls back both unique IDs and the temporary guard.
+    final.push(db.prepare(`UPDATE transaction_guards SET valid=CASE WHEN ${clause}
+      THEN 1 ELSE 0 END WHERE guard_id=?`).bind(...binds, g));
+  } else insist(claim.kind === "ordinary", "enrollment_inactive", 409);
   await db.batch([
-    guard(db, e, now, g),
+    db.prepare(`INSERT INTO transaction_guards(guard_id,valid) VALUES(?,CASE WHEN ${clause} THEN 1 ELSE 0 END)`)
+      .bind(g, ...binds),
     db
       .prepare(
         "INSERT INTO hosted_enrollments(id,invite_id,allowance_id,community_id,installation_id) VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
@@ -318,6 +387,7 @@ export async function redeemEnrollment(
         e.plan.profile.communityId,
         e.plan.profile.installationId,
       ),
+    ...final,
     db.prepare("DELETE FROM transaction_guards WHERE guard_id=?").bind(g),
   ]);
 }

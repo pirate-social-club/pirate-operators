@@ -9,42 +9,20 @@ import {
 import {
   TELEGRAM_MESSAGE_GONE,
   TelegramDeliveryError,
+  isTerminalOutboxRow,
   type TelegramDelivery,
   type TelegramDeliveryPort,
   type TelegramNativeMessage,
+  type TelegramNoticeGuard,
+  type TelegramOutbound,
 } from "../packages/telegram/messages.ts";
 import { TelegramGrants } from "./telegram-grants.ts";
 import { laterToken } from "./telegram-token-change.ts";
 import type { TelegramStudySession } from "../packages/telegram/work.ts";
-import {
-  telegramNoticeLocal,
-  type TelegramNoticeGuard,
-} from "./telegram-notifications.ts";
+import { telegramNoticeLocal } from "./telegram-notifications.ts";
 import type { TelegramManagedPublication } from "./telegram-managed-publication.ts";
-import type { TelegramGrantCapture } from "../packages/telegram/transitions.ts";
 
-export interface TelegramOutbound {
-  effectId: string;
-  actor: ChatActor;
-  /** The connection it was queued under, once a new token has taken it over. */
-  queuedBy?: ChatActor;
-  sequence: number;
-  payload: TelegramNativeMessage;
-  payloadDigest: string;
-  grantId: string | null;
-  authorityVersion: string | null;
-  sessionId: string | null;
-  notice: TelegramNoticeGuard | null;
-  state: "pending" | "sending" | "unknown" | "sent" | "cancelled";
-  tries: number;
-  nextAt: number;
-  messageId: number | null;
-  failure?: string | null;
-  resolvedAt?: number | null;
-  unrecoverable?: boolean;
-  escalatedAt?: number | null;
-  blockCapture?: TelegramGrantCapture;
-}
+export { isTerminalOutboxRow, type TelegramOutbound };
 
 const MAX_RATE_LIMIT_TRIES = 8;
 const MAX_RETRYABLE_TRIES = 3;
@@ -61,11 +39,6 @@ const unconfirmedPause = (row: TelegramOutbound) =>
 
 /** Members whose reply was due while the bot's token no longer worked. */
 export const LOST_REPLY = "lost-reply:";
-
-export const isTerminalOutboxRow = (row: TelegramOutbound) =>
-  row.state === "sent" ||
-  row.state === "cancelled" ||
-  (row.state === "unknown" && row.unrecoverable === true);
 
 function deterministicJitterMs(
   actor: ChatActor,
@@ -122,6 +95,7 @@ export class TelegramOutbox {
       sessionId?: string;
       notice?: TelegramNoticeGuard;
     },
+    receiptCreatedAt?: number,
   ) {
     if (payload.kind === "document" && payload.lessonId) {
       telegramCheck(
@@ -162,6 +136,7 @@ export class TelegramOutbox {
       const key = `outbox:${actorKey(actor)}:${String(sequence).padStart(16, "0")}`;
       const row: TelegramOutbound = {
         effectId,
+        ...(receiptCreatedAt === undefined ? {} : { receiptCreatedAt }),
         actor,
         sequence,
         payload,
@@ -306,7 +281,7 @@ export class TelegramOutbox {
     this.enqueue(row.actor, `${row.effectId}:unsent`, {
       kind: "text",
       text: "The song may not have arrived. Send /download to try again, or play it on the website.",
-    });
+    }, undefined, row.receiptCreatedAt);
   }
   /** The token no longer works, so nothing can be said now. */
   private noteLostReply(row: TelegramOutbound) {
@@ -382,6 +357,7 @@ export class TelegramOutbox {
               authorityVersion: current.authorityVersion!,
             }
           : undefined,
+        current.receiptCreatedAt,
       );
     return true;
   }
@@ -391,8 +367,9 @@ export class TelegramOutbox {
     failure: string,
     headKey: string,
     head: number,
-    requireLeaseExpired = false,
+    reason: "send" | "expired" | "refused" = "send",
   ) {
+    const requireLeaseExpired = reason === "expired";
     const now = this.grants.now();
     this.grants.store.transaction(() => {
       const current = this.grants.store.get<TelegramOutbound>(key);
@@ -405,7 +382,7 @@ export class TelegramOutbox {
         return;
       // Content removed while it was being sent is not sent again.
       const pause =
-        digest(current.payload) === digest(row.payload)
+        reason !== "refused" && digest(current.payload) === digest(row.payload)
           ? unconfirmedPause(current)
           : undefined;
       if (pause !== undefined) {
@@ -413,6 +390,8 @@ export class TelegramOutbox {
           ...current,
           state: "pending",
           failure,
+          ...(row.payload.kind === "text" && row.payload.buttons &&
+            { unconfirmedFailure: failure }),
           // An expired lease has already waited.
           nextAt: requireLeaseExpired ? now : now + pause,
         });
@@ -501,7 +480,7 @@ export class TelegramOutbox {
             row.failure ?? "telegram_delivery_uncertain",
             headKey,
             head,
-            true,
+            "expired",
           );
           continue;
         }
@@ -603,6 +582,15 @@ export class TelegramOutbox {
         if (disposition === "unknown" && !this.delivery.recover) {
           this.escalateUnconfirmed(item.key, row, failure, headKey, head);
           break;
+        }
+        // Stop retrying a denied button without erasing a lost response.
+        if (
+          row.unconfirmedFailure &&
+          (failure === "telegram_button_origin_invalid" ||
+            (failure === "telegram_song_site_unavailable" && row.tries >= MAX_RETRYABLE_TRIES))
+        ) {
+          this.escalateUnconfirmed(item.key, row, row.unconfirmedFailure, headKey, head, "refused");
+          continue;
         }
         if (disposition === "permanent") {
           this.grants.store.transaction(() => {
@@ -804,6 +792,7 @@ export class TelegramOutbox {
         state: "sent",
         messageId: receipt.messageId,
         failure: null,
+        unconfirmedFailure: undefined,
         unrecoverable: false,
         escalatedAt: null,
       });
@@ -827,7 +816,7 @@ export class TelegramOutbox {
           this.enqueue(row.actor, `${row.effectId}:unpin`, {
             kind: "unpin",
             messageId: old,
-          });
+          }, undefined, row.receiptCreatedAt);
       }
       if (row.payload.kind === "text")
         for (const button of row.payload.buttons?.flat() ?? [])

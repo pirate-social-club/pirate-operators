@@ -12,7 +12,7 @@ import {
   rememberNotifications,
   unseenNotifications,
 } from "../src/live/notifications-seen.ts";
-import type { CommunityNotification } from "../src/api-contract.ts";
+import type { CommunityNotification, CommunityNotifications } from "../src/api-contract.ts";
 
 const communityId = "0x" + "1".repeat(64);
 const authorId = "0x" + "2".repeat(64);
@@ -40,7 +40,7 @@ const noticeItems = () => [
 ];
 
 function stubNotifications() {
-  vi.stubGlobal("fetch", async () => Response.json({ items: noticeItems() }));
+  vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: noticeItems() }));
 }
 
 function sentenceCount(text: string): number {
@@ -172,7 +172,7 @@ test("owner bell shows words for known job failure reasons and keeps raw code fo
       job: "song_manifests",
     },
   ];
-  vi.stubGlobal("fetch", async () => Response.json({ items: reasonItems() }));
+  vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: reasonItems() }));
 
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
@@ -228,7 +228,7 @@ test("Notifications refreshes when seen again and every five minutes while open,
   let reads = 0;
   vi.stubGlobal("fetch", async () => {
     reads++;
-    return Response.json({ items: serverItems });
+    return Response.json({ communityId, viewerAuthorId: authorId, items: serverItems });
   });
 
   const host = document.body.appendChild(document.createElement("div"));
@@ -385,7 +385,7 @@ test("notices count as seen only when the page is visible at the moment they are
     await new Promise<void>((resolve) => {
       releaseFirst = resolve;
     });
-    return Response.json({ items: serverItems });
+    return Response.json({ communityId, viewerAuthorId: authorId, items: serverItems });
   });
 
   // 1. Page is visible when it asks, then hidden before the reply arrives: must NOT count as seen.
@@ -451,7 +451,7 @@ test("leaving Notifications without having seen new notices puts the bell dot ba
   let reads = 0;
   vi.stubGlobal("fetch", async () => {
     reads++;
-    return Response.json({ items: [prize] });
+    return Response.json({ communityId, viewerAuthorId: authorId, items: [prize] });
   });
 
   const [open, setOpen] = createSignal(false);
@@ -509,4 +509,118 @@ test("leaving Notifications without having seen new notices puts the bell dot ba
   await vi.advanceTimersByTimeAsync(0);
   expect(reads).toBe(4);
   expect(unread()).toBe(false);
+});
+
+const otherAuthor = "0x" + "3".repeat(64);
+const otherCommunity = "0x" + "4".repeat(64);
+const notice = { kind: "video_failed", id: "clip", at: 1 } as const;
+const reply: CommunityNotifications = {
+  schema: "pirate.community-notifications/1",
+  communityId,
+  viewerAuthorId: authorId,
+  items: [notice],
+};
+
+test.each([
+  { ...reply, viewerAuthorId: undefined },
+  { ...reply, viewerAuthorId: otherAuthor },
+  { ...reply, communityId: otherCommunity },
+])("mismatched list %# cannot supply rows or seen marks, and retry can recover", async (wrong) => {
+  let matching = false;
+  vi.stubGlobal("fetch", async () => Response.json(matching ? reply : wrong));
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
+  await vi.waitFor(() => expect(host.querySelector('[role="alert"]')).not.toBeNull());
+  expect(host.querySelector("li")).toBeNull();
+  window.dispatchEvent(new Event("pointerdown"));
+  expect(unseenNotifications(communityId, authorId, [notice]).size).toBe(1);
+  expect(unseenNotifications(communityId, otherAuthor, [notice]).size).toBe(1);
+  expect(unseenNotifications(otherCommunity, authorId, [notice]).size).toBe(1);
+
+  matching = true;
+  host.querySelector("button")!.click();
+  await vi.waitFor(() => expect(host.textContent).toContain("Your video couldn’t be posted"));
+  expect(unseenNotifications(communityId, authorId, [notice]).size).toBe(0);
+});
+
+test("changing viewer drops pending marks and ignores a late reply even when the community changes back", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+  const [author, setAuthor] = createSignal(authorId);
+  const [community, setCommunity] = createSignal(communityId);
+  let respond!: (response: Response) => void;
+  vi.stubGlobal("fetch", () => new Promise<Response>((resolve) => { respond = resolve; }));
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveNotifications communityId={community()} authorId={author()} />, host);
+  const answer = async (body: CommunityNotifications, send = respond) => {
+    send(Response.json(body));
+    await vi.advanceTimersByTimeAsync(0);
+    flush();
+  };
+  await answer({ ...reply, items: [] });
+  await vi.advanceTimersByTimeAsync(300_000);
+  await answer(reply);
+  expect(host.textContent).toContain("Your video couldn’t be posted");
+
+  setAuthor(otherAuthor);
+  flush();
+  expect(host.querySelector("li")).toBeNull();
+  window.dispatchEvent(new Event("keydown"));
+  expect(unseenNotifications(communityId, authorId, [notice]).size).toBe(1);
+  expect(unseenNotifications(communityId, otherAuthor, [notice]).size).toBe(1);
+
+  const late = respond;
+  setCommunity(otherCommunity);
+  flush();
+  setCommunity(communityId);
+  flush();
+  const current = { ...reply, viewerAuthorId: otherAuthor };
+  await answer({ ...current, items: [] });
+  await answer(current, late);
+  expect(host.textContent).toContain("Nothing yet");
+  expect(unseenNotifications(communityId, otherAuthor, [notice]).size).toBe(1);
+});
+
+test("a quiet refresh for a different viewer clears identical rows before they can be acknowledged", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+  let response: CommunityNotifications = { ...reply, items: [] };
+  vi.stubGlobal("fetch", async () => Response.json(response));
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
+  await vi.advanceTimersByTimeAsync(0);
+  response = reply;
+  await vi.advanceTimersByTimeAsync(300_000);
+  flush();
+  expect(host.querySelector("li")).not.toBeNull();
+  response = { ...reply, viewerAuthorId: otherAuthor };
+  await vi.advanceTimersByTimeAsync(300_000);
+  flush();
+  expect(host.querySelector("li")).toBeNull();
+  window.dispatchEvent(new Event("pointerdown"));
+  expect(unseenNotifications(communityId, authorId, [notice]).size).toBe(1);
+});
+
+test("the bell counts only replies for the displayed author and community", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+  const [author, setAuthor] = createSignal(authorId);
+  let response = reply;
+  vi.stubGlobal("fetch", async () => Response.json(response));
+  let unread!: () => boolean;
+  createRoot((stop) => {
+    dispose = stop;
+    unread = createUnreadNotifications({
+      communityId: () => communityId, authorId: author, open: () => false, covered: () => false,
+    });
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(unread()).toBe(true);
+  setAuthor(otherAuthor);
+  flush();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(unread()).toBe(false);
+  response = { ...reply, viewerAuthorId: otherAuthor, communityId: otherCommunity };
+  await vi.advanceTimersByTimeAsync(300_000);
+  expect(unread()).toBe(false);
+  response = { ...reply, viewerAuthorId: otherAuthor };
+  await vi.advanceTimersByTimeAsync(300_000);
+  expect(unread()).toBe(true);
 });

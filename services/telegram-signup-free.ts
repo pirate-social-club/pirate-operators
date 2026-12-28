@@ -15,7 +15,7 @@ import type {
   TelegramLinkedStudyPort,
 } from "../packages/telegram/study-contracts.ts";
 import type { TelegramStudyWork } from "../packages/telegram/work.ts";
-import { TelegramBotViews } from "./telegram-bot-view.ts";
+import { TelegramBotViews, type SongSite } from "./telegram-bot-view.ts";
 import { TelegramBot } from "./telegram-bot.ts";
 import { TelegramGrants } from "./telegram-grants.ts";
 import { TelegramLinking } from "./telegram-linking.ts";
@@ -50,6 +50,7 @@ export function telegramSignupFreeCommunity(options: {
   storage: Pick<DurableObjectStorage, "sql" | "transactionSync">;
   registration: BotRegistration;
   origin: string;
+  songSite?: SongSite;
   webhookSecret: string;
   catalog: TelegramCatalogPort;
   speech: {
@@ -142,6 +143,7 @@ export function telegramSignupFreeCommunity(options: {
     catalog: options.catalog,
     linked,
     origin: options.origin,
+    songSite: options.songSite,
     presentation: options.presentation,
     linkingAvailable: false,
     combineVoicePrompt: true,

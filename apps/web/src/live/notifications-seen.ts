@@ -3,6 +3,9 @@ import { createEffect, createSignal, onCleanup } from "solid-js";
 import type { CommunityNotification, CommunityNotifications } from "../api-contract.ts";
 import { get } from "./api.ts";
 
+export const matchesNotificationViewer = (list: CommunityNotifications, communityId: string, authorId: string) =>
+  list?.communityId === communityId && list.viewerAuthorId === authorId;
+
 export const notificationMark = (item: CommunityNotification) => `${item.kind}:${item.id}`;
 
 const DANCES = "dances_waiting:";
@@ -33,7 +36,13 @@ export function rememberNotifications(
   items: readonly CommunityNotification[],
 ) {
   try {
-    localStorage.setItem(keyOf(communityId, authorId), items.map(notificationMark).join(" "));
+    const key = keyOf(communityId, authorId);
+    // A retry temporarily leaves the list. Keep its mark if the same upload
+    // fails again, bounded to one page of recent video notices.
+    const current = new Set(items.map(notificationMark));
+    const previous = (localStorage.getItem(key) ?? "").split(" ")
+      .filter((mark) => mark.startsWith("video_failed:") && !current.has(mark));
+    localStorage.setItem(key, [...current, ...previous.slice(0, 50)].join(" "));
   } catch { /* Then none of them is shown as new. */ }
 }
 
@@ -61,12 +70,13 @@ export function createUnreadNotifications(input: {
     left = new AbortController();
     readAt = Date.now();
     try {
-      const { items } = await get<CommunityNotifications>("/api/notifications", {
+      const list = await get<CommunityNotifications>("/api/notifications", {
         timeoutMs: 15_000,
         signal: left.signal,
       });
-      if (mine === current)
-        setUnread(unseenNotifications(communityId, authorId, items).size > 0);
+      if (mine !== current || communityId !== input.communityId() || authorId !== input.authorId()) return;
+      setUnread(matchesNotificationViewer(list, communityId, authorId) &&
+        unseenNotifications(communityId, authorId, list.items).size > 0);
     } catch { /* The next return asks again. */ }
   };
   /** A member is known, and the first read waits for the bell to show. */
@@ -104,6 +114,7 @@ export function createUnreadNotifications(input: {
   document.addEventListener("visibilitychange", back);
   const timer = setInterval(back, READ_EVERY_MS);
   onCleanup(() => {
+    current++;
     clearInterval(timer);
     document.removeEventListener("visibilitychange", back);
     left?.abort();

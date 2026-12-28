@@ -22,7 +22,7 @@ import { createWeb2SigningWindow } from "../src/web2-signing-window.ts";
 test("default signing-preflight probe verifies manifest, closure pin, byte cap, HTML 200, and client HTTP dispatch against an actual HTTP route", async (t) => {
   const signingOrigin = "https://signing.fixture.example";
   const goodPin = "0x" + "ab".repeat(32);
-  let mode: "fail-503" | "oversized" | "ok" = "fail-503";
+  let mode: "fail-503" | "oversized" | "legacy" | "ok" = "fail-503";
   let manifestHits = 0;
   let htmlHits = 0;
   let lastOpenerParam: string | null = null;
@@ -60,6 +60,10 @@ test("default signing-preflight probe verifies manifest, closure pin, byte cap, 
     if (url.pathname === "/operator-signing") {
       htmlHits++;
       lastOpenerParam = url.searchParams.get("openerOrigin");
+      if (mode === "legacy" && lastOpenerParam?.startsWith("http://localhost:")) {
+        res.writeHead(404).end();
+        return;
+      }
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end("<!doctype html><title>Sign</title>");
       return;
     }
@@ -132,6 +136,21 @@ test("default signing-preflight probe verifies manifest, closure pin, byte cap, 
   assert.equal(checked.view.signingOrigin, signingOrigin);
   assert.equal(manifestHits, 4);
   assert.equal(htmlHits, 2);
+
+  const local = "http://localhost:" + wizardPort;
+  const state = "/api/web2/state";
+  for (const [host, other] of [[local, wizardOrigin], [wizardOrigin, local]] as const) {
+    assert.equal((await fetch(host + state, { headers: { origin: other } })).status, 403);
+    assert.equal((await fetch(host + state, { headers: { origin: host } })).status, 200);
+  }
+  mode = "legacy";
+  await assert.rejects(() => web2.send("signing-preflight", { openerOrigin: local }),
+    (err: unknown) => err instanceof CommunityError && err.code === "web2_signing_unavailable");
+  assert.equal(lastOpenerParam, local, "never claim a numeric opener for a localhost page");
+  assert.equal((await web2.send("signing-preflight", { openerOrigin: wizardOrigin })).signingOrigin, signingOrigin);
+  mode = "ok";
+  assert.equal((await web2.send("signing-preflight", { openerOrigin: local })).signingOrigin, signingOrigin);
+  assert.equal(lastOpenerParam, local);
 });
 
 

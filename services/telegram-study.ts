@@ -344,6 +344,7 @@ export class TelegramStudyService {
     voice: TelegramVoiceInput,
     replyMessageId: number,
     updateId: number,
+    receiptCreatedAt?: number,
   ) {
     const grants = this.options.grants,
       session = this.session(actor),
@@ -422,6 +423,9 @@ export class TelegramStudyService {
       const job: TelegramStudyWork = {
         id,
         actor,
+        ...(receiptCreatedAt === undefined
+          ? {}
+          : { updateReceipt: { updateId, createdAt: receiptCreatedAt } }),
         mode: view.mode,
         grant,
         lessonId: view.id,

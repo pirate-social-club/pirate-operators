@@ -4,6 +4,7 @@ import { DanceProductionMount, type DanceSongNames } from "../dance/production.t
 import type { DanceSessionProducer } from "../dance/source/production-account.ts";
 import type { DanceRoute } from "../shell/routing.ts";
 import { DancePage, DancePageLoading, danceLoadingKind } from "../dance/dance-page.tsx";
+import { DanceCommunityName, DancePublicationAvailable } from "../dance/publication-context.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 import { sameValues } from "./same-values.ts";
 import type { CommunityDanceCapability } from "./api.ts";
@@ -29,6 +30,8 @@ export function DancePageMount(props: {
   onManage(reviewId: string): void;
   onTryAgain?(review: AnyDanceReview): void;
   onAccessLost(): void;
+  communityName?: () => string | undefined;
+  publicationAvailable?: () => boolean;
 }) {
   const snapshot = createMemo(() => {
     const route = props.route, capability = props.capability;
@@ -53,7 +56,8 @@ export function DancePageMount(props: {
     };
     // A new size limit is for the next recording. It does not end this one.
   }, { equals: (before, after) => sameValues(before, after, "maximumBytes") });
-  return <Show when={props.route.kind !== "none"}>
+  const page = () => (
+    <Show when={props.route.kind !== "none"}>
     <div class="live-study-overlay overflow-y-auto" data-dance-normal-entry>
       <Show when={snapshot()} fallback={
         <Show
@@ -112,5 +116,21 @@ export function DancePageMount(props: {
         />;
       }}</Show>
     </div>
-  </Show>;
+  </Show>
+  );
+  const withPublication = () =>
+    props.publicationAvailable ? (
+      <DancePublicationAvailable value={props.publicationAvailable}>
+        {page()}
+      </DancePublicationAvailable>
+    ) : (
+      page()
+    );
+  return props.communityName ? (
+    <DanceCommunityName value={props.communityName}>
+      {withPublication()}
+    </DanceCommunityName>
+  ) : (
+    withPublication()
+  );
 }

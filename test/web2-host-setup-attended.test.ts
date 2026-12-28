@@ -104,12 +104,20 @@ test("the attended service starts without a terminal and writes its code only to
   const [argv] = await commands("systemd-run");
   const command = argv!.indexOf(join(base, "release/toolchain/node"));
   assert.deepEqual(argv!.slice(1, command), ["--service-type=exec", "--unit=" + unit, "--uid=pirate",
-    "--property=SupplementaryGroups=990", "--property=UMask=0077", "--property=LimitCORE=0",
+    "--property=SupplementaryGroups=990", "--property=UMask=0077", "--property=LimitCORE=0", "--property=LimitNOFILE=65536",
     "--property=KillMode=control-group", "--property=SendSIGKILL=yes", "--property=TimeoutStopSec=90", "--property=StandardInput=null",
     "--property=StandardOutput=file:" + output, "--property=StandardError=journal",
     "--property=AmbientCapabilities=CAP_NET_BIND_SERVICE", "--property=CapabilityBoundingSet=CAP_NET_BIND_SERVICE",
     "--setenv=HOME=" + state, "--setenv=PATH=/usr/bin:/bin", "--setenv=PIRATE_WEB2_ATTENDED=1"]);
   assert.equal(argv!.at(-1), join(state, "service/web2-local-installation.json"));
+  const permanent = await run("/usr/bin/python3", ["-I", "-B", "-c", `
+import sys
+sys.path.insert(0, sys.argv[1])
+from units import web_unit
+print(web_unit("a-example", "pirate", "/release", "/state/service.json", "990", "site-run"))`,
+    join(linux, "web2-upgrade-host")]);
+  const limits = (lines: string[]) => lines.filter(line => line.startsWith("LimitNOFILE="));
+  assert.deepEqual(limits(permanent.stdout.split("\n")), limits(argv!.map(arg => arg.replace(/^--property=/, ""))));
 
   // Exactly what the service requires before it writes a renewed code.
   const info = await lstat(output);

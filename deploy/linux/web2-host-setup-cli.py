@@ -18,30 +18,34 @@ import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import types
 
 SELF = "source/deploy/linux/web2-host-setup-cli.py"
 FOLDER = "web2-host-setup"
+# The standalone launcher has no Node runtime or release files yet. A release
+# with reviewed registrar pins must bind their module here as part of setup.
+PRIMARY_REGISTRAR_SHA256 = None
 # In load order. The digest of this file, which the operator compares, covers
 # every part. test/web2-host-setup-attended.test.ts prints the current values.
 PARTS = {
     "base": "acb14b3a131d5a824a61c727ad0237039ab8ce89aff431a26cbd415bc211a302",
     "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
     "updates": "85ee3be9c5c8a7609c5b1c75874b515b9d51082ed22165135f9ff62ace2e5040",
-    "choices": "63f82fe7a060d778f62713226c63987ff17fa008ead5ee2d58b88833c07d7174",
-    "host": "471cb451594fc6b682664c4d8030e0cddbf885c87d3e4dfe1cf5019751e3bda9",
-    "record": "eda5215dc9c5124b40315c0552953eb3dab4d2416f87d8d36f677f6e2e98c8be",
+    "choices": "4ebc5f46a3945814a2d3ba0d5ed07a1c65539d978cc00d488d662e3ffc9325bb",
+    "host": "140bcf139e8670dfe3da5cd7787e1b7ca7f30d2d3f07cb2813463e9781a0c5ab",
+    "record": "ca0d05d07531d69cd539da87f5a7a216562578966a56359f96c99942e418c51b",
     "room": "892f0ab71c04e0486f6f625853acbe768156811450d06617413f7edcaa7147f1",
-    "space": "85782d04676b703bf105c3590c8f9be37166b5393e71d437c091ec76c6dd33f9",
-    "release": "0192df88ef465ad79663fd928c2cccf79541447e81424166d48a128095b6d155",
-    "names": "f99281d41eb7f6e9f24e4fa4d6f37489532749e05eb1d2c6a62f1b59ae78b483",
+    "space": "7fb04ef72eb9d38fed74bd5172d58dbdc115cce60b0dca787dc1bda9c1bb51b3",
+    "release": "ee80c3b54eeaf2ce781bdd6f8c8bac3754806615f90c8e69c95980fcba898d3d",
+    "names": "3c0b9cac0f85622f2928a4893267febc802196d0d1be49167c2e915cad5d6fff",
     "writer": "07a0799338cb73023593f1b80628f5fe2b6ff894ac45ef8edc7b9cf12cf8f4d3",
-    "compose": "97f58c96705d2693003a53d41bd5ab3050e440099368b014e01058b07da02e7a",
-    "approval": "2cf826024e42608503b741a80bd27f8349f2cfb8b1bb2426f416f0bd4146cd63",
-    "units": "c7f4c72194acf10a6565fde2b6bf19f22e7f58b0149771089ed7e503301171bc",
-    "attended": "dcab3536a50c975b67b2ae02a26076a975c1cf1a33bcbf8b2453426c97bc2e73",
+    "compose": "f8eda8dcc5445614a4efcab8584eca8d5125ecfdcb5ea06cce289de6829768d7",
+    "approval": "df2b110076b172bf99f55f83eb09e94b98f731e13155a1fd6a8c2be4d334167b",
+    "units": "f0642f10ef22ae0f4253244084c5111d1b8b8defec6eca3dc3069e39dc765e2a",
+    "attended": "f87b13d115adfcf9cee494820e998a9b91d278c3517d0ba3a31e1510699f7934",
 }
 STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
@@ -82,7 +86,10 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
 
     def program(self):
         folder = SELF.removesuffix("-cli.py")
-        return {SELF: sha256(__file__), **{f"{folder}/{name}.py": pin for name, pin in PARTS.items()}}
+        files = {SELF: sha256(__file__), **{f"{folder}/{name}.py": pin for name, pin in PARTS.items()}}
+        if PRIMARY_REGISTRAR_SHA256 and self.c.get("hostnameMode") == "hns-primary":
+            files["source/packages/community-setup/primary-registrar.ts"] = PRIMARY_REGISTRAR_SHA256
+        return files
 
     def main(self, stop_attended=False):
         self.h.check()
@@ -137,6 +144,9 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
     def steps(self):
         # A Unix socket path is limited to 107 bytes. Check before keys exist.
         require(len(str(self.keys / "agent/socket/temporary")) < 104, "choices_hostname_too_long")
+        if "returning" in self.c and "returned" in self.done:
+            require("playback" not in self.done and "playback_intent" not in self.done
+                    and not ("hostnameMode" in self.c and "live" in self.c["features"]), "private_live_return_refused")
         if self.asking:
             self.names_open()
         if "choices" in self.done:
@@ -156,6 +166,13 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
                 self.placement(self.done["returned"])
             else:
                 self.step("returned", lambda: self.placement(self.returned()))
+        # Return checks the release pins before placement and can still report
+        # the copied identity on refusal. Recheck before cleanup on a resume.
+        if "hostnameMode" in self.c:
+            trust = self.node("web2-host-compose-cli.ts", "--action", "primary-trust", "--request", self.root / "steps.json")
+            require(trust == {"state": "challenge-only"}, "hns_primary_trust_unavailable")
+        if "returning" in self.c:
+            require(not ("hostnameMode" in self.c and "live" in self.c["features"]), "private_live_return_refused")
             self.remove_opened()
         self.step("issuer", self.issuer)
         public = self.step("identities", self.identities)
@@ -177,22 +194,67 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
             self.names_back()
         if "signed" not in self.done:
             self.recognition()
+        if "playback" in self.done and "attempts" in self.done and "signed" not in self.done:
+            # The count is a reservation, never evidence of preparation or review.
+            verified = self.playback_attempt()
+            require(self.step("prepare", lambda: verified) == verified, "private_live_preparation_changed")
         if "prepare" not in self.done:
             self.check()
             self.preflight()
-        self.step("prepare", self.prepare)
-        self.step("review", self.review)
+        prepared = self.step("prepare", self.prepare)
+        if "playback" in self.done:
+            # An interrupted private setup never starts a second attempt.
+            require(self.done.get("attempts") == 1 and prepared["attempt"] == "setup-1",
+                    "private_live_preparation_changed")
+        reviewed = self.step("review", self.review)
+        if "playback" in self.done:
+            require(reviewed == prepared["commitment"] and self.approve in (None, reviewed),
+                    "approved_commitment_mismatch")
         self.step("signed", self.sign)
         if "returning" in self.c:
             self.step("return_permit", self.permit_return)
         self.step("temporary_agent", self.temporary_agent)
         self.step("provisioned", self.provisioned)
+        if "playback" in self.done:
+            # Staging cannot prove that either launch path has a working reader.
+            raise Stop("private_live_installation_required", ready=False,
+                       next="The site is closed. Setup still needs to install and verify the private playback right, "
+                            "author runtime, configurations, sockets and services before the Wizard can start.")
         self.step("credential", self.credential)
         self.step("agent_unit", lambda: self.agent("emit-unit"))
         self.step("units", self.install_units)
         self.step("ready", self.ready)
         self.end_session()  # Nothing after setup may rely on its check.
         self.attend()
+
+
+def check_return_choice(choices):
+    """A copy can require an explicit choice. Only the release can verify
+    the signed policy and authorize placement after this read-only check."""
+    if "returning" not in choices or "hostnameMode" in choices:
+        return
+    directory = choices["returning"]["directory"]
+    try:
+        folder = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return  # Setup already removes the opened copy after placement.
+    except OSError:
+        raise Stop("return_folder_unsafe")
+    try:
+        for name in ("state", "service", "service-secrets"):
+            child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+            os.close(folder)
+            folder = child
+        with os.fdopen(os.open("backend.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder), "rb") as source:
+            info = os.fstat(source.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_size <= 16 * 1024 ** 2, "community_return_copy_incomplete")
+            policy = json.loads(source.read(16 * 1024 ** 2))["bindingPolicy"]["body"]
+            if policy["ingress"]["tls"]["kind"] == "hns-primary":
+                raise Stop("hns_primary_choice_required", next='Set hostnameMode to "hns-primary" and repeat setup.')
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        raise Stop("community_return_copy_incomplete")
+    finally:
+        os.close(folder)
 
 
 def main(args, host):
@@ -205,9 +267,14 @@ def main(args, host):
             stopping = args[1:] == ["--stop-attended"]
             naming = args[1:] == ["--names"]
             choices = load_choices(args[0]) if len(args) in (1, 3) or stopping or naming else None
-            # Intent only. Outside enrollment must independently verify this exact origin before setup can use it.
+            if choices:
+                check_return_choice(choices)
+            # Never take a recognition credential without its services file.
+            # A primary still needs independent trust before any host step.
             if choices and choices.get("hostnameMode") == "hns-primary":
-                raise Stop("hns_primary_trust_unavailable")
+                require(PRIMARY_REGISTRAR_SHA256
+                        and ("recognition" not in choices or "services" in choices),
+                        "hns_primary_trust_unavailable")
             key = take_key(choices["recognition"]["credentials"]) if choices and "recognition" in choices else None
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, held)

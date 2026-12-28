@@ -421,6 +421,10 @@ function assertHeaderFreshness(config: HnsTrustedNodeConfig, headerTimeSeconds: 
   }
 }
 
+// Distinguish an explicit safe-tree absence from a malformed RPC reply.
+// Keep the existing custody refusal and reasons for both.
+export class HnsNameAbsent extends HnsCustodyGatherError {}
+
 function buildAnchorFromSnapshot(
   url: URL,
   config: HnsTrustedNodeConfig,
@@ -435,6 +439,8 @@ function buildAnchorFromSnapshot(
       ? nameInfo.info.state
       : "NONE";
   const nameState = KNOWN_NAME_STATES.has(rawState) ? rawState : "UNKNOWN";
+  if (isRecord(nameInfo) && nameInfo.info === null)
+    throw new HnsNameAbsent("hns_custody_name_not_closed", [nameState]);
   if (nameState !== "CLOSED") throw new HnsCustodyGatherError("hns_custody_name_not_closed", [nameState]);
   if (!isRecord(resourceRaw) || !Array.isArray(resourceRaw.records)) {
     throw new HnsCustodyGatherError("hns_custody_hsd_resource_missing");

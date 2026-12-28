@@ -975,7 +975,7 @@ The recognition profile has `schema` (`pirate.recognition-profile/1`), `namespac
 
 | Field | Contents |
 | --- | --- |
-| `signingHelper` | `signingOrigin`, [`expectedClosureSha256`](BARE-SERVER-GUIDE.md#step-5-describe-the-services-to-the-server) with `0x`, `openerOrigin` and optional `requiredPurposes`. `openerOrigin` is `http://127.0.0.1:<frontPort>`. |
+| `signingHelper` | `signingOrigin`, [`expectedClosureSha256`](BARE-SERVER-GUIDE.md#step-5-describe-the-services-to-the-server) with `0x`, `openerOrigin` and optional `requiredPurposes`. `openerOrigin` is `http://localhost:<frontPort>`. |
 | `enrollment` | `origin`, with optional `probePath`. |
 | `wizard` | `origin`, the local Wizard address with its port. Leave this row out before pairing. |
 | `rpc` | `url`, `expectedChainId` as `6343`, and `maxSafeBlockAgeSeconds`. |
@@ -1387,7 +1387,7 @@ Two minutes is a cautious limit, not a measured one. In the recorded run, openin
 To see whether pairing has worked, run this on the server at any time. It uses no code and does not count as an attempt.
 
 ```sh
-curl --silent --output /dev/null --write-out '%{http_code}\n' --max-time 5 "http://127.0.0.1:$FRONT_PORT/"
+curl --silent --output /dev/null --write-out '%{http_code}\n' --max-time 5 --ipv4 "http://localhost:$FRONT_PORT/"
 sudo find "$STATE/pairing" -type f -name 'paired-*.json' | wc -l
 ```
 

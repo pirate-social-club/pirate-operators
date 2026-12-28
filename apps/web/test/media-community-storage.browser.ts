@@ -22,7 +22,7 @@ function deferred() {
 }
 const dbOpen = (factory: IDBFactory) =>
   new Promise<IDBDatabase>((resolve, reject) => {
-    const r = factory.open("pirate-community-composer-v1", 1);
+    const r = factory.open("pirate-community-composer-v1");
     r.onsuccess = () => resolve(r.result);
     r.onerror = () => reject(r.error);
   });

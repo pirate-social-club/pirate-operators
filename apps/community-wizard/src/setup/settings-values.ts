@@ -7,11 +7,8 @@ import type { Web2MediaStorageView } from "../../server/web2-storage-setup.ts";
 import { ensRowProblem } from "./ens-mirror-model.ts";
 import { storageRowStatus } from "./storage-status.ts";
 
-export interface RowValue {
-  text: string;
-  /** Something is wrong or runs out. The page it opens says what to do. */
-  warning?: boolean;
-}
+import type { RowValue } from "./settings-row-value.ts";
+export type { RowValue } from "./settings-row-value.ts";
 
 const GB = 1024 ** 3;
 const connected: RowValue = { text: "Connected" };

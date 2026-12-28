@@ -10,7 +10,21 @@ import {
 } from "./community-video-publication.ts";
 import { forgetVerifiedR2Audio } from "./community-public.ts";
 import type { CommunityMedia } from "./community-media.ts";
-import { MEDIA_LEASE_MS } from "./community-media-jobs.ts";
+import {
+  intactRendition,
+  isRenditionFenceObject,
+  MEDIA_LEASE_MS,
+  renditionKeyForClaim,
+  reservedRenditionKey,
+  resolveReservedRendition,
+  writingRendition,
+} from "./community-media-jobs.ts";
+import {
+  discardReceiving,
+  isSourceFenceObject,
+  pendingSourceKey,
+  settleSource,
+} from "./community-media-reconciliation.ts";
 import { publicIpfsCacheKey } from "./public-ipfs-cache.ts";
 import { fetchPublicIpfs } from "../packages/community/ipfs.ts";
 import { CommunityError } from "../packages/community/common.ts";
@@ -22,7 +36,7 @@ import {
 } from "../packages/community-media/contracts.ts";
 import {
   awaitsPosting,
-  droppedReason,
+  failedFileUntil,
   failedLimit,
   MAX_ATTEMPTS,
   MediaError,
@@ -41,23 +55,53 @@ function legacyVideoKey(record: MediaRecord) {
   return publicIpfsCacheKey(intent.uri, intent.sha256);
 }
 
+async function isRetainedFence(
+  service: CommunityMedia,
+  object: R2Object,
+) {
+  if (object.size !== 0) return false;
+  if (isRenditionFenceObject(object) || isSourceFenceObject(object)) return true;
+  if (object.customMetadata !== undefined) return false;
+  const head = await service.ports.bucket.head(object.key);
+  return isRenditionFenceObject(head) || isSourceFenceObject(head);
+}
+
 async function eraseLocalMedia(service: CommunityMedia, record: MediaRecord) {
+  const reserved = pendingSourceKey(service, record) ?? reservedRenditionKey(service, record);
+  const prefix = service.prefix(record.id);
+  const known = new Set([record.sourceKey, record.renditionKey]
+    .filter((key): key is string => !!key && key.startsWith(prefix)));
   let cursor: string | undefined;
   if (record.renditionKey)
     forgetVerifiedLocalVideo(service.ports.bucket, record.renditionKey);
   do {
     const page = await service.ports.bucket.list({
-      prefix: service.prefix(record.id),
+      prefix,
       cursor,
+      include: ["customMetadata"],
     });
-    if (page.objects.length) {
-      const keys = page.objects.map((o) => o.key);
-      for (const key of keys) forgetVerifiedLocalVideo(service.ports.bucket, key);
+    // A write can arrive between verification and this list. Leave
+    // it for the sweep that durably confirms it before erasing it.
+    // Never delete a 0-byte source or rendition fence tombstone: dropping it
+    // would re-open that claim's conditional PUT key to a stalled worker.
+    const keys: string[] = [];
+    for (const object of page.objects) {
+      if (object.key === reserved || await isRetainedFence(service, object))
+        continue;
+      keys.push(object.key);
+    }
+    if (keys.length) {
+      for (const key of keys) {
+        known.delete(key);
+        forgetVerifiedLocalVideo(service.ports.bucket, key);
+      }
       await service.ports.bucket.delete(keys);
       for (const key of keys) forgetVerifiedLocalVideo(service.ports.bucket, key);
     }
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
+  // A listing alone cannot discharge a known key.
+  if (known.size) await service.ports.bucket.delete([...known]);
   if (record.videoPost) {
     const { manifest } = record.videoPost;
     const legacy = legacyVideoKey(record);
@@ -82,10 +126,27 @@ export async function eraseCommunityMedia(
     // leave retained bytes outside the quota predicate.
     record = await service.ports.repository.get(record.id);
     if (!terminal(record)) return;
+    const source = await settleSource(service, record);
+    const reserved = reservedRenditionKey(service, record);
+    const allowFence = !!reserved &&
+      !!record.claim &&
+      !writingRendition(record.claim) &&
+      (record.leaseUntil ?? 0) <= service.ports.now();
+    const resolution = reserved
+      ? await resolveReservedRendition(service, record, reserved, allowFence)
+      : undefined;
+    const confirmed = resolution === "intact";
+    const fenced = resolution === "fenced";
     // Every sweep owns a fresh CAS revision, including overlapping sweeps
     // that both observe erasePending=true. Only its own revision may clear.
     record = await service.ports.repository.save(record, {
       erasePending: true,
+      ...(source === "stored"
+        ? { sourceKey: pendingSourceKey(service, record), claim: undefined, interruptedClaim: undefined }
+        : {}),
+      ...(source === "fenced" ? { claim: undefined } : {}),
+      ...(confirmed ? { renditionKey: reserved, claim: undefined } : {}),
+      ...(fenced ? { claim: undefined, interruptedClaim: undefined, rendition: undefined } : {}),
     });
     // A storage failure must not postpone hiding the post, or vice versa.
     // Both operations must settle before this revision can release capacity.
@@ -96,9 +157,16 @@ export async function eraseCommunityMedia(
     if (local.status === "rejected" || publication.status === "rejected")
       return;
     record = publication.value;
+    if (pendingSourceKey(service, record)) return;
+    if (reservedRenditionKey(service, record)) {
+      if (record.sourceKey) await service.ports.repository.save(record, { sourceKey: undefined });
+      return;
+    }
     if (record.erasePending || record.sourceKey || record.renditionKey)
       await service.ports.repository.save(record, {
         erasePending: false,
+        claim: undefined,
+        interruptedClaim: undefined,
         sourceKey: undefined,
         renditionKey: undefined,
       });
@@ -162,10 +230,15 @@ async function saveRecovery(
  * first, so that a retry is refused before anything is gone, and what could not be
  * deleted is tried again by the next sweep. */
 export async function dropFailedFiles(service: CommunityMedia) {
-  for (const failed of await service.ports.repository.spareFailedFiles()) {
+  for (const failed of await service.ports.repository.failedFiles()) {
+    if (!failed.filesDropped && service.ports.now() < failedFileUntil(failed)) {
+      // Recheck room after each deletion. No host reading means keep the file.
+      if (!(service.ports.diskRoom ?? service.ports.room) || await hasRoomToKeep(service)) break;
+    }
+    // Keep the failure reason. Eviction proves nothing about publication.
     const dropped = failed.filesDropped
       ? failed
-      : await saveRecovery(service, failed, { filesDropped: true, error: droppedReason(failed) });
+      : await saveRecovery(service, failed, { filesDropped: true });
     if (!dropped) continue;
     try {
       await service.ports.bucket.delete(
@@ -353,6 +426,8 @@ export async function recoverCommunityMedia(
       const saved = await saveRecovery(service, record, {
         state: "expired",
         erasePending: true,
+        // Expiry can erase the source before the first failed-file sweep.
+        ...(record.state === "failed" && record.purpose === "public-feed" ? { filesDropped: true } : {}),
       });
       if (!saved) continue;
       record = saved;
@@ -387,25 +462,77 @@ export async function recoverCommunityMedia(
       )
         due.push(record);
     }
-    if (
-      ["receiving", "processing"].includes(record.state) &&
-      (record.leaseUntil ?? 0) <= service.ports.now()
-    ) {
-      const returned =
-        record.state === "processing"
-          ? returnedTry(record, "media_worker_interrupted")
-          : {};
-      const state =
-        record.state === "receiving"
-          ? "uploading"
-          : (returned.attempts ?? record.attempts) < MAX_ATTEMPTS
-            ? "queued"
-            : "failed";
+    if (record.state === "receiving" && (record.leaseUntil ?? 0) <= service.ports.now()) {
+      try {
+        await discardReceiving(service, record, "media_worker_interrupted");
+      } catch (error) {
+        if (!(error instanceof MediaError && error.status === 409 && error.code === "media_state_changed"))
+          throw error;
+      }
+      continue;
+    }
+    if (record.state === "processing" && (record.leaseUntil ?? 0) <= service.ports.now()) {
+      let clearRendition = false;
+      let fencedClaim: string | undefined;
+      if (record.publicationConsent || record.rendition || record.interruptedClaim) {
+        if (record.claim && writingRendition(record.claim)) continue;
+        // Fence the expired worker before deleting anything. Keep its claim
+        // durable until deletion succeeds, even if this sweep stops too.
+        if (record.claim) {
+          const reserved = reservedRenditionKey(service, record);
+          if (reserved) {
+            const resolution = await resolveReservedRendition(service, record, reserved, true);
+            if (resolution === "pending") continue;
+            if (resolution === "fenced") {
+              // The 0-byte conditional tombstone permanently blocks this claim's
+              // one PUT. Never delete it; clear the claim and reserved facts.
+              fencedClaim = record.claim;
+              clearRendition = true;
+            } else {
+              const fenced = await saveRecovery(service, record, {
+                renditionKey: reserved,
+                interruptedClaim: record.claim,
+                claim: undefined,
+              });
+              if (!fenced) continue;
+              record = fenced;
+            }
+          } else {
+            const fenced = await saveRecovery(service, record, {
+              interruptedClaim: record.claim,
+              claim: undefined,
+            });
+            if (!fenced) continue;
+            record = fenced;
+          }
+        }
+        if (record.interruptedClaim && record.interruptedClaim !== fencedClaim) {
+          const key = renditionKeyForClaim(service, record.id, record.interruptedClaim);
+          try {
+            // This claim's output can already be charged while still processing.
+            if (key !== record.sourceKey) await service.ports.bucket.delete(key);
+            clearRendition = clearRendition || key === record.renditionKey;
+            // The old delete may still be pending. Only a verified earlier
+            // copy can be handed to a new claim.
+            if (!clearRendition && record.renditionKey && record.renditionKey !== record.sourceKey &&
+              !(await intactRendition(service, record))) {
+              await service.ports.bucket.delete(record.renditionKey);
+              clearRendition = true;
+            }
+          } catch {
+            continue;
+          }
+        }
+      }
+      const returned = returnedTry(record, "media_worker_interrupted");
+      const state = (returned.attempts ?? record.attempts) < MAX_ATTEMPTS ? "queued" : "failed";
       const saved = await saveRecovery(service, record, {
         ...returned,
+        ...(clearRendition ? { renditionKey: undefined, rendition: undefined } : {}),
         ...(state === "failed" ? failedLimit(record, service.ports.now()) : {}),
         state,
         claim: undefined,
+        interruptedClaim: undefined,
         leaseUntil: undefined,
         error: "media_worker_interrupted",
       });

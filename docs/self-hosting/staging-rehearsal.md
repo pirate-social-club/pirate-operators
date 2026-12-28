@@ -145,7 +145,7 @@ to a remote host.
 
 The reference caller is `test/linux-web2-community-activation-e2e.test.ts`.
 Use `pairStagingWizard` from `harness/staging-wizard.ts` with a fresh pairing
-code in memory and the operator’s exact `http://127.0.0.1:PORT` origin.
+code in memory and the operator’s exact `http://localhost:PORT` origin.
 Never pass a key or pairing code on the command line. Keep the controller
 owner on the operator side. Use a new disposable owner for each community.
 

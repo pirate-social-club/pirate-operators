@@ -6,14 +6,14 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 
 export async function sharedLeaf(root: string, sans = "DNS:club.hns-test", name = "club.hns-test",
-  key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"]) {
+  key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"], usage: "serverAuth" | "clientAuth" = "serverAuth") {
   const dir = await mkdtemp(join(root, "redirect-"));
   const tlsCertFile = join(dir, "leaf.pem"), tlsKeyFile = join(dir, "leaf.key");
   await promisify(execFile)("openssl", [
     "req", "-x509", ...key,
     "-nodes", "-days", "1", "-subj", "/CN=" + name,
     "-addext", "subjectAltName=" + sans, "-addext", "basicConstraints=critical,CA:FALSE",
-    "-addext", "extendedKeyUsage=serverAuth", "-keyout", tlsKeyFile, "-out", tlsCertFile,
+    "-addext", "extendedKeyUsage=" + usage, "-keyout", tlsKeyFile, "-out", tlsCertFile,
   ], { timeout: 10000, maxBuffer: 65536 });
   await chmod(tlsKeyFile, 0o600);
   await chmod(tlsCertFile, 0o600);

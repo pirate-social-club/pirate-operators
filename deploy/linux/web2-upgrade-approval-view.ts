@@ -308,6 +308,27 @@ export function describeUpgrade(input: {
   const extra: UpgradeRow[] = [], details: UpgradeRow[] = [];
   const add = (label: string, text: string) => { extra.push({ label, text }); };
   let live = false;
+  const page = next.target.ensPageChange;
+  const changingPage = !!page && page.generation === next.generation;
+  if (changingPage) {
+    const { from, to, action, keepPublished } = page;
+    const listed = mirrors(prior);
+    if ((keepPublished && (action !== "previous" || page.publicationPin !== prior.target.ensPageChange?.publicationPin)) ||
+      page.priorPolicyDigest !== profileDigest(prior) || from.sha256 !== prior.ensMirrorAdmissionSha256 ||
+      to.sha256 !== next.ensMirrorAdmissionSha256 || from.sha256 === to.sha256 || from.rootCid === to.rootCid ||
+      !listed.includes(from.rootCid) || (action === "previous"
+        ? !same(prior.target.ensPageChange?.from, to) || !listed.includes(to.rootCid) || !same(listed, mirrors(next))
+        : action !== "replace" || listed.includes(to.rootCid) || to.sourceCommit !== nextRelease.sourceHead ||
+          !same([...listed, to.rootCid], mirrors(next)))) unexplained("target.ensPageChange");
+    add("ENS page", keepPublished
+      ? `Keep the published page for ${words(page.ens, "ens")} and cancel the waiting update. No Publish is needed.`
+      : `Prepare the ${action === "previous" ? "previous" : "new"} page for ${words(page.ens, "ens")}. The current page keeps renewing until you choose Publish.`);
+    details.push({ label: "IPNS", text: words(page.ipns, "ipns") });
+    for (const [label, record] of [[keepPublished ? "Waiting" : "Current", from], [keepPublished ? "Published" : "Proposed", to]] as const)
+      for (const [field, value] of [["root", record.rootCid], ["admission SHA-256", record.sha256],
+        ["commit", record.sourceCommit], ["archive SHA-256", record.carSha256], ["manifest SHA-256", record.releaseManifestSha256]] as const)
+        details.push({ label: label + " " + field, text: words(value, "ensPageChange") });
+  }
 
   for (const key of changedKeys(prior, next)) {
     if (["generation", "bootstrapArtifactDigest", "bootstrapSourceDigest", "graph", "target"].includes(key)) continue;
@@ -348,6 +369,8 @@ export function describeUpgrade(input: {
       const { hnsHostname, tlsCertSha256 } = next.ingress.hnsRedirect;
       add("Handshake name", `Adds ${words(hnsHostname, "ingress.hnsRedirect")}. It sends visitors to ${new URL(prior.origin).host}.`);
       details.push({ label: "Handshake certificate", text: words(tlsCertSha256, "ingress.hnsRedirect") });
+    } else if (key === "ensMirrorAdmissionSha256" && changingPage) {
+      continue;
     } else if (key === "ensMirrorAdmissionSha256" && prior.ensMirrorAdmissionSha256 === undefined && input.ensName !== undefined) {
       // The policy names only the digest, so the caller reads the name from that file.
       add("ENS name", `Adds ${words(input.ensName, key)}. Publish it from Status after the upgrade.`);
@@ -382,6 +405,7 @@ export function describeUpgrade(input: {
   for (const key of changedKeys(prior.target, next.target)) {
     // Checked above. A record used by an earlier upgrade is dropped by the next.
     if (["containers", "dockerSha256", "dockerBinaryTransition", "maintenanceTransition"].includes(key)) continue;
+    if (key === "ensPageChange" && changingPage) continue;
     if (key === "livePolicyDigest" && next.live?.enabled && next.target.livePolicyDigest === profileDigest(next.live))
       details.push({ label: "Live settings digest", text: next.target.livePolicyDigest });
     else unexplained("target." + key);

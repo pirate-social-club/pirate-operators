@@ -95,6 +95,8 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
       } catch (error) {
         io.notice("Stop at " + name + ". Preserve the journal. See " +
           (name === "disarm" || name === "registration" ? closeRegistration : (sections[name] ?? "Initialize and seal") + "."));
+        if (error instanceof CommunityError && ["registration_claim_unresolved", "registration_work_unresolved"].includes(error.code))
+          io.notice("Reconcile the original request and any retained IDs before another selection or opening.");
         if (name.startsWith("approval-"))
           io.notice("Have the Infisical administrator check permissions and the saved value. Do not overwrite it.");
         throw error;
@@ -143,9 +145,9 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
         if (current.sent === true) sentAtMs ||= Date.now();
         if (!answered && (sentAtMs && Date.now() - sentAtMs >= SENT_MS || service.due() || await service.closed())) {
           await close();
-          if (!await service.sent()) throw new CommunityError("setup_window_elapsed", 409);
+          if (!await service.followOriginal()) throw new CommunityError("setup_window_elapsed", 409);
           answered = true;
-          io.notice("The registration was sent. Waiting for its result. The owner keeps the setup page open, or opens it again.");
+          io.notice("Following the original registration. Waiting for its result. The owner keeps the setup page open, or opens it again.");
         }
         await io.wait(answered ? 3000 : 1000);
       }

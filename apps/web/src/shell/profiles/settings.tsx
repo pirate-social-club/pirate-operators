@@ -1,3 +1,4 @@
+import { createMemberPicture } from "../../live/member-picture.ts";
 import { fallbackUserName } from "../fallback-name.ts";
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import {
@@ -29,12 +30,17 @@ export const openEditorNext = () => {
 
 /** Flat settings list matching Paper EHX-0 with only backed host actions. */
 export function CommunityAccountSettings(
-  props: CommunityAccountProps & { profile?: boolean },
+  props: CommunityAccountProps & {
+    profile?: boolean;
+    /** Opt-in comparison for BCK-0. The mounted app keeps the inline editor. */
+    standaloneEditor?: boolean;
+  },
 ) {
   const [pending, setPending] = createSignal(false),
     [error, setError] = createSignal("");
   const [pendingAction, setPendingAction] = createSignal("");
-  const [editing, setEditing] = createSignal(editNext && !props.profile);
+  const [editing, setEditing] = createSignal<boolean | "paused">(editNext && !props.profile);
+  let editButton: HTMLButtonElement | undefined;
   editNext = false;
   let generation = 0,
     active = true;
@@ -59,6 +65,25 @@ export function CommunityAccountSettings(
     const view = props.integration.state().view;
     return view.kind === "ready" ? view.owner : undefined;
   };
+  // Back keeps the same form only for the lifetime of this authorized owner view.
+  const standalone = () => props.standaloneEditor && !props.profile;
+  const editorOwner = () => {
+    const current = standalone() && editing() ? owner() : undefined;
+    return current?.capabilities.metadata ? current : undefined;
+  };
+  const onEditorPage = () => editing() === true && !!editorOwner();
+  const back = () => {
+    if (!onEditorPage()) return props.navigate("/#/account");
+    // A stalled receipt or PUT still belongs to the mounted editor.
+    setEditing("paused");
+  };
+  createEffect(
+    () => editing() === "paused",
+    (paused) => {
+      if (paused) editButton?.focus();
+    },
+  );
+  const avatar = createMemberPicture(() => owner()?.profile.avatarRef ?? undefined);
   const run = async (
     operation: () => Promise<void>,
     failure: string,
@@ -107,22 +132,42 @@ export function CommunityAccountSettings(
           </header>
         }
       >
-        <header class="flex h-14 items-center justify-between px-4 max-md:mt-[env(safe-area-inset-top)]">
+        <header class={cn(
+          "flex items-center justify-between px-4 max-md:mt-[env(safe-area-inset-top)]",
+          onEditorPage() ? "min-h-14" : "h-14",
+        )}>
           <IconButton
             aria-label="Back"
             variant="ghost"
-            onClick={() => props.navigate("/#/account")}
+            onClick={back}
           >
             <IconArrowLeft class="size-5 rtl:rotate-180" />
           </IconButton>
-          <Type as="h1" variant="h3">
-            Settings
-          </Type>
+          <Show when={onEditorPage()} fallback={<Type as="h1" variant="h3">Settings</Type>}>
+            <h1
+              tabindex={-1}
+              ref={(title) => queueMicrotask(() => title.focus())}
+              class="min-w-0 text-center text-lg font-semibold leading-tight"
+            >
+              Edit profile
+            </h1>
+          </Show>
           <span aria-hidden="true" class="size-10 shrink-0" />
         </header>
       </Show>
 
-      <div class="flex flex-col px-5">
+      <Show when={editorOwner()}>
+        {(value) => (
+          <div hidden={!onEditorPage()} class="min-w-0 px-5">
+            <CommunityProfileEditor
+              integration={props.integration}
+              owner={value()}
+              onSaved={props.onProfileSaved}
+            />
+          </div>
+        )}
+      </Show>
+      <div hidden={onEditorPage()} class={onEditorPage() ? undefined : "flex flex-col px-5"}>
         <Show
           when={owner()}
           fallback={
@@ -198,7 +243,7 @@ export function CommunityAccountSettings(
             <div class="flex items-center gap-3 pb-4 pt-2">
               <Avatar
                 fallback={value().profile.displayName ?? fallbackUserName(value().profile.authorId)}
-                src={value().profile.avatarRef ?? undefined}
+                src={avatar()}
                 fallbackSeed={value().profile.displayName ?? fallbackUserName(value().profile.authorId)}
               />
               <div class="min-w-0">
@@ -234,8 +279,9 @@ export function CommunityAccountSettings(
                   <button
                     type="button"
                     class={settingsRowClass}
-                    aria-expanded={editing() ? "true" : "false"}
-                    onClick={() => setEditing((open) => !open)}
+                    ref={(button) => { editButton = button; }}
+                    aria-expanded={standalone() ? undefined : editing() ? "true" : "false"}
+                    onClick={() => setEditing((open) => open !== true)}
                   >
                     <span>Edit profile</span>
                     <IconCaretRight
@@ -243,7 +289,7 @@ export function CommunityAccountSettings(
                       class="size-4 shrink-0 text-muted-foreground rtl:rotate-180"
                     />
                   </button>
-                  <Show when={editing()}>
+                  <Show when={editing() === true && !standalone()}>
                     <CommunityProfileEditor
                       integration={props.integration}
                       owner={value()}

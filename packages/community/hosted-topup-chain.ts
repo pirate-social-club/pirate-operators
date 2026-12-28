@@ -54,7 +54,8 @@ export interface HostedSigner {
   signTransaction(transaction: HostedUnsignedTransaction): Promise<Hex>;
   /** Rejects when signTransaction would refuse for want of a usable key. A
    * signer whose key can be absent must provide it. It never signs. */
-  assertCanSign?(): Promise<void>;
+  // A fresh primary claim also requires the deadline checked by this call.
+  assertCanSign?(): Promise<void | number>;
 }
 export interface HostedRuntime {
   readonly schemaContext?: HostedSchemaContext;
@@ -66,7 +67,17 @@ export interface HostedRuntime {
   funder: HostedSigner;
   /** Retrieve public immutable configuration bytes through the selected pin service. */
   readConfiguration: (uri: string) => Promise<Response>;
-  /** Optional injection point for tests of the real public HTTPS installation readback. */
+  primary?: {
+    readonly reviewedOpening?: Readonly<{ preparation: Hex; until: number }>;
+    listed(origin: string): boolean;
+    installation(origin: string): {
+      communityId: Hex; installationId: Hex; enrollmentId: Hex; previousSequence: number;
+      hostFingerprint: string; ipv4: string; ipv6: null; spkiSha256: string;
+    } | undefined;
+    practice(origin: string): { learningRecords: Address; learningRecordsRuntimeHash: Hex } | undefined;
+    sign(body: object): Promise<object>;
+  };
+  /** A listed origin can only use its configured private verifier. */
   readInstallation?: typeof fetch;
 }
 interface TransferIntent {

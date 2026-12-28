@@ -1,3 +1,5 @@
+import { publicService } from "../../live/member-service.ts";
+import { createMemberPicture } from "../../live/member-picture.ts";
 import { fallbackUserName } from "../fallback-name.ts";
 import { fragmentNavigationHref } from "../routing.ts";
 import { CommunityAccountSettings, openEditorNext } from "./settings.tsx";
@@ -35,6 +37,7 @@ import {
 import { memberSongArtworkSrc, publicPlaybackAccess } from "../playback-access.ts";
 import { PostedVideo } from "../../media/posted-video.tsx";
 import { ProfileRequestError, type ProfileClient } from "./client.ts";
+import { LeaderboardLink } from "../leaderboard/leaderboard-link.tsx";
 import { newestFirst } from "./newest-first.ts";
 import type { CommunitySessionView } from "../../api-contract.ts";
 import { ProfileModeration } from "./moderation.tsx";
@@ -79,6 +82,7 @@ export interface CommunityAccountProps {
   > | null;
   /** Invalidate the public profile and the feed's author projections. */
   onProfileSaved?: () => void;
+  onLeaderboard?: () => void;
   services?: ProfileSettingsServices;
 }
 const publicHref = (id: string) => `/#profile-${encodeURIComponent(id)}`;
@@ -98,12 +102,13 @@ function activityDependencies(
   profile: PublicProfile,
   publicVideo: boolean,
   invalidate: () => void,
+  avatar: () => string | undefined,
 ): ProfileActivityDependencies {
   const { authorId } = profile;
   const author = (from: PublicProfile) => ({
     technicalAuthorId: authorId,
     authorHandle: from.displayName ?? fallbackUserName(authorId),
-    authorAvatarSrc: from.avatarRef ?? undefined,
+    authorAvatarSrc: publicService ? avatar() : from.avatarRef ?? undefined,
     authorHref: publicHref(authorId),
   });
   type Item = ProfileActivityItem & { readonly at?: number };
@@ -256,14 +261,15 @@ export function CommunityProfilePage(
         : current.owner.profile
       : undefined;
   };
+  const avatar = createMemberPicture(() => profile()?.avatarRef ?? undefined);
+  const cover = createMemberPicture(() => profile()?.coverRef ?? undefined);
   const dependencies = createMemo(() => {
     activityEpoch();
     const value = profile(),
       client = props.integration.client();
     return value && client
-      ? activityDependencies(client, value, props.publicVideo === true, () =>
-          setActivityEpoch((epoch) => epoch + 1),
-        )
+      ? activityDependencies(client, value, props.publicVideo === true,
+          () => setActivityEpoch((epoch) => epoch + 1), avatar)
       : undefined;
   });
   const gone = () => {
@@ -430,8 +436,8 @@ export function CommunityProfilePage(
             <ProfileLayout
               name={value().displayName ?? fallbackUserName(value().authorId)}
               communityName={props.communityName}
-              avatarRef={value().avatarRef}
-              coverRef={value().coverRef}
+              avatarRef={avatar()}
+              coverRef={cover()}
               bio={value().bio}
               servingOrigin={
                 typeof location === "undefined" ? undefined : location.origin
@@ -478,6 +484,9 @@ export function CommunityProfilePage(
                 </Show>
               }
             >
+              <Show when={owns() && props.onLeaderboard}>
+                {(open) => <LeaderboardLink onOpen={() => open()()} />}
+              </Show>
               <Show when={dependencies()} keyed>
                 {(source) => (
                   <ProfileActivity

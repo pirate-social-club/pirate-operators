@@ -1,4 +1,4 @@
-import { accountSession, type AuthContext } from "../packages/community/accounts.ts";
+import { accountSession, lessonRequest, type AuthContext } from "../packages/community/accounts.ts";
 import { requestOrigin } from "../packages/community/common.ts";
 import { studySong } from "../packages/study/lesson.ts";
 import { StudyLessonStore } from "../packages/study/lesson-store.ts";
@@ -36,7 +36,7 @@ export async function openLessonReading(
     url.search = "?song=" + encodeURIComponent(JSON.stringify(song));
     headers.delete("content-type");
     headers.delete("content-length");
-    return new Request(url, { headers });
+    return lessonRequest(request, new Request(url, { headers }));
   } catch {
     return null;
   }

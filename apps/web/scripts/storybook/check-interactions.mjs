@@ -58,6 +58,14 @@ const checks = [
   ["community-screens-home-feed--with-songs", 768],
   ["community-screens-song-detail--loading", 1440],
   ["community-screens-song-detail--app-route", 390],
+  ["community-flows-check-trivia--request", 390],
+  ["community-flows-check-trivia--request", 1280],
+  ["community-flows-check-trivia--result", 390],
+  ["community-flows-check-trivia--result", 1280],
+  ["community-flows-independent-connections--genius", 390],
+  ["community-flows-independent-connections--genius", 1280],
+  ["community-flows-independent-connections--router", 390],
+  ["community-flows-independent-connections--router", 1280],
   ["community-parts-posts--playback-failure", 1440],
   ["community-parts-posts--playback-failure-arabic", 390],
   // Planned discussion and joining use local fixtures.
@@ -105,6 +113,15 @@ const checks = [
   ["live-flows-broadcast--desktop-preview", 1280],
   ["live-flows-broadcast--desktop-live", 1280],
   ["live-flows-broadcast--desktop-ended", 1280],
+  ["live-screens-watch--chat", 390],
+  ["live-screens-watch--chat-writing", 390],
+  ["live-screens-watch--chat-signed-out", 390],
+  ["live-screens-watch--chat-arabic", 390],
+  ["live-screens-watch--chat-sideways", 568],
+  ["live-screens-watch--computer-chat", 1280],
+  ["live-flows-broadcast--mobile-chat-writing", 390],
+  ["live-flows-broadcast--sideways-chat", 568],
+  ["live-flows-broadcast--desktop-chat", 1280],
   ["live-flows-storage-payment--host-shares-link", 390],
   ["live-flows-storage-payment--submitted-after-reload", 390],
   ["live-flows-storage-payment--mined-receipt", 390],
@@ -282,6 +299,52 @@ async function verifySeeking(page) {
   await expect(thumb).toHaveAttribute("aria-valuenow", "0");
 }
 
+// A press fails here when anything else lies over the middle of the button.
+async function verifySidewaysLive(page, presses) {
+  const log = page.getByRole("log", { name: "Chat" });
+  await expect(log.locator("[data-live-chat-message]")).toHaveCount(50);
+  const press = (name) => page.getByRole("button", { name, exact: true }).click({ timeout: 5000 });
+  await presses(press);
+  await press("Hide chat");
+  await expect(log).toHaveCount(0);
+  await press("Show chat");
+  await expect(log).toBeVisible();
+}
+
+// Of a phone held sideways a keyboard leaves 140 pixels. A host who types can still
+// reach every button there, and what was typed stays.
+async function verifySidewaysTyping(page) {
+  const draft = "Thanks for coming";
+  const field = page.locator("input[name=live-chat]");
+  await field.fill(draft);
+  await page.evaluate(() => {
+    Object.defineProperty(window.visualViewport, "height", { configurable: true, value: window.innerHeight - 180 });
+    window.visualViewport.dispatchEvent(new Event("resize"));
+  });
+  const seen = (box) => assert(box && box.y >= 0 && box.y + box.height <= 140, "Under the keyboard: " + JSON.stringify(box));
+  const press = async (name) => {
+    const button = page.getByRole("button", { name, exact: true });
+    seen(await button.boundingBox());
+    await button.click({ timeout: 5000 });
+  };
+  for (const name of ["Turn microphone off", "Turn microphone on"]) {
+    await field.focus();
+    seen(await field.boundingBox());
+    await press(name);
+  }
+  await field.focus();
+  await press("Hide chat");
+  await expect(field).toHaveCount(0);
+  await press("Show chat");
+  await expect(field).toHaveValue(draft);
+  await field.focus();
+  await press("End live");
+  await page.getByRole("dialog").getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(field).toHaveValue(draft);
+  await expect(page.locator("[data-live-chat-message]")).toHaveCount(50);
+}
+
 const server = await preview({
   configFile: false,
   build: { outDir: root },
@@ -293,7 +356,7 @@ try {
   const origin = "http://127.0.0.1:" + server.httpServer.address().port;
   browser = await chromium.launch();
   for (const [id, width, trigger, avatar, lang] of checks) {
-    const page = await browser.newPage({ viewport: { width, height: width === 390 ? 844 : 900 } });
+    const page = await browser.newPage({ viewport: { width, height: { 390: 844, 568: 320 }[width] ?? 900 } });
     const label = avatar ? id + " " + avatar.theme : lang ? id + " " + lang : id;
     page.on("pageerror", (error) => failures.push(label + ": " + error.message));
     await page.addInitScript(installAuditChannel);
@@ -334,6 +397,17 @@ try {
       if (id === "shell-parts-playback-controls--paused") await verifySeeking(page);
       if (id === "shell-flows-nowplayingbar-planned--browsing") await verifySongFocus(page);
       if (id === "shell-flows-nowplayingbar-planned--playback-failure") await verifyPlayerRecovery(page);
+      if (id === "live-screens-watch--chat-sideways") await verifySidewaysLive(page, async (press) => {
+        await press("Tap for sound");
+        await expect(page.locator("video")).toHaveJSProperty("muted", false);
+      });
+      if (id === "live-flows-broadcast--sideways-chat") {
+        await verifySidewaysLive(page, async (press) => {
+          await press("Turn microphone off");
+          await press("Turn microphone on");
+        });
+        await verifySidewaysTyping(page);
+      }
       if (id.endsWith("-arabic")) {
         const overflow = await page.evaluate(
           () => document.documentElement.scrollWidth > document.documentElement.clientWidth,

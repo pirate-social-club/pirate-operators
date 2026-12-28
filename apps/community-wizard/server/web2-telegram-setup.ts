@@ -1,4 +1,4 @@
-import { pollTelegram, telegramPolling, type TelegramPollingState } from "./telegram-polling.ts";
+import { pollTelegram, preparePolling, telegramPolling, type TelegramPollingState } from "./telegram-polling.ts";
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { open, mkdir, rename, rm } from "node:fs/promises";
@@ -129,6 +129,9 @@ interface PersistedTelegramState extends TelegramPollingState {
   generation: number;
   /** Monotonic high-water mark so an abandoned generation number is never reused. */
   lastAllocatedGeneration?: number;
+  /** A declined replacement can advance the allocation past the bot that ran. */
+  lastActive?: { generation: number; botId: string };
+  journalHold?: true;
   botId?: string;
   username?: string;
   requestId?: string;
@@ -502,11 +505,16 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
       "state.json",
       JSON.stringify(normalized, null, 2) + "\n",
     );
+    pollingGeneration = normalized.generation;
   }
 
   // Reconcile active delivery files on startup so any crash between a state.json
   // commit and file materialization recovers deterministically.
-  await syncActiveDeliveryFiles(await loadState());
+  const initial = await loadState();
+  // A failed first polling read has no snapshot yet. Pin its retry to setup
+  // until a successful read or a committed Wizard action supplies a new one.
+  let pollingGeneration = initial.generation;
+  await syncActiveDeliveryFiles(initial);
 
   async function callBotApi<T>(
     botToken: string,
@@ -963,6 +971,8 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     context: { origin?: string | null },
   ): Promise<Web2TelegramOutcome> {
     let current = await loadState();
+    if (current.journalHold === true && (action === "telegram-connect" || action === "telegram-check"))
+      return { action, state: "unavailable" };
     if (primaryOrigin && (action === "telegram-connect" || action === "telegram-check"))
       insist(context.origin === primaryOrigin, "web2_telegram_origin_required", 409);
     const status = polling && polling.status(current);
@@ -1494,6 +1504,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         state: "disconnected",
         generation: highestGeneration(drained),
         lastAllocatedGeneration: highestGeneration(drained),
+        lastActive: { generation: drained.generation, botId: drained.botId! },
         disconnectedAt: now,
         stepSkipped: true,
         updatedAt: now,
@@ -1514,8 +1525,10 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     insist(false, "unknown_web2_action", 404);
   }
 
-  const polling = primaryOrigin && telegramPolling(input.directory, async (ports, signal) => {
+  async function readPollingSetup(retry: boolean) {
     const state = await loadState();
+    if (retry && state.generation !== pollingGeneration) return;
+    pollingGeneration = state.generation;
     if (state.state !== "connected" ||
         (state.polling !== "connected" && state.polling !== "conflict" && state.polling !== "declined") ||
         !state.botId || !await hasActiveSecrets(state)) return;
@@ -1525,24 +1538,32 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
       const secret = await readOptionalSecret(generationSecretPath(state.generation));
       if (!secret) return;
       try {
-        await pollTelegram({
-          session: ports, signal, clock, state, origin: primaryOrigin, transport,
-          apiBase: apiOrigin + "/bot" + token.toString("utf8") + "/",
-          secret: secret.toString("utf8"),
-          async save(change) {
-            await ports.assertHeld();
-            signal.throwIfAborted();
-            const updated = { ...state, ...change };
-            await saveState(updated);
-            Object.assign(state, change);
-          },
-        });
+        const value = secret.toString("utf8");
+        if (!WEBHOOK_SECRET_PATTERN.test(value)) return;
+        return { state, apiBase: apiOrigin + "/bot" + token.toString("utf8") + "/", secret: value };
       } finally {
         secret.fill(0);
       }
     } finally {
       token.fill(0);
     }
+  }
+
+  const polling = primaryOrigin && telegramPolling(input.directory, async (ports, signal) => {
+    const setup = await preparePolling(ports, signal, readPollingSetup);
+    if (!setup) return;
+    const { state, apiBase, secret } = setup;
+    await pollTelegram({
+      session: ports, signal, clock, state, origin: primaryOrigin, transport,
+      apiBase, secret,
+      async save(change) {
+        await ports.assertHeld();
+        signal.throwIfAborted();
+        const updated = { ...state, ...change };
+        await saveState(updated);
+        Object.assign(state, change);
+      },
+    });
   });
 
   // The Wizard serializes actions. Drain the reader before changing state.json

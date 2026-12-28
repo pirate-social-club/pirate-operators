@@ -128,11 +128,16 @@ async function certificate(inputs: string, hostname: string) {
 /** Run once. A completed set is checked and reported again. A partial set is
  * refused, because replacing one key would break whatever already uses it. */
 export async function createHostIdentities(input: {
-  record: string; inputs: string; roles: string; hostname: string; communityKey?: string;
+  record: string; inputs: string; roles: string; hostname: string; communityKey?: string; serviceHash?: string;
 }): Promise<HostIdentities> {
   const { inputs, roles, hostname } = input;
   for (const directory of [input.record, inputs, roles]) await privateDirectory(directory);
   const record = join(input.record, RECORD);
+  const { serviceHash } = input;
+  if (serviceHash !== undefined) {
+    assert(typeof serviceHash === "string" && /^(?!0{64}$)[a-f0-9]{64}$/.test(serviceHash));
+    assert(!await present(join(inputs, "swarm-auth.txt")), "private_live_direct_token");
+  }
   const files = [
     ...["channel", "media", "speech", "publisher"].map(name => join(roles, name + ".bin")),
     ...ACCOUNTS.map(name => join(inputs, name + ".hex")),
@@ -146,10 +151,10 @@ export async function createHostIdentities(input: {
       assert(await keyAddress(join(inputs, name + ".hex")) === saved.addresses[name], "host_setup_identities_changed");
     for (const name of ["channel", "media", "speech", "publisher"]) (await secret(join(roles, name + ".bin"), 32)).fill(0);
     (await secret(join(inputs, "readback.key"), 64)).fill(0);
-    const token = await secret(join(inputs, "swarm-auth.txt"), 64);
+    const token = serviceHash === undefined ? await secret(join(inputs, "swarm-auth.txt"), 64) : undefined;
     const authority = await readFile(join(inputs, "upstream-ca.crt"));
-    assert(hash(token) === saved.swarmTokenSha256 && hash(authority) === saved.upstreamCaSha256, "host_setup_identities_changed");
-    token.fill(0);
+    assert((token ? hash(token) : serviceHash) === saved.swarmTokenSha256 && hash(authority) === saved.upstreamCaSha256, "host_setup_identities_changed");
+    token?.fill(0);
     const served = await readFile(join(inputs, "server.crt"));
     requireServerCertificate(served, authority, hostname);
     // Without this the site itself would stop at its first start.
@@ -161,8 +166,12 @@ export async function createHostIdentities(input: {
   assert(!/^0x0+$/.test(communityKey), "host_setup_community_key_invalid");
   for (const name of ["channel", "media", "speech"]) await put(join(roles, name + ".bin"), randomBytes(32));
   await put(join(inputs, "readback.key"), randomBytes(32).toString("hex"));
-  const token = randomBytes(32).toString("hex");
-  await put(join(inputs, "swarm-auth.txt"), token);
+  let swarmTokenSha256 = serviceHash;
+  if (swarmTokenSha256 === undefined) {
+    const token = randomBytes(32).toString("hex");
+    await put(join(inputs, "swarm-auth.txt"), token);
+    swarmTokenSha256 = hash(token);
+  }
   const addresses = {} as HostIdentities["addresses"];
   for (const name of ACCOUNTS) {
     const key = generatePrivateKey();
@@ -176,7 +185,7 @@ export async function createHostIdentities(input: {
     communityId: directoryInstanceId(6343, communityKey),
     durableScope: randomBytes(32).toString("hex"),
     rewardsProgramId: bytes32("0x" + randomBytes(32).toString("hex")),
-    addresses, swarmTokenSha256: hash(token),
+    addresses, swarmTokenSha256,
     upstreamCaSha256: hash(await readFile(join(inputs, "upstream-ca.crt"))),
   };
   // The record is last, so its presence means that every file above is complete.

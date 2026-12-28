@@ -50,7 +50,7 @@ async function main(args: string[], say: (row: unknown) => void) {
     try { return { phase: (await settledService(service.provider)).armed ? "armed" : "disarmed" }; }
     finally { await service.close(); }
   }
-  insist(["plan", "plan-and-arm", "arm-service", "observe", "observe-inclusion", "disarm"].includes(action!) && request?.startsWith("/") &&
+  insist(["plan", "plan-and-arm", "arm-service", "observe", "observe-inclusion", "diagnose", "disarm"].includes(action!) && request?.startsWith("/") &&
     (action === "plan" || action === "plan-and-arm" ? args.length === 2 : args.length === 3 && /^0x[a-f0-9]{64}(?![\s\S])/.test(review!)),
     "origin_arguments_invalid");
   const input = object(await readPrivateJSON(request!));

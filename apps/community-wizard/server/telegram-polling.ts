@@ -28,6 +28,35 @@ interface PollingSession extends Required<TelegramPollingPorts> {
 // replaced or invalid lease must end this reader.
 const readErrors = new Set(["EIO", "EINTR", "EAGAIN", "EBUSY", "EMFILE", "ENFILE", "ENOMEM", "ESTALE", "ETIMEDOUT"]);
 
+const transientRead = (error: unknown) => readErrors.has((error as NodeJS.ErrnoException)?.code ?? "");
+const initialBackoff = 1000;
+const nextBackoff = (ms: number) => Math.min(ms * 2, 60_000);
+
+// Stay in the same abortable reader. Recheck ownership before retrying the
+// state and custody reads. The live poll loop handles subsequent errors.
+export async function preparePolling<T>(
+  session: PollingSession,
+  signal: AbortSignal,
+  read: (retry: boolean) => Promise<T>,
+) {
+  let backoff = initialBackoff;
+  let retry = false;
+  while (!signal.aborted && !session.lost) {
+    try {
+      if (retry) await session.assertHeld();
+      signal.throwIfAborted();
+      return await read(retry);
+    } catch (error) {
+      if (signal.aborted || session.lost || !transientRead(error))
+        throw error;
+      session.held = false;
+      await session.wait(backoff, signal);
+      backoff = nextBackoff(backoff);
+      retry = true;
+    }
+  }
+}
+
 // The installation lease excludes other processes. Also refuse a second loop
 // opened under the same lease, including through another setup handle.
 const active = new Set<string>();
@@ -64,7 +93,7 @@ export function telegramPolling(
           session.held = true;
         } catch (error) {
           session.held = false;
-          session.lost = !readErrors.has((error as NodeJS.ErrnoException)?.code ?? "");
+          session.lost = !transientRead(error);
           throw error;
         }
       },
@@ -120,7 +149,7 @@ export async function pollTelegram(input: {
     session.observed = { generation: state.generation, polling: state.polling, retryAt: 0 };
   const observed = session.observed;
   let next = state.nextUpdate;
-  let backoff = 1000;
+  let backoff = initialBackoff;
   let emptyDelay = 1000;
 
   async function call(method: "getUpdates" | "answerCallbackQuery", body: object) {
@@ -239,7 +268,7 @@ export async function pollTelegram(input: {
           emptyDelay = 1000;
         }
       }
-      backoff = 1000;
+      backoff = initialBackoff;
     } catch {
       if (signal.aborted || session.lost) return;
       wait = Math.max(wait, backoff);
@@ -248,7 +277,7 @@ export async function pollTelegram(input: {
         wait = Math.max(wait, observed.polling === "declined" ? 900_000 : 300_000);
         observed.retryAt = performance.now() + wait;
       }
-      backoff = Math.min(backoff * 2, 60_000);
+      backoff = nextBackoff(backoff);
     }
     if (wait) await session.wait(wait, signal);
   }

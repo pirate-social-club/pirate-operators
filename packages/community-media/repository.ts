@@ -7,13 +7,21 @@ import {
   type MediaReviewWitness,
 } from "./contracts.ts";
 import { PUBLIC_CLIP as publication, UNFINISHED_PUBLIC_REMOVAL } from "./public-removal.ts";
-import { MAX_MEDIA_BYTES, PUBLIC_RETENTION_MS, requireMedia, UNSUBMITTED_TTL_MS } from "./validation.ts";
+import { MAX_MEDIA_BYTES, MediaError, PUBLIC_RETENTION_MS, requireMedia, UNSUBMITTED_TTL_MS } from "./validation.ts";
 
 /** A fixed predicate from the admitted runtime, never from browser input. */
 export interface MediaReservationFence {
   sql: string;
   values: (string | number | null)[];
 }
+// Rows are retained as tombstones. Each new row and every transition that
+// releases pending bytes increases this sum, even if the busy row changes.
+const roomRevisionSql = "SELECT coalesce(sum(revision),0) AS generation FROM community_media WHERE community_id=?";
+type AdmissionQuota = Partial<MediaQuota> & {
+  roomRevision?: number;
+  readRoom?: () => Promise<number | undefined>;
+};
+
 const DAY_MS = 86_400_000;
 /** The community's places are only for files that are being worked on, so empty
  * reservations and failed videos keep nobody out. What is left: somebody with
@@ -28,7 +36,9 @@ const defaultQuota = {
 };
 const erasing = "json_extract(body,'$.erasePending')=1";
 const active = `(state NOT IN ('withdrawn','revoked','expired') OR ${erasing})`;
-/** Posted videos and dances that wait for a reviewer are finished: the member
+/** A failed recording still takes one of its author's unfinished places.
+ * A retry excludes its own id, so it works even at the limit.
+ * Posted videos and dances that wait for a reviewer are finished: the member
  * can do nothing more about them. A removal holds its place until it is done, or
  * until only its public post is left and that is tried at long intervals. */
 const unfinished = `${active} AND json_extract(body,'$.removalRest') IS NULL AND (coalesce(${erasing},0) OR NOT (state='ready' AND
@@ -42,12 +52,11 @@ const OWNER_PLACES = 10;
 const forMembers = (limit: number) => limit - Math.min(OWNER_PLACES, Math.floor(limit / 10));
 /** And so is the room for one more upload with its copy. */
 const OWNER_ROOM = 2 * MAX_MEDIA_BYTES;
-/** Failed recordings that stay for another try. Older ones lose their files. */
-const FAILED_FILES = 20;
 const failedFiles = `state='failed' AND (json_extract(body,'$.sourceKey') IS NOT NULL
   OR json_extract(body,'$.renditionKey') IS NOT NULL)`;
-/** When a public one failed, by the limit that it got then. A private one began then. */
-const failedAt = `expires_at - CASE purpose WHEN 'public-feed' THEN ${PUBLIC_RETENTION_MS} ELSE ${UNSUBMITTED_TTL_MS} END`;
+/** Fall back to the original limits for rows without a failure timestamp. */
+const failedAt = `coalesce(json_extract(body,'$.failedAt'),
+  expires_at - CASE purpose WHEN 'public-feed' THEN ${PUBLIC_RETENTION_MS} ELSE ${UNSUBMITTED_TTL_MS} END)`;
 const waiting = "(state='publishing' AND json_extract(body,'$.waitingSince') IS NOT NULL)";
 /** Those that may be sent to storage now, oldest first. The rest wait. One that
  * was refused rests until its time and holds up nobody. */
@@ -71,18 +80,24 @@ const turns = (now: number, communityId: string, quota?: Partial<MediaQuota>) =>
   };
   return { members: row(false), owner: row(true) };
 };
-/** Bytes on this server's disk: the upload, from its arrival until it is
- * deleted, and the converted copy, until recoverCommunityMedia has deleted it. */
-const stored = `CASE WHEN json_extract(body,'$.sourceKey') IS NOT NULL
+/** A claim survives withdrawal. Only the source precedes sealing. */
+const reservedSource = `(${erasing} AND json_extract(body,'$.claim') IS NOT NULL
+  AND json_extract(body,'$.sealedAt') IS NULL AND json_extract(body,'$.sourceKey') IS NULL
+  AND json_extract(body,'$.rendition') IS NULL)`;
+const reservedCopy = `(json_extract(body,'$.claim') IS NOT NULL AND json_extract(body,'$.rendition') IS NOT NULL
+  AND json_extract(body,'$.renditionKey') IS NULL AND (state='processing' OR ${erasing}))`;
+/** Count the retained upload and either the confirmed copy or its reservation.
+ * Withdrawal may erase the upload while the copy is still pending. */
+const charged = `CASE WHEN json_extract(body,'$.sourceKey') IS NOT NULL
     OR state='receiving'
-    OR (json_extract(body,'$.renditionKey') IS NULL AND ${erasing})
+    OR (json_extract(body,'$.renditionKey') IS NULL AND ${erasing} AND NOT ${reservedCopy})
   THEN json_extract(body,'$.sourceBytes') ELSE 0 END
-  + CASE WHEN json_extract(body,'$.renditionKey') IS NULL
-    OR json_extract(body,'$.renditionTrimmed') IS NOT NULL
-  THEN 0 ELSE coalesce(json_extract(body,'$.rendition.bytes'),0) END`;
+  + CASE WHEN ${reservedCopy} OR (json_extract(body,'$.renditionKey') IS NOT NULL
+    AND json_extract(body,'$.renditionTrimmed') IS NULL)
+  THEN coalesce(json_extract(body,'$.rendition.bytes'),0) ELSE 0 END`;
 
 /** Each upload that is not converted yet can still get a copy of this size. */
-const unconverted = "state IN ('receiving','queued','processing')";
+const unconverted = "(state IN ('queued','processing') OR (state='receiving' AND json_extract(body,'$.interruptedClaim') IS NULL))";
 function spaceLimit(
   communityId: string,
   sourceBytes: number,
@@ -92,18 +107,22 @@ function spaceLimit(
   const code = "media_capacity_full";
   const kept = accountId !== undefined && accountId === quota?.owner ? 0 : OWNER_ROOM;
   // The free space already misses what is stored, but not what is arriving now,
-  // nor the copies that are still to be made. A reservation promises nothing.
+  // nor the copies that are still to be made. Processing already reserves a
+  // full copy. After withdrawal only the outstanding PUT can still arrive.
   return quota?.room !== undefined
     ? {
         code,
         sql: `(SELECT coalesce(sum(CASE WHEN state='receiving'
-          THEN json_extract(body,'$.sourceBytes') ELSE 0 END + ?),0) FROM community_media
-          WHERE community_id=? AND ${unconverted}) + ? <= ?`,
+          THEN json_extract(body,'$.sourceBytes') ELSE 0 END
+          + CASE WHEN ${unconverted} THEN ?
+            WHEN ${reservedSource} THEN json_extract(body,'$.sourceBytes')
+            ELSE json_extract(body,'$.rendition.bytes') END),0)
+          FROM community_media WHERE community_id=? AND (${unconverted} OR ${reservedSource} OR ${reservedCopy})) + ? <= ?`,
         values: [MAX_MEDIA_BYTES, communityId, sourceBytes + MAX_MEDIA_BYTES + kept, quota.room],
       }
     : {
         code,
-        sql: `(SELECT coalesce(sum(${stored}),0) FROM community_media
+        sql: `(SELECT coalesce(sum(${charged}),0) FROM community_media
           WHERE community_id=? AND ${active}) + ? <= ?`,
         values: [
           communityId,
@@ -116,7 +135,7 @@ function spaceLimit(
 /** Every reservation, arriving file, retry and Dance release meets these limits in
  * the statement that records it. Itself it does not count. Each names its own
  * refusal. None looks at a member's posted videos beyond today's, and a community that is over a limit keeps all it has. */
-export function mediaCapacity(record: MediaRecord, quota?: Partial<MediaQuota>) {
+export function mediaCapacity(record: MediaRecord, quota?: AdmissionQuota) {
   const { perAccount, perCommunity, perAccountDaily, perAccountDailyDances, bytesPerCommunity } = {
     ...defaultQuota,
     ...quota,
@@ -145,6 +164,16 @@ export function mediaCapacity(record: MediaRecord, quota?: Partial<MediaQuota>) 
     },
     spaceLimit(communityId, record.sourceBytes, quota, accountId),
   ];
+  // A write can finish between the host reading and this statement. Its
+  // bytes must be covered by either the reading or the pending reservations.
+  if (quota?.room !== undefined) {
+    requireMedia(quota.roomRevision !== undefined, "media_quota_unconfigured", 503);
+    limits.push({
+      code: "media_capacity_full",
+      sql: `(${roomRevisionSql}) = ?`,
+      values: [communityId, quota.roomRevision],
+    });
+  }
   // Every posted video is kept in storage that the community's owner pays for,
   // also one that was removed the same day. One that never got there is not.
   if (
@@ -211,9 +240,25 @@ export class MediaRepository {
     requireMedia(row, "media_not_found", 404);
     return JSON.parse(row.body) as MediaRecord;
   }
+  async roomRevision() {
+    const row = await this.db.prepare(roomRevisionSql).bind(this.communityId)
+      .first<{ generation: number }>();
+    requireMedia(row && Number.isSafeInteger(row.generation), "media_quota_unconfigured", 503);
+    return row.generation;
+  }
+  // Retry a stale reading once. A second conflict or a missing refresh must
+  // refuse admission, even if the fixed quota would have allowed the file.
+  private async refreshRoom(quota?: AdmissionQuota) {
+    if (quota?.room === undefined || !quota.readRoom) return;
+    const roomRevision = await this.roomRevision();
+    if (roomRevision === quota.roomRevision) return;
+    const room = await quota.readRoom();
+    requireMedia(room !== undefined, "media_capacity_full", 429);
+    return { ...quota, roomRevision, room, readRoom: undefined };
+  }
   async reserve(
     record: MediaRecord,
-    quota?: Partial<MediaQuota>,
+    quota?: AdmissionQuota,
     fence?: MediaReservationFence,
   ): Promise<MediaRecord> {
     const capacity = mediaCapacity(record, quota);
@@ -276,6 +321,8 @@ export class MediaRepository {
       );
     }
     if (!row) {
+      const fresh = await this.refreshRoom(quota);
+      if (fresh) return this.reserve(record, fresh, fence);
       await this.nameLimit(capacity.limits);
       // Room came free between the two reads.
       requireMedia(false, "media_capacity_full", 429);
@@ -293,7 +340,7 @@ export class MediaRepository {
     before: MediaRecord,
     changes: Partial<MediaRecord>,
     now: number,
-    quota?: Partial<MediaQuota>,
+    quota?: AdmissionQuota,
   ): Promise<MediaRecord> {
     const sourceBytes = before.sourceKey ? 0 : before.sourceBytes;
     const capacity = mediaCapacity({ ...before, sourceBytes, createdAt: now }, quota);
@@ -301,8 +348,13 @@ export class MediaRepository {
       return await this.save(before, changes, capacity);
     } catch (error) {
       // Another tab may have moved it on, and then no limit refused this.
-      if ((await this.get(before.id)).revision === before.revision)
+      if ((await this.get(before.id)).revision === before.revision) {
+        if (error instanceof MediaError && error.code === "media_state_changed") {
+          const fresh = await this.refreshRoom(quota);
+          if (fresh) return this.takePlace(before, changes, now, fresh);
+        }
         await this.nameLimit(capacity.limits);
+      }
       throw error;
     }
   }
@@ -446,15 +498,13 @@ export class MediaRepository {
       .first<{ at: number | null }>();
     return typeof row?.at === "number" ? row.at : null;
   }
-  /** Failed ones whose files are to go: all but the newest. */
-  async spareFailedFiles(): Promise<MediaRecord[]> {
+  /** Finish interrupted deletions first, then consider the oldest failures
+   * across all recovery pages. The batch size never decides what to keep. */
+  async failedFiles(): Promise<MediaRecord[]> {
     const rows = await this.db
       .prepare(
-        `SELECT body FROM community_media WHERE community_id=?1 AND ${failedFiles}
-           AND (json_extract(body,'$.filesDropped')=1 OR id NOT IN (
-             SELECT id FROM community_media WHERE community_id=?1 AND ${failedFiles}
-               AND json_extract(body,'$.filesDropped') IS NULL
-             ORDER BY ${failedAt} DESC, id DESC LIMIT ${FAILED_FILES}))`,
+        `SELECT body FROM community_media WHERE community_id=? AND ${failedFiles}
+         ORDER BY json_extract(body,'$.filesDropped') DESC, ${failedAt}, id LIMIT 100`,
       )
       .bind(this.communityId)
       .all<{ body: string }>();
@@ -466,7 +516,7 @@ export class MediaRepository {
       .prepare(
         `SELECT body FROM community_media
          WHERE community_id=? AND purpose='public-feed' AND state='failed' AND account_id=?
-         ORDER BY COALESCE(json_extract(body,'$.sealedAt'),json_extract(body,'$.createdAt')) DESC, id DESC LIMIT ?`,
+         ORDER BY COALESCE(json_extract(body,'$.failedAt'),json_extract(body,'$.sealedAt'),json_extract(body,'$.createdAt')) DESC, id DESC LIMIT ?`,
       )
       .bind(this.communityId, accountId, limit)
       .all<{ body: string }>();

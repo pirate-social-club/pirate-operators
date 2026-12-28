@@ -35,6 +35,7 @@ export const rewardHash = (n: number) =>
   `0x${n.toString(16).padStart(64, "0")}`;
 export async function manualRewardsFixture(
   overrides: Partial<RewardsProfile> = {},
+  firstAccountId = "learner_01",
 ) {
   const profile = { ...rewardTestProfile, ...overrides };
   const runtime = await communityRuntime();
@@ -60,7 +61,7 @@ export async function manualRewardsFixture(
       ]);
     }
     const principals = [
-      { accountId: "learner_01", wallet: `0x${"55".repeat(20)}` },
+      { accountId: firstAccountId, wallet: `0x${"55".repeat(20)}` },
       { accountId: "learner_02", wallet: `0x${"66".repeat(20)}` },
       { accountId: "operator_01", wallet: profile.operatorWallet },
     ];

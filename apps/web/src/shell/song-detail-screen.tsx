@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createMemo, createSignal, For, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import {
   Avatar,
@@ -20,6 +20,7 @@ import {
 } from "../design-system.ts";
 import { ErrorState, WHOLE_PAGE_HEIGHT } from "../ui/error-state.tsx";
 import { RewardGift, rewardGiftClass, rewardGiftLabel } from "./reward-gift.tsx";
+import { SongLeaderRow, type SongLeader } from "./song-leader-row.tsx";
 import { SongPlayer } from "./reference/song-player.tsx";
 import {
   ContentOverflowMenu,
@@ -68,8 +69,9 @@ export interface SongDetailScreenProps {
   readonly error?: boolean;
   /** Everything this song offers, for everyone. */
   readonly activities?: readonly SongDetailActivity[];
-  /** What earns now, behind the rewards button. Its number is how many. */
+  /** Rows in the gift panel. Only rows with rewards contribute to the count. */
   readonly earnActivities?: readonly SongEarnActivity[];
+  readonly leader?: SongLeader;
   readonly discussion?: JSX.Element;
   readonly menuActions?: readonly ContentAction[];
   readonly cardActions?: JSX.Element;
@@ -121,13 +123,7 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
           : "unavailable";
   const activities = () => props.activities ?? [];
   const earnActivities = () => props.earnActivities ?? [];
-  // The draw can close while its terms are read. Then the list is empty.
-  createEffect(
-    () => earnOpen() && !earnTerms() && earnActivities().length === 0,
-    (empty) => {
-      if (empty) setEarnOpen(false);
-    },
-  );
+  const rewardCount = () => earnActivities().filter(row => row.rewards.length).length;
   const headerMenuActions = () =>
     props.post &&
     !props.loading &&
@@ -382,22 +378,22 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                     </Show>
 
                     {/* It comes after the links, so its late arrival moves none. */}
-                    <Show when={cardActions() || earnActivities().length > 0}>
+                    <Show when={cardActions() || props.earnActivities}>
                       <div
                         class="flex flex-wrap items-center gap-2 pt-1"
                         role="group"
                         aria-label="Post actions"
                       >
                         {cardActions()}
-                        <Show when={earnActivities().length > 0}>
+                        <Show when={props.earnActivities}>
                           <button
                             type="button"
                             aria-haspopup="dialog"
-                            aria-label={rewardGiftLabel(earnActivities().length)}
+                            aria-label={rewardGiftLabel(rewardCount())}
                             class={rewardGiftClass}
                             onClick={() => setEarnSheet(true)}
                           >
-                            <RewardGift count={earnActivities().length} />
+                            <RewardGift count={rewardCount()} />
                           </button>
                         </Show>
                       </div>
@@ -406,6 +402,9 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                     {props.extraContent}
                   </article>
 
+                  <Show when={props.leader}>
+                    {(leader) => <SongLeaderRow {...leader()} />}
+                  </Show>
                   {discussion()}
                 </div>
               );
@@ -458,6 +457,9 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
               </div>
             </ModalHeader>
             <Show when={earnTerms()}>{(terms) => terms().content()}</Show>
+            <Show when={!earnTerms() && !earnActivities().length}>
+              <p class="pt-3 text-muted-foreground">No activities are available for this song.</p>
+            </Show>
             <Show when={!earnTerms() && earnActivities().length > 0}>
               <nav
                 aria-label="Song activities"

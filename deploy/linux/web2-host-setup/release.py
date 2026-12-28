@@ -13,7 +13,7 @@ import time
 
 from web2_host_setup_base import ID, MIB, Stop, require, sha256
 from web2_host_setup_download import download, https
-from web2_host_setup_space import FILES, SpaceSteps, shipment_index
+from web2_host_setup_space import FILES, SpaceSteps, checked_file, shipment_index, staged_file
 
 DRAWING_SCHEMA = "sql/0032_drawing_sender.sql"  # Only in a release built for a drawing sender.
 CADDY_URL = "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_amd64.tar.gz"
@@ -87,31 +87,49 @@ def remove_stage(path):
 
 class ReleaseSteps(SpaceSteps):
     def shipment(self):
-        # Only this program can write here until every digest has matched.
         ship, incoming = self.c["shipment"], self.root / "incoming"
-        incoming.mkdir(mode=0o700, exist_ok=True)
-        info = incoming.lstat()
-        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid(), "directory_unsafe", path=str(incoming))
+        folder, present, handed = self.shipment_inventory(create=True)
+        root = os.geteuid()
+
         def take(name, pin, size=None):
-            target = incoming / name
-            if target.is_file() and not target.is_symlink() and sha256(target) == pin:
-                return target
-            if "url" in ship:
-                download(f"{https(ship['url'])}/{name}", target, pin, size)
-            else:
+            target = folder / name
+            if name not in present:
+                if "url" in ship:
+                    download(f"{https(ship['url'])}/{name}", target, pin, size)
+                    return target.read_bytes() if size is None else None
                 source = Path(ship["directory"]) / name
                 require(source.is_file() and not source.is_symlink(), "shipment_file_missing", file=name)
-                shutil.copyfile(source, target)
-                require(sha256(target) == pin, "shipment_digest_mismatch", file=name)
-            return target
-        index = shipment_index(take("shipment.json", ship["sha256"]).read_bytes())
+                # A stopped copy must not leave a partial file under a final name.
+                fd = os.open(folder, os.O_TMPFILE | os.O_RDWR, 0o600)
+                with os.fdopen(fd, "w+b") as out, source.open("rb") as src:
+                    shutil.copyfileobj(src, out, MIB)
+                    out.seek(0)
+                    result = checked_file(out, name, pin, size)
+                    os.link(f"/proc/self/fd/{fd}", target, src_dir_fd=fd, follow_symlinks=True)
+                    return result
+            return staged_file(folder, present, name, pin, size)
+
+        index = shipment_index(take("shipment.json", ship["sha256"]))
         for name, row in index["files"].items():
             take(name, row["sha256"], row["size"])
-        for name in (*FILES, "shipment.json"):
-            (incoming / name).chmod(0o600)
-            self.h.own(incoming / name)
-        self.h.own(incoming)
-        os.rename(incoming, self.inbox)
+        if folder == self.root / "incoming.partial":
+            # Publish the complete inventory atomically before changing any owner.
+            os.rename(folder, incoming)
+            folder = incoming
+        if not handed:
+            parent = os.open(self.root, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+            for name in (*FILES, "shipment.json"):
+                if name in present and present[name].st_uid != root:
+                    continue
+                (folder / name).chmod(0o600)
+                self.h.own(folder / name)
+            self.h.own(folder)
+        if folder != self.inbox:
+            os.rename(folder, self.inbox)
         return ship["sha256"]
 
     def verify(self):
@@ -262,7 +280,7 @@ class ReleaseSteps(SpaceSteps):
         for port in (80, 443, *self.c["ports"].values()):
             require(self.h.port_free(port), "port_in_use", port=port)
         # With a Handshake name, the release gives Caddy no capability.
-        require("hnsHostname" not in self.c or not self.h.low_ports_restricted(), "hns_unprivileged_ports_required")
+        require(not {"hostnameMode", "hnsHostname"} & self.c.keys() or not self.h.low_ports_restricted(), "hns_unprivileged_ports_required")
         require(Path(self.done["verify"]["plans"]) == self.state / "plans", "release_plan_directory_unsupported")
         return True
 
@@ -390,7 +408,7 @@ class ReleaseSteps(SpaceSteps):
         self.directory(self.release.parent)
         for name in ("", "roles", "agent", "agent/socket", "agent/control", "agent/handoff", "signed", "drawing",
                      # A return can stop before the copy is in place, and get its name after that.
-                     *(["redirect"] if {"hnsHostname", "returning"} & self.c.keys() else [])):
+                     *(["redirect"] if {"hnsHostname", "hostnameMode", "returning"} & self.c.keys() else [])):
             self.directory(self.keys / name)
         self.write(self.state / "inputs/ingress-ca.pem", b"".join(Path(p).read_bytes() for p in self.h.roots), owned=True)
         entry = self.h.tmpfiles / f"pirate-web2-{self.id}.conf"

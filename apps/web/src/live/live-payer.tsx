@@ -1,3 +1,4 @@
+import { liveFetch } from "./member-live.ts";
 import { createSignal, onCleanup, onSettled, Show } from "solid-js";
 import { stringToHex } from "viem";
 import { liveStatusLocale } from "../live-status-locale.ts";
@@ -28,7 +29,7 @@ export function LivePayerPage(props: { route: string; community: string; leave: 
 
   async function ask(action: string, body?: unknown, csrf?: string): Promise<Record<string, unknown>> {
     const sentAt = performance.now();
-    const response = await fetch(base + action, {
+    const response = await liveFetch(base + action, {
       method: action ? "POST" : "GET", cache: "no-store", credentials: "same-origin",
       referrerPolicy: "no-referrer", redirect: "error",
       signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(30_000)]),

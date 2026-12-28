@@ -75,8 +75,12 @@ export interface PostedSongProps {
   readonly item: SongSubmissionItem;
   readonly onClose: () => void;
   readonly onCheck: (submissionId: string) => void;
-  /** Drops the saved copy of a finished song, to edit it or post another. */
-  readonly onStartAgain?: () => void;
+  readonly actions?: {
+    edit(): void;
+    another(): void;
+    elapsed?: boolean;
+    unchecked?: boolean;
+  };
   readonly onRetryOriginal?: (submissionId: string) => void;
   readonly onBindOriginal?: (submissionId: string, link: string) => void;
   readonly onDismiss: (submissionId: string) => void;
@@ -97,11 +101,24 @@ export interface PostedSongProps {
  */
 export function PostedSong(props: PostedSongProps): JSX.Element {
   const view = () => props.item.view;
+  const state = createMemo(() => {
+    const current = view(), actions = props.actions;
+    const reason = songFailureMessage(current);
+    const saved = songSaved(current);
+    const link = current.status === "published" || current.status === "processing" ? current.postHref : undefined;
+    return {
+      reason, saved, link,
+      edit: reason && actions?.edit,
+      another: (actions?.elapsed || saved || (current.status === "processing_failed" && !reason) ||
+        ("confirmed" in current && current.confirmed) ||
+        (current.status === "published" && current.jobMissing)) && actions?.another,
+    };
+  });
   const words = postingWords();
   const report = () => {
     const current = view();
     if ((current.status === "processing" || current.status === "reconciling") && current.steps?.length &&
-        !songSaved(current) && !songPaused(current) && !(current.status === "reconciling" && props.onStartAgain))
+        !state().saved && !songPaused(current))
       return { steps: current.steps, observedAt: current.observedAt, reason: current.reasonCode };
   };
   const postedDetail = () => {
@@ -142,8 +159,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
         <Match when={view().status === "published"}>
           <SongState mark="done" title={words.posted} detail={postedDetail()} />
         </Match>
-        {/* With another song on offer, the feed has not shown this posted one for a minute. */}
-        <Match when={songSaved(view()) || (view().status === "reconciling" && props.onStartAgain)}>
+        <Match when={state().saved}>
           <SongState mark="done" title={SONG_POSTED_HEADING} detail={SONG_POSTED_TEXT} />
         </Match>
         <Match when={songPaused(view())}>
@@ -154,7 +170,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
         </Match>
         <Match when={view().status === "processing_failed"}>
           <Show
-            when={songFailureMessage(view())}
+            when={state().reason}
             fallback={<SongState mark="unknown" title={SONG_UNCONFIRMED_HEADING} detail={SONG_UNKNOWN_END_TEXT} />}
           >
             {(reason) => <SongState mark="failed" title={SONG_FAILED_HEADING} detail={reason()} />}
@@ -175,23 +191,22 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
   );
 
   const action = () => {
-    const current = view();
-    if (current.status === "published" || (current.status === "processing" && current.postHref))
-      // A full page load, as the pending card's link does: the post page is
-      // server-rendered for its canonical address.
-      return (
-        <a class={cn(buttonVariants({ size: "lg" }), "w-full")} href={current.postHref} rel="external">
-          {words.view}
-        </a>
-      );
-    if (!props.onStartAgain || (current.status === "processing" && !songSaved(current))) return null;
-    // Only a listed reason proves this song can be posted again. Any other
-    // leaves this way out, which empties the form.
-    const edit = songFailureMessage(current) !== null;
+    const { link, edit, another } = state();
+    if (!link && !edit && !another) return null;
     return (
-      <Button class="w-full" onClick={() => props.onStartAgain?.()} size="lg" type="button" variant={edit ? "default" : "outline"}>
-        {edit ? "Edit song" : "Post another song"}
-      </Button>
+      <div class="flex flex-col gap-2">
+        {link && (
+          <a class={cn(buttonVariants({ size: "lg" }), "w-full")} href={link} rel="external">
+            {words.view}
+          </a>
+        )}
+        {edit && <Button class="w-full" onClick={edit} size="lg" type="button">Edit song</Button>}
+        {another && (
+          <Button class="w-full" onClick={another} size="lg" type="button" variant="outline">
+            Post another song
+          </Button>
+        )}
+      </div>
     );
   };
 
@@ -203,6 +218,9 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
     >
       <SongStateFrame action={action()} reserveAction={!!report()} closeLabel={words.close} onClose={props.onClose}>
         {body()}
+        <Show when={props.actions?.unchecked}>
+          <Type class="text-muted-foreground" variant="body" role="alert">Couldn’t check your song. It’s still saved.</Type>
+        </Show>
       </SongStateFrame>
     </div>
   );

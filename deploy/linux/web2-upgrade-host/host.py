@@ -5,16 +5,18 @@ import http.client
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shlex
 import socket
 import ssl
 import stat
+import subprocess
 import time
 from urllib.parse import urlsplit
 
 from base import (
-    DOCKER, HEX, KEPT_SOCKETS, KEYS, LOCK, RECORDS, RUN, RUNTIME, SETUP, SOCKETS, SPACE_MARGIN, SYSTEM, WANTS, Stop, canonical_digest, discard_mounts, plain_path, require,
+    DOCKER, HEX, KEPT_SOCKETS, KEYS, LOCK, PYTHON, RECORDS, RUN, RUNTIME, SETUP, SOCKETS, SPACE_MARGIN, SYSTEM, WANTS, Stop, canonical_digest, discard_mounts, plain_path, require,
     require_space, same, say, sha256, sync_dir, write,
 )
 from machine import Machine
@@ -67,15 +69,20 @@ def valid_names(facts):
     if "hostnameMode" not in facts:
         return names.keys() == {"hns", "ens"} and "primaryPlacement" not in facts
     if (facts["hostnameMode"] != "hns-primary" or names.keys() != {"hns", "ens", "primary"}
-            or not names["hns"] or facts["writer"] is not None):
+            or not names["hns"] or facts["writer"] not in (None, "here")):
         return False
     primary = names["primary"]
     pins, name, placement = primary["allowedSpkiSha256"], primary["name"], facts["primaryPlacement"]
+    fields = {"ingressSha256", "records"}
+    if facts["writer"] == "here":
+        fields.update(("liveSha256", "writerSha256"))
+        if not all(HEX.fullmatch(placement[k]) for k in ("liveSha256", "writerSha256")):
+            return False
     return (primary.keys() == {"name", "tlsCertSha256", "allowedSpkiSha256"}
             and hns_name(primary["name"], None) and facts["origin"] == "https://" + primary["name"]
             and HEX.fullmatch(primary["tlsCertSha256"]) and type(pins) is list and 1 <= len(pins) <= 2
             and all(HEX.fullmatch(pin) for pin in pins) and len(set(pins)) == len(pins)
-            and placement.keys() == {"ingressSha256", "records"} and HEX.fullmatch(placement["ingressSha256"])
+            and placement.keys() == fields and HEX.fullmatch(placement["ingressSha256"])
             and placement["records"] == [f"{name}. A {facts['serverIpv4']}", *(f"_443._tcp.{name}. TLSA 3 1 1 {pin}" for pin in pins)])
 
 
@@ -112,16 +119,41 @@ def port_free(port):
     return True
 
 
-def healthy(origin, address=None):
+def healthy(facts):
+    """Probe the running site, including when the next upgrade has no facts yet."""
+    origin = facts["origin"]
+    if facts.get("hostnameMode") == "hns-primary":
+        return healthy_at(origin, facts.get("primaryAddress", "127.0.0.1"), facts)
+    return healthy_at(origin, "127.0.0.1") or healthy_at(origin)
+
+
+def healthy_at(origin, address=None, primary=None):
     """The community itself must answer, not only its public listener. With an
     address, ask there, under the site's own name and certificate."""
     site = urlsplit(origin)
     port = site.port or 443
-    asked = http.client.HTTPSConnection(site.hostname, port, timeout=15)
+    if primary is not None:
+        certificate = primary.get("primaryCertificate")
+        identity = primary["names"]["primary"]
+        if (address != "127.0.0.1" or site.hostname != identity["name"] or not isinstance(certificate, str)
+                or hashlib.sha256(certificate.encode()).hexdigest() != identity["tlsCertSha256"]):
+            return False
+        # Use only the verified leaf of this release, including on rollback.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        try:
+            context.load_verify_locations(cadata=certificate)
+            leaf = ssl.PEM_cert_to_DER_cert(certificate)
+        except (OSError, ValueError):
+            return False
+    else:
+        context = None
+    asked = http.client.HTTPSConnection(site.hostname, port, timeout=15, context=context)
     try:
         plain = socket.create_connection((address or site.hostname, port), timeout=15)
         try:
-            asked.sock = ssl.create_default_context().wrap_socket(plain, server_hostname=site.hostname)
+            asked.sock = (context or ssl.create_default_context()).wrap_socket(plain, server_hostname=site.hostname)
+            if primary is not None and asked.sock.getpeercert(binary_form=True) != leaf:
+                return False
         except BaseException:
             plain.close()
             raise
@@ -143,6 +175,115 @@ def writer_digest(path):
             return hashlib.file_digest(f, "sha256").hexdigest() if stat.S_ISREG(os.fstat(fd).st_mode) else None
     except OSError:
         return None
+
+
+# Match the author unit's account and ExecStartPre inputs. A running author
+# can still answer after losing access to its separate, root-owned copy.
+AUTHOR_UID = 986
+AUTHOR_ACCESS = """
+import json, os, sys
+root, config = sys.argv[1:]
+directories, files = json.load(sys.stdin)
+for directory in directories:
+    if not os.access(directory, os.R_OK | os.X_OK):
+        sys.exit(1)
+for path in [config, *(os.path.join(root, key) for key in files)]:
+    os.close(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK))
+sys.exit(0 if os.access(os.path.join(root, "toolchain/node"), os.X_OK) else 1)
+"""
+
+
+def private_units(h, stage, pins):
+    reason = "private_live_playback_unavailable"
+    for name, pin in pins.items():
+        h.get(stage / name, pin, reason)
+
+    def trusted(path, directory=False):
+        info = path.lstat()
+        require(info.st_uid == 0 and not info.st_mode & 0o022 and path.resolve(strict=True) == path and
+                (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1), reason)
+
+    config = Path("/etc/pirate-live-author") / h.id / "private-author.json"
+    root = Path("/opt/pirate-live-author") / h.id
+    control = Path("/run/pirate-live-author") / h.id / "author.sock"
+    for directory in (*config.parents, *control.parents, *root.parents, root):
+        trusted(directory, True)
+    trusted(config)
+    require(writer_digest(config) == pins[config.name], reason)
+    files = json.loads(config.read_bytes())["bootstrap"]["files"]
+    seen, directories = set(), []
+    def failed(error):
+        raise error
+    for folder, dirs, names in os.walk(root, onerror=failed):
+        directories.append(folder)
+        for name in dirs:
+            trusted(Path(folder, name), True)
+        for name in names:
+            path = Path(folder, name)
+            trusted(path)
+            key = str(path.relative_to(root))
+            require(writer_digest(path) == files[key], reason)
+            seen.add(key)
+    require(seen == files.keys() and {"toolchain/node", "source/deploy/bee-writer/private-live-author.ts"} <= seen, reason)
+    require(pwd.getpwuid(AUTHOR_UID).pw_shell in ("/usr/sbin/nologin", "/bin/false"), reason)
+    try:
+        access = subprocess.run([PYTHON, "-I", "-B", "-c", AUTHOR_ACCESS, root, config],
+                                input=json.dumps([directories, list(files)]).encode(), cwd="/", env={}, timeout=30,
+                                user=AUTHOR_UID, group=AUTHOR_UID, extra_groups=[],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise Stop(reason) from None
+    require(access.returncode == 0, reason)
+    info = control.lstat()
+    require(stat.S_ISSOCK(info.st_mode) and info.st_uid == 1000 and info.st_nlink == 1 and
+            stat.S_IMODE(info.st_mode) == 0o600 and any(row.split()[3:] and row.split()[3:6] == ["00010000", "0001", "01"]
+            and row.split()[7:] == [str(control)] for row in Path("/proc/net/unix").read_text().splitlines()), reason)
+    for stem, name in (("pirate-live", "private-live-units.json"), ("pirate-live-author", "private-author-units.json")):
+        pair = json.loads(h.get(stage / name, pins[name], reason))
+        sock = stem + ".socket"
+        require(h.show(sock, "ActiveState") == "active" and h.show(sock, "SubState") == "listening", reason)
+        instances = h.run(["/usr/bin/systemctl", "list-units", "--plain", "--no-legend", "--state=running",
+                           stem + "@*.service"]).stdout.decode().splitlines()
+        instance, = (line.split()[0] for line in instances if line.strip())
+        require(instance.startswith(stem + "@") and instance.endswith(".service"), reason)
+        for unit, fragment, key in ((sock, sock, "socket"), (instance, stem + "@.service", "service")):
+            path = SYSTEM / fragment
+            trusted(path)
+            require(path.read_bytes() == pair[key].encode() and h.show(unit, "FragmentPath") == str(path)
+                    and h.show(unit, "NeedDaemonReload") == "no" and not h.show(unit, "DropInPaths"), reason)
+
+
+def private_proofs(h, generation):
+    incompatible, unavailable = "private_live_writer_incompatible", "private_live_playback_unavailable"
+    expected = h.done.get("release", {}).get("writerFiles") or {}
+    require(set(expected) == set(WRITER_FILES), incompatible)
+    try:
+        journal = json.loads((SETUP / h.id / "steps.json").read_bytes())
+        stage, pins = journal["prepare"]["host"], journal["playback"]["files"]
+        require(stage == journal["playback"]["host"] and set(pins) == {
+            "private-live.json", "private-live-units.json", "private-author.json", "private-author-units.json"
+        } and all(HEX.fullmatch(pin) for pin in pins.values()), unavailable)
+        private_units(h, Path(stage), pins)
+        answer = h.helper("private-playback", current=h.facts["service"], stage=stage, pins=pins,
+                          originalBootstrap=str(KEYS / h.id / "signed/bootstrap.json"), generation=generation,
+                          liveSha256=h.facts["primaryPlacement"]["liveSha256"], writerFiles=expected)
+    except (Stop, OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+        raise Stop(unavailable) from None
+    require(answer != {"code": incompatible}, incompatible,
+            next="Keep the current writer. This release cannot use the same writer on upgrade and return.")
+    require(isinstance(answer, dict) and set(answer) == {"code", "application", "reader"} and answer["code"] is None
+            and all(isinstance(answer[k], str) and HEX.fullmatch(answer[k]) for k in ("application", "reader"))
+            and answer["application"] != answer["reader"], unavailable)
+    return [answer["application"], answer["reader"]]
+
+
+def check_private_boot(h, stage):
+    facts = h.facts or {}
+    if facts.get("hostnameMode") == "hns-primary" and facts.get("writer") == "here":
+        generation = facts["nextGeneration" if stage == "done" else "generation"]
+        fresh = private_proofs(h, generation)
+        require(h.done.get("privateBoot") and not set(fresh).intersection(h.done["privateBoot"]),
+                "private_live_playback_unavailable", 5)
 
 
 def local_listening(port):
@@ -300,6 +441,8 @@ class Host(Machine):
     def save_stage(self, stage):
         """Going back uses up the owner's approval, in the same write. The page
         takes an approval in its folder for done, so each attempt has its own."""
+        if stage in ("done", "rolled_back"):
+            check_private_boot(self, stage)
         if stage == "rolled_back":
             self.drop("candidate")
             self.done.pop("stopped", None)
@@ -373,7 +516,14 @@ class Host(Machine):
                 next="The site was not stopped. A repeat prepares the upgrade again and asks the owner again.")
         # Preparation can record the placement. It cannot authorize a stop.
         if "primary" in self.facts["names"]:
-            raise Stop("hns_primary_trust_unavailable", checkedPrimary={**self.facts["names"]["primary"], "origin": self.facts["origin"]})
+            answer = self.helper("primary-approval", current=self.facts["service"])
+            if answer != {"reason": None}:
+                reason = answer.get("reason") if isinstance(answer, dict) else None
+                if reason not in ("hns_primary_approval_missing", "hns_primary_approval_damaged",
+                                  "hns_primary_approval_mismatch", "hns_primary_approval_older",
+                                  "hns_primary_approval_unreadable"):
+                    reason = "hns_primary_trust_unavailable"
+                raise Stop(reason, checkedPrimary={**self.facts["names"]["primary"], "origin": self.facts["origin"]})
         self.operation_file()
         row = self.done["owner"]
         record = json.loads(self.page_tool("verify", row["page"], row["pageSha256"]).stdout)["commitment"]
@@ -515,6 +665,8 @@ class Host(Machine):
         update = (f"sudo tar -xf {archive} --strip-components=4 release/source/deploy/bee-writer && "
                   "sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json .")
         expected = self.done.get("release", {}).get("writerFiles") or {}
+        if self.facts.get("hostnameMode") == "hns-primary":
+            self.done["privateBoot"] = private_proofs(self, self.facts["generation"])
         if set(expected) != set(WRITER_FILES) or any(writer_digest(WRITER_LIB / name) != expected[name] for name in WRITER_FILES):
             raise Stop("live_writer_outdated", cause="files_differ", command=update,
                        next="Update the storage writer on this server first, when no Live is running and no replay is still being prepared: "
@@ -524,6 +676,16 @@ class Host(Machine):
                        next="The storage writer proxy on this server is not running, did not answer, or is not listening on port 17633. "
                             f"When no Live is running and no replay is still being prepared, run `{update}` in a separate empty folder (not the release folder, or check journalctl -u {WRITER_UNIT}), "
                             "then repeat this command. The site was not stopped.")
+        if self.facts.get("hostnameMode") == "hns-primary":
+            try:
+                admitted = json.loads((WRITER_ETC / "sites.json").read_bytes())
+                public = json.loads((WRITER_ETC / "public.json").read_bytes())
+                selected = {key: public[key] for key in ("sites", "writerHost", "gatewayHost")}
+                require(same(admitted, selected["sites"]) and
+                        canonical_digest(selected) == self.facts["primaryPlacement"]["writerSha256"],
+                        "live_writer_admission_changed")
+            except (OSError, ValueError, KeyError, TypeError):
+                raise Stop("live_writer_admission_changed") from None
         if not writer_stamp_matches():
             raise Stop("live_writer_outdated", cause="proxy_outdated", command=update,
                        next="The storage writer on this server still runs an older program. When no Live is running and no replay is still being prepared, "
@@ -568,8 +730,7 @@ class Host(Machine):
 
     def site_up(self):
         """One check, on this server first."""
-        origin = self.facts["origin"]
-        return healthy(origin, "127.0.0.1") or healthy(origin)
+        return healthy(self.facts)
 
     def site_answers(self):
         """On this server first: behind some routers a server cannot reach its own
@@ -583,7 +744,9 @@ class Host(Machine):
 
     def reachable(self):
         """Only a warning, because this server may not be able to tell."""
-        return healthy(self.facts["origin"])
+        if self.facts.get("hostnameMode") == "hns-primary":
+            return None
+        return healthy_at(self.facts["origin"])
 
     def arm(self):
         """Only what the owner has signed goes on, so it never opens a page. Exit 1

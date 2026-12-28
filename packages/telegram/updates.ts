@@ -32,6 +32,24 @@ export type TelegramUpdate = {
   | { kind: "invalid_voice" }
   | { kind: "unsupported_private" }
 );
+
+export interface UpdateReceipt {
+  update: TelegramUpdate;
+  fingerprint: string;
+  state: "queued" | "processing" | "complete" | "failed";
+  retryAt: number;
+  readonly createdAt: number;
+  tries?: number;
+  failure?: string | null;
+  failureCause?: string | null;
+  failedAt?: number | null;
+  returnedAttemptId?: string;
+  preferenceApplied?: {
+    key: "reminders" | "rewards" | "dance";
+    value: boolean;
+  };
+}
+
 const integer = (value: unknown, min = 1) => {
   telegramCheck(
     typeof value === "number" && Number.isSafeInteger(value) && value >= min,

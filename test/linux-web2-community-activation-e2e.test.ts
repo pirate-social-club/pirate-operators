@@ -4758,6 +4758,7 @@ test(
       //     from its copy on another machine. The owner signs one new plan, and
       //     the activation that is on the chain is taken over without a wallet.
       if (!ui) {
+        await bot.firstUse(callIngress);
         await execFileAsync(dockerHarness.docker, ["container", "stop", "--time", "30", "ignored"]);
         await closeWizard();
         await bootstrapInstall.shutdownService();

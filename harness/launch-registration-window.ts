@@ -3,6 +3,7 @@
 // the latest at the deadline.
 import { lstat, mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import { hashJson, insist, object } from "../packages/community/common.ts";
 import { read, remember, timed, check, type Ports } from "./launch-break-inputs.ts";
 
 /** The program starts to close here. Closing took up to 3 minutes in the
@@ -14,7 +15,7 @@ export const GUARD_AFTER_MS = 13 * 60_000;
 /** The network or another command was in the way. Asking again is safe. */
 export const unanswered = ["origin_unconfirmed_preserve_journal", "disarm_outcome_unknown", "enrollment_readback_failed",
   "worker_transition_pending", "enrollment_service_lock_unavailable", "opening_not_confirmed"] as const;
-/** The service holds no key, because opening never took effect. */
+/** No opening confirmed. Neither error rules out a request already in progress. */
 export const unopened = ["missing_arm_intent", "arm_outcome_unknown_do_not_retry"] as const;
 const among = (codes: readonly string[], error: unknown) => typeof error === "string" && codes.includes(error);
 
@@ -38,6 +39,22 @@ export function originCommands(io: Io) {
       await io.wait(5_000);
     }
   };
+}
+
+// A primary request admitted before removal may still claim both IDs before
+// the deadline. Neither a snapshot nor a local timer proves the work ended.
+// Use the policy already bound by the review, including for older journals.
+// Before a review exists this check can only stop an automatic restart.
+export async function requireOrdinaryRetry(request: string, review?: string) {
+  const { selection, journal } = await read(request);
+  const policy = object(object(selection).hostPolicy);
+  if (review !== undefined) {
+    check(typeof journal === "string");
+    const preview = await read(join(journal, "preview.json"));
+    check(hashJson(preview) === review && object(preview.binding).hostPolicyHash === hashJson(policy));
+  }
+  const kind = object(object(object(policy.body).ingress).tls).kind;
+  insist(kind === "public-acme" || kind === "local-fixture-ca", "registration_work_unresolved");
 }
 
 export type RegistrationWindow = Awaited<ReturnType<typeof registrationWindow>>;
@@ -78,14 +95,19 @@ export async function registrationWindow({ io, dir, request, review, help, close
     async settled() { if (closing) await closing; },
     due: () => Date.now() >= closeAtMs,
     stop: () => clearInterval(timer),
-    /** After closing. A signed registration needs no key. Anything earlier can never be sent now. */
-    async sent() {
-      if ((await read(file)).opened === false) return false;
-      const row = await origin("observe");
-      check(row.review === review && typeof row.phase === "string");
-      if (["unprepared", "prepared", "planned"].includes(row.phase as string)) return false;
-      check(["signed", "dispatched", "confirming", "safe", "closed"].includes(row.phase as string));
-      return true;
+    /** Follow a recorded original. Only an ordinary attempt may return false. */
+    async followOriginal() {
+      const receipt = await read(file);
+      check(receipt.review === review && typeof receipt.opened === "boolean");
+      if (receipt.opened) {
+        const row = await origin("observe");
+        check(row.review === review && typeof row.phase === "string");
+        if (["signed", "dispatched", "confirming", "safe", "closed"].includes(row.phase)) return true;
+        insist(row.phase !== "claim-unresolved", "registration_claim_unresolved");
+        check(["unprepared", "prepared", "planned"].includes(row.phase));
+      }
+      await requireOrdinaryRetry(request, review);
+      return false;
     },
   };
 }

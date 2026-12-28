@@ -9,9 +9,10 @@ import { lstat, open, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  parseCheckedListenerReceipt,
+  parseCheckedPageReceipt,
+  parseMemberInstall,
   type Web2EnsMirrorConfig,
-} from "../../apps/community-wizard/server/web2-ens-mirror.ts";
+} from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
 import { canonical } from "../../packages/community/common.ts";
 import { privateDirectory, privateFile, syncDirectory } from "./backend-state.ts";
 import {
@@ -27,11 +28,46 @@ import {
 } from "./web2-ens-mirror.ts";
 import { readWeb2HostIssuerPublic } from "./web2-host-issuer.ts";
 
+async function signEnsRecord<T extends Web2EnsMirrorAdmission | ReturnType<typeof parseMemberInstall>>(
+  issuerDir: string, issuer: Awaited<ReturnType<typeof readWeb2HostIssuerPublic>>, body: T,
+) {
+  const keyHandle = await privateFile(join(issuerDir, KEY_FILE), ED25519_PKCS8_BYTES);
+  let pkcs8: Buffer | undefined;
+  try {
+    assert.equal((await keyHandle.stat()).mode & 0o777, 0o600, "web2_issuer_key_mode_invalid");
+    pkcs8 = await keyHandle.readFile();
+    assert.equal(pkcs8.length, ED25519_PKCS8_BYTES, "web2_issuer_keypair_mismatch");
+    const signingKey = createPrivateKey({ key: pkcs8, format: "der", type: "pkcs8" });
+    assert.equal(signingKey.asymmetricKeyType, "ed25519", "web2_issuer_keypair_mismatch");
+    const derivedSpki = (
+      createPublicKey(signingKey).export({ format: "der", type: "spki" }) as Buffer
+    ).toString("base64");
+    assert.equal(derivedSpki, issuer.trust.spki, "web2_issuer_keypair_mismatch");
+    const signed = signRecord(body, issuer.trust, pkcs8);
+    assert.equal(canonical(verifyRecord(signed, issuer.trust)), canonical(body));
+    return signed;
+  } finally {
+    pkcs8?.fill(0);
+    await keyHandle.close();
+  }
+}
+
+/** Only the canonical record shown on the paired names page can be signed. */
+export async function signApprovedMember(issuerDir: string, expectedIssuer: string, value: unknown, approved: string) {
+  const body = parseMemberInstall(value);
+  assert.equal(canonicalDigest(body), approved, "host_setup_ens_member_changed");
+  const issuer = await readWeb2HostIssuerPublic(issuerDir);
+  assert.equal(issuer.issuerDigest, expectedIssuer, "host_setup_issuer_changed");
+  return signEnsRecord(issuerDir, issuer, body);
+}
+
 export interface IssueWeb2EnsMirrorAdmissionInput {
   issuerDir: string;
   installationId: string;
   canonicalOrigin: string;
   receiptFile: string;
+  /** First installation only. The standalone listener CLI cannot supply this. */
+  member?: SignedRecord<unknown>;
   carFile: string;
   ensConfig: Web2EnsMirrorConfig;
   outFile: string;
@@ -171,9 +207,14 @@ export async function issueWeb2EnsMirrorAdmission(
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 
-  // 2. Validate checked listener receipt JSON
+  // 2. Match a member receipt to the separately approved installation.
   const rawReceipt = await readBoundedNonSymlinkJson(receiptFile, MAX_RECEIPT_BYTES);
-  const receipt = parseCheckedListenerReceipt(rawReceipt);
+  const receipt = parseCheckedPageReceipt(rawReceipt);
+  if (receipt.schema === "pirate.member-offline-check/1") {
+    assert(input.member, "web2_ens_member_approval_required");
+    const approved = parseMemberInstall(verifyRecord(input.member, issuer.trust));
+    assert.equal(canonical(receipt.member), canonical(approved), "web2_ens_member_approval_changed");
+  } else assert(input.member === undefined, "web2_ens_member_receipt_required");
 
   // 3. Validate 0600 non-symlink carFile and SHA-256 digest against receipt
   const carHandle = await privateFile(carFile, MAX_CAR_BYTES);
@@ -206,25 +247,7 @@ export async function issueWeb2EnsMirrorAdmission(
   );
 
   // 5. Load 0600 48-byte DER PKCS8 signing material, verify SPKI matches trust, sign, and zero
-  const keyHandle = await privateFile(join(issuerDir, KEY_FILE), ED25519_PKCS8_BYTES);
-  let pkcs8: Buffer | undefined;
-  let signed: SignedRecord<Web2EnsMirrorAdmission>;
-  try {
-    assert.equal((await keyHandle.stat()).mode & 0o777, 0o600, "web2_issuer_key_mode_invalid");
-    pkcs8 = await keyHandle.readFile();
-    assert.equal(pkcs8.length, ED25519_PKCS8_BYTES, "web2_issuer_keypair_mismatch");
-    const signingKey = createPrivateKey({ key: pkcs8, format: "der", type: "pkcs8" });
-    assert.equal(signingKey.asymmetricKeyType, "ed25519", "web2_issuer_keypair_mismatch");
-    const derivedSpki = (
-      createPublicKey(signingKey).export({ format: "der", type: "spki" }) as Buffer
-    ).toString("base64");
-    assert.equal(derivedSpki, issuer.trust.spki, "web2_issuer_keypair_mismatch");
-    signed = signRecord(admission, issuer.trust, pkcs8);
-    assert.equal(canonical(verifyRecord(signed, issuer.trust)), canonical(admission));
-  } finally {
-    pkcs8?.fill(0);
-    await keyHandle.close();
-  }
+  const signed = await signEnsRecord(issuerDir, issuer, admission);
 
   // 6. Write exclusively (0600, O_CREAT|O_EXCL|O_NOFOLLOW) and round-trip verify from disk
   await writeExclusiveBytes(outFile, Buffer.from(canonical(signed) + "\n"));

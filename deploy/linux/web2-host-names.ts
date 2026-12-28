@@ -12,7 +12,8 @@ import {
 } from "../../packages/community-setup/host-names.ts";
 import { CommunityError, exact, insist, object } from "../../packages/community/common.ts";
 import { privateDirectory } from "./backend-state.ts";
-import { readPrivateJSON } from "./installed-records.ts";
+import { selectMember, type MemberProposal } from "./web2-host-member.ts";
+import { canonicalDigest, readPrivateJSON } from "./installed-records.ts";
 import type { PairedOperatorClock } from "./paired-operator-session.ts";
 import { hostEnsName } from "./web2-host-ens-name.ts";
 import { hostRedirect } from "./web2-host-keys.ts";
@@ -27,6 +28,9 @@ export interface HostNamesConfiguration {
   hostname: string;
   serverIpv4: string;
   offer: HostNameKind[];
+  /** A fresh primary checks ENS only after the separate member review. */
+  freshPrimary?: boolean;
+  member?: MemberProposal;
   portsClosed: boolean;
   /** The page belongs to an upgrade of a running site. */
   upgrade?: true;
@@ -46,7 +50,8 @@ interface Choice { hns: string | null; ens: string | null }
 
 export async function readNamesConfiguration(path: string) {
   const cfg = await readPrivateJSON<HostNamesConfiguration>(path);
-  assert(cfg.schema === "pirate.web2-host-names/1" && Array.isArray(cfg.offer) && cfg.offer.length > 0 &&
+  assert(cfg.schema === "pirate.web2-host-names/1" && Array.isArray(cfg.offer) &&
+    (cfg.member ? cfg.offer.length === 0 && !cfg.upgrade : cfg.offer.length > 0) &&
     cfg.offer.every((kind) => kind === "hns" || kind === "ens"), "host_names_configuration_invalid");
   await privateDirectory(cfg.directory);
   await privateDirectory(cfg.redirects);
@@ -54,6 +59,11 @@ export async function readNamesConfiguration(path: string) {
 }
 
 export async function createHostNames(cfg: HostNamesConfiguration, readEns: typeof hostEnsName = hostEnsName) {
+  const member = cfg.member;
+  const freshPrimary = cfg.freshPrimary === true && !cfg.upgrade;
+  if (member) assert(!cfg.upgrade && !cfg.offer.length && member.installationId === cfg.installationId &&
+    member.canonicalOrigin === "https://" + cfg.hostname && member.phone.ipv4 === cfg.serverIpv4, "host_names_configuration_invalid");
+  let selected: ReturnType<typeof selectMember> | undefined;
   const offered = (kind: HostNameKind) => cfg.offer.includes(kind);
   let choice: Choice = { hns: null, ens: null }, records: HostNamesView["records"] = [];
   let state: HostNamesView["state"] = "choose", busy = false;
@@ -65,7 +75,7 @@ export async function createHostNames(cfg: HostNamesConfiguration, readEns: type
 
   // Names from an earlier visit are shown again. Only the owner can end the page.
   const earlier = await readPrivateJSON<Choice & { hostname: string }>(join(cfg.directory, NAMES_FILE)).catch(() => null);
-  if (earlier?.hostname === cfg.hostname) {
+  if (!member && earlier?.hostname === cfg.hostname) {
     const hns = offered("hns") && typeof earlier.hns === "string" ? normalizeHandshakeName(earlier.hns) : null;
     const ens = offered("ens") && typeof earlier.ens === "string" ? normalizePlainEnsName(earlier.ens) : null;
     choice = { hns, ens };
@@ -75,6 +85,9 @@ export async function createHostNames(cfg: HostNamesConfiguration, readEns: type
     schema: "pirate.web2-host-names-view/1", state, hostname: cfg.hostname, offer: [...cfg.offer], ...choice,
     records: structuredClone(records), portsClosed: choice.hns !== null && cfg.portsClosed,
     ...(cfg.upgrade ? { upgrade: true } : {}),
+    ...(member && { member: { native: "https://" + member.ens, gateway: "https://" + member.ens + ".limo",
+      ipv4: member.phone.ipv4, version: member.version, communityId: member.expectedCommunityId,
+      origins: selected?.phone.origins.slice() ?? [], ...(selected && { digest: canonicalDigest(selected) }) } }),
   });
 
   function spelled(kind: HostNameKind, value: unknown): string | null {
@@ -87,7 +100,7 @@ export async function createHostNames(cfg: HostNamesConfiguration, readEns: type
       return name;
     }
     const name = normalizePlainEnsName(value);
-    insist(name, code, 400);
+    insist(name && (!freshPrimary || name !== cfg.hostname), code, 400);
     try { insist(canonicalEnsName(name) === name, code, 400); }
     catch { throw new CommunityError(code, 400); }
     return name;
@@ -113,9 +126,15 @@ export async function createHostNames(cfg: HostNamesConfiguration, readEns: type
     snapshot,
     save: (value: unknown) => exclusively(async () => {
       const body = object(value);
+      if (member) {
+        exact(body, ["origins"]);
+        selected = selectMember(member, body.origins);
+        state = "saved";
+        return;
+      }
       exact(body, ["hns", "ens"]);
       const next: Choice = { hns: spelled("hns", body.hns), ens: spelled("ens", body.ens) };
-      if (next.ens) await requireFreeEns(next.ens);
+      if (next.ens && !freshPrimary) await requireFreeEns(next.ens);
       const made = await recordsFor(next.hns);
       await replacePrivateFile(cfg.directory, NAMES_FILE, JSON.stringify({ schema: SAVED, hostname: cfg.hostname, ...next }) + "\n");
       choice = next;
@@ -124,9 +143,14 @@ export async function createHostNames(cfg: HostNamesConfiguration, readEns: type
     }),
     finish: (value: unknown) => exclusively(async () => {
       const body = object(value);
-      exact(body, ["hns", "ens"]);
-      // Another tab may have saved other names since this one was shown.
-      insist(state === "saved" && body.hns === choice.hns && body.ens === choice.ens, "host_names_changed", 409);
+      // Another tab may have changed the selection since this one was shown.
+      if (member) {
+        exact(body, ["digest"]);
+        insist(state === "saved" && selected && body.digest === canonicalDigest(selected), "host_names_changed", 409);
+      } else {
+        exact(body, ["hns", "ens"]);
+        insist(state === "saved" && body.hns === choice.hns && body.ens === choice.ens, "host_names_changed", 409);
+      }
       state = "done";
       finished();
     }),
@@ -140,5 +164,5 @@ export async function serveHostNames(cfg: HostNamesConfiguration, options: { rea
     frontPort: cfg.frontPort, innerPort: cfg.innerPort, ssh: cfg.ssh, clock: options.clock,
     integrations: (authorizeNames) => ({ names, authorizeNames }),
   });
-  return { ...page, done: names.done };
+  return { ...page, done: names.done, snapshot: names.snapshot };
 }

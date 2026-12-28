@@ -926,15 +926,20 @@ for (const [screen, viewport] of Object.entries(screens)) {
         hold: { path, until },
         pages: [VIDEOS.slice(0, 1), [], VIDEOS.slice(1, 2)],
       });
-      await page.goto(site.origin);
-      await plays(page, 1).toBe(true);
-      await expect.poll(() => site.requests.includes(path)).toBe(true);
-      await page.evaluate(() => location.assign("/#/community"));
-      await expect(videos(page)).toHaveCount(0);
-      const answered = page.waitForResponse((res) => res.url().endsWith(path));
-      answer();
-      await (await answered).finished();
+      try {
+        await page.goto(site.origin);
+        await plays(page, 1).toBe(true);
+        await expect.poll(() => site.requests.includes(path)).toBe(true);
+        // Leaving aborts the held read before the server can answer it.
+        const cancelled = page.waitForEvent("requestfailed", req => req.url() === site.origin + path);
+        await page.evaluate(() => location.assign("/#/community"));
+        await expect(videos(page)).toHaveCount(0);
+        expect((await cancelled).failure()?.errorText).toBe("net::ERR_ABORTED");
+      } finally {
+        answer();
+      }
       await page.waitForTimeout(500);
+      expect(site.requests.filter(request => request === path)).toHaveLength(1);
       expect(site.requests).not.toContain("/api/media/feed?cursor=2");
     });
 
@@ -1651,13 +1656,14 @@ for (const [screen, viewport] of Object.entries(screens)) {
           interval: route.request().postDataJSON().interval ? { accepted: true } : null,
         } }));
       const menu = page.getByRole("button", { name: "Post options" });
-      const use = page.getByRole("menuitem", { name: "Use this song" });
+      const use = page.getByRole("menuitem", { name: "Make a video", exact: true });
       {
         await using site = await home({ capabilities: { publicVideo: true, publicVideoPublishing: true } });
         await page.goto(`${site.origin}/#song-${song.postId}`);
         await menu.click();
-        await expect(page.getByRole("menuitem", { name: "Publication receipt" })).toBeVisible();
+        await expect(page.getByRole("menuitem", { name: "Copy IPFS CID", exact: true })).toBeVisible();
         await expect(use).toHaveCount(0);
+        await expect(page.getByRole("menuitem")).toHaveText(["Share", "Copy IPFS CID"]);
       }
       await using site = await home({
         signedIn: true,
@@ -1665,6 +1671,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
       });
       await page.goto(`${site.origin}/#song-${song.postId}`);
       await menu.click();
+      await expect(page.getByRole("menuitem")).toHaveText(["Make a video", "Share", "Copy IPFS CID"]);
       await expect(use).toBeVisible();
       await page.screenshot({ path: test.info().outputPath(`use-song-menu-${screen}.png`) });
       await use.click();
@@ -2077,7 +2084,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await page.keyboard.press("Escape");
       await page.goto(`${site.origin}/#song-${SONGS[0]!.postId}`);
       await page.getByRole("button", { name: "Post options" }).filter({ visible: true }).click();
-      await expect(page.getByRole("menuitem", { name: "Publication receipt" })).toBeVisible();
+      await expect(page.getByRole("menuitem", { name: "Copy IPFS CID", exact: true })).toBeVisible();
       await expect(page.getByRole("menuitem", { name: "Report" })).toHaveCount(0);
     });
 

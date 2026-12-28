@@ -1,3 +1,4 @@
+import { closeLiveChat } from "./community-live-chat.ts";
 // Durable asynchronous Swarm publication for browser-produced live HLS. D1 is
 // the cross-instance journal and lease; R2 stores versioned bytes. Immutable
 // media uploads use bounded parallelism while feed writes remain ordered.
@@ -8,7 +9,7 @@ import { bindPrivateWriter, privateBee, type PrivateLiveWriter, type BoundPrivat
 import { Bee, FeedIndex, PrivateKey, Topic, type FeedWriter, type Reference } from "@ethersphere/bee-js";
 import { CommunityError } from "../packages/community/common.ts";
 import { LIVE_BROADCAST_VERSION, type LiveBroadcastView, type LivePublicationView } from "../packages/community/live.ts";
-import type { LiveMediaTransport, LivePublicationJournalEvent, LiveTransportUpload } from "./community-live-transport.ts";
+import { relativeLivePlaylist, type LiveMediaTransport, type LivePublicationJournalEvent, type LiveTransportUpload } from "./community-live-transport.ts";
 
 export interface SwarmLiveConfig {
   readonly nodeUrl: string;
@@ -1905,6 +1906,7 @@ export function createSwarmLiveTransport(
           AND (status IN ('pending','uploading') OR (kind='media' AND status='failed')) AND ${terminal}`)
         .bind(...args, ...args, revision + 1, JSON.stringify(ended)),
     ]);
+    if (result.meta.changes) closeLiveChat(db, ended);
     if (result.meta.changes && admitted) await finishExpired(ended, revision + 1);
     return true;
   }
@@ -2654,7 +2656,7 @@ export function createSwarmLiveTransport(
       runtime.ingestSha256.set(sequence, ingestSha256);
       wake(input.broadcast, runtime);
     },
-    async readPlaylist(broadcast, withinMs = PLAYLIST_READ_BUDGET_MS) {
+    async readPlaylist(broadcast, withinMs = PLAYLIST_READ_BUDGET_MS, relative = false) {
       const budgetMs = Math.min(withinMs, PLAYLIST_READ_BUDGET_MS);
       const deadline = performance.now() + budgetMs;
       const controller = new AbortController();
@@ -2678,9 +2680,13 @@ export function createSwarmLiveTransport(
       try {
         const second = retry();
         // A failed read must not outrun a still-pending verified result.
-        const bytes = await Promise.race([
+        const verified = Promise.race([
           first.then(result => result ?? second),
           second.then(result => result ?? first),
+        ]);
+        const bytes = await Promise.race([
+          relative ? verified.then(async playlist => playlist &&
+            relativeLivePlaylist(playlist, config.gatewayUrl.replace(/\/+$/, ""), await events(broadcast))) : verified,
           expired,
         ]);
         if (!bytes || performance.now() >= deadline) throw new CommunityError("live_playlist_unavailable", 503);

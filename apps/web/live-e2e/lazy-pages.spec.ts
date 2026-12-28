@@ -288,7 +288,8 @@ async function startFixture(options: FixtureOptions = {}) {
       return sendRange(req, res, clip, "video/mp4");
     }
     if (path === "/api/notifications") {
-      return json(res, { items: [] });
+      if (!signedIn) return json(res, { error: "session_required" }, 401);
+      return json(res, { schema: "pirate.community-notifications/1", communityId: COMMUNITY, viewerAuthorId: AUTHOR_ID, items: [] });
     }
     if (path === "/api/profile/owner") {
       if (!signedIn) {
@@ -677,9 +678,12 @@ test("playing song continues uninterrupted without disappearing or restarting ac
   });
 
   await page.goto(`${site.origin}/#/community`);
-  await expect(page.locator(`[data-community-post="${POST_ID}"]`)).toBeVisible();
+  // The video in this feed can have the same title as the song.
+  const songPost = page.locator(`[data-community-post="${POST_ID}"]`);
+  await expect(songPost).toBeVisible();
 
-  await page.getByRole("button", { name: `Play ${SONG_TITLE}`, exact: true }).click();
+  const player = songPost.locator(`[data-song-player="${POST_ID}"]`);
+  await player.getByRole("button", { name: `Play ${SONG_TITLE}`, exact: true }).click();
   const audio = page.getByLabel(`Audio for ${SONG_TITLE}`, { exact: true });
   await expect
     .poll(() =>
@@ -694,13 +698,12 @@ test("playing song continues uninterrupted without disappearing or restarting ac
   const initialAudioRequests = site.audioRequests();
 
   // Navigate to lazy Song detail page.
-  await page
-    .locator(`[data-community-post="${POST_ID}"]`)
+  await songPost
     .getByRole("link", { name: SONG_TITLE, exact: true })
     .click();
   await expect(page.locator('[data-public-post-state="content"]')).toBeVisible();
   await expect(
-    page.getByRole("button", { name: `Pause ${SONG_TITLE}`, exact: true }),
+    player.getByRole("button", { name: `Pause ${SONG_TITLE}`, exact: true }),
   ).toBeVisible();
 
   const onSong = await audio.evaluate((el: HTMLAudioElement) => ({
@@ -745,9 +748,9 @@ test("playing song continues uninterrupted without disappearing or restarting ac
   await page.evaluate(() => {
     location.hash = "#/community";
   });
-  await expect(page.locator(`[data-community-post="${POST_ID}"]`)).toBeVisible();
+  await expect(songPost).toBeVisible();
   await expect(
-    page.getByRole("button", { name: `Pause ${SONG_TITLE}`, exact: true }),
+    player.getByRole("button", { name: `Pause ${SONG_TITLE}`, exact: true }),
   ).toBeVisible();
   const afterReturn = await audio.evaluate((el: HTMLAudioElement) => ({
     same:

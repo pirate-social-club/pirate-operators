@@ -14,12 +14,13 @@ def unit_tail(line):
             "Environment=PATH=/usr/bin:/bin", "UMask=0077", "", "[Install]", "WantedBy=multi-user.target", ""]
 
 
-def web_unit(name, user, root, config, group=None, runtime=None):
+def web_unit(name, user, root, config, group=None, runtime=None, *, previous=False):
     """Byte for byte `renderSystemdSystemUnit`, web2-host-provision.ts."""
     needs = " ".join(["network-online.target", *(["docker.socket", "docker.service"] if runtime else []), f"pirate-web2-agent-{name}.service"])
     return unit_text((name, user, root, config, group or "", runtime or ""), [
         "[Unit]", f"Description=Pirate Web2 Host Service ({name})", f"After={needs}", f"Wants={needs}", "",
-        "[Service]", "Type=simple", f"User={user}", *([f"SupplementaryGroups={group}"] if group else []),
+        "[Service]", "Type=simple", *([] if previous else ["LimitNOFILE=65536"]),
+        f"User={user}", *([f"SupplementaryGroups={group}"] if group else []),
         *([f"RuntimeDirectory={runtime}", "RuntimeDirectoryMode=0700", "RuntimeDirectoryPreserve=yes"] if runtime else []),
         *unit_tail(exec_start(root, "web2-service-boot.ts", config))])
 

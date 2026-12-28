@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { sha256 } from "viem";
 import { communityRuntime } from "./community-runtime.ts";
-import type { AccountSession } from "../packages/community/accounts.ts";
+import { saveSongArtwork } from "../packages/community/song-artwork.ts";
+import { bindMemberAction, type AccountSession } from "../packages/community/accounts.ts";
 import { hashText, publicId } from "../packages/community/common.ts";
 import {
   reserveSubmission,
@@ -546,4 +547,45 @@ test("a delayed live R2 writer cannot replace the successor's sealed object", as
     release();
     await f.dispose();
   }
+});
+
+test("a named retry of a committed cover returns the same stored version", async t => {
+  const f = await fixture();
+  t.after(() => f.dispose());
+  const authorization = {
+    ownerWallet: f.session.wallet.toLowerCase(),
+    policy: { version: UNREGISTERED_OWNER_POLICY_VERSION, sha256: UNREGISTERED_OWNER_POLICY_HASH },
+  } as OwnerAuthorization;
+  const row = await reserveOwnerSubmission(f.db, f.session, profile, authorization,
+    { ...input, acceptedPolicy: UNREGISTERED_OWNER_POLICY_VERSION, rating: "general" },
+    "fixture-cover-retry", 1000);
+  const context = { communityId: profile.communityId, origin: "https://community.example" };
+  const put = (expected: string | null = null) => {
+    const req = new Request(context.origin + "/api/uploads/" + row.submission_id + "/artwork", {
+      method: "PUT", body: Uint8Array.of(255, 216, 255, 224), headers: { "content-type": "image/jpeg" },
+    });
+    bindMemberAction(req, context, f.session);
+    return saveSongArtwork(f.db, f.media, profile.communityId, f.session.account_id, row.submission_id, req, expected);
+  };
+  const keys = async () => (await f.media.list({ prefix: "song-artwork/" })).objects.map(o => o.key);
+  const result = await put(), before = await keys();
+  assert.equal(before.length, 1);
+  assert.deepEqual(await put(), result);
+  assert.deepEqual(await keys(), before);
+  assert.ok(!("revision" in result));
+  const revision = async () => JSON.parse((await ownedSubmission(f.db, row.submission_id,
+    f.session.account_id)).metadata_json).draftChoices.revision as string;
+  const current = await revision();
+  await assert.rejects(put("initial"), { code: "song_choices_changed" });
+  assert.deepEqual(await put(current), { ...result, revision: current });
+  assert.deepEqual(await keys(), before);
+  // A separately restored store may hold a truncated object under the right key.
+  await f.media.put(before[0]!, Uint8Array.of(255, 216));
+  const repaired = await put(current);
+  assert.notEqual(repaired.revision, current);
+  assert.equal(repaired.revision, await revision());
+  const after = await keys();
+  assert.equal(after.length, 1);
+  assert.notEqual(after[0], before[0]);
+  assert.deepEqual(new Uint8Array(await (await f.media.get(after[0]!))!.arrayBuffer()), Uint8Array.of(255, 216, 255, 224));
 });

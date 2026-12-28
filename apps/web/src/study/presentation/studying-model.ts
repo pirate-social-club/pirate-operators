@@ -57,6 +57,7 @@ export type StudyingSurfaceState =
   }
   | {
     kind: "multiple_choice";
+    trivia?: true;
     attemptNumber: number;
     canRetry?: boolean;
     exercise: StudyingMultipleChoiceExercise;
@@ -220,7 +221,7 @@ export function primaryActionLabel(
       // Owner correction, 2026-11-12: retain the selected card while grading,
       // then require an explicit Next for either authoritative outcome.
       if (state.submitting) return undefined;
-      return state.result ? "Next" : undefined;
+      return state.result ? "Next" : state.trivia ? "Skip" : undefined;
     case "complete":
       return undefined;
   }
@@ -228,6 +229,7 @@ export function primaryActionLabel(
 
 export function primaryActionVariant(state: StudyingSurfaceState): "default" | "destructive" | "secondary" {
   if (state.kind === "say_it_back" && state.phase === "listening") return "secondary";
+  if (state.kind === "multiple_choice" && state.trivia && !state.result) return "secondary";
   return "default";
 }
 

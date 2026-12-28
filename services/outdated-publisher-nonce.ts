@@ -30,7 +30,7 @@ import {
   type FirstPublication,
 } from "../packages/community/post-chain.ts";
 import type { VideoOperation } from "../packages/community-media/contracts.ts";
-import { MediaRepository } from "../packages/community-media/repository.ts";
+import { MediaRepository, type MediaReservationFence } from "../packages/community-media/repository.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import {
   confirmOperation,
@@ -47,6 +47,7 @@ import {
 import { danceVerdictsAbi } from "../packages/dance-chain/v2/abi.ts";
 import { danceCommand } from "../packages/dance-chain/v2/wire.ts";
 import { dancePayloads } from "../packages/dance-chain/v2/wire-shapes.ts";
+import { danceHold } from "./community-video-publication.ts";
 import type { PostingPorts } from "../packages/community/publication-posting.ts";
 
 /** Ends a song that was signed for an earlier configuration and never posted. */
@@ -106,7 +107,7 @@ async function outdatedPosts(ports: PostingPorts) {
       .prepare(
         `${video("operation", "json_extract(body,'$.videoPost.transactionHash') IS NULL AND json_extract(body,'$.videoPost.operation.revertedHash') IS NULL")}
          UNION ALL
-         ${video("hide", "json_extract(body,'$.videoPost.removed') IS NOT 1")}`,
+         ${video("hide", "json_extract(body,'$.videoPost.removed') IS NOT 1 AND json_extract(body,'$.videoPost.kept') IS NULL")}`,
       )
       .bind(communityId, configurationRevision, communityId, configurationRevision)
       .all<StoredPost>();
@@ -542,6 +543,29 @@ export async function resendStored(
     }));
     return;
   }
+  // A claim can precede the first actual send. This also covers bytes that
+  // would be refused under newer settings. Receipt reads and hides stay open.
+  let dance: MediaReservationFence | undefined;
+  if (post.kind === "video_create") {
+    const media = await new MediaRepository(db, ports.config.communityId).get(post.id);
+    if (media.requestId.startsWith("dance-release:")) {
+      const { hold, fence } = await danceHold(db, ports.config.communityId, bytes32(media.requestId.split(":")[1]));
+      if (hold) {
+        insist(hold.accountId === media.accountId && hold.digest === "0x" + media.recordingSha256 &&
+          (hold.releaseId === null || hold.releaseId === post.id), "community_return_dance_changed", 503);
+      }
+      if ((hold && !hold.granted) || (media.state !== "publishing" && media.state !== "ready")) {
+        if (owner) report("publication_nonce_blocked", post, tx, { code: "dance_publication_withheld" });
+        return;
+      }
+      dance = {
+        sql: `EXISTS(SELECT 1 FROM community_media WHERE id=? AND community_id=? AND request_id=?
+          AND revision=? AND state=? AND json_extract(body,'$.videoPost.operation.prepared_json')=?)
+          AND ${fence.sql}`,
+        values: [post.id, ports.config.communityId, media.requestId, media.revision, media.state, post.prepared_json, ...fence.values],
+      };
+    }
+  }
   // Written before the send, so neither a restart nor a second worker
   // sends it again in the same interval.
   const mark = `outdated-resend:${tx.hash}:`;
@@ -564,10 +588,31 @@ export async function resendStored(
     }));
     return;
   }
+  // Permission and the media revision can change during the last chain read.
+  // Fence an interrupted first claim in the same transaction. A stale decision
+  // fails the valid=1 constraint and cannot acquire the publisher's nonce.
   if (!owner) {
     const nonce = publisherNonce(db.withSession("first-primary"), address, tx.nonce);
-    await nonce.claim(tx.hash, "observe").run();
+    const claim = nonce.claim(tx.hash, "observe");
+    if (dance) {
+      try {
+        await db.batch([
+          db.prepare(`INSERT INTO transaction_guards(guard_id,valid) SELECT ?,0 WHERE NOT (${dance.sql})`)
+            .bind(mark + slot + ":check", ...dance.values),
+          claim,
+        ]);
+      } catch (error) {
+        if (!await db.withSession("first-primary").prepare(`SELECT 1 WHERE ${dance.sql}`).bind(...dance.values).first()) return;
+        throw error;
+      }
+    } else await claim.run();
     if ((await nonce.owner()) !== tx.hash) return;
+  }
+  // Serialize the final dispatch decision with removal, after every other await.
+  if (dance) {
+    const authorized = await db.prepare(`UPDATE transaction_guards SET valid=1 WHERE guard_id=? AND ${dance.sql}`)
+      .bind(mark + slot, ...dance.values).run();
+    if (authorized.meta.changes !== 1) return;
   }
   console.warn(JSON.stringify({ event: "publication_bytes_resent", ...line }));
   try {

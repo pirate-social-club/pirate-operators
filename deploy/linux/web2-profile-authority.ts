@@ -1112,7 +1112,7 @@ export function approvalAcceptedAt(plan: Web2InstallPlan): bigint | undefined {
     : undefined;
 }
 
-export async function readWeb2HostAdmission(input: {
+type AdmissionInput = {
   path: string;
   trust: TrustAnchor;
   now: () => number;
@@ -1123,12 +1123,17 @@ export async function readWeb2HostAdmission(input: {
   hostFingerprint: string;
   minimumGeneration: number;
   planId?: string;
-}): Promise<Web2HostAdmission> {
-  const { now, ...fields } = input,
-    captured = structuredClone(fields);
-  const record = await readPrivateJSON<SignedRecord<Web2HostAdmission>>(
-    captured.path,
-  );
+};
+
+export async function readWeb2HostAdmission(input: AdmissionInput): Promise<Web2HostAdmission> {
+  const { now, ...fields } = input;
+  const captured = structuredClone(fields);
+  const record = await readPrivateJSON<SignedRecord<Web2HostAdmission>>(captured.path);
+  return verifyWeb2HostAdmission({ ...captured, now }, record);
+}
+
+export function verifyWeb2HostAdmission(input: Omit<AdmissionInput, "path">, record: SignedRecord<Web2HostAdmission>) {
+  const { now, ...captured } = input;
   const body = verifyRecord(record, captured.trust),
     row = object(body);
   exact(row, [

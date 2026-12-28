@@ -29,10 +29,12 @@ import {
   mkdtemp,
   readFile,
   rm,
+  rmdir,
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { Miniflare } from "miniflare";
 import type { Address, Hex } from "viem";
@@ -100,6 +102,7 @@ function buildMigrationPlanDoc(options: {
   livePaid?: boolean;
   quicknet?: boolean;
   drawingSender?: boolean;
+  current?: boolean;
   frozenSchema: string | null;
   releaseSha256: string;
 }): MigrationPlanDocument {
@@ -112,7 +115,8 @@ function buildMigrationPlanDoc(options: {
       })
         .trim()
         .split("\n");
-  const selectedNames = communityMigrations(allNames, {
+  // Historical releases end before the first mandatory song migration.
+  const selectedNames = communityMigrations(options.current ? allNames : allNames.filter(name => name < "0033"), {
     rewards: true,
     ownerPublishing: true,
     v4: true,
@@ -517,7 +521,7 @@ test("the pair requires an unchanged 0028 without legacy Live, and Quicknet cann
 });
 
 /** Everything a public release carries. */
-const EVERYTHING = { privateDance: true, liveSwarm: true, livePaid: true, quicknet: true, drawingSender: true };
+const EVERYTHING = { current: true, privateDance: true, liveSwarm: true, livePaid: true, quicknet: true, drawingSender: true };
 
 test("every migration after 0021 is reviewed for an upgrade, with the bytes it has", () => {
   // The earlier Live tables. No release that an upgrade can install appends them.
@@ -536,6 +540,32 @@ test("every migration after 0021 is reviewed for an upgrade, with the bytes it h
   );
 });
 
+test("the song append requires the reviewed six statements and preserves earlier feature gaps", async () => {
+  const next = buildMigrationPlanDoc({
+    ...EVERYTHING, studyGraderV5: true, frozenSchema: null, releaseSha256: sha256Text("songs"),
+  }).migrations;
+  const prior = next.slice(0, -1), song = next.at(-1)!;
+  assert.equal(song.name, "0033_song_engagement.sql");
+  assert.equal(song.sql, readFileSync(join(REPO_ROOT, "packages/community/song-engagement.sql"), "utf8"));
+  assert.equal(song.statements.length, 6);
+  const step = await validateAppendOnlyMigrationTransition(prior, next);
+  assert.equal(step.profileId, "append-0033-v1");
+  assert.deepEqual(step.allowedAlteredTables, []);
+  const sql = song.sql + "\nCREATE TABLE extra (id TEXT);";
+  await assert.rejects(validateAppendOnlyMigrationTransition(prior, [...prior,
+    { ...song, sql, sha256: sha256Text(sql), statements: [...song.statements, "\nCREATE TABLE extra (id TEXT);"] }]),
+    /web2_upgrade_unreviewed_migration_append_profile/);
+  await assert.rejects(validateAppendOnlyMigrationTransition(prior, [...prior, { ...song, statements: [song.sql] }]),
+    /web2_upgrade_non_additive_migration_statement/);
+  const missingAccounts = next.filter(row => row.name !== "0002_first_song.sql");
+  await assert.rejects(validateAppendOnlyMigrationTransition(missingAccounts.slice(0, -1), missingAccounts),
+    /web2_upgrade_unreviewed_migration_append_profile/);
+  const beforeDrawing = prior.slice(0, -1);
+  await assert.rejects(validateAppendOnlyMigrationTransition(beforeDrawing, [...beforeDrawing, song]),
+    /web2_upgrade_unreviewed_migration_append_profile/);
+  await assert.rejects(validateAppendOnlyMigrationTransition(next, prior), /web2_upgrade_migration_not_pure_append/);
+});
+
 test("every ledger a release can have goes to the newest in one step, and to the schema of a fresh site", async t => {
   // How this could fail: a site must take each release in turn; a step leaves out
   // tables that the site can then never get; the result differs from a fresh site.
@@ -551,6 +581,8 @@ test("every ledger a release can have goes to the newest in one step, and to the
     [{ ...paid, ...quicknet }, all, ["0032"]],
     [quicknet, drawing, ["0032"]],
     [all, all, []],
+    [all, { ...all, current: true }, ["0033"]],
+    [{ ...all, current: true }, { ...all, current: true }, []],
     [paid, paid, []],
     [drawing, drawing, []],
     [{ ...live, ...drawing }, { ...live, ...drawing }, []],
@@ -607,18 +639,18 @@ test("every ledger a release can have goes to the newest in one step, and to the
   // A row that names no feature is for every site, so no later one may pass it.
   const list = REVIEWED_APPEND_ONLY_MIGRATIONS as ReviewedMigration[];
   const sql = "CREATE TABLE made_up_later (id TEXT PRIMARY KEY);";
-  const later = { name: "0034_made_up.sql", sql, sha256: sha256Text(sql), statements: [sql] };
+  const later = { name: "0035_made_up.sql", sql, sha256: sha256Text(sql), statements: [sql] };
   const row = { name: later.name, sha256: later.sha256, statements: 1 };
   list.push(row);
   t.after(() => void list.splice(list.indexOf(row), 1));
-  const passes = async (installed: MigrationPlanDocument["migrations"], left: MigrationPlanDocument["migrations"][number]) => {
-    await assert.rejects(validateAppendOnlyMigrationTransition(installed, [...installed, later]),
+  const passes = async (installed: MigrationPlanDocument["migrations"], left: MigrationPlanDocument["migrations"][number], following = later) => {
+    await assert.rejects(validateAppendOnlyMigrationTransition(installed, [...installed, following]),
       /web2_upgrade_unreviewed_migration_append_profile/, left.name);
-    await validateAppendOnlyMigrationTransition(installed, [...installed, left, later]);
+    await validateAppendOnlyMigrationTransition(installed, [...installed, left, following]);
   };
   // 0028 on a site without rewards and Live, where no other row asks for it.
   const study = newest.migrations.find((m) => m.name.startsWith("0028"))!;
-  await passes(newest.migrations.filter((m) => m.name < "0022" && m.name !== "0011_manual_rewards.sql"), study);
+  await passes(newest.migrations.filter((m) => m.name < "0022" && m.name !== "0011_manual_rewards.sql"), study, newest.migrations.at(-1)!);
   const made = makeUpMigration("live_paid_orders");
   t.after(made.review());
   await passes(newest.migrations, made.migration);
@@ -1334,7 +1366,6 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
         assertApproved: async () => { throw Error("past the counts"); } }), /past the counts/);
       await keep("returned/site.json", site);
     }
-    // Cut after settling, before the plan.
     // Same tables, different recorded release commit in state/returned: refused before settling or changing Telegram, naming both releases.
     await mkdir(join(state, "returned/state/service"), { recursive: true, mode: 0o700 });
     await keep("returned/state/service/web2-local-installation.json", { release: { body: { sourceHead: "4".repeat(40) } } });
@@ -1349,23 +1380,40 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     assert.equal(await readFile(botFile, "utf8"), bot);
     await blocked();
     await rm(join(state, "returned/state/service/web2-local-installation.json"));
+    // A directory in place of the hold must stop the return before settlement.
+    const holdFile = join(plans, RETURN_HOLD);
+    await mkdir(holdFile);
+    await assert.rejects(finish(), { code: "EISDIR" });
+    assert.deepEqual(digests(), oldDigests);
+    assert.equal(await readFile(botFile, "utf8"), bot);
+    await blocked();
+    await rmdir(holdFile);
+
+    // Cut after settling, before the plan.
     let approvals = 0;
     await assert.rejects(finish({ assertApproved: async () => { if (++approvals === 2) throw Error("cut"); } }), /cut/);
     assert.deepEqual(digests(), oldDigests);
     assert.equal(JSON.parse(await readFile(botFile, "utf8")).state, "disconnected");
     await blocked();
-    // Cut after the plan, before the hold and the start block.
-    await mkdir(join(plans, RETURN_HOLD));
-    await assert.rejects(finish(), { code: "EISDIR" });
-    assert.deepEqual(digests(), [[newDigest], [newDigest]]);
-    await blocked();
-    await rm(join(plans, RETURN_HOLD), { recursive: true });
-
-    assert.equal((await finish())?.replaced, false);
-    assert.deepEqual(digests(), [[newDigest], [newDigest]]);
-    const { returnId, ...hold } = JSON.parse(await readFile(join(plans, RETURN_HOLD), "utf8"));
+    const holdBytes = await readFile(holdFile);
+    const { returnId, ...hold } = JSON.parse(holdBytes.toString("utf8"));
     assert.deepEqual(hold, { schema: "pirate.community-return-hold/1", copySha256: permit.copySha256 });
     assert.match(returnId, /^[0-9a-f]{64}$/);
+
+    // Cut at final approval, after both tables commit and before startup is allowed.
+    const newDigests = [[newDigest], [newDigest]];
+    const afterCommit = Error("cut after plan commit");
+    await assert.rejects(finish({ assertApproved: async (plan) => {
+      assert.equal(nativeDigest(plan), newDigest);
+      if (isDeepStrictEqual(digests(), newDigests)) throw afterCommit;
+    } }), (error: unknown) => error === afterCommit);
+    assert.deepEqual(digests(), newDigests);
+    assert.deepEqual(await readFile(holdFile), holdBytes);
+    await blocked();
+
+    assert.equal((await finish())?.replaced, false);
+    assert.deepEqual(digests(), newDigests);
+    assert.deepEqual(await readFile(holdFile), holdBytes);
     assert.deepEqual(JSON.parse(await readFile(join(state, "returned/plan.json"), "utf8")), kept, "the old plan is kept");
     await assert.rejects(lstat(guardFile), { code: "ENOENT" });
     await assertStartAllowed(maintenance);
@@ -1378,7 +1426,7 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     await assert.rejects(retry({ plan: newOriginal("fp-2", issuer.sign({ ...otherPlan, generation: 2 })) }), /community_return_plan_changed/);
     await keep("plans/" + RETURN_HOLD, { ...hold, returnId, copySha256: "b".repeat(64) });
     await assert.rejects(retry(), /community_return_hold_changed/);
-    await keep("plans/" + RETURN_HOLD, { ...hold, returnId });
+    await writeFile(holdFile, holdBytes);
     const baseline = join(state, "returned/site.json");
     const saved = await readFile(baseline);
     await assert.rejects(retry({ assertApproved: async () => { throw Error("approval lost"); } }), /approval lost/);
@@ -1525,6 +1573,7 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
       );
     const installed = await jump(jumpDb, priorPlan);
     assert.equal(installed.status, 200, await installed.clone().text());
+    await jumpDb.prepare("INSERT INTO community_accounts VALUES ('acc-1','author-1',1000)").run();
     const offer = (id: string, state: string) => jumpDb.prepare(`INSERT INTO reward_offers
       (program_id,offer_id,drawing_id,song_key,cutoff_at,opens_at,purchase_hash,ticket_ids_json,input_hash,purchase_evidence,state)
       VALUES ('p1',?,?,'song',2000,1000,'h','[]','i','e',?)`).bind(id, id, state);
@@ -1546,7 +1595,7 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     const jumped = await jump(jumpDb, everything, upgradeRaw);
     assert.equal(jumped.status, 200, await jumped.clone().text());
     assert.deepEqual(((await jumped.json()) as typeof init2).appendedMigrations.map((m) => m.name.slice(0, 4)),
-      ["0022", "0023", "0024", "0028", "0029", "0030", "0031", "0032"]);
+      ["0022", "0023", "0024", "0028", "0029", "0030", "0031", "0032", "0033"]);
     assert.deepEqual(await rows("study_attempts"), study);
     assert.deepEqual(await rows("reward_inventory"), stock.map((row) => ({ ...row, funding_high: null, audit_high: null })));
     const after = await rows("reward_offers");
@@ -1565,7 +1614,21 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     const own = (list: Record<string, unknown>[]) => list.filter((row) => !String(row.name).startsWith("_pirate_"));
     assert.deepEqual(names(own(upgradedSchema)), names(own(freshSchema)));
     assert.deepEqual(own(upgradedSchema), own(freshSchema));
+    const songTables = ["song_participants", "song_commands", "song_memberships", "song_comments", "song_votes"];
+    assert.equal(await jumpDb.prepare("SELECT author_id FROM community_accounts WHERE account_id='acc-1'").first("author_id"), "author-1");
+    assert(names(upgradedSchema).includes("song_thread"));
+    for (const table of songTables) assert.deepEqual(await rows(table), []);
+    // Reopening a populated ledger must preserve a revoked membership and its reservation.
+    await jumpDb.batch([
+      jumpDb.prepare("INSERT INTO song_participants VALUES (?, 'acc-1', 'subject')").bind(identity),
+      jumpDb.prepare("INSERT INTO song_commands VALUES ('request','payload','attempt','comment')"),
+      jumpDb.prepare("INSERT INTO song_memberships VALUES (?, 'acc-1','subject','issuer','credential','request','attempt',0)").bind(identity),
+      jumpDb.prepare("INSERT INTO song_comments VALUES (1,'comment',?,'post','acc-1',NULL,NULL,1,'kept')").bind(identity),
+      jumpDb.prepare("INSERT INTO song_votes VALUES (?,'post','comment','acc-1',-1,2)").bind(identity),
+    ]);
+    const savedSongs = await Promise.all(songTables.map(rows));
     assert.equal((await jump(jumpDb, everything, upgradeRaw)).status, 200);
+    assert.deepEqual(await Promise.all(songTables.map(rows)), savedSongs);
 
     // The release after the newest one brings a migration that changes the table
     // of the paid lives. One row in the list is all it needs.
@@ -1608,20 +1671,20 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     const skipping = await jump(pairDb, later, gen3Raw);
     assert.equal(skipping.status, 200, await skipping.clone().text());
     assert.deepEqual(((await skipping.json()) as typeof init2).appendedMigrations.map((m) => m.name.slice(0, 4)),
-      ["0031", "0032", "0033"]);
+      ["0031", "0032", "0033", "0034"]);
     assert.deepEqual((await columns(pairDb, "live_paid_orders")).slice(-2), ["note", "tip"]);
     forget();
 
     // And from the oldest schema, where a skipped migration rebuilds the table.
-    const study33 = makeUpMigration("study_attempts");
-    t.after(study33.review());
+    const study34 = makeUpMigration("study_attempts");
+    t.after(study34.review());
     const oldestDb = await mf.getD1Database("OLDEST");
     const oldest = await jump(oldestDb, priorPlan);
     assert.equal(oldest.status, 200, await oldest.clone().text());
     await oldestDb.prepare(`INSERT INTO study_attempts
       (attempt_id,account_id,community_id,request_id,line_json,policy,started_at,state)
       VALUES ('a1','acc-1',?,'r1','{}','script_aware_token_phonetic_v4',1000,'ready')`).bind(identity).run();
-    const all = { ...everything, migrations: [...everything.migrations, study33.migration] };
+    const all = { ...everything, migrations: [...everything.migrations, study34.migration] };
     const whole = await jump(oldestDb, all, upgradeRaw);
     assert.equal(whole.status, 200, await whole.clone().text());
     assert.deepEqual((await oldestDb.prepare("SELECT attempt_id,policy,note,tip FROM study_attempts").all()).results,

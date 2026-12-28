@@ -11,7 +11,7 @@
  * second tab on the launch site, where one song is posted after the owner signs
  * in. It never clicks Connect wallet, an approval or anything in a wallet.
  *
- * Usage: node harness/wizard-operator-launch.ts --origin http://127.0.0.1:PORT \
+ * Usage: node harness/wizard-operator-launch.ts --origin http://localhost:PORT \
  *          --plan /abs/private/launch-plan.json --approval PLAN_SHA256
  *
  * --approval is the SHA-256 of the reviewed plan file, as sha256sum prints it.

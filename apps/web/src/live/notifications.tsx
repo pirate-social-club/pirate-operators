@@ -1,9 +1,10 @@
 // The signed-in member's own list: a prize to claim, a reviewed dance, a video
 // that could not be posted
 // and, for the operator, work of the site that keeps failing.
-import { createSignal, onCleanup } from "solid-js";
+import { createMemo, createSignal, onCleanup, Show } from "solid-js";
 import { formatUnits } from "viem";
 import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../api-contract.ts";
+import { FailedRecording } from "./failed-recording.tsx";
 import { liveStatusLocale } from "../live-status-locale.ts";
 import type { LocaleCode, MessageCatalog } from "../locale.ts";
 import {
@@ -17,7 +18,8 @@ import { POST_ROOM_LOW } from "../../../../packages/community-media/room.ts";
 import { CommunityRequestError, get } from "./api.ts";
 import { isAccountRestricted, restrictedVideoFailedText } from "./account-restricted.ts";
 import { firstWeekNoticeRow } from "./first-week-notices.ts";
-import { notificationMark as mark, rememberNotifications, unseenNotifications } from "./notifications-seen.ts";
+import { matchesNotificationViewer, notificationMark as mark, rememberNotifications, unseenNotifications } from "./notifications-seen.ts";
+import { sameValues } from "./same-values.ts";
 import { recheckSessionOn401 } from "./session-recheck.ts";
 
 /** For the operator only. */
@@ -146,7 +148,7 @@ const videoAdvice = (reason?: string) => {
     case "song_withdrawn":
       return "This song is no longer available.";
     default:
-      return "Post it again.";
+      return "";
   }
 };
 
@@ -187,26 +189,44 @@ const ownerNotices = {
   },
 } as const;
 
-export function LiveNotifications(props: {
+interface NotificationsProps {
   communityId: string;
   authorId: string;
+  csrf?: () => string;
+  mediaAccount?: () => string | undefined;
+  refreshMediaAccount?: () => Promise<void>;
   /** Opens a dance page in place. Without it the row is an ordinary link. */
   openDance?: (href: string) => void;
-}) {
+}
+
+export function LiveNotifications(props: NotificationsProps) {
+  // Rows, in-flight reads and pending seen marks all belong to one viewer.
+  const viewer = createMemo(() => {
+    const { communityId, authorId } = props;
+    return communityId && authorId ? { communityId, authorId } : null;
+  }, { equals: (before, after) => sameValues(before, after) });
+  return <Show when={viewer()} keyed>
+    {(account) => notificationList(props, account)}
+  </Show>;
+}
+
+function notificationList(props: NotificationsProps, { communityId, authorId }: NotificationsProps) {
+  const isCurrent = () => props.communityId === communityId && props.authorId === authorId;
   const locale = liveStatusLocale();
   const notices = ownerNotices[locale];
-  const [view, setView] = createSignal<NotificationsView>({ status: "loading" }, { ownedWrite: true });
+  const [view, setView] = createSignal<NotificationsView & { retryUntil?: number }>(
+    { status: "loading" }, { ownedWrite: true },
+  );
   let current = 0;
   let active: AbortController | undefined;
   let disposed = false;
   let readAt = -Infinity;
-  let latestItems: readonly CommunityNotification[] = [];
+  let pending: readonly CommunityNotification[] | undefined;
   let latestItemsJson: string | undefined;
-  let unacknowledged = false;
   const acknowledge = () => {
-    if (disposed || !unacknowledged || document.visibilityState === "hidden") return;
-    unacknowledged = false;
-    rememberNotifications(props.communityId, props.authorId, latestItems);
+    if (disposed || !pending || !isCurrent() || document.visibilityState === "hidden") return;
+    rememberNotifications(communityId, authorId, pending);
+    pending = undefined;
   };
   const row = (item: CommunityNotification, unread: boolean): NotificationResult | null => {
     const shared = {
@@ -257,21 +277,39 @@ export function LiveNotifications(props: {
         ...shared,
         tone: "neutral",
         text: item.count === 1 ? `1 dance to review. It expires ${left}.` : `${item.count} dances to review. The first expires ${left}.`,
-        href: danceUrl(new URL(location.href), props.communityId, { kind: "queue" }).href,
+        href: danceUrl(new URL(location.href), communityId, { kind: "queue" }).href,
       };
     }
-    if (item.kind === "video_failed")
+    if (item.kind === "video_failed") {
+      const until = item.retryUntil;
+      const message = item.reason === "media_account_inactive"
+        ? restrictedVideoFailedText()
+        : locale === "ar" ? "تعذّر نشر الفيديو." : "Your video couldn’t be posted.";
+      if (!until || until <= Date.now() || !/^[a-f0-9-]{36}$/.test(item.id)) {
+        const advice = locale === "ar" ? "هذا التسجيل غير متاح."
+          : [videoAdvice(item.reason), "This recording is unavailable."].filter(Boolean).join(" ");
+        return { ...shared, tone: "problem", text: message + " " + advice };
+      }
+      const shortDate = (date: Date) => date.toLocaleDateString(locale, { month: "short", day: "numeric" });
+      const day = shortDate(new Date(until));
+      const uploaded = item.uploadedAt && new Date(item.uploadedAt);
+      const label = locale === "ar" ? "رُفع في" : "Uploaded";
+      const recording = item.songTitle || "#" + item.id.slice(0, 8);
+      const choice = uploaded
+        ? ` ${recording} · ${label} ${shortDate(uploaded)} ${uploaded.toLocaleTimeString(locale)}.`
+        : "";
+      const offer = locale === "ar" ? ` يمكنك المحاولة مجددًا حتى ${day}.` : ` Try again until ${day}.`;
       return {
         ...shared,
         tone: "problem",
-        text: item.reason === "media_account_inactive"
-          ? restrictedVideoFailedText()
-          : `Your video couldn’t be posted. ${videoAdvice(item.reason)}`,
-        ...(item.reason === "media_account_inactive" && isAccountRestricted() ? {} : { href: "/#/publish" }),
+        get text() { return message + choice + (isAccountRestricted() ? "" : offer); },
+        action: () => <FailedRecording communityId={communityId} authorId={authorId} id={item.id} until={until} locale={locale}
+          account={props.mediaAccount} csrf={props.csrf} refreshAccount={props.refreshMediaAccount} />,
       };
+    }
     if (item.kind === "dance_reviewed") {
       const passed = item.verdict === "pass",
-        href = danceUrl(new URL(location.href), props.communityId, { kind: "result", reviewId: item.id }).href,
+        href = danceUrl(new URL(location.href), communityId, { kind: "result", reviewId: item.id }).href,
         open = props.openDance;
       return {
         ...shared,
@@ -290,47 +328,48 @@ export function LiveNotifications(props: {
     active = controller;
     readAt = Date.now();
     if (!quiet) {
+      pending = undefined;
       latestItemsJson = undefined;
       setView({ status: "loading" });
     }
     try {
-      const { items } = await get<CommunityNotifications>("/api/notifications", {
+      const list = await get<CommunityNotifications>("/api/notifications", {
         timeoutMs: 15_000,
         signal: controller.signal,
       });
-      if (disposed || mine !== current || controller.signal.aborted) return;
+      if (disposed || mine !== current || controller.signal.aborted || !isCurrent()) return;
+      if (!matchesNotificationViewer(list, communityId, authorId)) {
+        pending = undefined;
+        latestItemsJson = undefined;
+        setView({ status: "failed", onRetry: () => void load() });
+        return;
+      }
+      const { items } = list;
       const visible = seen && document.visibilityState !== "hidden";
       const json = JSON.stringify(items);
       if (quiet && view().status === "ready" && json === latestItemsJson) {
-        if (visible && unacknowledged) {
-          unacknowledged = false;
-          rememberNotifications(props.communityId, props.authorId, items);
-        }
+        if (visible) acknowledge();
         return;
       }
-      const fresh = unseenNotifications(props.communityId, props.authorId, items);
-      latestItems = items;
-      latestItemsJson = json;
-      if (visible) {
-        unacknowledged = false;
-        rememberNotifications(props.communityId, props.authorId, items);
-      } else {
-        unacknowledged = fresh.size > 0;
-      }
-      setView({
-        status: "ready",
-        todos: [],
-        results: items.flatMap((item) => {
-          const built = row(item, fresh.has(mark(item)));
-          return built ? [built] : [];
-        }),
+      const fresh = unseenNotifications(communityId, authorId, items);
+      // Acknowledging the rows clears pending, but their recording offers remain.
+      let retryUntil = 0;
+      const results = items.flatMap((item) => {
+        const built = row(item, fresh.has(mark(item)));
+        if (built?.action && item.kind === "video_failed" && item.retryUntil)
+          retryUntil = Math.max(retryUntil, item.retryUntil);
+        return built ? [built] : [];
       });
+      latestItemsJson = json;
+      pending = visible || fresh.size > 0 ? items : undefined;
+      if (visible) acknowledge();
+      setView({ status: "ready", todos: [], results, retryUntil });
     } catch (error) {
-      if (disposed || mine !== current || controller.signal.aborted) return;
+      if (disposed || mine !== current || controller.signal.aborted || !isCurrent()) return;
       if (seen) acknowledge();
       if (error instanceof CommunityRequestError && error.status === 401) {
         await recheckSessionOn401();
-        if (disposed || mine !== current) return;
+        if (disposed || mine !== current || !isCurrent()) return;
       }
       if (!quiet || view().status !== "ready") {
         latestItemsJson = undefined;
@@ -338,12 +377,20 @@ export function LiveNotifications(props: {
       }
     }
   };
+  // A restricted member can still read identical notices. Only the session
+  // tells us access changed, even on a short trip away from the page.
+  const refreshAccess = () => {
+    if (isCurrent() && isAccountRestricted() && (view().retryUntil ?? 0) > Date.now())
+      void props.refreshMediaAccount?.();
+  };
   const poll = () => {
     if (disposed || document.visibilityState === "hidden" || Date.now() - readAt < READ_AGAIN_AFTER_MS) return;
+    refreshAccess();
     void load(view().status === "ready", false);
   };
   const onVisible = () => {
     if (disposed || document.visibilityState !== "visible") return;
+    refreshAccess();
     if (Date.now() - readAt < READ_AGAIN_AFTER_MS) {
       acknowledge();
       return;

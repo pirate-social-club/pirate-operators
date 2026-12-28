@@ -95,6 +95,7 @@ function fakePrivateWebKitPlatform() {
   } as unknown as BrowserStoragePlatform["locks"];
 
   return {
+    records,
     platform: { indexedDB, locks } satisfies BrowserStoragePlatform,
     stats: () => ({ filePutAttempts, totalPutAttempts }),
   };
@@ -181,4 +182,49 @@ test("song storage falls back to ArrayBuffer bytes on UnknownError and reloads F
     new Uint8Array(await loaded.cover!.file!.arrayBuffer()),
     new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
   );
+});
+
+// Closing must not leak the recording into the tombstone, cross an account
+// or community boundary, or leave evidence behind when a stale write fails.
+test("song closes keep only scoped digests and revisions through byte fallback and removal", async () => {
+  const { platform, records } = fakePrivateWebKitPlatform();
+  const draft = makeDraft();
+  const { accountId, communityId, authorId } = draft;
+  const storage = (account = accountId, community = communityId) =>
+    createBrowserSongStorage({
+      accountId: account, communityId: community, authorId,
+      signal: new AbortController().signal,
+    } as Parameters<typeof createBrowserSongStorage>[0], platform);
+  const key = JSON.stringify([communityId, accountId, "song"]);
+  // A tombstone written before the browser retained close evidence.
+  records.set(key, { revision: 7, value: null });
+  const first = "0x" + "1".repeat(64), second = "0x" + "2".repeat(64);
+  const stale = storage(), writer = storage();
+  await stale.exclusive(async () => {
+    assert.equal(await stale.load(), null);
+    await writer.exclusive(async () => {
+      assert.equal(await writer.load(), null);
+      await writer.save({ ...draft, hashes: { ...draft.hashes, audio: first } });
+      await writer.remove(first);
+    });
+    // This platform lets two writers race the IndexedDB revision check.
+    await assert.rejects(stale.remove(second), /another tab/);
+  });
+  assert.deepEqual(records.get(key), { revision: 9, value: null, closed: { [first]: 9 } });
+  const next = storage();
+  await next.exclusive(async () => {
+    assert.equal(await next.load(), null);
+    await next.save(draft);
+    await next.save({ ...draft, requestId: "req-2", hashes: { ...draft.hashes, audio: second }, previous: draft });
+    await next.save(draft, second);
+    await next.remove();
+  });
+  assert.deepEqual(records.get(key), { revision: 13, value: null, closed: { [first]: 9, [second]: 12 } });
+  for (const other of [storage("another-account"), storage(accountId, "another-community")]) {
+    await other.exclusive(async () => {
+      assert.equal(await other.load(), null);
+      assert.equal(other.lastClose?.(first), 0);
+      assert.equal(other.lastClose?.(second), 0);
+    });
+  }
 });

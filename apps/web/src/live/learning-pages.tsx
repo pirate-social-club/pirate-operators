@@ -3,10 +3,27 @@ import { StudyPage } from "../study/page.tsx";
 import type { StudySong } from "../../../../packages/study/lesson.ts";
 import { createStudyStartHandoff, type StudyStartHandoff } from "../study/client.ts";
 import { KaraokePage } from "../karaoke/page.tsx";
-import type { KaraokeHistoryTicket } from "../karaoke/saved-history.ts";
+import { createSavedStudyHistory } from "../study/saved-history.ts";
+import {
+  createSavedKaraokeHistory,
+  type KaraokeHistoryTicket,
+} from "../karaoke/saved-history.ts";
 import { sameValues } from "./same-values.ts";
 import type { KaraokeWallet } from "./learning-consent.ts";
 import type { LearningActionOwner } from "./learning-action-owner.ts";
+
+export function createSavedLearningHistory(
+  studySession: Parameters<typeof createSavedStudyHistory>[0],
+  studyOwner: Parameters<typeof createSavedStudyHistory>[1],
+  karaokeSession: Parameters<typeof createSavedKaraokeHistory>[0],
+) {
+  return {
+    study: createSavedStudyHistory(studySession, studyOwner),
+    karaoke: createSavedKaraokeHistory(karaokeSession),
+  };
+}
+export type SavedLearningHistory = ReturnType<typeof createSavedLearningHistory>;
+export type CreateSavedLearningHistory = typeof createSavedLearningHistory;
 
 export interface LearningPageRoute {
   kind: "study" | "sing";
@@ -41,11 +58,13 @@ export interface LearningPageMountProps {
     ticket: KaraokeHistoryTicket | null,
     generation: number,
   ) => void;
+  onHistoryFactory?: (create: CreateSavedLearningHistory) => void;
 }
 
 /** A new URL, session or community disposes the original page/controller. A
  * later answer about the community does so only if this activity runs on it. */
 export function LearningPageMount(props: LearningPageMountProps) {
+  props.onHistoryFactory?.(createSavedLearningHistory);
   // Survives only the keyed page owners below. Different communities, accounts,
   // CSRF sessions and posts can never borrow another pending start.
   const starts = new Map<string, StudyStartHandoff>();

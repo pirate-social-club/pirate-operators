@@ -13,6 +13,7 @@ import { copiedReleaseNote } from "./community-return-files.ts";
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
 import { checkReturnRelease, committedReturnPlan, otherReleaseError, readReturnedPlan, replaceReturnedPlan, type CommunityReturn, type ReturnMigrationPlan, type ReturnReleaseWarning } from "./community-return-plan.ts";
 import { closedPaidOrders } from "./web2-live-paid-release.ts";
+import { holdReturnedProfileText } from "./community-return-profile-text.ts";
 import { settleCommunity, settleOperator, settlePinJournal, settleTelegram } from "./community-return-settle.ts";
 import { openSqliteD1 } from "./d1-sqlite.ts";
 import { readPrivateJSON, readPrivateText, type SignedRecord } from "./installed-records.ts";
@@ -50,7 +51,7 @@ export async function returnedDatabase(folder: string) {
   assert(own.length === 1, "community_return_database_not_one");
   return own[0]!;
 }
-async function replacePrivate(file: string, value: object) {
+export async function replacePrivate(file: string, value: object) {
   const part = file + ".returning";
   await rm(part, { force: true });
   await writeFile(part, JSON.stringify(value) + "\n", { mode: 0o600, flag: "wx", flush: true });
@@ -66,7 +67,7 @@ async function disconnectBot(state: string, now: number) {
     state: string;
     generation: number;
     lastAllocatedGeneration?: number;
-    botId?: string;
+    lastActive?: { generation: number; botId: string };
     pendingCandidate?: { generation?: number };
     sameBotBackupGenerations?: number[];
     pendingCleanup?: { generation?: number };
@@ -84,8 +85,11 @@ async function disconnectBot(state: string, now: number) {
     bot.pendingCleanup?.generation ?? 0,
     ...(bot.pendingCleanups?.map((entry) => entry.generation ?? 0) ?? []),
   );
+  // A declined rotation can leave the journal on an earlier generation.
+  const lastActive = bot.state === "disconnected" ? bot.lastActive : undefined;
   const at = Math.floor(now / 1000);
   await replacePrivate(file, { schema: bot.schema, state: "disconnected", generation: bot.generation,
+    lastActive: lastActive && { generation: lastActive.generation, botId: lastActive.botId },
     lastAllocatedGeneration: highest, disconnectedAt: at, updatedAt: at });
   return true;
 }
@@ -108,7 +112,7 @@ interface ReturnInput {
   /** Asks the chain too, so it fails without a network. */
   assertApproved(plan: Web2NativeOriginal): Promise<void>;
   now?: () => number;
-  look?: Pick<OtherSite, "addresses" | "port" | "timeoutMs">;
+  look?: Pick<OtherSite, "addresses" | "port" | "timeoutMs" | "primaryPins">;
 }
 
 /** The last part of a return, right before the first start: the owner has signed
@@ -148,6 +152,7 @@ async function checkReturn(input: ReturnInput, guard: { copySha256: string } | n
     const hold = await readPrivateJSON<ReturnHold>(join(input.plans, RETURN_HOLD));
     assert(hold.schema === "pirate.community-return-hold/1" && hold.copySha256 === placed.copySha256 &&
       /^[a-f0-9]{64}$/.test(hold.returnId), "community_return_hold_changed");
+    return hold;
   };
   if (!guard) await checkHold();
   const siteFile = join(returned, "site.json"), site = await readPrivateJSON<ReturnedSite>(siteFile, 65536);
@@ -203,7 +208,15 @@ async function checkReturn(input: ReturnInput, guard: { copySha256: string } | n
     await input.assertApproved(plan); // Before the first change.
     const closed = input.live && input.stores.objects
       ? await closedPaidOrders(own, input.stores.objects, permit.body.durableScope, now, maintenance) : [];
-    const community = settleCommunity(own, now, input.live && { ...input.live, copySha256: guard.copySha256, closed });
+    // Keep the same return identity across interrupted settlement, even without Live.
+    if (!await optional(readFile(join(input.plans, RETURN_HOLD)))) {
+      const hold: ReturnHold = { schema: "pirate.community-return-hold/1", copySha256: guard.copySha256,
+        returnId: randomBytes(32).toString("hex") };
+      await createJSON(input.plans, RETURN_HOLD.slice(0, -5), hold);
+    }
+    const { returnId } = await checkHold();
+    const community = settleCommunity(own, now, input.live && { ...input.live, copySha256: guard.copySha256, closed }, returnId);
+    holdReturnedProfileText(own);
     const telegram = (input.stores.telegram ? await databases(input.stores.telegram) : []).map((file) => settleTelegram(file, now));
     for (const file of input.stores.operator ? await databases(input.stores.operator) : []) settleOperator(file, site.accounts.operator.transactions);
     const pinJournal = join(state, "wizard/community-pin-journal/pin-journal.sqlite");
@@ -213,16 +226,12 @@ async function checkReturn(input: ReturnInput, guard: { copySha256: string } | n
       copyRelease: releaseNote.commit, copyReleaseState, thisRelease: input.sourceHead,
       hostFingerprint: input.hostFingerprint, kept, assertStopped: input.assertStopped,
       assertApproved: async (plan) => { await input.assertApproved(plan); await checked(); } });
-    const hold: ReturnHold = { schema: "pirate.community-return-hold/1", copySha256: guard.copySha256,
-      returnId: randomBytes(32).toString("hex") };
-    // Held on the open site until the owner releases them. Written before the start block goes.
-    if (!await optional(readFile(join(input.plans, RETURN_HOLD)))) await createJSON(input.plans, RETURN_HOLD.slice(0, -5), hold);
-    await checkHold();
     // A retry with the new plan already committed skips the precommit checks.
     // Recheck on both paths while the guard still blocks ordinary startup.
     await input.assertStopped();
     await input.assertApproved(await web2NativeOriginal(input.plan));
     await checked();
+    assert((await checkHold()).returnId === returnId, "community_return_hold_changed");
     await rm(guardFile);
     await syncDirectory(maintenance);
     const result: {

@@ -9,7 +9,7 @@ import { hashText, insist, object, text } from "../packages/community/common.ts"
 import { assertFreshBlock, safeView, wei, type HostedPolicy } from "../packages/community/hosted-enrollment.ts";
 import { assertHostedSchema } from "../packages/community/hosted-enrollment-store.ts";
 import { directoryV3Abi } from "../packages/community/web2-directory.ts";
-import { checkStoredService } from "./enrollment-origin-alchemy.ts";
+import { checkStoredService, enrollmentNames } from "./enrollment-origin-alchemy.ts";
 import type { StockPackage } from "./enrollment-origin-package.ts";
 import { workersList } from "./enrollment-bootstrap-alchemy.ts";
 import type { BootstrapTransport, Scope } from "./enrollment-bootstrap.ts";
@@ -139,7 +139,7 @@ async function stored(directory: string, pkg: StockPackage, material: string) {
   insist(uuid.test(databaseId) && uuid.test(versionId) && /^[a-f0-9]{32}(?![\s\S])/.test(workerId) &&
     same(db.bindings, []) && same(db.props, { name: pkg.prefix + "-hosted-db", migrations: "./migrations" }) &&
     props.main === "./worker/worker.mjs" && props.bundle === false && props.name === pkg.prefix &&
-    same(object(props.env).DB, database) && Array.isArray(service.bindings) && service.bindings.length === 4 &&
+    same(object(props.env).DB, database) && Array.isArray(service.bindings) && service.bindings.length === enrollmentNames(pkg, false).length &&
     object(worker.hash).bundle === hashText(JSON.stringify([{ hash: pkg.bundleSha256.slice(2), path: "worker.mjs" }])).slice(2),
     "bootstrap_state_unconfirmed");
   const seen = new Set<string>();
@@ -149,6 +149,16 @@ async function stored(directory: string, pkg: StockPackage, material: string) {
       data.bindings.length === 1, "bootstrap_binding_unconfirmed");
     seen.add(sid);
     const entry = object(data.bindings[0]);
+    const route = pkg.configuration.primary?.routes.find(row => row.binding === sid);
+    if (route) {
+      insist(same(entry, { name: sid, type: "vpc_service", serviceId: route.serviceId }), "bootstrap_binding_unconfirmed");
+      continue;
+    }
+    if (sid === "HOSTED_PRIMARY_KEYS") {
+      insist(entry.name === sid && entry.type === "secret_text" && typeof entry.text === "string" &&
+        entry.text.length >= 32, "bootstrap_binding_unconfirmed");
+      continue;
+    }
     insist(entry.name === sid && (sid === "DB" ? entry.type === "d1" && entry.databaseId === databaseId :
       entry.type === "plain_text" && entry.text === object(props.env)[sid]), "bootstrap_binding_unconfirmed");
   }
@@ -178,7 +188,7 @@ export async function readback(io: BootstrapTransport, scope: Scope, policy: Hos
     (SELECT count(*) FROM hosted_invites) + (SELECT count(*) FROM hosted_preparations) +
     (SELECT count(*) FROM hosted_enrollments) + (SELECT count(*) FROM hosted_operations) +
     (SELECT count(*) FROM spending_budgets) + (SELECT count(*) FROM spending_reservations) +
-    (SELECT count(*) FROM transaction_guards) AS entries FROM hosted_schema`, []);
+    ${pkg.configuration.primary ? "(SELECT count(*) FROM hosted_primary) + " : ""}(SELECT count(*) FROM transaction_guards) AS entries FROM hosted_schema`, []);
   insist(rows.length === 1 && object(rows[0]).budget_namespace === null && object(rows[0]).entries === 0,
     "bootstrap_history_present");
   insist(same(await reader.inspect(), observed) && same(await stored(deployment, pkg, io.state), before),

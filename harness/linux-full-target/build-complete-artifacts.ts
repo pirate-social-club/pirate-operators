@@ -6,6 +6,7 @@ import {buildCommunityArtifacts} from "../community-artifacts.ts";
 import {communityMigrations} from "../package-migrations.ts";
 import {runOwnedCommand} from "../../deploy/linux/backend-command.ts";
 import type {OperationLease} from "../../deploy/linux/backend-state.ts";
+import {SONG_ENGAGEMENT_MIGRATION} from "../../deploy/linux/web2-append-only-migrations.ts";
 import type {Web2SchemaPlan} from "../../deploy/linux/web2-initialization.ts";
 import {web2PrivatePracticeActorModules,type Web2PrivatePracticeActivityFlags} from "../../deploy/linux/web2-private-practice-release.ts";
 import {sealReleaseTree} from "./release-tree-modes.ts";
@@ -26,6 +27,7 @@ export async function buildCompleteLinuxArtifacts(input:{
  // copied as bytes (never checkout symlinks), and covered by release.files.
  toolchainModules:Array<{source:string;output:string;sha256:string;executable?:boolean}>;
  wizardFiles:Array<{source:string;path:string;sha256:string}>;
+ memberFiles?:Array<{source:string;path:string;sha256:string}>;
  listenerFiles?:Array<{source:string;path:string;sha256:string}>;
  actorModules:Array<{source:string;output:string}>;
  migrationPlan:Array<{name:string;sha256:string;sql:string;statements:string[]}>;
@@ -71,11 +73,29 @@ export async function buildCompleteLinuxArtifacts(input:{
   }
  }
  assert(await realpath(input.sourceRoot)===input.sourceRoot && !input.output.startsWith(input.sourceRoot+"/"));
- const sha=(b:Uint8Array)=>createHash("sha256").update(b).digest("hex");
+ const sha=(b:Uint8Array|string)=>createHash("sha256").update(b).digest("hex");
+ const songRequired="web2_song_engagement_migration_required";
+ const required=web2?input.migrationPlan.filter(row=>/^(0002|0033)_/.test(row.name)):[];
+ if(web2){
+  // Both lists come from the same directory. Agreement alone cannot detect a missing or replaced file.
+  const {name,sha256,statements,needs:[first]}=SONG_ENGAGEMENT_MIGRATION;
+  assert.deepEqual(required.map(row=>row.name),[first,name],songRequired);
+  for(const row of required){
+   const pin=row.name===name?sha256:"d88276395d3bf52dfbaaa3eee87c5c37b189f71b1cc111ab8de7558fb3ee30f4";
+   assert(row.sha256===pin && typeof row.sql==="string" && sha(row.sql)===pin,songRequired);
+   // These two pinned files use semicolons only at statement boundaries.
+   assert.deepEqual(row.statements,row.sql.split(/(?<=;)(?=\s*\S)/),songRequired);
+  }
+  assert(required[1]!.statements.length===statements,songRequired);
+ }
  assert(sha(await readFile(input.esbuildCLI))===input.esbuildCLISha256 && sha(await readFile(input.esbuildNative))===input.esbuildNativeSha256);
  // The existing producer keeps actual selected migrations/assets/source hashes.
  const owning=await buildCommunityArtifacts({sourceRoot:input.sourceRoot,assetDirectory:input.assetDirectory,target:"linux",migrations:input.migrations});
  assert(owning.entrypoint==="services/linux-community.ts");
+ assert.deepEqual(input.migrationPlan.map(x=>x.name),owning.migrations);
+ for(const row of required){
+  assert(owning.sourceHashes["apps/community-wizard/infra/migrations/"+row.name]==="0x"+row.sha256,songRequired);
+ }
  assert(!input.rawOutputDirectory.startsWith(input.output+"/") && input.rawOutputDirectory!==input.output);
  await mkdir(input.output,{mode:0o700});
  const files:Record<string,string>={},sourceHashes=Object.fromEntries(Object.entries(owning.sourceHashes).map(([k,v])=>{assert(typeof v==="string","owning_source_hash_type_required");return [k,v.replace(/^0x/,"")];})),write=async(name:string,bytes:Uint8Array)=>{
@@ -141,6 +161,9 @@ export async function buildCompleteLinuxArtifacts(input:{
  for(const row of input.wizardFiles){
   const body=await readFile(row.source);assert.equal(sha(body),row.sha256);await write("wizard/"+row.path,body);
  }
+ for(const row of input.memberFiles??[]){
+  const body=await readFile(row.source);assert.equal(sha(body),row.sha256);await write("member/"+row.path,body);
+ }
  for(const row of input.listenerFiles??[]){
   const body=await readFile(row.source);assert.equal(sha(body),row.sha256);await write("listener/"+row.path,body);
  }
@@ -150,7 +173,6 @@ export async function buildCompleteLinuxArtifacts(input:{
   await write("assets/"+name,body);assets[name]={sha256:sha(body),contentType:mime[extname(name)]??"application/octet-stream"};
  }
  await write("asset-index.json",Buffer.from(JSON.stringify(assets)));
- assert.deepEqual(input.migrationPlan.map(x=>x.name),owning.migrations);
  for(const row of input.migrationPlan){const source=await readFile(join(input.sourceRoot,"apps/community-wizard/infra/migrations",row.name));
   assert(sha(source)===row.sha256 && source.toString("utf8")===row.sql && row.statements.join("")===row.sql);await write("sql/"+row.name,source);}
  if(input.web2Schema)for(const row of input.web2Schema.overlays){
@@ -158,6 +180,8 @@ export async function buildCompleteLinuxArtifacts(input:{
   assert(sha(source)===row.sha256 && source.toString("utf8")===row.sql && row.statements.join("")===row.sql,"web2_schema_source_changed");
   await write("sql/"+row.name.split("/").at(-1),source);
  }
+ if(web2)assert.deepEqual(Object.keys(files).filter(path=>/^sql\/(0002|0033)_/.test(path)).sort(),
+  ["sql/"+SONG_ENGAGEMENT_MIGRATION.needs[0],"sql/"+SONG_ENGAGEMENT_MIGRATION.name],songRequired);
  const nativeIdentity=sha(Buffer.from(JSON.stringify({sourceHashes,files,migrations:input.migrationPlan.map(({name,sha256})=>({name,sha256}))})));
  // The unchanged component bootstrap's qualification flag stays component-only;
  // no full-profile readiness is inferred from migration/object initialization.

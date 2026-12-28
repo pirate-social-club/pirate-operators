@@ -8,6 +8,7 @@ import { LiveBroadcastMount } from "./live-broadcast-mount.tsx";
 import { LiveOrder, LivePaymentPage } from "./live-payment-status.tsx";
 
 const handle = "7".repeat(64);
+const storageWarning = "If the storage server is lost, a backup can’t recover this payment.";
 const invite = "1".repeat(64);
 const inviteRoute = "#/live-invite/" + invite;
 const purchase = "0x" + "4".repeat(64);
@@ -350,6 +351,7 @@ export const HostSharesLinkWithWallet: StoryObj<typeof meta> = {
     await payHere(canvas, "#/live-payment/" + handle);
     await expect(canvas.getByText("6.08 xBZZ")).toBeVisible();
     await expect(canvas.getByText("Open the link with a Gnosis wallet, or send it.")).toBeVisible();
+    await expect(canvas.getByText(storageWarning)).toBeVisible();
     await expect(canvas.getByRole("button", { name: "Copy payment link" })).toBeEnabled();
   },
 };
@@ -382,6 +384,7 @@ export const ChangeApproval: StoryObj<typeof meta> = {
     const canvas = within(canvasElement.ownerDocument.body);
     await pay(canvas);
     await expect(await canvas.findByText("Your wallet allows 2.00 xBZZ now.")).toBeVisible();
+    await expect(canvas.getByText(storageWarning)).toBeVisible();
     await expect(canvas.getByRole("button", { name: "Approve 6.08 xBZZ" })).toBeEnabled();
   },
 };
@@ -394,6 +397,7 @@ export const AllowAmount: StoryObj<typeof meta> = {
     await pay(canvas);
     await expect(await canvas.findByRole("button", { name: "Approve 6.08 xBZZ" })).toBeEnabled();
     await expect(canvas.getByText("1 of 2")).toBeVisible();
+    await expect(canvas.getByText(storageWarning)).toBeVisible();
   },
 };
 
@@ -405,6 +409,7 @@ export const PayStep: StoryObj<typeof meta> = {
     await pay(canvas);
     await expect(await canvas.findByRole("button", { name: "Pay 6.08 xBZZ" })).toBeEnabled();
     await expect(canvas.getByText("2 of 2")).toBeVisible();
+    await expect(canvas.getByText(storageWarning)).toBeVisible();
   },
 };
 

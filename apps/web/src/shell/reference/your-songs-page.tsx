@@ -1,7 +1,7 @@
+import { createMemberPicture } from "../../live/member-picture.ts";
 // Independently owned presentation from src/features/songs/your-songs-page.tsx @ c7cb87835a1858a1955c820b03d566365e6d42db
 // Updated to match Paper Screens/Songs/YourSongs (node A27-0).
 // Exact extraction/adapter boundaries: docs/archive/lanes/v1/v1-shell-owner-correction-20261111.md.
-const leaderboardLibraryHref = (href: string) => href;
 // The live entry owns document.title; no new head-manager dependency.
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { StreakCount } from "./streak-count.tsx";
@@ -73,6 +73,7 @@ export interface YourSongsPageProps {
   sessionEnded?: boolean;
   navigate: (href: string) => void;
   onSignIn?: () => void;
+  onLeaderboard?: (postId: string) => void;
   onRetry?: () => void;
   onLoadMore?: () => void;
   loadingMore?: boolean;
@@ -153,9 +154,10 @@ function SongCollection(props: {
       <For each={props.songs}>
         {(song) => {
           const [failedArtwork, setFailedArtwork] = createSignal<string>();
+          const picture = createMemberPicture(() => song.artwork);
           const visibleArtwork = () =>
-            song.artwork && failedArtwork() !== song.artwork
-              ? song.artwork
+            picture() && failedArtwork() !== picture()
+              ? picture()
               : undefined;
           const subtitle = () => song.artist ?? song.community;
           const streak = () =>
@@ -181,6 +183,7 @@ function SongCollection(props: {
                         alt=""
                         aria-hidden="true"
                         class="size-full object-cover"
+                        crossorigin={src().startsWith("blob:") ? "anonymous" : undefined}
                         loading="lazy"
                         src={src()}
                         onError={() => setFailedArtwork(src())}
@@ -271,7 +274,7 @@ export function YourSongsPage(props: YourSongsPageProps) {
     const hasSheetContent =
       activities.length > 0 ||
       (song.currentStreak ?? 0) > 0 ||
-      Boolean(song.leaderboardPath);
+      Boolean(props.onLeaderboard || song.leaderboardPath);
     if (!hasSheetContent && song.songPath) {
       props.navigate(song.songPath);
       return;
@@ -441,6 +444,13 @@ export function YourSongsPage(props: YourSongsPageProps) {
               const weekDays = () =>
                 song().weekDays?.length === 7 ? song().weekDays! : undefined;
               const activities = () => songActivities(song());
+              const hasBoard = () => Boolean(props.onLeaderboard || song().leaderboardPath);
+              const openBoard = () => {
+                const { id, leaderboardPath } = song();
+                setSelectedId(undefined);
+                if (props.onLeaderboard) props.onLeaderboard(id);
+                else if (leaderboardPath) props.navigate(leaderboardPath);
+              };
               return (
                 <div
                   ref={(el: HTMLDivElement) => {
@@ -518,28 +528,45 @@ export function YourSongsPage(props: YourSongsPageProps) {
                     </div>
                   </Show>
                   <Show
-                    when={streak() !== undefined || Boolean(song().leaderboardPath)}
+                    when={streak() !== undefined || hasBoard()}
                   >
                     <div class="flex h-11 shrink-0 items-center justify-between">
-                      <Show when={streak() !== undefined} fallback={<span />}>
+                      <Show
+                        when={streak() !== undefined}
+                        fallback={
+                          <Show when={!activities().length && song().songPath} fallback={<span />}>
+                            {(href) => (
+                              <a
+                                href={href()}
+                                class="inline-flex h-11 items-center rounded text-sm font-semibold text-primary-text hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                                onClick={(event) => {
+                                  if (event.button !== 0 || event.metaKey || event.ctrlKey ||
+                                      event.shiftKey || event.altKey) return;
+                                  event.preventDefault();
+                                  const path = href();
+                                  setSelectedId(undefined);
+                                  props.navigate(path);
+                                }}
+                              >
+                                Open song
+                              </a>
+                            )}
+                          </Show>
+                        }
+                      >
                         <span class="text-sm leading-5 text-muted-foreground">
                           Song streak
                         </span>
                       </Show>
-                      <Show when={song().leaderboardPath}>
-                        {(href) => (
-                          <button
-                            type="button"
-                            class="inline-flex items-center gap-1 rounded text-sm leading-5 font-semibold text-primary-text hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                            onClick={() => {
-                              setSelectedId(undefined);
-                              props.navigate(leaderboardLibraryHref(href()));
-                            }}
-                          >
-                            <span>Leaderboard</span>
-                            <IconCaretRight class="size-4 shrink-0" />
-                          </button>
-                        )}
+                      <Show when={hasBoard()}>
+                        <button
+                          type="button"
+                          class="inline-flex items-center gap-1 rounded text-sm leading-5 font-semibold text-primary-text hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                          onClick={openBoard}
+                        >
+                          <span>Leaderboard</span>
+                          <IconCaretRight class="size-4 shrink-0" />
+                        </button>
                       </Show>
                     </div>
                   </Show>

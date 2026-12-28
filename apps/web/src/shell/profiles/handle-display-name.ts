@@ -18,7 +18,8 @@ const isEmptyDisplayName = (value: string | null) =>
  * `displayName` through the existing owner profile mutation. Idempotent per
  * session and handle; on an expectedRevision conflict, re-reads once and
  * writes once only if `displayName` is still empty. Never overwrites a
- * non-empty `displayName` and never retries in a loop. */
+ * non-empty `displayName`, never backfills a profile held after return,
+ * and never retries in a loop. */
 export function createHandleDisplayNameSync(
   options: {
     onSynced?: () => void;
@@ -78,6 +79,10 @@ export function createHandleDisplayNameSync(
       if (attemptKey === attemptedKey) {
         return false;
       }
+      if (owner.profile.returnHeld === true) {
+        attemptedKey = attemptKey;
+        return false;
+      }
       const isSynced = (state: ProfileControllerState) =>
         state.mutation === "idle" &&
         state.view.kind === "ready" &&
@@ -110,6 +115,7 @@ export function createHandleDisplayNameSync(
           reloaded.view.kind !== "ready" ||
           reloaded.view.owner.communityId !== communityId ||
           reloaded.view.owner.profile.authorId !== identity.authorId ||
+          reloaded.view.owner.profile.returnHeld === true ||
           reloaded.view.owner.profile.revision === owner.profile.revision ||
           !isEmptyDisplayName(reloaded.view.owner.profile.displayName)
         ) {

@@ -34,7 +34,9 @@ test("private Karaoke reconnect requires the original binding and exact prepared
   timeout: 180000,
 }, t => mounted(t));
 
+import { practicePage, practiceTab } from "./fixtures/member-practice.ts";
 const scenarios = {
+  named: "a named Karaoke connection belongs to one page and one opening only",
   overlap: "overlapping reload cannot let a delayed first prepare hide operator loss",
   lost: "reload cannot erase an acknowledged performance on an empty operator",
   dispatch: "a dropped first dispatch cannot strand a completed peer after expiry",
@@ -48,7 +50,7 @@ for (const scenario of Object.keys(scenarios) as (keyof typeof scenarios)[])
   test("39a " + scenarios[scenario], { timeout: 180000 }, t => mounted(t, scenario));
 
 async function mounted(t: import("node:test").TestContext, scenario?: keyof typeof scenarios) {
-  const f = await web2FirstSongFixture();
+  const f = await web2FirstSongFixture(scenario === "named" ? { memberOrigins: [practicePage] } : {});
   t.after(f.close);
   const app = f.application, config = app.configuration(), db = app.db;
   const owner = await f.login(), other = await f.login("other");
@@ -88,6 +90,7 @@ async function mounted(t: import("node:test").TestContext, scenario?: keyof type
   } as Env;
   const paused = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   let active = journal.store;
+  let sockets = 0;
   let fault = "", dispatches = 0, committed = 0;
   let afterPrepare: (() => Promise<void>) | undefined;
   Object.assign(app.env, budget.env, {
@@ -106,6 +109,12 @@ async function mounted(t: import("node:test").TestContext, scenario?: keyof type
     KARAOKE_OPERATOR: {
       async fetch(input: RequestInfo | URL, init?: RequestInit) {
         const request = new Request(input, init), path = new URL(request.url).pathname;
+        if (path === "/attempt" && scenario === "named") {
+          sockets++;
+          assert.match(new URL(request.url).searchParams.get("proof")!, /^0x[a-f0-9]{130}$/);
+          assert.equal(request.headers.has("authorization"), false);
+          return new Response("simulated scoring peer");
+        }
         if (path === "/prepare") {
           dispatches++;
           if (scenario === "overlap" && dispatches === 1) {
@@ -149,6 +158,37 @@ async function mounted(t: import("node:test").TestContext, scenario?: keyof type
       };
     };
     const first = singer(owner), second = singer(other);
+    if (scenario === "named") {
+      const tab = await practiceTab(app, owner);
+      const issued = await tab("karaoke/tickets", { postId });
+      assert.equal(issued.status, 200, await issued.clone().text());
+      const { ticket, proof } = await issued.json() as { ticket: Signed<Ticket>; proof: string };
+      assert.match(proof, /^[a-f0-9]{64}$/);
+      const open = (origin: string, opening = proof) => app.fetch("/attempt?ticketId=" + ticket.body.ticketId + "&proof=" + opening,
+        { headers: { origin, upgrade: "websocket" } });
+      await refused(await open("https://different.eth"));
+      assert.equal(sockets, 0);
+      // The same opening under the nearest keys of no ticket: never consumed, never a second entry.
+      const key = "namedSocket:" + ticket.body.ticketId, near = [key + "0:tab", key + ";"];
+      for (const outside of near)
+        assert.equal((await db.prepare("INSERT INTO karaoke_state(key,value) SELECT ?,value FROM karaoke_state WHERE key>=? AND key<?")
+          .bind(outside, key + ":", key + ";").run()).meta.changes, 1);
+      assert.equal(await (await open(practicePage)).text(), "simulated scoring peer");
+      await refused(await open(practicePage));
+      assert.equal(sockets, 1);
+      const left = await db.prepare("SELECT key FROM karaoke_state WHERE key>=? AND key<? ORDER BY key")
+        .bind("namedSocket:", "namedSocket;").all<{ key: string }>();
+      assert.deepEqual(left.results.map((row) => row.key), near);
+      const renewed = await tab("karaoke/attempt?postId=" + postId);
+      assert.equal(renewed.status, 200, await renewed.clone().text());
+      const next = await renewed.json() as { proof: string; ticket: Signed<Ticket> };
+      assert.equal(next.ticket.body.ticketId, ticket.body.ticketId);
+      assert.notEqual(next.proof, proof);
+      await db.prepare("DELETE FROM community_sessions WHERE community_origin LIKE 'named-member:%'").run();
+      await refused(await open(practicePage, next.proof));
+      assert.equal(sockets, 1);
+      return;
+    }
     if (scenario === "blocked") {
       const controller = await f.login("controller"),
         block = async (blocked: boolean) => {

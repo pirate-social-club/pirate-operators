@@ -155,6 +155,16 @@ function orderStore(db: D1Database, owner: string, now = Date.now) {
 // setup IDs nor purchase nonces are accepted as lookup fields from HTTP.
 type PaymentLink = Binding & { readonly owner: string; readonly order: string };
 
+// This key belongs to the unique order nonce. Only the hashed pointer name
+// is saved here. Its presence never grants a lookup or authorizes payment.
+export const LIVE_LINK_RECORD = "livePaymentLink:";
+export function paymentPointer(communityId: string, handle: string) {
+  return `live/${communityId}/payment-link/${hashJson(handle).slice(2)}.json`;
+}
+export function paymentHandle(link: PaymentLink) {
+  return hashJson(["pirate.live-payment-link/1", link]).slice(2);
+}
+
 // Stable across retries and settlement. The private setup UUID supplies
 // server-generated randomness. No payment or signing authority is encoded.
 export async function reservedPaymentLink(db: D1Database, owner: string, binding: Binding) {
@@ -162,7 +172,7 @@ export async function reservedPaymentLink(db: D1Database, owner: string, binding
   if (!stored) return null;
   const { communityId, setupId, accountId, hostWallet } = binding;
   const link = { communityId, setupId, accountId, hostWallet, owner, order: stored.quote.order };
-  const handle = hashJson(["pirate.live-payment-link/1", link]).slice(2);
+  const handle = paymentHandle(link);
   return { handle, link, payer: stored.quote.payer };
 }
 

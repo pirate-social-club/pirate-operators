@@ -197,7 +197,8 @@ export async function provisionSharedRecognitionInputs(db: D1Database, record: S
     "recognition_restore_or_installation_unqualified", 503);
 }
 /** Every event captures its own registry and credentials. No shared authority Map. */
-export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose: "read" | "effect" = "effect") {
+export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose: "read" | "effect" = "effect",
+  transports?: import("./shared-recognition-collector.ts").CollectorTransports) {
   insist(typeof env.RECOGNITION_CONFIGURATION_JSON === "string" && env.RECOGNITION_CONFIGURATION_JSON.length <= 1024 * 1024 &&
     typeof env.SERVICE_CONFIGURATION_TRUST_JSON === "string" && env.SERVICE_CONFIGURATION_TRUST_JSON.length <= 8192,
     "recognition_configuration_unavailable", 503);
@@ -215,6 +216,7 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
   const publishing: ManagedPublishingConfiguration = managedPublishingConfiguration(JSON.parse(env.MANAGED_PUBLISHING_CONFIGURATION_JSON), trust),
     admissions = new ManagedPublishingJournal(env.ADMISSION_DB, publishing), communities = new Map<string, CanonicalCommunity>(),
     grants = new Map<string, ActiveGrantWindow>();
+  const transportFor = transports?.(trust);
   for (const signed of c.communities) {
     requireDedicatedManagedSigner(bytes32(env.RECOGNITION_SIGNER_PRIVATE_KEY), signed.body.deployment.rpcUrl);
     const r = authenticatedManagedRegistration(signed, trust), d = r.deployment;
@@ -251,6 +253,7 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
     });
     const client = megaethReadClient(undefined, d.rpcUrl);
     communities.set(r.scope.communityId, canonicalCommunityClient({ signer, currentConfiguration,
+      transport: transportFor?.(r.scope, signer, c.profile),
       chain: { client, ownerVerification: { client, currentConfiguration, now: () => Math.floor(Date.now() / 1000),
         maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) },
         posts: { ...d.posts, deploymentBlock: BigInt(d.posts.deploymentBlock) }, ipfs: communityIpfsTransport(d) } }));

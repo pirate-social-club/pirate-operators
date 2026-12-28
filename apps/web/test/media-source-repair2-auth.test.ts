@@ -1,4 +1,5 @@
 // Prepared only. No source-actor execution; unchanged default strip-only Node.
+import { ShownError } from "../src/ui/readable-error.ts";
 import { UnreadableCopy } from "../src/media/community-browser-storage.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -7,6 +8,10 @@ import { transform } from "esbuild";
 import { createActor, waitFor, type ActorRefFrom } from "xstate";
 import {
   MediaAttemptController,
+  mediaCanParkHeld,
+  mediaMaySendAnew,
+  mediaMayStartOver,
+  mediaNeedsConfirmation,
   mediaHeldByHost,
   mediaMaySendAgain,
   mediaNeedsStartOver,
@@ -244,6 +249,10 @@ async function flowHarness(
     createVideoComposerMachine,
     VideoComposerMedia,
     MediaAttemptController,
+    mediaCanParkHeld,
+    mediaMaySendAnew,
+    mediaMayStartOver,
+    mediaNeedsConfirmation,
     mediaHeldByHost,
     mediaMaySendAgain,
     mediaNeedsStartOver,
@@ -255,6 +264,7 @@ async function flowHarness(
     fitClipToExcerpt,
     PUBLIC_POSTING_UNDECIDED,
     MEDIA_VERSION,
+    ShownError,
     UnreadableCopy,
     useOwnedActor,
   };
@@ -407,6 +417,8 @@ for (const authStatus of [401, 403])
           // Paper Flows/Posts/Video: once the host has the video the author is
           // back on the community page. The copy stays for a failure.
           assert.equal(exits, 1);
+          assert.equal(flow.canParkHeld(), false);
+          assert.equal(flow.statusText(), videoPostText("uploaded"));
           assert.equal(store.value()?.pending, null);
           dispose?.();
           solid.flush();

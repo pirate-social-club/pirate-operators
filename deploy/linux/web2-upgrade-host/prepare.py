@@ -257,6 +257,9 @@ class Copy:
                     and same(policy.get("generation"), facts["nextGeneration"])
                     and canonical_digest(policy.get("ingress")) == facts["primaryPlacement"]["ingressSha256"],
                     "installed_site_changed")
+            if facts.get("writer") == "here":
+                require(canonical_digest(policy.get("live")) == facts["primaryPlacement"]["liveSha256"],
+                        "installed_site_changed")
         target = policy["target"]
         require("dockerBinaryTransition" not in target and target["dockerSha256"] == self.h.facts["dockerSha256"],
                 "docker_client_change_needs_its_own_operation")
@@ -304,6 +307,9 @@ def plain_diff(d, release, deadline):
         f"Files:     {files['changedCount']} changed, {files['addedCount']} added, {files['removedCount']} removed",
         "Database:  " + ("no change" if moves["mode"] == "same_schema" else "adds " + ", ".join(m["name"] for m in moves["appendedMigrations"])),
         *(f"New name:  {names[kind]}" for kind in ("hns", "ens") if kind in names),
+        *([f"ENS page for {d['ensPageChange']['ens']}: {d['ensPageChange']['from']['rootCid']} -> {d['ensPageChange']['to']['rootCid']}",
+           "Keep the published page and cancel the waiting update." if d["ensPageChange"].get("keepPublished")
+           else "The published page stays live until the owner chooses Publish."] if "ensPageChange" in d else []),
         *(f"Speech:    {d[key]} units a day for {whom}" for key, whom in (
             ("speechDailyUnits", "all members together"), ("speechMemberDailyUnits", "one member"),
             ("speechGuestDailyUnits", "all Telegram guests together")) if key in d),

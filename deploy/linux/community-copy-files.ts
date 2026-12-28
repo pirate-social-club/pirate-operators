@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { access, constants, lstat, readdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import type { HnsRedirectTls } from "./hns-redirect-entrance.ts";
+import { phoneKeyFile } from "./phone-address.ts";
 import { policyPrimary } from "./shared-ingress.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
@@ -40,12 +41,19 @@ export const NEEDED_RECORDS: [record: string, pattern: RegExp][] = [
 export const APPROVED_INPUTS = "state/service/service-secrets/managed-inputs.json";
 export const NEEDED_TO_POST = ["keys/roles/service-auth.txt", APPROVED_INPUTS + ".attended-request", APPROVED_INPUTS + ".attended-proof"];
 export const AGENT = /^setup\/public\/host-[a-f0-9]{16}\/agent\.json$/;
-/** Not on a site that was installed by hand, which has no such approval. */
-export function asksForApproval(agent: Buffer) {
+/** A missing or damaged role cannot establish manual delivery. */
+export function postingRole(agent: Buffer, credential: string) {
   try {
-    const { keys } = JSON.parse(agent.toString()) as { keys?: { ref?: string; attended?: unknown }[] };
-    return Array.isArray(keys) && keys.some(key => key.ref === "service-auth" && !!key.attended);
-  } catch { return false; }
+    const { keys } = JSON.parse(agent.toString()) as {
+      keys?: { ref?: string; attended?: unknown; generation?: number; bytes?: number; path?: string }[];
+    };
+    if (!Array.isArray(keys)) return;
+    const roles = keys.filter(key => key?.ref === "service-auth");
+    if (roles.some(role => role.attended)) return "attended";
+    const [role] = roles;
+    if (roles.length === 1 && role.generation === 1 && role.bytes === 43 && role.path === credential &&
+        !Object.hasOwn(role, "attended") && Object.keys(role).length === 4) return "manual";
+  } catch { /* No evidence of a manual installation. */ }
 }
 
 /** A publishing renewal changed the keys and records of these sites in ways that
@@ -54,6 +62,9 @@ export const RENEWED = /^(wizard\/web2-renewal-[a-z0-9-]+\.json|plans\/web2-rene
 
 export const FILES: Record<CopyRoot, RegExp[]> = {
   state: [
+    /^phone\/address-ed25519\.pkcs8\.der$/,
+    /^wizard\/primary-approval(-[1-9][0-9]*)?\.json$/,
+    /^wizard\/primary-approval-[1-9][0-9]*\.done$/,
     /^installation-owner\.json$/,
     // The records of a machine that was lost before. A return keeps them here.
     /^returned\/((placed|site|plan)\.json|(state|keys|setup)\/([\w.-]+\/)*[\w.-]+)$/,
@@ -130,7 +141,7 @@ export const leftOutReason = (root: CopyRoot, path: string) => LEFT_OUT[root].fi
  * owns it by now: what it holds would be missed without a word. The runtime names the folder
  * of each store after its key in full-native-config.ts, which ends with the site's scope. */
 const OURS: Record<CopyRoot, RegExp> = {
-  state: /^(data|(admission|inputs|plans|provision|returned|service|wizard)(\/.+)?)$|^data\/(db|objects|jobs|scheduler|operator|telegram|readiness|dance-renderer)$|\/(miniflare-[\w-]+|[\w-]+-[0-9a-f]{64}|blobs)$/,
+  state: /^(data|(admission|inputs|phone|plans|provision|returned|service|wizard)(\/.+)?)$|^data\/(db|objects|jobs|scheduler|operator|telegram|readiness|dance-renderer)$|\/(miniflare-[\w-]+|[\w-]+-[0-9a-f]{64}|blobs)$/,
   keys: /^(agent|drawing|ens|gen-[\w-]+|issuer|names|redirects?|roles|signed)(\/.+)?$/,
   setup: /^(public|requests)(\/.+)?$/,
 };
@@ -193,6 +204,7 @@ export function policyFiles(policy: Pick<Web2RuntimeBindingPolicy, "origin" | "g
     ...(redirect && { handshake: { name: redirect.hnsHostname, key: redirect.tlsKeyFile, certificate: redirect.tlsCertFile } }),
     ...(rewards && { drawing: { key: rewards.drawingKeyFile!, wallet: rewards.profile.drawingWallet! } }),
     keys: present([
+      ...(primary && policy.ingress?.phone ? [phoneKeyFile(policy.ingress.dataDirectory)] : []),
       graph.readbackKeyFile, graph.tls?.keyFile, graph.tls?.certificateFile,
       ...(graph.secretBindings ?? []).filter(row => KEY_BINDINGS.has(row.name)).map(row => row.path),
       ...practice.flatMap(row => [row?.learning?.karaokeOperator?.signerKeyFile, row?.learning?.karaokeOperator?.operatorKeyFile,

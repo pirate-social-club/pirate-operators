@@ -352,8 +352,13 @@ test("a member who opens a dance link signed out and signs in at once sees its d
     state.out = false;
     return route.fulfill({ json: { authenticated: true, csrf: "fixture-csrf" } });
   });
-  // The refusal that left before the page knew the visitor.
+  // Deliver the owner's refusal first. An anonymous session cancels any
+  // outstanding early reads, which would skip the stale 401 this case needs.
   const refused = page.waitForResponse(`${origin}/api/profile/owner`);
+  await page.route(`${origin}/api/session`, async route => {
+    await refused;
+    return route.fallback();
+  }, { times: 1 });
   await page.goto(`${origin}/dance/${communityId}/posts/${postId}`);
   expect((await refused).status()).toBe(401);
   await page.getByRole("button", { name: /sign in/i }).first().click();

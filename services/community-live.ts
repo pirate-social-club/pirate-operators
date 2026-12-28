@@ -1,9 +1,14 @@
+import { CHAT_HEADER } from "../packages/community/live-chat.ts";
+import { isBlocked } from "../packages/community/blocks.ts";
+import { isHeldProfileMedia, isHeldProfileText } from "../packages/community-profile/store.ts";
+import { appendChat, chatInput, chatOpen, chatWindow, closeLiveChat } from "./community-live-chat.ts";
 import { liveSetupKey as key, setupForOrder, validSetup, type StoredLiveSetup } from "./community-live-setup.ts";
 import { asPayer, livePayerApi, payerSession, payerWrite } from "./live-payer.ts";
-import { requireReleased } from "./return-hold.ts";
+import { heldAfterReturn, requireReleased, returnHold } from "./return-hold.ts";
+import { LOST_LIVE, REVIEW_LIVE } from "./return-hold-file.ts";
 import { heldAfter, openedPayments, recordPaymentStep, reportedStep, requireNoneOnItsWay, secondStorage, type PaymentStep } from "./live-payment-hold.ts";
 import type { UpgradeHold } from "./upgrade-hold.ts";
-import { payerLiveReview, reserveLiveOrder, type LiveOrderQuote, publicLivePayment, reservedPaymentLink } from "./community-live-evidence.ts";
+import { LIVE_LINK_RECORD, paymentPointer, payerLiveReview, reserveLiveOrder, type LiveOrderQuote, publicLivePayment, reservedPaymentLink } from "./community-live-evidence.ts";
 // Host start and private purchase binding adapted from the v26 live service.
 import { minRemainingSeconds, OtherPurchase, replayHours as REPLAY_HOURS } from "./community-live-receipt.ts";
 import { readPaidLiveBatch } from "./community-live-writer.ts";
@@ -16,6 +21,7 @@ import { captureExpired, interruptionAt, segmentTiming, LIVE_GRACE_MS, LIVE_SILE
 import {
   accountSession,
   authenticatedWrite,
+  hostSessionUntil,
   type AccountSession,
   type AuthContext,
 } from "../packages/community/accounts.ts";
@@ -44,7 +50,13 @@ import {
 import { sharePlaylistRead } from "./community-live-playlist-share.ts";
 import { localPublication, type LiveMediaTransport } from "./community-live-transport.ts";
 
+// Only the installed, supervised reader supplies this request-local handoff.
+export const privateFileRelease = Symbol("privateFileRelease");
+export interface PrivateFileRelease {
+  refresh?: () => Promise<() => void>;
+}
 interface LiveEnv extends LiveConfigEnvironment, UpgradeHold {
+  [privateFileRelease]?: PrivateFileRelease;
   PUBLIC_REPORT_URL?: string;
   DB: D1Database;
   MEDIA: R2Bucket;
@@ -161,18 +173,50 @@ function invitationKey(communityId: string, handle: string) {
 function latestInvitationKey(communityId: string, accountId: string) {
   return `live/${communityId}/invited/${hashJson(accountId).slice(2)}.json`;
 }
-function paymentPointer(communityId: string, handle: string) {
-  return `live/${communityId}/payment-link/${hashJson(handle).slice(2)}.json`;
+type ReservedLink = NonNullable<Awaited<ReturnType<typeof reservedPaymentLink>>>;
+
+// Both issuers and host recovery can disclose the URL. Record only a verified
+// pointer, before any of them replies. An interrupted first put leaves no
+// obligation on its own. After the put, recovery can finish the same record.
+async function verifyPaymentLink(env: LiveEnv, issued: ReservedLink, action: "issue" | "recover") {
+  const { communityId, setupId, order } = issued.link;
+  const record = LIVE_LINK_RECORD + order, pointer = paymentPointer(communityId, issued.handle);
+  try {
+    const db = env.DB.withSession("first-primary");
+    const read = () => db.prepare("SELECT value FROM karaoke_state WHERE key=?").bind(record).first<string>("value");
+    const prior = await read();
+    insist(prior === null || prior === pointer, "live_payment_unavailable", 503);
+    if (action === "issue") {
+      await env.MEDIA.put(pointer, JSON.stringify({ setupId }), {
+        onlyIf: { etagDoesNotMatch: "*" }, httpMetadata: { contentType: "application/json" },
+      });
+    }
+    // A concurrent request may have created the pointer. Refuse a conflict.
+    const saved = await readJson<{setupId?: unknown}>(env.MEDIA, pointer);
+    if (action === "recover" && saved?.setupId !== setupId) return false;
+    insist(saved?.setupId === setupId, "live_payment_unavailable", 503);
+    if (prior === null) {
+      await db.prepare("INSERT OR IGNORE INTO karaoke_state(key,value) VALUES(?,?)").bind(record, pointer).run();
+      insist(await read() === pointer, "live_payment_unavailable", 503);
+    }
+    return true;
+  } catch {
+    throw new CommunityError("live_payment_unavailable", 503);
+  }
 }
-async function issuePaymentLink(env: LiveEnv, communityId: string, setupId: string, handle: string) {
-  const pointer = paymentPointer(communityId, handle);
-  await env.MEDIA.put(pointer, JSON.stringify({ setupId }), {
-    onlyIf: { etagDoesNotMatch: "*" }, httpMetadata: { contentType: "application/json" },
-  });
-  // A concurrent request may have created the pointer. Refuse a conflict.
-  const saved = await readJson<{setupId?: unknown}>(env.MEDIA, pointer);
-  insist(saved?.setupId === setupId, "live_payment_unavailable", 503);
+// The request and setup are private. A release only opens new work on
+// this return, even if the writer, host and clock are unchanged.
+async function currentPaidSetup(env: LiveEnv, setup: StoredLiveSetup) {
+  return setup.returnId === (await returnHold(env))?.returnId;
 }
+
+async function requireCurrentSetup(env: LiveEnv, setup: StoredLiveSetup) {
+  if (!await currentPaidSetup(env, setup)) {
+    await requireReleased(env, "broadcasts");
+    throw new CommunityError("live_invitation_replaced", 409);
+  }
+}
+
 async function storedPaymentLink(
   env: LiveEnv, communityId: string, hostWallet: string, owner: string, handle: string,
 ) {
@@ -184,7 +228,7 @@ async function storedPaymentLink(
   const current = await reservedPaymentLink(env.DB, owner, {
     communityId, setupId, accountId: setup.accountId, hostWallet,
   });
-  return current?.handle === handle ? current.link : null;
+  return current?.handle === handle ? { link: current.link, setup } : null;
 }
 
 async function invitedSetup(env: LiveEnv, communityId: string, hostWallet: string, owner: string, handle: string) {
@@ -199,6 +243,7 @@ async function invitedSetup(env: LiveEnv, communityId: string, hostWallet: strin
 /** Only the host's latest invitation takes a new order. One made before the site
  * kept the latest has no such record, and still does. */
 async function requireLatestInvitation(env: LiveEnv, setup: StoredLiveSetup) {
+  await requireCurrentSetup(env, setup);
   const latest = await readJson<{setupId?: unknown}>(env.MEDIA, latestInvitationKey(setup.communityId, setup.accountId));
   insist(!latest || latest.setupId === setup.id, "live_invitation_replaced", 409);
 }
@@ -210,20 +255,36 @@ async function waitingInvitation(env: LiveEnv, communityId: string, accountId: s
   if (typeof setupId !== "string" || !/^[a-f0-9-]{36}$/.test(setupId)) return null;
   const setup = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(communityId, setupId)));
   if (!setup || setup.id !== setupId || setup.communityId !== communityId || setup.accountId !== accountId ||
-    setup.paidOwner !== owner) return null;
+    setup.paidOwner !== owner || !await currentPaidSetup(env, setup)) return null;
   if (await env.DB.prepare("SELECT 1 FROM live_paid_orders WHERE community_id=? AND setup_id=? LIMIT 1")
     .bind(communityId, setupId).first()) return null;
   return { title: setup.title, reservationPath: "/api/live/setup/reserve/" + invitationHandle(setup, hostWallet, owner) };
 }
 
-// A start that never reached viewers leaves its paid storage usable.
+// Settlement records the order before closing a preparing start. Neither
+// a lost replay nor a missing timestamp alone distinguishes it from history.
+// A confirmed dispatch can count as spent even before public admission.
+const returnedStart = `CASE WHEN b.admission_state='ended' AND b.admitted_at_ms IS NULL THEN EXISTS (
+  SELECT 1 FROM live_paid_orders paid JOIN karaoke_state k
+    ON k.key IN ('${REVIEW_LIVE}'||paid.nonce,'${LOST_LIVE}'||paid.nonce)
+  WHERE paid.community_id=b.community_id AND paid.setup_id=b.setup_id AND paid.tx IS NOT NULL
+) ELSE 0 END`;
+
+// Pre-payment installations can have broadcasts without the order ledger.
+async function liveHistory(db: D1Database) {
+  const row = await db.prepare(`SELECT (SELECT count(*) FROM sqlite_master
+      WHERE type='table' AND name IN ('live_paid_orders','karaoke_state')) AS tables_present
+    FROM sqlite_master WHERE type='table' AND name='live_broadcasts'`).first<{ tables_present: number }>();
+  return row && { hidden: row.tables_present === 2 ? returnedStart : "0" };
+}
+
 /** The live this wallet paid for, once viewers could see it. */
 async function paidLive(db: D1Database, link: { communityId: string; setupId: string; order: string }, payer: string) {
-  return db.prepare(`SELECT b.admission_state AS phase, o.tx FROM live_paid_orders o
+  return db.prepare(`SELECT b.admission_state AS phase, o.tx, ${returnedStart} AS hidden FROM live_paid_orders o
     JOIN live_broadcasts b ON b.community_id=o.community_id AND b.setup_id=o.setup_id
     WHERE o.community_id=? AND o.setup_id=? AND o.nonce=? AND o.payer=? AND o.tx IS NOT NULL
       AND b.admission_state IN ('live','ended') LIMIT 1`)
-    .bind(link.communityId, link.setupId, link.order, payer).first<{ phase: "live" | "ended"; tx: string }>();
+    .bind(link.communityId, link.setupId, link.order, payer).first<{ phase: "live" | "ended"; tx: string; hidden: number }>();
 }
 async function orderStarted(db: D1Database, communityId: string, setupId: string) {
   const row = await broadcastAuthorityBySetup(db, communityId, setupId);
@@ -281,9 +342,10 @@ async function releaseOrder(
   insist(await releasedOrder(env.MEDIA, communityId, setupId, order, tx), "live_payment_unavailable", 503);
   return true;
 }
-// Selection only reads the records. A new reservation also rechecks an order
-// that blocks it, since its sponsor cannot verify another sponsor's purchase.
-async function releasedOrders(
+// A copied purchase is neither available nor released. Keep it out of host
+// selection and second-storage promises, but never pass it as a release to
+// the reservation insert. Only current orders can earn a new release.
+async function paidOrderHolds(
   env: LiveEnv, communityId: string, accountId: string, hostWallet: string, owner: string,
   recheck?: LiveStartAdmission,
 ) {
@@ -293,18 +355,29 @@ async function releasedOrders(
         WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id AND b.admission_state<>'unpublished')`)
     .bind(communityId, accountId, hostWallet, owner)
     .all<{ setup_id: string; nonce: string; tx: string }>();
-  async function released(row: typeof results[number]) {
-    const { setup_id: setupId, nonce: order, tx } = row;
-    if (await releasedOrder(env.MEDIA, communityId, setupId, order, tx)) return true;
-    const result = await recheck?.confirm?.({ communityId, setupId, accountId, hostWallet }, order, hostWallet, accountId)
+  const released: string[] = [], copied: string[] = [], current = new Set<string>();
+  const hold = results.length ? await returnHold(env) : null;
+  for (const { setup_id: setupId, nonce: order, tx } of results) {
+    if (await releasedOrder(env.MEDIA, communityId, setupId, order, tx)) {
+      released.push(order);
+      continue;
+    }
+    if (hold && (await readJson<StoredLiveSetup>(env.MEDIA, key(communityId, setupId)))?.returnId !== hold.returnId) {
+      copied.push(order);
+      continue;
+    }
+    current.add(order);
+    if (!recheck?.confirm) continue;
+    const result = await recheck.confirm({ communityId, setupId, accountId, hostWallet }, order, hostWallet, accountId)
       .catch(() => null);
     // An outage or an incomplete reading leaves the paid order in place.
-    return !!result && "tx" in result && result.tx === tx && !!result.short &&
-      await releaseOrder(env, { communityId, setupId, order }, tx, result.short);
+    if (result && "tx" in result && result.tx === tx && result.short &&
+      await releaseOrder(env, { communityId, setupId, order }, tx, result.short)) {
+      current.delete(order);
+      released.push(order);
+    }
   }
-  const names: string[] = [];
-  for (const row of results) if (await released(row)) names.push(row.nonce);
-  return names;
+  return { released, copied, current };
 }
 
 // A signed payment can be mined long after its price expires, with nobody left to
@@ -375,17 +448,12 @@ async function otherPaid(
   const scope = [env, communityId, accountId, hostWallet, owner] as const;
   // A late payment is recorded when it is read. Ask only if a wallet was opened.
   if ((await openedPayments(env, link, now())).any) await latePayment(...scope, now, reader).catch(() => null);
-  let released = await releasedOrders(...scope);
-  const count = await env.DB.prepare(`SELECT COUNT(*) AS n FROM live_paid_orders o
-    WHERE community_id=? AND account_id=? AND host_wallet=? AND owner=? AND tx IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM live_broadcasts b
-        WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id AND b.admission_state<>'unpublished')`)
-    .bind(communityId, accountId, hostWallet, owner).first<{ n: number }>();
-  if ((count?.n ?? 0) - released.length < 2) return undefined;
+  let holds = await paidOrderHolds(...scope);
+  if (holds.current.size < 2) return undefined;
   const funded = new Map<string, number>();
   if (knownFundedUntilMs !== undefined) funded.set(order, knownFundedUntilMs);
   if (reader.confirm) {
-    released = await releasedOrders(...scope, {
+    holds = await paidOrderHolds(...scope, {
       ...reader,
       confirm: async (binding, candidate, actor, account) => {
         if (candidate === order) return null;
@@ -396,7 +464,7 @@ async function otherPaid(
       },
     });
   }
-  return secondStorage(env, link, order, released, forHost, now(), async (setupId, candidate) => {
+  return secondStorage(env, link, order, holds.current, forHost, now(), async (setupId, candidate) => {
     const cached = funded.get(candidate);
     if (cached !== undefined) return cached;
     const purchase = await reader.read({ communityId, setupId, accountId, hostWallet }).catch(() => null);
@@ -437,9 +505,13 @@ async function currentReservedSetup(
     const known = await currentReservedSetup(env, communityId, accountId, hostWallet, owner, now);
     if (outage && !known) throw outage;
     // A mined payment that is not final yet comes before an order still unpaid.
-    return late && (!known || known.unpurchased) ? { ...late, unpurchased: false } : known;
+    if (!late || (known && !known.unpurchased)) return known;
+    const hold = await returnHold(env);
+    if (hold && (await readJson<StoredLiveSetup>(env.MEDIA, key(communityId, late.setupId)))?.returnId !== hold.returnId) return null;
+    return { ...late, unpurchased: false };
   }
-  const released = JSON.stringify(await releasedOrders(env, communityId, accountId, hostWallet, owner));
+  const { released, copied } = await paidOrderHolds(env, communityId, accountId, hostWallet, owner);
+  const excluded = JSON.stringify([...released, ...copied]);
   // Finality can arrive after a reservation has expired. Recover the oldest
   // paid order first, whenever it was mined, with the active unpaid one last.
   async function next() {
@@ -452,14 +524,15 @@ async function currentReservedSetup(
             OR (b.admission_state='preparing' AND
               COALESCE(json_extract(b.broadcast_json,'$.hostCapture.lastAtMs'),0)+${LIVE_SILENCE_MS + LIVE_GRACE_MS}>?)))
       ORDER BY (o.tx IS NULL), o.expires_ms, o.setup_id
-      LIMIT 1`).bind(communityId, accountId, hostWallet, owner, now(), released, Date.now())
+      LIMIT 1`).bind(communityId, accountId, hostWallet, owner, now(), excluded, Date.now())
       .first<{setup_id: string; nonce: string; tx: string | null}>();
   }
   const row = await next();
-  if (!row || typeof row.setup_id !== "string" || !/^[a-f0-9-]{36}$/.test(row.setup_id)) return null;
+  if (!row || (row.tx === null && copied.length) || typeof row.setup_id !== "string" || !/^[a-f0-9-]{36}$/.test(row.setup_id)) return null;
   const setupId = row.setup_id;
   const setup = await readJson<StoredLiveSetup>(env.MEDIA, key(communityId, setupId));
-  if (!setupForOrder(setup, { setupId, communityId, accountId, owner })) return null;
+  if (!setup || !setupForOrder(setup, { setupId, communityId, accountId, owner }) ||
+    !await currentPaidSetup(env, setup)) return null;
   // Reuse the read-only quote and receipt checks without generating a share link.
   const status = await publicLivePayment(env.DB, {
     communityId, accountId, hostWallet, setupId, owner, order: row.nonce,
@@ -545,7 +618,8 @@ async function legacyBroadcastBySlug(bucket: R2Bucket, communityId: string, slug
   return stored?.slug === slug ? stored : null;
 }
 async function adoptLegacyBroadcast(db: D1Database, broadcast: StoredLiveBroadcast | null) {
-  if (!broadcast || !(await liveBroadcastTableExists(db))) return;
+  const history = broadcast && await liveHistory(db);
+  if (!history) return;
   const admissionState = broadcast.state === "live" ? "live" : "ended";
   await db.prepare(
     `INSERT OR IGNORE INTO live_broadcasts
@@ -556,6 +630,7 @@ async function adoptLegacyBroadcast(db: D1Database, broadcast: StoredLiveBroadca
     broadcast.postId, broadcast.slug, admissionState, JSON.stringify(broadcast),
     broadcast.startedAtMs, broadcast.createdAtMs, broadcast.updatedAtMs,
   ).run();
+  return history;
 }
 async function legacyLiveBroadcasts(bucket: R2Bucket, communityId: string) {
   const rows: StoredLiveBroadcast[] = [];
@@ -598,13 +673,19 @@ async function broadcastAuthorityBySetup(db: D1Database, communityId: string, se
   ).bind(communityId, setupId).first<Record<string, unknown>>();
   return boundAuthority(row);
 }
-async function visibleBroadcastAuthority(db: D1Database, communityId: string, column: "post_id" | "slug", value: string) {
-  if (!(await liveBroadcastTableExists(db))) return null;
+async function visibleBroadcastAuthority(
+  db: D1Database, communityId: string, column: "post_id" | "slug", value: string, known?: { hidden: string },
+) {
+  const history = known ?? await liveHistory(db);
+  if (!history) return null;
   const row = await db.prepare(
-    `SELECT admission_state,broadcast_json,revision FROM live_broadcasts
+    `SELECT admission_state,broadcast_json,revision,${history.hidden} AS hidden FROM live_broadcasts b
      WHERE community_id=? AND ${column}=? AND admission_state IN ('live','ended')`,
   ).bind(communityId, value).first<Record<string, unknown>>();
-  return authorityFromRow(row);
+  // An authoritative refusal must not fall through to a legacy object.
+  if (row?.hidden) return { admissionState: null, broadcast: null, history };
+  const authority = authorityFromRow(row);
+  return authority && { ...authority, history };
 }
 function playlistHasFirstPlayableMedia(playlist: string) {
   const init = /^#EXT-X-MAP:URI="init\.m4s"/m.test(playlist);
@@ -711,8 +792,9 @@ function requirePaidHost(env: LiveEnv, session: AccountSession, transport: LiveM
   return { hostWallet, paidOwner };
 }
 
-function requireLiveSessionTime(session: AccountSession, nowMs: number) {
-  insist(session.expires_at - nowMs >= LIVE_MIN_SESSION_MS, "live_session_expiring", 401);
+async function requireLiveSessionTime(request: Request, db: D1Database, session: AccountSession, nowMs: number) {
+  const until = await hostSessionUntil(request, db, session, nowMs, LIVE_MIN_SESSION_MS);
+  insist(until - nowMs >= LIVE_MIN_SESSION_MS, "live_session_expiring", 401);
 }
 
 function requireSetupHost(
@@ -817,14 +899,15 @@ async function sharedPublicPlaylist(
       publicFileRefusal(stored, path, now())) return null;
   const version = await publicPlaylistVersion(env, stored);
   if (!version) return null;
+  const relative = request.headers.get("x-pirate-live-playlist") === "relative";
   const bytes = await sharePlaylistRead({
-    database: env.DB, broadcast: `${communityId}/${stored.id}`, version, waitUntil,
+    database: env.DB, broadcast: `${communityId}/${stored.id}` + (relative ? "/relative" : ""), version, waitUntil,
     budgetMs: PLAYLIST_VIEWER_BUDGET_MS,
     async read(budgetMs) {
       insist(budgetMs > 0, "live_playlist_unavailable", 503);
       const deadline = Date.now() + budgetMs;
       const transport = broadcastTransport(stored, (await resolveLivePorts(env, authority)).liveTransport);
-      const playlist = await transport?.readPlaylist(stored, deadline - Date.now());
+      const playlist = await transport?.readPlaylist(stored, deadline - Date.now(), relative);
       insist(playlist, "live_media_not_found", 404);
       return playlist;
     },
@@ -838,18 +921,23 @@ async function sharedPublicPlaylist(
 }
 
 export async function findLiveBroadcastBySlug(
+  db: D1Database, bucket: R2Bucket, communityId: string, slug: string,
+): Promise<StoredLiveBroadcast | null> {
+  const { stored: row } = await storedBySlug(db, bucket, communityId, slug);
+  return row && Object.hasOwn(row, "paidAdmission") ? hostView(row) : row;
+}
+
+async function storedBySlug(
   db: D1Database,
   bucket: R2Bucket,
   communityId: string,
   slug: string,
-): Promise<StoredLiveBroadcast | null> {
+) {
   insist(/^[a-z0-9][a-z0-9-]{1,80}$/.test(slug), "invalid_request", 400);
   const authority = await visibleBroadcastAuthority(db, communityId, "slug", slug);
   const legacy = authority ? null : await legacyBroadcastBySlug(bucket, communityId, slug);
   if (legacy) await adoptLegacyBroadcast(db, legacy);
-  const row = authority?.broadcast ?? legacy;
-  if (row && Object.hasOwn(row, "paidAdmission")) return hostView(row);
-  return row;
+  return { stored: authority?.broadcast ?? legacy, admitted: authority?.admissionState === "live" };
 }
 
 /** List admitted broadcasts, carrying forward publicly admitted pre-authority R2 rows.
@@ -862,12 +950,12 @@ export async function liveFeedPosts(
 ) {
   const rows: StoredLiveBroadcast[] = [];
   const represented = new Set<string>();
-  const hasTable = await liveBroadcastTableExists(db);
-  if (hasTable) {
+  const history = await liveHistory(db);
+  if (history) {
     const result = await db.prepare(
-      `SELECT admission_state,broadcast_json,revision FROM live_broadcasts
+      `SELECT admission_state,broadcast_json,revision FROM live_broadcasts b
        WHERE community_id=? AND (
-         admission_state='live' OR (admission_state='ended' AND json_valid(broadcast_json))
+         admission_state='live' OR (admission_state='ended' AND json_valid(broadcast_json) AND NOT (${history.hidden}))
        )
        ORDER BY created_at_ms DESC LIMIT 100`,
     ).bind(communityId).all<Record<string, unknown>>();
@@ -879,7 +967,9 @@ export async function liveFeedPosts(
   }
   for (const legacy of await legacyLiveBroadcasts(bucket, communityId)) {
     if (!represented.has(legacy.id) && !represented.has(legacy.postId)) {
-      if (hasTable && await broadcastAuthority(db, communityId, legacy.id)) continue;
+      if (history && await db.prepare(`SELECT 1 FROM live_broadcasts b WHERE community_id=?
+        AND (broadcast_id=? OR ((post_id=? OR slug=?) AND (${history.hidden}))) LIMIT 1`)
+        .bind(communityId, legacy.id, legacy.postId, legacy.slug).first()) continue;
       await adoptLegacyBroadcast(db, legacy);
       rows.push(legacy);
     }
@@ -916,6 +1006,32 @@ export async function communityLiveApi(
   orderQuote?: LiveOrderQuote,
 ) {
   const url = new URL(request.url);
+  const chat = /^\/api\/live-chat\/(0x[0-9a-f]{64})$/.exec(url.pathname);
+  if (chat) {
+    insist(request.method === "POST", "method_not_allowed", 405);
+    insist(!url.search && liveHostWallet(env), "live_chat_closed", 404);
+    const input = await chatInput(request);
+    const session = await authenticatedWrite(request, env.DB, context);
+    // Same public identity projection as the profile, plus the admission and
+    // session at this send. Never use host capture or media payment credentials.
+    const row = await env.DB.prepare(
+      `SELECT l.admission_state,l.broadcast_json,l.revision,
+        CASE WHEN p.display_name IS NOT NULL AND NOT ${isHeldProfileText("p.community_id", "p.account_id")} THEN p.display_name END AS display_name,
+        CASE WHEN p.avatar_ref IS NOT NULL AND NOT ${isHeldProfileMedia("p.community_id", "p.avatar_ref")} THEN p.avatar_ref END AS avatar_ref
+       FROM live_broadcasts l JOIN community_sessions s ON s.community_id=l.community_id
+       LEFT JOIN community_profiles p ON p.community_id=l.community_id AND p.account_id=s.account_id
+       WHERE l.community_id=? AND l.post_id=? AND l.admission_state='live'
+         AND s.session_hash=? AND s.account_id=? AND NOT ${isBlocked("s.account_id")}`,
+    ).bind(context.communityId, chat[1], session.session_hash, session.account_id).first<Record<string, unknown>>();
+    const live = authorityFromRow(row)?.broadcast, at = now();
+    insist(row && live && live.communityId === context.communityId && live.postId === chat[1] &&
+      session.expires_at > at, "live_chat_closed", 404);
+    const message = appendChat(env.DB, live, session, {
+      displayName: typeof row.display_name === "string" ? row.display_name : null,
+      avatarRef: typeof row.avatar_ref === "string" ? row.avatar_ref : null,
+    }, input, at);
+    return reply({ message, chat: chatWindow(request, env.DB, live) });
+  }
   // All checkout routes use the same persisted order and server dependencies.
   // A client-provided selector cannot enable a read or reveal wallet calls.
   const checkout = typeof orderQuote === "function" && typeof paidStart?.confirm === "function" &&
@@ -924,14 +1040,21 @@ export async function communityLiveApi(
   const payer = await livePayerApi(request, env.DB, context, reply, now, async ({ kind, handle }) => {
     const host = liveHostWallet(env), owner = env.LIVE_PAID_OWNER;
     insist(checkout && host && owner, "live_payment_unavailable", 503);
-    if (kind === "live-invite") return (await invitedSetup(env, context.communityId, host, owner, handle))?.title ?? null;
-    const link = await storedPaymentLink(env, context.communityId, host, owner, handle);
-    return link && (validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(context.communityId, link.setupId)))?.title ?? null);
+    if (kind === "live-invite") {
+      const setup = await invitedSetup(env, context.communityId, host, owner, handle);
+      if (!setup) return null;
+      if (await currentPaidSetup(env, setup)) return setup.title;
+      // While held, allow authentication to reach the hold response without
+      // displaying a copied invitation. A payment link still opens its status.
+      return url.pathname.endsWith("/challenge") && await heldAfterReturn(env, "broadcasts") ? "" : null;
+    }
+    return (await storedPaymentLink(env, context.communityId, host, owner, handle))?.setup.title ?? null;
   }, async (invitation, wallet) => {
     const hostWallet = liveHostWallet(env), owner = env.LIVE_PAID_OWNER, { communityId } = context;
     insist(checkout && hostWallet && owner, "live_payment_unavailable", 503);
     try {
       const setup = await invitedSetup(env, communityId, hostWallet, owner, invitation);
+      if (setup) await requireCurrentSetup(env, setup);
       const issued = setup && await reservedPaymentLink(env.DB, owner,
         { communityId, setupId: setup.id, accountId: setup.accountId, hostWallet });
       // Anyone may hold the invitation. Only the wallet that reserved learns of its order.
@@ -940,9 +1063,12 @@ export async function communityLiveApi(
       // it, over, or used. The payment's own page says which, and offers no second one.
       const { ports } = await authority();
       insist(livePaidWriterMatches(ports.liveTransport, env, owner), "live_payment_unavailable", 503);
-      await issuePaymentLink(env, communityId, setup.id, issued.handle);
+      await verifyPaymentLink(env, issued, "issue");
       return issued.handle;
-    } catch { throw new CommunityError("live_payment_unavailable", 503); }
+    } catch (error) {
+      if (error instanceof CommunityError && error.status === 409) throw error;
+      throw new CommunityError("live_payment_unavailable", 503);
+    }
   });
   if (payer) return payer;
   if (url.pathname.startsWith("/api/live/payment-confirmation/")) {
@@ -958,13 +1084,16 @@ export async function communityLiveApi(
     insist(handle, "live_payment_not_found", 404);
     insist(host && owner && paidStart?.owner === owner && paidStart.confirm && checkout,
       "live_payment_unavailable", 503);
-    const link = await storedPaymentLink(env, context.communityId, host, owner, handle);
-    insist(link, "live_payment_not_found", 404);
+    const payment = await storedPaymentLink(env, context.communityId, host, owner, handle);
+    insist(payment, "live_payment_not_found", 404);
+    const { link, setup } = payment;
     // The storage has done its work, and the payer has nothing left to learn from the
     // chain. The host's page still needs the check: a lost "Go live" is asked again.
     const used = asPayer(request) && await paidLive(env.DB, link, session.wallet.toLowerCase())
       .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
     if (used) {
+      // No proof of admission and no fresh provider observation for a timed reply.
+      insist(!used.hidden, "live_payment_unavailable", 503);
       const response = reply({ handle, chainId: 100, phase: used.phase, tx: used.tx });
       response.headers.set("cache-control", "private, no-store");
       return response;
@@ -1000,11 +1129,14 @@ export async function communityLiveApi(
     insist(current(), "live_payment_unavailable", 503);
     // A release is final. The next order may already be reserved, so a later
     // reading cannot restore this one, even if a lower price lengthens it.
-    const released = "tx" in result && await (result.short
+    const copied = !await currentPaidSetup(env, setup);
+    const released = "tx" in result && await (result.short && !copied
       ? releaseOrder(env, link, result.tx, result.short)
       : releasedOrder(env.MEDIA, link.communityId, link.setupId, link.order, result.tx))
       .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
-    const phase = released ? "released" : result.phase;
+    // A receipt can still be pinned. Eligibility of the batch alone does
+    // not establish that the original site never used it.
+    const phase = released ? "released" : copied && result.phase === "ready" ? "preparing" : result.phase;
     const second = phase === "ready"
       ? await boundedOtherPaid(env, link, !asPayer(request), now, paidStart,
           "fundedUntilMs" in result ? result.fundedUntilMs : undefined)
@@ -1039,8 +1171,10 @@ export async function communityLiveApi(
     await requireEmptyPost(request);
     const host = liveHostWallet(env), owner = env.LIVE_PAID_OWNER;
     insist(checkout && host && owner, "live_payment_unavailable", 503);
-    const link = await storedPaymentLink(env, context.communityId, host, owner, handle);
-    insist(link, "live_payment_not_found", 404);
+    const payment = await storedPaymentLink(env, context.communityId, host, owner, handle);
+    insist(payment, "live_payment_not_found", 404);
+    const { link, setup } = payment;
+    await requireCurrentSetup(env, setup);
     await recordPaymentStep(env, link, session.wallet.toLowerCase(), progress[2] as PaymentStep, now);
     const response = reply({ recorded: true });
     response.headers.set("cache-control", "private, no-store");
@@ -1055,8 +1189,9 @@ export async function communityLiveApi(
     const address = /^0x(?!0{40}$)[0-9a-f]{40}$/;
     insist(handle && checkout &&
       host && address.test(host) && owner && address.test(owner) && host !== owner, "live_payment_not_found", 404);
-    const link = await storedPaymentLink(env, context.communityId, host, owner, handle).catch(() => null);
-    insist(link, "live_payment_not_found", 404);
+    const payment = await storedPaymentLink(env, context.communityId, host, owner, handle).catch(() => null);
+    insist(payment, "live_payment_not_found", 404);
+    const { link, setup } = payment;
     const current = async () => {
       const reservation = await currentReservedSetup(env, context.communityId, link.accountId, host, owner, now);
       return reservation?.setupId === link.setupId && reservation.order === link.order && reservation.unpurchased;
@@ -1064,6 +1199,13 @@ export async function communityLiveApi(
     // Only a matching payer reaches this check. A late payment can supersede
     // the link before the provider reads or while they are in progress.
     const funding = await payerLiveReview(env.DB, link, session.wallet.toLowerCase(), now, async (binding, order) => {
+      if (!await currentPaidSetup(env, setup)) {
+        // A mined payment outranks the general hold. Never refresh the price
+        // of a copied order, even when the payer has not seen a receipt.
+        if (await heldAfterReturn(env, "broadcasts") && !await paidStart?.paymentSeen?.(order))
+          throw new CommunityError("community_return_broadcasts_held", 409);
+        return false;
+      }
       if (!await current()) return false;
       const { ports } = await authority();
       const available = () => livePaidWriterMatches(ports.liveTransport, env, owner);
@@ -1106,6 +1248,7 @@ export async function communityLiveApi(
     insist(eligible(), "live_purchase_required", 409);
     const setup = await invitedSetup(env, context.communityId, hostWallet, owner, handle);
     insist(setup, "live_invitation_not_found", 404);
+    await requireCurrentSetup(env, setup);
     const setupId = setup.id;
     const payer = session.wallet.toLowerCase();
     insist(payer !== owner, "live_reservation_unavailable", 409);
@@ -1121,7 +1264,8 @@ export async function communityLiveApi(
     async () => {
       await requireLatestInvitation(env, setup);
       const scope = [env, context.communityId, setup.accountId, hostWallet, owner] as const;
-      const released = await releasedOrders(...scope, paidStart);
+      const { released, copied } = await paidOrderHolds(...scope, paidStart);
+      insist(!copied.length, "live_reservation_unavailable", 409);
       // The insert itself refuses beside a known order. Only an expired one needs the chain.
       if (paidStart && !await currentReservedSetup(...scope, now)) {
         // Read before the chain, so that a payment cannot arrive between the two.
@@ -1188,9 +1332,7 @@ export async function communityLiveApi(
         communityId: context.communityId, setupId, hostWallet: host, accountId: session.account_id,
       }).catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
       insist(issued && current && issued.link.order === current.order, "live_payment_not_found", 404);
-      const pointer = await readJson<{setupId?: unknown}>(env.MEDIA, paymentPointer(context.communityId, issued.handle))
-        .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
-      insist(pointer?.setupId === setupId, "live_payment_not_found", 404);
+      insist(await verifyPaymentLink(env, issued, "recover"), "live_payment_not_found", 404);
       payload = { sponsorUrl: "/api/public/live-payment/" + issued.handle };
     }
     const response = reply(payload);
@@ -1207,10 +1349,15 @@ export async function communityLiveApi(
       owner !== host && !("LIVE_SWARM_POSTAGE_BATCH_ID" in env), "live_payment_not_found", 404);
     let funding;
     try {
-      const link = await storedPaymentLink(env, context.communityId, host, owner, handle);
-      if (link && link.communityId === context.communityId && link.hostWallet === host && link.owner === owner)
+      const payment = await storedPaymentLink(env, context.communityId, host, owner, handle);
+      if (payment) {
+        const { link, setup } = payment;
         funding = await publicLivePayment(env.DB, link, now(),
           tx => releasedOrder(env.MEDIA, link.communityId, link.setupId, link.order, tx));
+        // Keep the terms and receipt readable, with no remaining offer.
+        if (funding?.phase === "review" && !await currentPaidSetup(env, setup))
+          funding = { ...funding, phase: "expired", expiresInMs: 0 };
+      }
     } catch {
       throw new CommunityError("live_payment_unavailable", 503);
     }
@@ -1246,11 +1393,21 @@ export async function communityLiveApi(
   const livePorts = await resolveLivePorts(env, authority);
   const configuredTransport = livePorts.liveTransport;
 
+  function metadata(stored: StoredLiveBroadcast, admitted: boolean) {
+    const broadcast = publicBroadcast(stored, env.PUBLIC_REPORT_URL, nowMs);
+    if (!admitted || !chatOpen(stored, now())) {
+      closeLiveChat(env.DB, stored);
+      return reply({ broadcast });
+    }
+    if (!request.headers.has(CHAT_HEADER) || !liveHostWallet(env) ||
+        stored.communityId !== context.communityId) return reply({ broadcast });
+    return reply({ broadcast, chat: chatWindow(request, env.DB, stored) });
+  }
   if (publicLiveSlug) {
     insist(request.method === "GET", "method_not_allowed", 405);
-    const stored = await findLiveBroadcastBySlug(env.DB, env.MEDIA, context.communityId, publicLiveSlug[1]!);
+    const { stored, admitted } = await storedBySlug(env.DB, env.MEDIA, context.communityId, publicLiveSlug[1]!);
     insist(stored && stored.slug === publicLiveSlug[1], "live_broadcast_not_found", 404);
-    return reply({ broadcast: publicBroadcast(stored, env.PUBLIC_REPORT_URL, nowMs) });
+    return metadata(stored, admitted);
   }
 
   if (publicLive) {
@@ -1258,10 +1415,10 @@ export async function communityLiveApi(
     const postId = publicLive[1]!;
     const visibleAuthority = await visibleBroadcastAuthority(env.DB, context.communityId, "post_id", postId);
     const legacyStored = visibleAuthority ? null : await legacyBroadcastByPostId(env.MEDIA, context.communityId, postId);
-    if (legacyStored) await adoptLegacyBroadcast(env.DB, legacyStored);
+    const adopted = legacyStored && await adoptLegacyBroadcast(env.DB, legacyStored);
     const stored = visibleAuthority?.broadcast ?? legacyStored;
     insist(stored && stored.postId === postId, "live_broadcast_not_found", 404);
-    if (!publicLive[2]) return reply({ broadcast: publicBroadcast(stored, env.PUBLIC_REPORT_URL, nowMs) });
+    if (!publicLive[2]) return metadata(stored, visibleAuthority?.admissionState === "live");
     const path = publicLive[2]!;
     const privateRead = "LIVE_PRIVATE_WRITER" in env;
     const refusal = publicFileRefusal(stored, path, privateRead ? now() : nowMs);
@@ -1270,20 +1427,29 @@ export async function communityLiveApi(
     const playbackTransport = broadcastTransport(stored, configuredTransport);
     if (playbackTransport) {
       const bytes = path.endsWith(".m3u8")
-        ? await playbackTransport.readPlaylist(stored)
+        ? await playbackTransport.readPlaylist(stored, undefined, privateRead || request.headers.get("x-pirate-live-playlist") === "relative")
         : await playbackTransport.readMedia(stored, path);
       insist(bytes, "live_media_not_found", 404);
       if (privateRead) {
-        // Independent reads skip the shared playlist's final visibility check.
-        const current = (await visibleBroadcastAuthority(env.DB, context.communityId, "post_id", postId))?.broadcast;
-        insist(current && current.id === stored.id && current.communityId === context.communityId &&
-          current.postId === postId && current.mediaTransport === "swarm", "live_broadcast_not_found", 404);
-        const refused = publicFileRefusal(current, path, now());
-        if (refused) throw refused;
-        // A slower feed attempt can retire this writer while the winning
-        // read verifies its version or waits for the final visibility check.
-        insist(env.LIVE_PAID_OWNER && livePaidWriterMatches(playbackTransport, env, env.LIVE_PAID_OWNER),
-          "live_paid_writer_invalid", 503);
+        const release = env[privateFileRelease];
+        // The initial lookup or adoption already proved the table exists.
+        // Spend the two remaining reads on visibility either side of HEAD.
+        const known = release ? visibleAuthority?.history ?? adopted : undefined;
+        const refresh = async () => {
+          const current = (await visibleBroadcastAuthority(env.DB, context.communityId, "post_id", postId, known ?? undefined))?.broadcast;
+          return () => {
+            insist(current && current.id === stored.id && current.communityId === context.communityId &&
+              current.postId === postId && current.mediaTransport === "swarm", "live_broadcast_not_found", 404);
+            const refused = publicFileRefusal(current, path, now());
+            if (refused) throw refused;
+            // A slower feed attempt can retire the winner during either wait.
+            insist(env.LIVE_PAID_OWNER && livePaidWriterMatches(playbackTransport, env, env.LIVE_PAID_OWNER),
+              "live_paid_writer_invalid", 503);
+          };
+        };
+        const decide = await refresh();
+        decide();
+        if (release) release.refresh = refresh;
       }
       const bodyBytes = new Uint8Array(bytes.byteLength);
       bodyBytes.set(bytes);
@@ -1319,7 +1485,7 @@ export async function communityLiveApi(
     insist(request.method === "POST", "method_not_allowed", 405);
     const session = await authenticatedWrite(request, env.DB, context);
     requireSetupHost(env, session, livePorts, paidStart);
-    requireLiveSessionTime(session, nowMs);
+    await requireLiveSessionTime(request, env.DB, session, nowMs);
     const body = object(await jsonBody(request));
     exact(body, ["requestId", "title"]);
     const requestId = text(body.requestId, 128);
@@ -1352,14 +1518,15 @@ export async function communityLiveApi(
     // Claim the paid setup ID before writing the setup.
     // A retry can complete an interrupted write using the winning request.
     let id: string = crypto.randomUUID(), created = nowMs, status = 201;
+    const returnId = paidStart ? (await returnHold(env))?.returnId : undefined;
     if (paidStart) {
-      const claim = { id, host: session.wallet.toLowerCase(), owner: paidStart.owner, created, titleHash: hashJson(title) };
+      const claim = { id, returnId, host: session.wallet.toLowerCase(), owner: paidStart.owner, created, titleHash: hashJson(title) };
       const won = await env.MEDIA.put(idemKey, JSON.stringify(claim), {
         onlyIf: { etagDoesNotMatch: "*" }, httpMetadata: { contentType: "application/json" },
       });
       if (!won) {
         const prior = await readJson<typeof claim>(env.MEDIA, idemKey);
-        insist(prior && prior.host === claim.host && prior.owner === claim.owner &&
+        insist(prior && prior.returnId === returnId && prior.host === claim.host && prior.owner === claim.owner &&
           prior.titleHash === claim.titleHash && typeof prior.id === "string" && /^[a-f0-9-]{36}$/.test(prior.id) &&
           Number.isSafeInteger(prior.created), "live_setup_conflict", 409);
         id = prior.id;
@@ -1377,7 +1544,7 @@ export async function communityLiveApi(
     }
     const stored: StoredLiveSetup = {
       schema: LIVE_VERSION,
-      ...(paidStart ? { paidOwner: paidStart.owner } : {}),
+      ...(paidStart ? { paidOwner: paidStart.owner, returnId } : {}),
       id,
       communityId: context.communityId,
       accountId: session.account_id,
@@ -1394,7 +1561,7 @@ export async function communityLiveApi(
       const saved = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, setupKey));
       insist(saved && saved.id === id && saved.communityId === context.communityId &&
         saved.accountId === session.account_id && saved.title === title &&
-        saved.paidOwner === paidStart.owner && saved.createdAtMs === created, "live_setup_conflict", 409);
+        saved.paidOwner === paidStart.owner && saved.returnId === returnId && saved.createdAtMs === created, "live_setup_conflict", 409);
       return respond(saved,status);
     }
     await writeJson(env.MEDIA, key(context.communityId, id), stored);
@@ -1423,7 +1590,10 @@ export async function communityLiveApi(
     }
     const binding = { communityId: context.communityId, setupId: id,
       accountId: session.account_id, hostWallet: session.wallet.toLowerCase() };
-    if (paidStart) await requireEmptyPost(request);
+    if (paidStart) {
+      await requireEmptyPost(request);
+      await requireCurrentSetup(env, stored);
+    }
     if (setupItem[2] === "/payment-link") {
       // The authenticated paid host can issue before a purchase exists.
       insist(checkout && paidStart, "live_payment_not_found", 404);
@@ -1436,7 +1606,7 @@ export async function communityLiveApi(
       insist(current?.setupId === id && current.order === issued.link.order, "live_payment_not_found", 404);
       // Eligibility can change while the reservation and setup are being read.
       insist(livePaidWriterMatches(livePorts.liveTransport, env, paidStart.owner), "live_purchase_required", 409);
-      await issuePaymentLink(env, context.communityId, id, issued.handle);
+      await verifyPaymentLink(env, issued, "issue");
       const response = reply({ sponsorUrl: "/api/public/live-payment/" + issued.handle });
       response.headers.set("cache-control", "private, no-store");
       return response;
@@ -1499,7 +1669,7 @@ export async function communityLiveApi(
       insist(false, "live_admission_migration_required", 503);
     }
     await requireReleased(env, "broadcasts");
-    requireLiveSessionTime(session, nowMs);
+    await requireLiveSessionTime(request, env.DB, session, nowMs);
     const broadcastId = crypto.randomUUID();
     const postId = publicId();
     const slug = liveSlug(stored.title, postId);
@@ -1796,6 +1966,7 @@ export async function communityLiveApi(
     await writeJson(env.MEDIA, broadcastKey(context.communityId, id), ended);
   }
   const terminalWriteCompletedAtMs = Date.now();
+  closeLiveChat(env.DB, ended);
   const publication = endTransport ? await endTransport.status(ended) : localPublication();
   return reply({ broadcast: { ...hostView(ended), terminalWriteCompletedAtMs, publication } });
 }

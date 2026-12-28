@@ -1,3 +1,4 @@
+import { memberFetch, publicService } from "../live/member-service.ts";
 import type {
   CanonicalVideoSongFacts,
   PublishedMediaSong,
@@ -6,6 +7,7 @@ import { postingRefusal, type MediaClient } from "./client.ts";
 import type { MediaAttemptStorage } from "./media-attempt.ts";
 import type { VideoComposerPorts } from "./video-flow.ts";
 import type { CommunityOwner } from "./community-contracts.ts";
+import { readTrack } from "./track-read.ts";
 import { fileHash, SONG_BYTES } from "./community-contracts.ts";
 import { CommunityPortError, jsonWrite, type CommunityHttp } from "./community-http.ts";
 import { ServiceRefusal } from "./reference/src/service-refusal.ts";
@@ -109,45 +111,23 @@ export function createCommunityVideoPorts(options: {
   ) => {
     owner.assert();
     signal.throwIfAborted();
-    const response = await (options.transport ?? fetch)(
-      `/api/public/posts/${postId}/audio`,
-      {
+    const read = publicService ? (path: string, init: RequestInit) => memberFetch(path, init, options.transport)
+      : options.transport ?? fetch;
+    const blob = await readTrack(
+      { guideBytes: audio.byteLength },
+      AbortSignal.any([owner.signal, signal]),
+      (transfer) => read(`/api/public/posts/${postId}/audio`, {
         credentials: "same-origin",
         cache: "no-store",
         redirect: "error",
-        signal: AbortSignal.any([
-          owner.signal,
-          signal,
-          AbortSignal.timeout(30000),
-        ]),
-      },
+        signal: transfer,
+      }),
     );
-    if (!response.ok || !response.body)
-      throw new Error("Canonical guide audio is unavailable.");
-    const bytes = new Uint8Array(audio.byteLength),
-      stream = response.body.getReader();
-    let length = 0;
-    try {
-      for (;;) {
-        const part = await stream.read();
-        if (part.done) break;
-        if (length + part.value.byteLength > bytes.length)
-          throw new Error("Guide audio exceeded canonical size.");
-        bytes.set(part.value, length);
-        length += part.value.byteLength;
-      }
-    } finally {
-      await stream.cancel().catch(() => {});
-      stream.releaseLock();
-    }
-    if (
-      length !== bytes.length ||
-      (await fileHash(new Blob([bytes]))) !== audio.sha256
-    )
+    if ((await fileHash(blob)) !== audio.sha256)
       throw new Error("Guide audio digest changed.");
     owner.assert();
     signal.throwIfAborted();
-    return new Blob([bytes], { type: "audio/mpeg" });
+    return blob;
   };
   const facts = async (postId: string, signal?: AbortSignal) => {
     feedSong(postId);
@@ -260,6 +240,7 @@ export function createCommunityVideoPorts(options: {
     hold: "Public video rights are denied; canonical media timing and processor selection remain separate producer gates.",
     ports: {
       storage: options.storage,
+      currentAuthor: () => owner.current.owner.authorId,
       songReader: reader,
       readMobileSong,
       songPicker: async (communityId, cursor) => {
@@ -352,7 +333,7 @@ export function createCommunityVideoPorts(options: {
           try {
             answer = await http<SongIntervalPreflightResponse>(
               `/api/media/songs/${request.body.song_post_id}/preflight`,
-              jsonWrite(request.body),
+              jsonWrite(request.body, publicService ? { "x-pirate-song-revision": String(song.songRevision) } : undefined),
               signal,
             );
           } catch (error) {

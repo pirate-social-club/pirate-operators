@@ -20,7 +20,7 @@ export function withInstalledPaidLive(
   runtime: NonNullable<CommunityDependencies["releaseRuntime"]>,
   fetchImpl: (url: string, init: RequestInit) => Promise<Response> = fetch,
 ): CommunityDependencies {
-  if (path !== "/api/session" && !path.startsWith("/api/live/") &&
+  if (path !== "/api/session" && path !== "/api/named/session" && !path.startsWith("/api/live/") &&
       !path.startsWith("/api/public/live/") && !path.startsWith("/api/public/live-payment/")) return ports;
   const selected = publicationConfiguration(env);
   if ("LIVE_PRIVATE_WRITER" in env) {
@@ -71,6 +71,9 @@ export function withInstalledPaidLive(
       ...ports, liveOrderQuote, liveWriter,
       liveStartAdmission: {
         ...admission,
+        async paymentSeen(order) {
+          return !!await source.observe(order, null);
+        },
         async canOffer(binding, order) {
           // A previously issued link can outlive the writer, a price change,
           // or a mined payment which the host has not yet observed.

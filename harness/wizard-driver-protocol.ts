@@ -145,7 +145,7 @@ export function validateLoopbackOrigin(raw: string): string {
     throw new Error("invalid_origin");
   }
   if (raw !== parsed.origin) throw new Error("invalid_origin");
-  if (parsed.protocol !== "http:" || parsed.hostname !== "127.0.0.1") throw new Error("invalid_origin");
+  if (parsed.protocol !== "http:" || (parsed.hostname !== "localhost" && parsed.hostname !== "127.0.0.1")) throw new Error("invalid_origin");
   if (!/^[1-9]\d{0,4}$/.test(parsed.port)) throw new Error("invalid_origin");
   const port = Number(parsed.port);
   if (!Number.isSafeInteger(port) || port < 1 || port > 65535) throw new Error("invalid_origin");

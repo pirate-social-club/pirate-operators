@@ -31,7 +31,7 @@ const web2 = { profile: "web2-first-song/1", live: true } as const;
 const base = { rewards: true, ownerPublishing: true, v4: true, rewardClosure: true, media: true, dance: true };
 const migrationDir = "apps/community-wizard/infra/migrations";
 const study = "0028_study_grader_v5.sql", live = "0029_live.sql", quicknet = "0030_quicknet.sql",
-  paid = "0031_live_paid_orders.sql", drawing = "0032_drawing_sender.sql";
+  paid = "0031_live_paid_orders.sql", drawing = "0032_drawing_sender.sql", song = "0033_song_engagement.sql";
 type Row = { name: string; sql: string; sha256: string; statements: string[] };
 const hash = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const rows: Row[] = JSON.parse(execFileSync("python3", ["-IB", "deploy/linux/split-migrations.py", migrationDir,
@@ -56,13 +56,13 @@ test("the selection file admits the drawing sender only as true, on Web2, with Q
     installationMigrationSelection({ ...base, ...extra }, target);
   const late = (extra: object) => communityMigrations(names, select(extra)).filter(name => name >= "0028");
 
-  assert.deepEqual(late({ quicknet: true, drawingSender: true }), [study, quicknet, drawing]);
+  assert.deepEqual(late({ quicknet: true, drawingSender: true }), [study, quicknet, drawing, song]);
   assert.deepEqual(late({ quicknet: true, drawingSender: true, liveSwarm: true, livePaid: true }),
-    [study, live, quicknet, paid, drawing]);
-  // Existing selections are unchanged.
-  assert.deepEqual(late({}), [study]);
-  assert.deepEqual(late({ quicknet: true }), [study, quicknet]);
-  assert.deepEqual(late({ quicknet: true, liveSwarm: true, livePaid: true }), [study, live, quicknet, paid]);
+    [study, live, quicknet, paid, drawing, song]);
+  // The song tables also ship without the drawing sender.
+  assert.deepEqual(late({}), [study, song]);
+  assert.deepEqual(late({ quicknet: true }), [study, quicknet, song]);
+  assert.deepEqual(late({ quicknet: true, liveSwarm: true, livePaid: true }), [study, live, quicknet, paid, song]);
   assert.deepEqual(select({}, {}), base);
 
   const refused = /explicit_drawing_sender_schema_required/;

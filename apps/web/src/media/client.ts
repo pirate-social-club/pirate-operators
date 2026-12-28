@@ -1,4 +1,4 @@
-import { memberFetch } from "../live/member-service.ts";
+import { memberFetch, permanentRefusal } from "../live/member-service.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
 import { recheckSessionOn401 } from "../live/session-recheck.ts";
 import { ShownError } from "../ui/readable-error.ts";
@@ -15,9 +15,9 @@ export type {
   ReadyMedia,
 } from "../../../../packages/community-media/contracts.ts";
 export interface MediaClient {
-  feed(cursor?: string): Promise<MediaFeedPage>;
+  feed(cursor?: string, signal?: AbortSignal): Promise<MediaFeedPage>;
   /** One public video, as its shared link names it. */
-  linked(id: string): Promise<MediaFeedPage>;
+  linked(id: string, signal?: AbortSignal): Promise<MediaFeedPage>;
   capability(
     songKey: string,
     songRevision: number,
@@ -120,12 +120,19 @@ export function mediaReason(code?: string): string | undefined {
     ? words(code)
     : undefined;
 }
+// The fallback GET answers a read, even when it returns an HTTP refusal.
+// Keep that distinction local to the response, outside the stored media status.
+const retryReads = new WeakSet<object>();
+export const isRetryRead = (value: unknown) =>
+  typeof value === "object" && value !== null && retryReads.has(value);
+
 const CONTROL_TIMEOUT_MS = 15_000;
 /** Same-origin session/CSRF transport, supplied a fresh session CSRF getter. */
 export function mediaClient(
   csrf: () => string,
   transport: typeof fetch = fetch,
-  options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+  options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number;
+    readonly prepareHeaders?: (path: string, method: string, headers: Headers) => void },
 ): MediaClient & {
   videos(accountId: string, cursor?: string, signal?: AbortSignal): Promise<OwnerVideoPage>;
   revoke(id: string, signal?: AbortSignal): Promise<void>;
@@ -137,16 +144,19 @@ export function mediaClient(
     path: string,
     init: RequestInit = {},
     credentials: RequestCredentials = "same-origin",
+    onRefusal?: (status: number) => void,
   ): Promise<T> {
     const headers = new Headers(init.headers);
     if (init.method && !["GET", "HEAD"].includes(init.method))
       headers.set("x-csrf-token", csrf());
+    options?.prepareHeaders?.(path, init.method ?? "GET", headers);
     const response = await memberFetch(path, {
       ...init,
       headers,
       credentials,
     }, transport);
     if (response.status === 401 && credentials === "same-origin") void recheckSessionOn401();
+    if (credentials === "omit" && permanentRefusal(response)) onRefusal?.(response.status);
     // Retain the HTTP authentication status independently of body decoding.
     // Structured policy refusals keep their original code. Intermediary HTML,
     // empty bodies and rejected/malformed JSON must still produce an auth hold.
@@ -203,8 +213,9 @@ export function mediaClient(
       const signal = outer ? AbortSignal.any([outer, limit.signal]) : limit.signal;
       const stop = () => clearTimeout(timer);
       outer?.addEventListener("abort", stop, { once: true });
+      let refused: number | undefined;
       try {
-        const answer = send<T>(target, { ...req, signal }, credentials);
+        const answer = send<T>(target, { ...req, signal }, credentials, status => { refused = status; });
         // Author operations still save late receipts after the owner leaves.
         if (credentials === "same-origin") return await answer;
         // A public read may have started before this call and ignore its signal.
@@ -215,6 +226,11 @@ export function mediaClient(
         return await Promise.race([answer, stopped]);
       } catch (error) {
         timedOut = limit.signal.aborted;
+        // Keep a decoded policy code when available. A stalled or broken
+        // public body cannot erase the status received at headers.
+        if (refused && !outer?.aborted && !(error instanceof MediaHttpError))
+          throw new MediaHttpError(refused, refused === 401 || refused === 403
+            ? "media_authentication_required" : "media_service_unavailable");
         throw error;
       } finally {
         stop();
@@ -223,9 +239,16 @@ export function mediaClient(
     };
     try { return await once(path, init); }
     catch (error) {
-      if (credentials === "same-origin" && timedOut && !outer?.aborted)
-        return once(retryPath ?? path, retryPath ? { headers: init.headers } : init);
-      throw error;
+      if (credentials !== "same-origin" || !timedOut || outer?.aborted) throw error;
+      if (!retryPath) return once(path, init);
+      try {
+        const status = await once(retryPath, { headers: init.headers });
+        if (status && typeof status === "object") retryReads.add(status);
+        return status;
+      } catch (readError) {
+        if (readError instanceof MediaHttpError) retryReads.add(readError);
+        throw readError;
+      }
     }
   }
   const of = (account?: string): Record<string, string> =>
@@ -236,15 +259,15 @@ export function mediaClient(
         `/api/media${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`,
         { cache: "no-store", signal, headers: of(accountId) },
       ),
-    feed: (cursor) =>
+    feed: (cursor, signal) =>
       call(
         `/api/media/feed${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`,
-        { cache: "no-store" },
+        { cache: "no-store", signal },
         // The feed is the public signed-out readback. Never spend or depend on
         // the author's session to decide whether media is publicly posted.
         "omit",
       ),
-    linked: (id) => call(`/api/media/feed?video=${encodeURIComponent(id)}`, { cache: "no-store" }, "omit"),
+    linked: (id, signal) => call(`/api/media/feed?video=${encodeURIComponent(id)}`, { cache: "no-store", signal }, "omit"),
     capability: (songKey, songRevision, signal) =>
       call(`/api/media/capability?songKey=${encodeURIComponent(songKey)}&songRevision=${songRevision}`, { signal }),
     reserve: (intent, account, signal) =>

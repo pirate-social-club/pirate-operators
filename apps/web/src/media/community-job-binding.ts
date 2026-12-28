@@ -39,10 +39,40 @@ export function bindCommunitySongJob(options: {
       throw new Error("The accepted job no longer owns this saved release.");
     return value;
   };
+  // A late receipt may belong to a song set aside under a newer one. Load
+  // and replace just that job under the same browser lock and revision.
+  let newer: CommunitySongDraft[] = [];
+  let observed = draft;
+  const snapshot = (job: CommunitySongDraft["job"]) => {
+    if (!job) return;
+    const { observedAt, ...status } = job;
+    return JSON.stringify(status);
+  };
   const storage: ScopedStorage<CommunitySongDraft> = {
     exclusive: (work) => options.storage.exclusive(work),
-    load: async () => assert(await options.storage.load()),
-    save: (value) => options.storage.save(assert(value)),
+    load: async () => {
+      newer = [];
+      let current = await options.storage.load();
+      while (current && current.requestId !== binding.requestId) {
+        newer.push(current);
+        current = current.previous ?? null;
+      }
+      observed = assert(current);
+      return observed;
+    },
+    async save(value) {
+      const { job } = assert(value);
+      // A poll that merely confirms the accepted job is still at admission
+      // or repeats the same status has no new receipt to save.
+      if (job && value.pending === observed.pending &&
+          (snapshot(job) === snapshot(observed.job) ||
+           (!observed.job && !job.posted && !job.errorCode && !job.steps && !job.progress &&
+            !job.catalog && ["admission", "catalog_reserve"].includes(job.phase)))) return;
+      await options.storage.save(newer.reduceRight<CommunitySongDraft>(
+        (previous, song) => ({ ...song, previous }), value,
+      ));
+      observed = value;
+    },
     remove: async () => {
       throw new Error("Observation cannot erase a saved release.");
     },

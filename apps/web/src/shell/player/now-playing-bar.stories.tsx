@@ -23,9 +23,8 @@ import {
 } from "../../live-status-locale.ts";
 import type { LocaleCode } from "../../locale.ts";
 import { PlayPauseButton, TrackTimeline } from "./playback-controls.tsx";
-import {
-  playbackMessage, SongPlaybackProvider, useSongPlayback, type PersistentPlaybackTrack,
-} from "./playback-context.tsx";
+import { SongPlaybackProvider, useSongPlayback } from "./playback-context.tsx";
+import { createTrackSession, playbackMessage, type PersistentPlaybackTrack } from "./track-session.ts";
 
 const meta = {
   title: "Shell/Flows/NowPlayingBar (planned)",
@@ -298,7 +297,7 @@ function ListeningSession(props: { startInCommunity?: boolean; failFirst?: boole
   onSettled(() => {
     const track = playback.activateAndPlay({
       postId: first.id, title: first.title, reader, cacheAccess: false,
-    });
+    }, createTrackSession);
     track.audio.muted = true;
     track.audio.addEventListener("playing", () => track.seek(42_000), { once: true });
   });

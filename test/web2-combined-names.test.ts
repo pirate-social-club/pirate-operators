@@ -83,7 +83,7 @@ test("one community selects a Handshake primary, its .eth page and Live before i
   assert.deepEqual((await readdir(root)).sort(), before);
   assert.deepEqual({ command, loaded }, {
     command: { error: "hns_primary_trust_unavailable" },
-    loaded: { ...together, hostname, mode: "hns-primary", redirect: null },
+    loaded: { ...together, hostname, mode: "hns-primary", redirect: null, page: { ...page, hostnameMode: "hns-primary" } },
   });
 });
 

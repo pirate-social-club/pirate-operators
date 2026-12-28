@@ -21,11 +21,12 @@ import { parsePolicyDocument, policyDocument } from "../packages/community/hoste
 import { directoryV3Abi } from "../packages/community/web2-directory.ts";
 import { runAlchemyD1Migrations } from "./fixtures/alchemy-d1-migrations.ts";
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
+import { registrationIngress } from "./fixtures/origin-signer.ts";
 
 // Collect the installed stock program using the real Alchemy context and empty
 // role config, as in fixtures/hosted-community-enrollment.ts. Only planning
 // metadata and provider effects below are simulated.
-async function collect(directory: string, pkg: StockPackage, adopt: boolean | undefined) {
+async function collect(directory: string, pkg: StockPackage, adopt: boolean | undefined, config = {}) {
   const require = createRequire(join(directory, "package.json"));
   const load = (id: string) => import(pathToFileURL(require.resolve(id)).href);
   const outer = process.env;
@@ -42,7 +43,7 @@ async function collect(directory: string, pkg: StockPackage, adopt: boolean | un
     const bindings: Record<string, any[]> = {};
     const stack = { name: module.default.stackName, stage: "managed", resources, bindings, actions: {} };
     const program = module.selectedManagedResources.pipe(
-      E.provideService(StackContext, stack), E.provideService(C.ConfigProvider, C.fromUnknown({})));
+      E.provideService(StackContext, stack), E.provideService(C.ConfigProvider, C.fromUnknown(config)));
     await E.runPromise(adopt === undefined ? program : E.provideService(program, AdoptPolicy, adopt));
     assert(Array.isArray(bindings.HostedService), "stock binding collection missing");
     const database = resources.HostedDatabase, service = resources.HostedService;
@@ -505,10 +506,12 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
     const trust = { keyId: "issuer", spki: keys.publicKey.export({ format: "der", type: "spki" }).toString("base64") };
     const hostPolicy = signRecord({ schema: "pirate.web2-runtime-binding-policy/1", installationId,
       graph: { installationId }, target: { installationId }, origin: selected.config.app.origin,
+      ingress: registrationIngress(selected.config.app.origin),
       issuedAt: 1, expiresAt: Number.MAX_SAFE_INTEGER }, trust, keys.privateKey.export({ format: "der", type: "pkcs8" }));
     const registration = await runOrigin(await mkdtemp(join(root, "origin-")), {
       hostInstallationId: installationId, trust, hostPolicy, preparation: selected.body,
     }, { ...readback, client: transport.client, now: transport.now, policy: parsePolicyDocument(pkg.configuration.policy),
+      primary: pkg.configuration.primary ?? null,
       target: { ...result.target, prefix }, async change() { assert.fail("no change permitted"); } }, "plan");
     assert.equal(registration.phase, "disarmed");
     assert.equal(registration.binding.registrarRevision, "9");
@@ -545,4 +548,63 @@ test("the executable has no arm, dependency override or unreviewed create mode",
     assert.equal(result.status, 2);
     assert.deepEqual(JSON.parse(result.stdout), { error: "bootstrap_arguments_invalid" });
   }
+});
+
+function primaryFixture() {
+  const pair = generateKeyPairSync("ed25519");
+  const route = { origin: "https://community.example", endpoint: "https://verifier.invalid/check",
+    binding: "HNS_FIXTURE", serviceId: randomUUID() };
+  const keys = JSON.stringify({ privateKey: pair.privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"),
+    routes: { HNS_FIXTURE: { requestKey: publicId().slice(2), answerKey: publicId().slice(2) } } });
+  const configuration = { keyId: "current", spki: pair.publicKey.export({ type: "spki", format: "der" }).toString("base64"),
+    routes: [route] };
+  return { keys, configuration, async check(): Promise<never> { throw Error("unexpected read"); } };
+}
+
+test("the installed stack binds only the reviewed private service and separate approval secret", async t => {
+  const primary = primaryFixture(), { keys, configuration } = primary, route = configuration.routes[0]!;
+  const f = await hostedFixture({}, { packaged: true, primary });
+  t.after(() => f.close());
+  const { cwd, pkg } = f.worker!;
+  const { snapshot, Output } = await collect(cwd, pkg.profile, false, { HOSTED_PRIMARY_KEYS: keys });
+  requireCreatePlan(snapshot, pkg.profile, Output);
+  const bindings = snapshot.native.resources.HostedService.bindings;
+  const entry = bindings.find(item => item.sid === route.binding);
+  assert.deepEqual(entry?.data.bindings, [{ name: route.binding, type: "vpc_service", serviceId: route.serviceId }]);
+  entry!.data.bindings[0].serviceId = randomUUID();
+  assert.throws(() => requireCreatePlan(snapshot, pkg.profile, Output));
+});
+
+test("routine and interrupted removal retain the installed approval binding during custody outages and rotation", async t => {
+  const primary = primaryFixture(), prefix = "pirate-hosted-local-fixture";
+  const f = await hostedFixture({ serviceOrigin: `https://${prefix}.fixture.workers.dev` }, { packaged: true, primary });
+  t.after(() => f.close());
+  const { cwd: directory, pkg } = f.worker!;
+  const file = join(directory, "../cloud.json"), state = publicId();
+  await writeFile(file, JSON.stringify({ version: 0, bindings: [], tags: [], log: [] }));
+  const target = { accountId: "a".repeat(32), workerId: "b".repeat(32), databaseId: randomUUID(),
+    projectId: "project", registrarReference: "FIXTURE", prefix, planId: pkg.profile.identity.planId, packageDigest: pkg.profileHash };
+  const change = (action: string, replacement?: string, cut?: string) => {
+    const input = JSON.stringify({ directory, file, state, target, key: "0x" + "2".padStart(64, "0"),
+      primary: primary.keys, replacement, cut });
+    const result = spawnSync(process.execPath, ["test/fixtures/enrollment-alchemy-child.ts", action, input],
+      { encoding: "utf8" });
+    assert.equal(result.status, cut ? 9 : 0, action + " " + result.stderr.slice(-2000));
+  };
+  const cloud = async () => JSON.parse(await readFile(file, "utf8"));
+  change("create");
+  const original = (await cloud()).bindings;
+  change("arm");
+  change("disarm");
+  assert.deepEqual((await cloud()).bindings, original);
+  change("arm");
+  const rotated = primaryFixture().keys;
+  change("disarm", rotated, "before-delete");
+  assert((await cloud()).bindings.some((row: { name: string }) => row.name === "HOSTED_REGISTRAR_PRIVATE_KEY"));
+  change("disarm", rotated);
+  assert.deepEqual(JSON.parse(await readFile(file + ".states", "utf8")).map((row: { interrupted?: string }) => row.interrupted),
+    ["broken", "emptied", undefined]);
+  const closed = await cloud();
+  assert.deepEqual(closed.log.slice(-3), ["upload with worthless value", "upload", "delete"]);
+  assert.deepEqual(closed.bindings, original);
 });

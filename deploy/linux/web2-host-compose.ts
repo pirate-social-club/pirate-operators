@@ -3,25 +3,29 @@
  * setup measured on the host. The stock checks validate every part. Nothing
  * here signs, sends or contacts anything. */
 import assert from "node:assert/strict";
-import { readFile, realpath } from "node:fs/promises";
+import { readdir, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { canonical, exact, hashJson, hashText, insist, object } from "../../packages/community/common.ts";
+import { bytes32, canonical, exact, hashJson, hashText, insist, object } from "../../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument } from "../../packages/community/hosted-enrollment.ts";
 import { CATALOG_OWNER_POLICY_HASH, CATALOG_OWNER_POLICY_VERSION } from "../../packages/community/owner-policy.ts";
 import { DANCE_PRIVATE_MEDIA_POLICY } from "../../packages/dance/contracts.ts";
 import { publicReport } from "../../packages/community/public-report.ts";
 import { recognitionProfile } from "../../packages/recognition/intent.ts";
 import { quicknetOffchainSource } from "../../packages/rewards/quicknet-authority.ts";
-import { quicknetRelayOrigins, quicknetRuntimePin, web2RewardProfile } from "../../packages/rewards/validation.ts";
+import { quicknetRelayOrigins, quicknetRuntimePin, rewardProgramScope, web2RewardProfile } from "../../packages/rewards/validation.ts";
 import { parseCanonicalDanceSourceV2 } from "../../services/dance-canonical-verdict-publisher.ts";
+import { songEngagementScope } from "../../services/song-verification.ts";
 import { parseSpeechAdmissionPolicy } from "../../services/study-speech-admission.ts";
 import { hash } from "./backend-state.ts";
-import type { CopiedLearning } from "./community-return-names.ts";
+import { returnedEnsSource, type CopiedLearning } from "./community-return-names.ts";
 import { hnsEntranceTlsFrom, type HnsRedirectTls } from "./hns-redirect-entrance.ts";
-import { canonicalDigest } from "./installed-records.ts";
+import { canonicalDigest, readPrivateJSON } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
+import { primaryAdmission, requireRegistrarPins, type PrimaryIdentity } from "./primary-admission.ts";
+import { authorPaths, refuseLegacyRight, requirePrivateWriter, type PrivateWriter } from "./web2-live-release.ts";
 import { requireCanonicalTrust } from "./shared-ingress.ts";
+import { SONG_ENGAGEMENT_MIGRATION } from "./web2-append-only-migrations.ts";
 import type { Web2HostAgentConfig } from "./web2-host-agent.ts";
 import { hostEnsMirror, hostMirrors, type HostEnsMirror } from "./web2-host-ens-mirror.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
@@ -63,11 +67,12 @@ export interface HostFacts {
   ensMirrorAdmissionSha256?: string;
   /** The page that setup packed itself, so the operator cannot list it. */
   ensMirrorRootCid?: string;
+  memberSha256?: string;
   /** The page where visitors report a post. Without one the site shows no Report. */
   reportUrl?: string;
   /** The optional Handshake name that redirects to this site. */
   redirect?: HnsRedirectTls;
-  /** Private host selection only. No setup input supplies or admits this yet. */
+  /** A primary still requires independent registrar admission. */
   primary?: HnsRedirectTls;
   /** The amounts that upgrades of a community that comes back had raised. */
   speechUnits?: SpeechRaises;
@@ -75,6 +80,8 @@ export interface HostFacts {
   learning?: CopiedLearning;
   /** This community comes back from a copy, so its publisher has paid for posts already. */
   returning?: true;
+  /** Existing local admission. It is never a public writer listener. */
+  playback?: { writerHost: string; gatewayHost: string; paidOwner: string; privateWriter: PrivateWriter };
   /** The Swarm writer on this same server, as its own installer reported it. */
   writer?: { writerHost: string; gatewayHost: string; paidOwner: string; siteNetwork: string };
 }
@@ -136,10 +143,11 @@ export function refusePlaceholders(value: unknown, path: readonly string[] = [])
 }
 
 /** Closed shape. A field that the host decides cannot be supplied here. */
-export function hostServices(input: unknown, features: readonly Feature[]) {
+export function hostServices(input: unknown, features: readonly Feature[],
+  setup?: { returning?: true; rewardsProgramId: string }) {
   const row = fields(input, ["schema", "chainRpcUrl", "signing", "managedInputsTrust", "enrollment", "deployment",
     "signingKeyId", "moderationSigner", "recognition", "controller", "publishingWindow", "communityId", "funding"],
-    ["learning", "dance", "live", "rewards", "mirrors"]);
+    ["learning", "dance", "live", "rewards", "mirrors", "songEngagement"]);
   insist(row.schema === "pirate.web2-host-services/1", "host_setup_services_schema_invalid");
   const has = (name: Feature) => features.includes(name);
   insist(new Set(features).size === features.length && features.every(name => HOST_FEATURES.includes(name)),
@@ -148,7 +156,33 @@ export function hostServices(input: unknown, features: readonly Feature[]) {
   for (const [section, selected] of [["learning", has("study") || has("karaoke")], ["dance", has("dance")],
     ["live", has("live")], ["rewards", has("rewards")]] as const)
     insist(Object.hasOwn(row, section) === selected, `host_setup_${section}_selection_mismatch`);
+  let songEngagement;
+  if (Object.hasOwn(row, "songEngagement")) {
+    const choice = object(row.songEngagement);
+    const requested = Object.hasOwn(choice, "requested");
+    const { veryAppId } = fields(choice, [requested ? "requested" : "enabled", "veryAppId"]);
+    const communityId = bytes32(row.communityId), scope = songEngagementScope(communityId);
+    const code = "host_setup_song_engagement_invalid";
+    const rewardsAppId = has("rewards") ? object(row.rewards).veryAppId : null;
+    insist(typeof veryAppId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(veryAppId) && scope !== "0", code);
+    const schema = "pirate.song-engagement/1", purpose = "song-engagement";
+    const identity = { communityId, scope, appId: veryAppId };
+    if (requested) {
+      // Record a request only. The host supplies no transport or store authority.
+      insist(choice.requested === true && setup && (setup.returning === undefined || setup.returning === true), code);
+      const rewardsScope = has("rewards") ? rewardProgramScope(setup.rewardsProgramId).externalNullifier : null;
+      insist(rewardsScope !== scope && (!has("rewards") ||
+        (typeof rewardsAppId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(rewardsAppId))), code);
+      songEngagement = { schema, requested: true, purpose, ...identity, rewardsAppId, rewardsScope };
+    } else {
+      insist(choice.enabled === false && rewardsAppId !== veryAppId, code);
+      songEngagement = { schema, enabled: false, purpose, ...identity };
+    }
+  }
   const signing = fields(row.signing, ["origin", "closureSha256"]);
+  let closure: string;
+  try { closure = bytes32(signing.closureSha256); }
+  catch { throw Error("host_setup_closure_invalid"); }
   const trust = fields(row.managedInputsTrust, ["keyId", "spki"]);
   const enrollment = fields(row.enrollment, ["notice", "policy"]);
   const policy = policyDocument(parsePolicyDocument(enrollment.policy));
@@ -164,10 +198,10 @@ export function hostServices(input: unknown, features: readonly Feature[]) {
     return value;
   };
   return {
-    row, policy, notice, deployment, window, publisherMinimumWei: least(funding.publisherMinimumWei),
+    row, policy, notice, deployment, window, ...(songEngagement && { songEngagement }), publisherMinimumWei: least(funding.publisherMinimumWei),
     drawingMinimumWei: funding.drawingMinimumWei === undefined ? undefined : least(funding.drawingMinimumWei),
     rpcUrl: (endpoint(row.chainRpcUrl), row.chainRpcUrl as string),
-    signing: { origin: endpoint(signing.origin).origin, closure: word(signing.closureSha256, "host_setup_closure_invalid") },
+    signing: { origin: endpoint(signing.origin).origin, closure },
     trust: { keyId: word(trust.keyId, "host_setup_trust_invalid"), spki: word(trust.spki, "host_setup_trust_invalid") },
     recognition: recognitionProfile(row.recognition),
     mirrors: row.mirrors === undefined ? undefined : hostMirrors(row.mirrors),
@@ -215,7 +249,9 @@ export async function drawingRelease() {
 async function hostTarget(facts: HostFacts, bootstrap: Web2BootstrapRelease) {
   const { paths, installationId } = facts, release = bootstrap.root;
   const at = (...parts: string[]) => join(paths.state, ...parts);
-  const readOnly = [paths.plans, at("maintenance"), at("admission"), at("inputs"),
+  const privateLive = facts.primary && facts.features.includes("live");
+  if (privateLive) await refuseLegacyRight(at("inputs"));
+  const readOnly = [...(privateLive ? [authorPaths(installationId).control] : []), paths.plans, at("maintenance"), at("admission"), at("inputs"),
     ...(facts.drawing ? [join(paths.keys, "drawing")] : [])];
   const writable = [at("data"), at("native"), paths.runtime];
   return {
@@ -265,45 +301,117 @@ export function selectHostTls(facts: Pick<HostFacts, "primary" | "redirect" | "w
   return { kind: "hns-primary", entrance: hnsEntranceTlsFrom(facts.primary) };
 }
 
-type HostIngressFacts = Pick<HostFacts, "schema" | "hostname" | "features" | "primary" | "redirect" | "writer" | "serverIpv4"> & {
+type HostIngressFacts = Pick<HostFacts, "schema" | "hostname" | "features" | "primary" | "redirect" | "writer" |
+  "playback" | "serverIpv4" | "returning"> & {
   paths: Pick<HostFacts["paths"], "state" | "caddy">;
   ports: Pick<HostFacts["ports"], "upstream">;
 };
 
-/** Describe the listener. Only setup can admit it into the binding policy. */
-export async function composeHostIngress(facts: HostIngressFacts, identities: Pick<HostIdentities, "hostname" | "upstreamCaSha256">) {
+type IngressIdentity = Pick<HostIdentities, "hostname" | "upstreamCaSha256">;
+type VerifiedHost = { hostFingerprint: string; identities: HostIdentities };
+
+export function composeHostIngress(facts: HostIngressFacts, identities: IngressIdentity, verified?: VerifiedHost) {
+  return describeIngress(facts, identities, verified, false);
+}
+
+async function describeIngress(facts: HostIngressFacts, identities: IngressIdentity,
+  verified: VerifiedHost | undefined, firstSetup: boolean, phone?: PublicIngress["phone"],
+  prepareReturn?: (ingress: PublicIngress, approval: "prior" | "current") => Promise<void>) {
   const { paths, hostname } = facts;
   insist(facts.schema === "pirate.web2-host-facts/1" && identities.hostname === hostname, "host_setup_facts_invalid");
   const tls = selectHostTls(facts);
-  assert(tls.kind !== "hns-primary" || !facts.features.includes("live"), "hns_primary_live_refused");
+  const privateLive = tls.kind === "hns-primary" && facts.features.includes("live");
+  const checkedPrimary = tls.kind === "hns-primary" && (privateLive || facts.returning === true);
+  if (privateLive) {
+    const writer = requirePrivateWriter(facts.playback?.privateWriter, facts.serverIpv4);
+    assert(verified && verified.identities === identities && writer.serviceHash === verified.identities.swarmTokenSha256 &&
+      writer.feedOwner === verified.identities.addresses["live-feed"], "hns_primary_live_refused");
+  } else assert(!facts.playback && !(checkedPrimary && Object.hasOwn(facts, "playback")), "private_live_requires_primary");
+  if (checkedPrimary) {
+    assert(verified && verified.identities === identities, "hns_primary_placement_invalid");
+    tls.placement = { ipv4: facts.serverIpv4, ipv6: null, hostFingerprint: verified.hostFingerprint };
+  }
   const at = (...parts: string[]) => join(paths.state, ...parts);
-  return publicIngressFrom({
+  const ingress = publicIngressFrom({
     schema: "pirate.linux-public-ingress/1", origin: "https://" + hostname, upstream: hostUpstream(facts.ports.upstream),
     upstreamServerName: hostname, upstreamCaFile: at("inputs", "upstream-ca.crt"), upstreamCaSha256: identities.upstreamCaSha256,
     executable: paths.caddy, executableSha256: await fileDigest(paths.caddy), configurationFile: at("Caddyfile"),
     dataDirectory: at("ingress-data"), httpPort: 80, httpsPort: 443,
-    tls,
+    tls, ...(phone && { phone }),
     ...(facts.redirect ? { hnsRedirect: facts.redirect } : {}),
     ...(facts.writer ? { writer: { writerHost: facts.writer.writerHost, gatewayHost: facts.writer.gatewayHost,
       siteNetwork: facts.writer.siteNetwork, siteIpv4: facts.serverIpv4 } } : {}),
   });
+  if (checkedPrimary) {
+    // Only an empty first installation can prepare before enrollment. A
+    // fragment, numbered history or previous Wizard still takes the strict path.
+    if (privateLive && firstSetup && (await readdir(at("wizard"))).length === 0) return ingress;
+    const approval = await readPrivateJSON<{ body: PrimaryIdentity }>(at("wizard", "primary-approval.json"), 8192)
+      .catch(() => { throw Error("hns_primary_approval_missing"); });
+    const refusal = await primaryAdmission(ingress, { ...approval.body, communityId: verified!.identities.communityId }, true);
+    if (refusal === "hns_primary_approval_mismatch" && prepareReturn) await prepareReturn(ingress, "prior");
+    else if (refusal) throw Error(refusal);
+    // A new placement approval cannot authorize dropping the old Live policy.
+    else if (!privateLive && prepareReturn) await prepareReturn(ingress, "current");
+  }
+  return ingress;
+}
+
+export async function measuredHostFingerprint({ daemonId, installationId, paths }: HostFacts) {
+  const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
+  insist(/^[a-f0-9]{32}$/.test(machineId), "host_setup_machine_id_invalid");
+  return canonicalDigest({ machineId, daemonId, installationId, stateRoot: paths.state });
 }
 
 export async function composeHost(input: {
   facts: HostFacts; services: unknown; identities: HostIdentities; issuer: HostIssuer;
-  bootstrap: Web2BootstrapRelease; now: number;
+  bootstrap: Web2BootstrapRelease; now: number; firstSetup?: boolean;
 }): Promise<HostFiles> {
   const { facts, identities, issuer, bootstrap } = input;
-  // Do not accept a manual route or certificate from a live setup file.
-  assert(!Object.hasOwn(facts, "primary"), "hns_primary_trust_unavailable");
+  if (Object.hasOwn(facts, "primary")) requireRegistrarPins();
+  assert(!facts.playback || !facts.returning, "private_live_return_refused");
   const { paths, ports, installationId, hostname } = facts;
   insist(facts.schema === "pirate.web2-host-facts/1" && identities.hostname === hostname, "host_setup_facts_invalid");
   refusePlaceholders(input.services);
-  const services = hostServices(input.services, facts.features);
+  const services = hostServices(input.services, facts.features,
+    { returning: facts.returning, rewardsProgramId: identities.rewardsProgramId });
   const { reportUrl } = publicReport(facts.reportUrl);
   insist(facts.reportUrl === undefined || reportUrl, "host_setup_report_url_invalid");
-  const { row, policy, deployment } = services;
+  const { row, policy, deployment, songEngagement } = services;
   insist(row.communityId === identities.communityId, "host_setup_services_community_mismatch");
+  {
+    const { name, sha256, statements, needs: [first] } = SONG_ENGAGEMENT_MIGRATION;
+    const plan = await readFile(join(paths.tools, "migration-plan.json"));
+    const code = "host_setup_song_engagement_migration_required";
+    insist(hash(plan) === bootstrap.files["migration-plan.json"], code);
+    const parsed = JSON.parse(plan.toString("utf8"));
+    insist(parsed?.schema === "pirate.linux-migration-plan/1" && Array.isArray(parsed.migrations), code);
+    const inventory = Object.keys(bootstrap.files).filter(path => /^sql\/\d{4}_/.test(path)).map(path => path.slice(4));
+    const source = "apps/community-wizard/infra/migrations/";
+    // Return checks the original ledger separately. Never apply its exception to a fresh installation.
+    const historical = facts.returning === true && !songEngagement && parsed.web2Schema?.schema === "pirate.linux-web2-schema/1" &&
+      parsed.migrations.some((entry: Json) => entry?.name === first) &&
+      parsed.migrations.every((entry: Json) => typeof entry?.name === "string" && entry.name < "0033") &&
+      inventory.every(file => file < "0033") && !Object.hasOwn(bootstrap.files, "source/" + source + name);
+    if (!historical) {
+      const required = parsed.migrations.filter((entry: Json) => typeof entry?.name === "string" && /^(0002|0033)_/.test(entry.name));
+      insist(required.length === 2 && required[0].name === first && required[1].name === name &&
+        required[1].statements?.length === statements, code);
+      for (const entry of required) {
+        const pin = entry.name === name ? sha256 : "d88276395d3bf52dfbaaa3eee87c5c37b189f71b1cc111ab8de7558fb3ee30f4";
+        const original = source + entry.name;
+        insist(inventory.filter(file => file.slice(0, 4) === entry.name.slice(0, 4)).length === 1 &&
+          (!Object.hasOwn(bootstrap.files, "source/" + original) || bootstrap.files["source/" + original] === pin) &&
+          (!bootstrap.sourceHashes || !Object.hasOwn(bootstrap.sourceHashes, original) || bootstrap.sourceHashes[original] === pin) &&
+          bootstrap.files["sql/" + entry.name] === pin && entry.sha256 === pin &&
+          typeof entry.sql === "string" && hash(entry.sql) === pin, code);
+        // Only these pinned files have this simple split. The final newline belongs to the last statement.
+        const parts = entry.sql.split(/(?<=;)(?=\s*\S)/);
+        insist(Array.isArray(entry.statements) && entry.statements.length === parts.length &&
+          parts.every((part: string, i: number) => entry.statements[i] === part), code);
+      }
+    }
+  }
   const has = (name: Feature) => facts.features.includes(name);
   const origin = "https://" + hostname, inputs = join(paths.state, "inputs"), release = bootstrap.root;
   const at = (...parts: string[]) => join(paths.state, ...parts), input_ = (name: string) => join(inputs, name);
@@ -319,7 +427,7 @@ export async function composeHost(input: {
 
   let live: Json | undefined;
   if (has("live")) {
-    const { writer } = facts;
+    const writer = facts.playback ?? facts.writer;
     // The writer on this server names itself, so the services file must not.
     const chosen = writer ? { ...fields(row.live, ["hostWallet", "gnosisRpcUrls"]), swarmNodeUrl: "https://" + writer.writerHost,
       swarmGatewayUrl: "https://" + writer.gatewayHost, paidOwner: writer.paidOwner } : object(row.live);
@@ -327,7 +435,8 @@ export async function composeHost(input: {
     const selected = fields(chosen, ["hostWallet", "swarmNodeUrl", "swarmGatewayUrl",
       ...(paid ? ["paidOwner", "gnosisRpcUrls"] : ["postageBatchId"])]);
     live = { schema: "pirate.web2-live-policy/1", enabled: true, ...selected,
-      feedKeyFile: input_("live-feed.hex"), nodeAuthTokenFile: input_("swarm-auth.txt") };
+      ...(facts.playback ? { privateWriter: facts.playback.privateWriter } : { nodeAuthTokenFile: input_("swarm-auth.txt") }),
+      feedKeyFile: input_("live-feed.hex") };
     origins.push(selected.swarmNodeUrl, ...(paid ? selected.gnosisRpcUrls as string[] : []));
   }
 
@@ -373,6 +482,9 @@ export async function composeHost(input: {
   insist(Boolean(drawing) === (services.drawingMinimumWei !== undefined), "host_setup_funding_invalid");
   // The release refuses this too, but only after the host policy is signed.
   insist(drawing?.drawingWallet.toLowerCase() !== services.controller, "reward_drawing_wallet_role", 409);
+  // A return keeps the request dormant. Only prizes can require these origins then.
+  if (has("rewards") || (facts.returning === undefined && songEngagement && Object.hasOwn(songEngagement, "requested")))
+    origins.push("https://bridge.very.org", "https://verify.very.org");
   if (has("rewards")) {
     const rewards = fields(row.rewards, ["token", "decimals", "operatorWallet", "payoutWallet", "veryAppId", "rpcUrl", "group"]);
     const group = fields(rewards.group, ["numerator", "denominator", "prizeAtomic", "delayMs", "sealMarginMs"]);
@@ -390,7 +502,7 @@ export async function composeHost(input: {
     if (drawing) await drawingRelease();
     practice.rewards = { profile: web2RewardProfile(JSON.stringify(profile)),
       ...(drawing ? { drawingKeyFile: drawing.drawingKeyFile } : {}) };
-    origins.push("https://bridge.very.org", "https://verify.very.org", ...quicknetRelayOrigins, rewards.rpcUrl);
+    origins.push(...quicknetRelayOrigins, rewards.rpcUrl);
   }
 
   const root = facts.ensMirrorRootCid, listed = services.mirrors ?? [];
@@ -399,6 +511,13 @@ export async function composeHost(input: {
     admissionSha256: facts.ensMirrorAdmissionSha256,
     trust: issuer.trust, installationId, origin, communityId: identities.communityId,
     sourceHead: bootstrap.sourceHead });
+  const member = ensMirror?.member;
+  if (!facts.returning && (member || facts.memberSha256 || (facts.primary && root))) {
+    insist(facts.primary && member && root && root === ensMirror?.rootCid &&
+      canonicalDigest(member) === facts.memberSha256 && member.phone.ipv4 === facts.serverIpv4 &&
+      member.inventorySha256 === bootstrap.files["member/inventory.json"] &&
+      member.packerSha256 === bootstrap.files["member/pack-member.mjs"], "host_setup_ens_member_changed");
+  }
   const release_ = { sourceHead: bootstrap.sourceHead, sourceTree: bootstrap.sourceTree, artifactDigest: bootstrap.artifactDigest,
     sourceDigest: bootstrap.sourceDigest, imageId: bootstrap.imageId };
   const applicationSource = "services/community-application.ts";
@@ -410,16 +529,25 @@ export async function composeHost(input: {
     application: { role: "application", module: "application.mjs", sha256: bootstrap.files["application.mjs"],
       source: applicationSource, sourceSha256: bootstrap.files["source/" + applicationSource] },
   };
-  const ingress = await composeHostIngress(facts, identities);
+  const hostFingerprint = await measuredHostFingerprint(facts);
+  let checkReturnGuard: (() => Promise<void>) | undefined;
+  const ingress = await describeIngress(facts, identities, { identities, hostFingerprint },
+    input.firstSetup === true && !facts.returning, facts.returning ? undefined : member?.phone,
+    facts.returning === true ? async (ingress, approval) => {
+      const { assertClosedNameReturn } = await import("./closed-name-return.ts");
+      checkReturnGuard = await assertClosedNameReturn({ state: paths.state, keys: paths.keys, installationId,
+        liveSelected: live !== undefined, approval,
+        trust: issuer.trust, identities, ingress, controller: services.controller, drawingWallet: drawing?.drawingWallet });
+    } : undefined);
+  if (ingress.tls.kind === "hns-primary")
+    ingress.tls.placement = { ipv4: facts.serverIpv4, ipv6: null, hostFingerprint };
   requireCanonicalTrust(ingress);
-  const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
-  insist(/^[a-f0-9]{32}$/.test(machineId), "host_setup_machine_id_invalid");
   const scope = identities.durableScope;
   const binding = {
     schema: "pirate.web2-runtime-binding-policy/1", installationId, generation: 1,
     bootstrapArtifactDigest: bootstrap.artifactDigest, bootstrapSourceDigest: bootstrap.sourceDigest,
     issuedAt, expiresAt, origin, preassignedCommunityKey: identities.communityKey, publisherCustody,
-    hostFingerprint: canonicalDigest({ machineId, daemonId: facts.daemonId, installationId, stateRoot: paths.state }),
+    hostFingerprint,
     currentAdmissionFile: at("admission", "web2-host-admission.json"), bindingDirectory: paths.plans,
     nativeRuntimeDirectory: paths.runtime, ingress,
     graph: {
@@ -432,6 +560,7 @@ export async function composeHost(input: {
         { name: "APPLICATION_PROFILE_HASH", text: hashJson(applicationProfile) },
         { name: "RECOGNITION_PROFILE_JSON", text: JSON.stringify(services.recognition) },
         ...(ensMirror ? [{ name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify(ensMirror.mirrors) }] : []),
+        ...(songEngagement ? [{ name: "SONG_ENGAGEMENT_PROFILE_JSON", text: JSON.stringify(songEngagement) }] : []),
         ...(reportUrl ? [{ name: "PUBLIC_REPORT_URL", text: reportUrl }] : []),
       ],
       allowedOrigins: [...new Set(origins.map(value => endpoint(value).origin))],
@@ -449,6 +578,17 @@ export async function composeHost(input: {
     ...(has("telegram") ? { telegram: wizardManagedTelegram(at("data", "telegram")) } : {}),
     ...(ensMirror?.admissionSha256 ? { ensMirrorAdmissionSha256: ensMirror.admissionSha256 } : {}),
   } as unknown as Web2RuntimeBindingPolicy;
+  if (facts.returning && root && ensMirror?.admissionFile) {
+    // Failure to prove an old publication never grants it a place in the list.
+    const source = await returnedEnsSource(paths.state, issuer.trust, binding, ensMirror.admissionFile, bootstrap)
+      .catch(() => undefined);
+    if (source) ensMirror.returnedRootCid = source.rootCid;
+    if (source && !ensMirror.mirrors.includes(source.rootCid)) {
+      ensMirror.mirrors = hostMirrors([...ensMirror.mirrors, source.rootCid]);
+      const entry = binding.graph.applicationBindings.find(row => row.name === "COMMUNITY_MIRRORS_JSON")!;
+      entry.text = JSON.stringify(ensMirror.mirrors);
+    }
+  }
   // The same checks run again after signing. Failing here costs no signature.
   await validateWeb2PolicyFeatures(binding, { ...bootstrap, root: paths.tools });
   if (drawing) await (await drawingRelease()).verifyWeb2DrawingKeySelection(binding.graph, practice);
@@ -507,6 +647,7 @@ export async function composeHost(input: {
   const lifetimes: Json = { hostProvisionConfig: provision, hostAdmission: { issuedAt, expiresAt },
     ownerPublishingGrant: services.window, ...(danceWindow ? { danceOwnerWindow: danceWindow } : {}) };
   assert(socket.length < 104 && temporary.length < 104, "host_setup_socket_path_too_long");
+  if (checkReturnGuard) await checkReturnGuard();
   return {
     provision, applicationProfile, lifetimes, ...(ensMirror ? { ensMirror } : {}),
     funding: { rpcUrl: services.rpcUrl, accounts: [
@@ -519,7 +660,7 @@ export async function composeHost(input: {
     preflight: {
       lifetimes, enrollment: { origin: policy.serviceOrigin },
       signingHelper: { signingOrigin: services.signing.origin, expectedClosureSha256: services.signing.closure,
-        openerOrigin: "http://127.0.0.1:" + ports.front },
+        openerOrigin: "http://localhost:" + ports.front },
       // This is always a first installation, which may start from the current block.
       rpc: { url: services.rpcUrl, expectedChainId: 6343, maxSafeBlockAgeSeconds: policy.maxSafeBlockAgeSeconds,
         confirmation: "included" },

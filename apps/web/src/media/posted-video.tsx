@@ -2,10 +2,7 @@ import { publicService, publicVideoSource } from "../live/member-service.ts";
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import type { MediaFeedItem } from "../../../../packages/community-media/contracts.ts";
 import { cn, IconPlay } from "../design-system.ts";
-
-/** "Harbor Lights - The Tidewater", as Paper names the song on a video. */
-export const songLine = (song: { readonly title: string; readonly artist?: string }) =>
-  song.artist ? `${song.title} - ${song.artist}` : song.title;
+import { songLine } from "./post-labels.tsx";
 
 /** Paper draws a wide frame with the first picture blurred behind the centred
  * 252 px video, and a play mark and the song's name on the video. The
@@ -14,6 +11,7 @@ export function PostedVideo(props: { readonly item: Pick<MediaFeedItem, "id" | "
   let video: HTMLVideoElement | undefined;
   let backdrop: HTMLCanvasElement | undefined;
   let drawn = false;
+  let source = 0;
   const [played, setPlayed] = createSignal(false);
   const [hasBackdrop, setHasBackdrop] = createSignal(false);
   const drawBackdrop = () => {
@@ -31,6 +29,14 @@ export function PostedVideo(props: { readonly item: Pick<MediaFeedItem, "id" | "
   createEffect(
     () => props.item.playbackUrl,
     (_url, previous) => {
+      if (window.pirateMediaWait) {
+        const current = ++source;
+        const url = publicVideoSource(props.item);
+        const assign = () => { if (video && current === source) video.src = url; };
+        const wait = window.pirateMediaWait();
+        if (wait) void wait.then(assign, () => {});
+        else assign();
+      }
       if (previous === undefined) return;
       drawn = false;
       setHasBackdrop(false);
@@ -39,6 +45,7 @@ export function PostedVideo(props: { readonly item: Pick<MediaFeedItem, "id" | "
   );
   // Out of the page alone, it would go on downloading.
   onCleanup(() => {
+    source++;
     video?.removeAttribute("src");
     video?.load();
   });
@@ -64,11 +71,12 @@ export function PostedVideo(props: { readonly item: Pick<MediaFeedItem, "id" | "
           class="size-full object-contain"
           controls={played()}
           onLoadedData={drawBackdrop}
-          onPlay={() => setPlayed(true)}
+          onPlay={() => { if (video?.src) setPlayed(true); }}
+          onError={() => { if (window.pirateMediaWait) setPlayed(false); }}
           playsinline
           preload="metadata"
           crossorigin={publicService ? "anonymous" : undefined}
-          src={publicVideoSource(props.item)}
+          src={window.pirateMediaWait ? undefined : publicVideoSource(props.item)}
         />
         <Show when={!played()}>
           <button
@@ -76,10 +84,26 @@ export function PostedVideo(props: { readonly item: Pick<MediaFeedItem, "id" | "
             aria-label={`Play ${props.item.title}`}
             class="absolute inset-0 grid place-items-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             onClick={() => {
-              // A refusal leaves the browser's own controls to press.
-              setPlayed(true);
-              video?.focus();
-              void video?.play().catch(() => {});
+              if (!video) return;
+              video.focus();
+              if (!window.pirateMediaWait) {
+                setPlayed(true);
+                void video.play().catch(() => {});
+                return;
+              }
+              const current = source;
+              const play = () => {
+                if (!video || current !== source) return;
+                // The gesture may have cleared a failed source. Only restore
+                // the current item, even if the check outlived this card.
+                if (!video.src || video.error) video.src = publicVideoSource(props.item);
+                void video.play().catch(() => {
+                  if (current === source) setPlayed(false);
+                });
+              };
+              const wait = window.pirateMediaWait(video);
+              if (wait) void wait.then(play, () => {});
+              else play();
             }}
           >
             <span aria-hidden="true" class="grid size-14 place-items-center rounded-full bg-black/60 text-white">

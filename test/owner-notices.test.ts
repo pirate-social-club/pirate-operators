@@ -1856,4 +1856,36 @@ test("bell notices cover claimed prizes, low drawing ETH, full storage plan, and
     .prepare("UPDATE publication_jobs SET phase='pin_audio', progress_json='{}', error_code=NULL WHERE job_id='hung-song'")
     .run();
   assert.deepEqual(await read(owner.cookie, checkStartedAt + SONG_CHECK_LATE_MS + 1), []);
+
+  // Late acceptance can leave all 50 marks unchanged. Tied draws must keep distinct
+  // marks, and a larger operator list must not leak claims or widen the winner's list.
+  await t.test("an older claim adds one operator mark after 50 newer draws, up to 500", async () => {
+    const seq = "WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM seq WHERE n<500)";
+    await db.prepare(`${seq} INSERT INTO reward_offers(
+      program_id,offer_id,drawing_id,song_key,cutoff_at,opens_at,purchase_hash,
+      ticket_ids_json,input_hash,purchase_evidence,state,settled_at)
+      SELECT ?1,'late-'||n,'draw-late-'||n,'song',?2-(n=0),?2-60000,'purchase-'||n,
+        '[]','input-'||n,'{}','settled',?2-(n=0) FROM seq`)
+      .bind(rewardsProfile.programId, settledAt).run();
+    await db.prepare(`${seq} INSERT INTO reward_credits(
+      credit_id,program_id,offer_id,account_id,wallet,amount_atomic,claim_state)
+      SELECT printf('late-%03d',n),?,'late-'||n,?,?,'1',
+        CASE WHEN n BETWEEN 1 AND 50 THEN 'accepted' ELSE 'unclaimed' END FROM seq`)
+      .bind(rewardsProfile.programId, member.accountId, member.wallet).run();
+
+    const marks = async () => (await read(owner.cookie)).map(({ kind, id }) => `${kind}:${id}`);
+    const newer = Array.from({ length: 500 }, (_, i) => `prize_claimed:late-${String(i + 1).padStart(3, "0")}`);
+    assert.deepEqual(await marks(), newer.slice(0, 50));
+    await db.prepare("UPDATE reward_credits SET claim_state='accepted' WHERE credit_id='late-000'").run();
+    const current = [...newer.slice(0, 50), "prize_claimed:late-000"];
+    assert.deepEqual(await marks(), current);
+    assert.deepEqual(await marks(), current, "a repeat read at the same clock keeps every mark");
+    assert.deepEqual((await read(member.cookie)).map((item) => item.kind), Array(50).fill("claim_ready"));
+
+    await db.prepare("UPDATE reward_credits SET claim_state='accepted' WHERE credit_id BETWEEN 'late-051' AND 'late-499'").run();
+    assert.deepEqual(await marks(), [...newer.slice(0, 499), "prize_claimed:late-000"]);
+    await db.prepare("UPDATE reward_credits SET claim_state='accepted' WHERE credit_id='late-500'").run();
+    assert.deepEqual(await marks(), newer);
+    assert.deepEqual(await read(member.cookie), []);
+  });
 });

@@ -10,6 +10,8 @@ import type { ExternalOperation } from "./publication-store.ts";
 import { reservationId, type PostingBinding } from "../recognition/intent.ts";
 export interface CatalogPublicationPorts extends CanonicalIntentPorts {
   publisher:PrivateKeyAccount;
+  /** Bind the installed RPC transport to one collector request, including retries. */
+  collectorClient?(client:import("viem").PublicClient,check:()=>void):import("viem").PublicClient;
   transport?:(request:Request)=>Promise<Response>;
   now?:()=>number;
   /** Applied at the actual mutating transport boundary; status remains read-only. */

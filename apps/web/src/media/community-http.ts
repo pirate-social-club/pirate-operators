@@ -1,4 +1,4 @@
-import { memberFetch } from "../live/member-service.ts";
+import { memberFetch, publicService } from "../live/member-service.ts";
 import type { CommunityOwner } from "./community-contracts.ts";
 import { recheckSessionOn401 } from "../live/session-recheck.ts";
 export class CommunityPortError extends Error {
@@ -32,7 +32,8 @@ export function communityHttp(
       headers.set("x-csrf-token", owner.current.session.csrf);
     const signals = [
       owner.signal,
-      AbortSignal.timeout(init.method === "PUT" ? 120000 : 30000),
+      ...(publicService && init.method === "PUT" && init.body instanceof Blob ? [] :
+        [AbortSignal.timeout(init.method === "PUT" ? 120000 : 30000)]),
       ...(signal ? [signal] : []),
     ];
     const response = await memberFetch(path, {

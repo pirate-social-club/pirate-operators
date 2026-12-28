@@ -1,3 +1,4 @@
+import { waitingToUpload } from "../../../../../upload-wait.ts";
 import { createEffect, createSignal, Show, untrack } from "solid-js";
 import {
   ActionFooterShell,
@@ -90,6 +91,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
     completedUpload,
     uploading,
     canStartOver,
+    canParkHeld,
     stopUpload,
     statusPage,
     statusText,
@@ -109,6 +111,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
   const words = postingWords();
   const following = () => !busy() && completedUpload() && !!record()?.status?.steps?.length;
   const ready = () => record()?.status?.state === "ready";
+  const parkNotice = () => flow.parkError() || (flow.heldConfirmed() ? videoPostText("heldConfirmed") : "");
   const videoLink = () => linkedVideo(`#video-${record()?.status?.id}`);
   let picker: HTMLInputElement | undefined;
   let viewfinder: HTMLVideoElement | undefined;
@@ -430,7 +433,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
           submitting={busy()}
           submitLabel={
             busy() && submittedFromReview()
-              ? progress().replace("video…", "video") || "Uploading video"
+              ? waitingToUpload() ? "Waiting to upload…" : progress().replace("video…", "video") || "Uploading video"
               : submittedFromReview() && record()
                 ? "Try upload again"
                 : "Post"
@@ -584,6 +587,28 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
                         Start over
                       </Button>
                     </Show>
+                    <Show when={canParkHeld()}>
+                      <Button
+                        class="w-full"
+                        disabled={!flow.canPostAnother()}
+                        variant="outline"
+                        {...wordsAttrs(videoPostText("postAnotherVideo"))}
+                        onClick={() => send({ type: "PARK_HELD" })}
+                      >
+                        {videoPostText("postAnotherVideo")}
+                      </Button>
+                      <Show when={flow.parkError()}>
+                        <Button
+                          class="w-full"
+                          disabled={!flow.canPostAnother()}
+                          variant="outline"
+                          {...wordsAttrs(videoPostText("checkHeld"))}
+                          onClick={() => send({ type: "CHECK_HELD" })}
+                        >
+                          {videoPostText("checkHeld")}
+                        </Button>
+                      </Show>
+                    </Show>
                   </Show>
                 }
               >
@@ -608,7 +633,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
                       <Spinner label="Checking your video" />
                     </Show>
                     <Show when={!busy()}>
-                      <p role={record()?.rejection ? "alert" : "status"} {...wordsAttrs(statusText())}>
+                      <p role={(record()?.rejection && !canParkHeld()) || flow.parkError() === statusText() ? "alert" : "status"} {...wordsAttrs(statusText())}>
                         {statusText()}
                       </p>
                     </Show>
@@ -640,9 +665,18 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
             >
               <Spinner class="size-14 text-primary" decorative size="lg" />
               <Type as="h2" variant="h3">
-                Uploading
+                {waitingToUpload() ? "Waiting to upload…" : "Uploading"}
               </Type>
             </div>
+          </Show>
+          <Show when={!busy() && parkNotice() && parkNotice() !== statusText()}>
+            <p
+              class="mx-auto w-full max-w-md px-6 pb-4 text-center"
+              role={flow.parkError() ? "alert" : "status"}
+              {...wordsAttrs(parkNotice())}
+            >
+              {parkNotice()}
+            </p>
           </Show>
         </ActionFooterShell>
       </Show>

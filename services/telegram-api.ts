@@ -22,6 +22,8 @@ import {
   httpsOrigin,
   readJson,
 } from "../packages/telegram/security.ts";
+import { namedHost } from "../packages/community/named-host.ts";
+import type { SongSite } from "./telegram-bot-view.ts";
 import type { TelegramVoiceFiles } from "./telegram-speech.ts";
 import { MAX_STUDY_AUDIO_BYTES } from "../packages/study/contracts.ts";
 
@@ -117,6 +119,7 @@ export function telegramApi(
     botId: string;
     botToken: string;
     communityOrigin: string;
+    songSite?: SongSite;
     scope?: BotScope;
     apiOrigin?: string;
     publicAudioTransport?: typeof fetch;
@@ -250,6 +253,36 @@ export function telegramApi(
     }
     return who.chatId;
   }
+  function refuseButtonOrigin(): never {
+    throw new TelegramDeliveryError(
+      "telegram_button_origin_invalid", "known_failed", 1000, false, "permanent",
+    );
+  }
+  // A queued button can outlive the grant used by TelegramBotViews.songLink.
+  async function currentSongGateway() {
+    if (!boundScope || !config.songSite) return;
+    let grant;
+    try {
+      grant = await config.songSite();
+    } catch {
+      throw new TelegramDeliveryError("telegram_song_site_unavailable", "known_failed");
+    }
+    try {
+      if (
+        grant?.generation !== 2 ||
+        grant.origin !== mediaOrigin ||
+        grant.communityId !== boundScope.communityId
+      ) return;
+      const pages = grant.origins.filter((page) => {
+        const url = new URL(httpsOrigin(page));
+        return !url.port && /^.+\.eth\..+$/.test(url.hostname);
+      });
+      if (pages.length === 1 && namedHost(new URL(pages[0]).hostname))
+        return pages[0];
+    } catch {
+      // A malformed grant authorizes no gateway.
+    }
+  }
   async function publicBytes(audio: TelegramPublicAudio) {
     const url = new URL(audio.url);
     telegramCheck(
@@ -329,6 +362,7 @@ export function telegramApi(
           message.text.length > 0 && message.text.length <= 4096,
           "telegram_message_invalid",
         );
+        const songGateways = new Set<string>();
         const reply_markup = message.forceReply
           ? { force_reply: true, selective: true }
           : message.buttons
@@ -340,11 +374,15 @@ export function telegramApi(
                         button.text.length <= 120,
                       "telegram_button_invalid",
                     );
-                    if (button.url)
-                      telegramCheck(
-                        new URL(button.url).origin === mediaOrigin,
-                        "telegram_button_origin_invalid",
-                      );
+                    if (
+                      button.url &&
+                      button.url !== mediaOrigin &&
+                      !button.url.startsWith(mediaOrigin + "/")
+                    ) {
+                      const song = /^(https:\/\/[a-z0-9.-]+)\/#song-0x[0-9a-f]{64}$/.exec(button.url);
+                      if (!song) refuseButtonOrigin();
+                      songGateways.add(song[1]);
+                    }
                     if (button.data)
                       telegramCheck(
                         new TextEncoder().encode(button.data).length <= 64,
@@ -360,6 +398,11 @@ export function telegramApi(
                 ),
               }
             : undefined;
+        if (songGateways.size) {
+          if (songGateways.size !== 1) refuseButtonOrigin();
+          const gateway = await currentSongGateway();
+          if (!gateway || !songGateways.has(gateway)) refuseButtonOrigin();
+        }
         const { editMessageId } = message;
         try {
           result = await call(

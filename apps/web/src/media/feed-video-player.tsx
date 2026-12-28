@@ -30,6 +30,7 @@ export function FeedVideoPlayer(props: Props) {
   const [loading, setLoading] = createSignal(true, { ownedWrite: true });
   const [failed, setFailed] = createSignal(false, { ownedWrite: true });
   let generation = 0;
+  let source = 0;
   let pending = false;
   let ready = false; // DOM events can run before the loading signal has flushed.
   let inUserGesture = false;
@@ -45,12 +46,18 @@ export function FeedVideoPlayer(props: Props) {
     timer = undefined;
     pending = false;
   }
-  function loadVideo(url: string) {
+  function loadVideo(url: string, tap = false) {
     cancel();
+    const current = ++source;
     ready = false;
     setLoading(true);
     setFailed(false);
     video.muted = untrack(() => props.isMuted);
+    const wait = window.pirateMediaWait?.(tap ? video : undefined);
+    if (wait) {
+      void wait.then(() => { if (current === source) loadVideo(url); }, () => {});
+      return;
+    }
     if (publicService) video.crossOrigin = "anonymous";
     video.src = url;
     video.load();
@@ -75,6 +82,7 @@ export function FeedVideoPlayer(props: Props) {
     window.removeEventListener("online", autoRetry);
     window.removeEventListener("pageshow", onPageShow);
     document.removeEventListener("visibilitychange", onVisible);
+    source++;
     cancel();
     // Out of the page alone, it would go on downloading. Later in this turn,
     // so whoever is leaving can still take a picture of it.
@@ -86,8 +94,15 @@ export function FeedVideoPlayer(props: Props) {
 
   async function play(attempt = 0) {
     if (!video || !video.paused || pending || timer !== undefined) return;
-    if (!untrack(() => props.isPlaying) || !ready) return;
+    if (!untrack(() => props.isPlaying)) return;
     const current = generation;
+    const wait = window.pirateMediaWait?.(inUserGesture ? video : undefined);
+    if (wait) {
+      if (ready) void wait.then(() => { if (current === generation) void play(attempt); }, () => {});
+      else void wait.catch(() => {});
+      return;
+    }
+    if (!ready) return;
     const fromGesture = inUserGesture;
     const wantedMuted = untrack(() => props.isMuted);
     video.muted = wantedMuted;
@@ -209,7 +224,7 @@ export function FeedVideoPlayer(props: Props) {
             onClick={event => {
               event.stopPropagation();
               autoRetried = false;
-              loadVideo(untrack(() => props.videoUrl));
+              loadVideo(untrack(() => props.videoUrl), true);
             }}
           >
             <span {...liveStatusLocaleAttrs(locale)}>

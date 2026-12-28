@@ -22,8 +22,8 @@ interface Returned {
   }[];
   /** The copy had Rewards, and this server has not switched it on yet. */
   rewardsOff?: true;
-  /** Reserved with a storage writer that was lost with the old server. */
-  lostLives?: { payer: string; paid: boolean; orderRef: string }[];
+  /** Interrupted orders from this or an earlier return. */
+  lostLives?: { payer: string; paid: boolean; orderRef: string; lateTx?: string; spent?: true }[];
 }
 const path = "/api/operator/return";
 const words: Record<Work, { name: string; start: string; before: string }> = {
@@ -49,6 +49,9 @@ const words: Record<Work, { name: string; start: string; before: string }> = {
 export function ReturnRelease(props: { csrf: string }) {
   const locale = liveStatusLocale(), ar = locale === "ar";
   const purchase = ar ? "المعاملة" : "Transaction", reservation = ar ? "الحجز" : "Reservation";
+  const warning = ar
+    ? "قد تكون طلبات البث المباشر التي أُجريت بعد إنشاء هذه النسخة مفقودة. لا تطلب من أحد الدفع مرة أخرى."
+    : "Live orders placed after this copy may be missing. Don’t ask anyone to pay again.";
   const [view, setView] = createSignal<Returned | null>(null),
     [unread, setUnread] = createSignal(false),
     [asked, setAsked] = createSignal<Work | null>(null),
@@ -124,6 +127,9 @@ export function ReturnRelease(props: { csrf: string }) {
             This community came back from a copy. These wait until you start them, because the old
             server may have done some of it after the copy.
           </Type>
+          <Show when={view()?.held.includes("broadcasts")}>
+            <p {...liveStatusLocaleAttrs(locale)}>{warning}</p>
+          </Show>
           <For each={view()?.held ?? []}>
             {(work) => (
               <div class="flex items-center justify-between gap-3">
@@ -165,17 +171,27 @@ export function ReturnRelease(props: { csrf: string }) {
                   {live.paid ? purchase : reservation}{" "}
                   <bdi dir="ltr" class="break-all">{live.orderRef}</bdi>
                 </span>
+                <Show when={live.lateTx}>
+                  <span class="block">
+                    {ar ? "دُفعة سُجّلت لاحقًا" : "Payment recorded later"}{" "}
+                    <bdi dir="ltr" class="break-all">{live.lateTx}</bdi>
+                  </span>
+                </Show>
                 {ar
                   ? live.paid ? "لم يعد بالإمكان بدء البث الذي دفع تكلفته " : "لم يعد بالإمكان بدء البث الذي حجزه "
                   : "A Live that "}
                 <bdi dir="ltr" class="break-all">{live.payer}</bdi>
                 {ar
-                  ? live.paid
-                    ? ". كان التخزين على الخادم السابق، ولا يمكن لهذا الموقع رد المبلغ. لن تطلب الروابط القديمة الدفع مرة أخرى."
+                  ? live.paid || live.lateTx
+                    ? ". لا يمكن لهذا الموقع رد المبلغ. لن تطلب الروابط القديمة الدفع مرة أخرى."
                     : ". لا تؤكد النسخة ما إذا تم الدفع. لن تطلب الروابط القديمة أي دفع."
-                  : live.paid
-                    ? " paid for can’t start any more. Its storage belonged to the old server, and this site can’t give the payment back. Its old links ask nobody to pay again."
+                  : live.paid || live.lateTx
+                    ? ` ${live.paid ? "paid for" : "reserved"} can’t start any more. This site can’t give the payment back. Its old links ask nobody to pay again.`
                     : " reserved can’t start any more. The copy doesn’t confirm whether they paid. Its old links ask nobody to pay."}
+                {" "}
+                {ar
+                  ? live.spent ? "تم تأكيد النشر." : "لا توضح النسخة ما إذا استُخدم هذا التخزين."
+                  : live.spent ? "Publication was confirmed." : "The copy can’t show whether this storage was used."}
               </Type>
             )}
           </For>
@@ -192,7 +208,12 @@ export function ReturnRelease(props: { csrf: string }) {
             <ModalContent closeButtonDisabled={pending()}>
               <ModalHeader>
                 <ModalTitle>{words[work].start}</ModalTitle>
-                <ModalDescription>{words[work].before}</ModalDescription>
+                <ModalDescription>
+                  {words[work].before}
+                  <Show when={work === "broadcasts"}>
+                    <span class="block" {...liveStatusLocaleAttrs(locale)}>{warning}</span>
+                  </Show>
+                </ModalDescription>
               </ModalHeader>
               <For each={drawings()}>
                 {(open) => (

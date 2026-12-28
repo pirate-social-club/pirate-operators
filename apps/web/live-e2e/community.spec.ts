@@ -1621,12 +1621,27 @@ for (const width of [390, 1280]) {
     // The focus of Go live goes to what took its place.
     await expect(end).toBeFocused();
     if (width === 1280) {
-      // The frame is the same before and during the live.
+      // The chat shares the row with the camera. Hiding it gives the camera
+      // exactly the space it had before Start.
+      expect(before!.width).toBeCloseTo(760, 0);
+      expect(Math.abs(before!.width / before!.height - 16 / 9)).toBeLessThan(0.02);
+      const chat = page.locator("section[data-live-chat]");
+      await expect(chat).toBeVisible();
+      const panel = (await chat.boundingBox())!;
       const box = (await preview.boundingBox())!;
-      expect(box).toEqual(before);
-      expect(box.width).toBeCloseTo(760, 0);
+      expect(panel.width).toBeCloseTo(318, 0);
+      expect(panel.x - (box.x + box.width)).toBeCloseTo(24, 0);
+      expect(box.width).toBeGreaterThanOrEqual(626);
+      expect(box.width).toBeLessThanOrEqual(640);
       expect(Math.abs(box.width / box.height - 16 / 9)).toBeLessThan(0.02);
       await expect(page.getByRole("complementary", { name: "Community information" })).toBeHidden();
+      await page.getByRole("button", { name: "Hide chat", exact: true }).click();
+      await expect(chat).toBeHidden();
+      expect(await preview.boundingBox()).toEqual(before);
+      await expect(end).toBeInViewport({ ratio: 1 });
+      await page.getByRole("button", { name: "Show chat", exact: true }).click();
+      await expect(chat).toBeVisible();
+      expect(await preview.boundingBox()).toEqual(box);
       // A low window takes its room from the picture, at the same shape.
       await page.setViewportSize({ width, height: 480 });
       await expect(end).toBeInViewport({ ratio: 1 });

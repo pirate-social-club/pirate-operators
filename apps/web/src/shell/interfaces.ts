@@ -1,3 +1,5 @@
+import type { Leaderboard } from "./leaderboard/projection.ts";
+import type { Command } from "./song-discussion-client.ts";
 import type { ContentAction } from "./reference/content-overflow-menu.tsx";
 import type { JSX } from "@solidjs/web";
 import type { CommunityFeed, CommunitySessionView } from "../api-contract.ts";
@@ -33,6 +35,37 @@ export interface ShellSongOperator {
   /** How many posted member videos leave the site with this song. */
   videos?(postId: string, signal: AbortSignal): Promise<number>;
 }
+
+export interface SongLeaderboardScope {
+  readonly chainId: number;
+  readonly posts: string;
+  readonly communityId: string;
+  readonly postId: string;
+  readonly transactionHash: string;
+  readonly viewerId: string;
+}
+
+/** A reactive grant from the trusted song reader. Withdraw or replace it on
+ * access, coverage, consent, attribution or generation changes. No host data. */
+export type SongLeaderboardSource = (scope: SongLeaderboardScope) => {
+  readonly scope: SongLeaderboardScope;
+  readonly verified: true;
+  readonly expiresAt: number; // Unix milliseconds
+  read(signal: AbortSignal): Promise<Leaderboard>;
+} | undefined;
+
+export interface ShellSongLeaderboard {
+  /** Reactive snapshot. Return undefined when off. Invalidate on session changes,
+   * refresh and expiry. Only complete, verified public standings qualify. */
+  read(scope: SongLeaderboardScope): {
+    scope: SongLeaderboardScope;
+    verified: boolean;
+    fresh: boolean;
+    board: Leaderboard;
+  } | undefined;
+  open(page: { scope: SongLeaderboardScope; title: string; onBack: () => void }): void;
+}
+
 export interface ShellCommunityMembership {
   /** Only an accepted observational Join readback may set this. */
   readonly joined: boolean;
@@ -68,12 +101,22 @@ export interface ShellPublicVideo {
 export interface ShellIntegrations {
   version: 1;
   communityMembership?: ShellCommunityMembership;
+  /** Verify only the submitted command. A fresh private read must still confirm access. */
+  verifySongEngagement?: (scope: Readonly<{
+    communityId: string; postId: string; authorId: string; csrf: string; signal: AbortSignal; command: Readonly<Command>;
+    current: () => boolean;
+  }>) => Promise<boolean>;
   /** Normal song action, not a declaration of recording readiness. */
   danceNavigation?: ShellDanceNavigation;
+  /** Account bound to the current member's recordings. */
+  mediaAccount?: () => string | undefined;
+  /** Recheck access to a failed recording, including a previously blocked profile. */
+  refreshMediaAccount?: () => Promise<void>;
   /** Controller-only switch for POST /api/dance/songs/:postId/switch. */
   danceSongSwitch?: ShellDanceSongSwitch;
   /** Controller-only POST /api/operator/songs/:postId/title and /withdraw. */
   songOperator?: ShellSongOperator;
+  songLeaderboard?: ShellSongLeaderboard;
   /** Opens the video composer with this song. Absent where nobody may post a video. */
   useSong?: (postId: string) => void;
   /** Reads the public videos and asks before one is removed. It shows none. */

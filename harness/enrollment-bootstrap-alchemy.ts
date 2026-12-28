@@ -1,5 +1,7 @@
 // Single-use operator process. Mirrors enrollment-origin-alchemy's SDK and
-// custody boundaries. Only the state password and runner token are read.
+// custody boundaries. The optional private verifier also needs its own secret.
+import { createPrivateKey, createPublicKey } from "node:crypto";
+import { primarySecrets } from "../services/hosted-primary-runtime.ts";
 import { join } from "node:path";
 import { realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
@@ -10,14 +12,12 @@ import { canonical, CommunityError, hashJson, hashText, insist, object } from ".
 import { infisicalTarget } from "../packages/community/infisical-target.ts";
 import { readBounded } from "../packages/community/ipfs.ts";
 import { runnerCloudflareToken, type RunnerCloudflareTokenPorts } from "./cloudflare-runner-token.ts";
-import { managedCustody } from "./enrollment-origin-alchemy.ts";
+import { checkPrivateServices, enrollmentNames, managedCustody } from "./enrollment-origin-alchemy.ts";
 import { originProvider } from "./enrollment-origin-provider.ts";
 import type { StockPackage } from "./enrollment-origin-package.ts";
 import type { BootstrapTransport, Scope } from "./enrollment-bootstrap.ts";
 
 const ids = ["HostedDatabase", "HostedService"];
-const names = ["DB", "HOSTED_COMMUNITY_CONFIGURATION_JSON", "HOSTED_COMMUNITY_CONFIGURATION_SHA256",
-  "HOSTED_COMMUNITY_PROFILE"];
 
 // Alchemy is loaded from the selected installation, outside root resolution.
 export interface OutputGuards {
@@ -26,6 +26,7 @@ export interface OutputGuards {
 }
 export function requireCreatePlan(snapshot: any, pkg: StockPackage, Output: OutputGuards) {
   const { native } = snapshot;
+  const names = enrollmentNames(pkg, false);
   insist(same(snapshot.stack, { name: pkg.prefix, stage: "managed" }) &&
     same(snapshot.summary, { create: 2, update: 0, adopted: 0, replace: 0, delete: 0, orphaned: 0, run: 0, noop: 0 }) &&
     same(Object.keys(native.resources).sort(), ids) && native.defaultMode === "live" &&
@@ -62,6 +63,7 @@ export function requireCreatePlan(snapshot: any, pkg: StockPackage, Output: Outp
       props.workersDev.enabled === true && props.workersDev.previewsEnabled === false &&
       props.compatibility.date === pkg.compatibilityDate && !props.assets && !props.crons,
       "bootstrap_alchemy_profile");
+    checkPrivateServices(pkg, props.env);
     insist(same(Object.keys(props.env).sort(), names) &&
       Object.entries(plain).every(([key, value]) => props.env[key] === value), "bootstrap_binding_changed");
   }
@@ -84,6 +86,20 @@ export function requireCreatePlan(snapshot: any, pkg: StockPackage, Output: Outp
       insist(Output.isPropExpr(id), "bootstrap_binding_expression");
       insist(id.identifier === "databaseId", "bootstrap_binding_property");
       insist(referencesDatabase(id.expr), "bootstrap_binding_source");
+    } else if (name === "HOSTED_PRIMARY_KEYS") {
+      const secret = data.bindings[0]?.text;
+      insist(pkg.configuration.primary && typeof secret === "string" && secret.length >= 32 &&
+        same(data.bindings, [{ name, type: "secret_text", text: secret }]), "bootstrap_binding_payload");
+      try {
+        const { privateKey } = primarySecrets(pkg.configuration.primary, secret);
+        insist(typeof privateKey === "string", "bootstrap_binding_payload");
+        const key = createPrivateKey({ key: Buffer.from(privateKey, "base64"), type: "pkcs8", format: "der" });
+        insist(createPublicKey(key).export({ type: "spki", format: "der" }).toString("base64") ===
+          pkg.configuration.primary.spki, "bootstrap_binding_payload");
+      } catch { throw new CommunityError("bootstrap_binding_payload"); }
+    } else if (name.startsWith("HNS_")) {
+      const route = pkg.configuration.primary?.routes.find(row => row.binding === name);
+      insist(route && same(data.bindings, [{ name, type: "vpc_service", serviceId: route.serviceId }]), "bootstrap_binding_payload");
     } else {
       insist(same(data.bindings, [{ name, type: "plain_text", text: plain[name] }]), "bootstrap_binding_payload");
     }
@@ -161,6 +177,8 @@ export async function nativeTransport(
     ...cloudflareReader(accountId, access),
     origin: (deployment, target) => originProvider(deployment, target, true),
     async create(deployment, pkg, authorize) {
+      const privateKeys = pkg.configuration.primary
+        ? { HOSTED_PRIMARY_KEYS: await custody.read("/services/hosted-enrollment", "HOSTED_PRIMARY_KEYS") } : {};
       const modules = await realpath(join(deployment, "node_modules"));
       const load = (name: string) => import(pathToFileURL(join(modules, name)).href);
       const cwd = process.cwd(), outer = process.env;
@@ -172,7 +190,7 @@ export async function nativeTransport(
           CLOUDFLARE_ACCOUNT_ID: accountId, CLOUDFLARE_API_TOKEN: access,
           MANAGED_SERVICE_PACKAGE_PROFILE: "hosted-enrollment", MANAGED_WEB2_PREFIX: prefix,
           MANAGED_WEB2_PLAN_ID: pkg.identity.planId, MANAGED_WEB2_PACKAGE_DIGEST: hashJson(pkg),
-          PIRATE_WIZARD_STATE_PASSWORD: state,
+          PIRATE_WIZARD_STATE_PASSWORD: state, ...privateKeys,
         };
       };
       const restore = () => { process.env = outer; process.chdir(cwd); };

@@ -60,7 +60,7 @@ async function readSaved(f: ReturnType<typeof shellFixture>) {
 // its Web Lock. This read never changes the cell or bypasses a product write.
 async function readCommitted(f: ReturnType<typeof shellFixture>) {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open("pirate-community-composer-v1", 1);
+    const request = indexedDB.open("pirate-community-composer-v1");
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });

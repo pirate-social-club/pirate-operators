@@ -254,10 +254,12 @@ test("receipt, feed and proof decide the song view before and after one minute",
   const page = await sent();
   const { postId } = page.server.uploads[0]!, postHref = `/#song-${postId}`;
   const linked = { status: "published", submissionId, postId, postHref };
-  const watching = { status: "processing", submissionId, phase: "publish", steps: publishing, observedAt: 159_999 };
+  // Only a view that the receipt stands behind says "confirmed". It offers another post.
+  const unconfirmed = { status: "processing", submissionId, phase: "publish", steps: publishing, observedAt: 159_999 };
+  const watching = { ...unconfirmed, confirmed: true };
   const withLink = { ...watching, postHref };
-  const checking = { status: "reconciling", submissionId, resumable: false, reasonCode: null };
-  const lost = [watching, { ...watching, observedAt: 161_000 }];
+  const checking = { status: "reconciling", submissionId, resumable: false, reasonCode: null, confirmed: true };
+  const lost = [unconfirmed, { ...unconfirmed, observedAt: 161_000 }];
   const failedStep = [{ ...publishing[0], state: "failed" }];
   const failed = { status: "processing_failed", submissionId, reasonCode: "publication_configuration_outdated", retryable: false };
   const ended = [failed, failed];

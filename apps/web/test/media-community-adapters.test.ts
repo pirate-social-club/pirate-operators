@@ -1,6 +1,8 @@
 // Prepared only: actual adapters/controller/source machines, explicit native
 // protocol simulation. No provider, chain, Worker or browser is started.
 import test from "node:test";
+import { createHash } from "node:crypto";
+import { readTrack } from "../src/media/track-read.ts";
 import assert from "node:assert/strict";
 import { createActor, waitFor } from "xstate";
 import { createRoot } from "solid-js";
@@ -791,6 +793,71 @@ test(
     owner.dispose();
   },
 );
+
+test("full instrumental, HTTPS pick and fresh recording guide survive 30.72 s of progress each", async (t) => {
+  // 20,000 silent MPEG-1 Layer III frames, 320 kbit/s at 48 kHz, no padding.
+  const song = new Uint8Array(19_200_000);
+  for (let i = 0; i < song.length; i += 960) song.set([0xff, 0xfb, 0xe4, 0], i);
+  const sha256 = "0x" + createHash("sha256").update(song).digest("hex");
+  const current = context(), api = server();
+  api.phase("published");
+  current.feed = await (await api.transport("/api/feed", { credentials: "same-origin" })).json();
+  const owner = captureCommunityOwner(() => current);
+  t.after(() => owner.dispose());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let proofs = 0, mixes = 0, elapsed = 0;
+  function download() {
+    let offset = 0;
+    return new Response(new ReadableStream<Uint8Array>({
+      pull(controller) {
+        // 320,000 bytes per 512 ms at 5,000,000 payload bits/s.
+        t.mock.timers.tick(512);
+        elapsed += 512;
+        controller.enqueue(song.subarray(offset, offset + 320_000));
+        offset += 320_000;
+        if (offset === song.length) controller.close();
+      },
+    }, { highWaterMark: 0 }), { headers: { "content-type": "audio/mpeg" } });
+  }
+  const transport: typeof fetch = async (url, init) => {
+    if (String(url).endsWith("/proof")) {
+      proofs++;
+      return Response.json({
+        schema: "pirate.community-publication-proof/1",
+        transactionHash: current.feed.posts[0].transactionHash,
+        post: { communityId: community, postId, authorId: author, revision: 5,
+          media: [{ role: "audio", sha256, byteLength: song.length }] },
+      });
+    }
+    assert.equal(String(url), `/api/public/posts/${postId}/audio`);
+    assert.equal(init?.cache, "no-store");
+    assert.equal(init?.redirect, "error");
+    assert.ok(init?.signal);
+    mixes++;
+    return download();
+  };
+  const { ports } = createCommunityVideoPorts({
+    owner, transport, http: communityHttp(owner, transport),
+    media: mediaClient(() => current.session.csrf, transport), storage: unavailableStorage,
+  });
+  const pick = new AbortController();
+  const stem = await readTrack("instrumental", pick.signal, async () => download());
+  assert.equal(stem.type, "audio/mpeg");
+  assert.equal(await fileHash(stem), sha256);
+  assert.equal(elapsed, 30_720);
+  const selected = await ports.readMobileSong!({ kind: "post", postId }, pick.signal);
+  assert.equal((await selected.readBytes!(pick.signal)).size, song.length);
+  assert.equal(elapsed, 61_440);
+  pick.abort();
+  const guide = await ports.prepareGuideSource(postId, new AbortController().signal);
+  try {
+    assert.equal(guide.blob!.size, song.length);
+    assert.equal(elapsed, 92_160);
+    assert.deepEqual([proofs, mixes], [2, 2]);
+  } finally {
+    guide.release();
+  }
+});
 
 test(
   "real canonical proof/audio guide verifies digest/bytes and releases owned Blob URL; changed audio never becomes a guide",

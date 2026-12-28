@@ -199,6 +199,7 @@ export async function loadMigrationAndSchemaPlan(
     studyGraderV5?: boolean;
     liveAfterStudy?: boolean;
     livePaid?: boolean;
+    pre0033?: boolean;
   } = {},
 ) {
   const migrationDir = join(
@@ -210,7 +211,11 @@ export async function loadMigrationAndSchemaPlan(
         await readFile(join(options.frozenSchema, "migrations.json"), "utf8"),
       ) as string[])
     : (await readdir(migrationDir))
-        .filter((name) => name.endsWith(".sql"))
+        // The closed copy starts with a fresh install. Both paid Live upgrade generations predate 0033.
+        .filter((name) =>
+          (name.endsWith(".sql") && name < "0033") ||
+          (options.livePaid === true && !options.pre0033 && name === "0033_song_engagement.sql")
+        )
         .sort();
   const files = communityMigrations(allFiles, {
     rewards: true,
@@ -1841,6 +1846,7 @@ export async function seedDisposableSong(input: {
   const own = input.further ? song.postId : "1";
   const saved = await media.put(`submissions/${submissionId}/audio.mp3`, song.audioBytes, {
     httpMetadata: { contentType: "audio/mpeg" },
+    customMetadata: { sha256: song.audioPin.sha256 },
   });
   await db.batch([
     db
@@ -1937,6 +1943,7 @@ export async function createDisposableInstallationFixture(
     paidLive?: boolean;
     /** Media objects stored with the seeded post, before generation one restarts. */
     seedObjects?: Record<string, string>;
+    retainedEns?: boolean | "return" | "replace";
     gen2ExtraFiles?: Record<string, string>;
     fixtureTransport?: NativeGraph["fixtureTransport"];
     lowFeeQuote?: boolean;
@@ -2004,7 +2011,7 @@ export async function createDisposableInstallationFixture(
 
   // The first Live opt-in on hop two needs an installed Study ledger on hop one.
   const baseline = options.paidLive
-    ? { privateDance: true, studyGraderV5: true, liveAfterStudy: true, livePaid: true }
+    ? { privateDance: true, studyGraderV5: true, liveAfterStudy: true, livePaid: true, pre0033: true }
     : options.studyBaseline ? { privateDance: true, studyGraderV5: true } : {};
   const paidLive = options.paidLive ? {
     schema: "pirate.web2-live-policy/1", enabled: true,
@@ -2027,6 +2034,12 @@ export async function createDisposableInstallationFixture(
   const gen1ImageId = "sha256:" + hash("image:gen1");
   const gen2ImageId = "sha256:" + hash("image:gen2");
 
+  const pages = options.retainedEns === "replace" ? await (async () => {
+    const { builtPages } = await import("./ens-page-change.ts");
+    const pair = await builtPages(t, { trust, privateKey: signingKey }, installationId, origin, draft.enrollment.communityId);
+    const a = await pair.build(GEN1_SOURCE_HEAD), b = await pair.build(GEN2_SOURCE_HEAD);
+    return { ...pair, a, b, ...pair.session(a.rootCid) };
+  })() : undefined;
   const gen1Bootstrap = await createImmutableReleaseTree(
     dirs.gen1Release,
     GEN1_SOURCE_HEAD,
@@ -2049,7 +2062,8 @@ export async function createDisposableInstallationFixture(
     trust,
     signingKey,
     undefined,
-    { ...options.gen2ExtraFiles, ...(paidLive ? migrationFiles(gen2MigrationPlan) : {}) },
+    { ...options.gen2ExtraFiles, ...(pages && Object.fromEntries([...pages.b.entries]
+      .map(([path, entry]) => [path, entry.content.toString()]))), ...(paidLive ? migrationFiles(gen2MigrationPlan) : {}) },
   );
 
   // Persist signed gen-2 bootstrap file for the managed key agent's admission.
@@ -2291,7 +2305,7 @@ export async function createDisposableInstallationFixture(
     currentAdmissionFile,
     nativeRuntimeDirectory: dirs.runtime,
     publisherCustody: {
-      keyReference: "publisher-signing-key",
+      keyReference: options.retainedEns === "return" ? "publisher" : "publisher-signing-key",
       generation: 1,
       publisher: input.config.publisher,
     },
@@ -2305,6 +2319,11 @@ export async function createDisposableInstallationFixture(
     Object.assign(gen2Target, { dockerSha256, dockerBinaryTransition:
       deriveDockerBinaryTransition(priorPolicyBody, gen2Bootstrap.body.artifactDigest, dockerSha256) });
   }
+  if (options.retainedEns === "return") priorPolicyBody.preassignedCommunityKey = draft.enrollment.profile.communityKey;
+  const ensMirrorAdmissionFile = pages ? pages.a.file : options.retainedEns
+    ? await (await import("./web2-upgrade-ens.ts")).installEnsPage(root, priorPolicyBody, trust, signingKey,
+        draft.enrollment.communityId, GEN1_SOURCE_HEAD, QUALIFIED_MIRROR_CID, options.retainedEns === "return")
+    : undefined;
   const successorPolicyBody: Web2RuntimeBindingPolicy = {
     ...priorPolicyBody,
     generation: 2,
@@ -2318,6 +2337,19 @@ export async function createDisposableInstallationFixture(
       },
     ]),
   };
+  if (pages) {
+    const { a, b, act, wizard } = pages;
+    priorPolicyBody.ensMirrorAdmissionSha256 = a.sha256;
+    priorPolicyBody.graph.applicationBindings.push({ name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify([a.rootCid]) });
+    assert.equal(await act(priorPolicyBody, a, "publish"), "published");
+    const { reviewEnsPageChange } = await import("../../deploy/linux/web2-upgrade-names.ts");
+    const { change, mirrors } = await reviewEnsPageChange({
+      trust, prior: priorPolicyBody, admissionFile: a.file, wizardDirectory: wizard,
+    }, { action: "replace", file: b.file, sha256: b.sha256 }, gen2Bootstrap.body, draft.enrollment.communityId);
+    successorPolicyBody.target.ensPageChange = change;
+    successorPolicyBody.ensMirrorAdmissionSha256 = b.sha256;
+    successorPolicyBody.graph.applicationBindings.find(row => row.name === "COMMUNITY_MIRRORS_JSON")!.text = JSON.stringify(mirrors);
+  }
   const priorPolicy = signRecord(priorPolicyBody, trust, signingKey);
   const successorPolicy = signRecord(successorPolicyBody, trust, signingKey);
   // The key agent signs Live bindings only against a retained signed policy.
@@ -2895,6 +2927,7 @@ export async function createDisposableInstallationFixture(
     keyServer,
     ingress,
     gen1ContainerId,
+    ensMirrorAdmissionFile, pages,
     priorPolicy,
     successorPolicy,
     gen1Bootstrap,

@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
-import { dirname, join } from "node:path";
+import { discussionPolicy } from "../../services/linux-discussion-policy.ts";
+import { nativeDigest } from "../../packages/community/native-business-binding.ts";
+import { basename, dirname, join } from "node:path";
 import { communityDanceRendererSocket, communityPinSocket, communitySpeechSocket, communityTelegramSocket } from "./community-release-path.ts";
 import { SPEECH_RAISES, speechRaiseKeys, validateMaintenanceGraph } from "./web2-maintenance-transition.ts";
 export interface NativeBinding {name:string;service?:string;text?:string;file?:string;durable?:{service:string;className:string};d1?:boolean;r2?:boolean}
 export interface NativeGraph {
+  /** Signed release only. No token or application binding. */
+  privatePlayback?: import("./web2-live-release.ts").PrivateWriter;
   installationId:string;durableScope:string;releaseRoot:string;schemaPath:string;stateRoots:Record<string,string>;socket:string;
   applicationBindings:NativeBinding[];
   actors:Array<{service:string;module:string;role:string;namespaces:Array<{className:string;key:string}>;
@@ -34,11 +38,11 @@ const binding=(v:NativeBinding)=>{
   if(v.durable!==undefined)return `(name=${q(v.name)},durableObjectNamespace=(serviceName=${q(v.durable.service)},className=${q(v.durable.className)}))`;
   assert(!/KEY|SECRET|TOKEN|PASSWORD/.test(v.name),"public_release_contains_secret_binding");return `(name=${q(v.name)},text=${q(v.text)})`;
 };
-/** Supplied separately by the installer, never by the release graph. The
- * production launcher has no writer lifetime authority and leaves this off. */
-interface PrivateLiveRead { generation: number; originalDigest: string; feedOwner: string }
+/** Supplied separately by the installer, never by the release graph. Only
+ * a paired serve boot supplies a checked playback lifetime. */
+interface PrivateLiveRead { generation: number; originalDigest: string; feedOwner: string; bootLocal?: true; author?: true }
 
-function privateLiveBindings(g: NativeGraph, option: PrivateLiveRead, bootId: string) {
+function privateLiveBindings(g: NativeGraph, option: PrivateLiveRead, bootId: string, bootLocal: boolean) {
   const { generation, originalDigest, feedOwner } = option;
   assert(Number.isSafeInteger(generation) && generation > 0 && /^[a-f0-9]{64}$/.test(originalDigest) &&
     /^[a-f0-9]{40}$/.test(feedOwner), "private_live_identity_required");
@@ -54,24 +58,84 @@ function privateLiveBindings(g: NativeGraph, option: PrivateLiveRead, bootId: st
     durableScope: g.durableScope, nodeUrl: setting("LIVE_SWARM_NODE_URL"), gatewayUrl: setting("LIVE_SWARM_GATEWAY_URL"),
     paidOwner: setting("LIVE_PAID_OWNER"), hostWallet: setting("LIVE_HOST_WALLET") };
   return [
+    ...(Object.hasOwn(option, "author") ? [binding({ name: "COMMUNITY_LIVE_AUTHOR_SERVICE", service: "community-live-author" })] : []),
     binding({ name: "COMMUNITY_LIVE_WRITER_SERVICE", service: "community-live-writer" }),
-    binding({ name: "NATIVE_LIVE_WRITER_JSON", text: q(identity) }),
+    binding({ name: "NATIVE_LIVE_WRITER_JSON", text: q(bootLocal ? { ...identity, bootLocal: true } : identity) }),
     // Without the private selector even the ordinary Bee URL must be absent.
     ...g.applicationBindings.filter(b => b.name !== "LIVE_SWARM_NODE_URL").map(binding),
   ];
 }
 
+type PolicyGraph = Pick<NativeGraph, "applicationBindings" | "allowedOrigins" | "fixtureTransport" | "secretBindings">;
+function setting(g: PolicyGraph, name: string) {
+  const rows = g.applicationBindings.filter(b => b.name === name);
+  assert(!g.secretBindings.some(b => b.name === name) && rows.length <= 1 &&
+    (!rows.length || (typeof rows[0]!.text === "string" && Object.keys(rows[0]!).length === 2)), "discussion_binding_invalid");
+  return rows[0]?.text;
+}
+
+const discussionOrigins = ["https://bridge.very.org", "https://verify.very.org"] as const;
+
+export function discussionRequest(g: PolicyGraph, { dormant = false }: { dormant?: boolean } = {}) {
+  const text = setting(g, "SONG_ENGAGEMENT_PROFILE_JSON");
+  if (text === undefined || JSON.parse(text)?.requested !== true) return;
+  // Never let an environment file shadow either effective policy.
+  setting(g, "REWARDS_PROFILE_JSON");
+  if (!dormant) {
+    assert(!g.fixtureTransport && discussionOrigins.every(origin =>
+      g.allowedOrigins.includes(origin)), "discussion_official_transport_required");
+  }
+  return text;
+}
+
+export function requireDiscussionContinuity(
+  prior: PolicyGraph,
+  next: PolicyGraph,
+  options?: { dormant?: boolean },
+) {
+  const request = discussionRequest(prior, options);
+  assert(request === discussionRequest(next, options), "discussion_request_changed");
+  if (request !== undefined && options?.dormant) {
+    assert(discussionOrigins.every(origin =>
+      prior.allowedOrigins.includes(origin) === next.allowedOrigins.includes(origin)),
+      "discussion_request_changed");
+  }
+  return request;
+}
+
+export interface DiscussionLaunch {
+  generation: number; communityId: string; originalDigest: string; launchDigest: string; upgradeDigest: string | null;
+}
+
+export function discussionBinding(g: NativeGraph, bootId: string, launch: DiscussionLaunch) {
+  const profile = discussionRequest(g), rewards = setting(g, "REWARDS_PROFILE_JSON");
+  assert(profile && discussionPolicy(profile, rewards).communityId === launch.communityId, "discussion_policy_changed");
+  const { generation, originalDigest, launchDigest, upgradeDigest } = launch;
+  assert(Number.isSafeInteger(generation) && generation > 0 &&
+    (generation === 1 ? upgradeDigest === null : typeof upgradeDigest === "string" && /^[a-f0-9]{64}$/.test(upgradeDigest)) &&
+    [originalDigest, launchDigest, bootId].every(v => typeof v === "string" && /^[a-f0-9]{64}$/.test(v)),
+    "discussion_launch_invalid");
+  return q({ schema: "pirate.linux-discussion-serve/1", bootId, installationId: g.installationId,
+    generation, originalDigest, launchDigest, upgradeDigest, policyDigest: nativeDigest([profile, rewards ?? null]) });
+}
+
 /** Actual native services, not the diagnostic ledger. Unknown selected actors
  * or final Directory binding refuse; the caller supplies exact accepted bytes. */
-export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"cold-reconcile"="serve",bootId?:string,nativeOriginalFile?:string,runtimeSocket=g.socket,communityPins=false,communitySpeech=false,communityTelegram=false,communityDanceRenderer=false,nativeUpgradeFile?:string,upgradeJournalRoot?:string,privateLive?:PrivateLiveRead) {
+export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"cold-reconcile"="serve",bootId?:string,nativeOriginalFile?:string,runtimeSocket=g.socket,communityPins=false,communitySpeech=false,communityTelegram=false,communityDanceRenderer=false,nativeUpgradeFile?:string,upgradeJournalRoot?:string,privateLive?:PrivateLiveRead,discussion?:DiscussionLaunch) {
   validateMaintenanceGraph(g);
-  const reserved = ["LIVE_PRIVATE_WRITER", "COMMUNITY_LIVE_WRITER_SERVICE", "NATIVE_LIVE_WRITER_JSON"];
+  const reserved = ["LIVE_PRIVATE_WRITER", "COMMUNITY_LIVE_WRITER_SERVICE", "COMMUNITY_LIVE_AUTHOR_SERVICE", "NATIVE_LIVE_WRITER_JSON"];
+  const privateService = (name?: string) => name === "community-live-writer" || name === "community-live-author";
   const declared = [...g.applicationBindings, ...g.actors.flatMap(a => a.bindings)];
+  const authority = ["NATIVE_DISCUSSION_JSON", "DISCUSSION_LAUNCH", "UPGRADE_HOLD", "SONG_ENGAGEMENT", "SONG_ENGAGEMENT_VERY"];
+  assert(![...declared, ...g.secretBindings].some(b => authority.includes(b.name)) &&
+    !declared.some(b => b.service === "discussion-launch" || b.durable?.service === "discussion-launch") &&
+    !g.actors.some(a => a.service === "discussion-launch"), "reserved_discussion_binding");
   assert(![...declared, ...g.secretBindings].some(b => reserved.includes(b.name)) &&
-    !declared.some(b => b.service === "community-live-writer" || b.durable?.service === "community-live-writer") &&
-    !g.actors.some(a => a.service === "community-live-writer"), "reserved_private_live_binding");
+    !declared.some(b => privateService(b.service) || privateService(b.durable?.service)) &&
+    !g.actors.some(a => privateService(a.service)), "reserved_private_live_binding");
   if (privateLive !== undefined)
     assert(privateLive && mode === "serve" && nativeOriginalFile, "private_live_original_required");
+  if (g.privatePlayback) assert(!g.secretBindings.some(b => b.name === "LIVE_SWARM_NODE_AUTH_TOKEN"), "private_live_direct_token");
   const initialize=mode!=="serve";
   assert(runtimeSocket===g.socket || runtimeSocket.startsWith("/run/") && !runtimeSocket.split("/").includes(".."),"private_per_boot_control_socket_required");
   assert(initialize || (typeof bootId==="string" && /^[a-f0-9]{64}$/.test(bootId)),"fresh_actual_process_boot_identity_required");
@@ -153,12 +217,32 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
       ...(actor.namespaces.length?hold:[])].join(","),
       actor.namespaces.map(x=>ns(actor.service,x.className,x.key)).join(","),actor.namespaces.length?store:undefined,actorOutbound));
   }
+  if (discussion !== undefined) {
+    const boot = dirname(runtimeSocket), socket = join(boot, "song.sock");
+    assert(mode === "serve" && nativeOriginalFile && upgradeJournalRoot && upgradeJournalRoot === g.stateRoots.configuration &&
+      Boolean(nativeUpgradeFile) === (discussion.generation > 1) && /^boot-[a-zA-Z0-9]{6}$/.test(basename(boot)) &&
+      runtimeSocket === join(dirname(g.socket), basename(boot), "serve.sock") && Buffer.byteLength(socket) <= 107,
+      "discussion_serve_required");
+    services.push('(name="discussion-launch",external=(address='+q("unix:"+socket)+',http=()))');
+  }
   if (telegramEnabled) {
     assert(g.stateRoots.telegram!.startsWith("/"), "native_durable_root_required");
     services.push(disk("telegram-storage", g.stateRoots.telegram!));
   }
+  // One choice controls both the private service and the application's
+  // requirement for a second, disposable reader lifetime.
+  const bootLocal = privateLive !== undefined && Object.hasOwn(privateLive, "bootLocal");
   if (privateLive) {
-    const socket = join(dirname(g.readbackKeyFile), "community-live-writer.sock");
+    const boot = dirname(runtimeSocket);
+    if (bootLocal) assert(privateLive.bootLocal === true && /^boot-[a-zA-Z0-9]{6}$/.test(basename(boot)) &&
+      runtimeSocket === join(dirname(g.socket), basename(boot), "serve.sock"), "private_live_boot_required");
+    if (Object.hasOwn(privateLive, "author")) {
+      const author = join(boot, "author.sock");
+      assert(privateLive.author === true && bootLocal && g.privatePlayback &&
+        g.privatePlayback.feedOwner === "0x" + privateLive.feedOwner && Buffer.byteLength(author) <= 107, "private_live_boot_required");
+      services.push('(name="community-live-author",external=(address='+q("unix:"+author)+',http=()))');
+    }
+    const socket = bootLocal ? join(boot, "live.sock") : join(dirname(g.socket), "private-live", "community-live-writer.sock");
     services.push('(name="community-live-writer",external=(address='+q("unix:"+socket)+',http=()))');
   }
   if (communityPins) services.push('(name="community-pinner",external=(address='+q("unix:"+communityPinSocket(g.readbackKeyFile))+',http=()))');
@@ -181,7 +265,10 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     +(nativeOriginalFile?'(name="NATIVE_APPLICATION_ORIGINAL_JSON",text=embed '+q(nativeOriginalFile)+'),'
       +(nativeUpgradeFile?'(name="NATIVE_APPLICATION_UPGRADE_JSON",text=embed '+q(nativeUpgradeFile)+'),':'')
       +'(name="NATIVE_READBACK_KEY",text=embed '+q(g.readbackKeyFile)+'),':'')
-    +[...hold,...(privateLive ? privateLiveBindings(g, privateLive, bootId!) : g.applicationBindings.map(binding)),...g.secretBindings.map(x=>'(name='+q(x.name)+',text=embed '+q(x.path)+')')].join(","),
+    +(discussion ? binding({ name: "NATIVE_DISCUSSION_JSON", text: discussionBinding(g, bootId!, discussion) }) +
+      ',(name="DISCUSSION_LAUNCH",service="discussion-launch"),' : '')
+    +[...hold,...(privateLive ? privateLiveBindings(g, privateLive, bootId!, bootLocal) : g.applicationBindings.filter(b =>
+      !g.privatePlayback || b.name !== "LIVE_SWARM_NODE_URL").map(binding)),...g.secretBindings.map(x=>'(name='+q(x.name)+',text=embed '+q(x.path)+')')].join(","),
     telegramEnabled?ns("application","TelegramSignupFreeState","telegram-signup-free-v1-"+scope):"",
     telegramEnabled?"telegram-storage":undefined,
     "egress"));

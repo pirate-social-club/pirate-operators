@@ -7,11 +7,13 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
   IconDotsThree,
+  Spinner,
 } from "../../design-system.ts";
 
 export interface ContentAction {
   readonly label: string;
   readonly disabled?: boolean;
+  readonly busy?: boolean;
   readonly run: () => void;
 }
 
@@ -27,6 +29,8 @@ export function ContentOverflowMenu(props: {
   actions?: readonly ContentAction[];
   inline?: boolean;
 }) {
+  let trigger: HTMLButtonElement | undefined;
+  const rememberTrigger = (button: HTMLButtonElement) => { trigger = button; };
   return (
     <Show when={props.actions?.length}>
       <DropdownMenu modal={false} placement="bottom-end">
@@ -34,6 +38,7 @@ export function ContentOverflowMenu(props: {
           when={props.inline}
           fallback={
             <DropdownMenuTrigger
+              ref={rememberTrigger}
               aria-label={props.label}
               class="inline-flex size-11 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
@@ -42,6 +47,7 @@ export function ContentOverflowMenu(props: {
           }
         >
           <DropdownMenuTrigger
+            ref={rememberTrigger}
             aria-label={props.label}
             class="group -my-2.5 -ms-3 inline-flex size-11 shrink-0 items-center justify-end rounded-full text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
@@ -50,16 +56,25 @@ export function ContentOverflowMenu(props: {
             </span>
           </DropdownMenuTrigger>
         </Show>
-        <DropdownMenuContent>
+        <DropdownMenuContent
+          onEscapeKeyDown={() => {
+            // A pointer-opened non-modal menu can leave focus on the page.
+            // Restore only on Escape so an action can focus its own dialog.
+            requestAnimationFrame(() => {
+              if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+            });
+          }}
+        >
           <For each={props.actions}>
             {(action) => (
               <DropdownMenuItem
                 as="button"
-                disabled={action.disabled}
+                disabled={action.disabled || action.busy}
                 onSelect={() => {
-                  if (!action.disabled) action.run();
+                  if (!action.disabled && !action.busy) action.run();
                 }}
               >
+                <Show when={action.busy}><Spinner decorative class="me-2 size-4 shrink-0" /></Show>
                 {action.label}
               </DropdownMenuItem>
             )}

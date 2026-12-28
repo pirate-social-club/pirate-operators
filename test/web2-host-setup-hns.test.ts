@@ -13,6 +13,7 @@ import { runHostCompose } from "../deploy/linux/web2-host-compose-cli.ts";
 import { composeHost, composeHostIngress, composeLayout, type HostFacts } from "../deploy/linux/web2-host-compose.ts";
 import { handshakeRecords } from "../apps/community-wizard/server/web2-handshake-records.ts";
 import { createHostIdentities, createRedirectLeaf, redirectRecords } from "../deploy/linux/web2-host-keys.ts";
+import { writeSongPlan } from "./fixtures/web2-song-migrations.ts";
 import { h, hostServicesFixture } from "./fixtures/web2-host-setup.ts";
 
 const run = promisify(execFile);
@@ -135,6 +136,26 @@ for (const [label, selection] of [
     }
   });
 }
+
+test("an unpinned primary release refuses before taking credentials or preparing the host", async t => {
+  const base = await root(t), file = join(base, "choices.json"), marker = join(base, "recognition-key.json");
+  const services = { file: join(base, "services"), sha256: "2".repeat(64) };
+  for (const recognition of [undefined, { binding: join(base, "binding"), credentials: marker }]) {
+    await writeFile(file, JSON.stringify({ ...primaryChoice, services, recognition }));
+    for (const args of [[], ["--names"], ["--approve", "1".repeat(64)], ["--stop-attended"]]) {
+      await writeFile(marker, "untouched", { mode: 0o600 });
+      const result = await python(`
+import contextlib, io
+class Machine:
+    def check(self): raise m.Stop("host_preparation_started")
+with contextlib.redirect_stderr(io.StringIO()) as output:
+    code = m.main(sys.argv[2:], Machine())
+print(json.dumps([code, json.loads(output.getvalue()), Path(sys.argv[2]).with_name("recognition-key.json").exists()]))`, file, ...args);
+      assert.deepEqual(result, [1, { error: "hns_primary_trust_unavailable" }, true]);
+      assert.equal(await readFile(marker, "utf8"), "untouched");
+    }
+  }
+});
 
 test("interrupted setup keeps the exact hostname and mode and treats old records as ordinary", async t => {
   const base = await root(t, "site-hnstest"), file = join(base, "site-hnstest/steps.json");
@@ -293,7 +314,7 @@ test("the redirect leaf names exactly one host for thirty years and its records 
 });
 
 test("a chosen name composes into the signed ingress, and without one nothing changes", async t => {
-  const base = await root(t, "public", "state/inputs", "state/plans", "keys/roles", "keys/redirect", "bin");
+  const base = await root(t, "public", "state/inputs", "state/plans", "keys/roles", "keys/redirect", "bin", "tools");
   const at = (path: string) => join(base, path), request = at("request.json");
   await writeFile(request, JSON.stringify({ record: at("public"), inputs: at("state/inputs"), roles: at("keys/roles"), hostname: "community.example",
     communityKey: h("a"), redirect: { directory: at("keys/redirect"), hnsHostname: "club.18p", serverIpv4 } }), { mode: 0o600 });
@@ -311,8 +332,9 @@ test("a chosen name composes into the signed ingress, and without one nothing ch
     containerName: "pirate-a", network: "n".repeat(64), daemonId: "ENGINE", containerConfig: { User: "1000:1000" },
   };
   const services = await hostServicesFixture(identities.communityId, []);
+  const inventory = await writeSongPlan(at("tools"));
   const bootstrap = { root: at("release"), sourceHead: "a".repeat(40), sourceTree: "b".repeat(40), imageId: "sha256:" + "3".repeat(64),
-    files: Object.fromEntries(["application.mjs", "source/services/community-application.ts"].map(name => [name, "4".repeat(64)])),
+    files: { ...inventory, ...Object.fromEntries(["application.mjs", "source/services/community-application.ts"].map(name => [name, "4".repeat(64)])) },
     artifactDigest: h("1"), sourceDigest: h("2") } as unknown as Web2BootstrapRelease;
   const now = Date.now();
   const compose = (change: Partial<HostFacts>) => composeHost({ facts: { ...facts, ...change }, services, identities, bootstrap, now,

@@ -408,3 +408,42 @@ test("genuine 4xx policy, rate-limit, and authorization refusals on /redeem rema
     await f.close();
   }
 });
+
+test("setup explains each Handshake refusal without reflecting details or losing the pending redemption", async () => {
+  const f = await hostedWizardFixture({ scriptedInstallation: true, holdRegistration: true });
+  try {
+    await approve(f);
+    let reason = "";
+    f.interceptHosted(async (path, forward) => path === "/redeem"
+      ? Response.json({ error: reason, details: "private diagnostic" }, { status: 503 })
+      : forward());
+    const view = await f.send("installation-prepare", {});
+    const install = {
+      planId: view.installPlan!.planId, planDigest: view.installPlan!.planDigest,
+      approved: true, installationSignature: await f.sign(view.installationChallenge),
+    };
+    let first = true;
+    for (const [code, wording] of [
+      ["hns_verifier_busy", /busy/i], ["hns_sources_disagree", /disagree/i],
+      ["hns_name_missing", /couldn’t find/i], ["hns_verifier_unavailable", /unavailable/i],
+    ] as const) {
+      reason = code;
+      const reply: Awaited<ReturnType<typeof f.post>> = first ? await f.post("install", install) : await f.post("redeem", {});
+      first = false;
+      assert.equal(reply.status, 503);
+      assert.equal(reply.body.code, code);
+      assert.match(String(reply.body.error), wording);
+      assert.doesNotMatch(JSON.stringify(reply.body), /private diagnostic/);
+      assert.equal((await saved(f.journal)).pending, "redeem");
+      assert.equal((await f.state()).registrationRetryRequired, true);
+      assert.equal(f.broadcasts(), 0);
+    }
+    reason = "hns_verifier_busy_private";
+    const result = await f.send("redeem", {});
+    assert.equal(result.phase, "unknown");
+    assert.equal(result.registrationRetryRequired, true);
+    assert.equal(f.broadcasts(), 0);
+  } finally {
+    await f.close();
+  }
+});

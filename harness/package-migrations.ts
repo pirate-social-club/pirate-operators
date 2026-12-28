@@ -130,6 +130,8 @@ export function communityMigrations(
     .filter((p) => p !== LIVE_BROADCAST_ADMISSION_MIGRATION || legacyLive)
     .filter((p) => p !== LIVE_INGEST_IDENTITY_MIGRATION || legacyLive)
     .filter((p) => p !== STUDY_GRADER_V5_MIGRATION || selected.studyGraderV5)
+    // Web2 selects grader v5 even without activities. Older inventories predate the song tables.
+    .filter((p) => p !== "0033_song_engagement.sql" || selected.studyGraderV5 === true)
     .filter((p) => p !== LEARNING_AUTHORITY_MIGRATION || selected.v4)
     .filter(
       (p) => p !== PUBLICATION_CONSENT_MIGRATION || selected.publicationConsent,

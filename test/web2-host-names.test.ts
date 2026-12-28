@@ -34,7 +34,7 @@ async function root(t: TestContext, ...names: string[]) {
 
 /** The owner's browser: it knows only the access file. */
 async function owner(accessFile: string) {
-  const link = /^Then open (http:\/\/127\.0\.0\.1:\d+)\/#([A-Za-z0-9_-]{43})$/m.exec(await readFile(accessFile, "utf8"));
+  const link = /^Then open (http:\/\/localhost:\d+)\/#([A-Za-z0-9_-]{43})$/m.exec(await readFile(accessFile, "utf8"));
   assert(link, "the access file has no link");
   const origin = link[1]!, reply = await pairBrowser(origin, link[2]!);
   assert.equal(reply.status, 303);
@@ -125,6 +125,14 @@ test("a wrong name and an ENS name that is unread or has a key are refused, and 
     assert.deepEqual(await send("save", { hns: null, ens: "other-songs.eth" }), { status, code });
   }
   assert.deepEqual(await saved(), before);
+});
+
+test("an ENS-only upgrade still checks the name before saving", async t => {
+  const { served, saved } = await page(t, { upgrade: true, offer: ["ens"] }, async ({ ensName }) =>
+    ({ state: "rpc_unavailable" as const, ensName, reason: "ens_rpc_unavailable" }));
+  const { send } = await owner(served.accessFile);
+  assert.deepEqual(await send("save", { hns: null, ens: "site.eth" }), { status: 503, code: "host_names_ens_unread" });
+  assert.equal(await saved(), null);
 });
 
 test("a name that the choices file holds is not offered, and an unfinished visit is shown again but not finished", async t => {
@@ -315,7 +323,7 @@ const without = (rows: any[]) => rows.filter(row => !row.step);
 test("an upgrade adds the names that the owner finished, and asks again until then", { timeout: 120_000 }, async t => {
   const base = await upgradeFolder(t), closed = await upgrade(t, base, { ask: true }), early = await closed.visit();
   assert.equal((await early.read()).view.upgrade, true);
-  assert.match(await readFile(closed.rows[0].readThisFile, "utf8"), /ssh -L \d+:127\.0\.0\.1:\d+ operator@203\.0\.113\.9/);
+  assert.match(await readFile(closed.rows[0].readThisFile, "utf8"), /ssh -L localhost:\d+:127\.0\.0\.1:\d+ operator@203\.0\.113\.9/);
   await early.send("save", { hns: "club.18p", ens: null });
   closed.child.kill("SIGINT");
   assert.deepEqual(await closed.last(), { error: "awaiting_names", exit: 3 });

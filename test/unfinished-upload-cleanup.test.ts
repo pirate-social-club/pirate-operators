@@ -6,15 +6,22 @@ import type { AccountSession } from "../packages/community/accounts.ts";
 import { hashText, publicId } from "../packages/community/common.ts";
 import {
   ownedSubmission,
+  reserveOwnerSubmission,
   reserveSubmission,
   sealSubmission,
   type SubmissionProfile,
 } from "../packages/community/submissions.ts";
+import {
+  UNREGISTERED_OWNER_POLICY_HASH,
+  UNREGISTERED_OWNER_POLICY_VERSION,
+} from "../packages/community/owner-policy.ts";
+import { removeSongArtwork, saveSongArtwork } from "../packages/community/song-artwork.ts";
 import { artworkKey, chooseArtwork } from "../packages/community/song-artwork-version.ts";
 import { reserveStem, uploadStem } from "../packages/community/stems.ts";
 import { uploadAudio } from "../packages/community/uploads.ts";
 import { communityScheduled, type CommunityDependencies, type CommunityEnv } from "../services/community-application.ts";
 import { firstSong } from "../services/first-song-profile.ts";
+import { saveUploadArtist, songChange } from "../services/song-changes.ts";
 import { cleanupUnfinishedUploads } from "../services/unfinished-upload-cleanup.ts";
 
 const HOUR = 3_600_000,
@@ -226,29 +233,250 @@ check("after a failed sweep only the next sweep can continue, however late", asy
   assert.deepEqual(await f.left(), { uploads: 0, stems: 0, files: 0 });
 });
 
-check("a cover or stem that arrives during the sweep is removed by the next one", async (f) => {
-  for (const late of ["cover", "stem"] as const) {
-    const row = await f.full(late);
-    const media = bucket(f.media, {
-      async delete(keys: string | string[]) {
-        await f.media.delete(keys);
-        if (![keys].flat()[0]!.startsWith("song-artwork/")) return;
-        if (late === "stem") {
-          await f.db
-            .prepare("INSERT INTO media_stems(submission_id,slot,sha256,byte_length,state,created_at) VALUES(?,'vocals','x',1,'reserved',?)")
-            .bind(row.submission_id, DUE)
-            .run();
-          return;
+const picture = (tag: number) => new Request(request().url, {
+  method: "PUT", headers: { "content-type": "image/jpeg" }, body: Uint8Array.of(255, 216, 255, tag),
+});
+
+async function ownerDraft(f: Fixture, name: string, at = START) {
+  const authorization = {
+    schema: "pirate.owner-publishing-authorization/1", communityId,
+    ownerWallet: f.session.wallet.toLowerCase(), validFrom: 1, expiresAt: DUE + DAY,
+    policy: { version: UNREGISTERED_OWNER_POLICY_VERSION, sha256: UNREGISTERED_OWNER_POLICY_HASH },
+  } as const;
+  const { submission_id: id, post_id: post } = await reserveOwnerSubmission(
+    f.db, f.session, profile, authorization,
+    { ...input, acceptedPolicy: UNREGISTERED_OWNER_POLICY_VERSION, rating: "general" },
+    `fixture-cleanup-owner-${name}`, at,
+  );
+  const prefix = `song-artwork/${communityId}/${post}/`;
+  return {
+    id, post, prefix,
+    keys: async () => (await f.media.list({ prefix })).objects.map(o => o.key),
+    seal: () => sealSubmission(f.db, f.media, f.session, profile, id, DUE, authorization),
+    save: (tag: number, expected: string | null = null, media = f.media, db = f.db) =>
+      saveSongArtwork(db, media, communityId, f.account, id, picture(tag), expected),
+  };
+}
+
+check("a rejected replacement survives a failed delete only until recovery, even after the row is gone", async (f) => {
+  const draft = await ownerDraft(f, "late"), other = await ownerDraft(f, "kept", START + DAY);
+  await f.upload(draft.id, START);
+  const { revision } = await draft.save(1, "initial");
+  assert.ok(revision);
+  const original = await draft.keys();
+  assert.equal(original.length, 1);
+  await other.save(3);
+  const kept = await other.keys();
+  assert.equal(kept.length, 1);
+
+  // Open the real writer first. Hold its put until the sweep has read the
+  // final page, then hold that page until the compensation has failed.
+  const entered = Promise.withResolvers<void>(), listed = Promise.withResolvers<void>();
+  let fresh = "";
+  const writer = new Proxy(f.media, {
+    get(target, name) {
+      if (name === "put") return async (key: string, bytes: Uint8Array<ArrayBuffer>, options: R2PutOptions) => {
+        fresh = key;
+        entered.resolve();
+        await listed.promise;
+        return target.put(key, bytes, options);
+      };
+      if (name === "delete") return async (key: string | string[]) => {
+        assert.equal(key, fresh);
+        assert.ok(!original.includes(fresh));
+        assert.ok(await target.head(fresh));
+        throw new Error("compensation_failed");
+      };
+      const value = Reflect.get(target, name);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const refused = assert.rejects(draft.save(2, revision, writer), /compensation_failed/);
+  await Promise.race([entered.promise, refused]);
+  const sweeping = bucket(f.media, {
+    async list(options?: R2ListOptions) {
+      const page = await f.media.list(options);
+      if (options?.prefix === draft.prefix) {
+        assert.equal(page.truncated, false);
+        assert.deepEqual(page.objects.map(o => o.key), original);
+        const before = await ownedSubmission(f.db, draft.id, f.account);
+        listed.resolve();
+        await refused;
+        assert.deepEqual(await ownedSubmission(f.db, draft.id, f.account), before);
+      }
+      return page;
+    },
+  });
+  try {
+    assert.deepEqual(await f.sweep(DUE, sweeping), { removed: 1, files: 2 });
+  } finally {
+    listed.resolve();
+    await refused;
+  }
+  await assert.rejects(ownedSubmission(f.db, draft.id, f.account), /submission_not_found/);
+  assert.deepEqual(await draft.keys(), [fresh]);
+  assert.deepEqual(await f.sweep(DUE + 1), { removed: 0, files: 1 });
+  assert.deepEqual(await draft.keys(), []);
+  assert.deepEqual(await other.keys(), kept);
+  assert.deepEqual(await f.sweep(DUE + 2), { removed: 0, files: 0 });
+});
+
+check("a lost choice reply and a seal during a replacement preserve only the sealed version", async (f) => {
+  const draft = await ownerDraft(f, "sealed", START + DAY);
+  await f.upload(draft.id, START + DAY);
+  const interrupted = (committed: boolean) => new Proxy(f.db, {
+    get(target, name) {
+      if (name === "batch") return async (statements: D1PreparedStatement[]) => {
+        if (committed) await target.batch(statements);
+        else {
+          // The second put landed. Its selection can still win.
+          assert.equal((await draft.keys()).length, 2);
+          assert.deepEqual(await f.sweep(DUE), { removed: 0, files: 0 });
+          assert.equal((await draft.keys()).length, 2);
+          await draft.seal();
         }
-        const cover = { sha256: sha256(audio), version: crypto.randomUUID() };
-        await f.media.put(artworkKey(communityId, row.post_id, cover), audio);
-        assert.ok((await chooseArtwork(f.db, f.account, row.submission_id, cover)).accepted);
+        throw new Error("interrupted");
+      };
+      const value = Reflect.get(target, name);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  await assert.rejects(draft.save(1, "initial", f.media, interrupted(true)), /interrupted/);
+  const selected = await draft.keys();
+  assert.equal(selected.length, 1);
+  const row = await ownedSubmission(f.db, draft.id, f.account);
+  const revision = JSON.parse(row.metadata_json).draftChoices.revision;
+  assert.equal((await draft.save(1, revision)).revision, revision);
+  assert.deepEqual(await draft.keys(), selected);
+  await assert.rejects(draft.save(2, revision, f.media, interrupted(false)), /interrupted/);
+  await assert.rejects(f.sweep(DUE + DAY, outage(f.media)), /storage_outage/);
+  assert.deepEqual(await f.sweep(DUE + DAY), { removed: 0, files: 1 });
+  assert.deepEqual(await draft.keys(), selected);
+  assert.ok(await f.media.head(row.object_key));
+});
+
+check("a put with a lost reply is found past the first page across overlapping sweeps", async (f) => {
+  const draft = await ownerDraft(f, "lost-put");
+  await f.upload(draft.id, START);
+  await draft.save(1);
+  const selected = await draft.keys();
+  assert.equal(selected.length, 1);
+  const lost = new Proxy(f.media, {
+    get(target, name) {
+      if (name === "put") return async (key: string, bytes: Uint8Array<ArrayBuffer>, options: R2PutOptions) => {
+        await target.put(key, bytes, options);
+        throw new Error("put_reply_lost");
+      };
+      const value = Reflect.get(target, name);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  await assert.rejects(draft.save(2, null, lost), /put_reply_lost/);
+  assert.equal((await draft.keys()).length, 2);
+  await draft.seal();
+  const prefix = `song-artwork/${communityId}/`, unrelated = prefix + "0";
+  await f.media.put(unrelated, audio);
+  let overlap = true, recovered = 0;
+  const visited: string[] = [];
+  const small = bucket(f.media, {
+    async list(options?: R2ListOptions) {
+      const page = await f.media.list({ ...options, limit: 1 });
+      if (options?.prefix === prefix && page.objects.length) visited.push(page.objects[0]!.key);
+      if (overlap && options?.prefix === prefix) {
+        overlap = false;
+        assert.deepEqual(page.objects.map(o => o.key), [unrelated]);
+        assert.deepEqual(await f.sweep(DUE, small), { removed: 0, files: 0 });
+        recovered += (await f.sweep(DUE, small)).files;
+      }
+      return page;
+    },
+  });
+  assert.deepEqual(await f.sweep(DUE, small), { removed: 0, files: 0 });
+  assert.equal(overlap, false);
+  recovered += (await f.sweep(DUE, small)).files;
+  assert.equal(recovered, 1);
+  assert.equal(new Set(visited).size, 3);
+  assert.deepEqual(await draft.keys(), selected);
+  assert.ok(await f.media.head(unrelated));
+});
+
+for (const edit of ["replace", "remove", "retry", "artist"] as const) {
+  check(`cleanup wins a race with a draft edit (${edit})`, async (f) => {
+    const { id, post } = await ownerDraft(f, "race");
+    // A failed audio request leaves a real upload lease. Editing still works.
+    await assert.rejects(uploadAudio(f.db, f.media, f.account, id, picture(1), START), /mp3_required/);
+    const first = await saveSongArtwork(f.db, f.media, communityId, f.account, id, picture(1), "initial");
+    assert.ok(first.revision);
+    const { revision } = await saveUploadArtist(f.db, communityId, f.account, id, { artist: "Original" }, first.revision);
+    assert.ok(revision);
+    await f.upload(id, START + HOUR);
+    const read = () => ownedSubmission(f.db, id, f.account);
+    const files = async () => (await f.media.list()).objects.map(o => o.key).sort();
+    const original = await files();
+    assert.equal(original.length, 2);
+
+    // Let the real sweep take ownership after the edit's read. Stop it at
+    // its first file deletion so neither the old file nor the row has gone.
+    let taken: Awaited<ReturnType<typeof read>> | undefined;
+    const take = async () => {
+      await assert.rejects(f.sweep(DUE, outage(f.media)), /storage_outage/);
+      taken = await read();
+    };
+    const db = new Proxy(f.db, {
+      get(target, key) {
+        if (key === "batch") return async (statements: D1PreparedStatement[]) => {
+          if (edit === "replace") assert.equal((await files()).length, 3);
+          await take();
+          return target.batch(statements);
+        };
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
       },
     });
-    assert.deepEqual(await f.sweep(DUE, media), { removed: 0, files: 4 });
-    assert.equal((await f.sweep()).removed, 1);
+    const staleHead = bucket(f.media, {
+      async head(key: string) {
+        const head = await f.media.head(key);
+        assert.ok(head);
+        await take();
+        return head;
+      },
+    });
+    const attempt = () => {
+      switch (edit) {
+        case "replace": return saveSongArtwork(db, f.media, communityId, f.account, id, picture(2), revision);
+        case "remove": return removeSongArtwork(db, f.media, communityId, f.account, id, revision);
+        case "retry": return saveSongArtwork(f.db, staleHead, communityId, f.account, id, picture(1), revision);
+        case "artist": return saveUploadArtist(db, communityId, f.account, id, { artist: "Late" }, revision);
+      }
+    };
+    await assert.rejects(attempt(), { status: 409, code: "song_choices_changed" });
+    assert.ok(taken);
+    await assert.rejects(removeSongArtwork(f.db, f.media, communityId, f.account, id), { status: 409 });
+    await assert.rejects(saveUploadArtist(f.db, communityId, f.account, id, { artist: "" }), { status: 409 });
+    assert.deepEqual(await read(), taken);
+    assert.deepEqual(await files(), original);
+    assert.deepEqual(await songChange(f.db, communityId, post), { artist: "Original" });
+    assert.deepEqual(await f.sweep(), { removed: 1, files: 2 });
+    assert.deepEqual(await songChange(f.db, communityId, post), {});
     assert.deepEqual(await f.left(), { uploads: 0, stems: 0, files: 0 });
-  }
+  });
+}
+
+check("a stem that arrives during the sweep is removed by the next one", async (f) => {
+  const row = await f.full("stem");
+  const media = bucket(f.media, {
+    async delete(keys: string | string[]) {
+      await f.media.delete(keys);
+      if (![keys].flat()[0]!.startsWith("song-artwork/")) return;
+      await f.db
+        .prepare("INSERT INTO media_stems(submission_id,slot,sha256,byte_length,state,created_at) VALUES(?,'vocals','x',1,'reserved',?)")
+        .bind(row.submission_id, DUE)
+        .run();
+    },
+  });
+  assert.deepEqual(await f.sweep(DUE, media), { removed: 0, files: 4 });
+  assert.equal((await f.sweep()).removed, 1);
+  assert.deepEqual(await f.left(), { uploads: 0, stems: 0, files: 0 });
 });
 
 check("a row taken by a later sweep is not deleted by the earlier one", async (f) => {

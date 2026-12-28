@@ -42,16 +42,8 @@ export function createDancePrivateMediaPort(input: {
     return mediaClient(csrf, async (url, init = {}) => {
       signal.throwIfAborted();
       current();
-      const headers = new Headers(init.headers);
-      headers.set("x-dance-account", original.accountId);
-      if (String(url) === "/api/media" && init.method === "POST") {
-        headers.set("x-dance-capture-id", captureId);
-        headers.set("x-dance-capture-hash", captureHash);
-      }
       const response = await fetcher(url, {
         ...init,
-        headers,
-        credentials: "same-origin",
         cache: "no-store",
         signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal,
       });
@@ -66,7 +58,13 @@ export function createDancePrivateMediaPort(input: {
           response.status,
         );
       return response;
-    });
+    }, { prepareHeaders(path, method, headers) {
+      headers.set("x-dance-account", original.accountId);
+      if (path === "/api/media" && method === "POST") {
+        headers.set("x-dance-capture-id", captureId);
+        headers.set("x-dance-capture-hash", captureHash);
+      }
+    } });
   };
   const check = (capture: DanceCapture, signal: AbortSignal) => {
     signal.throwIfAborted();

@@ -156,7 +156,7 @@ async function launcherState(
   port: number,
 ): Promise<Response> {
   const origin = `http://127.0.0.1:${port}`;
-  const readyLine = `Community wizard: ${origin}`;
+  const readyLine = `Community wizard: http://localhost:${port}`;
   for (let attempt = 0; attempt < 100; attempt++) {
     if (run.child.exitCode !== null || run.child.signalCode !== null)
       throw new Error(

@@ -30,7 +30,7 @@ import {
   observeWeb2Registration,
   prepareWeb2Registration,
 } from "../../packages/community/web2-registration-chain.ts";
-import { validateWeb2Configuration } from "../../packages/community/web2-config-manifest.ts";
+import { validateWeb2Configuration, type Web2CommunityConfig } from "../../packages/community/web2-config-manifest.ts";
 import type { RecognitionProfile } from "../../packages/recognition/intent.ts";
 import {
   CATALOG_OWNER_POLICY_HASH,
@@ -43,7 +43,10 @@ export const web2Owner = privateKeyToAccount(`0x${"51".repeat(32)}`),
   web2Publisher = privateKeyToAccount(`0x${"11".repeat(32)}`);
 export const web2Admin = privateKeyToAccount(`0x${"61".repeat(32)}`);
 
-export async function web2SongChain(recognition: RecognitionProfile, options: {contractController?:boolean;evidenceDirectory?:string;historyLimit?:number} = {}) {
+export type MemberInstallation = Pick<Web2CommunityConfig, "communityKey" | "installationId"> &
+  { hostInstallationId: string; label: string };
+
+export async function web2SongChain(recognition: RecognitionProfile, options: {member?: MemberInstallation;origin?:string;memberOrigins?: string[];contractController?:boolean;evidenceDirectory?:string;historyLimit?:number} = {}) {
   // Long-running installed demos must retain the original configuration states.
   // This bound applies only to the disposable node, never a community server.
   if (options.historyLimit !== undefined) {
@@ -338,6 +341,7 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
       keccak256((await client.getCode({ address: directory.address }))!),
       directoryV3Build.runtimeCodeHash,
     );
+    const communityKey = options.member?.communityKey ?? hashText("actual Web2 first-song key");
     const profile = validateWeb2Profile({
       schema: "pirate.web2-directory/3",
       chainId: 6343,
@@ -346,12 +350,9 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
       directoryAbiSha256: directoryV3Build.abiSha256,
       sourceCommit: "aef30d0cbcdd8f10dd884ffa988292561c7e8267",
       deploymentBlock: directory.block,
-      communityKey: hashText("actual Web2 first-song key"),
-      communityId: directoryInstanceId(
-        6343,
-        hashText("actual Web2 first-song key"),
-      ),
-      installationId: hashText("actual Web2 first-song installation"),
+      communityKey,
+      communityId: directoryInstanceId(6343, communityKey),
+      installationId: options.member?.installationId ?? hashText("actual Web2 first-song installation"),
     });
     let controller = web2Controller.address.toLowerCase() as Address;
     if(options.contractController) {
@@ -360,6 +361,7 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
         functionName:"initialize",args:[web2Controller.address],gasPrice:1000000n})});
       controller=deployed.address;
     }
+    const origin = options.origin ?? (options.memberOrigins ? "https://upstream.test" : "https://web2.community.example");
     let config = validateWeb2Configuration(
       {
         schema: "pirate.community-config/4",
@@ -375,11 +377,12 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
         operatorPayments: "0x" + "0".repeat(40),
         learningRecords: "0x" + "0".repeat(40),
         app: {
-          label: "Actual Web2 first song",
-          origin: "https://web2.community.example",
+          label: options.member?.label ?? "Actual Web2 first song",
+          ...(options.memberOrigins && { memberOrigins: options.memberOrigins }),
+          origin,
         },
         feed: {
-          endpoint: "https://web2.community.example/api/feed",
+          endpoint: origin + "/api/feed",
           signingKeyId: "actual-web2-fixture",
         },
         policies: {

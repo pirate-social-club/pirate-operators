@@ -1,3 +1,5 @@
+import { communityOrigin, publicService } from "../../live/member-service.ts";
+import { memberClip } from "../member-playback.ts";
 // Independently adapted c7 review controller/machine on Paper media-first layout:
 // explicit submission, retained preview, bounded GET observation and cancel
 // dialog. Public visibility/publication is held; canonical receipt truth differs.
@@ -153,9 +155,13 @@ export function DanceReviewPage(props: {
   });
   const ready = () =>
     phase() === "ready" ? (snapshot().context.review ?? undefined) : undefined;
-  const busy = () => snapshot().matches({ review: "submitting" });
+  const [renewing, setRenewing] = createSignal(false);
+  const busy = () => renewing() || snapshot().matches({ review: "submitting" });
   const writeBlocked = () => busy() || snapshot().matches({ review: "error" });
+  let clipLifetime: AbortController | undefined;
   const releasePreview = () => {
+    clipLifetime?.abort();
+    clipLifetime = undefined;
     previewRequest?.abort();
     previewRequest = undefined;
     clearTimeout(previewTimer);
@@ -399,7 +405,10 @@ export function DanceReviewPage(props: {
     if (!view || writeBlocked() || (operation === "submit" && !dancePostingAllowed())) return;
     stopObservation();
     stopPreview();
-    journey.send({ type: "REVIEW_WRITE" });
+    const renewalToken = operation === "visibility" && nextVisibility && view.result.kind === "review"
+      ? view.result.review.publicationChoice?.renewalToken : undefined;
+    if (renewalToken) setRenewing(true);
+    else journey.send({ type: "REVIEW_WRITE" });
     setConfirmCancel(false);
     request?.abort();
     const pending = new AbortController(),
@@ -419,6 +428,7 @@ export function DanceReviewPage(props: {
           : operation === "visibility"
             ? {
                 operation: "visibility",
+                renewalToken,
                 showPubliclyIfPassed: Boolean(nextVisibility),
               }
             : { operation: "withdraw" },
@@ -457,6 +467,7 @@ export function DanceReviewPage(props: {
       }
     } finally {
       if (write === pending) write = undefined;
+      if (renewalToken) setRenewing(false);
     }
   }
   async function play() {
@@ -506,7 +517,11 @@ export function DanceReviewPage(props: {
         expiry <= Date.now()
       )
         throw Error("dance_review_media_unavailable");
-      setPreview(grant.url);
+      clipLifetime = new AbortController();
+      const url = publicService ? await memberClip(new URL(path, communityOrigin), pending.signal, clipLifetime.signal) : grant.url;
+      if (!current(attempt, pending.signal)) return;
+      if (expiry <= Date.now()) throw Error("dance_review_media_unavailable");
+      setPreview(url);
       setPreviewStatus("idle");
       previewTimer = setTimeout(stopPreview, expiry - Date.now());
     } catch (error) {
@@ -914,6 +929,15 @@ export function DanceReviewPage(props: {
                   </label>
                 );
               }}
+            </Show>
+            <Show when={!expired() && publicationAvailable() && (() => {
+              const result = view().result;
+              return result.kind === "review" && result.review.canonical?.canonical &&
+                result.review.canonical.verdict === "pass" && result.review.canonical.finality === "safe" &&
+                !result.review.localDenied && result.review.publicationChoice?.renewalToken;
+            })()}>
+              <p class="text-sm">This video is private after the site was restored.</p>
+              <Button disabled={writeBlocked()} onClick={() => void act("visibility", true)}>Post this video publicly</Button>
             </Show>
             <Show when={!expired() && snapshot().matches({ review: "error" })}><Button class="h-12 w-full rounded-xl" disabled={busy()} onClick={() => void load(true)}>Resume submission</Button></Show>
             <Show when={!postingAllowed() && view().result.state === "uploaded" && !privatePractice()}><p class={`text-sm ${fullMedia() ? "text-white" : ""}`}>Recording is available on mobile.</p><Button variant="secondary" onClick={provided.onBack}>Back to dance</Button></Show>

@@ -107,7 +107,7 @@ async function resumeFixture(t: TestContext) {
     await writeFile(join(directory, "copy-sha256"), marker + "\n", { mode: 0o600 });
     await writeFile(join(directory, "payload"), "synthetic");
   };
-  const resume = async (directory = opened, copySha256 = digest, interrupt = false) => {
+  const resume = async (directory = opened, copySha256 = digest, interrupt: boolean | "private" = false) => {
     const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", `
 import importlib.util, json, os, sys
 from pathlib import Path
@@ -148,9 +148,11 @@ s = Setup(Machine(), {"hostname": "a.example", "serverIpv4": "203.0.113.10", "hn
 s.done = {"verify": {}, "clear": True, "tools": str(base)}
 try:
     s.recorded()
+    if sys.argv[5] == "private":
+        s.c.update(hostnameMode="hns-primary", features=["live"])
     s.steps()
 except m.Stop as stop: print(stop.report["error"])
-`, program, base, directory, copySha256, interrupt ? "interrupt" : "continue"]);
+`, program, base, directory, copySha256, interrupt === "private" ? "private" : interrupt ? "interrupt" : "continue"]);
     return stdout.trim().split("\n").at(-1);
   };
   const interruptCleanup = async () => {
@@ -163,6 +165,14 @@ except m.Stop as stop: print(stop.report["error"])
   };
   return { base, opened, other, digest, deliver, resume, interruptCleanup };
 }
+
+test("a resumed private Live return cannot clean up the copy or create credentials", async t => {
+  const { opened, digest, deliver, resume } = await resumeFixture(t);
+  await deliver(opened, digest);
+  assert.equal(await resume(), "interrupted_after_placement");
+  assert.equal(await resume(opened, digest, "private"), "private_live_return_refused");
+  assert.equal((await readFile(join(opened, "copy-sha256"), "utf8")).trim(), digest);
+});
 
 // Losing the marker during removal could strand a placed return or place it twice.
 test("resumed setup finishes cleanup interrupted after unlinking the copy marker", async (t) => {

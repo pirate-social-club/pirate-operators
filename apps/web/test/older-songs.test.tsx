@@ -156,6 +156,15 @@ const listed = () => [...host.textContent!.matchAll(/Song number (\d+)\./g)].map
 const soon = (check: () => void) => vi.waitFor(check, { timeout: 30_000, interval: 50 });
 const quiet = () => new Promise((done) => setTimeout(done, 300));
 
+// A replacement list waits for the previous fetch to settle after cancellation.
+function cancelledFetch(signal?: AbortSignal | null) {
+  return new Promise<never>((_, reject) => {
+    if (!signal) throw new Error("Expected a cancellable video request");
+    signal.throwIfAborted();
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+}
+
 beforeEach(() => {
   connect.mockReset().mockResolvedValue({ status: "connected", address: "0x" + "4".repeat(40) });
   // jsdom has no scrollTo. A shared link scrolls to its opening video.
@@ -705,7 +714,7 @@ test.each([
     if (path === "/api/media/feed" && holdRefresh) {
       holdRefresh = false;
       refreshing = true;
-      await refreshReply;
+      await Promise.race([refreshReply, cancelledFetch(init?.signal)]);
     } else if (path === "/api/media/feed" && late && reloading) await reload;
     const reply = await answer(input, init);
     if (path === "/api/capabilities") return Response.json({ ...await reply.json(), dance: true });
@@ -867,7 +876,7 @@ test("a stalled Home prefetch is aborted and can be retried without replacing th
   vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
     if (input === "/api/media/feed" && ++requests === 1) {
       early = init?.signal;
-      return new Promise<Response>(() => {});
+      return cancelledFetch(early);
     }
     return answer(input, init);
   });

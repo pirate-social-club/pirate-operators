@@ -78,6 +78,7 @@ export interface DanceClient {
     revision: number,
     showPubliclyIfPassed: boolean,
     signal?: AbortSignal,
+    renewalToken?: string,
   ): Promise<DanceReceipt>;
   recover(signal?: AbortSignal): Promise<DanceJournalEntry | null>;
   /** Read-only capabilities used by the original recorder journey. Optional
@@ -610,11 +611,12 @@ export function createDanceClient(options: {
         { revision },
         signal,
       ),
-    updateVisibility: (id, revision, showPubliclyIfPassed, signal) =>
+    updateVisibility: (id, revision, showPubliclyIfPassed, signal, renewalToken) =>
       mutate(
-        `visibility:${id}:${revision}:${showPubliclyIfPassed ? "on" : "off"}`,
+        `visibility:${id}:${revision}:${showPubliclyIfPassed ? "on" : "off"}${renewalToken ? ":" + renewalToken : ""}`,
         "reviews/" + encodeURIComponent(id) + "/visibility",
-        { revision, showPubliclyIfPassed, publicationConsent: "pirate.public-video/1" },
+        { revision, showPubliclyIfPassed, publicationConsent: "pirate.public-video/1",
+          ...(showPubliclyIfPassed && renewalToken && { renewalToken }) },
         signal,
       ),
     recover,

@@ -4,7 +4,7 @@
 
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { CommunitySongDraft } from "../src/media/community-song-controller.ts";
-import { browser, mp3, service, tab, until } from "./support/song-post.tsx";
+import { browser, hostContext, mp3, service, tab, until } from "./support/song-post.tsx";
 
 /** The saved copy is the open form's own, with nothing sent under it. */
 const edited = (store: ReturnType<typeof browser>) =>
@@ -118,6 +118,55 @@ describe("two songs begun before either tab saves", () => {
       }
     });
   }
+
+  test("an identical open form finishes an interrupted upload on its first Post", async () => {
+    const { server, store, open, shut } = setup();
+    const first = open(), second = open();
+    await first.fill();
+    await second.fill();
+    server.fail("vocals", 503);
+    await first.tap("Post");
+    await until(() => first.alert());
+    const paused = store.saved() as CommunitySongDraft;
+    expect([server.uploads.length, server.publishes(), server.jobs()]).toEqual([1, 0, 0]);
+    shut(first);
+    await second.tap("Post");
+    await until(() => second.posted() || second.alert());
+    expect(second.alert()).toBe("");
+    expect(second.posted()).toBeTruthy();
+    expect(store.saved()).toMatchObject({ requestId: paused.requestId, submissionId: paused.submissionId });
+    expect(server.keys).toEqual([paused.requestId]);
+    expect([server.sent("audio"), server.sent("instrumental"), server.sent("vocals")]).toEqual([1, 1, 2]);
+    expect([server.uploads.length, server.publishes(), server.jobs()]).toEqual([1, 1, 1]);
+  });
+
+  test("a restore waiting for the upload lock keeps the new form's files and words", async () => {
+    const { server, store, open } = setup();
+    const first = open();
+    await first.fill("Uploading");
+    const release = server.hold("instrumental");
+    server.fail("vocals", 503);
+    await first.tap("Post");
+    await until(() => server.sent("instrumental") === 1);
+    const second = open();
+    await until(() => second.title() !== undefined);
+    second.choose("Upload audio", mp3("new recording"));
+    await until(() => second.title() === "new recording");
+    second.type("song-track-title", "Still typing");
+    second.type("song-lyrics", "Words typed while waiting");
+    expect(second.button("Cancel")?.disabled).toBe(true);
+    release();
+    await until(() => first.alert() && second.button("Cancel")?.disabled === false, "the queued restore");
+    expect(second.title()).toBe("Still typing");
+    expect(second.host.querySelector<HTMLTextAreaElement>("#song-lyrics")?.value).toBe("Words typed while waiting");
+    expect(second.text()).toContain("new recording.mp3");
+    expect(second.button("Edit song")).toBeUndefined();
+    second.choose("Upload instrumental", mp3("instrumental"));
+    second.choose("Upload vocals", mp3("vocals"));
+    await until(() => second.button("Post")?.disabled === false);
+    expect(store.saved()).toMatchObject({ body: { title: "Uploading" } });
+    expect([server.uploads.length, server.publishes(), server.jobs()]).toEqual([1, 0, 0]);
+  });
 
   test("identical independent forms follow one job even when its read fails", async () => {
     const { server, open } = setup();
@@ -846,7 +895,7 @@ describe("what the form says and offers", () => {
       for (const file of Object.values(posted.files)) expect(second.text()).toContain(file.name);
       expect(second.alert()).toMatch(/only in this tab.*post.*new song/i);
       expect(store.saved()).toBeNull();
-      expect(server.requests.slice(requests)).toEqual([]);
+      expect(server.requests.slice(requests)).toEqual([`GET /api/jobs/${encodeURIComponent(server.uploads[1]!.jobId!)}`]);
       expect(server.publishes()).toBe(1);
       expect(server.jobs()).toBe(1);
 
@@ -855,7 +904,7 @@ describe("what the form says and offers", () => {
         await second.tap("Post");
         await until(() => second.alert() || second.posted(), "the unchanged song to be refused");
         expect(store.saved()).toBeNull();
-        expect(server.requests.slice(requests)).toEqual([]);
+        expect(server.requests.slice(requests)).toEqual([`GET /api/jobs/${encodeURIComponent(server.uploads[1]!.jobId!)}`]);
       } else {
         // Stop before upload to inspect the new request and all three recordings.
         server.fail("reserve", 503);
@@ -958,7 +1007,7 @@ describe("what the form says and offers", () => {
         await until(() => second.alert().includes("new song"), "a fresh review prompt");
         expect(second.host.querySelector<HTMLTextAreaElement>("#song-lyrics")?.value).toBe("Another verse");
         expect(store.saved()).toBeNull();
-        expect(server.requests.slice(before)).toEqual([]);
+        expect(server.requests.slice(before)).toEqual([`GET /api/jobs/${encodeURIComponent(server.uploads[intervening ? 2 : 1]!.jobId!)}`]);
       }
 
       second.type("song-lyrics", revert ? original.body.lyrics : "Final edit");
@@ -1122,13 +1171,16 @@ describe("what the form says and offers", () => {
       page = open();
       await quiet();
       expect(server.publishes()).toBe(1);
+      const retained = store.saved() as CommunitySongDraft;
       await page.tap("Post another song");
-      await until(() => !store.saved() && page.title() === "", "the empty form");
+      await until(() => page.title() === "", "the empty form");
+      expect(store.saved()).toEqual(retained);
+      expect(retained.files.audio.name).toBe("master.mp3");
       expect(page.host.querySelector<HTMLTextAreaElement>("#song-lyrics")!.value).toBe("");
       expect(page.button("Remove audio")).toBeUndefined();
       server.state.phase = "published";
       server.state.errorCode = null;
-      await page.fill("A different song");
+      await page.fill("A different song", "new recording");
       await page.tap("Post");
       await until(() => page.host.querySelector('a[href^="/#song-"]') && page.text().includes("Posted"), "the next song");
       expect(server.publishes()).toBe(2);
@@ -1168,7 +1220,7 @@ describe("what the form says and offers", () => {
     });
 
   for (const phase of ["catalog_confirm", "uncertain"] as const)
-    test(`Post another song after a song posted in the ${phase} phase drops only this browser's copy`, async () => {
+    test(`Post another song after a song posted in the ${phase} phase retains this browser's copy`, async () => {
       const { server, store, open } = setup();
       const page = open();
       await page.fill("Saved on the chain");
@@ -1177,14 +1229,17 @@ describe("what the form says and offers", () => {
       await page.tap("Post");
       await until(() => page.text().includes("It doesn’t show here yet."), "the posted song");
       const writes = server.writes();
+      const retained = store.saved() as CommunitySongDraft;
       await page.tap("Post another song");
-      await until(() => !store.saved() && page.title() === "", "the empty form");
+      await until(() => page.title() === "", "the empty form");
+      expect(store.saved()).toEqual(retained);
+      expect(retained.files.audio.name).toBe("master.mp3");
       expect(page.host.querySelector<HTMLTextAreaElement>("#song-lyrics")!.value).toBe("");
       expect(page.button("Remove audio")).toBeUndefined();
       expect(server.writes()).toBe(writes);
       server.state.phase = "published";
       server.state.errorCode = null;
-      await page.fill("The next song");
+      await page.fill("The next song", "new recording");
       await page.tap("Post");
       await until(() => page.host.querySelector('a[href^="/#song-"]') && page.text().includes("Posted"), "the next song");
       expect(server.publishes()).toBe(2);
@@ -1261,19 +1316,22 @@ describe("what the form says and offers", () => {
     await page.tap("Post");
     await until(() => page.text().includes("It doesn’t show here yet."), "the posted song");
     const writes = server.writes();
+    const retained = store.saved() as CommunitySongDraft;
     await page.tap("Post another song");
-    await until(() => !store.saved() && page.title() === "", "the empty form");
+    await until(() => page.title() === "", "the empty form");
+    expect(store.saved()).toEqual(retained);
+    expect(retained.files.audio.name).toBe("master.mp3");
     expect(server.writes()).toBe(writes);
     server.state.posted = false;
     server.state.phase = "published";
-    await page.fill("The next song");
+    await page.fill("The next song", "new recording");
     await page.tap("Post");
     await until(() => page.host.querySelector('a[href^="/#song-"]'), "the next song");
     expect(server.publishes()).toBe(2);
     expect(server.jobs()).toBe(2);
   });
 
-  test("Post another song says so when another tab has already cleared the song", async () => {
+  test("Post another song in two tabs leaves the saved recording alone", async () => {
     const { server, store, open } = setup();
     const first = open();
     await first.fill("Cleared once");
@@ -1283,11 +1341,16 @@ describe("what the form says and offers", () => {
     await until(() => first.button("Post another song"), "the posted song");
     const second = open();
     await until(() => second.button("Post another song"), "the same song in the other tab");
+    const retained = store.saved() as CommunitySongDraft;
     await first.tap("Post another song");
-    await until(() => !store.saved() && first.title() === "", "the empty form");
+    await until(() => first.title() === "", "the empty form");
+    expect(store.saved()).toEqual(retained);
+    expect(retained.files.audio.name).toBe("master.mp3");
     await second.tap("Post another song");
     await until(() => second.title() === "", "the empty form in the other tab");
-    expect(second.alert()).toBe("This song was finished in another tab.");
+    expect(second.alert()).toBe("");
+    expect(store.saved()).toEqual(retained);
+    expect(server.publishes()).toBe(1);
     expect(second.text()).not.toContain("master.mp3");
     expect(server.jobs()).toBe(1);
   });
@@ -1406,7 +1469,7 @@ test("keeps reading when the first look at an accepted song is lost", async () =
   expect(server.publishes()).toBe(1);
 });
 
-test("after Post another song the form stays, and the next visit starts at New post", async () => {
+test("after Post another song the form stays, and the next visit shows the saved song", async () => {
   onPhone(); // where New post asks for the file
   const server = service(), store = browser();
   const page = tab(server, store, { video: true });
@@ -1427,7 +1490,9 @@ test("after Post another song the form stays, and the next visit starts at New p
   await until(() => page.title() === "", "the empty form");
   expect(chooser()).toBeNull();
   await page.reopen();
-  await until(chooser, "the picker again");
+  await until(() => page.button("Post another song") && page.text().includes("Posted"), "the saved song");
+  expect((store.saved() as CommunitySongDraft).files.audio.name).toBe("from-picker.mp3");
+  expect([server.publishes(), server.jobs()]).toEqual([1, 1]);
 });
 
 /** jsdom cannot decode or draw a picture; the composer only needs a result. */
@@ -1679,4 +1744,1292 @@ describe("an upload the community has since deleted", () => {
       expect(server.sent("audio")).toBe(step === "audio" ? 2 : 1);
       expect(server.jobs()).toBe(1);
     });
+});
+
+describe("an accepted song after the community was restored", () => {
+  // The job can disappear before its first read, between polls, or on reload.
+  // Neither a missing upload nor an unproved feed entry rules out a charge.
+  function restored() {
+    const made = setup(), { server } = made;
+    const transport = server.transport;
+    const state = { missing: false, wrongProof: false, unreadableProof: false, offline: false, missingJob: "" };
+    server.transport = async (url, init) => {
+      if (state.offline && String(url).startsWith("/api/jobs/")) {
+        server.requests.push(`GET ${url}`);
+        return new Response(null, { status: 503 });
+      }
+      if ((state.missing || String(url) === `/api/jobs/${encodeURIComponent(state.missingJob)}`) && String(url).startsWith("/api/jobs/") && !init?.method) {
+        server.requests.push(`GET ${url}`);
+        return Response.json({ error: "publication_job_not_found" }, { status: 404 });
+      }
+      const reply = await transport(url, init);
+      if (state.unreadableProof && String(url).endsWith("/proof")) return new Response("{");
+      if (state.wrongProof && String(url).endsWith("/proof"))
+        return Response.json({ ...await reply.json(), transactionHash: "0x" + "77".repeat(32) });
+      return reply;
+    };
+    return { ...made, state };
+  }
+
+  for (const lost of [true, false]) {
+    test("copy before reservation, " + (lost ? "lost seal reply" : "received job ID") + ", two tabs and retry", async () => {
+      const { server, state, store, open, shut } = restored();
+      const first = open();
+      expect(server.uploads).toHaveLength(0);
+      if (lost) server.fail("seal", "lose");
+      await first.fill();
+      await first.tap("Post");
+      await until(() => lost ? first.button("Try again") : first.posted());
+      const saved = store.saved() as CommunitySongDraft, row = server.uploads[0]!;
+      expect(row.jobId).toBeTruthy();
+      expect(saved).toMatchObject({ communityId: hostContext().owner.communityId, authorId: hostContext().owner.authorId,
+        requestId: server.keys[0], submissionId: row.submissionId, postId: row.postId });
+      if (lost) expect(saved.pending).toBe("seal");
+      else expect(saved.jobId).toBe(row.jobId);
+      shut(first);
+      // Keep the sent requests and public result as an independent history.
+      const writes = server.writes();
+      server.remove(row.submissionId);
+      state.missing = true;
+      const page = open(), other = open();
+      for (const current of [page, other]) {
+        await until(() => current.button("Post another song"));
+        expect(current.button("Post")).toBeUndefined();
+        expect(current.button("Edit song")).toBeUndefined();
+        if (lost) {
+          const before = server.requests.length;
+          await current.tap("Try again");
+          await until(() => server.requests.length > before && current.button("Try again")?.disabled === false);
+          expect(server.requests.slice(before)).toContain("GET /api/uploads/" + row.submissionId);
+        } else {
+          expect(current.button("Try again")).toBeUndefined();
+          await current.reopen();
+          await until(() => current.alert().includes("may already be posted"));
+        }
+        expect(current.host.querySelector('a[href^="/#song-"]')).toBeNull();
+        expect(store.saved()).toEqual(saved);
+      }
+      if (!lost) {
+        server.state.phase = "published";
+        state.unreadableProof = true;
+        await page.reopen();
+        await until(() => page.alert().includes("may already be posted"));
+        expect(page.host.querySelector("a")).toBeNull();
+        state.unreadableProof = false;
+        state.wrongProof = true;
+        await page.reopen();
+        await until(() => page.alert().includes("may already be posted"));
+        expect(page.host.querySelector("a")).toBeNull();
+        state.wrongProof = false;
+        window.dispatchEvent(new Event("online"));
+        await until(() => page.host.querySelector(`a[href="/#song-${row.postId}"]`));
+      }
+      await page.tap("Post another song");
+      await until(() => page.title() === "");
+      expect(store.saved()).toEqual(saved);
+      expect(Object.values(saved.files).map(file => file.name)).toEqual(["master.mp3", "instrumental.mp3", "vocals.mp3"]);
+      expect([server.writes(), server.keys.length, server.publishes(), server.jobs()]).toEqual([writes, 1, 1, 1]);
+    });
+  }
+
+  const answers = ["same", "further", "ended", "missing", "no answer"] as const;
+  const states = ["never sent", "sent without answer", "running", "held", "refused", "published", "missing"] as const;
+  function scenario(saved: typeof states[number]) {
+    const made = restored(), { server, state, store } = made;
+    const sent = saved !== "never sent";
+    function answer(now: typeof answers[number]) {
+      const status = now === "same" ? saved : now;
+      state.missing = status === "missing";
+      state.offline = status === "no answer";
+      server.state.phase = status === "published" || status === "held" ? status :
+        status === "refused" || status === "ended" ? "failed" : "admission";
+      server.state.errorCode = server.state.phase === "failed" ? "recognition_music_match" :
+        status === "further" ? "publication_permission_ended" : null;
+    }
+    answer("same");
+    if (!sent) server.fail("vocals", 503);
+    if (saved === "sent without answer") server.fail("seal", "lose");
+    const kept = () => {
+      expect([server.publishes(), server.jobs()]).toEqual(sent ? [1, 1] : [0, 0]);
+      const draft = store.saved() as CommunitySongDraft;
+      expect(Object.values(draft.files).map(file => file.name)).toEqual(["master.mp3", "instrumental.mp3", "vocals.mp3"]);
+      expect(draft.body.title).toBe("First song");
+      return draft;
+    };
+    return { ...made, sent, answer, kept };
+  }
+
+  for (const saved of states) for (const now of answers) {
+    test(`saved ${saved}, site says ${now}: reload, reopen and act on the shown song`, async () => {
+      const { open, shut, server, sent, kept, answer } = scenario(saved);
+      const first = open();
+      await first.fill("First song");
+      await first.tap("Post");
+      await until(() => first.posted() || first.alert());
+      const original = kept();
+      shut(first);
+      answer(now);
+      const status = !sent ? "never sent" : now === "same" ? saved : now;
+      const refused = status === "refused" || status === "ended";
+      const words = refused ? "It matches an existing recording." :
+        status === "missing" ? "It may already be posted." : status === "held" ? "This song is on hold" :
+        status === "published" ? "Posted" : status === "further" ? "Posting is paused" : "Posting your song";
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const page = open();
+        const shown = async () => {
+          await until(() => sent ? page.posted() && page.text().includes(words) : page.button("Edit song"));
+          expect(kept()).toMatchObject({ requestId: original.requestId, hashes: original.hashes });
+          expect(!!page.button("Edit song")).toBe(!sent || refused);
+          if (sent) {
+            expect(page.button("Post")).toBeUndefined();
+            expect(page.button("Try again")).toBeUndefined();
+          } else expect(page.title()).toBe("First song");
+        };
+        await shown();
+        if (status === "published") {
+          expect(page.host.querySelector('a[href^="/#song-"]')).toBeTruthy();
+          await page.reopen();
+          await until(() => page.title() === "");
+          expect([server.publishes(), server.jobs()]).toEqual([1, 1]);
+          return;
+        }
+        await vi.advanceTimersByTimeAsync(40_000);
+        await page.reopen();
+        await shown();
+        if (!sent) {
+          await page.tap("Edit song");
+          await until(() => page.button("Post") && !page.button("Edit song"));
+          expect(kept().editing).toBe(true);
+          return;
+        }
+        await vi.advanceTimersByTimeAsync(20_000);
+        await until(() => page.button("Post another song"), "one minute from first sight");
+        await page.tap("Post another song");
+        await until(() => page.title() === "");
+        expect(kept().jobId).toBe(server.uploads[0]!.jobId);
+        await page.reopen();
+        await shown();
+        await page.tap("Post another song");
+        await page.fill("Same recording");
+        await page.tap("Post");
+        await until(() => page.alert() || page.posted());
+        expect(page.alert()).toContain("may already be posted");
+        expect(page.title()).toBe("Same recording");
+        expect(kept().hashes).toEqual(original.hashes);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  }
+
+  for (const saved of ["published", "refused"] as const) for (const now of answers) {
+    test(`the site changes from ${saved} to ${now} at the press of ${saved === "published" ? "close" : "edit"}`, async () => {
+      const { open, server, store, kept, answer } = scenario(saved);
+      const page = open();
+      await page.fill("First song");
+      await page.tap("Post");
+      const edit = saved === "refused";
+      await until(() => edit ? page.button("Edit song") : page.host.querySelector("a"));
+      const original = kept(), before = server.requests.length;
+      answer(now);
+      if (edit) await page.tap("Edit song");
+      else await page.reopen();
+      await until(() => server.requests.length > before || !store.saved() || edited(store));
+      expect(server.requests[before]).toBe(`GET /api/jobs/${encodeURIComponent(original.jobId!)}`);
+      if (now === "same" || now === "ended") {
+        await until(() => (edit ? edited(store) : !store.saved()) && page.title() !== undefined);
+        expect(page.title()).toBe(edit ? "First song" : "");
+        if (edit) expect(kept().jobId).toBeUndefined();
+      } else {
+        await until(() => page.text().includes("Couldn’t check your song"));
+        expect(kept().jobId).toBe(original.jobId);
+        expect(page.button("Edit song")).toBeUndefined();
+        expect(page.button("Post")).toBeUndefined();
+      }
+      expect([server.publishes(), server.jobs()]).toEqual([1, 1]);
+    });
+  }
+
+  for (const beforeClose of [true, false]) {
+    test("two ordinary empty forms, second Post " + (beforeClose ? "before close" : "after close"), async () => {
+      const { open, server, store } = setup();
+      const first = open(), second = open();
+      await first.fill();
+      await second.fill(beforeClose ? "Another title" : "Fixture song");
+      server.state.phase = "published";
+      await first.tap("Post");
+      await until(() => first.host.querySelector("a"));
+      const posted = store.saved();
+      if (!beforeClose) {
+        await first.reopen();
+        await until(() => !store.saved());
+      }
+      const writes = server.writes();
+      await second.tap("Post");
+      await until(() => second.alert() || second.posted());
+      expect(second.alert()).toContain("another tab");
+      expect(second.title()).toBe(beforeClose ? "Another title" : "Fixture song");
+      expect(second.text()).toContain("master.mp3");
+      expect(store.saved()).toEqual(beforeClose ? posted : null);
+      expect([server.writes(), server.publishes(), server.jobs()]).toEqual([writes, 1, 1]);
+      if (!beforeClose) {
+        await second.tap("Post");
+        await until(() => second.posted() || (second.alert() && second.button("Post")?.disabled === false));
+        expect([server.uploads.length, server.publishes(), server.jobs()]).toEqual([1, 1, 1]);
+        expect(server.writes()).toBe(writes);
+        expect(second.alert()).toMatch(/already.*posted/i);
+        expect(second.title()).toBe("Fixture song");
+        expect(store.saved()).toBeNull();
+      }
+      second.press("Remove audio");
+      second.choose("Upload audio", mp3("another recording"));
+      await until(() => second.text().includes("another recording.mp3"));
+      second.type("song-track-title", "New recording");
+      await second.tap("Post");
+      await until(() => second.posted() || second.alert());
+      expect(second.alert()).toBe("");
+      expect((store.saved() as CommunitySongDraft).files.audio.name).toBe("another recording.mp3");
+      expect([server.publishes(), server.jobs()]).toEqual([2, 2]);
+    });
+  }
+
+  for (const same of [true, false]) {
+    test("after reload and close, the second form holds " + (same ? "the same recording" : "a different recording"), async () => {
+      const { open, shut, server, store } = setup();
+      const first = open(), second = open();
+      await first.fill();
+      await second.fill("Independent title", same ? "master" : "independent");
+      server.state.phase = "published";
+      await first.tap("Post");
+      await until(() => first.host.querySelector('a[href^="/#song-"]'));
+      shut(first);
+      const reload = open();
+      await until(() => reload.host.querySelector('a[href^="/#song-"]'));
+      reload.press("Close song status");
+      await until(() => !store.saved());
+      shut(reload);
+      const writes = server.writes();
+      await second.tap("Post");
+      await until(() => second.alert() || second.posted());
+      expect(second.alert()).toContain("another tab");
+      expect(second.title()).toBe("Independent title");
+      expect(server.writes()).toBe(writes);
+      await second.tap("Post");
+      await until(() => second.posted() || (second.alert() && second.button("Post")?.disabled === false));
+      const count = same ? 1 : 2;
+      expect([server.uploads.length, server.publishes(), server.jobs()]).toEqual([count, count, count]);
+      if (same) {
+        expect(second.alert()).toMatch(/already.*posted/i);
+        expect(server.writes()).toBe(writes);
+        expect(store.saved()).toBeNull();
+      } else {
+        expect(second.alert()).toBe("");
+        expect(store.saved()).toMatchObject({ body: { title: "Independent title" } });
+      }
+    });
+  }
+
+  test("a warning and a later close cannot hide an earlier post from a stale form", async () => {
+    const { open, server, store } = setup();
+    const first = open(), stale = open();
+    await stale.fill();
+    server.state.phase = "published";
+    for (const recording of ["master", "other recording"]) {
+      await first.fill("First tab", recording);
+      await first.tap("Post");
+      await until(() => first.host.querySelector('a[href^="/#song-"]'));
+      await first.reopen();
+      await until(() => !store.saved() && first.title() === "");
+      await stale.tap("Post");
+      await until(() => stale.alert() || stale.posted());
+      expect(stale.alert()).toContain("another tab");
+    }
+    const writes = server.writes();
+    await stale.tap("Post");
+    await until(() => stale.alert() || stale.posted());
+    expect(stale.alert()).toMatch(/already.*posted/i);
+    expect(server.writes()).toBe(writes);
+    expect([server.uploads.length, server.publishes(), server.jobs()]).toEqual([2, 2, 2]);
+    // A form opened after both closes can deliberately reuse the recording.
+    const fresh = open();
+    await fresh.fill("Fresh post");
+    await fresh.tap("Post");
+    await until(() => fresh.posted() || fresh.alert());
+    expect(fresh.alert()).toBe("");
+    expect([server.uploads.length, server.publishes(), server.jobs()]).toEqual([3, 3, 3]);
+  });
+
+  function chain(store: ReturnType<typeof browser>) {
+    const saved: CommunitySongDraft[] = [];
+    for (let song = store.saved() as CommunitySongDraft | null; song; song = song.previous ?? null)
+      saved.push(song);
+    return saved;
+  }
+
+  async function savedEdit(bury = false) {
+    const made = restored(), { state, store, server, open } = made;
+    const first = open();
+    state.missing = true;
+    await first.fill("Earlier", "earlier");
+    await first.tap("Post");
+    const other = bury ? open() : null;
+    if (other) await until(() => other.button("Post another song"));
+    await first.tap("Post another song");
+    const earlier = chain(store)[0]!;
+    await first.fill("Editing", "replacement");
+    server.fail("vocals", 503);
+    await first.tap("Post");
+    await first.tap("Edit song");
+    await until(() => edited(store) && first.button("Post")?.disabled === false);
+    const second = open();
+    await until(() => second.title() === "Editing" && second.button("Post")?.disabled === false);
+    expect(chain(store).map(song => song.body.title)).toEqual(["Editing", "Earlier"]);
+    return { ...made, earlier, first, second, other };
+  }
+
+  test("a surviving edit cannot repost a replacement closed above it in another tab", async () => {
+    const { open, server, store } = setup();
+    const editor = open(), other = open();
+    await other.fill("Replacement", "replacement");
+    await editor.fill("Original", "original");
+    server.fail("vocals", 503);
+    await editor.tap("Post");
+    await editor.tap("Edit song");
+    await until(() => edited(store) && editor.button("Post")?.disabled === false);
+    const original = chain(store)[0]!;
+    editor.press("Remove audio");
+    editor.choose("Upload audio", mp3("replacement"));
+    await until(() => editor.text().includes("replacement.mp3"));
+    editor.type("song-track-title", "Replacement");
+
+    server.state.phase = "published";
+    await other.tap("Post");
+    await until(() => other.alert());
+    expect(other.alert()).toContain("another tab");
+    await other.tap("Post");
+    await until(() => other.host.querySelector('a[href^="/#song-"]'));
+    const replacement = chain(store)[0]!;
+    expect(replacement.previous).toEqual(original);
+    expect(replacement.hashes.audio).not.toBe(original.hashes.audio);
+    await other.tap("Close song status");
+    await until(() => chain(store)[0]?.requestId === original.requestId);
+
+    const writes = server.writes();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await editor.tap("Post");
+      await until(() => editor.posted() || (editor.alert() && editor.button("Post")?.disabled === false));
+      expect([server.uploads.length, server.sent("audio"), server.publishes(), server.jobs()]).toEqual([2, 2, 1, 1]);
+      expect(server.writes()).toBe(writes);
+      expect(chain(store)).toEqual([original]);
+      expect(editor.alert()).toMatch(/already.*posted/i);
+      expect(editor.title()).toBe("Replacement");
+      for (const file of Object.values(replacement.files)) expect(editor.text()).toContain(file.name);
+    }
+    editor.type("song-lyrics", "A different verse");
+    await editor.tap("Post");
+    await until(() => editor.posted() || editor.alert());
+    expect(editor.alert()).toBe("");
+    expect(chain(store)[0]).toMatchObject({ body: { lyrics: "A different verse" }, hashes: replacement.hashes });
+    expect([server.uploads.length, server.publishes(), server.jobs()]).toEqual([3, 2, 2]);
+  });
+
+  test("refusing a pending recording does not let a surviving edit repost a closed version", async () => {
+    const { open, server, store, state } = restored();
+    const editor = open();
+    state.missing = true;
+    await editor.fill("Earlier", "earlier");
+    await editor.tap("Post");
+    await until(() => editor.button("Post another song"));
+    const earlier = chain(store)[0]!;
+    const other = open();
+    await other.tap("Post another song");
+    await editor.tap("Post another song");
+    await other.fill("Replacement", "replacement");
+    await editor.fill("Original", "original");
+    server.fail("vocals", 503);
+    await editor.tap("Post");
+    await editor.tap("Edit song");
+    await until(() => edited(store) && editor.button("Post")?.disabled === false);
+    const original = chain(store)[0]!;
+    expect(original.previous).toEqual(earlier);
+
+    drawsPictures();
+    for (const page of [editor, other]) {
+      page.type("song-artist", "Fixture band");
+      page.choose("Upload cover art", picture());
+      await until(() => page.button("Replace cover art"));
+    }
+    state.missing = false;
+    state.missingJob = earlier.jobId!;
+    server.state.phase = "published";
+    await other.tap("Post");
+    await until(() => other.alert());
+    expect(other.alert()).toContain("another tab");
+    await other.tap("Post");
+    await until(() => other.host.querySelector('a[href^="/#song-"]'));
+    const closed = chain(store)[0]!;
+    expect(closed.previous).toEqual(original);
+    await other.tap("Close song status");
+    await until(() => chain(store)[0]?.requestId === original.requestId);
+
+    server.state.phase = "admission";
+    const writes = server.writes();
+    for (const recording of ["earlier", "replacement"]) {
+      editor.press("Remove audio");
+      editor.choose("Upload audio", mp3(recording));
+      await until(() => editor.text().includes(recording + ".mp3"));
+      editor.type("song-track-title", "Replacement");
+      await editor.tap("Post");
+      await until(() => editor.posted() || (editor.alert() && editor.button("Post")?.disabled === false));
+      expect([server.keys.length, server.sent("audio"), server.publishes(), server.jobs()], recording)
+        .toEqual([3, 3, 2, 2]);
+      expect(server.writes()).toBe(writes);
+      expect(chain(store)).toEqual([original, earlier]);
+      expect(editor.alert()).toMatch(/already.*posted/i);
+      expect(editor.title()).toBe("Replacement");
+      expect(editor.host.querySelector<HTMLInputElement>("#song-artist")?.value).toBe("Fixture band");
+      expect(editor.host.querySelector<HTMLTextAreaElement>("#song-lyrics")?.value).toBe(closed.body.lyrics);
+      expect(editor.button("Replace cover art")).toBeDefined();
+      expect(editor.text()).toContain(recording + ".mp3");
+      expect(editor.text()).toContain(closed.files.instrumental.name);
+      expect(editor.text()).toContain(closed.files.vocals.name);
+    }
+
+    editor.type("song-lyrics", "A different verse");
+    server.fail("vocals", 503);
+    await editor.tap("Post");
+    await until(() => editor.button("Try again")?.disabled === false);
+    const paused = chain(store)[0]!;
+    expect(paused.requestId).not.toBe(original.requestId);
+    expect(server.keys[3]).toBe(paused.requestId);
+    expect(paused.submissionId).toBeTruthy();
+    expect(paused).toMatchObject({
+      body: { lyrics: "A different verse" }, hashes: closed.hashes, cover: { sha256: closed.cover!.sha256 },
+      previous: earlier,
+    });
+    await editor.tap("Try again");
+    await until(() => editor.posted()?.getAttribute("data-posted-song") === paused.submissionId);
+    expect(chain(store)[0]).toMatchObject({ requestId: paused.requestId, submissionId: paused.submissionId });
+    expect([server.keys.length, server.sent("audio"), server.publishes(), server.jobs()]).toEqual([4, 4, 3, 3]);
+
+    const after = server.writes();
+    await editor.tap("Open saved song Earlier");
+    await until(() => editor.posted()?.getAttribute("data-posted-song") === earlier.submissionId);
+    await editor.tap("Post another song");
+    await until(() => editor.title() === "");
+    expect(chain(store)[1]).toEqual(earlier);
+    expect(server.writes()).toBe(after);
+  });
+
+  test("selecting a song closed in another tab keeps the running song and its first minute", async () => {
+    const { open, server, store, state } = restored();
+    const page = open();
+    state.missing = true;
+    await page.fill("Earlier", "earlier");
+    await page.tap("Post");
+    await page.tap("Post another song");
+    state.missing = false;
+    await page.fill("Running", "running song");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await page.tap("Post");
+      await until(() => page.posted() && page.button("Open saved song Earlier"));
+      const running = chain(store)[0]!;
+      await vi.advanceTimersByTimeAsync(30_000);
+      const other = open();
+      await until(() => other.posted()?.getAttribute("data-posted-song") === running.submissionId);
+      server.state.phase = "published";
+      await other.tap("Open saved song Earlier");
+      await until(() => other.host.querySelector('a[href^="/#song-"]'));
+      await other.tap("Close song status");
+      await until(() => chain(store).length === 1);
+      server.state.phase = "admission";
+      const writes = server.writes();
+      await page.tap("Open saved song Earlier");
+      await until(() => !page.button("Open saved song Earlier"), "the closed song to leave the list");
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(page.posted()?.getAttribute("data-posted-song")).toBe(running.submissionId);
+      expect(page.button("Post another song")).toBeUndefined();
+      expect(page.button("Edit song")).toBeUndefined();
+      expect(page.button("Post")).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await page.tap("Post another song");
+      await until(() => page.title() === "");
+      expect(chain(store)).toEqual([{ ...running, previous: undefined }]);
+      expect(server.writes()).toBe(writes);
+      expect([server.uploads.length, server.publishes(), server.jobs()]).toEqual([2, 2, 2]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  for (const closeBoth of [false, true])
+    for (const version of ["unchanged", "reverted", "identical edit", "changed"]) {
+      test(`stale editor after closing ${closeBoth ? "both songs" : "the replacement"}: ${version}`, async () => {
+        const { state, store, server, first, second, earlier } = await savedEdit();
+        state.missing = false;
+        if (!closeBoth) state.missingJob = earlier.jobId!;
+        server.state.phase = "published";
+        if (version !== "unchanged") {
+          first.type("song-lyrics", "Shared revision");
+          second.type("song-lyrics", version === "identical edit" ? "Shared revision" : "New verse");
+        }
+        await first.tap("Post");
+        await until(() => first.host.querySelector('a[href^="/#song-"]'));
+        const posted = chain(store)[0]!;
+        await first.reopen();
+        await until(() => chain(store)[0]?.requestId === earlier.requestId);
+        if (closeBoth) {
+          await until(() => first.host.querySelector('a[href^="/#song-"]'));
+          await first.tap("Close song status");
+          await until(() => !store.saved());
+        }
+        const kept = closeBoth ? [] : [earlier.requestId];
+        const writes = server.writes();
+        await second.tap("Post");
+        await until(() => second.alert() || second.posted());
+        expect(server.writes()).toBe(writes);
+        expect(chain(store).map(song => song.requestId)).toEqual(kept);
+        if (closeBoth && version === "unchanged") {
+          expect(second.alert()).toContain("finished in another tab");
+          expect(second.title()).toBe("");
+        } else {
+          expect(second.title()).toBe("Editing");
+          for (const file of Object.values(posted.files)) expect(second.text()).toContain(file.name);
+          if (version === "reverted") second.type("song-lyrics", posted.body.lyrics);
+          await second.tap("Post");
+          await until(() => second.posted() || (second.alert() && second.button("Post")?.disabled === false));
+        }
+        const current = chain(store);
+        if (version === "changed") {
+          expect(second.posted()).toBeTruthy();
+          expect(current[0]!.body.lyrics).toBe("New verse");
+          expect(current[0]!.requestId).not.toBe(posted.requestId);
+          expect(current[0]!.hashes).toEqual(posted.hashes);
+          expect(current.slice(1).map(song => song.requestId)).toEqual(kept);
+          expect([server.uploads.length, server.publishes(), server.jobs()]).toEqual([4, 3, 3]);
+        } else {
+          expect([server.uploads.length, server.publishes(), server.jobs()]).toEqual([3, 2, 2]);
+          expect(server.writes()).toBe(writes);
+          expect(current.map(song => song.requestId)).toEqual(kept);
+          expect(second.alert()).toBeTruthy();
+        }
+      });
+    }
+
+  for (const from of ["original tab", "other editor", "buried edit", "buried upload"]) {
+    test("finish a replacement from the " + from, async () => {
+      const { first, second, earlier, server, store, open, shut, other } = await savedEdit(from.startsWith("buried"));
+      const edit = chain(store)[0]!;
+      let page = first;
+      if (from !== "buried edit") {
+        server.fail("vocals", 503);
+        await first.tap("Post");
+        await until(() => first.button("Try again"));
+      }
+      const paused = chain(store)[0]!;
+      let rest = [earlier.requestId];
+      if (from.startsWith("buried")) {
+        // An unrelated form must remain available alongside both saved copies.
+        const writes = server.writes();
+        await other!.tap("Post another song");
+        await other!.fill("Separate", "separate");
+        await other!.tap("Post");
+        await until(() => other!.alert());
+        expect(server.writes()).toBe(writes);
+        await other!.tap("Post");
+        await until(() => other!.button("Post another song"));
+        shut(other!);
+        rest = [chain(store)[0]!.requestId, ...rest];
+        expect(chain(store).map(song => song.requestId)).toEqual([rest[0], paused.requestId, rest[1]]);
+        shut(second);
+        if (from === "buried edit") {
+          shut(first);
+          page = open();
+          const before = server.writes();
+          await page.tap("Post another song");
+          await until(() => page.title() !== undefined);
+          if (!page.title()) await page.tap("Open saved song Editing");
+          await until(() => page.title() === "Editing");
+          expect(page.text()).toContain("replacement.mp3");
+          expect(server.writes()).toBe(before);
+          page.type("song-track-title", "Revised");
+        }
+      } else if (from === "other editor") page = second;
+      const writes = server.writes();
+      await page.tap(page === first ? "Try again" : "Post");
+      await until(() => page.posted() || page.alert());
+      const saved = chain(store);
+      expect(saved.slice(1).map(song => song.requestId)).toEqual(rest);
+      expect(saved[0]!.hashes).toEqual(edit.hashes);
+      expect(saved[0]!.jobId).toBeTruthy();
+      if (from === "buried edit") {
+        expect(saved[0]!.body.title).toBe("Revised");
+        expect(saved[0]!.requestId).not.toBe(edit.requestId);
+      } else {
+        expect(saved[0]!.requestId).toBe(paused.requestId);
+        expect(saved[0]!.submissionId).toBe(paused.submissionId);
+        expect(server.writes() - writes).toBe(3);
+      }
+      const total = rest.length + 2;
+      expect([server.uploads.length, server.sent("audio"), server.publishes(), server.jobs()])
+        .toEqual([total, total, total - 1, total - 1]);
+    });
+  }
+
+  test("Status beneath a saved edit preserves order and returns to the edit without sending", async () => {
+    const { server, store, open, earlier } = await savedEdit();
+    const saved = chain(store);
+    const writes = server.writes();
+    const page = open();
+    await until(() => page.title() === "Editing" && page.button("Post")?.disabled === false);
+    await page.status(earlier.submissionId!);
+    await until(() => page.posted()?.getAttribute("data-posted-song") === earlier.submissionId);
+    expect(page.button("Post another song")).toBeDefined();
+    await page.tap("Open saved song Editing");
+    await until(() => page.title() === "Editing");
+    expect(page.text()).toContain("replacement.mp3");
+    expect(chain(store)).toEqual(saved);
+    page.type("song-lyrics", "Still typing");
+    await page.status(earlier.submissionId!);
+    expect(page.host.querySelector<HTMLTextAreaElement>("#song-lyrics")?.value).toBe("Still typing");
+    expect(server.writes()).toBe(writes);
+    expect([server.uploads.length, server.publishes(), server.jobs()]).toEqual([2, 1, 1]);
+  });
+
+  for (const answer of ["found", "missing", "rolled back", "intact"]) {
+    test("select a buried seal after reload when the submission is " + answer, async () => {
+      const { open, server, state, shut, store } = restored();
+      const first = open();
+      for (const title of ["Oldest", "Waiting"]) {
+        await first.fill(title, title);
+        server.fail("seal", "lose");
+        await first.tap("Post");
+        await first.tap("Post another song");
+      }
+      state.missing = true;
+      await first.fill("Latest", "latest recording");
+      await first.tap("Post");
+      await until(() => first.button("Post another song"));
+      const before = chain(store);
+      expect(before.map(song => song.body.title)).toEqual(["Latest", "Waiting", "Oldest"]);
+      const [latest, waiting, oldest] = before;
+      expect([waiting!.pending, oldest!.pending]).toEqual(["seal", "seal"]);
+      shut(first);
+      const row = server.uploads[0]!;
+      server.uploads[1]!.jobId = null;
+      if (answer !== "found") row.jobId = null;
+      if (answer === "missing") server.remove(row.submissionId);
+      if (answer === "rolled back") delete row.stems.vocals;
+      const writes = server.writes();
+      const page = open();
+      await until(() => page.button("Post another song"));
+      if (answer === "found") {
+        await until(() => chain(store)[2]?.jobId === row.jobId, "the buried job on reload");
+        await page.status(oldest!.submissionId!);
+        await until(() => page.button("Post another song") && page.posted()?.getAttribute("data-posted-song") === oldest!.submissionId);
+        expect(page.button("Try again")).toBeUndefined();
+        expect(page.alert()).toContain("may already be posted");
+      } else {
+        await page.tap("Open saved song Oldest");
+        await until(() => page.button("Try again")?.disabled === false);
+        expect(page.button("Edit song")).toBeUndefined();
+        expect(server.writes()).toBe(writes);
+        await page.tap("Try again");
+        await until(() => page.posted() || page.button("Try again")?.disabled === false);
+      }
+      const retry = answer === "intact" ? 1 : 0;
+      expect(server.writes()).toBe(writes + retry);
+      expect([server.uploads.length, server.publishes(), server.jobs()])
+        .toEqual([3, 3 + retry, row.jobId ? 2 : 1]);
+      if (retry) expect(row.jobId).toBeTruthy();
+      const original = chain(store).find(song => song.requestId === oldest!.requestId)!;
+      expect(original.submissionId).toBe(row.submissionId);
+      expect(original.postId).toBe(row.postId);
+      expect(original.hashes).toEqual(oldest!.hashes);
+      if (!row.jobId) expect(original.pending).toBe("seal");
+      await page.tap("Open saved song Waiting");
+      await until(() => page.button("Try again")?.disabled === false);
+      await page.tap("Open saved song Latest");
+      await until(() => page.button("Post another song") && page.posted()?.getAttribute("data-posted-song") === latest!.submissionId);
+      expect(server.writes()).toBe(writes + retry);
+      await page.tap("Post another song");
+      await page.fill("Unrelated", "unrelated");
+      await page.tap("Post");
+      await until(() => page.posted() || page.alert());
+      expect(chain(store).map(song => song.requestId)).toEqual([
+        server.uploads[3]!.key, latest!.requestId, waiting!.requestId, oldest!.requestId,
+      ]);
+      expect(chain(store)[2]!.pending).toBe("seal");
+      expect([server.uploads.length, server.publishes(), server.jobs()])
+        .toEqual([4, 4 + retry, row.jobId ? 3 : 2]);
+    });
+  }
+
+  test("an interrupted upload stays reachable while a different recording waits for its job", async () => {
+    const { server, state, store, open, shut } = restored();
+    state.missing = true;
+    const first = open();
+    await first.fill("Earlier");
+    await first.tap("Post");
+    await until(() => first.alert());
+    const earlier = store.saved() as CommunitySongDraft;
+    const second = open();
+    await until(() => second.button("Post another song")?.disabled === false);
+    await first.tap("Post another song");
+    await first.fill("Interrupted", "interrupted");
+    server.fail("vocals", 503);
+    await first.tap("Post");
+    await until(() => first.alert());
+    const paused = store.saved() as CommunitySongDraft;
+    expect(paused.previous?.requestId).toBe(earlier.requestId);
+    expect([server.uploads.length, server.publishes(), server.jobs()]).toEqual([2, 1, 1]);
+    shut(first);
+    await second.tap("Post another song");
+    await second.fill("New", "separate");
+    const writes = server.writes();
+    await second.tap("Post");
+    await until(() => second.alert() || second.posted());
+    expect(second.alert()).toContain("another tab");
+    expect(second.title()).toBe("New");
+    expect(server.writes()).toBe(writes);
+    await second.tap("Post");
+    await until(() => second.button("Post another song") || second.alert());
+    expect([server.uploads.length, server.publishes(), server.jobs()]).toEqual([3, 2, 2]);
+    const newest = store.saved() as CommunitySongDraft;
+    expect(newest.body.title).toBe("New");
+    shut(second);
+    const reload = open();
+    await reload.tap("Post another song");
+    await until(() => reload.title() !== undefined);
+    if (!reload.title()) await reload.fill("Interrupted", "interrupted");
+    expect(reload.title()).toBe("Interrupted");
+    await reload.tap("Post");
+    await until(() => reload.posted() || reload.alert());
+    expect([server.uploads.length, server.publishes(), server.jobs()]).toEqual([3, 3, 3]);
+    expect(server.sent("audio")).toBe(3);
+    expect(server.uploads[1]!.jobId).toBeTruthy();
+    expect(store.saved()).toMatchObject({
+      requestId: paused.requestId, submissionId: paused.submissionId,
+      previous: { requestId: newest.requestId, previous: { requestId: earlier.requestId } },
+    });
+  });
+
+  for (const otherTab of [true, false]) {
+    test("a saved step in " + (otherTab ? "another" : "this") + " tab leaves the next form usable", async () => {
+      const { open, server, state, store } = restored();
+      const page = open();
+      state.missing = true;
+      await page.fill();
+      await page.tap("Post");
+      await page.tap("Post another song");
+      await page.fill("Next", "second recording");
+      const original = store.saved() as CommunitySongDraft;
+      state.missing = false;
+      server.state.phase = "uncertain";
+      if (otherTab) open();
+      else window.dispatchEvent(new Event("online"));
+      await until(() => (store.saved() as CommunitySongDraft).job?.phase === "uncertain");
+      await page.tap("Post");
+      await until(() => page.posted() || page.alert());
+      expect(page.alert()).toBe("");
+      expect(store.saved()).toMatchObject({ body: { title: "Next" }, previous: { hashes: original.hashes } });
+      expect([server.publishes(), server.jobs()]).toEqual([2, 2]);
+    });
+  }
+
+  test("a status request and a late feed failure cannot replace the next form", async () => {
+    const { server, store, state } = restored();
+    let reject!: () => void;
+    const page = tab(server, store, { refreshFeed: () => new Promise<void>((_, fail) => { reject = () => fail(new Error()); }) });
+    tabs.push(page);
+    state.missing = true;
+    await page.fill();
+    await page.tap("Post");
+    await page.tap("Post another song");
+    await page.fill("Next", "another recording");
+    state.missing = false;
+    server.state.phase = "published";
+    window.dispatchEvent(new Event("online"));
+    await until(() => reject);
+    reject();
+    await until(() => page.alert() || page.title() === "Next");
+    expect(page.alert()).toBe("");
+    await page.status(server.uploads[0]!.submissionId);
+    expect(page.title()).toBe("Next");
+    expect(page.text()).toContain("another recording.mp3");
+    expect(page.alert()).toBe("");
+    expect([server.publishes(), server.jobs()]).toEqual([1, 1]);
+  });
+
+
+  test("closing this tab’s later song brings back the first without a conflict", async () => {
+    const { open, server, store, state } = restored();
+    const page = open();
+    state.missing = true;
+    await page.fill();
+    await page.tap("Post");
+    await page.tap("Post another song");
+    const first = store.saved() as CommunitySongDraft;
+    state.missing = false;
+    server.state.phase = "published";
+    await page.fill("Second", "second recording");
+    await page.tap("Post");
+    await until(() => page.host.querySelector('a[href^="/#song-"]'));
+    server.state.inFeed = false;
+    state.missingJob = first.jobId!;
+    await page.reopen();
+    await until(() => (store.saved() as CommunitySongDraft)?.requestId === first.requestId);
+    await until(() => page.button("Post another song"), "the older song");
+    expect(page.alert()).toContain("may already be posted");
+    await page.tap("Post another song");
+    await page.fill("Third", "third recording");
+    state.missing = false;
+    await page.tap("Post");
+    await until(() => page.posted() || page.alert());
+    expect(page.alert()).toBe("");
+    expect(store.saved()).toMatchObject({ body: { title: "Third" }, previous: { hashes: first.hashes } });
+    expect([server.publishes(), server.jobs()]).toEqual([3, 3]);
+  });
+
+  for (const when of ["first read", "poll", "reload"]) {
+    test(`missing accepted job on ${when} keeps the files and only rechecks the same job`, async () => {
+      const { server, state, store, open, shut } = restored();
+      let page = open();
+      await page.fill();
+      state.missing = when === "first read";
+      await page.tap("Post");
+      await until(() => page.posted(), "the accepted song");
+      const draft = store.saved() as CommunitySongDraft;
+      const writes = server.writes();
+      server.remove(draft.submissionId!);
+      state.missing = true;
+      if (when === "reload") {
+        shut(page);
+        page = open();
+        await until(() => page.posted(), "the restored status");
+      } else if (when === "poll") {
+        const reads = server.requests.length;
+        window.dispatchEvent(new Event("online"));
+        await until(() => server.requests.length > reads && page.alert(), "the missing job");
+      }
+      expect(page.alert()).toContain("It may already be posted");
+      expect(page.text()).not.toContain("Posting your song");
+      for (const action of ["Post", "Try again", "Edit song"])
+        expect(page.button(action)).toBeUndefined();
+      expect(page.button("Post another song")).toBeDefined();
+      expect(store.saved()).toEqual(draft);
+      const other = open();
+      await until(() => other.alert(), "the same warning in a second tab");
+      expect(other.button("Post")).toBeUndefined();
+      expect(store.saved()).toEqual(draft);
+      expect(Object.values(draft.files).map(file => file.name)).toEqual(["master.mp3", "instrumental.mp3", "vocals.mp3"]);
+      state.missing = false;
+      server.state.phase = "published";
+      window.dispatchEvent(new Event("online"));
+      await until(() => page.host.querySelector('a[href^="/#song-"]'), "the original receipt");
+      expect(server.writes()).toBe(writes);
+      expect(server.jobs()).toBe(1);
+    });
+  }
+
+  test("a missing job still needs a matching feed and proof before showing a link", async () => {
+    const { server, state, store, open } = restored();
+    state.missing = state.wrongProof = true;
+    server.state.phase = "published";
+    const page = open();
+    await page.fill();
+    await page.tap("Post");
+    await until(() => page.posted());
+    const draft = store.saved() as CommunitySongDraft;
+    expect(page.alert()).toContain("It may already be posted");
+    expect(page.host.querySelector("a")).toBeNull();
+    state.wrongProof = false;
+    window.dispatchEvent(new Event("online"));
+    await until(() => page.host.querySelector(`a[href="/#song-${draft.postId}"]`), "the proved song");
+    expect(store.saved()).toEqual(draft);
+    expect(server.publishes()).toBe(1);
+  });
+
+  for (const fault of ["lose", 404, 503] as const)
+    test(`an inconclusive job read (${fault}) still follows the accepted song`, async () => {
+      const { server, open } = setup();
+      const page = open();
+      await page.fill();
+      await page.tap("Post");
+      await until(() => page.posted());
+      server.fail("job", fault);
+      await page.reopen();
+      await until(() => page.text().includes("Posting your song"));
+      expect(page.alert()).toBe("");
+      server.state.phase = "published";
+      await until(() => {
+        if (page.host.querySelector('a[href^="/#song-"]')) return true;
+        window.dispatchEvent(new Event("online"));
+        return false;
+      }, "the accepted job to finish");
+      expect(server.publishes()).toBe(1);
+    });
+
+  for (const beforeClose of [true, false]) {
+    test("two forms opened from the same missing job, second Post " +
+      (beforeClose ? "before and after close" : "only after close"), async () => {
+      const { server, state, store, open, shut } = restored();
+      state.missing = true;
+      const original = open();
+      await original.fill("Unresolved");
+      await original.tap("Post");
+      await until(() => original.alert());
+      const saved = store.saved() as CommunitySongDraft;
+      shut(original);
+      const first = open(), second = open();
+      for (const page of [first, second]) {
+        await page.tap("Post another song");
+        await page.fill();
+        page.press("Remove audio");
+        page.choose("Upload audio", mp3("different master"));
+        await until(() => page.text().includes("different master.mp3"));
+        page.type("song-track-title", "Second recording");
+      }
+      state.missing = false;
+      server.state.phase = "published";
+      await first.tap("Post");
+      await until(() => first.host.querySelector('a[href^="/#song-"]'));
+      const writes = server.writes();
+      const stale = async () => {
+        await second.tap("Post");
+        await until(() => second.posted() || (second.alert() && second.button("Post")?.disabled === false));
+        expect(second.alert()).toContain("This song changed in another tab. Check it and press Post again.");
+        expect(second.title()).toBe("Second recording");
+        expect(server.writes()).toBe(writes);
+        expect(server.jobs()).toBe(2);
+      };
+      if (beforeClose) await stale();
+      first.press("Close song status");
+      await until(() => (store.saved() as CommunitySongDraft)?.requestId === saved.requestId);
+      await stale();
+      expect(store.saved()).toEqual(saved);
+      await second.tap("Post");
+      await until(() => second.posted() || (second.alert() && second.button("Post")?.disabled === false));
+      expect([server.uploads.length, server.publishes(), server.jobs()]).toEqual([2, 2, 2]);
+      expect(server.writes()).toBe(writes);
+      expect(second.alert()).toMatch(/already.*posted/i);
+      expect(second.title()).toBe("Second recording");
+      expect(store.saved()).toEqual(saved);
+    });
+  }
+
+  for (const scenario of ["failed", "held", "unknown", "uncertain", "restored catalog"] as const) {
+    test("after reload, a minute without progress keeps the first song and allows another: " + scenario, async () => {
+      const { server, state, store, open, shut } = restored();
+      const transport = server.transport;
+      // Shared recognition survives a community rollback. Its reservation
+      // keeps the whole first intent, including the time the seal was accepted.
+      const reservations = new Map<string, number>();
+      const conflicts: string[] = [];
+      function reserve(jobId: string, acceptedAt: number) {
+        const first = reservations.get(jobId);
+        if (first !== undefined && first !== acceptedAt) {
+          conflicts.push(jobId);
+          throw new Error("recognition_reservation_conflict");
+        }
+        reservations.set(jobId, acceptedAt);
+      }
+      if (scenario === "restored catalog") {
+        server.transport = async (url, init) => {
+          const reply = await transport(url, init);
+          if (String(url).endsWith("/seal") && reply.ok) {
+            const { jobId } = await reply.clone().json() as { jobId: string };
+            try {
+              reserve(jobId, Date.now());
+            } catch (error) {
+              if (!(error instanceof Error && error.message === "recognition_reservation_conflict")) throw error;
+              server.state.phase = "uncertain";
+              server.state.errorCode = "catalog_pending";
+              return reply;
+            }
+            throw new TypeError("Lost seal reply");
+          }
+          return reply;
+        };
+      } else if (scenario === "unknown") server.fail("job", 503, 503, 503, 503);
+      else {
+        server.state.phase = scenario;
+        server.state.errorCode = scenario === "failed" ? "publication_nonce_taken" : null;
+      }
+      const first = open();
+      await first.fill("Unfinished");
+      await first.tap("Post");
+      if (scenario === "restored catalog") {
+        await until(() => first.button("Try again")?.disabled === false);
+        const row = server.uploads[0]!;
+        const job = row.jobId!;
+        row.jobId = null; // Restore just the community to immediately before seal.
+        await first.tap("Try again");
+        await until(() => first.posted());
+        expect(conflicts).toEqual([job]);
+        expect(reservations.size).toBe(1);
+        expect(row.jobId).toBe(job);
+      }
+      await until(() => first.posted());
+      const saved = store.saved() as CommunitySongDraft;
+      const writes = server.writes();
+      shut(first);
+      state.missing = scenario === "failed" || scenario === "held";
+      const reads = () => server.requests.filter(r => r.startsWith("GET /api/jobs/")).length;
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const page = open();
+        await until(() => page.posted(), "the reloaded job");
+        await vi.advanceTimersByTimeAsync(30_000);
+        const prior = reads();
+        window.dispatchEvent(new Event("online"));
+        await until(() => reads() > prior, "another check of the same job");
+        await vi.advanceTimersByTimeAsync(29_000);
+        if (state.missing) expect(page.button("Post another song")).toBeDefined();
+        else expect(page.button("Post another song")).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1_000);
+        await until(() => page.button("Post another song"), "the way out");
+        expect(page.text()).not.toContain("It doesn’t show here yet.");
+        expect(page.button("Edit song")).toBeUndefined();
+        await page.tap("Post another song");
+        await page.fill("Retitled");
+        await page.tap("Post");
+        await until(() => page.alert() || page.posted());
+        expect(page.alert()).toContain("may already be posted");
+        const before = reads();
+        window.dispatchEvent(new Event("online"));
+        await until(() => reads() > before, "continued observation of the saved song");
+        expect(server.writes()).toBe(writes);
+        expect(server.jobs()).toBe(1);
+        expect(store.saved()).toMatchObject({ requestId: saved.requestId, jobId: saved.jobId, hashes: saved.hashes });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  }
+
+  test("the first minute includes phase changes and repeated checks", async () => {
+    const { server, store, open } = setup();
+    const page = open();
+    await page.fill();
+    server.state.phase = "uncertain";
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await page.tap("Post");
+      await until(() => page.posted());
+      await vi.advanceTimersByTimeAsync(40_000);
+      for (const phase of ["catalog_reserve", "uncertain"]) {
+        server.state.phase = phase;
+        window.dispatchEvent(new Event("online"));
+        await until(() => (store.saved() as CommunitySongDraft).job?.phase === phase);
+      }
+      await vi.advanceTimersByTimeAsync(19_000);
+      expect(page.button("Post another song")).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await until(() => page.button("Post another song"));
+      expect(server.publishes()).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a late receipt follows only the first song while another tab posts a different recording", async () => {
+    const { server, state, store, open, shut } = restored();
+    state.missing = true;
+    const first = open();
+    await first.fill("First song");
+    await first.tap("Post");
+    await until(() => first.alert());
+    const draft = store.saved() as CommunitySongDraft;
+    const second = open();
+    await second.tap("Post another song");
+    await second.fill("Other song");
+    await second.tap("Post");
+    await until(() => second.alert());
+    expect(server.jobs()).toBe(1); // Retitling the same master cannot bypass recovery.
+    second.press("Remove audio");
+    second.choose("Upload audio", mp3("different master"));
+    await until(() => second.text().includes("different master.mp3"));
+    second.type("song-track-title", "Other song");
+    state.missing = false;
+    const release = server.hold("job");
+    const reads = () => server.requests.filter(request => request.startsWith("GET /api/jobs/")).length;
+    const before = reads();
+    window.dispatchEvent(new Event("online"));
+    await until(() => reads() > before, "the original job read");
+    await second.tap("Post");
+    release();
+    await until(() => second.posted() && first.text().includes("Posting your song"));
+    expect(server.jobs()).toBe(2);
+    expect((store.saved() as CommunitySongDraft).body.title).toBe("Other song");
+    shut(first);
+    shut(second);
+    server.state.phase = "published";
+    const reload = open();
+    await until(() => reload.host.querySelector('a[href="/#song-' + server.uploads[1]!.postId + '"]'));
+    await reload.reopen();
+    await until(() => (store.saved() as CommunitySongDraft | null)?.requestId === draft.requestId);
+    shut(reload);
+    const original = open();
+    await until(() => original.host.querySelector('a[href="/#song-' + draft.postId + '"]'));
+    expect((store.saved() as CommunitySongDraft).files.audio.name).toBe("master.mp3");
+    expect(server.publishes()).toBe(2);
+  });
+});
+
+describe("saved song choices and seal delivery", () => {
+  async function interrupted(step: "audio" | "vocals" | "seal", failure: "lose" | "drop" | 503) {
+    const made = setup(), { server, open, store } = made;
+    const page = open();
+    await page.fill();
+    page.type("song-artist", "Fixture band");
+    drawsPictures();
+    page.choose("Upload cover art", picture());
+    await until(() => page.button("Replace cover art"));
+    server.fail(step, failure);
+    await page.tap("Post");
+    await until(() => page.button("Try again")?.disabled === false);
+    const saved = store.saved() as CommunitySongDraft;
+    const remote = server.uploads[0]!.choices;
+    expect(remote.artist).toBe("Fixture band");
+    expect(remote.artwork).toBe(saved.cover!.sha256);
+    return { ...made, page, remote, saved };
+  }
+
+  for (const missing of ["artist", "artwork", "both", "neither"]) {
+    test("one Post restores only absent choices after reload, missing " + missing, async () => {
+      const { server, open, shut, page, remote, saved } = await interrupted("vocals", 503);
+      shut(page);
+      const artist = missing === "both" || missing === "artist";
+      const artwork = missing === "both" || missing === "artwork";
+      if (artist) remote.artist = null;
+      if (artwork) remote.artwork = null;
+      const next = open();
+      await until(() => next.button("Edit song"));
+      await next.tap("Post");
+      await until(() => next.posted());
+      expect(remote.artist).toBe("Fixture band");
+      expect(remote.artwork).toBe(saved.cover!.sha256);
+      expect(server.requests.filter(request => request.endsWith("/artist"))).toHaveLength(artist ? 2 : 1);
+      expect(server.requests.filter(request => request.endsWith("/artwork"))).toHaveLength(artwork ? 2 : 1);
+      expect(server.publishes()).toBe(1);
+    });
+  }
+
+  for (const changed of ["artist", "artwork", "both", "removed", "incomplete read"]) {
+    test("keeps both versions and never seals after a remote change to " + changed, async () => {
+      const { server, open, shut, page, store, remote, saved } = await interrupted("vocals", 503);
+      shut(page);
+      if (changed === "artist" || changed === "both") remote.artist = "Other band";
+      if (changed === "artwork" || changed === "both") remote.artwork = "0x" + "55".repeat(32);
+      if (changed === "removed") Object.assign(remote, { artwork: null, artworkRemoved: true });
+      if (changed === "incomplete read") Reflect.deleteProperty(remote, "artist");
+      remote.revision = "newer";
+      const before = { ...remote }, writes = server.writes();
+      const next = open();
+      await next.tap("Post");
+      await until(() => next.alert() || next.posted());
+      expect(server.writes()).toBe(writes);
+      expect(remote).toEqual(before);
+      expect((store.saved() as CommunitySongDraft).cover).toEqual(saved.cover);
+      expect((store.saved() as CommunitySongDraft).artist).toEqual(saved.artist);
+      await next.tap("Edit song");
+      await until(() => edited(store));
+      expect(next.button("Replace cover art")).toBeDefined();
+      expect(next.host.querySelector<HTMLInputElement>("#song-artist")?.value).toBe("Fixture band");
+    });
+  }
+
+  test("a removal applies to the same restored cover and survives a reload", async () => {
+    const { server, open, shut, page, remote } = await interrupted("vocals", 503);
+    shut(page);
+    const before = { ...remote };
+    const editor = open();
+    await editor.tap("Remove cover art");
+    server.fail("vocals", 503);
+    await editor.tap("Post");
+    await until(() => editor.alert());
+    expect(remote.artwork).toBeNull();
+    shut(editor);
+    Object.assign(remote, before);
+    const next = open();
+    await next.tap("Post");
+    await until(() => next.posted());
+    expect(remote.artwork).toBeNull();
+    expect(server.publishes()).toBe(1);
+  });
+
+  test("a failed comparison or repair cannot seal and two tabs share the retry", async () => {
+    const { server, open, page, remote, saved } = await interrupted("vocals", 503);
+    remote.artwork = null;
+    const other = open();
+    await until(() => other.button("Post")?.disabled === false && other.button("Edit song"));
+    const writes = server.writes();
+    server.fail("item", 503);
+    await page.tap("Try again");
+    await until(() => page.button("Try again")?.disabled === false || page.posted());
+    expect(server.writes()).toBe(writes);
+    server.fail("cover", 503);
+    await page.tap("Try again");
+    await until(() => page.button("Try again")?.disabled === false || page.posted());
+    expect(server.publishes()).toBe(0);
+    expect(remote.artwork).toBeNull();
+    page.press("Try again");
+    other.press("Post");
+    await until(() => page.posted() && other.posted());
+    expect(remote.artwork).toBe(saved.cover!.sha256);
+    expect(server.jobs()).toBe(1);
+    expect(server.publishes()).toBe(1);
+  });
+
+  test("Try again recovers a claimed master after lease expiry without another choice", async () => {
+    const { server, page } = await interrupted("audio", "drop");
+    await page.tap("Try again");
+    await until(() => page.alert().includes("Still finishing"));
+    server.expireLeases();
+    await page.tap("Try again");
+    await until(() => page.posted());
+    expect(server.sent("audio")).toBe(3);
+    expect(server.publishes()).toBe(1);
+    expect(server.uploads).toHaveLength(1);
+  });
+
+  for (const failure of ["drop", 503, "lose"] as const)
+    test("same submission after seal " + failure + " outside the last twenty", async () => {
+      const { server, page, open, shut, saved, store } = await interrupted("seal", failure);
+      shut(page);
+      server.newerSongs(20);
+      const next = open();
+      await next.tap("Try again");
+      await until(() => next.posted());
+      expect(server.jobs()).toBe(1);
+      expect(server.keys).toHaveLength(1);
+      expect((store.saved() as CommunitySongDraft).submissionId).toBe(saved.submissionId);
+      expect(server.sent("audio")).toBe(1);
+      expect(server.requests.filter(request => request.endsWith("/artwork"))).toHaveLength(1);
+    });
+
+  for (const rollback of ["missing", "reserved", "uploading", "missing stem", "changed choice"]) {
+    test("a lost seal and rollback to " + rollback + " cannot create or edit another submission", async () => {
+      const { server, page, open, shut, store, saved, remote } = await interrupted("seal", "lose");
+      shut(page);
+      const row = server.uploads[0]!;
+      if (rollback === "missing") server.remove(row.submissionId);
+      row.jobId = null;
+      if (rollback === "reserved" || rollback === "uploading") row.audio = false;
+      if (rollback === "uploading") row.leased.add("audio");
+      if (rollback === "missing stem") delete row.stems.vocals;
+      if (rollback === "changed choice") remote.artist = "Other band";
+      const writes = server.writes(), next = open();
+      await until(() => next.button("Try again")?.disabled === false || next.button("Edit song"));
+      expect(next.button("Edit song")).toBeUndefined();
+      await next.tap("Try again");
+      await until(() => next.button("Try again")?.disabled === false || next.posted());
+      expect(server.writes()).toBe(writes);
+      expect(store.saved()).toMatchObject({ requestId: saved.requestId, submissionId: saved.submissionId, pending: "seal" });
+      expect(next.button("Post another song")).toBeDefined();
+    });
+  }
 });

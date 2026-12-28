@@ -8,6 +8,7 @@ export interface CommunityClientConfig {
   readonly defaultLanguage: string;
   readonly supportedLanguages: readonly string[];
   readonly mirrors: readonly string[];
+  readonly memberAccess?: { origins: readonly string[]; generation: number; authority: string };
   /** The community posts videos, so Home is their feed. */
   readonly publicVideo?: true;
   readonly signature?: never;
@@ -23,7 +24,7 @@ export type CommunityNotification = Readonly<{ id: string; at: number }> &
     | Readonly<{ kind: "claim_ready"; amountAtomic: string; tokenDecimals: number }>
     | Readonly<{ kind: "dance_reviewed"; verdict: "pass" | "not_passed" }>
     /** `reason` is the host's own code, when it gave one. */
-    | Readonly<{ kind: "video_failed"; reason?: string }>
+    | Readonly<{ kind: "video_failed"; reason?: string; retryUntil?: number; uploadedAt?: number; songTitle?: string }>
     | Readonly<{ kind: "site_job_failing"; job: MaintenanceJob; reason?: string }>
     /** Only for the operator: gone here, not yet from storage or the chain. */
     | Readonly<{ kind: "removal_unfinished" }>
@@ -47,6 +48,7 @@ export type CommunityNotification = Readonly<{ id: string; at: number }> &
 export interface CommunityNotifications {
   readonly schema: "pirate.community-notifications/1";
   readonly communityId: string;
+  readonly viewerAuthorId: string;
   readonly items: readonly CommunityNotification[];
 }
 export interface CreatorConnectionView {
@@ -80,6 +82,8 @@ export interface CommunitySessionView {
   /** Whether this account is the community's designated live host. Display
    * only: the Live API refuses every other account. */
   liveHost?: boolean;
+  /** Named hosts can extend their rolling lease up to this fixed end. */
+  liveRemainingMs?: number;
   /** Only the designated host needs the paid setup controls. */
   livePaid?: true;
   /** Whether this account is the community controller. Display only: every

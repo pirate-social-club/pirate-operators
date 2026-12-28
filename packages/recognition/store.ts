@@ -15,13 +15,15 @@ import {
   verifiedPublication,
   exactCatalogFile,
   type Association,
+  type CatalogEnrollment,
   type CatalogFile,
   type CatalogStatusSnapshot,
+  type RecognitionCatalog,
   type Recording,
   type RecordingState,
   type VerifiedPublication,
 } from "./model.ts";
-import { FAULT_ENDS_AFTER_MS, FAULT_LOOKS, LONGEST_PAUSE_MS, LOOKS_UNBROKEN_MS, servicePause, type FileFault } from "./provider-answers.ts";
+import { FAULT_ENDS_AFTER_MS, FAULT_LOOKS, LONGEST_PAUSE_MS, LOOKS_UNBROKEN_MS, providerAnswer, servicePause, type FileFault } from "./provider-answers.ts";
 import { verificationFromReceipt } from "./verification.ts";
 
 /** Paid verifications that may follow a first inconclusive one at the quick
@@ -380,14 +382,14 @@ export class RecognitionStore {
       .bind(token(), now + leaseMs, id, this.namespace, now, after ?? null, after ?? null)
       .first<Recording>();
   }
-  /** Which enrollment of its audio this is. A deletion ends one, so a file with
-   * this number was stored by the song that has the recording now. */
-  async enrollment(id: string): Promise<number> {
-    const row = await this.database.withSession("first-primary")
-      .prepare("SELECT COALESCE(max(event_id),0) AS n FROM shared_recognition_events WHERE recording_id=? AND kind='deleted'")
-      .bind(id).first<{ n: number }>();
-    insist(row, "recognition_enrollment_unavailable", 503);
-    return row.n;
+  /** Zero starts the first enrollment. Each deletion of this recording
+   * starts the next one. Read both current and earlier IDs in one snapshot. */
+  async enrollment(id: string): Promise<CatalogEnrollment> {
+    const { results } = await this.database.withSession("first-primary")
+      .prepare("SELECT event_id FROM shared_recognition_events WHERE recording_id=? AND kind='deleted' ORDER BY event_id")
+      .bind(id).all<{ event_id: number }>();
+    const ids = [0, ...results.map(row => row.event_id)];
+    return { current: ids.pop()!, earlier: new Set(ids) };
   }
   /** The part of the journal that belongs to the song that has the recording. */
   private static readonly own = `own AS (SELECT event_id,kind,evidence_json,created_at FROM shared_recognition_events WHERE recording_id=?1
@@ -400,16 +402,83 @@ export class RecognitionStore {
       .bind(r.recording_id).first<{ n: number; at: number | null }>();
     return !!row?.at && this.now() - row.at < servicePause(row.n);
   }
-  /** The song's last upload: when it was sent, and the answer saved for it. A
-   * stop after the answer was saved changes nothing. */
-  async lastUpload(r: Recording): Promise<{ sentAt: number; receipt: ProviderResponse | null } | null> {
-    const row = await this.database.withSession("first-primary")
-      .prepare(`WITH ${RecognitionStore.own}, sent AS (SELECT event_id,created_at FROM own u WHERE kind='upload_unknown'
-          AND NOT EXISTS(SELECT 1 FROM own x WHERE x.kind='upload_released' AND json_extract(x.evidence_json,'$.attempt')=json_extract(u.evidence_json,'$.attempt'))
-          ORDER BY event_id DESC LIMIT 1)
-        SELECT created_at AS sent,(SELECT evidence_json FROM own a WHERE a.kind='receipt:upload' AND a.event_id>sent.event_id ORDER BY a.event_id DESC LIMIT 1) AS answer FROM sent`)
-      .bind(r.recording_id).first<{ sent: number; answer: string | null }>();
-    return row && { sentAt: row.sent, receipt: row.answer === null ? null : JSON.parse(row.answer).receipt as ProviderResponse };
+  /** A refusal answers only its own dispatch. Retry timing uses the last
+   * possible send, while cleanup must account for every one of them. */
+  async uploadHistory(r: Recording) {
+    const { results } = await this.database.withSession("first-primary")
+      .prepare(`WITH ${RecognitionStore.own} SELECT kind,created_at,evidence_json FROM own
+        WHERE kind IN ('upload_unknown','upload_released','receipt:upload') ORDER BY event_id`)
+      .bind(r.recording_id).all<{ kind: string; created_at: number; evidence_json: string }>();
+    const sends = new Map<number, { attempt: number; sentAt: number; receipt: ProviderResponse | null }>();
+    for (const row of results) {
+      const { attempt, receipt } = JSON.parse(row.evidence_json);
+      if (row.kind === "upload_unknown") sends.set(attempt, { attempt, sentAt: row.created_at, receipt: null });
+      else if (row.kind === "upload_released") sends.delete(attempt);
+      else {
+        const send = sends.get(attempt);
+        if (send) send.receipt = receipt;
+      }
+    }
+    const attempts = [...sends.values()];
+    const possible = attempts.filter(send => !send.receipt || providerAnswer("upload", send.receipt).stored);
+    return { last: attempts.at(-1), outstanding: possible.at(-1), possibleUploads: possible.map(send => send.attempt) };
+  }
+  /** Remember confirmed copies across selection and acknowledged removals
+   * across restarts. An ID in this history alone never authorizes a new removal. */
+  async cleanupFiles(r: Recording, catalog: RecognitionCatalog, enrollment: CatalogEnrollment) {
+    const { results } = await this.database.withSession("first-primary")
+      .prepare(`WITH ${RecognitionStore.own} SELECT event_id,kind,evidence_json FROM own
+        WHERE kind IN ('processing','failed','deleting','receipt:delete','receipt:lookup','receipt:upload') ORDER BY event_id`)
+      .bind(r.recording_id).all<{ event_id: number; kind: string; evidence_json: string }>();
+    const missing = new Set<string>(), removed = new Set<string>();
+    const uncertain = new Set<string>(), earlier = new Set<string>(), unmarked = new Set<string>();
+    const lastTried = new Map<string, number>(), dispatch = new Map<string, number | null>();
+    let confirmation: ProviderResponse | undefined;
+    for (const row of results) {
+      const { attempt, copies, fileId, receipt, trying } = JSON.parse(row.evidence_json);
+      // Only the last listing after an acknowledgement can confirm cleanup.
+      // Another attempt or receipt invalidates the earlier confirmation.
+      confirmation = removed.size && row.kind === "receipt:lookup" ? receipt : undefined;
+      if (row.kind === "receipt:lookup" || row.kind === "receipt:upload") {
+        // The answer can survive a stop before selection. Its file is still
+        // owed even if the marker disagrees with the send or another answer.
+        for (const copy of catalog.receiptCopies?.(row.kind, r, receipt) ?? []) {
+          // A successful upload answers this dispatch even without an
+          // enrollment echo. A listing without it cannot identify a send.
+          if (row.kind === "receipt:lookup" && copy.enrollment !== enrollment.current) {
+            if (copy.enrollment !== null && enrollment.earlier.has(copy.enrollment)) earlier.add(copy.fileId);
+            else if (copy.unmarked) {
+              // Contrary evidence resolves only a prior title match, never
+              // a marked copy or an outstanding dispatch.
+              if ("foreign" in copy && copy.foreign === true) unmarked.delete(copy.fileId);
+              else unmarked.add(copy.fileId);
+            } else uncertain.add(copy.fileId);
+            continue;
+          }
+          const prior = dispatch.get(copy.fileId);
+          const consistent = (row.kind === "receipt:lookup" || attempt === copy.uploadAttempt) &&
+            (prior === undefined || prior === copy.uploadAttempt);
+          dispatch.set(copy.fileId, consistent ? copy.uploadAttempt : null);
+          if (!removed.has(copy.fileId)) missing.add(copy.fileId);
+        }
+        continue;
+      }
+      for (const id of copies ?? []) if (!removed.has(id)) missing.add(id);
+      if (trying) lastTried.set(trying, row.event_id);
+      // Older attempts may have only a failed receipt identifying the copy.
+      if (!fileId || !receipt || removed.has(fileId)) continue;
+      lastTried.set(fileId, row.event_id);
+      if (receipt.status === 404 || (receipt.status >= 200 && receipt.status < 300)) {
+        removed.add(fileId);
+        missing.delete(fileId);
+      } else missing.add(fileId);
+    }
+    const accounted = new Set([...removed].map(fileId => dispatch.get(fileId)));
+    // Once a removal could otherwise settle the send, check every page
+    // for unresolved siblings. A lone title retains its usual failure path.
+    if (removed.size) for (const id of unmarked) uncertain.add(id);
+    const unresolved = [...uncertain].some(id => !earlier.has(id) && !removed.has(id));
+    return { missing, removed, lastTried, accounted, unresolved, confirmation };
   }
   uploadOver(sentAt: number) {
     return this.now() - sentAt >= LONGEST_PAUSE_MS;
@@ -557,7 +626,7 @@ export class RecognitionStore {
       purpose: "recognition-effect/2",
       recordingId: r.recording_id,
       effect,
-      round: integer(await this.enrollment(r.recording_id), 0, Number.MAX_SAFE_INTEGER),
+      round: integer((await this.enrollment(r.recording_id)).current, 0, Number.MAX_SAFE_INTEGER),
       sourceSha256: hashJson(source),
     });
   }
@@ -573,7 +642,7 @@ export class RecognitionStore {
    * prior state afterwards, the dispatch stays unknown. */
   async releaseDispatch(
     r: Recording,
-    prior: "pending" | "processing" | "verification_unknown",
+    prior: "pending" | "upload_unknown" | "processing" | "verification_unknown",
     effect: "upload" | "verify",
     operationId: string,
   ) {
@@ -644,7 +713,7 @@ export class RecognitionStore {
       )
       .bind(
         `receipt:${kind}`,
-        canonical({ attempt: r.attempt, receipt: value }),
+        canonical({ attempt: r.attempt, receipt: value, ...(kind === "delete" ? { fileId: r.provider_file_id } : {}) }),
         this.now(),
         r.recording_id,
         this.namespace,

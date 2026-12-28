@@ -2130,7 +2130,6 @@ test(
       const web2ScheduledEnv: CommunityEnv = {
         ...(f.env as unknown as CommunityEnv),
         DB: f.db,
-        MEDIA: {} as R2Bucket,
         JOBS: { send: async () => {} } as unknown as Queue<never>,
         ASSETS: {
           fetch: async () => new Response("not found", { status: 404 }),

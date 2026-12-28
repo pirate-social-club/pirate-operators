@@ -9,6 +9,7 @@ import {
   NamePage,
   StoragePage,
 } from "./setup-pages.tsx";
+import { RegisterApprovalPage } from "./wallet-pages.tsx";
 import { SpeechPage } from "./speech-pages.tsx";
 import { PublishingWaitPage, StatusPage, WaitPage } from "./setup-states.tsx";
 import { activateTerms, domain, installRows, publishRows, publishTerms, records, registerRows } from "./setup-story-fixtures.ts";
@@ -48,6 +49,9 @@ export const AddressesHandshakeName: Story = {
 export const Storage: Story = {
   name: "storage",
   render: () => <StoragePage onBack={back} value="FBK3X9M2QW7RT5LP" />,
+  play: async ({ canvasElement }) => {
+    await expect(within(canvasElement).getByRole("link", { name: "Filebase" })).toBeVisible();
+  },
 };
 export const Speech: Story = {
   name: "speech",
@@ -64,6 +68,37 @@ export const WalletWindow: Story = {
 export const Register: Story = {
   name: "register",
   render: () => <ApprovalPage total={4} kind="register" rows={registerRows} />,
+};
+async function checkApprovalCount(root: HTMLElement, expected: string) {
+  const canvas = within(root);
+  const steps = canvas.getByRole("navigation", { name: "Setup steps" });
+  const count = canvas.getByText(expected, { exact: true });
+  await expect(count).toBeVisible();
+  await expect(steps.querySelector('[aria-current="step"]')).toContainElement(count);
+  const label = within(steps).getByText("Approve").getBoundingClientRect();
+  const box = count.getBoundingClientRect();
+  await expect(box.left).toBeGreaterThanOrEqual(label.right);
+  await expect(box.right).toBeLessThanOrEqual(window.innerWidth);
+  await expect(Math.abs(box.top + box.height / 2 - label.top - label.height / 2)).toBeLessThan(2);
+}
+
+export const RegisterRailCount: Story = {
+  render: () => <RegisterApprovalPage countInRail total={3} rows={registerRows} onBack={back} error="not-finished" />,
+  play: async ({ canvasElement }) => {
+    await checkApprovalCount(canvasElement, "1 of 3");
+    const canvas = within(canvasElement);
+    await expect(canvas.getByRole("button", { name: "Back" })).toBeVisible();
+    await expect(canvas.getByRole("alert")).toHaveTextContent("Approval didn’t finish.");
+  },
+};
+export const ActivateRailCount: Story = {
+  render: () => <ApprovalPage countInRail total={4} kind="activate" rows={registerRows} terms={activateTerms} />,
+  play: async ({ canvasElement }) => {
+    await checkApprovalCount(canvasElement, "4 of 4");
+    const canvas = within(canvasElement);
+    await expect(canvas.queryByRole("button", { name: "Back" })).not.toBeInTheDocument();
+    await expect(canvas.getByRole("button", { name: "Approve" })).toBeEnabled();
+  },
 };
 export const InstallPreparing: Story = {
   name: "install-preparing",
@@ -123,7 +158,7 @@ export const ActivateApprove: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(canvas.getByRole("heading", { name: "Turn on Study, Karaoke and Dance" })).toBeVisible();
-    await expect(canvas.getByText("Your site is open, but nobody can post yet. This turns on posting, and lets this server save Study, Karaoke and Dance results.")).toBeVisible();
+    await expect(canvas.getByText("Turns on posting, and saves Study, Karaoke and Dance results.")).toBeVisible();
   },
 };
 export const ActivateDetails: Story = {

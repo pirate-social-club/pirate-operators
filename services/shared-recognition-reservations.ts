@@ -240,6 +240,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
       }
       refreshedBeforeReady=true;
       const enrolled=await s.disposition(p,call,matched);
+      if(enrolled.state==="held") return "held";
       if(enrolled.recording_id) await ports.wakeRecording(enrolled.recording_id);
       // A new recording has its upload still to come, so nothing can be ready.
       if(enrolled.recording_state!=='ready') return "catalog_pending";

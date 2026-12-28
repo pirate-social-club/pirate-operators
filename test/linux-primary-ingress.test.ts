@@ -313,6 +313,14 @@ test("only an unstarted primary can return to setup without a running observatio
     for (const state of [null, "prepared"] as const)
       await assert.rejects(requirePrimaryResume(directory, false, state), /hns_primary_resume_refused/);
     await requirePrimaryResume(directory, false, "running");
+    // A validated intent with containers created before the power cut needs
+    // setup to confirm the return. A missing or malformed intent still fails.
+    const plan = { planId: "plan", planDigest: "1".repeat(64), installationId: "site" };
+    const waiting = { ...plan, state: "unavailable" as const, reason: "original_resources_not_running" };
+    await assert.rejects(requirePrimaryResume(directory, false, waiting));
+    await writeFile(join(directory, "web2-start-intent.json"), JSON.stringify({ ...plan, targetDigest: "2".repeat(64) }));
+    await requirePrimaryResume(directory, false, waiting);
+    await assert.rejects(requirePrimaryResume(directory, false, { ...waiting, planId: "different" }));
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

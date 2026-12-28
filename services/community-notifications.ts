@@ -1,12 +1,15 @@
-import { accountSession, type AuthContext } from "../packages/community/accounts.ts";
+import { accountSession, isMemberAction, type AuthContext } from "../packages/community/accounts.ts";
 import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../apps/web/src/api-contract.ts";
 import { insist } from "../packages/community/common.ts";
+import { failedFileUntil, mayRetry } from "../packages/community-media/validation.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import { dancesToReview, reviewedDances } from "../packages/dance/store.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import { RewardStore } from "../packages/rewards/store.ts";
+import type { StoredMedia } from "./community-media.ts";
 
 const LIMIT = 50;
+const CLAIMED_UNPAID_LIMIT = 500;
 /** Taking a video out of storage and off the chain, or waiting on funds for a
  * post, takes a few runs of the schedule at most. After this long the operator
  * is told. */
@@ -101,11 +104,12 @@ export async function communityNotificationsApi(
     storageLate = now - STORAGE_WAIT_LATE_MS,
     media = ports.dance ? new MediaRepository(db, context.communityId) : null,
     rewardStore = ports.rewards ? new RewardStore(db, ports.rewards) : null,
-    rewardsOperator = ports.rewards !== null && wallet === ports.rewards.operatorWallet.toLowerCase();
+    ordinary = !isMemberAction(request),
+    rewardsOperator = ordinary && ports.rewards !== null && wallet === ports.rewards.operatorWallet.toLowerCase();
   const [prizes, claimedPrizes, dances, videos, removals, waiting, songFunds, videoFunds, speechAt, storageFullAt, rawStorageWaitAt, songCheckAt] =
     await Promise.all([
       rewardStore ? rewardStore.claimable(session.account_id, wallet, now, LIMIT) : [],
-      rewardStore && rewardsOperator ? rewardStore.claimedUnpaid(LIMIT) : [],
+      rewardStore && rewardsOperator ? rewardStore.claimedUnpaid(CLAIMED_UNPAID_LIMIT) : [],
       ports.dance
         ? reviewedDances(db, context.communityId, session.account_id, wallet, LIMIT)
         : [],
@@ -125,7 +129,7 @@ export async function communityNotificationsApi(
       : null;
   const fundsAt = earliest(songFunds, videoFunds),
     failing = ports.failing?.() ?? [],
-    operator = (failing.length + removals.length > 0 || waiting !== null ||
+    operator = ordinary && (failing.length + removals.length > 0 || waiting !== null ||
       fundsAt !== null || speechAt !== null || storageFullAt !== null ||
       storageWaitAt !== null || songCheckAt !== null) &&
       (await ports.controller?.().catch(() => undefined))?.toLowerCase() === wallet;
@@ -151,12 +155,19 @@ export async function communityNotificationsApi(
       at: dance.reviewed_at,
       verdict: dance.verdict,
     })),
-    // When it failed is not kept. A second try keeps the id, so it is told once.
-    ...videos.map((video) => ({
+    // A second try keeps the id, so it is told once.
+    ...videos.map((video: StoredMedia) => ({
       kind: "video_failed" as const,
       id: video.id,
-      at: video.sealedAt ?? video.createdAt,
-      ...(video.error ? { reason: video.error } : {}),
+      at: video.failedAt ?? video.sealedAt ?? video.createdAt,
+      ...(!video.returnError && video.sourceKey && mayRetry(video) && video.error !== "media_source_missing" &&
+        video.error !== "song_withdrawn" && now < failedFileUntil(video)
+        ? {
+            retryUntil: failedFileUntil(video),
+            uploadedAt: video.sealedAt ?? video.createdAt,
+            songTitle: video.songTitle,
+          } : {}),
+      reason: video.returnError ?? video.error,
     })),
     ...(operator ? failing : []).map(({ job, since, code }) => ({
       kind: "site_job_failing" as const,
@@ -206,6 +217,7 @@ export async function communityNotificationsApi(
   const value: CommunityNotifications = {
     schema: "pirate.community-notifications/1",
     communityId: context.communityId,
+    viewerAuthorId: session.author_id,
     items,
   };
   return Response.json(value);

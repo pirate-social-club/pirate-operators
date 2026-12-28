@@ -50,6 +50,14 @@ export const selectedManagedResources = Effect.gen(function* () {
       const db = yield* Cloudflare.D1.Database("HostedDatabase", { name: `${prefix}-hosted-db`, migrations: "./migrations" });
       const registrar = yield* Config.option(Config.Redacted("HOSTED_REGISTRAR_PRIVATE_KEY"));
       const funder = yield* Config.option(Config.Redacted("HOSTED_FUNDER_PRIVATE_KEY"));
+      // beta.85 classifies an existing VPC service by its lookup Type and
+      // serviceId. The stack never adopts or updates the certificate-bearing service.
+      const primary = selectedPackage.configuration.primary;
+      const privateBindings = primary ? {
+        HOSTED_PRIMARY_KEYS: yield* Config.Redacted("HOSTED_PRIMARY_KEYS"),
+        ...Object.fromEntries(primary.routes.map(({ binding, serviceId }: { binding: string; serviceId: string }) =>
+          [binding, { Type: "Cloudflare.VpcService.VpcService", serviceId }])),
+      } : {};
       // The Worker refuses the registrar key without an end time, and after it.
       const until = process.env.HOSTED_REGISTRAR_UNTIL;
       if (Option.isSome(registrar) !== (until !== undefined)) throw new Error("registrar_end_time_required");
@@ -58,7 +66,7 @@ export const selectedManagedResources = Effect.gen(function* () {
         compatibility: { date: "2026-08-06", flags: ["nodejs_compat", "global_fetch_strictly_public"] },
         workersDev: { enabled: true, previewsEnabled: false }, limits: { cpuMs: 30000 },
         observability: { enabled: true, redactQueryString: true, logs: { enabled: true, invocationLogs: true }, traces: { enabled: true, headSamplingRate: 0.1 } },
-        env: { DB: db, HOSTED_COMMUNITY_PROFILE: "hosted-enrollment",
+        env: { DB: db, ...privateBindings, HOSTED_COMMUNITY_PROFILE: "hosted-enrollment",
           HOSTED_COMMUNITY_CONFIGURATION_JSON: JSON.stringify(selectedPackage.configuration),
           HOSTED_COMMUNITY_CONFIGURATION_SHA256: "0x" + createHash("sha256").update(JSON.stringify(selectedPackage.configuration)).digest("hex"),
           ...(Option.isSome(registrar) ? { HOSTED_REGISTRAR_PRIVATE_KEY: registrar.value, HOSTED_REGISTRAR_UNTIL: until! } : {}),

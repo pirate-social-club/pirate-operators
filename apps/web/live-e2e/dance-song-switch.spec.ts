@@ -75,6 +75,11 @@ test("every song offers Dance to visitors, and only the controller sees the swit
     await expect(page.getByText("Fixture song")).toBeVisible();
     await expect(danceLink(page)).toBeVisible();
     await expect(anySwitch(page)).toHaveCount(0);
+    const href = await danceLink(page).getAttribute("href");
+    await page.getByRole("button", { name: "Rewards, 0 activities" }).click();
+    const sheet = page.getByRole("dialog", { name: "Rewards" });
+    await expect(sheet.getByRole("link", { name: "Dance", exact: true })).toHaveAttribute("href", href!);
+    await expect(sheet.getByRole("button", { name: "Lottery terms" })).toHaveCount(0);
   }
 });
 

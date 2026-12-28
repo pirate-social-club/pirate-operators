@@ -164,6 +164,19 @@ export function pairedTelegram(origin: string, stateRoot: string) {
     } as const,
     transport,
     fixture: { credential, username },
+    /** Connecting a bot makes no journal. Its first update does, and a copy needs one.
+     * A chat begins with /start. Until then the bot only asks for it. */
+    async firstUse(call: Ingress) {
+      assert.equal(deliveries.length, 0);
+      await accept(call, { update_id: 1001, message: { ...message(10), text: "/start" } });
+      await waitForCount(2);
+      // Only the song list is pinned, so this is not an error reply.
+      const list = sent(0), pin = deliveries[1]!;
+      assert.deepEqual([pin.method, pin.chat, pin.message], ["pinChatMessage", list.chat, list.message]);
+      await accept(call, { update_id: 1002, message: { ...message(11), text: "/help" } });
+      await waitForCount(3);
+      assert.match(sent(2).text, /^Use \/songs to practise/);
+    },
     async verify(call: Ingress, directory: string, title: string, input: Exercise) {
       assert.deepEqual(registrations, ["getMe", "getWebhookInfo", "setWebhook", "setMyCommands"]);
       assert.ok(webhookProof.length > 0);

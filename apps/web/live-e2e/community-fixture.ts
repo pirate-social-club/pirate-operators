@@ -50,7 +50,11 @@ interface Release {
   errorCode?: string;
   master: Buffer | null;
   artwork: Buffer | null;
+  artworkRemoved: boolean;
+  /** Empty once it was taken away. */
   artist?: string;
+  /** The version of the artist and cover together. */
+  revision: string;
   sealed: boolean;
   stems: Map<
     string,
@@ -111,7 +115,7 @@ export function createLiveFixtureStore(): LiveFixtureStore {
     broadcastsByPost: new Map(),
   };
 }
-function liveSetupView(setup: LiveFixtureSetup) {
+export function liveSetupView(setup: LiveFixtureSetup) {
   return {
     schema: "pirate.community-live/1",
     id: setup.id,
@@ -123,7 +127,7 @@ function liveSetupView(setup: LiveFixtureSetup) {
     updatedAtMs: Date.now(),
   };
 }
-function liveBroadcastView(broadcast: LiveFixtureBroadcast) {
+export function liveBroadcastView(broadcast: LiveFixtureBroadcast) {
   return {
     schema: "pirate.community-live-broadcast/1",
     id: broadcast.id,
@@ -155,6 +159,8 @@ export async function serveCommunity(
   referrerPolicy = "strict-origin",
   options: {
     songs?: boolean;
+    /** Enable ordinary member verification on this community. */
+    boundedSession?: boolean;
     rewards?: boolean;
     feedOutage?: boolean;
     profile?: "loaded" | "unavailable";
@@ -417,6 +423,11 @@ export async function serveCommunity(
       });
     if (path === "/api/media/feed")
       return json({ error: "not_found" }, 404);
+    // This fixture has no discussion service. Writes remain unexpected.
+    if (method === "GET" && path.endsWith("/engagement") && feed().posts.some(({ manifest }) =>
+      path === `/api/public/posts/${manifest.postId}/engagement` ||
+      path === `/api/posts/${manifest.postId}/engagement`))
+      return route.fulfill({ status: 404, body: "not_found" });
     if (path === "/api/feed")
       return feedDown
         ? json({ error: "fixture_feed_unavailable" }, 503)
@@ -430,7 +441,7 @@ export async function serveCommunity(
     if (path === "/api/rewards/offers") return json({ offers: [] });
     if (path === "/api/notifications")
       return authenticated
-        ? json({ schema: "pirate.community-notifications/1", communityId, items: options.notifications ?? [] })
+        ? json({ schema: "pirate.community-notifications/1", communityId, viewerAuthorId: ownerAuthorId, items: options.notifications ?? [] })
         : json({ error: "session_required" }, 401);
     // Membership is independent of the Study/publication behavior under test.
     // Only its authenticated read is simulated; no join or name write is accepted.
@@ -448,6 +459,7 @@ export async function serveCommunity(
       return authenticated
         ? json({
             authenticated: true,
+            ...(options.boundedSession ? { communityId, expiresInMs: 60_000 } : {}),
             authorId: ownerAuthorId,
             mossAddress: "0x" + "2".repeat(40),
             csrf: "fixture-csrf",
@@ -636,6 +648,8 @@ export async function serveCommunity(
           phase: "admission",
           master: null,
           artwork: null,
+          artworkRemoved: false,
+          revision: "initial",
           sealed: false,
           stems: new Map(),
         };
@@ -652,6 +666,14 @@ export async function serveCommunity(
         submissionId: row.submissionId,
         postId: row.postId,
         state: row.sealed ? "sealed" : row.master ? "uploaded" : "reserved",
+        ...(row.sealed ? {} : { choices: {
+          artist: row.artist || null,
+          artwork: row.artwork && hash(row.artwork),
+          artworkMissing: false,
+          revision: row.revision,
+          artistRemoved: row.artist === "",
+          artworkRemoved: row.artworkRemoved,
+        } }),
       });
     }
     const upload =
@@ -662,6 +684,10 @@ export async function serveCommunity(
       const row = releases.find((value) => value.submissionId === upload[1]);
       expect(row).toBeTruthy();
       if (!row) throw new Error("Foreign fixture submission");
+      // As in the service: a change or seal names the version it was based on.
+      const expected = request.headers()["x-pirate-song-revision"],
+        stale = expected !== undefined && expected !== row.revision,
+        revised = () => (expected === undefined ? {} : { revision: row.revision });
       if (upload[2] === "audio") {
         csrf();
         expect(method).toBe("PUT");
@@ -685,6 +711,8 @@ export async function serveCommunity(
         expect(["PUT", "DELETE"]).toContain(method);
         expect(row.sealed).toBe(false);
         if (refuseArtwork) return json({ error: refuseArtwork }, 415);
+        if (stale) return json({ error: "song_choices_changed" }, 409);
+        const before = row.artwork;
         row.artwork =
           method === "PUT" ? Buffer.from(request.postDataBuffer()!) : null;
         if (row.artwork) {
@@ -693,7 +721,12 @@ export async function serveCommunity(
             Buffer.from([0xff, 0xd8, 0xff]),
           );
         }
+        row.artworkRemoved = !row.artwork;
+        // Sending the kept cover again changes nothing.
+        if (expected === undefined || !row.artwork || !before?.equals(row.artwork))
+          row.revision = randomUUID();
         return json({
+          ...revised(),
           artwork: row.artwork && {
             sha256: hash(row.artwork),
             byteLength: row.artwork.byteLength,
@@ -704,8 +737,10 @@ export async function serveCommunity(
         csrf();
         expect(method).toBe("PUT");
         expect(row.sealed).toBe(false);
-        row.artist = request.postDataJSON().artist;
-        return json({ artist: row.artist });
+        if (stale) return json({ error: "song_choices_changed" }, 409);
+        row.artist = request.postDataJSON().artist.trim();
+        row.revision = randomUUID();
+        return json({ artist: row.artist, ...revised() });
       }
       if (upload[2] === "stems") {
         if (!upload[3]) {
@@ -743,6 +778,7 @@ export async function serveCommunity(
           (slot) => row.stems.get(slot)?.state === "sealed",
         ),
       ).toBe(true);
+      if (!row.sealed && stale) return json({ error: "song_choices_changed" }, 409);
       counts.seals++;
       expect(request.postDataJSON()).toEqual({});
       row.sealed = true;

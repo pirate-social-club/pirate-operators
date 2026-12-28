@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 
 from web2_host_setup_base import MIB, require
@@ -16,7 +17,31 @@ FILES = {"release-primary.tar", "image.tar", "release-build-manifest.json", "boo
 def shipment_index(raw):
     index = json.loads(raw)
     require(index.get("schema") == "pirate.web2-release-shipment/1" and set(index["files"]) == FILES, "shipment_kind_unsupported")
+    for name, row in index["files"].items():
+        require(type(row) is dict and type(row.get("size")) is int and row["size"] >= 0, "shipment_size_mismatch", file=name)
     return index
+
+
+def checked_file(f, name, pin, size):
+    if size is None:
+        raw = f.read(16 * MIB + 1)
+        require(len(raw) <= 16 * MIB and hashlib.sha256(raw).hexdigest() == pin, "shipment_digest_mismatch", file=name)
+        return raw
+    require(os.fstat(f.fileno()).st_size == size, "shipment_size_mismatch", file=name)
+    require(hashlib.file_digest(f, "sha256").hexdigest() == pin, "shipment_digest_mismatch", file=name)
+
+
+def staged_file(folder, present, name, pin, size=None):
+    target = folder / name
+    # The service can change entries after handoff. Read the index
+    # from the same descriptor whose bytes match the supplied pin.
+    fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with open(fd, "rb") as f:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and os.path.samestat(info, present[name]),
+                "shipment_file_unsafe", file=name)
+        return checked_file(f, name, pin, size)
 
 
 def words(size):
@@ -24,6 +49,56 @@ def words(size):
 
 
 class SpaceSteps(Record):
+    def shipment_inventory(self, create=False):
+        """Only shipment may create the private download folder."""
+        ship, incoming = self.c["shipment"], self.root / "incoming"
+        partial = self.root / "incoming.partial"
+        found = [path for path in (partial, incoming, self.inbox) if os.path.lexists(path)]
+        require(len(found) <= 1, "shipment_conflict")
+        folder = found[0] if found else partial
+        if not found:
+            if not create:
+                return folder, {}, False
+            folder.mkdir(mode=0o700)
+        collecting, moved = folder == partial, folder == self.inbox
+        root, who = os.geteuid(), self.h.identity()
+        service = (who.get("user", root), who.get("group", os.getegid()))
+        info = folder.lstat()
+        device = self.root.stat().st_dev
+        handed = moved or info.st_uid != root
+        require(stat.S_ISDIR(info.st_mode) and info.st_dev == device and stat.S_IMODE(info.st_mode) == 0o700
+                and (not handed or (not collecting and (info.st_uid, info.st_gid) == service)),
+                "directory_unsafe", path=str(folder))
+
+        # Only the private download directory can be incomplete. The first
+        # transferred file might be gone, leaving no trace of its owner.
+        expected = FILES | {"shipment.json"}
+        present = {p.name: p.lstat() for p in folder.iterdir()}
+        parts = {name + ".part" for name in expected - present.keys()} if "url" in ship else set()
+        require(present.keys() <= expected | parts if collecting else present.keys() == expected, "shipment_files_changed")
+        for name, row in present.items():
+            owned = (row.st_uid, row.st_gid) == service and stat.S_IMODE(row.st_mode) == 0o600
+            require(stat.S_ISREG(row.st_mode) and row.st_dev == device and row.st_nlink == 1
+                    and ((not collecting and owned) or (not handed and row.st_uid == root)), "shipment_file_unsafe", file=name)
+        return folder, present, handed
+
+    def shipment_space(self, raw, files):
+        """Charge only final files still to write. A .part can restart from zero."""
+        if "shipment" in self.done:
+            return 0
+        remaining = len(raw) + sum(row["size"] for row in files.values())
+        if "choices" not in self.done:
+            return remaining  # Initial check, before the setup lock and journal.
+        folder, present, _ = self.shipment_inventory()
+        if "shipment.json" in present:
+            staged_file(folder, present, "shipment.json", self.c["shipment"]["sha256"])
+            remaining -= len(raw)
+        for name, row in files.items():
+            if name in present:
+                staged_file(folder, present, name, row["sha256"], row["size"])
+                remaining -= row["size"]
+        return remaining
+
     def document(self, name, pin, size=None):
         """One small shipment file, without keeping a copy on the host."""
         ship = self.c["shipment"]
@@ -62,7 +137,8 @@ class SpaceSteps(Record):
         is short. Folders on one filesystem share it, so their needs add up."""
         if "install" in self.done:
             return  # The large writes are over.
-        files = shipment_index(self.document("shipment.json", self.c["shipment"]["sha256"]))["files"]
+        raw = self.document("shipment.json", self.c["shipment"]["sha256"])
+        files = shipment_index(raw)["files"]
         def read(name):
             return json.loads(self.document(name, files[name]["sha256"], files[name]["size"]))
         release, plans = read("bootstrap-body.json")["root"], read("release-build-manifest.json")["oci"]["planDirectory"]
@@ -70,7 +146,7 @@ class SpaceSteps(Record):
         def left(step, size):
             return 0 if step in self.done else size
         needs = [
-            ((self.root,), left("shipment", sum(row["size"] for row in files.values())) + left("tools", archive)),
+            ((self.root,), self.shipment_space(raw, files) + left("tools", archive)),
             ((release,), archive),
             ((Path(plans).parent,), left("returned", self.opened_size())), ((self.keys,), 0), ((self.library,), 0),
             # Docker can hold the image packed and unpacked.

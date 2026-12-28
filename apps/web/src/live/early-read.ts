@@ -11,6 +11,8 @@ export type EarlyReads = Map<
 > & {
   readonly publicService?: string | null;
   readonly expectedCommunityId?: string | null;
+  readonly memberGeneration?: number | null;
+  readonly communityOrigin?: string;
 };
 const page = globalThis as { pirateEarlyReads?: EarlyReads };
 const OWNER = "/api/profile/owner";

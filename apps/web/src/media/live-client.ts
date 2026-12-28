@@ -1,3 +1,4 @@
+import { CHAT_HEADER } from "../../../../packages/community/live-chat.ts";
 import type { LiveUploadMetadata } from "./live-capture.ts";
 import {
   parseHttpDate,
@@ -22,6 +23,8 @@ import type {
 const UPLOAD_TIMEOUT_MS = 9_000;
 // The service spends at most 60 s on the final playlist before it answers.
 const END_TIMEOUT_MS = 90_000;
+// Leave time for reconciliation and the first pulse before capture expiry.
+const START_TIMEOUT_MS = 5_000;
 
 /** Bound a request without losing the caller's own cancellation. */
 async function within<T>(ms: number, run: (signal: AbortSignal) => Promise<T>, outer?: AbortSignal): Promise<T> {
@@ -76,19 +79,19 @@ async function parse<T>(response: Response): Promise<T> {
 /** Same-origin authenticated live setup and host publication transport. */
 export function liveClient(
   csrf: () => string,
-  transport: typeof fetch = fetch,
+  transport: (path: string, init: RequestInit, beforeSend?: () => void) => Promise<Response> = fetch,
   clock?: ServerClock,
 ) {
   let captureId = crypto.randomUUID();
   const time = siteTime();
-  const call = async <T>(path: string, init: RequestInit = {}) => {
+  const call = async <T>(path: string, init: RequestInit = {}, beforeSend?: () => void) => {
     const headers = new Headers(init.headers);
     if (init.method && !["GET", "HEAD"].includes(init.method)) {
       headers.set("x-csrf-token", csrf());
       if (path !== "/api/live/setup") headers.set("x-live-capture", captureId);
     }
     const sentAt = performance.now();
-    const response = await transport(path, { ...init, headers, credentials: "same-origin" });
+    const response = await transport(path, { ...init, headers, credentials: "same-origin" }, beforeSend);
     const receivedAt = performance.now();
     const date = response.headers?.get("date") ?? null;
     time.heard(date, sentAt);
@@ -99,7 +102,11 @@ export function liveClient(
       void response.body?.cancel().catch(() => {});
       throw new LiveUploadRejected(status);
     }
-    return parse<T>(response);
+    try { return await parse<T>(response); }
+    catch (error) {
+      if (response.ok && path.endsWith("/go-live")) throw new TypeError("live_service_unavailable");
+      throw error;
+    }
   };
   return {
     now: time.now,
@@ -138,7 +145,39 @@ export function liveClient(
       return reply.setup;
     },
     async goLive(id: string): Promise<LiveGoLiveResponse> {
-      return call<LiveGoLiveResponse>(`/api/live/setup/${id}/go-live`, { method: "POST" });
+      // A reply can stall before headers or while reading JSON. Reconcile
+      // with the same setup and capture while the server can still accept
+      // a pulse. A late response never owns the recorder.
+      // One action gets at most two five-second attempts. A suspended tab
+      // can wake after the capture has expired, even on systems where the
+      // monotonic clock stopped during sleep.
+      const began = performance.now(), wall = Date.now();
+      const elapsed = () => Math.max(performance.now() - began, Date.now() - wall);
+      const timeout = new DOMException("live_request_timeout", "TimeoutError");
+      const start = async () => {
+        const at = elapsed();
+        const until = Math.min(at + START_TIMEOUT_MS, 2 * START_TIMEOUT_MS);
+        const checkDeadline = () => { if (elapsed() >= until) throw timeout; };
+        checkDeadline();
+        const controller = new AbortController();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const answer = await Promise.race([
+            call<LiveGoLiveResponse>(`/api/live/setup/${id}/go-live`,
+              { method: "POST", signal: controller.signal }, checkDeadline),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => { reject(timeout); controller.abort(timeout); }, until - at);
+            }),
+          ]);
+          checkDeadline();
+          return answer;
+        } finally { clearTimeout(timer); }
+      };
+      try { return await start(); }
+      catch (error) {
+        if (error instanceof TypeError || (error instanceof DOMException && error.name === "TimeoutError")) return start();
+        throw error;
+      }
     },
     async heartbeat(id: string, failed: boolean, micOff = false): Promise<void> {
       await call(`/api/live/broadcast/${id}/heartbeat`, {
@@ -177,36 +216,55 @@ export function liveClient(
   };
 }
 
-export async function readPublicLiveBroadcast(
+interface ChatReader {
+  read(): {
+    cursor: string;
+    receive: (broadcast: PublicLiveBroadcastView, chat: unknown) => void;
+  };
+}
+
+type WatchLink = { readonly postId?: string; readonly slug?: string };
+function address(link: WatchLink) {
+  return link.slug ? `/api/public/live-post/${link.slug}` : `/api/public/live/${link.postId}`;
+}
+
+// The public player already asks for this metadata on its own clock. Only a
+// mounted chat on that exact link can opt those requests in.
+const watching = new Map<WatchLink, ChatReader>();
+export function watchLiveChat(link: WatchLink, chat: ChatReader) {
+  watching.set(link, chat);
+  return () => { watching.delete(link); };
+}
+
+export function readPublicLiveBroadcast(
   postId: string,
   transport: typeof fetch = fetch,
-): Promise<PublicLiveBroadcastView> {
-  const response = await transport(`/api/public/live/${postId}`, {
+  host?: ChatReader,
+) {
+  return readMetadata(address({ postId }), transport, host);
+}
+
+export function readPublicLivePostBySlug(slug: string, transport: typeof fetch = fetch) {
+  return readMetadata(address({ slug }), transport);
+}
+
+async function readMetadata(path: string, transport: typeof fetch, host?: ChatReader) {
+  const viewer = !host && [...watching.keys()].find(link => address(link) === path);
+  const reader = host ?? (viewer ? watching.get(viewer) : undefined);
+  const chat = reader?.read();
+  const response = await transport(path, {
     credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(10_000),
+    ...(chat ? { headers: { [CHAT_HEADER]: chat.cursor } } : {}),
   });
   const receivedAt = performance.now();
   const dateMs = parseHttpDate(response.headers?.get("date") ?? null);
-  const reply = await parse<{ broadcast: PublicLiveBroadcastView }>(response);
+  const reply = await parse<{ broadcast: PublicLiveBroadcastView; chat?: unknown }>(response);
   if (reply.broadcast.state === "ended") {
     const remaining = remainingDurationMs(reply.broadcast.replayRemainingMs, reply.broadcast.replayUntilMs, dateMs);
     if (remaining !== undefined) rememberDeadline(reply.broadcast, receivedAt + remaining);
   }
-  return reply.broadcast;
-}
-
-export async function readPublicLivePostBySlug(
-  slug: string,
-  transport: typeof fetch = fetch,
-): Promise<PublicLiveBroadcastView> {
-  const response = await transport(`/api/public/live-post/${slug}`, {
-    credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(10_000),
-  });
-  const receivedAt = performance.now();
-  const dateMs = parseHttpDate(response.headers?.get("date") ?? null);
-  const reply = await parse<{ broadcast: PublicLiveBroadcastView }>(response);
-  if (reply.broadcast.state === "ended") {
-    const remaining = remainingDurationMs(reply.broadcast.replayRemainingMs, reply.broadcast.replayUntilMs, dateMs);
-    if (remaining !== undefined) rememberDeadline(reply.broadcast, receivedAt + remaining);
+  if (chat && (!viewer || (watching.get(viewer) === reader && address(viewer) === path))) {
+    try { chat.receive(reply.broadcast, reply.chat); } catch { /* Keep playback independent. */ }
   }
   return reply.broadcast;
 }

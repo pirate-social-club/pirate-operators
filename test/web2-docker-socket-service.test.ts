@@ -74,6 +74,7 @@ const unitText = (execStart: string, group?: number, runtime?: string) => [
   "",
   "[Service]",
   "Type=simple",
+  "LimitNOFILE=65536",
   `User=${userInfo().username}`,
   ...(group === undefined ? [] : [`SupplementaryGroups=${group}`]),
   ...(runtime === undefined ? [] : [

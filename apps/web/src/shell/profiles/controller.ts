@@ -14,7 +14,7 @@ export type OwnerProfileState =
   | { kind: "ready"; owner: OwnerProfile };
 export interface ProfileControllerState {
   view: OwnerProfileState;
-  mutation: "idle" | "saving" | "unknown" | "conflict";
+  mutation: "idle" | "saving" | "unknown" | "conflict" | "media-unavailable";
 }
 
 /** Private memory belongs to one captured authenticated session, never storage. */
@@ -102,7 +102,12 @@ export function createProfileController(options: {
       if (!task.current()) return;
       if (!identity || owner.profile.authorId !== identity.authorId)
         throw new ProfileRequestError(503, "profile_authority_changed");
-      emit({ ...state, view: { kind: "ready", owner } });
+      // Only a current, validated owner read resolves a revision conflict.
+      // A missing save acknowledgement still needs its original receipt.
+      emit({
+        view: { kind: "ready", owner },
+        mutation: state.mutation === "conflict" ? "idle" : state.mutation,
+      });
     } catch (error) {
       if (task.current()) {
         emit({
@@ -177,14 +182,20 @@ export function createProfileController(options: {
     try {
       result = await options.client.save(body, identity.csrf, task.signal);
     } catch (error) {
-      if (
-        task.current() &&
-        error instanceof ProfileRequestError &&
-        error.code === "media_capacity_full"
-      ) {
-        pending = null;
-        emit({ ...state, mutation: "idle" });
-        return true;
+      if (!task.current()) return;
+      if (error instanceof ProfileRequestError) {
+        // A refused PUT lets the editor correct the draft. A failed lookup
+        // with the same code would say nothing about the original write.
+        if (error.status === 409 && error.code === "profile_media_unavailable") {
+          pending = null;
+          emit({ ...state, mutation: "media-unavailable" });
+          return;
+        }
+        if (error.status === 429 && error.code === "media_capacity_full") {
+          pending = null;
+          emit({ ...state, mutation: "idle" });
+          return true;
+        }
       }
       recover(error, true);
       return;
@@ -211,7 +222,12 @@ export function createProfileController(options: {
       fields: Omit<ProfileMutation, "mutationId" | "expectedRevision">,
     ) {
       sync();
-      if (pending || state.view.kind !== "ready" || !options.identity())
+      if (
+        pending ||
+        state.mutation === "conflict" ||
+        state.view.kind !== "ready" ||
+        !options.identity()
+      )
         throw new Error("profile_save_unavailable");
       pending = Object.freeze({
         ...fields,

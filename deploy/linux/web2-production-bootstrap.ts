@@ -47,9 +47,10 @@ import { openCommunitySpeechVault } from "./community-speech-bootstrap.ts";
 import { communitySpeechSocket } from "./community-release-path.ts";
 import { fetchCommunitySpeechSocket } from "./community-speech-socket.ts";
 import { openCommunityTelegramSetup } from "./community-telegram-bootstrap.ts";
-import { openWeb2EnsMirrorOrDisable } from "./web2-ens-mirror.ts";
+import { openWeb2EnsMirrorOrDisable, readMemberPageForRecovery } from "./web2-ens-mirror.ts";
 import type { EnsListenerProvider } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
 import type { SpeechProbeTransport } from "./community-speech-credential.ts";
+import { primaryCa } from "./primary-admission.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
 import { hasManualEntrance, policyPrimary, reportRedirectDisabled, verifySharedBinding } from "./shared-ingress.ts";
 import { verifyPaidLiveRelease, web2TargetDigest, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
@@ -236,6 +237,9 @@ export async function validateProductionWeb2BootstrapConfiguration(
     const admission = cfg.ensMirrorAdmissionFile;
     const reachable = admission !== undefined && await realpath(admission).then(() => true, () => false);
     const ingress = publicIngressFrom(bindingPolicy.ingress);
+    if (ingress.tls.kind === "hns-primary")
+      assert(ingress.tls.placement?.ipv4 === cfg.dns.serverIpv4 &&
+        cfg.wizardDirectory === join(dirname(ingress.configurationFile), "wizard"), "hns_primary_binding_changed");
     const reason = await verifySharedBinding(ingress, bindingPolicy, cfg.canonicalIngress, [
       cfg.controlDirectory, cfg.wizardDirectory, cfg.keyAgent.web2SigningDirectory,
       dirname(cfg.keyAgent.socket), dirname(cfg.keyAuthenticationFile), dirname(cfg.managedInputsFile),
@@ -930,7 +934,9 @@ export async function createProductionWeb2BootstrapInputs(
           assert.equal(url.origin, cfg.bindingPolicy.body.origin);
           assert.equal(url.pathname, "/api/internal/community-pin-source");
           assert.equal(request.method, "POST");
-          const ca = await readFile(ingress.caFile), payload = Buffer.from(await request.arrayBuffer());
+          const ca = bindingPolicy.ingress.tls.kind === "hns-primary"
+            ? await primaryCa(bindingPolicy.ingress) : await readFile(ingress.caFile);
+          const payload = Buffer.from(await request.arrayBuffer());
           return new Promise<Response>((resolve, reject) => {
             const call = httpsRequest({ hostname: "127.0.0.1", port: ingress.port, servername: url.hostname, ca, agent: false,
               method: request.method, path: url.pathname, headers: { ...Object.fromEntries(request.headers), host: url.host } }, (reply) => {
@@ -999,7 +1005,7 @@ export async function createProductionWeb2BootstrapInputs(
         insist(publishingReader, "web2_renewal_recovery_required", 409);
         await privateDirectory(input.directory);
         let dns: Web2SetupInputs["dns"];
-        if (!named) {
+        if (!named && !policyPrimary(bindingPolicy)) {
           const dnsDirectory = join(input.directory, "dns-journal");
           await mkdir(dnsDirectory, { recursive: true, mode: 0o700 });
           await privateDirectory(dnsDirectory);
@@ -1046,7 +1052,7 @@ export async function createProductionWeb2BootstrapInputs(
                 : {}),
               trust: cfg.trust,
               installationId: cfg.installationId,
-              bindingPolicy,
+              signedPolicy: cfg.bindingPolicy,
               canonicalIngress: cfg.canonicalIngress,
               lease,
               mediaStorage,
@@ -1064,6 +1070,7 @@ export async function createProductionWeb2BootstrapInputs(
                 : {}),
             }))
           : undefined;
+        const ensMirrorDown = !named && !ensMirror && bindingPolicy.ensMirrorAdmissionSha256 !== undefined;
         const redirect = bindingPolicy.ingress?.hnsRedirect;
         let pins: Awaited<ReturnType<typeof openWeb2ConfigurationPins>> | undefined;
         const getPins = async () => {
@@ -1084,6 +1091,7 @@ export async function createProductionWeb2BootstrapInputs(
             ));
         const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, speechService, telegram, dns, hostedOrigin: named, hostInstallationId: cfg.installationId,
           primaryChoice: wizardPrimaryChoice(bindingPolicy, cfg.installationId),
+          ...(policyPrimary(bindingPolicy) ? { primaryIngress: bindingPolicy.ingress } : {}),
           // Only this start's guard can supply the comparison. Missing evidence fails closed.
           serviceHomeMatched: input.serviceHomeMatched === true,
           ensMirror: ensMirror ?? undefined,
@@ -1092,7 +1100,12 @@ export async function createProductionWeb2BootstrapInputs(
           backupCopy: () => readBackupCopy(bindingPolicy.target.stateRoot),
           ...(existsSync(join(bindingPolicy.bindingDirectory, "web2-return.json")) ? { returned: true } : {}),
           // The site runs without it, but Status must not hide that.
-          ensMirrorDown: !named && !ensMirror && bindingPolicy.ensMirrorAdmissionSha256 !== undefined,
+          ensMirrorDown,
+          ...(ensMirrorDown && bindingPolicy.ingress?.phone ? {
+            readMemberPageForRecovery: () => readMemberPageForRecovery({
+              bindingPolicy, trust: cfg.trust, lease, wizardDirectory: input.directory, admissionFile: cfg.ensMirrorAdmissionFile,
+            }),
+          } : {}),
           ...(named ? {} : { handshake: redirect ? handshakeRecords(redirect, cfg.dns.serverIpv4) : null }),
           custody: { assertHeld: () => lease.assertHeld() }, publisherProof, signingOrigin: cfg.signingOrigin, publishing,
           // Only a first-generation installation receives publishing in a later delivery.

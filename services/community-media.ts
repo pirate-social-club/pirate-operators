@@ -34,6 +34,8 @@ import {
   VIDEO_CONSENT,
 } from "../packages/community-media/contracts.ts";
 import {
+  droppedReason,
+  failedFileUntil,
   mayRetry,
   startsAfresh,
   mediaText,
@@ -59,7 +61,7 @@ import {
   processCommunityMedia,
 } from "./community-media-jobs.ts";
 import { CONFIGURATION_OUTDATED } from "../packages/community/publication-permission.ts";
-import { reconcileMediaArtifact } from "./community-media-reconciliation.ts";
+import { putSource, reconcileMediaArtifact } from "./community-media-reconciliation.ts";
 import { atMost, CLIPS_AT_A_TIME } from "./at-most.ts";
 import { postGone } from "./replaced-posts.ts";
 
@@ -132,6 +134,27 @@ export function createPublicPageLook(
   };
 }
 
+// File cleanup can replace the ordinary error with media_source_missing.
+// A returned recording must still require consent even after its files go.
+export type StoredMedia = MediaRecord & { returnError?: string };
+const retryAvailable = (record: StoredMedia) =>
+  record.state === "failed" && !record.returnError && !!record.sourceKey && mayRetry(record);
+
+// Only an upload that never arrived or a confirmed refusal proves nonpublication.
+const unpostedAtExpiry = (record: MediaRecord) =>
+  (record.sealedAt === undefined && !record.attempts) || record.error === CONFIGURATION_OUTDATED;
+
+function missingPublicSource(record: StoredMedia, expired: boolean) {
+  if (record.purpose !== "public-feed" || record.returnError ||
+    (record.state !== "failed" && record.state !== "expired")) return false;
+  if (expired && unpostedAtExpiry(record)) return false;
+  if (record.error === "media_source_missing") return true;
+  // An expired failure can predate the drop marker. A read at the deadline
+  // can also race erasure, with no conditional withdrawal left to fence it.
+  const expiredFailure = expired && (record.failedAt !== undefined || !!record.error);
+  return (record.filesDropped || expiredFailure) && droppedReason(record) === "media_source_missing";
+}
+
 export class CommunityMedia {
   readonly ports: CommunityMediaPorts;
   /** Set for one public request that is answered from proofs already made. */
@@ -165,7 +188,10 @@ export class CommunityMedia {
     return { ...this.ports.quota, owner: await this.ports.owner?.() };
   }
   async quota() {
-    return { ...(await this.places()), room: await this.ports.room?.() };
+    const places = await this.places();
+    const readRoom = this.ports.room?.bind(this.ports);
+    const roomRevision = readRoom && await this.ports.repository.roomRevision();
+    return { ...places, roomRevision, room: await readRoom?.(), readRoom };
   }
   /** Fails while the largest video would be refused for want of space. */
   async requireSpace() {
@@ -210,6 +236,7 @@ export class CommunityMedia {
     postId: string,
     interval?: unknown,
     danceIntent?: unknown,
+    expectedRevision?: string | null,
   ): Promise<MediaIntervalPreflightResult> {
     requireMedia(
       danceIntent === undefined ||
@@ -223,6 +250,7 @@ export class CommunityMedia {
         ? NEW_CHOREOGRAPHY_CLIP_POLICY
         : SONG_CLIP_POLICY;
     const song = await this.songFacts(actor, postId);
+    requireMedia(expectedRevision == null || expectedRevision === String(song.songRevision), "media_song_changed", 409);
     const capability = await this.capability(actor, song);
     requireMedia(capability.allowed, "media_public_posting_not_permitted", 403);
     let evaluated: MediaIntervalPreflightResult["interval"] = null;
@@ -343,6 +371,7 @@ export class CommunityMedia {
         songKey: song.songKey,
         songRevision: song.songRevision,
         audioSha256: song.audioSha256,
+        ...(intent.purpose === "public-feed" ? { songTitle: song.title } : {}),
         ...publicSongBinding(intent, song),
         ...(permanent
           ? {
@@ -455,10 +484,11 @@ export class CommunityMedia {
       leaseUntil: now + MEDIA_LEASE_MS,
     }, now, quota);
     try {
-      await this.ports.bucket.put(sourceKey, bytes, {
-        sha256: before.recordingSha256,
-        onlyIf: { etagDoesNotMatch: "*" },
-      });
+      requireMedia(
+        await putSource(this, receiving, sourceKey, bytes),
+        "media_service_unavailable",
+        503,
+      );
       // Recheck identity immediately before committing received bytes.
       await this.usable(receiving);
       const sealedAt = this.ports.now();
@@ -500,17 +530,13 @@ export class CommunityMedia {
         403,
       );
     }
-    requireMedia(
-      record.state === "failed" &&
-        mayRetry(record) &&
-        record.sourceKey,
-      "media_retry_unavailable",
-      409,
-    );
+    requireMedia(retryAvailable(record), "media_retry_unavailable", 409);
     const quota = await this.quota();
     const now = this.ports.now();
+    requireMedia(now < failedFileUntil(record), "media_retry_unavailable", 409);
     const queued = await this.ports.repository.takePlace(record, {
       state: "queued",
+      failedAt: undefined,
       // A previously failed upload can acquire its first verified binding on retry.
       ...(!record.publicSong ? publicSongBinding(record, song) : {}),
       ...(startsAfresh(record) ? { attempts: 0 } : {}),
@@ -521,13 +547,14 @@ export class CommunityMedia {
     return this.statusOf(queued);
   }
   /** With `unsent`, a private recording that a review already has is refused.
-   * `unlessHeld`: a page that starts over lets go of an unfinished upload, and
-   * the same video may have been finished in another tab since. The save below
-   * fails if either changes after this read. */
+   * With `unlessHeld`, recheck the upload when the page starts over. Another
+   * tab may have finished it or cleanup may have left the device with the
+   * only copy. The revision check also covers a sweep after this read. */
   async withdraw(id: string, actor: MediaActor, only?: "unsent", unlessHeld = false) {
     const record = await this.owned(id, actor);
     requireMedia(
-      !unlessHeld || !["queued", "processing", "publishing", "ready"].includes(record.state),
+      !unlessHeld || (!["queued", "processing", "publishing", "ready"].includes(record.state) &&
+        !missingPublicSource(record, record.state === "expired" || outOfTime(record, this.ports.now()))),
       "media_already_held",
       409,
     );
@@ -585,11 +612,12 @@ export class CommunityMedia {
   recover(after = "") {
     return recoverCommunityMedia(this, after);
   }
-  statusOf(record: MediaRecord): MediaStatus {
+  statusOf(record: StoredMedia): MediaStatus & { sourceMissing?: true } {
     const expired =
       outOfTime(record, this.ports.now()) ||
       (["uploading", "receiving"].includes(record.state) &&
         this.ports.now() >= record.uploadExpiresAt);
+    const atExpiry = expired || record.state === "expired";
     return {
       id: record.id,
       ...(!expired && videoPostingSteps(record, this.ports.now())),
@@ -599,18 +627,13 @@ export class CommunityMedia {
           ? "processing"
           : record.state,
       purpose: record.purpose,
-      error: record.error,
-      canRetry:
-        record.state === "failed" &&
-        mayRetry(record) &&
-        // A dance that a review released has no upload of its own.
-        !!record.sourceKey &&
-        this.ports.now() < record.expiresAt,
+      error: record.returnError ?? record.error,
+      // Keep the notice reason. Losing the source cannot rule out a public post.
+      ...((record.filesDropped || atExpiry) && missingPublicSource(record, atExpiry)
+        ? { sourceMissing: true as const } : {}),
+      canRetry: retryAvailable(record) && this.ports.now() < failedFileUntil(record),
       expiresAt: record.expiresAt,
-      ...((expired || record.state === "expired") &&
-      ((record.sealedAt === undefined && !record.attempts) ||
-        // Set only once nothing was sent, or the contract has refused it.
-        record.error === CONFIGURATION_OUTDATED)
+      ...(atExpiry && unpostedAtExpiry(record)
         ? { posted: false as const }
         : {}),
       ...(record.state === "ready" && this.ports.now() < record.expiresAt

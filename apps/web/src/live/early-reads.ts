@@ -4,7 +4,7 @@
 // session is known. Here only the community's settings are looked at: a
 // community without rewards is not asked for them.
 import type { EarlyReads } from "./early-read.ts";
-import { expectedCommunityId, memberFetch, publicService } from "./member-service.ts";
+import { communityOrigin, expectedCommunityId, memberFetch, memberGeneration, publicService } from "./member-service.ts";
 
 /** Fetches the code of the page this address names beside the application's own,
  * and runs none of it. The build writes the names of the files on this script. */
@@ -31,13 +31,16 @@ function fetchCode(
 }
 
 const page = globalThis as { pirateEarlyReads?: EarlyReads };
-// The application was quicker, and has asked for itself.
-if (!page.pirateEarlyReads) {
+// Only the community origin serves a shared Live player. A separate member
+// page still needs its public configuration, even for an unsupported link.
+if (!page.pirateEarlyReads && (publicService || !location.pathname.startsWith("/posts/"))) {
   const reads: EarlyReads = (page.pirateEarlyReads = new Map());
   // Keep the origin and community together even if the markup changes.
   Object.defineProperties(reads, {
     publicService: { value: publicService || null },
     expectedCommunityId: { value: expectedCommunityId },
+    memberGeneration: { value: memberGeneration },
+    communityOrigin: { value: communityOrigin },
   });
   const ask = (path: string, when?: Promise<unknown>) => {
     const stop = new AbortController();
@@ -56,7 +59,7 @@ if (!page.pirateEarlyReads) {
     reads.set(path, Object.assign(state, { answer, stop, at: performance.now() }));
     return answer;
   };
-  ask("/api/session");
+  if (!publicService) ask("/api/session");
   ask("/.well-known/pirate-client.json");
   ask("/api/public/community");
   const settings = ask("/api/capabilities/opening");
@@ -67,12 +70,14 @@ if (!page.pirateEarlyReads) {
     fetchCode("dance");
   } else if (pathname === "/wallet") {
     // Fails where there are none, and then the page decides for itself.
-    const rewards = settings.then(async (response) => {
-      const said = (await response.clone().json()) as { rewardsPage?: unknown } | null;
-      if (!response.ok || said?.rewardsPage !== true) throw new Error("no_rewards");
-    });
-    ask("/api/rewards/wallet", rewards);
-    ask("/api/rewards/credits?limit=100", rewards);
+    if (!publicService) {
+      const rewards = settings.then(async (response) => {
+        const said = (await response.clone().json()) as { rewardsPage?: unknown } | null;
+        if (!response.ok || said?.rewardsPage !== true) throw new Error("no_rewards");
+      });
+      ask("/api/rewards/wallet", rewards);
+      ask("/api/rewards/credits?limit=100", rewards);
+    }
     fetchCode("wallet");
   } else if (pathname === "/") {
     const params = search ? new URLSearchParams(search) : null;
@@ -98,7 +103,7 @@ if (!page.pirateEarlyReads) {
       } else if (
         hash === "#/account" ||
         hash === "#/settings" ||
-        (!publicService && /^#profile-0x[0-9a-f]{64}$/.test(hash))
+        ((!publicService || memberGeneration) && /^#profile-0x[0-9a-f]{64}$/.test(hash))
       ) {
         fetchCode("profile");
       }

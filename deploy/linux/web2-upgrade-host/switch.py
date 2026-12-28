@@ -17,7 +17,8 @@ def check_primary(h, forward):
     names = dict(saved["names"])
     if forward and (h.done["candidate"].get("names") or {}).get("ens"):
         names["ens"] = True
-    expected.update(generation=generation, priorRoot=root, names=names)
+    expected.update(writer=saved.get("writer"), generation=generation, priorRoot=root, names=names,
+                    primaryAddress=saved.get("primaryAddress"), primaryCertificate=saved.get("primaryCertificate"))
     require(isinstance(current, dict) and all(same(current.get(key), value) for key, value in expected.items()),
             "installed_site_changed", 5)
 

@@ -8,12 +8,14 @@ import {fileURLToPath} from "node:url";
 import {hostedWizardFixture} from "../../../test/fixtures/web2-hosted-wizard.ts";
 const signingOrigin="https://signing.fixture.example";
 
-test("top-level HTTPS signing window binds source, origin, nonce and separate connection/signature outcomes",async({page,context},info)=>{
+for (const host of ["127.0.0.1", "localhost"])
+test("top-level HTTPS signing window binds source, origin, nonce and separate connection/signature outcomes from " + host,async({page,context},info)=>{
   test.setTimeout(120000);const previous=process.cwd();process.chdir(fileURLToPath(new URL("../../../",import.meta.url)));
   const f=await hostedWizardFixture({publishing:true,signingOrigin});
+  const openerOrigin="http://"+host+":"+new URL(f.origin).port;
   let releasePending=()=>{};
   try {
-    await context.addCookies([{name:"wizard_fixture",value:"paired",url:f.origin}]);
+    await context.addCookies([{name:"wizard_fixture",value:"paired",url:openerOrigin}]);
     const penpal=await readFile(new URL(import.meta.resolve("penpal")),"utf8");
     let connectAllowed=false,connectCalls=0,completedConnections=0;
     const connectsByPage=new Map<object,number>();
@@ -51,7 +53,7 @@ test("top-level HTTPS signing window binds source, origin, nonce and separate co
         const remote=await c.promise;await remote.ready();</script>`});
     });
     await page.clock.install();
-    await page.goto(f.origin+"/?setup=linux-web2");
+    await page.goto(openerOrigin+"/?setup=linux-web2");
     // The composed entry derives the earliest incomplete step: with DNS already
     // verified this is media storage, so the wallet screen is reached through
     // the same normal linear path an operator takes.
@@ -68,13 +70,14 @@ test("top-level HTTPS signing window binds source, origin, nonce and separate co
     const open=async(label:string)=>{const event=page.waitForEvent("popup");await page.getByRole("button",{name:label,exact:true}).click();return event;};
     let popup=await open("Connect wallet");
     await expect.poll(()=>popup.evaluate(()=>Boolean((window as unknown as {fixtureRequest:unknown}).fixtureRequest))).toBe(true);
+    expect(popup.url()).toBe(signingOrigin + "/operator-signing?openerOrigin=" + encodeURIComponent(openerOrigin));
     await expect(popup.getByRole("button",{name:/Connect MOSS|Review and sign|Approve/})).toHaveCount(0);
     await expect(popup.locator("pre")).toHaveCount(0);
     const original=await popup.evaluate(()=> (window as unknown as {fixtureRequest:unknown}).fixtureRequest);
     // Same window object, foreign origin: neither the account nor a stale
     // signature may be accepted. Closing restores an explicit retry.
     await popup.goto("https://foreign.fixture.example/");
-    await popup.evaluate(({message,target,address})=>{window.opener.postMessage({...message as object,kind:"response",status:"connected",address,network:"testnet"},target);},{message:original,target:f.origin,address:f.prepareInput.controller});
+    await popup.evaluate(({message,target,address})=>{window.opener.postMessage({...message as object,kind:"response",status:"connected",address,network:"testnet"},target);},{message:original,target:openerOrigin,address:f.prepareInput.controller});
     await stillUnconnected();
     await popup.close();await expect(notFinished).toBeVisible();
     popup=await open("Connect wallet");
@@ -85,15 +88,15 @@ test("top-level HTTPS signing window binds source, origin, nonce and separate co
     const foreignOpening=popup.waitForEvent("popup");
     await popup.evaluate(origin=>window.open(origin+"/operator-signing?openerOrigin="+encodeURIComponent("http://127.0.0.1:1")),signingOrigin);
     const foreign=await foreignOpening;
-    await foreign.evaluate(({message,target,address})=>{window.opener.opener.postMessage({...message as object,kind:"response",status:"connected",address},target);},{message:current,target:f.origin,address:f.prepareInput.controller});
+    await foreign.evaluate(({message,target,address})=>{window.opener.opener.postMessage({...message as object,kind:"response",status:"connected",address},target);},{message:current,target:openerOrigin,address:f.prepareInput.controller});
     await foreign.close();
-    await popup.evaluate(({message,target,address})=>{window.opener.postMessage({...message as object,kind:"response",status:"connected",address},target);},{message:original,target:f.origin,address:f.prepareInput.controller});
+    await popup.evaluate(({message,target,address})=>{window.opener.postMessage({...message as object,kind:"response",status:"connected",address},target);},{message:original,target:openerOrigin,address:f.prepareInput.controller});
     await stillUnconnected();
     await expect.poll(()=>popup.evaluate(()=>Boolean((window as unknown as {fixtureRequest:unknown}).fixtureRequest))).toBe(true);
     await expect(popup.getByRole("button",{name:/Connect MOSS|Review and sign|Approve/})).toHaveCount(0);
     await expect(popup.locator("pre")).toHaveCount(0);
     await popup.evaluate(({target,address})=>{const r=(window as unknown as {fixtureRequest:Record<string,unknown>}).fixtureRequest;
-      window.opener.postMessage({...r,kind:"response",status:"connected",requestDigest:"0x"+"ab".repeat(32),address,network:"testnet"},target);},{target:f.origin,address:f.prepareInput.controller});
+      window.opener.postMessage({...r,kind:"response",status:"connected",requestDigest:"0x"+"ab".repeat(32),address,network:"testnet"},target);},{target:openerOrigin,address:f.prepareInput.controller});
     await expect(notFinished).toBeVisible();await stillUnconnected();
     // Leave both the opener and the HTTPS signing page waiting past the
     // former thirty-minute deadline and past twenty-four hours without cutting
@@ -155,8 +158,8 @@ test("top-level HTTPS signing window binds source, origin, nonce and separate co
       const button=document.createElement('button'),result=document.createElement('output');button.textContent='Timed connection';result.id='timed-result';
       button.onclick=()=>{void wallet.connect().then(()=>{result.textContent='unexpected account';}).catch(error=>{result.textContent=error.message;});};
       document.body.append(button,result);`,resolveDir:process.cwd(),sourcefile:"window-boundary-fixture.ts"},bundle:true,write:false,format:"esm",platform:"browser"});
-    await page.route(f.origin+"/fixture-timeout.js",route=>route.fulfill({contentType:"text/javascript",body:compiled.outputFiles[0]!.text}));
-    await page.addScriptTag({url:f.origin+"/fixture-timeout.js",type:"module"});
+    await page.route(openerOrigin+"/fixture-timeout.js",route=>route.fulfill({contentType:"text/javascript",body:compiled.outputFiles[0]!.text}));
+    await page.addScriptTag({url:openerOrigin+"/fixture-timeout.js",type:"module"});
     const timed=page.waitForEvent("popup");await page.getByRole("button",{name:"Timed connection",exact:true}).click();const timedPopup=await timed;
     await expect(page.locator("#timed-result")).toHaveText("web2_wallet_window_timeout");expect(timedPopup.isClosed()).toBe(true);
     await expect(heading("Register your community")).toBeVisible();expect(await f.preparationCount()).toBe(1);

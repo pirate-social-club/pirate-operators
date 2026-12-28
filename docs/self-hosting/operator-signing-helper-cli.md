@@ -15,7 +15,7 @@ Prepare an operator-owned `0600` JSON file outside Git repositories with exact k
 | `directory` | Canonical absolute `0700` directory owned by the operator. `package` refuses a pre-existing `deployment/` subdirectory. |
 | `journal` | Separate canonical absolute `0700` directory disjoint from `directory`. Stores durable pre-dispatch intent and completion records. |
 | `target` | `{ accountId, projectId }` where `accountId` is a 32-char lowercase hex Cloudflare account ID and `projectId` is the Infisical staging project UUID. |
-| `openerOrigin` | Loopback origin `http://127.0.0.1:<port>` used by `verifyOperatorSigningHelperPreflight` to validate `/operator-signing` framing and HTML digest. |
+| `openerOrigin` | Loopback origin `http://localhost:<port>` used by `verifyOperatorSigningHelperPreflight` to validate `/operator-signing` framing and HTML digest. |
 
 ## Actions
 

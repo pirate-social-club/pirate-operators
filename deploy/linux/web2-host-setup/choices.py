@@ -115,6 +115,8 @@ def load_choices(path):
         require(len(absolute(c["ensMirrorAdmissionFile"])) <= 1024, "choices_path_invalid")
     if "ensName" in c:
         require(ens_name(c["ensName"]), "choices_ens_name_invalid")
+        if "hostnameMode" in c and "returning" not in c:
+            require(c["ensName"] != c["hostname"], "choices_ens_name_invalid")
         # Setup makes this admission itself, so a second one could contradict it.
         require("ensMirrorAdmissionFile" not in c, "choices_ens_name_and_admission_file")
     require("ensName" in c or not {"ensKey", "ensRpcUrl"} & c.keys(), "choices_ens_name_missing")

@@ -19,7 +19,7 @@
  * independent boot, identity, activation, session and post checks. Only a verified host without
  * practice support may use upgradeHandoff.expectPractice=false. It makes no setup changes.
  * Stop the foreground Wizard service on handback. A blocked result requires operator reconciliation.
- * Usage: node harness/wizard-driver.ts --origin http://127.0.0.1:PORT [--sound]
+ * Usage: node harness/wizard-driver.ts --origin http://localhost:PORT [--sound]
  * Private JSON input is read from stdin only. Outputs sanitized JSONL events to stdout.
  */
 import { createRequire } from "node:module";

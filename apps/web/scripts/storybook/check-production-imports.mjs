@@ -39,21 +39,28 @@ const supportPaths = [
   "test/profile-composition-inputs.tsx",
   "test/shell-composition-inputs.tsx",
   "test/song-engagement.tsx",
+  "test/trivia-unconfirmed.tsx",
+  // A live chat that never leaves the page.
+  "test/live-chat-fixture.ts",
   // Puts ?lang=ar in the address for a story.
   "test/story-language.ts",
   // Generated tone, picture and guide clock for the video post stories.
   "test/media-reference/story-doubles.ts",
   "test/media-reference/story-fixtures-media.ts",
-  // Planned display components the app does not import yet. Listed so their
-  // stories are allowed; the check fails once production imports one, which
-  // is when its line goes.
-  "src/verification/verify-sheet.tsx",
-  "src/verification/verify-sheet-locale.ts",
   // The Telegram guest trial is a drawing with made-up answers. No site has it.
   "src/telegram/account-settings.tsx",
   "src/telegram/guest-trial-boundary.ts",
   "src/telegram/guest-trial-contract.ts",
   "src/telegram/guest-trial-route.tsx",
+  // Receipt inspection and independent connection previews have no installed host.
+  "src/shell/trivia-action.tsx",
+  "src/shell/management/provider-flow.ts",
+  "src/shell/management/provider-preview.ts",
+  "src/shell/management/provider-management-fixture.tsx",
+  "src/shell/management/provider-screen.tsx",
+  "src/shell/trivia-model-picker.tsx",
+  "src/shell/connection-key.tsx",
+  "../../packages/community/trivia-settings.ts",
   // Management is drawn but not mounted, apart from its review queue and winners.
   "src/shell/management/account-pages.tsx",
   "src/shell/management/community-management.fixtures.ts",

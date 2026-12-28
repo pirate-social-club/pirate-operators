@@ -94,6 +94,10 @@ export {
   IconStop,
   IconTrash,
 } from "@/components/media/icons";
+import { IconCrown as KitIconCrown } from "@/components/media/icons";
+import { withFilledCrown } from "./ui/icon-crown.tsx";
+export const IconCrown = /*#__PURE__*/ withFilledCrown(KitIconCrown);
+
 export { MediaControlButton } from "@/components/media/media-control-button/media-control-button";
 export { Scrubber } from "@/components/media/scrubber/scrubber";
 export {

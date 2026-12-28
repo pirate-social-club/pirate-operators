@@ -41,12 +41,20 @@ export interface ReviewedMigration {
   readonly feature?: readonly string[];
 }
 
+export const SONG_ENGAGEMENT_MIGRATION = {
+  name: "0033_song_engagement.sql",
+  sha256: "87f4d32de6ef01fdff485b44d653598d69c4d6526e289689f782d370aa57e1de",
+  statements: 6,
+  needs: ["0002_first_song.sql"],
+} as const;
+
 const LIVE = "0029_live.sql", QUICKNET = "0030_quicknet.sql", LIVE_PAID = "0031_live_paid_orders.sql";
 const DANCE_PRIVATE = "0022_dance_private_practice.sql", DANCE_PRIVATE_VERDICT = "0023_dance_private_verdict_release.sql";
 const REWARDS = "0011_manual_rewards.sql", REWARD_CLOSURE = "0014_reward_closure_snapshots.sql";
 
 /** Older than the list, but needed by it. An installed ledger must have these bytes. */
 const NEEDED_PINS: Readonly<Record<string, string>> = {
+  "0002_first_song.sql": "d88276395d3bf52dfbaaa3eee87c5c37b189f71b1cc111ab8de7558fb3ee30f4",
   [REWARDS]: "7de556f8d9619f17eef00f982e5bc483bc15b46afb51967972b1815b2acef7eb",
   [REWARD_CLOSURE]: "f473e9aa10574255000a3cb9632d887aeb0b03cfc50546ccadf45ed5c521666d",
 };
@@ -117,6 +125,7 @@ export const REVIEWED_APPEND_ONLY_MIGRATIONS: readonly ReviewedMigration[] = [
     needs: [QUICKNET],
     feature: [REWARDS],
   },
+  SONG_ENGAGEMENT_MIGRATION,
 ];
 
 /** Names that signed approvals and saved receipts already use. Any other tail

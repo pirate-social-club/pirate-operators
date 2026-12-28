@@ -15,10 +15,11 @@ import { rows, submit } from "./recognition-reservation-helpers.ts";
 export const minutes = (n: number) => n * 60_000;
 type Answer = Response | Error | ((request: Request) => Response | Promise<Response>);
 
-export async function stallFixture(options: { second?: boolean; providerTimer?: ProviderDeadlineTimer; windowSeconds?: number; dailySongs?: () => number | undefined } = {}) {
+export async function stallFixture(options: { second?: boolean; serviceDatabase?: (db: D1Database) => D1Database; providerTimer?: ProviderDeadlineTimer; windowSeconds?: number; dailySongs?: () => number | undefined } = {}) {
   const clock = { offset: 0 }, now = () => Date.now() + clock.offset;
-  const failures: RecognitionFailureEvent[] = [], alerts: RecognitionGateAlert[] = [], identify: Answer[] = [], upload: Answer[] = [];
-  const sent = { identifies: 0, uploads: 0, deletes: 0 }, removal = { fails: false, status: 503 };
+  const failures: RecognitionFailureEvent[] = [], alerts: RecognitionGateAlert[] = [], identify: Answer[] = [], upload: Answer[] = [], lookup: Answer[] = [];
+  const sent = { identifies: 0, uploads: 0, deletes: 0 };
+  const removal: { fails: boolean; status: number; answer?(id: string): Response | undefined } = { fails: false, status: 503 };
   // Distinct songs have distinct fingerprints: the catalog matches only the
   // verification that follows an upload, never another song's original.
   let verify: string | undefined;
@@ -28,7 +29,7 @@ export async function stallFixture(options: { second?: boolean; providerTimer?: 
   };
   const f = await reservationFixture({
     ...(options.second ? { secondCommunity: true, secondCreator: otherOwner } : {}),
-    serviceNow: now, clientNow: now, providerTimer: options.providerTimer, windowSeconds: options.windowSeconds, dailySongs: options.dailySongs,
+    serviceDatabase: options.serviceDatabase, serviceNow: now, clientNow: now, providerTimer: options.providerTimer, windowSeconds: options.windowSeconds, dailySongs: options.dailySongs,
     diagnostics: event => { failures.push(event); }, gateAlerts: alert => { alerts.push(alert); }, timingDiagnostics() {}, reservationTimingDiagnostics() {},
     wrapProvider: inner => ({
       async request(request) {
@@ -40,8 +41,11 @@ export async function stallFixture(options: { second?: boolean; providerTimer?: 
           verify = undefined;
           return Response.json(id ? { status: { code: 0 }, metadata: { custom_files: [{ acrid: id }] } } : { status: { code: 1001 } });
         }
+        if (request.method === "GET" && lookup.length) return answer(lookup.shift()!, request);
         if (request.method === "DELETE") {
           sent.deletes++;
+          const reply = removal.answer?.(new URL(request.url).pathname.split("/").at(-1)!);
+          if (reply) return reply;
           if (removal.fails) return new Response(null, { status: removal.status });
         }
         if (request.method !== "POST") return inner.request(request);
@@ -56,7 +60,7 @@ export async function stallFixture(options: { second?: boolean; providerTimer?: 
   });
   const read = async (table: string) => rows(f.db, `shared_recognition_${table}`);
   return {
-    f, clock, now, failures, alerts, identify, upload, sent, removal, read,
+    f, clock, now, failures, alerts, identify, upload, lookup, sent, removal, read,
     /** The catalog file the next unscripted identification hears. */
     hear(matchId: string) { verify = matchId; },
     /** The service's signed status, requested the way a community polls it. */

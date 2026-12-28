@@ -1,4 +1,4 @@
-import { memberFetch, publicService } from "../../live/member-service.ts";
+import { memberFetch, memberGeneration, publicService } from "../../live/member-service.ts";
 import type {
   OwnerProfile,
   PublicProfile,
@@ -52,9 +52,8 @@ const media = (value: unknown) => {
       path.includes("#"))
   )
     fail();
-  // Relative images and their retries would go to the static host. Keep
-  // the existing fallbacks until profile images have an anonymous transport.
-  return publicService ? null : path;
+  // An edit needs the original reference even while the picture is loading.
+  return publicService && !memberGeneration ? null : path;
 };
 export function decodeProfile(
   value: unknown,
@@ -67,7 +66,8 @@ export function decodeProfile(
     row.communityId !== communityId ||
     (authorId !== undefined && row.authorId !== authorId) ||
     !Number.isSafeInteger(row.revision) ||
-    Number(row.revision) < 0
+    Number(row.revision) < 0 ||
+    (row.returnHeld !== undefined && typeof row.returnHeld !== "boolean")
   )
     fail();
   return {
@@ -79,6 +79,7 @@ export function decodeProfile(
     bio: nullable(row.bio, 4000),
     avatarRef: media(row.avatarRef),
     coverRef: media(row.coverRef),
+    ...(row.returnHeld === true ? { returnHeld: true as const } : {}),
   };
 }
 export interface ProfileVideo {
@@ -115,7 +116,7 @@ export interface ProfileClient {
     signal: AbortSignal,
   ): Promise<ProfileMutationReceipt | null>;
 }
-/** Same-origin cookies only. No central session, credential or storage fallback. */
+/** The member transport selects the cookie or the verified tab. */
 export function createProfileClient(
   communityId: string,
   fetcher: typeof fetch = fetch,
@@ -241,7 +242,9 @@ export function createProfileClient(
           profiles.length
       )
         fail();
-      return profiles;
+      // Feed cards have no guarded picture loader. Never resolve a relative
+      // avatar against the host of the static page.
+      return publicService ? profiles.map(row => ({ ...row, avatarRef: null, coverRef: null })) : profiles;
     },
     async activity(id, cursor, signal) {
       author(id);

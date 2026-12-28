@@ -1,6 +1,14 @@
+import { sharedNamespaceId } from "../packages/community/shared-identity.ts";
+import type { SongSite } from "./telegram-bot-view.ts";
+import { actionPrefix } from "../packages/community/member-actions.ts";
+import { publicEngagement } from "../packages/community/member-reads.ts";
+import { songEngagementProvider, type SongEngagementVery } from "./song-engagement-provider.ts";
+import { songEngagement, type SongVerification } from "./song-engagement.ts";
+import { memberAccess, namedAction, namedMember, namedSocket } from "./named-member.ts";
 import { supportsOrdinarySignIn } from "../packages/community/ordinary-sign-in.ts";
 import { freeOutdatedNonce } from "./outdated-publisher-nonce.ts";
 import { earlierQuicknetPublisher, requireQuicknetAuthority } from "./quicknet-offchain-authority.ts";
+import { launchSongBoard, type LaunchAuthority } from "./launch-leaderboard-host.ts";
 import { publicReport } from "../packages/community/public-report.ts";
 import {
   isRetryableMediaRenderError,
@@ -102,6 +110,7 @@ import { recoverableWeb2Registration } from "../packages/community-setup/linux-w
 import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
 import {
   accountSession,
+  isMemberAction,
   authenticatedWrite,
   ensureCommunityIdentity,
   loginChallenge,
@@ -226,7 +235,9 @@ import {
 } from "./community-public.ts";
 import { authenticatedRegistrationBlock } from "./community-registration-block.ts";
 import { attended, type PublicResultStore } from "./public-result-store.ts";
-import { watchChain } from "./public-chain-watch.ts";
+import { ChainUnreachable, watchChain } from "./public-chain-watch.ts";
+import { collectorClient, collectorDatabase, collectorFetch, guarded, type CollectorCheck, type CollectorPorts } from "./collector-operations.ts";
+import { batchedReadClient } from "../packages/community/chain-batch-limits.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { keptSongProofs, type KeptSongProofs } from "./kept-song-proof.ts";
 import { publicSongAudio, type ProvedSongAudio } from "./public-song-audio.ts";
@@ -337,10 +348,15 @@ export interface DancePrivatePracticeRuntimeInputs {
   renderer: Pick<Fetcher, "fetch">;
   verdictPublisher?: import("./dance-private-verdict-publisher.ts").DancePrivateVerdictPublisher;
 }
+export type SongDispatch = (now: () => number, run: (verify?: SongVerification) => Promise<Response>) => Promise<Response>;
+
 export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv, UpgradeHold {
   QUICKNET_KARAOKE_SOURCE?: string;
   DB: D1Database;
   MEDIA: R2Bucket;
+  /** Mutually exclusive service fixtures. Neither is installed in production. */
+  SONG_ENGAGEMENT?: SongVerification;
+  SONG_ENGAGEMENT_VERY?: SongEngagementVery;
   /** Set by the process entry point. Without it every public read is verified anew. */
   PUBLIC_RESULTS?: PublicResultStore;
   /** Set only by the scheduler, which renews answers before they run out. */
@@ -420,8 +436,10 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv, UpgradeHold
 }
 export interface CommunityDependencies {
   deployment?: CommunityDeploymentProfile;
+  /** No installed source. Only a private verified replay can supply this route. */
+  launchLeaderboard?: LaunchAuthority;
   /** Fresh canonical read for asynchronous publication fences; no request memo. */
-  freshConfiguration?():Promise<CommunityConfig>;
+  freshConfiguration?(check?: CollectorCheck):Promise<CommunityConfig>;
   /** The chain's answer now, also where this request reads on a kept one. */
   liveConfiguration?(): Promise<CommunityConfig>;
   /** Whether a configuration this request has read stands on a chain that is
@@ -444,6 +462,7 @@ export interface CommunityDependencies {
   awaitsSafe?(): Promise<boolean>;
   /** The configuration at a safe block alone, for signed evidence. */
   settledConfiguration?(): Promise<CommunityConfig>;
+  songSite?: SongSite;
   verifyLogin: VerifyLogin;
   creatorHealth(): Promise<boolean>;
   /** Only for a request that shows something: proves the owner's permission,
@@ -1075,6 +1094,24 @@ function dependencies(
   const content=communityIpfsTransport(deployment);
   const transport = (request: Request) =>
     timing.measure("ipfs", () => content(request));
+  const ordinary = { env, client, transport, configurationBytes, setupConfigurationBytes, directoryCheckpoints };
+  function collected(check: CollectorCheck) {
+    // Neither retained Directory events nor member results should be retired
+    // on cancellation. A real Directory refusal still follows the usual path.
+    const guard = Object.assign(() => {
+      try { check(); } catch (cause) { throw new ChainUnreachable("collector_interrupted", { cause }); }
+    }, { signal: check.signal });
+    const send = collectorFetch(guard);
+    return {
+      guard,
+      env: { ...env, DB: collectorDatabase(env.DB, guard) },
+      client: collectorClient(batchedReadClient(timing.chainCall, deployment.rpcUrl, send), guard),
+      transport: communityIpfsTransport(deployment, send),
+      configurationBytes: guarded(configurationBytes, guard),
+      setupConfigurationBytes: guarded(setupConfigurationBytes, guard),
+      directoryCheckpoints: guarded(directoryCheckpoints, guard),
+    };
+  }
   // Each deployment version selects its own closed authenticated reader.
   interface HistoryRead {
     history: CommunityConfig[];
@@ -1083,6 +1120,7 @@ function dependencies(
     /** For its own request only: read while the chain was slow, or before a
      * first installation has its activities. */
     once?: true;
+    hnsNamespace?: Hex;
     web2Registration?: {
       profile: ReturnType<typeof parseWeb2ProfileDocument>;
       through: bigint;
@@ -1096,7 +1134,8 @@ function dependencies(
         blockReads.prove(`${proof}:${deployment.rpcUrl}`, client, prove)
     : undefined;
   /** `asked` when everything has to come from the chain now. */
-  const readSettledSnapshot = async (asked = false): Promise<HistoryRead> => {
+  const readSettledSnapshot = async (asked = false, source = ordinary): Promise<HistoryRead> => {
+    const { env, client, transport, configurationBytes, directoryCheckpoints } = source;
     if (isWeb2Deployment(deployment)) {
       const profile = parseWeb2ProfileDocument(deployment.directoryProfile),
         policy = {
@@ -1116,7 +1155,7 @@ function dependencies(
         origin: deployment.origin,
         slowAllowed,
       });
-      const read = await (sameBlock && !asked ? sameBlock("directory", directory) : directory(client));
+      const read = await (sameBlock && !asked && source === ordinary ? sameBlock("directory", directory) : directory(client));
       if (read.eligibility.status !== "available") {
         insist(await slowAllowed(), "community_authority_unavailable", 503);
         await requireOnlySlow(client, profile, read, policy);
@@ -1125,6 +1164,8 @@ function dependencies(
       return {
         ...(read.eligibility.status === "available" ? {} : { once: true as const }),
         history: [...read.history],
+        ...(read.eligibility.status === "available" && read.eligibility.hnsVerified &&
+          { hnsNamespace: read.verificationSnapshot.hns.proof.namespaceId }),
         web2Registration: {
           profile,
           through: read.blockNumber,
@@ -1146,11 +1187,12 @@ function dependencies(
       ),
     };
   };
-  const readHistorySnapshot = async (asked = false): Promise<HistoryRead> => {
+  const readHistorySnapshot = async (asked = false, source = ordinary): Promise<HistoryRead> => {
+    const { env, client, transport, setupConfigurationBytes } = source;
     let settled: HistoryRead | undefined, refusal: unknown;
     const startedAt = env.PUBLIC_RESULTS?.now();
     try {
-      settled = await readSettledSnapshot(asked);
+      settled = await readSettledSnapshot(asked, source);
     } catch (error) {
       refusal = error;
       // Whichever request finds it, it ends the kept answers of all of them.
@@ -1188,10 +1230,19 @@ function dependencies(
     if (!settled) throw refusal;
     return web2 && behind ? { ...settled, once: true } : settled;
   };
-  const readOrReuse = () =>
-    isWeb2Deployment(deployment) && env.PUBLIC_RESULTS
-      ? reusedAuthority(env.PUBLIC_RESULTS, deployment.directoryProfile.communityId, kept, () => readHistorySnapshot())
-      : readHistorySnapshot();
+  const readOrReuse = (check?: CollectorCheck) => {
+    const read = async () => {
+      if (!check) return readHistorySnapshot();
+      const source = collected(check);
+      // The installation fallback can translate a failed read into a refusal.
+      // Keep a cancelled result out of member authority in either case.
+      try { return await readHistorySnapshot(false, source); }
+      finally { source.guard(); }
+    };
+    return isWeb2Deployment(deployment) && env.PUBLIC_RESULTS
+      ? reusedAuthority(env.PUBLIC_RESULTS, deployment.directoryProfile.communityId, check ? "untouched" : kept, read)
+      : read();
+  };
   const readHistory = async (): Promise<CommunityConfig[]> =>
     (await readOrReuse()).history;
   let historySnapshot: Promise<HistoryRead> | undefined;
@@ -1259,7 +1310,10 @@ function dependencies(
     keptSongs = songProofs({ ...env, DB: danceDb });
   return {
     deployment,
-    freshConfiguration:async()=> (await readHistory()).at(-1)!,
+    async freshConfiguration(check) {
+      try { return (await readOrReuse(check)).history.at(-1)!; }
+      finally { check?.(); } // Restore the claim error outside the authority cache.
+    },
     liveConfiguration: async () => (await readHistorySnapshot(true)).history.at(-1)!,
     ...(sameBlock && blockReads === sameBlockReads ? { shownPermission: <T>(prove: (client: PublicReadPorts["client"]) => Promise<T>) =>
       timing.measure("owner_permission", () => sameBlock("permission", prove)) } : {}),
@@ -1293,6 +1347,14 @@ function dependencies(
     awaitsSafe: async () => !!(await loadHistorySnapshot()).provisional,
     onlySlow: () => slow,
     settledConfiguration: async () => (await readSettledSnapshot(true)).history.at(-1)!,
+    async songSite() {
+      const { history, hnsNamespace } = await readSettledSnapshot(true);
+      const current = history.at(-1)!, grant = memberAccess(current);
+      if (!grant || !hnsNamespace) return;
+      const labels = new URL(deployment.origin).hostname.split(".");
+      if (labels.length !== 2 || sharedNamespaceId(labels[1]) !== hnsNamespace) return;
+      return { ...grant, origin: current.app.origin, communityId: current.communityId };
+    },
     publicReads: ordinaryPublicReads,
     freshPublicAttempt,
     async verifyLogin(address, proof, signature) {
@@ -1459,15 +1521,15 @@ export async function web2PublishingActivationEnvironment(
 export async function communityFetch(
   request: Request, env: CommunityEnv, provided?: CommunityDependencies,
   /** What the server's entry has already read for this very request. */
-  entry: { timing?: RequestTiming; original?: Web2InstalledOriginal } = {},
+  entry: { timing?: RequestTiming; original?: Web2InstalledOriginal; discussion?: SongDispatch } = {},
 ): Promise<Response> {
   const timing = entry.timing ?? new RequestTiming();
-  if (env.PUBLIC_RESULTS && request.method === "POST" && new URL(request.url).pathname === "/api/study/lessons") {
+  if ((env.PUBLIC_RESULTS || isMemberAction(request)) && request.method === "POST" && new URL(request.url).pathname === "/api/study/lessons") {
     const deployment = provided?.deployment ?? deploymentProfile(env),
       reading = isWeb2Deployment(deployment) && await openLessonReading(request, env.DB,
         { communityId: deployment.directoryProfile.communityId, origin: deployment.origin });
     if (reading) {
-      const answer = await answerRequest(reading, env, provided, timing, entry.original),
+      const answer = await answerRequest(reading, env, provided, timing, entry.original, entry.discussion),
         lesson = answer.ok ? (await answer.clone().json()) as { status?: unknown } | null : null;
       if (lesson?.status === "active") {
         const headers = new Headers(answer.headers);
@@ -1477,11 +1539,11 @@ export async function communityFetch(
       }
     }
   }
-  return answerRequest(request, env, provided, timing, entry.original);
+  return answerRequest(request, env, provided, timing, entry.original, entry.discussion);
 }
 async function answerRequest(
   request: Request, env: CommunityEnv, provided: CommunityDependencies | undefined,
-  timing: RequestTiming, installed: Web2InstalledOriginal | undefined,
+  timing: RequestTiming, installed: Web2InstalledOriginal | undefined, discussion?: SongDispatch,
 ): Promise<Response> {
   try {
     const deployment = provided?.deployment ?? deploymentProfile(env);
@@ -1524,12 +1586,37 @@ async function answerRequest(
     return timed(await nativeBusinessResponse({request,env:businessEnv,
       configuration:freshAuthority(actual, deployment),
       privateDance:actual.privateDance,
-      business:()=>communityFetchBusiness(request,businessEnv,actual,Boolean(provided?.privateDance),timing,images,provided)}), pathname, timing);
+      business:()=>communityFetchBusiness(request,businessEnv,actual,Boolean(provided?.privateDance),timing,images,provided,discussion)}), pathname, timing);
   } catch(error) {
     if(error instanceof CommunityError)return timed(Response.json({...(error.details??{}),error:error.code},{status:error.status,headers:{"cache-control":"no-store"}}),new URL(request.url).pathname,timing);
     throw error;
   }
 }
+function checkSiteConfiguration(config: CommunityConfig, deployment: CommunityDeploymentProfile) {
+  insist(
+    config.communityId === deployment.directoryProfile.communityId &&
+      config.app.origin === deployment.origin,
+    "community_configuration_changed",
+    503,
+  );
+  if (isWeb2Deployment(deployment)) insist(config.schema === "pirate.community-config/4" &&
+    config.chainId === deployment.directoryProfile.chainId && config.directory === deployment.directoryProfile.directory &&
+    config.communityKey === deployment.directoryProfile.communityKey && config.installationId === deployment.directoryProfile.installationId &&
+    config.postsContract === deployment.posts.address, "community_configuration_changed", 503);
+  lastController.set(deployment.directoryProfile.communityId, config.controller);
+  return config;
+}
+
+/** The same fresh authority and runtime for direct and collected canonical questions. */
+export function canonicalCatalog(env: CommunityEnv, config: CommunityConfig,
+  timing = new RequestTiming(), ports = dependencies(env, timing, "included"), deployment = deploymentProfile(env)): CollectorPorts {
+  const runtime = ports.releaseRuntime?.(config) ??
+    firstSongRuntime(env, config, async check =>
+      checkSiteConfiguration(await freshAuthority(ports, deployment)(check), deployment), deployment, timing.chainCall);
+  insist(runtime.catalog, "canonical_community_unconfigured", 503);
+  return runtime.catalog;
+}
+
 function freshAuthority(ports: CommunityDependencies, deployment: CommunityDeploymentProfile) {
   if (isWeb2Deployment(deployment)) insist(ports.freshConfiguration, "fresh_community_authority_required", 503);
   return ports.freshConfiguration??ports.configuration;
@@ -1608,6 +1695,7 @@ async function communityFetchBusiness(
   timing = new RequestTiming(),
   images?: CommunityImages,
   providedPorts?: CommunityDependencies,
+  discussion?: SongDispatch,
 ): Promise<Response> {
   const deployment=ports?.deployment??deploymentProfile(env);
   const web2 = isWeb2Deployment(deployment);
@@ -1635,6 +1723,7 @@ async function communityFetchBusiness(
       (request.method === "GET" &&
         (url.pathname === "/.well-known/pirate-client.json" ||
           url.pathname === "/api/public/community" ||
+          publicEngagement(url.pathname + url.search) ||
           url.pathname === "/api/public/songs" ||
           url.pathname === "/api/live/posts" ||
           url.pathname === "/api/feed")) ||
@@ -1695,28 +1784,74 @@ async function communityFetchBusiness(
       communityId: deployment.directoryProfile.communityId,
       origin: deployment.origin,
     };
+    const board = web2 && /^\/api\/posts\/(0x[0-9a-f]{64})\/leaderboard$/.exec(url.pathname);
+    if (web2 && board) {
+      insist(ports.launchLeaderboard, "not_found", 404);
+      insist(request.method === "GET", "method_not_allowed", 405);
+      insist(!url.search && !request.body, "invalid_request", 400);
+      const origin = request.headers.get("origin");
+      insist(origin === null || origin === deployment.origin, "wrong_origin", 403);
+      return reply(await launchSongBoard(request, env.DB, deployment, bytes32(board[1]),
+        ports.launchLeaderboard, ports.now ?? Date.now));
+    }
     const publicReads = ports.publicReads ?? {
       client: megaethReadClient(undefined, deployment.rpcUrl),
       profile: publicPostsProfile(deployment),
     };
-    const checkedConfiguration = (config: CommunityConfig) => {
-      insist(
-        config.communityId === context.communityId &&
-          config.app.origin === context.origin,
-        "community_configuration_changed",
-        503,
-      );
-      if (isWeb2Deployment(deployment)) insist(config.schema === "pirate.community-config/4" &&
-        config.chainId === deployment.directoryProfile.chainId && config.directory === deployment.directoryProfile.directory &&
-        config.communityKey === deployment.directoryProfile.communityKey && config.installationId === deployment.directoryProfile.installationId &&
-        config.postsContract === deployment.posts.address, "community_configuration_changed", 503);
-      lastController.set(context.communityId, config.controller);
-      return config;
-    };
+    const checkedConfiguration = (config: CommunityConfig) => checkSiteConfiguration(config, deployment);
     const configuration = async (fresh = false) =>
       checkedConfiguration(
         await (web2 && fresh ? freshAuthority(ports, deployment)() : ports.configuration()),
       );
+    const hostAvailable = (wallet: string, sessionConfig: CommunityConfig | null) => {
+      if (!livePaymentSelected(env, ports)) return isLiveHost(env, wallet);
+      const owner = env.LIVE_PAID_OWNER;
+      const reader = ports.liveStartAdmission;
+      if (!sessionConfig || !owner || liveHostWallet(env) !== wallet.toLowerCase() ||
+          reader?.owner !== owner || typeof reader.read !== "function" || typeof reader.confirm !== "function" ||
+          typeof ports.liveOrderQuote !== "function" ||
+          "LIVE_PAYMENT_STATUS" in env) return false;
+      // Session discovery can offer checkout only with a matching writer.
+      // Every host action still verifies the setup and purchase independently.
+      try {
+        return livePaidWriterMatches(ports.releaseRuntime?.(sessionConfig)?.liveTransport, env, owner);
+      } catch {
+        return false;
+      }
+    };
+    const settledMember = async () => {
+      insist(ports.settledConfiguration, "community_authority_unavailable", 503);
+      const current = checkedConfiguration(await ports.settledConfiguration());
+      insist(!ports.onlySlow?.(), "community_authority_unavailable", 503);
+      return current;
+    };
+    if (web2 && url.pathname.startsWith(actionPrefix)) {
+      const host = ports.launchLeaderboard, now = ports.now ?? Date.now;
+      return await namedAction(request, env.DB, deployment.planId, security, settledMember, now,
+        inner => communityFetch(inner, env, providedPorts, { timing, discussion }),
+        host && (async (postId, origin, recheck) => reply(await launchSongBoard(
+          request, env.DB, deployment, bytes32(postId), host, now, { origin, recheck }))));
+    }
+    const engagement = web2 && /^\/api\/(public\/)?posts\/(0x[0-9a-f]{64})\/engagement$/.exec(url.pathname);
+    if (engagement) {
+      const postId = engagement[2], now = ports.now ?? Date.now;
+      security.set("cache-control", "no-store");
+      const run = async (verify?: SongVerification) => reply(await songEngagement(request, {
+        db: env.DB, context, postId, now, verify,
+        upgradeHold: env.UPGRADE_HOLD,
+        settled: settledMember,
+        published: async () => {
+          const current = await configuration(!engagement[1]);
+          const records = await publicSongs(env.DB, current, publicReads, postId);
+          insist(records.length === 1, "public_song_not_found", 404);
+          const page = request.headers.get("origin");
+          const pageApproved = !!ports.freshConfiguration && !!ports.settledConfiguration && !ports.onlySlow?.() &&
+            (page === null || page === context.origin || memberAccess(current)?.origins.includes(page) === true);
+          return { controller: current.controller, transaction: records[0].transactionHash, pageApproved };
+        },
+      }, !!engagement[1]));
+      return await (discussion ? discussion(now, run) : run(songEngagementProvider(env, now)));
+    }
     // The bot keeps the message first and works on it later, so taking it does
     // not wait for the chain.
     if (url.pathname === "/api/telegram/webhook" && !url.search) {
@@ -1745,10 +1880,8 @@ async function communityFetchBusiness(
       // the read that delivery opened with. Every later read here is live.
       const held = await runningDeliveryConfiguration(request, env.DB, context.communityId);
       const config = held ? checkedConfiguration(held) : await configuration(true);
-      const runtime = ports.releaseRuntime?.(config) ??
-        firstSongRuntime(env, config, () => configuration(true), deployment, timing.chainCall);
-      insist(runtime.catalog, "canonical_community_unconfigured", 503);
-      return communityCanonicalFetch(request, runtime.catalog, local ? "community-pinner" : "managed", config);
+      return communityCanonicalFetch(request, canonicalCatalog(env, config, timing, ports, deployment),
+        local ? "community-pinner" : "managed", config);
     }
     if (
       ports.privateDance &&
@@ -2612,23 +2745,7 @@ async function communityFetchBusiness(
             sessionPublisher(session.account_id, session.wallet, sessionConfig, onDegraded),
             sessionDanceBootstrap(session.wallet, sessionConfig, onDegraded),
           ]);
-      const hostAvailable = () => {
-        if (!livePaymentSelected(env, ports)) return isLiveHost(env, session.wallet);
-        const owner = env.LIVE_PAID_OWNER;
-        const reader = ports.liveStartAdmission;
-        if (!sessionConfig || !owner || liveHostWallet(env) !== session.wallet.toLowerCase() ||
-            reader?.owner !== owner || typeof reader.read !== "function" || typeof reader.confirm !== "function" ||
-            typeof ports.liveOrderQuote !== "function" ||
-            "LIVE_PAYMENT_STATUS" in env) return false;
-        // Session discovery can offer checkout only with a matching writer.
-        // Every host action still verifies the setup and purchase independently.
-        try {
-          return livePaidWriterMatches(ports.releaseRuntime?.(sessionConfig)?.liveTransport, env, owner);
-        } catch {
-          return false;
-        }
-      };
-      const liveHost = hostAvailable();
+      const liveHost = hostAvailable(session.wallet, sessionConfig);
       const view: CommunitySessionView = {
         authenticated: true,
         ...(sessionConfig && !ports.onlySlow?.() && !sessionDegraded
@@ -2799,6 +2916,7 @@ async function communityFetchBusiness(
         owner,
         ...(reader.confirm ? { confirm: reader.confirm.bind(reader) } : {}),
         ...(reader.unpaid ? { unpaid: reader.unpaid.bind(reader) } : {}),
+        ...(reader.paymentSeen ? { paymentSeen: reader.paymentSeen.bind(reader) } : {}),
         ...(reader.canOffer ? { canOffer: reader.canOffer.bind(reader) } : {}),
         async read(binding) {
           const purchase = await reader.read(binding);
@@ -3146,6 +3264,15 @@ async function communityFetchBusiness(
       (await (kept && ["/.well-known/pirate-client.json", openingCapabilitiesPath].includes(url.pathname)
         ? publicConfiguration(kept)
         : configuration()));
+    const named = web2 && !url.search && /^\/api\/named\/(challenge|verify|session|logout)$/.exec(url.pathname);
+    if (named && config.schema === "pirate.community-config/4" && config.app.memberOrigins?.length &&
+        config.configurationRevision > 2) insist(false, "named_member_revision_unsupported", 409);
+    if (named && memberAccess(config)) {
+      return await namedMember(request, named[1], env.DB, deployment.planId, security, reply,
+        settledMember, ports.verifyLogin, ports.now ?? Date.now, sessionPublisher,
+        (wallet, settled) => hostAvailable(wallet, settled)
+          ? { liveHost: true, ...(paidLiveSelected(env) && { livePaid: true }) } : {});
+    }
     /** The Dance runtime this release installed, or null when its inputs do
      * not verify. */
     const danceRuntime = () => resolveDanceRuntime(config);
@@ -3171,7 +3298,9 @@ async function communityFetchBusiness(
       url.pathname === "/.well-known/pirate-client.json"
     ) {
       const dance = await danceRuntime();
+      const access = web2 ? memberAccess(config) : undefined;
       const boot: CommunityClientConfig = {
+        ...(access && { memberAccess: { ...access, authority: hashJson([deployment.planId, config]) } }),
         schema: "pirate.community-client-config/1",
         communityId: config.communityId,
         canonicalOrigin: config.app.origin,
@@ -3329,6 +3458,9 @@ async function communityFetchBusiness(
         400,
       );
       insist(env.KARAOKE_OPERATOR, "karaoke_unavailable", 503);
+      const from = request.headers.get("origin");
+      if ((from && from !== context.origin) || /^[a-f0-9]{64}$/.test(url.searchParams.get("proof") ?? ""))
+        return env.KARAOKE_OPERATOR.fetch(await namedSocket(request, env.DB, deployment.planId, settledMember, ports.now ?? Date.now));
       // The socket has its ticket's key and no session, so its owner is asked here.
       const owner = await env.DB.prepare(
         `SELECT ${isBlocked("json_extract(owner.value,'$.accountId')")} AS blocked FROM karaoke_state owner WHERE owner.key=?`,
@@ -3435,7 +3567,7 @@ async function communityFetchBusiness(
     }
     if (request.method === "GET" && url.pathname === "/api/feed") {
       const [livePosts, telegram] = await Promise.all([
-        liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()),
+        liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()).catch(() => undefined),
         connectedTelegramBot(env),
       ]);
       const posts = songs?.posts ?? (await publicSongViews(env.DB, config, publicReads, "posted"));
@@ -3445,7 +3577,7 @@ async function communityFetchBusiness(
         communityId: config.communityId,
         posts,
         ...(older ? { older } : {}),
-        livePosts,
+        ...(livePosts ? { livePosts } : {}),
         ...telegram,
       };
       return reply(feed);
@@ -5020,6 +5152,7 @@ export class TelegramSignupFreeStateImplementation {
           botToken: input.botToken,
           communityOrigin: origin,
           scope: registration,
+          ...(config.schema === "pirate.community-config/4" && config.app.memberOrigins?.length && { songSite: ports.songSite }),
           ...(env.TELEGRAM_API_ORIGIN
             ? { apiOrigin: env.TELEGRAM_API_ORIGIN }
             : {}),
@@ -5131,6 +5264,8 @@ export class TelegramSignupFreeStateImplementation {
       registration,
       origin,
       webhookOrigin: origin,
+      // Never redirect media, account callbacks or webhook traffic to the page.
+      ...(config.schema === "pirate.community-config/4" && config.app.memberOrigins?.length && { songSite: ports.songSite }),
       webhookSecret: input.webhookSecret,
       catalog,
       speech: {

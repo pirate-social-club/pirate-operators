@@ -19,6 +19,7 @@ import type { NativeGraph } from "../deploy/linux/full-native-config.ts";
 import { applyWeb2TelegramToGraph } from "../deploy/linux/web2-telegram-release.ts";
 import { evaluateProvisioningInputsPreflight, type ProvisioningInputsBundle } from "../deploy/linux/web2-provisioning-preflight.ts";
 import { createDrawingSender, createHostIdentities, createServiceCredential } from "../deploy/linux/web2-host-keys.ts";
+import { songEngagementScope } from "../services/song-verification.ts";
 import { communityMigrations } from "../harness/package-migrations.ts";
 import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 import { hashJson, hashText } from "../packages/community/common.ts";
@@ -191,6 +192,33 @@ async function composed(t: TestContext, features: HostFacts["features"], release
     issuer: { issuerDigest: "4".repeat(64), trust: { keyId: "host", spki: "spki" } } });
   return { base, compose, services, identities, facts };
 }
+
+test("a disabled song profile binds only this community and adds no provider access", async t => {
+  const { compose, identities, facts } = await composed(t, []);
+  const songEngagement = { enabled: false, veryAppId: "offline-discussion" };
+  const ordinary = (await compose()).provision.bindingPolicyBody.graph;
+  const graph = (await compose({ songEngagement })).provision.bindingPolicyBody.graph;
+  const name = "SONG_ENGAGEMENT_PROFILE_JSON";
+  assert(!ordinary.applicationBindings.some(row => row.name === name));
+  assert.deepEqual(graph.allowedOrigins, ordinary.allowedOrigins);
+  assert.deepEqual(graph.secretBindings, ordinary.secretBindings);
+  assert.deepEqual(graph.applicationBindings.filter(row => row.name !== name), ordinary.applicationBindings);
+  const rows = graph.applicationBindings.filter(row => row.name === name);
+  assert.equal(rows.length, 1);
+  assert.deepEqual(JSON.parse(rows[0]!.text!), {
+    schema: "pirate.song-engagement/1", purpose: "song-engagement", enabled: false,
+    appId: songEngagement.veryAppId, communityId: identities.communityId, scope: songEngagementScope(identities.communityId),
+  });
+  for (const change of [{ enabled: true }, { enabled: 0 }, { veryAppId: "" }, { veryAppId: "bad id" },
+    { scope: "1" }, { communityId: h("b") }, { membership: true }, { fetcher: "service" }])
+    await assert.rejects(compose({ songEngagement: { ...songEngagement, ...change } }));
+  await writeFile(join(facts.paths.tools, "migration-plan.json"), "{}");
+  await assert.rejects(compose({ songEngagement }), /host_setup_song_engagement_migration_required/);
+  const prizes = await composed(t, ["karaoke", "rewards"]);
+  await prizes.compose({ songEngagement });
+  await assert.rejects(prizes.compose({ songEngagement: { ...songEngagement, veryAppId: prizes.services.rewards!.veryAppId } }),
+    /host_setup_song_engagement_invalid/);
+});
 
 test("every feature composes into files that pass the stock policy checks and contain no secret", async t => {
   const { base, compose, services, identities } = await composed(t, ["study", "karaoke", "dance", "live", "rewards"]);

@@ -69,11 +69,13 @@ async function ok<T>(response: Response): Promise<T> {
   assert.equal(response.status, 200, JSON.stringify(value));
   return value as T;
 }
-test(
-  "ordinary Web2 login, song, private Study, assessment and history join without public consent or payment",
+import { practicePage, practiceTab } from "./fixtures/member-practice.ts";
+for (const named of [false, true]) test(
+  named ? "a named tab resumes an open lesson with its header and original owner" : "ordinary Web2 login, song, private Study, assessment and history join without public consent or payment",
   { timeout: 120000 },
   async (t) => {
     const f = await web2FirstSongFixture({
+      ...(named && { memberOrigins: [practicePage] }),
       lyrics:
         "We sail away\nThe tide is high\nWe sing tonight\nThe stars are bright\nWe find our way\nWe greet the day",
     });
@@ -202,6 +204,31 @@ test(
     );
     const id = lesson.lessonId,
       base = "/api/study/lessons/" + id;
+    if (named) {
+      const tab = await practiceTab(app, owner);
+      const resumed = await tab("study/lessons", { requestId: crypto.randomUUID(), song, resume: true, publication: { kind: "private" } });
+      assert.equal((await ok<StudyLesson>(resumed)).lessonId, id);
+      assert.equal(resumed.headers.get("x-study-lesson"), "open");
+      assert.equal((await ok<StudyLesson>(await tab("study/lessons/" + id))).lessonId, id);
+      while (lesson.current) {
+        const path = "study/lessons/" + id + "/attempts";
+        const opened = await ok<{ attempt: StudyAttempt }>(await tab(path, {
+          presentationNumber: lesson.current.presentationNumber, takeNumber: lesson.current.takeNumber,
+        }));
+        heard = opened.attempt.line.text;
+        const audio = new Uint8Array(40000);
+        audio.set([0x1a, 0x45, 0xdf, 0xa3]);
+        const result = await ok<StudyLessonSubmission>(await tab(path + "/" + opened.attempt.attemptId + "/audio", audio));
+        assert.equal(result.attempt.state, "assessed");
+        lesson = result.lesson;
+      }
+      assert.equal(lesson.status, "completed");
+      const history = await ok<{ attempts: StudyAttempt[] }>(await tab("study/lessons/" + id + "/history", {}));
+      assert.equal(history.attempts.length, lesson.progress.total);
+      assert.equal(speechCalls, lesson.progress.total);
+      assert.equal(budget.store.entries("studyPublication:").length, 0);
+      return;
+    }
     // Ways this can fail: the song is proved again although the feed just did; a
     // withdrawn song can still be opened or started from the kept proof; a lesson
     // starts on a kept proof; a wrong guess at the configuration decides

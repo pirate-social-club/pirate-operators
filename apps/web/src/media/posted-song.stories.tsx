@@ -46,7 +46,7 @@ function PostedSongScreen(props: { item: SongSubmissionItem; startAgain?: boolea
           onClose={fn()}
           onCheck={fn()}
           onDismiss={fn()}
-          onStartAgain={props.startAgain ? fn() : undefined}
+          actions={props.startAgain ? { edit: fn(), another: fn() } : undefined}
         />
       </div>
     </main>
@@ -107,10 +107,10 @@ export const PublishedNotInFeedYet: Story = {
       item={{
         ...baseItem,
         view: {
-          status: "reconciling",
+          status: "processing",
           submissionId: baseItem.submissionId,
-          resumable: false,
-          reasonCode: null,
+          phase: "publish",
+          reasonCode: "publication_posted",
         },
       }}
     />

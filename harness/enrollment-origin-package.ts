@@ -5,6 +5,7 @@ import { sha256, type Hex } from "viem";
 import { privateDirectory } from "../deploy/linux/backend-state.ts";
 import { readPrivateText } from "../deploy/linux/installed-records.ts";
 import { canonical, hashText, insist, object } from "../packages/community/common.ts";
+import { primaryMigration } from "../packages/community/hosted-enrollment-store.ts";
 import { hostedCommunityConfiguration } from "../services/hosted-community-runtime.ts";
 import { managedDependencyModules, verifyManagedDependencies } from "./community-dependencies.ts";
 import { ownedManagedPackageDependencies } from "./managed-install-dependencies.ts";
@@ -73,9 +74,11 @@ export async function verifyStockPackage(directory: string, digest: Hex, rebuild
     insist((await file(name)).equals(expected), "stock_stack_changed");
   }
   const [migration] = config.schemaContext.migrations;
+  if (config.primary) insist((await file("migrations/" + primaryMigration.name)).equals(Buffer.from(primaryMigration.sql)),
+    "stock_migration_changed");
   const sql = await file("migrations/0001_hosted_enrollment.sql");
   insist(sql.equals(await readFile("packages/community/schema/hosted-enrollment.sql")) &&
-    sha256(sql).slice(2) === migration!.hash && (await readdir(join(directory, "migrations"))).length === 1,
+    sha256(sql).slice(2) === migration!.hash && (await readdir(join(directory, "migrations"))).length === config.schemaContext.migrations.length,
     "stock_migration_changed");
   const worker = await file("worker/worker.mjs");
   insist(sha256(worker) === pkg.bundleSha256 && (await readdir(join(directory, "worker"))).length === 1,

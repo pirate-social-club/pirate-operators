@@ -1,21 +1,19 @@
 import {
   actorKey,
   sameActor,
+  trialDebitKey,
   type ChatActor,
+  type TelegramTrialDebit,
 } from "../packages/telegram/contracts.ts";
 import type { TelegramSpeechJob } from "./telegram-speech.ts";
 import type { TelegramJournal } from "./telegram-store.ts";
 
-export type TelegramTrialDebit = {
-  actor: ChatActor;
-  lessonId: string;
-  day: number;
-};
+export { trialDebitKey, type TelegramTrialDebit };
+
 export const trialQuotaKey = (actor: ChatActor, day: number) =>
   `trial-quota:${actorKey(actor)}:${day}`;
 export const trialExhaustedKey = (actor: ChatActor, day: number) =>
   `trial-day-exhausted:${actorKey(actor)}:${day}`;
-export const trialDebitKey = (jobId: string) => `trial-quota-debit:${jobId}`;
 
 /** Call in the same transaction as the associated job/lesson transition. */
 export function refundUnsentTrialDebit(

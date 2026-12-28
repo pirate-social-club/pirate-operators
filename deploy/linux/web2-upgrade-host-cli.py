@@ -1,14 +1,16 @@
 #!/usr/bin/python3 -IB
 """Upgrade the community on this server to a downloaded release.
 
-    sudo community-upgrade RELEASE RELEASE_DIGEST [--names] [--speech-units N]
+    sudo community-upgrade RELEASE RELEASE_DIGEST [--names | --update-ens-page | --previous-ens-page] [--speech-units N]
         [--member-speech-units N] [--guest-speech-units N] [--check] [--site NAME]
 
 RELEASE is the commit of a public release, which is then downloaded, or a folder
 with its six files. RELEASE_DIGEST is the digest that the person who approved the
-release gave you, never one from the page of the download. --names first opens a
-page where the owner adds a Handshake name or an ENS name, which the upgrade then
-brings. --speech-units raises how many speech units all members together may use
+release gave you, never one from the page of the download. On a Web2 site,
+--names lets the owner add a Handshake name or an ENS name. A Handshake primary
+cannot add ENS here. --update-ens-page proposes a new listener page only.
+--previous-ens-page proposes the last page instead. Either needs approval of
+the upgrade, then Publish in Settings. --speech-units raises how many speech units all members together may use
 in a day, --member-speech-units how many one member may use, and
 --guest-speech-units how many all Telegram guests together. --check prepares and
 shows the upgrade and stops nothing.
@@ -47,7 +49,7 @@ SOURCE = "source/deploy/linux/"
 NAME = "web2-upgrade-host-cli.py"
 RUN = Path("/run")  # Empty after each start of the server, and never full with the disk.
 ROUNDS, PAUSE = 6, 540  # After so many failures since that start, the boot unit waits longer.
-USAGE = "community-upgrade COMMIT_OR_FOLDER RELEASE_DIGEST [--names] [--speech-units N] [--member-speech-units N] [--guest-speech-units N] [--check] [--site NAME]"
+USAGE = "community-upgrade COMMIT_OR_FOLDER RELEASE_DIGEST [--names | --update-ens-page | --previous-ens-page] [--speech-units N] [--member-speech-units N] [--guest-speech-units N] [--check] [--site NAME]"
 SPEECH = {"--speech-units": "speechDailyUnits", "--member-speech-units": "speechMemberDailyUnits", "--guest-speech-units": "speechGuestDailyUnits"}
 FILES = {"release-primary.tar", "image.tar", "release-build-manifest.json", "bootstrap-body.json", "web2-release-shipment-cli.py"}
 UNSAFE = re.compile(r"""[\s"'`$%;&|<>\\*?\[\]{}()\x00-\x1f\x7f]""")  # The boot unit names the folder.
@@ -89,7 +91,7 @@ def arguments(argv):
     argv = list(argv)
     while argv:
         word = argv.pop(0)
-        if word in ("--names", "--check", "--continue"):
+        if word in ("--names", "--update-ens-page", "--previous-ens-page", "--check", "--continue"):
             flags.add(word)
         elif word == "--site" and argv:
             site = argv.pop(0)
@@ -97,6 +99,8 @@ def arguments(argv):
             units[SPEECH[word]] = int(argv.pop(0))
         else:
             rest.append(word)
+    if len(flags & {"--names", "--update-ens-page", "--previous-ens-page"}) > 1:
+        refuse("usage", usage=USAGE)
     if len(rest) != 2 or not re.fullmatch("[0-9a-f]{64}", rest[1]) or (site and not re.fullmatch("[a-z0-9][a-z0-9-]{0,99}", site)):
         refuse("usage", usage=USAGE)
     if re.fullmatch("[0-9a-f]{40}", rest[0]) and not os.path.isdir(rest[0]):
@@ -329,7 +333,10 @@ def upgrade(folder, digest, flags, site, units=None):
             print(json.dumps({"error": "interrupted", "stage": stage, "next": f"The {'new' if stage == 'done' else 'old'} version is started, "
                               "but it has not answered yet. Repeat the command to look again."}), file=sys.stderr, flush=True)
             return 5
-        if ok and not h.reachable():
+        reachable = h.reachable() if ok else False
+        if ok and reachable is None:
+            say(warning="public_address_not_checked", next="The site answers on this server. Check its Handshake address from another network.")
+        elif ok and not reachable:
             say(warning="public_address_not_reached", next="The site answers on this server, but not at its public address from here. "
                 "Some routers never allow that. Open the site from another network.")
         why = h.done.get("refused") if stage == "rolled_back" else None
@@ -376,7 +383,7 @@ def upgrade(folder, digest, flags, site, units=None):
         if "--continue" in flags and "plan" not in h.done:
             h.disarm()
             return 0
-        if (flags & {"--check", "--names"} or units) and begun:
+        if (flags & {"--check", "--names", "--update-ens-page", "--previous-ens-page"} or units) and begun:
             raise Stop("upgrade_has_begun", 5, stage=stage, next=f"Repeat it plainly: {shlex.join(['sudo', *command])}")
         h.hold_updates(begun)
         if not begun and "--continue" not in flags:
@@ -386,7 +393,8 @@ def upgrade(folder, digest, flags, site, units=None):
                     h.done.pop(key, None)
                 h.save("stage", "ready")
             prepare = Approved(h, folder)
-            prepare.all("--names" in flags, units)
+            page = flags & {"--update-ens-page", "--previous-ens-page"}
+            prepare.all(next(iter(page), "--names" in flags), units)
             if "--check" in flags:
                 say(status="checked", next="Nothing was stopped. Repeat without --check to ask the owner and upgrade.")
                 return 0
@@ -408,6 +416,9 @@ def upgrade(folder, digest, flags, site, units=None):
             return 5 if not switching and "--continue" in flags else 1
         if stop.reason == "upgrade_has_begun" or stop.status == 5:
             repeat = shlex.join(["sudo", *command])
+        elif stop.reason == "web2_upgrade_ens_member_approval_required":
+            changes = {"--names", "--update-ens-page", "--previous-ens-page"}
+            repeat = shlex.join(["sudo", *(part for part in asked if part not in changes)])
         elif stop.reason == "names_already_installed" or "names" in h.done:
             repeat = shlex.join(["sudo", *(part for part in asked if part != "--names")])
         else:

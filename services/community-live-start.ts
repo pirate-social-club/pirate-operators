@@ -40,6 +40,8 @@ export type LiveConfirmation =
   | { phase: "confirming" | "preparing" | "ready"; tx: string; validUntilMs: number; fundedUntilMs?: number; short?: LiveOrderShortfall };
 
 export interface LiveStartAdmission {
+  /** Check a copied order without refreshing its price or pinning a receipt. */
+  paymentSeen?(order: Readonly<Order>): Promise<boolean>;
   canOffer?(binding: Readonly<Binding>, order: Readonly<Order>): Promise<boolean>;
   confirm?(binding: Readonly<Binding>, order: string, actor: string, accountId: string): Promise<LiveConfirmation | null>;
   /** Which of these orders both providers know to be unpaid, asked all at once.

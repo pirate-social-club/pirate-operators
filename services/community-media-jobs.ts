@@ -120,6 +120,96 @@ async function publish(
 }
 
 export const MEDIA_LEASE_MS = 120_000;
+export const renditionKeyForClaim = (service: CommunityMedia, id: string, claim: string) =>
+  `${service.prefix(id)}rendition/${claim}.mp4`;
+
+// Queue delivery and the sweep can overlap on this host. Never finish
+// cleaning a claim while its write is still in flight.
+const writing = new Set<string>();
+export const writingRendition = (claim: string) => writing.has(claim);
+
+// A conversion has facts but no confirmed key while its one
+// conditional PUT is outstanding. Withdrawal preserves the same claim.
+export function reservedRenditionKey(service: CommunityMedia, record: MediaRecord) {
+  if (record.claim && record.rendition && !record.renditionKey &&
+      (record.state === "processing" || record.erasePending))
+    return renditionKeyForClaim(service, record.id, record.claim);
+}
+
+export async function intactRendition(service: CommunityMedia, record: MediaRecord, key = record.renditionKey) {
+  if (!key || !record.rendition) return false;
+  const copy = await service.ports.bucket.get(key);
+  const bytes = copy?.size === record.rendition.bytes
+    ? new Uint8Array(await copy.arrayBuffer()) : undefined;
+  return bytes?.byteLength === record.rendition.bytes && await sha256(bytes) === record.rendition.sha256;
+}
+
+export const RENDITION_FENCE_METADATA_KEY = "renditionFence";
+
+export function isRenditionFenceObject(
+  object: Pick<R2Object, "size" | "customMetadata"> | null | undefined,
+  claim?: string,
+): boolean {
+  if (!object || object.size !== 0) return false;
+  const fencedClaim = object.customMetadata?.[RENDITION_FENCE_METADATA_KEY];
+  return (
+    typeof fencedClaim === "string" &&
+    (claim === undefined ? fencedClaim.length > 0 : fencedClaim === claim)
+  );
+}
+
+export type ReservedRenditionResolution = "intact" | "fenced" | "pending";
+
+async function inspectReservedRendition(
+  service: CommunityMedia,
+  record: MediaRecord,
+  key: string,
+): Promise<"intact" | "fenced" | "absent" | "unknown"> {
+  if (!record.claim || !record.rendition || record.rendition.bytes <= 0) return "unknown";
+  const copy = await service.ports.bucket.get(key);
+  if (!copy) return "absent";
+  if (isRenditionFenceObject(copy, record.claim)) {
+    if (typeof copy.body?.cancel === "function") await copy.body.cancel().catch(() => {});
+    return "fenced";
+  }
+  if (copy.size !== record.rendition.bytes) {
+    if (typeof copy.body?.cancel === "function") await copy.body.cancel().catch(() => {});
+    return "unknown";
+  }
+  const bytes = new Uint8Array(await copy.arrayBuffer());
+  return bytes.byteLength === record.rendition.bytes &&
+    (await sha256(bytes)) === record.rendition.sha256
+    ? "intact"
+    : "unknown";
+}
+
+// Resolve a reserved rendition key after its worker may have stopped before
+// or during the one conditional PUT. When allowed, atomically place a 0-byte
+// conditional tombstone at the exact key so a late worker PUT cannot land.
+export async function resolveReservedRendition(
+  service: CommunityMedia,
+  record: MediaRecord,
+  key: string,
+  allowFence: boolean,
+): Promise<ReservedRenditionResolution> {
+  if (!record.claim || !record.rendition || record.rendition.bytes <= 0) return "pending";
+  try {
+    const initial = await inspectReservedRendition(service, record, key);
+    if (initial === "intact" || initial === "fenced") return initial;
+    if (initial !== "absent" || !allowFence) return "pending";
+    if (typeof service.ports.bucket.put !== "function") return "pending";
+    const created = await service.ports.bucket.put(key, new Uint8Array(0), {
+      onlyIf: { etagDoesNotMatch: "*" },
+      customMetadata: { [RENDITION_FENCE_METADATA_KEY]: record.claim },
+    });
+    if (isRenditionFenceObject(created, record.claim)) return "fenced";
+    const after = await inspectReservedRendition(service, record, key);
+    return after === "intact" || after === "fenced" ? after : "pending";
+  } catch {
+    return "pending";
+  }
+}
+
 export async function processCommunityMedia(
   service: CommunityMedia,
   id: string,
@@ -141,9 +231,10 @@ export async function processCommunityMedia(
   } catch {
     return;
   } // Another consumer owns this generation.
-  const outputKey = `${service.prefix(id)}rendition/${claim}.mp4`;
+  const outputKey = renditionKeyForClaim(service, id, claim);
   const times = new StageTimes();
   let input: Uint8Array | undefined;
+  let written: MediaRecord["rendition"];
   try {
     const song = await service.usable(record);
     if (record.purpose === "public-feed") {
@@ -187,7 +278,6 @@ export async function processCommunityMedia(
         );
       }
     }
-    requireMedia(service.ports.processor, "media_processor_unavailable", 503);
     requireMedia(record.sourceKey, "media_source_missing", 422);
     const source = await service.ports.bucket.get(record.sourceKey);
     requireMedia(source, "media_source_missing", 422);
@@ -199,12 +289,26 @@ export async function processCommunityMedia(
       "media_source_missing",
       422,
     );
+    // A block can leave a committed conversion behind. Verify the bytes
+    // before giving up the processing lease and entering publication.
+    if (record.publicationConsent && await intactRendition(service, record)) {
+      requireMedia(service.ports.now() < record.leaseUntil!, "media_processing_lease_expired", 409);
+      const resumed = await service.ports.repository.save(record, {
+        state: "publishing",
+        expiresAt: NO_LIMIT,
+        claim: undefined,
+        leaseUntil: undefined,
+      });
+      return await publish(service, resumed, times);
+    }
+    requireMedia(service.ports.processor, "media_processor_unavailable", 503);
     const { processor } = service.ports;
     const rendering = record;
     const output = await times.measure("render", () =>
       processor.render(recording, rendering, song));
     requireMedia(
-      output.bytes.byteLength <= 32 * 1024 * 1024 &&
+      output.bytes.byteLength > 0 &&
+        output.bytes.byteLength <= 32 * 1024 * 1024 &&
         output.bytes.byteLength === output.facts.bytes &&
         (await sha256(output.bytes)) === digest(output.facts.sha256),
       "media_rendition_mismatch",
@@ -217,11 +321,48 @@ export async function processCommunityMedia(
       "media_rendition_invalid",
       422,
     );
-    await service.ports.bucket.put(outputKey, output.bytes, {
-      sha256: output.facts.sha256,
-      onlyIf: { etagDoesNotMatch: "*" },
-      httpMetadata: { contentType: "video/mp4" },
+    if (record.publicationConsent && record.videoPost) {
+      // A stored intent still names the original bytes. Never replace a
+      // signed post or change the bytes of a pin that may have started.
+      requireMedia(
+        !record.videoPost.operation && !record.videoPost.transactionHash &&
+          record.videoPost.video.sha256 === "0x" + output.facts.sha256,
+        "media_rendition_mismatch",
+        422,
+      );
+    }
+    const replacing = record.publicationConsent && (record.renditionKey !== undefined || record.readyAt !== undefined);
+    requireMedia(service.ports.now() < record.leaseUntil!, "media_processing_lease_expired", 409);
+    if (record.renditionKey && record.renditionKey !== record.sourceKey)
+      await service.ports.bucket.delete(record.renditionKey);
+    // Withdrawal during render or the old delete must fence this PUT.
+    // Once reserved, the claim owns these exact bytes even after expiry.
+    record = await service.ports.repository.save(record, {
+      renditionKey: undefined,
+      rendition: output.facts,
     });
+    // Leave an expired post-reservation claim to recovery instead of deleting
+    // a key that a concurrent sweeper may already have fenced with a tombstone.
+    if (service.ports.now() >= record.leaseUntil!) return;
+    writing.add(claim);
+    try {
+      const stored = await service.ports.bucket.put(outputKey, output.bytes, {
+        sha256: output.facts.sha256,
+        onlyIf: { etagDoesNotMatch: "*" },
+        httpMetadata: { contentType: "video/mp4" },
+      });
+      if (!stored) return;
+    } catch {
+      // A lost reply may hide a committed write. No second PUT. An absent
+      // or unreadable result leaves the claim reserved for recovery.
+      if (!(await intactRendition(service, record, outputKey).catch(() => false))) return;
+    } finally {
+      writing.delete(claim);
+    }
+    written = output.facts;
+    if (replacing) {
+      record = await service.ports.repository.save(record, { renditionKey: outputKey });
+    }
     await service.usable(record);
     if (record.purpose === "public-feed") {
       requireMedia(
@@ -267,6 +408,7 @@ export async function processCommunityMedia(
       outputKey,
       "rendition",
       error,
+      written,
     );
     const code =
       error instanceof Error && /^media_[a-z_]+$/.test(error.message)

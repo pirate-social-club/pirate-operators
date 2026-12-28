@@ -1,8 +1,10 @@
+import { forgetChatAuthor } from "./community-live-chat.ts";
 import {
   accountSession,
   authenticatedWrite,
 } from "../packages/community/accounts.ts";
 import { blockKey, isBlocked } from "../packages/community/blocks.ts";
+import { isHeldProfileText } from "../packages/community-profile/store.ts";
 import { exact, insist, jsonBody } from "../packages/community/common.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import type { CommunityProfilePorts } from "./community-profiles.ts";
@@ -42,7 +44,8 @@ export async function blockedAccounts(
   const prefix = blockKey(""), end = prefix.slice(0, -1) + ";";
   const rows = await db
     .prepare(
-      `SELECT a.author_id AS authorId, p.display_name AS displayName
+      `SELECT a.author_id AS authorId,
+        CASE WHEN p.display_name IS NOT NULL AND NOT ${isHeldProfileText("p.community_id", "p.account_id")} THEN p.display_name END AS displayName
       FROM karaoke_state k JOIN community_accounts a ON a.account_id = substr(k.key, ?)
       LEFT JOIN community_profiles p ON p.account_id = a.account_id AND p.community_id = ?
       WHERE k.key >= ? AND k.key < ? ORDER BY CAST(k.value AS INTEGER) DESC, a.author_id ASC`,
@@ -117,5 +120,6 @@ export async function accountBlock(
         .bind(key, String(now()))
     : db.prepare("DELETE FROM karaoke_state WHERE key=?").bind(key)
   ).run();
+  if (blocked) forgetChatAuthor(db, context.communityId, author);
   return { blocked };
 }

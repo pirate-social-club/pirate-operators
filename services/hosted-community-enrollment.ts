@@ -11,6 +11,8 @@ import {
   jsonBody,
   object,
 } from "../packages/community/common.ts";
+import { primaryError, recheckPrimary, registrationApproval, rememberInstallation, requirePrimaryInstallation } from "./hosted-primary-approval.ts";
+import { VerifierFailure, isVerifierReason, observedPeer } from "../packages/community/hns-verifier-exchange.ts";
 import { preparePin, readBounded } from "../packages/community/ipfs.ts";
 import { validateWeb2Configuration } from "../packages/community/web2-config-manifest.ts";
 import {
@@ -25,6 +27,7 @@ import {
 import { prepareWeb2Registration } from "../packages/community/web2-registration-chain.ts";
 import {
   assertDeployment,
+  enrollmentDocument,
   enrollmentTypedData,
   ownPolicy,
   policyHash,
@@ -39,6 +42,7 @@ import {
   allOperations,
   ownHostedSchemaContext,
   assertHostedSchema,
+  checkBudgetNamespace,
   ensureBudgetNamespace,
   findInvite,
   loadEnrollment,
@@ -74,11 +78,19 @@ function checkHostedRequest(r: HostedRuntime, request: Request) {
   // No cookies or ambient authority; proofs are required on every action.
   insist(!request.headers.has("cookie"), "cookie_authority_not_supported", 403);
 }
-export async function readHostedRequest(r: HostedRuntime, request: Request) {
+async function readCheckedRequest(
+  r: HostedRuntime,
+  request: Request,
+  initializeBudget: boolean,
+) {
   checkHostedRequest(r, request);
   await assertHostedSchema(r.db, r.schemaContext);
-  await ensureBudgetNamespace(r.db, r.policy);
+  if (initializeBudget) await ensureBudgetNamespace(r.db, r.policy);
+  else await checkBudgetNamespace(r.db, r.policy);
   return jsonBody(request, 128 * 1024);
+}
+export async function readHostedRequest(r: HostedRuntime, request: Request) {
+  return readCheckedRequest(r, request, true);
 }
 export function hostedResponse(value: unknown, status = 200) {
   return new Response(
@@ -170,12 +182,9 @@ export async function publicHostedStatus(r: HostedRuntime, e: Enrollment, purpos
  * HTTPS site immediately before the registrar signs or broadcasts registration.
  * The response is not evidence transported across time: it must be a fresh
  * no-store readback from the enrollment's exact origin, and every validated
- * configuration field must equal the configuration committed in the enrollment. */
-export async function verifyHostedInstallation(
-  r: HostedRuntime,
-  e: Enrollment,
-  commitmentValue: unknown,
-): Promise<void> {
+ * configuration field must equal the enrollment for registration, or the
+ * safe authorized configuration for recovery or a later recheck. */
+async function checkPublisher(r: HostedRuntime, e: Enrollment, expected = e.plan.config) {
   const origin = new URL(e.plan.config.app.origin);
   insist(origin.protocol === "https:", "installation_origin_not_https", 409);
   const url = new URL("/.well-known/pirate-community.json", origin);
@@ -184,6 +193,10 @@ export async function verifyHostedInstallation(
   url.searchParams.set("communityId", e.plan.profile.communityId);
   url.searchParams.set("installationId", e.plan.profile.installationId);
   url.searchParams.set("nonce", nonce);
+  if (r.primary?.listed(origin.origin)) {
+    requirePrimaryInstallation(r, e);
+    insist(r.readInstallation, "hns_verifier_unavailable", 503);
+  }
   const transport = r.readInstallation ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
   let response: Response;
   try {
@@ -194,7 +207,9 @@ export async function verifyHostedInstallation(
       headers: { accept: "application/json" },
       signal: AbortSignal.timeout(10000),
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof VerifierFailure && isVerifierReason(error.reason))
+      throw new CommunityError(error.reason, 503);
     throw new CommunityError("installation_https_unavailable", 503);
   }
   insist(response.status === 200, "installation_https_unavailable", 503);
@@ -229,7 +244,7 @@ export async function verifyHostedInstallation(
     throw new CommunityError("installation_readback_invalid", 503);
   }
   insist(
-    canonical(installed) === canonical(e.plan.config),
+    canonical(installed) === canonical(expected),
     "installation_configuration_mismatch",
     409,
   );
@@ -255,6 +270,12 @@ export async function verifyHostedInstallation(
     "installation_proof_invalid",
     409,
   );
+  return { installed, proof, observed: observedPeer(response), hostFingerprint: proof.hostFingerprint };
+}
+
+export async function verifyHostedInstallation(r: HostedRuntime, e: Enrollment, commitmentValue: unknown,
+  expected = e.plan.config) {
+  const { installed, proof, observed } = await checkPublisher(r, e, expected);
   let commitment;
   try {
     commitment = parseInstallationPlanCommitment(commitmentValue);
@@ -290,13 +311,15 @@ export async function verifyHostedInstallation(
   );
   assertFreshBlock(safe, r.policy, r.now());
   insist(valid, "installation_plan_commitment_invalid", 409);
+  return { observed, commitment, hostFingerprint: commitment.hostFingerprint };
 }
 
 /** Whether the registrar could sign now. It never signs, and opens nothing:
  * redeem still makes every check of its own. */
-async function registrationState(r: HostedRuntime): Promise<"open" | "closed"> {
+async function registrationState(r: HostedRuntime, primary: boolean): Promise<"open" | "closed"> {
   try {
-    await r.registrar.assertCanSign?.();
+    if (primary) await checkedOpening(r);
+    else await r.registrar.assertCanSign?.();
     return "open";
   } catch (error) {
     if (
@@ -308,11 +331,69 @@ async function registrationState(r: HostedRuntime): Promise<"open" | "closed"> {
   }
 }
 
+// Preserve the ordinary preparation digest. For a primary, remember the
+// selection independently of the mutable route and installation tables.
+function preparationHash(e: Enrollment, primary: boolean) {
+  return hashText(canonical({ plan: e.plan.commitment, policy: e.policyHash, notice: e.noticeSha256,
+    ...(primary ? { hostnameMode: "hns-primary" } : {}) }));
+}
+
+async function checkedOpening(r: HostedRuntime) {
+  const signer = r.registrar;
+  insist(signer && signer.address === r.policy.registrar && typeof signer.signTransaction === "function" &&
+    typeof signer.assertCanSign === "function", "hosted_effect_key_unavailable", 503);
+  const until = await signer.assertCanSign();
+  insist(typeof until === "number" && Number.isSafeInteger(until) &&
+    until >= 1_000_000_000 && until <= 9_999_999_999 && until > r.now(),
+    "hosted_effect_key_unavailable", 503);
+  return until;
+}
+
+/** Only after controller authentication. No proof, operation or signature is
+ * inferred from an existing claim. The caller still runs those checks. */
+export async function claimPreparedEnrollment(r: HostedRuntime, e: Enrollment, primaryRequested: boolean) {
+  insist(e.policyHash === policyHash(r.policy), "hosted_policy_changed", 409);
+  await requireActive(r.db, e, r.now());
+  const primary = !!r.primary?.listed(e.plan.config.app.origin);
+  const saved = await r.db.prepare(`SELECT p.request_hash, b.id AS bound
+    FROM hosted_preparations p LEFT JOIN hosted_enrollments b ON b.id=p.id WHERE p.id=?`)
+    .bind(e.id).first<{ request_hash: string; bound: string | null }>();
+  const requestHash = preparationHash(e, primary);
+  insist((!primaryRequested || primary) && saved?.request_hash === requestHash,
+    "hns_verifier_unavailable", 503);
+  if (r.primary?.reviewedOpening && !saved.bound)
+    insist(primary && e.inviteId === null && e.allowanceId === null, "hns_verifier_unavailable", 503);
+  if (primary && !saved.bound) {
+    requirePrimaryInstallation(r, e);
+    const until = await checkedOpening(r);
+    const reviewed = r.primary?.reviewedOpening;
+    if (reviewed) insist(reviewed.until === until && reviewed.preparation === hashText(canonical(enrollmentDocument(e))),
+      "hosted_effect_binding_changed", 503);
+    await redeemEnrollment(r.db, e, r.now(), { kind: "primary", until, requestHash });
+  } else {
+    await redeemEnrollment(r.db, e, r.now(), primary ? { kind: "bound" } : { kind: "ordinary" });
+  }
+  return primary;
+}
+
 export function createHostedEnrollmentService(input: HostedRuntime) {
   const r = ownHostedRuntime(input);
   return async function fetch(request: Request): Promise<Response> {
     try {
       const path = new URL(request.url).pathname;
+      if (path === "/primary-recheck" && r.primary) {
+        checkHostedRequest(r, request);
+        try {
+          const body = await jsonBody(request, 40 * 1024);
+          await assertHostedSchema(r.db, r.schemaContext);
+          return hostedResponse(await recheckPrimary(r, body, (e, expected) => checkPublisher(r, e, expected)));
+        } catch (error) {
+          const failure = primaryError(error);
+          const reply = hostedResponse({ error: failure.code, ...failure.details }, failure.status);
+          if (failure.status === 503) reply.headers.set("retry-after", "60");
+          return reply;
+        }
+      }
       insist(
         ["/prepare", "/readiness", "/redeem", "/status"].includes(path),
         "not_found",
@@ -324,20 +405,24 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
         checkHostedRequest(r, request);
         const body = await jsonBody(request, 1024);
         exact(body, ["enrollmentId"]);
-        const { id } = await loadEnrollment(r.db, sharedBytes32(body.enrollmentId));
+        const saved = await loadEnrollment(r.db, sharedBytes32(body.enrollmentId));
         return hostedResponse({
           schema: "pirate.hosted-enrollment-readiness/1",
-          enrollmentId: id,
-          registration: await registrationState(r),
+          enrollmentId: saved.id,
+          registration: await registrationState(r, !!r.primary?.listed(saved.plan.config.app.origin)),
         });
       }
-      const body = await readHostedRequest(r, request);
+      const body = await readCheckedRequest(r, request, path !== "/prepare");
+      const primaryRequested = (path === "/prepare" || path === "/redeem") && Object.hasOwn(body, "hostnameMode");
+      if (primaryRequested) insist(body.hostnameMode === "hns-primary", "invalid_fields");
+      const mode = primaryRequested ? ["hostnameMode"] : [];
       if (path === "/prepare") {
         exact(body, [
           "profile",
           "config",
           "uri",
           "noticeSha256",
+          ...mode,
           ...(Object.hasOwn(body, "inviteToken") ? ["inviteToken"] : []),
         ]);
         insist(typeof body.uri === "string", "invalid_prepare");
@@ -365,6 +450,8 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
           wei(r.policy.registrarRevision),
         );
         assertDeployment(r.policy, plan);
+        const primary = !!r.primary?.listed(plan.config.app.origin);
+        insist(!primaryRequested || primary, "hns_verifier_unavailable", 503);
         const pin = await preparePin(
           new TextEncoder().encode(canonical(plan.config)),
           "application/json",
@@ -382,14 +469,6 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
           "configuration_pin_unavailable",
           503,
         );
-        const ph = policyHash(r.policy),
-          requestHash = hashText(
-            canonical({
-              plan: plan.commitment,
-              policy: ph,
-              notice: r.policy.noticeSha256,
-            }),
-          );
         const candidate: Enrollment = {
           schema: "pirate.hosted-enrollment/1",
           id: hashText(
@@ -403,11 +482,11 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
             invite?.expires_at ?? Number.MAX_SAFE_INTEGER,
             now + r.policy.challengeSeconds,
           ),
-          policyHash: ph,
+          policyHash: policyHash(r.policy),
           noticeSha256: r.policy.noticeSha256,
           plan,
         };
-        let e = await savePreparation(r.db, candidate, requestHash, r.policy);
+        let e = await savePreparation(r.db, candidate, preparationHash(candidate, primary), r.policy);
         if (e.expiresAt <= r.now()) {
           // A registration that already reached the chain settles instead.
           // Only a sent one can have, so nothing else costs a chain read.
@@ -425,20 +504,23 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
           typedData: enrollmentTypedData(e),
         });
       }
-      exact(body, Object.hasOwn(body, "installationCommitment") ? ["enrollmentId", "controllerSignature", "installationCommitment"] : ["enrollmentId", "controllerSignature"]);
+      exact(body, ["enrollmentId", "controllerSignature", ...mode,
+        ...(Object.hasOwn(body, "installationCommitment") ? ["installationCommitment"] : [])]);
       const e = await authenticateHostedRequest(r, body, "setup");
+      let checked: Awaited<ReturnType<typeof verifyHostedInstallation>> | undefined;
       if (path === "/redeem") {
-        insist(
-          e.policyHash === policyHash(r.policy),
-          "hosted_policy_changed",
-          409,
-        );
-        // Say why before the database guard, which can only fail generically.
-        await requireActive(r.db, e, r.now());
-        await redeemEnrollment(r.db, e, r.now());
-        await executeHostedOperation(r, e, "registration", undefined, () => verifyHostedInstallation(r, e, body.installationCommitment));
+        const primary = await claimPreparedEnrollment(r, e, primaryRequested);
+        await executeHostedOperation(r, e, "registration", undefined, async () => {
+          checked = await verifyHostedInstallation(r, e, body.installationCommitment);
+          if (primary) await rememberInstallation(r, e, checked);
+        });
       }
-      return hostedResponse(await publicHostedStatus(r, e, "setup"));
+      const status = await publicHostedStatus(r, e, "setup");
+      // Registration remains readable if the verifier or signing key is down.
+      // A later authenticated status can recover from the saved commitment.
+      const primaryApproval = await registrationApproval(r, e, status.operations.find(op => op.kind === "registration"),
+        checked, (commitment, expected) => verifyHostedInstallation(r, e, commitment, expected)).catch(() => undefined);
+      return hostedResponse(primaryApproval ? { ...status, primaryApproval } : status);
     } catch (error) {
       return hostedError(error);
     }

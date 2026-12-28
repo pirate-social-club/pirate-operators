@@ -24,7 +24,15 @@ import { CommunityError } from "../../../packages/community/common.ts";
 import { pinEntries } from "../../../packages/community/pin-list.ts";
 import { pinMissing } from "../../../packages/community/pin-missing.ts";
 
-export interface PublishEnsListenerInput {
+interface PointerWrite {
+  /** When supplied, even an expired or missing pointer cannot authorize a write. */
+  expectedCurrentRootCid?: string;
+  /** Only an explicit retry of a recorded switch may already point to its destination. */
+  allowCurrentDestination?: boolean;
+  beforePublish?: (ipns: string) => Promise<void>;
+}
+
+export interface PublishEnsListenerInput extends PointerWrite {
   token: string;
   car: Uint8Array;
   carSha256: string;
@@ -37,7 +45,7 @@ export interface PublishEnsListenerInput {
   fetcher?: typeof fetch;
 }
 
-export interface RepublishEnsListenerInput {
+export interface RepublishEnsListenerInput extends PointerWrite {
   token: string;
   rootCid: string;
   keyLabel: string;
@@ -430,9 +438,14 @@ async function ensureCarPinned(
   car: Uint8Array,
   rootCid: string,
   fetcher: typeof fetch,
+  guardedIpns?: string,
 ): Promise<void> {
   if (await isRootPinned(token, rootCid, fetcher)) {
     return;
+  }
+  // A same-page retry must also check before a missing pin triggers an import.
+  if (guardedIpns && await resolveIpnsPath(token, guardedIpns, fetcher) !== "/ipfs/" + rootCid) {
+    throw new Error("ens_ipns_target_changed");
   }
 
   const form = new FormData();
@@ -566,16 +579,43 @@ async function verifyKeyIdentityByLabel(
   }
 }
 
+/** A target read proves neither publication time nor the identity of the writer. */
+export async function readEnsListenerTarget(input: Pick<RepublishEnsListenerInput,
+  "token" | "expectedIpns" | "keyLabel" | "fetcher">) {
+  const token = validateFilebaseToken(input.token);
+  const ipns = parseCanonicalIpns(input.expectedIpns).ipns;
+  const fetcher = input.fetcher ?? fetch;
+  await verifyKeyIdentityByLabel(token, validateKeyLabel(input.keyLabel), ipns, fetcher);
+  return resolveIpnsPath(token, ipns, fetcher);
+}
+
+// Only a reply for the requested key with a canonical path identifies a
+// competing target. Keep the ordinary mismatch error for all other replies.
+export class EnsPublishTargetMismatch extends Error {
+  readonly rootCid: string;
+  constructor(rootCid: string) {
+    super("ens_ipns_publish_mismatch");
+    this.rootCid = rootCid;
+  }
+}
+
 async function publishAndVerifyIpns(
   token: string,
   keyLabel: string,
   ipns: string,
   rootCid: string,
   fetcher: typeof fetch,
-  options?: { allowLostPublishRecovery?: boolean },
+  options: PointerWrite & { allowLostPublishRecovery?: boolean },
 ): Promise<void> {
-  const allowLostPublishRecovery = options?.allowLostPublishRecovery ?? true;
+  const allowLostPublishRecovery = options.allowLostPublishRecovery ?? true;
   await verifyKeyIdentityByLabel(token, keyLabel, ipns, fetcher);
+  if (options.expectedCurrentRootCid !== undefined) {
+    const expected = parseCanonicalRootCid(options.expectedCurrentRootCid);
+    const target = await resolveIpnsPath(token, ipns, fetcher);
+    if (target !== "/ipfs/" + expected && !(options.allowCurrentDestination && target === "/ipfs/" + rootCid)) {
+      throw new Error("ens_ipns_target_changed");
+    }
+  }
 
   const expectedPath = `/ipfs/${rootCid}`;
   const publishPath =
@@ -583,13 +623,15 @@ async function publishAndVerifyIpns(
     `&key=${encodeURIComponent(keyLabel)}` +
     `&validity=${encodeURIComponent(FILEBASE_IPNS_VALIDITY)}`;
 
+  // A failed reservation must never enter lost-reply recovery.
+  await options.beforePublish?.(ipns);
   try {
     const res = await filebaseRpc(token, publishPath, fetcher);
     if (!res.ok) {
       throw new Error("ens_filebase_unavailable");
     }
     const parsed = parseJsonObject(res.text, "ens_filebase_invalid_response");
-    if (typeof parsed.Name !== "string" || parsed.Value !== expectedPath) {
+    if (typeof parsed.Name !== "string" || typeof parsed.Value !== "string" || !parsed.Value.startsWith("/ipfs/")) {
       throw new Error("ens_ipns_publish_mismatch");
     }
     let publishedIpns: string;
@@ -600,6 +642,15 @@ async function publishAndVerifyIpns(
     }
     if (publishedIpns !== ipns) {
       throw new Error("ens_ipns_publish_mismatch");
+    }
+    if (parsed.Value !== expectedPath) {
+      let reported: string;
+      try {
+        reported = parseCanonicalRootCid(parsed.Value.slice(6));
+      } catch {
+        throw new Error("ens_ipns_publish_mismatch");
+      }
+      throw new EnsPublishTargetMismatch(reported);
     }
   } catch (error) {
     if (isFatalAuthOrRedirect(error)) {
@@ -657,9 +708,25 @@ export async function publishEnsListener(
   if (created && input.onKeyCreated) {
     await input.onKeyCreated(ipns);
   }
-  await ensureCarPinned(token, carSnapshot, rootCid, fetcher);
+  if (input.expectedCurrentRootCid && input.expectedCurrentRootCid !== rootCid) {
+    const source = parseCanonicalRootCid(input.expectedCurrentRootCid);
+    if (!(await isRootPinned(token, source, fetcher))) throw new Error("ens_pin_not_retained");
+    // Refuse a changed target before an initial import as well as at publication.
+    if (!input.allowCurrentDestination && await resolveIpnsPath(token, ipns, fetcher) !== "/ipfs/" + source) {
+      throw new Error("ens_ipns_target_changed");
+    }
+  }
+  if (input.allowCurrentDestination) {
+    if (!(await isRootPinned(token, rootCid, fetcher))) throw new Error("ens_pin_not_retained");
+  } else {
+    await ensureCarPinned(token, carSnapshot, rootCid, fetcher,
+      input.expectedCurrentRootCid === rootCid ? ipns : undefined);
+  }
   await publishAndVerifyIpns(token, keyLabel, ipns, rootCid, fetcher, {
     allowLostPublishRecovery: input.allowLostPublishRecovery ?? true,
+    allowCurrentDestination: input.allowCurrentDestination,
+    expectedCurrentRootCid: input.expectedCurrentRootCid,
+    beforePublish: input.beforePublish,
   });
 
   return { ipns, rootCid };
@@ -681,18 +748,19 @@ export async function republishEnsListener(
   if (!(await isRootPinned(token, rootCid, fetcher))) {
     throw new Error("ens_pin_not_retained");
   }
-  const currentTarget = await resolveCurrentIpnsTargetForRepublish(
-    token,
-    expectedIpns,
-    fetcher,
-  );
-  const expectedPath = `/ipfs/${rootCid}`;
-  if (currentTarget !== null && currentTarget !== expectedPath) {
+  if (input.expectedCurrentRootCid === undefined) {
+    const currentTarget = await resolveCurrentIpnsTargetForRepublish(token, expectedIpns, fetcher);
+    if (currentTarget !== null && currentTarget !== `/ipfs/${rootCid}`) {
+      throw new Error("ens_ipns_target_changed");
+    }
+  } else if (input.expectedCurrentRootCid !== rootCid) {
     throw new Error("ens_ipns_target_changed");
   }
 
   await publishAndVerifyIpns(token, keyLabel, expectedIpns, rootCid, fetcher, {
     allowLostPublishRecovery: false,
+    expectedCurrentRootCid: input.expectedCurrentRootCid,
+    beforePublish: input.beforePublish,
   });
 
   return { ipns: expectedIpns, rootCid };

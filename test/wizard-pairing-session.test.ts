@@ -206,7 +206,7 @@ test("POST /pair re-checks pairing window and generation after async body read",
           path: "/pair",
           method: "POST",
           headers: {
-            Host: `127.0.0.1:${frontPort}`,
+            Host: new URL(paired.origin).host,
             Origin: paired.origin,
             "Content-Type": "application/x-www-form-urlencoded",
           },
@@ -424,7 +424,7 @@ test("browser document navigation on expired pairing or session returns clean 40
     withTimeout(
       new Promise<{ res: Response; text: string }>((resolve, reject) => {
         const reqHeaders: Record<string, string> = {
-          Host: `127.0.0.1:${frontPort}`,
+          Host: new URL(paired.origin).host,
           ...headers,
         };
         if (body !== undefined) {
@@ -477,6 +477,21 @@ test("browser document navigation on expired pairing or session returns clean 40
     accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
   };
   const encodedInitialCode = new URLSearchParams({ code: initialCode }).toString();
+
+  // The old address remains usable. Neither host may speak for the other.
+  const numeric = `127.0.0.1:${frontPort}`, local = `localhost:${frontPort}`;
+  assert.equal(paired.origin, "http://" + local);
+  for (const host of [numeric, local]) {
+    assert.equal((await rawRequest("GET", "/", { ...navHeaders, Host: host })).res.status, 200);
+    const other = host === local ? numeric : local;
+    const mixed = await rawRequest("POST", "/pair", { ...navHeaders, Host: host, Origin: "http://" + other }, encodedInitialCode);
+    assertClean403(mixed.res, mixed.text);
+  }
+  for (const host of ["localhost", "localhost.:1", "localhost.example:" + frontPort, "LOCALHOST:" + frontPort,
+    "[::1]:" + frontPort, "127.1:" + frontPort, "localhost:" + innerPort]) {
+    const bad = await rawRequest("GET", "/", { ...navHeaders, Host: host });
+    assertClean403(bad.res, bad.text);
+  }
 
   // A wrong code says so, and the right one can be entered at once. The last
   // allowed wrong one says that no more are taken.

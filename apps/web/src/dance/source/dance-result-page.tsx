@@ -6,10 +6,12 @@ import {
   createSignal,
   onCleanup,
   onSettled,
+  useContext,
   Show,
 } from "solid-js";
 import { Button, Type } from "../../design-system.ts";
 import { ErrorState, StatusGlyph, type StatusGlyphKind } from "../../ui/error-state.tsx";
+import { DancePublicationAvailable } from "../publication-context.ts";
 import { privateAccessLost } from "../client.ts";
 import { accountRestrictedSentence, isAccountRestricted } from "../../live/account-restricted.ts";
 import { wordsAttrs } from "../../live-status-locale.ts";
@@ -61,6 +63,7 @@ export function DanceResultPage(props: {
   readonly onAccessLost: () => void;
   readonly participation?: JSX.Element;
 }) {
+  const publicationAvailable = useContext(DancePublicationAvailable);
   const [phase, setPhase] = createSignal<
     "loading" | "ready" | "anonymous" | "error"
   >("loading");
@@ -254,7 +257,11 @@ export function DanceResultPage(props: {
               </section>
               {props.participation}
               <footer class="mt-auto flex flex-col gap-3 border-t border-border-soft pt-4 md:flex-row md:justify-end">
-                <Show when={danceReviewEditable(value)}>
+                <Show when={danceReviewEditable(value) || (
+                  value.kind === "review" && publicationAvailable() && !value.review.localDenied &&
+                  value.review.canonical?.canonical && value.review.canonical.finality === "safe" &&
+                  value.review.canonical.verdict === "pass" && value.review.publicationChoice?.renewalToken
+                )}>
                   <Button
                     variant="secondary"
                     class="h-12 w-full rounded-xl md:w-auto md:px-5"

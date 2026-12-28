@@ -118,13 +118,12 @@ export function rewardsData(csrf: string) {
     },
     async credits(expectedAccountId?: string, lifetime?: RewardReadLifetime) {
       const accountId = rewardAccountId(expectedAccountId);
-      const items: RewardCredit[] = [],
-        seen = new Set<string>(),
-        ids = new Set<string>();
-      let cursor: string | null = null;
-      for (let page = 0; page < 100; page++) {
+      const items: RewardCredit[] = [];
+      const limit = 100;
+      let cursor = "";
+      for (;;) {
         assertRewardReadCurrent(lifetime);
-        const path: string = `/api/rewards/credits?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
+        const path: string = `/api/rewards/credits?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
         const early = earlyMemberAnswer<RewardCreditList & { accountId?: unknown }>(
           path, csrf, (answer) => answer.accountId === accountId, lifetime?.signal,
         );
@@ -149,22 +148,24 @@ export function rewardsData(csrf: string) {
           !Array.isArray(value.items)
         )
           throw new RewardScopeError();
+        // A continuation means the service already saw another row.
+        if (value.items.length > limit || (cursor && !value.items.length))
+          throw Error("Couldn’t load the rewards.");
         assertRewardCreditOwner(value.items, accountId);
+        // The store orders ASCII credit IDs strictly after the last row.
         for (const item of value.items) {
-          if (ids.has(item.credit_id))
-            throw Error(
-              "This changed. Refresh to check again.",
-            );
-          ids.add(item.credit_id);
+          const id = item.credit_id;
+          if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{8,128}$/.test(id))
+            throw Error("Couldn’t load the rewards.");
+          if (id <= cursor)
+            throw Error("This changed. Refresh to check again.");
+          cursor = id;
           items.push(item);
         }
-        cursor = value.next_cursor;
-        if (cursor === null) return items;
-        if (seen.has(cursor))
+        if (value.next_cursor === null) return items;
+        if (!value.items.length || value.next_cursor !== cursor)
           throw Error("Couldn’t load the rewards.");
-        seen.add(cursor);
       }
-      throw Error("Couldn’t load the rewards.");
     },
     claim: (id: string) =>
       whileBusy(() =>

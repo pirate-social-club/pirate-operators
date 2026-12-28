@@ -6,12 +6,15 @@
 // which claim no automated review of anything, accept one.
 import { sha256, type Hex } from "viem";
 import { artworkType, MAX_ARTWORK_BYTES } from "./artwork-image.ts";
+import { isMemberAction } from "./accounts.ts";
 import { insist } from "./common.ts";
 import {
   CATALOG_OWNER_POLICY_VERSION,
   UNREGISTERED_OWNER_POLICY_VERSION,
 } from "./owner-policy.ts";
-import { artworkKey, chooseArtwork, type StoredArtwork } from "./song-artwork-version.ts";
+import {
+  artworkKey, chooseArtwork, cleanupLeasePrefix, editableSongDraft, type StoredArtwork,
+} from "./song-artwork-version.ts";
 import { ownedSubmission } from "./submissions.ts";
 
 /** The submission, while its owner may still change its cover. */
@@ -30,7 +33,11 @@ async function openSubmission(
     "artwork_not_supported",
     409,
   );
-  insist(row.upload_state !== "sealed", "artwork_already_final", 409);
+  insist(
+    row.upload_state !== "sealed" && !row.upload_lease?.startsWith(cleanupLeasePrefix),
+    "artwork_already_final",
+    409,
+  );
   return row;
 }
 
@@ -81,19 +88,43 @@ export async function saveSongArtwork(
   accountId: string,
   submissionId: string,
   request: Request,
+  expected: string | null = null,
 ) {
   const row = await openSubmission(db, accountId, submissionId);
   const bytes = await boundedArtwork(request);
   const contentType = artworkType(bytes);
   insist(contentType, "artwork_type_unsupported", 415);
-  const artwork = { sha256: sha256(bytes), version: crypto.randomUUID() };
+  const digest = sha256(bytes);
+  if (expected !== null || isMemberAction(request)) {
+    const { draftArtwork, draftChoices } = JSON.parse(row.metadata_json);
+    if (expected !== null)
+      insist((draftChoices?.revision ?? "initial") === expected, "song_choices_changed", 409);
+    // A lost reply may leave the same cover already selected.
+    if (draftArtwork?.sha256 === digest &&
+        (await media.head(artworkKey(communityId, row.post_id, draftArtwork)))?.size === bytes.length) {
+      // The bucket read may have raced cleanup, a seal or another choice.
+      // Confirm the exact version and revision without advancing either.
+      const current = await db.withSession("first-primary").prepare(
+        `SELECT 1 FROM media_submissions WHERE ${editableSongDraft} AND metadata_json=?`,
+      ).bind(submissionId, accountId, row.metadata_json).first();
+      insist(current, expected === null ? "artwork_already_final" : "song_choices_changed", 409);
+      return { ...(expected !== null ? { revision: expected } : {}), artwork: { sha256: digest, byteLength: bytes.length } };
+    }
+  }
+  const artwork = { sha256: digest, version: crypto.randomUUID() };
   const key = artworkKey(communityId, row.post_id, artwork);
-  const saved = await media.put(key, bytes, { httpMetadata: { contentType } });
+  // Keep the exact version discoverable even if this put loses its reply.
+  const saved = await media.put(key, bytes, {
+    httpMetadata: { contentType }, customMetadata: { draftcover: key },
+  });
   insist(saved, "artwork_not_stored", 503);
-  const choice = await chooseArtwork(db, accountId, submissionId, artwork);
-  await forget(media, communityId, row.post_id, choice.accepted ? choice.replaced : artwork);
-  insist(choice.accepted, "artwork_already_final", 409);
-  return { artwork: { sha256: artwork.sha256, byteLength: bytes.length } };
+  const choice = await chooseArtwork(db, accountId, submissionId, artwork, expected);
+  // A sweep may already have listed this prefix. Remove only our fresh key
+  // on a definite refusal, even if the submission has since disappeared.
+  if (!choice.accepted) await media.delete(key);
+  insist(choice.accepted, expected === null ? "artwork_already_final" : "song_choices_changed", 409);
+  await forget(media, communityId, row.post_id, choice.replaced);
+  return { ...(expected !== null ? { revision: choice.revision } : {}), artwork: { sha256: artwork.sha256, byteLength: bytes.length } };
 }
 
 export async function removeSongArtwork(
@@ -102,12 +133,13 @@ export async function removeSongArtwork(
   communityId: Hex,
   accountId: string,
   submissionId: string,
+  expected: string | null = null,
 ) {
   const row = await openSubmission(db, accountId, submissionId);
-  const choice = await chooseArtwork(db, accountId, submissionId, null);
-  insist(choice.accepted, "artwork_already_final", 409);
+  const choice = await chooseArtwork(db, accountId, submissionId, null, expected);
+  insist(choice.accepted, expected === null ? "artwork_already_final" : "song_choices_changed", 409);
   await forget(media, communityId, row.post_id, choice.replaced);
-  return { artwork: null };
+  return { ...(expected !== null ? { revision: choice.revision } : {}), artwork: null };
 }
 
 export const songArtworkUrl = (postId: string) =>
