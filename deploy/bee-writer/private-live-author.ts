@@ -12,7 +12,7 @@ import { hash } from "../linux/backend-state.ts";
 import { canonicalDigest } from "../linux/installed-records.ts";
 import type { Web2BootstrapRelease } from "../linux/installed-release.ts";
 import { allowed, decode, framed, type AuthorIdentity, type Operation, type Result } from "../linux/private-live-author-launcher.ts";
-import { isolated, verifyLiveRecords, type Installation } from "../linux/private-live-installed.ts";
+import { checkWriter, isolated, verifyLiveRecords, type Installation } from "../linux/private-live-installed.ts";
 import { authorUid } from "../linux/private-live-service.ts";
 import { authorPaths, selectsPaidLive, type LiveRecords } from "../linux/web2-live-release.ts";
 import { WRITER_PORT } from "../linux/writer-ingress.ts";
@@ -50,7 +50,9 @@ interface Peer {
 }
 
 async function result(op: Operation, response: Response): Promise<Result> {
-  const { status } = response;
+  // A read that the node did not answer is complete. After an upload the same
+  // answer proves nothing, because the node can have stored it.
+  const status = op.method === "GET" && [502, 504].includes(response.status) ? 503 : response.status;
   assert(!response.redirected && !response.headers.has("content-encoding"));
   const limit = op.path.startsWith("/bzz/") ? 16 * 1024 ** 2 : 1024 ** 2;
   const chunks: Uint8Array[] = [];
@@ -94,7 +96,8 @@ async function result(op: Operation, response: Response): Promise<Result> {
   return { status, headers, body: bytes.toString("base64") };
 }
 
-export function serveAuthor(socket: Socket, admit: (records: LiveRecords) => Promise<Peer>) {
+/** `installed` checks all that needs no record. Setup asks for it before the site has any. */
+export function serveAuthor(socket: Socket, admit: (records: LiveRecords) => Promise<Peer>, installed: () => Promise<unknown>, refused = () => {}) {
   const nonce = randomBytes(32).toString("hex");
   const end = new AbortController();
   const operations = new Map<number, AbortController>();
@@ -107,9 +110,14 @@ export function serveAuthor(socket: Socket, admit: (records: LiveRecords) => Pro
     const { id, command, args } = message;
     assert(typeof id === "number" && id === ++last && message.nonce === (id === 1 ? "" : nonce) && ++active <= 32);
     const timeout = setTimeout(stop, id === 1 ? 60_000 : 21_000);
-    async function run() {
+    const run = async () => {
       if (id === 1) {
         clearTimeout(first);
+        if (command === "check") {
+          assert(args === null);
+          await installed();
+          return "installed";  // No peer, so this connection can do nothing else.
+        }
         assert(command === "bind");
         const data = object(args);
         exact(data, ["records", "bootId"]);
@@ -130,31 +138,31 @@ export function serveAuthor(socket: Socket, admit: (records: LiveRecords) => Pro
       if (command === "operation") operations.set(id, cancel);
       await peer.custody();
       if (command === "custody") return lifetime;
-      assert(command === "ready" || (command === "operation" && ready));
+      assert(command === "ready" || command === "operation");
       const op = command === "ready" ? { method: "GET", path: "/health", headers: {}, body: "" } : args as Operation;
       const size = allowed(op, peer.identity.feedOwner);
       assert(!size || decode(op.body, size).length > 0);
-      const signal = AbortSignal.any([end.signal, cancel.signal]);
-      let reply: Result;
+      if (command === "operation" && !ready) return null;
+      // A node that accepts and never answers is not ready. The channel stays.
+      const signal = AbortSignal.any([end.signal, cancel.signal, ...(command === "ready" ? [AbortSignal.timeout(5000)] : [])]);
+      let reply: Result | undefined;
       try {
         signal.throwIfAborted();
         reply = await result(op, await peer.forward(op, signal));
       } catch {
-        // Only an authenticated complete response can carry a proof.
-        ready = false;
-        for (const operation of operations.values()) operation.abort();
-        await peer.custody();
-        return null;
+        // Only an authenticated complete response can carry a proof. A failure ends this operation alone.
       }
       await peer.custody();
-      if (signal.aborted) return null;
       if (command === "ready") {
-        ready = reply.status === 200;
+        ready = !signal.aborted && reply?.status === 200;
         return ready ? lifetime : null;
       }
-      return reply;
-    }
-    void run().then(result => send({ id, nonce, result })).catch(stop).finally(() => {
+      return signal.aborted ? null : reply ?? null;
+    };
+    void run().then(result => send({ id, nonce, result })).catch(() => {
+      if (id === 1 && !socket.destroyed) refused();
+      stop();
+    }).finally(() => {
       clearTimeout(timeout);
       operations.delete(id);
       active--;
@@ -214,8 +222,9 @@ async function installed() {
   assert(bytes.length <= 32 * 1024 ** 2 && hash(bytes) === digest);
   const selected = JSON.parse(bytes.toString("utf8")) as Installation & {
     role: string; schema: string; installationId: string; uid: number; bootstrap: Web2BootstrapRelease; site: object;
+    files: Record<string, string>;
   };
-  exact(object(selected), ["schema", "role", "installationId", "uid", "policy", "identities", "trust", "writerFiles", "bootstrap", "site"]);
+  exact(object(selected), ["schema", "role", "installationId", "uid", "policy", "identities", "trust", "writerFiles", "bootstrap", "files", "site"]);
   const { installationId, policy, bootstrap } = selected;
   const { live } = policy;
   const paths = authorPaths(installationId);
@@ -226,6 +235,7 @@ async function installed() {
     bootstrap.sourceDigest === "0x" + canonicalDigest(bootstrap.sourceHashes));
   for (const [key, pin] of Object.entries(selected.writerFiles))
     assert(bootstrap.files["source/deploy/bee-writer/" + key] === pin);
+  for (const [key, pin] of Object.entries(object(selected.files))) assert(bootstrap.files[key] === pin);
   const site = { writerHost: new URL(live.swarmNodeUrl).host, gatewayHost: new URL(live.swarmGatewayUrl).host,
     paidOwner: live.paidOwner, privateWriter: live.privateWriter };
   assert.deepEqual(selected.site, site);
@@ -247,10 +257,22 @@ async function installed() {
       await verified.current();
       await right();
     }, forward: (op, signal) => proxy(op, signal, { serviceIP, writerHost: site.writerHost }, right) };
-  });
+  }, async () => {
+    await isolated(policy, "author");
+    await checkWriter(selected.writerFiles);
+    await trusted();
+    await right();
+  }, refuse);
 }
 
-if (import.meta.main) void installed().catch(() => {
-  process.stderr.write("private_live_author_refused\n");
-  process.exitCode = 1;
-});
+// The journal gets this one line. An error's own text could name a path or a value.
+const refuse = () => { process.stderr.write("private_live_author_refused\n"); };
+export function fixedErrors() {
+  process.removeAllListeners("warning");
+  process.on("uncaughtException", () => { refuse(); process.exit(1); });
+}
+
+if (import.meta.main) {
+  fixedErrors();
+  void installed().catch(() => { refuse(); process.exitCode = 1; });
+}

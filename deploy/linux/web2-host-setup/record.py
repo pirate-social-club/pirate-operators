@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 
-from web2_host_setup_base import require
+from web2_host_setup_base import require, settle
 
 RECEIVER = "web2-release-shipment-cli.py"
 # The only two forms that are read from a command's error output: the receiver's
@@ -110,7 +110,9 @@ class Record:
             print(json.dumps({"step": name}), flush=True)
             began, self.here.step = time.monotonic(), name
             try:
-                self.save(name, action())
+                result = action()
+                settle(self.root)
+                self.save(name, result)
             finally:
                 self.here.step = None
             self.timing(name, began)

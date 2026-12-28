@@ -260,16 +260,28 @@ class ComposeSteps(WriterSteps):
         row = {"record": str(self.root / "public"), "inputs": str(self.state / "inputs"), "roles": str(self.keys / "roles"),
                "hostname": self.c["hostname"], **key}
         if "hostnameMode" in self.c and "live" in self.c["features"]:
+            # The local writer makes and reserves both rights. `compose` binds them.
+            admission = getattr(self.h, "playback_admission", self)
+            require(not any(os.path.lexists(self.h.writer_etc / name) for name in ("sites.json", "public.json")),
+                    "live_writer_admission_changed")
             try:
-                site, = json.loads((self.h.writer_etc / "sites.json").read_bytes())
-                require(isinstance(site, dict) and site["serviceHash"] != site["playbackHash"]
-                        and site["id"] == self.id[:54].rstrip("-") and site["serviceIP"] == self.c["serverIpv4"]
-                        and site["allowedOrigins"] == ["https://" + self.c["hostname"]]
-                        and all(re.fullmatch("[0-9a-f]{64}", site[k]) and int(site[k], 16)
-                                for k in ("serviceHash", "playbackHash")), "live_writer_admission_changed")
-                row["serviceHash"] = site["serviceHash"]
-            except (OSError, KeyError, TypeError, ValueError):
+                pair = admission.reserve(self.c["hostname"], self.c["serverIpv4"])
+            except (OSError, ValueError):
                 raise Stop("hns_primary_live_refused") from None
+            require(not self.done.keys() & {"measure", "install", "playback_intent", "playback", "attempts",
+                                            "prepare", "review", "signed", "temporary_agent", "provisioned"},
+                    "live_writer_admission_changed")
+            if "playback_pair" not in self.done:
+                require(not os.path.lexists(self.root / "public/identities.json"), "live_writer_admission_changed")
+                self.save("playback_pair", pair)
+            require(self.done["playback_pair"] == pair, "live_writer_admission_changed")
+            # Sync the journal rename before identity creation, including on a retry.
+            directory = os.open(self.root, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            row["serviceHash"] = pair["serviceHash"]
         if self.c["drawingSender"]:
             row["drawing"] = {"directory": str(self.keys / "drawing"), "stateRoots": [str(self.state), str(self.release)]}
         if ("hnsHostname" in self.c or "hostnameMode" in self.c) and not self.brought("hns"):
@@ -483,19 +495,19 @@ class ComposeSteps(WriterSteps):
         try:
             site, = json.loads((etc / "sites.json").read_bytes())
             proxy = json.loads((etc / "public.json").read_bytes())
-            probe = json.loads((etc / "playback-probe.json").read_bytes())
+            probe = {k: self.done["playback_pair"][k] for k in ("probeReference", "probeSha256")}
             require(not os.path.lexists(self.state / "inputs/swarm-auth.txt"), "private_live_direct_token")
             writer = {"serviceIP": self.c["serverIpv4"], "serviceHash": made["swarmTokenSha256"],
                       "playbackHash": site["playbackHash"], "feedOwner": made["addresses"]["live-feed"]}
             expected = dict(writer, feedOwner=writer["feedOwner"].removeprefix("0x"), id=self.id[:54].rstrip("-"),
                             allowedOrigins=["https://" + self.c["hostname"]])
-            require(site == expected and proxy["sites"] == [expected] and set(probe) == {"probeReference", "probeSha256"}
+            require(site == expected and proxy["sites"] == [expected]
                     and public["swarmNodeUrl"] == "https://" + proxy["writerHost"]
                     and public["swarmGatewayUrl"] == "https://" + proxy["gatewayHost"], "live_writer_admission_changed")
             return {"writerHost": proxy["writerHost"], "gatewayHost": proxy["gatewayHost"],
                     "paidOwner": public["paidOwner"], "privateWriter": {**writer, **probe}}
         except (OSError, ValueError, KeyError, TypeError):
-            raise Stop("hns_primary_live_refused", next="This site needs a separate local playback right and a known readable piece.") from None
+            raise Stop("hns_primary_live_refused", next="The writer on this server does not hold the two rights of this site.") from None
 
     def compose(self):
         facts = self.facts()
@@ -508,11 +520,20 @@ class ComposeSteps(WriterSteps):
             facts["memberSha256"] = self.done["member"]["digest"]
         services, text = self.root / "requests" / "services.json", self.services()
         if "primary" in facts and "live" in facts["features"]:
-            # Never send the legacy --site request: it replaces the playback right.
-            # No setup option issues this right. Require an existing local one.
+            # Never send the legacy --site request: it has no place for the playback right.
             require(self.writer_here(text), "hns_primary_live_refused",
                     next="A Handshake primary needs a local writer with a private playback connection.")
-            facts["playback"] = self.private_writer(self.writer_ready())
+            admission = getattr(self.h, "playback_admission", self)
+            require("playback_pair" in self.done, "hns_primary_live_refused")
+            public = self.writer_ready(reviewed="prepare" in self.done)
+            made = self.done["identities"]["identities"]
+            try:
+                expected = admission.bind(self.c["hostname"], self.c["serverIpv4"], self.done["playback_pair"],
+                                          made["swarmTokenSha256"], made["addresses"]["live-feed"])
+            except (OSError, KeyError, TypeError, ValueError):
+                raise Stop("hns_primary_live_refused") from None
+            facts["playback"] = self.private_writer(public)
+            require(facts["playback"] == expected, "live_writer_admission_changed")
         else:
             writer = self.writer(text)
             if writer:

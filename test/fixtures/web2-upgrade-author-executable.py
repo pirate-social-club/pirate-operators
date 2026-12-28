@@ -125,7 +125,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as temp, socket.socket(socket.AF_UN
     write(module, "export {};")
     files = {str(p.relative_to(runtime)): base.sha256(p) for p in (node, module)}
     config, stage = folder / "config/site/private-author.json", folder / "stage"
-    record = dict(uid=uid, bootstrap=dict(files=files))
+    record = dict(uid=uid, files=files, bootstrap=dict(files={**files, "source/unused.ts": "0" * 64}))
     write(config, record)
     pins = {config.name: write(stage / config.name, record), "private-live.json": write(stage / "private-live.json", {})}
     for stem, name in (("pirate-live", "private-live-units.json"), ("pirate-live-author", "private-author-units.json")):
