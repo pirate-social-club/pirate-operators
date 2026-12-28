@@ -317,9 +317,10 @@ export function linuxDiscussion(boot?: LinuxSongBoot) {
     transition = next.then(() => undefined, () => undefined);
     return next;
   };
-  const host = boot?.admission;
-  if (!boot || !host || typeof host !== "object" || !Object.isFrozen(boot) || !Object.isFrozen(host) || consumed.has(host))
+  const admission = boot?.admission;
+  if (!boot || !admission || typeof admission !== "object" || !Object.isFrozen(boot) || !Object.isFrozen(admission) || consumed.has(admission))
     return { retire, observe: () => {}, bind: () => refused };
+  const host: SongServeAdmission = admission;
   consumed.add(host);
 
   const matches = (env: LinuxCommunityEnv) => env.DB === host.database && env.UPGRADE_HOLD !== undefined &&

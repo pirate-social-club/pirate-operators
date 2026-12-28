@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { chmod, cp, link, mkdir, mkdtemp, open, readFile, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { chmod, cp, link, mkdir, mkdtemp, open as openFile, readFile, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -767,7 +767,11 @@ test("only a live discussion boot can enroll, retry or change a vote", async t =
   // verified post-open unlink cleanup without weakening storage checks, real
   // pre-stop/rollback/Stage-5 journal states, in-flight cutover suspension,
   // stale pre-cutover 200 invalidation, and sticky permanent revocation.
-  const deferred = <T = void>() => {
+  type Deferred<T = void> = {
+    promise: Promise<T>;
+    resolve: (value: T | PromiseLike<T>) => void;
+  };
+  const deferred = <T = void>(): Deferred<T> => {
     let resolve!: (value: T | PromiseLike<T>) => void;
     const promise = new Promise<T>(r => { resolve = r; });
     return { promise, resolve };
@@ -835,15 +839,17 @@ test("only a live discussion boot can enroll, retry or change a vote", async t =
   };
 
   // 1. Concurrent launcher requests at cutover completion serialize cleanly (no undefined crash).
-  let admissionGate: ReturnType<typeof deferred> | undefined;
-  let admissionEntered: ReturnType<typeof deferred> | undefined;
+  let admissionGate: Deferred<void> | undefined;
+  let admissionEntered: Deferred<void> | undefined;
   const gen1Launch = await startLaunchServer({
     generation: 1,
     onAdmission: async () => {
       if (admissionGate) {
         const gate = admissionGate;
+        const entered = admissionEntered;
         admissionGate = undefined;
-        admissionEntered?.resolve();
+        admissionEntered = undefined;
+        entered?.resolve();
         await gate.promise;
       }
     },
@@ -854,17 +860,30 @@ test("only a live discussion boot can enroll, retry or change a vote", async t =
   assert.equal((await gen1Launch.fetchNonce()).status, 423);
   await unlink(join(planDir, "web2-renewal-promotion.json"));
   await unlink(join(planDir, "web2-renewal-cutover.json"));
-  admissionGate = deferred();
-  admissionEntered = deferred();
+  const gate = deferred<void>();
+  const entered = deferred<void>();
+  admissionGate = gate;
+  admissionEntered = entered;
   const concurrent1 = gen1Launch.fetchNonce();
   const concurrent2 = gen1Launch.fetchNonce();
-  await admissionEntered.promise;
-  admissionGate.resolve();
-  const [res1, res2] = await Promise.all([concurrent1, concurrent2]);
-  assert.equal(res1.status, 200);
-  assert.equal(res2.status, 200);
-  assert.equal(res1.body?.nonce, res1.nonce);
-  assert.equal(res2.body?.nonce, res2.nonce);
+  try {
+    const enteredState = await Promise.race([
+      entered.promise.then(() => "entered" as const),
+      Promise.allSettled([concurrent1, concurrent2]).then(() => "settled" as const),
+    ]);
+    assert.equal(enteredState, "entered");
+    gate.resolve();
+    const [res1, res2] = await Promise.all([concurrent1, concurrent2]);
+    assert.equal(res1.status, 200);
+    assert.equal(res2.status, 200);
+    assert.equal(res1.body?.nonce, res1.nonce);
+    assert.equal(res2.body?.nonce, res2.nonce);
+  } finally {
+    admissionGate = undefined;
+    admissionEntered = undefined;
+    gate.resolve();
+    await Promise.allSettled([concurrent1, concurrent2]);
+  }
 
   const appliedActivationDigest = (JSON.parse(renewal.applied) as { activationDigest: string }).activationDigest;
   // Strict privatePracticeActivationDigest equality on launcher transition.
@@ -884,11 +903,17 @@ test("only a live discussion boot can enroll, retry or change a vote", async t =
   await unlink(join(planDir, "web2-publishing-activation-restart.json"));
 
   // 2. Verified post-open unlink cleanup race (both fstat windows) + strict tamper refusal.
-  const probeHandle = await open(join(planDir, "web2-launch.json"), "r");
-  const FileHandleProto = Object.getPrototypeOf(probeHandle) as {
+  const probeHandle = await openFile(join(planDir, "web2-launch.json"), "r");
+  let FileHandleProto: {
     stat: (this: unknown, ...args: unknown[]) => Promise<unknown>;
   };
-  await probeHandle.close();
+  try {
+    FileHandleProto = Object.getPrototypeOf(probeHandle) as {
+      stat: (this: unknown, ...args: unknown[]) => Promise<unknown>;
+    };
+  } finally {
+    await probeHandle.close();
+  }
   const origHandleStat = FileHandleProto.stat;
   const withStatHook = async (
     onStat: (callCount: number) => Promise<void> | void,
@@ -1049,35 +1074,54 @@ test("only a live discussion boot can enroll, retry or change a vote", async t =
   });
   // 4a. R1 in run(verify) finishes while R2 (423) is still paused inside freshPlans:
   // R1 is suppressed (503) without retiring the isolate, and fresh post-cutover R3 resumes.
-  let veryEntered = deferred();
-  let veryRelease = deferred();
-  onVeryFetch = async () => { veryEntered.resolve(); await veryRelease.promise; };
-  installedRequest = true;
-  const inflightR1 = callAs(other, otherOpen(), raceIsolate, raceBoot.bindings);
-  await veryEntered.promise;
-  let plansEntered = deferred();
-  let plansRelease = deferred();
-  onPlansFetch = async name => {
-    if (name === "web2-launch.json") {
-      onPlansFetch = undefined;
-      plansEntered.resolve();
-      await plansRelease.promise;
-    }
-  };
-  enterCutover(true);
-  raceBoot.state.status = 423;
-  const cutoverR2 = invited(raceIsolate, raceBoot.bindings);
-  await plansEntered.promise;
-  onVeryFetch = undefined;
-  veryRelease.resolve();
-  await new Promise<void>(resolve => setTimeout(resolve, 10));
-  plansRelease.resolve();
-  const [r1Out, r2Out] = await Promise.all([inflightR1, cutoverR2]);
-  installedRequest = false;
-  assert.equal(r2Out, undefined);
-  await denied(r1Out);
-  leaveCutover();
-  raceBoot.state.status = 200;
+  let veryEntered = deferred<void>();
+  let veryRelease = deferred<void>();
+  const plansEntered = deferred<void>();
+  const plansRelease = deferred<void>();
+  let inflightR1: Promise<Response> | undefined;
+  let cutoverR2: Promise<true | undefined> | undefined;
+  try {
+    onVeryFetch = async () => { veryEntered.resolve(); await veryRelease.promise; };
+    installedRequest = true;
+    inflightR1 = callAs(other, otherOpen(), raceIsolate, raceBoot.bindings);
+    const r1Entered = await Promise.race([
+      veryEntered.promise.then(() => "entered" as const),
+      inflightR1.then(() => "settled" as const, () => "settled" as const),
+    ]);
+    assert.equal(r1Entered, "entered");
+    onPlansFetch = async name => {
+      if (name === "web2-launch.json") {
+        onPlansFetch = undefined;
+        plansEntered.resolve();
+        await plansRelease.promise;
+      }
+    };
+    enterCutover(true);
+    raceBoot.state.status = 423;
+    cutoverR2 = invited(raceIsolate, raceBoot.bindings);
+    const r2Entered = await Promise.race([
+      plansEntered.promise.then(() => "entered" as const),
+      cutoverR2.then(() => "settled" as const, () => "settled" as const),
+    ]);
+    assert.equal(r2Entered, "entered");
+    onVeryFetch = undefined;
+    veryRelease.resolve();
+    await new Promise<void>(resolve => setTimeout(resolve, 10));
+    plansRelease.resolve();
+    const [r1Out, r2Out] = await Promise.all([inflightR1, cutoverR2]);
+    installedRequest = false;
+    assert.equal(r2Out, undefined);
+    await denied(r1Out);
+  } finally {
+    onVeryFetch = undefined;
+    onPlansFetch = undefined;
+    veryRelease.resolve();
+    plansRelease.resolve();
+    await Promise.allSettled([inflightR1, cutoverR2]);
+    installedRequest = false;
+    leaveCutover();
+    raceBoot.state.status = 200;
+  }
   assert.equal(await invited(raceIsolate, raceBoot.bindings), true);
   // 4a-ii. In-flight handler returning HTTP 200 while R2 (423) is paused inside freshPlans
   // sees the shared epoch already advanced and suppresses its reply without retiring.
@@ -1141,38 +1185,58 @@ test("only a live discussion boot can enroll, retry or change a vote", async t =
     };
     const sharedRelease = await web2ApplicationRelease(sharedEnv);
     const disc = linuxDiscussion(sharedBoot);
-    const handlerEntered = deferred();
-    const handlerRelease = deferred();
-    const r1 = disc.bind(sharedEnv, sharedRelease)(Date.now, async verify => {
-      assert(verify);
-      handlerEntered.resolve();
-      await handlerRelease.promise;
-      return new Response("ok", { status: 200 });
-    });
-    await handlerEntered.promise;
-    const r2PlansEntered = deferred();
-    const r2PlansRelease = deferred();
-    onPlansFetch = async name => {
-      if (name === "web2-launch.json") {
-        onPlansFetch = undefined;
-        r2PlansEntered.resolve();
-        await r2PlansRelease.promise;
-      }
-    };
-    enterCutover(true);
-    bootStatus = "cutover";
-    const r2 = disc.bind(sharedEnv, sharedRelease)(Date.now, async verify => {
-      assert.equal(verify, undefined);
-      return new Response("deferred", { status: 200 });
-    });
-    await r2PlansEntered.promise;
-    handlerRelease.resolve();
-    await new Promise<void>(resolve => setTimeout(resolve, 10));
-    r2PlansRelease.resolve();
-    await assert.rejects(r1, { code: "verification_unavailable", status: 503 });
-    assert.equal((await r2).status, 200);
-    leaveCutover();
-    bootStatus = "ok";
+    const handlerEntered = deferred<void>();
+    const handlerRelease = deferred<void>();
+    const r2PlansEntered = deferred<void>();
+    const r2PlansRelease = deferred<void>();
+    let r1: Promise<Response> | undefined;
+    let r2: Promise<Response> | undefined;
+    try {
+      r1 = disc.bind(sharedEnv, sharedRelease)(Date.now, async verify => {
+        assert(verify);
+        handlerEntered.resolve();
+        await handlerRelease.promise;
+        return new Response("ok", { status: 200 });
+      });
+      const r1Entered = await Promise.race([
+        handlerEntered.promise.then(() => "entered" as const),
+        r1.then(() => "settled" as const, () => "settled" as const),
+      ]);
+      assert.equal(r1Entered, "entered");
+      onPlansFetch = async name => {
+        if (name === "web2-launch.json") {
+          onPlansFetch = undefined;
+          r2PlansEntered.resolve();
+          await r2PlansRelease.promise;
+        }
+      };
+      enterCutover(true);
+      bootStatus = "cutover";
+      r2 = disc.bind(sharedEnv, sharedRelease)(Date.now, async verify => {
+        assert.equal(verify, undefined);
+        return new Response("deferred", { status: 200 });
+      });
+      const r2Entered = await Promise.race([
+        r2PlansEntered.promise.then(() => "entered" as const),
+        r2.then(() => "settled" as const, () => "settled" as const),
+      ]);
+      assert.equal(r2Entered, "entered");
+      handlerRelease.resolve();
+      await new Promise<void>(resolve => setTimeout(resolve, 10));
+      r2PlansRelease.resolve();
+      const [, r2Res] = await Promise.all([
+        assert.rejects(r1, { code: "verification_unavailable", status: 503 }),
+        r2,
+      ]);
+      assert.equal(r2Res.status, 200);
+    } finally {
+      onPlansFetch = undefined;
+      handlerRelease.resolve();
+      r2PlansRelease.resolve();
+      await Promise.allSettled([r1, r2]);
+      leaveCutover();
+      bootStatus = "ok";
+    }
     const r3 = await disc.bind(sharedEnv, sharedRelease)(Date.now, async verify => {
       assert(verify?.available?.(communityId) === true);
       return new Response("resumed", { status: 200 });
@@ -1181,60 +1245,100 @@ test("only a live discussion boot can enroll, retry or change a vote", async t =
   }
   // 4b. Pre-cutover 200 arriving after cutover begins on disk does not admit or restore confirmation,
   // and an in-flight request releasing after cutover already cleared returns 503 without retiring.
-  veryEntered = deferred();
-  veryRelease = deferred();
-  onVeryFetch = async () => { veryEntered.resolve(); await veryRelease.promise; };
-  installedRequest = true;
-  const preCutoverR1 = callAs(other, otherOpen(), raceIsolate, raceBoot.bindings);
-  await veryEntered.promise;
-  enterCutover(true);
-  raceBoot.state.status = 423;
-  assert.equal(await invited(raceIsolate, raceBoot.bindings), undefined);
-  leaveCutover();
-  raceBoot.state.status = 200;
-  onVeryFetch = undefined;
-  veryRelease.resolve();
-  await denied(await preCutoverR1);
-  installedRequest = false;
+  veryEntered = deferred<void>();
+  veryRelease = deferred<void>();
+  let preCutoverR1: Promise<Response> | undefined;
+  try {
+    onVeryFetch = async () => { veryEntered.resolve(); await veryRelease.promise; };
+    installedRequest = true;
+    preCutoverR1 = callAs(other, otherOpen(), raceIsolate, raceBoot.bindings);
+    const preEntered = await Promise.race([
+      veryEntered.promise.then(() => "entered" as const),
+      preCutoverR1.then(() => "settled" as const, () => "settled" as const),
+    ]);
+    assert.equal(preEntered, "entered");
+    enterCutover(true);
+    raceBoot.state.status = 423;
+    assert.equal(await invited(raceIsolate, raceBoot.bindings), undefined);
+    leaveCutover();
+    raceBoot.state.status = 200;
+    onVeryFetch = undefined;
+    veryRelease.resolve();
+    await denied(await preCutoverR1);
+    installedRequest = false;
+  } finally {
+    onVeryFetch = undefined;
+    veryRelease.resolve();
+    await Promise.allSettled([preCutoverR1]);
+    installedRequest = false;
+    leaveCutover();
+    raceBoot.state.status = 200;
+  }
   assert.equal(await invited(raceIsolate, raceBoot.bindings), true);
-  const launchEntered = deferred();
-  const launchRelease = deferred();
+  const launchEntered = deferred<void>();
+  const launchRelease = deferred<void>();
   let launchHit = 0;
-  raceBoot.state.onFetch = async () => {
-    const hit = ++launchHit;
-    if (hit === 1) {
-      launchEntered.resolve();
-      await launchRelease.promise;
-    } else if (hit === 2) {
-      raceBoot.state.status = 423;
-      raceBoot.state.onFetch = undefined;
-    }
-  };
-  const staleR1 = call(vote, raceIsolate, raceBoot.bindings);
-  const queuedR2 = invited(raceIsolate, raceBoot.bindings);
-  await launchEntered.promise;
-  enterCutover(true);
-  launchRelease.resolve();
-  await denied(await staleR1);
-  assert.equal(await queuedR2, undefined);
-  leaveCutover();
-  raceBoot.state.status = 200;
+  let staleR1: Promise<Response> | undefined;
+  let queuedR2: Promise<true | undefined> | undefined;
+  try {
+    raceBoot.state.onFetch = async () => {
+      const hit = ++launchHit;
+      if (hit === 1) {
+        launchEntered.resolve();
+        await launchRelease.promise;
+      } else if (hit === 2) {
+        raceBoot.state.status = 423;
+        raceBoot.state.onFetch = undefined;
+      }
+    };
+    staleR1 = call(vote, raceIsolate, raceBoot.bindings);
+    queuedR2 = invited(raceIsolate, raceBoot.bindings);
+    const lEntered = await Promise.race([
+      launchEntered.promise.then(() => "entered" as const),
+      Promise.allSettled([staleR1, queuedR2]).then(() => "settled" as const),
+    ]);
+    assert.equal(lEntered, "entered");
+    enterCutover(true);
+    launchRelease.resolve();
+    const [staleOut, queuedOut] = await Promise.all([staleR1, queuedR2]);
+    await denied(staleOut);
+    assert.equal(queuedOut, undefined);
+  } finally {
+    raceBoot.state.onFetch = undefined;
+    launchRelease.resolve();
+    await Promise.allSettled([staleR1, queuedR2]);
+    leaveCutover();
+    raceBoot.state.status = 200;
+  }
   assert.equal(await invited(raceIsolate, raceBoot.bindings), true);
   assert.deepEqual(await ok(await call(vote, raceIsolate, raceBoot.bindings)), { requestId: vote.requestId, targetId: postId });
   // 4c. True revocation (503) during an in-flight request permanently retires the isolate.
-  veryEntered = deferred();
-  veryRelease = deferred();
-  onVeryFetch = async () => { veryEntered.resolve(); await veryRelease.promise; };
-  installedRequest = true;
-  const revokedR1 = callAs(other, otherOpen(), raceIsolate, raceBoot.bindings);
-  await veryEntered.promise;
-  raceBoot.state.status = 503;
-  assert.equal(await invited(raceIsolate, raceBoot.bindings), undefined);
-  raceBoot.state.status = 200;
-  onVeryFetch = undefined;
-  veryRelease.resolve();
-  await denied(await revokedR1);
-  installedRequest = false;
+  veryEntered = deferred<void>();
+  veryRelease = deferred<void>();
+  let revokedR1: Promise<Response> | undefined;
+  try {
+    onVeryFetch = async () => { veryEntered.resolve(); await veryRelease.promise; };
+    installedRequest = true;
+    revokedR1 = callAs(other, otherOpen(), raceIsolate, raceBoot.bindings);
+    const revEntered = await Promise.race([
+      veryEntered.promise.then(() => "entered" as const),
+      revokedR1.then(() => "settled" as const, () => "settled" as const),
+    ]);
+    assert.equal(revEntered, "entered");
+    raceBoot.state.status = 503;
+    assert.equal(await invited(raceIsolate, raceBoot.bindings), undefined);
+    raceBoot.state.status = 200;
+    onVeryFetch = undefined;
+    veryRelease.resolve();
+    await denied(await revokedR1);
+    installedRequest = false;
+  } finally {
+    onVeryFetch = undefined;
+    veryRelease.resolve();
+    await Promise.allSettled([revokedR1]);
+    installedRequest = false;
+    raceBoot.state.status = 200;
+  }
   assert.equal(await invited(raceIsolate, raceBoot.bindings), undefined);
   await denied(await call(vote, raceIsolate, raceBoot.bindings));
 

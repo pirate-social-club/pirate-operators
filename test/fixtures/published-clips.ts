@@ -152,7 +152,7 @@ export async function clipHost(f: Awaited<ReturnType<typeof web2FirstSongFixture
           width: 320, height: 240, videoCodec: "h264", audioCodec: "aac" },
         ...changes,
       };
-      await db
+      await f.application.db
         .prepare(
           `INSERT INTO community_media(id,community_id,account_id,request_id,revision,state,purpose,expires_at,ready_at,body)
            VALUES(?,?,?,?,?,?,?,?,?,?)`,

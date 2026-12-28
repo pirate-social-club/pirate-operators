@@ -29,8 +29,12 @@ export interface LinuxCommunityEnv extends CommunityEnv, UpgradeHold {
   COMMUNITY_LIVE_AUTHOR_SERVICE?: Pick<Fetcher, "fetch">;
   NATIVE_LIVE_WRITER_JSON?: string;
 }
-function applicationBindings(env: LinuxCommunityEnv) {
-  const { NATIVE_DISCUSSION_JSON: _binding, DISCUSSION_LAUNCH: _launch, ...application } = withoutLiveHandles(env);
+function applicationBindings(env: LinuxCommunityEnv): LinuxCommunityEnv {
+  const clean = withoutLiveHandles(env);
+  if (!("NATIVE_DISCUSSION_JSON" in clean) && !("DISCUSSION_LAUNCH" in clean)) return clean;
+  const application = { ...clean };
+  delete application.NATIVE_DISCUSSION_JSON;
+  delete application.DISCUSSION_LAUNCH;
   return application;
 }
 type Web2Original=Awaited<ReturnType<typeof web2ApplicationOriginal>>;

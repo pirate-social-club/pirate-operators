@@ -85,7 +85,7 @@ export function SongThread(props: { discussion: Discussion; handle?: string | nu
   const discussion = props.discussion;
   let section: HTMLElement | undefined;
   const refresh = async () => {
-    if (await discussion.load("restart")) section?.scrollIntoView({ block: "start" });
+    if (await discussion.load("restart")) section?.scrollIntoView?.({ block: "start" });
   };
   // Number only the visible rows, including earlier pages. Never copy a parent's text into a reply.
   const numbers = createMemo(() => new Map(discussion.thread()?.comments.map((row, i) => [row.id, i + 1] as const)));
