@@ -11,7 +11,9 @@ import { createWeb2Journal } from "../server/web2-journal.ts";
 import { prepareWeb2WizardRegistration } from "../server/web2-publishing-setup.ts";
 
 const dist = fileURLToPath(new URL("../dist/", import.meta.url));
-const unsupported = "site.0x1";
+// Only a journal changed by hand can hold this one. Every name that a Wizard could
+// save together with a prepared request can now be named in a sign-in text.
+const unsupported = "site.hnstest-";
 
 // Recreate an older Wizard's unsigned journal using the real plan and a
 // simulated registrar. Current selection refuses this domain before saving.
