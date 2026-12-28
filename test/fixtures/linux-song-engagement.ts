@@ -17,6 +17,7 @@ import { canonicalDigest } from "../../deploy/linux/installed-records.ts";
 import { createDiscussionLaunchHandler } from "../../deploy/linux/web2-launch.ts";
 import { proofFixture } from "../very-fixture.ts";
 import { web2FirstSongFixture } from "./web2-first-song.ts";
+import { returnPermit } from "./return-files.ts";
 
 test("only a live discussion boot can enroll, retry or change a vote", async t => {
   const interfaces = (await readFile("/proc/net/dev", "utf8")).trim().split("\n").slice(2);
@@ -542,22 +543,10 @@ test("only a live discussion boot can enroll, retry or change a vote", async t =
     await denied(await call(next, isolate, boot.bindings));
   }, () => { files.set("web2-publishing-activation-applied.json", renewal.applied); });
   const validReturnHold = {
-    schema: "pirate.community-return-hold/1",
+    schema: "pirate.community-return-hold/1" as const,
     copySha256: "c".repeat(64),
     returnId: "b".repeat(64),
   };
-  await expectPermanent(async (boot, isolate) => {
-    enterCutover(false);
-    files.set("web2-return.json", {});
-    boot.state.status = 423;
-    await heldOnReturn(await publicRead(isolate, boot.bindings));
-  }, (boot) => { files.delete("web2-return.json"); leaveCutover(); boot.state.status = 200; });
-  await expectPermanent(async (boot, isolate) => {
-    enterCutover(false);
-    files.set("web2-return-hold.json", validReturnHold);
-    boot.state.status = 423;
-    await heldOnReturn(await publicRead(isolate, boot.bindings));
-  }, (boot) => { files.delete("web2-return-hold.json"); leaveCutover(); boot.state.status = 200; });
   await expectPermanent(async (boot, isolate) => {
     enterCutover(false);
     boot.state.status = 503;
@@ -618,7 +607,8 @@ test("only a live discussion boot can enroll, retry or change a vote", async t =
   await denied(await call(vote, staleActIsolate, staleActBindings));
   await unchanged();
 
-  // Reopen a stopped copy with the identical signed original. One signal alone must suffice.
+  // Reopen a stopped copy with the identical signed original. One signal alone must
+  // suffice to hold, and none may stop the service from starting.
   await restart("copy");
   const returnHoldSignals: Array<[string, unknown]> = [
     ["web2-return.json", { schema: "pirate.community-return/1" }],
@@ -639,12 +629,33 @@ test("only a live discussion boot can enroll, retry or change a vote", async t =
     for (const body of [...commands, next]) await heldOnReturn(await call(body));
     await heldOnReturn(await call(next, returnedIsolate, returnedBoot.bindings));
     files.delete(name);
-    assert.equal((await ok(await call())).viewer.access, "unavailable");
-    assert.equal(await invited(site.entry), undefined);
-    await denied(await call(next));
-    assert.equal(await invited(returnedIsolate, returnedBoot.bindings), undefined);
-    await denied(await call(next, returnedIsolate, returnedBoot.bindings));
+    assert.equal(await invited(site.entry), true);
+    assert.equal(await invited(returnedIsolate, returnedBoot.bindings), true);
   }
+  // A site that came back keeps both files. Only "Start comments" for this return opens it.
+  files.set("web2-return-hold.json", validReturnHold);
+  files.set("web2-return.json", returnPermit(validReturnHold));
+  site = start();
+  const backBoot = rendered(1), backIsolate = createInstalledLinuxCommunity();
+  const press = (work: string, returnId = validReturnHold.returnId) => app.db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,?)")
+    .bind(`communityReturn:${returnId}:${work}`, JSON.stringify({ releasedAt: 1 })).run();
+  await press("broadcasts");
+  await press("comments", "e".repeat(64));
+  await heldOnReturn(await call(undefined, backIsolate, backBoot.bindings));
+  await heldOnReturn(await call(next, backIsolate, backBoot.bindings));
+  await press("comments");
+  for (const [entry, bindings] of [[site.entry, installed()], [backIsolate, backBoot.bindings]] as const) {
+    const back = await ok(await call(undefined, entry, bindings));
+    assert.deepEqual([back.viewer.access, back.score, back.voteVersion], ["verified", 1, 1]);
+    assert.deepEqual(back.comments.map(c => [c.id, c.parentId, c.body]), [[parentId, null, "First"], [childId, parentId, "Second"]]);
+    // A copied receipt answers again and counts nothing twice.
+    for (const [index, body] of commands.entries())
+      assert.deepEqual(await ok(await call(body, entry, bindings)), { requestId: body.requestId, targetId: [postId, parentId, childId][index] });
+  }
+  files.delete("web2-return-hold.json");
+  files.delete("web2-return.json");
+  await app.db.prepare("DELETE FROM karaoke_state WHERE key LIKE 'communityReturn:%'").run();
+  await unchanged();
   for (const name of ["web2-upgrade-journal.json",
     "web2-upgrade-completed.json", "web2-restore-journal.json", "web2-restore-completed.json"]) {
     files.set(name, {});
@@ -663,8 +674,7 @@ test("only a live discussion boot can enroll, retry or change a vote", async t =
     await heldOnReturn(await publicRead(site.entry));
     await heldOnReturn(await call(next));
     unreadable = "";
-    assert.equal(await invited(site.entry), undefined);
-    await denied(await call(next));
+    assert.equal(await invited(site.entry), true);
   }
   for (unreadable of ["web2-original.json", "web2-launch.json", "web2-restore-completed.json"]) {
     site = start();

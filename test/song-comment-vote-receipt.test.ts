@@ -269,7 +269,7 @@ test("return holds gate comment vote receipts across discussion hold and durable
 
   // Durable UPGRADE_HOLD return evidence withholds comment vote receipts even after ordinary return releases.
   const returnId = "b".repeat(64);
-  for (const work of HELD_WORK)
+  for (const work of HELD_WORK.filter(work => work !== "comments"))
     db.prepare("INSERT OR REPLACE INTO karaoke_state(key,value) VALUES(?,?)")
       .run(`communityReturn:${returnId}:${work}`, JSON.stringify({ releasedAt: Date.now() }));
   const holdBody = { schema: "pirate.community-return-hold/1", copySha256: "c".repeat(64), returnId };

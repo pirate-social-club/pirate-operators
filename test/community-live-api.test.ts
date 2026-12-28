@@ -38,6 +38,7 @@ import {
 } from "./fixtures/release-admission.ts";
 import { ownerController } from "./fixtures/owner-song-job.ts";
 import { releasePostsFixture } from "./fixtures/release-posts.ts";
+import { plansFolder, returnFiles } from "./fixtures/return-files.ts";
 
 const learner = privateKeyToAccount(`0x${"33".repeat(32)}`);
 
@@ -838,8 +839,8 @@ async function swarmServiceHarness(
     },
   });
   let returnHeld = false;
-  const upgradeHold = { fetch: async () => returnHeld ? Response.json({ schema: "pirate.community-return-hold/1",
-    copySha256: "a".repeat(64), returnId: "b".repeat(64) }) : new Response(null, { status: 404 }) } as unknown as Fetcher;
+  const upgradeHold = plansFolder(name => returnHeld ? returnFiles({ schema: "pirate.community-return-hold/1",
+    copySha256: "a".repeat(64), returnId: "b".repeat(64) })(name) : undefined);
   const call = async (path: string, method = "GET", body?: BodyInit, headers: Record<string, string> = {}) => {
     try {
       return await communityLiveApi(

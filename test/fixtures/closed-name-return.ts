@@ -46,8 +46,8 @@ export async function freshPrimary(t: TestContext, profile: "ordinary" | "privat
   const issuer = await readWeb2HostIssuerPublic(join(opened, "keys/issuer"));
   const sign = (body: object) => signRecord(body, issuer.trust, keys["keys/issuer/issuer-ed25519.pkcs8.der"]);
   const hostname = "community.example";
-  const readIdentity = (base: string) => createHostIdentities({ hostname, communityKey: h("d"),
-    ...(profile === "private" && { serviceHash: "2".repeat(64) }),
+  const readIdentity = (base: string, serviceHash = "2".repeat(64)) => createHostIdentities({ hostname, communityKey: h("d"),
+    ...(profile === "private" && { serviceHash }),
     record: join(base, "setup/public"), inputs: join(base, "state/inputs"), roles: join(base, "keys/roles") });
   const original = await readIdentity(opened);
   const leaf = await createRedirectLeaf(join(opened, "keys/redirect"), hostname);
@@ -169,7 +169,8 @@ export async function closedCopy(t: TestContext, privateLive: boolean) {
   return { request, look, prior, reads, methods, leaf, approval, ids, original, policy, plan, originalDigest, put,
     fresh, replacement, savedProvision,
     nativePlan: (fingerprint: string) => nativeCanonical(native(fingerprint)),
-    async moved(primary: typeof leaf) {
-      return replacement(primary, await readIdentity(target));
+    sign,
+    async moved(primary: typeof leaf, serviceHash?: string) {
+      return replacement(primary, await readIdentity(target, serviceHash));
     } };
 }

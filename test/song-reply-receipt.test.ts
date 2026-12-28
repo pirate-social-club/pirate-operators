@@ -331,7 +331,7 @@ test("return holds gate reply receipts across discussion hold and durable UPGRAD
   assert.equal((await readOrdinary(absentHold)).status, 200);
 
   const returnId = "d".repeat(64);
-  for (const work of HELD_WORK)
+  for (const work of HELD_WORK.filter(work => work !== "comments"))
     db.prepare("INSERT OR REPLACE INTO karaoke_state(key,value) VALUES(?,?)")
       .run(`communityReturn:${returnId}:${work}`, JSON.stringify({ releasedAt: Date.now() }));
   const holdBody = { schema: "pirate.community-return-hold/1", copySha256: "e".repeat(64), returnId };
