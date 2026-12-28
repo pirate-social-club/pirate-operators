@@ -1,6 +1,6 @@
 // Song picker for a video's soundtrack: the community's published songs,
 // loaded a feed page at a time and filtered as the author types. Tapping a
-// song plays a preview; "Use" commits it.
+// song ticks it and plays a preview; the Next of the screen around it commits.
 // The search field filters only loaded rows, so while a search is typed and
 // more pages remain the list says so rather than implying a community-wide
 // search.
@@ -17,6 +17,7 @@ import {
 import {
   Button,
   IconButton,
+  IconCheck,
   IconMagnifyingGlass,
   IconPause,
   IconPlay,
@@ -91,6 +92,8 @@ export function SongPicker(props: {
   personaId?: string;
   source: SongPickerSource;
   preview?: SongPreviewSource;
+  /** The ticked song. */
+  picked?: string;
   onPick: (postId: string) => void;
   onLink?: (value: string) => void;
   onClose?: () => void;
@@ -247,11 +250,6 @@ export function SongPicker(props: {
     );
   };
 
-  const use = (postId: string) => {
-    stopPreview();
-    props.onPick(postId);
-  };
-
   const searching = () => query().trim() !== "";
   const matches = createMemo(() => {
     const needle = query().trim().toLowerCase();
@@ -386,10 +384,11 @@ export function SongPicker(props: {
             <For each={matches()}>
               {(song) => {
                 const active = () => activeId() === song.postId;
+                const picked = () => props.picked === song.postId;
                 const status = () => (active() ? preview().kind : "idle");
                 return (
                   <li
-                    class={`flex items-center gap-2 rounded-[var(--radius-lg)] pe-2 transition-colors ${active() ? "bg-muted" : ""}`}
+                    class={`flex items-center gap-2 rounded-[var(--radius-lg)] transition-colors ${picked() ? "bg-muted" : ""}`}
                     data-song-row={song.postId}
                   >
                     <button
@@ -398,13 +397,17 @@ export function SongPicker(props: {
                           ? `Pause ${song.title}`
                           : `Play ${song.title}${song.artist ? ` by ${song.artist}` : ""}`
                       }
+                      aria-current={picked() ? "true" : undefined}
                       aria-pressed={status() === "playing" ? "true" : "false"}
                       class="flex min-w-0 flex-1 items-center gap-3 rounded-[var(--radius-lg)] p-2 text-start hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      onClick={() => togglePreview(song.postId)}
+                      onClick={() => {
+                        props.onPick(song.postId);
+                        togglePreview(song.postId);
+                      }}
                       type="button"
                     >
                       <span
-                        class={`relative grid size-12 shrink-0 place-items-center overflow-hidden rounded-[var(--radius-md)] ${active() ? "bg-primary text-primary-foreground" : "bg-muted text-foreground"}`}
+                        class={`relative grid size-12 shrink-0 place-items-center overflow-hidden rounded-[var(--radius-md)] text-foreground ${picked() ? "bg-secondary" : "bg-muted"}`}
                       >
                         <Show when={song.artworkSrc}>
                           {(src) => (
@@ -426,7 +429,7 @@ export function SongPicker(props: {
                           </Show>
                         </span>
                       </span>
-                      <span class="min-w-0">
+                      <span class="min-w-0 flex-1">
                         <Type
                           as="span"
                           class="block truncate"
@@ -447,17 +450,14 @@ export function SongPicker(props: {
                             : song.artist}
                         </Type>
                       </span>
+                      <Show when={picked()}>
+                        <IconCheck
+                          aria-hidden="true"
+                          class="me-2 size-5 shrink-0 text-primary"
+                          data-song-picked
+                        />
+                      </Show>
                     </button>
-                    <Show when={active()}>
-                      <Button
-                        aria-label={`Use ${song.title}`}
-                        onClick={() => use(song.postId)}
-                        size="sm"
-                        type="button"
-                      >
-                        Use
-                      </Button>
-                    </Show>
                   </li>
                 );
               }}

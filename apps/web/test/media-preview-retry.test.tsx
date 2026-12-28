@@ -1,5 +1,7 @@
 import { render } from "@solidjs/web";
 import { expect, test, vi } from "vitest";
+import { createMemoryExcerptDraftStore } from "../src/media/reference/src/features/posts/post-composer/song-excerpt-draft.ts";
+import { SongExcerptComposer, type SongStep } from "../src/media/reference/src/features/posts/post-composer/song-excerpt-composer.tsx";
 import { SongPicker } from "../src/media/reference/src/features/posts/post-composer/song-picker.tsx";
 
 function picker() {
@@ -68,9 +70,30 @@ test("a late resume rejection leaves the next preview playing", async () => {
   }
 });
 
-test("a blocked play shows the failure and Use stops the retried preview", async () => {
-  const { host, button, play, dispose } = picker();
+test("a blocked play shows the failure and Next stops the retried preview", async () => {
+  const host = document.createElement("div");
+  let step: SongStep | undefined;
+  const reads: string[] = [];
+  const dispose = render(() => (
+    <SongExcerptComposer
+      store={createMemoryExcerptDraftStore()}
+      communityId="community"
+      personaId="member"
+      songs={async () => ({ songs: [{ title: "First", postId: "First", artworkSrc: null, artist: "" }], nextCursor: null })}
+      read={async (request) => {
+        const postId = request.kind === "post" ? request.postId : "";
+        reads.push(postId);
+        return { postId, title: postId, audioUrl: "blob:" + postId };
+      }}
+      onStep={(next) => { step = next; }}
+    />
+  ), host);
+  const button = (label: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+  const audio = host.querySelector("audio")!;
+  const pause = vi.spyOn(audio, "pause").mockImplementation(() => {});
+  const play = vi.spyOn(audio, "play").mockResolvedValue(undefined);
   try {
+    expect(step).toEqual({ kind: "list" });
     play.mockRejectedValueOnce(new DOMException("blocked", "NotAllowedError"));
     await vi.waitFor(() => expect(button("Play First")).toBeTruthy());
     button("Play First")!.click();
@@ -78,8 +101,14 @@ test("a blocked play shows the failure and Use stops the retried preview", async
     button("Play First")!.click();
     await vi.waitFor(() => expect(button("Pause First")).toBeTruthy());
     expect(play).toHaveBeenCalledTimes(2);
-    button("Use First")!.click();
-    await vi.waitFor(() => expect(button("Play First")).toBeTruthy());
+    expect(button("Pause First")!.getAttribute("aria-current")).toBe("true");
+    pause.mockClear();
+    if (step?.kind !== "list" || !step.next) throw new Error("A ticked song offers Next");
+    step.next();
+    await vi.waitFor(() => expect(step?.kind).toBe("start"));
+    expect(button("Pause First")).toBeNull();
+    expect(pause).toHaveBeenCalled();
+    await vi.waitFor(() => expect(reads).toEqual(["First", "First", "First"]));
   } finally {
     dispose();
   }

@@ -22,6 +22,7 @@ export type SongSourceState =
       readonly audioUrl: string;
       readonly postId: string;
       readonly title: string;
+      readonly artist: string;
       readonly readBytes?: SongBytes;
     }
   | {
@@ -51,6 +52,7 @@ export type SongSourceRead = {
   readonly postId: string;
   readonly audioUrl: string;
   readonly title: string | null;
+  readonly artist?: string;
   readonly readBytes?: SongBytes;
 };
 
@@ -138,6 +140,7 @@ export async function loadSongSource(
       audioUrl: source.audioUrl,
       postId: source.postId,
       title: source.title?.trim() || "Untitled song",
+      artist: source.artist ?? "",
       ...(source.readBytes === undefined ? {} : { readBytes: source.readBytes }),
     };
   } catch (error) {

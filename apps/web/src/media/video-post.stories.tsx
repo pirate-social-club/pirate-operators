@@ -45,6 +45,7 @@ function ports(): VideoComposerPorts {
       return {
         postId,
         title: SONGS.find((song) => song.postId === postId)?.title ?? SONGS[0]!.title,
+        artist: SONGS.find((song) => song.postId === postId)?.artist ?? SONGS[0]!.artist,
         audioUrl: toneWavUrl(SONG_MS),
         readBytes: async () => songFile(),
       };
@@ -240,6 +241,39 @@ export const ChooseSong: Story = {
     );
     await expect(await within(canvasElement).findByText("North Pier")).toBeInTheDocument();
     await expect(title(canvasElement)).toBe("Song");
+    const page = within(canvasElement);
+    await expect(page.queryByRole("button", { name: "Next" })).toBeNull();
+    await userEvent.click(await button(canvasElement, "Play Midnight Waves by tide.pirate"));
+    await button(canvasElement, "Next");
+    await expect(canvasElement.querySelectorAll("[data-song-picked]")).toHaveLength(1);
+    await button(canvasElement, "Close");
+    await expect(page.queryByRole("button", { name: "Back" })).toBeNull();
+  },
+};
+
+/** Back from Start keeps the song ticked; only Next takes another. */
+export const AnotherSong: Story = {
+  name: "Back to another song",
+  ...phone,
+  render: () => <VideoPost song />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await button(canvasElement, "Next");
+    await expect(page.getByText("tide.pirate")).toBeVisible();
+    await expect(page.queryByRole("button", { name: "Change" })).toBeNull();
+    await userEvent.click(await button(canvasElement, "Back"));
+    await waitFor(() => expect(title(canvasElement)).toBe("Song"));
+    const row = await page.findByRole("button", { name: "Play Midnight Waves by tide.pirate" });
+    await expect(row).toHaveAttribute("aria-current", "true");
+    await userEvent.click(await button(canvasElement, "Next"));
+    await waitFor(() => expect(title(canvasElement)).toBe("Start"));
+    await userEvent.click(await button(canvasElement, "Back"));
+    await userEvent.click(await page.findByRole("button", { name: "Play Harbor Lights by tidewater.pirate" }));
+    await userEvent.click(await button(canvasElement, "Next"));
+    await waitFor(() => expect(title(canvasElement)).toBe("Start"));
+    await expect(await page.findByText("Harbor Lights")).toBeVisible();
+    await expect(page.getByText("tidewater.pirate")).toBeVisible();
+    await button(canvasElement, "Next");
   },
 };
 
@@ -341,6 +375,17 @@ export const ChooseFileComputer: Story = {
   },
 };
 
+export const ChooseStartComputer: Story = {
+  name: "Choose the start, computer",
+  beforeEach: device(false),
+  render: () => <VideoPost song />,
+  play: async ({ canvasElement }) => {
+    await button(canvasElement, "Next");
+    await expect(within(canvasElement).getByText("tide.pirate")).toBeVisible();
+    await button(canvasElement, "Change");
+  },
+};
+
 export const ChooseSongComputer: Story = {
   name: "Choose a song, computer",
   beforeEach: device(false),
@@ -350,6 +395,8 @@ export const ChooseSongComputer: Story = {
     await expect(await page.findByText("North Pier")).toBeInTheDocument();
     await expect(page.getByText("Pick a song first")).toBeInTheDocument();
     await expect(page.getByRole("button", { name: "Next" })).toBeDisabled();
+    await userEvent.click(await button(canvasElement, "Play Midnight Waves by tide.pirate"));
+    await button(canvasElement, "Next");
   },
 };
 
@@ -373,7 +420,10 @@ export const ReviewComputer: Story = {
       new File([new Uint8Array(8)], "take.mp4", { type: "video/mp4" }),
     );
     await button(canvasElement, "Post");
-    await button(canvasElement, "Change song");
+    // The song is the way back to the songs, and shows no button of its own.
+    await button(canvasElement, "Song: Midnight Waves. Change song");
+    await expect(within(canvasElement).queryByRole("button", { name: "Change song" })).toBeNull();
+    await expect(within(canvasElement).getByText("tide.pirate")).toBeVisible();
   },
 };
 

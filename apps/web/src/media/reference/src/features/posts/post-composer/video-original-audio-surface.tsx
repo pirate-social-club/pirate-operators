@@ -6,11 +6,11 @@ import {
   ActionFooterShell,
   Button,
   FormNote,
+  IconArrowLeft,
   IconArrowsClockwise,
   IconButton,
   IconImage,
   IconMusicNote,
-  IconPlay,
   IconUploadSimple,
   IconWarningCircle,
   MobilePageHeader,
@@ -22,6 +22,7 @@ import { wordsAttrs } from "../../../../../../live-status-locale.ts";
 
 import { VideoPostPage } from "../../../../../post-page.tsx";
 import { FieldLabel } from "./fields.tsx";
+import { SongNames } from "./song-names.tsx";
 
 export type OriginalVideoCaptureStatus =
   | "idle"
@@ -60,6 +61,7 @@ export interface OriginalVideoCaptureSurfaceProps {
   readonly onFlipCamera?: () => void;
   /** The song this take is recorded to, shown in place of the title. */
   readonly songLabel?: string;
+  readonly songArtist?: string;
   /** Opens the song's excerpt controls. */
   readonly onSongTap?: () => void;
   /** A state the author must know before recording: a pending check, a
@@ -161,47 +163,23 @@ export function OriginalVideoCaptureSurface(
             </Show>
             <div class="flex min-w-0 flex-1 justify-center">
               <Show
-                when={props.songLabel}
+                when={props.songLabel || props.onSongTap}
                 fallback={
-                  <Show
-                    when={props.onSongTap}
-                    fallback={
-                      <Type
-                        as="h1"
-                        variant="body-strong"
-                        class="text-center text-white"
-                      >
-                        {props.title ?? "New video"}
-                      </Type>
-                    }
+                  <Type
+                    as="h1"
+                    variant="body-strong"
+                    class="text-center text-white"
                   >
-                    <button
-                      aria-label="Add song"
-                      class="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-2 rounded-full bg-black/45 px-3 py-2 text-sm font-medium text-white backdrop-blur-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      onClick={() => props.onSongTap?.()}
-                      type="button"
-                    >
-                      <IconMusicNote
-                        aria-hidden="true"
-                        class="size-4 shrink-0"
-                      />
-                      <span>Add song</span>
-                    </button>
-                  </Show>
+                    {props.title ?? "New video"}
+                  </Type>
                 }
               >
-                {(label) => (
-                  <button
-                    aria-label={`Song: ${label()}. Adjust the part of the song`}
-                    class="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-2 rounded-full bg-black/45 px-3 py-2 text-sm font-medium text-white backdrop-blur-sm outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default"
-                    disabled={!props.onSongTap || recording()}
-                    onClick={() => props.onSongTap?.()}
-                    type="button"
-                  >
-                    <IconMusicNote aria-hidden="true" class="size-4 shrink-0" />
-                    <span class="truncate">{label()}</span>
-                  </button>
-                )}
+                <SongPill
+                  action="Adjust the part of the song"
+                  disabled={recording()}
+                  label={props.songLabel}
+                  onTap={props.onSongTap}
+                />
               </Show>
             </div>
             <span aria-hidden="true" class="size-10" />
@@ -317,7 +295,7 @@ export function OriginalVideoCaptureSurface(
             </>
           }
         >
-          <VideoSong label={props.songLabel} onChange={props.onSongTap} />
+          <VideoSong label={props.songLabel} artist={props.songArtist} onChange={props.onSongTap} changeButton />
           {props.notice}
         </VideoPostPage>
       </Show>
@@ -325,25 +303,70 @@ export function OriginalVideoCaptureSurface(
   );
 }
 
-/** The chosen song beside the frame, and the way back to it. */
-function VideoSong(props: { label?: string; onChange?: () => void; disabled?: boolean }) {
+/** The chosen song beside the frame, and the way back to it: a Change button
+ * before there is a video, and the song itself in review, as drawn. */
+function VideoSong(props: {
+  label?: string;
+  artist?: string;
+  onChange?: () => void;
+  changeButton?: boolean;
+  disabled?: boolean;
+}) {
+  const row = "flex min-h-16 w-full items-center gap-3 rounded-[var(--radius-2xl)] border border-input p-2 text-start";
+  const song = () => (
+    <>
+      <span class="grid size-12 shrink-0 place-items-center rounded-[var(--radius-md)] bg-muted text-muted-foreground">
+        <IconMusicNote aria-hidden="true" class="size-5" />
+      </span>
+      <SongNames title={props.label!} artist={props.artist} />
+    </>
+  );
   return (
     <Show when={props.label}>
       <section>
         <FieldLabel label="Song" />
-        <div class="flex min-h-16 items-center gap-3 rounded-[var(--radius-2xl)] border border-input py-2 pe-2 ps-4">
-          <IconMusicNote aria-hidden="true" class="size-5 shrink-0 text-muted-foreground" />
-          <Type as="p" variant="body-strong" class="min-w-0 flex-1 truncate">
-            {props.label}
-          </Type>
-          <Show when={props.onChange}>
-            <Button aria-label="Change song" disabled={props.disabled} onClick={() => props.onChange?.()} type="button" variant="secondary">
-              Change
-            </Button>
-          </Show>
-        </div>
+        <Show
+          when={props.onChange && !props.changeButton}
+          fallback={
+            <div class={row}>
+              {song()}
+              <Show when={props.onChange}>
+                <Button aria-label="Change song" disabled={props.disabled} onClick={() => props.onChange?.()} type="button" variant="secondary">
+                  Change
+                </Button>
+              </Show>
+            </div>
+          }
+        >
+          <button
+            aria-label={`Song: ${props.label}. Change song`}
+            class={cn(row, "cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default")}
+            data-video-song
+            disabled={props.disabled}
+            onClick={() => props.onChange?.()}
+            type="button"
+          >
+            {song()}
+          </button>
+        </Show>
       </section>
     </Show>
+  );
+}
+
+/** The song over a full-screen picture, or the way to one. */
+function SongPill(props: { label?: string; action: string; disabled?: boolean; onTap?: () => void }) {
+  return (
+    <button
+      aria-label={props.label ? `Song: ${props.label}. ${props.action}` : "Add song"}
+      class="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-2 rounded-full bg-black/45 px-3 py-2 text-sm font-medium text-white backdrop-blur-sm outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default"
+      disabled={!props.onTap || props.disabled}
+      onClick={() => props.onTap?.()}
+      type="button"
+    >
+      <IconMusicNote aria-hidden="true" class="size-4 shrink-0" />
+      <span class="truncate">{props.label ?? "Add song"}</span>
+    </button>
   );
 }
 
@@ -473,6 +496,7 @@ export interface OriginalVideoReviewSurfaceProps {
   readonly notice?: string;
   /** The song this video is posted to, when it has one. */
   readonly songLabel?: string;
+  readonly songArtist?: string;
   /** Opens the song's controls, where the author can change the sound. */
   readonly onSongTap?: () => void;
   /** Anything the author must see before publishing, such as the audience
@@ -509,7 +533,7 @@ export function OriginalVideoReviewSurface(
           </>
         }
       >
-        <VideoSong disabled={props.submitting} label={props.songLabel} onChange={props.onSongTap} />
+        <VideoSong artist={props.songArtist} disabled={props.submitting} label={props.songLabel} onChange={props.onSongTap} />
         {props.details}
         <Show when={props.notice}>
           {(message) => (
@@ -528,13 +552,47 @@ export function OriginalVideoReviewSurface(
   );
 }
 
+/** On a phone the video fills the screen, with the controls over it. */
 function ReviewScreen(props: OriginalVideoReviewSurfaceProps) {
   return (
-    <ActionFooterShell
-      class="bg-background text-foreground"
-      footer={
+    <section class="relative h-dvh overflow-hidden bg-black text-white [--review-footer:calc(4.75rem+max(1rem,env(safe-area-inset-bottom)))]">
+      <header class="absolute inset-x-0 top-0 z-10 flex items-center gap-3 px-4 pt-[max(0.75rem,env(safe-area-inset-top))]">
+        <IconButton
+          aria-label="Back to capture"
+          class="size-10 bg-black/45 backdrop-blur-sm"
+          onClick={() => props.onBack?.()}
+          variant="secondary"
+        >
+          <IconArrowLeft class="size-5 rtl:rotate-180" />
+        </IconButton>
+        <div class="flex min-w-0 flex-1 justify-center">
+          <Show when={props.songLabel || props.onSongTap}>
+            <SongPill
+              action="Change the sound"
+              disabled={props.submitting}
+              label={props.songLabel}
+              onTap={props.onSongTap}
+            />
+          </Show>
+        </div>
+        <span aria-hidden="true" class="size-10" />
+      </header>
+      <div class="absolute inset-x-0 top-[calc(3.75rem+env(safe-area-inset-top))] z-10 grid gap-3 px-4">
+        {props.details}
+        <Show when={props.notice}>
+          {(message) => (
+            <FormNote class="rounded-[var(--radius-lg)] bg-black/70 px-3 py-2" tone="warning">
+              <span class="block" {...wordsAttrs(message())}>{message()}</span>
+            </FormNote>
+          )}
+        </Show>
+      </div>
+      <div class="absolute inset-0" data-video-review-frame>
+        {props.preview}
+      </div>
+      <div class="absolute inset-x-0 bottom-0 z-10 px-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
         <Button
-          class="mx-auto flex w-full max-w-4xl"
+          class="mx-auto flex w-full max-w-md"
           disabled={props.submitting || props.publishDisabled}
           loading={props.submitting}
           onClick={() => props.onPublish?.()}
@@ -542,68 +600,7 @@ function ReviewScreen(props: OriginalVideoReviewSurfaceProps) {
         >
           {props.submitLabel ?? "Post"}
         </Button>
-      }
-      fullViewport
-      header={
-        <MobilePageHeader
-          class="relative z-10"
-          title="Review"
-          backAriaLabel="Back to capture"
-          onBackClick={() => props.onBack?.()}
-        />
-      }
-    >
-      <Show when={props.details}>
-        {(details) => (
-          <div class="mx-auto w-full max-w-4xl px-4 pt-4 md:px-6">
-            {details()}
-          </div>
-        )}
-      </Show>
-      <Show when={props.notice}>
-        {(message) => (
-          <FormNote tone="warning" class="mx-auto w-full max-w-4xl px-4 pt-4">
-            <span class="block" {...wordsAttrs(message())}>{message()}</span>
-          </FormNote>
-        )}
-      </Show>
-      <div class="mx-auto grid w-full max-w-4xl gap-5 p-4 md:p-6">
-        <div class="grid gap-3">
-          <div
-            data-video-review-frame
-            class="relative mx-auto aspect-[9/16] w-[min(100%,32.625dvh)] overflow-hidden rounded-[var(--radius-2xl)] bg-gradient-to-b from-[#262a30] to-[#0d0f12]"
-          >
-            <Show
-              when={props.preview}
-              fallback={
-                <IconButton
-                  aria-label="Play video preview"
-                  class="absolute left-1/2 top-1/2 size-16 -translate-x-1/2 -translate-y-1/2 bg-black/60"
-                  variant="secondary"
-                >
-                  <IconPlay class="size-7" />
-                </IconButton>
-              }
-            >
-              {props.preview}
-            </Show>
-          </div>
-          <Show when={props.songLabel}>
-            {(label) => (
-              <button
-                aria-label={`Song: ${label()}. Change the sound`}
-                class="mx-auto inline-flex min-w-0 max-w-full cursor-pointer items-center gap-2 rounded-full px-3 py-1.5 text-sm text-muted-foreground outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:hover:bg-transparent"
-                disabled={!props.onSongTap || props.submitting}
-                onClick={() => props.onSongTap?.()}
-                type="button"
-              >
-                <IconMusicNote aria-hidden="true" class="size-4 shrink-0" />
-                <span class="truncate">{label()}</span>
-              </button>
-            )}
-          </Show>
-        </div>
       </div>
-    </ActionFooterShell>
+    </section>
   );
 }

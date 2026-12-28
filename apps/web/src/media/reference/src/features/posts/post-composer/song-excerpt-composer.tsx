@@ -34,6 +34,7 @@ import {
   type SongExcerptDraftStore,
 } from "./song-excerpt-draft.ts";
 import { canDrawSong, readSongHeights } from "./song-waveform.ts";
+import { SongNames } from "./song-names.tsx";
 import { SongPicker, type SongPickerSource } from "./song-picker.tsx";
 import { wordsAttrs } from "../../../../../../live-status-locale.ts";
 import { createPreparePoller } from "../../../../../../live/song-prepare-wait.ts";
@@ -76,9 +77,24 @@ import {
 export interface SoundtrackSelection {
   readonly songPostId: string;
   readonly title: string;
+  readonly artist: string;
   readonly audioUrl: string;
   readonly bounds: ExcerptBounds;
 }
+
+/** Which of its two screens the composer shows, and the way on to the other.
+ * The host draws both controls. */
+export type SongStep =
+  | {
+      readonly kind: "list";
+      /** Loads the ticked song; absent until one is ticked. */
+      readonly next?: () => void;
+    }
+  | {
+      readonly kind: "start";
+      /** Back to the list, with this song still chosen. */
+      readonly back: () => void;
+    };
 
 export function SongExcerptComposer(props: {
   read: SongSourceReader;
@@ -101,6 +117,9 @@ export function SongExcerptComposer(props: {
   onChoice?: (choice: SongChoice) => void;
   /** Where the song read stands, so a host can title its screen for it. */
   onSource?: (kind: SongSourceState["kind"]) => void;
+  onStep?: (step: SongStep) => void;
+  /** On a computer the song keeps a Change button; a phone goes back instead. */
+  changeButton?: boolean;
 }) {
   // The store, reader and initial song are captured once, not read per call. A
   // caller writing `store={makeStore()}` passes a prop getter that builds a new
@@ -115,10 +134,15 @@ export function SongExcerptComposer(props: {
   const reportChoice = props.onChoice;
   const reportSelection = props.onSelection;
   const reportSource = props.onSource;
+  const reportStep = props.onStep;
 
   const [source, setSourceState] = createSignal<SongSourceState>({
     kind: "idle",
   });
+  // The list opens over a chosen song, which stays chosen until another is.
+  const [relisting, setRelisting] = createSignal(false);
+  const [picked, setPicked] = createSignal<string>();
+  const listing = () => relisting() || source().kind === "idle";
   const setSource = (next: SongSourceState) => {
     setSourceState(next);
     reportSource?.(next.kind);
@@ -255,6 +279,10 @@ export function SongExcerptComposer(props: {
   const currentTitle = () => {
     const state = source();
     return state.kind === "ready" ? state.title : undefined;
+  };
+  const currentArtist = () => {
+    const state = source();
+    return state.kind === "ready" ? state.artist : "";
   };
   const currentAudioUrl = () => {
     const state = source();
@@ -506,7 +534,7 @@ export function SongExcerptComposer(props: {
     const title = currentTitle();
     const audioUrl = currentAudioUrl();
     if (title !== undefined && audioUrl !== undefined) {
-      reportSelection?.({ songPostId, title, audioUrl, bounds: next });
+      reportSelection?.({ songPostId, title, artist: currentArtist(), audioUrl, bounds: next });
     }
     scheduleRetain(songPostId, next);
     scheduleCheck(songPostId, next);
@@ -552,6 +580,8 @@ export function SongExcerptComposer(props: {
 
   const resetSong = () => {
     ++generation;
+    setRelisting(false);
+    setPicked(undefined);
     pending?.abort();
     pending = undefined;
     pendingRestore = undefined;
@@ -612,6 +642,33 @@ export function SongExcerptComposer(props: {
     }
   };
 
+  const openList = () => {
+    stopPlayback();
+    setPicked(lastRequest?.kind === "post" ? lastRequest.postId : currentPostId());
+    setRelisting(true);
+  };
+  const usePicked = () => {
+    const postId = picked();
+    if (postId === undefined) return;
+    const kept =
+      lastRequest?.kind === "post" &&
+      lastRequest.postId === postId &&
+      ["loading", "ready"].includes(source().kind) &&
+      !audioProblem();
+    setRelisting(false);
+    if (!kept) void loadSong({ kind: "post", postId });
+  };
+  createEffect(
+    () => ({ list: listing(), ticked: picked() !== undefined }),
+    ({ list, ticked }) => {
+      reportStep?.(
+        list
+          ? { kind: "list", ...(ticked ? { next: usePicked } : {}) }
+          : { kind: "start", back: openList },
+      );
+    },
+  );
+
   // Entering from a song post loads that song once, without a paste step, and
   // only after the first render, so a server render never starts the read.
   onSettled(() => {
@@ -662,7 +719,7 @@ export function SongExcerptComposer(props: {
       const title = currentTitle();
       const audioUrl = currentAudioUrl();
       if (title !== undefined && audioUrl !== undefined) {
-        reportSelection?.({ songPostId, title, audioUrl, bounds: next });
+        reportSelection?.({ songPostId, title, artist: currentArtist(), audioUrl, bounds: next });
       }
       if (songPostId) {
         scheduleRetain(songPostId, next);
@@ -801,13 +858,12 @@ export function SongExcerptComposer(props: {
       ref={section}
       tabindex={-1}
     >
-      <Show when={source().kind === "idle"}>
+      <Show when={listing()}>
         <SongPicker
           communityId={communityId}
           personaId={props.personaId}
-          onPick={(postId) => {
-            void loadSong({ kind: "post", postId });
-          }}
+          picked={picked()}
+          onPick={setPicked}
           onClose={props.onClose}
           preview={async (postId, signal) =>
             (await reader({ kind: "post", postId }, signal)).audioUrl
@@ -816,12 +872,12 @@ export function SongExcerptComposer(props: {
         />
       </Show>
 
-      <Show when={source().kind === "loading"}>
+      <Show when={!listing() && source().kind === "loading"}>
         <div class="grid min-h-48 place-items-center">
           <Spinner label="Loading song" />
         </div>
       </Show>
-      <Show when={problemOf(source())}>
+      <Show when={listing() ? undefined : problemOf(source())}>
         {(reason) => (
           <div class="grid gap-2">
             <Type as="p" variant="caption" role="alert">
@@ -854,7 +910,8 @@ export function SongExcerptComposer(props: {
 
       <Show when={readyOf(source())}>
         {(ready) => (
-          <>
+          // Hidden under the list, so its length and checks are not lost.
+          <div class={listing() ? "hidden" : "grid min-w-0 grid-cols-1 gap-5"}>
             <audio
               onDurationChange={(event) =>
                 noteDuration(event.currentTarget.duration, false)
@@ -880,7 +937,7 @@ export function SongExcerptComposer(props: {
               src={ready().audioUrl}
             />
             <div class="grid min-w-0 grid-cols-1 gap-1">
-              <div class="flex min-w-0 items-center gap-3">
+              <div class="flex min-w-0 items-center gap-3 rounded-[var(--radius-2xl)] border border-input p-2">
                 <Show
                   when={choosable()}
                   fallback={
@@ -902,17 +959,11 @@ export function SongExcerptComposer(props: {
                     )}
                   </IconButton>
                 </Show>
-                <Type
-                  as="p"
-                  class="min-w-0 flex-1 truncate"
-                  variant="body-strong"
-                >
-                  {ready().title}
-                </Type>
-                <Show when={!requiresAnotherSong() && !audioProblem()}>
+                <SongNames title={ready().title} artist={ready().artist} />
+                <Show when={props.changeButton && !requiresAnotherSong() && !audioProblem()}>
                   <Button
                     class="shrink-0"
-                    onClick={resetSong}
+                    onClick={openList}
                     size="sm"
                     type="button"
                     variant="secondary"
@@ -1064,7 +1115,7 @@ export function SongExcerptComposer(props: {
                 </Type>
               )}
             </Show>
-          </>
+          </div>
         )}
       </Show>
       <p
