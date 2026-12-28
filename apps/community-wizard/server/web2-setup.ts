@@ -337,14 +337,14 @@ export interface Web2WizardView {
 /** What an action reply adds to the view: storage, speech and Telegram
  * actions carry their typed outcome alongside the composed snapshot, so the
  * browser never casts. */
-export interface Web2TriviaOutcome { action: "trivia-connection"; answer: object }
 export type Web2ActionView = Web2WizardView & {
+  /** What the host answered about one trivia connection. */
+  triviaAnswer?: object;
   renewalConsent?: RenewalConsentView;
   renewalRetry?: { retryDigest: Hex };
   outcome?:
     | Web2StorageOutcome
     | Web2SpeechOutcome
-    | Web2TriviaOutcome
     | Web2TelegramOutcome
     | Web2EnsMirrorOutcome
     | Web2HandshakeOutcome;
@@ -2613,7 +2613,7 @@ export async function createWeb2Setup(
     if (body.op === "read") exact(body, ["op"]);
     else insist(typeof page === "string" && /^[a-f0-9]{32}$/.test(page), "invalid_fields");
     const answer = body.op === "read" ? await input.trivia.read(service) : await input.trivia.act(service, page as string, body);
-    return Object.assign(snapshot(), { outcome: { action: "trivia-connection" as const, answer } });
+    return Object.assign(snapshot(), { triviaAnswer: answer });
   }
   async function runTelegram(action: string, value: unknown) {
     insist(input.telegram, "web2_telegram_unavailable", 503);

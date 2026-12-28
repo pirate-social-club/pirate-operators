@@ -20,7 +20,7 @@ export interface TriviaManagementProps {
   readonly onNavigate: (href: string) => void;
 }
 
-export default function TriviaManagement(props: TriviaManagementProps) {
+export function TriviaManagement(props: TriviaManagementProps) {
   const section = (): ManagementSection | null => {
     const name = /^#\/manage\/(genius|openrouter)$/.exec(props.hash)?.[1];
     return name ? name as ManagementSection : null;

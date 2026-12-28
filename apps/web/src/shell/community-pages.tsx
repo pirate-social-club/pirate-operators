@@ -35,7 +35,10 @@ const LazySongPage = lazy(loadSongPage, { export: "SongPage" });
 const LazyLiveNotificationsPage = lazy(loadNotificationsPage, {
   export: "LiveNotificationsPage",
 });
-const LazyTriviaManagement = lazy(loadOnce(() => import("./management/trivia-management.tsx")));
+const LazyTriviaManagement = lazy(
+  loadOnce(() => import("./management/trivia-management.tsx")),
+  { export: "TriviaManagement" },
+);
 const LazyFallbackAccountPage = lazy(loadFallbackAccountPage, {
   export: "FallbackAccountPage",
 });

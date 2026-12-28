@@ -586,9 +586,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   // older look at setup than the page may hold by now, so it is left alone.
   const triviaProviders = providerControls.httpProviders(async (service, body) => {
     try {
-      const { view: { outcome } } = await send("trivia-connection", { service, ...(body ?? { op: "read" }) });
-      if (outcome?.action !== "trivia-connection") throw Error("Invalid connection answer");
-      return outcome.answer;
+      const { view: { triviaAnswer } } = await send("trivia-connection", { service, ...(body ?? { op: "read" }) });
+      if (!triviaAnswer) throw Error("Invalid connection answer");
+      return triviaAnswer;
     } catch (error) {
       if (isWeb2SessionEnded(error)) setFailure({ kind: "session-ended" });
       throw error;
