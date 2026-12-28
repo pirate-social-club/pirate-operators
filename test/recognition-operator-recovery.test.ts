@@ -285,6 +285,15 @@ for (const [name, upload, answer, alter] of [
     assert.equal((await s.status(song)).state, "recognition_original_unresolved");
     s.upload.length = 0;
     const other = await s.song(1, "distinct");
+    if (upload) {
+      // Changed: each of its uploads may have left a file. The next song waits
+      // for the removal, at most ten minutes, and nothing is sent meanwhile.
+      await look();
+      assert.equal((await s.read("recordings"))[0]!.state, "deleting");
+      assert.equal((await s.reservation(other.id)).state, "queued");
+      assert.deepEqual(s.sent, sent);
+      s.clock.offset += minutes(11);
+    }
     assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
     assert.equal((await drive(s.f, song.jobId, 0, 5)).phase, "failed");
     assert.equal((await s.read("publications")).length, 1, "only the other song is public");

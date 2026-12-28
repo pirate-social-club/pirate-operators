@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { open, readdir } from "node:fs/promises";
 import { request } from "node:https";
+import { connect } from "node:net";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { checkServerIdentity } from "node:tls";
 import type { ingressFixture } from "./linux-web2-installation.ts";
@@ -44,6 +47,34 @@ export async function phoneResume(f: Awaited<ReturnType<typeof ingressFixture>>,
   assert.equal((await send(resume, "", fields, "GET")).status, 403);
   assert.equal((await send(resume, body, { ...fields, "x-live-capture": "bad" })).status, 403);
   assert.equal((await send(resume, "x".repeat(65537))).status, 413);
+
+  // Caddy may send a body only after its headers were refused. Take its place
+  // on the private socket and fix that order. The refusal must not wait for the
+  // body, and the connection must still accept it and the request after it.
+  const folder = (await readdir(f.lease.directory)).find(name => name.startsWith(".primary-"));
+  assert(folder);
+  const dir = await open(join(f.lease.directory, folder), "r");
+  const proxy = connect("/proc/self/fd/" + dir.fd + "/phone.sock");
+  try {
+    let answers = "";
+    proxy.on("error", () => {});
+    proxy.on("data", chunk => { answers += chunk; });
+    const refused = async (count: number) => {
+      const seen = () => answers.split("HTTP/1.1 403 ").length - 1;
+      for (let i = 0; i < 100 && seen() < count; i++) await delay(20);
+      assert.equal(seen(), count, "refusal closed the connection before the body");
+    };
+    const head = ["POST " + resume + " HTTP/1.1", "Host: " + ip, "Origin: " + page, "X-Phone-Peer: 192.0.2.9",
+      "Authorization: " + authorization, "Content-Type: application/json", "X-Live-Capture: bad",
+      "Content-Length: " + Buffer.byteLength(body), "", ""].join("\r\n");
+    proxy.write(head);
+    await refused(1);
+    proxy.write(body + head);
+    await refused(2);
+  } finally {
+    proxy.destroy();
+    await dir.close();
+  }
   assert.equal(f.requests(), before);
 
   // A partial POST must still hit the proxy's five-second read limit.

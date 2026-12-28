@@ -1006,7 +1006,7 @@ export async function createAndVerifyPreMigrationBackup(options: {
   /** Absent when the successor keeps the predecessor's exact schema. */
   appendProfileId?: string;
   predecessorBaseline: unknown;
-  lineage?: { predecessor: UpgradePredecessor; upgradeDigest: string };
+  lineage?: { predecessor?: UpgradePredecessor; upgradeDigest: string };
   controlFilesToPreserve: Array<{
     key: PreservedControlFileRecord["key"];
     sourcePath: string;

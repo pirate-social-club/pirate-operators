@@ -27,6 +27,8 @@ export function browserStoragePlatform(): BrowserStoragePlatform {
 }
 export class ReleaseChanged extends Error {}
 export class UnsupportedFileWrite extends Error {}
+export class HeldCapacityFull extends Error {}
+export const MAX_HELD_MEDIA = 5;
 /** There is a copy, but it is damaged or of another version of this page. Not
  * thrown when the storage itself could not be read. */
 export class UnreadableCopy extends Error {}
@@ -87,6 +89,8 @@ interface Cell<T> {
   /** Song master digest to the revision that last closed it in this scope. */
   closed?: Record<string, number>;
   closedVersions?: Record<string, number>;
+  /** Parked unconfirmed media attempts kept beside the active draft in this scope. */
+  held?: T[];
 }
 /** Web Locks serializes complete scoped operations across tabs; IDB revision
  * CAS also rejects stale writers. Tombstones prevent remove/recreate ABA. */
@@ -104,8 +108,11 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
   lastClose(master: string): number;
   lastVersionClose(version: string): number;
   hasClosedVersion(revision: number): boolean;
+  current(): T | null;
+  held(): T[];
   save(value: T, closedMaster?: string, closedVersion?: string): Promise<void>;
   remove(closedMaster?: string, closedVersion?: string): Promise<void>;
+  writeHeld(nextValue: T | null | "keep", nextHeld: T[]): Promise<void>;
 } {
   const platform = options.platform ?? browserStoragePlatform();
   if (!platform.indexedDB || !platform.locks?.request)
@@ -116,12 +123,18 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
       options.kind,
     ]),
     lockName = DATABASE + key;
-  let held = false,
+  let locked = false,
     revision: number | null = null,
+    currentValue: T | null = null,
+    valueUnreadable = false,
     closed: Cell<T>["closed"],
-    versions: Cell<T>["closedVersions"];
+    versions: Cell<T>["closedVersions"],
+    parked: T[] | undefined,
+    parkedUnreadable = false;
   const validate = (value: T) => {
     if (
+      typeof value !== "object" ||
+      value === null ||
       value.accountId !== options.accountId ||
       value.communityId !== options.communityId ||
       "csrf" in value ||
@@ -132,10 +145,13 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
   };
   const open = () =>
     new Promise<IDBDatabase>((resolve, reject) => {
-      const request = platform.indexedDB.open(DATABASE, 1);
+      // Version 1 writers replace the entire cell and would drop held files.
+      // Keep the store, its song history and active drafts in place.
+      const request = platform.indexedDB.open(DATABASE, 2);
       let settled = false;
-      request.onupgradeneeded = () =>
-        request.result.createObjectStore("records");
+      request.onupgradeneeded = (event) => {
+        if (event.oldVersion === 0) request.result.createObjectStore("records");
+      };
       request.onblocked = () => {
         settled = true;
         reject(new Error("Browser storage is blocked by another version."));
@@ -154,7 +170,7 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
       };
     });
   const read = async () => {
-    if (!held) throw new Error("Storage requires its scoped exclusive lock.");
+    if (!locked) throw new Error("Storage requires its scoped exclusive lock.");
     const db = await open();
     try {
       return await new Promise<T | null>((resolve, reject) => {
@@ -169,17 +185,34 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
         tx.oncomplete = () => {
           try {
             revision = cell?.revision ?? 0;
+            currentValue = null;
+            valueUnreadable = false;
             closed = options.kind === "song" ? cell?.closed : undefined;
             versions = options.kind === "song" ? cell?.closedVersions : undefined;
+            parked = undefined;
+            parkedUnreadable = false;
             if (!Number.isSafeInteger(revision) || revision < 0)
               throw new Error("Invalid browser storage revision.");
           } catch (error) {
             return reject(error);
           }
+          if (options.kind === "media" && cell?.held !== undefined) {
+            try {
+              if (!Array.isArray(cell.held))
+                throw new Error("Saved held videos are unreadable.");
+              for (const entry of cell.held) validate(entry);
+              parked = cell.held.length ? [...cell.held] : undefined;
+            } catch (cause) {
+              parkedUnreadable = true;
+              return reject(new UnreadableCopy(cause instanceof Error ? cause.message : "", { cause }));
+            }
+          }
           try {
             if (cell?.value) validate(cell.value);
-            resolve(cell?.value ?? null);
+            currentValue = cell?.value ?? null;
+            resolve(currentValue);
           } catch (cause) {
+            valueUnreadable = true;
             reject(new UnreadableCopy(cause instanceof Error ? cause.message : "", { cause }));
           }
         };
@@ -188,20 +221,31 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
       db.close();
     }
   };
-  const write = async (value: T | null, closedMaster?: string, closedVersion?: string) => {
-    if (closedMaster !== undefined &&
-        (options.kind !== "song" || !/^0x[0-9a-f]{64}$/.test(closedMaster)))
-      throw new Error("Invalid closed recording digest.");
-    if (closedVersion !== undefined && (!closedMaster || !/^0x[0-9a-f]{64}$/.test(closedVersion)))
-      throw new Error("Invalid closed song version digest.");
-    if (!held || revision === null)
+  const commitCell = async (params: {
+    nextValue: T | null | "keep";
+    nextHeld: T[] | undefined;
+    closedMaster?: string;
+    closedVersion?: string;
+  }) => {
+    if (!locked || revision === null)
       throw new Error("Load the scoped revision before changing a release.");
-    if (value) validate(value);
+    if (parkedUnreadable)
+      throw new UnreadableCopy("Saved held videos are unreadable.");
+    if (params.nextValue === "keep" && valueUnreadable)
+      throw new UnreadableCopy("Saved release is unreadable.");
+    if (params.nextValue !== "keep" && params.nextValue !== null)
+      validate(params.nextValue);
+    if (params.nextHeld) {
+      if (options.kind !== "media")
+        throw new Error("Held videos are only supported for media storage.");
+      for (const entry of params.nextHeld) validate(entry);
+    }
     const expected = revision;
     let next = expected + 1;
     let history = closed, closedVersions = versions;
     if (!Number.isSafeInteger(next))
       throw new Error("Browser storage revision exhausted.");
+    const normalizedHeld = params.nextHeld?.length ? [...params.nextHeld] : undefined;
     const db = await open();
     try {
       await new Promise<void>((resolve, reject) => {
@@ -211,7 +255,8 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
           store = tx.objectStore("records"),
           request = store.get(key);
         let conflict = false,
-          fileWriteFailed = false;
+          fileWriteFailed = false,
+          committedValue: T | null = null;
         request.onsuccess = () => {
           if ((request.result?.revision ?? 0) !== expected) {
             conflict = true;
@@ -219,19 +264,32 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
             return;
           }
           try {
-            const before = request.result?.value;
-            if (closedMaster) {
-              history = { ...closed, [closedMaster]: next };
-              if (closedVersion) closedVersions = { ...versions, [closedVersion]: next };
-            } else if (before && value && options.sameRelease?.(before, value)) next = expected;
+            const before = (request.result?.value ?? null) as T | null;
+            const value: T | null = params.nextValue === "keep" ? before : params.nextValue;
+            committedValue = value;
+            if (params.closedMaster) {
+              history = { ...closed, [params.closedMaster]: next };
+              if (params.closedVersion) closedVersions = { ...versions, [params.closedVersion]: next };
+            } else if (
+              params.nextValue !== "keep" &&
+              before &&
+              value &&
+              options.sameRelease?.(before, value)
+            ) next = expected;
             const put = store.put(
-              { revision: next, value, ...(history && { closed: history }), ...(closedVersions && { closedVersions }) } satisfies Cell<T>,
+              {
+                revision: next,
+                value,
+                ...(history && { closed: history }),
+                ...(closedVersions && { closedVersions }),
+                ...(normalizedHeld && { held: normalizedHeld }),
+              } satisfies Cell<T>,
               key,
             );
             put.onerror = () => {
               fileWriteFailed =
                 (options.kind === "media" || options.kind === "song") &&
-                containsFile(value) &&
+                (containsFile(value) || containsFile(normalizedHeld)) &&
                 put.error?.name === "UnknownError";
               // Let IndexedDB abort the transaction before trying bytes.
             };
@@ -241,8 +299,11 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
         };
         tx.oncomplete = () => {
           revision = next;
+          currentValue = committedValue;
+          valueUnreadable = false;
           closed = history;
           versions = closedVersions;
+          parked = normalizedHeld;
           resolve();
         };
         tx.onabort = () => {
@@ -260,6 +321,14 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
       db.close();
     }
   };
+  const write = async (value: T | null, closedMaster?: string, closedVersion?: string) => {
+    if (closedMaster !== undefined &&
+        (options.kind !== "song" || !/^0x[0-9a-f]{64}$/.test(closedMaster)))
+      throw new Error("Invalid closed recording digest.");
+    if (closedVersion !== undefined && (!closedMaster || !/^0x[0-9a-f]{64}$/.test(closedVersion)))
+      throw new Error("Invalid closed song version digest.");
+    await commitCell({ nextValue: value, nextHeld: parked, closedMaster, closedVersion });
+  };
   return {
     exclusive: async (work) =>
       await platform.locks.request(
@@ -269,16 +338,20 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
           ...(options.signal ? { signal: options.signal } : {}),
         },
         async () => {
-          if (held) throw new Error("Reentrant browser release operation.");
-          held = true;
+          if (locked) throw new Error("Reentrant browser release operation.");
+          locked = true;
           revision = null;
           try {
             return await work();
           } finally {
-            held = false;
+            locked = false;
             revision = null;
+            currentValue = null;
+            valueUnreadable = false;
             closed = undefined;
             versions = undefined;
+            parked = undefined;
+            parkedUnreadable = false;
           }
         },
       ),
@@ -286,9 +359,25 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
     lastClose: (master) => closed?.[master] ?? 0,
     lastVersionClose: version => versions?.[version] ?? 0,
     hasClosedVersion: revision => !!versions && Object.values(versions).includes(revision),
+    current: () => {
+      if (!locked || revision === null)
+        throw new Error("Load the scoped revision before reading a release.");
+      if (valueUnreadable)
+        throw new UnreadableCopy("Saved release is unreadable.");
+      return currentValue;
+    },
+    held: () => {
+      if (!locked || revision === null)
+        throw new Error("Load the scoped revision before reading held releases.");
+      if (parkedUnreadable)
+        throw new UnreadableCopy("Saved held videos are unreadable.");
+      return parked ? [...parked] : [];
+    },
     load: read,
     save: write,
     remove: (closedMaster?: string, closedVersion?: string) => write(null, closedMaster, closedVersion),
+    writeHeld: (nextValue: T | null | "keep", nextHeld: T[]) =>
+      commitCell({ nextValue, nextHeld }),
   };
 }
 // Some ephemeral WebKit stores reject File values with UnknownError but
@@ -313,45 +402,78 @@ export function createBrowserMediaStorage(
     kind: "media",
     validate: (value) => {
       const file = value.file;
+      const bytes = value.intent?.bytes;
       const valid =
         file instanceof File
-          ? file.size === value.intent.bytes
+          ? file.size === bytes
           : file?.encoding === "bytes/1" &&
             file.bytes instanceof ArrayBuffer &&
-            file.bytes.byteLength === value.intent.bytes &&
+            file.bytes.byteLength === bytes &&
             typeof file.name === "string" &&
             typeof file.type === "string" &&
             Number.isSafeInteger(file.lastModified);
       if (
         value.version !== "pirate.media-attempt/1" ||
-        !boundedVideoSize(value.intent.bytes) ||
+        !boundedVideoSize(bytes) ||
         !valid
       )
         throw new Error("Saved video File or version is unavailable.");
     },
   });
+  const sameHeldEntry = (a: StoredAttempt, b: StoredAttempt) =>
+    Boolean(
+      (a.intent?.requestId && a.intent.requestId === b.intent?.requestId) ||
+        (b.status?.id !== undefined && a.status?.id === b.status.id),
+    );
+  const decodeAttempt = (value: StoredAttempt): MediaAttempt => {
+    const file = value.file;
+    if (file instanceof File) return { ...value, file };
+    useBytes = true;
+    return {
+      ...value,
+      file: decodeStoredFile(file),
+    };
+  };
+  const encodeAttempt = async (
+    value: MediaAttempt | StoredAttempt,
+  ): Promise<StoredAttempt> =>
+    value.file instanceof File
+      ? { ...value, file: await encodeStoredFile(value.file) }
+      : value;
+  const encodeAll = (entries: readonly StoredAttempt[]) =>
+    Promise.all(entries.map(encodeAttempt));
+  const checkLiveFile = (value: MediaAttempt) => {
+    if (
+      !boundedVideoSize(value.intent?.bytes) ||
+      !(value.file instanceof File) ||
+      value.file.size !== value.intent.bytes
+    )
+      throw new Error("Saved video File or version is unavailable.");
+  };
   return {
     exclusive: store.exclusive,
     revision: store.revision,
-    remove: store.remove,
+    async remove() {
+      if (!useBytes) {
+        try {
+          await store.remove();
+          return;
+        } catch (error) {
+          if (!(error instanceof UnsupportedFileWrite)) throw error;
+        }
+      }
+      await store.writeHeld(null, await encodeAll(store.held()));
+      useBytes = true;
+    },
     async load() {
       const value = await store.load();
-      if (!value) return null;
-      const file = value.file;
-      if (file instanceof File) return { ...value, file };
-      useBytes = true;
-      return {
-        ...value,
-        file: decodeStoredFile(file),
-      };
+      return value ? decodeAttempt(value) : null;
+    },
+    async held() {
+      return store.held().map(decodeAttempt);
     },
     async save(value) {
-      if (
-        !boundedVideoSize(value.intent.bytes) ||
-        !(value.file instanceof File) ||
-        value.file.size !== value.intent.bytes
-      )
-        throw new Error("Saved video File or version is unavailable.");
+      checkLiveFile(value);
       if (!useBytes) {
         try {
           await store.save(value);
@@ -360,11 +482,50 @@ export function createBrowserMediaStorage(
           if (!(error instanceof UnsupportedFileWrite)) throw error;
         }
       }
-      const { file } = value;
-      await store.save({
-        ...value,
-        file: await encodeStoredFile(file),
-      });
+      const encoded = await encodeAttempt(value);
+      const encodedHeld = await encodeAll(store.held());
+      await store.writeHeld(encoded, encodedHeld);
+      useBytes = true;
+    },
+    async parkHeld(record) {
+      checkLiveFile(record);
+      const existing = store.held();
+      if (existing.some((entry) => sameHeldEntry(entry, record)))
+        throw new ReleaseChanged("A saved video already uses this identity.");
+      if (existing.length >= MAX_HELD_MEDIA)
+        throw new HeldCapacityFull("Too many unconfirmed videos are already kept aside.");
+      if (!useBytes) {
+        try {
+          await store.writeHeld(null, [...existing, record]);
+          return;
+        } catch (error) {
+          if (!(error instanceof UnsupportedFileWrite)) throw error;
+        }
+      }
+      const encoded = await encodeAttempt(record);
+      const encodedExisting = await encodeAll(existing);
+      await store.writeHeld(null, [...encodedExisting, encoded]);
+      useBytes = true;
+    },
+    async settleHeld(requestId) {
+      const existing = store.held();
+      const remaining = existing.filter((entry) => entry.intent.requestId !== requestId);
+      if (remaining.length === existing.length) return;
+      if (remaining.length !== existing.length - 1)
+        throw new UnreadableCopy("Ambiguous saved video identity.");
+      if (!useBytes) {
+        try {
+          await store.writeHeld("keep", remaining);
+          return;
+        } catch (error) {
+          if (!(error instanceof UnsupportedFileWrite)) throw error;
+        }
+      }
+      const activeValue = store.current();
+      await store.writeHeld(
+        activeValue ? await encodeAttempt(activeValue) : null,
+        await encodeAll(remaining),
+      );
       useBytes = true;
     },
   };

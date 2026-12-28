@@ -105,7 +105,11 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     for (let i = 0; i < req.rawHeaders.length; i += 2) headers.append(req.rawHeaders[i], req.rawHeaders[i + 1]);
     const origin = headers.get("origin"), route = memberAction(path, method, headers, true);
     function refuse(status: number, error = "member_request_refused") {
-      res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", Connection: "close" });
+      // Caddy sends the headers before the body. If this socket closes in
+      // between, its write fails and the phone gets 502 instead of this answer.
+      // Node discards the rest of a control request. Only uploads close.
+      res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store",
+        ...(fileSocket && { Connection: "close" }) });
       res.end(JSON.stringify({ error }));
     }
     if (!route || !origin || !p.phone!.origins.includes(origin) ||

@@ -2,6 +2,69 @@ import { expect, test } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
 
+test("upgrading keeps both drafts and fences old tabs before they can erase parked files", async ({ page }) => {
+  const source = await readFile(
+    new URL("../src/media/community-browser-storage.ts", import.meta.url), "utf8",
+  );
+  await page.route("https://storage.example/**", route => route.fulfill(
+    route.request().url().endsWith(".js")
+      ? { contentType: "text/javascript", body: stripTypeScriptTypes(source) }
+      : { contentType: "text/html", body: "<!doctype html><title>Storage</title>" },
+  ));
+  await page.goto("https://storage.example/");
+  const result = await page.evaluate(async () => {
+    const name = "pirate-community-composer-v1";
+    const openOld = () => new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open(name, 1);
+      request.onupgradeneeded = () => request.result.createObjectStore("records");
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const old = await openOld();
+    old.onversionchange = () => old.close();
+    const scope = { accountId: "member", communityId: "community" };
+    const key = (kind: string) => JSON.stringify(["community", "member", kind]);
+    const draft = {
+      ...scope, version: "pirate.media-attempt/1",
+      file: {
+        encoding: "bytes/1", name: "take.mp4", type: "video/mp4", lastModified: 123,
+        bytes: new TextEncoder().encode("take").buffer,
+      },
+      intent: { bytes: 4, requestId: "first" },
+    };
+    await new Promise<void>((resolve, reject) => {
+      const tx = old.transaction("records", "readwrite");
+      tx.objectStore("records").put({ revision: 7, value: draft }, key("media"));
+      tx.objectStore("records").put({
+        revision: 9, value: { ...scope, title: "Draft" }, closed: { previous: 8 },
+      }, key("song"));
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+    const url = "/storage.js";
+    const { createBrowserMediaStorage, createScopedBrowserStorage } = await import(url);
+    const store = createBrowserMediaStorage(scope);
+    await store.exclusive(async () => {
+      const copy = await store.load();
+      await store.parkHeld({ ...copy, missing: true });
+    });
+    const legacy = await openOld().then(
+      db => { db.close(); return "opened"; }, (error: DOMException) => error.name,
+    );
+    const song = createScopedBrowserStorage({ ...scope, kind: "song", validate() {} });
+    const history = await song.exclusive(async () => [
+      (await song.load()).title, song.revision(), song.lastClose("previous"),
+    ]);
+    return store.exclusive(async () => ({
+      active: await store.load(), revision: store.revision(),
+      bytes: await (await store.held())[0].file.text(), history, legacy,
+    }));
+  });
+  expect(result).toEqual({
+    active: null, revision: 8, bytes: "take", history: ["Draft", 9, 8], legacy: "VersionError",
+  });
+});
+
 test("an aborted File write can recover bytes, but never override a newer release", async ({
   page,
 }) => {
@@ -162,8 +225,9 @@ test("an aborted File write can recover bytes, but never override a newer releas
     const url = "/storage.js";
     const { createBrowserMediaStorage, UnreadableCopy } = await import(url);
     const scope = { accountId: "member", communityId: "community" };
-    const db = await new Promise<IDBDatabase>((done) => {
-      const request = indexedDB.open("pirate-community-composer-v1", 1);
+    const db = await new Promise<IDBDatabase>((done, reject) => {
+      const request = indexedDB.open("pirate-community-composer-v1");
+      request.onerror = () => reject(request.error);
       request.onsuccess = () => done(request.result);
     });
     await new Promise<void>((done) => {

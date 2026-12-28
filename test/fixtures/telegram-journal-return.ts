@@ -91,7 +91,14 @@ export async function journalSite(t: TestContext, enabled = true) {
     await writeFile(target, typeof value === "string" || value instanceof Uint8Array ? value : JSON.stringify(value), { mode: 0o600 });
   }
   await mkdir(join(state, "data/db"), { recursive: true, mode: 0o700 });
-  if (enabled) await mkdir(stateRoot, { mode: 0o700 });
+  if (enabled) {
+    // workerd makes this alarm index at its first start, also when no bot is ever connected.
+    await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+    const index = new DatabaseSync(join(dirname(file), "metadata.sqlite"));
+    try {
+      index.exec("CREATE TABLE _cf_ALARM(actor_id TEXT PRIMARY KEY, scheduled_time INTEGER, actor_name TEXT) WITHOUT ROWID");
+    } finally { index.close(); }
+  }
   const db = new DatabaseSync(join(state, "data/db/community.sqlite"));
   try {
     db.exec(`CREATE TABLE native_application_original(singleton INTEGER PRIMARY KEY,original_digest TEXT,original_json TEXT);

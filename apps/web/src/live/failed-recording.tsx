@@ -78,11 +78,13 @@ export function FailedRecording(props: {
       // press, keeping the composer's lock through dispatch across tabs.
       const status = await storage.exclusive(async () => {
         const copy = await storage.load();
+        const held = (await storage.held?.()) ?? [];
         if (copy && !copy.status?.id) return;
         if (copy?.status?.id === props.id && (
           copy.authorId !== props.authorId || copy.missing || copy.pending !== null ||
           copy.status.state === "ready" || copy.status.error === "media_source_missing"
         )) return;
+        if (held.some((entry) => !entry.status?.id || entry.status.id === props.id)) return;
         if (!retry) return read;
         if (stop.signal.aborted || before !== restrictions || isAccountRestricted() ||
           account !== props.account?.() || !checked || account !== checked.account || !csrf() ||

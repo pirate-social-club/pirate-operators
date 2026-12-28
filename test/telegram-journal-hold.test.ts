@@ -95,6 +95,15 @@ test("an unreadable store stays available as recovery bytes outside the mounted 
     await readFile(join(site.state, "wizard/telegram-bot/state.json")));
 });
 
+test("a damaged alarm index beside an intact journal is kept for recovery and holds reconnect", async t => {
+  const site = await connected(t);
+  await journal(site, async bot => { await bot.command("/help"); });
+  const index = join(dirname(site.file), "metadata.sqlite"), damaged = Buffer.from("unreadable index");
+  await writeFile(index, damaged);
+  const copy = await held(site);
+  assert.deepEqual(await readFile(join(copy.placed, "returned/state", relative(site.state, index) + ".recovery")), damaged);
+});
+
 test("loss of both Wizard state and journal cannot turn a configured site into a skipped one", async t => {
   const site = await connected(t);
   await rm(join(site.state, "wizard/telegram-bot/state.json"));
@@ -406,7 +415,7 @@ async function finishReturn(state: string) {
     transactions: async () => 0, assertApproved: async () => {}, assertStopped: async () => {},
   });
   assert.equal(result?.botDisconnected, true);
-  assert.equal(result?.telegram.length, 1);
+  assert.equal(result?.telegram.length, 2); // The journal and the alarm index.
 }
 
 for (const scenario of ["intact", "stale", "pending"]) {

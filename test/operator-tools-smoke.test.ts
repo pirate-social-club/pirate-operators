@@ -66,6 +66,12 @@ async function compareStops(t: TestContext, start: (path: string) => Promise<End
 /** Modules that a deployment command loads only after its checks, so starting it does not reach them.
  * Each has the exports that the command takes. `load`, `root` and `wizard` show how the command finds a package. */
 const lazyModules: Record<string, Record<string, string[]>> = {
+  "harness/enrollment-origin-ledger.ts": {
+    "packages/community-setup/hosted-enrollment-client.ts": ["checkedHostedPreparation"],
+  },
+  "harness/launch-setup.ts": {
+    "harness/enrollment-origin-ledger.ts": ["checkFirstPreparation"],
+  },
   "harness/launch-managed-login.ts": {
     "deploy/linux/installed-records.ts": ["readPrivateJSON"],
     "packages/community/common.ts": ["hashJson"],
@@ -198,6 +204,11 @@ test("the deep check names every module that a deployment command loads late", a
   for (const path of graph.files) if (/^harness\/[^/]+\.ts$/.test(path) &&
     /\bimport\((?!"node:)/.test((await readFile(join(root, path), "utf8")).replace(/: import\(/g, ""))) late.push(path);
   assert.deepEqual(late.sort(), known);
+  for (const command of ["harness/enrollment-origin-ledger.ts", "harness/launch-setup.ts"]) {
+    const targets = (await found(command, /await import\("(\.\.?\/[^"]+)"\)/g)).map(path => join("harness", path)).sort();
+    assert.deepEqual(targets, Object.keys(lazyModules[command]!).sort(), command);
+    for (const target of targets) assert.ok(graph.files.includes(target), target);
+  }
 });
 
 test("every packaged command starts from the unpacked archive with no checkout, network, HOME content or other Node",

@@ -333,10 +333,17 @@ function continuity(output: Output, saved: Saved | undefined, stores: Store[]) {
   const required = !!direct || !!saved && (saved.state !== "disconnected" ||
     saved.lastActive !== undefined || saved.disconnectedAt !== undefined || saved.generation > 0 && (policy?.enabled || saved.lastAllocatedGeneration !== undefined));
   if (!stores.length) return !required;
-  assert(stores.length === 1 && output.installation);
-  const [store] = stores;
+  assert(output.installation);
   const { durableScope, config } = output.installation;
   const folder = ROOT + "/telegram-signup-free-v1-" + durableScope + "/";
+  // workerd makes one alarm index per namespace when it starts, before any bot
+  // is used. It must be whole, but it can never stand in for the journal.
+  const index = stores.find(store => store.name === folder + "metadata.sqlite");
+  assert(!index || index.copiedAt !== undefined);
+  const journals = stores.filter(store => store !== index);
+  if (!journals.length) return !required;
+  assert(journals.length === 1);
+  const [store] = journals;
   assert(store.name.startsWith(folder) && /^[0-9a-f]{64}\.sqlite$/.test(store.name.slice(folder.length)));
   assert(store.copiedAt !== undefined);
   const db = new DatabaseSync(store.target, { readOnly: true });

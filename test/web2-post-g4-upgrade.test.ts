@@ -1546,6 +1546,7 @@ for (const scenario of [
   "retired_prior", "committed", "forward", "restore", "split_receipts", "abort_pre_swap",
   "rollback_tail", "rollback_tail_late_activation",
   "restore_late_practice", "rollback_tail_late_practice",
+  "restore_backed_up", "restore_retired_prior",
 ] as const) {
   test(`second hop with both activations, generation 1 to 2 to 3, ${scenario}`, async (t) => {
     const f = await createDisposableInstallationFixture(t, {
@@ -1721,13 +1722,28 @@ for (const scenario of [
         [path("upgrade-completed"), first.pubAppliedPath, first.ppAppliedPath, retainedPath]
           .map((file) => readFile(file)),
       );
+      const restorePinPath = join(
+        body.target.maintenanceDirectory, "backups", "restore-pin", "web2-restore-current.json",
+      );
+      const restoreEvidence = () => Promise.all([path("restore-completed"), restorePinPath].map(
+        (file) => readFile(file).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        }),
+      ));
+      // The upgrade command tries this before it opens a signer or the chain.
+      const replayOffline = () => tryRecoverCompletedWeb2Upgrade({
+        ...common, ...hop1, allowHeadlessWithoutServiceBoot: true, wizardDirectory: first.wizardDir,
+      });
       const checkPrior = async () => {
         await waitForUpstreamOrSurfaceStartupCode(f, "recreated-predecessor");
         assert.deepEqual(await record(), gen2);
         const current = await receipt();
         assert.deepEqual({ ...current, activationPin: gen2Receipt.activationPin }, gen2Receipt);
         const row = (await f.docker.readState()).containers[0]!;
-        assert.notEqual(row.Id, oldId);
+        // Until Stage 3 the stopped predecessor is still there and starts again.
+        if (scenario === "restore_backed_up") assert.equal(row.Id, oldId);
+        else assert.notEqual(row.Id, oldId);
         assert.equal(row.Name, "/pirate-web2-gen2");
         const instances = [{ key: first.containerKey, id: row.Id, startedAt: row.State.StartedAt }];
         assert.deepEqual(current.activationPin?.successorContainers, instances);
@@ -1750,10 +1766,78 @@ for (const scenario of [
           assert.deepEqual((await readPrivateJSON<{ containers: unknown }>(file)).containers, instances);
         }
         assert.deepEqual(await snapshot(), before);
-        assert.equal((await run(hop1, gen2Purposes)).generation, 2);
+        // Repeating the finished 1 to 2 upgrade changes nothing. After a restore its
+        // receipt and pin describe the running generation, so they stay as they are.
+        const evidence = await restoreEvidence();
+        const [restoreReceipt, restorePin] = evidence;
+        const rolledBack = scenario === "retired_prior" || scenario === "committed" ||
+          scenario.startsWith("rollback_tail");
+        assert.equal(restoreReceipt === null, rolledBack);
+        assert.equal(restorePin === null, rolledBack);
+        const { counts } = await f.docker.readState();
+        const unchanged = async () => {
+          assert.deepEqual(await restoreEvidence(), evidence);
+          assert.deepEqual(await receipt(), current);
+          assert.deepEqual((await f.docker.readState()).counts, counts);
+        };
+        assert.deepEqual(await replayOffline(), { recovered: true, outcome: prior });
+        await unchanged();
+        assert.deepEqual(await run(hop1, gen2Purposes), prior);
+        await unchanged();
+        if (scenario === "restore") {
+          assert(restoreReceipt && restorePin);
+          const done = JSON.parse(restoreReceipt.toString("utf8")) as Web2RestoreCompletedReceipt;
+          const pin = JSON.parse(restorePin.toString("utf8")) as Record<string, unknown>;
+          assert.equal(done.restoredGeneration, 2);
+          assert.equal(done.restoredReceiptDigest, canonicalDigest(current));
+          const refused = async () => {
+            const presented = await restoreEvidence();
+            await assert.rejects(replayOffline(), { code: "web2_restore_completed_conflict" });
+            await assert.rejects(run(hop1, gen2Purposes), { code: "web2_restore_completed_conflict" });
+            assert.deepEqual(await restoreEvidence(), presented);
+            await writeFile(path("restore-completed"), restoreReceipt);
+            await writeFile(restorePinPath, restorePin);
+            await unchanged();
+          };
+          // Each changed receipt gets a pin that names it, so only its content can refuse it.
+          for (const changed of [
+            { schema: "pirate.web2-pre-migration-restore-completed/2" },
+            { installationId: "another-installation" },
+            { durableScope: "another-scope" },
+            { originalDigest: hash("another original") },
+            { restoredGeneration: 1 },
+            { restoredGeneration: 3 },
+            { priorPolicyDigest: hash("another generation 2 policy") },
+            { restoredReceiptDigest: hash("another generation 2 receipt") },
+          ]) {
+            await writeCanonicalPrivate(path("restore-completed"), { ...done, ...changed });
+            await writeCanonicalPrivate(restorePinPath, {
+              ...pin, receiptSha256: hash(await readFile(path("restore-completed"))),
+            });
+            await refused();
+          }
+          for (const changed of [
+            { state: "cleared" },
+            { restoreId: "another-restore" },
+            { receiptSha256: hash("another restore receipt") },
+          ]) {
+            await writeCanonicalPrivate(restorePinPath, { ...pin, ...changed });
+            await refused();
+          }
+          // An earlier release wrote the receipt without a pin. The repeat adds none.
+          await rm(restorePinPath);
+          assert.deepEqual(await replayOffline(), { recovered: true, outcome: prior });
+          assert.deepEqual(await restoreEvidence(), [restoreReceipt, null]);
+          await writeFile(restorePinPath, restorePin, { mode: 0o600 });
+          await unchanged();
+        }
         assert.equal((await status()).state, "idle");
         await interrupt("prepared");
+        // Another upgrade is open now, so its journal decides and the repeat is refused.
+        await assert.rejects(replayOffline(), { code: "web2_upgrade_journal_conflict" });
+        assert.deepEqual(await restoreEvidence(), evidence);
         await rollback();
+        assert.deepEqual(await restoreEvidence(), evidence);
         assertSignedOnce();
       };
 
@@ -1861,6 +1945,92 @@ for (const scenario of [
         assertSignedOnce();
         assert.equal((await status()).forwardOnlyBoundaryCrossed, false);
         await rollback();
+        await checkPrior();
+        return;
+      }
+
+      if (scenario === "restore_backed_up" || scenario === "restore_retired_prior") {
+        // Before Stage 4 web2-upgrade.json is still the predecessor's own, so the
+        // restore has no failed upgrade to name. Failures covered: it stops after the
+        // database swap and no repeat can finish it; it names the predecessor's
+        // upgrade as the failed one; or it finishes without proof of that phase.
+        const phase = scenario === "restore_backed_up" ? "backed_up" : "retired_prior";
+        await interrupt(phase);
+        assertSignedOnce();
+        const upgradeJournal = await readPrivateJSON<
+          import("../deploy/linux/web2-state-preserving-upgrade.ts").Web2UpgradeJournal
+        >(path("upgrade-journal"));
+        assert.equal(upgradeJournal.phase, phase);
+        assert.deepEqual(await record(), gen2);
+        const restore = (stop?: Web2RestorePhase) => restoreWeb2PreMigrationBackup({
+          ...common, ...policies,
+          onRestorePhasePersisted(at) {
+            if (at === stop) throw new Error("restore_" + at);
+          },
+        });
+        await assert.rejects(restore("verifying_predecessor"), /restore_verifying_predecessor/);
+
+        // A preserved journal that does not prove the early phase is refused, even
+        // when every digest above it matches. No receipt is published.
+        const restorePath = path("restore-journal");
+        const interrupted = await readPrivateJSON<Web2RestoreJournal>(restorePath);
+        assert.equal(interrupted.successorNeverOpened, undefined);
+        const preservedDir = interrupted.preservedSuccessorDir;
+        const manifestSha256 = interrupted.preservedSuccessorManifestSha256;
+        assert(preservedDir && manifestSha256);
+        const manifestPath = join(preservedDir, "web2-preserved-successor.json");
+        const snapshotPath = join(preservedDir, "control-files", "web2-upgrade-journal.json");
+        const manifestBytes = await readFile(manifestPath);
+        const snapshotBytes = await readFile(snapshotPath);
+        assert.equal(hash(manifestBytes), manifestSha256);
+        const pinManifest = async (sha256: string) => writeCanonicalPrivate(restorePath, {
+          ...await readPrivateJSON<Web2RestoreJournal>(restorePath),
+          preservedSuccessorManifestSha256: sha256,
+        });
+        for (const changed of [
+          { ...upgradeJournal, phase: "committed" },
+          { ...upgradeJournal, upgradeDigest: hash("another upgrade") },
+          null,
+        ]) {
+          const manifest = JSON.parse(manifestBytes.toString("utf8"));
+          const isJournal = (row: { label: string }) => row.label === "web2-upgrade-journal";
+          if (changed) {
+            const bytes = Buffer.from(JSON.stringify(changed) + "\n");
+            Object.assign(manifest.controlFiles.find(isJournal), { size: bytes.byteLength, sha256: hash(bytes) });
+            await writeFile(snapshotPath, bytes);
+          } else {
+            manifest.controlFiles = manifest.controlFiles.filter((row: { label: string }) => !isJournal(row));
+          }
+          const bytes = Buffer.from(JSON.stringify(manifest) + "\n");
+          await writeFile(manifestPath, bytes);
+          await pinManifest(hash(bytes));
+          await assert.rejects(restore(), /web2_restore_completed_conflict/);
+          await assert.rejects(readFile(path("restore-completed")), { code: "ENOENT" });
+          await writeFile(snapshotPath, snapshotBytes);
+        }
+        await writeFile(manifestPath, manifestBytes);
+        await pinManifest(manifestSha256);
+
+        // Cut after publication, then rewind to the gap between receipt and pin.
+        await assert.rejects(restore("completed"), /restore_completed/);
+        const published = await readFile(path("restore-completed"));
+        const done = JSON.parse(published.toString("utf8")) as Web2RestoreCompletedReceipt;
+        assert.equal(done.upgradeDigest, upgradeJournal.upgradeDigest);
+        assert.equal(done.targetGeneration, 3);
+        assert.equal(Object.hasOwn(done, "failedUpgrade"), false);
+        assert.equal(Object.hasOwn(done, "successorNeverOpened"), false);
+        const pinPath = join(
+          body.target.maintenanceDirectory, "backups", "restore-pin", "web2-restore-current.json",
+        );
+        const pin = await readFile(pinPath);
+        await rm(pinPath);
+        assert.equal((await restore()).restoredGeneration, 2);
+        assert.deepEqual(await readFile(path("restore-completed")), published);
+        assert.deepEqual(await readFile(pinPath), pin);
+        for (const name of ["upgrade-journal", "restore-journal"]) {
+          await assert.rejects(readFile(path(name)), { code: "ENOENT" });
+        }
+        assert.equal((await restore()).idempotentReplay, true);
         await checkPrior();
         return;
       }

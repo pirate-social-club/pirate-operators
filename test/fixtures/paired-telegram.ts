@@ -164,6 +164,13 @@ export function pairedTelegram(origin: string, stateRoot: string) {
     } as const,
     transport,
     fixture: { credential, username },
+    /** Connecting a bot makes no journal. Its first update does, and a copy needs one. */
+    async firstUse(call: Ingress) {
+      assert.equal(deliveries.length, 0);
+      await accept(call, { update_id: 1001, message: { ...message(10), text: "/help" } });
+      await waitForCount(1);
+      assert.match(sent(0).text, /^Use \/songs to practise/);
+    },
     async verify(call: Ingress, directory: string, title: string, input: Exercise) {
       assert.deepEqual(registrations, ["getMe", "getWebhookInfo", "setWebhook", "setMyCommands"]);
       assert.ok(webhookProof.length > 0);

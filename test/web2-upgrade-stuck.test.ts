@@ -41,12 +41,12 @@ import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { assertNoInProgressRenewalOrActivationRestart } from "../deploy/linux/web2-renewal-upgrade.ts";
 import { createJSON, hash } from "../deploy/linux/backend-state.ts";
-import { evidenceId, readPrivateJSON } from "../deploy/linux/installed-records.ts";
+import { evidenceId, readPrivateJSON, signRecord } from "../deploy/linux/installed-records.ts";
 import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
 import { remember } from "../deploy/linux/web2-managed-record.ts";
 import { retainPublicIngress, type PublicIngress } from "../deploy/linux/public-ingress.ts";
 import { retainWeb2Record } from "../deploy/linux/web2-runtime-binding.ts";
-import { restoreWeb2PreMigrationBackup, type Web2UpgradeJournal } from "../deploy/linux/web2-state-preserving-upgrade.ts";
+import { executeWeb2StatePreservingUpgrade, restoreWeb2PreMigrationBackup, type Web2UpgradeJournal } from "../deploy/linux/web2-state-preserving-upgrade.ts";
 import {
   assertInjectedDockerFailureReached,
   createDisposableInstallationFixture,
@@ -125,9 +125,39 @@ test("an upgrade cut after its receipt starts the stopped new container and fini
   assert.notEqual(missing.exitCode, 0);
   assert.match(missing.stderr, /web2_upgrade_completed_container_not_running/);
 
-  // Beside the journal nobody has opened the site, so it can go back.
+  // The site served requests after the upgrade. Replaying the old journal
+  // cannot undo the durable record of opening this generation.
   await writeFile(paths.journal, journal, { mode: 0o600 });
   assert.notEqual((await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode, 0);
+  const claimed = await runOperatorCli(f.cliConfigPath, "restore-backup", ["--successor-never-opened"]);
+  assert.notEqual(claimed.exitCode, 0);
+  assert.match(claimed.stderr, /web2_restore_successor_was_opened/);
+  await assert.rejects(lstat(paths.restoring), { code: "ENOENT" });
+});
+
+test("an upgrade cut after its receipt but before opening can restore a lost new container", async (t) => {
+  const f = await createDisposableInstallationFixture(t), paths = at(f);
+  const control = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
+  const sign = async <T>(body: T) => signRecord(body, f.trust, f.signingKey);
+  try {
+    await assert.rejects(executeWeb2StatePreservingUpgrade({
+      lease: control.lease, trust: f.trust, chain: f.chain, now: Date.now,
+      priorPolicy: f.priorPolicy, successorBootstrap: f.gen2Bootstrap, successorPolicy: f.successorPolicy,
+      controllerApproval: f.gen2Approval, allowHeadlessWithoutServiceBoot: true,
+      readback: { expectedPostId: f.postId, timeoutMs: 25_000 },
+      onPhasePersisted(phase) { if (phase === "completed") throw new Error("cut_before_opening"); },
+      signRelease: sign, signApplicationRelease: sign, signAdmission: sign, signProfile: sign,
+    }), /cut_before_opening/);
+  } finally { await control.closeControl(); }
+  assert.equal((await readPrivateJSON<Web2UpgradeJournal>(paths.journal)).phase, "completed");
+  assert.ok((await lstat(paths.completed)).isFile());
+  // This checkpoint follows the release of the maintenance guard.
+  await assert.rejects(lstat(paths.guard), { code: "ENOENT" });
+  await loseContainer(f);
+  await inject(f, { containers: [] });
+  const missing = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.notEqual(missing.exitCode, 0);
+  assert.match(missing.stderr, /web2_upgrade_completed_container_not_running/);
   const begun = await runOperatorCli(f.cliConfigPath, "restore-backup", ["--successor-never-opened"]);
   assert.doesNotMatch(begun.stderr, /web2_restore_successor_was_opened/);
   if (begun.exitCode !== 0) {

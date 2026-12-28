@@ -1,4 +1,12 @@
-import { hexToBytes } from "viem";
+import {
+  BaseError,
+  ContractFunctionRevertedError,
+  hexToBytes,
+  serializeTransaction,
+  TransactionNotFoundError,
+  type Hex,
+  type Transaction,
+} from "viem";
 import {
   bytes32,
   canonical,
@@ -23,7 +31,13 @@ import {
   verifyPublicIpfsBytes,
   watchVerifiedR2Stream,
 } from "./public-ipfs-cache.ts";
-import { postsAbi } from "../packages/community/post-chain.ts";
+import {
+  observePublication,
+  postsAbi,
+  publicationData,
+  verifiedPostsHead,
+  type FirstPublication,
+} from "../packages/community/post-chain.ts";
 import {
   closeUnsentVideoCreate,
   executePosting,
@@ -60,9 +74,10 @@ import {
   replaceFailedHide,
   replaceOutdatedHide,
 } from "./community-video-hide.ts";
-import { finishCreateReplacement, replaceUnsentCreate } from "./community-video-create.ts";
+import { createId, finishCreateReplacement, replaceUnsentCreate } from "./community-video-create.ts";
+import { outcome, receiptOf, settle, stored, type StoredPost } from "./outdated-publisher-nonce.ts";
 import { reconcileWithdrawnVideoCreate } from "./community-video-revert.ts";
-import type { CommunityMedia } from "./community-media.ts";
+import type { CommunityMedia, StoredMedia } from "./community-media.ts";
 import { StageTimes } from "./post-timing.ts";
 import { executePostingAndLook } from "./posting-receipt.ts";
 import { unpaid } from "./posting-steps.ts";
@@ -268,6 +283,221 @@ function operation(input: VideoOperation): ExternalOperation {
   };
 }
 
+/** A public video that was signed, and not yet noted as sent, when the copy was
+ * made that this site returned from. Its author can have withdrawn it since, so
+ * nothing here sends it again. Its row stays as evidence; the mark is beside it. */
+interface ReturnedHold {
+  key: string;
+  /** The exact stored bytes, for the compare-and-set. */
+  value: string;
+  preparedJson: string;
+  /** The publisher's open nonce at the first look after the return. */
+  openNonce?: number;
+  /** The safe blocks above this one do not have its first revision. */
+  searchTo?: number;
+}
+
+async function returnedHold(db: D1Database, record: MediaRecord): Promise<ReturnedHold | null> {
+  const create: DispatchOperation | undefined = record.videoPost?.operation;
+  if (!create || create.retryAt !== null || create.revertedHash || record.videoPost?.transactionHash)
+    return null;
+  const key = `communityReturn:video:${record.communityId}:${record.id}`;
+  const row = await db.withSession("first-primary").prepare("SELECT value FROM karaoke_state WHERE key=?")
+    .bind(key).first<{ value: string }>();
+  if (!row) return null;
+  const hold = JSON.parse(row.value) as Omit<ReturnedHold, "key" | "value">;
+  insist(hold?.preparedJson === create.prepared_json &&
+    [hold.openNonce, hold.searchTo].every((n) => n === undefined || Number.isSafeInteger(n)),
+    "community_return_video_changed", 503);
+  return { ...hold, key, value: row.value };
+}
+
+/** Of two looks at once only one is noted. The next look goes on from there. */
+const noteHold = (
+  db: D1Database,
+  { key, value, preparedJson, openNonce, searchTo }: ReturnedHold,
+  changes: Pick<ReturnedHold, "openNonce" | "searchTo">,
+) =>
+  db.prepare("UPDATE karaoke_state SET value=? WHERE key=? AND value=?")
+    .bind(JSON.stringify({ preparedJson, openNonce, searchTo, ...changes }), key, value)
+    .run();
+
+const SEARCH_BLOCKS = 10_000n;
+const SEARCHES_PER_RUN = 20;
+
+/** The transaction that made this post, searched back from the safe block. Those
+ * blocks no longer change, so a long search goes on in the next run. */
+async function firstRevision(
+  { client, db, profile }: PostingPorts,
+  hold: ReturnedHold,
+  { communityId, postId, authorId }: FirstPublication,
+  safe: bigint,
+): Promise<Hex | undefined> {
+  let to = hold.searchTo === undefined ? safe : BigInt(hold.searchTo);
+  for (let page = 0; page < SEARCHES_PER_RUN && to >= profile.deploymentBlock; page++) {
+    const start = to - SEARCH_BLOCKS + 1n;
+    const from = start > profile.deploymentBlock ? start : profile.deploymentBlock;
+    const logs = await client.getLogs({
+      address: profile.address,
+      event: postsAbi[3],
+      args: { communityId, postId, authorId },
+      fromBlock: from,
+      toBlock: to,
+      strict: true,
+    });
+    const first = logs.filter(({ args }) => args.kind === 1 && args.revision === 1n);
+    insist(first.length < 2, "publication_event_missing_or_ambiguous", 503);
+    if (first[0]) return first[0].transactionHash;
+    to = from - 1n;
+  }
+  await noteHold(db, hold, { searchTo: to >= profile.deploymentBlock ? Number(to) : undefined });
+  return undefined;
+}
+
+type ReturnedOutcome =
+  /** Not final yet, or not known. Nothing was written about the post. */
+  | { kind: "waiting" }
+  /** Neither this signature nor one after it can post any more. */
+  | { kind: "never" }
+  | { kind: "reverted"; hash: Hex }
+  /** `hidden`: its removal is there too. `quiet`: no post of the publisher waits,
+   * such as that removal. */
+  | { kind: "posted"; journal: VideoJournal; hidden: boolean; quiet: boolean };
+
+/** What became of a held video, from safe blocks only. The lost server may have
+ * posted these bytes. If another post took their nonce, it signed the same post
+ * again for a later one, which this copy does not know. Never signs or sends, and
+ * settles the fee only for an end that the network can no longer replace. */
+async function returnedOutcome(
+  service: CommunityMedia,
+  record: MediaRecord,
+  hold: ReturnedHold,
+  posting: PostingPorts,
+): Promise<ReturnedOutcome> {
+  const journal = record.videoPost!;
+  const copied: DispatchOperation = journal.operation!;
+  const op = operation(copied);
+  const ports: PostingPorts = {
+    ...(journal.configurationRevision < posting.config.configurationRevision
+      ? await earlierPosting(service, op, posting)
+      : posting),
+    videoRevision: 1,
+  };
+  const { client, config, db, profile } = ports, address = config.publisher;
+  const expected = planned(record, journal, journal.manifest, ports);
+  insist(
+    op.job_id === expected.job_id &&
+      op.operation_id === createId(journal) &&
+      op.request_json === expected.request_json &&
+      op.request_hash === expected.request_hash,
+    "video_create_authority_mismatch",
+    503,
+  );
+  const publication: FirstPublication = {
+    ...(JSON.parse(op.request_json) as { publication: FirstPublication }).publication,
+    videoRevision: 1,
+  };
+  const signed = async (operation_id: string, prepared_json: string) => {
+    const post: StoredPost = {
+      kind: "video_create", id: record.id, operation_id, request_hash: op.request_hash, prepared_json,
+    };
+    const tx = await stored(post, ports);
+    insist(tx.from === address && tx.data === publicationData(publication),
+      "publication_signed_intent_changed", 503);
+    return { post, tx };
+  };
+  const { post, tx } = await signed(op.operation_id, copied.prepared_json);
+  await verifiedPostsHead(client, profile, config);
+  const { number: safe } = await client.getBlock({ blockTag: "safe" });
+  insist(typeof safe === "bigint", "posts_not_confirmed", 503);
+  // Counted before the post is read, so a used nonce has had its effect there.
+  const [used, latest, pending] = (await Promise.all(
+    (["safe", "latest", "pending"] as const).map((blockTag) =>
+      client.getTransactionCount({ address, blockTag })),
+  )) as [number, number, number];
+  const row = await client.readContract({
+    address: profile.address,
+    abi: postsAbi,
+    functionName: "getPost",
+    args: [publication.communityId, publication.postId],
+    blockTag: "safe",
+  }).catch((error: unknown) => {
+    const cause = error instanceof BaseError
+      ? error.walk((e) => e instanceof ContractFunctionRevertedError) : null;
+    if (cause instanceof ContractFunctionRevertedError && cause.data?.errorName === "UnknownPost")
+      return null;
+    throw error;
+  });
+  const end = await outcome(tx, ports, safe);
+  if (!row) {
+    if (end) {
+      if (!end.refused) return { kind: "waiting" };
+      await settle(post, tx, ports, end.cost);
+      return { kind: "reverted", hash: tx.hash };
+    }
+    // The lost server signed for the nonce that was open then, so for none above
+    // the one that is open now. Once a safe block is past that, whatever it signed
+    // is on the chain or never can be.
+    if (hold.openNonce === undefined) {
+      await noteHold(db, hold, { openNonce: Math.max(latest, tx.nonce) });
+      return { kind: "waiting" };
+    }
+    if (used <= hold.openNonce || (await receiptOf(ports, tx.hash))) return { kind: "waiting" };
+    const seen = await client.getTransaction({ hash: tx.hash }).then(() => true, (error: unknown) => {
+      if (error instanceof TransactionNotFoundError) return false;
+      throw error;
+    });
+    if (seen) return { kind: "waiting" };
+    await settle(post, tx, ports, 0n);
+    return { kind: "never" };
+  }
+  // The contract keeps the author and the kind. Only this publisher writes a
+  // second revision of a video, and that one is always its removal.
+  insist(
+    row.kind === 1 && row.authorId === journal.authorId &&
+      (row.revision > 1n ||
+        (row.configurationRevision === BigInt(journal.configurationRevision) &&
+          row.manifestURI === journal.manifest.uri &&
+          row.manifestSha256 === journal.manifest.sha256)),
+    "existing_post_conflict",
+    503,
+  );
+  const mined = !!end && !end.refused;
+  const hash = mined ? tx.hash : await firstRevision(ports, hold, publication, safe);
+  if (!hash || (!mined && hash === tx.hash)) return { kind: "waiting" };
+  const posted = await observePublication(client, profile, config, hash, address, publication);
+  if (!posted || BigInt(posted.blockNumber) > safe) return { kind: "waiting" };
+  let known: VideoJournal = { ...journal, transactionHash: hash };
+  if (!mined) {
+    // Keep the successor as the lost server did. The chain has its signature,
+    // and only the exact signed bytes give this hash.
+    const raw = (await client.getTransaction({ hash })) as Transaction;
+    insist(raw.type === "legacy", "publication_transaction_mismatch", 503);
+    const { nonce, gas, gasPrice, to, value, input, r, s, v } = raw;
+    const operation_id = createId({ ...journal, unsentCreate: copied });
+    const prepared_json = canonical({
+      replay: {
+        kind: "same_signed_transaction",
+        signedTransaction: serializeTransaction(
+          { type: "legacy", chainId: 6343, nonce, gas, gasPrice, to, value, data: input },
+          { r, s, v },
+        ),
+        transactionHash: hash,
+      },
+      payload: { maximumFee: (gas * gasPrice).toString(), nonceGuard: true },
+    });
+    const successor = await signed(operation_id, prepared_json);
+    insist(successor.tx.nonce > tx.nonce, "publication_transaction_mismatch", 503);
+    known = {
+      ...known,
+      operation: { ...copied, operation_id, prepared_json },
+      ...(end ? {} : { unsentCreate: copied }),
+    };
+  }
+  await settle(post, tx, ports, end?.cost ?? 0n);
+  return { kind: "posted", journal: known, hidden: row.revision > 1n, quiet: latest === pending };
+}
+
 async function dispatch(
   service: CommunityMedia,
   record: MediaRecord,
@@ -430,6 +660,44 @@ async function publishInTurn(
   }
   const posting = videoPosting(service, () => record, 1),
     config = posting.config;
+  const held = await returnedHold(repository.db, record);
+  if (held) {
+    await finishCreateReplacement(record, posting);
+    const found = await returnedOutcome(service, record, held, posting);
+    if (found.kind === "waiting") return;
+    if (found.kind !== "posted") {
+      const ended: Partial<StoredMedia> = {
+        ...failedLimit(record, service.ports.now()),
+        state: "failed",
+        waitingSince: undefined,
+        error: "media_public_consent_required",
+        returnError: "media_public_consent_required",
+      };
+      if (found.kind === "reverted") {
+        const refused: DispatchOperation = { ...journal!.operation!, revertedHash: found.hash };
+        ended.videoPost = { ...journal!, operation: refused };
+      }
+      await repository.save(record, ended);
+      return;
+    }
+    if (found.hidden) {
+      // It was taken down before the return. Only its files are left to remove.
+      await repository.save(record, {
+        state: "withdrawn",
+        erasePending: true,
+        removedAt: service.ports.now(),
+        waitingSince: undefined,
+        error: undefined,
+        videoPost: { ...found.journal, hiddenBefore: true },
+      });
+      return;
+    }
+    if (!found.quiet) return;
+    // Saved only with the ready state below. A removal that no safe block has yet
+    // makes the check there refuse, and the next run then looks at all of it again.
+    journal = found.journal;
+    record = { ...record, videoPost: journal };
+  }
   if (
     journal &&
     !journal.transactionHash &&
@@ -462,6 +730,12 @@ async function publishInTurn(
   }
   const { ended } = await current(service, record);
   if (!journal?.operation && !journal?.transactionHash) {
+    // The record can have been replaced since the start, so its file is checked again.
+    requireMedia(
+      record.renditionKey && record.rendition,
+      "media_publication_unavailable",
+      503,
+    );
     const object = await bucket.get(record.renditionKey);
     requireMedia(
       object && object.size === record.rendition.bytes,
@@ -596,6 +870,7 @@ export async function endUnpostable(
   let journal = record.videoPost;
   if (journal?.transactionHash) return false;
   if (journal?.operation) {
+    if (await returnedHold(repository.db, record)) return false;
     const posting = videoPosting(service, () => record, 1),
       create: DispatchOperation = journal.operation;
     // A delivery that is about to send this must lose its last write first.
@@ -711,7 +986,17 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord, files: Fi
     files.done = removals.some(result => result.status === "fulfilled" && result.value === "community_return")
       ? { kept: "community_return" } : { removed: true };
   await finishCreateReplacement(record, posting);
-  if (!journal.transactionHash && create) {
+  const held = await returnedHold(repository.db, record);
+  if (held) {
+    const found = await returnedOutcome(service, record, held, posting);
+    insist(found.kind !== "waiting", "video_transaction_pending", 503);
+    if (found.kind === "posted")
+      journal = { ...found.journal, ...(found.hidden ? { hiddenBefore: true as const } : {}) };
+    else if (found.kind === "reverted") {
+      const refused: DispatchOperation = { ...create!, revertedHash: found.hash };
+      journal = { ...journal, operation: refused };
+    }
+  } else if (!journal.transactionHash && create && !create.revertedHash) {
     const op = operation(create);
     const createPorts = {
       ...(journal.configurationRevision < posting.config.configurationRevision
@@ -740,7 +1025,7 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord, files: Fi
       }
     }
   }
-  if (journal.transactionHash) {
+  if (journal.transactionHash && !journal.hiddenBefore) {
     let mayReplace = !!journal.hide;
     if (!journal.hide) {
       const bytes = encode(

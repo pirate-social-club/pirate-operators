@@ -31,7 +31,9 @@ export async function namedTake(answer: Response, db: D1Database, context: Conte
 export async function consumeOpening(db: D1Database, context: Context, ticketId: string, proof: string, at: number) {
   // Consume only after checking the original grant, owner, session, binding
   // and block status together. Two competing upgrades cannot both win.
-  const row = await db.prepare(`DELETE FROM karaoke_state AS k WHERE key GLOB ?
+  // D1 refuses a GLOB this long, so read the ticket's keys, up to ':', as a range.
+  const opening = "namedSocket:" + ticketId;
+  const row = await db.prepare(`DELETE FROM karaoke_state AS k WHERE key>=? AND key<?
     AND json_extract(value,'$.digest')=? AND json_extract(value,'$.scope')=? AND json_extract(value,'$.until')>?
     AND EXISTS (SELECT 1 FROM community_sessions s
       JOIN credential_bindings b ON b.account_id=s.account_id AND b.binding_id=s.binding_id
@@ -41,7 +43,7 @@ export async function consumeOpening(db: D1Database, context: Context, ticketId:
         AND s.account_id=json_extract(k.value,'$.account') AND s.binding_id=json_extract(k.value,'$.binding')
         AND b.subject=json_extract(k.value,'$.wallet') AND b.namespace='moss' AND b.network=6343
         AND NOT ${isBlocked("s.account_id")})
-    RETURNING value`).bind("namedSocket:" + ticketId + ":*", hashText(proof), context.origin, at,
+    RETURNING value`).bind(opening + ":", opening + ";", hashText(proof), context.origin, at,
       "karaokeTicketOwner:" + ticketId, context.origin, context.communityId, at).first<{ value: string }>();
   insist(row, "expired_ticket", 400);
   return JSON.parse(row.value).proof as string;

@@ -124,7 +124,9 @@ test("a Docker error stops the start at once", { timeout: 30_000 }, async (t) =>
   try {
     await assert.rejects(controller.inspectHost(never()), /backend_command_failed_or_custody_uncertain/);
     assert.equal((await f.exitRecord()).code, 7);
-    assert.match(f.journal.at(-1)!, /"docker info" failed with exit code 7/);
+    // The concurrent container listing can report its own result after info fails.
+    const lastInfo = f.journal.filter(line => line.includes('"docker info"')).at(-1);
+    assert.equal(lastInfo, '"docker info" failed with exit code 7. Stopping here.');
   } finally { await controller.dispose(); }
 });
 

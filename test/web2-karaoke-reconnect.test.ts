@@ -168,9 +168,17 @@ async function mounted(t: import("node:test").TestContext, scenario?: keyof type
         { headers: { origin, upgrade: "websocket" } });
       await refused(await open("https://different.eth"));
       assert.equal(sockets, 0);
+      // The same opening under the nearest keys of no ticket: never consumed, never a second entry.
+      const key = "namedSocket:" + ticket.body.ticketId, near = [key + "0:tab", key + ";"];
+      for (const outside of near)
+        assert.equal((await db.prepare("INSERT INTO karaoke_state(key,value) SELECT ?,value FROM karaoke_state WHERE key>=? AND key<?")
+          .bind(outside, key + ":", key + ";").run()).meta.changes, 1);
       assert.equal(await (await open(practicePage)).text(), "simulated scoring peer");
       await refused(await open(practicePage));
       assert.equal(sockets, 1);
+      const left = await db.prepare("SELECT key FROM karaoke_state WHERE key>=? AND key<? ORDER BY key")
+        .bind("namedSocket:", "namedSocket;").all<{ key: string }>();
+      assert.deepEqual(left.results.map((row) => row.key), near);
       const renewed = await tab("karaoke/attempt?postId=" + postId);
       assert.equal(renewed.status, 200, await renewed.clone().text());
       const next = await renewed.json() as { proof: string; ticket: Signed<Ticket> };

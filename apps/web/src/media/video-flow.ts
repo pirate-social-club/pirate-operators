@@ -11,6 +11,7 @@ import {
 } from "../../../../packages/community-media/contracts.ts";
 import {
   MediaAttemptController,
+  mediaCanParkHeld,
   mediaHeldByHost,
   mediaMaySendAnew,
   mediaMayStartOver,
@@ -183,6 +184,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
   const [fileRefusal, setFileRefusal] = createSignal("", { ownedWrite: true });
   let recordingUnavailable = false;
   const [viewfinderStalled, setViewfinderStalled] = createSignal(false);
+  const [stopping, setStopping] = createSignal(false, { ownedWrite: true });
   let disposed = false;
   let previewEligibility: boolean | undefined;
   let viewfinder: HTMLVideoElement | undefined;
@@ -352,9 +354,14 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
           });
         }
         signal.throwIfAborted();
+        if (stopping()) return { posted: false };
         await controller.submit();
         // Older hosts stop at upload. Keep a detailed receipt open for polling.
         return { posted: !controller.current || leaveAfterUpload() };
+      } catch (error) {
+        // Stop aborts the PUT and reconciles the durable copy separately.
+        if (stopping()) return { posted: false };
+        throw error;
       } finally {
         signal.removeEventListener("abort", abort);
       }
@@ -364,6 +371,16 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       await controller.startOver();
       if (controller.current) throw new ShownError(videoPostText("uploaded"));
     },
+    async parkHeld() {
+      try {
+        await controller.parkHeld();
+      } catch (error) {
+        if (error instanceof ShownError) throw error;
+        throw new ShownError(videoPostText("tryAgain"));
+      }
+      if (controller.current) throw new ShownError(videoPostText("cannotParkHeld"));
+    },
+    recheckHeld: () => controller.recheckHeld(),
     async refresh() {
       await controller.refresh();
       return leaveAfterUpload();
@@ -381,7 +398,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       ),
     shouldRefresh: (context) =>
       Boolean(
-        !context.record?.authenticationHold && !context.record?.missing &&
+        !stopping() && !context.record?.authenticationHold && !context.record?.missing &&
           (context.record?.pending ||
             context.record?.status?.state === "receiving" ||
             (mediaHeldByHost(context.record) && context.record?.status?.state !== "ready")),
@@ -427,7 +444,8 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
   const record = () => model().record;
   const file = () => model().file;
   const busy = () =>
-    ["restoring", "checkingPlayback", "submitting", "startingOver"].some(
+    stopping() ||
+    ["restoring", "checkingPlayback", "submitting", "startingOver", "parkingHeld", "checkingHeld"].some(
       (state) => snapshot().value === state,
     ) ||
     ["preparingGuide", "startingCapture", "startingGuide", "inspecting"].some(
@@ -517,6 +535,8 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
   // The original composition consumes accessors; no replacement UI statechart.
   const unreadable = () =>
     snapshot().matches("unreadable") || snapshot().matches("droppingUnreadable");
+  const parkable = () =>
+    mediaCanParkHeld(record()) && Boolean(owner.ports.storage.parkHeld);
   return {
     mobile,
     excerptStore,
@@ -537,6 +557,8 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     submittedFromReview: () => model().submittedFromReview,
     busy,
     error: () => model().error,
+    parkError: () => model().parkError,
+    heldConfirmed: () => model().heldConfirmed,
     progress: () => model().progress,
     captureStatus: () =>
       inCapture("recording") || inCapture("startingGuide")
@@ -577,8 +599,13 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     canPostAnother: () => snapshot().matches("retained"),
     canStartOver: () =>
       !busy() && mediaMayStartOver(record()),
-    // The stop is saved before the status read, so a failed read changes nothing.
-    stopUpload: () => void controller.stop().catch(() => {}),
+    canParkHeld: () => !busy() && parkable(),
+    // Keep the actions disabled through the post-abort status read.
+    stopUpload: () => {
+      if (stopping()) return;
+      setStopping(true);
+      void controller.stop().catch(() => {}).finally(() => setStopping(false));
+    },
     completedUpload,
     /** A stopped or finished upload is a page of its own, with a heading. */
     statusPage: (): "stopped" | "uploaded" | undefined =>
@@ -592,6 +619,8 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     statusText: () =>
       record()?.authenticationHold
         ? videoPostText("reconnect")
+        : parkable()
+          ? videoPostText("unconfirmedHeld")
         : mediaNeedsConfirmation(record())
           ? videoPostText("unconfirmed")
         : record()?.pending === "withdraw"
