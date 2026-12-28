@@ -16,6 +16,8 @@ const copy = {
       "New posts have waited over 30 minutes for Filebase storage; check your Filebase account or ask your server operator.",
     song_check_waiting:
       "A song has waited over an hour for its check; ask your server operator to look into it.",
+    phone_certificate_late:
+      "The certificate for your .eth page on phones wasn’t renewed in time. When it runs out, the page stops working on phones; ask your server operator to check port 80.",
   },
   ar: {
     prize_claimed: (amount: string) =>
@@ -28,6 +30,8 @@ const copy = {
       "تنتظر المنشورات الجديدة تخزين Filebase منذ أكثر من 30 دقيقة؛ راجع حسابك في Filebase أو اطلب من مشغّل الخادم التحقّق من ذلك.",
     song_check_waiting:
       "تنتظر أغنية فحصها منذ أكثر من ساعة؛ اطلب من مشغّل الخادم التحقّق من ذلك.",
+    phone_certificate_late:
+      "لم تُجدَّد شهادة صفحتك على .eth للهواتف في الوقت المناسب. عند انتهائها ستتوقّف الصفحة عن العمل على الهواتف؛ اطلب من مشغّل الخادم التحقّق من المنفذ 80.",
   },
 } as const;
 
@@ -49,5 +53,7 @@ export function firstWeekNoticeRow(
     return { ...shared, tone: "problem", text: text.storage_waiting };
   if (item.kind === "song_check_waiting")
     return { ...shared, tone: "problem", text: text.song_check_waiting };
+  if (item.kind === "phone_certificate_late")
+    return { ...shared, tone: "problem", text: text.phone_certificate_late };
   return null;
 }
