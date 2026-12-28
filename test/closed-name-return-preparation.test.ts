@@ -21,7 +21,7 @@ test("fresh private Live refuses the legacy direct token", async t => {
   await assert.rejects(composeHost(fresh), { message: "private_live_direct_token" });
 });
 
-test("strict ingress checks the writer independently of the playback return refusal", async t => {
+test("strict ingress checks the writer of a site with private Live", async t => {
   const { fresh } = await closedCopy(t, true);
   const { facts, identities } = fresh;
   const verified = { identities, hostFingerprint: await measuredHostFingerprint(facts) };
@@ -31,12 +31,36 @@ test("strict ingress checks the writer independently of the playback return refu
   await composeHostIngress(facts, identities, verified);
   await assert.rejects(composeHostIngress({ ...facts, playback: wrong }, identities, verified),
     { message: "hns_primary_live_refused" });
-  for (const candidate of [playback, wrong])
-    await assert.rejects(composeHost({ ...fresh, firstSetup: false, facts: { ...facts, returning: true, playback: candidate } }),
-      { message: "private_live_return_refused" });
 });
 
-// Isolate the guard with a simulated receipt. Private placement itself must refuse.
+// Setup could refuse what placement accepted, name the lost writer, start a site that asks
+// for comments without a way to its verifier, or stop checking the hold once the owner approves.
+test("a return with private Live is composed with its new writer and asks for its comments again", async t => {
+  const f = await closedCopy(t, true);
+  const { state, serverIpv4 } = f.request;
+  await new Promise<void>(resolve => f.prior.close(() => resolve()));
+  const writer = { serviceHash: "8".repeat(64), paidOwner: "0x" + "8".repeat(40) };
+  const placed = await placeHostReturn({ ...f.request, hostnameMode: "hns-primary", writer }, f.look);
+  assert("names" in placed && placed.names?.hns && "primary" in placed.names.hns);
+  const moved = await f.moved(placed.names.hns.primary.tls, writer.serviceHash), old = moved.facts.playback!;
+  const playback = { ...old, paidOwner: writer.paidOwner, privateWriter: { ...old.privateWriter, playbackHash: "9".repeat(64) } };
+  const site = { ...moved, firstSetup: false, facts: { ...moved.facts, playback },
+    services: { ...moved.services, songEngagement: { requested: true, veryAppId: "members" } } };
+  const { live, graph, ingress } = (await composeHost(site)).provision.bindingPolicyBody;
+  assert(live?.enabled && "privateWriter" in live);
+  assert.deepEqual([live.paidOwner, live.privateWriter], [writer.paidOwner, playback.privateWriter]);
+  assert.equal(live.privateWriter!.serviceIP, serverIpv4);
+  for (const origin of ["https://bridge.very.org", "https://verify.very.org"]) assert(graph.allowedOrigins.includes(origin), origin);
+  assert.equal(await primaryAdmission(ingress, f.ids, true), "hns_primary_approval_mismatch");
+
+  const placement = { ipv4: serverIpv4, ipv6: null, hostFingerprint: await measuredHostFingerprint(moved.facts) };
+  await acceptPrimaryApproval(ingress, f.ids, issue({ ...f.approval, ...placement, sequence: 5 }));
+  await composeHost(site);
+  await f.put(join(state, "maintenance/maintenance-guard.json"), { schema: RETURN_GUARD, copySha256: "0".repeat(64) });
+  await assert.rejects(composeHost(site), { message: "community_return_guard_changed" });
+});
+
+// Isolate the guard with a simulated receipt, without a placement.
 test("a signed private policy cannot become ordinary before or after new approval", async t => {
   const f = await closedCopy(t, true);
   const { opened, keys, state, copySha256, serverIpv4 } = f.request;

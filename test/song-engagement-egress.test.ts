@@ -14,7 +14,8 @@ import { a, h, hostServicesFixture } from "./fixtures/web2-host-setup.ts";
 import { songMigrations, writeSongPlan } from "./fixtures/web2-song-migrations.ts";
 
 // A missing bridge or verifier strands discussion. An overbroad grant could
-// enable prize traffic, trust a supplied URL, or reopen a returned community.
+// enable prize traffic or trust a supplied URL. What keeps the comments of a returned
+// community closed is its hold (returned-comments.test.ts), not a missing origin.
 // Sharing an app must preserve both scopes and the original prize policy.
 const very = ["https://bridge.very.org", "https://verify.very.org"];
 const baseOrigins = ["https://community.example", "https://rpc.example", "https://one.example", "https://two.example",
@@ -54,7 +55,7 @@ async function fixture(t: TestContext, features: HostFacts["features"]) {
   return { compose, identities, services };
 }
 
-test("discussion adds only the public request on return and the two Very origins on fresh setup", async t => {
+test("discussion adds only the public request and the two Very origins, on a return as on a fresh setup", async t => {
   const { compose, identities, services } = await fixture(t, []);
   const ordinary = await compose();
   const origins = ordinary.graph.allowedOrigins;
@@ -76,8 +77,7 @@ test("discussion adds only the public request on return and the two Very origins
   });
   assert.deepEqual(policy, { ...ordinary, graph: { ...ordinary.graph, allowedOrigins: [...origins, ...very],
     applicationBindings: [...ordinary.graph.applicationBindings, { name, text: rows[0]!.text }] } });
-  // The returned policy carries the same request, with no transport, store authority or extra origins.
-  assert.deepEqual(await compose(request, true), { ...policy, graph: { ...policy.graph, allowedOrigins: origins } });
+  assert.deepEqual(await compose(request, true), policy);
   for (const change of [{ requested: false }, { veryAppId: "" }, { enabled: true }, { fetcher: "service" }, { origin: very[0] }])
     for (const returning of [undefined, true] as const)
       await assert.rejects(compose({ ...request, ...change }, returning), /host_setup_song_engagement_invalid|invalid_fields/);
