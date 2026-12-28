@@ -43,6 +43,8 @@ export type CommunityNotification = Readonly<{ id: string; at: number }> &
     | Readonly<{ kind: "storage_waiting" }>
     /** Only for the operator: a song has waited longer than an hour for its check. */
     | Readonly<{ kind: "song_check_waiting" }>
+    /** Only for the operator: the certificate that phones need for the .eth page was not renewed in time. */
+    | Readonly<{ kind: "phone_certificate_late" }>
   );
 /** GET /api/notifications: the signed-in member's own list, newest first. */
 export interface CommunityNotifications {

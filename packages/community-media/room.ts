@@ -67,8 +67,9 @@ export async function hasCacheWriteBackRoom(room: MediaRoom | undefined, bytes: 
  * `uploads`: for everything new. `below`: how much of the reserve itself is used up. `writerFull`: the Swarm
  * writer on this server has no room left on its own disk. `writerUnknown`: one
  * is there, and does not say that it can take a Live. `ensOverdue`: the page at the .eth
- * name was not renewed for two days. `copyOverdue`: no complete backup copy left for two days. */
-export interface MediaDisk { bytes: number; uploads: number; below: number; writerFull?: true; writerUnknown?: true; ensOverdue?: true; copyOverdue?: true; storagePlanFullAt?: number; storageWaitingAt?: number }
+ * name was not renewed for two days. `copyOverdue`: no complete backup copy left for two days.
+ * `phoneCertificateLateAt`: since when the certificate for phones should have been renewed. */
+export interface MediaDisk { bytes: number; uploads: number; below: number; writerFull?: true; writerUnknown?: true; ensOverdue?: true; copyOverdue?: true; storagePlanFullAt?: number; storageWaitingAt?: number; phoneCertificateLateAt?: number }
 export const mediaDisk = (free: number, databases: number): MediaDisk =>
   ({ bytes: Math.max(0, free - DISK_RESERVE), uploads: Math.max(0, free - uploadsLeave(databases)), below: Math.max(0, DISK_RESERVE - free) });
 
@@ -84,12 +85,13 @@ export async function readMediaDisk(host: MediaHost, origin: string, waitMs = 2_
       new Request(origin + MEDIA_ROOM_PATH, { signal: AbortSignal.timeout(waitMs) }),
     );
     if (response?.status !== 200) return undefined;
-    const { bytes, uploads, below, writerFull, writerUnknown, ensOverdue, copyOverdue, storagePlanFullAt, storageWaitingAt } = (await response.json()) as Record<string, unknown>;
+    const { bytes, uploads, below, writerFull, writerUnknown, ensOverdue, copyOverdue, storagePlanFullAt, storageWaitingAt, phoneCertificateLateAt } = (await response.json()) as Record<string, unknown>;
     return size(bytes) ? { bytes, uploads: size(uploads) ? uploads : bytes, below: size(below) ? below : 0, ...(writerFull === true ? { writerFull } : {}),
       ...(writerUnknown === true ? { writerUnknown } : {}), ...(ensOverdue === true ? { ensOverdue } : {}),
       ...(copyOverdue === true ? { copyOverdue } : {}),
       ...(typeof storagePlanFullAt === "number" && Number.isSafeInteger(storagePlanFullAt) && storagePlanFullAt > 0 ? { storagePlanFullAt } : {}),
-      ...(typeof storageWaitingAt === "number" && Number.isSafeInteger(storageWaitingAt) && storageWaitingAt > 0 ? { storageWaitingAt } : {}) } : undefined;
+      ...(typeof storageWaitingAt === "number" && Number.isSafeInteger(storageWaitingAt) && storageWaitingAt > 0 ? { storageWaitingAt } : {}),
+      ...(size(phoneCertificateLateAt) && phoneCertificateLateAt > 0 ? { phoneCertificateLateAt } : {}) } : undefined;
   } catch {
     return undefined;
   }

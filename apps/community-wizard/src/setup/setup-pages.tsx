@@ -553,7 +553,10 @@ export function ConnectWalletPage(props: {
     <SetupShell step="approve">
       <SetupHeading
         error={error()}
-        line="This wallet controls your community."
+        line={{
+          before: "This wallet controls your community. No wallet? ",
+          link: { label: "Create one", href: "https://account.megaeth.com/" },
+        }}
         onBack={props.connecting ? undefined : props.onBack}
         title="Connect your wallet"
       />
@@ -575,14 +578,17 @@ export function ConnectWalletPage(props: {
                 when={props.preflight === "idle" || props.preflight === "checking"}
                 fallback={
                   <>
-                    <a
-                      class="self-start text-base font-semibold leading-6 text-primary-text underline-offset-4 hover:underline"
-                      href="https://account.megaeth.com/"
-                      rel="noreferrer"
-                      target="_blank"
-                    >
-                      No wallet? Create a MOSS account
-                    </a>
+                    {/* An error takes the place of the line that holds this link. */}
+                    <Show when={error()}>
+                      <a
+                        class="self-start text-base font-semibold leading-6 text-primary-text underline-offset-4 hover:underline"
+                        href="https://account.megaeth.com/"
+                        rel="noreferrer"
+                        target="_blank"
+                      >
+                        No wallet? Create one
+                      </a>
+                    </Show>
                     <SetupAction label="Connect wallet" loading={props.connecting} onClick={props.onConnect} />
                   </>
                 }
@@ -644,7 +650,6 @@ const CONNECT_ERRORS = {
 
 export interface ApprovalPageProps {
   kind: keyof typeof APPROVALS;
-  countInRail?: boolean;
   /** Total approval count (3 by default, 4 when
    * post-enrollment Study, Karaoke, and Dance activation is enabled). */
   total?: number;
@@ -661,11 +666,9 @@ export interface ApprovalPageProps {
 export function ApprovalPage(props: ApprovalPageProps) {
   const approval = () => APPROVALS[props.kind];
   const total = () => props.total ?? 3;
-  const count = () => `${approval().index} of ${total()}`;
   return (
-    <SetupShell step="approve" approvalCount={props.countInRail ? count() : undefined}>
+    <SetupShell step="approve" approvalCount={`${approval().index} of ${total()}`}>
       <SetupHeading
-        count={props.countInRail ? undefined : count()}
         error={props.error && APPROVAL_ERRORS[props.error]}
         line={approval().effect}
         onBack={props.onBack}
@@ -677,8 +680,11 @@ export function ApprovalPage(props: ApprovalPageProps) {
       <SetupAction label="Approve" loading={props.approving} onClick={props.onApprove} />
       <Show when={props.terms}>
         {(terms) => (
-          <details>
-            <summary class="cursor-pointer text-base font-semibold leading-6 text-muted-foreground">Details</summary>
+          <details class="group">
+            <summary class="flex cursor-pointer list-none items-center gap-2 text-base font-semibold leading-6 text-muted-foreground [&::-webkit-details-marker]:hidden">
+              <IconCaretRight class="size-4 transition-transform group-open:rotate-90 rtl:rotate-180 rtl:group-open:rotate-90" />
+              Details
+            </summary>
             <div class="pt-2">
               <ApprovalSummary compact rows={[...(props.kind === "publish" ? props.rows : []), ...terms().window, ...terms().limits]} />
             </div>

@@ -4,6 +4,7 @@
 // 3. Full Filebase storage plan omits "Raise the plan in the same Filebase account."
 // 4. A song waiting over an hour for its check or any other notice lacks short
 //    English and Arabic RTL wording, or mentions "Settings" or "Pirate".
+// 5. A late phone certificate shows no row, or does not say what stops and what to do.
 import { render } from "@solidjs/web";
 import { afterEach, expect, test, vi } from "vitest";
 import { LiveNotifications } from "../src/live/notifications.tsx";
@@ -35,13 +36,14 @@ const items = () => [
   { kind: "storage_plan_full", id: "3", at: Date.now() - 180_000 },
   { kind: "storage_waiting", id: "5", at: Date.now() - 210_000 },
   { kind: "song_check_waiting", id: "4", at: Date.now() - 240_000 },
+  { kind: "phone_certificate_late", id: "6", at: Date.now() - 300_000 },
 ];
 
 test("first-week owner bell notices render clearly in English with rewards link and no raw codes", async () => {
   vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: items() }));
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
-  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(5));
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(6));
 
   const rows = Array.from(host.querySelectorAll("li"));
   const texts = rows.map((li) => li.querySelector("span.flex-1")!.textContent!.trim());
@@ -51,6 +53,7 @@ test("first-week owner bell notices render clearly in English with rewards link 
     "Your Filebase storage plan is full, so new posts are waiting. Raise the plan in the same Filebase account. 3m",
     "New posts have waited over 30 minutes for Filebase storage; check your Filebase account or ask your server operator. 3m",
     "A song has waited over an hour for its check; ask your server operator to look into it. 4m",
+    "The certificate for your .eth page on phones wasn’t renewed in time. When it runs out, the page stops working on phones; ask your server operator to check port 80. 5m",
   ]);
   expect(rows[0]!.querySelector("a")?.getAttribute("href")).toBe("/operator/rewards");
   for (const text of texts) {
@@ -63,10 +66,10 @@ test("first-week owner bell notices render cleanly in Arabic RTL", async () => {
   history.replaceState(null, "", "/?lang=ar");
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
-  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(5));
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(6));
 
   const labels = Array.from(host.querySelectorAll('li span[lang="ar"][dir="rtl"]'));
-  expect(labels.length).toBe(5);
+  expect(labels.length).toBe(6);
   const texts = labels.map((el) => el.textContent!.trim());
   expect(texts).toEqual([
     "طولب بجائزة بقيمة 5 test USDm وهي بانتظار الدفع. 1m",
@@ -74,6 +77,7 @@ test("first-week owner bell notices render cleanly in Arabic RTL", async () => {
     "خطة التخزين في Filebase ممتلئة، لذا تنتظر المنشورات الجديدة. ارفع الخطة في نفس حساب Filebase. 3m",
     "تنتظر المنشورات الجديدة تخزين Filebase منذ أكثر من 30 دقيقة؛ راجع حسابك في Filebase أو اطلب من مشغّل الخادم التحقّق من ذلك. 3m",
     "تنتظر أغنية فحصها منذ أكثر من ساعة؛ اطلب من مشغّل الخادم التحقّق من ذلك. 4m",
+    "لم تُجدَّد شهادة صفحتك على .eth للهواتف في الوقت المناسب. عند انتهائها ستتوقّف الصفحة عن العمل على الهواتف؛ اطلب من مشغّل الخادم التحقّق من المنفذ 80. 5m",
   ]);
   expect(host.querySelector("li a")?.getAttribute("href")).toBe("/operator/rewards");
   for (const text of texts) {

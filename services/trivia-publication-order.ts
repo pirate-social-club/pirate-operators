@@ -1,5 +1,6 @@
-// Private, disabled proof. Only a fresh offline application fixture installs
-// these statements. There is deliberately no backfill or startup migration.
+// Private, disabled proof. The site records its order in song_publication_order,
+// but nothing outside its database witnesses that order yet. Only a fixture
+// supplies the tip, so an installation has no publication evidence to offer.
 import type { DatabaseSync } from "node:sqlite";
 import { bytes32, hashJson, object } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
@@ -7,40 +8,6 @@ import { quarantined, validatePostForEvent } from "../packages/community/post-ma
 import { filesLostGuard, unresolvedKey } from "../packages/community/lost-files.ts";
 import { requireJob } from "./song-trivia-machine.ts";
 import { publicationRevision, type PublicationEvidence } from "./trivia-publication-revision.ts";
-
-function editTrigger(update: boolean) {
-  const before = update ? "OLD.value" : "NULL";
-  return `CREATE TRIGGER trivia_order_${update ? "update" : "insert"}
-    AFTER ${update ? "UPDATE OF value" : "INSERT"} ON karaoke_state
-    WHEN NEW.key LIKE 'publicSong:%' AND json_extract(${before},'$.withdrawnAt') IS NULL
-    BEGIN
-      INSERT INTO trivia_edit_history(song,ordinal,submission,request_hash,input_hash,prior,change)
-      SELECT song,ordinal+1,submission,request_hash,input_hash,${before},NEW.value
-      FROM trivia_edit_history WHERE song=NEW.key AND EXISTS
-        (SELECT 1 FROM trivia_edit_history h WHERE h.song=NEW.key AND h.ordinal=1)
-      ORDER BY ordinal DESC LIMIT 1;
-    END`;
-}
-
-// The successful job insert is in the sealing batch. Its conflict path does
-// nothing. The earlier artist upload is part of row one, never an edit.
-export const orderJournal = [
-  `CREATE TABLE trivia_edit_history(
-     song TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal>0), submission TEXT NOT NULL,
-     request_hash TEXT NOT NULL, input_hash TEXT NOT NULL, prior TEXT, change TEXT,
-     event TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16)))),
-     PRIMARY KEY(song,ordinal))`,
-  `CREATE TRIGGER trivia_order_first AFTER INSERT ON publication_jobs
-    BEGIN
-      INSERT INTO trivia_edit_history(song,ordinal,submission,request_hash,input_hash,prior,change)
-      SELECT 'publicSong:'||json_extract(NEW.authority_json,'$.communityId')||':'||s.post_id,
-        1,s.submission_id,s.request_hash,NEW.input_hash,NULL,k.value
-      FROM media_submissions s LEFT JOIN karaoke_state k
-        ON k.key='publicSong:'||json_extract(NEW.authority_json,'$.communityId')||':'||s.post_id
-      WHERE s.submission_id=NEW.submission_id AND s.upload_state='sealed';
-    END`,
-  editTrigger(false), editTrigger(true),
-];
 
 export interface AcceptedChange { eventId: string; title: string; artist: string | null; withdrawn: boolean }
 // Held outside the restored database. The test installation witnesses actual
@@ -131,11 +98,11 @@ function snapshot(db: DatabaseSync, tip: AcceptedTip): PublicationEvidence {
     confirmed.blockHash === tip.blockHash && confirmed.blockNumber === tip.blockNumber &&
     confirmed.postId === id && confirmed.revision === row.revision, "denied");
 
-  const journal = db.prepare(`SELECT * FROM trivia_edit_history WHERE song=? ORDER BY ordinal`);
+  const journal = db.prepare("SELECT * FROM song_publication_order WHERE community_id=? AND post_id=? ORDER BY ordinal");
   let prior: string | null = null, ordinal = 0, eventId = "";
-  for (const entry of journal.iterate(song)) {
+  for (const entry of journal.iterate(community, id)) {
     const expected = changes[ordinal++];
-    requireJob(expected && entry.ordinal === ordinal && entry.submission === submission &&
+    requireJob(expected && entry.ordinal === ordinal && entry.submission_id === submission &&
       entry.request_hash === row.request_hash && entry.input_hash === row.input_hash &&
       entry.prior === prior && (entry.change === null || typeof entry.change === "string"), "denied");
     const change: Record<string, unknown> = entry.change === null ? {} : object(JSON.parse(entry.change));

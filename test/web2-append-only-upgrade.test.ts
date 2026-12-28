@@ -541,9 +541,12 @@ test("every migration after 0021 is reviewed for an upgrade, with the bytes it h
 });
 
 test("the song append requires the reviewed six statements and preserves earlier feature gaps", async () => {
-  const next = buildMigrationPlanDoc({
+  const newest = buildMigrationPlanDoc({
     ...EVERYTHING, studyGraderV5: true, frozenSchema: null, releaseSha256: sha256Text("songs"),
   }).migrations;
+  const order = newest.at(-1)!, next = newest.slice(0, -1);
+  assert.equal(order.name, "0034_song_publication_order.sql");
+  assert.equal((await validateAppendOnlyMigrationTransition(next, newest)).profileId, "append-0034-v1");
   const prior = next.slice(0, -1), song = next.at(-1)!;
   assert.equal(song.name, "0033_song_engagement.sql");
   assert.equal(song.sql, readFileSync(join(REPO_ROOT, "packages/community/song-engagement.sql"), "utf8"));
@@ -581,7 +584,7 @@ test("every ledger a release can have goes to the newest in one step, and to the
     [{ ...paid, ...quicknet }, all, ["0032"]],
     [quicknet, drawing, ["0032"]],
     [all, all, []],
-    [all, { ...all, current: true }, ["0033"]],
+    [all, { ...all, current: true }, ["0033", "0034"]],
     [{ ...all, current: true }, { ...all, current: true }, []],
     [paid, paid, []],
     [drawing, drawing, []],
@@ -639,7 +642,7 @@ test("every ledger a release can have goes to the newest in one step, and to the
   // A row that names no feature is for every site, so no later one may pass it.
   const list = REVIEWED_APPEND_ONLY_MIGRATIONS as ReviewedMigration[];
   const sql = "CREATE TABLE made_up_later (id TEXT PRIMARY KEY);";
-  const later = { name: "0035_made_up.sql", sql, sha256: sha256Text(sql), statements: [sql] };
+  const later = { name: "0036_made_up.sql", sql, sha256: sha256Text(sql), statements: [sql] };
   const row = { name: later.name, sha256: later.sha256, statements: 1 };
   list.push(row);
   t.after(() => void list.splice(list.indexOf(row), 1));
@@ -650,7 +653,8 @@ test("every ledger a release can have goes to the newest in one step, and to the
   };
   // 0028 on a site without rewards and Live, where no other row asks for it.
   const study = newest.migrations.find((m) => m.name.startsWith("0028"))!;
-  await passes(newest.migrations.filter((m) => m.name < "0022" && m.name !== "0011_manual_rewards.sql"), study, newest.migrations.at(-1)!);
+  await passes(newest.migrations.filter((m) => m.name < "0022" && m.name !== "0011_manual_rewards.sql"), study,
+    newest.migrations.find((m) => m.name.startsWith("0033"))!);
   const made = makeUpMigration("live_paid_orders");
   t.after(made.review());
   await passes(newest.migrations, made.migration);
@@ -1595,7 +1599,7 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     const jumped = await jump(jumpDb, everything, upgradeRaw);
     assert.equal(jumped.status, 200, await jumped.clone().text());
     assert.deepEqual(((await jumped.json()) as typeof init2).appendedMigrations.map((m) => m.name.slice(0, 4)),
-      ["0022", "0023", "0024", "0028", "0029", "0030", "0031", "0032", "0033"]);
+      ["0022", "0023", "0024", "0028", "0029", "0030", "0031", "0032", "0033", "0034"]);
     assert.deepEqual(await rows("study_attempts"), study);
     assert.deepEqual(await rows("reward_inventory"), stock.map((row) => ({ ...row, funding_high: null, audit_high: null })));
     const after = await rows("reward_offers");
@@ -1671,7 +1675,7 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     const skipping = await jump(pairDb, later, gen3Raw);
     assert.equal(skipping.status, 200, await skipping.clone().text());
     assert.deepEqual(((await skipping.json()) as typeof init2).appendedMigrations.map((m) => m.name.slice(0, 4)),
-      ["0031", "0032", "0033", "0034"]);
+      ["0031", "0032", "0033", "0034", "0035"]);
     assert.deepEqual((await columns(pairDb, "live_paid_orders")).slice(-2), ["note", "tip"]);
     forget();
 
