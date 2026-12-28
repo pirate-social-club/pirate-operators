@@ -1,6 +1,6 @@
 import { createMemo, onCleanup, Show, untrack } from "solid-js";
 import type { AnyDanceReview } from "../dance/capture.ts";
-import { DanceProductionMount, type DanceSongNames } from "../dance/production.tsx";
+import { DanceProductionMount, type DancePublicFacts, type DanceSongNames } from "../dance/production.tsx";
 import type { DanceSessionProducer } from "../dance/source/production-account.ts";
 import type { DanceRoute } from "../shell/routing.ts";
 import { DancePage, DancePageLoading, danceLoadingKind } from "../dance/dance-page.tsx";
@@ -19,6 +19,7 @@ export function DancePageMount(props: {
   loading: boolean;
   resolveSongPostId?(songKey: string): string | null;
   songNames?: DanceSongNames;
+  facts?: DancePublicFacts;
   /** False until the full answer lets members post: a refusal before that is
    * asked about again. */
   postingConfirmed?: boolean;
@@ -94,6 +95,7 @@ export function DancePageMount(props: {
           profile={owner.profile}
           resolveSongPostId={props.resolveSongPostId}
           songNames={props.songNames}
+          facts={props.facts}
           postingConfirmed={props.postingConfirmed}
           onCreateDance={props.onCreateDance ? postId => { if (owns()) props.onCreateDance!(postId); } : undefined}
           onOpenQueue={props.onOpenQueue ? () => { if (owns()) props.onOpenQueue!(); } : undefined}

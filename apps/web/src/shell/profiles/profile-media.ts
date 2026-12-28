@@ -1,4 +1,5 @@
 import { createSignal, onCleanup } from "solid-js";
+import { editProfileText } from "./edit-profile-locale.ts";
 import { artworkType } from "../../../../../packages/community/artwork-image.ts";
 import type {
   ProfileImageUpload,
@@ -11,11 +12,11 @@ const limits = { avatar: [512, 512], cover: [1440, 720] } as const;
 // As in the song cover picker, check the file itself and redraw it without
 // camera metadata. The preview canvas is also the source of the public pixels.
 async function prepare(file: File, slot: Slot) {
-  if (file.size > 10 * 1024 * 1024) return "Choose an image up to 10 MB.";
+  if (file.size > 10 * 1024 * 1024) return editProfileText("imageSize");
   const type = artworkType(
     new Uint8Array(await file.slice(0, 16).arrayBuffer()),
   );
-  if (!type) return "Choose a JPEG, PNG or WebP image.";
+  if (!type) return editProfileText("imageType");
   const bitmap = await createImageBitmap(file.slice(0, file.size, type));
   try {
     const [width, height] = limits[slot];
@@ -66,7 +67,7 @@ function createSlot(slot: Slot, changed: () => void) {
     setBusy(true);
     setError("");
     const result = await prepare(file, slot).catch(
-      () => "That image didn’t work. Choose another.",
+      () => editProfileText("imageFailed"),
     );
     if (current !== generation) return;
     if (typeof result === "string") setError(result);
@@ -82,11 +83,15 @@ export function createProfileMedia(onChange: () => void) {
   const cover = createSlot("cover", onChange);
   const selected = () => !!(avatar.draft() || cover.draft());
   const busy = () => avatar.busy() || cover.busy();
+  /** Something here is not saved yet: a new picture, or one taken away. */
+  const changed = () =>
+    busy() || avatar.draft() !== undefined || cover.draft() !== undefined;
 
   return {
     avatar,
     cover,
     selected,
+    changed,
     busy,
     reset() {
       avatar.reset();

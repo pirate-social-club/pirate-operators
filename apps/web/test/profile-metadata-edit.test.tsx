@@ -2,6 +2,7 @@
 // boundaries, unknown-outcome receipt reconciliation, and session-switch isolation.
 // Offline HTTP protocol simulation against real client, controller, integration,
 // settings, and profile page components.
+import { askBeforeLeaving } from "../src/live/live-hold.ts";
 import { createSignal, Show } from "solid-js";
 import { render } from "@solidjs/web";
 import { within } from "storybook/test";
@@ -256,10 +257,7 @@ function createSimulatedProfileServer(options: SimulatedServerOptions = {}) {
   };
 }
 
-function mountSettingsAndProfile(
-  options: SimulatedServerOptions = {},
-  standaloneEditor = false,
-) {
+function mountSettingsAndProfile(options: SimulatedServerOptions = {}) {
   const server = createSimulatedProfileServer(options);
   const host = document.createElement("div");
   document.body.append(host);
@@ -292,7 +290,7 @@ function mountSettingsAndProfile(
         <div>
           <section data-test-settings>
             <Show when={showSettings()}>
-              <CommunityAccountSettings {...shared} {...(standaloneEditor ? { standaloneEditor } : {})} />
+              <CommunityAccountSettings {...shared} />
             </Show>
           </section>
           <section data-test-profile>
@@ -372,7 +370,7 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
 
     await f.setInputValue(nameInput, "  Harbor Listener  ");
     await f.setInputValue(bioInput, "  Field recordings\nand acoustic songs.  ");
-    await f.clickButton(editor, "Save profile");
+    await f.clickButton(editor, "Save");
 
     await vi.waitFor(() => {
       expect(f.server.writes).toHaveLength(1);
@@ -417,16 +415,20 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
     });
 
     expect(editor.querySelectorAll('input[type="file"]')).toHaveLength(0);
+    // The board has no Remove. It is there once the community refuses the picture.
+    expect(within(editor).queryByRole("button", { name: /^Remove/ })).toBeNull();
+    await f.clickButton(editor, "Save");
+    await within(editor).findByRole("button", { name: "Remove avatar" });
     await f.clickButton(editor, "Remove avatar");
     await f.clickButton(editor, "Remove cover");
-    await f.clickButton(editor, "Save profile");
+    await f.clickButton(editor, "Save");
 
     await vi.waitFor(() => {
-      expect(f.server.writes).toHaveLength(1);
+      expect(f.server.writes).toHaveLength(2);
       expect(f.profileHost().querySelectorAll("img")).toHaveLength(0);
     });
 
-    const write = f.server.writes[0]!;
+    const write = f.server.writes[1]!;
     expect(write.body.expectedRevision).toBe(2);
     expect(write.body.avatarRef).toBeNull();
     expect(write.body.coverRef).toBeNull();
@@ -434,8 +436,8 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
     expect(write.body.bio).toBe("Initial bio");
   });
 
-  test.each([false, true])("Profile Edit opens once, ordinary Settings starts closed (page %s)", async (page) => {
-    const f = mountSettingsAndProfile({}, page);
+  test("Profile Edit opens once, ordinary Settings starts closed", async () => {
+    const f = mountSettingsAndProfile();
     const settings = within(f.settingsHost());
     const edit = await within(f.profileHost()).findByRole("link", { name: "Edit" });
     const leaveSettings = async () => {
@@ -446,18 +448,18 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
     edit.addEventListener("click", (event) => event.preventDefault(), { once: true });
     edit.click();
     f.setShowSettings(true);
-    await settings.findByRole("button", { name: page ? "Save" : "Save profile" });
-    expect(!!settings.queryByRole("button", { name: "Cancel" })).toBe(!page);
-    expect(!!settings.queryByRole("button", { name: "View profile" })).toBe(!page);
+    await settings.findByRole("button", { name: "Save" });
+    expect(settings.queryByRole("button", { name: "Cancel" })).toBeNull();
+    expect(settings.queryByRole("button", { name: "View profile" })).toBeNull();
     await leaveSettings();
     f.setShowSettings(true);
     await settings.findByRole("button", { name: "Edit profile" });
-    expect(settings.queryByRole("textbox", { name: /Display name/ })).toBeNull();
+    expect(settings.queryByRole("textbox", { name: /^Name/ })).toBeNull();
   });
 
-  for (const page of [false, true]) {
+  for (const replayed of [false, true]) {
     test.each(["avatar", "cover"] as const)(
-      `a missing %s can be removed without a preview or uploads (page ${page})`,
+      `a missing %s can be removed without a preview or uploads (replayed ${replayed})`,
       async (slot) => {
         // A guarded image read failed. The client still has the saved reference.
         const preview = vi.spyOn(pictures, "createMemberPicture").mockReturnValue(() => undefined);
@@ -468,22 +470,22 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
           initialProfile: { revision: 4, [key]: ref },
           publicMedia: false,
           // Exercise both direct refusal and replay after an inconclusive write and lookup.
-          failNextPutWith: page ? "unconfirmed-media" : undefined,
-        }, page);
+          failNextPutWith: replayed ? "unconfirmed-media" : undefined,
+        });
         const ui = within(f.settingsHost());
         (await ui.findByRole("button", { name: "Edit profile" })).click();
-        const name = await ui.findByRole("textbox", { name: /Display name/ }) as HTMLInputElement;
+        const name = await ui.findByRole("textbox", { name: /^Name/ }) as HTMLInputElement;
         const bio = ui.getByRole("textbox", { name: /Bio/ }) as HTMLTextAreaElement;
-        const save = () => ui.getByRole("button", { name: page ? "Save" : "Save profile" }) as HTMLButtonElement;
+        const save = () => ui.getByRole("button", { name: "Save" }) as HTMLButtonElement;
         const remove = { name: `Remove ${slot}` };
         expect(name.form!.querySelector('input[type="file"], img')).toBeNull();
         await f.setInputValue(name, "Updated profile");
         await f.setInputValue(bio, "Keep this draft");
         save().click();
-        if (page) {
+        if (replayed) {
           const check = { name: "Check save status" };
           const retry = await ui.findByRole("button", check);
-          expect((ui.getByRole("button", remove) as HTMLButtonElement).disabled).toBe(true);
+          expect(ui.queryByRole("button", remove)).toBeNull();
           const failure = f.server.holdNextBody("receipt");
           retry.click();
           await failure.reading;
@@ -507,8 +509,8 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
         expect(first).toMatchObject({
           expectedRevision: 4, displayName: "Updated profile", bio: "Keep this draft", [key]: ref,
         });
-        expect(f.server.receiptIds).toEqual(Array(page ? 3 : 1).fill(first.mutationId));
-        expect(f.server.writes.map((write) => write.body)).toEqual(page ? [first, first] : [first]);
+        expect(f.server.receiptIds).toEqual(Array(replayed ? 3 : 1).fill(first.mutationId));
+        expect(f.server.writes.map((write) => write.body)).toEqual(replayed ? [first, first] : [first]);
 
         ui.getByRole("button", remove).click();
         const keep = await ui.findByRole("button", { name: `Keep ${slot}` });
@@ -518,7 +520,7 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
         await ui.findByRole("button", { name: `Keep ${slot}` });
         save().click();
         await vi.waitFor(() => expect(f.onProfileSaved).toHaveBeenCalledTimes(1));
-        expect(f.server.writes).toHaveLength(page ? 3 : 2);
+        expect(f.server.writes).toHaveLength(replayed ? 3 : 2);
         const saved = f.server.writes.at(-1)!.body;
         expect(saved.mutationId).not.toBe(first.mutationId);
         expect(f.server.receiptIds.at(-1)).toBe(saved.mutationId);
@@ -533,17 +535,17 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
     );
   }
 
-  test("Back and reopen during a delayed PUT keep a single save and deliver its result", async () => {
-    const f = mountSettingsAndProfile({}, true);
+  test("Close and reopen during a delayed PUT keep a single save and deliver its result", async () => {
+    const f = mountSettingsAndProfile();
     const ui = within(f.settingsHost());
     const edit = await ui.findByRole("button", { name: "Edit profile" });
     edit.click();
-    const input = await ui.findByRole("textbox", { name: /Display name/ }) as HTMLInputElement;
+    const input = await ui.findByRole("textbox", { name: /^Name/ }) as HTMLInputElement;
     await f.setInputValue(input, "Delayed update");
     const held = f.server.holdNextBody("put");
     ui.getByRole("button", { name: "Save" }).click();
     await held.reading;
-    ui.getByRole("button", { name: "Back" }).click();
+    ui.getByRole("button", { name: "Close" }).click();
     await vi.waitFor(() => expect(document.activeElement).toBe(edit));
     edit.click();
     const saving = await ui.findByRole("button", { name: "Saving…" }) as HTMLButtonElement;
@@ -560,8 +562,8 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
     expect(f.onProfileSaved).toHaveBeenCalledTimes(1);
   });
 
-  test("the editor page keeps a draft through Back and a lost reply, with one Save", async () => {
-    const f = mountSettingsAndProfile({ failNextPutWith: "network-after-commit" }, true);
+  test("the editor page asks before a draft is lost and keeps it through a lost reply, with one Save", async () => {
+    const f = mountSettingsAndProfile({ failNextPutWith: "network-after-commit" });
     const page = within(f.settingsHost());
     const edit = await page.findByRole("button", { name: "Edit profile" });
     edit.click();
@@ -569,10 +571,17 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
     await vi.waitFor(() => expect(document.activeElement).toBe(heading));
     expect(page.queryByRole("button", { name: "View profile" })).toBeNull();
     expect(page.queryByRole("button", { name: "Cancel" })).toBeNull();
-    expect(page.getByText("Everyone can see your name, bio and pictures.")).toBeTruthy();
-    const input = () => page.getByRole("textbox", { name: /Display name/ }) as HTMLInputElement;
+    expect(page.queryByText("Everyone can see your name, bio and pictures.")).toBeNull();
+    expect(page.queryByText(/\/80|\/2000/)).toBeNull();
+    const input = () => page.getByRole("textbox", { name: /^Name/ }) as HTMLInputElement;
     await f.setInputValue(input(), "Draft member");
-    page.getByRole("button", { name: "Back" }).click();
+    page.getByRole("button", { name: "Close" }).click();
+    const question = () => within(document.body).findByRole("dialog", { name: "Discard your changes?" });
+    within(await question()).getByRole("button", { name: "Keep" }).click();
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull());
+    expect(input().value).toBe("Draft member");
+    expect(askBeforeLeaving()).toBe(true);
+    within(await question()).getByRole("button", { name: "Discard" }).click();
     await vi.waitFor(() => expect(document.activeElement).toBe(edit));
     expect(page.getByRole("heading", { name: "Settings" })).toBeTruthy();
     expect(page.queryByRole("button", { name: "Save" })).toBeNull();
@@ -580,13 +589,15 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
 
     edit.click();
     const save = await page.findByRole("button", { name: "Save" });
-    expect(input().value).toBe("Draft member");
+    expect(input().value).toBe("");
+    expect(askBeforeLeaving()).toBe(false);
+    await f.setInputValue(input(), "Draft member");
     const lookup = f.server.holdNextBody("receipt");
     save.click();
     await lookup.reading;
-    page.getByRole("button", { name: "Back" }).click();
+    page.getByRole("button", { name: "Close" }).click();
     await vi.waitFor(() => expect(document.activeElement).toBe(edit));
-    expect(page.queryByRole("textbox", { name: /Display name/ })).toBeNull();
+    expect(page.queryByRole("textbox", { name: /^Name/ })).toBeNull();
     edit.click();
     const saving = await page.findByRole("button", { name: "Saving…" }) as HTMLButtonElement;
     expect(saving.disabled).toBe(true);
@@ -599,7 +610,7 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
     await lookup.finish();
 
     await page.findByRole("button", { name: "Check save status" });
-    page.getByRole("button", { name: "Back" }).click();
+    page.getByRole("button", { name: "Close" }).click();
     await vi.waitFor(() => expect(document.activeElement).toBe(edit));
     edit.click();
     const check = await page.findByRole("button", { name: "Check save status" });
@@ -630,7 +641,7 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
 
     const nameInput = editor.querySelector<HTMLInputElement>("#profile-display-name")!;
     await f.setInputValue(nameInput, "a".repeat(81));
-    await f.clickButton(editor, "Save profile");
+    await f.clickButton(editor, "Save");
 
     await vi.waitFor(() => {
       expect(editor.querySelector('[role="alert"]')?.textContent).toContain("80");
@@ -638,7 +649,7 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
     expect(f.server.writes).toHaveLength(0);
 
     await f.setInputValue(nameInput, "Bad\u0007Name");
-    await f.clickButton(editor, "Save profile");
+    await f.clickButton(editor, "Save");
     await vi.waitFor(() => {
       expect(editor.querySelector('[role="alert"]')?.textContent).toMatch(/unsupported characters/i);
     });
@@ -664,7 +675,7 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
 
     const nameInput = editor.querySelector<HTMLInputElement>("#profile-display-name")!;
     await f.setInputValue(nameInput, "Recovered Name");
-    await f.clickButton(editor, "Save profile");
+    await f.clickButton(editor, "Save");
 
     await vi.waitFor(() => {
       expect(editor.textContent).toContain("Check save status");
@@ -687,11 +698,11 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
       async (phase) => {
         const f = mountSettingsAndProfile({
           initialProfile: phase === "media" ? { coverRef: "/api/public/profile-media/missing.png" } : {},
-        }, true);
+        });
         const page = within(f.settingsHost());
         const open = async () => {
           (await page.findByRole("button", { name: "Edit profile" })).click();
-          return await page.findByRole("textbox", { name: /Display name/ }) as HTMLInputElement;
+          return await page.findByRole("textbox", { name: /^Name/ }) as HTMLInputElement;
         };
         await f.setInputValue(await open(), "First draft");
         if (phase === "conflict" || phase === "reload") f.server.bumpRemoteRevision("Remote edit");
@@ -705,7 +716,7 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
         page.getByRole("button", { name: phase === "reload" ? "Reload profile" : "Save" }).click();
         await held.reading;
         if (phase !== "reload") {
-          page.getByRole("button", { name: "Back" }).click();
+          page.getByRole("button", { name: "Close" }).click();
           await page.findByRole("button", { name: "Edit profile" });
         }
         if (!renew) f.server.switchAccount(authorB, "private-account-b");
@@ -724,7 +735,7 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
           await page.findByRole("button", { name: "Reload profile" });
         }
         await held.finish();
-        const draft = page.getByRole("textbox", { name: /Display name/ }) as HTMLInputElement;
+        const draft = page.getByRole("textbox", { name: /^Name/ }) as HTMLInputElement;
         expect(draft.value).toBe("Second draft");
         expect(draft.disabled).toBe(phase === "reload");
         expect(page.queryByText(/Remove the unavailable picture/)).toBeNull();
@@ -739,11 +750,11 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
     );
   }
 
-  test.each([false, true])("offers Reload profile on 409 and clears the session draft (page %s)", async (page) => {
+  test("offers Reload profile on 409 and clears the session draft", async () => {
     const f = mountSettingsAndProfile({
       publicMedia: false,
       failNextPutWith: "conflict",
-    }, page);
+    });
 
     await vi.waitFor(() => {
       expect(f.settingsHost().textContent).toContain("Edit profile");
@@ -760,20 +771,18 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
     await f.setInputValue(nameInput, "Stale Draft");
     const settings = within(f.settingsHost());
     const conflict = f.server.holdNextBody("put");
-    await f.clickButton(editor, page ? "Save" : "Save profile");
+    await f.clickButton(editor, "Save");
     await conflict.reading;
-    if (page) {
-      settings.getByRole("button", { name: "Back" }).click();
-      await settings.findByRole("button", { name: "Edit profile" });
-    }
+    settings.getByRole("button", { name: "Close" }).click();
+    await settings.findByRole("button", { name: "Edit profile" });
     await conflict.finish();
-    if (page) settings.getByRole("button", { name: "Edit profile" }).click();
+    settings.getByRole("button", { name: "Edit profile" }).click();
     const reload = await settings.findByRole("button", { name: "Reload profile" });
-    expect((settings.getByRole("textbox", { name: /Display name/ }) as HTMLInputElement).value)
+    expect((settings.getByRole("textbox", { name: /^Name/ }) as HTMLInputElement).value)
       .toBe("Stale Draft");
     expect(f.server.writes).toHaveLength(1);
     expect(f.onProfileSaved).not.toHaveBeenCalled();
-    const staleSave = settings.getByRole("button", { name: page ? "Save" : "Save profile" });
+    const staleSave = settings.getByRole("button", { name: "Save" });
     expect((staleSave as HTMLButtonElement).disabled).toBe(true);
 
     f.server.bumpRemoteRevision("Server Name");
@@ -784,20 +793,18 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
 
     // Reload replaces the old form. Change the connected input before switching.
     const currentInput = await settings.findByRole("textbox", {
-      name: /Display name/,
+      name: /^Name/,
     }) as HTMLInputElement;
     expect(currentInput.value).toBe("Server Name");
     expect(currentInput.disabled).toBe(false);
-    const freshSave = settings.getByRole("button", { name: page ? "Save" : "Save profile" });
+    const freshSave = settings.getByRole("button", { name: "Save" });
     expect((freshSave as HTMLButtonElement).disabled).toBe(false);
     expect(settings.queryByRole("button", { name: "Reload profile" })).toBeNull();
     expect(settings.queryByText("This changed. Reload to continue.")).toBeNull();
     expect(f.onProfileSaved).not.toHaveBeenCalled();
     await f.setInputValue(currentInput, "Private Unsaved Draft");
-    if (page) {
-      settings.getByRole("button", { name: "Back" }).click();
-      await settings.findByRole("button", { name: "Edit profile" });
-    }
+    settings.getByRole("button", { name: "Close" }).click();
+    await within(document.body).findByRole("dialog", { name: "Discard your changes?" });
     f.server.switchAccount(authorB, "private-account-b");
     f.setIdentity({
       authorId: authorB,
@@ -809,14 +816,15 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
       expect(f.settingsHost().querySelector("[data-profile-editor]")).toBeNull();
       expect(f.settingsHost().textContent).toContain("Other member");
       expect(f.settingsHost().textContent).not.toContain("Private Unsaved Draft");
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
     });
   });
 });
 
 describe("Returned profile replacement warning and confirmation", () => {
-  test.each([false, true])(
-    "warns which hidden fields will be replaced, requires deliberate confirmation, preserves drafts on Keep editing/Back/Cancel, and clears after confirmed save (page %s)",
-    async (page) => {
+  test(
+    "warns which hidden fields will be replaced, requires deliberate confirmation, preserves drafts on Keep editing and Close, and clears after confirmed save",
+    async () => {
       const f = mountSettingsAndProfile(
         {
           publicMedia: false,
@@ -829,14 +837,12 @@ describe("Returned profile replacement warning and confirmation", () => {
             returnHeld: true,
           },
         },
-        page,
       );
       const ui = within(f.settingsHost());
-      const saveLabel = page ? "Save" : "Save profile";
 
       const edit = await ui.findByRole("button", { name: "Edit profile" });
       edit.click();
-      await ui.findByRole("textbox", { name: /Display name/ });
+      await ui.findByRole("textbox", { name: /^Name/ });
 
       const editor = await vi.waitFor(() => {
         const node = f.settingsHost().querySelector<HTMLElement>("[data-profile-editor]");
@@ -849,11 +855,11 @@ describe("Returned profile replacement warning and confirmation", () => {
       expect(warning!.textContent).toContain("display name, bio, avatar and cover");
       expect(editor.querySelector("[data-return-replace-confirm]")).toBeNull();
 
-      const name = () => ui.getByRole("textbox", { name: /Display name/ }) as HTMLInputElement;
+      const name = () => ui.getByRole("textbox", { name: /^Name/ }) as HTMLInputElement;
       const bio = () => ui.getByRole("textbox", { name: /Bio/ }) as HTMLTextAreaElement;
 
       await f.setInputValue(name(), "Returned Member");
-      ui.getByRole("button", { name: saveLabel }).click();
+      ui.getByRole("button", { name: "Save" }).click();
 
       await ui.findByRole("button", { name: "Replace and save" });
       const confirmBox = editor.querySelector<HTMLElement>("[data-return-replace-confirm]")!;
@@ -877,13 +883,13 @@ describe("Returned profile replacement warning and confirmation", () => {
       expect(f.server.writes).toHaveLength(0);
 
       // Editing a field after opening confirmation resets confirmation until Save is clicked again.
-      ui.getByRole("button", { name: saveLabel }).click();
+      ui.getByRole("button", { name: "Save" }).click();
       await ui.findByRole("button", { name: "Replace and save" });
       await f.setInputValue(bio(), "Fresh returned bio");
       expect(editor.querySelector("[data-return-replace-confirm]")).toBeNull();
       expect(f.server.writes).toHaveLength(0);
 
-      ui.getByRole("button", { name: saveLabel }).click();
+      ui.getByRole("button", { name: "Save" }).click();
       await ui.findByRole("button", { name: "Replace and save" });
       expect(editor.querySelector("[data-return-replace-confirm]")!.textContent).toContain(
         "replace any hidden display name and bio",
@@ -893,34 +899,15 @@ describe("Returned profile replacement warning and confirmation", () => {
       );
       expect(f.server.writes).toHaveLength(0);
 
-      if (page) {
-        // Back leaves the editor page with no writes and preserves the draft on reopen.
-        ui.getByRole("button", { name: "Back" }).click();
-        await vi.waitFor(() => expect(document.activeElement).toBe(edit));
-        expect(f.server.writes).toHaveLength(0);
-        edit.click();
-        await ui.findByRole("textbox", { name: /Display name/ });
-        await ui.findByRole("button", { name: "Replace and save" });
-        expect(name().value).toBe("Returned Member");
-        expect(bio().value).toBe("Fresh returned bio");
-        expect(f.server.writes).toHaveLength(0);
-      } else {
-        // Cancel closes the inline editor with no writes.
-        ui.getByRole("button", { name: "Cancel" }).click();
-        await vi.waitFor(() => {
-          expect(f.settingsHost().querySelector("[data-profile-editor]")).toBeNull();
-        });
-        expect(f.server.writes).toHaveLength(0);
-        edit.click();
-        await ui.findByRole("textbox", { name: /Display name/ });
-        await vi.waitFor(() => {
-          expect(f.settingsHost().querySelector("[data-return-held-warning]")).not.toBeNull();
-        });
-        await f.setInputValue(name(), "Returned Member");
-        await f.setInputValue(bio(), "Fresh returned bio");
-        ui.getByRole("button", { name: saveLabel }).click();
-        await ui.findByRole("button", { name: "Replace and save" });
-      }
+      // Close asks first. Keep leaves the draft and its confirmation as they were.
+      ui.getByRole("button", { name: "Close" }).click();
+      const question = await within(document.body).findByRole("dialog", { name: "Discard your changes?" });
+      within(question).getByRole("button", { name: "Keep" }).click();
+      await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull());
+      await ui.findByRole("button", { name: "Replace and save" });
+      expect(name().value).toBe("Returned Member");
+      expect(bio().value).toBe("Fresh returned bio");
+      expect(f.server.writes).toHaveLength(0);
 
       ui.getByRole("button", { name: "Replace and save" }).click();
       await ui.findByText("Profile saved.");
@@ -940,7 +927,7 @@ describe("Returned profile replacement warning and confirmation", () => {
 
       // Once returnHeld clears, subsequent edits save directly in one click.
       await f.setInputValue(name(), "Follow-up Edit");
-      ui.getByRole("button", { name: saveLabel }).click();
+      ui.getByRole("button", { name: "Save" }).click();
       await ui.findByText("Profile saved.");
       expect(f.server.writes).toHaveLength(2);
       expect(f.server.writes[1]!.body).toMatchObject({
@@ -953,7 +940,7 @@ describe("Returned profile replacement warning and confirmation", () => {
 
   test("warns about a hidden avatar and validates drafts before confirmation", async () => {
     const mediaOnly = mountSettingsAndProfile({
-      publicMedia: true,
+      publicMedia: false,
       initialProfile: {
         revision: 3,
         displayName: "Visible Name",
@@ -965,7 +952,7 @@ describe("Returned profile replacement warning and confirmation", () => {
     });
     const ui = within(mediaOnly.settingsHost());
     (await ui.findByRole("button", { name: "Edit profile" })).click();
-    await ui.findByRole("textbox", { name: /Display name/ });
+    await ui.findByRole("textbox", { name: /^Name/ });
     const editor = await vi.waitFor(() => {
       const node = mediaOnly.settingsHost().querySelector<HTMLElement>("[data-profile-editor]");
       expect(node).not.toBeNull();
@@ -979,9 +966,9 @@ describe("Returned profile replacement warning and confirmation", () => {
     expect(warning.textContent).not.toContain("cover");
 
     // Validation errors block confirmation with zero writes.
-    const name = ui.getByRole("textbox", { name: /Display name/ }) as HTMLInputElement;
+    const name = ui.getByRole("textbox", { name: /^Name/ }) as HTMLInputElement;
     await mediaOnly.setInputValue(name, "a".repeat(81));
-    ui.getByRole("button", { name: "Save profile" }).click();
+    ui.getByRole("button", { name: "Save" }).click();
     await vi.waitFor(() => {
       expect(editor.querySelector('[role="alert"]')?.textContent).toContain("80");
     });
@@ -989,7 +976,7 @@ describe("Returned profile replacement warning and confirmation", () => {
     expect(mediaOnly.server.writes).toHaveLength(0);
 
     await mediaOnly.setInputValue(name, "Visible Name");
-    ui.getByRole("button", { name: "Save profile" }).click();
+    ui.getByRole("button", { name: "Save" }).click();
     await ui.findByRole("button", { name: "Replace and save" });
     const confirmBox = editor.querySelector<HTMLElement>("[data-return-replace-confirm]")!;
     expect(confirmBox.textContent).toContain("Replace hidden avatar?");
@@ -998,10 +985,15 @@ describe("Returned profile replacement warning and confirmation", () => {
     expect(mediaOnly.server.writes).toHaveLength(0);
 
     // Changing a visible picture resets confirmation until Save is clicked again.
-    ui.getByRole("button", { name: "Remove cover" }).click();
+    ui.getByRole("button", { name: "Replace and save" }).click();
+    const remove = await ui.findByRole("button", { name: "Remove cover" });
+    expect(mediaOnly.server.writes).toHaveLength(1);
+    ui.getByRole("button", { name: "Save" }).click();
+    await ui.findByRole("button", { name: "Replace and save" });
+    remove.click();
     await ui.findByRole("button", { name: "Keep cover" });
     expect(editor.querySelector("[data-return-replace-confirm]")).toBeNull();
-    expect(mediaOnly.server.writes).toHaveLength(0);
+    expect(mediaOnly.server.writes).toHaveLength(1);
   });
 
   test("warns about hidden text and cover when the avatar is visible", async () => {
@@ -1018,7 +1010,7 @@ describe("Returned profile replacement warning and confirmation", () => {
     });
     const ui2 = within(textAndCover.settingsHost());
     (await ui2.findByRole("button", { name: "Edit profile" })).click();
-    await ui2.findByRole("textbox", { name: /Display name/ });
+    await ui2.findByRole("textbox", { name: /^Name/ });
     const editor2 = await vi.waitFor(() => {
       const node = textAndCover.settingsHost().querySelector<HTMLElement>("[data-profile-editor]");
       expect(node).not.toBeNull();
@@ -1027,7 +1019,7 @@ describe("Returned profile replacement warning and confirmation", () => {
     const warning2 = editor2.querySelector<HTMLElement>("[data-return-held-warning]")!;
     expect(warning2.textContent).toContain("display name, bio and cover");
     expect(warning2.textContent).not.toContain("avatar");
-    ui2.getByRole("button", { name: "Save profile" }).click();
+    ui2.getByRole("button", { name: "Save" }).click();
     await ui2.findByRole("button", { name: "Replace and save" });
     const confirmBox2 = editor2.querySelector<HTMLElement>("[data-return-replace-confirm]")!;
     expect(confirmBox2.textContent).toContain("clear any hidden display name, bio and cover");
@@ -1049,13 +1041,12 @@ describe("Returned profile replacement warning and confirmation", () => {
           returnHeld: true,
         },
       },
-      true,
     );
     const conflictUi = within(conflictFixture.settingsHost());
     (await conflictUi.findByRole("button", { name: "Edit profile" })).click();
-    await conflictUi.findByRole("textbox", { name: /Display name/ });
+    await conflictUi.findByRole("textbox", { name: /^Name/ });
     const conflictName = () =>
-      conflictUi.getByRole("textbox", { name: /Display name/ }) as HTMLInputElement;
+      conflictUi.getByRole("textbox", { name: /^Name/ }) as HTMLInputElement;
     await conflictFixture.setInputValue(conflictName(), "Stale Return Draft");
     conflictUi.getByRole("button", { name: "Save" }).click();
     (await conflictUi.findByRole("button", { name: "Replace and save" })).click();
@@ -1095,7 +1086,7 @@ describe("Returned profile replacement warning and confirmation", () => {
       expect(conflictFixture.settingsHost().textContent).toContain("Other member");
     });
     (await conflictUi.findByRole("button", { name: "Edit profile" })).click();
-    await conflictUi.findByRole("textbox", { name: /Display name/ });
+    await conflictUi.findByRole("textbox", { name: /^Name/ });
     expect(conflictFixture.settingsHost().querySelector("[data-return-held-warning]")).toBeNull();
     expect(conflictFixture.settingsHost().querySelector("[data-return-replace-confirm]")).toBeNull();
     await conflictFixture.setInputValue(conflictName(), "Fresh Owner Edit");
@@ -1118,15 +1109,14 @@ describe("Returned profile replacement warning and confirmation", () => {
           returnHeld: true,
         },
       },
-      false,
     );
     const clearedUi = within(clearedFixture.settingsHost());
     (await clearedUi.findByRole("button", { name: "Edit profile" })).click();
-    await clearedUi.findByRole("textbox", { name: /Display name/ });
+    await clearedUi.findByRole("textbox", { name: /^Name/ });
     const clearedName = () =>
-      clearedUi.getByRole("textbox", { name: /Display name/ }) as HTMLInputElement;
+      clearedUi.getByRole("textbox", { name: /^Name/ }) as HTMLInputElement;
     await clearedFixture.setInputValue(clearedName(), "Stale Held Draft");
-    clearedUi.getByRole("button", { name: "Save profile" }).click();
+    clearedUi.getByRole("button", { name: "Save" }).click();
     (await clearedUi.findByRole("button", { name: "Replace and save" })).click();
     const clearedReload = await clearedUi.findByRole("button", { name: "Reload profile" });
     clearedFixture.server.bumpRemoteRevision("Replaced Elsewhere", {
@@ -1140,7 +1130,7 @@ describe("Returned profile replacement warning and confirmation", () => {
     expect(clearedFixture.settingsHost().querySelector("[data-return-held-warning]")).toBeNull();
     expect(clearedFixture.settingsHost().querySelector("[data-return-replace-confirm]")).toBeNull();
     await clearedFixture.setInputValue(clearedName(), "Direct After Reload");
-    clearedUi.getByRole("button", { name: "Save profile" }).click();
+    clearedUi.getByRole("button", { name: "Save" }).click();
     await clearedUi.findByText("Profile saved.");
     expect(clearedFixture.server.writes).toHaveLength(2);
   });
@@ -1159,14 +1149,13 @@ describe("Returned profile replacement warning and confirmation", () => {
           returnHeld: true,
         },
       },
-      true,
     );
     const retryUi = within(retryFixture.settingsHost());
     const retryEdit = await retryUi.findByRole("button", { name: "Edit profile" });
     retryEdit.click();
-    await retryUi.findByRole("textbox", { name: /Display name/ });
+    await retryUi.findByRole("textbox", { name: /^Name/ });
     const retryName = () =>
-      retryUi.getByRole("textbox", { name: /Display name/ }) as HTMLInputElement;
+      retryUi.getByRole("textbox", { name: /^Name/ }) as HTMLInputElement;
     await retryFixture.setInputValue(retryName(), "Recovered Returned Name");
     retryUi.getByRole("button", { name: "Save" }).click();
     (await retryUi.findByRole("button", { name: "Replace and save" })).click();
@@ -1177,10 +1166,10 @@ describe("Returned profile replacement warning and confirmation", () => {
     expect(retryName().disabled).toBe(true);
     expect(retryFixture.server.writes).toHaveLength(1);
 
-    retryUi.getByRole("button", { name: "Back" }).click();
+    retryUi.getByRole("button", { name: "Close" }).click();
     await vi.waitFor(() => expect(document.activeElement).toBe(retryEdit));
     retryEdit.click();
-    await retryUi.findByRole("textbox", { name: /Display name/ });
+    await retryUi.findByRole("textbox", { name: /^Name/ });
     (await retryUi.findByRole("button", { name: "Check save status" })).click();
 
     await retryUi.findByText("Profile saved.");

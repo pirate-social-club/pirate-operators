@@ -392,6 +392,7 @@ export function DanceStory(props: { mode: DanceStoryMode }) {
         playback,
         nowMs: Date.now,
       })}
+      details={async () => ({ artist: "tidewater.pirate", dancer: "wavemaker.pirate" })}
       onBack={() => {}}
       onSignIn={() => {}}
     />

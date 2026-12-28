@@ -63,7 +63,7 @@ async function editor(page: Page, existing = false) {
     coverRef: existing ? coverRef : null,
   };
   const writes: Record<string, unknown>[] = [];
-  let outcome: "lost" | "refused" | "saved" = "lost";
+  let outcome: "lost" | "refused" | "gone" | "saved" = "lost";
   let receipt: {
     mutationId: string;
     profile: typeof profile;
@@ -104,6 +104,11 @@ async function editor(page: Page, existing = false) {
         status: 409,
         json: { error: "profile_revision_conflict" },
       });
+    if (outcome === "gone")
+      return route.fulfill({
+        status: 409,
+        json: { error: "profile_media_unavailable" },
+      });
     Object.assign(
       profile,
       outcome === "lost" ? { avatarRef, coverRef } : empty,
@@ -131,7 +136,7 @@ async function editor(page: Page, existing = false) {
     respond(next: typeof outcome) {
       outcome = next;
     },
-    save: button(page, "Save profile"),
+    save: button(page, "Save"),
   };
 }
 
@@ -198,7 +203,9 @@ test("a chosen picture can be saved at once, a lost reply reconciles, and remova
   expect(writes).toHaveLength(1);
 
   const readBack = async () => {
-    await button(page, "View profile").click();
+    // Edit was opened on the profile, so its cross leads back there.
+    if (await button(page, "Close").isVisible()) await button(page, "Close").click();
+    else await button(page, "View profile").click();
     const layout = page.locator("[data-profile-layout]");
     await expect(layout).toBeVisible();
     return layout.locator("img");
@@ -216,12 +223,17 @@ test("a chosen picture can be saved at once, a lost reply reconciles, and remova
     .toEqual([origin + avatarRef, origin + coverRef]);
   await page.goto(origin + "/#/settings");
   await button(page, "Edit profile").click();
+  // The page has no Remove until the community cannot keep a saved picture.
+  await expect(button(page, "Remove avatar")).toHaveCount(0);
+  respond("gone");
+  await save.click();
   await button(page, "Remove avatar").click();
   await button(page, "Remove cover").click();
   respond("saved");
   await save.click();
   await expect(page.getByText("Profile saved.")).toBeVisible();
-  expect(writes[1]).toEqual({
+  expect(writes).toHaveLength(3);
+  expect(writes[2]).toEqual({
     mutationId: expect.any(String),
     expectedRevision: 2,
     ...text,
@@ -246,7 +258,7 @@ test("bad files stay local and a rejected upload keeps the saved profile", async
   await expect(page.getByText(/That image didn’t work/)).toBeVisible();
   expect(writes).toHaveLength(0);
   await input.setInputFiles(file);
-  await expect(page.getByText("Everyone can see your name, bio and pictures.")).toBeVisible();
+  await expect(page.getByText(/That image didn’t work/)).toHaveCount(0);
   await save.click();
   await expect(button(page, "Reload profile")).toBeVisible();
   expect(writes[0]).toMatchObject({ avatarRef: null, coverRef });

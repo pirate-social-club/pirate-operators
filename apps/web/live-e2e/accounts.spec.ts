@@ -95,8 +95,8 @@ for (const [device, size] of [
     .getByRole(device === "phone" ? "button" : "menuitem", { name: "Settings", exact: true })
     .click();
   await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Edit profile", exact: true }))
-    .toHaveAttribute("aria-expanded", "false");
+  await expect(page.getByRole("button", { name: "Edit profile", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Edit profile", exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "Sign out", exact: true }).click();
   await expect(
     page.getByRole("button", { name: "Sign in", exact: true }).first(),
