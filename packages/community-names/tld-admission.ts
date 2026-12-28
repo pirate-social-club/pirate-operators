@@ -1155,7 +1155,7 @@ export interface OpenTldWithRecoveryOptions {
     namespaceId: Hex;
     controller: Address;
     authorizationHash: Hex;
-    holderAddress?: string;
+    holderAddress: string;
     txHash?: Hex;
   }) => Promise<void>;
 }
@@ -1211,7 +1211,12 @@ export async function openTldWithRecoveryV5(
   }
 
   const registry = v.source.registry;
-  const normalizedCallerHolder = options.expectedHolderAddress?.trim().toLowerCase();
+  const rawCallerHolder = options.expectedHolderAddress?.trim();
+  const normalizedCallerHolder =
+    rawCallerHolder && rawCallerHolder.length > 0 ? validateHnsHolderBech32(rawCallerHolder) : undefined;
+  const rawJournalHolder = journal?.expectedHolderAddress?.trim();
+  const normalizedJournalHolder =
+    rawJournalHolder && rawJournalHolder.length > 0 ? rawJournalHolder.toLowerCase() : undefined;
   if (journal) {
     if (
       journal.tld !== tld ||
@@ -1269,8 +1274,8 @@ export async function openTldWithRecoveryV5(
     }
     if (
       normalizedCallerHolder !== undefined &&
-      journal.expectedHolderAddress !== undefined &&
-      normalizedCallerHolder !== journal.expectedHolderAddress.trim().toLowerCase()
+      normalizedJournalHolder !== undefined &&
+      normalizedCallerHolder !== normalizedJournalHolder
     ) {
       await v.finish();
       return {
@@ -1281,7 +1286,7 @@ export async function openTldWithRecoveryV5(
         ...(journal.txHash ? { txHash: journal.txHash } : {}),
         journal,
         reasons: [
-          `opening_intent_mismatch: expectedHolderAddress=${normalizedCallerHolder} differs from journal expectedHolderAddress=${journal.expectedHolderAddress}`,
+          `opening_intent_mismatch: expectedHolderAddress=${normalizedCallerHolder} differs from journal expectedHolderAddress=${normalizedJournalHolder}`,
         ],
       };
     }
@@ -1321,7 +1326,7 @@ export async function openTldWithRecoveryV5(
 
   const [safeAuthority, latestAuthority] = await Promise.all([readAuthorityAt(false), readAuthorityAt(true)]);
   const intendedAuthHash = journal?.authorizationHash ?? options.expectedAuthorizationHash;
-  const intendedHolder = journal?.expectedHolderAddress?.trim().toLowerCase() ?? normalizedCallerHolder;
+  const intendedHolder = normalizedJournalHolder ?? normalizedCallerHolder;
 
   // 1. Reconcile if the namespace already exists on chain (at latest or safe).
   //    NEVER store observed chain hashes or conflicts into the journal!
@@ -1404,6 +1409,23 @@ export async function openTldWithRecoveryV5(
       confirmedBlockNumber: v.reader.block.number.toString(),
       status: "confirmed_on_chain",
     };
+    if (!intendedHolder) {
+      if (!dryRun) {
+        saveJournal(confirmedJournal);
+      }
+      return {
+        schema: "pirate.v5-tld-open-recovery/1",
+        status: dryRun ? "dry_run" : "blocked",
+        tld,
+        namespaceId,
+        ...(confirmedJournal.txHash ? { txHash: confirmedJournal.txHash } : {}),
+        journal: confirmedJournal,
+        settingsDifferences,
+        reasons: [
+          "missing_holder_address: opening is confirmed on the safe block, but no expectedHolderAddress was recorded in the journal or supplied; local setup was left open — re-run with expectedHolderAddress to finish local setup",
+        ],
+      };
+    }
     if (!dryRun) {
       saveJournal(confirmedJournal);
       if (options.completeLocalSetup) {
@@ -1508,13 +1530,32 @@ export async function openTldWithRecoveryV5(
     };
   }
 
-  const quorumHolder = quorum.holderAddress?.trim().toLowerCase();
+  const rawQuorumHolder = quorum.holderAddress?.trim();
+  let quorumHolder: string | undefined;
+  if (rawQuorumHolder && rawQuorumHolder.length > 0) {
+    try {
+      quorumHolder = validateHnsHolderBech32(rawQuorumHolder);
+    } catch {
+      quorumHolder = undefined;
+    }
+  }
+  if (!quorumHolder) {
+    return {
+      schema: "pirate.v5-tld-open-recovery/1",
+      status: "blocked",
+      tld,
+      namespaceId,
+      ...(journal ? { journal } : {}),
+      quorum,
+      reasons: ["missing_checker_holder: open quorum did not provide a valid Handshake holder address"],
+    };
+  }
   if (
     getAddress(quorum.attestation.controller) !== controller ||
     (intendedAuthHash !== undefined && quorum.attestation.authorizationHash !== intendedAuthHash) ||
-    (intendedHolder !== undefined && quorumHolder !== undefined && quorumHolder !== intendedHolder)
+    (intendedHolder !== undefined && quorumHolder !== intendedHolder)
   ) {
-    const conflictReason = `fresh checker quorum (controller=${quorum.attestation.controller}, authHash=${quorum.attestation.authorizationHash}, holder=${quorumHolder ?? "unknown"}) disagrees with intended opening (controller=${controller}, authHash=${intendedAuthHash ?? "unset"}, holder=${intendedHolder ?? "unset"})`;
+    const conflictReason = `fresh checker quorum (controller=${quorum.attestation.controller}, authHash=${quorum.attestation.authorizationHash}, holder=${quorumHolder}) disagrees with intended opening (controller=${controller}, authHash=${intendedAuthHash ?? "unset"}, holder=${intendedHolder ?? "unset"})`;
     return {
       schema: "pirate.v5-tld-open-recovery/1",
       status: "conflict",
@@ -1560,7 +1601,7 @@ export async function openTldWithRecoveryV5(
     registry,
     controller,
     authorizationHash: quorum.attestation.authorizationHash,
-    ...(resolvedHolder ? { expectedHolderAddress: resolvedHolder } : {}),
+    expectedHolderAddress: resolvedHolder,
     status: "intent_saved",
   };
   if (dryRun) {
@@ -1670,7 +1711,7 @@ export async function openTldWithRecoveryV5(
       namespaceId,
       controller,
       authorizationHash: quorum.attestation.authorizationHash,
-      holderAddress: confirmedJournal.expectedHolderAddress,
+      holderAddress: resolvedHolder,
       txHash,
     });
   }
@@ -2645,10 +2686,10 @@ export interface PrepareNewTldZoneBindingInput {
   chainId: number;
   registry: Address;
   controller: Address;
-  /** Optional when `hsd` is supplied (read live from the node; if also supplied by hand, MUST equal the live holder). */
+  /** Optional cross-check against the live Handshake holder read from `hsd` (if supplied, MUST equal the live holder). */
   holder?: string;
-  /** Optional 16-byte hex nonce. If the live Handshake name already has a valid `names-v5=` record for the same
-   * holder and controller, its existing nonce is kept automatically; passing a different nonce refuses. */
+  /** Optional 16-byte hex nonce. If the live Handshake name already has a `valid` or `other_target` `names-v5=` record
+   * for the same holder and controller, its existing nonce is kept automatically; passing a different nonce refuses. */
   nonce?: string;
   expectedNetwork?: "main" | "regtest";
 }
@@ -2658,8 +2699,9 @@ export interface PrepareNewTldZoneInput {
   dryRun?: boolean;
   tld: string;
   pdns: PowerDnsClient;
-  /** Live Handshake node client: when supplied alongside `binding`, always reads the live holder, verifies any
-   * hand-supplied holder matches it, and keeps an existing valid record's nonce for the same holder and controller. */
+  /** Live Handshake node client: REQUIRED whenever `binding` is set so the live holder is always read from the node,
+   * any supplied `binding.holder` is verified against it, and any existing nonce for the same holder and controller
+   * (including `other_target` records fixing a chain or registry typo) is preserved. */
   hsd?: HsdRpcClient;
   nameservers: readonly string[];
   glue: ReadonlyArray<{ name: string; type: "A" | "AAAA"; address: string }>;
@@ -2775,56 +2817,50 @@ export async function prepareNewTldZone(input: PrepareNewTldZoneInput): Promise<
   let reusedExistingNonce = false;
   let authorizationHash: Hex | undefined;
   if (input.binding) {
+    if (!input.hsd) {
+      throw new Error(
+        "hsd_required: prepareNewTldZone with binding requires a live hsd client to read the current holder and preserve any existing nonce",
+      );
+    }
     const targetRegistry = requireNonzeroAddress(input.binding.registry, "invalid_registry");
     const targetController = requireNonzeroAddress(input.binding.controller, "invalid_controller");
-    let effectiveHolder: string;
-    let network: "main" | "regtest";
     let existingValidNonce: Hex | undefined;
 
-    if (input.hsd) {
-      const obs = await input.hsd.observeNameBinding(tld);
-      if (obs.nameState !== "CLOSED" || !obs.holderAddress) {
+    const obs = await input.hsd.observeNameBinding(tld);
+    if (obs.nameState !== "CLOSED" || !obs.holderAddress) {
+      throw new Error(
+        `holder_unavailable: unable to observe live Handshake holder for .${tld} (state=${obs.nameState})`,
+      );
+    }
+    const network: "main" | "regtest" = input.binding.expectedNetwork ?? obs.network;
+    if (input.binding.expectedNetwork && input.binding.expectedNetwork !== obs.network) {
+      throw new Error(
+        `network_mismatch: binding.expectedNetwork=${input.binding.expectedNetwork} differs from hsd network=${obs.network}`,
+      );
+    }
+    const effectiveHolder = validateHnsHolderBech32(obs.holderAddress, network);
+    observedHolderAddress = effectiveHolder;
+    if (input.binding.holder !== undefined && input.binding.holder.trim().length > 0) {
+      const suppliedHolder = validateHnsHolderBech32(input.binding.holder, network);
+      if (suppliedHolder !== effectiveHolder) {
         throw new Error(
-          `holder_unavailable: unable to observe live Handshake holder for .${tld} (state=${obs.nameState})`,
+          `holder_mismatch: supplied binding.holder (${suppliedHolder}) differs from live Handshake holder (${effectiveHolder})`,
         );
       }
-      network = input.binding.expectedNetwork ?? obs.network;
-      if (input.binding.expectedNetwork && input.binding.expectedNetwork !== obs.network) {
-        throw new Error(
-          `network_mismatch: binding.expectedNetwork=${input.binding.expectedNetwork} differs from hsd network=${obs.network}`,
-        );
-      }
-      effectiveHolder = validateHnsHolderBech32(obs.holderAddress, network);
-      observedHolderAddress = effectiveHolder;
-      if (input.binding.holder !== undefined && input.binding.holder.trim().length > 0) {
-        const suppliedHolder = validateHnsHolderBech32(input.binding.holder, network);
-        if (suppliedHolder !== effectiveHolder) {
-          throw new Error(
-            `holder_mismatch: supplied binding.holder (${suppliedHolder}) differs from live Handshake holder (${effectiveHolder})`,
-          );
-        }
-      }
-      // Keep an existing valid `names-v5=` nonce if the name already carries a valid binding for this exact
-      // (chainId, registry, controller, holder) so re-running `prepare` never triggers a 144-block warning/pause!
-      const parsedExisting = parseHnsBindingRecordsV5(obs.txtRecords, network, {
-        chainId: input.binding.chainId,
-        registry: targetRegistry,
-      });
-      if (
-        parsedExisting.status === "valid" &&
-        parsedExisting.record.holder === effectiveHolder &&
-        getAddress(parsedExisting.record.controller) === targetController
-      ) {
-        existingValidNonce = parsedExisting.record.nonce;
-      }
-    } else {
-      if (!input.binding.holder || input.binding.holder.trim().length === 0) {
-        throw new Error("holder_required: binding.holder or live hsd client is required");
-      }
-      network =
-        input.binding.expectedNetwork ??
-        (input.binding.holder.trim().toLowerCase().startsWith("rs1") ? "regtest" : "main");
-      effectiveHolder = validateHnsHolderBech32(input.binding.holder, network);
+    }
+    // Keep an existing `names-v5=` nonce if the name already carries a `valid` or `other_target` record
+    // for the same holder and controller (chainId and registry are outside the binding hash, so correcting
+    // a target typo restores the original binding without triggering a 144-block warning/pause).
+    const parsedExisting = parseHnsBindingRecordsV5(obs.txtRecords, network, {
+      chainId: input.binding.chainId,
+      registry: targetRegistry,
+    });
+    if (
+      (parsedExisting.status === "valid" || parsedExisting.status === "other_target") &&
+      parsedExisting.record.holder === effectiveHolder &&
+      getAddress(parsedExisting.record.controller) === targetController
+    ) {
+      existingValidNonce = parsedExisting.record.nonce;
     }
 
     if (existingValidNonce) {

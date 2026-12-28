@@ -941,82 +941,19 @@ test("Safe live TLD move copies all records + club.<tld>, blocks cutover on mism
     assert.ok(prepExec.hnsRecords.some((r) => r.type === "NS" && r.ns === "ns2.external.example."));
     assert.ok(prepExec.hnsRecords.some((r) => r.type === "DS" && r.digestType === 2));
 
-    // Review-10 Finding 7: prepare prints the complete names-v5= TXT binding for the current holder alongside NS/GLUE/DS
-    // and refuses BEFORE writing PowerDNS if the combined Handshake resource exceeds 512 bytes.
+    // Review-10 Finding 7, Review-11 Point 5, and Review-12 Points 2 & 3:
+    // `prepareNewTldZone` with a V5 binding ALWAYS requires a live hsd client (refuses hand-supplied holder alone),
+    // reads the live holder, compares any supplied holder, preserves an existing nonce on BOTH `valid` and
+    // `other_target` records for the same holder and controller, and refuses > 512 bytes BEFORE writing PowerDNS.
     const validBindingHolder = encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(0x33));
-    const prepWithBindingDry = await prepareNewTldZone({
-      tld: "boundtld",
-      pdns,
-      nameservers: ["ns1.boundtld."],
-      glue: [{ name: "ns1.boundtld.", type: "A", address: "203.0.113.10" }],
-      binding: {
-        chainId: 31337,
-        registry: "0x1111111111111111111111111111111111111111",
-        controller: "0x2222222222222222222222222222222222222222",
-        holder: validBindingHolder,
-        nonce: "0123456789abcdef0123456789abcdef",
-        expectedNetwork: "regtest",
-      },
-    });
-    assert.equal(prepWithBindingDry.dryRun, true);
-    assert.ok(prepWithBindingDry.bindingRecord?.startsWith("names-v5="));
-    assert.ok(prepWithBindingDry.authorizationHash);
-    assert.ok((prepWithBindingDry.estimatedHnsResourceBytes ?? 0) > 0 && (prepWithBindingDry.estimatedHnsResourceBytes ?? 999) <= 512);
-    assert.equal(pdnsServer.zones.has("boundtld."), false);
-
-    const prepWithBindingExec = await prepareNewTldZone({
-      dryRun: false,
-      tld: "boundtld",
-      pdns,
-      nameservers: ["ns1.boundtld."],
-      glue: [{ name: "ns1.boundtld.", type: "A", address: "203.0.113.10" }],
-      binding: {
-        chainId: 31337,
-        registry: "0x1111111111111111111111111111111111111111",
-        controller: "0x2222222222222222222222222222222222222222",
-        holder: validBindingHolder,
-        nonce: "0123456789abcdef0123456789abcdef",
-        expectedNetwork: "regtest",
-      },
-    });
-    assert.ok(prepWithBindingExec.hnsRecords);
-    assert.ok(
-      prepWithBindingExec.hnsRecords.some(
-        (r) => r.type === "TXT" && r.txt[0] === prepWithBindingExec.bindingRecord,
-      ),
-      "prepare --execute with binding must include names-v5 TXT alongside delegation and DS",
-    );
-
-    // Oversized combined HNS resource (> 512 wire bytes) refuses BEFORE creating any PowerDNS zone!
-    const manyNameservers = Array.from({ length: 10 }, (_, i) => `very-long-external-nameserver-host-${i}.delegation-provider.example.`);
-    await assert.rejects(
-      () =>
-        prepareNewTldZone({
-          dryRun: false,
-          tld: "toobigtld",
-          pdns,
-          nameservers: manyNameservers,
-          glue: [],
-          binding: {
-            chainId: 4326,
-            registry: "0x1111111111111111111111111111111111111111",
-            controller: "0x2222222222222222222222222222222222222222",
-            holder: encodeHnsBech32Address("hs", 0, new Uint8Array(32).fill(0xaa)),
-            nonce: "0123456789abcdef0123456789abcdef",
-            expectedNetwork: "main",
-          },
-        }),
-      /hns_resource_too_large/,
-    );
-    assert.equal(pdnsServer.zones.has("toobigtld."), false, "oversized HNS resource must refuse before touching PowerDNS");
-
-    // Review-11 point 5: V5 `prepare` reads live holder from hsd, compares any supplied holder, refuses absent binding
-    // unless `--dns-only` is passed, and keeps an existing valid nonce for the same holder and controller!
+    const mainnetBindingHolder = encodeHnsBech32Address("hs", 0, new Uint8Array(32).fill(0xaa));
     const liveHolder = encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(0x88));
     const staleHolder = encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(0x89));
     const existingNonce = "0x11223344556677889900aabbccddeeff";
     const prepRegistry = "0x1111111111111111111111111111111111111111" as Address;
     const prepController = "0x2222222222222222222222222222222222222222" as Address;
+    const otherRegistry = "0x9999999999999999999999999999999999999999" as Address;
+    const otherController = "0x8888888888888888888888888888888888888888" as Address;
     const existingTxt = formatHnsBindingRecordV5({
       chainId: 31337,
       registry: prepRegistry,
@@ -1025,6 +962,31 @@ test("Safe live TLD move copies all records + club.<tld>, blocks cutover on mism
       nonce: existingNonce,
       expectedNetwork: "regtest",
     });
+
+    // Review-12 point 2: `prepareNewTldZone` with `binding` and NO `hsd` refuses even when `binding.holder` is supplied!
+    await assert.rejects(
+      () =>
+        prepareNewTldZone({
+          dryRun: false,
+          tld: "nohsdbind",
+          pdns,
+          nameservers: ["ns1.nohsdbind."],
+          glue: [{ name: "ns1.nohsdbind.", type: "A", address: "203.0.113.10" }],
+          binding: {
+            chainId: 31337,
+            registry: prepRegistry,
+            controller: prepController,
+            holder: validBindingHolder,
+            nonce: "0123456789abcdef0123456789abcdef",
+            expectedNetwork: "regtest",
+          },
+        }),
+      /hsd_required/,
+    );
+    assert.equal(pdnsServer.zones.has("nohsdbind."), false, "refused prepare without hsd must not touch PowerDNS");
+
+    let prepHsdChain: "regtest" | "main" = "regtest";
+    let prepHsdHolder = validBindingHolder;
     let prepHsdTxt: string[][] = [];
     const prepBlockHash = "f".repeat(64);
     const prepOwnerHash = "e".repeat(64);
@@ -1037,7 +999,7 @@ test("Safe live TLD move copies all records + club.<tld>, blocks cutover on mism
               version: 0,
               height: 992,
               value: 1,
-              address: liveHolder,
+              address: prepHsdHolder,
               covenant: { type: 7, action: "UPDATE", items: [] },
               coinbase: false,
               hash: prepOwnerHash,
@@ -1055,7 +1017,7 @@ test("Safe live TLD move copies all records + club.<tld>, blocks cutover on mism
       const ok = (result: unknown) =>
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
       if (body.method === "getblockchaininfo") {
-        ok({ chain: "regtest", blocks: 1000, bestblockhash: prepBlockHash, verificationprogress: 1, initialblockdownload: false });
+        ok({ chain: prepHsdChain, blocks: 1000, bestblockhash: prepBlockHash, verificationprogress: 1, initialblockdownload: false });
       } else if (body.method === "getblockheader") {
         ok({ hash: prepBlockHash, height: 1000, time: Math.floor(Date.now() / 1000) });
       } else if (body.method === "getnameinfo") {
@@ -1063,7 +1025,7 @@ test("Safe live TLD move copies all records + club.<tld>, blocks cutover on mism
       } else if (body.method === "getnameresource") {
         ok({ records: prepHsdTxt.map((txt) => ({ type: "TXT", txt })) });
       } else if (body.method === "gettxout") {
-        ok({ bestblock: prepBlockHash, confirmations: 9, value: 1, address: { version: 0, hash: "88".repeat(20), string: liveHolder }, version: 0, coinbase: false });
+        ok({ bestblock: prepBlockHash, confirmations: 9, value: 1, address: { version: 0, hash: "88".repeat(20), string: prepHsdHolder }, version: 0, coinbase: false });
       } else {
         res.writeHead(404).end();
       }
@@ -1075,6 +1037,83 @@ test("Safe live TLD move copies all records + club.<tld>, blocks cutover on mism
     const prepTmpDir = makeTempDir("pirate-prep-cli-");
     try {
       const prepHsdClient = new HsdRpcClient({ nodeUrl: prepHsdUrl, expectedNetwork: "regtest" });
+      const prepMainHsdClient = new HsdRpcClient({ nodeUrl: prepHsdUrl, expectedNetwork: "main" });
+
+      const prepWithBindingDry = await prepareNewTldZone({
+        tld: "boundtld",
+        pdns,
+        hsd: prepHsdClient,
+        nameservers: ["ns1.boundtld."],
+        glue: [{ name: "ns1.boundtld.", type: "A", address: "203.0.113.10" }],
+        binding: {
+          chainId: 31337,
+          registry: prepRegistry,
+          controller: prepController,
+          holder: validBindingHolder,
+          nonce: "0123456789abcdef0123456789abcdef",
+          expectedNetwork: "regtest",
+        },
+      });
+      assert.equal(prepWithBindingDry.dryRun, true);
+      assert.equal(prepWithBindingDry.mode, "v5_full");
+      assert.equal(prepWithBindingDry.observedHolderAddress, validBindingHolder);
+      assert.ok(prepWithBindingDry.bindingRecord?.startsWith("names-v5="));
+      assert.ok(prepWithBindingDry.authorizationHash);
+      assert.ok((prepWithBindingDry.estimatedHnsResourceBytes ?? 0) > 0 && (prepWithBindingDry.estimatedHnsResourceBytes ?? 999) <= 512);
+      assert.equal(pdnsServer.zones.has("boundtld."), false);
+
+      const prepWithBindingExec = await prepareNewTldZone({
+        dryRun: false,
+        tld: "boundtld",
+        pdns,
+        hsd: prepHsdClient,
+        nameservers: ["ns1.boundtld."],
+        glue: [{ name: "ns1.boundtld.", type: "A", address: "203.0.113.10" }],
+        binding: {
+          chainId: 31337,
+          registry: prepRegistry,
+          controller: prepController,
+          holder: validBindingHolder,
+          nonce: "0123456789abcdef0123456789abcdef",
+          expectedNetwork: "regtest",
+        },
+      });
+      assert.ok(prepWithBindingExec.hnsRecords);
+      assert.ok(
+        prepWithBindingExec.hnsRecords.some(
+          (r) => r.type === "TXT" && r.txt[0] === prepWithBindingExec.bindingRecord,
+        ),
+        "prepare --execute with binding must include names-v5 TXT alongside delegation and DS",
+      );
+
+      // Oversized combined HNS resource (> 512 wire bytes) refuses BEFORE creating any PowerDNS zone!
+      prepHsdChain = "main";
+      prepHsdHolder = mainnetBindingHolder;
+      const manyNameservers = Array.from({ length: 10 }, (_, i) => `very-long-external-nameserver-host-${i}.delegation-provider.example.`);
+      await assert.rejects(
+        () =>
+          prepareNewTldZone({
+            dryRun: false,
+            tld: "toobigtld",
+            pdns,
+            hsd: prepMainHsdClient,
+            nameservers: manyNameservers,
+            glue: [],
+            binding: {
+              chainId: 4326,
+              registry: prepRegistry,
+              controller: prepController,
+              holder: mainnetBindingHolder,
+              nonce: "0123456789abcdef0123456789abcdef",
+              expectedNetwork: "main",
+            },
+          }),
+        /hns_resource_too_large/,
+      );
+      assert.equal(pdnsServer.zones.has("toobigtld."), false, "oversized HNS resource must refuse before touching PowerDNS");
+
+      prepHsdChain = "regtest";
+      prepHsdHolder = liveHolder;
 
       // 1. CLI without `binding` refuses by default (V5 prepare requires binding + hsd).
       const noBindingCfg = join(prepTmpDir, "no-binding.json");
@@ -1166,6 +1205,106 @@ test("Safe live TLD move copies all records + club.<tld>, blocks cutover on mism
           }),
         /binding_nonce_conflict/,
       );
+
+      // 5. Review-12 point 3: If the existing record has the same holder & controller but another chain or registry
+      //    (`other_target`), KEEP its nonce so fixing a chain/registry typo restores the original binding hash!
+      const wrongChainTxt = formatHnsBindingRecordV5({
+        chainId: 999999,
+        registry: prepRegistry,
+        controller: prepController,
+        holder: liveHolder,
+        nonce: existingNonce,
+        expectedNetwork: "regtest",
+      });
+      prepHsdTxt = [[wrongChainTxt]];
+      const fixedChain = await prepareNewTldZone({
+        tld: "livetld",
+        pdns,
+        hsd: prepHsdClient,
+        nameservers: ["ns1.livetld."],
+        glue: [{ name: "ns1.livetld.", type: "A", address: "203.0.113.10" }],
+        binding: {
+          chainId: 31337,
+          registry: prepRegistry,
+          controller: prepController,
+          expectedNetwork: "regtest",
+        },
+      });
+      assert.equal(fixedChain.reusedExistingNonce, true);
+      assert.equal(fixedChain.bindingNonce, existingNonce);
+      assert.equal(fixedChain.bindingRecord, existingTxt);
+      assert.equal(fixedChain.authorizationHash, reused.authorizationHash);
+
+      const wrongRegistryTxt = formatHnsBindingRecordV5({
+        chainId: 31337,
+        registry: otherRegistry,
+        controller: prepController,
+        holder: liveHolder,
+        nonce: existingNonce,
+        expectedNetwork: "regtest",
+      });
+      prepHsdTxt = [[wrongRegistryTxt]];
+      const fixedRegistry = await prepareNewTldZone({
+        tld: "livetld",
+        pdns,
+        hsd: prepHsdClient,
+        nameservers: ["ns1.livetld."],
+        glue: [{ name: "ns1.livetld.", type: "A", address: "203.0.113.10" }],
+        binding: {
+          chainId: 31337,
+          registry: prepRegistry,
+          controller: prepController,
+          expectedNetwork: "regtest",
+        },
+      });
+      assert.equal(fixedRegistry.reusedExistingNonce, true);
+      assert.equal(fixedRegistry.bindingNonce, existingNonce);
+      assert.equal(fixedRegistry.bindingRecord, existingTxt);
+      assert.equal(fixedRegistry.authorizationHash, reused.authorizationHash);
+      await assert.rejects(
+        () =>
+          prepareNewTldZone({
+            tld: "livetld",
+            pdns,
+            hsd: prepHsdClient,
+            nameservers: ["ns1.livetld."],
+            glue: [{ name: "ns1.livetld.", type: "A", address: "203.0.113.10" }],
+            binding: {
+              chainId: 31337,
+              registry: prepRegistry,
+              controller: prepController,
+              nonce: "ffeeddccbbaa00998877665544332211",
+              expectedNetwork: "regtest",
+            },
+          }),
+        /binding_nonce_conflict/,
+      );
+
+      // Different controller on an existing record does NOT reuse the old controller's nonce.
+      const diffCtrlTxt = formatHnsBindingRecordV5({
+        chainId: 999999,
+        registry: otherRegistry,
+        controller: otherController,
+        holder: liveHolder,
+        nonce: existingNonce,
+        expectedNetwork: "regtest",
+      });
+      prepHsdTxt = [[diffCtrlTxt]];
+      const freshForNewCtrl = await prepareNewTldZone({
+        tld: "livetld",
+        pdns,
+        hsd: prepHsdClient,
+        nameservers: ["ns1.livetld."],
+        glue: [{ name: "ns1.livetld.", type: "A", address: "203.0.113.10" }],
+        binding: {
+          chainId: 31337,
+          registry: prepRegistry,
+          controller: prepController,
+          expectedNetwork: "regtest",
+        },
+      });
+      assert.equal(freshForNewCtrl.reusedExistingNonce, false);
+      assert.notEqual(freshForNewCtrl.bindingNonce, existingNonce);
     } finally {
       rmSync(prepTmpDir, { recursive: true, force: true });
       await new Promise<void>((r) => prepHsdServer.close(() => r()));

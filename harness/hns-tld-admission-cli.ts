@@ -3,7 +3,7 @@
 // Dry-run by default across ALL subcommands (zero writes to DNS or chain).
 // Execution requires `--execute` and is unconditionally forbidden on mainnet (chainId 4326),
 // where this tool only prints verified calldata for offline/hardware signing and refuses env keys.
-import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -348,7 +348,10 @@ async function runCli(): Promise<void> {
       submitTransaction: txHelper.broadcast,
       waitForConfirmation: txHelper.waitForConfirmation,
       completeLocalSetup: async (info) => {
-        if (values["save-holder"] && info.holderAddress) {
+        if (values["save-holder"]) {
+          if (!info.holderAddress || info.holderAddress.trim().length === 0) {
+            throw new Error("missing_holder_address: --save-holder requires a verified Handshake holder address");
+          }
           const targetPath = values["save-holder"];
           mkdirSync(dirname(targetPath), { recursive: true });
           const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
@@ -358,11 +361,23 @@ async function runCli(): Promise<void> {
             { mode: 0o600 },
           );
           renameSync(tmpPath, targetPath);
+          if (!existsSync(targetPath)) {
+            throw new Error(`save_holder_failed: holder file was not created at ${targetPath}`);
+          }
+          const verified = JSON.parse(readFileSync(targetPath, "utf8")) as { expectedHolderAddress?: string };
+          if (verified.expectedHolderAddress !== info.holderAddress) {
+            throw new Error(`save_holder_failed: saved holder file at ${targetPath} did not match expected holder`);
+          }
         }
       },
     });
     process.stdout.write(`${jsonStringifyBigInt(result)}\n`);
-    if (result.status === "blocked" || result.status === "conflict" || result.status === "no_quorum") {
+    if (
+      result.status === "blocked" ||
+      result.status === "conflict" ||
+      result.status === "no_quorum" ||
+      (values["save-holder"] && result.reasons.some((r) => r.startsWith("missing_holder_address")))
+    ) {
       process.exitCode = 1;
     }
     return;

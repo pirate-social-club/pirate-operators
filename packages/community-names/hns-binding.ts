@@ -1324,8 +1324,9 @@ export async function collectCheckerQuorumV5(options: CollectCheckerQuorumOption
 
   const refusals: CheckerRefusalDetail[] = [];
   const groups = new Map<
-    Hex,
+    string,
     {
+      digest: Hex;
       attestation: NamespaceAttestationV5;
       bySigner: Map<Address, Hex>;
       holderAddress?: string;
@@ -1430,7 +1431,35 @@ export async function collectCheckerQuorumV5(options: CollectCheckerQuorumOption
           refusals.push({ endpoint, code: "unknown_checker_signer", message: `signer ${recovered} is not an active checker` });
           return;
         }
-        const existingGroup = groups.get(computedDigest);
+        let normalizedHolder: string | undefined;
+        if (options.action === "open") {
+          if (typeof payload.holderAddress !== "string" || payload.holderAddress.trim().length === 0) {
+            refusals.push({
+              endpoint,
+              code: "missing_holder",
+              message: "open attestation reply is missing holderAddress",
+            });
+            return;
+          }
+          try {
+            normalizedHolder = validateHnsHolderBech32(payload.holderAddress);
+          } catch (err) {
+            refusals.push({
+              endpoint,
+              code: "invalid_holder",
+              message: err instanceof Error ? err.message : String(err),
+            });
+            return;
+          }
+        } else if (typeof payload.holderAddress === "string" && payload.holderAddress.trim().length > 0) {
+          try {
+            normalizedHolder = validateHnsHolderBech32(payload.holderAddress);
+          } catch {
+            normalizedHolder = payload.holderAddress.trim().toLowerCase();
+          }
+        }
+        const groupKey = options.action === "open" ? `${computedDigest}:${normalizedHolder}` : computedDigest;
+        const existingGroup = groups.get(groupKey);
         if (existingGroup) {
           if (!sameAttestation(existingGroup.attestation, att)) {
             refusals.push({ endpoint, code: "digest_collision", message: "attestation fields differed for same digest" });
@@ -1440,10 +1469,11 @@ export async function collectCheckerQuorumV5(options: CollectCheckerQuorumOption
         } else {
           const bySigner = new Map<Address, Hex>();
           bySigner.set(recovered, payload.signature);
-          groups.set(computedDigest, {
+          groups.set(groupKey, {
+            digest: computedDigest,
             attestation: att,
             bySigner,
-            ...(payload.holderAddress ? { holderAddress: payload.holderAddress } : {}),
+            ...(normalizedHolder ? { holderAddress: normalizedHolder } : {}),
             ...(payload.lossReason ? { lossReason: payload.lossReason } : {}),
           });
         }
@@ -1459,25 +1489,49 @@ export async function collectCheckerQuorumV5(options: CollectCheckerQuorumOption
     }),
   );
 
-  const qualifying = Array.from(groups.entries())
-    .filter(([, group]) => group.bySigner.size >= threshold)
+  const qualifying = Array.from(groups.values())
+    .filter((group) => group.bySigner.size >= threshold)
     .sort((a, b) => {
-      if (a[1].attestation.observedAt !== b[1].attestation.observedAt) {
-        return a[1].attestation.observedAt > b[1].attestation.observedAt ? -1 : 1;
+      if (a.attestation.observedAt !== b.attestation.observedAt) {
+        return a.attestation.observedAt > b.attestation.observedAt ? -1 : 1;
       }
-      if (a[1].attestation.validUntil !== b[1].attestation.validUntil) {
-        return a[1].attestation.validUntil > b[1].attestation.validUntil ? -1 : 1;
+      if (a.attestation.validUntil !== b.attestation.validUntil) {
+        return a.attestation.validUntil > b.attestation.validUntil ? -1 : 1;
       }
-      return a[0].localeCompare(b[0]);
+      if (a.digest !== b.digest) {
+        return a.digest.localeCompare(b.digest);
+      }
+      return (a.holderAddress ?? "").localeCompare(b.holderAddress ?? "");
     });
 
   if (qualifying.length === 0) {
+    if (options.action === "open") {
+      const holdersByDigest = new Map<Hex, Set<string>>();
+      for (const group of groups.values()) {
+        if (!group.holderAddress) continue;
+        let set = holdersByDigest.get(group.digest);
+        if (!set) {
+          set = new Set();
+          holdersByDigest.set(group.digest, set);
+        }
+        set.add(group.holderAddress);
+      }
+      for (const [digest, holders] of holdersByDigest.entries()) {
+        if (holders.size > 1) {
+          refusals.push({
+            endpoint: "quorum",
+            code: "holder_disagreement",
+            message: `checkers disagreed on holderAddress for open digest ${digest}: ${Array.from(holders).sort().join(", ")}`,
+          });
+        }
+      }
+    }
     return {
       status: "no_quorum",
       threshold,
       checkerEpoch: liveCheckerEpoch,
-      matchingCounts: Array.from(groups.entries()).map(([digest, g]) => ({
-        digest,
+      matchingCounts: Array.from(groups.values()).map((g) => ({
+        digest: g.digest,
         signers: Array.from(g.bySigner.keys()).sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1)),
         observedAt: g.attestation.observedAt.toString(),
       })),
@@ -1485,13 +1539,13 @@ export async function collectCheckerQuorumV5(options: CollectCheckerQuorumOption
     };
   }
 
-  const [winningDigest, winningGroup] = qualifying[0]!;
+  const winningGroup = qualifying[0]!;
   const ordered = Array.from(winningGroup.bySigner.entries()).sort((a, b) =>
     BigInt(a[0]) < BigInt(b[0]) ? -1 : BigInt(a[0]) > BigInt(b[0]) ? 1 : 0,
   );
   return {
     status: "quorum_met",
-    digest: winningDigest,
+    digest: winningGroup.digest,
     attestation: winningGroup.attestation,
     signers: ordered.map(([signer]) => signer),
     signatures: ordered.map(([, sig]) => sig),

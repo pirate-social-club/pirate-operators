@@ -11,10 +11,12 @@
 //  - Real tip-bracketed HNS issuance & resolution proof ports with live `finish()` rechecks and on-chain pause readback
 //  - Operator-only `gift` planner & mainnet pause warning wording (never promises automatic mainnet pause)
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   createWalletClient,
   defineChain,
@@ -59,6 +61,8 @@ import { createHsdScopeProofPort } from "../services/pirate-name-claim-server.ts
 import { PirateClaimServiceError, PirateNameClaimService } from "../services/pirate-name-claim-service.ts";
 import { startPirateTldCheckerServer } from "../services/pirate-tld-checker.ts";
 import { runTldRefreshCycle } from "../services/pirate-tld-refresh-runner.ts";
+
+const ADMISSION_CLI_SCRIPT = resolve(dirname(fileURLToPath(import.meta.url)), "../harness/hns-tld-admission-cli.ts");
 
 function makeTempDir(prefix: string): string {
   const base = process.env.TMPDIR ?? "/media/t42/codedrive/Code/pirate-scratch/tmp";
@@ -700,7 +704,7 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
       abi: sharedRegistryV4Abi,
       functionName: "authority",
       args: [stagedNsId],
-    })) as { issuanceEnabled: boolean; paused: boolean };
+    })) as { issuanceEnabled: boolean; paused: boolean; revision: bigint; authorizationHash: Hex };
     const stagedSaleBefore = (await stack.publicClient.readContract({
       address: stack.registry,
       abi: sharedRegistryV4Abi,
@@ -714,6 +718,7 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
       args: [stagedNsId, "club"],
     })) as readonly [boolean, bigint, bigint];
     assert.equal(stagedAuthBefore.issuanceEnabled, false);
+    assert.equal(stagedAuthBefore.revision, 1n);
     assert.equal(stagedSaleBefore.salesEnabled, false);
     assert.equal(stagedClubPrice[0], true);
     assert.equal(stagedClubPrice[1], NOT_FOR_SALE);
@@ -730,7 +735,7 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
       abi: sharedRegistryV4Abi,
       functionName: "authority",
       args: [stagedNsId],
-    })) as { issuanceEnabled: boolean };
+    })) as { issuanceEnabled: boolean; revision: bigint; authorizationHash: Hex };
     const stagedExtraPrice = (await stack.publicClient.readContract({
       address: stack.registry,
       abi: sharedRegistryV4Abi,
@@ -738,8 +743,65 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
       args: [stagedNsId, "extrareserved"],
     })) as readonly [boolean, bigint, bigint];
     assert.equal(stagedAuthAfter.issuanceEnabled, true);
+    assert.equal(stagedAuthAfter.revision, 2n);
     assert.equal(stagedExtraPrice[0], true);
     assert.equal(stagedExtraPrice[1], NOT_FOR_SALE);
+
+    // Review-12 point 4b: Finish the staged issuance-off opening to the end: authorize the community scope
+    // with the new authority revision (2), then enable sales, and read BOTH back from the contract!
+    const stagedScopeAuth = {
+      namespaceId: stagedNsId,
+      communityId: openConfig.scope.communityId,
+      installationId: openConfig.scope.installationId,
+      controller: stack.accounts.admin.address,
+      namespaceAuthorizationHash: stagedAuthAfter.authorizationHash,
+      namespaceAuthorizationRevision: stagedAuthAfter.revision,
+      evidenceHash: openConfig.scope.evidenceHash,
+    };
+    const expectedStagedScopeAuthHash = (await stack.publicClient.readContract({
+      address: stack.registry,
+      abi: sharedRegistryV4Abi,
+      functionName: "scopeAuthorizationHash",
+      args: [stagedScopeAuth],
+    })) as Hex;
+    await stack.writeReg(0, "authorizeScope", [
+      stagedScopeAuth,
+      openConfig.scope.submitter,
+      openConfig.scope.grantSigner,
+      openConfig.scope.totalClaimLimit,
+      0n,
+    ]);
+    await stack.writeReg(7, "setSalesEnabled", [stagedNsId, true]);
+    await stack.settle();
+    evmNow = await stack.currentNow();
+    const stagedScopeAfter = (await stack.publicClient.readContract({
+      address: stack.registry,
+      abi: sharedRegistryV4Abi,
+      functionName: "scope",
+      args: [stagedNsId, openConfig.scope.communityId],
+    })) as {
+      submitter: Address;
+      grantSigner: Address;
+      totalClaimLimit: bigint;
+      enabled: boolean;
+      authorizationHash: Hex;
+      namespaceAuthorizationHash: Hex;
+      namespaceAuthorizationRevision: bigint;
+    };
+    const stagedSaleAfter = (await stack.publicClient.readContract({
+      address: stack.registry,
+      abi: sharedRegistryV4Abi,
+      functionName: "saleConfig",
+      args: [stagedNsId],
+    })) as { salesEnabled: boolean };
+    assert.equal(stagedScopeAfter.enabled, true);
+    assert.equal(getAddress(stagedScopeAfter.submitter), getAddress(openConfig.scope.submitter));
+    assert.equal(getAddress(stagedScopeAfter.grantSigner), getAddress(openConfig.scope.grantSigner));
+    assert.equal(stagedScopeAfter.totalClaimLimit, openConfig.scope.totalClaimLimit);
+    assert.equal(stagedScopeAfter.namespaceAuthorizationHash, stagedAuthAfter.authorizationHash);
+    assert.equal(stagedScopeAfter.namespaceAuthorizationRevision, stagedAuthAfter.revision);
+    assert.equal(stagedScopeAfter.authorizationHash, expectedStagedScopeAuthHash);
+    assert.equal(stagedSaleAfter.salesEnabled, true);
 
     // 7b3. Review-11 point 1: Unsent retry with changed nonce MUST refuse with conflict (never adopt new binding or send)!
     const unsentTld = "unsentnonce";
@@ -782,7 +844,170 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
     });
     assert.equal(changedNonceRetry.status, "conflict");
     assert.equal(existsSync(unsentJournalPath), false, "conflict must NEVER be written to journal");
+
+    // 7b4. Review-12 point 4a: Restart after `intent_saved` WITHOUT any caller-supplied expected hash or holder,
+    //      after the HNS TXT nonce changed -> leaves journal untouched on disk and sends NOTHING!
+    const intentRestartTld = "intentrestart";
+    const intentJournalPath = join(tmpDir, "intent-restart-journal.json");
+    const intentAuthHash1 = computeHnsAuthorizationHashV5({
+      network: "regtest",
+      tld: intentRestartTld,
+      holder: holderA,
+      nonce: nonce1,
+      controller: stack.accounts.admin.address,
+    });
+    const bindingIntentNonce1 = formatHnsBindingRecordV5({
+      chainId: 31337,
+      registry: stack.registry,
+      controller: stack.accounts.admin.address,
+      holder: holderA,
+      nonce: nonce1,
+      expectedNetwork: "regtest",
+    });
+    const bindingIntentNonce2 = formatHnsBindingRecordV5({
+      chainId: 31337,
+      registry: stack.registry,
+      controller: stack.accounts.admin.address,
+      holder: holderA,
+      nonce: nonce2,
+      expectedNetwork: "regtest",
+    });
+    syncAllHsd({ txtRecords: [[bindingIntentNonce1]] });
+    await assert.rejects(
+      () =>
+        openTldWithRecoveryV5({
+          sourceOptions: () => stack.sourceOptions(),
+          openConfig: { ...openConfig, tld: intentRestartTld, scope: undefined },
+          journalPath: intentJournalPath,
+          dryRun: false,
+          collectOpenQuorum: async () =>
+            collectCheckerQuorumV5({
+              sourceOptions: await stack.sourceOptions(),
+              checkerUrls,
+              action: "open",
+              tld: intentRestartTld,
+              controller: stack.accounts.admin.address,
+              nowSeconds: () => evmNow,
+            }),
+          submitTransaction: async () => {
+            throw new Error("simulated_crash_after_intent_saved");
+          },
+        }),
+      /simulated_crash_after_intent_saved/,
+    );
+    const intentJournalBeforeBytes = readFileSync(intentJournalPath, "utf8");
+    const intentJournalBefore = JSON.parse(intentJournalBeforeBytes) as {
+      status: string;
+      authorizationHash: Hex;
+      expectedHolderAddress?: string;
+      txHash?: Hex;
+    };
+    assert.equal(intentJournalBefore.status, "intent_saved");
+    assert.equal(intentJournalBefore.authorizationHash, intentAuthHash1);
+    assert.equal(intentJournalBefore.expectedHolderAddress, holderA);
+    assert.equal(intentJournalBefore.txHash, undefined);
+
+    syncAllHsd({ txtRecords: [[bindingIntentNonce2]] });
+    let restartIntentSends = 0;
+    const restartAfterIntentChangedNonce = await openTldWithRecoveryV5({
+      sourceOptions: () => stack.sourceOptions(),
+      openConfig: { ...openConfig, tld: intentRestartTld, scope: undefined },
+      journalPath: intentJournalPath,
+      dryRun: false,
+      collectOpenQuorum: async () =>
+        collectCheckerQuorumV5({
+          sourceOptions: await stack.sourceOptions(),
+          checkerUrls,
+          action: "open",
+          tld: intentRestartTld,
+          controller: stack.accounts.admin.address,
+          nowSeconds: () => evmNow,
+        }),
+      submitTransaction: async () => {
+        restartIntentSends += 1;
+        throw new Error("must NEVER send when HNS nonce changed after intent_saved");
+      },
+    });
+    assert.equal(restartAfterIntentChangedNonce.status, "conflict");
+    assert.equal(restartIntentSends, 0);
+    assert.equal(
+      readFileSync(intentJournalPath, "utf8"),
+      intentJournalBeforeBytes,
+      "journal file must remain byte-for-byte untouched on conflict after intent_saved",
+    );
+
+    // 7b5. Review-12 point 1: Open requires a consistent holder across the quorum answers; missing holder or
+    //      disagreeing holders among the answers that form the quorum sends NOTHING!
     syncAllHsd({ txtRecords: [[binding1]] });
+    const stripHolderFetch: typeof fetch = async (input, init) => {
+      const res = await fetch(input, init);
+      const body = (await res.json()) as Record<string, unknown>;
+      delete body.holderAddress;
+      return new Response(JSON.stringify(body), { status: res.status, headers: { "content-type": "application/json" } });
+    };
+    const missingHolderQuorum = await collectCheckerQuorumV5({
+      sourceOptions: await stack.sourceOptions(),
+      checkerUrls,
+      action: "open",
+      tld,
+      controller: stack.accounts.admin.address,
+      nowSeconds: () => evmNow,
+      fetchImpl: stripHolderFetch,
+    });
+    assert.equal(missingHolderQuorum.status, "no_quorum");
+    assert.ok(missingHolderQuorum.refusals.every((r) => r.code === "missing_holder"));
+
+    // Two checkers sign the exact same open digest, but report different holderAddresses -> no quorum!
+    const holderAlt = encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(0x52));
+    const twoCheckerUrls = checkerUrls.slice(0, 2);
+    const disagreeingHolderFetch: typeof fetch = async (input, init) => {
+      const res = await fetch(input, init);
+      const body = (await res.json()) as Record<string, unknown>;
+      if (String(input).startsWith(twoCheckerUrls[1]!)) {
+        body.holderAddress = holderAlt;
+      }
+      return new Response(JSON.stringify(body), { status: res.status, headers: { "content-type": "application/json" } });
+    };
+    const disagreeHolderQuorum = await collectCheckerQuorumV5({
+      sourceOptions: await stack.sourceOptions(),
+      checkerUrls: twoCheckerUrls,
+      action: "open",
+      tld,
+      controller: stack.accounts.admin.address,
+      nowSeconds: () => evmNow,
+      fetchImpl: disagreeingHolderFetch,
+    });
+    assert.equal(disagreeHolderQuorum.status, "no_quorum");
+    assert.ok(disagreeHolderQuorum.refusals.some((r) => r.code === "holder_disagreement"));
+
+    // Even if a custom quorum callback returns `quorum_met` without `holderAddress`, openTldWithRecoveryV5 refuses!
+    const validOpenQuorum = await collectCheckerQuorumV5({
+      sourceOptions: await stack.sourceOptions(),
+      checkerUrls,
+      action: "open",
+      tld,
+      controller: stack.accounts.admin.address,
+      nowSeconds: () => evmNow,
+    });
+    assert.equal(validOpenQuorum.status, "quorum_met");
+    const missingHolderJournal = join(tmpDir, "missing-holder-fresh-journal.json");
+    const blockedNoQuorumHolder = await openTldWithRecoveryV5({
+      sourceOptions: () => stack.sourceOptions(),
+      openConfig,
+      journalPath: missingHolderJournal,
+      dryRun: false,
+      collectOpenQuorum: async () => {
+        const withoutHolder = { ...validOpenQuorum };
+        delete (withoutHolder as { holderAddress?: string }).holderAddress;
+        return withoutHolder;
+      },
+      submitTransaction: async () => {
+        throw new Error("must NEVER send when open quorum omits holderAddress");
+      },
+    });
+    assert.equal(blockedNoQuorumHolder.status, "blocked");
+    assert.ok(blockedNoQuorumHolder.reasons.some((r) => r.includes("missing_checker_holder")));
+    assert.equal(existsSync(missingHolderJournal), false, "missing checker holder must not write journal");
 
     // 7c. Durable 1-tx opening with crash AFTER confirmation BEFORE local setup:
     //     First call simulates crash inside completeLocalSetup; restart completes local setup ONCE without opening twice!
@@ -864,24 +1089,26 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
     assert.equal(alreadyDone.status, "already_complete");
     assert.equal(localSetupRuns, 1);
 
-    // Review-11 points 1 & 3:
-    //  a) When our intended binding IS on the safe block, different settings (including scope installationId /
-    //     evidenceHash / namespaceAuthorizationRevision!) are REPORTED in `settingsDifferences`, do NOT mutate chain,
-    //     and DO NOT block local setup (`completed_after_recovery`)!
+    // Review-11 points 1 & 3 + Review-12 point 1:
+    //  a) Recovering without a journal AND without `expectedHolderAddress` reports the missing holder + settings diffs
+    //     and leaves the last step open (`confirmed_on_chain`, NEVER `local_setup_complete`) so retrying with the holder
+    //     can finish local setup!
     let diffLocalSetupRuns = 0;
+    let capturedRecoveredHolder = "";
     const diffRecoveryJournal = join(tmpDir, "settings-diff-journal.json");
-    const recoveredWithDiffs = await openTldWithRecoveryV5({
-      sourceOptions: await stack.sourceOptions(),
-      openConfig: {
-        ...openConfig,
-        annualRenewalPrice: 999_999n,
-        reservedLabels: ["club", "missinglabel"],
-        scope: {
-          ...openConfig.scope,
-          installationId: keccak256(stringToHex("different-installation")),
-          evidenceHash: keccak256(stringToHex("different-evidence")),
-        },
+    const diffOpenConfig = {
+      ...openConfig,
+      annualRenewalPrice: 999_999n,
+      reservedLabels: ["club", "missinglabel"],
+      scope: {
+        ...openConfig.scope,
+        installationId: keccak256(stringToHex("different-installation")),
+        evidenceHash: keccak256(stringToHex("different-evidence")),
       },
+    };
+    const recoveredWithoutHolder = await openTldWithRecoveryV5({
+      sourceOptions: await stack.sourceOptions(),
+      openConfig: diffOpenConfig,
       expectedAuthorizationHash: authHash1,
       journalPath: diffRecoveryJournal,
       dryRun: false,
@@ -895,8 +1122,41 @@ test("Independent 2-of-3 checkers: quorum agreement, disagreement retry, expiry 
         diffLocalSetupRuns += 1;
       },
     });
+    assert.equal(recoveredWithoutHolder.status, "blocked");
+    assert.ok(recoveredWithoutHolder.reasons.some((r) => r.includes("missing_holder_address")));
+    assert.equal(diffLocalSetupRuns, 0, "must leave completeLocalSetup open when holder is missing");
+    assert.equal(
+      JSON.parse(readFileSync(diffRecoveryJournal, "utf8")).status,
+      "confirmed_on_chain",
+      "must NOT write local_setup_complete when holder is missing",
+    );
+    assert.ok(recoveredWithoutHolder.settingsDifferences && recoveredWithoutHolder.settingsDifferences.length >= 3);
+
+    // Supplying `expectedHolderAddress` on the next run completes local setup ONCE, reports settings diffs, and
+    // records `local_setup_complete`!
+    const recoveredWithDiffs = await openTldWithRecoveryV5({
+      sourceOptions: await stack.sourceOptions(),
+      openConfig: diffOpenConfig,
+      expectedAuthorizationHash: authHash1,
+      expectedHolderAddress: holderA,
+      journalPath: diffRecoveryJournal,
+      dryRun: false,
+      collectOpenQuorum: async () => {
+        throw new Error("must not query checkers when matching binding is already on safe block");
+      },
+      submitTransaction: async () => {
+        throw new Error("must not mutate chain on settings difference");
+      },
+      completeLocalSetup: async (info) => {
+        diffLocalSetupRuns += 1;
+        capturedRecoveredHolder = info.holderAddress;
+      },
+    });
     assert.equal(recoveredWithDiffs.status, "completed_after_recovery");
     assert.equal(diffLocalSetupRuns, 1);
+    assert.equal(capturedRecoveredHolder, holderA);
+    assert.equal(JSON.parse(readFileSync(diffRecoveryJournal, "utf8")).status, "local_setup_complete");
+    assert.equal(JSON.parse(readFileSync(diffRecoveryJournal, "utf8")).expectedHolderAddress, holderA);
     assert.ok(recoveredWithDiffs.settingsDifferences && recoveredWithDiffs.settingsDifferences.length >= 3);
     assert.ok(recoveredWithDiffs.settingsDifferences.some((d) => d.includes("reserved_rule_mismatch(missinglabel)")));
     assert.ok(recoveredWithDiffs.settingsDifferences.some((d) => d.includes("lengthPrice_tier_")));
@@ -2216,6 +2476,123 @@ test("Review-11 checker canonical finish guard: safe block changing mid-read ref
     assert.equal(reorgSignerCalls, 0, "checker MUST NOT invoke signer when safe block changes before v.finish()");
   } finally {
     await Promise.all(closers.map((fn) => fn().catch(() => {})));
+    await stack.dispose();
+  }
+});
+
+test("Review-12 CLI --save-holder recovery refuses missing holder, leaves confirmed_on_chain retryable, and writes verified holder file on retry", { timeout: 45_000 }, async () => {
+  const stack = await startLocalV4Stack();
+  const tmpDir = makeTempDir("pirate-cli-saveholder-");
+  try {
+    const tld = "saveholdertld";
+    const holderA = encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(0x55));
+    const nonce = "1234567890abcdef1234567890abcdef";
+    const authHash = computeHnsAuthorizationHashV5({
+      network: "regtest",
+      tld,
+      holder: holderA,
+      nonce,
+      controller: stack.accounts.admin.address,
+    });
+    await stack.admitTld({
+      tld,
+      authTag: "saveholder-auth",
+      scopeTag: "saveholder-scope",
+      authorizationHash: authHash,
+      reservedLabels: ["club"],
+    });
+    // Anvil mines blocks with +1s timestamps faster than wall clock; let wall clock catch up to safe block
+    // so the spawned CLI process (which uses real Date.now()) passes clock_skew checks cleanly.
+    const safeBlock = await stack.publicClient.getBlock({ blockTag: "safe" });
+    const waitMs = (Number(safeBlock.timestamp) - Math.floor(Date.now() / 1000) + 1) * 1000;
+    if (waitMs > 0 && waitMs <= 15_000) {
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+
+    const cliSourceOpts = await stack.sourceOptions();
+    const cliRecoveryJournal = join(tmpDir, "cli-recovery-journal.json");
+    const cliSavedHolderPath = join(tmpDir, "cli-saved-holder.json");
+    const cliCfgPath = join(tmpDir, "cli-open-recovery.json");
+    const baseCliCfg = {
+      source: cliSourceOpts.source,
+      rpcUrl: cliSourceOpts.rpcUrl,
+      checkerUrls: ["http://127.0.0.1:1"],
+      tld,
+      controller: stack.accounts.admin.address,
+      operator: stack.accounts.admin.address,
+      payee: stack.accounts.admin.address,
+      maxPirateFeeBps: 1000,
+      royaltyBps: 0,
+      annualRenewalPrice: "100000",
+      namespaceClaimLimit: "100",
+      minFreeLabelLength: 8,
+      reservedLabels: ["club"],
+      expectedAuthorizationHash: authHash,
+    };
+    writeFileSync(cliCfgPath, JSON.stringify(baseCliCfg));
+
+    // Dry-run with --save-holder and no holder must report missing_holder_address and exit non-zero.
+    const cliDryMissing = spawnSync(
+      process.execPath,
+      [ADMISSION_CLI_SCRIPT, "open", "--config", cliCfgPath, "--save-holder", cliSavedHolderPath],
+      { encoding: "utf8", timeout: 20_000 },
+    );
+    assert.notEqual(cliDryMissing.status, 0, "dry-run --save-holder without holder must exit non-zero");
+    assert.equal(existsSync(cliSavedHolderPath), false);
+    assert.ok(cliDryMissing.stdout.trim().length > 0, `expected JSON stdout, got stderr=${cliDryMissing.stderr}`);
+    const cliDryParsed = JSON.parse(cliDryMissing.stdout) as { status: string; reasons: string[] };
+    assert.equal(cliDryParsed.status, "dry_run");
+    assert.ok(cliDryParsed.reasons.some((r) => r.includes("missing_holder_address")));
+
+    // Execute with --save-holder and no holder must exit non-zero, leave confirmed_on_chain, and NOT create holder file.
+    const cliMissingHolder = spawnSync(
+      process.execPath,
+      [
+        ADMISSION_CLI_SCRIPT,
+        "open",
+        "--config",
+        cliCfgPath,
+        "--execute",
+        "--journal",
+        cliRecoveryJournal,
+        "--save-holder",
+        cliSavedHolderPath,
+      ],
+      { encoding: "utf8", timeout: 20_000 },
+    );
+    assert.notEqual(cliMissingHolder.status, 0, "--execute --save-holder without holder must exit non-zero");
+    assert.ok(cliMissingHolder.stdout.trim().length > 0, `expected JSON stdout, got stderr=${cliMissingHolder.stderr}`);
+    const cliMissingParsed = JSON.parse(cliMissingHolder.stdout) as { status: string; reasons: string[] };
+    assert.equal(cliMissingParsed.status, "blocked");
+    assert.ok(cliMissingParsed.reasons.some((r) => r.includes("missing_holder_address")));
+    assert.equal(existsSync(cliSavedHolderPath), false, "holder file must not exist on missing holder error");
+    assert.equal(JSON.parse(readFileSync(cliRecoveryJournal, "utf8")).status, "confirmed_on_chain");
+
+    // Retry with expectedHolderAddress finishes local setup, verifies holder file, and records local_setup_complete.
+    writeFileSync(cliCfgPath, JSON.stringify({ ...baseCliCfg, expectedHolderAddress: holderA }));
+    const cliWithHolder = spawnSync(
+      process.execPath,
+      [
+        ADMISSION_CLI_SCRIPT,
+        "open",
+        "--config",
+        cliCfgPath,
+        "--execute",
+        "--journal",
+        cliRecoveryJournal,
+        "--save-holder",
+        cliSavedHolderPath,
+      ],
+      { encoding: "utf8", timeout: 20_000 },
+    );
+    assert.equal(cliWithHolder.status, 0, cliWithHolder.stderr);
+    const cliWithHolderParsed = JSON.parse(cliWithHolder.stdout) as { status: string };
+    assert.equal(cliWithHolderParsed.status, "completed_after_recovery");
+    assert.equal(existsSync(cliSavedHolderPath), true, "holder file must be created and verified on retry");
+    assert.equal(JSON.parse(readFileSync(cliSavedHolderPath, "utf8")).expectedHolderAddress, holderA);
+    assert.equal(JSON.parse(readFileSync(cliRecoveryJournal, "utf8")).status, "local_setup_complete");
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
     await stack.dispose();
   }
 });
