@@ -29,6 +29,7 @@ import { canvasStream, captureDouble, recordedDevice, storyGuide } from "./media
 const disposers: (() => void)[] = [];
 const HEADINGS: Record<string, string> = {
   ChooseSong: "Song",
+  AnotherSong: "Start",
   ChooseStart: "Start",
   Camera: "New video",
   KeepThenDiscard: "New video",
@@ -36,6 +37,7 @@ const HEADINGS: Record<string, string> = {
   Review: "Review",
   ChooseFileComputer: "New post",
   ChooseSongComputer: "New post",
+  ChooseStartComputer: "New post",
   ReviewComputer: "New post",
   Uploading: "Video",
   UploadStopped: "Video",
@@ -380,7 +382,7 @@ async function stopBeforeSending(tabs: ReturnType<typeof twoTabs>, fileName: str
 /** Opens the song step from the review of a chosen file. */
 async function changeSong(root: HTMLElement) {
   const change = await vi.waitFor(() => {
-    const button = root.querySelector<HTMLButtonElement>('button[aria-label="Change song"]');
+    const button = root.querySelector<HTMLButtonElement>('button[data-video-song]');
     expect(button?.disabled).toBe(false);
     return button!;
   }, { timeout: 5_000 });
@@ -427,6 +429,111 @@ test("on a computer the song step takes the review's place, and Next brings the 
   await vi.waitFor(() => expect(left).toHaveBeenCalledWith(false), { timeout: 5_000 });
   expect(host.received).toEqual(["kept.mp4"]);
 }, 30_000);
+
+test("a recorded video stays through a visit to the songs, and only Discard takes it away", async () => {
+  disposers.push((stories.Recording as { beforeEach: () => () => void }).beforeEach());
+  const root = document.createElement("div");
+  document.body.append(root);
+  const other = { postId: "0x" + "4".repeat(64), title: "Harbor Lights", artist: "tidewater.pirate", artworkSrc: null };
+  const current = { ...RECORDED_SONG, artist: "tide.pirate", artworkSrc: null };
+  disposers.push(render(() => (
+    <CommunityPostComposer
+      open
+      onOpenChange={() => {}}
+      community={RECORDED_COMMUNITY}
+      accountId="22222222-2222-4222-8222-222222222222"
+      client={mediaClient(() => "csrf-1", async () => { throw new Error("unused"); })}
+      video={jsdomPhonePorts({
+        songPicker: async () => ({ nextCursor: null, songs: [current, other] }),
+        songReader: async (request) => ({
+          ...(request.kind === "post" && request.postId === other.postId ? other : current),
+          audioUrl: "blob:song", readBytes: async () => new Blob([new Uint8Array(8)]),
+        }),
+      })}
+      initialMode="video"
+      initialVideo={{ song: { postId: current.postId, communityId: RECORDED_COMMUNITY.id } }}
+    />
+  ), root));
+  const press = async (name: string) => userEvent.click(await vi.waitFor(() => {
+    const found = [...document.querySelectorAll<HTMLButtonElement>("button")].find((each) =>
+      !each.closest("[inert]") && (each.getAttribute("aria-label") ?? each.textContent?.trim()) === name);
+    expect(found, name).toBeTruthy();
+    expect(found!.disabled, name).toBe(false);
+    return found!;
+  }, { timeout: 5_000 }));
+  const post = () => [...root.querySelectorAll("button")].find((each) => each.textContent?.trim() === "Post");
+  await press("Next");
+  await press("Start recording");
+  await press("Stop recording");
+  await vi.waitFor(() => expect(post()?.disabled).toBe(false), { timeout: 5_000 });
+
+  // A look at the songs, closed again, changes nothing.
+  await press("Song: Midnight Waves. Change the sound");
+  await press("Back");
+  await press("Close");
+  await vi.waitFor(() => expect(post()?.disabled).toBe(false), { timeout: 5_000 });
+  expect(liveHolds()).toBe(true);
+
+  // Another song keeps the video too, and says why it cannot go up with it.
+  await press("Song: Midnight Waves. Change the sound");
+  await press("Back");
+  await press("Play Harbor Lights by tidewater.pirate");
+  await press("Next");
+  await vi.waitFor(() => expect(root.querySelector("[data-song-choice-screen]")?.getAttribute("aria-label")).toBe("Start"));
+  await press("Next");
+  await vi.waitFor(() => expect(post()?.disabled).toBe(true), { timeout: 5_000 });
+  expect(root.querySelector("[data-video-review-frame]")).not.toBeNull();
+  expect(liveHolds()).toBe(true);
+  await press("Back to capture");
+  await press("Keep");
+  expect(post()).toBeTruthy();
+  await press("Back to capture");
+  await press("Discard");
+  await vi.waitFor(() => expect(liveHolds()).toBe(false));
+}, 30_000);
+
+test("going back to the songs calls off a Next that was still being checked", async () => {
+  disposers.push((stories.Recording as { beforeEach: () => () => void }).beforeEach());
+  const root = document.createElement("div");
+  document.body.append(root);
+  const ready = jsdomPhonePorts().songPreflight;
+  let answer!: () => void;
+  const held = new Promise<void>((resolve) => { answer = resolve; });
+  let answered = 0;
+  disposers.push(render(() => (
+    <CommunityPostComposer
+      open
+      onOpenChange={() => {}}
+      community={RECORDED_COMMUNITY}
+      accountId="22222222-2222-4222-8222-222222222222"
+      client={mediaClient(() => "csrf-1", async () => { throw new Error("unused"); })}
+      video={jsdomPhonePorts({
+        songPreflight: async (request, signal) => {
+          if (request.body.interval) { await held; answered += 1; }
+          return ready(request, signal);
+        },
+      })}
+      initialMode="video"
+      initialVideo={{ song: { postId: RECORDED_SONG.postId, communityId: RECORDED_COMMUNITY.id } }}
+    />
+  ), root));
+  const screen = () => root.querySelector("[data-song-choice-screen]");
+  const press = async (name: string) => userEvent.click(await vi.waitFor(() => {
+    const found = [...root.querySelectorAll("button")].find((each) =>
+      (each.getAttribute("aria-label") ?? each.textContent?.trim()) === name);
+    expect(found, name).toBeTruthy();
+    expect(found!.disabled, name).toBe(false);
+    return found!;
+  }, { timeout: 5_000 }));
+  await press("Next");
+  await press("Back");
+  await vi.waitFor(() => expect(screen()?.getAttribute("aria-label")).toBe("Song"));
+  answer();
+  await vi.waitFor(() => expect(answered).toBeGreaterThan(0), { timeout: 5_000 });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  expect(screen()?.getAttribute("aria-label")).toBe("Song");
+  expect(screen()?.getAttribute("aria-hidden")).toBeNull();
+}, 20_000);
 
 test("a video replaced after changing its song is never the one posted", async () => {
   const { host, open } = twoTabs();
@@ -840,13 +947,11 @@ test("mobile composer preview and Use each issue one proof via readMobileSong an
     return btn!;
   }, { timeout: 5_000 });
   await userEvent.click(rowButton);
-  const useButton = await vi.waitFor(() => {
+  const nextButton = await vi.waitFor(() => {
     const playToggle = host.querySelector<HTMLButtonElement>(
       'button[aria-label="Pause Midnight Waves"][aria-pressed="true"]',
     );
-    const btn = host.querySelector<HTMLButtonElement>(
-      'button[aria-label="Use Midnight Waves"]',
-    );
+    const btn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Next");
     expect(playToggle).toBeTruthy();
     expect(btn).toBeTruthy();
     expect(createdUrls).toHaveLength(1);
@@ -856,8 +961,8 @@ test("mobile composer preview and Use each issue one proof via readMobileSong an
   expect(audios).toBe(1);
   expect(revokedUrls).toHaveLength(0);
 
-  // Tap Use: preview URL is revoked once, Use reads once more (2 proofs total, not 4).
-  await userEvent.click(useButton);
+  // Tap Next: preview URL is revoked once, Next reads once more (2 proofs total, not 4).
+  await userEvent.click(nextButton);
   await vi.waitFor(() => expect(host.querySelector<HTMLElement>("[data-song-track]")?.dataset.songTrack).toBe("drawn"), { timeout: 5_000 });
   expect(proofs).toBe(2);
   expect(audios).toBe(2);

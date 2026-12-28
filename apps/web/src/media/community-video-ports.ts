@@ -65,6 +65,7 @@ export function createCommunityVideoPorts(options: {
       authorId: post.manifest.authorId,
       transactionHash: post.transactionHash,
       title: post.manifest.title,
+      artist: post.artist ?? "",
     };
   };
   const assertSameFeedSong = (
@@ -167,6 +168,7 @@ export function createCommunityVideoPorts(options: {
     return {
       postId: request.postId,
       title: published.song.title,
+      artist: published.song.artist,
       audioUrl: new URL(
         `/api/public/posts/${request.postId}/audio`,
         owner.current.community.origin,
@@ -198,6 +200,7 @@ export function createCommunityVideoPorts(options: {
       return {
         postId,
         title: expected.title,
+        artist: expected.artist,
         audioUrl,
       };
     }
@@ -227,6 +230,7 @@ export function createCommunityVideoPorts(options: {
     return {
       postId,
       title: expected.title,
+      artist: expected.artist,
       audioUrl: url,
       readBytes: async (reading) => {
         owner.assert();

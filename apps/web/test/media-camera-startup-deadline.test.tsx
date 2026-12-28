@@ -369,6 +369,12 @@ async function mountCaptureHarness(options: HarnessOptions) {
           artist: "",
           artworkSrc: null,
         },
+        {
+          postId: "0x" + "9".repeat(64),
+          title: "Other Song",
+          artist: "",
+          artworkSrc: null,
+        },
       ],
     }),
     songPreflight: async (request) => ({
@@ -471,9 +477,13 @@ async function mountCaptureHarness(options: HarnessOptions) {
       await vi.advanceTimersByTimeAsync(450);
       expect(findButton(host, "Next")?.disabled ?? true).toBe(true);
       if (options.lateDuration === "changed") {
-        const change = findButton(host, "Change");
-        expect(change).toBeDefined();
-        change!.click();
+        const back = findButton(host, "Back");
+        expect(back).toBeDefined();
+        back!.click();
+        await settleAsync();
+        findButton(host, "Play Other Song")!.click();
+        await settleAsync();
+        findButton(host, "Next")!.click();
         await settleAsync();
         expect(host.textContent).not.toContain("This song’s length couldn’t load.");
       }
