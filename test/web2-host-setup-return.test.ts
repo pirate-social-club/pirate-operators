@@ -135,21 +135,30 @@ class Setup(m.Setup):
     def place(self, *args): self.state = base
     def directory(self, *args): pass
     def node(self, *args, **kwargs):
+        if "primary-trust" in args: return {"state": "challenge-only"}
         if "returned" in self.done: raise m.Stop("placed_twice")
+        if private: return {"placed": 1, "accounts": {}, "names": {"hns": {"name": "a.example", "primary": {"tls": {"hnsHostname": "a.example"}}}}}
         return {"placed": 1, "accounts": {}, "names": {"hns": {"name": "site.hns-test"}}}
     def save(self, name, value):
         super().save(name, value)
         if name == "returned": raise m.Stop("interrupted_after_placement")
     def issuer(self): raise m.Stop("issuer_reached")
+    # The next test covers the writer. Here it has already reserved its pair.
+    def services(self): return "{}"
+    def writer_here(self, services): return private
+    def writer_ready(self): return {"paidOwner": "0x8"}
+    def playback_pair(self): return {"serviceHash": "8"}
+private = sys.argv[5] == "private"
 s = Setup(Machine(), {"hostname": "a.example", "serverIpv4": "203.0.113.10", "hnsHostname": "site.hns-test",
     "features": [], "ports": {}, "drawingSender": False, "serviceUser": "u", "shipment": {"sha256": "1" * 64},
     "returning": {"directory": sys.argv[3], "copySha256": sys.argv[4]}})
 (s.root / "requests").mkdir(parents=True, exist_ok=True)
 s.done = {"verify": {}, "clear": True, "tools": str(base)}
+if private:
+    del s.c["hnsHostname"]
+    s.c.update(hostnameMode="hns-primary", features=["live"], services={})
 try:
     s.recorded()
-    if sys.argv[5] == "private":
-        s.c.update(hostnameMode="hns-primary", features=["live"])
     s.steps()
 except m.Stop as stop: print(stop.report["error"])
 `, program, base, directory, copySha256, interrupt === "private" ? "private" : interrupt ? "interrupt" : "continue"]);
@@ -166,12 +175,13 @@ except m.Stop as stop: print(stop.report["error"])
   return { base, opened, other, digest, deliver, resume, interruptCleanup };
 }
 
-test("a resumed private Live return cannot clean up the copy or create credentials", async t => {
-  const { opened, digest, deliver, resume } = await resumeFixture(t);
+// Refused here, the site could never finish, and every key of it would stay in the clear.
+test("a resumed return with private Live goes on and removes the opened copy", async t => {
+  const { base, opened, digest, deliver, resume } = await resumeFixture(t);
   await deliver(opened, digest);
-  assert.equal(await resume(), "interrupted_after_placement");
-  assert.equal(await resume(opened, digest, "private"), "private_live_return_refused");
-  assert.equal((await readFile(join(opened, "copy-sha256"), "utf8")).trim(), digest);
+  assert.equal(await resume(opened, digest, "private"), "interrupted_after_placement");
+  assert.equal(await resume(opened, digest, "private"), "issuer_reached");
+  assert(!(await readdir(base)).includes("opened"));
 });
 
 // Losing the marker during removal could strand a placed return or place it twice.
@@ -297,6 +307,56 @@ print(json.dumps([error, calls]))`, program, base, JSON.stringify({ returning: {
   assert.deepEqual(await go(here, "ready"), [null, ["--status", "ask", "place"]]);
   // A writer somewhere else is not on this server to be asked.
   assert.deepEqual(await go({ ...here, swarmNodeUrl: "https://writer.example" }, "synchronizing"), [null, ["ask", "place"]]);
+});
+
+// Ways to fail: the copy is placed before the new writer reserved its rights, and then setup can
+// never make them; a power cut in between loses the pair; another pair is taken after it.
+test("a return with private Live saves the new writer's pair before anything is placed", async (t) => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), "setup-return-"))), opened = join(base, "opened");
+  t.after(() => rm(base, { recursive: true, force: true }));
+  await mkdir(opened, { mode: 0o700 });
+  await writeFile(join(base, "install-writer.py"), "", { mode: 0o644 });
+  const services = JSON.stringify({ live: { hostWallet: "0x9", gnosisRpcUrls: [] } });
+  await writeFile(join(base, "services.json"), services);
+  const named = { services: { file: join(base, "services.json"), sha256: createHash("sha256").update(services).digest("hex") } };
+  const go = async (choices: object, right: string, cut = false) => {
+    const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, json, sys
+from pathlib import Path
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+base, right, cut, calls = Path(sys.argv[2]), sys.argv[4], sys.argv[5] == "true", []
+class Checked(m.Setup):
+    def node(self, script, *args, **options):
+        saved = json.loads((self.root / "steps.json").read_text())["playback_pair"]["serviceHash"]
+        calls.append(["place", saved, json.loads(Path(args[3]).read_text())["writer"]])
+        if cut: raise m.Stop("cut")
+        return {}
+class Machine(m.Host):
+    setup = keys = library = base
+    writer = base / "install-writer.py"
+    def interactive(self): return True
+    def ask(self, prompt): calls.append("ask"); return "203.0.113.5"
+    def own(self, path): pass
+    def root(self, argv, **options):
+        calls.append(argv[4])
+        if argv[4] == "--status": return 0, json.dumps({"status": "ready", "site": "a.example", "public": {"paidOwner": "0x8"}})
+        return 0, json.dumps({"site": argv[5], "serviceIP": argv[6], "serviceHash": right, "playbackHash": "9",
+            **{k: k for k in ("writerHost", "gatewayHost", "paidOwner", "probeReference", "probeSha256")}})
+s = Checked(Machine(), {"hostname": "a.example", "serverIpv4": "203.0.113.10", "hostnameMode": "hns-primary", "features": ["live"], **json.loads(sys.argv[3])})
+(s.root / "requests").mkdir(parents=True, exist_ok=True)
+if (s.root / "steps.json").exists(): s.done = json.loads((s.root / "steps.json").read_text())
+s.state, s.done["tools"] = base, "/tools"
+try: s.returned(); error = None
+except m.Stop as stop: error = stop.report["error"]
+print(json.dumps([error, calls]))`, program, base, JSON.stringify({ returning: { directory: opened, copySha256: "a".repeat(64) }, ...choices }),
+      right, String(cut)]);
+    return JSON.parse(stdout) as unknown;
+  };
+  const asked = ["--status", "--reserve-playback", "ask", ["place", "8", { serviceHash: "8", paidOwner: "0x8" }]];
+  assert.deepEqual(await go({}, "8"), ["hns_primary_live_refused", []], "without a services file nothing is asked");
+  assert.deepEqual(await go(named, "8", true), ["cut", asked]);
+  assert.deepEqual(await go(named, "7"), ["live_writer_admission_changed", ["--status", "--reserve-playback"]]);
+  assert.deepEqual(await go(named, "8"), [null, asked]);
 });
 
 /** One step of the shipped program, with the answers of the release's checks invented. */

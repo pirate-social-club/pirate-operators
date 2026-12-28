@@ -793,10 +793,10 @@ test("active-discussion generation 1 renewal requires current unopened evidence 
   assert((await lstat(oversize.restoreCompletedPath)).size > 16 * 1024 ** 2);
   await assert.rejects(inspect(), { ...unsettled, status: 409 });
 
-  // The same receipt and manifests must pass when discussion is dormant.
+  // A site that came back from a copy has its comments too, so it gets no exception.
   const returnPath = join(host.dir, "web2-return.json");
   await writePrivateBytes(returnPath, "{}\n");
-  assert.deepEqual(await inspect(), expectedSettled);
+  await assert.rejects(inspect(), { ...unsettled, status: 409 });
   await unlink(returnPath);
 
   // Same inventory, now with independently pinned current evidence.
@@ -819,15 +819,15 @@ test("active-discussion generation 1 renewal requires current unopened evidence 
   }
   await unlink(pinPath);
 
-  // Copy-return dormant site bypasses active-discussion unopened requirement.
+  // Neither does it for a receipt that does not say whether the upgrade ever opened.
   await writeGen1RestoreArtifacts(host, {
     withOriginalNative: true,
     with437Fields: false,
-    restoreId: "restore-disc-dormant",
+    restoreId: "restore-disc-returned",
   });
   await assert.rejects(inspect(), unsettled);
   await writePrivateBytes(join(host.dir, "web2-return.json"), "{}\n");
-  assert.deepEqual(await inspect(), expectedSettled);
+  await assert.rejects(inspect(), unsettled);
 });
 
 test("non-discussion renewal authenticates a present failed upgrade without requiring unopened status", async (t) => {

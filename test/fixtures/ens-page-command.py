@@ -94,6 +94,7 @@ def handoff(base):
 
 
 primary = "bindingDirectory" in site
+adding = primary and option == "--names"
 temporary = tempfile.TemporaryDirectory()
 if site.get("handoff"):
     cli, argv = handoff(Path(temporary.name).resolve())
@@ -118,7 +119,7 @@ class Fixture:
                                                   input=json.dumps(request).encode()))
 
     def folder(self, path):
-        assert not primary, "unexpected Wizard or ENS preparation"
+        assert not adding, "unexpected Wizard or ENS preparation"
 
     def get(self, path):
         return Path(path).read_bytes()
@@ -130,9 +131,11 @@ class Fixture:
 
 class Command(owner.Approved):
     def compose(self, action, **request):
-        assert not primary, "unexpected ENS lookup"
-        assert action == "ens" and request["ensName"] == "community-test.eth"
-        assert request["ensKey"]["label"] == "rehearsal-listener" and request["ensKey"]["ipns"]
+        assert not adding, "unexpected ENS lookup"
+        assert action == "ens" and request["ensName"] == site.get("ensName", "community-test.eth")
+        assert request["ensKey"]["label"] == site.get("label", "rehearsal-listener") and request["ensKey"]["ipns"]
+        # Only the installed page for phones names the one that may follow it.
+        assert request.get("next") == ({"previous": site["member"]} if primary else None)
         return {"state": "ready", "content": "ipns", "admissionFile": site["file"]}
 
 
@@ -152,7 +155,7 @@ class Command(owner.Approved):
             assert "first" not in self.h.done
 
     def rest(self):
-        if primary:
+        if adding:
             assert not self.h.done["candidate"]["names"]
             if "plan" in self.h.done:
                 super().rest()  # Every approval step must already be present.
@@ -165,9 +168,8 @@ class Command(owner.Approved):
 def member_retry():
     steps = h.state / "steps.json"
     installed = json.loads(steps.read_bytes())["facts"]
-    adding = option == "--names"
     assert installed["hostnameMode"] == "hns-primary" and installed["origin"] == site["origin"]
-    assert installed["names"]["hns"] and installed["names"]["ens"] == (not adding)
+    assert installed["names"]["hns"] and not installed["names"]["ens"]
     assert installed["names"]["primary"]["name"] == installed["origin"].removeprefix("https://")
     options = [*argv, "--check", "--speech-units", "900", "--member-speech-units", "80", "--guest-speech-units", "40"]
 
@@ -218,7 +220,7 @@ def member_retry():
     assert not h.approval_expired()
     approved = json.dumps(snapshot())
     retry([*options, option], options, approved)
-    pending = {"hns": None, "ens": site["ensName"]} if adding else {"page": "replace"}
+    pending = {"hns": None, "ens": site["ensName"]}
     save_step("names", None)
     retry(argv, argv, approved)
     save_step("names", pending)
@@ -226,13 +228,10 @@ def member_retry():
 
     # An older approval for the rejected selection itself cannot be reused,
     # even when the option matches the cached candidate exactly.
-    h.done["candidate"]["names"] = {"ens": site["ensName"]} if adding else pending
-    if adding:
-        h.done["candidate"]["value"]["ensMirrorAdmission"] = {"file": "old"}
-    else:
-        h.done["candidate"]["value"]["ensPageChange"] = {"action": "replace", "file": "old"}
+    h.done["candidate"]["names"] = {"ens": site["ensName"]}
+    h.done["candidate"]["value"]["ensMirrorAdmission"] = {"file": "old"}
     save_step("names", pending)
-    retry(options if adding else [*argv, option], options if adding else argv)
+    retry(options, options)
     return {"checked": option, "names": h.done["candidate"]["names"]}
 
 
@@ -279,7 +278,7 @@ if site.get("handoff"):
         assert not approvals and "plan" not in h.done and "owner" not in h.done
         plain = h.done["candidate"]
         assert "ensPageChange" not in plain["value"] and h.done["first"]["plan"] == site["plainPlan"]
-        if primary:
+        if adding:
             result = member_retry()
         else:
             assert cli.upgrade(*cli.arguments([*argv, option])) == 3

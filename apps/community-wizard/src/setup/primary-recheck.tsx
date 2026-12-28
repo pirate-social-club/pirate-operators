@@ -28,6 +28,7 @@ export function PrimaryOpeningPage(props: { awaitingApproval: boolean; onSetting
 export function PrimaryRecheckPage(props: {
   hostname: string;
   ipv4: string;
+  phones?: boolean;
   state: PrimaryRecheckView["state"];
   disabled?: boolean;
   error?: string;
@@ -47,6 +48,9 @@ export function PrimaryRecheckPage(props: {
           <dd dir="ltr">{props.ipv4}</dd>
         </div>
       </dl>
+      <Show when={props.phones}>
+        <p class="text-muted-foreground">The .eth page will send phones to this address after you publish it.</p>
+      </Show>
       <Show when={props.onApprove}>
         <Button disabled={props.disabled} onClick={() => props.onApprove?.()} size="lg" type="button">
           Approve this server

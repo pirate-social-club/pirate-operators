@@ -182,6 +182,10 @@ export type CheckedMemberReceipt = Omit<CheckedListenerReceipt, "schema"> & {
   member: ReturnType<typeof parseMemberInstall>;
 };
 
+/** The installation that a member page names. A listener page names none. */
+export const receiptMember = (receipt: CheckedListenerReceipt | CheckedMemberReceipt) =>
+  receipt.schema === "pirate.member-offline-check/1" ? receipt.member : undefined;
+
 const receiptFields = ["schema", "canonicalOrigin", "expectedCommunityId", "sourceCommit",
   "rootCid", "carSha256", "releaseManifestSha256"];
 

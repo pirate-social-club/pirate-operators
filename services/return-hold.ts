@@ -3,18 +3,40 @@ import { CommunityError, exact, hashText, insist, jsonBody } from "../packages/c
 import { current } from "../packages/rewards/group-slots.ts";
 import type { OfferRow, RewardStore } from "../packages/rewards/store.ts";
 import { liveSetupKey, type StoredLiveSetup } from "./community-live-setup.ts";
-import { LOST_LIVE, REVIEW_LIVE, RETURN_HOLD, type LostLive, type ReturnHold } from "./return-hold-file.ts";
+import { LOST_LIVE, REVIEW_LIVE, RETURN_HOLD, RETURN_PERMIT, type LostLive, type ReturnHold } from "./return-hold-file.ts";
 import type { UpgradeHold } from "./upgrade-hold.ts";
 
 /** After a return the owner releases each of these on the site. */
-export const HELD_WORK = ["broadcasts", "payouts", "drawings"] as const;
+export const HELD_WORK = ["broadcasts", "comments", "payouts", "drawings"] as const;
 export type HeldWork = (typeof HELD_WORK)[number];
 type Held = UpgradeHold & { DB: D1Database; MEDIA?: R2Bucket };
 
-/** Null only without the file. Anything unreadable throws. */
+/** Null only without a hold and without a permit. Anything unreadable throws. A
+ * permit whose hold is gone, or is another one, throws a code of its own: that
+ * does not pass by itself. */
 export async function returnHold(env: UpgradeHold): Promise<ReturnHold | null> {
   if (!env.UPGRADE_HOLD) return null;
-  const answer = await env.UPGRADE_HOLD.fetch("http://upgrade-hold/" + RETURN_HOLD);
+  const hold = await holdFile(env.UPGRADE_HOLD);
+  const permit = await env.UPGRADE_HOLD.fetch("http://upgrade-hold/" + RETURN_PERMIT);
+  const text = await permit.text();
+  if (permit.status === 404) return hold;
+  insist(permit.ok, "community_return_unread", 503);
+  insist(hold && samePermit(hold, text), "community_return_hold_unconfirmed", 409);
+  return hold;
+}
+/** The first start checked the permit's signature and compared both files. Here
+ * they are only compared, so a permit can keep work on hold and never free it. */
+function samePermit(hold: ReturnHold, text: string) {
+  try {
+    const { body } = JSON.parse(text) as { body: { schema?: string; copySha256?: string } };
+    return body.schema === "pirate.web2-community-return/1" && /^[0-9a-f]{64}$/.test(hold.copySha256) &&
+      body.copySha256 === hold.copySha256;
+  } catch {
+    return false;
+  }
+}
+async function holdFile(plans: NonNullable<UpgradeHold["UPGRADE_HOLD"]>): Promise<ReturnHold | null> {
+  const answer = await plans.fetch("http://upgrade-hold/" + RETURN_HOLD);
   if (answer.status === 404) return null;
   insist(answer.ok, "community_return_unread", 503);
   const hold = await answer.json<Partial<ReturnHold>>();
@@ -28,7 +50,7 @@ const released = async (db: D1Database, hold: ReturnHold, work: HeldWork) =>
   await db.withSession("first-primary").prepare("SELECT 1 AS yes FROM karaoke_state WHERE key=?")
     .bind(key(hold, work)).first("yes") === 1;
 
-/** Free only without the file, or with the owner's release for this return. */
+/** Free only without either file, or with the owner's release for this return. */
 export async function heldAfterReturn(env: Held, work: HeldWork) {
   try {
     const hold = await returnHold(env);
@@ -118,8 +140,11 @@ export async function returnReleaseApi(request: Request, env: Held, ports: {
   freshController(): Promise<string>;
   /** Null without Rewards. */
   rewards(): RewardStore | null;
+  /** The signed settings have no comments, so there are none to start. */
+  withoutComments?: boolean;
   now?: () => number;
 }) {
+  const offered = HELD_WORK.filter((work) => work !== "comments" || !ports.withoutComments);
   const url = new URL(request.url), { context } = ports, releasing = url.pathname === "/api/operator/return/release";
   if (!releasing && url.pathname !== "/api/operator/return") return null;
   insist(request.method === (releasing ? "POST" : "GET") && !url.search, "not_found", 404);
@@ -127,7 +152,9 @@ export async function returnReleaseApi(request: Request, env: Held, ports: {
   const controller = (await ports.freshController()).toLowerCase();
   insist(session.wallet.toLowerCase() === controller, "community_owner_required", 403);
 
-  const hold = await returnHold(env).catch(() => { throw new CommunityError("community_return_unread", 503); });
+  const hold = await returnHold(env).catch((error) => {
+    throw error instanceof CommunityError ? error : new CommunityError("community_return_unread", 503);
+  });
   if (!hold) {
     insist(!releasing, "community_return_not_held", 409);
     return { held: [], drawings: [] };
@@ -141,7 +168,7 @@ export async function returnReleaseApi(request: Request, env: Held, ports: {
   const rewardsOff = !store && await env.DB.withSession("first-primary")
     .prepare("SELECT 1 AS yes FROM reward_programs LIMIT 1").first("yes") === 1;
   if (releasing) {
-    const body = await jsonBody(request, 65536), work = HELD_WORK.find((name) => name === body.work);
+    const body = await jsonBody(request, 65536), work = offered.find((name) => name === body.work);
     insist(work, "invalid_return_release");
     exact(body, work === "drawings" ? ["work", "offerIds"] : ["work"]);
     insist(work !== "drawings" || !rewardsOff, "community_return_rewards_off", 409);
@@ -160,7 +187,8 @@ export async function returnReleaseApi(request: Request, env: Held, ports: {
     insist(meta.changes, "session_required", 401);
   }
   const held: HeldWork[] = [];
-  for (const work of HELD_WORK) if (!await released(env.DB, hold, work)) held.push(work);
-  const lost = lives.length ? { lostLives: lives } : {};
-  return held.includes("drawings") ? { held, drawings, ...(rewardsOff && { rewardsOff }), ...lost } : { held, drawings: [], ...lost };
+  for (const work of offered) if (!await released(env.DB, hold, work)) held.push(work);
+  const lost = lives.length ? { lostLives: lives } : {}, { copiedAt } = hold;
+  const about = { ...(copiedAt && held.includes("comments") && { copiedAt }), ...lost };
+  return held.includes("drawings") ? { held, drawings, ...(rewardsOff && { rewardsOff }), ...about } : { held, drawings: [], ...about };
 }

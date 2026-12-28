@@ -84,12 +84,16 @@ from pathlib import Path
 s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
 returned, change = json.loads(sys.argv[3]), json.loads(sys.argv[4])
 class Checked(m.Setup):
-    def node(self, script, *args, **options): return change["ens"] if args[1] == "ens" else json.loads(Path(args[3]).read_text())
+    def node(self, script, *args, **options):
+        request = json.loads(Path(args[3]).read_text())
+        if args[1] == "ens": asked.append(request)
+        return change["ens"] if args[1] == "ens" else request
     def write(self, path, data, *args, **options): path.parent.mkdir(parents=True, exist_ok=True); path.write_text(data)
     def directory(self, path, *args, **options): return Path(path)
 class Machine(m.Host):
     setup = keys = Path(sys.argv[2])
     def low_ports_restricted(self): return change.get("low", False)
+asked = []
 s = Checked(Machine(), {"hostname": "${hostname}", "serverIpv4": "${serverIpv4}", "features": [], "drawingSender": False, "serviceUser": "u",
     "ports": {"front": 1, "inner": 2, "upstream": 3}, "shipment": {"sha256": "1"}, "returning": {"copySha256": "2"}, **change.get("choices", {})})
 s.inbox = s.root / "inbox"; s.inbox.mkdir(parents=True, exist_ok=True)
@@ -101,7 +105,9 @@ try:
     s.recorded()
     s.check_names()
     out = {"choice": s.ens_choice(), "offered": s.offered(), "redirect": s.redirect(), "identities": s.identities()}
-    if "ens" in change: s.ens()
+    if "ens" in change:
+        s.ens()
+        out["asked"] = asked
     if "review" in change:
         s.saved = {"review": change["review"]}
         with redirect_stdout(said): s.names_back()
@@ -204,6 +210,22 @@ test("both names come back with their old keys, and both answer", { timeout: 120
     try { await edge?.stop(); } finally { await ingress.close(); }
   }
   assert.equal(page.rootCid, next.rootCid);
+});
+
+test("a page for phones is asked for with its old record and this server, and the owner is told what waits", async (t) => {
+  const { f } = await lostSite(t), member = { phone: { ipv4: "203.0.113.9" } };
+  const primary = { tls: { hnsHostname: hostname }, records: ["r"] };
+  const ens = { ensName: ENS, ensKey: { label: "l", ipns: "k" }, publishedRootCid: "old", member };
+  const choices = { hostnameMode: "hns-primary" }, returned = (page: object) => ({ names: { hns: { name: hostname, newKey: false, primary }, ens: page } });
+  const review = { ensMirror: { ens: ENS, rootCid: "new", mirrors: ["old", "new"], returnedRootCid: "old" } };
+  const made = { state: "ready", ensName: ENS, content: "ipns", admissionFile: "/k/admission.json", rootCid: "new", memberSha256: "3" };
+  const phones = await setup(f.at("run"), returned(ens), { choices, review, ens: made });
+  assert.deepEqual(phones.asked.map((row: { next: unknown }) => row.next), [{ previous: member, returned: { state: "/s", serverIpv4 } }]);
+  assert.match(phones.said.next, /publishes it once.*Until then, phones that open this name try the old server/);
+  const { member: _, ...listener } = ens;
+  const other = await setup(f.at("other-run"), returned(listener), { choices, review, ens: made });
+  assert.deepEqual(other.asked.map((row: object) => "next" in row), [false]);
+  assert.doesNotMatch(other.said.next, /phones/);
 });
 
 test("a name that would be missing, or needs a new record, is said before anybody signs", async (t) => {
