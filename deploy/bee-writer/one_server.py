@@ -730,7 +730,8 @@ def watch(host, run=Path("/run/pirate-writer"), now=time.time):
 
 def command(args, host, setup, load):
     """`--status`, `--watch`, `--site FILE`, `--reserve-playback SITE IPV4 STATE` and `--bind-playback SITE IPV4
-    STATE SERVICE_DIGEST FEED_OWNER`, run from the installed copy. None for any other use."""
+    STATE SERVICE_DIGEST FEED_OWNER`, run from the installed copy. `--programs PAYLOAD` runs from the copy that an
+    upgrade has checked. None for any other use."""
     if args == ["--status"] or args == ["--watch"]:
         require(os.geteuid() == 0, "root_required")
         seen = status(host) if args == ["--status"] else watch(host)
@@ -740,6 +741,11 @@ def command(args, host, setup, load):
         kept = host.etc / CHOICES
         require(kept.exists(), "writer_not_installed")
         print(json.dumps(setup(host, load(kept), host.library).join(args[1])))
+        return 0
+    if len(args) == 2 and args[0] == "--programs":
+        kept = host.etc / CHOICES
+        require(kept.exists(), "writer_not_installed")
+        print(compact(setup(host, load(kept), args[1]).renew()))
         return 0
     if len(args) == 4 and args[0] == "--reserve-playback":
         kept = host.etc / CHOICES

@@ -23,7 +23,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # Isolated mode leaves this folder out.
-from one_server import OneServer, OneServerHost, command, status  # noqa: E402
+from one_server import OWN_FILES, OneServer, OneServerHost, command, status  # noqa: E402
 from writer_binding import BINDINGS, MIB, READ, BindingFile, Stop, compact, require, strict_json  # noqa: E402
 
 PROGRAMS = {
@@ -178,6 +178,26 @@ class Setup(OneServer, BindingFile):
         self.settings("public.json", sites)
         self.put_unit(PROXY, self.proxy_unit(len(sites)))
         self.start(PROXY, "bee-proxy.mjs", "viewer-pieces.mjs", "public.json", "node")
+
+    def renew(self):
+        """`--programs`: this release's proxy, on the settings, rights and records that are there. Bee keeps running.
+        After a stop anywhere the same command finishes it, or another release's takes it back."""
+        with self.locked():
+            rows = list(self.listed())
+            require(len(rows) == 2 and rows[0] and rows[0] == rows[1], "writer_not_installed")
+            self.proxy, names = self.h.account(PROXY), ("node", "bee-proxy.mjs", "viewer-pieces.mjs")
+            for name in names:
+                require(self.digest(self.payload / name) == PROGRAMS[name], "payload_digest_mismatch", file=name)
+            # A proxy that refuses these settings never replaces the one that runs with them.
+            self.h.check_settings([str(self.payload / "node"), "--input-type=module", "-e", CHECK, str(self.payload / "bee-proxy.mjs"),
+                                   str(self.h.etc / "public.json")], self.proxy)
+            self.binding_file()
+            self.programs(names)
+            for name in OWN_FILES:
+                self.put_file(self.h.library, name, (Path(__file__).parent / name).read_text())
+            self.put_unit(PROXY, self.proxy_unit(len(rows[0])))
+            self.start(PROXY, "bee-proxy.mjs", "viewer-pieces.mjs", "public.json", "node")
+        return {"status": "renewed"}
 
     # Programs, node identity and services.
 

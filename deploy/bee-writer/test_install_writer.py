@@ -15,6 +15,8 @@ What could go wrong, and what each case below proves:
 11. Beside a site: a lost record of paid storage is not told, or a broken firewall stops the report.
 12. Beside a site: a Live is sold although the proxy cannot write the record of it, or the proof
     leaves a file, or changes the record.
+13. Beside a site: a new proxy touches a key, right, setting or record of storage, restarts Bee, or
+    cannot be finished or taken back after a stop.
 Every name, hash, owner and batch here is synthetic. Root is only root of this namespace.
 """
 import contextlib
@@ -1067,6 +1069,65 @@ class BesideSite(Case):
                 if before is not None:
                     self.assertEqual(key.read_bytes(), before)
         self.assertGreater(n, 60)
+
+    def renewal(self, text):
+        """Another release's proxy in a folder of its own, as an upgrade makes it."""
+        payload = Path(tempfile.mkdtemp(dir="/tmp/work"))
+        for name in ("node", "bee-proxy.mjs", "viewer-pieces.mjs"):
+            (payload / name).write_bytes(text if name == "bee-proxy.mjs" else name.encode())
+        pins = {**iw.PROGRAMS, "bee-proxy.mjs": hashlib.sha256(text).hexdigest()}
+        def run(host):
+            with mock.patch.object(iw, "PROGRAMS", pins), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(osv.command(["--programs", str(payload)], host, iw.Setup, iw.load_choices), 0)
+        return run
+
+    def kept(self, host):
+        """Everything except the programs, the proxy's unit and its start record, times and inodes included."""
+        own = (str(host.library), str(host.system), str(host.state / f"started-{iw.PROXY}.json"), str(host.state))
+        return {path: row for path, row in picture(host.etc.parent.parent).items()
+                if not path.startswith(own[:2]) and path not in own[2:] and row[-1] is not None}
+
+    def test_a_new_proxy_changes_nothing_else_and_goes_back_after_a_stop_at_every_write(self):
+        new, old = self.renewal(b"another proxy"), self.renewal(b"bee-proxy.mjs")
+        for n in itertools.count():
+            root = fresh()
+            host = Beside(root)
+            self.waits(host)
+            self.joined(host)
+            before, unit = self.kept(host), (host.system / f"{iw.PROXY}.service").read_bytes()
+            self.assertTrue(any(path.endswith("keys/swarm.key") for path in before) and any(path.endswith("bee.password") for path in before))
+            host.calls.clear()
+            with on(Disk(root, stop_after=n)) as disk:
+                try:
+                    new(host)
+                    whole = True
+                except Crash:
+                    whole = False
+            for again, text in ((new, b"another proxy"), (old, b"bee-proxy.mjs")):
+                with self.subTest(after=disk.log[-1:], text=text):
+                    again(host)
+                    self.assertEqual((host.library / "bee-proxy.mjs").read_bytes(), text)
+                    self.assertEqual((host.system / f"{iw.PROXY}.service").read_bytes(), unit)
+                    self.assertEqual(self.kept(host), before)
+            self.assertEqual({call[-1] for call in host.calls if call[0] == "restart"}, {iw.PROXY + ".service"})
+            self.assertEqual((host.inits, host.disks), (1, 1))
+            if whole:
+                break
+        self.assertGreater(n, 10)
+
+    def test_a_new_proxy_that_refuses_the_settings_or_is_not_whole_replaces_nothing(self):
+        host = Beside(fresh())
+        self.waits(host)
+        self.stops("writer_not_installed", lambda: self.renewal(b"another proxy")(host))
+        self.joined(host)
+        before = picture(host.library)
+        with mock.patch.object(host, "check_settings", side_effect=wb.Stop("proxy_settings_refused")):
+            self.stops("proxy_settings_refused", lambda: self.renewal(b"another proxy")(host))
+        with mock.patch.object(iw.Setup, "digest", return_value="0" * 64):
+            self.stops("payload_digest_mismatch", lambda: self.renewal(b"another proxy")(host))
+        (host.bindings / "batch-bindings.json").unlink()
+        self.stops("binding_file_lost", lambda: self.renewal(b"another proxy")(host))
+        self.assertEqual(picture(host.library), before)
 
     def test_a_lost_disk_never_makes_a_second_key(self):
         host = Beside(fresh())
