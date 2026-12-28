@@ -23,10 +23,10 @@ type Forward = (op: Operation, signal: AbortSignal) => Promise<Response>;
 const hang: Forward = (_, signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
 const health = () => Response.json({ status: "ok" });
 
-async function author(t: TestContext, forward: Forward) {
+async function author(t: TestContext, forward: Forward, bind = true) {
   const folder = await mkdtemp(join(tmpdir(), "author-")), state = { custody: true };
   const server = createServer(socket => serveAuthor(socket, async () => ({ identity: { feedOwner: owner } as never,
-    async custody() { assert(state.custody); }, forward })));
+    async custody() { assert(state.custody); }, forward }), async () => { assert(state.custody); }));
   await once(server.listen(join(folder, "s")), "listening");
   const socket: Socket = connect(join(folder, "s"));
   t.after(async () => { socket.destroy(); server.close(); await rm(folder, { recursive: true, force: true }); });
@@ -38,8 +38,8 @@ async function author(t: TestContext, forward: Forward) {
     send({ id: mine, nonce, command, args });
     return Object.assign(reply, { id: mine });
   };
-  const lifetime = await call("bind", { records: {}, bootId });
-  assert.match(String(lifetime), /^0x[0-9a-f]{64}$/);
+  const lifetime = bind ? await call("bind", { records: {}, bootId }) : undefined;
+  if (bind) assert.match(String(lifetime), /^0x[0-9a-f]{64}$/);
   return { call, socket, state, lifetime };
 }
 
@@ -88,4 +88,18 @@ test("a changed custody or a request outside the list ends the connection", asyn
     void call("operation", change === "path" ? read("/wallet") : change === "owner" ? read(`/feeds/${"6".repeat(40)}/${hex("b")}`) : read("/health"));
     await closed;
   }
+});
+
+test("setup can ask what needs no record, and gets nothing else on that connection", async t => {
+  for (const next of ["custody", "ready", "operation", "check", "bind"]) {
+    const { call, socket } = await author(t, async () => assert.fail("no request may leave"), false);
+    assert.equal(await call("check"), "installed");
+    const closed = once(socket, "close");
+    void call(next, next === "operation" ? read("/health") : next === "bind" ? { records: {}, bootId } : null);
+    await closed;
+  }
+  const { call, socket, state } = await author(t, async () => health(), false), closed = once(socket, "close");
+  state.custody = false;
+  void call("check").then(() => assert.fail("a failed check has no answer"));
+  await closed;
 });

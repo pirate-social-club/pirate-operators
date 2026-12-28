@@ -12,7 +12,7 @@ import { hash } from "../linux/backend-state.ts";
 import { canonicalDigest } from "../linux/installed-records.ts";
 import type { Web2BootstrapRelease } from "../linux/installed-release.ts";
 import { allowed, decode, framed, type AuthorIdentity, type Operation, type Result } from "../linux/private-live-author-launcher.ts";
-import { isolated, verifyLiveRecords, type Installation } from "../linux/private-live-installed.ts";
+import { checkWriter, isolated, verifyLiveRecords, type Installation } from "../linux/private-live-installed.ts";
 import { authorUid } from "../linux/private-live-service.ts";
 import { authorPaths, selectsPaidLive, type LiveRecords } from "../linux/web2-live-release.ts";
 import { WRITER_PORT } from "../linux/writer-ingress.ts";
@@ -96,7 +96,8 @@ async function result(op: Operation, response: Response): Promise<Result> {
   return { status, headers, body: bytes.toString("base64") };
 }
 
-export function serveAuthor(socket: Socket, admit: (records: LiveRecords) => Promise<Peer>) {
+/** `installed` checks all that needs no record. Setup asks for it before the site has any. */
+export function serveAuthor(socket: Socket, admit: (records: LiveRecords) => Promise<Peer>, installed: () => Promise<unknown>) {
   const nonce = randomBytes(32).toString("hex");
   const end = new AbortController();
   const operations = new Map<number, AbortController>();
@@ -112,6 +113,11 @@ export function serveAuthor(socket: Socket, admit: (records: LiveRecords) => Pro
     const run = async () => {
       if (id === 1) {
         clearTimeout(first);
+        if (command === "check") {
+          assert(args === null);
+          await installed();
+          return "installed";  // No peer, so this connection can do nothing else.
+        }
         assert(command === "bind");
         const data = object(args);
         exact(data, ["records", "bootId"]);
@@ -248,6 +254,11 @@ async function installed() {
       await verified.current();
       await right();
     }, forward: (op, signal) => proxy(op, signal, { serviceIP, writerHost: site.writerHost }, right) };
+  }, async () => {
+    await isolated(policy, "author");
+    await checkWriter(selected.writerFiles);
+    await trusted();
+    await right();
   });
 }
 

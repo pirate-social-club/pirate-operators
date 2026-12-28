@@ -209,7 +209,7 @@ export async function simulatedAuthor(endpoint: string, file: string, identity: 
           return path === "/health" ? health(signal) : proxy(path, signal);
         },
       };
-    });
+    }, async () => {});
   });
   await once(control.listen(endpoint), "listening");
   return { close: async () => {

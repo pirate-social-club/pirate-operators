@@ -27,13 +27,17 @@ new ones.
 
 Each socket starts its program when the site connects. Both sockets start with
 the server, before the site. A socket takes one connection, so never connect to
-one as a test.
+one as a test. Only setup does, once, before the site runs.
 
 ## Order and repeats
 
 Setup makes and binds the two rights before the review. After the approval it
 copies the author's program, writes both settings, installs the units and
-starts the sockets. It can stop at any point, and the same command goes on.
+starts the sockets. Then it asks the installed author, through its real socket,
+whether it is isolated from the site, has its right and knows the writer. Setup
+cannot try a bind, the reader or an upload, because these need the records that
+the Wizard's Apply signs. It lists them under `notTried`, and the test Live
+below is the proof. Setup can stop at any point, and the same command goes on.
 Before every start of the Wizard it checks all of it again and refuses
 anything that changed:
 
@@ -44,6 +48,7 @@ anything that changed:
 | `installed_release_changed` | A file of the installed release differs from the reviewed release |
 | `private_live_installation_changed` | An installed program, setting or unit differs. `path` names it |
 | `private_live_socket_not_ready` | A socket does not listen. `next` has the command |
+| `private_live_author_refused` | The installed author does not start or refuses this server, so no Live could work |
 | `unit_name_in_use` | Another unit already has one of the four names |
 
 If the author, the reader, the writer or Bee is away, the site stays open and

@@ -5,6 +5,7 @@
 4. Setup replaces a unit of something else, or root writes where the service account chose.
 5. A socket that does not listen lets the Wizard start.
 6. The server cannot start a unit, and setup says nothing before the review.
+7. The author refuses this server, and setup still says that it is ready.
 """
 import hashlib
 import importlib.util
@@ -16,6 +17,7 @@ import socket
 import stat
 import sys
 import tempfile
+import threading
 
 spec = importlib.util.spec_from_file_location("setup", "deploy/linux/web2-host-setup-cli.py")
 setup = importlib.util.module_from_spec(spec)
@@ -34,11 +36,25 @@ class Host:
     drop_in = ""
     listens = True
     starts = 0
+    answer = b'{"id":1,"nonce":"n","result":"installed"}'
+
+    def author(self, listener):
+        """What stands behind the socket: one framed answer, or a closed connection."""
+        while True:
+            try:
+                connection, _ = listener.accept()
+            except OSError:
+                return
+            with connection:
+                size = int.from_bytes(connection.recv(4), "big")
+                self.asked.append(json.loads(connection.recv(size)) if size else None)
+                if self.answer:
+                    connection.sendall(len(self.answer).to_bytes(4, "big") + self.answer)
 
     def __init__(self, root):
         for name in ("setup", "keys", "library", "runtime", "system", "author_programs", "author_etc"):
             setattr(self, name, root / name)
-        self.left, self.sockets, self.fragments, self.tried = None, [], {}, []
+        self.left, self.sockets, self.fragments, self.tried, self.asked = None, [], {}, [], []
 
     def effect(self):
         if self.left is not None:
@@ -76,6 +92,8 @@ class Host:
                     s = socket.socket(socket.AF_UNIX)
                     s.bind(path)
                     os.chmod(path, 0o600)
+                    s.listen()
+                    threading.Thread(target=self.author, args=(s,), daemon=True).start()
                     self.sockets.append(s)
         elif argv[1] == "show":
             name = argv[3].replace("@setup.", "@.")
@@ -229,6 +247,7 @@ def changes(folder):
     refused(resume(host), "private_live_socket_not_ready")
     host.listens = True
     resume(host).private_ready()
+    assert host.asked == [{"id": 1, "nonce": "", "command": "check", "args": None}]  # Never beside a running site.
     # The files of the review count, never what the service account wrote later.
     put(root / "staged/private-author-units.json", b"{}")
     refused(resume(host), "private_live_preparation_changed")
@@ -264,10 +283,23 @@ def starts(folder):
     assert not list(host.system.iterdir())
 
 
+def refuses(folder):
+    """The author's answer decides, not the socket. Setup goes on once the author agrees."""
+    current = site(folder / "refuses")
+    host = current.h
+    good = host.answer
+    for host.answer in (b"", b"{}", b"[]", b"nothing", good.replace(b"installed", b"other")):
+        refused(resume(host) if "private_sockets" in current.done else current, "private_live_author_refused", "private_live")
+        assert "private_author" not in json.loads((current.root / "steps.json").read_bytes())
+    host.answer = good
+    resume(host).private_live()
+
+
 os.umask(0o022)
 # A socket path has at most 107 bytes, so not the runner's own temporary folder.
 with tempfile.TemporaryDirectory(dir="/tmp", prefix="live-") as temporary:
     stops = cuts(Path(temporary).resolve())
     changes(Path(temporary).resolve())
     starts(Path(temporary).resolve())
+    refuses(Path(temporary).resolve())
 print(json.dumps({"stops": stops}))

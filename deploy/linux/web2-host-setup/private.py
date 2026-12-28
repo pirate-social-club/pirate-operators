@@ -3,14 +3,18 @@
 The reader runs from the release as the service account. The author has its own
 account and a copy that belongs to root, because the site's account must not be
 able to change it or to read its right. The copy holds only the files it loads.
-Setup starts neither. Each socket starts its program when the site connects, and
-takes one connection, so setup never connects to try it.
+Each socket starts its program when the site connects, and takes one connection.
+Setup therefore asks the author only once, before the site runs: whether it is
+isolated, has its right and knows the writer. A bind needs the records that the
+Wizard's Apply signs later, and the reader refuses to start without them. Setup
+can try neither, and says so.
 """
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import stat
 
 from web2_host_setup_base import ID, MIB, require, settle
@@ -55,6 +59,21 @@ def content(path, owner, mode=None):
     return None
 
 
+def ask_author(path):
+    """One question in the author's own frames. None without a complete answer."""
+    question = json.dumps({"id": 1, "nonce": "", "command": "check", "args": None}, separators=(",", ":")).encode()
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(60)
+            s.connect(path)
+            s.sendall(len(question).to_bytes(4, "big") + question)
+            with s.makefile("rb") as answer:
+                size = int.from_bytes(answer.read(4), "big")
+                return json.loads(answer.read(size))["result"] if 0 < size <= 4096 else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 class PrivateLiveSteps(Record):
     def private_live(self):
         """Each step can stop anywhere and run again."""
@@ -62,6 +81,7 @@ class PrivateLiveSteps(Record):
         self.step("private_settings", self.private_settings)
         self.step("private_units", self.private_units)
         self.step("private_sockets", self.private_sockets)
+        self.step("private_author", self.private_author)
 
     def private_start(self):
         """Prove before the review that this server can start both units. A socket listens also when it cannot,
@@ -187,6 +207,20 @@ class PrivateLiveSteps(Record):
             seen = dict(row.split("=", 1) for row in text.splitlines() if "=" in row)
             require(seen == {"FragmentPath": str(target), "NeedDaemonReload": "no", "DropInPaths": ""}, CHANGED, path=str(target))
 
+    def listens(self, data):
+        path, = (row.partition("=")[2] for row in data.decode().splitlines() if row.startswith("ListenStream="))
+        return path
+
+    def private_author(self):
+        """A listening socket says nothing about the program behind it."""
+        name = "pirate-live-author.socket"
+        path, = (self.listens(data) for unit, data, _ in self.unit_files() if unit == name)
+        require(ask_author(path) == "installed", "private_live_author_refused", unit=name,
+                next="Run setup again. If it stops here again, no Live can work with this installation, so do not go on with it.")
+        print(json.dumps({"status": "private_live_author_checked", "notTried": ["bind", "reader", "upload"],
+                          "next": "These need the records of the Apply. Run one test Live with a spending limit before anybody sells one."}), flush=True)
+        return True
+
     def private_sockets(self):
         """Both listen, now and after every start of the server. Both commands can be repeated."""
         rows = [(name, data) for name, data, _ in self.unit_files() if name.endswith(".socket")]
@@ -195,7 +229,7 @@ class PrivateLiveSteps(Record):
             self.h.root([SYSTEMCTL, "add-wants", "sockets.target", *names])
         self.h.root([SYSTEMCTL, "start", *names])
         for name, data in rows:
-            path, = (row.partition("=")[2] for row in data.decode().splitlines() if row.startswith("ListenStream="))
+            path = self.listens(data)
             try:
                 info = os.lstat(path)
                 ready = stat.S_ISSOCK(info.st_mode) and info.st_uid == self.service_uid() and stat.S_IMODE(info.st_mode) == 0o600
