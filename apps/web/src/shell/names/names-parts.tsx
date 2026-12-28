@@ -1,7 +1,7 @@
 // Shared pieces of the planned username screens, drawn after the Paper boards
 // Names/Manage, Names/Claim and Names/Store.
 import type { JSX } from "@solidjs/web";
-import { For, Show } from "solid-js";
+import { For, Show, createUniqueId } from "solid-js";
 import {
   IconArrowLeft,
   IconButton,
@@ -15,10 +15,17 @@ import {
 const focusRing =
   "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 
+/** An opening sheet takes the focus itself, so that no line in it looks chosen. */
+export const focusSheet = (event: Event): void => {
+  event.preventDefault();
+  (event.currentTarget as HTMLElement | null)?.focus();
+};
+
 /** `framed` for a list inside a sheet, which has the lists' own colour. */
 export function Rows(props: { children: JSX.Element; label?: string; framed?: boolean }) {
   return (
     <ul aria-label={props.label} class={cn("flex flex-col divide-y divide-border-soft overflow-hidden rounded-xl",
+      "[&>li:first-child>*:first-child]:rounded-t-[11px] [&>li:last-child>*:last-child]:rounded-b-[11px]",
       props.framed ? "border border-input bg-background" : "bg-card")}>
       {props.children}
     </ul>
@@ -120,7 +127,7 @@ export function ChoiceRow(props: {
     <li>
       <label
         class={cn(
-          "flex items-center gap-3 px-4 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-inset has-[:focus-visible]:ring-ring",
+          "flex items-center gap-3 px-4",
           props.compact ? "min-h-12 py-2.5" : "min-h-16 py-3",
           props.disabled ? "cursor-not-allowed text-muted-foreground" : "cursor-pointer hover:bg-muted/60",
         )}
@@ -136,7 +143,7 @@ export function ChoiceRow(props: {
         <span
           aria-hidden="true"
           class={cn(
-            "grid size-5 shrink-0 place-items-center rounded-full border-2",
+            "grid size-5 shrink-0 place-items-center rounded-full border-2 peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-ring",
             props.checked ? "border-primary" : "border-muted-foreground",
           )}
         >
@@ -151,8 +158,7 @@ export function ChoiceRow(props: {
 }
 
 /** A short field at the end of a line, with its number on the right so that amounts
- * line up. `dollar` puts a $ before the number. `fill` is for a field on its own,
- * which starts on the left like every other field. */
+ * line up. The $ or % stands next to the field: only the number is typed. */
 export function AmountInput(props: {
   label: string;
   value: string;
@@ -160,33 +166,35 @@ export function AmountInput(props: {
   percent?: boolean;
   placeholder?: string;
   invalid?: boolean;
-  /** As wide as its place. */
-  fill?: boolean;
   onInput: (value: string) => void;
 }) {
   return (
-    <label
-      dir="ltr"
-      class={cn(
-        "flex h-11 shrink-0 cursor-text items-center rounded-[var(--radius-lg)] border bg-background px-4 focus-within:ring-2",
-        props.fill ? "w-full" : "w-28 justify-end",
-        props.invalid ? "border-destructive focus-within:ring-destructive" : "border-input focus-within:ring-ring",
-      )}
-    >
-      <Show when={props.dollar && /^\s*[\d.]/u.test(props.value)}><span aria-hidden="true" class="shrink-0">$</span></Show>
-      <Input
-        variant="flat"
-        class="h-full min-w-0 tabular-nums"
-        style={props.fill ? undefined : { width: `calc(${Math.max(props.value.length, props.placeholder?.length ?? 1)}ch + 2px)` }}
-        aria-label={props.label}
-        aria-invalid={props.invalid ? "true" : undefined}
-        autocomplete="off"
-        inputmode="decimal"
-        placeholder={props.placeholder}
-        value={props.value}
-        onInput={(event) => props.onInput(event.currentTarget.value)}
-      />
-      <Show when={props.percent}><span aria-hidden="true" class="shrink-0">%</span></Show>
+    <label dir="ltr" class="flex shrink-0 cursor-text items-center gap-2">
+      <Show when={props.dollar}><span aria-hidden="true" class="text-muted-foreground">$</span></Show>
+      <span
+        class={cn(
+          "flex h-11 w-20 items-center rounded-[var(--radius-lg)] border bg-background px-3 focus-within:ring-2",
+          props.invalid ? "border-destructive focus-within:ring-destructive" : "border-input focus-within:ring-ring",
+        )}
+      >
+        <Input
+          variant="flat"
+          class="h-full min-w-0 text-end tabular-nums"
+          aria-label={props.label}
+          aria-invalid={props.invalid ? "true" : undefined}
+          autocomplete="off"
+          inputmode="decimal"
+          placeholder={props.placeholder}
+          value={props.value}
+          onInput={(event) => {
+            const typed = event.currentTarget.value;
+            const number = typed.replace(/[^\d.,]/gu, "");
+            if (number !== typed) event.currentTarget.value = number;
+            props.onInput(number);
+          }}
+        />
+      </span>
+      <Show when={props.percent}><span aria-hidden="true" class="text-muted-foreground">%</span></Show>
     </label>
   );
 }
@@ -228,6 +236,34 @@ export function NameField(props: {
         onInput={(event) => props.onInput(event.currentTarget.value)}
       />
       <Show when={props.tld}><span class="shrink-0 text-muted-foreground">.{props.tld}</span></Show>
+    </div>
+  );
+}
+
+/** Who a typed username or wallet address belongs to. */
+export interface Recipient {
+  readonly name?: string;
+  readonly wallet: string;
+}
+/** `null` when nobody has that username, `undefined` while it is not complete. */
+export type FindRecipient = (typed: string) => Recipient | null | undefined;
+
+/** Who gets the name. The line below shows the other half of what was typed. */
+export function GiftTo(props: { value: string; find: FindRecipient; onInput: (value: string) => void }) {
+  const id = createUniqueId();
+  const found = () => props.find(props.value.trim());
+  const byWallet = () => props.value.trim().toLowerCase().startsWith("0x");
+  const line = () => found() === null ? "Nobody has that username." : byWallet() ? found()?.name : found()?.wallet;
+  return (
+    <div class="flex flex-col gap-1.5">
+      <span class="flex items-center justify-between gap-3">
+        <span aria-hidden="true" class="font-medium">To</span>
+        <span class="text-sm text-muted-foreground">Username or wallet address</span>
+      </span>
+      <NameField label="To, username or wallet address" value={props.value} invalid={found() === null} describedBy={id} onInput={props.onInput} />
+      <p id={id} role="status" class={cn("min-h-6 text-sm leading-6", found() === null ? "text-destructive-text" : "text-muted-foreground")}>
+        <bdi>{line()}</bdi>
+      </p>
     </div>
   );
 }

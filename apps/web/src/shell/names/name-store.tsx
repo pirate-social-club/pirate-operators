@@ -34,8 +34,10 @@ export function NamesForSale(props: {
 }
 
 export interface PayToken {
+  /** With its $, such as "$ETH". */
   readonly symbol: string;
-  readonly name: string;
+  /** Such as "10% off". */
+  readonly note?: string;
   readonly amount: string;
   /** What it is worth, such as "$25.00". */
   readonly worth: string;
@@ -54,14 +56,14 @@ export function BuyName(props: {
   return (
     <>
       <Lines lines={props.facts} />
-      <Group label="Pay with">
+      <Group label="Pay on MegaETH">
         <Rows label="Pay with">
           <For each={props.tokens}>
             {(token) => (
               <ChoiceRow
                 group={group}
                 label={token.symbol}
-                detail={token.name}
+                detail={token.note}
                 checked={token.symbol === props.chosen}
                 disabled={!token.enough}
                 left={<span class="size-10 shrink-0 overflow-hidden rounded-full">{token.icon}</span>}
@@ -129,11 +131,9 @@ export function BidSheet(props: {
         <ModalTitle class="text-start text-xl font-semibold leading-7">Bid on <bdi>{props.name}</bdi></ModalTitle>
         <form class="flex flex-col gap-5" onSubmit={(event) => { event.preventDefault(); if (ready()) props.onBid(bid()); }}>
           <div class="flex flex-col gap-1.5">
-            <span class="flex items-center justify-between gap-3">
-              <span aria-hidden="true" class="font-medium">Amount</span>
-              <span class="text-sm text-muted-foreground">{props.available} available</span>
-            </span>
-            <AmountInput fill label="Amount, USDm" dollar value={bid()} onInput={setBid} />
+            <Rows framed>
+              <Row label="Amount" detail={`${props.available} available`} right={<AmountInput label="Amount, USDm" dollar value={bid()} onInput={setBid} />} />
+            </Rows>
             <p class="text-muted-foreground">At least ${props.least}.</p>
           </div>
           <Button size="lg" type="submit" class="w-full" disabled={!ready()}>Bid</Button>
@@ -173,7 +173,7 @@ export function NewAuction(props: { tld: string; label: string; onStart: (kind: 
           </For>
         </Rows>
       </Group>
-      <Group label="In USDm">
+      <Group label="In $USDm">
         <Rows>
           <Row label="Starts at" right={<AmountInput label="Starts at, USDm" dollar value={start()} onInput={setStart} />} />
         </Rows>

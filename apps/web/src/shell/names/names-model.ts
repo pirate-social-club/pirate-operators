@@ -34,8 +34,8 @@ export const dollars = (price: string): string =>
 
 /** What a name costs, in one line. */
 export const yearly = (first: string, after: string): string => {
-  if (amount(first) === amount(after)) return amount(first) === 0 ? "Free." : `${dollars(first)} a year.`;
-  return `${dollars(first)}, then ${amount(after) === 0 ? "free" : `${dollars(after)} a year`}.`;
+  if (amount(first) === amount(after)) return amount(first) === 0 ? "Free." : `${dollars(first)} per year.`;
+  return `${dollars(first)}, then ${amount(after) === 0 ? "free" : `${dollars(after)} per year`}.`;
 };
 
 /** Under a price in a list, only when later years cost something else. */

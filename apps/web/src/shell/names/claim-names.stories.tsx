@@ -2,8 +2,9 @@ import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { createSignal, untrack } from "solid-js";
 import { expect, userEvent, within } from "storybook/test";
 import { CommunityPageShell } from "../reference/community-page-shell.tsx";
-import { ChooseHandleOnTld, HandlesList, SendNameSheet, type NameAnswer } from "./claim-names.tsx";
+import { ChooseHandleOnTld, HandlesList, GiftNameSheet, type NameAnswer } from "./claim-names.tsx";
 import { NamesPage } from "./names-parts.tsx";
+import { findPerson } from "./names-story-people.ts";
 import emojiPicture from "./pictures/emoji.svg";
 import expiredPicture from "./pictures/expired.svg";
 import longPicture from "./pictures/long-name.svg";
@@ -69,7 +70,7 @@ export const ChooseTld: Story = {
     const page = body(canvasElement);
     await userEvent.click(await page.findByRole("radio", { name: /nightowl\.lights/u }));
     await expect(page.getByRole("radio", { name: /nightowl\.lights/u })).toBeChecked();
-    await expect(page.getByText("Free, then $0.10 a year.")).toBeVisible();
+    await expect(page.getByText("Free, then $0.10 per year.")).toBeVisible();
   },
 };
 export const OneTld: Story = { name: "With one TLD, as approved", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="nightowl" tlds={["harbor"]} /> };
@@ -91,21 +92,22 @@ export const OneEmoji: Story = { name: "Later: one emoji costs the same as one l
 export const EmojiRefused: Story = { name: "An emoji joined from several", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="👨‍👩‍👧" /> };
 export const Desktop: Story = { name: "On a computer", render: () => <Claim label="nightowl" desktop /> };
 
-function Handles(props: { sending?: boolean }) {
-  const start = untrack(() => props.sending ?? false);
+function Handles(props: { gifting?: boolean }) {
+  const start = untrack(() => props.gifting ?? false);
   const [shown, setShown] = createSignal("nightowl.harbor");
   const [names, setNames] = createSignal<readonly string[]>(["nightowl.harbor", "nightowl.lights", "dj.harbor"]);
-  const [sending, setSending] = createSignal(start);
-  const send = (name: string) => {
+  const [gifting, setGifting] = createSignal(start);
+  const gift = (name: string) => {
     setNames((list) => list.filter((one) => one !== name));
     setShown((now) => (now === name ? names().find((one) => one !== name) ?? "" : now));
-    setSending(false);
+    setGifting(false);
   };
   return (
     <NamesPage title="Handles" onBack={() => {}}>
       <HandlesList names={names()} gifts={{ "dj.harbor": "tidal.harbor" }} shown={shown()} open={["tide"]}
-        onShow={setShown} onClaim={() => {}} onSend={() => setSending(true)} />
-      <SendNameSheet open={sending()} names={names()} to={start ? "wavemaker.harbor" : undefined} onSend={send} onClose={() => setSending(false)} />
+        onShow={setShown} onClaim={() => {}} onGift={() => setGifting(true)} />
+      <GiftNameSheet open={gifting()} names={names()} find={findPerson}
+        name={start ? "dj.harbor" : undefined} to={start ? "wavemaker.harbor" : undefined} onGift={gift} onClose={() => setGifting(false)} />
     </NamesPage>
   );
 }
@@ -118,9 +120,10 @@ export const YourHandles: Story = {
     await userEvent.click(page.getByRole("radio", { name: /nightowl\.lights/u }));
     await expect(page.getByRole("radio", { name: /nightowl\.lights/u })).toBeChecked();
     await userEvent.click(page.getByRole("radio", { name: /nightowl\.harbor/u }));
+    (document.activeElement as HTMLElement | null)?.blur();
   },
 };
-export const SendName: Story = { name: "Sending a name to somebody", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Handles sending /> };
+export const GiftName: Story = { name: "Gifting a name", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Handles gifting /> };
 /** These four files are what the contract itself draws. */
 export const Pictures: Story = {
   name: "The picture a wallet shows",

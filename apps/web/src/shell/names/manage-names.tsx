@@ -32,7 +32,7 @@ import {
   type TldState,
   type UsernameTld,
 } from "./names-model.ts";
-import { AmountInput, Group, NameField, Row, Rows } from "./names-parts.tsx";
+import { AmountInput, GiftTo, Group, NameField, Row, Rows, focusSheet, type FindRecipient } from "./names-parts.tsx";
 
 function TldMark(props: { state: TldState }) {
   return (
@@ -93,7 +93,7 @@ export function TldPage(props: {
   onPrice: () => void;
   onPremium: () => void;
   onReserved: () => void;
-  onGive: () => void;
+  onGift: () => void;
   onAuctions?: () => void;
   onRecords: () => void;
 }) {
@@ -119,7 +119,7 @@ export function TldPage(props: {
         </Show>
       </Rows>
       <Rows>
-        <Row label="Give a name" onOpen={() => props.onGive()} />
+        <Row label="Gift a name" onOpen={() => props.onGift()} />
       </Rows>
       <Rows>
         <Row
@@ -145,11 +145,9 @@ function PriceLines(props: {
 }) {
   const same = () => props.value.after === undefined;
   const line = () => {
-    const { first, after, off } = props.value;
-    if (off) return undefined;
+    if (props.value.off) return undefined;
     if (!complete(props.value, true)) return props.canBeFree ? "0 is free." : undefined;
-    if (!complete(props.value, Boolean(props.canBeFree))) return "Only 8 or more characters can be free.";
-    return yearly(first, after ?? first);
+    return complete(props.value, Boolean(props.canBeFree)) ? undefined : "Only 8 or more characters can be free.";
   };
   return (
     <div class="flex flex-col gap-3">
@@ -159,7 +157,7 @@ function PriceLines(props: {
             onChange={(on: boolean) => props.onChange({ ...props.value, off: !on })} />} />
         </Show>
         <Show when={!props.value.off}>
-          <Row label={same() ? "Price a year" : "First year"} right={
+          <Row label={same() ? "Price per year" : "First year"} right={
             <AmountInput dollar label="First year, USDm" placeholder="0" value={props.value.first}
               onInput={(first) => props.onChange({ ...props.value, first })} />} />
           <Row label="Same price every year" right={<Switch aria-label="Same price every year" checked={same()}
@@ -189,7 +187,7 @@ function PriceSheet(props: {
 }) {
   return (
     <Modal open={props.open} forceMobile={props.forceMobile} onOpenChange={(open) => { if (!open) props.onClose(); }}>
-      <ModalContent mobileSide="bottom" hideCloseButtonOnMobile class="flex w-full max-w-[440px] flex-col gap-5 px-5 py-8 max-md:max-w-none">
+      <ModalContent mobileSide="bottom" hideCloseButtonOnMobile onOpenAutoFocus={focusSheet} class="flex w-full outline-none max-w-[440px] flex-col gap-5 px-5 py-8 max-md:max-w-none">
         <ModalTitle class="text-start text-xl font-semibold leading-7">{props.title}</ModalTitle>
         <form class="flex flex-col gap-5" onSubmit={(event) => { event.preventDefault(); if (props.ready) props.onDone(); }}>
           {props.children}
@@ -269,7 +267,7 @@ export function PricePage(props: {
   const blocked = () => priceProblem(prices()) !== null || wrong(percents().discount) || wrong(percents().resale);
   return (
     <>
-      <Group label="A year, in USDm">
+      <Group label="Per year, in $USDm">
         <LengthList prices={prices()} editing={props.editing} forceMobile={props.forceMobile}
           onPrice={(index, price) => setPrices((now) => now.map((one, at) => (at === index ? price : one)))} />
       </Group>
@@ -293,31 +291,29 @@ export function PricePage(props: {
 }
 
 /** The community gives a name away: the first year is free, whatever it costs. */
-export function GiveNamePage(props: {
+export function GiftNamePage(props: {
   tld: string;
   /** What every year after the first costs for this name, or undefined while there is none. */
   after: (label: string) => string | undefined;
+  find: FindRecipient;
   /** Stories only. */
   label?: string;
   to?: string;
-  onGive: (label: string, to: string) => void;
+  onGift: (label: string, to: string) => void;
 }) {
   const [label, setLabel] = createSignal(untrack(() => props.label ?? ""));
   const [to, setTo] = createSignal(untrack(() => props.to ?? ""));
   const after = () => props.after(label().trim());
-  const ready = () => after() !== undefined && to().trim().length > 2;
+  const ready = () => after() !== undefined && Boolean(props.find(to().trim()));
   return (
-    <form class="contents" onSubmit={(event) => { event.preventDefault(); if (ready()) props.onGive(label().trim(), to().trim()); }}>
+    <form class="contents" onSubmit={(event) => { event.preventDefault(); if (ready()) props.onGift(label().trim(), to().trim()); }}>
       <div class="flex flex-col gap-1.5">
         <span aria-hidden="true" class="font-medium">Username</span>
         <NameField label="Username" placeholder="name" value={label()} tld={props.tld} onInput={setLabel} />
       </div>
-      <div class="flex flex-col gap-1.5">
-        <span aria-hidden="true" class="font-medium">To</span>
-        <NameField label="To" placeholder="Handle or wallet" value={to()} onInput={setTo} />
-      </div>
+      <GiftTo value={to()} find={props.find} onInput={setTo} />
       <Show when={after()}>{(price) => <p role="status" class="text-muted-foreground">{yearly("0", price())}</p>}</Show>
-      <PageActions><Button size="lg" type="submit" class="w-full md:w-auto md:px-7" disabled={!ready()}>Give</Button></PageActions>
+      <PageActions><Button size="lg" type="submit" class="w-full md:w-auto md:px-7" disabled={!ready()}>Gift</Button></PageActions>
     </form>
   );
 }
@@ -352,7 +348,7 @@ export function PremiumNamesPage(props: {
   };
   return (
     <>
-      <Group label="A year, in USDm">
+      <Group label="Per year, in $USDm">
         <Rows label="Premium names">
           <For each={names()} keyed={(item) => item.label}>
             {(item) => (

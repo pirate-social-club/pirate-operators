@@ -216,7 +216,7 @@ export function UsernamePricePage(props: {
     <Page>
       <SetupHeading onBack={props.onBack} title="Price" />
       <section class="flex flex-col gap-2">
-        <h2 class="text-sm font-medium text-muted-foreground">A year, in USDm</h2>
+        <h2 class="text-sm font-medium text-muted-foreground">Per year, in $USDm</h2>
         <List label="Prices in USDm">
           <For each={LENGTHS}>
             {(label, index) => {
@@ -260,27 +260,29 @@ export function UsernameLengthPage(props: {
   const line = () => {
     if (price().off) return undefined;
     if (!filled()) return free() ? "0 is free." : undefined;
-    if (!ready()) return "Only 8 or more characters can be free.";
-    if (later(price())) return `${dollars(price().first)}, ${later(price())}${amount(price().after!) === 0 ? "" : " a year"}.`;
-    return amount(price().first) === 0 ? "Free." : `${dollars(price().first)} a year.`;
+    return ready() ? undefined : "Only 8 or more characters can be free.";
   };
   const row = "flex items-center gap-3 px-4 py-2";
+  // The $ stands next to the field: only the number is typed.
   const field = (label: string, value: () => string, change: (value: string) => void) => (
-    <label
-      class="flex h-11 w-28 shrink-0 cursor-text items-center justify-end rounded-[var(--radius-lg)] border border-input bg-background px-4 focus-within:ring-2 focus-within:ring-ring"
-      dir="ltr"
-    >
-      <Show when={/^\s*[\d.]/u.test(value())}><span aria-hidden="true">$</span></Show>
-      <input
-        aria-label={`${label}, USDm`}
-        autocomplete="off"
-        class="h-full min-w-0 bg-transparent text-base tabular-nums outline-none placeholder:text-muted-foreground"
-        inputmode="decimal"
-        onInput={(event) => change(event.currentTarget.value)}
-        placeholder="0"
-        style={{ width: `calc(${Math.max(value().length, 1)}ch + 2px)` }}
-        value={value()}
-      />
+    <label class="flex shrink-0 cursor-text items-center gap-2" dir="ltr">
+      <span aria-hidden="true" class="text-muted-foreground">$</span>
+      <span class="flex h-11 w-20 items-center rounded-[var(--radius-lg)] border border-input bg-background px-3 focus-within:ring-2 focus-within:ring-ring">
+        <input
+          aria-label={`${label}, USDm`}
+          autocomplete="off"
+          class="h-full w-full min-w-0 bg-transparent text-end text-base tabular-nums outline-none placeholder:text-muted-foreground"
+          inputmode="decimal"
+          onInput={(event) => {
+            const typed = event.currentTarget.value;
+            const number = typed.replace(/[^\d.,]/gu, "");
+            if (number !== typed) event.currentTarget.value = number;
+            change(number);
+          }}
+          placeholder="0"
+          value={value()}
+        />
+      </span>
     </label>
   );
   return (
@@ -296,7 +298,7 @@ export function UsernameLengthPage(props: {
           </Show>
           <Show when={!price().off}>
             <li class={row}>
-              <span class="min-w-0 flex-1 font-medium">{same() ? "Price a year" : "First year"}</span>
+              <span class="min-w-0 flex-1 font-medium">{same() ? "Price per year" : "First year"}</span>
               {field("First year", () => price().first, (first) => setPrice((now) => ({ ...now, first })))}
             </li>
             <li class={row}>

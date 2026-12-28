@@ -57,6 +57,7 @@ const supportPaths = [
   // Management is drawn but not mounted, apart from its review queue and winners.
   "src/shell/management/account-pages.tsx",
   "src/shell/management/community-management.fixtures.ts",
+  "src/shell/names/names-story-people.ts",
   "src/shell/management/community-management.tsx",
   "src/shell/management/community-settings.ts",
   "src/shell/management/copy-value.tsx",

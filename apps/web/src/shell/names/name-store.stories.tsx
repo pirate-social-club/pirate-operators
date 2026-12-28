@@ -27,17 +27,17 @@ const NAMES: readonly NameForSale[] = [
   { name: "radio.harbor", price: "$90" },
   { name: "tide.lights", price: "$60" },
 ];
-const RENEWAL = ["Renewal", "$25 a year"] as const;
-const PAID_IN = ["Paid in", "USDm"] as const;
+const RENEWAL = ["Renewal", "$25 per year"] as const;
+const PAID_IN = ["Paid in", "$USDm"] as const;
 const image = (src: string) => <img src={src} alt="" class="size-full" />;
 const tokens = () => [
-  { symbol: "USDm", name: "MegaUSD", amount: "25", worth: "$25.00", enough: true, icon: image(usdm) },
-  { symbol: "ETH", name: "Ether", amount: "0.0164", worth: "$25.00", enough: false, icon: <TokenETH class="size-full" /> },
-  { symbol: "HARBOR", name: "10% off", amount: "4,500", worth: "$22.50", enough: true, icon: image(harborCoin) },
+  { symbol: "$USDm", amount: "25", worth: "$25.00", enough: true, icon: image(usdm) },
+  { symbol: "$ETH", amount: "0.0164", worth: "$25.00", enough: false, icon: <TokenETH class="size-full" /> },
+  { symbol: "$HARBOR", note: "10% off", amount: "4,500", worth: "$22.50", enough: true, icon: image(harborCoin) },
 ];
 
 function Buy(props: { name: string }) {
-  const [token, setToken] = createSignal("USDm");
+  const [token, setToken] = createSignal("$USDm");
   return (
     <NamesPage title={props.name} onBack={() => {}}>
       <BuyName facts={[["Expires", "28 Dec 2027"], RENEWAL]} tokens={tokens()} chosen={token()} onChoose={setToken} onBuy={() => {}} />

@@ -4,7 +4,7 @@
 import { For, Show, createSignal, createUniqueId, untrack } from "solid-js";
 import { Button, IconGift, IconPlus, Modal, ModalContent, ModalTitle } from "../../design-system.ts";
 import { dollars, yearly } from "./names-model.ts";
-import { ChoiceRow, NameField, Row, Rows } from "./names-parts.tsx";
+import { ChoiceRow, GiftTo, NameField, Row, Rows, focusSheet, type FindRecipient } from "./names-parts.tsx";
 
 export type NameAnswer =
   | { readonly kind: "empty" | "available" | "taken" | "reserved" | "emoji" }
@@ -107,7 +107,7 @@ export function HandlesList(props: {
   open: readonly string[];
   onShow: (name: string) => void;
   onClaim: (tld: string) => void;
-  onSend?: () => void;
+  onGift?: () => void;
 }) {
   const group = createUniqueId();
   return (
@@ -123,43 +123,42 @@ export function HandlesList(props: {
           <Row label={`Claim on .${tld}`} left={<IconPlus class="size-5 shrink-0" />} noArrow onOpen={() => props.onClaim(tld)} />
         )}
       </For>
-      <Show when={props.onSend && props.names.length}>
-        <Row label="Send a name" left={<IconGift class="size-5 shrink-0" />} noArrow onOpen={() => props.onSend?.()} />
+      <Show when={props.onGift && props.names.length}>
+        <Row label="Gift a name" left={<IconGift class="size-5 shrink-0" />} noArrow onOpen={() => props.onGift?.()} />
       </Show>
     </Rows>
   );
 }
 
 /** Gives one of the member's names to somebody else. */
-export function SendNameSheet(props: {
+export function GiftNameSheet(props: {
   open: boolean;
   names: readonly string[];
+  find: FindRecipient;
   /** Stories only. */
+  name?: string;
   to?: string;
   forceMobile?: boolean;
-  onSend: (name: string, to: string) => void;
+  onGift: (name: string, to: string) => void;
   onClose: () => void;
 }) {
   const group = createUniqueId();
-  const [picked, setPicked] = createSignal<string | null>(null);
+  const [picked, setPicked] = createSignal<string | null>(untrack(() => props.name ?? null));
   const [to, setTo] = createSignal(untrack(() => props.to ?? ""));
-  const name = () => props.names.find((one) => one === picked()) ?? props.names.at(-1) ?? "";
-  const ready = () => Boolean(name()) && to().trim().length > 2;
+  const name = () => props.names.find((one) => one === picked()) ?? (props.names.length === 1 ? props.names[0]! : "");
+  const ready = () => Boolean(name() && props.find(to().trim()));
   return (
     <Modal open={props.open} forceMobile={props.forceMobile} onOpenChange={(open) => { if (!open) props.onClose(); }}>
-      <ModalContent mobileSide="bottom" hideCloseButtonOnMobile class="flex w-full max-w-[440px] flex-col gap-5 px-5 py-8 max-md:max-w-none">
-        <ModalTitle class="text-start text-xl font-semibold leading-7">Send a name</ModalTitle>
-        <form class="flex flex-col gap-5" onSubmit={(event) => { event.preventDefault(); if (ready()) props.onSend(name(), to().trim()); }}>
+      <ModalContent mobileSide="bottom" hideCloseButtonOnMobile onOpenAutoFocus={focusSheet} class="flex w-full outline-none max-w-[440px] flex-col gap-5 px-5 py-8 max-md:max-w-none">
+        <ModalTitle class="text-start text-xl font-semibold leading-7">Gift a name</ModalTitle>
+        <form class="flex flex-col gap-5" onSubmit={(event) => { event.preventDefault(); if (ready()) props.onGift(name(), to().trim()); }}>
           <Rows framed label="Name">
             <For each={props.names}>
               {(one) => <ChoiceRow compact group={group} label={one} checked={one === name()} onChoose={() => setPicked(one)} />}
             </For>
           </Rows>
-          <div class="flex flex-col gap-1.5">
-            <span aria-hidden="true" class="font-medium">To</span>
-            <NameField label="To" placeholder="Handle or wallet" value={to()} onInput={setTo} />
-          </div>
-          <Button size="lg" type="submit" class="w-full" disabled={!ready()}>Send</Button>
+          <GiftTo value={to()} find={props.find} onInput={setTo} />
+          <Button size="lg" type="submit" class="w-full" disabled={!ready()}>Gift</Button>
         </form>
       </ModalContent>
     </Modal>
