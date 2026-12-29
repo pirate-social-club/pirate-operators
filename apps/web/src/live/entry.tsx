@@ -3216,16 +3216,17 @@ function CommunityPage(props: {
     if (!session()) throw new Error("Sign in was not completed.");
     await profileIntegration.controller()?.load();
   };
-  function signOut(csrf: string) {
+  function signOut(csrf: string, everywhere = false) {
     // The reply can be lost even when the service signed out.
     pendingVerification = undefined;
     forgetSignIn();
     discardMemberReads();
-    if (!publicService) return post("/api/logout", {}, csrf);
+    const path = everywhere ? "/api/logout-all" : "/api/logout";
+    if (!publicService) return post(path, {}, csrf);
     setSession(null);
-    return limitedRequest(signal => post("/api/logout", {}, csrf, undefined, undefined, signal));
+    return limitedRequest(signal => post(path, {}, csrf, undefined, undefined, signal));
   }
-  const profileLogout = async () => {
+  const profileLogout = async (everywhere = false) => {
     const current = session();
     if (!current || busy() || settling())
       throw new Error("Sign out is unavailable.");
@@ -3240,7 +3241,7 @@ function CommunityPage(props: {
     savedLearningHistory()?.karaoke.clear();
     try {
       toast.clear();
-      await signOut(current.csrf);
+      await signOut(current.csrf, everywhere);
       setSession(null);
       setSessionEnded(false);
       actionOwner.clear();
@@ -4002,7 +4003,8 @@ function CommunityPage(props: {
             )
           }
           signIn={profileSignIn}
-          logout={profileLogout}
+          logout={() => profileLogout(false)}
+          logoutAll={() => profileLogout(true)}
           canSignIn={signInAvailable()}
           publicVideo={boot()?.publicVideo === true}
           canSignOut={!!session() && !settling()}

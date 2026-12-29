@@ -2095,6 +2095,10 @@ If a song says “Waiting for funds to post.”, the operator sends the publishe
 
 All communities on one recognition service share a queue. A song that waits for its next check lets the others pass, but a song that needs the operator holds up new songs for all of them. Songs that are already public keep playing. The operator clears it as described in [Clear a stalled song check](BARE-SERVER-REFERENCE.md#clear-a-stalled-song-check). Its last action, `recognition-adopt`, can cost one paid recognition check each time it is run by hand.
 
+### If a phone is lost
+
+Sign in on another device (at the community's own address or its `.eth` address), open Settings, and choose “Sign out everywhere”. Every session of that account ends at once, including any open Live uploads and chat; the device in hand signs in again. If the owner cannot reach the site, the operator can clear all sessions on the server directly in the site's SQLite database with `DELETE FROM community_sessions;`.
+
 ### System updates on the permanent site
 
 An automatic update may restart the key agent, and the site finds it again by itself. It does not restart the site, because a live that is running would end for good. The site then uses a replaced system library only after its next start. An upgrade of the community is such a start. Once a month, and after news of a serious fault in a system library, run `sudo needrestart -r l` while nobody is live. If it lists `$WEB_UNIT`, run `sudo systemctl restart "$WEB_UNIT"`. If it lists a service of the [storage writer](#for-live-only-install-the-storage-writer), restart that one in the same way. Visitors cannot reach the site for about a minute.

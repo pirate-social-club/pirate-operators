@@ -295,7 +295,7 @@ export async function namedMember(
 ) {
   const { page, authority } = namedAuthority(request, planId, settled);
   const context = await authority();
-  const needsToken = action === "session" || action === "logout";
+  const needsToken = action === "session" || action === "logout" || action === "logout-all";
   if (request.method === "OPTIONS") {
     const requested = request.headers.get("access-control-request-headers")?.toLowerCase()
       .split(",").map(name => name.trim()).sort().join(",");
@@ -337,10 +337,16 @@ export async function namedMember(
   }
   exact(body, fields);
   insist(needsToken, "not_found", 404);
-  const session = await namedAccountSession(request, db, context, now(), action);
-  if (action === "logout") {
-    await db.prepare("DELETE FROM community_sessions WHERE session_hash=?").bind(session.session_hash).run();
-    return reply({ signedOut: true });
+  const session = await namedAccountSession(request, db, context, now(), action === "logout-all" ? "logout" : action);
+  if (action === "logout" || action === "logout-all") {
+    const everywhere = action === "logout-all";
+    await (everywhere
+      ? db.prepare("DELETE FROM community_sessions WHERE account_id=? AND community_id=?")
+          .bind(session.account_id, context.communityId)
+      : db.prepare("DELETE FROM community_sessions WHERE session_hash=?")
+          .bind(session.session_hash)
+    ).run();
+    return reply(everywhere ? { signedOut: true, everywhere: true } : { signedOut: true });
   }
   const live = host(session.wallet, context.config);
   return reply({

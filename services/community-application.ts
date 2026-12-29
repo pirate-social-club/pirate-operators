@@ -2838,16 +2838,18 @@ async function communityFetchBusiness(
       };
       return reply(view);
     }
-    if (url.pathname === "/api/logout") {
+    if (url.pathname === "/api/logout" || url.pathname === "/api/logout-all") {
       insist(request.method === "POST", "method_not_allowed", 405);
+      const everywhere = url.pathname === "/api/logout-all";
       const session = await authenticatedWrite(request, env.DB, context, { evenBlocked: true });
-      await env.DB.prepare(
-        "DELETE FROM community_sessions WHERE session_hash=?",
-      )
-        .bind(session.session_hash)
-        .run();
+      await (everywhere
+        ? env.DB.prepare("DELETE FROM community_sessions WHERE account_id=? AND community_id=?")
+            .bind(session.account_id, context.communityId)
+        : env.DB.prepare("DELETE FROM community_sessions WHERE session_hash=?")
+            .bind(session.session_hash)
+      ).run();
       security.set("set-cookie", cookie("", 0));
-      return reply({ signedOut: true });
+      return reply(everywhere ? { signedOut: true, everywhere: true } : { signedOut: true });
     }
     if (
       request.method === "GET" &&
@@ -3312,7 +3314,7 @@ async function communityFetchBusiness(
     const keptOpening = kept && ["/.well-known/pirate-client.json", openingCapabilitiesPath].includes(url.pathname)
       ? await publicOpening(kept) : undefined;
     config = keptAudio?.config ?? songs?.config ?? keptOpening?.config ?? await configuration();
-    const named = web2 && !url.search && /^\/api\/named\/(challenge|verify|session|logout)$/.exec(url.pathname);
+    const named = web2 && !url.search && /^\/api\/named\/(challenge|verify|session|logout|logout-all)$/.exec(url.pathname);
     if (named && config.schema === "pirate.community-config/4" && config.app.memberOrigins?.length &&
         config.configurationRevision > 2) insist(false, "named_member_revision_unsupported", 409);
     if (named && memberAccess(config)) {
