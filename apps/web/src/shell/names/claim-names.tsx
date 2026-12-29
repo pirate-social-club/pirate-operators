@@ -8,8 +8,8 @@ import { REMIND_DAYS, dollars, expiryLine, yearly, type OwnedName } from "./name
 import { ChoiceRow, Lines, NameField, Row, Rows, focusSheet } from "./names-parts.tsx";
 
 export type NameAnswer =
-  /** `used`: the member has their one free name on this TLD already. */
-  | { readonly kind: "empty" | "available" | "taken" | "reserved" | "emoji" | "used" }
+  /** `invalid`: it has a character no name can have. `used`: the member has their one free name on this TLD already. */
+  | { readonly kind: "empty" | "available" | "taken" | "reserved" | "invalid" | "emoji" | "used" }
   | { readonly kind: "priced"; readonly price: string };
 
 export function ChooseHandleOnTld(props: {
@@ -43,6 +43,7 @@ export function ChooseHandleOnTld(props: {
       case "priced": return yearly(answer.price, props.renewal(props.tld));
       case "taken": return "That handle is taken. Try another.";
       case "reserved": return "That handle is reserved. Try another.";
+      case "invalid": return "Use letters, numbers, hyphens and emoji.";
       case "emoji": return "Can’t use this emoji.";
       case "used": return `You already have a free handle on .${props.tld}.`;
       default: return "8 or more characters are free.";
@@ -78,7 +79,7 @@ export function ChooseHandleOnTld(props: {
                     <ChoiceRow
                       compact
                       group={group}
-                      label={`${props.answer(tld).kind === "emoji" ? "" : props.label}.${tld}`}
+                      label={`${["emoji", "invalid"].includes(props.answer(tld).kind) ? "" : props.label}.${tld}`}
                       checked={tld === props.tld && can(tld)}
                       disabled={!can(tld)}
                       right={<span class={can(tld) ? "shrink-0" : "shrink-0 text-muted-foreground"}>{mark(tld)}</span>}

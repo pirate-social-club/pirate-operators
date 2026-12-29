@@ -34,6 +34,7 @@ const RESERVED = ["harbormaster", "support", "admin"];
 /** Stands in for the claim service. One emoji counts as one character. */
 function answerFor(label: string, tld: string, used: readonly string[] = []): NameAnswer {
   if (!label) return { kind: "empty" };
+  if (/[\s!-,./:-@[-`{-~]/.test(label)) return { kind: "invalid" };
   if (label.includes("\u200d")) return { kind: "emoji" };
   if (RESERVED.includes(label)) return { kind: "reserved" };
   if (TAKEN[label]?.includes(tld)) return { kind: "taken" };
@@ -98,6 +99,7 @@ export const Reserved: Story = { name: "Reserved", globals: { viewport: { value:
 export const Priced: Story = { name: "Later: a short name with a price", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="tidal" /> };
 export const Emoji: Story = { name: "Emoji in the name and as a TLD", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="nightowl🌊" tlds={["harbor", "🌊"]} /> };
 export const OneEmoji: Story = { name: "Later: one emoji costs the same as one letter", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="🌊" /> };
+export const Invalid: Story = { name: "A character no name can have", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="ab!" /> };
 export const EmojiRefused: Story = { name: "An emoji joined from several", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="👨‍👩‍👧" /> };
 export const Desktop: Story = { name: "On a computer", render: () => <Claim label="nightowl" desktop /> };
 
