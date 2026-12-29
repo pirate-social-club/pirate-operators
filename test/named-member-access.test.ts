@@ -949,7 +949,7 @@ test("reserve, payment link, Go live and deleting a video pass through the real 
       req.end(body);
     });
 
-  const actions = [
+  const actions: { method: string; path: string; headers: Record<string, string> }[] = [
     { method: "POST", path: actionPrefix + "payer/live/setup/reserve/" + handle, headers: { Authorization: "Bearer " + handle } },
     { method: "POST", path: actionPrefix + "live/setup/" + uuid + "/payment-link", headers: { Authorization: "Bearer " + token } },
     { method: "POST", path: actionPrefix + "live/setup/" + uuid + "/go-live", headers: { Authorization: "Bearer " + token, "X-Live-Capture": uuid } },

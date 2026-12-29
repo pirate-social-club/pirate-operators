@@ -127,14 +127,16 @@ export async function emptyBody(
   const reader = open();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stop: (() => void) | undefined;
+  let timedOut = false;
   const fail = () => {
     void reader.cancel().catch(() => undefined);
   };
   const signal = request.signal;
   const aborted = new Promise<never>((_, reject) => {
     stop = () => {
-      fail();
+      timedOut = true;
       reject(new CommunityError("invalid_request", 400));
+      fail();
     };
     if (signal?.aborted) return stop();
     signal?.addEventListener("abort", stop, { once: true });
@@ -147,6 +149,7 @@ export async function emptyBody(
       const read = reader.read();
       void read.catch(() => undefined);
       const { done, value } = await Promise.race([read, aborted]);
+      if (timedOut) throw new CommunityError("invalid_request", 400);
       if (done) return;
       if (value.byteLength) {
         fail();
