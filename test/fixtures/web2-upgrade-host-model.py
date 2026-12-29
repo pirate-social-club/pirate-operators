@@ -4432,6 +4432,137 @@ class Upgrade(unittest.TestCase):
         self.assertNotIn("--update-ens-page", without_ens)
         self.assertNotIn("Publish update", without_ens)
 
+    def test_lost_line_or_timeout_before_approval_frees_locks_and_reports_truthfully(self):
+        """Point 2: SIGHUP or timeout before approval ends the wait and frees all
+        three locks so a repeat and backups work; after the switch begins, SIGHUP
+        is ignored as today; upgrade_already_running reports truthfully whether
+        another run is waiting before the switch or already switching."""
+        import fcntl
+
+        # 1. Approval wait passes a finite positive timeout and turns timeout into
+        #    awaiting_owner_approval (exit 3), freeing locks.
+        seen_seconds = []
+        s_to = Server()
+        s_to.release = "b" * 64
+        s_to.work = Path("/work")
+        s_to.done.update(
+            candidate={"keys": "/keys", "restartDeadlineAt": 1798588800000},
+            first={"config": "/c", "configSha256": "1" * 64, "plan": "2" * 64,
+                   "requestSha256": "3" * 64, "reviewSha256": "4" * 64},
+        )
+        s_to.put = lambda path, data: "5" * 64
+        s_to.present = lambda *paths: []
+        def fake_page_tool(action, page, pin, check=True, seconds=None):
+            seen_seconds.append(seconds)
+            raise base.Stop("command_timed_out", command="node", seconds=seconds)
+        s_to.page_tool = fake_page_tool
+        ap = owner.Approved(s_to, Path("/release"))
+        ap.ports = lambda: [40001, 40002]
+        ap.ssh = lambda: None
+        with mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(base.Stop) as caught:
+                ap.owner()
+        self.assertEqual(caught.exception.reason, "awaiting_owner_approval")
+        self.assertEqual(caught.exception.status, 3)
+        self.assertEqual(len(seen_seconds), 1)
+        self.assertIsInstance(seen_seconds[0], (int, float))
+        self.assertTrue(0 < seen_seconds[0] <= 3600, seen_seconds[0])
+
+        # 2. Real locks + truthful upgrade_already_running (waiting vs switching) + SIGHUP handling.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            records, setup, system = root / "records", root / "setup", root / "system"
+            for d in (records, setup, setup / "site", system):
+                d.mkdir(mode=0o700, parents=True)
+            digest = "c" * 64
+            with (mock.patch.object(machine, "RECORDS", records),
+                  mock.patch.object(machine, "SETUP", setup),
+                  mock.patch.object(machine, "SYSTEM", system),
+                  mock.patch.object(machine, "give", lambda *_: None)):
+                holder = host.Host("site", digest)
+                holder.folder = lambda *_: None
+                holder.open()
+                try:
+                    # While waiting for owner approval: upgrade_already_running reports waiting + readThisFile,
+                    # NEVER claiming "It goes on by itself", and contender unlock does not delete holder's status.
+                    holder.set_running("awaiting_owner_approval", "/work/owner-access.txt")
+                    contender = host.Host("site", digest)
+                    contender.folder = lambda *_: None
+                    with self.assertRaises(base.Stop) as wait_err:
+                        contender.open()
+                    contender.unlock()
+                    self.assertEqual(wait_err.exception.reason, "upgrade_already_running")
+                    self.assertEqual(wait_err.exception.facts.get("phase"), "awaiting_owner_approval")
+                    self.assertEqual(wait_err.exception.facts.get("readThisFile"), "/work/owner-access.txt")
+                    self.assertNotIn("goes on by itself", wait_err.exception.facts.get("next", ""))
+                    self.assertIn("/work/owner-access.txt", wait_err.exception.facts.get("next", ""))
+
+                    # Once switching begins: upgrade_already_running reports switching and journalctl.
+                    holder.set_running("switching")
+                    contender2 = host.Host("site", digest)
+                    contender2.folder = lambda *_: None
+                    with self.assertRaises(base.Stop) as sw_err:
+                        contender2.open()
+                    contender2.unlock()
+                    self.assertEqual(sw_err.exception.reason, "upgrade_already_running")
+                    self.assertEqual(sw_err.exception.facts.get("phase"), "switching")
+                    self.assertIn("goes on by itself", sw_err.exception.facts.get("next", ""))
+                    self.assertIn("journalctl -fu community-upgrade-site.service", sw_err.exception.facts.get("next", ""))
+                finally:
+                    holder.unlock()
+
+                # After unlock: both a backup lock on SETUP/site/lock and a repeat open() succeed immediately.
+                bfd = os.open(setup / "site/lock", os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    fcntl.flock(bfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(bfd, fcntl.LOCK_UN)
+                finally:
+                    os.close(bfd)
+                repeat_h = host.Host("site", digest)
+                repeat_h.folder = lambda *_: None
+                repeat_h.open()
+                repeat_h.unlock()
+
+        # 3. cli.main() installs a stopping SIGHUP handler (not SIG_IGN) before switch,
+        #    and Switch's begins callback switches SIGHUP to SIG_IGN once the switch begins.
+        sighup_seen = []
+        old_hup = signal.getsignal(signal.SIGHUP)
+        old_int = signal.getsignal(signal.SIGINT)
+        try:
+            def fake_upgrade(*_args):
+                sighup_seen.append(("before_switch", signal.getsignal(signal.SIGHUP)))
+                return 0
+            fake_program = cli.LIBRARY / ("d" * 64) / cli.NAME
+            real_resolve = Path.resolve
+            with (mock.patch.object(cli.os, "geteuid", lambda: 0),
+                  mock.patch.object(cli, "upgrade", fake_upgrade),
+                  mock.patch.object(Path, "resolve", lambda self, *a, **kw: fake_program if str(self) == cli.__file__ else real_resolve(self, *a, **kw))):
+                rc = cli.main(["/srv/release", "d" * 64])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(sighup_seen), 1)
+            self.assertIsNot(sighup_seen[0][1], signal.SIG_IGN)
+            with self.assertRaises(KeyboardInterrupt):
+                sighup_seen[0][1](signal.SIGHUP, None)
+
+            # Once Switch begins in cli.upgrade(), SIGHUP becomes SIG_IGN.
+            s_sw = Server()
+            sw_signals = []
+            def record_arm():
+                sw_signals.append(signal.getsignal(signal.SIGHUP))
+                s_sw.armed = True
+            s_sw.arm = record_arm
+            signal.signal(signal.SIGHUP, cli.stop_once)
+            out = io.StringIO()
+            with (mock.patch.object(host, "Host", lambda *_: s_sw),
+                  mock.patch.object(owner, "Approved", Owner),
+                  mock.patch.object(clean, "clean", lambda *_: True),
+                  mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
+                self.assertEqual(cli.upgrade(Path("/srv/release"), "0" * 64, set(), "site"), 0)
+            self.assertEqual(sw_signals, [signal.SIG_IGN])
+        finally:
+            signal.signal(signal.SIGHUP, old_hup)
+            signal.signal(signal.SIGINT, old_int)
+
     def test_the_model_notices_a_missing_guard(self):
         """Without this, a model that accepts everything would pass too."""
         nothing = lambda *_: None

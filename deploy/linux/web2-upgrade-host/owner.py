@@ -13,6 +13,8 @@ from names import Names
 from prepare import Copy, installed
 from units import agent_unit, web_unit
 
+APPROVAL_WAIT = 1800  # Seconds to wait for the owner before releasing locks.
+
 
 def ssh_login():
     """How the operator reached this server, for a line that the owner can copy.
@@ -67,11 +69,21 @@ class Approved(Names, Copy):
         if give_up is not None or not self.h.present(folder / "owner-approval.json"):
             say(status="owner_page_opening", readThisFile=access, attempt=attempt, next="The page is being prepared until this file exists. It holds the SSH command and the link for the owner.")
             waiting = Stop("awaiting_owner_approval", 3, readThisFile=access, attempt=attempt)
+            if hasattr(self.h, "set_running"):
+                self.h.set_running("awaiting_owner_approval", access)
             try:
                 with self.h.updates.on(self.h.hold_updates):
-                    done = self.h.page_tool("serve", str(page), pin, check=False)
+                    done = self.h.page_tool("serve", str(page), pin, check=False, seconds=APPROVAL_WAIT)
             except KeyboardInterrupt:
                 raise waiting from None
+            except Stop as error:
+                if error.reason == "command_timed_out":
+                    raise Stop("awaiting_owner_approval", 3, readThisFile=access, attempt=attempt,
+                               next="The approval page closed after waiting for the owner so backups and another run are not blocked. Repeat the command to open a fresh link.") from None
+                raise
+            finally:
+                if hasattr(self.h, "set_running"):
+                    self.h.set_running("preparing")
             if done.returncode == 2:  # Closed before the owner approved.
                 raise waiting
             code = re.search(rb'"error":"([a-z][a-z0-9_]{2,96})"', done.stderr)
