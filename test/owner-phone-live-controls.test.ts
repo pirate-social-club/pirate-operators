@@ -188,6 +188,17 @@ test("owner can hide an ended Live replay for good and pause/reopen chat on a ru
   // Hiding again is idempotent.
   assert.equal((await act(`operator/live/${endedPostId}/hide`, ownerLogin.token, {})).status, 200);
 
+  // Even an older server that ignores hiddenAtMs treats the replay as expired (replayUntilMs <= at).
+  const hiddenRow = await db
+    .prepare("SELECT broadcast_json FROM live_broadcasts WHERE community_id=? AND post_id=?")
+    .bind(current.communityId, endedPostId)
+    .first<{ broadcast_json: string }>();
+  assert.ok(hiddenRow);
+  const parsedHidden = JSON.parse(hiddenRow.broadcast_json) as { hiddenAtMs?: number; replayUntilMs?: number; replayPending?: unknown };
+  assert.equal(typeof parsedHidden.hiddenAtMs, "number");
+  assert.ok(typeof parsedHidden.replayUntilMs === "number" && parsedHidden.replayUntilMs <= state.time);
+  assert.equal(parsedHidden.replayPending, undefined);
+
   // Seed a running Live broadcast for chat pause/reopen.
   const liveId = crypto.randomUUID();
   const livePostId = h("9");

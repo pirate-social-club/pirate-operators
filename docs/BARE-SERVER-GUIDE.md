@@ -2101,7 +2101,7 @@ Sign in on another device (at the community's own address or its `.eth` address)
 
 ### Withdrawing a song
 
-Withdrawing a song removes it from the site, the `.eth` page, linked member videos, and practice, and queues its files to be unpinned from this site's Filebase storage (keeping any file another post still uses). The on-chain post record, its content addresses (CIDs), and any copies already fetched, cached, or pinned elsewhere cannot be erased or called back.
+Withdrawing a song removes it from the site, the `.eth` page, linked member videos, and practice, and queues its files to be unpinned from this site's Filebase storage (keeping any file another post still uses). The on-chain post record, its content addresses (CIDs), and any copies already fetched, cached, or pinned elsewhere cannot be erased or called back. If a site rolls back to an earlier release without Live moderation controls, a hidden replay stays unplayable because its replay window is ended, while a paused Live chat reopens until the newer release is restored.
 
 ### System updates on the permanent site
 
