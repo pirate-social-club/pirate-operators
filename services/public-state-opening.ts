@@ -235,20 +235,15 @@ async function changesSince(
   const { client, directory, posts } = input,
     config = state.configuration.value,
     { communityId } = directory;
-  let chainId: number,
-    latest: Awaited<ReturnType<PublicClient["getBlock"]>>,
-    safe: Awaited<ReturnType<PublicClient["getBlock"]>>;
-  try {
-    [chainId, latest, safe] = await together([
-      client.getChainId(),
-      client.getBlock({ blockTag: "latest" }),
-      client.getBlock({ blockTag: "safe" }),
-    ]);
-  } catch (error) {
+  const [chainId, latest, safe] = await together([
+    client.getChainId(),
+    client.getBlock({ blockTag: "latest" }),
+    client.getBlock({ blockTag: "safe" }),
+  ]).catch((error: unknown): never => {
     if (!(error instanceof CommunityError) && chainUnreachable(error))
       throw new ChainSilent("chain_silent", { cause: error });
     throw error;
-  }
+  });
   const seconds = BigInt(Math.floor((input.now ?? Date.now)() / 1000));
   insist(chainId === directory.chainId, "wrong_application_chain", 503);
   // An older safe block only means a chain that is slow to confirm.

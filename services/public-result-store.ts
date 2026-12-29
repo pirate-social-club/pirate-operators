@@ -198,7 +198,10 @@ export class PublicResultStore {
     if (entry && (!entry.outageOpened || allowOutage)) {
       const stale = this.isStale(entry);
       if (stale) options?.onStale?.();
-      if (!this.held(key, PUBLIC_RESULT_FRESH_MS - 1) && (!allowOutage || !stale || this.mayRetryNow(key)))
+      if (
+        (entry.outageOpened || !this.held(key, PUBLIC_RESULT_FRESH_MS - 1)) &&
+        (!allowOutage || !stale || this.mayRetryNow(key))
+      )
         background(this.refresh(key, verify));
       return entry.value as T;
     }
@@ -236,7 +239,11 @@ export class PublicResultStore {
       const stale = this.isStale(found);
       if (stale) options?.onStale?.();
       // What was opened meanwhile still needs its full check, as above.
-      if (opening && !this.held(key, PUBLIC_RESULT_FRESH_MS - 1) && (!allowOutage || !stale || this.mayRetryNow(key)))
+      if (
+        opening &&
+        (found.outageOpened || !this.held(key, PUBLIC_RESULT_FRESH_MS - 1)) &&
+        (!allowOutage || !stale || this.mayRetryNow(key))
+      )
         background(this.refresh(key, verify));
       return found.value as T;
     }
