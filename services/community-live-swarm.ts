@@ -1229,7 +1229,7 @@ export function createSwarmLiveTransport(
       else if (runtime.slice && (closed || runtime.slice.signal.aborted || Date.now() >= runtime.slice.expires - RESEND_CALL_MS))
         throw new Error(LEASE_LOST);
       await dispatchMarker(broadcast, runtime, row.sequence, feedIndex, payloadSha256, row.error!, outstandingMarker());
-      const writer = writerFor(state, runtime);
+      const writer = !scheduled && runtime.slice ? feedWriter(state, runtime.slice.signal) : writerFor(state, runtime);
       if (closed) return;
       try {
         await writer.uploadPayload(batch, payload, { index: new FeedIndex(feedIndex) });
