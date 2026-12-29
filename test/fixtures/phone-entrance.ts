@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { createPublicKey, generateKeyPairSync, verify } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, readFile, readdir, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { get, type IncomingHttpHeaders } from "node:http";
 import { request } from "node:https";
 import { join } from "node:path";
@@ -306,6 +306,18 @@ async function exercise() {
       await writeFile(file, otherKey, { mode: 0o600 });
       assert.equal((await read(proof + answer.nonce)).status, 503);
       await rename(file + ".held", file);
+      assert.equal((await read(proof + answer.nonce)).status, 200);
+      await link(file, file + ".link");
+      try { assert.equal((await read(proof + answer.nonce)).status, 503); }
+      finally { await unlink(file + ".link"); }
+      assert.equal((await read(proof + answer.nonce)).status, 200);
+      await chmod(file, 0o644);
+      try { assert.equal((await read(proof + answer.nonce)).status, 503); }
+      finally { await chmod(file, 0o600); }
+      assert.equal((await read(proof + answer.nonce)).status, 200);
+      await chmod(join(f.root, "phone"), 0o755);
+      try { assert.equal((await read(proof + answer.nonce)).status, 503); }
+      finally { await chmod(join(f.root, "phone"), 0o700); }
       assert.equal((await read(proof + answer.nonce)).status, 200);
       for (const extra of [{ Origin: "https://foreign.example" }, { Origin: [page, page] }, { Cookie: "a=b" },
         { Authorization: "Bearer fixture" }, { "Proxy-Authorization": "fixture" }, { "Sec-Fetch-Mode": "navigate" },

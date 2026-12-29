@@ -503,32 +503,28 @@ async function forward(p: PublicIngress, pool: Pool, req: IncomingMessage, res: 
 }
 
 function phoneSigner(dataDirectory: string, phone: PhoneAddress, communityId: string) {
-  const file = phoneKeyFile(dataDirectory), dir = dirname(file), name = basename(file);
+  const file = phoneKeyFile(dataDirectory), dir = dirname(file);
+  const uid = BigInt(process.getuid!());
   let cached: { key: KeyObject; dirStamp: string; fileStamp: string } | undefined;
-  let watcher: ReturnType<typeof watch> | undefined;
   const clear = () => { cached = undefined; };
+  const validDir = (s: BigIntStats) => s.isDirectory() && !s.isSymbolicLink() && s.uid === uid && (s.mode & 0o077n) === 0n;
+  const validFile = (s: BigIntStats) =>
+    s.isFile() && !s.isSymbolicLink() && s.nlink === 1n && s.uid === uid && (s.mode & 0o077n) === 0n;
   const stamp = (s: BigIntStats, isFile: boolean) =>
-    `${s.dev}:${s.ino}:${s.mode}:${s.uid}:${s.gid}` + (isFile ? `:${s.size}:${s.mtimeNs}:${s.ctimeNs}` : "");
-  function watchDir() {
-    if (watcher) return;
-    try {
-      watcher = watch(dir, (_, changed) => {
-        if (!changed || changed === name) clear();
-      });
-      watcher.on("error", () => { watcher?.close(); watcher = undefined; clear(); });
-      watcher.unref();
-    } catch { clear(); }
-  }
+    `${s.dev}:${s.ino}:${s.mode}:${s.uid}:${s.gid}:${s.nlink}` + (isFile ? `:${s.size}:${s.mtimeNs}:${s.ctimeNs}` : "");
   async function load(): Promise<KeyObject> {
     const [dirStat, fileStat] = await Promise.all([lstat(dir, { bigint: true }), lstat(file, { bigint: true })]);
-    assert(dirStat.isDirectory() && fileStat.isFile());
+    assert(validDir(dirStat) && validFile(fileStat));
     const dirStamp = stamp(dirStat, false), fileStamp = stamp(fileStat, true);
     if (cached && cached.dirStamp === dirStamp && cached.fileStamp === fileStamp) return cached.key;
     clear();
     await privateDirectory(dir);
     const fd = await privateFile(file, 128);
-    let key: KeyObject, publicKey: string;
+    let key: KeyObject, publicKey: string, openedStamp: string;
     try {
+      const opened = await fd.stat({ bigint: true });
+      assert(validFile(opened));
+      openedStamp = stamp(opened, true);
       const bytes = await fd.readFile();
       try {
         key = createPrivateKey({ key: bytes, type: "pkcs8", format: "der" });
@@ -538,9 +534,10 @@ function phoneSigner(dataDirectory: string, phone: PhoneAddress, communityId: st
     } finally { await fd.close(); }
     assert(publicKey === phone.publicKey);
     const [afterDir, afterFile] = await Promise.all([lstat(dir, { bigint: true }), lstat(file, { bigint: true })]);
-    assert(afterDir.isDirectory() && afterFile.isFile());
-    cached = { key, dirStamp: stamp(afterDir, false), fileStamp: stamp(afterFile, true) };
-    watchDir();
+    if (validDir(afterDir) && validFile(afterFile) &&
+        stamp(afterDir, false) === dirStamp && stamp(afterFile, true) === openedStamp) {
+      cached = { key, dirStamp, fileStamp: openedStamp };
+    }
     return key;
   }
   return {
@@ -556,8 +553,6 @@ function phoneSigner(dataDirectory: string, phone: PhoneAddress, communityId: st
     },
     close() {
       clear();
-      watcher?.close();
-      watcher = undefined;
     },
   };
 }
