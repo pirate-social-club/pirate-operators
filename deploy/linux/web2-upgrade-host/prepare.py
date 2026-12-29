@@ -168,7 +168,10 @@ class Copy:
         unit = f"pirate-web2-{self.h.id}.service"
         _, root, config = installed(self.h, unit, "web2-service-boot.ts")
         require(self.h.active(unit) or self.h.after_upgrade(root), "web_service_not_running",
-                next="Start the site first. An upgrade needs a site that works.")
+                unit=unit,
+                next=(f"Start the site first with: sudo systemctl start {unit}, then repeat this command. "
+                      f"If it does not start, read: journalctl -n 100 -u {unit} and check the clock, disk space, and ports 80 and 443; "
+                      "if the first installation itself cannot run, return the site on a fresh server from an encrypted backup."))
         return config
 
     def look(self):

@@ -72,13 +72,17 @@ def write_stop_record(h, updates=None, remove=()):
     return True
 
 
-def clear_live_exception(h, *, clear_prior_down=True, set_stopped=None, remove_stopped=False,
+def clear_live_exception(h, *, clear_prior_down=True, clear_stopped_while_down=False, set_stopped=None, remove_stopped=False,
                          remove_prior=False, drop_candidate=False, drop_refused=False, stage=None):
     """Clear the Live-exception / outage record in one atomic save.
     Always removes priorLiveDown, giveUpLive, and giveUpLiveNonce, plus priorDown
-    when clear_prior_down is True, and optionally clears the full stop record,
-    stopped, candidate..plan, refused, or updates stage in the same write."""
+    when clear_prior_down is True, plus stoppedWhileDown when
+    clear_stopped_while_down, remove_stopped, or remove_prior is True, and
+    optionally clears the full stop record, stopped, candidate..plan, refused,
+    or updates stage in the same write."""
     remove = list(STOP_RECORD_FIELDS if remove_prior else (OUTAGE_FIELDS if clear_prior_down else LIVE_EXCEPTION_FIELDS))
+    if clear_stopped_while_down:
+        remove.append("stoppedWhileDown")
     updates = {}
     if remove_stopped:
         remove.extend(("stopped", "stoppedWhileDown"))

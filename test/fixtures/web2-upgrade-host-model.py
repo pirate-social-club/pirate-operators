@@ -4012,6 +4012,11 @@ class Upgrade(unittest.TestCase):
             etc_dir.mkdir()
             (etc_dir / "sites.json").write_text(json.dumps(writer_public["sites"]))
             (etc_dir / "public.json").write_text(json.dumps(writer_public))
+            system_dir = Path(tmp) / "systemd"
+            system_dir.mkdir()
+            (system_dir / WEB).write_text(
+                "[Service]\nExecStart=/srv/prior/toolchain/node /srv/prior/source/deploy/linux/web2-service-boot.ts /srv/service.json\n"
+            )
             records_dir = Path(tmp) / "records"
             setup_dir = Path(tmp) / "setup"
             for folder in (records_dir, records_dir / "site", records_dir / "site" / ("0" * 16), setup_dir, setup_dir / "site"):
@@ -4034,6 +4039,11 @@ class Upgrade(unittest.TestCase):
                             other.open()
                     finally:
                         other.unlock()
+
+            class ServiceCheckOwner(Owner):
+                def all(self, ask=False, speech_units=None):
+                    with mock.patch.object(host, "SYSTEM", system_dir):
+                        prepare.Copy(self.h, None).service_file()
 
             def make_cut_hns_server(unit_active=False):
                 srv = Server()
@@ -4059,6 +4069,11 @@ class Upgrade(unittest.TestCase):
                 )
                 srv.live, srv.live_detail = "web2_live_paid_capture_active", detail
                 srv.check_writer = host.Host.check_writer.__get__(srv)
+                srv.read_unit = lambda name, _real=srv.read_unit: (
+                    (system_dir / name).read_text() if name == WEB and srv.files.get(WEB) == "web-1" and not srv.done.get("plan")
+                    else _real(name)
+                )
+                srv.after_upgrade = lambda _root: False
                 srv.writer_running = lambda: True
                 real_helper = srv.helper
                 def hns_helper(action, **kwargs):
@@ -4097,7 +4112,8 @@ class Upgrade(unittest.TestCase):
             # 1 & 2: Error ("unclear") and healthy ("up") answers during check_writer()'s minute,
             #        with old unit inactive AND with old unit active-but-silent, both without and
             #        with a second cut before reopen() ends, with site_answers() REALLY False after
-            #        the disappearance — then verifying both another release and a fresh attempt start.
+            #        the disappearance — then verifying both another release and a fresh attempt start
+            #        (without replacing Owner.all() with a no-op).
             for unit_active in (False, True):
                 for answer, expected_reason in (("unclear", "live_work_site_state_unclear"),
                                                 ("up", "private_live_playback_unavailable")):
@@ -4151,10 +4167,40 @@ class Upgrade(unittest.TestCase):
                             self.assertNotIn("giveUpLive", s.done.get("candidate") or {})
                             # Another release can now open without being blocked by this release.
                             check_other_release_open(s.done, expect_blocked=False)
-                            # A fresh attempt on the still-down site can now start and complete.
+                            # Fresh attempt runs real prepare.Copy.service_file() (Owner.all NOT mocked away):
+                            # an inactive first-generation unit refuses web_service_not_running with an
+                            # actionable self-service hint; once the owner starts the unit, the fresh attempt completes.
                             s.live_probe = lambda: "down"
-                            with mock.patch.object(Owner, "all", lambda *_: None):
-                                self.assertEqual(run_with_minute(lambda: command(s, give_up_live="live-abc-123")), 0)
+                            with mock.patch.object(owner, "Approved", ServiceCheckOwner):
+                                if not unit_active:
+                                    out_ref = io.StringIO()
+                                    with (mock.patch.object(host, "Host", lambda *_: s),
+                                          mock.patch.object(cli.signal, "signal"),
+                                          mock.patch.object(clean, "clean", lambda *_: True),
+                                          mock.patch("sys.stdout", out_ref), mock.patch("sys.stderr", out_ref)):
+                                        rc_ref = run_with_minute(lambda: cli.upgrade(
+                                            Path("/srv/release"), "0" * 64, set(), "site", None, "live-abc-123"
+                                        ))
+                                    self.assertEqual(rc_ref, 1)
+                                    said_ref = out_ref.getvalue()
+                                    self.assertIn("web_service_not_running", said_ref)
+                                    self.assertIn(f"sudo systemctl start {WEB}", said_ref)
+                                    self.assertIn("repeat this command", said_ref)
+                                    self.assertIn(f"journalctl -n 100 -u {WEB}", said_ref)
+                                    self.assertIn("backup", said_ref)
+                                    # Owner starts the unit (still silent / not answering), then repeats.
+                                    s.running[WEB] = "web-1"
+                                    s.lock = "service"
+                                    self.assertFalse(s.site_answers())
+                                out_ok = io.StringIO()
+                                with (mock.patch.object(host, "Host", lambda *_: s),
+                                      mock.patch.object(cli.signal, "signal"),
+                                      mock.patch.object(clean, "clean", lambda *_: True),
+                                      mock.patch("sys.stdout", out_ok), mock.patch("sys.stderr", out_ok)):
+                                    rc_ok = run_with_minute(lambda: cli.upgrade(
+                                        Path("/srv/release"), "0" * 64, set(), "site", None, "live-abc-123"
+                                    ))
+                                self.assertEqual(rc_ok, 0)
                             self.assertEqual(s.boot, 2)
                             self.assertIn("--give-up-live", s.last_upgrade_flags)
                             for key in (*host.OUTAGE_FIELDS, "stopped", "stoppedWhileDown"):
@@ -4180,6 +4226,74 @@ class Upgrade(unittest.TestCase):
             self.assertTrue(s_ord.armed)
             self.assertNotIn("stoppedWhileDown", s_ord.done)
             check_other_release_open(s_ord.done, expect_blocked=True)
+
+    def test_missed_probe_then_healthy_before_terminate_requires_old_site_answer_on_late_live(self):
+        """stoppedWhileDown records only the last answer before terminate(web):
+        an ordinary upgrade that misses one health probe at switch.py:202, then
+        gets a healthy answer at switch.py:271, clears both priorDown and
+        stoppedWhileDown in one atomic save directly before terminate(web).
+        A late Live refusal after termination with the old site silent therefore
+        exits 5 (old_site_does_not_answer), keeping stopped=True and boot armed,
+        and a cut on either side of that save leaves the right value."""
+        def make_missed_once():
+            srv = Server()
+            srv.late = "web2_live_capture_active"
+            srv.site_answers = lambda: False
+            probes = iter([False, True])
+            srv.site_up = lambda: next(probes, True)
+            return srv
+
+        # 1. Full run: missed probe -> healthy -> terminate -> late Live -> silent reopen -> exit 5.
+        s = make_missed_once()
+        self.assertEqual(command(s), 5)
+        self.assertIn("old_site_does_not_answer", s.said)
+        self.assertIs(s.done.get("stopped"), True)
+        self.assertTrue(s.armed)
+        self.assertNotIn("priorDown", s.done)
+        self.assertNotIn("stoppedWhileDown", s.done)
+
+        # 2. Cut on either side of the exact save directly before terminate(web) (switch.py:272).
+        term_idx = s.trace.index("terminate " + WEB)
+        self.assertEqual(s.trace[term_idx - 1], "save -priorDown+-stoppedWhileDown")
+
+        # 2a. Cut immediately BEFORE that save: priorDown and stoppedWhileDown are still set,
+        #     terminate(web) has not run; resuming while healthy clears both before terminate(web)
+        #     and still refuses exit 5 if the old site is silent on late Live.
+        s_before = make_missed_once()
+        s_before.cut, s_before.after = term_idx, False
+        with self.assertRaises(Cut):
+            command(s_before)
+        self.assertIs(s_before.done.get("stopped"), True)
+        self.assertIs(s_before.done.get("priorDown"), True)
+        self.assertIs(s_before.done.get("stoppedWhileDown"), True)
+        self.assertNotIn("terminate " + WEB, s_before.trace)
+        s_before.cut = None
+        s_before.site_up = lambda: True
+        self.assertEqual(command(s_before, "--continue"), 5)
+        self.assertIn("old_site_does_not_answer", s_before.said)
+        self.assertIs(s_before.done.get("stopped"), True)
+        self.assertTrue(s_before.armed)
+        self.assertNotIn("priorDown", s_before.done)
+        self.assertNotIn("stoppedWhileDown", s_before.done)
+
+        # 2b. Cut immediately AFTER that save: both priorDown and stoppedWhileDown are gone
+        #     before terminate(web); resuming still requires old site to answer on late Live.
+        s_after = make_missed_once()
+        s_after.cut, s_after.after = term_idx, True
+        with self.assertRaises(Cut):
+            command(s_after)
+        self.assertIs(s_after.done.get("stopped"), True)
+        self.assertNotIn("priorDown", s_after.done)
+        self.assertNotIn("stoppedWhileDown", s_after.done)
+        self.assertNotIn("terminate " + WEB, s_after.trace)
+        s_after.cut = None
+        s_after.site_up = lambda: True
+        self.assertEqual(command(s_after, "--continue"), 5)
+        self.assertIn("old_site_does_not_answer", s_after.said)
+        self.assertIs(s_after.done.get("stopped"), True)
+        self.assertTrue(s_after.armed)
+        self.assertNotIn("priorDown", s_after.done)
+        self.assertNotIn("stoppedWhileDown", s_after.done)
 
     def test_the_model_notices_a_missing_guard(self):
         """Without this, a model that accepts everything would pass too."""
