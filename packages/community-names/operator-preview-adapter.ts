@@ -181,7 +181,7 @@ export interface PreviewUsernameTld {
 export interface PreviewSetupTld {
   readonly name: string;
   readonly wireTld: string;
-  readonly state: "working" | "confirming";
+  readonly state: PreviewTldState;
   readonly needsSwitch: boolean | null;
   readonly confirmations: number | null;
 }
@@ -315,11 +315,10 @@ export function mapOperatorTldToManage(summary: OperatorTldSummaryJson): Preview
 
 /** Map a C1a TLD summary into the Setup view model. */
 export function mapOperatorTldToSetup(summary: OperatorTldSummaryJson): PreviewSetupTld {
-  const state = deriveTldState(summary);
   return {
     name: summary.displayTld,
     wireTld: summary.tld,
-    state: state === "working" ? "working" : "confirming",
+    state: deriveTldState(summary),
     needsSwitch: summary.needsSwitch,
     confirmations: summary.confirmations,
   };

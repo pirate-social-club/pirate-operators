@@ -82,7 +82,7 @@ test("Member Names local preview server connects C1a, C1b, C2, and local Anvil e
   assert.equal(lightsView.needsSwitch, true);
 
   const lightsSetup = mapOperatorTldToSetup(lightsRaw);
-  assert.equal(lightsSetup.state, "confirming");
+  assert.equal(lightsSetup.state, "not-working");
   assert.equal(lightsSetup.needsSwitch, true);
 
   const lightsRecRes = await getJson<OperatorTldRecordsJson>(
@@ -113,6 +113,7 @@ test("Member Names local preview server connects C1a, C1b, C2, and local Anvil e
   assert.equal(modeRes.status, 200);
   const lightsUnknownRes = await getJson<OperatorTldSummaryJson>(`${base}/api/pirate-names/operator/tlds/lights`);
   assert.equal(mapOperatorTldToManage(lightsUnknownRes.data).state, "unknown");
+  assert.equal(mapOperatorTldToSetup(lightsUnknownRes.data).state, "unknown");
 
   // 3. C1b policy/pricing + overrides + bidirectional username <-> wallet gift lookup
   const policyRes = await getJson<OperatorPolicyJson>(`${base}/api/pirate-names/operator/tlds/harbor/policy`);
