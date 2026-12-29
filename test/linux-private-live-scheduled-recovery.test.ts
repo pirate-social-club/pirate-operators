@@ -342,9 +342,10 @@ async function createSiteBundle() {
         ` }));
         b.onLoad({ filter: /community-web2-configuration-cache\.ts$/ }, () => ({ contents: `
           export const readAndCacheWeb2Configuration = async () => ({
-            eligibility: { status: "available" }, history: [${JSON.stringify(config)}],
+            eligibility: { status: "available" },
+            history: [${JSON.stringify(config)}, ${JSON.stringify({ ...config, configurationRevision: 2 })}],
             blockNumber: 51n, blockHash: "${h("b")}",
-            configurationEvidence: { log: { blockNumber: 51n, args: { communityId: "${communityId}", revision: 1n } } }
+            configurationEvidence: { log: { blockNumber: 51n, args: { communityId: "${communityId}", revision: 2n } } }
           });
         ` }));
         b.onResolve({ filter: /community-application\.ts$/ }, args =>
