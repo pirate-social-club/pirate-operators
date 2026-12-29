@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { createWalletClient, defineChain, getAddress, http, keccak256, parseAbi, stringToHex, zeroAddress, type Address, type Hex } from "viem";
+import { createWalletClient, decodeEventLog, defineChain, getAddress, http, keccak256, numberToHex, parseAbi, stringToHex, toEventSelector, zeroAddress, type Address, type Hex } from "viem";
 import { computeLinearPrice, type AuctionLotView, type AuctionPreviewSession, type AuctionPreviewState, type CheckLabelResponse, type PreviewRoleId } from "../packages/community-names/auction-preview-adapter.ts";
 import { ERC20_MIN_ABI, listLotsAtSafe, sharedFallingAuctionV5Abi, sharedFallingAuctionV5InitCode, verifyFallingAuctionContract } from "../packages/community-names/falling-auction-evidence.ts";
 import { sqliteFallingAuctionStore } from "../packages/community-names/falling-auction-store.ts";
@@ -24,9 +24,10 @@ import { startLocalV4Stack } from "./hns-v4-local-stack.ts";
 export const DEFAULT_AUCTION_PREVIEW_PORT = 4182;
 const FORBIDDEN_PORTS = new Set([4177, 4178, 4179, 4180, 4181]);
 const MINT_ABI = parseAbi(["function mint(address to, uint256 amount)"]);
-const WEB_DIR = join(fileURLToPath(new URL("..", import.meta.url)), "apps", "web");
-const DIST_DIR = join(WEB_DIR, "dist", "auction-preview");
+const WEB_DIR = join(fileURLToPath(new URL("..", import.meta.url)), "apps", "web"), DIST_DIR = join(WEB_DIR, "dist", "auction-preview");
 const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml" };
+const SETTLED_SEL = toEventSelector(sharedFallingAuctionV5Abi.find((i) => i.type === "event" && i.name === "LotSettled") as never);
+const CANCELLED_SEL = toEventSelector(sharedFallingAuctionV5Abi.find((i) => i.type === "event" && i.name === "LotCancelled") as never);
 type RoleAcct = { id: PreviewRoleId; role: "member" | "operator"; subjectId: string; authorId: Hex; wallet: Address };
 const makeProof = (authHash: Hex, evidenceHash: Hex, nowSec: () => Promise<bigint>): V4ScopeProofPort => ({
   async verifyNamespace() { return { namespaceAuthorizationHash: authHash, validUntil: (await nowSec()) + 3600n, finish: async () => {} }; },
@@ -38,10 +39,8 @@ async function readBody(req: IncomingMessage): Promise<Buffer | undefined> {
   for await (const c of req) { chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)); if (chunks.reduce((n, b) => n + b.length, 0) > 32_768) throw new Error("payload_too_large"); }
   return chunks.length ? Buffer.concat(chunks) : undefined;
 }
-const sendJson = (res: ServerResponse, status: number, body: unknown) => {
-  res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" });
-  res.end(Buffer.from(JSON.stringify(body), "utf8"));
-};
+const jsonOf = async <T,>(req: IncomingMessage) => JSON.parse(((await readBody(req)) ?? Buffer.from("{}")).toString("utf8")) as T;
+const sendJson = (res: ServerResponse, status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" }); res.end(Buffer.from(JSON.stringify(body), "utf8")); };
 
 export interface StartAuctionPreviewOptions { port?: number; host?: string; autoBuild?: boolean }
 export interface RunningAuctionPreviewServer {
@@ -51,9 +50,8 @@ export interface RunningAuctionPreviewServer {
 }
 
 export async function startAuctionPreviewServer(options: StartAuctionPreviewOptions = {}): Promise<RunningAuctionPreviewServer> {
-  const host = options.host ?? "127.0.0.1";
+  const host = options.host ?? "127.0.0.1", requestedPort = options.port ?? DEFAULT_AUCTION_PREVIEW_PORT;
   if (host !== "127.0.0.1") throw new Error("invalid_config: auction preview binds strictly to 127.0.0.1");
-  const requestedPort = options.port ?? DEFAULT_AUCTION_PREVIEW_PORT;
   if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) throw new Error(`invalid_config: invalid port ${String(requestedPort)}`);
   if (FORBIDDEN_PORTS.has(requestedPort)) throw new Error(`invalid_config: port ${requestedPort} is reserved; use ${DEFAULT_AUCTION_PREVIEW_PORT}`);
   if ((options.autoBuild ?? true) && !existsSync(join(DIST_DIR, "auction-preview.html")) && existsSync(join(WEB_DIR, "node_modules", ".bin", "vite"))) {
@@ -61,8 +59,7 @@ export async function startAuctionPreviewServer(options: StartAuctionPreviewOpti
   }
 
   const stack = await startLocalV4Stack({ initialTimestamp: Math.floor(Date.now() / 1000) - 48 * 3600 });
-  const instanceId = randomUUID();
-  const stateDir = mkdtempSync(join(tmpdir(), "pirate-falling-auction-preview-"));
+  const instanceId = randomUUID(), stateDir = mkdtempSync(join(tmpdir(), "pirate-falling-auction-preview-"));
   let claimServer: RunningClaimServer | null = null, httpServer: Server | null = null;
   const cleanup = async () => {
     try { if (httpServer) { httpServer.closeIdleConnections(); httpServer.closeAllConnections(); await new Promise<void>((r) => httpServer!.close(() => r())); } } catch {}
@@ -77,15 +74,7 @@ export async function startAuctionPreviewServer(options: StartAuctionPreviewOpti
     const reservedSet = new Set(reserved.map((r) => r.label));
     const harbor = await stack.admitTld({ tld: "harbor", authTag: "auc-harbor-a", scopeTag: "auc-harbor-s", communityId, reservedLabels: [...reservedSet], salesEnabled: true, royaltyBps: 500, authorityLifetimeSeconds: 30n * 86_400n });
     const lights = await stack.admitTld({ tld: "lights", authTag: "auc-lights-a", scopeTag: "auc-lights-s", communityId, reservedLabels: [...reservedSet], salesEnabled: true, royaltyBps: 500, authorityLifetimeSeconds: 30n * 86_400n });
-    const tiers = (longRenew: bigint) => buildSafeLengthTiers({
-      minFreeLabelLength: 8, defaultAnnualRenewalPrice: longRenew,
-      lengthTiers: [
-        { primaryPrice: 500_000_000n, annualRenewalPrice: 50_000_000n }, { primaryPrice: 100_000_000n, annualRenewalPrice: 20_000_000n },
-        { primaryPrice: 50_000_000n, annualRenewalPrice: 10_000_000n }, { primaryPrice: 25_000_000n, annualRenewalPrice: 5_000_000n },
-        { primaryPrice: 25_000_000n, annualRenewalPrice: 5_000_000n }, { primaryPrice: 5_000_000n, annualRenewalPrice: 5_000_000n },
-        { primaryPrice: 5_000_000n, annualRenewalPrice: 5_000_000n }, { primaryPrice: NOT_FOR_SALE, annualRenewalPrice: longRenew },
-      ],
-    });
+    const tiers = (longRenew: bigint) => buildSafeLengthTiers({ minFreeLabelLength: 8, defaultAnnualRenewalPrice: longRenew, lengthTiers: [{ primaryPrice: 500_000_000n, annualRenewalPrice: 50_000_000n }, { primaryPrice: 100_000_000n, annualRenewalPrice: 20_000_000n }, { primaryPrice: 50_000_000n, annualRenewalPrice: 10_000_000n }, { primaryPrice: 25_000_000n, annualRenewalPrice: 5_000_000n }, { primaryPrice: 25_000_000n, annualRenewalPrice: 5_000_000n }, { primaryPrice: 5_000_000n, annualRenewalPrice: 5_000_000n }, { primaryPrice: 5_000_000n, annualRenewalPrice: 5_000_000n }, { primaryPrice: NOT_FOR_SALE, annualRenewalPrice: longRenew }] });
     await stack.writeReg(0, "setLengthPrices", [harbor.namespaceId, tiers(0n)]);
     await stack.writeReg(0, "setLengthPrices", [lights.namespaceId, tiers(1_000_000n)]);
     await stack.writeReg(0, "gift", [harbor.namespaceId, "beacon", stack.accounts.holderC.address]);
@@ -139,6 +128,7 @@ export async function startAuctionPreviewServer(options: StartAuctionPreviewOpti
       moderator: { id: "moderator", role: "operator", subjectId: "preview-moderator", authorId: keccak256(stringToHex("preview-moderator")), wallet: stack.accounts.admin.address },
     };
     const wallets: Record<PreviewRoleId, ReturnType<typeof walletFor>> = { member: walletFor(stack.accounts.memberA), "second-member": walletFor(stack.accounts.memberB), moderator: adminWallet };
+    const lastTxByIntent = new Map<string, Hex>();
     let activeRoleId: PreviewRoleId = "member";
     const resolveRole = (req: IncomingMessage, url: URL): RoleAcct => roles[((typeof req.headers["x-preview-role"] === "string" ? req.headers["x-preview-role"] : url.searchParams.get("role")) ?? activeRoleId) as PreviewRoleId] ?? roles[activeRoleId];
     const bearerFor = async (a: RoleAcct) => { const now = Math.floor(Date.now() / 1000); return `Bearer ${await signEd25519ClaimAuthToken(privPem, { iss: "preview-community", aud: "pirate-auction-preview", communityId, subjectId: a.subjectId, authorId: a.authorId, recipient: a.wallet, wallets: [a.wallet], iat: now, exp: now + 120 }, "k1")}`; };
@@ -149,17 +139,28 @@ export async function startAuctionPreviewServer(options: StartAuctionPreviewOpti
       try {
         const { auction, paymentToken } = await verifyFallingAuctionContract(v, auctionAddress);
         const byNs = new Map<Hex, string>([[harbor.namespaceId.toLowerCase() as Hex, "harbor"], [lights.namespaceId.toLowerCase() as Hex, "lights"]]);
-        const [lots, balance] = await Promise.all([listLotsAtSafe(v.reader, auction, BigInt(v.source.deployment.blockNumber), byNs), v.reader.read(paymentToken, ERC20_MIN_ABI, "balanceOf", [acct.wallet]) as Promise<bigint>]);
+        const fromBlock = BigInt(v.source.deployment.blockNumber);
+        const [lots, balance, endLogs] = await Promise.all([
+          listLotsAtSafe(v.reader, auction, fromBlock, byNs),
+          v.reader.read(paymentToken, ERC20_MIN_ABI, "balanceOf", [acct.wallet]) as Promise<bigint>,
+          v.reader.client.request({ method: "eth_getLogs", params: [{ address: auction, topics: [[SETTLED_SEL, CANCELLED_SEL]], fromBlock: numberToHex(fromBlock), toBlock: numberToHex(v.reader.block.number) }] } as never) as Promise<Array<{ removed?: boolean; topics: Hex[]; data: Hex; blockNumber: Hex }>>,
+        ]);
+        const settledMeta = new Map<bigint, { price: bigint; block: bigint }>(), cancelledBlock = new Map<bigint, bigint>(), blockTs = new Map<bigint, bigint>();
+        for (const log of endLogs) {
+          if (log.removed) continue;
+          const d = decodeEventLog({ abi: sharedFallingAuctionV5Abi, data: log.data, topics: log.topics as [Hex, ...Hex[]], strict: true }), blk = BigInt(log.blockNumber);
+          if (d.eventName === "LotSettled") { const a = d.args as unknown as { lotId: bigint; price: bigint }; settledMeta.set(BigInt(a.lotId), { price: BigInt(a.price), block: blk }); }
+          else if (d.eventName === "LotCancelled") cancelledBlock.set(BigInt((d.args as unknown as { lotId: bigint }).lotId), blk);
+        }
+        await Promise.all([...new Set([...[...settledMeta.values()].map((m) => m.block), ...cancelledBlock.values()])].map(async (b) => { blockTs.set(b, (await v.reader.client.getBlock({ blockNumber: b })).timestamp); }));
         const now = v.reader.block.timestamp;
         const mapped: AuctionLotView[] = await Promise.all(lots.map(async (l) => {
           const p = (await v.reader.read(v.source.registry, v.abi, "priceOf", [l.namespaceId, l.label])) as [bigint, bigint];
           const in2h = l.lotState === "active" ? computeLinearPrice(l.startPrice, l.floorPrice, l.startTime, l.endTime, now + 7200n) : null;
-          return {
-            lotId: l.lotId.toString(), lotHash: l.lotHash, tld: l.tld, label: l.label, name: formatShownName(l.label, l.tld), lotState: l.lotState,
-            startPrice: l.startPrice.toString(), floorPrice: l.floorPrice.toString(), currentPrice: l.currentPrice?.toString() ?? null, priceInTwoHours: in2h?.toString() ?? null,
-            startTime: Number(l.startTime), endTime: Number(l.endTime), years: l.years, maxRenewalPrice: l.maxRenewalPrice.toString(),
-            maxRoyaltyBps: l.maxRoyaltyBps, annualRenewalPrice: BigInt(p[1]).toString(), actualBuyer: l.actualBuyer, enrollmentEpoch: 1,
-          };
+          const sm = settledMeta.get(l.lotId), cb = cancelledBlock.get(l.lotId);
+          const endedAt = l.lotState === "sold" && sm ? Number(blockTs.get(sm.block) ?? l.endTime) : l.lotState === "cancelled" && cb ? Number(blockTs.get(cb) ?? l.endTime) : Number(l.endTime);
+          const displayPrice = l.lotState === "active" ? (l.currentPrice ?? l.floorPrice) : l.lotState === "sold" && sm ? sm.price : l.lotState === "cancelled" && cb ? computeLinearPrice(l.startPrice, l.floorPrice, l.startTime, l.endTime, blockTs.get(cb) ?? l.endTime) : l.floorPrice;
+          return { lotId: l.lotId.toString(), lotHash: l.lotHash, tld: l.tld, label: l.label, name: formatShownName(l.label, l.tld), lotState: l.lotState, startPrice: l.startPrice.toString(), floorPrice: l.floorPrice.toString(), currentPrice: l.currentPrice?.toString() ?? null, priceInTwoHours: in2h?.toString() ?? null, displayPrice: displayPrice.toString(), startTime: Number(l.startTime), endTime: Number(l.endTime), endedAt, years: l.years, maxRenewalPrice: l.maxRenewalPrice.toString(), maxRoyaltyBps: l.maxRoyaltyBps, annualRenewalPrice: BigInt(p[1]).toString(), actualBuyer: l.actualBuyer, enrollmentEpoch: 1 };
         }));
         return { chainNowSec: Number(now), role: acct.id, wallet: acct.wallet, balanceAtomic: balance.toString(), tlds: [{ tld: "harbor", enrollmentEpoch: 1, royaltyBps: 500 }, { tld: "lights", enrollmentEpoch: 1, royaltyBps: 500 }], lots: mapped };
       } finally { await v.finish(); }
@@ -167,7 +168,7 @@ export async function startAuctionPreviewServer(options: StartAuctionPreviewOpti
 
     const checkLabel = async (tldRaw: string, labelRaw: string): Promise<CheckLabelResponse> => {
       const tld = parseTldLabel(tldRaw) ?? "harbor", parsed = parseNameLabel(labelRaw.trim());
-      if (!parsed || visibleLengthV5(parsed.ascii) === 0) return { tld, label: labelRaw, normalizedLabel: "", problem: labelRaw.trim() ? "Invalid name" : null };
+      if (!parsed || visibleLengthV5(parsed.ascii) === 0) return { tld, label: labelRaw, normalizedLabel: "", problem: labelRaw.trim() ? "Use letters, numbers, hyphens and emoji." : null };
       if (reservedSet.has(parsed.ascii)) return { tld, label: labelRaw, normalizedLabel: parsed.ascii, problem: "Reserved" };
       const ns = sharedNamespaceIdFor(tld), v = await verifySharedSourceV4(await stack.sourceOptions());
       try {
@@ -183,25 +184,16 @@ export async function startAuctionPreviewServer(options: StartAuctionPreviewOpti
 
     httpServer = createServer(async (req, res) => {
       try {
-        const url = new URL(req.url ?? "/", `http://${req.headers.host ?? `${host}:${requestedPort}`}`);
-        const { pathname } = url, acct = resolveRole(req, url);
+        const url = new URL(req.url ?? "/", `http://${req.headers.host ?? `${host}:${requestedPort}`}`), { pathname } = url, acct = resolveRole(req, url);
         if (pathname === "/api/preview/session" && req.method === "GET") return sendJson(res, 200, { instanceId, activeRoleId, communityName: "Harbor Collective", marketHref: "https://opensea.io", tlds: ["harbor", "lights"] } satisfies AuctionPreviewSession);
-        if (pathname === "/api/preview/role" && req.method === "POST") {
-          const { roleId } = JSON.parse(((await readBody(req)) ?? Buffer.from("{}")).toString("utf8")) as { roleId?: string };
-          if (!roleId || !(roleId in roles)) return sendJson(res, 400, { error: "invalid_role" });
-          activeRoleId = roleId as PreviewRoleId; return sendJson(res, 200, { activeRoleId });
-        }
+        if (pathname === "/api/preview/role" && req.method === "POST") { const { roleId } = await jsonOf<{ roleId?: string }>(req); if (!roleId || !(roleId in roles)) return sendJson(res, 400, { error: "invalid_role" }); activeRoleId = roleId as PreviewRoleId; return sendJson(res, 200, { activeRoleId }); }
         if (pathname === "/api/preview/state" && req.method === "GET") return sendJson(res, 200, await readState(acct));
         if (pathname === "/api/preview/check-label" && req.method === "GET") return sendJson(res, 200, await checkLabel(url.searchParams.get("tld") ?? "harbor", url.searchParams.get("label") ?? ""));
-        if (pathname === "/api/preview/advance-time" && req.method === "POST") {
-          const { seconds = 12 * 3600 } = JSON.parse(((await readBody(req)) ?? Buffer.from("{}")).toString("utf8")) as { seconds?: number };
-          return (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 30 * 86_400) ? sendJson(res, 400, { error: "invalid_seconds" }) : sendJson(res, 200, { chainNowSec: await advanceTime(seconds) });
-        }
+        if (pathname === "/api/preview/advance-time" && req.method === "POST") { const { seconds = 12 * 3600 } = await jsonOf<{ seconds?: number }>(req); return (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 30 * 86_400) ? sendJson(res, 400, { error: "invalid_seconds" }) : sendJson(res, 200, { chainNowSec: await advanceTime(seconds) }); }
         if (pathname === "/api/preview/prepare-auction-label" && req.method === "POST") {
           if (acct.role !== "operator") return sendJson(res, 403, { error: "forbidden" });
-          const { tld = "harbor", label = "" } = JSON.parse(((await readBody(req)) ?? Buffer.from("{}")).toString("utf8")) as { tld?: string; label?: string };
-          const chk = await checkLabel(tld, label);
-          if (chk.problem || !chk.normalizedLabel) return sendJson(res, 409, { error: "label_unavailable", problem: chk.problem ?? "Invalid name" });
+          const { tld = "harbor", label = "" } = await jsonOf<{ tld?: string; label?: string }>(req), chk = await checkLabel(tld, label);
+          if (chk.problem || !chk.normalizedLabel) return sendJson(res, 409, { error: "label_unavailable", problem: chk.problem ?? "Use letters, numbers, hyphens and emoji." });
           const ns = sharedNamespaceIdFor(chk.tld), v = await verifySharedSourceV4(await stack.sourceOptions());
           let annual = 5_000_000n;
           try { annual = ((await v.reader.read(v.source.registry, v.abi, "priceOf", [ns, chk.normalizedLabel])) as [bigint, bigint])[1]; } finally { await v.finish(); }
@@ -211,22 +203,24 @@ export async function startAuctionPreviewServer(options: StartAuctionPreviewOpti
           return sendJson(res, 200, { ok: true, tld: chk.tld, label: chk.normalizedLabel, annualRenewalPrice: annual.toString(), royaltyBps: 500, enrollmentEpoch: 1 });
         }
         if (pathname === "/api/preview/sign" && req.method === "POST") {
-          const p = JSON.parse(((await readBody(req)) ?? Buffer.from("{}")).toString("utf8")) as { to?: string; data?: Hex; value?: string; settle?: boolean };
+          const p = await jsonOf<{ to?: string; data?: Hex; value?: string; settle?: boolean; intentId?: string }>(req);
           if (typeof p.to !== "string" || typeof p.data !== "string" || !p.data.startsWith("0x")) return sendJson(res, 400, { error: "invalid_request" });
           const target = getAddress(p.to);
           if (target !== getAddress(stack.registry) && target !== auctionAddress && target !== getAddress(stack.paymentToken)) return sendJson(res, 403, { error: "forbidden_target" });
           const txHash = await wallets[acct.id].sendTransaction({ to: target, data: p.data, value: p.value ? BigInt(p.value) : 0n });
+          if (typeof p.intentId === "string" && /^0x[0-9a-fA-F]{64}$/.test(p.intentId)) lastTxByIntent.set(p.intentId.toLowerCase(), txHash);
           if (p.settle !== false) { await stack.publicClient.waitForTransactionReceipt({ hash: txHash }); await stack.settle(); }
           return sendJson(res, 200, { transactionHash: txHash });
         }
-        const bodyBuf = await readBody(req), headers = new Headers();
+        let bodyBuf = await readBody(req);
+        if (pathname === "/api/pirate-names/auctions/resume" && req.method === "POST" && bodyBuf) {
+          try { const parsed = JSON.parse(bodyBuf.toString("utf8")) as { intentId?: string; transactionHash?: string | null }; const rem = typeof parsed.intentId === "string" ? lastTxByIntent.get(parsed.intentId.toLowerCase()) : undefined; if (!parsed.transactionHash && rem) bodyBuf = Buffer.from(JSON.stringify({ ...parsed, transactionHash: rem }), "utf8"); } catch {}
+        }
+        const headers = new Headers();
         for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string") headers.set(k, v);
         if (!headers.has("origin")) headers.set("origin", url.origin);
         if (!headers.has("sec-fetch-site")) headers.set("sec-fetch-site", "same-origin");
-        const aucRes = await fallingAuctionApi(new Request(url.toString(), { method: req.method ?? "GET", headers, ...(bodyBuf ? { body: new Uint8Array(bodyBuf) } : {}) }), {
-          claimsDbPath, communityId, auctionAddress, allowedOrigin: url.origin, sourceOptions: await stack.sourceOptions(),
-          store: auctionStore, authenticate: async () => ({ subject: acct.subjectId, role: acct.role, wallet: acct.wallet, csrfVerified: true }), entranceLabel: () => "club",
-        });
+        const aucRes = await fallingAuctionApi(new Request(url.toString(), { method: req.method ?? "GET", headers, ...(bodyBuf ? { body: new Uint8Array(bodyBuf) } : {}) }), { claimsDbPath, communityId, auctionAddress, allowedOrigin: url.origin, sourceOptions: await stack.sourceOptions(), store: auctionStore, authenticate: async () => ({ subject: acct.subjectId, role: acct.role, wallet: acct.wallet, csrfVerified: true }), entranceLabel: () => "club" });
         if (aucRes) {
           const bytes = Buffer.from(await aucRes.arrayBuffer());
           if (aucRes.ok && pathname === "/api/pirate-names/auctions/resume") { try { if ((JSON.parse(bytes.toString("utf8")) as { status?: string }).status === "settled") await claimServer!.syncHoldingsIndex(); } catch {} }
