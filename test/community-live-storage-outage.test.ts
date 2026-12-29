@@ -198,10 +198,14 @@ async function setupBroadcast(t: TestContext) {
     .run();
 
   const transports: ReturnType<typeof createSwarmLiveTransport>[] = [];
-  const makeTransport = () => {
+  const makeTransport = (opts?: {
+    db?: typeof db;
+    media?: typeof countedMedia;
+    scheduled?: { deadlineMs: number };
+  }) => {
     const tr = createSwarmLiveTransport(
-      db,
-      countedMedia,
+      opts?.db ?? db,
+      opts?.media ?? countedMedia,
       {
         paidOwner: OWNER,
         hostWallet: HOST,
@@ -209,7 +213,7 @@ async function setupBroadcast(t: TestContext) {
         gatewayUrl: GATEWAY,
         feedPrivateKey: FEED_KEY,
       },
-      { recoverOnStart: false },
+      { recoverOnStart: false, ...(opts?.scheduled ? { scheduledPrivate: opts.scheduled } : {}) },
     );
     transports.push(tr);
     return tr;
@@ -471,7 +475,7 @@ test("End during a storage outage fails cleanly and finishes the replay once sto
   }
 });
 
-test("host leaving during a storage outage finishes the replay at the gap once storage returns", async (t) => {
+test("host leaving during a storage outage retains acknowledged media once storage returns", async (t) => {
   const f = await setupBroadcast(t);
   const tr = f.makeTransport();
 
@@ -517,7 +521,7 @@ test("host leaving during a storage outage finishes the replay at the gap once s
   await tr.recover!();
   assert.equal(f.bee.feedPayloads.length, 1);
 
-  // Storage returns: recovery closes the replay cleanly at segment 1 and logs live_replay_ends_at_gap.
+  // Storage returns: recovery uploads the retained segment 2 and closes the complete 2-segment replay.
   f.bee.setOffline(false);
   await tr.recover!();
 
@@ -529,15 +533,245 @@ test("host leaving during a storage outage finishes the replay at the gap once s
   assert.equal(finalBroadcast.replayPending, undefined, "replayPending must clear once the closing playlist is sealed");
 
   const replayBytes = await tr.readPlaylist(f.broadcast);
-  assert.ok(replayBytes, "replay playlist must be readable after second End");
+  assert.ok(replayBytes, "replay playlist must be readable after recovery");
   const replayText = new TextDecoder().decode(replayBytes);
   assert.ok(replayText.includes("#EXT-X-ENDLIST"));
-  assert.equal([...replayText.matchAll(/#EXTINF:/g)].length, 1);
-  assert.deepEqual(
-    logged.filter((line) => line.includes("live_replay_ends_at_gap")).map((line) => JSON.parse(line)),
-    [{ level: "error", event: "live_replay_ends_at_gap", broadcastId: f.broadcast.id, segments: 1, lost: 1 }],
-  );
+  assert.equal([...replayText.matchAll(/#EXTINF:/g)].length, 2, "acknowledged segment 2 must be retained in the replay");
+  assert.deepEqual(logged.filter((line) => line.includes("live_replay_ends_at_gap")), []);
   for (const [slot, writes] of f.bee.slotWrites) {
     assert.equal(writes.length, 1, `feed slot ${slot} was written ${writes.length} times`);
   }
+});
+
+test("lost database reply after media confirmation does not strand waiting playlists", async (t) => {
+  const f = await setupBroadcast(t);
+  const tr0 = f.makeTransport();
+  await f.accept(tr0, "init.m4s", "init");
+  await f.accept(tr0, "segment-1.m4s", "piece-1");
+  await f.accept(tr0, "live.m3u8", manifest(1));
+  await tr0.drain(f.broadcast);
+  assert.equal(f.bee.feedPayloads.length, 1);
+  tr0.close();
+
+  // Pause segment-2's Bee upload until nextFeedPlaylist has cached blockedPlaylistPath = "segment-2.m4s".
+  const seg2Digest = sha(bytes("piece-2"));
+  const releaseUpload = Promise.withResolvers<void>();
+  const uploadStarted = Promise.withResolvers<void>();
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const req = new Request(input, init);
+    if (req.method === "POST" && new URL(req.url).pathname === "/bzz") {
+      const clone = req.clone();
+      const body = new Uint8Array(await clone.arrayBuffer());
+      if (sha(body) === seg2Digest) {
+        uploadStarted.resolve();
+        await releaseUpload.promise;
+      }
+    }
+    return origFetch(req);
+  };
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  // Drop the D1 reply once when segment-2's confirmation commits.
+  let droppedConfirm = false;
+  const flakyDb = new Proxy(f.db, {
+    get(target, prop, receiver) {
+      if (prop === "prepare") {
+        return (sql: string) => {
+          const stmt = target.prepare(sql);
+          if (!sql.includes("UPDATE live_swarm_publication_events SET status=?")) return stmt;
+          return new Proxy(stmt, {
+            get(sTarget, sProp, sReceiver) {
+              if (sProp === "bind") {
+                return (...args: unknown[]) => {
+                  const bound = sTarget.bind(...args);
+                  if (args[0] !== "confirmed" || droppedConfirm) return bound;
+                  return new Proxy(bound, {
+                    get(bTarget, bProp, bReceiver) {
+                      if (bProp === "run") {
+                        return async () => {
+                          await bTarget.run();
+                          if (!droppedConfirm) {
+                            droppedConfirm = true;
+                            throw new Error("fixture_lost_d1_reply");
+                          }
+                          return { success: true, meta: { changes: 1 } };
+                        };
+                      }
+                      const bv = Reflect.get(bTarget, bProp, bReceiver);
+                      return typeof bv === "function" ? bv.bind(bTarget) : bv;
+                    },
+                  });
+                };
+              }
+              const sv = Reflect.get(sTarget, sProp, sReceiver);
+              return typeof sv === "function" ? sv.bind(sTarget) : sv;
+            },
+          });
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  const tr = f.makeTransport({ db: flakyDb });
+  const readsBefore = f.playlistReads;
+  await f.accept(tr, "segment-2.m4s", "piece-2");
+  await f.accept(tr, "live.m3u8", manifest(2));
+  const draining = tr.drain(f.broadcast);
+  await uploadStarted.promise;
+  // Wait for nextFeedPlaylist to inspect playlist 2 and populate blockedPlaylistPath.
+  const deadline = Date.now() + 5_000;
+  while (f.playlistReads === readsBefore && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.ok(f.playlistReads > readsBefore, "expected nextFeedPlaylist to read playlist 2 before confirmation");
+  releaseUpload.resolve();
+  await draining;
+
+  assert.equal(droppedConfirm, true, "test must trigger the lost D1 confirmation reply");
+  assert.equal(f.bee.feedPayloads.length, 2, "playlist 2 must still be published after a lost confirmation reply");
+  const latest = f.bee.resolvePlaylist(f.bee.feedPayloads.at(-1)!);
+  assert.equal([...latest.matchAll(/#EXTINF:/g)].length, 2);
+});
+
+test("missing intermediate playlist object does not exclude newer playable playlists", async (t) => {
+  const f = await setupBroadcast(t);
+  const tr = f.makeTransport();
+
+  await f.accept(tr, "init.m4s", "init");
+  await f.accept(tr, "segment-1.m4s", "piece-1");
+  await f.accept(tr, "live.m3u8", manifest(1));
+  await tr.drain(f.broadcast);
+  assert.equal(f.bee.feedPayloads.length, 1);
+
+  // Queue segments 2..8 and playlists 2..8 while offline, plus an unconfirmed segment-9 before playlist 7
+  // so firstUnconfirmedMediaSeq splits at playlist 7 (whose R2 object is missing) while playlist 8 is ready.
+  f.bee.setOffline(true);
+  for (let i = 2; i <= 6; i++) {
+    await f.accept(tr, `segment-${i}.m4s`, `piece-${i}`);
+    await f.accept(tr, "live.m3u8", manifest(i));
+  }
+  await f.accept(tr, "segment-7.m4s", "piece-7");
+  await f.accept(tr, "segment-8.m4s", "piece-8");
+  await f.accept(tr, "segment-9.m4s", "piece-9");
+  await f.accept(tr, "live.m3u8", manifest(7));
+  await f.accept(tr, "live.m3u8", manifest(8));
+  await f.accept(tr, "live.m3u8", manifest(9));
+  await tr.drain(f.broadcast);
+
+  // Delete playlist 7's R2 object while keeping playlist 8 intact.
+  const rows = (await f.db
+    .prepare(
+      `SELECT sequence, path FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND kind='playlist' ORDER BY sequence`,
+    )
+    .bind(f.broadcast.communityId, f.broadcast.id)
+    .all<{ sequence: number; path: string }>()).results;
+  const playlist7 = rows[6]!;
+  assert.ok(playlist7, "expected playlist 7 row");
+  await f.media.delete(
+    `live/${f.broadcast.communityId}/broadcast/${f.broadcast.id}/swarm-version/${String(playlist7.sequence).padStart(8, "0")}/${playlist7.path}`,
+  );
+  // Reset failed media rows so they upload immediately once storage returns.
+  await f.db
+    .prepare(
+      `UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
+       WHERE community_id=? AND broadcast_id=? AND kind='media' AND status='failed'`,
+    )
+    .bind(f.broadcast.communityId, f.broadcast.id)
+    .run();
+
+  // Keep segment-9 failing while segments 2..8 confirm.
+  const seg9Digest = sha(bytes("piece-9"));
+  f.bee.setRejectFile((digest) => digest === seg9Digest);
+  f.bee.setOffline(false);
+  await tr.drain(f.broadcast);
+
+  assert.equal(f.bee.feedPayloads.length, 2, "must publish playlist 8 despite missing playlist 7 object");
+  const published = f.bee.resolvePlaylist(f.bee.feedPayloads.at(-1)!);
+  assert.equal([...published.matchAll(/#EXTINF:/g)].length, 8, "must select playlist 8 rather than stopping before missing playlist 7");
+});
+
+test("scheduled recovery closes a 2,100-segment backlog within one 13 s round under 7 ms head reads", async (t) => {
+  const f = await setupBroadcast(t);
+  const tr0 = f.makeTransport();
+  await f.accept(tr0, "init.m4s", "init");
+  await f.accept(tr0, "segment-1.m4s", "piece-1");
+  await f.accept(tr0, "live.m3u8", manifest(1));
+  await tr0.drain(f.broadcast);
+  assert.equal(f.bee.feedPayloads.length, 1);
+  tr0.close();
+
+  const totalExtra = 2_100;
+  const now = Date.now();
+  const baseSeq = 4;
+  // Seed 2,100 confirmed segments in D1; serve their head metadata with a 7 ms latency each.
+  for (let start = 0; start < totalExtra; start += 200) {
+    const end = Math.min(totalExtra, start + 200);
+    const stmts = [];
+    for (let i = start; i < end; i++) {
+      const segNum = i + 2;
+      const seq = baseSeq + i;
+      const ref = word(`seg-ref-${segNum}`);
+      stmts.push(
+        f.db.prepare(
+          `INSERT INTO live_swarm_publication_events
+           (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts,ingest_sha256,capture_completed_at_ms,reference,confirmed_at_ms)
+           VALUES(?,?,?,?,?,'confirmed',16,?,1,?,?,?,?)`,
+        ).bind(f.broadcast.communityId, f.broadcast.id, seq, `segment-${segNum}.m4s`, "media", now, ref, now, ref, now),
+      );
+    }
+    await f.db.batch(stmts);
+  }
+  await f.db
+    .prepare("UPDATE live_swarm_publications SET next_sequence=?, lease_owner=NULL, lease_expires_at_ms=0 WHERE community_id=? AND broadcast_id=?")
+    .bind(baseSeq + totalExtra, f.broadcast.communityId, f.broadcast.id)
+    .run();
+  await f.db
+    .prepare(
+      `UPDATE live_broadcasts
+       SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?)
+       WHERE community_id=? AND broadcast_id=?`,
+    )
+    .bind(now - 120_000, f.broadcast.communityId, f.broadcast.id)
+    .run();
+
+  let headCalls = 0;
+  const slowHeadMedia = new Proxy(f.media, {
+    get(target, prop, receiver) {
+      if (prop === "head") {
+        return async (key: string) => {
+          headCalls++;
+          await new Promise((r) => setTimeout(r, 7));
+          const match = /\/segment-(\d+)\.m4s$/.exec(key);
+          if (match) {
+            const n = Number(match[1]);
+            return { customMetadata: { segmenttiming: `2,${timeAt(n)}`, orderedsegment: "1" } };
+          }
+          return target.head(key);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  const startedAt = Date.now();
+  const scheduledTr = f.makeTransport({ media: slowHeadMedia, scheduled: { deadlineMs: startedAt + 13_000 } });
+  await scheduledTr.recover!();
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(headCalls, totalExtra, "must read all 2,100 segment heads");
+  assert.ok(elapsedMs < 13_000, `2,100-segment scheduled close took ${elapsedMs} ms, exceeding 13 s budget`);
+  const after = await f.db
+    .prepare("SELECT admission_state, broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?")
+    .bind(f.broadcast.communityId, f.broadcast.id)
+    .first<{ admission_state: string; broadcast_json: string }>();
+  assert.equal(after?.admission_state, "ended");
+  assert.equal((JSON.parse(after!.broadcast_json) as { replayPending?: boolean }).replayPending, undefined);
+  const latest = f.bee.resolvePlaylist(f.bee.feedPayloads.at(-1)!);
+  assert.ok(latest.includes("#EXT-X-ENDLIST"));
+  assert.equal([...latest.matchAll(/#EXTINF:/g)].length, totalExtra + 1);
 });

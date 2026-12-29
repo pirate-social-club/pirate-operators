@@ -1075,7 +1075,14 @@ export function createSwarmLiveTransport(
         const uploaded = await uploadFile(MEDIA_UPLOAD_MS, await postageFor(broadcast), bytes, current.path,
           current.path.endsWith(".m4s") || current.path.endsWith(".mp4") ? "video/mp4" : "application/octet-stream", runtime);
         if (closed) return;
-        await finishEvent(broadcast, runtime, current.sequence, { status: "confirmed", reference: referenceHex(uploaded.reference) });
+        try {
+          await finishEvent(broadcast, runtime, current.sequence, { status: "confirmed", reference: referenceHex(uploaded.reference) });
+        } catch (confirmError) {
+          // The database write may have committed even if its reply was lost.
+          runtime.mediaConfirmedVersion++;
+          delete runtime.blockedPlaylistPath;
+          throw confirmError;
+        }
         runtime.mediaConfirmedVersion++;
         if (runtime.blockedPlaylistPath === current.path) delete runtime.blockedPlaylistPath;
         return;
@@ -1084,6 +1091,11 @@ export function createSwarmLiveTransport(
         if (message === LEASE_LOST || runtime.slice?.signal.aborted || scheduledExhausted() ||
             (scheduled && error instanceof CommunityError && error.code === "live_paid_writer_invalid")) return;
         const latest = await event(broadcast, row.sequence);
+        if (latest?.status === "confirmed") {
+          runtime.mediaConfirmedVersion++;
+          if (runtime.blockedPlaylistPath === current.path) delete runtime.blockedPlaylistPath;
+          return;
+        }
         const attempts = latest?.attempts ?? RETRIES;
         const failed = attempts % RETRIES === 0;
         await finishEvent(broadcast, runtime, current.sequence, failed
@@ -1416,38 +1428,65 @@ export function createSwarmLiveTransport(
         if (firstUnconfirmedMediaSeq === Number.POSITIVE_INFINITY && !(row.status === "confirmed" && !!row.reference))
           firstUnconfirmedMediaSeq = row.sequence;
       }
-      // Binary search [low, high) for the first unplayable waiting playlist.
-      let low = 0, high = waiting.length;
+      const probed = new Map<number, string | null>();
+      const probe = async (index: number): Promise<string | null> => {
+        if (probed.has(index)) return probed.get(index)!;
+        const result = await playlistBlocker(broadcast, runtime, waiting[index]!, rows, mediaByPath);
+        probed.set(index, result);
+        return result;
+      };
+      // Binary search [low, high) for the newest playable waiting playlist.
+      // Missing media (blocker.length > 0) is monotonic; missing R2 objects (blocker === "") are not.
+      let low = 0, high = waiting.length, bestPlayable = -1;
       const beforeGap = waiting.findIndex((row) => row.sequence > firstUnconfirmedMediaSeq);
       const split = beforeGap < 0 ? waiting.length : beforeGap;
       if (split < waiting.length) {
-        const blocker = await playlistBlocker(broadcast, runtime, waiting[split]!, rows, mediaByPath);
-        if (blocker !== null) {
+        const blocker = await probe(split);
+        if (blocker === null) {
+          bestPlayable = split;
+          low = split + 1;
+        } else if (blocker !== "") {
           rememberBlocker(blocker);
           high = split;
-        } else {
-          low = split + 1;
         }
       }
       if (high > low && split === high) {
         // Every media row before waiting[high - 1] is confirmed. Check it directly
         // before falling back to binary search (for example if its R2 object is missing).
-        const lastBlocker = await playlistBlocker(broadcast, runtime, waiting[high - 1]!, rows, mediaByPath);
+        const lastBlocker = await probe(high - 1);
         if (lastBlocker === null) return waiting[high - 1]!;
-        if (!runtime.blockedPlaylistPath) rememberBlocker(lastBlocker);
+        if (lastBlocker !== "" && !runtime.blockedPlaylistPath) rememberBlocker(lastBlocker);
         high = high - 1;
       }
       while (low < high) {
         const middle = (low + high) >> 1;
-        const blocker = await playlistBlocker(broadcast, runtime, waiting[middle]!, rows, mediaByPath);
+        const blocker = await probe(middle);
         if (blocker === null) {
+          bestPlayable = Math.max(bestPlayable, middle);
           low = middle + 1;
-        } else {
+        } else if (blocker !== "") {
           rememberBlocker(blocker);
           high = middle;
+        } else {
+          // Missing R2 object at middle: scan right for the first present object.
+          let found = false;
+          for (let right = middle + 1; right < high; right++) {
+            const rightBlocker = await probe(right);
+            if (rightBlocker === "") continue;
+            found = true;
+            if (rightBlocker === null) {
+              bestPlayable = Math.max(bestPlayable, right);
+              low = right + 1;
+            } else {
+              rememberBlocker(rightBlocker);
+              high = middle;
+            }
+            break;
+          }
+          if (!found) high = middle;
         }
       }
-      return waiting[low - 1] ?? playlists[lastConfirmed] ?? null;
+      return (bestPlayable >= 0 ? waiting[bestPlayable] : undefined) ?? playlists[lastConfirmed] ?? null;
     }
     for (const row of [...playlists].reverse()) {
       if (row.status === "confirmed" || await playlistBlocker(broadcast, runtime, row, rows) === null) return row;
@@ -2116,8 +2155,10 @@ export function createSwarmLiveTransport(
     if (!capture || !captureExpired(capture, Date.now())) return false;
     let state = await publication(broadcast);
     let rows = await events(broadcast);
+    let triedMedia = false;
     if (!scheduled && admitted && "paidOwner" in config && state.leaseExpiresAtMs <= Date.now() &&
         rows.some(row => row.kind === "media" && row.status !== "confirmed" && row.status !== "skipped")) {
+      triedMedia = true;
       await storeLastMedia(broadcast, capture);
       // A process that is stopping leaves the try and the close to the next one.
       if (closed) return true;
@@ -2157,7 +2198,7 @@ export function createSwarmLiveTransport(
     const terminal = `EXISTS (SELECT 1 FROM live_broadcasts WHERE community_id=? AND broadcast_id=?
       AND admission_state IN ('ended','unpublished') AND revision=? AND broadcast_json=?)`;
     const args = [broadcast.communityId, broadcast.id];
-    const cleanupEvents = scheduled && admitted
+    const cleanupEvents = admitted && (scheduled || "paidOwner" in config)
       ? [
           db.prepare(`UPDATE live_swarm_publication_events SET status='skipped', error='live_grace_expired'
             WHERE community_id=? AND broadcast_id=? AND kind IN ('playlist','master') AND feed_index IS NULL
@@ -2181,7 +2222,7 @@ export function createSwarmLiveTransport(
       ...cleanupEvents,
     ]);
     if (result.meta.changes) closeLiveChat(db, ended);
-    if (result.meta.changes && admitted && !scheduledExhausted()) await finishExpired(ended, revision + 1);
+    if (result.meta.changes && admitted && !scheduledExhausted()) await finishExpired(ended, revision + 1, { triedMedia });
     return true;
   }
 
@@ -2239,33 +2280,35 @@ export function createSwarmLiveTransport(
     const HEAD_BATCH = scheduled ? 32 : 1;
     for (let start = 0; start < tail.length; start += HEAD_BATCH) {
       if (scheduledExhausted()) return;
-      const batch: { offset: number; row: EventRow }[] = [];
+      const batch: { offset: number; row: EventRow; initPath?: string }[] = [];
       let stopped = false;
       for (let offset = start; offset < Math.min(tail.length, start + HEAD_BATCH); offset++) {
         const row = tail[offset]!;
         const expected = `segment-${segments.length + offset + 1}.m4s`;
         if (row.path !== expected && undelivered(expected)) { stopped = true; break; }
         if (row.path !== expected || !row.reference) return;
-        batch.push({ offset, row });
+        while (initCursor < inits.length && inits[initCursor]!.sequence < row.sequence) initCursor++;
+        const init = inits[initCursor - 1];
+        if (part && prior.sequence < part.firstSequence && row.sequence >= part.firstSequence &&
+            init?.path !== `init-r${part.revision}.m4s`) return;
+        let initPath: string | undefined;
+        if (init && init.sequence > (tail[offset - 1]?.sequence ?? prior.sequence)) {
+          if (undelivered(init.path)) { stopped = true; break; }
+          if (init.status !== "confirmed" || !init.reference) return;
+          initPath = init.path;
+        }
+        batch.push({ offset, row, initPath });
       }
       if (!batch.length) break;
       const metas = await Promise.all(batch.map(({ row }) =>
         bucket.head(versionKey(broadcast.communityId, broadcast.id, row))));
       for (let i = 0; i < batch.length; i++) {
-        const { offset, row } = batch[i]!;
+        const { row, initPath } = batch[i]!;
         const meta = metas[i];
         if (row.sequence < prior.sequence && meta?.customMetadata?.orderedsegment !== "1") return;
         const timing = segmentTiming(meta?.customMetadata?.segmenttiming ?? "");
         if (!timing) return;
-        while (initCursor < inits.length && inits[initCursor]!.sequence < row.sequence) initCursor++;
-        const init = inits[initCursor - 1];
-        if (part && prior.sequence < part.firstSequence && row.sequence >= part.firstSequence &&
-            init?.path !== `init-r${part.revision}.m4s`) return;
-        if (init && init.sequence > (tail[offset - 1]?.sequence ?? prior.sequence)) {
-          if (undelivered(init.path)) { stopped = true; break; }
-          if (init.status !== "confirmed" || !init.reference) return;
-          suffix += `#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="${init.path}"\n`;
-        }
+        if (initPath) suffix += `#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="${initPath}"\n`;
         suffix += `#EXTINF:${timing.duration},\n#EXT-X-PROGRAM-DATE-TIME:${timing.date}\n${row.path}\n`;
         appended++;
       }
@@ -2519,7 +2562,7 @@ export function createSwarmLiveTransport(
     for (const row of lost!.results) console.error(JSON.stringify({ level: "error", event: "live_replay_lost", ...row }));
   }
 
-  async function finishExpired(broadcast: Recoverable, revision: number) {
+  async function finishExpired(broadcast: Recoverable, revision: number, opts?: { triedMedia?: boolean }) {
     const boundary = broadcast.recovery;
     if (!boundary || !broadcast.replayPending || broadcast.endReason !== "grace_expired") return;
     // Check again right before each send: the deadline can pass during a turn.
@@ -2537,7 +2580,8 @@ export function createSwarmLiveTransport(
         row.status === "pending" || row.status === "uploading" ||
         (row.status === "failed" && RETRY_AFTER.test(row.error ?? ""))
       ));
-    if (!boundary.intent && (unresolvedFeedIntent(rows) || (scheduled && hasPendingMedia(rows)))) {
+    const retryOrdinaryMedia = !scheduled && !opts?.triedMedia && "paidOwner" in config && hasPendingMedia(rows);
+    if (!boundary.intent && (unresolvedFeedIntent(rows) || (scheduled && hasPendingMedia(rows)) || retryOrdinaryMedia)) {
       // The usual feed rules apply: read the exact slot first, and repeat only
       // the same bytes after the quiet period. Nothing else is left to publish.
       if (unresolvedFeedIntent(rows)) {
@@ -2546,8 +2590,16 @@ export function createSwarmLiveTransport(
           scheduled ? ` AND EXISTS (SELECT 1 FROM live_broadcasts b WHERE b.community_id=? AND b.broadcast_id=? AND ${owedReplaySql})` : ""
         }`, scheduled ? [broadcast.communityId, broadcast.id, broadcast.communityId, broadcast.id] : [broadcast.communityId, broadcast.id]);
       }
+      if (retryOrdinaryMedia) {
+        await db.prepare(
+          `UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
+           WHERE community_id=? AND broadcast_id=? AND kind='media' AND status='failed'
+             AND EXISTS (SELECT 1 FROM live_swarm_publications p
+               WHERE p.community_id=? AND p.broadcast_id=? AND p.final_sequence IS NULL)`,
+        ).bind(broadcast.communityId, broadcast.id, broadcast.communityId, broadcast.id).run();
+      }
       const runtime = runtimeFor(broadcast);
-      await pump(broadcast, runtime, undefined, scheduled ? scheduled.deadlineMs : undefined);
+      await pump(broadcast, runtime, undefined, scheduled ? scheduled.deadlineMs : retryOrdinaryMedia ? Date.now() + DISPATCH_MS : undefined);
       await waitForRuntime(runtime);
       rows = await events(broadcast);
       if (unresolvedFeedIntent(rows) || (scheduled && hasPendingMedia(rows)) || expired() || scheduledExhausted()) return;
