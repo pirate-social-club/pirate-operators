@@ -304,11 +304,12 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     let free: (() => void) | undefined;
     const end = (status: number) => {
       free?.();
+      const socket = req.socket;
       if (!res.headersSent && !res.destroyed) {
-        res.once("finish", () => setImmediate(() => { if (!res.destroyed) res.destroy(); }));
+        res.once("finish", () => setImmediate(() => socket?.destroy()));
         refuse(status);
-      } else if (!res.destroyed) {
-        res.destroy();
+      } else {
+        socket?.destroy();
       }
     };
     res.once("close", () => {
