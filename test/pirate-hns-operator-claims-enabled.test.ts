@@ -121,7 +121,6 @@ test("Operator claimsEnabled route (simplified): auth, CSRF, GET head agreement,
 
   let rpcOutage = false;
   let lagSafeHex: string | undefined;
-  let forceLatestDiff = false;
   const proxy = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
@@ -133,14 +132,7 @@ test("Operator claimsEnabled route (simplified): auth, CSRF, GET head agreement,
     const upstream = await fetch(stack.rpcUrl, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(rpc),
     });
-    const text = await upstream.text();
-    if (forceLatestDiff && rpc.method === "eth_getBlockByNumber" && rpc.params?.[0] === "latest") {
-      const parsed = JSON.parse(text);
-      if (parsed.result) parsed.result.hash = `0x${"99".repeat(32)}`;
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(parsed));
-      return;
-    }
-    res.writeHead(200, { "content-type": "application/json" }).end(text);
+    res.writeHead(200, { "content-type": "application/json" }).end(await upstream.text());
   });
   const proxyUrl = new URL(stack.rpcUrl);
   await new Promise<void>((resolve) => proxy.listen(0, proxyUrl.hostname, resolve));
@@ -400,12 +392,19 @@ test("Operator claimsEnabled route (simplified): auth, CSRF, GET head agreement,
     assert.equal((await callApi("POST", "fleet", { claimsEnabled: true, reviewedVersion: ver }, { auth: "admin" })).data.error, "signer_key_missing");
     signerReady = { ok: true };
 
-    // Disagreeing heads rejected
-    forceLatestDiff = true;
-    const diff = await callApi("POST", "fleet", { claimsEnabled: true, reviewedVersion: ver }, { auth: "admin" });
-    forceLatestDiff = false;
-    assert.equal(diff.status, 409);
-    assert.equal(diff.data.error, "heads_unsettled");
+    // Disagreeing safe/latest heads rejected with 409 heads_unsettled
+    const preSafeOpen = await stack.publicClient.getBlock({ blockTag: "safe" });
+    const snapDiff = await stack.testClient.snapshot();
+    try {
+      lagSafeHex = `0x${preSafeOpen.number.toString(16)}`;
+      await stack.writeReg(0, "setSalesEnabled", [fleet.namespaceId, false]);
+      const diff = await callApi("POST", "fleet", { claimsEnabled: true, reviewedVersion: ver }, { auth: "admin" });
+      assert.equal(diff.status, 409);
+      assert.equal(diff.data.error, "heads_unsettled");
+    } finally {
+      lagSafeHex = undefined;
+      await stack.testClient.revert({ id: snapDiff });
+    }
 
     // Paused authority rejected (while Stop stays allowed during pause)
     const snapPause = await stack.testClient.snapshot();
