@@ -195,12 +195,16 @@ async function verifyProxyPeer(socket: Socket, port: number, uid: number, signal
   for (;;) {
     signal.throwIfAborted();
     assert(!socket.destroyed && socket.writable);
-    const rows = (await readTcp()).split("\n").map(s => s.trim().split(/\s+/));
+    const table = await readTcp();
+    signal.throwIfAborted();
+    assert(!socket.destroyed && socket.writable);
+    const rows = table.split("\n").map(s => s.trim().split(/\s+/));
     const matches = rows.filter(r => r[1] === local && r[2] === target);
     assert(matches.length === 1);
     const row = matches[0]!;
     assert(row[3] === "01" && decimal.test(row[7] ?? "") && decimal.test(row[9] ?? ""));
     const peerUid = Number(row[7]);
+    // The deadline only ends further waiting; a proven peer on this read still passes.
     if (peerUid === uid && positive.test(row[9]!)) return;
     // Before accept(), the child sock has sk_socket == NULL (inode 0; uid 0 on
     // Linux <= 6.8 via sock_i_uid, or the listener's uid on newer kernels via sk_uid).

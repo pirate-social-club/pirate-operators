@@ -393,8 +393,9 @@ test("proxy stops waiting at once when aborted while the listener has not accept
   const selfUid = listenerUid();
   const stuck = await startListener(t, "never");
   const controller = new AbortController();
-  let rightCalls = 0;
-  const timer = setTimeout(() => controller.abort(Error("cancelled")), 40);
+  const abortReason = Error("cancelled-while-waiting");
+  let rightCalls = 0, reads = 0;
+  let timer: NodeJS.Timeout | undefined;
   t.after(() => clearTimeout(timer));
   const began = Date.now();
   await assert.rejects(proxy(read("/health"), controller.signal, proxySite, async () => {
@@ -403,12 +404,86 @@ test("proxy stops waiting at once when aborted while the listener has not accept
   }, {
     port: stuck.port,
     uid: async () => selfUid,
+    tcp: async () => {
+      const table = await readFile("/proc/self/net/tcp", "utf8");
+      reads++;
+      if (reads === 2) timer = setTimeout(() => controller.abort(abortReason), 5);
+      return table;
+    },
     waitMs: 5000,
-    pollMs: 10,
-  }));
+    pollMs: 50,
+  }), error => error === abortReason || (error instanceof Error && error.name === "AbortError" && error.cause === abortReason));
   const elapsed = Date.now() - began;
+  assert(reads >= 2, "must have polled before aborting");
   assert(elapsed < 500, `abort took too long: ${elapsed}ms`);
   assert.equal(rightCalls, 0);
+
+  // An abort during the read that would have returned the proven row must not call right().
+  const hasAcceptedRow = (table: string, port: number) => {
+    const local = tcpAddress(port);
+    return table.split("\n").some(line => {
+      const cols = line.trim().split(/\s+/);
+      return cols[1] === local && cols[2] !== "00000000:0000" && cols[3] === "01" && /^[1-9][0-9]*$/.test(cols[9] ?? "");
+    });
+  };
+  const proven = await startListener(t, "immediate");
+  const abortDuringRead = new AbortController();
+  const readAbortReason = Error("cancelled-during-read");
+  let duringRightCalls = 0;
+  await assert.rejects(proxy(read("/health"), abortDuringRead.signal, proxySite, async () => {
+    duringRightCalls++;
+    return proxySecret;
+  }, {
+    port: proven.port,
+    uid: async () => selfUid,
+    tcp: async () => {
+      let table = await readFile("/proc/self/net/tcp", "utf8");
+      for (let i = 0; i < 40 && !hasAcceptedRow(table, proven.port); i++) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+        table = await readFile("/proc/self/net/tcp", "utf8");
+      }
+      assert(hasAcceptedRow(table, proven.port), "expected proven row before abort");
+      abortDuringRead.abort(readAbortReason);
+      return table;
+    },
+    waitMs: 5000,
+    pollMs: 10,
+  }), error => error === readAbortReason);
+  assert.equal(duringRightCalls, 0);
+  assert.equal(await proven.bytesReceived(), 0);
+
+  // A proven row returned after the wait deadline has elapsed still passes.
+  const late = await startListener(t, "gated");
+  let lateRightCalls = 0, lateReads = 0;
+  const lateReply = await proxy(read("/health"), AbortSignal.timeout(5000), proxySite, async () => {
+    lateRightCalls++;
+    return proxySecret;
+  }, {
+    port: late.port,
+    uid: async () => selfUid,
+    tcp: async () => {
+      lateReads++;
+      if (lateReads === 1) {
+        const table = await readFile("/proc/self/net/tcp", "utf8");
+        late.release();
+        return table;
+      }
+      await new Promise(resolve => setTimeout(resolve, 60));
+      let table = await readFile("/proc/self/net/tcp", "utf8");
+      for (let i = 0; i < 40 && !hasAcceptedRow(table, late.port); i++) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+        table = await readFile("/proc/self/net/tcp", "utf8");
+      }
+      assert(hasAcceptedRow(table, late.port), "expected proven row after wait deadline");
+      return table;
+    },
+    waitMs: 30,
+    pollMs: 10,
+  });
+  assert.equal(lateReply.status, 200);
+  assert.equal(lateRightCalls, 1);
+  assert.equal(lateReads, 2);
+  assert((await late.bytesReceived()) > 0);
 });
 
 test("completed operations release their abort signals and proxy listeners without affecting concurrent work", async t => {
