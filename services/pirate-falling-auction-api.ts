@@ -196,6 +196,10 @@ function assertBuyableNow(latest: PinnedV4Reader, state: BuyState, auction: Addr
   if (lot.status !== LOT_STATUS.Active) throw new ApiError(409, "lot_not_active");
   if (latest.block.timestamp < lot.startTime) throw new ApiError(409, "auction_not_started");
   if (latest.block.timestamp > lot.endTime) throw new ApiError(409, "auction_ended");
+  if (state.authority && (BigInt(state.authority.bindingRevision) !== lot.bindingRevision || state.authority.authorizationHash.toLowerCase() !== lot.authorizationHash)) {
+    throw new ApiError(409, "binding_changed");
+  }
+  if (state.generation + 1n !== lot.expectedGeneration) throw new ApiError(409, "generation_changed");
   if (state.successorActive !== zeroAddress) throw new ApiError(409, "namespace_moved");
   if (!state.authority?.issuanceEnabled || state.authority.paused || state.authority.validUntil <= latest.block.timestamp) throw new ApiError(409, "authority_unavailable");
   if (!state.sale?.salesEnabled) throw new ApiError(409, "sales_disabled");
@@ -206,10 +210,6 @@ function assertBuyableNow(latest: PinnedV4Reader, state: BuyState, auction: Addr
   if (state.balance < terms.maxPrice) throw new ApiError(409, "insufficient_funds");
   if (state.annualRenewalPrice > terms.maxRenewalPrice || state.annualRenewalPrice > lot.maxRenewalPrice) throw new ApiError(409, "renewal_price_above_max");
   if (state.sale.royaltyBps > terms.maxRoyaltyBps || state.sale.royaltyBps > lot.maxRoyaltyBps) throw new ApiError(409, "royalty_above_max");
-  if (BigInt(state.authority.bindingRevision) !== lot.bindingRevision || state.authority.authorizationHash.toLowerCase() !== lot.authorizationHash) {
-    throw new ApiError(409, "binding_changed");
-  }
-  if (state.generation + 1n !== lot.expectedGeneration) throw new ApiError(409, "generation_changed");
 }
 
 function nextBuyStep(paymentToken: Address, chainId: number, wallet: Address, auction: Address, allowance: bigint, payload: Extract<AuctionIntentPayload, { kind: "buy" }>) {
