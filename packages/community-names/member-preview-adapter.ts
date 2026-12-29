@@ -12,6 +12,7 @@ export interface PreviewMemberSummary {
 }
 
 export interface PreviewSessionResponse {
+  readonly instanceId: string;
   readonly activeMemberId: PreviewMemberId;
   readonly communityName: string;
   readonly communityHref: string;
@@ -43,21 +44,8 @@ export interface PreviewTldQuoteEntry {
   readonly reason?: string;
 }
 
-export interface PreviewWalletResponse {
-  readonly wallet: string;
-  readonly balanceAtomic: string;
-  readonly chainNowSec: number;
-  readonly yearSeconds: number;
-  readonly renewalPrices: Record<string, string>;
-}
-
-export interface PreviewRenewChoice {
-  readonly years: number;
-  readonly price: string;
-  readonly priceAtomic: string;
-  readonly expires: string;
-  readonly enough: boolean;
-}
+export type PreviewWalletResponse = { wallet: string; balanceAtomic: string; chainNowSec: number; yearSeconds: number; renewalPrices: Record<string, string> };
+export type PreviewRenewChoice = { years: number; price: string; priceAtomic: string; expires: string; enough: boolean };
 
 export interface PreviewQuoteResponse {
   readonly label: string;
@@ -329,30 +317,17 @@ export function usedFreeTldsFromMine(mine: MineResponseDto | null): Set<string> 
 }
 
 export function formatUsdWorth(atomic: bigint | string): string {
-  const value = typeof atomic === "bigint" ? atomic : BigInt(atomic);
-  const cents = value <= 0n ? 0n : value / 10_000n;
-  const whole = (cents / 100n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-  const rem = (cents % 100n).toString().padStart(2, "0");
-  return `$${whole}.${rem}`;
+  const v = typeof atomic === "bigint" ? atomic : BigInt(atomic);
+  const c = v <= 0n ? 0n : v / 10_000n;
+  return `$${(c / 100n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",")}.${(c % 100n).toString().padStart(2, "0")}`;
 }
 
-export function buildRenewChoices(input: {
-  readonly currentExpirySec: number;
-  readonly yearSeconds: number;
-  readonly annualRenewalPriceAtomic: string;
-  readonly balanceAtomic: string;
-}): PreviewRenewChoice[] {
+export function buildRenewChoices(input: { currentExpirySec: number; yearSeconds: number; annualRenewalPriceAtomic: string; balanceAtomic: string }): PreviewRenewChoice[] {
   const annual = BigInt(input.annualRenewalPriceAtomic);
   const balance = BigInt(input.balanceAtomic);
   return [1, 2, 5].map((years) => {
     const cost = annual * BigInt(years);
-    return {
-      years,
-      price: formatUsdmAtomic(cost),
-      priceAtomic: cost.toString(),
-      expires: formatUtcDay(input.currentExpirySec + years * input.yearSeconds),
-      enough: balance >= cost,
-    };
+    return { years, price: formatUsdmAtomic(cost), priceAtomic: cost.toString(), expires: formatUtcDay(input.currentExpirySec + years * input.yearSeconds), enough: balance >= cost };
   });
 }
 

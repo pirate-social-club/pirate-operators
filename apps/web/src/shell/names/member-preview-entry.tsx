@@ -37,8 +37,12 @@ import "./member-preview.css";
 
 type BuyDraft = { tld: string; label: string; name: string; price: string; priceAtomic: string; renewal: string; annualRenewalPriceAtomic: string; expires: string };
 type RenewDraft = { tld: string; label: string; name: string; expectedExpiry: string; choices: readonly PreviewRenewChoice[] };
-type PendingPayment = { action: "buy" | "renew"; quoteId: string; txHash: string | null; tld: string; label: string; name: string; years: number; choices?: readonly PreviewRenewChoice[] };
-type PaymentApiPayload = { status?: string; error?: string; quoteId?: string; totalCost?: string; annualRenewalPrice?: string; expectedExpiry?: string; call?: { to: string; data: string; value?: string } };
+type PendingPayment = {
+  instanceId: string; action: "buy" | "renew"; quoteId: string; txHash: string | null;
+  tld: string; label: string; name: string; years: number;
+  expectedExpiry?: string; selectionRevision?: number; buyDraft?: BuyDraft; choices?: readonly PreviewRenewChoice[];
+};
+type PaymentApiPayload = { status?: string; error?: string; quoteId?: string; tld?: string; label?: string; totalCost?: string; annualRenewalPrice?: string; expectedExpiry?: string; call?: { to: string; data: string; value?: string } };
 
 const DEFINITE_FAIL_CODES = new Set([
   "name_unavailable", "name_reserved", "insufficient_funds", "transaction_reverted", "deadline_expired",
@@ -108,6 +112,7 @@ function EmbeddedMemberPreview(props: {
   const [selectionRevision, setSelectionRevision] = createSignal<number>(0);
   const [usedFreeTlds, setUsedFreeTlds] = createSignal<Set<string>>(new Set());
   const [label, setLabel] = createSignal("");
+  const [quotedLabel, setQuotedLabel] = createSignal("");
   const [selectedTld, setSelectedTld] = createSignal("harbor");
   const [quoteAnswers, setQuoteAnswers] = createSignal<Record<string, PreviewTldQuoteEntry>>({});
   const [walletInfo, setWalletInfo] = createSignal<PreviewWalletResponse | null>(null);
@@ -121,6 +126,7 @@ function EmbeddedMemberPreview(props: {
   const [lastRenewYears, setLastRenewYears] = createSignal(1);
 
   let quoteSeq = 0;
+  let loopToken = 0;
   let quoteTimer: ReturnType<typeof setTimeout> | undefined;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
   let resumeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -195,6 +201,7 @@ function EmbeddedMemberPreview(props: {
     if (quoteTimer) clearTimeout(quoteTimer);
     if (noticeTimer) clearTimeout(noticeTimer);
     if (resumeTimer) clearTimeout(resumeTimer);
+    loopToken++;
     disposed = true;
   });
 
@@ -232,6 +239,7 @@ function EmbeddedMemberPreview(props: {
       if (data.tlds.length > 0) {
         setTlds([...data.tlds]);
       }
+      setQuotedLabel(data.normalizedLabel);
       setQuoteAnswers(data.answers);
       setSelectedTld((current) => pickPreferredTld(data.tlds, current, data.answers));
     } catch {
@@ -265,17 +273,22 @@ function EmbeddedMemberPreview(props: {
     }
   };
 
-  const restorePending = (active: PreviewMemberId) => {
-    const pending = loadPending(active);
-    if (!pending) return;
-    if (pending.action === "buy") {
-      setBuyingName(pending.name);
-      setBuyingPhase("waiting");
+  const restorePending = (active: PreviewMemberId, serverInstanceId: string) => {
+    const p = loadPending(active);
+    if (!p) return;
+    if (p.instanceId !== serverInstanceId) return savePending(active, null);
+    if (resumeTimer) clearTimeout(resumeTimer);
+    const token = ++loopToken;
+    if (p.action === "buy") {
+      if (p.buyDraft) setBuyDraft(p.buyDraft);
+      setTab("claim"); setBuyingName(p.name); setBuyingPhase("waiting");
     } else {
-      setRenewDraft({ tld: pending.tld, label: pending.label, name: pending.name, expectedExpiry: "", choices: pending.choices ?? [] });
-      setRenewPhase("waiting");
+      const list = p.choices ?? [];
+      const ordered = [...list.filter((c) => c.years === p.years), ...list.filter((c) => c.years !== p.years)];
+      setRenewDraft({ tld: p.tld, label: p.label, name: p.name, expectedExpiry: p.expectedExpiry ?? "", choices: ordered });
+      setLastRenewYears(p.years); setRenewPhase("waiting");
     }
-    void runResumeLoop(pending);
+    void runResumeLoop(p, active, token);
   };
 
   void (async () => {
@@ -287,14 +300,13 @@ function EmbeddedMemberPreview(props: {
         const chosen = props.initialMember ?? data.activeMemberId;
         setMemberId(chosen);
         await refreshMemberState(chosen);
-        restorePending(chosen);
+        restorePending(chosen, data.instanceId);
         return;
       }
     } catch {
       // Fallback to direct state load below.
     }
     await refreshMemberState(memberId());
-    restorePending(memberId());
   })();
 
   createEffect(
@@ -312,29 +324,28 @@ function EmbeddedMemberPreview(props: {
 
   const handleLabelInput = (next: string) => {
     showNotice(null, true);
+    setQuotedLabel("");
+    setQuoteAnswers({});
     setLabel(next.toLowerCase());
   };
 
-  const openBuyScreen = (targetTld: string, entry: PreviewTldQuoteEntry) => {
+  const openBuyScreen = (targetTld: string, entry: PreviewTldQuoteEntry, normLabel = quotedLabel()) => {
     const w = walletInfo();
-    const norm = label().trim().toLowerCase();
     setBuyDraft({
-      tld: targetTld, label: norm, name: entry.shownName ?? `${norm}.${targetTld}`,
+      tld: targetTld, label: normLabel, name: entry.shownName ?? `${normLabel}.${targetTld}`,
       price: entry.price ?? "0", priceAtomic: entry.priceAtomic ?? "0",
       renewal: entry.renewal, annualRenewalPriceAtomic: entry.annualRenewalPriceAtomic ?? "0",
       expires: formatUtcDay((w?.chainNowSec ?? Math.floor(Date.now() / 1000)) + (w?.yearSeconds ?? 365 * 86_400)),
     });
   };
 
-  const handleTermsChanged = async (action: "buy" | "renew") => {
-    savePending(memberId(), null);
-    await refreshMemberState();
+  const handleTermsChanged = async (action: "buy" | "renew", active = memberId()) => {
+    savePending(active, null);
+    await refreshMemberState(active);
     if (action === "buy") {
       setBuyingPhase(null);
       const cur = buyDraft();
-      const updated = cur ? quoteAnswers()[cur.tld] : undefined;
-      if (cur && updated?.kind === "priced") openBuyScreen(cur.tld, updated);
-      else setBuyDraft(null);
+      if (cur) { await fetchQuote(cur.label, active); const u = quoteAnswers()[cur.tld]; if (u?.kind === "priced") openBuyScreen(cur.tld, u, cur.label); else setBuyDraft(null); }
       showNotice("The price changed. Check the new price and press Buy again.");
     } else {
       setRenewPhase(undefined);
@@ -344,120 +355,134 @@ function EmbeddedMemberPreview(props: {
     }
   };
 
-  const setPaymentFailed = (action: "buy" | "renew", code?: string) => {
-    if (action === "buy") setBuyingPhase(code === "name_unavailable" ? "late" : "failed");
-    else setRenewPhase("failed");
+  const setPaymentFailed = (action: "buy" | "renew", code?: string) =>
+    action === "buy" ? setBuyingPhase(code === "name_unavailable" ? "late" : "failed") : setRenewPhase("failed");
+
+  const finishSettled = async (active: PreviewMemberId, pending: PendingPayment, token: number) => {
+    await refreshMemberState(active);
+    if (disposed || token !== loopToken) return;
+    if (pending.action === "buy") {
+      const match = findHoldingByShownName(holdings(), pending.name);
+      if (match) {
+        try { await apiFetch<PrimaryHandleResponseDto>("/api/pirate-names/primary", { method: "PUT", body: JSON.stringify({ tld: match.tld, label: match.label, expectedSelectionRevision: pending.selectionRevision ?? 0 }) }, active); }
+        catch (err) { if (!(err instanceof PreviewApiError && err.status === 409)) throw err; }
+        await refreshMemberState(active);
+      }
+    }
+    if (disposed || token !== loopToken) return;
+    savePending(active, null);
+    if (pending.action === "buy") setBuyingPhase("done"); else setRenewPhase("done");
   };
 
-  const runResumeLoop = async (initial: PendingPayment) => {
+  const syncAndCheckSettled = async (active: PreviewMemberId, pending: PendingPayment): Promise<boolean> => {
+    try {
+      const res = await apiFetch<HoldingsResponseDto>("/api/pirate-names/holdings", undefined, active);
+      const match = findHoldingByShownName(res.holdings, pending.name);
+      return pending.action === "buy" ? Boolean(match) : Boolean(match && pending.expectedExpiry && BigInt(match.expiresAt) > BigInt(pending.expectedExpiry));
+    } catch { return false; }
+  };
+
+  const runResumeLoop = async (initial: PendingPayment, active: PreviewMemberId, token: number) => {
     let pending = initial;
-    const active = memberId();
     for (let attempt = 0; attempt < 8; attempt++) {
-      if (disposed) return;
+      if (disposed || token !== loopToken) return;
       try {
-        const res = await apiFetch<PaymentApiPayload>(
-          "/api/pirate-names/member/payments/resume",
-          { method: "POST", body: JSON.stringify({ quoteId: pending.quoteId, ...(pending.txHash ? { transactionHash: pending.txHash } : {}) }) },
-          active,
-        );
-        if (res.status === "settled") {
-          savePending(active, null);
-          await refreshMemberState(active);
-          if (pending.action === "buy") { await handleSelectPrimary(pending.name); setBuyingPhase("done"); }
-          else setRenewPhase("done");
-          return;
-        }
+        const res = await apiFetch<PaymentApiPayload>("/api/pirate-names/member/payments/resume", { method: "POST", body: JSON.stringify({ quoteId: pending.quoteId, ...(pending.txHash ? { transactionHash: pending.txHash } : {}) }) }, active);
+        if (disposed || token !== loopToken) return;
+        if (res.status === "settled") return await finishSettled(active, pending, token);
         if (res.status === "ready" && res.call) {
-          const signed = await apiFetch<{ transactionHash: string }>("/api/preview/sign", { method: "POST", body: JSON.stringify(res.call) }, active);
-          pending = { ...pending, txHash: signed.transactionHash };
-          savePending(active, pending);
-          continue;
+          pending = { ...pending, txHash: null }; savePending(active, pending);
+          try {
+            const signed = await apiFetch<{ transactionHash: string }>("/api/preview/sign", { method: "POST", body: JSON.stringify(res.call) }, active);
+            pending = { ...pending, txHash: signed.transactionHash }; savePending(active, pending);
+            continue;
+          } catch { resumeTimer = setTimeout(() => void runResumeLoop(pending, active, token), 1200); return; }
         }
-        resumeTimer = setTimeout(() => void runResumeLoop(pending), 1200);
-        return;
+        resumeTimer = setTimeout(() => void runResumeLoop(pending, active, token), 1200); return;
       } catch (err) {
-        if (err instanceof PreviewApiError && err.status === 409) {
-          if (err.code === "terms_changed") { await handleTermsChanged(pending.action); return; }
-          if (err.code && DEFINITE_FAIL_CODES.has(err.code)) {
+        if (disposed || token !== loopToken) return;
+        if (err instanceof PreviewApiError) {
+          if (err.status === 404 && err.code === "quote_not_found") {
             savePending(active, null);
-            await refreshMemberState(active);
-            setPaymentFailed(pending.action, err.code);
-            return;
+            if (pending.action === "buy") setBuyingPhase(null); else setRenewPhase(undefined);
+            await refreshMemberState(active); return;
+          }
+          if (err.status === 409 && err.code === "transaction_mismatch" && pending.txHash !== null) {
+            pending = { ...pending, txHash: null }; savePending(active, pending); continue;
+          }
+          if (err.status === 409 && (err.code === "terms_changed" || (err.code && DEFINITE_FAIL_CODES.has(err.code)))) {
+            if (await syncAndCheckSettled(active, pending)) return await finishSettled(active, pending, token);
+            if (err.code === "terms_changed") return await handleTermsChanged(pending.action, active);
+            savePending(active, null); await refreshMemberState(active); setPaymentFailed(pending.action, err.code); return;
           }
         }
-        resumeTimer = setTimeout(() => void runResumeLoop(pending), 1200);
-        return;
+        resumeTimer = setTimeout(() => void runResumeLoop(pending, active, token), 1200); return;
       }
     }
   };
 
-  const startPayment = async (opts: {
-    action: "buy" | "renew"; tld: string; label: string; name: string; years: number;
-    expectedCostAtomic: string; expectedRenewalAtomic?: string; expectedExpiry?: string;
-    choices?: readonly PreviewRenewChoice[];
-  }) => {
-    const w = walletInfo();
+  const startPayment = async (opts: { action: "buy" | "renew"; tld: string; label: string; name: string; years: number; expectedCostAtomic: string; expectedRenewalAtomic?: string; expectedExpiry?: string; buyDraft?: BuyDraft; choices?: readonly PreviewRenewChoice[] }) => {
+    const w = walletInfo(); const active = memberId();
     if (!w) return;
+    if (resumeTimer) clearTimeout(resumeTimer);
+    const token = ++loopToken; const rev = selectionRevision();
     if (opts.action === "buy") { setBuyingName(opts.name); setBuyingPhase("waiting"); }
     else { setLastRenewYears(opts.years); setRenewPhase("waiting"); }
+    let res: PaymentApiPayload | null = null;
     try {
-      const res = await apiFetch<PaymentApiPayload>("/api/pirate-names/member/payments/quote", {
-        method: "POST",
-        body: JSON.stringify({
-          action: opts.action, tld: opts.tld, label: opts.label, years: opts.years, signerWallet: w.wallet,
-          ...(opts.action === "buy" ? { choice: { mode: "select_after_confirm", selectionRevision: selectionRevision() } } : {}),
-        }),
-      });
-      if (!res.quoteId || !res.call) { setPaymentFailed(opts.action); return; }
-      const drifted =
-        res.totalCost !== opts.expectedCostAtomic ||
-        (opts.expectedRenewalAtomic !== undefined && res.annualRenewalPrice !== opts.expectedRenewalAtomic) ||
-        (opts.expectedExpiry !== undefined && res.expectedExpiry !== opts.expectedExpiry);
-      if (drifted) { await handleTermsChanged(opts.action); return; }
-      const signed = await apiFetch<{ transactionHash: string }>("/api/preview/sign", { method: "POST", body: JSON.stringify(res.call) });
-      const pending: PendingPayment = {
-        action: opts.action, quoteId: res.quoteId, txHash: signed.transactionHash,
-        tld: opts.tld, label: opts.label, name: opts.name, years: opts.years, choices: opts.choices,
-      };
-      savePending(memberId(), pending);
-      await runResumeLoop(pending);
-    } catch (err) {
-      if (err instanceof PreviewApiError && err.status === 409 && err.code === "terms_changed") {
-        await handleTermsChanged(opts.action);
-        return;
+      for (let i = 0; i < 3; i++) {
+        res = await apiFetch<PaymentApiPayload>("/api/pirate-names/member/payments/quote", {
+          method: "POST", body: JSON.stringify({ action: opts.action, tld: opts.tld, label: opts.label, years: opts.years, signerWallet: w.wallet, ...(opts.action === "buy" ? { choice: { mode: "select_after_confirm", selectionRevision: rev } } : {}) }),
+        }, active);
+        if (res.status !== "waiting") break;
+        await new Promise((r) => setTimeout(r, 400));
       }
-      setPaymentFailed(opts.action, err instanceof PreviewApiError ? err.code : undefined);
+    } catch (err) {
+      if (disposed || token !== loopToken) return;
+      if (err instanceof PreviewApiError && err.status === 409) {
+        if (err.code === "terms_changed" || err.code === "insufficient_funds") return await handleTermsChanged(opts.action, active);
+        if (err.code && DEFINITE_FAIL_CODES.has(err.code)) return setPaymentFailed(opts.action, err.code);
+      }
+      if (opts.action === "buy") setBuyingPhase(null); else setRenewPhase(undefined);
+      showNotice("Still checking. Try again in a moment."); return;
     }
+    if (disposed || token !== loopToken) return;
+    if (!res?.quoteId || !res.call) {
+      if (opts.action === "buy") setBuyingPhase(null); else setRenewPhase(undefined);
+      showNotice("Still checking. Try again in a moment."); return;
+    }
+    const drifted = res.tld !== opts.tld || res.label !== opts.label || res.totalCost !== opts.expectedCostAtomic ||
+      (opts.expectedRenewalAtomic !== undefined && res.annualRenewalPrice !== opts.expectedRenewalAtomic) ||
+      (opts.expectedExpiry !== undefined && res.expectedExpiry !== opts.expectedExpiry);
+    if (drifted) return await handleTermsChanged(opts.action, active);
+    let pending: PendingPayment = { instanceId: session()?.instanceId ?? "", action: opts.action, quoteId: res.quoteId, txHash: null, tld: opts.tld, label: opts.label, name: opts.name, years: opts.years, expectedExpiry: opts.expectedExpiry, selectionRevision: rev, buyDraft: opts.buyDraft, choices: opts.choices };
+    savePending(active, pending);
+    try {
+      const signed = await apiFetch<{ transactionHash: string }>("/api/preview/sign", { method: "POST", body: JSON.stringify(res.call) }, active);
+      pending = { ...pending, txHash: signed.transactionHash }; savePending(active, pending);
+    } catch {}
+    await runResumeLoop(pending, active, token);
   };
 
   const startBuy = () => {
     const draft = buyDraft();
-    const w = walletInfo();
-    if (!draft || !w) return;
-    if (BigInt(w.balanceAtomic) < BigInt(draft.priceAtomic)) { showNotice("Not enough $USDm."); return; }
-    void startPayment({
-      action: "buy", tld: draft.tld, label: draft.label, name: draft.name, years: 1,
-      expectedCostAtomic: draft.priceAtomic, expectedRenewalAtomic: draft.annualRenewalPriceAtomic,
-    });
+    if (draft) void startPayment({ action: "buy", tld: draft.tld, label: draft.label, name: draft.name, years: 1, expectedCostAtomic: draft.priceAtomic, expectedRenewalAtomic: draft.annualRenewalPriceAtomic, buyDraft: draft });
   };
 
   const startRenew = (years: number) => {
-    const draft = renewDraft();
-    const chosen = draft?.choices.find((c) => c.years === years);
-    if (!draft || !chosen || !chosen.enough) return;
-    void startPayment({
-      action: "renew", tld: draft.tld, label: draft.label, name: draft.name, years,
-      expectedCostAtomic: chosen.priceAtomic, expectedExpiry: draft.expectedExpiry, choices: [chosen],
-    });
+    const draft = renewDraft(); const chosen = draft?.choices.find((c) => c.years === years);
+    if (draft && chosen?.enough) void startPayment({ action: "renew", tld: draft.tld, label: draft.label, name: draft.name, years, expectedCostAtomic: chosen.priceAtomic, expectedExpiry: draft.expectedExpiry, choices: draft.choices });
   };
 
   const handleClaimSubmit = async () => {
     if (claiming()) return;
+    const norm = label().trim().toLowerCase();
+    if (!norm || norm !== quotedLabel()) return;
     const targetTld = selectedTld();
     const entry = quoteAnswers()[targetTld];
     if (!entry) return;
     if (entry.kind === "priced") {
-      openBuyScreen(targetTld, entry);
+      openBuyScreen(targetTld, entry, norm);
       return;
     }
     if (entry.kind !== "available") return;

@@ -565,6 +565,160 @@ test("member preview real Anvil V5 journeys: buy, renew (30d/free/grace), double
   assert.equal(existsSync(preview.stateDir), false);
 });
 
+test("member preview polish: chain clock near today, instanceId, lost-sign / transaction_mismatch recovery, restart 404, concurrent signed renew race, and checkout selectionRevision", { timeout: 120_000 }, async () => {
+  const preview = await startMemberPreviewServer({ port: 0, autoBuild: false });
+  let firstInstanceId = "";
+  try {
+    const session = (await fetchJson<PreviewSessionResponse>(preview.url, "/api/preview/session")).data;
+    assert.ok(session.instanceId.length >= 16);
+    firstInstanceId = session.instanceId;
+
+    const newWallet = (await fetchJson<PreviewWalletResponse>(preview.url, "/api/preview/wallet", { member: "new-member" })).data;
+    const existingWallet = (await fetchJson<PreviewWalletResponse>(preview.url, "/api/preview/wallet", { member: "existing-member" })).data;
+
+    // 1. Chain clock lands near today (started 370d in the past, warped +20d +350d = today).
+    const wallNow = Math.floor(Date.now() / 1000);
+    assert.ok(Math.abs(newWallet.chainNowSec - wallNow) < 86_400, `expected chainNow (${newWallet.chainNowSec}) within 1 day of wallNow (${wallNow})`);
+
+    // 2. Restart / unknown quoteId -> 404 quote_not_found (clears stale pending without infinite loop).
+    const unknownQuote = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/resume", {
+      method: "POST",
+      member: "new-member",
+      body: { quoteId: `0x${"ab".repeat(32)}` },
+    });
+    assert.equal(unknownQuote.status, 404);
+    assert.equal(unknownQuote.data.error, "quote_not_found");
+
+    // 3. Reload between signing and saving / lost /api/preview/sign response for Buy:
+    //    Approve -> register signed on chain, then client reloads with stale approval hash ->
+    //    409 transaction_mismatch -> retry without hash -> 409 name_unavailable ->
+    //    GET /api/pirate-names/holdings auto-syncs and confirms ownership (done, never false failure!).
+    const buyQ = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/quote", {
+      method: "POST",
+      member: "new-member",
+      body: { action: "buy", tld: "harbor", label: "cove", years: 1, signerWallet: newWallet.wallet },
+    });
+    assert.equal(buyQ.status, 200);
+    const approveSign = await fetchJson<{ transactionHash: string }>(preview.url, "/api/preview/sign", {
+      method: "POST",
+      member: "new-member",
+      body: buyQ.data.call,
+    });
+    const step2 = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/resume", {
+      method: "POST",
+      member: "new-member",
+      body: { quoteId: buyQ.data.quoteId, transactionHash: approveSign.data.transactionHash },
+    });
+    assert.equal(step2.data.call?.kind, "register");
+    // Register executes on chain, but suppose the client lost the response and still had approveSign hash.
+    await fetchJson<{ transactionHash: string }>(preview.url, "/api/preview/sign", {
+      method: "POST",
+      member: "new-member",
+      body: step2.data.call,
+    });
+    const staleMismatch = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/resume", {
+      method: "POST",
+      member: "new-member",
+      body: { quoteId: buyQ.data.quoteId, transactionHash: approveSign.data.transactionHash },
+    });
+    assert.equal(staleMismatch.status, 409);
+    assert.equal(staleMismatch.data.error, "transaction_mismatch");
+
+    // Client clears stale txHash and retries /resume without hash -> 409 name_unavailable -> checks synced holdings -> owned!
+    const afterClear = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/resume", {
+      method: "POST",
+      member: "new-member",
+      body: { quoteId: buyQ.data.quoteId },
+    });
+    assert.equal(afterClear.status, 409);
+    assert.equal(afterClear.data.error, "name_unavailable");
+    const syncedHoldings = await fetchJson<HoldingsResponseDto>(preview.url, "/api/pirate-names/holdings", { member: "new-member" });
+    assert.ok(syncedHoldings.data.holdings.some((h) => h.shownName === "cove.harbor"), "holdings must auto-sync and confirm ownership");
+
+    // 4. Checkout selectionRevision protection: another tab selects primary advancing revision -> stale PUT returns 409 without overwriting.
+    const setPrimaryFirst = await fetchJson<PrimaryHandleResponseDto>(preview.url, "/api/pirate-names/primary", {
+      method: "PUT",
+      member: "new-member",
+      body: { tld: "harbor", label: "cove", expectedSelectionRevision: syncedHoldings.data.selectionRevision },
+    });
+    assert.equal(setPrimaryFirst.status, 200);
+    const stalePut = await fetchJson<PrimaryHandleResponseDto>(preview.url, "/api/pirate-names/primary", {
+      method: "PUT",
+      member: "new-member",
+      body: { tld: "harbor", label: "cove", expectedSelectionRevision: 0 },
+    });
+    assert.equal(stalePut.status, 409);
+
+    // 5. Genuine concurrent signed renewal race on beacon.lights ($5/yr) + lost-sign holdings recovery:
+    //    Issue two quotes with the same expectedExpiry; approve once; get BOTH unsigned renew calls;
+    //    submit BOTH signed renew txs on chain -> first succeeds (-$5, +1y), second reverts on chain (ExpiryMismatch),
+    //    strictly 1 debit and 1 year extension!
+    const holdingsBefore = (await fetchJson<HoldingsResponseDto>(preview.url, "/api/pirate-names/holdings", { member: "existing-member" })).data;
+    const beaconBefore = holdingsBefore.holdings.find((h) => h.shownName === "beacon.lights")!;
+    const rq1 = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/quote", {
+      method: "POST", member: "existing-member",
+      body: { action: "renew", tld: "lights", label: "beacon", years: 1, signerWallet: existingWallet.wallet },
+    });
+    const rq2 = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/quote", {
+      method: "POST", member: "existing-member",
+      body: { action: "renew", tld: "lights", label: "beacon", years: 1, signerWallet: existingWallet.wallet },
+    });
+    assert.equal(rq1.status, 200);
+    assert.equal(rq2.status, 200);
+    const appSign = await fetchJson<{ transactionHash: string }>(preview.url, "/api/preview/sign", {
+      method: "POST", member: "existing-member", body: rq1.data.call,
+    });
+    const [rStep1, rStep2] = await Promise.all([
+      fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/resume", {
+        method: "POST", member: "existing-member", body: { quoteId: rq1.data.quoteId, transactionHash: appSign.data.transactionHash },
+      }),
+      fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/resume", {
+        method: "POST", member: "existing-member", body: { quoteId: rq2.data.quoteId },
+      }),
+    ]);
+    assert.equal(rStep1.data.call?.kind, "renew");
+    assert.equal(rStep2.data.call?.kind, "renew");
+
+    // Submit BOTH signed renew transactions to Anvil!
+    const tx1 = await fetchJson<{ transactionHash: string }>(preview.url, "/api/preview/sign", {
+      method: "POST", member: "existing-member", body: rStep1.data.call,
+    });
+    assert.equal(tx1.status, 200);
+    // Second signed renew reverts on-chain (ExpiryMismatch) or fails gas estimation -> strictly 1 debit & 1 extension!
+    const tx2 = await fetchJson<{ error?: string }>(preview.url, "/api/preview/sign", {
+      method: "POST", member: "existing-member", body: rStep2.data.call,
+    });
+    assert.notEqual(tx2.status, 200);
+    assert.equal(await preview.testHooks.readUsdmBalance("existing-member"), 35_000_000n);
+
+    // Lost-sign recovery for Renew: resuming rq1 without tx1 hash returns 409 terms_changed,
+    // and GET /api/pirate-names/holdings auto-syncs and confirms expiresAt > expectedExpiry (done!).
+    const lostRenewResume = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/resume", {
+      method: "POST", member: "existing-member", body: { quoteId: rq1.data.quoteId },
+    });
+    assert.equal(lostRenewResume.status, 409);
+    assert.equal(lostRenewResume.data.error, "terms_changed");
+    const holdingsAfter = (await fetchJson<HoldingsResponseDto>(preview.url, "/api/pirate-names/holdings", { member: "existing-member" })).data;
+    const beaconAfter = holdingsAfter.holdings.find((h) => h.shownName === "beacon.lights")!;
+    assert.equal(
+      BigInt(beaconAfter.expiresAt) - BigInt(beaconBefore.expiresAt),
+      BigInt(existingWallet.yearSeconds),
+      "expected strictly 1 year extension from concurrent signed renewal race",
+    );
+  } finally {
+    await preview.stop();
+  }
+
+  // Verify a restarted preview server gets a distinct instanceId.
+  const preview2 = await startMemberPreviewServer({ port: 0, autoBuild: false });
+  try {
+    const session2 = (await fetchJson<PreviewSessionResponse>(preview2.url, "/api/preview/session")).data;
+    assert.notEqual(session2.instanceId, firstInstanceId);
+  } finally {
+    await preview2.stop();
+  }
+});
+
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   test(`CLI server exits cleanly on direct ${signal} with zero residual Anvil processes or miniflare temp dirs`, async () => {
     const isolatedTmpDir = mkdtempSync(join(tmpdir(), `member-preview-test-tmp-${signal.toLowerCase()}-`));

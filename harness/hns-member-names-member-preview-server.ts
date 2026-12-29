@@ -3,7 +3,7 @@
 // NameSite pages backed by a disposable local Anvil V5 chain, disposable SQLite DB,
 // and the real Delivery 1 + Delivery 2 claim server & holdings indexer.
 import { execFileSync } from "node:child_process";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -227,7 +227,9 @@ export async function startMemberPreviewServer(
 
   ensureBuiltBundle(options.autoBuild ?? true);
 
-  const stack = await startLocalV4Stack();
+  const initialTimestamp = Math.floor(Date.now() / 1000) - 370 * 86_400;
+  const stack = await startLocalV4Stack({ initialTimestamp });
+  const instanceId = randomUUID();
   const stateDir = mkdtempSync(join(tmpdir(), "member-names-member-preview-"));
   let claimServer: RunningClaimServer | null = null;
   let httpServer: Server | null = null;
@@ -293,47 +295,24 @@ export async function startMemberPreviewServer(
     await stack.writeReg(0, "setLengthPrices", [lights.namespaceId, lightsTiers]);
     await stack.settle();
 
-    const localChain = defineChain({
-      id: 31337,
-      name: "pirate-v5-local",
-      nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
-      rpcUrls: { default: { http: [stack.rpcUrl] } },
-    });
-    const walletFor = (account: typeof stack.accounts.memberA) =>
-      createWalletClient({ chain: localChain, account, transport: http(stack.rpcUrl) });
-    const mockUsdc = JSON.parse(
-      readFileSync(new URL("../fixtures/hns-v4-mock-usdc.json", import.meta.url), "utf8"),
-    ) as { abi: Abi };
+    const localChain = defineChain({ id: 31337, name: "pirate-v5-local", nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 }, rpcUrls: { default: { http: [stack.rpcUrl] } } });
+    const walletFor = (account: typeof stack.accounts.memberA) => createWalletClient({ chain: localChain, account, transport: http(stack.rpcUrl) });
+    const mockUsdc = JSON.parse(readFileSync(new URL("../fixtures/hns-v4-mock-usdc.json", import.meta.url), "utf8")) as { abi: Abi };
     const adminWallet = walletFor(stack.accounts.admin);
-    for (const recipient of [stack.accounts.memberA.address, stack.accounts.memberB.address, stack.accounts.holderC.address]) {
-      const h = await adminWallet.writeContract({
-        address: stack.paymentToken,
-        abi: mockUsdc.abi,
-        functionName: "mint",
-        args: [recipient, recipient === stack.accounts.holderC.address ? 500_000_000n : SEED_USDM_BALANCE],
-      });
+    for (const [acct, amt] of [[stack.accounts.memberA.address, SEED_USDM_BALANCE], [stack.accounts.memberB.address, SEED_USDM_BALANCE], [stack.accounts.holderC.address, 500_000_000n]] as const) {
+      const h = await adminWallet.writeContract({ address: stack.paymentToken, abi: mockUsdc.abi, functionName: "mint", args: [acct, amt] });
       await stack.publicClient.waitForTransactionReceipt({ hash: h });
     }
-    // Seed Existing member's expiry states on Anvil V5:
-    // 1) beacon.lights ($5/yr): expired 5 days into grace (renewable)
-    // 2) tide.harbor ($25/yr): expires in 15 days (within 30d reminder, renewable)
-    // 3) hi.harbor ($200/yr): exceeds $40 balance ("Not enough")
+    // Seed Existing member: beacon.lights (grace, $5/yr), tide.harbor (<30d, $25/yr), hi.harbor ($200/yr > $40).
     await stack.writeReg(0, "gift", [lights.namespaceId, "beacon", stack.accounts.memberB.address]);
     await stack.testClient.increaseTime({ seconds: 20 * 86_400 });
     await stack.testClient.mine({ blocks: 1 });
     await stack.writeReg(0, "gift", [harbor.namespaceId, "tide", stack.accounts.memberB.address]);
     await stack.testClient.increaseTime({ seconds: 350 * 86_400 });
     await stack.testClient.mine({ blocks: 1 });
-    for (const item of [
-      { nsId: harbor.namespaceId, authHash: harbor.authHash, tag: "preview-harbor-refresh" },
-      { nsId: lights.namespaceId, authHash: lights.authHash, tag: "preview-lights-refresh" },
-    ]) {
+    for (const item of [harbor, lights]) {
       const now = await stack.currentNow();
-      const att = {
-        action: AttestationActionV5.Refresh, namespaceId: item.nsId, controller: stack.accounts.admin.address,
-        authorizationHash: item.authHash, evidenceHash: keccak256(stringToHex(item.tag)),
-        observedAt: now, validUntil: now + AUTHORITY_LIFETIME_SEC, submitBy: now + 4n * 3600n, checkerEpoch: 1n, expectedRevision: 1n,
-      };
+      const att = { action: AttestationActionV5.Refresh, namespaceId: item.namespaceId, controller: stack.accounts.admin.address, authorizationHash: item.authHash, evidenceHash: keccak256(stringToHex(`refresh-${item.namespaceId}`)), observedAt: now, validUntil: now + AUTHORITY_LIFETIME_SEC, submitBy: now + 4n * 3600n, checkerEpoch: 1n, expectedRevision: 1n };
       await stack.writeReg(0, "refreshNamespace", [att, await stack.signAttestation(att)]);
     }
     await stack.writeReg(0, "gift", [harbor.namespaceId, "hi", stack.accounts.memberB.address]);
@@ -676,6 +655,9 @@ export async function startMemberPreviewServer(
       member: PreviewMemberAccount,
     ): Promise<void> => {
       const targetUrl = `${claimServer!.url}${url.pathname}${url.search}`;
+      if (url.pathname === "/api/pirate-names/holdings" && req.method === "GET") {
+        await claimServer!.syncHoldingsIndex();
+      }
       const bodyBuf = await readBody(req);
       const headers = new Headers();
       headers.set("authorization", await bearerFor(member));
@@ -741,6 +723,7 @@ export async function startMemberPreviewServer(
             return;
           }
           const payload: PreviewSessionResponse = {
+            instanceId,
             activeMemberId,
             communityName: COMMUNITY_NAME,
             communityHref: COMMUNITY_HREF,
@@ -782,23 +765,16 @@ export async function startMemberPreviewServer(
         if (pathname === "/api/preview/wallet") {
           if (req.method !== "GET") return sendJson(res, 405, { error: "method_not_allowed" });
           const member = resolveMember(req, url);
-          const readReg = (fn: string, args: readonly unknown[] = []) =>
-            stack.publicClient.readContract({ address: stack.registry, abi: MEMBER_PAYMENT_V5_ABI, functionName: fn, args } as never);
+          const readReg = (fn: string, args: readonly unknown[] = []) => stack.publicClient.readContract({ address: stack.registry, abi: MEMBER_PAYMENT_V5_ABI, functionName: fn, args } as never);
           const [balance, yearSeconds, chainNow, holdingsRes] = await Promise.all([
             stack.publicClient.readContract({ address: stack.paymentToken, abi: ERC20_PAYMENT_ABI, functionName: "balanceOf", args: [member.wallet] }) as Promise<bigint>,
-            readReg("YEAR") as Promise<bigint>,
-            stack.currentNow(),
+            readReg("YEAR") as Promise<bigint>, stack.currentNow(),
             fetch(`${claimServer!.url}/api/pirate-names/holdings`, { headers: { authorization: await bearerFor(member) } }),
           ]);
           const holdings = holdingsRes.ok ? ((await holdingsRes.json()) as { holdings: Array<{ shownName: string; tokenId: string }> }).holdings : [];
           const renewalPrices: Record<string, string> = {};
-          await Promise.all(holdings.map(async (item) => {
-            renewalPrices[item.shownName] = ((await readReg("lockedRenewalPrice", [BigInt(item.tokenId)])) as bigint).toString();
-          }));
-          const payload: PreviewWalletResponse = {
-            wallet: member.wallet, balanceAtomic: balance.toString(), chainNowSec: Number(chainNow), yearSeconds: Number(yearSeconds), renewalPrices,
-          };
-          return sendJson(res, 200, payload);
+          await Promise.all(holdings.map(async (item) => { renewalPrices[item.shownName] = ((await readReg("lockedRenewalPrice", [BigInt(item.tokenId)])) as bigint).toString(); }));
+          return sendJson(res, 200, { wallet: member.wallet, balanceAtomic: balance.toString(), chainNowSec: Number(chainNow), yearSeconds: Number(yearSeconds), renewalPrices } satisfies PreviewWalletResponse);
         }
 
         if (pathname === "/api/preview/sign") {
@@ -810,18 +786,11 @@ export async function startMemberPreviewServer(
           const target = getAddress(parsed.to);
           if (target !== getAddress(stack.registry) && target !== getAddress(stack.paymentToken)) return sendJson(res, 403, { error: "forbidden_target" });
           const txHash = await memberWalletById.get(member.id)!.sendTransaction({ to: target, data: parsed.data, value: parsed.value ? BigInt(parsed.value) : 0n });
-          if (parsed.settle !== false) {
-            await stack.publicClient.waitForTransactionReceipt({ hash: txHash });
-            await stack.settle();
-          }
+          if (parsed.settle !== false) { await stack.publicClient.waitForTransactionReceipt({ hash: txHash }); await stack.settle(); }
           return sendJson(res, 200, { transactionHash: txHash });
         }
 
-        if (
-          pathname === "/api/pirate-names/member/payments/quote" ||
-          pathname === "/api/pirate-names/member/payments/resume" ||
-          pathname === "/api/pirate-names/member/reminders"
-        ) {
+        if (pathname === "/api/pirate-names/member/payments/quote" || pathname === "/api/pirate-names/member/payments/resume" || pathname === "/api/pirate-names/member/reminders") {
           const member = resolveMember(req, url);
           const bodyBuf = await readBody(req);
           const headers = new Headers();
@@ -829,8 +798,7 @@ export async function startMemberPreviewServer(
           if (!headers.has("origin")) headers.set("origin", url.origin);
           const webReq = new Request(url.toString(), { method: req.method ?? "GET", headers, ...(bodyBuf ? { body: new Uint8Array(bodyBuf) } : {}) });
           const apiRes = await memberPaymentApi(webReq, {
-            claimsDbPath, communityId, sourceOptions: await stack.sourceOptions(), store: paymentStore,
-            entranceLabel: () => "club", expectedOrigin: url.origin,
+            claimsDbPath, communityId, sourceOptions: await stack.sourceOptions(), store: paymentStore, entranceLabel: () => "club", expectedOrigin: url.origin,
             authenticate: async () => ({ status: "authenticated", subject: member.subjectId, linkedWallets: [member.wallet], csrfVerified: true }),
           });
           const outBytes = Buffer.from(await apiRes!.arrayBuffer());
@@ -839,8 +807,7 @@ export async function startMemberPreviewServer(
           }
           const ct = apiRes!.headers.get("content-type");
           res.writeHead(apiRes!.status, { "cache-control": "no-store", "x-content-type-options": "nosniff", ...(ct ? { "content-type": ct } : {}) });
-          res.end(outBytes);
-          return;
+          return res.end(outBytes);
         }
 
         if (pathname.startsWith("/api/pirate-names/") || pathname === "/healthz") {
