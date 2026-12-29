@@ -30,7 +30,7 @@ sudo community-upgrade /srv/release-folder RELEASE_DIGEST
 
 Leave the folder where it is until the command has ended with 0 or 4. A repeat needs it. After that you can delete it. A folder that the command downloaded itself goes by itself, see [below](#what-is-deleted-afterwards).
 
-Add `--names` to add a Handshake name or an ENS name, see [below](#add-a-name). Add `--speech-units N`, `--member-speech-units N` or `--guest-speech-units N` to [raise the speech units](#raise-the-speech-units). Add `--check` to prepare and show the upgrade without stopping anything. Add `--site NAME` if the server has more than one community.
+Add `--update-ens-page` on a site with an ENS (`.eth`) name to update its `.eth` page with this release before the release is used up, then open the setup page again (`sudo community-open`) and choose Publish update in Settings, see [below](#change-the-page-at-an-installed-ens-name). Add `--names` to add a Handshake name or an ENS name, see [below](#add-a-name). Add `--speech-units N`, `--member-speech-units N` or `--guest-speech-units N` to [raise the speech units](#raise-the-speech-units). Add `--check` to prepare and show the upgrade without stopping anything. Add `--site NAME` if the server has more than one community.
 
 ## Download a release
 
@@ -111,7 +111,7 @@ If the command answers `usage` to `--member-speech-units` or `--guest-speech-uni
 
 ## The first time
 
-A server has the command after its first upgrade. For that one, [download the release](#download-a-release) (or copy a private release folder and give it to root as above), and if a site with an ordinary domain has paid Live update its storage writer first as in [What it does not do](#what-it-does-not-do). The two checks are for a folder that came another way, and `sudo` lets them read a private root-owned folder:
+A server has the command after its first upgrade. For that one, [download the release](#download-a-release) (or copy a private release folder and give it to root as above), and if a site with an ordinary domain has paid Live update its storage writer first as in [What it does not do](#what-it-does-not-do). If the site has an ENS (`.eth`) name and you want its `.eth` page updated to this release, add `--update-ens-page` to the last line BEFORE running the upgrade: an ordinary upgrade without it uses up this release and leaves the `.eth` page on the earlier build until another release exists. The two checks are for a folder that came another way, and `sudo` lets them read a private root-owned folder:
 
 ```sh
 RELEASE=/srv/pirate-downloads/COMMIT  # or /srv/release-folder
@@ -119,10 +119,10 @@ echo "RELEASE_DIGEST  $RELEASE/shipment.json" | sudo sha256sum --check - &&
 sudo python3 -I -c 'import json, sys; d = sys.argv[1]; print(json.load(open(d + "/shipment.json"))["files"]["release-primary.tar"]["sha256"], "", d + "/release-primary.tar")' "$RELEASE" |
   sudo sha256sum --check - &&
 sudo tar -xOf "$RELEASE/release-primary.tar" release/source/deploy/linux/web2-upgrade-host-cli.py | sudo tee /root/community-upgrade.py >/dev/null
-sudo /usr/bin/python3 -I -B /root/community-upgrade.py "$RELEASE" RELEASE_DIGEST
+sudo /usr/bin/python3 -I -B /root/community-upgrade.py "$RELEASE" RELEASE_DIGEST  # add --update-ens-page if the site has a .eth name
 ```
 
-Whatever copy starts, it takes the program for this upgrade from the release with that digest.
+After an upgrade with `--update-ens-page`, the restart ends the owner's Wizard session, so the owner runs `sudo community-open` to open the setup page again and chooses Publish update in Settings. Whatever copy starts, it takes the program for this upgrade from the release with that digest.
 
 ## What happens
 

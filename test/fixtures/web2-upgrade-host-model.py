@@ -4376,6 +4376,62 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(s.boot, 1)
         self.assertIsNone(s.last_upgrade_flags)
 
+    def test_plan_offers_update_ens_page_before_release_is_used_up(self):
+        """Point 1: for a site with an ENS (.eth) name, the printed plan offers
+        --update-ens-page before the release is used up and says that the owner
+        opens setup again (sudo community-open) and chooses Publish update."""
+        diff_plain = {
+            "origin": "https://site.example",
+            "generation": {"prior": 1, "target": 2},
+            "source": {"priorHead": "1" * 40, "targetHead": "2" * 40},
+            "files": {"changedCount": 3, "addedCount": 1, "removedCount": 0},
+            "migrationTransition": {"mode": "same_schema", "appendedMigrations": []},
+        }
+        diff_ens = {
+            **diff_plain,
+            "ensPageChange": {
+                "ens": "community.eth",
+                "from": {"rootCid": "bafyold"},
+                "to": {"rootCid": "bafynew"},
+                "keepPublished": False,
+            },
+        }
+        def run_plan(has_ens, diff_obj):
+            raw = json.dumps(diff_obj).encode()
+            s = Server()
+            s.release = "a" * 64
+            s.facts = {**s.facts, "names": {"hns": False, "ens": has_ens}}
+            s.done.update(
+                release={"files": {}}, receive=True, verify={}, image={}, parent="/srv", place={"root": "/srv/r2"},
+                facts=s.facts, bind={}, measure=[], window={},
+                candidate={"restartDeadlineAt": 1798588800000, "names": {}},
+                first={"review": "/review", "reviewSha256": base.digest(raw)},
+            )
+            s.step = lambda name, action: s.done[name]
+            s.get = lambda path, pin=None, reason="": raw
+            copy = prepare.Copy(s, Path("/srv/inbox"))
+            copy.look = lambda: None
+            copy.names = lambda ask: {}
+            copy.speech_units = lambda asked: {}
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                copy.all()
+            return buf.getvalue()
+
+        with_ens_plain = run_plan(True, diff_plain)
+        self.assertIn("--update-ens-page", with_ens_plain)
+        self.assertIn("sudo community-open", with_ens_plain)
+        self.assertIn("Publish update", with_ens_plain)
+
+        with_ens_change = run_plan(True, diff_ens)
+        self.assertIn("sudo community-open", with_ens_change)
+        self.assertIn("Publish update", with_ens_change)
+        self.assertNotIn("--update-ens-page", with_ens_change)
+
+        without_ens = run_plan(False, diff_plain)
+        self.assertNotIn("--update-ens-page", without_ens)
+        self.assertNotIn("Publish update", without_ens)
+
     def test_the_model_notices_a_missing_guard(self):
         """Without this, a model that accepts everything would pass too."""
         nothing = lambda *_: None
