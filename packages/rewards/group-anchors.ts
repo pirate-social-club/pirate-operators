@@ -33,6 +33,17 @@ export function missedMarker(profileHash: string, offerId: string, commitment: s
   return hashJson(["pirate.group-missed-marker/1", profileHash, offerId, commitment]);
 }
 
+export const isSealWord = (value?: string): value is string =>
+  typeof value === "string" && /^0x[0-9a-f]{64}$/.test(value);
+
+const hexBytes = (value: unknown): value is string =>
+  typeof value === "string" && /^0x(?:[0-9a-fA-F]{2})*$/.test(value);
+/** Canonical JSON-RPC hex quantity, at most 256 bits (64 hex digits). */
+const hexQuantity = (value: unknown): value is string =>
+  typeof value === "string" && /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/.test(value);
+const hexAddress = (value: unknown): value is string =>
+  typeof value === "string" && /^0x[0-9a-fA-F]{40}$/.test(value);
+
 export interface AnchorSight {
   /** foreign: the nonce is consumed on the safe chain, but not by this hash. */
   state: "absent" | "unsafe" | "safe" | "foreign";
@@ -45,8 +56,8 @@ export interface AnchorSight {
 export interface SealWindow {
   cutoffAt: number;
   beforeMs: number;
-  /** The one valid seal. Null when the caller proved none can ever exist;
-   * undefined while a roster could still be frozen. */
+  /** The one valid seal when the local roster is closed; undefined otherwise so
+   * a timely 32-byte self-call on chain is never discarded after a copy return. */
   seal?: string | null;
 }
 
@@ -92,8 +103,16 @@ export function groupAnchors(
     const receipt = await client.request({ method: "eth_getTransactionReceipt", params: [hash] });
     insist(tx && receipt && tx.chainId === "0x18c7" && tx.hash === hash &&
       receipt.transactionHash === hash && (receipt.status === "0x1" || receipt.status === "0x0") &&
+      hexAddress(tx.from) && hexAddress(receipt.from) &&
       tx.from.toLowerCase() === operator && receipt.from.toLowerCase() === operator &&
-      tx.to?.toLowerCase() === receipt.to?.toLowerCase() &&
+      ((tx.to === null && receipt.to === null &&
+        (receipt.status === "0x1"
+          ? hexAddress(receipt.contractAddress)
+          : (receipt.contractAddress === null || hexAddress(receipt.contractAddress)))) ||
+        (hexAddress(tx.to) && hexAddress(receipt.to) && tx.to.toLowerCase() === receipt.to.toLowerCase())) &&
+      hexQuantity(tx.value) && hexBytes(tx.input) && hexQuantity(tx.nonce) &&
+      hexQuantity(receipt.blockNumber) && isBlockHash(receipt.blockHash) &&
+      hexQuantity(receipt.transactionIndex) &&
       agreesWithReceipt(tx, receipt),
       "reward_anchor_receipt", 409);
     const number = BigInt(receipt.blockNumber);
@@ -107,7 +126,7 @@ export function groupAnchors(
       (number !== safe.number || safe.hash === block.hash) &&
       numberToHex(BigInt(tx.nonce)) === tx.nonce,
       "reward_anchor_inclusion", 409);
-    const anchor = tx.to?.toLowerCase() === operator && tx.value === "0x0" ? tx.input : undefined;
+    const anchor = tx.to?.toLowerCase() === operator && tx.value === "0x0" ? tx.input.toLowerCase() : undefined;
     return { tx, index, anchor, proof: {
       transactionHash: hash, blockNumber: String(number), blockHash: block.hash,
       timestampMs, nonce: String(BigInt(tx.nonce)), status: receipt.status,
@@ -159,14 +178,19 @@ export function groupAnchors(
     return { first, second, safeNumber: String(safe.number), safeHash: bytes32(safe.hash),
       nextNonce: count };
   }
+  /** Single proof gate for releasing a round ("other kind" and "seal late" alike).
+   * A successful 32-byte zero-value self-call in [cutoffAt, beforeMs) is never released. */
+  function completeProof(second: Consumption, anchor: string | undefined, window: SealWindow) {
+    if (second.status === "0x0") return true;
+    if (second.timestampMs >= window.beforeMs || second.timestampMs < window.cutoffAt) return true;
+    return !isSealWord(anchor);
+  }
   return {
     nextNonce,
     verifyMissed: (first, second, beforeMs) =>
       consumedPair(first, second, (b) => b.timestampMs >= beforeMs),
-    verifyReleased: (first, second, { cutoffAt, beforeMs, seal }) =>
-      consumedPair(first, second, (b, anchor) => b.status === "0x0" ||
-        b.timestampMs >= beforeMs || b.timestampMs < cutoffAt ||
-        seal === null || (seal !== undefined && anchor !== bytes32(seal))),
+    verifyReleased: (first, second, window) =>
+      consumedPair(first, second, (b, anchor) => completeProof(b, anchor, window)),
     async spender(nonce) {
       const n = BigInt(nonce), safe = await safeHead();
       const spentBy = async (block: bigint) => BigInt(await client.request({
@@ -202,8 +226,18 @@ export function groupAnchors(
       const count = await client.request({
         method: "eth_getTransactionCount", params: [operator as Hex, numberToHex(safe.number)],
       });
+      insist(hexQuantity(count), "reward_anchor_nonce", 503);
       const consumed = BigInt(count) > BigInt(nonce);
-      if (hash === undefined) return { state: consumed ? "foreign" : "absent", safeMs };
+      if (hash === undefined) {
+        if (consumed) return { state: "foreign", safeMs };
+        // Without a stored hash, prove the nonce is also unused on the newest
+        // block so a mined-but-unsafe seal is never overwritten by close().
+        const latest = await client.request({
+          method: "eth_getTransactionCount", params: [operator as Hex, "latest"],
+        });
+        insist(hexQuantity(latest), "reward_anchor_nonce", 503);
+        return { state: BigInt(latest) > BigInt(nonce) ? "unsafe" : "absent", safeMs };
+      }
       const tx = await client.request({ method: "eth_getTransactionByHash", params: [bytes32(hash)] });
       // An early answer can still call a mined transaction pending. Only its
       // receipt then tells it apart from a foreign use of the nonce.

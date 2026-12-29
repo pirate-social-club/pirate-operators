@@ -203,10 +203,12 @@ export type RewardsData = ReturnType<typeof rewardsData>;
 const drawingPhases = ["idle", "opening", "open", "sealing", "sealed",
   "settled", "missed", "blocked"] as const;
 const drawingSteps = ["open", "close", "recover", "settle", "wait"] as const;
+const drawingReasons = ["seal_on_chain"] as const;
 /** The current service-held drawing. Every time is in Unix milliseconds. */
 export interface DrawingStatus {
   gas?: { address: string; remaining: number | null };
   phase: (typeof drawingPhases)[number];
+  reason?: (typeof drawingReasons)[number];
   offerId?: string;
   songKey?: string;
   opensAt?: number;
@@ -231,12 +233,13 @@ function drawingStatus(value: DrawingStatus): DrawingStatus {
   const text = (x: unknown) => x === undefined || (typeof x === "string" && !!x);
   const count = (x: unknown) =>
     x === undefined || (Number.isSafeInteger(x) && (x as number) >= 0);
-  const { phase, offerId, songKey, opensAt, cutoffAt, sealBeforeMs, next, retryAfterMs } =
+  const { phase, reason, offerId, songKey, opensAt, cutoffAt, sealBeforeMs, next, retryAfterMs } =
     value ?? {};
   const gas = value?.gas;
   const active = ["opening", "open", "sealing"].includes(phase);
   if (
     !drawingPhases.includes(phase) ||
+    (reason !== undefined && !drawingReasons.includes(reason)) ||
     (gas !== undefined &&
       (!gas || typeof gas.address !== "string" || !/^0x[0-9a-f]{40}$/.test(gas.address) ||
         /^0x0{40}$/.test(gas.address) || gas.remaining === undefined ||
@@ -251,7 +254,7 @@ function drawingStatus(value: DrawingStatus): DrawingStatus {
   )
     throw Error("Couldn’t load the drawing.");
   return {
-    phase, offerId, songKey, opensAt, cutoffAt, sealBeforeMs, next, retryAfterMs,
+    phase, ...(reason ? { reason } : {}), offerId, songKey, opensAt, cutoffAt, sealBeforeMs, next, retryAfterMs,
     ...(gas && { gas: { address: gas.address, remaining: gas.remaining } }),
   };
 }

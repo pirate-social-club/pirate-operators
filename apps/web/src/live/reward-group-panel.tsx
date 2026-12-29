@@ -31,9 +31,47 @@ const FRESH_MS = 90000;
 
 type Terms = Omit<Extract<DrawingAction, { action: "open" }>, "action">;
 
+const panelCopy = {
+  en: {
+    openFeeCeiling:
+      "Network fees are above 0.03 gwei, so a new drawing can’t open yet. Try again when fees fall.",
+    openingReplaceFeeCeiling:
+      "Network fees are above 0.3 gwei, so the drawing opening is waiting to go through. Try again when fees fall.",
+    missFeeCeiling:
+      "Network fees are above 0.3 gwei, so finishing this drawing is waiting. If no seal went through in time, the round pays nobody and the prize stays with the community.",
+    sealFeeCeiling: (deadline: string | undefined) =>
+      deadline
+        ? `Network fees are above 0.3 gwei, so the seal is waiting. It must go through before ${deadline}; if the deadline passes, the round pays nobody and the prize stays with the community.`
+        : "Network fees are above 0.3 gwei, so the seal is waiting. It must go through before the seal deadline; if the deadline passes, the round pays nobody and the prize stays with the community.",
+    sealingBeforeDeadline: (deadline: string) =>
+      `Sealing the entries. The deadline is ${deadline}.`,
+    sealingAfterDeadline:
+      "The seal deadline passed. Checking the chain for the result.",
+    sealOnChain:
+      "The chain already has a seal for this drawing, so the round is waiting and was not ended. New drawings wait until your server operator resolves it.",
+  },
+  ar: {
+    openFeeCeiling:
+      "رسوم الشبكة أعلى من 0.03 gwei، لذا لا يمكن فتح سحب جديد الآن. حاول مجدداً عندما تنخفض الرسوم.",
+    openingReplaceFeeCeiling:
+      "رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر فتح السحب إتمامه على السلسلة. حاول مجدداً عندما تنخفض الرسوم.",
+    missFeeCeiling:
+      "رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر إنهاء هذا السحب. إذا لم يُسجَّل ختم في الوقت المحدد، لا تدفع الجولة لأحد وتبقى الجائزة لدى المجتمع.",
+    sealFeeCeiling: (deadline: string | undefined) =>
+      deadline
+        ? `رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر الختم. يجب أن يكتمل قبل ${deadline}؛ وإذا فات الموعد لا تدفع الجولة لأحد وتبقى الجائزة لدى المجتمع.`
+        : "رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر الختم. يجب أن يكتمل قبل موعد انتهاء الختم؛ وإذا فات الموعد لا تدفع الجولة لأحد وتبقى الجائزة لدى المجتمع.",
+    sealingBeforeDeadline: (deadline: string) =>
+      `جارٍ ختم المشاركات. آخر موعد هو ${deadline}.`,
+    sealingAfterDeadline:
+      "فات موعد الختم. جارٍ التحقق من النتيجة على السلسلة.",
+    sealOnChain:
+      "تحمل السلسلة ختماً لهذا السحب بالفعل، لذا تنتظر الجولة ولم تُنهَ. تنتظر السحوبات الجديدة حتى يعالج مشغّل الخادم الأمر.",
+  },
+} as const;
+
 const refusals: Record<string, string> = {
   drawing_balance_low: "Add money for fees to the drawing account, then try again.",
-  drawing_fee_ceiling: "Fees are high. Try again later.",
   reward_drawing_lead: "Choose an opening time at least 30 minutes from now.",
   reward_drawing_too_far: "Entries must close within 14 days. Check the closing date.",
   reward_anchor_busy: "Another drawing is still in progress. Finish it first.",
@@ -52,9 +90,21 @@ const refusals: Record<string, string> = {
   reward_unsafe_round:
     "Still working. Try again in a few minutes.",
 };
-function explain(error: unknown) {
-  if (error instanceof CommunityRequestError)
+function explain(error: unknown, action: DrawingAction["action"], status: DrawingStatus, at: number) {
+  const copy = panelCopy[liveStatusLocale()];
+  if (error instanceof CommunityRequestError) {
+    if (error.code === "drawing_fee_ceiling") {
+      if (action === "open") return copy.openFeeCeiling;
+      const pastDeadline = status.sealBeforeMs !== undefined && at >= status.sealBeforeMs;
+      if (pastDeadline || status.phase === "missed") return copy.missFeeCeiling;
+      if (status.phase === "opening") return copy.openingReplaceFeeCeiling;
+      return copy.sealFeeCeiling(
+        status.sealBeforeMs !== undefined ? time(status.sealBeforeMs) : undefined,
+      );
+    }
+    if (error.code === "reward_seal_found_on_chain") return copy.sealOnChain;
     return refusals[error.code ?? ""] ?? error.message;
+  }
   return "Can’t connect. Check your connection.";
 }
 
@@ -114,7 +164,7 @@ export function RewardGroupPanel(props: {
     }
   }
   function same(a: DrawingStatus, b: DrawingStatus) {
-    return a.phase === b.phase && a.next === b.next && a.offerId === b.offerId;
+    return a.phase === b.phase && a.next === b.next && a.offerId === b.offerId && a.reason === b.reason;
   }
   /** Another account must not keep seeing this drawing. */
   function denied(cause: unknown) {
@@ -182,7 +232,7 @@ export function RewardGroupPanel(props: {
             ? after.offerId !== body.offerId
             : before && same(before, after))
         )
-          setError(explain(cause));
+          setError(explain(cause, body.action, after, Date.now()));
       }
     });
 
@@ -272,15 +322,22 @@ export function RewardGroupPanel(props: {
         return `Entries close at ${time(cutoffAt)}.`;
       return "Waiting for the closing time to be confirmed.";
     }
-    if (phase === "sealing")
-      return `Sealing the entries. The deadline is ${time(sealBeforeMs)}.`;
+    if (phase === "sealing") {
+      const copy = panelCopy[liveStatusLocale()];
+      return sealBeforeMs !== undefined && now() >= sealBeforeMs
+        ? copy.sealingAfterDeadline
+        : copy.sealingBeforeDeadline(time(sealBeforeMs));
+    }
     if (phase === "sealed")
       return next === "settle"
         ? "The drawing is waiting for the random value. The site keeps trying by itself."
         : "Entries are closed. Waiting for the result.";
     if (phase === "missed")
       return "The seal deadline passed. This drawing pays nobody.";
-    if (phase === "blocked") return "The drawing can’t continue yet.";
+    if (phase === "blocked")
+      return value.reason === "seal_on_chain"
+        ? panelCopy[liveStatusLocale()].sealOnChain
+        : "The drawing can’t continue yet.";
     const record = props.offers.find((o) => o.offerId === value.offerId);
     return record?.state === "no_prize"
       ? "The drawing is settled with no prize."
@@ -327,7 +384,7 @@ export function RewardGroupPanel(props: {
           <Show when={songTitle()}>
             <Type as="p">{songTitle()}</Type>
           </Show>
-          <Type as="p" role="status">
+          <Type as="p" role="status" {...wordsAttrs(text())}>
             {text()}
           </Type>
           <Show when={refill()}>

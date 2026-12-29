@@ -2,7 +2,7 @@ import { bytes32, hashJson, insist } from "../community/common.ts";
 import type { RewardOfferInput } from "./contracts.ts";
 import { anchorWallet, openingCommitment, type ManagedAnchorReader } from "./group-anchors.ts";
 import { reserveChange } from "./group-reserve.ts";
-import { groupTerms, sealCommitment, type GroupSource } from "./quicknet.ts";
+import { groupTerms, type GroupSource } from "./quicknet.ts";
 import type { OfferRow, RewardStore } from "./store.ts";
 import { rewardAmount } from "./validation.ts";
 
@@ -108,20 +108,6 @@ export async function bindSeal(store: RewardStore, id: string, openingHash: stri
     bytes32(seal.transactionHash), sender(store));
 }
 
-// A closed roster has exactly one valid seal. Nothing attaches or closes after
-// the deadline, so any other offer can never have one from then on.
-async function onlySeal(
-  store: RewardStore, input: RewardOfferInput, row: OfferRow | null, beforeMs: number, at: number,
-) {
-  if (row?.state !== "closed") return at >= beforeMs ? null : undefined;
-  const snapshot = await store.statement(
-    "SELECT snapshot_hash FROM reward_closure_snapshots WHERE program_id=? AND offer_id=?",
-    store.program, input.offerId,
-  ).first<string>("snapshot_hash");
-  insist(row.entries_json && snapshot, "reward_disposition_conflict", 409);
-  return sealCommitment(store.profile, input, row.entries_json, snapshot);
-}
-
 // The terminal offer is the durable disposition, including for an opening
 // never attached. Preserve the nonce floor and never label a spend as a seal.
 export async function resolveMissed(
@@ -163,7 +149,7 @@ export async function resolveMissed(
     insist(managed ? verifyReleased : source.verifyMissed, "reward_sources_not_qualified", 503);
     const proof = managed
       ? await verifyReleased!(input.purchaseHash, nextHash, {
-        cutoffAt: input.cutoffAt, beforeMs, seal: await onlySeal(store, input, row, beforeMs, now()) })
+        cutoffAt: input.cutoffAt, beforeMs })
       : await source.verifyMissed!(input.purchaseHash, nextHash, beforeMs);
     insist(proof.first.transactionHash === input.purchaseHash && proof.second.transactionHash === nextHash &&
       proof.first.nonce === slot.opening_nonce && proof.second.nonce === slot.seal_nonce &&
