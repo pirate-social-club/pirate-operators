@@ -37,9 +37,14 @@ import { RECOMMENDED_LOCAL_CLAIM_GAS_LIMIT, type PirateClaimQuoteView } from "..
 import { startLocalV4Stack } from "./hns-v4-local-stack.ts";
 
 export const DEFAULT_MEMBER_PREVIEW_PORT = 4179;
-const FORBIDDEN_PORTS = new Set([4177, 4178]);
+const FORBIDDEN_PORTS = new Set([4177, 4178, 4180]);
 const MAX_PREVIEW_BODY_BYTES = 16_384;
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000" as Address;
+const CONTAINS_EMOJI_RE = /\p{Extended_Pictographic}|\u200d|\ufe0f|\u20e3|\p{Regional_Indicator}/u;
+
+function isRefusedEmojiInput(raw: string): boolean {
+  return CONTAINS_EMOJI_RE.test(raw);
+}
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const WEB_DIR = join(REPO_ROOT, "apps", "web");
@@ -469,12 +474,13 @@ export async function startMemberPreviewServer(
 
       const parsed = parseNameLabel(trimmed);
       if (!parsed) {
+        const refusedKind = isRefusedEmojiInput(trimmed) ? "emoji" : "invalid";
         for (const entry of configuredTlds) {
           const longRenewal = tldDefaultLongRenewal.get(entry.tld) ?? 0n;
           answers[entry.tld] = {
             tld: entry.tld,
             claimsEnabled: entry.claimsEnabled,
-            kind: "emoji",
+            kind: refusedKind,
             renewal: formatUsdmAtomic(longRenewal),
           };
         }

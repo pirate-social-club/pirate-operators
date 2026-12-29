@@ -6,7 +6,7 @@ This isolated local preview runs the member-facing handle screens (`ChooseHandle
 
 The preview covers multi-TLD free handle claiming, Handles listing, primary handle switching and clearing, received-name visibility, and the standalone `<handle>.<tld>` profile site.
 
-Paid short-name checkout and paid renewals display a plain-words note until direct USDm payment routes are connected.
+Paid short-name checkout and paid renewals show `"Not in this preview yet."` until direct USDm payment routes are connected.
 
 ## Build and run
 
@@ -22,7 +22,7 @@ Start the preview server on `http://127.0.0.1:4179` (auto-builds the bundle if i
 node harness/hns-member-names-member-preview-server.ts
 ```
 
-Use `--port=<number>` to bind a different loopback port. Ports `4177` and `4178` are reserved for other local previews and are rejected.
+Use `--port=<number>` to bind a different loopback port. Ports `4177`, `4178`, and `4180` are reserved for other local previews and are rejected.
 
 Stop the server with `Ctrl+C` (`SIGINT`) or `SIGTERM`. The server closes its HTTP listeners, shuts down the local claim server and local chain, and removes its temporary SQLite directory before exiting with code `0`.
 
@@ -36,7 +36,7 @@ Two active TLDs are opened on the disposable local chain:
 Two switchable local members are available in the top bar:
 
 - New member: starts with zero handles and can claim a free 8+ character handle on `.harbor` and `.lights`.
-- Existing member: starts with `nightowl.harbor` as their primary handle and a gifted `harborbell.harbor` shown under Received, can claim a second free handle on `.lights`, switch their primary handle, or clear their primary handle to see the empty Name site state.
+- Existing member: starts with `nightowl.harbor` as their primary handle and a gifted `harborbell.harbor` in the unified Handles list, can claim a second free handle on `.lights`, and can switch their primary handle.
 
 ## Verification
 

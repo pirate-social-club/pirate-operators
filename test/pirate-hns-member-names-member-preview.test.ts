@@ -153,6 +153,14 @@ test("member preview wires multi-TLD quotes, real free claims, received names, a
     assert.equal(badEmoji.data.answers.harbor?.kind, "emoji");
     assert.equal(badEmoji.data.answers.lights?.kind, "emoji");
 
+    const invalidNonEmoji = await fetchJson<PreviewQuoteResponse>(
+      preview.url,
+      `/api/preview/quote?label=${encodeURIComponent("ab!")}`,
+      { member: "new-member" },
+    );
+    assert.equal(invalidNonEmoji.data.answers.harbor?.kind, "invalid");
+    assert.equal(invalidNonEmoji.data.answers.lights?.kind, "invalid");
+
     // 2. New member starts with no primary handle (NameSiteEmpty)
     const initialNewPrimary = await fetchJson<PrimaryHandleResponseDto>(
       preview.url,

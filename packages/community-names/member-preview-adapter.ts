@@ -26,6 +26,7 @@ export type PreviewAnswerKind =
   | "taken"
   | "reserved"
   | "emoji"
+  | "invalid"
   | "used";
 
 export interface PreviewTldQuoteEntry {
@@ -174,7 +175,7 @@ export interface PreviewOwnedName {
 
 /** Structural match for `NameAnswer` in `apps/web/src/shell/names/claim-names.tsx`. */
 export type PreviewNameAnswer =
-  | { readonly kind: "empty" | "available" | "taken" | "reserved" | "emoji" | "used" }
+  | { readonly kind: "empty" | "available" | "taken" | "reserved" | "emoji" | "invalid" | "used" }
   | { readonly kind: "priced"; readonly price: string };
 
 const USD_DECIMALS = 6n;
@@ -196,6 +197,7 @@ export function formatUsdmAtomic(atomic: bigint | string): string {
 export function mapQuoteStateToAnswer(input: {
   readonly empty: boolean;
   readonly invalidEmoji?: boolean;
+  readonly invalidLabel?: boolean;
   readonly hasUsedFreeOnTld?: boolean;
   readonly eligible?: boolean;
   readonly reason?: string;
@@ -205,6 +207,7 @@ export function mapQuoteStateToAnswer(input: {
 }): { readonly kind: PreviewAnswerKind; readonly price?: string } {
   if (input.empty) return { kind: "empty" };
   if (input.invalidEmoji) return { kind: "emoji" };
+  if (input.invalidLabel) return { kind: "invalid" };
   if (input.reason === "name_taken") return { kind: "taken" };
   if (input.reason === "name_reserved" || input.reason === "name_unavailable") {
     return { kind: "reserved" };

@@ -82,11 +82,19 @@ button:not(:disabled) {
   border-color: var(--border);
 }
 
+.member-preview-desktop-frame {
+  display: block;
+  width: 100%;
+  height: calc(100dvh - 53px);
+  border: 0;
+  background: var(--background);
+}
+
 .member-preview-phone-stage {
   display: flex;
   justify-content: center;
   align-items: flex-start;
-  min-height: calc(100dvh - 56px);
+  min-height: calc(100dvh - 53px);
   padding: 24px 16px 40px;
   background: var(--muted);
 }
