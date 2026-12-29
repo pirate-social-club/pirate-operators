@@ -118,7 +118,7 @@ export function paidLiveIssuer(target: WriterTarget, fetchImpl: NonNullable<Live
   const root = endpoint.href.replace(/\/+$/, "");
   function read(signal: AbortSignal, path: string, method: "GET" | "POST" = "GET") {
     return fetchImpl(root + path, {
-      method, redirect: "manual", credentials: "omit", cache: "no-store",
+      method, redirect: "manual", credentials: "omit",
       referrerPolicy: "no-referrer", signal,
       headers: nodeAuthToken ? { authorization: "Bearer " + nodeAuthToken } : {},
     }).then(r => jsonRecord(r, signal));
