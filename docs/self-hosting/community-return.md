@@ -35,7 +35,26 @@ A copy that says `copy_report_missing` when it is opened is from an older versio
 
 ## 1. Point the hostname at the new server
 
-Change the DNS record from the old address to the new one, and wait until the old address is gone from it. A Handshake name has its own `A` record in its zone. Change that one too, and leave its `TLSA` record as it is, unless the copy says that the key is missing. If the Handshake name is the community's own address, it is the only name whose record changes. The ENS record of an `.eth` name stays as it is. But its page for phones is a new one after every return, so the owner chooses “Publish update” in the Wizard once the community is live (step 5). If the server was rebuilt and kept its address, no record changes, but that page is published all the same.
+Change the DNS record from the old address to the new one, and wait until the old address is gone from it. A Handshake name has its own `A` record in its zone. Change that one too, and leave its `TLSA` record as it is, unless the copy says that the key is missing. If the Handshake name is the community's own address, there is no other DNS record to change, but [its name server](#the-name-server-of-a-handshake-address) was lost with the server. The ENS record of an `.eth` name stays as it is. But its page for phones is a new one after every return, so the owner chooses “Publish update” in the Wizard once the community is live (step 5). If the server was rebuilt and kept its address, no record changes, but that page is published all the same.
+
+### The name server of a Handshake address
+
+This applies when the community's own address is a Handshake name and its [name server](../BARE-SERVER-GUIDE.md#more-ports-for-a-handshake-main-address-or-live) ran on the lost server. The copy holds neither the zone nor the key that signs it, and setup installs no name server. So keep a backup of the zone file, the name server's settings and the zone key in another place than the server, now and after every change. Whoever has that key can answer for the name: keep it as secret as the key that opens the copy.
+
+1. If the new server has another address, the owner first changes the address of the name server in the name's own Handshake record (`GLUE4`), in the wallet that holds the name. Leave the `DS` record as it is. The change costs a small fee in HNS and counts only some hours later, about 2 to 8 after it is in a block. At the same address nothing changes here.
+2. Open port 53 for TCP and UDP on the server and at the provider, and install the same name server with the settings from the backup.
+3. Put the zone key from the backup in place before the name server starts for the first time. Started without it, a name server can make a key of its own, and then every resolver that checks signatures refuses the name. The key must give exactly the `DS` that stands in the Handshake record. If the key is lost, the owner has to put the `DS` of a new one there.
+4. Put both records of the community into the zone: the `A` record with the address of this server, and the `TLSA` record exactly as it was. Setup prints both again as `hnsRecords`. Load the zone again.
+5. Ask from another computer, over UDP and over TCP. Some home and office networks block port 53; then use another network. `NAME` is the community's address:
+
+```sh
+for WAY in +notcp +tcp; do
+  dig "@SERVER_ADDRESS" NAME. A +dnssec +norecurse "$WAY"
+  dig "@SERVER_ADDRESS" _443._tcp.NAME. TLSA +dnssec +norecurse "$WAY"
+done
+```
+
+All four answers must show the record and an `RRSIG` beside it. No answer means that port 53 is closed or the name server does not run. Look at it again after a reboot. The registrar can approve the server only when these records are right. Nobody has brought back a name server this way on a real server yet.
 
 ## 2. Send the copy
 

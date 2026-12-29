@@ -437,7 +437,8 @@ const returning = { returning: { copySha256: "a".repeat(64) } };
 
 // Ways to fail: a registered community cannot come back because the service that
 // registered it is gone; nobody is told that it is; a first setup goes on without it;
-// a return goes on without another service, or with a services file that names none.
+// a return goes on without another service, or with a services file that names none; a community
+// with a Handshake address is told that it can open without the registrar, who must approve this server.
 test("only a return goes on without the registration service, and says so", async (t) => {
   const refused = (check: string, status: string) => ({ check, status });
   const preflight = (choices: object, ...refusals: object[]) => step(t, "print(json.dumps(s.preflight()))", { choices, refusals });
@@ -446,6 +447,11 @@ test("only a return goes on without the registration service, and says so", asyn
     const gone = refused("endpoint_reachability", status);
     const [said, done] = await preflight(returning, storage, gone);
     assert.deepEqual([said.status, done], ["registration_service_silent", true]);
+    assert.match(said.next, /comes back without it/);
+    const [primary, goesOn] = await preflight({ ...returning, hostnameMode: "hns-primary" }, storage, gone);
+    assert.deepEqual([primary.status, goesOn], ["registration_service_silent", true]);
+    assert.match(primary.next, /only after the registrar has approved this server/);
+    assert.doesNotMatch(primary.next, /comes back without it/);
     assert.deepEqual(await preflight({}, storage, gone), [{ error: "preflight_refused", refusals: [gone] }]);
   }
   const unnamed = refused("endpoint_reachability", "REFUSE_MISSING_EVIDENCE"), signing = refused("signing_helper", "REFUSE_UNREACHABLE");

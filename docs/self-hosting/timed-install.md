@@ -82,10 +82,11 @@ mark 08-registration-service end
 
 This part can run beside the operator’s contracts. Copy the six release files, `choices.json`, `services.json` and `recognition-binding.json` to the server. `SHIPMENT_FILES` is the folder with the release files.
 
-Set `HALF_UPLOAD_KBPS` to about half of your upload speed in KB per second, so that the copy does not slow the chain requests.
+Set `HALF_UPLOAD_KBPS` to about half of your upload speed in KB per second, so that the copy does not slow the chain requests. The copy needs `rsync` on both computers, and a small Ubuntu image does not have it. The first line installs it on the server and can ask for the administrator’s password.
 
 ```sh
-mark 05-copy start   # in the operator shell
+ssh -t "$ADMIN" 'sudo apt-get update && sudo apt-get install --yes rsync'   # in the operator shell
+mark 05-copy start
 rsync --partial --compress --bwlimit="$HALF_UPLOAD_KBPS" -rp --chmod=D700,F600 "$SHIPMENT_FILES/" "$ADMIN:shipment/"
 rsync -p --chmod=F600 choices.json services.json recognition-binding.json "$ADMIN:"
 mark 05-copy end

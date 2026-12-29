@@ -387,7 +387,7 @@ The administrator does this. First compare the server’s SSH host key fingerpri
 ```sh
 sudo true && echo administrator_can_use_sudo
 sudo apt-get update
-sudo apt-get install --yes jq openssl python3 curl ca-certificates
+sudo apt-get install --yes jq openssl python3 curl ca-certificates rsync
 sudo ss -lntp '( sport = :80 or sport = :443 )'
 getent passwd 1000
 sudo ufw status
@@ -2107,7 +2107,7 @@ The forced reset restarted the kernel without a clean stop. A power cut can also
 
 Skip this without Live. It covers storage paid for each stream. With storage you already hold, the host goes straight to the title and camera. In the first minutes after setup the live pages say “Waiting for the network to confirm this new community. Paying opens in a few minutes.” Nobody can pay before that ends. Then choose “Try again”, or open the link again.
 
-An order buys eight days of storage, and the site needs at least 96 hours left at the start, so pay less than four days before the event. The payer needs a direct browser wallet on Gnosis, chain `100`, with real xBZZ for the storage and a little xDAI for fees. Both are bought on public exchanges, and the amount is shown in the order. The payer signs in with that same wallet, not with the site’s signing window. Never send xBZZ or xDAI to the address a member or the host signs in with: it cannot be spent on Gnosis. Browser tests with a simulated wallet cover this, and nobody has paid this way with real funds yet, so try it before you agree on a date.
+An order buys eight days of storage, and the site needs at least 96 hours left at the start, so pay less than four days before the event. The payer needs a direct browser wallet on Gnosis, chain `100`, with real xBZZ for the storage and a little xDAI for fees. Both are bought on public exchanges, and the amount is shown in the order. The payer signs in with that same wallet, not with the site’s signing window. Never send xBZZ or xDAI to the address a member or the host signs in with: it cannot be spent on Gnosis. On 24 December 2026 two test Lives were paid on these pages with real xBZZ, about 5.6 each. A program stood in for the wallet, so nobody has paid with an ordinary browser wallet yet. One of the payments waited 16 minutes for a block. Both Lives broke off after four and seven minutes, and neither “End live” nor ten minutes on air is proven. So try it before you agree on a date.
 
 1. The host signs in with the `hostWallet` account and opens the site’s live page. Enter a title and choose “Continue to payment”. A host who pays, in a browser with the Gnosis wallet, chooses “Pay”, which opens the link in a new tab. Otherwise choose “Copy link” and send it to the payer.
 2. The payer opens the link in the browser that has the wallet, signs in with it and chooses “Reserve”. The page then goes on to the price by itself, and the host’s page shows it too. A host who pays stays signed in as host.
