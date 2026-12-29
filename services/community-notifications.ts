@@ -26,8 +26,9 @@ export const STORAGE_WAIT_LATE_MS = 30 * 60_000;
 /** The operator is told a second time when a dance has less than this left. */
 const DANCE_ENDS_SOON_MS = 2 * 86_400_000;
 
-/** The operator has to act on these, so newer rows that only tell something stay below them. */
+/** Rows that need an action stand above newer rows that only tell something. */
 const WARNINGS: ReadonlySet<CommunityNotification["kind"]> = new Set([
+  "claim_ready", "video_failed",
   "prize_claimed", "site_job_failing", "dances_waiting", "posting_funds_low", "speech_refused",
   "storage_plan_full", "storage_waiting", "song_check_waiting", "phone_certificate_late",
 ]);

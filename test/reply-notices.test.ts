@@ -7,12 +7,15 @@
 // loses its whole list; a long history slows every read of the bell; many new replies push
 // a warning that the owner must act on down the list, or change the order of the rest.
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import type { CommunityNotifications } from "../apps/web/src/api-contract.ts";
 import { sqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import { hashText } from "../packages/community/common.ts";
+import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import { communityFetch, type CommunityEnv } from "../services/community-application.ts";
+import { communityNotificationsApi } from "../services/community-notifications.ts";
 import type { SongVerification } from "../services/song-engagement.ts";
 import { plansFolder, returnFiles } from "./fixtures/return-files.ts";
 import { discussionSite } from "./fixtures/returned-comments.ts";
@@ -126,6 +129,71 @@ test("warnings the owner must act on stand above 50 newer replies, the newest fi
   assert.deepEqual(items.slice(2).map(item => [item.kind, item.at]),
     Array.from({ length: 50 }, (_, index) => ["comment_reply", clock.time + 49 - index]));
   assert.deepEqual(await site.told(member, warned), [], "warnings are for the owner");
+});
+
+test("a member's prize to claim and failed video stand above 50 newer replies", async t => {
+  const site = await talkingSite(t), { member, song, communityId, config, origin, db, env, clock } = site;
+  const migrations = "../apps/community-wizard/infra/migrations/";
+  for (const file of ["0011_manual_rewards", "0014_reward_closure_snapshots", "0015_community_media",
+    "0016_dance", "0024_reward_claim_expiry"])
+    db.exec(await readFile(new URL(migrations + file + ".sql", import.meta.url), "utf8"));
+  const seed = db.prepare(`INSERT INTO song_comments(id,community_id,post_id,account_id,parent_id,created_at,body)
+    VALUES(?,?,?,?,?,?,'Busy')`);
+  const id = (name: string) => hashText(name).slice(2);
+  for (let index = 0; index < 50; index++) {
+    seed.run(id("member-mine" + index), communityId, song.postId, "member", null, clock.time);
+    seed.run(id("member-reply" + index), communityId, song.postId, "reader", id("member-mine" + index), clock.time + index);
+  }
+  const claimAt = clock.time - 86_400_000, failedAt = claimAt - 86_400_000;
+  const memberWallet = "0x" + "6".repeat(40);
+  const rewards: RewardsProfile = {
+    schema: "pirate.manual-rewards/1", programId: "prog-1", mode: "quicknet-6343", chainId: 6343,
+    token: "0x" + "2".repeat(40), decimals: 6, operatorWallet: config.controller,
+    payoutWallet: config.controller, ticketWallet: config.controller, veryAppId: "fixture-very",
+    rpcUrl: "http://127.0.0.1:8545", resultSourceHash: hashText("result-source"),
+  };
+  db.prepare("INSERT INTO reward_programs(program_id,profile_hash,revision) VALUES(?,?,0)")
+    .run(rewards.programId, hashText("profile"));
+  db.prepare(`INSERT INTO reward_offers(
+    program_id,offer_id,drawing_id,song_key,cutoff_at,opens_at,purchase_hash,
+    ticket_ids_json,input_hash,purchase_evidence,state,settled_at
+  ) VALUES(?,?,?,?,?,?,?,?,?,?,'settled',?)`).run(
+    rewards.programId, "offer-1", "draw-1", hashText("song-1"), claimAt, claimAt - 3_600_000,
+    hashText("purchase"), "[]", hashText("input"), "{}", claimAt,
+  );
+  db.prepare(`INSERT INTO reward_credits(
+    credit_id,program_id,offer_id,account_id,wallet,amount_atomic,paid_atomic,claim_state,payment_id
+  ) VALUES(?,?,?,?,?,?,'0','unclaimed',NULL)`).run(
+    "credit-1", rewards.programId, "offer-1", "member", memberWallet, "5000000",
+  );
+  const videoId = "11111111-1111-4111-8111-111111111111", expiresAt = failedAt + 7 * 86_400_000;
+  db.prepare(`INSERT INTO community_media(id,community_id,account_id,request_id,revision,state,purpose,expires_at,ready_at,body)
+    VALUES(?,?,?,?,1,'failed','public-feed',?,0,?)`).run(
+    videoId, communityId, "member", "req-1", expiresAt,
+    JSON.stringify({
+      id: videoId, communityId, accountId: "member", purpose: "public-feed", state: "failed",
+      createdAt: failedAt - 60_000, sealedAt: failedAt - 30_000, failedAt, expiresAt,
+      attempts: 1, sourceKey: "source/recording", error: "media_render_timeout", songTitle: "Discussion track",
+    }),
+  );
+  const response = await communityNotificationsApi(
+    new Request(origin + "/api/notifications", { headers: { cookie: member.headers.cookie } }),
+    {
+      db: env.DB,
+      context: { communityId, origin },
+      rewards,
+      dance: true,
+      comments: async () => true,
+      now: () => clock.time,
+    },
+  );
+  assert.equal(response.status, 200, await response.clone().text());
+  const { items } = (await response.json()) as CommunityNotifications;
+  assert.deepEqual(items.slice(0, 2).map(item => [item.kind, item.at]),
+    [["claim_ready", claimAt], ["video_failed", failedAt]]);
+  assert.equal(items[1]?.kind === "video_failed" && typeof items[1].retryUntil === "number", true);
+  assert.deepEqual(items.slice(2).map(item => [item.kind, item.at]),
+    Array.from({ length: 50 }, (_, index) => ["comment_reply", clock.time + 49 - index]));
 });
 
 test("nothing is told of comments that nobody can read now", async t => {
