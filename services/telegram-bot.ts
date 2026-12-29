@@ -546,9 +546,20 @@ export class TelegramBot {
           if (tries >= MAX_UPDATE_TRIES) {
             this.failUpdate(key, current, update, control, failure);
           } else if (error instanceof TelegramReceiptPending) {
-            if (!current.returnedAttemptId && grants.store.get(`control:${actorKey(update.actor)}`) === update.id)
-              this.outbox.enqueue(update.actor, `${key}:checking`,
-                { kind: "text", text: CHECKING_ANSWER }, undefined, current.createdAt);
+            if (!current.returnedAttemptId && grants.store.get(`control:${actorKey(update.actor)}`) === update.id) {
+              const sessionId = grants.store.get<string>(`active-session:${actorKey(update.actor)}`);
+              const session = sessionId
+                ? grants.store.get<TelegramStudySession>(`session:${actorKey(update.actor)}:${sessionId}`)
+                : undefined;
+              const promptKey = session?.view.prompt?.key;
+              this.outbox.enqueue(
+                update.actor,
+                `${key}:checking`,
+                { kind: "text", text: CHECKING_ANSWER, ...(promptKey ? { promptKey } : {}) },
+                sessionId ? { sessionId } : undefined,
+                current.createdAt,
+              );
+            }
             grants.store.set(key, {
               ...current,
               returnedAttemptId: error.attemptId,

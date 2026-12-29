@@ -1114,3 +1114,83 @@ test("hour-long Telegram outage retries across 10/30/60 minute pauses without du
   );
   assert.equal(f.store.entries("outbox-ready:").length, 0);
 });
+
+test("transient :checking and :failed notices stop after short pauses and :checking cancels when the prompt moves on", async (t) => {
+  const f = await botFixture();
+  t.after(f.dispose);
+  const memberShort = chatActor(95101);
+  const memberMoved = chatActor(95102);
+  f.grants.start(memberShort);
+  f.grants.start(memberMoved);
+
+  let telegramDown = true;
+  const sent: Array<{ chatId: string; text: string }> = [];
+  const api = telegramApi(apiConfig, (async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      chat_id?: string | number;
+      text?: string;
+    };
+    if (telegramDown) return new Response("bad gateway", { status: 502 });
+    sent.push({ chatId: String(body.chat_id), text: String(body.text ?? "") });
+    return Response.json({ ok: true, result: { message_id: 950 + sent.length } });
+  }) as typeof fetch);
+
+  const outbox = new TelegramOutbox(f.grants, api);
+  outbox.enqueue(memberShort, "update:1:checking", {
+    kind: "text",
+    text: "Checking your answer. Your progress is saved.",
+  });
+  outbox.enqueue(memberShort, "update:2:failed", {
+    kind: "text",
+    text: "Could not finish that request right now. Please try again later.",
+  });
+
+  // Both :checking and :failed stop after the 3 short pauses (4 tries each), never waiting 10/30/60m.
+  for (const seq of ["0000000000000001", "0000000000000002"]) {
+    for (const pause of [5_000, 30_000, 120_000]) {
+      await outbox.drain(memberShort);
+      const row = f.store.get<TelegramOutbound>(`outbox:${actorKey(memberShort)}:${seq}`)!;
+      assert.equal(row.state, "pending");
+      assert.equal(row.nextAt - f.now(), pause);
+      f.advance(pause);
+    }
+    await outbox.drain(memberShort);
+    const ended = f.store.get<TelegramOutbound>(`outbox:${actorKey(memberShort)}:${seq}`)!;
+    assert.equal(ended.state, "unknown");
+    assert.equal(ended.unrecoverable, true);
+    assert.equal(ended.tries, 4);
+  }
+
+  // A :checking notice guarded by sessionId + promptKey is cancelled once the prompt moves on.
+  f.store.set(`active-session:${actorKey(memberMoved)}`, "lesson-1");
+  f.store.set(`session:${actorKey(memberMoved)}:lesson-1`, {
+    view: { id: "lesson-1", prompt: { key: "prompt-1" } },
+  });
+  outbox.enqueue(
+    memberMoved,
+    "update:3:checking",
+    {
+      kind: "text",
+      text: "Checking your answer. Your progress is saved.",
+      promptKey: "prompt-1",
+    },
+    { sessionId: "lesson-1" },
+  );
+  await outbox.drain(memberMoved);
+  assert.equal(
+    f.store.get<TelegramOutbound>(`outbox:${actorKey(memberMoved)}:0000000000000001`)?.state,
+    "pending",
+  );
+  // Answer settles and prompt advances before the retry fires.
+  f.store.set(`session:${actorKey(memberMoved)}:lesson-1`, {
+    view: { id: "lesson-1", prompt: { key: "prompt-2" } },
+  });
+  telegramDown = false;
+  f.advance(5_000);
+  await outbox.drain(memberMoved);
+  assert.equal(
+    f.store.get<TelegramOutbound>(`outbox:${actorKey(memberMoved)}:0000000000000001`)?.state,
+    "cancelled",
+  );
+  assert.deepEqual(sent, []);
+});

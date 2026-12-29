@@ -30,10 +30,11 @@ const MAX_RETRY_DELAY_MS = 3600_000;
 const SEND_LEASE_MS = 30_000;
 /** Telegram has no way to ask whether a message arrived. A reply that may be
  * lost is sent again after these pauses: seeing it twice is better than never. */
+/** Short pauses for transient status notices (:checking, :failed) that lose
+ * their sense if delivered long after the request was settled. */
+const SHORT_UNCONFIRMED_PAUSES_MS = [5_000, 30_000, 120_000];
 const UNCONFIRMED_PAUSES_MS = [
-  5_000,
-  30_000,
-  120_000,
+  ...SHORT_UNCONFIRMED_PAUSES_MS,
   600_000,
   1_800_000,
   3_600_000,
@@ -42,7 +43,9 @@ const unconfirmedPause = (row: TelegramOutbound) =>
   // A whole song is large, and slow to repeat.
   row.payload.kind === "song" && row.tries > 1
     ? undefined
-    : UNCONFIRMED_PAUSES_MS[Math.max(0, row.tries - 1)];
+    : row.effectId.endsWith(":checking") || row.effectId.endsWith(":failed")
+      ? SHORT_UNCONFIRMED_PAUSES_MS[Math.max(0, row.tries - 1)]
+      : UNCONFIRMED_PAUSES_MS[Math.max(0, row.tries - 1)];
 
 /** Members whose reply was due while the bot's token no longer worked. */
 export const LOST_REPLY = "lost-reply:";
