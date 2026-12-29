@@ -187,6 +187,10 @@ function Manage(props: { title: string; children: JSX.Element }) {
 }
 export const StartDropping: Story = { name: "For the moderator: new auction, price drops", globals: phone, render: () => (
   <Manage title="New auction"><NewAuction kind="drops" tld="harbor" label="echo" onStart={() => {}} /></Manage>) };
+export const OnlyDropping: Story = { name: "For the moderator: only the price can drop", globals: phone, render: () => (
+  <Manage title="New auction"><NewAuction kind="drops" kinds={["drops"]} tld="harbor" label="echo" onStart={() => {}} /></Manage>) };
+export const TakenName: Story = { name: "For the moderator: the name is taken", globals: phone, render: () => (
+  <Manage title="New auction"><NewAuction kind="drops" kinds={["drops"]} tld="harbor" label="nightowls" problem="Taken" onStart={() => {}} /></Manage>) };
 export const Auctions: Story = { name: "For the moderator: auctions", globals: phone, render: () => (
   <Manage title="Auctions"><AuctionList onOpen={() => {}} onAdd={() => {}} auctions={[
     { name: "echo.harbor", price: "$340", detail: "Price drops, 2 days left" },
