@@ -317,6 +317,10 @@ test("a site's first song is in the very next feed once its job is published", {
     assert.ok(store.peek(`songaudio:${communityId}:${song}`));
     assert.ok(store.peek(`songview:${communityId}:${second}`));
     assert.ok(store.peek(`songaudio:${communityId}:${second}`));
+    // Warm both songs' local R2 audio caches while live so the outage checks
+    // test chain-proof retention/refusal rather than a cold R2 audio miss.
+    assert.equal((await f.application.fetch(`/api/public/posts/${song}/audio`)).status, 200);
+    assert.equal((await f.application.fetch(`/api/public/posts/${second}/audio`)).status, 200);
 
     const refusedRow = (await db
       .prepare("SELECT transaction_hash FROM public_post_revisions WHERE community_id=? AND post_id=? ORDER BY revision DESC LIMIT 1")
