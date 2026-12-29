@@ -205,6 +205,15 @@ class Switch:
         container_returned = self.h.done.get("priorContainerRunning") is False and self.h.drawing_container_running()
         if container_returned:
             self.h.save("priorContainerRunning", True)
+            try:
+                self.h.check_rewards()
+            except (Stop, OSError, ValueError, KeyError):
+                if self.h.done.get("priorAgentActive") is False and self.h.active(self.agent):
+                    self.h.save("priorAgentActive", True)
+                if self.h.done.get("priorActive") is False and self.h.active(self.web):
+                    self.h.save("priorActive", True)
+                self.reopen()
+                raise
         if self.h.done.get("priorAgentActive") is False and self.h.active(self.agent):
             self.h.save("priorAgentActive", True)
         web_active = self.h.active(self.web)
@@ -229,12 +238,6 @@ class Switch:
                                next="The site was down and answers again, so --give-up-live cannot be used. End the Live on the running site and repeat without --give-up-live.")
                 raise Stop("live_work_unfinished",
                            next="The site was down and answers again, so its Live must be checked on the running site. The site was not stopped. Repeat the command.")
-        if container_returned:
-            try:
-                self.h.check_rewards()
-            except (Stop, OSError, ValueError, KeyError):
-                self.reopen()
-                raise
         if web_active:
             self.h.terminate(self.web)
         self.prior = self.expected_units()

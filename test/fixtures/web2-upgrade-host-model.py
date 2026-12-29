@@ -2890,6 +2890,55 @@ class Upgrade(unittest.TestCase):
         self.assertFalse(s_ctr.armed)
         self.ends(s_ctr, 1)
 
+        # Also: interrupted after saving stopped=True with container_running=False and privateBoot=[];
+        # on resume the drawing container and web unit come back, and the site starts answering DURING
+        # the resumed check_rewards() database read. The final health check must run after check_rewards(),
+        # directly before terminate, so the answering site is never stopped with empty privateBoot.
+        def make_stopped_silent():
+            srv = Server()
+            srv.done["privateBoot"] = []
+            srv.running.pop(WEB)
+            srv.lock = None
+            srv.container_running = False
+            srv.silent = True
+            srv.site_up = lambda _s=srv: (WEB in _s.running and _s.lock == "service" and not (_s.silent and _s.boot == 1))
+            srv.site_answers = srv.site_up
+            return srv
+
+        probe_mid = make_stopped_silent()
+        with mock.patch.object(Owner, "all", lambda *_: None):
+            command(probe_mid)
+        cut_mid = probe_mid.trace.index("save stopped") + 1
+        s_mid = make_stopped_silent()
+        s_mid.cut, s_mid.after = cut_mid, True
+        with mock.patch.object(Owner, "all", lambda *_: None), self.assertRaises(Cut):
+            command(s_mid)
+        s_mid.cut = None
+        self.assertEqual((s_mid.done.get("stopped"), s_mid.done.get("priorContainerRunning"), s_mid.done.get("privateBoot")), (True, False, []))
+
+        def bring_container_back():
+            if not s_mid.container_running:
+                s_mid.container_running = True
+                s_mid.running[WEB] = "web-1"
+                s_mid.lock = "service"
+
+        def recover_during_rewards():
+            if s_mid.container_running and s_mid.silent:
+                s_mid.silent = False
+            return Server.check_rewards(s_mid)
+
+        s_mid.check_live = bring_container_back
+        s_mid.check_rewards = recover_during_rewards
+        before_mid = len(s_mid.trace)
+        self.assertEqual(command(s_mid, "--continue"), 1)
+        self.assertIn("private_live_playback_unavailable", s_mid.said)
+        self.assertNotIn("terminate " + WEB, s_mid.trace[before_mid:])
+        self.assertFalse(s_mid.done.get("stopped"))
+        self.assertFalse(s_mid.done.get("priorDown"))
+        self.assertFalse(s_mid.armed)
+        self.assertTrue(s_mid.site_up())
+        self.ends(s_mid, 1)
+
     def test_down_site_live_give_up_and_waiting_orders(self):
         """On a proven-down site, waiting orders pass untouched and one named Live can be given up; on an up site nothing changes."""
         detail = {
