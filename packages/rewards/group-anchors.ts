@@ -104,15 +104,14 @@ export function groupAnchors(
       receipt.transactionHash === hash && (receipt.status === "0x1" || receipt.status === "0x0") &&
       hexAddress(tx.from) && hexAddress(receipt.from) &&
       tx.from.toLowerCase() === operator && receipt.from.toLowerCase() === operator &&
-      ((tx.to === null && receipt.to === null && hexAddress(receipt.contractAddress)) ||
+      ((tx.to === null && receipt.to === null &&
+        (receipt.status === "0x1"
+          ? hexAddress(receipt.contractAddress)
+          : (receipt.contractAddress === null || hexAddress(receipt.contractAddress)))) ||
         (hexAddress(tx.to) && hexAddress(receipt.to) && tx.to.toLowerCase() === receipt.to.toLowerCase())) &&
       hexQuantity(tx.value) && hexBytes(tx.input) && hexQuantity(tx.nonce) &&
-      hexQuantity(tx.blockNumber) && hexQuantity(receipt.blockNumber) &&
-      tx.blockNumber === receipt.blockNumber &&
-      isBlockHash(tx.blockHash) && isBlockHash(receipt.blockHash) &&
-      tx.blockHash === receipt.blockHash &&
-      hexQuantity(tx.transactionIndex) && hexQuantity(receipt.transactionIndex) &&
-      tx.transactionIndex === receipt.transactionIndex &&
+      hexQuantity(receipt.blockNumber) && isBlockHash(receipt.blockHash) &&
+      hexQuantity(receipt.transactionIndex) &&
       agreesWithReceipt(tx, receipt),
       "reward_anchor_receipt", 409);
     const number = BigInt(receipt.blockNumber);

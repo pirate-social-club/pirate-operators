@@ -35,6 +35,7 @@ async function installation(overrides: Partial<RewardsProfile> = { ...group, dra
   const chain: {
     drop: boolean; lost: boolean; revert: boolean; pruned: boolean; safeLag: number; count: number; baseFee: number;
     hideTxByHash?: { hash: Hex; after: number };
+    earlyTx?: "null" | "ff";
     corruptTx?: (tx: Record<string, unknown>) => void;
     corruptReceipt?: (receipt: Record<string, unknown>) => void;
   } = { drop: false, lost: false, revert: false, pruned: false, safeLag: 0, count: 7, baseFee: 1_000_000 };
@@ -82,6 +83,11 @@ async function installation(overrides: Partial<RewardsProfile> = { ...group, dra
         if (tx && !hidden) {
           const reply: Record<string, unknown> = { ...place(tx), hash: tx.hash, chainId: "0x18c7", value: "0x0",
             nonce: numberToHex(tx.nonce), input: tx.data };
+          if (chain.earlyTx) {
+            reply.blockHash = chain.earlyTx === "ff" ? `0x${"f".repeat(64)}` : null;
+            reply.blockNumber = null;
+            reply.transactionIndex = null;
+          }
           if (tx.nonce === 8) chain.corruptTx?.(reply);
           result = reply;
         }
@@ -707,8 +713,11 @@ suite("every missing or malformed transaction or receipt field waits and never m
     ["tx.nonce missing", (tx) => { delete tx.nonce; }],
     ["tx.nonce malformed", (tx) => { tx.nonce = "0x08"; }],
     ["tx.blockNumber missing", (tx) => { delete tx.blockNumber; }],
+    ["tx.blockNumber malformed", (tx) => { tx.blockNumber = "not-hex"; }],
     ["tx.blockHash missing", (tx) => { delete tx.blockHash; }],
+    ["tx.blockHash malformed", (tx) => { tx.blockHash = "0x1234"; }],
     ["tx.transactionIndex missing", (tx) => { delete tx.transactionIndex; }],
+    ["tx.transactionIndex malformed", (tx) => { tx.transactionIndex = "0x99"; }],
   ];
   for (const [label, mutate] of txMutations) {
     f.chain.corruptTx = mutate;
@@ -762,6 +771,36 @@ suite("a spent nonce returning foreign without proof holds and never closes, and
   await assert.rejects(f.tick(), /reward_seal_found_on_chain/);
   assert.equal((await f.store.offer("drawing_01")).state, "closed");
   assert.equal(await f.held(), "500");
+});
+
+for (const mode of ["null", "ff"] as const) {
+  suite("an ordinary round from opening to seal passes with MegaETH early tx place (" + mode + ")", async (f) => {
+    f.chain.earlyTx = mode;
+    await f.open();
+    f.mine();
+    assert.equal((await f.tick()).phase, "open");
+    f.at(f.terms.cutoffAt);
+    assert.equal((await f.tick()).phase, "sealing");
+    f.mine();
+    assert.equal((await f.tick()).phase, "sealed");
+    assert.equal(await f.held(), "500");
+  });
+}
+
+suite("a reverted contract creation releases with contractAddress null, and waits when undefined", async (f) => {
+  await f.attached();
+  f.at(f.terms.cutoffAt + MINUTE);
+  f.mine([{ hash: rewardHash(666) as Hex, nonce: 8, data: rewardHash(99) as Hex, reverted: true }]);
+  f.at(f.beforeMs + 5 * MINUTE);
+  f.chain.corruptTx = (tx) => { tx.to = null; };
+  f.chain.corruptReceipt = (r) => { r.to = null; delete r.contractAddress; };
+  await assert.rejects(f.tick(), /reward_anchor_receipt/);
+  assert.equal((await f.store.offer("drawing_01")).state, "open");
+  assert.equal(await f.held(), "500");
+
+  f.chain.corruptReceipt = (r) => { r.to = null; r.contractAddress = null; };
+  assert.equal((await f.tick()).phase, "missed");
+  assert.equal(await f.held(), "0");
 });
 
 suite("a fresh seal pays up to 0.3 gwei when base fee is above 0.03 gwei", async (f) => {
