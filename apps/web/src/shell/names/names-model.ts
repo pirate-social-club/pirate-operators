@@ -1,0 +1,118 @@
+// What the planned username screens work with. No server or contract types yet.
+
+/** What a name costs. 0 is free. */
+export interface NamePrice {
+  /** The first year, and every year when `after` is missing. */
+  readonly first: string;
+  /** Every year after the first, when that is a different price. */
+  readonly after?: string;
+  /** Nobody can get a name of this length. */
+  readonly off?: boolean;
+}
+
+/** Prices by length: index 0 is 8 or more characters, index 7 is one character. */
+export type LengthPrices = readonly NamePrice[];
+
+export const LENGTHS = [
+  "8 or more characters",
+  ...[7, 6, 5, 4, 3, 2].map((length) => `${length} characters`),
+  "1 character",
+] as const;
+
+/** A percentage from 0 to 100. */
+export const isPercent = (text: string): boolean => /^\d{1,3}(\.\d+)?$/u.test(text.trim()) && Number(text) <= 100;
+
+const amount = (price: string): number | null => {
+  const text = price.trim().replaceAll(",", "");
+  if (/^free$/iu.test(text)) return 0;
+  return /^\d+(\.\d+)?$/u.test(text) ? Number(text) : null;
+};
+
+/** A dollar sign goes before a number, and 0 is Free. */
+export const dollars = (price: string): string =>
+  amount(price) === 0 ? "Free" : amount(price) === null ? price.trim() : `$${price.trim()}`;
+
+/** What a name costs, in one line. */
+export const yearly = (first: string, after: string): string => {
+  if (amount(first) === amount(after)) return amount(first) === 0 ? "Free." : `${dollars(first)} per year.`;
+  return `${dollars(first)}, then ${amount(after) === 0 ? "free" : `${dollars(after)} per year`}.`;
+};
+
+/** Under a price in a list, only when later years cost something else. */
+export const thenPrice = (price: NamePrice): string | undefined =>
+  price.off || price.after === undefined || amount(price.after) === amount(price.first) ? undefined
+    : `then ${amount(price.after) === 0 ? "free" : dollars(price.after)}`;
+
+/** Whether one price can be kept. Only names of 8 or more characters can be free. */
+export const complete = (price: NamePrice, canBeFree: boolean): boolean =>
+  Boolean(price.off) || (amount(price.first) !== null && (canBeFree || amount(price.first)! > 0)
+    && (price.after === undefined || amount(price.after) !== null));
+
+/** The first price that can't be saved. The contract refuses a shorter name that
+ * costs less than a longer one; a length that is off is skipped. */
+export function priceProblem(prices: LengthPrices): { index: number; line: string } | null {
+  let most = 0;
+  let shown = "";
+  for (const [index, price] of prices.entries()) {
+    if (price.off) continue;
+    const value = amount(price.first);
+    if (value === null) return { index, line: "Enter a price." };
+    if (value < most) return { index, line: `At least ${dollars(shown)}. Shorter names can’t cost less.` };
+    most = value;
+    shown = price.first;
+  }
+  return null;
+}
+
+/** Such as "Free–$500". */
+export function priceRange(prices: LengthPrices): string {
+  const known = prices.filter((price) => !price.off);
+  if (!known.length) return "Off";
+  const [first, last] = [dollars(known[0]!.first), dollars(known.at(-1)!.first)];
+  return first === last ? first : `${first}–${last}`;
+}
+
+/** What the Handshake records are like. Whether members can claim is separate: a TLD
+ * can be off and have a wrong record. */
+export type TldState = "working" | "confirming" | "not-working" | "unknown";
+
+export interface UsernameTld {
+  /** Without the dot. An emoji TLD is kept as the emoji. */
+  readonly name: string;
+  readonly state: TldState;
+  /** Members can claim names on it. */
+  readonly claims: boolean;
+  /** Missing while it could not be counted, which is not 0. */
+  readonly claimed?: number;
+}
+
+/** A name with its own price, whatever its length costs. */
+export interface PremiumName {
+  readonly label: string;
+  readonly price: NamePrice;
+}
+
+/** A name in the member's wallet. */
+export interface OwnedName {
+  readonly name: string;
+  /** Such as "28 Dec 2027". */
+  readonly expires: string;
+  /** Whole days until then. Below 0 it has expired. */
+  readonly days: number;
+  /** An expired name can still be renewed until this day, such as "19 Jan". */
+  readonly renewBy: string;
+}
+
+export const REMIND_DAYS = [30, 7] as const;
+
+/** Under a name in Handles. */
+export function expiryLine(owned: OwnedName): string {
+  if (owned.days < 0) return `Expired. Renew by ${owned.renewBy}`;
+  if (owned.days === 0) return "Expires today";
+  if (owned.days === 1) return "Expires tomorrow";
+  return owned.days <= REMIND_DAYS[0] ? `Expires in ${owned.days} days` : `Expires ${owned.expires}`;
+}
+
+/** A long Handshake record, short enough to read. Copy always takes the whole one. */
+export const shortRecord = (value: string): string =>
+  value.length > 72 ? `${value.slice(0, 28)}…${value.slice(-8)}` : value;
