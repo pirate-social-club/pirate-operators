@@ -36,14 +36,16 @@ WRONG_SERVER = {
                                      "Remove that address from it and run setup again.",
 }
 
-# The only fields of the services file that may differ on a return: addresses of outside providers that no
-# signature and no stored record depends on. Every other field must be the same, also these addresses:
+# The only fields of the services file that may differ on a return. No signature and no stored record depends on
+# them: the addresses of the Gnosis providers, and the hash of the signing site's files, which is another one after
+# each new deployment of that site. The preflight compares that hash with the site and refuses a wrong one.
+# Every other field must be the same, also these addresses:
 # - chainRpcUrl, deployment.ipfsGateways and deployment.managedOrigin are in the deployment record. The owner's
 #   publishing permission names its digest, and the copy brings the old record back;
 # - rewards.rpcUrl is in the prize profile, whose digest the site stored;
 # - live.swarmGatewayUrl is stored with each broadcast, and live.swarmNodeUrl leads to the storage that was paid for;
 # - signing.origin, enrollment.policy and recognition.origin belong to what was signed.
-ADDRESSES = (("live", "gnosisRpcUrls"),)
+MAY_DIFFER = (("live", "gnosisRpcUrls"), ("signing", "closureSha256"))
 
 
 def checked_primary(reply, choices):
@@ -77,7 +79,7 @@ class ComposeSteps(WriterSteps):
 
     def same_services(self, copy, **stopped):
         """The lost site's rules and limits are in this file, and nothing else would notice another one.
-        Gives the addresses that changed, or None if the copy does not have the file."""
+        Gives the fields that changed and may, or None if the copy does not have the file."""
         kept = copy / "setup/requests/services.json"
         if kept.is_symlink() or not kept.is_file():
             return None
@@ -88,7 +90,7 @@ class ComposeSteps(WriterSteps):
             except (ValueError, RecursionError):
                 old = new = None
             both = type(old) is dict and type(new) is dict
-            for section, field in ADDRESSES if both else ():
+            for section, field in MAY_DIFFER if both else ():
                 before, after = old.get(section), new.get(section)
                 if type(before) is dict and type(after) is dict and field in before and field in after and before[field] != after[field]:
                     before[field] = after[field]
@@ -605,8 +607,8 @@ class ComposeSteps(WriterSteps):
                 print(json.dumps({"warning": "return_services_not_compared",
                                   "next": "The copy does not hold the services file of the lost site. Compare yours with the one that you kept."}), flush=True)
             elif moved and "prepare" not in self.done:
-                print(json.dumps({"warning": "return_services_addresses_changed", "differs": moved,
-                                  "next": "The site comes back with other addresses of outside providers than the lost one had. "
+                print(json.dumps({"warning": "return_services_values_changed", "differs": moved,
+                                  "next": "The fields in differs are not as they were on the lost site. Setup goes on with the new values. "
                                           "Do not approve if you did not mean to change them."}), flush=True)
         if "primary" in facts and "live" in facts["features"]:
             # Never send the legacy --site request: it has no place for the playback right.

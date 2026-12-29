@@ -2034,7 +2034,7 @@ If the server is lost, [the daily copy](self-hosting/community-copy.md) alone do
 | The six release files of the version that runs, with `shipmentSha256`, `receiverSha256`, `setupSha256` and the commit | A copy comes back only with the release that it was made with | The `release_builder`. A release built on GitHub is deleted there after seven days, so do not rely on fetching it later |
 | `operator-tools.tar.gz` and `operator-tools.json` of the same commit, with the archive’s SHA-256 | They pull and open the copies and send one to a new server | As above, and just as briefly on GitHub |
 | `choices.json` | Setup on the new server starts from it | The folder where you ran setup |
-| `services.json`, unchanged | Setup refuses another one | Step 5 |
+| `services.json`, unchanged | Setup refuses another one. If the signing site was deployed again since, take the new `signing.closureSha256` from its operator by the separate route | Step 5 |
 | `recognition-binding.json` | Setup asks for it and for the provider’s key | Step 4 |
 | For a Handshake main address: the zone file and the settings of the name server | The copy has neither, and setup installs no name server | The name server, see [more ports](#more-ports-for-a-handshake-main-address-or-live) |
 | For a Handshake main address: the zone key | Without it the owner has to change the name’s `DS` record | The name server. Secret |
