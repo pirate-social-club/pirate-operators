@@ -942,6 +942,7 @@ test("scheduled recovery saves progress within 13 s per round under worst-case 2
       signal?.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
     });
 
+  let socCompletedAtMs: number | undefined;
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
     const req = new Request(input, init);
@@ -951,12 +952,17 @@ test("scheduled recovery saves progress within 13 s per round under worst-case 2
       else if (url.pathname.startsWith("/chunks/") || url.pathname.startsWith("/bzz") || url.pathname.startsWith("/soc/"))
         await abortableDelay(2_000, req.signal);
     }
-    return origFetch(req);
+    const res = await origFetch(req);
+    if (url.origin === NODE && url.pathname.startsWith("/soc/") && res.ok) socCompletedAtMs = Date.now();
+    return res;
   };
   t.after(() => { globalThis.fetch = origFetch; });
 
   const roundTimes: number[] = [];
+  let socUploadElapsedMs: number | undefined;
+  let settlementElapsedMs: number | undefined;
   for (let round = 0; round < 3; round++) {
+    const socBefore = socCompletedAtMs;
     const roundStart = Date.now();
     // 15 s total deadline = 13 s working window + 2 s settle window (SCHEDULED_LIVE_RECOVERY_MS).
     const scheduledTr = f.makeTransport({ media: slowHeadMedia, scheduled: { deadlineMs: roundStart + 15_000 } });
@@ -964,16 +970,26 @@ test("scheduled recovery saves progress within 13 s per round under worst-case 2
     const elapsed = Date.now() - roundStart;
     roundTimes.push(elapsed);
     assert.ok(elapsed < 15_000, `round ${round + 1} took ${elapsed} ms, exceeding 15 s scheduled deadline`);
+    if (socCompletedAtMs !== socBefore && socCompletedAtMs !== undefined) {
+      socUploadElapsedMs = socCompletedAtMs - roundStart;
+      assert.ok(socUploadElapsedMs <= 13_000, `SOC upload finished at ${socUploadElapsedMs} ms, exceeding 13 s working window`);
+    }
     const row = await f.db
       .prepare("SELECT admission_state, broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?")
       .bind(f.broadcast.communityId, f.broadcast.id)
       .first<{ admission_state: string; broadcast_json: string }>();
-    const view = JSON.parse(row!.broadcast_json) as { replayPending?: boolean; recovery?: { intent?: { index?: string } } };
+    const view = JSON.parse(row!.broadcast_json) as { replayPending?: boolean; recovery?: { intent?: { index?: string; sentAtMs?: number } } };
     if (round === 0) {
       assert.equal(row?.admission_state, "ended");
-      assert.ok(view.recovery?.intent?.index, "round 1 must save closing intent within the 13 s working window");
+      assert.ok(view.recovery?.intent?.index && view.recovery.intent.sentAtMs, "round 1 must save closing intent");
+      const intentElapsedMs = view.recovery.intent.sentAtMs - roundStart;
+      assert.ok(intentElapsedMs <= 13_000, `round 1 saved closing intent at ${intentElapsedMs} ms, exceeding 13 s working window`);
     }
-    if (view.replayPending === undefined) break;
+    if (view.replayPending === undefined) {
+      settlementElapsedMs = elapsed;
+      assert.ok(settlementElapsedMs <= 13_000, `settlement round took ${settlementElapsedMs} ms, exceeding 13 s working window`);
+      break;
+    }
     // Simulate the 60 s interval before the next scheduled tick so SOC_QUIET_MS (30 s) has elapsed.
     if (view.recovery?.intent?.index) {
       await f.db
@@ -986,6 +1002,8 @@ test("scheduled recovery saves progress within 13 s per round under worst-case 2
         .run();
     }
   }
+  assert.ok(socUploadElapsedMs !== undefined, "expected closing SOC upload to complete within 13 s working window");
+  assert.ok(settlementElapsedMs !== undefined, "expected closing settlement to complete within 13 s working window");
 
   const finalRow = await f.db
     .prepare("SELECT broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?")

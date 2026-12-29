@@ -2467,7 +2467,7 @@ for (const storage of ["answers again","still refuses","never answers"] as const
     const {current,admission}=await f.state();
     assert.equal(admission,"ended");
     const tries=f.bee.started.length-before;
-    assert.equal(tries,storage==="still refuses" ? 3 : 1);
+    assert.equal(tries,storage==="still refuses" ? 2 : 1);
     if(storage==="answers again"){
       assert.equal(current.replayPending,undefined,"the confirmed recording was not recovered");
       assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(3,true))]);
@@ -2518,6 +2518,40 @@ test("paid grace expiry: once an unconfirmed segment uses up its retry limit, or
   assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(1,true))));
   assert.deepEqual(logged.filter(line=>line.includes("live_replay_ends_at_gap")).map(line=>JSON.parse(line)),
     [{level:"error",event:"live_replay_ends_at_gap",broadcastId:f.view.id,segments:1,lost:2}]);
+});
+
+test("paid grace expiry: repeated hangs reach the retry limit, close at the gap, and free the upgrade",async t=>{
+  const f=await crossing(t);
+  // Seed segment 2 with 478 interrupted attempts (2 hangs left before MEDIA_ATTEMPT_LIMIT = 480).
+  await f.db.prepare("UPDATE live_swarm_publication_events SET status='uploading',attempts=478,reference=NULL "+
+    "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(2)).run();
+  const logged:string[]=[];
+  t.mock.method(console,"error",(line:unknown)=>{logged.push(String(line));});
+  f.bee.control.beforeFile=(_digest,signal)=>new Promise((_,reject)=>{
+    signal.addEventListener("abort",()=>reject(signal.reason),{once:true});
+  });
+  await f.interrupt(41_000);
+  // First hang after expiry counts attempt 479 (without erasing prior attempts) and keeps replayPending open.
+  await finishesWithin(f.worker().recover(),35_000,"first hanging round must stay bounded");
+  const afterFirst=await f.db.prepare("SELECT status, attempts FROM live_swarm_publication_events "+
+    "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(2)).first<{status:string;attempts:number}>();
+  assert.deepEqual(afterFirst,{status:"uploading",attempts:479});
+  assert.equal((await f.state()).current.replayPending,true);
+  await assert.rejects(upgradeCheck(t,f),/^Error: web2_live_paid_replay_unsettled/);
+
+  // Second hang counts attempt 480 (reaching MEDIA_ATTEMPT_LIMIT), closes at the gap, and frees the upgrade.
+  await finishesWithin(f.worker().recover(),35_000,"final hanging round must stay bounded");
+  const afterSecond=await f.db.prepare("SELECT attempts FROM live_swarm_publication_events "+
+    "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(2)).first<{attempts:number}>();
+  assert.equal(afterSecond?.attempts,480);
+  const {current,admission}=await f.state();
+  assert.equal(admission,"ended");
+  assert.equal(current.replayPending,undefined,"replay must close at the gap once hanging attempts hit the limit");
+  assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(1,true))]);
+  assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(1,true))));
+  assert.deepEqual(logged.filter(line=>line.includes("live_replay_ends_at_gap")).map(line=>JSON.parse(line)),
+    [{level:"error",event:"live_replay_ends_at_gap",broadcastId:f.view.id,segments:1,lost:2}]);
+  await upgradeCheck(t,f);
 });
 
 for (const saved of ["never sent","sent and dropped","sent with a lost reply"] as const) {

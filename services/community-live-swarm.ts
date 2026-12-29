@@ -1060,12 +1060,9 @@ export function createSwarmLiveTransport(
       if (runtime.slice?.signal.aborted || !(await hasLease(broadcast, runtime))) return;
       const current = await event(broadcast, row.sequence);
       if (!current || current.status === "confirmed" || current.status === "failed") return;
-      if (current.status === "uploading") {
-        const fence = workerFence(broadcast, runtime);
-        await db.prepare(
-          `UPDATE live_swarm_publication_events SET attempts=attempts-attempts%${RETRIES}
-           WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='uploading'${fence.sql}`,
-        ).bind(broadcast.communityId, broadcast.id, current.sequence, ...fence.args).run();
+      if (current.attempts >= MEDIA_ATTEMPT_LIMIT) {
+        await finishEvent(broadcast, runtime, current.sequence, { status: "failed", error: current.error ?? "swarm_media_upload_timeout" });
+        return;
       }
       await markUploading(broadcast, runtime, current);
       try {
@@ -1595,7 +1592,7 @@ export function createSwarmLiveTransport(
     let backoff = 125;
     const minTurn = scheduled ? SCHEDULED_RESERVE_MS : MIN_TURN_MS;
     const pendingFilter = (scheduled || "paidOwner" in config)
-      ? `(e.status IN ('pending','uploading') OR (e.kind='media' AND e.status='failed' AND e.attempts<${MEDIA_ATTEMPT_LIMIT} AND e.error LIKE '% [retry_after=%]'))`
+      ? `(e.status='pending' OR (e.status='uploading' AND (e.kind<>'media' OR e.attempts<${MEDIA_ATTEMPT_LIMIT})) OR (e.kind='media' AND e.status='failed' AND e.attempts<${MEDIA_ATTEMPT_LIMIT} AND e.error LIKE '% [retry_after=%]'))`
       : "e.status IN ('pending','uploading')";
     while (!closed && !scheduledSignal?.aborted && Date.now() + minTurn < deadline) {
       const state = await db.prepare(
@@ -2580,7 +2577,8 @@ export function createSwarmLiveTransport(
     const retainPaidMedia = scheduled || "paidOwner" in config;
     const hasPendingMedia = (list: readonly EventRow[]) =>
       list.some(row => row.kind === "media" && (
-        row.status === "pending" || row.status === "uploading" ||
+        row.status === "pending" ||
+        (row.status === "uploading" && row.attempts < MEDIA_ATTEMPT_LIMIT) ||
         (row.status === "failed" && row.attempts < MEDIA_ATTEMPT_LIMIT && RETRY_AFTER.test(row.error ?? ""))
       ));
     const pumpPaidMedia = retainPaidMedia && !opts?.triedMedia && hasPendingMedia(rows);
