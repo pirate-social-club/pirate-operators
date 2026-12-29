@@ -240,8 +240,7 @@ assert '"reason": "web2_live_paid_capture_active"' in s.said, s.said
 # An approval that runs out in upgrade() before any journal also goes back cleanly.
 s = server(current=prior)
 s.republish = False
-expiring = iter([False, True])
-s.approval_expired = lambda: next(expiring, True)
+s.approval_expired = lambda: s.stage() == "held"
 assert command(s) == 4 and s.stage() == "rolled_back" and s.boot == 1 and s.site_answers(), s.said
 
 # One old and one new mark is refused on rolled_back and prints the first refusal reason.

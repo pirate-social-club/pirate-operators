@@ -63,7 +63,7 @@ export function policyDockerBinary(policy: Policy): Web2DockerBinaryTransition |
 function fixedTarget(policy: Policy) {
   const {
     containers: _containers, dockerSha256: _sha, dockerBinaryTransition: _docker,
-    maintenanceTransition: _clock, livePolicyDigest: _live, ...fixed
+    maintenanceTransition: _clock, livePolicyDigest: _live, giveUpLive: _giveUpLive, ...fixed
   } = policy.target;
   return fixed;
 }

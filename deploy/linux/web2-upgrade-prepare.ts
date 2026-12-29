@@ -7,6 +7,7 @@
  * digest, and a private Web2UpgradeOperationConfiguration JSON. */
 import assert from "node:assert/strict";
 import { requireLiveGraph, selectsPaidLive, type Web2LiveOptIn } from "./web2-live-release.ts";
+import { parseWeb2GiveUpLiveTransition, type Web2GiveUpLiveTransition } from "./web2-live-paid-state.ts";
 import { knownBackendConfigurationKeys } from "./web2-backend-configuration.ts";
 import { policySpeechUnits, requireMaintenanceGraph, requireMaintenanceContinuity, speechRaiseKeys, speechRaises, type SpeechRaises, type Web2MaintenanceTransition } from "./web2-maintenance-transition.ts";
 import { requireDockerBinaryContinuity, type Web2DockerBinaryTransition } from "./web2-docker-transition.ts";
@@ -213,6 +214,8 @@ export type Web2UpgradePrepareConfiguration = (Web2ApprovedBuilds | Web2ShippedB
      * in this release, and the SHA-256 of its bytes. The page joins the mirrors. */
     ensMirrorAdmission?: { file: string; sha256: string };
     ensPageChange?: EnsPageRequest;
+    /** One-attempt owner commitment to give up one blocking Live on a proven-down site. */
+    giveUpLive?: Web2GiveUpLiveTransition;
     issuedAt: number;
     expiresAt?: number;
     serviceSpeech?: Web2ServiceSpeechKeyReference;
@@ -239,6 +242,7 @@ export interface Web2UpgradeReviewDiff extends SpeechRaises {
   maintenanceTransition?: Web2MaintenanceTransition;
   dockerBinaryTransition?: Web2DockerBinaryTransition;
   livePolicyDigest?: string;
+  giveUpLive?: Web2GiveUpLiveTransition;
   /** Present only when this upgrade adds Telegram. */
   addedTelegram?: Web2RuntimeBindingPolicy["telegram"];
   /** Present only when this upgrade adds a name. */
@@ -1346,6 +1350,22 @@ export function validatePolicyContinuityPreStop(
   if (prior.live?.enabled) {
     insist(successor.live?.enabled, "web2_prepare_live_changed", 409);
   }
+  if (prior.target.giveUpLive !== undefined) {
+    parseWeb2GiveUpLiveTransition(prior.target.giveUpLive);
+  }
+  if (successor.target.giveUpLive !== undefined) {
+    const giveUp = parseWeb2GiveUpLiveTransition(successor.target.giveUpLive);
+    insist(
+      Boolean(prior.live?.enabled) && giveUp.paid === selectsPaidLive(prior.live),
+      "web2_live_give_up_invalid",
+      409,
+    );
+    insist(
+      giveUp.approvalNonce !== prior.target.giveUpLive?.approvalNonce,
+      "web2_live_give_up_nonce_reused",
+      409,
+    );
+  }
   if (prior.pirateNames?.enabled) {
     const strip = ({
       tokenLifetimeSeconds: _t,
@@ -1681,7 +1701,7 @@ function shippedFacts(
   // Only the version changes, and the names that the owner approves with it.
   // Every other choice needs its own approval.
   exact(object(cfg.candidate), ["installedReleaseRoot", "imageId", "successorContainers", "issuedAt", "expiresAt",
-    ...["expectedTelegram", "readback", "signingAdmissionPaths", "hnsRedirect", "ensMirrorAdmission", "ensPageChange", ...speechRaiseKeys].filter((name) => Object.hasOwn(cfg.candidate, name))]);
+    ...["expectedTelegram", "readback", "signingAdmissionPaths", "hnsRedirect", "ensMirrorAdmission", "ensPageChange", "giveUpLive", ...speechRaiseKeys].filter((name) => Object.hasOwn(cfg.candidate, name))]);
   return {
     releaseId: `${manifest.sourceHead.slice(0, 12)}-gen-${generation}`,
     sourceHead: manifest.sourceHead,
@@ -2355,6 +2375,9 @@ export async function prepareWeb2UpgradeCandidate(
   }, proposal, shipped!.body, originalPlan.draft.enrollment.communityId);
   const mirrors = replacement?.mirrors ?? ensPage?.mirrors ?? cfg.candidate.mirrors;
   const admission = proposal ?? ensMirrorAdmission;
+  const giveUpLive = cfg.candidate.giveUpLive === undefined
+    ? undefined
+    : parseWeb2GiveUpLiveTransition(cfg.candidate.giveUpLive);
   const derived = deriveWeb2SuccessorInputs({
     sourceHead: approval.sourceHead,
     sourceTree: approval.sourceTree,
@@ -2376,6 +2399,7 @@ export async function prepareWeb2UpgradeCandidate(
     hnsRedirect,
     ensMirrorAdmissionSha256: admission?.sha256,
     ensPageChange: replacement?.change,
+    ...(giveUpLive !== undefined ? { giveUpLive } : {}),
     ...(mirrors !== undefined ? { mirrors } : {}),
     ...(cfg.candidate.privatePractice !== undefined
       ? { privatePractice: cfg.candidate.privatePractice }
@@ -2431,6 +2455,10 @@ export async function prepareWeb2UpgradeCandidate(
   if (dockerBinaryTransition) {
     insist(pinned,
       "web2_prepare_docker_binary_approval_pin_required", 409);
+  }
+  if (giveUpLive) {
+    insist(shipped !== null || pinned,
+      "web2_prepare_give_up_live_approval_pin_required", 409);
   }
   requireMaintenanceContinuity(priorPolicy, derived.successorPolicyBody);
   requireDockerBinaryContinuity(priorPolicy, derived.successorPolicyBody);
@@ -2580,6 +2608,7 @@ export async function prepareWeb2UpgradeCandidate(
     ...(ensMirrorAdmission ? { ensMirrorAdmission } : {}),
     ...(maintenanceTransition ? { maintenanceTransition } : {}),
     ...(dockerBinaryTransition ? { dockerBinaryTransition } : {}),
+    ...(giveUpLive ? { giveUpLive } : {}),
     issuedAt: candidateIssuedAt,
     expiresAt: candidateExpiresAt,
     restartDeadlineAt: approval.restartDeadlineAt,
@@ -2917,6 +2946,7 @@ export async function prepareWeb2UpgradeCandidate(
     ...(cfg.candidate.live !== undefined || selectsPaidLive(priorPolicy.live) ? { livePolicyDigest } : {}),
     ...(maintenanceTransition ? { maintenanceTransition } : {}),
     ...(dockerBinaryTransition ? { dockerBinaryTransition } : {}),
+    ...(giveUpLive ? { giveUpLive } : {}),
     ...(cfg.candidate.telegram !== undefined ? { addedTelegram: derived.successorPolicyBody.telegram } : {}),
     ...raised,
     ...(replacement && { ensPageChange: replacement.change }),
