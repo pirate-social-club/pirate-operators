@@ -43,6 +43,7 @@ const handle = "[a-f0-9]{64}", link = "payer/live/payer/live-(invite|payment)/" 
 const confirm = "live/payment-confirmation/" + handle;
 export const liveEndPattern = "^" + actionPrefix + broadcast + "/end$";
 export const liveResumePattern = "^" + actionPrefix + broadcast + "/resume$";
+export const songEngagementPattern = "^" + actionPrefix + "posts/" + post + "/engagement$";
 const capture = { "x-live-capture": uuid };
 const recording = { ...capture, "content-type": /^application\/octet-stream$/,
   "x-live-upload-order": /^contiguous$/, "x-live-capture-completed-at-ms": /^[1-9]\d{0,15}$/ };

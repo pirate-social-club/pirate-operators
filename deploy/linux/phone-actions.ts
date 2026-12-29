@@ -7,11 +7,12 @@ import type { TLSSocket } from "node:tls";
 import type { applicationPools } from "./phone-entrance.ts";
 import { request } from "node:https";
 import {
-  actionPrefix, liveEndPattern, liveResumePattern, memberAction, partHeader, partBytes, restartHeader, temporaryUploadStatus,
+  actionPrefix, liveEndPattern, liveResumePattern, memberAction, partHeader, partBytes, restartHeader, songEngagementPattern, temporaryUploadStatus,
 } from "../../packages/community/member-actions.ts";
 import type { PublicIngress } from "./public-ingress.ts";
 
-const liveEnd = new RegExp(liveEndPattern), liveResume = new RegExp(liveResumePattern);
+const liveEnd = new RegExp(liveEndPattern), liveResume = new RegExp(liveResumePattern),
+  songEngagement = new RegExp(songEngagementPattern);
 
 // Match the service's Resume body for timing only. The service still owns
 // validation and the decision whether this capture can take over.
@@ -19,6 +20,15 @@ function resumeBody(chunks: Buffer[]) {
   try {
     const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
     return Number.isSafeInteger(value?.revision) && Object.hasOwn(value, "revision") && Object.keys(value).length === 1;
+  } catch { return false; }
+}
+
+// Match the palm-check body for timing only. The service still owns
+// validation and verification decisions.
+function songVerificationBody(chunks: Buffer[]) {
+  try {
+    const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
+    return value !== null && typeof value === "object" && (value.verification === "open" || value.verification === "poll");
   } catch { return false; }
 }
 
@@ -217,12 +227,14 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       const { upstream, done } = connect(path, method, preflight ? check : route.fields);
       res.once("close", () => upstream.destroy());
       const resume: Buffer[] | undefined = method === "POST" && liveResume.test(path) ? [] : undefined;
+      const palmCheck: Buffer[] | undefined = method === "POST" && songEngagement.test(path) ? [] : undefined;
       if (limit) {
         let size = 0;
         for await (const chunk of req) {
           size += chunk.length;
           if (size > limit) return refuse(413);
           resume?.push(chunk);
+          palmCheck?.push(chunk);
           if (!upstream.write(chunk)) await once(upstream, "drain");
         }
       }
@@ -230,6 +242,11 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       // timer in place until the bounded request has gone upstream.
       if (resume && resumeBody(resume)) upstream.once("finish", () => {
         if (!res.destroyed && !res.writableEnded) res.setTimeout(30_000);
+      });
+      // A palm check may wait up to 15 s for the bridge and 15 s for the
+      // verifier (30 s total), matching the page's 35 s answerLimit.
+      if (palmCheck && songVerificationBody(palmCheck)) upstream.once("finish", () => {
+        if (!res.destroyed && !res.writableEnded) res.setTimeout(35_000);
       });
       upstream.end();
       // Finalizing a progressing playlist can take 60 s. Only the accepted
