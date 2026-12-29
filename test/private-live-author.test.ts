@@ -5,15 +5,20 @@
 // 3. A node that accepts and never answers ends the author, or keeps the question open for good.
 // 4. An operation that arrives too early ends the connection.
 // 5. A changed custody, or a request outside the fixed list, no longer ends it.
+// 6. A legitimate proxy that has not called accept() yet (inode 0; uid 0 on Linux <= 6.8) is refused at once.
+// 7. A stranger account, a root-accepted connection (uid 0 with positive inode), a root/stranger listener,
+//    a non-established state, or a missing /proc/self/net/tcp row is retried or allowed, or reads right() / sends bytes.
+// 8. A proxy that never calls accept() stalls indefinitely instead of failing within the short wait without reading right().
+// 9. Aborting the operation while waiting for accept() fails to stop promptly or still calls right().
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { connect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { fixedErrors, serveAuthor } from "../deploy/bee-writer/private-live-author.ts";
+import { fixedErrors, proxy, serveAuthor } from "../deploy/bee-writer/private-live-author.ts";
 import { framed, type Operation } from "../deploy/linux/private-live-author-launcher.ts";
 
 const owner = "5".repeat(40), bootId = "1".repeat(64), hex = (c: string) => c.repeat(64);
@@ -122,4 +127,274 @@ test("only a refused first message says so, once, and never why", async t => {
   `], (_, stdout, stderr) => resolve(stdout + stderr));
   assert.equal(await promise, "private_live_author_refused\n");
   assert.equal(child.exitCode, 1);
+});
+
+const proxySite = { serviceIP: "127.0.0.1", writerHost: "writer.example.test" };
+const proxySecret = "s".repeat(40);
+const tcpAddress = (port: number) => "0100007F:" + port.toString(16).toUpperCase().padStart(4, "0");
+
+// Real kernel TCP listener whose accept() waits for a line on stdin (or never runs).
+async function startListener(t: TestContext, mode: "gated" | "immediate" | "never") {
+  const script = [
+    "import socket, sys",
+    "mode = sys.argv[1]",
+    "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
+    "s.bind(('127.0.0.1', 0))",
+    "s.listen(16)",
+    "print(s.getsockname()[1], flush=True)",
+    "if mode == 'never':",
+    "    sys.stdin.readline()",
+    "else:",
+    "    if mode == 'gated':",
+    "        sys.stdin.readline()",
+    "    conn, _ = s.accept()",
+    "    conn.settimeout(2)",
+    "    try:",
+    "        data = conn.recv(4096)",
+    "    except OSError:",
+    "        data = b''",
+    "    print(len(data), flush=True)",
+    "    if data:",
+    "        conn.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\n{}')",
+    "    conn.close()",
+    "s.close()",
+  ].join("\n");
+  const child = spawn("/usr/bin/python3", ["-I", "-B", "-c", script, mode], { stdio: ["pipe", "pipe", "inherit"] });
+  t.after(() => {
+    child.stdin.end();
+    if (child.exitCode === null) child.kill("SIGKILL");
+  });
+  let buffer = "";
+  const lines: string[] = [];
+  const waiters: ((line: string) => void)[] = [];
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    buffer += chunk;
+    for (;;) {
+      const nl = buffer.indexOf("\n");
+      if (nl < 0) break;
+      const line = buffer.slice(0, nl);
+      buffer = buffer.slice(nl + 1);
+      const next = waiters.shift();
+      if (next) next(line);
+      else lines.push(line);
+    }
+  });
+  const nextLine = () => lines.length ? Promise.resolve(lines.shift()!) : new Promise<string>(resolve => waiters.push(resolve));
+  const port = Number(await nextLine());
+  assert(Number.isSafeInteger(port) && port > 0);
+  return {
+    port,
+    release: () => { child.stdin.write("\n"); },
+    bytesReceived: async () => Number(await nextLine()),
+  };
+}
+
+function rewritePeerRow(table: string, port: number, transform: (cols: string[]) => string[] | null) {
+  const local = tcpAddress(port);
+  return table.split("\n").map(line => {
+    const cols = line.trim().split(/\s+/);
+    if (cols[1] !== local || cols[2] === "00000000:0000") return line;
+    const next = transform(cols);
+    return next ? next.join(" ") : "";
+  }).filter(Boolean).join("\n");
+}
+
+function rewriteListenerUid(table: string, port: number, newUid: number) {
+  const local = tcpAddress(port);
+  return table.split("\n").map(line => {
+    const cols = line.trim().split(/\s+/);
+    if (cols[1] === local && cols[2] === "00000000:0000" && cols[3] === "0A") {
+      const copy = [...cols];
+      copy[7] = String(newUid);
+      return copy.join(" ");
+    }
+    return line;
+  }).join("\n");
+}
+
+test("proxy waits briefly when the writer proxy accepts late, including Linux 6.8 uid 0", async t => {
+  const selfUid = process.getuid!();
+  assert(selfUid > 0);
+
+  // 1. Real kernel accept queue: server does not call accept() until after the first /proc/self/net/tcp read.
+  const delayed = await startListener(t, "gated");
+  let rightCalls = 0, reads = 0;
+  const reply = await proxy(read("/health"), AbortSignal.timeout(5000), proxySite, async () => {
+    rightCalls++;
+    return proxySecret;
+  }, {
+    port: delayed.port,
+    uid: async () => selfUid,
+    tcp: async () => {
+      const table = await readFile("/proc/self/net/tcp", "utf8");
+      reads++;
+      if (reads === 1) delayed.release();
+      return table;
+    },
+    waitMs: 1000,
+    pollMs: 10,
+  });
+  assert.equal(reply.status, 200);
+  assert.equal(await reply.text(), "{}");
+  assert.equal(rightCalls, 1);
+  assert(reads >= 2, "must wait until accept() assigns a socket inode");
+  assert((await delayed.bytesReceived()) > 0);
+
+  // 2. Exact Linux 6.8 pre-accept shape: state 01, uid 0, inode 0 while listener belongs to proxy uid.
+  const accepted = await startListener(t, "immediate");
+  let rightCalls68 = 0, reads68 = 0;
+  const reply68 = await proxy(read("/health"), AbortSignal.timeout(5000), proxySite, async () => {
+    rightCalls68++;
+    return proxySecret;
+  }, {
+    port: accepted.port,
+    uid: async () => selfUid,
+    tcp: async () => {
+      const table = await readFile("/proc/self/net/tcp", "utf8");
+      reads68++;
+      if (reads68 <= 2) {
+        return rewritePeerRow(table, accepted.port, cols => {
+          const copy = [...cols];
+          copy[3] = "01";
+          copy[7] = "0";
+          copy[9] = "0";
+          return copy;
+        });
+      }
+      return table;
+    },
+    waitMs: 1000,
+    pollMs: 10,
+  });
+  assert.equal(reply68.status, 200);
+  assert.equal(rightCalls68, 1);
+  assert(reads68 >= 3);
+  assert((await accepted.bytesReceived()) > 0);
+});
+
+test("proxy refuses a stranger account, root listener or root-accepted socket, bad state, or missing row at once", async t => {
+  const selfUid = process.getuid!();
+
+  // Stranger account (real accepted socket owned by selfUid when proxy expects selfUid + 1).
+  const stranger = await startListener(t, "immediate");
+  let rightCalls = 0, reads = 0;
+  const began = Date.now();
+  await assert.rejects(proxy(read("/health"), AbortSignal.timeout(5000), proxySite, async () => {
+    rightCalls++;
+    return proxySecret;
+  }, {
+    port: stranger.port,
+    uid: async () => selfUid + 1,
+    tcp: async () => { reads++; return readFile("/proc/self/net/tcp", "utf8"); },
+    waitMs: 2000,
+    pollMs: 10,
+  }));
+  assert.equal(reads, 1, "stranger account must refuse on the first read without waiting");
+  assert(Date.now() - began < 500);
+  assert.equal(rightCalls, 0);
+  assert.equal(await stranger.bytesReceived(), 0);
+
+  // Root-accepted (uid 0, positive inode), root-listening unaccepted (listener uid 0, peer uid 0 inode 0),
+  // non-established state (08), and missing peer row all refuse on the first read without reading right().
+  const cases: { name: string; transform: (table: string, port: number) => string }[] = [
+    {
+      name: "root-accepted",
+      transform: (table, port) => rewritePeerRow(table, port, cols => {
+        const copy = [...cols];
+        copy[3] = "01";
+        copy[7] = "0";
+        copy[9] = "99999";
+        return copy;
+      }),
+    },
+    {
+      name: "root-listener-unaccepted",
+      transform: (table, port) => rewriteListenerUid(rewritePeerRow(table, port, cols => {
+        const copy = [...cols];
+        copy[3] = "01";
+        copy[7] = "0";
+        copy[9] = "0";
+        return copy;
+      }), port, 0),
+    },
+    {
+      name: "non-established-state",
+      transform: (table, port) => rewritePeerRow(table, port, cols => {
+        const copy = [...cols];
+        copy[3] = "08";
+        copy[7] = "0";
+        copy[9] = "0";
+        return copy;
+      }),
+    },
+    {
+      name: "missing-row",
+      transform: (table, port) => rewritePeerRow(table, port, () => null),
+    },
+  ];
+
+  for (const item of cases) {
+    const srv = await startListener(t, "immediate");
+    let caseRights = 0, caseReads = 0;
+    await assert.rejects(proxy(read("/health"), AbortSignal.timeout(5000), proxySite, async () => {
+      caseRights++;
+      return proxySecret;
+    }, {
+      port: srv.port,
+      uid: async () => selfUid,
+      tcp: async () => {
+        caseReads++;
+        return item.transform(await readFile("/proc/self/net/tcp", "utf8"), srv.port);
+      },
+      waitMs: 2000,
+      pollMs: 10,
+    }), item.name);
+    assert.equal(caseReads, 1, item.name + " must refuse at once");
+    assert.equal(caseRights, 0, item.name + " must not read right()");
+    assert.equal(await srv.bytesReceived(), 0, item.name + " must send no bytes");
+  }
+});
+
+test("proxy refuses a listener that never accepts after the short wait without reading right()", async t => {
+  const selfUid = process.getuid!();
+  const stuck = await startListener(t, "never");
+  let rightCalls = 0, reads = 0;
+  const began = Date.now();
+  await assert.rejects(proxy(read("/health"), AbortSignal.timeout(5000), proxySite, async () => {
+    rightCalls++;
+    return proxySecret;
+  }, {
+    port: stuck.port,
+    uid: async () => selfUid,
+    tcp: async () => { reads++; return readFile("/proc/self/net/tcp", "utf8"); },
+    waitMs: 120,
+    pollMs: 10,
+  }));
+  const elapsed = Date.now() - began;
+  assert(reads >= 2, "must poll during the short wait");
+  assert(elapsed >= 100 && elapsed < 1000, `unexpected wait duration: ${elapsed}ms`);
+  assert.equal(rightCalls, 0);
+});
+
+test("proxy stops waiting at once when aborted while the listener has not accepted", async t => {
+  const selfUid = process.getuid!();
+  const stuck = await startListener(t, "never");
+  const controller = new AbortController();
+  let rightCalls = 0;
+  const timer = setTimeout(() => controller.abort(Error("cancelled")), 40);
+  t.after(() => clearTimeout(timer));
+  const began = Date.now();
+  await assert.rejects(proxy(read("/health"), controller.signal, proxySite, async () => {
+    rightCalls++;
+    return proxySecret;
+  }, {
+    port: stuck.port,
+    uid: async () => selfUid,
+    waitMs: 5000,
+    pollMs: 10,
+  }));
+  const elapsed = Date.now() - began;
+  assert(elapsed < 500, `abort took too long: ${elapsed}ms`);
+  assert.equal(rightCalls, 0);
 });
