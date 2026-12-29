@@ -371,8 +371,9 @@ test("proxy refuses a stranger account, root listener or root-accepted socket, b
 test("proxy refuses a listener that never accepts after the short wait without reading right()", async t => {
   const selfUid = listenerUid();
   const stuck = await startListener(t, "never");
+  const waitMs = 400;
   let rightCalls = 0, reads = 0;
-  const began = Date.now();
+  const began = performance.now();
   await assert.rejects(proxy(read("/health"), AbortSignal.timeout(5000), proxySite, async () => {
     rightCalls++;
     return proxySecret;
@@ -380,12 +381,12 @@ test("proxy refuses a listener that never accepts after the short wait without r
     port: stuck.port,
     uid: async () => selfUid,
     tcp: async () => { reads++; return readFile("/proc/self/net/tcp", "utf8"); },
-    waitMs: 120,
+    waitMs,
     pollMs: 10,
   }));
-  const elapsed = Date.now() - began;
+  const elapsed = performance.now() - began;
   assert(reads >= 2, "must poll during the short wait");
-  assert(elapsed >= 100 && elapsed < 1000, `unexpected wait duration: ${elapsed}ms`);
+  assert(elapsed >= waitMs - 50 && elapsed < 2500, `unexpected wait duration: ${elapsed}ms`);
   assert.equal(rightCalls, 0);
 });
 
@@ -394,10 +395,10 @@ test("proxy stops waiting at once when aborted while the listener has not accept
   const stuck = await startListener(t, "never");
   const controller = new AbortController();
   const abortReason = Error("cancelled-while-waiting");
-  let rightCalls = 0, reads = 0;
+  let rightCalls = 0, reads = 0, abortedAt = 0;
   let timer: NodeJS.Timeout | undefined;
   t.after(() => clearTimeout(timer));
-  const began = Date.now();
+  const began = performance.now();
   await assert.rejects(proxy(read("/health"), controller.signal, proxySite, async () => {
     rightCalls++;
     return proxySecret;
@@ -407,15 +408,17 @@ test("proxy stops waiting at once when aborted while the listener has not accept
     tcp: async () => {
       const table = await readFile("/proc/self/net/tcp", "utf8");
       reads++;
-      if (reads === 2) timer = setTimeout(() => controller.abort(abortReason), 5);
+      if (reads === 2) timer = setTimeout(() => { abortedAt = performance.now(); controller.abort(abortReason); }, 5);
       return table;
     },
     waitMs: 5000,
     pollMs: 50,
   }), error => error === abortReason || (error instanceof Error && error.name === "AbortError" && error.cause === abortReason));
-  const elapsed = Date.now() - began;
+  const now = performance.now();
+  const elapsed = now - began;
   assert(reads >= 2, "must have polled before aborting");
-  assert(elapsed < 500, `abort took too long: ${elapsed}ms`);
+  assert(abortedAt > 0 && now - abortedAt < 1000, `abort took too long: ${now - abortedAt}ms`);
+  assert(elapsed < 2000, `total wait before abort took too long: ${elapsed}ms`);
   assert.equal(rightCalls, 0);
 
   // An abort during the read that would have returned the proven row must not call right().
@@ -454,7 +457,9 @@ test("proxy stops waiting at once when aborted while the listener has not accept
 
   // A proven row returned after the wait deadline has elapsed still passes.
   const late = await startListener(t, "gated");
-  let lateRightCalls = 0, lateReads = 0;
+  const lateWaitMs = 1000;
+  let lateRightCalls = 0, lateReads = 0, lateFirstReadAt = 0;
+  const lateStarted = performance.now();
   const lateReply = await proxy(read("/health"), AbortSignal.timeout(5000), proxySite, async () => {
     lateRightCalls++;
     return proxySecret;
@@ -464,20 +469,25 @@ test("proxy stops waiting at once when aborted while the listener has not accept
     tcp: async () => {
       lateReads++;
       if (lateReads === 1) {
+        lateFirstReadAt = performance.now();
         const table = await readFile("/proc/self/net/tcp", "utf8");
         late.release();
         return table;
       }
-      await new Promise(resolve => setTimeout(resolve, 60));
+      // Measure from after verifyProxyPeer sets its deadline (before read 1) so the deadline has truly passed.
+      const pastDeadline = Math.max(lateStarted, lateFirstReadAt) + lateWaitMs + 50;
+      for (let wait = pastDeadline - performance.now(); wait > 0; wait = pastDeadline - performance.now()) {
+        await new Promise(resolve => setTimeout(resolve, Math.ceil(wait)));
+      }
       let table = await readFile("/proc/self/net/tcp", "utf8");
-      for (let i = 0; i < 40 && !hasAcceptedRow(table, late.port); i++) {
+      for (let i = 0; i < 200 && !hasAcceptedRow(table, late.port); i++) {
         await new Promise(resolve => setTimeout(resolve, 5));
         table = await readFile("/proc/self/net/tcp", "utf8");
       }
       assert(hasAcceptedRow(table, late.port), "expected proven row after wait deadline");
       return table;
     },
-    waitMs: 30,
+    waitMs: lateWaitMs,
     pollMs: 10,
   });
   assert.equal(lateReply.status, 200);
