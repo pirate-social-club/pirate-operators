@@ -9,6 +9,7 @@ import {
   IconCheckCircle,
   IconCopy,
   IconPlus,
+  IconWarningCircle,
   IconX,
   Spinner,
   cn,
@@ -63,8 +64,14 @@ function OnOff(props: { label: string; checked: boolean; onChange: (on: boolean)
 export interface SetupTld {
   /** Without the dot. */
   name: string;
-  state: "working" | "confirming";
+  state: "working" | "confirming" | "not-working" | "unknown";
 }
+const STATE_WORDS: Record<SetupTld["state"], string> = {
+  working: "Free from 8 characters",
+  confirming: "Confirming",
+  "not-working": "Not working",
+  unknown: "Couldn’t check",
+};
 
 export function UsernamesPage(props: {
   tlds: readonly SetupTld[];
@@ -95,14 +102,15 @@ export function UsernamesPage(props: {
                   <li>
                     <button class={lineButton} onClick={() => props.onOpen?.(tld.name)} type="button">
                       <span class="grid size-6 shrink-0 place-items-center">
-                        <Show when={tld.state === "working"} fallback={<Spinner class="size-5" />}>
-                          <IconCheckCircle class="size-5 text-success" />
-                        </Show>
+                        <Show when={tld.state === "working"}><IconCheckCircle class="size-5 text-success" /></Show>
+                        <Show when={tld.state === "confirming"}><Spinner class="size-5" /></Show>
+                        <Show when={tld.state === "not-working"}><IconWarningCircle class="size-5 text-warning" /></Show>
+                        <Show when={tld.state === "unknown"}><IconWarningCircle class="size-5 text-muted-foreground" /></Show>
                       </span>
                       <span class="flex min-w-0 flex-1 flex-col">
                         <bdi class="font-medium">.{tld.name}</bdi>
-                        <span class="text-sm text-muted-foreground">
-                          {tld.state === "working" ? "Free from 8 characters" : "Confirming"}
+                        <span class={cn("text-sm", tld.state === "not-working" ? "text-warning" : "text-muted-foreground")}>
+                          {STATE_WORDS[tld.state]}
                         </span>
                       </span>
                       <IconCaretRight class="size-5 shrink-0 text-muted-foreground" />
