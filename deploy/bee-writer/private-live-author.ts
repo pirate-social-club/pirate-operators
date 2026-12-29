@@ -137,28 +137,33 @@ export function serveAuthor(socket: Socket, admit: (records: LiveRecords) => Pro
       assert(peer && (command === "operation" || args === null));
       const cancel = new AbortController();
       if (command === "operation") operations.set(id, cancel);
-      await peer.custody();
-      if (command === "custody") return lifetime;
-      assert(command === "ready" || command === "operation");
-      const op = command === "ready" ? { method: "GET", path: "/health", headers: {}, body: "" } : args as Operation;
-      const size = allowed(op, peer.identity.feedOwner);
-      assert(!size || decode(op.body, size).length > 0);
-      if (command === "operation" && !ready) return null;
-      // A node that accepts and never answers is not ready. The channel stays.
-      const signal = AbortSignal.any([end.signal, cancel.signal, ...(command === "ready" ? [AbortSignal.timeout(5000)] : [])]);
-      let reply: Result | undefined;
       try {
-        signal.throwIfAborted();
-        reply = await result(op, await peer.forward(op, signal));
-      } catch {
-        // Only an authenticated complete response can carry a proof. A failure ends this operation alone.
+        await peer.custody();
+        if (command === "custody") return lifetime;
+        assert(command === "ready" || command === "operation");
+        const op = command === "ready" ? { method: "GET", path: "/health", headers: {}, body: "" } : args as Operation;
+        const size = allowed(op, peer.identity.feedOwner);
+        assert(!size || decode(op.body, size).length > 0);
+        if (command === "operation" && !ready) return null;
+        // A node that accepts and never answers is not ready. The channel stays.
+        const signal = AbortSignal.any([end.signal, cancel.signal, ...(command === "ready" ? [AbortSignal.timeout(5000)] : [])]);
+        let reply: Result | undefined;
+        try {
+          signal.throwIfAborted();
+          reply = await result(op, await peer.forward(op, signal));
+        } catch {
+          // Only an authenticated complete response can carry a proof. A failure ends this operation alone.
+        }
+        await peer.custody();
+        if (command === "ready") {
+          ready = !signal.aborted && reply?.status === 200;
+          return ready ? lifetime : null;
+        }
+        return signal.aborted ? null : reply ?? null;
+      } finally {
+        // Detach this operation's AbortSignal.any from the connection-wide end.signal.
+        cancel.abort();
       }
-      await peer.custody();
-      if (command === "ready") {
-        ready = !signal.aborted && reply?.status === 200;
-        return ready ? lifetime : null;
-      }
-      return signal.aborted ? null : reply ?? null;
     };
     void run().then(result => send({ id, nonce, result })).catch(() => {
       if (id === 1 && !socket.destroyed) refused();
@@ -214,11 +219,14 @@ async function verifyProxyPeer(socket: Socket, port: number, uid: number, signal
 export async function proxy(op: Operation, signal: AbortSignal, site: { serviceIP: string; writerHost: string },
   right: () => Promise<string>,
   endpoint: { port?: number; uid?: () => Promise<number>; tcp?: () => Promise<string>; waitMs?: number; pollMs?: number } = {}) {
+  signal.throwIfAborted();
   const port = endpoint.port ?? WRITER_PORT;
-  const socket = connect({ host: "127.0.0.1", port, signal });
+  const socket = connect({ host: "127.0.0.1", port });
+  const abortSocket = () => socket.destroy();
+  signal.addEventListener("abort", abortSocket, { once: true });
   socket.on("error", () => socket.destroy());
   try {
-    await once(socket, "connect");
+    await once(socket, "connect", { signal });
     const uid = await (endpoint.uid ?? writerProxyUid)();
     await verifyProxyPeer(socket, port, uid, signal, endpoint.tcp ?? (() => readFile("/proc/self/net/tcp", "utf8")),
       endpoint.waitMs ?? acceptWaitMs, endpoint.pollMs ?? acceptPollMs);
@@ -248,7 +256,10 @@ export async function proxy(op: Operation, signal: AbortSignal, site: { serviceI
       if (typeof value === "string") headers.set(k, value);
     }
     return new Response(count ? new Uint8Array(data) : null, { status: reply.statusCode!, headers });
-  } finally { socket.destroy(); }
+  } finally {
+    signal.removeEventListener("abort", abortSocket);
+    socket.destroy();
+  }
 }
 
 async function installed() {

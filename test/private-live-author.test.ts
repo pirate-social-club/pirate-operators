@@ -10,9 +10,12 @@
 //    a non-established state, or a missing /proc/self/net/tcp row is retried or allowed, or reads right() / sends bytes.
 // 8. A proxy that never calls accept() stalls indefinitely instead of failing within the short wait without reading right().
 // 9. Aborting the operation while waiting for accept() fails to stop promptly or still calls right().
+// 10. Completed operations leave abort listeners attached to the connection's long-lived signal, retaining
+//     every uploaded piece in memory for the lifetime of the author process.
+// 11. Cleaning up one operation's abort signal after completion aborts a concurrent operation or nulls its own reply.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { once } from "node:events";
+import { getEventListeners, once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { connect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -397,4 +400,46 @@ test("proxy stops waiting at once when aborted while the listener has not accept
   const elapsed = Date.now() - began;
   assert(elapsed < 500, `abort took too long: ${elapsed}ms`);
   assert.equal(rightCalls, 0);
+});
+
+test("completed operations release their abort signals and proxy listeners without affecting concurrent work", async t => {
+  const releaseSlow = Promise.withResolvers<void>();
+  const seen = new Map<string, AbortSignal>();
+  const { call, lifetime } = await author(t, async (op, signal) => {
+    seen.set(op.path, signal);
+    if (op.path === "/peers") {
+      await releaseSlow.promise;
+      signal.throwIfAborted();
+      return Response.json({ peers: [] });
+    }
+    return health();
+  });
+  assert.equal(await call("ready"), lifetime);
+  assert.equal(seen.get("/health")?.aborted, true, "ready must detach its signal after answering");
+
+  const slow = call("operation", read("/peers"));
+  const fast = await call("operation", read("/chainstate")) as { status: number } | null;
+  assert.equal(fast?.status, 200, "cleaning up the signal must not null the operation's own answer");
+  assert.equal(seen.get("/chainstate")?.aborted, true, "finished operation must detach its signal from the connection");
+  assert.equal(seen.get("/peers")?.aborted, false, "finishing one operation must not abort a concurrent operation");
+
+  releaseSlow.resolve();
+  assert.equal((await slow as { status: number } | null)?.status, 200);
+  assert.equal(seen.get("/peers")?.aborted, true);
+
+  // proxy() itself must leave zero abort listeners on a long-lived caller signal.
+  const selfUid = process.getuid!();
+  const shared = new AbortController();
+  for (let i = 0; i < 3; i++) {
+    const srv = await startListener(t, "immediate");
+    const res = await proxy(read("/health"), shared.signal, proxySite, async () => proxySecret, {
+      port: srv.port,
+      uid: async () => selfUid,
+    });
+    assert.equal(res.status, 200);
+    assert((await srv.bytesReceived()) > 0);
+  }
+  // Allow libuv's socket close phase to emit ClientRequest close and detach its abort listener.
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(getEventListeners(shared.signal, "abort").length, 0, "proxy() must not leak abort listeners");
 });
