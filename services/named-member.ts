@@ -42,10 +42,57 @@ export async function namedSocket(request: Request, db: D1Database, planId: stri
     { headers: { upgrade: "websocket" } });
 }
 
+function runningLiveTarget(method: string, name: string): { broadcastId?: string } | undefined {
+  if (method === "GET" && name === "live/active") return {};
+  const match = /^live\/broadcast\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(\/[^/]+|\/file\/[^/]+)?$/.exec(name);
+  if (!match) return undefined;
+  const suffix = match[2];
+  if (!suffix && method === "GET") return { broadcastId: match[1] };
+  if (method === "POST" && (suffix === "/resume" || suffix === "/heartbeat" || suffix === "/end"))
+    return { broadcastId: match[1] };
+  if (method === "PUT" && suffix?.startsWith("/file/")) return { broadcastId: match[1] };
+  return undefined;
+}
+
+async function hasRunningLive(
+  db: D1Database, communityId: string, target: { broadcastId?: string }, accountId?: string,
+): Promise<boolean> {
+  try {
+    const row = target.broadcastId
+      ? accountId
+        ? await db.prepare(
+            `SELECT 1 FROM live_broadcasts
+             WHERE community_id=? AND broadcast_id=? AND account_id=? AND admission_state IN ('preparing','live')
+             LIMIT 1`,
+          ).bind(communityId, target.broadcastId, accountId).first()
+        : await db.prepare(
+            `SELECT 1 FROM live_broadcasts
+             WHERE community_id=? AND broadcast_id=? AND admission_state IN ('preparing','live')
+             LIMIT 1`,
+          ).bind(communityId, target.broadcastId).first()
+      : accountId
+        ? await db.prepare(
+            `SELECT 1 FROM live_broadcasts
+             WHERE community_id=? AND account_id=? AND admission_state='live'
+             LIMIT 1`,
+          ).bind(communityId, accountId).first()
+        : await db.prepare(
+            `SELECT 1 FROM live_broadcasts
+             WHERE community_id=? AND admission_state='live'
+             LIMIT 1`,
+          ).bind(communityId).first();
+    return row !== null;
+  } catch (error) {
+    if (error instanceof Error && /no such table:\s*live_broadcasts/i.test(error.message)) return false;
+    throw error;
+  }
+}
+
 export async function namedAction(
   request: Request, db: D1Database, planId: string, security: Headers,
   settled: () => Promise<CommunityConfig>, now: () => number, dispatch: (request: Request) => Promise<Response>,
   readBoard?: (postId: string, origin: string, recheck: () => Promise<void>) => Promise<Response>,
+  runningLive?: () => Promise<CommunityConfig>,
 ) {
   const url = new URL(request.url), path = url.pathname + url.search;
   const route = memberAction(path, request.method, request.headers);
@@ -53,13 +100,17 @@ export async function namedAction(
   const name = path.slice(actionPrefix.length);
   const board = /^posts\/(0x[0-9a-f]{64})\/leaderboard$/.exec(name);
   if (board) insist(readBoard && request.url === url.origin + url.pathname, "not_found", 404);
-  const { page, authority, scope } = namedAuthority(request, planId, settled);
-  const context = await authority();
+  const target = runningLive ? runningLiveTarget(route.method, name) : undefined;
+  const { page, authority, scope } = namedAuthority(request, planId, target ? runningLive! : settled);
+  let context = await authority();
   security.set("access-control-allow-origin", page);
   security.set("cache-control", "no-store");
   security.set("vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
   if (board) await emptyBody(request);
   if (request.method === "OPTIONS") {
+    if (target && !await hasRunningLive(db, context.communityId, target)) {
+      context = await namedAuthority(request, planId, settled).authority();
+    }
     security.set("access-control-allow-methods", route.method);
     security.set("access-control-allow-headers", route.fields.join(", "));
     return new Response(null, { status: 204, headers: security });
@@ -69,7 +120,16 @@ export async function namedAction(
     insist((await authority()).origin === context.origin, "community_authority_changed", 409);
   });
   const payer = name.startsWith("payer/");
-  const session = payer ? undefined : await namedAccountSession(request, db, context, now(), "action", route);
+  let session = payer ? undefined : await namedAccountSession(request, db, context, now(), "action", route);
+  if (target && (!session || !await hasRunningLive(db, context.communityId, target, session.account_id))) {
+    const fresh = await namedAuthority(request, planId, settled).authority();
+    if (fresh.origin !== context.origin) {
+      context = fresh;
+      session = await namedAccountSession(request, db, context, now(), "action", route);
+    } else {
+      context = fresh;
+    }
+  }
   const headers = new Headers({ origin: context.service, accept: route.answer.type });
   for (const field of route.fields)
     if (field !== "authorization") headers.set(field, request.headers.get(field)!);

@@ -144,6 +144,7 @@ async function setupFixture(t: TestContext) {
     settledConfiguration: readConfig,
     onlySlow: () => false,
     releaseRuntime: () => ({ liveTransport: writer }) as ReturnType<NonNullable<CommunityDependencies["releaseRuntime"]>>,
+    liveWriter: () => writer,
     verifyLogin: verifyLoginOffline,
     creatorHealth: async () => assert.fail("no creator service expected"),
   };

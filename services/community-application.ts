@@ -1852,13 +1852,18 @@ async function communityFetchBusiness(
       insist(!ports.onlySlow?.(), "community_authority_unavailable", 503);
       return current;
     };
+    const runningLiveMember = env.PUBLIC_RESULTS && env.LIVE_WAIT_UNTIL
+      ? async () => checkedConfiguration(await runningLiveConfiguration(
+          env.PUBLIC_RESULTS!, context.communityId, settledMember, env.LIVE_WAIT_UNTIL!))
+      : undefined;
     if (web2 && url.pathname.startsWith(actionPrefix)) {
       const named = /^posts\/(0x[0-9a-f]{64})\/leaderboard$/.exec(url.pathname.slice(actionPrefix.length));
       const host = named ? await boardAuthority(named[1]) : undefined, now = ports.now ?? Date.now;
       return await namedAction(request, env.DB, deployment.planId, security, settledMember, now,
         inner => communityFetch(inner, env, providedPorts, { timing, discussion }),
         host && (async (postId, origin, recheck) => reply(await launchSongBoard(
-          request, env.DB, deployment, bytes32(postId), host, now, { origin, recheck }))));
+          request, env.DB, deployment, bytes32(postId), host, now, { origin, recheck }))),
+        runningLiveMember);
     }
     // Only the installed server passes a dispatch. A profile that is damaged,
     // uncertain or not admitted still counts as selected.
