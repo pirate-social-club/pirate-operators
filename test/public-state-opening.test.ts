@@ -311,11 +311,16 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
   await t.test("without its full check an opened page is gone after 45 s on an ordinary day and after 24 h in an outage", async () => {
     restart();
     assert.equal(await openPublicPage(env), "opened");
-    now += 45_001;
-    assert.equal(store.peek(`songs:${communityId}`), undefined, "gone from normal 90 s reuse after 45 s");
-    assert.deepEqual(await fromMemory(), { status: [200, 200, 200], songs: 1, clips: ids });
-    now += 24 * 60 * MINUTE;
-    await refused();
+    const savedNow = now;
+    try {
+      now += 45_001;
+      assert.equal(store.peek(`songs:${communityId}`), undefined, "gone from normal 90 s reuse after 45 s");
+      assert.deepEqual(await fromMemory(), { status: [200, 200, 200], songs: 1, clips: ids });
+      now += 24 * 60 * MINUTE;
+      await refused();
+    } finally {
+      now = savedNow + 45_001;
+    }
   });
 
   await t.test("the first save does not write fewer clips than are known", async () => {
