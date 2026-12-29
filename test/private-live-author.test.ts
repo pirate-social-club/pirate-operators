@@ -135,6 +135,10 @@ test("only a refused first message says so, once, and never why", async t => {
 const proxySite = { serviceIP: "127.0.0.1", writerHost: "writer.example.test" };
 const proxySecret = "s".repeat(40);
 const tcpAddress = (port: number) => "0100007F:" + port.toString(16).toUpperCase().padStart(4, "0");
+const listenerUid = () => {
+  const uid = process.getuid!();
+  return uid > 0 ? uid : 65534;
+};
 
 // Real kernel TCP listener whose accept() waits for a line on stdin (or never runs).
 async function startListener(t: TestContext, mode: "gated" | "immediate" | "never") {
@@ -162,7 +166,12 @@ async function startListener(t: TestContext, mode: "gated" | "immediate" | "neve
     "    conn.close()",
     "s.close()",
   ].join("\n");
-  const child = spawn("/usr/bin/python3", ["-I", "-B", "-c", script, mode], { stdio: ["pipe", "pipe", "inherit"] });
+  const uid = listenerUid();
+  const child = spawn("/usr/bin/python3", ["-I", "-B", "-c", script, mode], {
+    cwd: "/",
+    stdio: ["pipe", "pipe", "inherit"],
+    ...(process.geteuid!() === 0 ? { uid, gid: uid } : {}),
+  });
   t.after(() => {
     child.stdin.end();
     if (child.exitCode === null) child.kill("SIGKILL");
@@ -217,7 +226,7 @@ function rewriteListenerUid(table: string, port: number, newUid: number) {
 }
 
 test("proxy waits briefly when the writer proxy accepts late, including Linux 6.8 uid 0", async t => {
-  const selfUid = process.getuid!();
+  const selfUid = listenerUid();
   assert(selfUid > 0);
 
   // 1. Real kernel accept queue: server does not call accept() until after the first /proc/self/net/tcp read.
@@ -277,7 +286,7 @@ test("proxy waits briefly when the writer proxy accepts late, including Linux 6.
 });
 
 test("proxy refuses a stranger account, root listener or root-accepted socket, bad state, or missing row at once", async t => {
-  const selfUid = process.getuid!();
+  const selfUid = listenerUid();
 
   // Stranger account (real accepted socket owned by selfUid when proxy expects selfUid + 1).
   const stranger = await startListener(t, "immediate");
@@ -360,7 +369,7 @@ test("proxy refuses a stranger account, root listener or root-accepted socket, b
 });
 
 test("proxy refuses a listener that never accepts after the short wait without reading right()", async t => {
-  const selfUid = process.getuid!();
+  const selfUid = listenerUid();
   const stuck = await startListener(t, "never");
   let rightCalls = 0, reads = 0;
   const began = Date.now();
@@ -381,7 +390,7 @@ test("proxy refuses a listener that never accepts after the short wait without r
 });
 
 test("proxy stops waiting at once when aborted while the listener has not accepted", async t => {
-  const selfUid = process.getuid!();
+  const selfUid = listenerUid();
   const stuck = await startListener(t, "never");
   const controller = new AbortController();
   let rightCalls = 0;
@@ -428,7 +437,7 @@ test("completed operations release their abort signals and proxy listeners witho
   assert.equal(seen.get("/peers")?.aborted, true);
 
   // proxy() itself must leave zero abort listeners on a long-lived caller signal.
-  const selfUid = process.getuid!();
+  const selfUid = listenerUid();
   const shared = new AbortController();
   for (let i = 0; i < 3; i++) {
     const srv = await startListener(t, "immediate");
