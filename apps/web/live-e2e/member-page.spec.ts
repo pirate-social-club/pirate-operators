@@ -478,6 +478,45 @@ test("packed phone chooses a video for a song and sees it on the public feed", a
   expect(visitor.refused).toEqual([]);
 });
 
+test("packed desktop video composer previews and plays the song through the approved service", async ({ browser }) => {
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 800 },
+    isMobile: false,
+    hasTouch: false,
+    serviceWorkers: "block",
+  });
+  const page = await context.newPage();
+  try {
+    await page.addInitScript(() => {
+      const list: string[] = [];
+      (window as Window & { __cspViolations?: string[] }).__cspViolations = list;
+      document.addEventListener("securitypolicyviolation", event => {
+        list.push(event.violatedDirective + " " + event.blockedURI);
+      });
+    });
+    const visitor = await phone(page, host);
+    await posting(page, host, origin, canonicalOrigin, communityId, true);
+    const loaded = page.waitForResponse(origin + "/api/named/actions/profile/owner");
+    await page.goto(host + "/#song-" + catalogPostId);
+    await loaded;
+    await page.getByRole("button", { name: "Post options" }).click();
+    await page.getByRole("menuitem", { name: "Make a video", exact: true }).click();
+    const audio = page.locator('section[aria-label="Song excerpt"] audio');
+    await expect(audio).toHaveAttribute("src", /^blob:/, { timeout: 10000 });
+    await expect.poll(() => audio.evaluate((el: HTMLAudioElement) =>
+      el.error === null && el.readyState >= 1 && Number.isFinite(el.duration) && el.duration > 0), { timeout: 10000 }).toBe(true);
+    await page.getByRole("button", { name: "Change", exact: true }).click();
+    await page.locator('ul[aria-label="Songs"] button').first().click();
+    await expect(page.locator(`button[aria-label="Pause ${title}"][aria-pressed="true"]`)).toBeVisible({ timeout: 10000 });
+    const cspViolations = await page.evaluate(() =>
+      (window as Window & { __cspViolations?: string[] }).__cspViolations ?? []);
+    expect(cspViolations).toEqual([]);
+    expect(visitor.refused).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
+
 
 test.afterEach(async ({ page }, info) => {
   if (info.status !== info.expectedStatus && info.title.startsWith("packed phone"))
