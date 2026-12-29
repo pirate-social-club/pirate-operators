@@ -90,16 +90,16 @@ async function verifyEffects(v: Verified, plan: Plan, step: Step, receipt: Trans
   return expiry;
 }
 
-export async function canonical(v: Verified, pin: Pin) {
-  evidence(pin.number <= v.reader.block.number, "checkpoint_orphaned");
-  const block = await v.reader.client.getBlock({ blockNumber: pin.number }).catch(() => null);
+async function canonical(reader: PinnedV4Reader, pin: Pin) {
+  evidence(pin.number <= reader.block.number, "checkpoint_orphaned");
+  const block = await reader.client.getBlock({ blockNumber: pin.number }).catch(() => null);
   evidence(block?.hash === pin.hash && block.number === pin.number, "checkpoint_orphaned");
 }
 
 // Check for an already executed handoff before evaluating fresh eligibility.
 // A matching effect only justifies a hold. It can never substitute for proof.
 export async function checkUnreported(v: Verified, latest: PinnedV4Reader, plan: Plan, step: Step, allowance: bigint) {
-  await canonical(v, step.baseline);
+  await canonical(latest, step.baseline);
   const { terms, scope, order } = plan;
   if (step.method === "approve" || step.method === "reset" || terms.totalCost > 0n) {
     evidence(allowance === step.allowance, "missing_transaction_hash");
@@ -121,7 +121,7 @@ export async function checkUnreported(v: Verified, latest: PinnedV4Reader, plan:
 export async function confirm(v: Verified, plan: Plan, step: Step, hash: Hex, last?: Proof): Promise<Proof> {
   try {
     const { client, block: head } = v.reader;
-    await canonical(v, step.baseline);
+    await canonical(v.reader, step.baseline);
     const receipt = await client.getTransactionReceipt({ hash });
     const { block, transaction: tx } = await canonicalReceiptTransaction(client, { hash, receipt, head: head.number });
     const call = unsigned(plan, step);
@@ -142,8 +142,10 @@ export async function confirm(v: Verified, plan: Plan, step: Step, hash: Hex, la
   }
 }
 
-export async function verifyHistory(v: Verified, plan: Plan) {
-  await canonical(v, plan.pin);
+export async function verifyHistory(v: Verified, plan: Plan, latest = v.reader) {
+  // Reviews can be pinned above safe. Confirmed receipts and their baselines
+  // always require safe inclusion, even when the tip is further ahead.
+  await canonical(plan.progress.confirmed.length ? v.reader : latest, plan.pin);
   const confirmed: Proof[] = [];
   for (const proof of plan.progress.confirmed) {
     const current = await confirm(v, plan, proof, proof.hashTx, confirmed.at(-1));

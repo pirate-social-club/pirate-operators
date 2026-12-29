@@ -385,7 +385,7 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     });
   }
 
-  await scenario("a branch shorter than the review pin holds the paid renewal", async () => {
+  for (const first of ["old resume", "fresh preview"]) await scenario("renewal reorg before " + first, async () => {
     await write("gift", "reef", signer);
     await approve(100n * unit);
     const fork = await testClient.snapshot();
@@ -396,14 +396,35 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     await testClient.revert({ id: fork });
     await at(BigInt(q.latestBlock.timestamp) + 20n);
     assert.ok((await publicClient.getBlock()).number < BigInt(q.latestBlock.number));
-    const lost = await resume(q, undefined, 200, "renew");
-    assert.equal(lost.status, "waiting");
-    assert.equal(lost.reason, "checkpoint_orphaned");
-    assert.equal(paymentState(q).held, 1);
+    if (first === "old resume") {
+      const lost = await resume(q, undefined, 200, "renew");
+      assert.equal(lost.status, "waiting");
+      assert.equal(lost.reason, "checkpoint_orphaned");
+      assert.equal(paymentState(q).held, 1);
+    }
     await testClient.mine({ blocks: 12 });
     const fresh = await renew(1, "reef");
     assert.equal(fresh.terms.proposedExpiry, q.terms.proposedExpiry);
-    assert.equal((await preview(fresh, 200, "renew")).reason, "reconcile_previous_payment");
+    const blocked = await preview(fresh, 200, "renew");
+    assert.equal(blocked.status, "waiting");
+    assert.equal(blocked.reason, "reconcile_previous_payment");
+    assert.equal(paymentState(q).held, 1);
+    assert.equal(paymentState(fresh).held, 0);
+    await at(BigInt(q.deadline) + 1n);
+    assert.equal((await preview(await renew(1, "reef"), 200, "renew")).reason, "reconcile_previous_payment");
+    assert.equal((await preview(await buy())).status, "ready");
+  });
+
+  await scenario("a free renewal lost in a fork still blocks a second extension before its deadline", async () => {
+    await write("gift", "ship", signer);
+    const q = await renew();
+    const pay = await preview(q, 200, "renew");
+    const fork = await testClient.snapshot();
+    assert.equal((await resume(q, await execute(pay.call), 200, "renew")).status, "complete");
+    await testClient.revert({ id: fork });
+    await at(BigInt(q.latestBlock.timestamp) + 20n);
+    assert.equal((await preview(await renew(), 200, "renew")).reason, "reconcile_previous_payment");
+    assert.equal(paymentState(q).held, 1);
   });
 
   await scenario("re-inclusion at a later height replaces only the location of a renewal proof", async () => {
@@ -429,7 +450,12 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     assert.equal(receipt.status, "success");
     assert.ok(receipt.blockNumber > BigInt(done.confirmed[0].number));
     await at(BigInt(q.deadline) + 1n);
+    // A new review must reconcile the old payment even before the old quote is reopened.
+    assert.equal((await preview(await renew(1, "reef"), 200, "renew")).call.method, "renew");
+    const prior = paymentState(q);
+    assert.equal(prior.held, 0);
     const restored = await resume(q, hash, 200, "renew");
+    assert.deepEqual(paymentState(q), prior);
     assert.equal(restored.status, "complete");
     assert.deepEqual(restored.confirmed, [{ ...done.confirmed[0], number: String(receipt.blockNumber),
       hash: receipt.blockHash, transactionIndex: receipt.transactionIndex }]);
@@ -530,6 +556,68 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     assert.equal(paymentState(other).held, 1);
     assert.equal((await resume(other)).call.method, "register");
     assert.equal((await resume(first, undefined, 409)).error, "already_consumed");
+  });
+
+  for (const lagAt of ["quote", "approval"]) {
+    await scenario("canonical one-block lag at " + lagAt + " does not strand an unsigned approval", async () => {
+      const pinned = numberToHex((await publicClient.getBlock()).number);
+      if (lagAt === "quote") {
+        lag = pinned;
+        await testClient.mine({ blocks: 1 });
+      }
+      const q = await buy();
+      if (lagAt === "approval") {
+        lag = pinned;
+        await testClient.mine({ blocks: 1 });
+      }
+      const approval = await preview(q);
+      assert.equal(approval.call.method, "approve");
+      assert.equal((await resume(q)).status, "ready");
+      assert.equal(paymentState(q).held, 0);
+      lag = undefined;
+      await stack.settle();
+      assert.deepEqual((await resume(q)).call, approval.call);
+      await at(BigInt(q.deadline) + 1n);
+      assert.equal((await resume(q, undefined, 409)).error, "deadline_expired");
+      assert.equal((await preview(await buy())).status, "ready");
+    });
+  }
+
+  for (const recovery of ["before deadline", "after deadline"]) {
+    await scenario("restoring approval history " + recovery + " releases an unsigned registration", async () => {
+      const q = await buy();
+      submitted = await execute((await preview(q)).call);
+      const registration = await resume(q, submitted);
+      assert.equal(registration.call.method, "register");
+      corrupt = "orphan";
+      assert.equal((await resume(q)).reason, "receipt_unconfirmed");
+      assert.equal(paymentState(q).held, 1);
+      corrupt = undefined;
+      if (recovery === "before deadline") {
+        assert.deepEqual((await resume(q, submitted)).call, registration.call);
+        assert.equal(paymentState(q).held, 0);
+      }
+      await at(BigInt(q.deadline) + 1n);
+      assert.equal((await resume(q, undefined, 409)).error, "deadline_expired");
+      assert.equal(paymentState(q).held, 0);
+      assert.equal((await preview(await buy())).call.method, "register");
+    });
+  }
+
+  await scenario("an approval receipt outage cannot erase a missing registration hash", async () => {
+    const q = await buy();
+    submitted = await execute((await preview(q)).call);
+    const registration = await resume(q, submitted);
+    const fork = await testClient.snapshot();
+    await execute(registration.call);
+    assert.equal((await resume(q)).reason, "missing_transaction_hash");
+    corrupt = "orphan";
+    assert.equal((await resume(q)).reason, "receipt_unconfirmed");
+    corrupt = undefined;
+    await testClient.revert({ id: fork });
+    assert.equal((await resume(q)).reason, "missing_transaction_hash");
+    assert.equal(paymentState(q).held, 1);
+    assert.equal((await preview(await buy(2))).reason, "reconcile_previous_payment");
   });
 
   for (const initial of [0n, 1n]) {

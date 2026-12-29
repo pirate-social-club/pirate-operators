@@ -19,6 +19,7 @@ export type Progress = {
   confirmed: Proof[]; step?: Step; pending?: Hex; hold?: string; conflict?: string;
 };
 export type Plan = Quote & { quoteId: Hex; consent?: Consent; progress: Progress; version: number };
+export type CheckedPayment = { plan: Plan; confirmed: Proof[] };
 
 function encode(value: unknown) {
   return JSON.stringify(value, (_, v) => typeof v === "bigint" ? { $integer: String(v) } : v);
@@ -29,6 +30,26 @@ function decode(value: string) {
 }
 export function digest(value: unknown): Hex {
   return `0x${createHash("sha256").update(encode(value)).digest("hex")}`;
+}
+
+function paymentKey(plan: Plan) {
+  return digest([plan.scope, plan.order.signer, plan.terms.nameKey]);
+}
+
+function readPlan(row: Record<string, unknown>): Plan {
+  const quote = decode(String(row.quote));
+  check(digest(quote) === row.id);
+  return { ...quote, quoteId: row.id, consent: row.consent && decode(String(row.consent)),
+    progress: decode(String(row.progress)), version: Number(row.version) };
+}
+
+// The partial index includes completions persisted by earlier versions too.
+function completed(db: DatabaseSync, plan: Plan) {
+  const key = paymentKey(plan);
+  return db.prepare(`SELECT * FROM member_payment WHERE id<>?
+    AND json_extract(quote,'$.terms.nameKey')=? AND json_extract(quote,'$.order.signer')=?
+    AND json_type(progress,'$.confirmed[#-1].expiry') IS NOT NULL ORDER BY id`)
+    .all(plan.quoteId, plan.terms.nameKey, plan.order.signer).map(readPlan).filter(p => paymentKey(p) === key);
 }
 
 // Never install even a single table into an existing claims, policy or write database.
@@ -44,6 +65,9 @@ export function paymentStore(path: string) {
         held_payment TEXT
       ) STRICT;
       CREATE INDEX IF NOT EXISTS payment_holds ON member_payment(held_payment) WHERE held_payment IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS payment_completions ON member_payment(
+        json_extract(quote,'$.terms.nameKey'), json_extract(quote,'$.order.signer'), id
+      ) WHERE json_type(progress,'$.confirmed[#-1].expiry') IS NOT NULL;
       CREATE TABLE IF NOT EXISTS member_settlement (
         chain INTEGER NOT NULL, hash TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(chain,hash)
       ) STRICT`);
@@ -55,15 +79,12 @@ export function paymentStore(path: string) {
   function get(quoteId: Hex): Plan | undefined {
     return use(db => {
       const row = db.prepare("SELECT * FROM member_payment WHERE id=?").get(quoteId);
-      if (!row) return;
-      const quote = decode(String(row.quote));
-      check(digest(quote) === quoteId);
-      return { ...quote, quoteId, consent: row.consent && decode(String(row.consent)),
-        progress: decode(String(row.progress)), version: Number(row.version) };
+      return row && readPlan(row);
     });
   }
   return {
     get,
+    completed: (plan: Plan) => use(db => completed(db, plan)),
     quote(quote: Quote) {
       const id = digest(quote);
       use(db => db.prepare("INSERT INTO member_payment VALUES (?,?,NULL,?,0,NULL) ON CONFLICT(id) DO NOTHING")
@@ -72,7 +93,7 @@ export function paymentStore(path: string) {
     },
     // Only the initial acceptance can set consent. Consume proof and advance
     // that exact version together, including when two workers race on resume.
-    save(plan: Plan, progress: Progress, consent = plan.consent): Plan {
+    save(plan: Plan, progress: Progress, consent = plan.consent, verified?: CheckedPayment[]): Plan {
       return use(db => {
         function update(state: Progress, held: Hex | null) {
           const result = db.prepare(`UPDATE member_payment SET consent=coalesce(consent,?),progress=?,held_payment=?,version=version+1
@@ -83,7 +104,18 @@ export function paymentStore(path: string) {
         try {
           // A different block or duration creates a different quote. It must
           // never circumvent a pending or orphaned step for the same name.
-          const key = digest([plan.scope, plan.order.signer, plan.terms.nameKey]);
+          const key = paymentKey(plan);
+          if (verified) {
+            // No other completion may slip between the network reads and handoff.
+            const current = completed(db, plan);
+            evidence(current.length === verified.length && current.every((prior, i) =>
+              prior.quoteId === verified[i].plan.quoteId && prior.version === verified[i].plan.version), "progress_changed");
+            for (const { plan: prior, confirmed } of verified) {
+              if (!prior.progress.hold && encode(confirmed) === encode(prior.progress.confirmed)) continue;
+              db.prepare(`UPDATE member_payment SET progress=?, held_payment=NULL, version=version+1 WHERE id=?`)
+                .run(encode({ confirmed }), prior.quoteId);
+            }
+          }
           const held = progress.pending || progress.hold ? key : null;
           // Reject stale resumes before trying to consume the same receipt.
           update(progress, held);

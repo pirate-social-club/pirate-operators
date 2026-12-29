@@ -7,7 +7,7 @@ import { parseSharedRegistrySourceV4, verifySharedSourceV4, type SharedV4SourceO
   from "../packages/community-names/v4-source.ts";
 import { agreed, funds, latestReader, terms, verifyAsset, YEAR, type Asset, type Order }
   from "../packages/community-names/member-payment-terms.ts";
-import { paymentStore, type Consent, type Plan, type Progress, type Scope }
+import { paymentStore, type CheckedPayment, type Consent, type Plan, type Progress, type Scope }
   from "../packages/community-names/member-payment-store.ts";
 import { checkUnreported, confirm, drift, nextStep, simulate, verifyHistory } from "../packages/community-names/member-payment-evidence.ts";
 import { claimsSnapshot, reminders, selection } from "../packages/community-names/member-payment-reminders.ts";
@@ -100,6 +100,32 @@ function attachHint(plan: Plan, hint: Hex, store: ReturnType<typeof paymentStore
   check(p.conflict !== "already_consumed", "already_consumed");
   check(p.step && (!p.pending || p.pending === hint), "replacement_requires_review");
   return p.pending ? plan : store.save(plan, { ...p, pending: hint });
+}
+
+function historicalHold(reason?: string) {
+  return reason === "receipt_unconfirmed" || reason === "checkpoint_orphaned";
+}
+
+async function priorPayments(v: Awaited<ReturnType<typeof verifySharedSourceV4>>, store: ReturnType<typeof paymentStore>,
+                             plan: Plan) {
+  const verified: CheckedPayment[] = [];
+  for (const prior of store.completed(plan)) {
+    // A free extension cannot cause a payment or execute again after its
+    // deadline. Keep it in the version check without rewriting its evidence.
+    if (prior.terms.totalCost === 0n && plan.terms.totalCost === 0n &&
+        prior.deadline < v.reader.block.timestamp && !prior.progress.hold) {
+      verified.push({ plan: prior, confirmed: prior.progress.confirmed });
+      continue;
+    }
+    try {
+      verified.push({ plan: prior, confirmed: await verifyHistory(v, prior) });
+    } catch (error) {
+      if (!(error instanceof WriteIssue)) throw error;
+      if (!prior.progress.hold) store.save(prior, { ...prior.progress, hold: error.message });
+      throw new WriteIssue(202, "reconcile_previous_payment");
+    }
+  }
+  return verified;
 }
 
 // Unmounted. The only network dependency is a host-selected local read endpoint.
@@ -203,7 +229,7 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
         requireV4(row && order && scope, "invalid_config");
         if (plan) {
           const p = plan.progress;
-          const confirmed = await verifyHistory(v, plan);
+          const confirmed = await verifyHistory(v, plan, latest);
           next = equal(confirmed, p.confirmed) ? p : { ...p, confirmed };
           // With no outstanding handoff, verified history resolves the hold.
           // A missing hash for an issued call still needs explicit evidence.
@@ -256,7 +282,10 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
         requireV4(next, "missing_progress");
         const last = next.confirmed.at(-1);
         if (last?.reverted) throw new WriteIssue(409, "reverted");
-        if (next.step && !next.pending) await checkUnreported(v, latest, plan, next.step, allowance);
+        if (next.step && !next.pending) {
+          await checkUnreported(v, latest, plan, next.step, allowance);
+          if (historicalHold(next.hold)) next = { ...next, hold: undefined };
+        }
         if (next.conflict) throw new WriteIssue(409, next.conflict);
         check(latest.block.timestamp <= plan.deadline, "deadline_expired");
         const current = await terms(v, latest, row, order, true);
@@ -265,12 +294,13 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
         evidence(!next.hold, next.hold);
         const accepted = { ...plan, consent: plan.consent ?? consent };
         const step = next.step ?? nextStep(accepted, allowance, latest);
-        const call = money.balance >= current.totalCost ? await simulate(latest, accepted, step) : undefined;
+        const verified = money.balance >= current.totalCost ? await priorPayments(v, store, plan) : undefined;
+        const call = verified ? await simulate(latest, accepted, step) : undefined;
         await finish();
         if (!plan.consent && consent?.choice?.makePrimary) {
           check(selection(path, deployment, subjectId) === plan.selectionRevision, "selection_changed");
         }
-        plan = store.save(plan, call ? { ...next, step } : next, accepted.consent);
+        plan = store.save(plan, call ? { ...next, step } : next, accepted.consent, verified);
         return json({ status: call ? "ready" : "insufficient_funds", ...review(plan), ...pins, ...money, call });
       } finally {
         if (!finished) await finish();
@@ -281,7 +311,8 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
         const p = plan.progress;
         // Waiting for another quote's hold must not create a second hold.
         if (error.status === 202 && error.message !== "reconcile_previous_payment" &&
-            (p.step || p.confirmed.length) && !p.pending && p.hold !== error.message) {
+            (p.step || p.confirmed.length) && !p.pending && p.hold !== error.message &&
+            (!p.hold || historicalHold(p.hold))) {
           store.save(plan, { ...p, hold: error.message });
         }
         if (error.status === 409 && (p.step || (next && next !== p)) && error.message !== "already_consumed") {
