@@ -1021,3 +1021,155 @@ test("scheduled recovery saves progress within 13 s per round under worst-case 2
     assert.equal(writes.length, 1, `feed slot ${slot} was written ${writes.length} times`);
   }
 });
+
+test("ordinary paid finishExpired with triedMedia and an unresolved feed intent stays within DISPATCH_MS and lets another Live recover", { timeout: 120_000 }, async (t) => {
+  const f = await setupBroadcast(t);
+  const tr = f.makeTransport();
+
+  // Live 1: confirmed segment 1 and playlist 1, then pending media + an unresolved feed intent.
+  await f.accept(tr, "init.m4s", "init");
+  await f.accept(tr, "segment-1.m4s", "piece-1");
+  await f.accept(tr, "live.m3u8", manifest(1));
+  await tr.drain(f.broadcast);
+  assert.equal(f.bee.feedPayloads.length, 1);
+
+  const now = Date.now();
+  const hangDigests = new Set<string>();
+  const seedHangEvents = [];
+  for (let i = 2; i <= 5; i++) {
+    const body = bytes(`hang-piece-${i}`);
+    const digest = sha(body);
+    hangDigests.add(digest);
+    const seq = 2 + i;
+    await f.media.put(
+      `live/${f.broadcast.communityId}/broadcast/${f.broadcast.id}/swarm-version/${String(seq).padStart(8, "0")}/segment-${i}.m4s`,
+      body,
+      { customMetadata: { ingestsha256: digest, orderedsegment: "1", segmenttiming: `2,${timeAt(i)}` } },
+    );
+    seedHangEvents.push(
+      f.db.prepare(
+        `INSERT INTO live_swarm_publication_events
+         (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts,ingest_sha256,capture_completed_at_ms)
+         VALUES(?,?,?,?,?,'pending',?,?,0,?,?)`,
+      ).bind(f.broadcast.communityId, f.broadcast.id, seq, `segment-${i}.m4s`, "media", body.byteLength, now, digest, now),
+    );
+  }
+  const unresolvedSeq = 8;
+  const plBody = bytes(manifest(2));
+  const plDigest = sha(plBody);
+  await f.media.put(
+    `live/${f.broadcast.communityId}/broadcast/${f.broadcast.id}/swarm-version/${String(unresolvedSeq).padStart(8, "0")}/live.m3u8`,
+    plBody,
+    { customMetadata: { ingestsha256: plDigest } },
+  );
+  seedHangEvents.push(
+    f.db.prepare(
+      `INSERT INTO live_swarm_publication_events
+       (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts,ingest_sha256,capture_completed_at_ms,feed_index,payload_sha256,error)
+       VALUES(?,?,?,?,?,'uploading',?,?,1,?,?,?,?,?)`,
+    ).bind(
+      f.broadcast.communityId, f.broadcast.id, unresolvedSeq, "live.m3u8", "playlist",
+      plBody.byteLength, now, plDigest, now, slotHex(1), word("unresolved-intent"), "swarm_paid_soc_outstanding@1",
+    ),
+  );
+  await f.db.batch(seedHangEvents);
+  await f.db
+    .prepare("UPDATE live_swarm_publications SET next_sequence=?, lease_owner=NULL, lease_expires_at_ms=0 WHERE community_id=? AND broadcast_id=?")
+    .bind(unresolvedSeq + 1, f.broadcast.communityId, f.broadcast.id)
+    .run();
+  await f.db
+    .prepare(
+      `UPDATE live_broadcasts
+       SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?), updated_at_ms=?
+       WHERE community_id=? AND broadcast_id=?`,
+    )
+    .bind(now - 120_000, now - 10_000, f.broadcast.communityId, f.broadcast.id)
+    .run();
+
+  // Live 2: a healthy ended replay waiting behind Live 1 in the same community.
+  const id2 = crypto.randomUUID();
+  const setup2 = crypto.randomUUID();
+  const postId2 = "0x" + word("post-2-" + crypto.randomUUID());
+  const capture2 = crypto.randomUUID();
+  const claim2 = { order: hashJson("order2"), tx: hashJson("tx2"), batch: hashJson(BATCH), binding: hashJson("binding2") };
+  const broadcast2: LiveBroadcastView & { hostCapture: { id: string; lastAtMs: number }; paidAdmission: unknown } = {
+    ...f.broadcast,
+    id: id2,
+    setupId: setup2,
+    postId: postId2,
+    slug: "storage-outage-2",
+    postPath: "/posts/storage-outage-2/",
+    hostCapture: { id: capture2, lastAtMs: now },
+    paidAdmission: {
+      ...claim2,
+      writer: paidWriterRecord(
+        { communityId: f.broadcast.communityId, setupId: setup2, accountId: f.broadcast.accountId, hostWallet: HOST },
+        OWNER, BATCH, claim2,
+      ),
+    },
+  };
+  await f.db
+    .prepare(
+      `INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,broadcast_json,admitted_at_ms,created_at_ms,updated_at_ms)
+       VALUES(?,?,?,?,?,?,'live',?,?,?,?)`,
+    )
+    .bind(f.broadcast.communityId, id2, setup2, f.broadcast.accountId, postId2, broadcast2.slug, JSON.stringify(broadcast2), now, now, now)
+    .run();
+  await tr.accept({
+    broadcast: broadcast2, path: "init.m4s", bytes: bytes("init-2"), captureId: capture2,
+    orderedCapture: true, contentType: "video/mp4", captureCompletedAtMs: now,
+  });
+  await tr.accept({
+    broadcast: broadcast2, path: "segment-1.m4s", bytes: bytes("live2-piece-1"), captureId: capture2,
+    orderedCapture: true, contentType: "video/mp4", captureCompletedAtMs: now, segmentTiming: `2,${timeAt(1)}`,
+  });
+  await tr.accept({
+    broadcast: broadcast2, path: "live.m3u8", bytes: bytes(manifest(1)), captureId: capture2,
+    orderedCapture: true, contentType: "application/vnd.apple.mpegurl", captureCompletedAtMs: now,
+  });
+  await tr.drain(broadcast2);
+  await f.db
+    .prepare(
+      `UPDATE live_broadcasts
+       SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?), updated_at_ms=?
+       WHERE community_id=? AND broadcast_id=?`,
+    )
+    .bind(now - 120_000, now, f.broadcast.communityId, id2)
+    .run();
+
+  // Hang only Live 1's pending media uploads until the request signal aborts.
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const req = new Request(input, init);
+    const url = new URL(req.url);
+    if (url.origin === NODE && req.method === "POST" && url.pathname === "/bzz") {
+      const body = new Uint8Array(await req.clone().arrayBuffer());
+      if (hangDigests.has(sha(body))) {
+        await new Promise<never>((_, reject) => {
+          if (req.signal.aborted) { reject(req.signal.reason); return; }
+          req.signal.addEventListener("abort", () => reject(req.signal.reason), { once: true });
+        });
+      }
+    }
+    return origFetch(req);
+  };
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  const startedAt = Date.now();
+  await tr.recover!();
+  const elapsedMs = Date.now() - startedAt;
+
+  // Live 1 gets two bounded DISPATCH_MS slices (storeLastMedia + finishExpired), never an unbounded pump.
+  assert.ok(elapsedMs < 65_000, `recover() took ${elapsedMs} ms; finishExpired with triedMedia + unresolved intent must stay bounded by DISPATCH_MS`);
+
+  // Live 2 must have received its turn and closed its replay in the same recover() call.
+  const live2Row = await f.db
+    .prepare("SELECT admission_state, broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?")
+    .bind(f.broadcast.communityId, id2)
+    .first<{ admission_state: string; broadcast_json: string }>();
+  assert.equal(live2Row?.admission_state, "ended");
+  assert.equal((JSON.parse(live2Row!.broadcast_json) as { replayPending?: boolean }).replayPending, undefined,
+    "Live 2 must finish closing its replay after Live 1's bounded turn");
+  const live2Replay = await tr.readPlaylist(broadcast2);
+  assert.ok(live2Replay && new TextDecoder().decode(live2Replay).includes("#EXT-X-ENDLIST"));
+});

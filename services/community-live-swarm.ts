@@ -2592,7 +2592,7 @@ export function createSwarmLiveTransport(
         }`, scheduled ? [broadcast.communityId, broadcast.id, broadcast.communityId, broadcast.id] : [broadcast.communityId, broadcast.id]);
       }
       const runtime = runtimeFor(broadcast);
-      await pump(broadcast, runtime, undefined, scheduled ? scheduled.deadlineMs : pumpPaidMedia ? Date.now() + DISPATCH_MS : undefined);
+      await pump(broadcast, runtime, undefined, scheduled ? scheduled.deadlineMs : "paidOwner" in config ? Date.now() + DISPATCH_MS : undefined);
       await waitForRuntime(runtime);
       rows = await events(broadcast);
     }
