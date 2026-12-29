@@ -611,8 +611,8 @@ export async function publicPlaylistVersion(
 }
 
 export function createSwarmLiveTransport(
-  db: D1Database,
-  bucket: R2Bucket,
+  rawDb: D1Database,
+  rawBucket: R2Bucket,
   config: PublicationConfig,
   options?: {
     recoverOnStart?: boolean;
@@ -671,6 +671,63 @@ export function createSwarmLiveTransport(
   const scheduledExhausted = (reserveMs = SETTLE_MS) =>
     scheduled !== undefined && (closed || !!scheduledSignal?.aborted ||
       !!(route && !route.current()) || Date.now() >= scheduled.deadlineMs - reserveMs);
+  const boundLocal = <T>(call: () => Promise<T>, reserveMs = SETTLE_MS): Promise<T> => {
+    if (!scheduled) return call();
+    const limit = scheduledRemainingMs(reserveMs)!;
+    if (closed || scheduledSignal?.aborted || limit <= 0) return Promise.reject(new Error("swarm_call_timeout"));
+    return within(limit, () => call(), scheduledSignal);
+  };
+  const db: D1Database = !scheduled ? rawDb : (() => {
+    const rawStatements = new WeakMap<object, D1PreparedStatement>();
+    const wrapStatement = (stmt: D1PreparedStatement): D1PreparedStatement => {
+      const wrapped = new Proxy(stmt, {
+        get(target, prop) {
+          if (prop === "bind") return (...values: unknown[]) => wrapStatement(target.bind(...values));
+          if (prop === "first") return (col?: string) => boundLocal(() => col === undefined ? target.first() : target.first(col));
+          if (prop === "all") return () => boundLocal(() => target.all());
+          if (prop === "raw") return (opts?: unknown) => boundLocal(() => opts === undefined ? target.raw() : target.raw(opts as { columnNames: true }));
+          if (prop === "run") return () => boundLocal(() => target.run(), 0);
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      rawStatements.set(wrapped, stmt);
+      return wrapped;
+    };
+    return new Proxy(rawDb, {
+      get(target, prop) {
+        if (prop === "prepare") return (query: string) => wrapStatement(target.prepare(query));
+        if (prop === "batch") return <T = unknown>(statements: D1PreparedStatement[]) =>
+          boundLocal(() => target.batch<T>(statements.map(s => rawStatements.get(s) ?? s)), 0);
+        if (prop === "exec") return (query: string) => boundLocal(() => target.exec(query), 0);
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  })();
+  const bucket: R2Bucket = !scheduled ? rawBucket : new Proxy(rawBucket, {
+    get(target, prop) {
+      if (prop === "get") return async (key: string, opts?: R2GetOptions) => {
+        const object = await boundLocal(() => target.get(key, opts));
+        if (!object) return null;
+        return new Proxy(object, {
+          get(obj, p) {
+            if (p === "arrayBuffer") return () => boundLocal(() => obj.arrayBuffer());
+            if (p === "text") return () => boundLocal(() => obj.text());
+            const v = Reflect.get(obj, p, obj);
+            return typeof v === "function" ? v.bind(obj) : v;
+          },
+        });
+      };
+      if (prop === "head") return (key: string) => boundLocal(() => target.head(key));
+      if (prop === "put") return (key: string, value: Parameters<R2Bucket["put"]>[1], opts?: R2PutOptions) =>
+        boundLocal(() => target.put(key, value, opts));
+      if (prop === "delete") return (keys: string | string[]) => boundLocal(() => target.delete(keys));
+      if (prop === "list") return (opts?: R2ListOptions) => boundLocal(() => target.list(opts));
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
   const expiredCaptureSql = `(json_valid(b.broadcast_json) AND (
     (json_type(b.broadcast_json,'$.hostCapture.lastAtMs') IN ('integer','real')
       AND json_extract(b.broadcast_json,'$.hostCapture.lastAtMs') + ${LIVE_SILENCE_MS + LIVE_GRACE_MS} <= ?)
@@ -798,12 +855,12 @@ export function createSwarmLiveTransport(
     // A dropped read says nothing about the lease. Read again, because failing here after an
     // accepted upload would send the same bytes twice.
     for (let attempt = 1; ; attempt++) {
-      if (closed || !runtime.leaseOwner) return false;
+      if (closed || !runtime.leaseOwner || scheduledExhausted()) return false;
       try {
         const row = await publication(broadcast);
         return row.leaseOwner === runtime.leaseOwner && row.leaseExpiresAtMs > Date.now();
       } catch (error) {
-        if (attempt >= RETRIES) throw error;
+        if (scheduledExhausted() || attempt >= RETRIES) throw error;
         await sleep(250 * attempt);
       }
     }
@@ -1020,7 +1077,7 @@ export function createSwarmLiveTransport(
         return;
       } catch (error) {
         const message = errorMessage(error);
-        if (message === LEASE_LOST || runtime.slice?.signal.aborted ||
+        if (message === LEASE_LOST || runtime.slice?.signal.aborted || scheduledExhausted() ||
             (scheduled && error instanceof CommunityError && error.code === "live_paid_writer_invalid")) return;
         const latest = await event(broadcast, row.sequence);
         const attempts = latest?.attempts ?? RETRIES;
@@ -1289,7 +1346,7 @@ export function createSwarmLiveTransport(
       } catch (error) {
         if (protectedSlot) throw error;
         const message = errorMessage(error);
-        if (message === LEASE_LOST || runtime.slice?.signal.aborted ||
+        if (message === LEASE_LOST || runtime.slice?.signal.aborted || scheduledExhausted() ||
             (scheduled && error instanceof CommunityError && error.code === "live_paid_writer_invalid")) return;
         const latest = await event(broadcast, row.sequence);
         const failed = (latest?.attempts ?? RETRIES) >= RETRIES;
@@ -1566,7 +1623,7 @@ export function createSwarmLiveTransport(
           ).bind(Date.now(), broadcast.communityId, broadcast.id, token).run();
           try { await release(); }
           catch {
-            if (runtime.slice) await release();
+            if (runtime.slice && !scheduledExhausted(0)) await release().catch(() => undefined);
           }
         }
       } finally {
@@ -1653,6 +1710,14 @@ export function createSwarmLiveTransport(
       return null;
     }
     return new Uint8Array(await response.arrayBuffer());
+  }
+  async function readPayloadPlaylist(payload: Uint8Array) {
+    try {
+      const limit = scheduled ? Math.min(20_000, scheduledRemainingMs()!) : 20_000;
+      return await within(limit, async signal => payloadPlaylist(payload, () => signal), scheduledSignal);
+    } catch {
+      return null;
+    }
   }
   /** Read back the playlist at one confirmed row's own slot. A feed search can miss a new slot, or
    * outlast End. Returns nothing if a read fails or finds nothing, since a later read may succeed. */
@@ -2042,15 +2107,16 @@ export function createSwarmLiveTransport(
       const references = new Set(media.filter(row => row.sequence < prior.sequence).map(row => row.path));
       if ([...included].some(path => !references.has(path))) return;
     }
-    const referenceFor = (path: string) =>
-      media.findLast(row => row.path === path && row.sequence < prior.sequence)?.reference;
+    const priorRefs = new Map(media.filter(row => row.sequence < prior.sequence && row.reference).map(row => [row.path, row.reference!]));
+    const referenceFor = (path: string) => priorRefs.get(path);
     const rewritten = rewritePlaylist(original, referenceFor, state.gatewayUrl);
     const alreadyClosed = original.split(/\r?\n/).some(line => line.trim() === "#EXT-X-ENDLIST");
     // Only append an unbroken suffix. A replacement init, duplicate path,
     // missing timing or unexplained gap must leave the replay unavailable.
     // A file the journal received but never delivered ends the suffix there.
-    const undelivered = (path: string) => rows.some(row => row.kind === "media" && row.path === path) &&
-      !media.some(row => row.path === path);
+    const allMedia = new Set(rows.filter(row => row.kind === "media").map(row => row.path));
+    const confirmedMedia = new Set(media.map(row => row.path));
+    const undelivered = (path: string) => allMedia.has(path) && !confirmedMedia.has(path);
     let appended = 0;
     let suffix = "";
     const later = crossed.concat(media.filter(row => row.sequence > prior.sequence));
@@ -2058,26 +2124,42 @@ export function createSwarmLiveTransport(
     const tail = later.filter(row => !/^init-r\d+\.m4s$/.test(row.path));
     const target = Number(/^#EXT-X-TARGETDURATION:(\d+)\r?$/m.exec(original)?.[1]);
     if (tail.length && (alreadyClosed || !Number.isSafeInteger(target) || target < 1)) return;
-    for (const [offset, row] of tail.entries()) {
+    const inits = rows.filter(candidate => candidate.sequence > prior.sequence && /^init-r\d+\.m4s$/.test(candidate.path));
+    let initCursor = 0;
+    const HEAD_BATCH = 32;
+    for (let start = 0; start < tail.length; start += HEAD_BATCH) {
       if (scheduledExhausted()) return;
-      const expected = `segment-${segments.length + offset + 1}.m4s`;
-      if (row.path !== expected && undelivered(expected)) break;
-      if (row.path !== expected || !row.reference) return;
-      const meta = await bucket.head(versionKey(broadcast.communityId, broadcast.id, row));
-      if (row.sequence < prior.sequence && meta?.customMetadata?.orderedsegment !== "1") return;
-      const timing = segmentTiming(meta?.customMetadata?.segmenttiming ?? "");
-      if (!timing) return;
-      const init = rows.findLast(candidate => candidate.sequence > prior.sequence &&
-        candidate.sequence < row.sequence && /^init-r\d+\.m4s$/.test(candidate.path));
-      if (part && prior.sequence < part.firstSequence && row.sequence >= part.firstSequence &&
-          init?.path !== `init-r${part.revision}.m4s`) return;
-      if (init && init.sequence > (tail[offset - 1]?.sequence ?? prior.sequence)) {
-        if (undelivered(init.path)) break;
-        if (init.status !== "confirmed" || !init.reference) return;
-        suffix += `#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="${init.path}"\n`;
+      const batch: { offset: number; row: EventRow }[] = [];
+      let stopped = false;
+      for (let offset = start; offset < Math.min(tail.length, start + HEAD_BATCH); offset++) {
+        const row = tail[offset]!;
+        const expected = `segment-${segments.length + offset + 1}.m4s`;
+        if (row.path !== expected && undelivered(expected)) { stopped = true; break; }
+        if (row.path !== expected || !row.reference) return;
+        batch.push({ offset, row });
       }
-      suffix += `#EXTINF:${timing.duration},\n#EXT-X-PROGRAM-DATE-TIME:${timing.date}\n${row.path}\n`;
-      appended++;
+      if (!batch.length) break;
+      const metas = await Promise.all(batch.map(({ row }) =>
+        bucket.head(versionKey(broadcast.communityId, broadcast.id, row))));
+      for (let i = 0; i < batch.length; i++) {
+        const { offset, row } = batch[i]!;
+        const meta = metas[i];
+        if (row.sequence < prior.sequence && meta?.customMetadata?.orderedsegment !== "1") return;
+        const timing = segmentTiming(meta?.customMetadata?.segmenttiming ?? "");
+        if (!timing) return;
+        while (initCursor < inits.length && inits[initCursor]!.sequence < row.sequence) initCursor++;
+        const init = inits[initCursor - 1];
+        if (part && prior.sequence < part.firstSequence && row.sequence >= part.firstSequence &&
+            init?.path !== `init-r${part.revision}.m4s`) return;
+        if (init && init.sequence > (tail[offset - 1]?.sequence ?? prior.sequence)) {
+          if (undelivered(init.path)) { stopped = true; break; }
+          if (init.status !== "confirmed" || !init.reference) return;
+          suffix += `#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="${init.path}"\n`;
+        }
+        suffix += `#EXTINF:${timing.duration},\n#EXT-X-PROGRAM-DATE-TIME:${timing.date}\n${row.path}\n`;
+        appended++;
+      }
+      if (stopped) break;
     }
     return { state, rows, prior, original, rewritten, alreadyClosed, suffix, later, offset: segments.length + appended };
   }
@@ -2375,7 +2457,8 @@ export function createSwarmLiveTransport(
     const close = (text: string, extra: string) =>
       // Only the appended pieces count: a close saved by an older release keeps its bytes.
       alreadyClosed ? text : coverPieces(text.trimEnd() + "\n" + extra + "#EXT-X-ENDLIST\n", extra);
-    const gatewaySuffix = rewritePlaylist(suffix, path => later.find(row => row.path === path)?.reference, state.gatewayUrl);
+    const laterRefs = new Map(later.filter(row => row.reference).map(row => [row.path, row.reference!]));
+    const gatewaySuffix = rewritePlaylist(suffix, path => laterRefs.get(path), state.gatewayUrl);
     const body = new TextEncoder().encode(close(original, suffix));
     const expected = close(rewritten, gatewaySuffix);
     const writer = writerFor(state);
@@ -2385,10 +2468,11 @@ export function createSwarmLiveTransport(
     let intent = boundary.intent;
     if (!intent) {
       const latest = await writer.downloadPayload();
+      const latestPayload = latest.payload.toUint8Array();
       if (latest.feedIndex.toHex() !== prior.feedIndex ||
-          await sha256Hex(latest.payload.toUint8Array()) !== prior.payloadSha256) return;
+          await sha256Hex(latestPayload) !== prior.payloadSha256) return;
       if (scheduledExhausted()) return;
-      const actual = await downloadPlaylist(broadcast);
+      const actual = scheduled ? await readPayloadPlaylist(latestPayload) : await downloadPlaylist(broadcast);
       if (!actual || new TextDecoder().decode(actual) !== rewritten) return;
       if (alreadyClosed) {
         intent = { index: prior.feedIndex, hash: prior.payloadSha256 };
@@ -2434,9 +2518,10 @@ export function createSwarmLiveTransport(
     if (scheduledExhausted() || !(await payloadMatches(writer, intent.index, intent.hash))) return;
     if (scheduledExhausted()) return;
     const latest = await writer.downloadPayload();
-    if (latest.feedIndex.toHex() !== intent.index || await sha256Hex(latest.payload.toUint8Array()) !== intent.hash) return;
+    const latestPayload = latest.payload.toUint8Array();
+    if (latest.feedIndex.toHex() !== intent.index || await sha256Hex(latestPayload) !== intent.hash) return;
     if (scheduledExhausted()) return;
-    const actual = await downloadPlaylist(broadcast);
+    const actual = scheduled ? await readPayloadPlaylist(latestPayload) : await downloadPlaylist(broadcast);
     if (!actual || new TextDecoder().decode(actual) !== expected) return;
     const now = Date.now();
     // Accepted pieces that the replay does not hold: one was never stored, and
@@ -3029,7 +3114,7 @@ export function createSwarmLiveTransport(
       for (const runtime of runtimes.values()) runtime.wakeResolve();
     },
   };
-  if ("paidOwner" in config) paidWriters.set(transport, { db, bucket, config });
+  if ("paidOwner" in config) paidWriters.set(transport, { db: rawDb, bucket: rawBucket, config });
   return transport;
 }
 

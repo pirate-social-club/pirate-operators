@@ -283,33 +283,43 @@ export async function installedLiveRecovery(
   work: (scope: InstalledLiveScope, options: InstalledLiveRecoveryOptions) => Promise<void>,
 ) {
   if (!hasInstalledLiveAuthor(env)) return;
-  const held = async () => await upgradeHeld(env) || await heldAfterReturn(env, "broadcasts");
-  if (await held()) return;
-  const table = await env.DB.prepare(
-    "SELECT name FROM sqlite_master WHERE type='table' AND name='live_broadcasts'",
-  ).first();
-  if (!table) return;
-  const now = Date.now();
-  const pending = await env.DB.prepare(
-    `SELECT 1 FROM live_broadcasts
-     WHERE (admission_state IN ('preparing','live')
-         AND json_valid(broadcast_json) AND (
-           (json_type(broadcast_json,'$.hostCapture.lastAtMs') IN ('integer','real')
-             AND json_extract(broadcast_json,'$.hostCapture.lastAtMs') + ${LIVE_SILENCE_MS + LIVE_GRACE_MS} <= ?)
-           OR (json_type(broadcast_json,'$.hostCapture.failedAtMs') IN ('integer','real')
-             AND json_extract(broadcast_json,'$.hostCapture.failedAtMs') + ${LIVE_GRACE_MS} <= ?)))
-        OR (admission_state='ended' AND json_valid(broadcast_json) AND json_extract(broadcast_json,'$.replayPending')=1)
-     LIMIT 1`,
-  ).bind(now, now).first();
-  if (!pending) return;
   const deadlineMs = Date.now() + SCHEDULED_LIVE_RECOVERY_MS;
   const controller = new AbortController();
+  const expired = new Promise<never>((_, reject) => {
+    const abort = () => reject(controller.signal.reason ?? new Error("live_recovery_deadline"));
+    if (controller.signal.aborted) abort();
+    else controller.signal.addEventListener("abort", abort, { once: true });
+  });
+  expired.catch(() => undefined);
   const timer = setTimeout(() => controller.abort(new Error("live_recovery_deadline")), SCHEDULED_LIVE_RECOVERY_MS);
+  const bounded = <T>(call: Promise<T>): Promise<T> =>
+    controller.signal.aborted
+      ? Promise.reject(controller.signal.reason ?? new Error("live_recovery_deadline"))
+      : Promise.race([call, expired]);
   try {
+    const held = async () => await bounded(upgradeHeld(env)) || await bounded(heldAfterReturn(env, "broadcasts"));
+    if (await held()) return;
+    const table = await bounded(env.DB.prepare(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name='live_broadcasts'",
+    ).first());
+    if (!table) return;
+    const now = Date.now();
+    const pending = await bounded(env.DB.prepare(
+      `SELECT 1 FROM live_broadcasts
+       WHERE (admission_state IN ('preparing','live')
+           AND json_valid(broadcast_json) AND (
+             (json_type(broadcast_json,'$.hostCapture.lastAtMs') IN ('integer','real')
+               AND json_extract(broadcast_json,'$.hostCapture.lastAtMs') + ${LIVE_SILENCE_MS + LIVE_GRACE_MS} <= ?)
+             OR (json_type(broadcast_json,'$.hostCapture.failedAtMs') IN ('integer','real')
+               AND json_extract(broadcast_json,'$.hostCapture.failedAtMs') + ${LIVE_GRACE_MS} <= ?)))
+          OR (admission_state='ended' AND json_valid(broadcast_json) AND json_extract(broadcast_json,'$.replayPending')=1)
+       LIMIT 1`,
+    ).bind(now, now).first());
+    if (!pending || controller.signal.aborted) return;
     const feedKey = env.LIVE_SWARM_FEED_PRIVATE_KEY;
     const author = privateAuthor(env, controller.signal, release, false, held);
-    await author.verify();
-    await work({ ...author.scope, LIVE_SWARM_FEED_PRIVATE_KEY: feedKey }, { deadlineMs, signal: controller.signal });
+    await bounded(author.verify());
+    await bounded(work({ ...author.scope, LIVE_SWARM_FEED_PRIVATE_KEY: feedKey }, { deadlineMs, signal: controller.signal }));
   } finally {
     clearTimeout(timer);
     controller.abort();

@@ -29,9 +29,10 @@
 //     active broadcast that blocks an immediate Go live.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { PrivateKey } from "@ethersphere/bee-js";
 import { build } from "esbuild";
@@ -42,6 +43,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { renderFullNativeConfig } from "../deploy/linux/full-native-config.ts";
 import { applyWeb2LiveToGraph } from "../deploy/linux/web2-live-release.ts";
+import { requireSettledPaidLive } from "../deploy/linux/web2-live-paid-state.ts";
 import { buildWeb2PrivatePracticeFromPolicy } from "../deploy/linux/web2-private-practice-release.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
 import { LIVE_ROOM, LIVE_VERSION } from "../packages/community/live.ts";
@@ -160,6 +162,7 @@ class BeeMock {
   hang = false;
   onHang?: (method: string, path: string) => void;
   beforeFile?: (name: string, signal: AbortSignal) => Promise<void>;
+  beforeFeed?: (path: string, signal: AbortSignal) => Promise<void>;
   beforeSoc?: (info: { signer: string; id: string; payload: string }) => Promise<void>;
 
   addSlot(slot: PaidSlot) {
@@ -196,6 +199,7 @@ class BeeMock {
       }
       const feedMatch = /^\/feeds\/([0-9a-f]{40})\/([0-9a-f]{64})$/.exec(path);
       if (feedMatch) {
+        if (this.beforeFeed) await this.beforeFeed(path, req.signal);
         const [, signer, topic] = feedMatch;
         let found: { index: string; next: string; payload: Uint8Array } | undefined;
         for (let i = 0; i < 32; i++) {
@@ -326,7 +330,63 @@ async function createSiteBundle() {
             const at = typeof event?.scheduledTime === "number" ? event.scheduledTime
               : event?.scheduledTime instanceof Date ? event.scheduledTime.getTime() : 0;
             if (at > clock) clock = at;
-            return linux.scheduled(event, { ...env, PUBLIC_RESULTS: store }, ctx);
+            let schedEnv = { ...env, PUBLIC_RESULTS: store };
+            const ctl = env.TEST_HANG_CONTROL;
+            if (ctl) {
+              const rawDb = env.DB, rawMedia = env.MEDIA;
+              const rawStmts = new WeakMap();
+              const wrapStmt = (stmt, sql) => {
+                const isLive = /live_broadcasts|live_swarm_publication/.test(sql);
+                const w = new Proxy(stmt, {
+                  get(t, p) {
+                    if (p === "bind") return (...a) => wrapStmt(t.bind(...a), sql);
+                    if (p === "first" || p === "all") return async (...a) => {
+                      if (isLive) await ctl.fetch("https://hang.internal/db-read?sql=" + encodeURIComponent(sql.slice(0, 120)));
+                      return t[p](...a);
+                    };
+                    if (p === "run") return async (...a) => {
+                      if (isLive) await ctl.fetch("https://hang.internal/db-write?sql=" + encodeURIComponent(sql.slice(0, 120)));
+                      return t.run(...a);
+                    };
+                    const v = Reflect.get(t, p, t);
+                    return typeof v === "function" ? v.bind(t) : v;
+                  },
+                });
+                rawStmts.set(w, stmt);
+                return w;
+              };
+              const dbProxy = new Proxy(rawDb, {
+                get(t, p) {
+                  if (p === "prepare") return (sql) => wrapStmt(t.prepare(sql), sql);
+                  if (p === "batch") return async (stmts) => {
+                    await ctl.fetch("https://hang.internal/db-write?sql=batch");
+                    return t.batch(stmts.map(s => rawStmts.get(s) ?? s));
+                  };
+                  const v = Reflect.get(t, p, t);
+                  return typeof v === "function" ? v.bind(t) : v;
+                },
+              });
+              const mediaProxy = new Proxy(rawMedia, {
+                get(t, p) {
+                  if (p === "get" || p === "head") return async (key, ...rest) => {
+                    if (typeof key === "string" && key.includes("swarm-version/")) {
+                      await ctl.fetch("https://hang.internal/bucket-read?op=" + p + "&key=" + encodeURIComponent(key));
+                    }
+                    return t[p](key, ...rest);
+                  };
+                  if (p === "put") return async (key, ...rest) => {
+                    if (typeof key === "string" && key.includes("swarm-version/")) {
+                      await ctl.fetch("https://hang.internal/bucket-write?key=" + encodeURIComponent(key));
+                    }
+                    return t.put(key, ...rest);
+                  };
+                  const v = Reflect.get(t, p, t);
+                  return typeof v === "function" ? v.bind(t) : v;
+                },
+              });
+              schedEnv = { ...schedEnv, DB: dbProxy, MEDIA: mediaProxy };
+            }
+            return linux.scheduled(event, schedEnv, ctx);
           },
         };
       `,
@@ -1868,5 +1928,387 @@ test("abort in the middle of scheduled recovery leaves no lingering lease and le
   });
   const go3Text = await go3.text();
   assert.equal(go3.status, 201, `Go live after hard mid-round abort failed: ${go3.status} ${go3Text}`);
+  assert.deepEqual(unexpected, []);
+});
+
+async function runUpgradeCheck(
+  t: TestContext,
+  db: Awaited<ReturnType<Miniflare["getD1Database"]>>,
+  origin: string,
+) {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "private-live-upgrade-")));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const database = join(dir, "database");
+  const feedKeyFile = join(dir, "feed");
+  await mkdir(database, { mode: 0o700 });
+  await writeFile(feedKeyFile, feed, { mode: 0o600 });
+  const sqlite = new DatabaseSync(join(database, "application.sqlite"));
+  try {
+    for (const table of ["native_application_original", "_pirate_linux_migrations", "_pirate_web2_schema"]) {
+      sqlite.exec(`CREATE TABLE ${table}(id INTEGER)`);
+    }
+    for (const table of ["live_broadcasts", "live_swarm_publications", "live_swarm_publication_events"]) {
+      const schema = await db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?")
+        .bind(table).first<{ sql: string }>();
+      sqlite.exec(schema!.sql);
+      const rows = (await db.prepare(`SELECT * FROM ${table}`).all<Record<string, string | number | null>>()).results;
+      for (const row of rows) {
+        sqlite.prepare(`INSERT INTO ${table}(${Object.keys(row).join(",")}) VALUES(${Object.keys(row).map(() => "?").join(",")})`)
+          .run(...Object.values(row));
+      }
+    }
+    sqlite.exec(await readFile("apps/community-wizard/infra/migrations/0031_live_paid_orders.sql", "utf8"));
+  } finally {
+    sqlite.close();
+  }
+  const policy = {
+    live: {
+      schema: "pirate.web2-live-policy/1", enabled: true, hostWallet, paidOwner: owner,
+      swarmNodeUrl: origin, swarmGatewayUrl: gatewayUrl, feedKeyFile,
+      gnosisRpcUrls: ["https://rpc-a.invalid", "https://rpc-b.invalid"],
+    },
+    target: { maintenanceDirectory: dir },
+    graph: { stateRoots: { database }, durableScope: "scope" },
+  } as unknown as Parameters<typeof requireSettledPaidLive>[0];
+  await requireSettledPaidLive(policy, Date.now());
+}
+
+test("7 s feed lookups finish unsent close and saved indirect-playlist intent and clear the upgrade check", { timeout: 120_000 }, async (t) => {
+  const site = await siteBundle();
+  const setup1 = crypto.randomUUID(), setup2 = crypto.randomUUID();
+  const slots = [
+    makePaidSlot(site.communityId, setup1, h("5"), h("6"), 0),
+    makePaidSlot(site.communityId, setup2, h("7"), h("8"), 1),
+  ];
+  const chain = createPaidChain(slots);
+  const bee = new BeeMock();
+  for (const slot of slots) bee.addSlot(slot);
+  const { bindings, identity } = site.renderBindings("private", "d".repeat(64));
+  assert(identity);
+  const readerProof = hashJson(identity);
+  const authorProof = hashJson({ ...identity, role: "author" });
+  const unexpected: string[] = [];
+
+  const mf = new Miniflare({
+    cf: false, modules: true, script: site.script,
+    compatibilityDate: "2026-08-06", compatibilityFlags: ["nodejs_compat"],
+    bindings, d1Databases: ["DB"], r2Buckets: ["MEDIA"],
+    serviceBindings: {
+      COMMUNITY_LIVE_WRITER_SERVICE: async (req: LocalRequest) => {
+        const path = new URL(req.url).pathname;
+        if (req.method === "HEAD" && path === probe) return new LocalResponse(null, { status: 204, headers: { [header]: readerProof } });
+        if (req.method === "GET") return bee.handle(req, { [header]: readerProof });
+        unexpected.push("reader " + req.method + " " + path);
+        return new LocalResponse(null, { status: 403 });
+      },
+      COMMUNITY_LIVE_AUTHOR_SERVICE: async (req: LocalRequest) => {
+        const path = new URL(req.url).pathname;
+        if (req.method === "HEAD" && path === probe) return new LocalResponse(null, { status: 204, headers: { [header]: authorProof } });
+        return bee.handle(req, { [header]: authorProof });
+      },
+      UPGRADE_HOLD: async () => new LocalResponse("not found", { status: 404 }),
+      COMMUNITY_PIN_SERVICE: async () => new LocalResponse(JSON.stringify({ bytes: LIVE_ROOM, uploads: LIVE_ROOM })),
+    },
+    outboundService: async (req: LocalRequest) => {
+      const target = new URL(req.url).origin;
+      if (site.endpoints.some(url => url === target) && req.method === "POST") {
+        const { id, method, params } = JSON.parse(await req.text());
+        return new LocalResponse(JSON.stringify({ jsonrpc: "2.0", id, result: chain(method, params) }));
+      }
+      if (req.method === "POST" && req.url === site.rpcUrl) {
+        const calls = JSON.parse(await req.text());
+        const reply = Array.isArray(calls) ? calls.map(site.readPosts) : site.readPosts(calls);
+        return new LocalResponse(JSON.stringify(reply), { headers: { "content-type": "application/json" } });
+      }
+      unexpected.push("outbound " + req.method + " " + req.url);
+      return new LocalResponse(null, { status: 403 });
+    },
+  });
+  t.after(() => mf.dispose());
+
+  const { db, host } = await seedHostAndOrders(mf, site.communityId, site.origin, site.original, slots);
+  const worker = await mf.getWorker();
+  let tickAt = Date.now() + 60_000;
+  const runTick = async () => {
+    tickAt += 60_000;
+    const t0 = Date.now();
+    const res = await worker.scheduled({ scheduledTime: new Date(tickAt) });
+    assert.equal(res.outcome, "ok");
+    assert.ok(Date.now() - t0 < 22_000, "round must stay well below 30 s lease");
+  };
+
+  // 8a. Unsent close with 7 s per feed lookup finishes within 3 rounds.
+  const first = await startAndAdmit(mf, db, site.origin, host, setup1);
+  await db.prepare(
+    "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
+  ).bind(Date.now() - 45_000, first.broadcast.id).run();
+
+  bee.beforeFeed = async (_path, signal) => {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(resolve, 7_000);
+      signal.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+    });
+  };
+  for (let i = 0; i < 3; i++) {
+    await runTick();
+    const row = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
+      .bind(first.broadcast.id).first<{ broadcast_json: string }>();
+    if ((JSON.parse(row!.broadcast_json) as { replayPending?: boolean }).replayPending === undefined) break;
+  }
+  const firstRow = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
+    .bind(first.broadcast.id).first<{ broadcast_json: string }>();
+  assert.equal((JSON.parse(firstRow!.broadcast_json) as { replayPending?: boolean }).replayPending, undefined,
+    "unsent close must finish even with 7 s feed lookups");
+
+  // 8b. Saved closing intent with indirect playlist reference (> 3,800 B) and 7 s per feed lookup.
+  bee.beforeFeed = undefined;
+  const capture2 = crypto.randomUUID();
+  const go2 = await mf.dispatchFetch(site.origin + `/api/live/setup/${setup2}/go-live`, {
+    method: "POST", headers: { ...host, "x-live-capture": capture2 },
+  });
+  assert.equal(go2.status, 201, await go2.clone().text());
+  const { broadcast: second } = await go2.json() as { broadcast: { id: string; postId: string } };
+  await putFile(mf, site.origin, host, second.id, capture2, "init.m4s", initBytes, "video/mp4");
+  await putFile(mf, site.origin, host, second.id, capture2, "segment-1.m4s", segBytes(1), "video/mp4",
+    `2.000,${new Date().toISOString()}`);
+  const indirectPlaylist = [
+    "#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-TARGETDURATION:2",
+    "#" + "p".repeat(4_000),
+    '#EXT-X-MAP:URI="init.m4s"', "#EXTINF:2.000,", "segment-1.m4s", "",
+  ].join("\n");
+  await putFile(mf, site.origin, host, second.id, capture2, "live.m3u8",
+    new TextEncoder().encode(indirectPlaylist), "application/vnd.apple.mpegurl");
+  await waitFor(async () => {
+    const row = await db.prepare("SELECT admission_state FROM live_broadcasts WHERE broadcast_id=?")
+      .bind(second.id).first<{ admission_state: string }>();
+    const pub = await db.prepare("SELECT lease_owner FROM live_swarm_publications WHERE broadcast_id=?")
+      .bind(second.id).first<{ lease_owner: string | null }>();
+    return row?.admission_state === "live" && pub?.lease_owner === null;
+  }, 10_000, "indirect broadcast admission");
+
+  await db.prepare(
+    "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
+  ).bind(Date.now() - 45_000, second.id).run();
+
+  bee.beforeFeed = async (_path, signal) => {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(resolve, 7_000);
+      signal.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+    });
+  };
+  // Round 1 uses 1 feed lookup (7 s) to upload the indirect playlist + save recovery.intent,
+  // then leaves verification for round 2 (saved intent!).
+  await runTick();
+  const midSecond = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
+    .bind(second.id).first<{ broadcast_json: string }>();
+  const midJson = JSON.parse(midSecond!.broadcast_json) as { replayPending?: boolean; recovery?: { intent?: { reference?: string } } };
+  assert.equal(midJson.replayPending, true, "round 1 should leave saved closing intent pending verification");
+  assert.ok(midJson.recovery?.intent?.reference, "closing intent must record indirect playlist reference");
+  // While the saved intent is pending, the upgrade check must refuse.
+  await assert.rejects(() => runUpgradeCheck(t, db, site.origin), /web2_live_paid_replay_unsettled/);
+
+  // Round 2 verifies the saved closing intent with one 7 s feed lookup + reference dereference and clears replayPending.
+  await runTick();
+  const closedSecond = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
+    .bind(second.id).first<{ broadcast_json: string }>();
+  assert.equal((JSON.parse(closedSecond!.broadcast_json) as { replayPending?: boolean }).replayPending, undefined,
+    "saved indirect-playlist intent must close with 7 s feed lookups");
+  bee.beforeFeed = undefined;
+
+  const replay2 = await mf.dispatchFetch(site.origin + `/api/public/live/${second.postId}/live.m3u8`);
+  const replay2Text = await replay2.text();
+  assert.equal(replay2.status, 200, replay2Text);
+  assert(replay2Text.includes("#EXT-X-ENDLIST"));
+
+  // Upgrade check now lets go.
+  await runUpgradeCheck(t, db, site.origin);
+  assert.deepEqual(unexpected, []);
+});
+
+test("hanging hold, database read, and bucket read each end in time while sibling jobs run and nothing writes afterwards", { timeout: 150_000 }, async (t) => {
+  const site = await siteBundle();
+  const setup1 = crypto.randomUUID();
+  const slots = [makePaidSlot(site.communityId, setup1, h("5"), h("6"), 0)];
+  const chain = createPaidChain(slots);
+  const bee = new BeeMock();
+  bee.addSlot(slots[0]!);
+  const { bindings, identity } = site.renderBindings("private", "e".repeat(64));
+  assert(identity);
+  const readerProof = hashJson(identity);
+  const authorProof = hashJson({ ...identity, role: "author" });
+  const unexpected: string[] = [];
+
+  let authorProbes = 0;
+  let hangMode: "none" | "hold" | "db-precheck" | "db-events" | "bucket-get" | "bucket-head" = "none";
+  let hangHit = Promise.withResolvers<void>();
+  let releaseHang = Promise.withResolvers<void>();
+  let afterRound = false;
+  let lateDbWrites = 0, lateBucketWrites = 0;
+
+  const mf = new Miniflare({
+    cf: false, modules: true, script: site.script,
+    compatibilityDate: "2026-08-06", compatibilityFlags: ["nodejs_compat"],
+    bindings, d1Databases: ["DB"], r2Buckets: ["MEDIA"],
+    serviceBindings: {
+      COMMUNITY_LIVE_WRITER_SERVICE: async (req: LocalRequest) => {
+        const path = new URL(req.url).pathname;
+        if (req.method === "HEAD" && path === probe) return new LocalResponse(null, { status: 204, headers: { [header]: readerProof } });
+        if (req.method === "GET") return bee.handle(req, { [header]: readerProof });
+        unexpected.push("reader " + req.method + " " + path);
+        return new LocalResponse(null, { status: 403 });
+      },
+      COMMUNITY_LIVE_AUTHOR_SERVICE: async (req: LocalRequest) => {
+        const path = new URL(req.url).pathname;
+        if (req.method === "HEAD" && path === probe) {
+          authorProbes++;
+          return new LocalResponse(null, { status: 204, headers: { [header]: authorProof } });
+        }
+        return bee.handle(req, { [header]: authorProof });
+      },
+      UPGRADE_HOLD: async (req: LocalRequest) => {
+        const name = new URL(req.url).pathname.slice(1);
+        if (hangMode === "hold" && name === UPGRADE_JOURNAL) {
+          hangHit.resolve();
+          await releaseHang.promise;
+        }
+        return new LocalResponse("not found", { status: 404 });
+      },
+      TEST_HANG_CONTROL: async (req: LocalRequest) => {
+        const url = new URL(req.url);
+        const path = url.pathname;
+        if (path === "/db-write") {
+          if (afterRound) lateDbWrites++;
+          return new LocalResponse("ok");
+        }
+        if (path === "/bucket-write") {
+          if (afterRound) lateBucketWrites++;
+          return new LocalResponse("ok");
+        }
+        if (path === "/db-read") {
+          const sql = url.searchParams.get("sql") ?? "";
+          if ((hangMode === "db-precheck" && sql.includes("SELECT 1 FROM live_broadcasts")) ||
+              (hangMode === "db-events" && sql.includes("SELECT * FROM live_swarm_publication_events"))) {
+            hangHit.resolve();
+            await releaseHang.promise;
+          }
+          return new LocalResponse("ok");
+        }
+        if (path === "/bucket-read") {
+          const op = url.searchParams.get("op") ?? "";
+          if ((hangMode === "bucket-get" && op === "get") || (hangMode === "bucket-head" && op === "head")) {
+            hangHit.resolve();
+            await releaseHang.promise;
+          }
+          return new LocalResponse("ok");
+        }
+        return new LocalResponse("ok");
+      },
+      COMMUNITY_PIN_SERVICE: async () => new LocalResponse(JSON.stringify({ bytes: LIVE_ROOM, uploads: LIVE_ROOM })),
+    },
+    outboundService: async (req: LocalRequest) => {
+      const target = new URL(req.url).origin;
+      if (site.endpoints.some(url => url === target) && req.method === "POST") {
+        const { id, method, params } = JSON.parse(await req.text());
+        return new LocalResponse(JSON.stringify({ jsonrpc: "2.0", id, result: chain(method, params) }));
+      }
+      if (req.method === "POST" && req.url === site.rpcUrl) {
+        const calls = JSON.parse(await req.text());
+        const reply = Array.isArray(calls) ? calls.map(site.readPosts) : site.readPosts(calls);
+        return new LocalResponse(JSON.stringify(reply), { headers: { "content-type": "application/json" } });
+      }
+      unexpected.push("outbound " + req.method + " " + req.url);
+      return new LocalResponse(null, { status: 403 });
+    },
+  });
+  t.after(() => mf.dispose());
+
+  const { db, media, host } = await seedHostAndOrders(mf, site.communityId, site.origin, site.original, slots);
+  const worker = await mf.getWorker();
+  const started = await startAndAdmit(mf, db, site.origin, host, setup1);
+  await seedPendingSegments(db, media, site.communityId, started.broadcast.id, 2, 2, 2, Date.now() - 10_000);
+  await db.prepare(
+    "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
+  ).bind(Date.now() - 45_000, started.broadcast.id).run();
+
+  let tickAt = Date.now() + 60_000;
+  let challengeIndex = 1;
+  async function assertHangingRound(mode: typeof hangMode, label: string) {
+    const challengeId = h(String(challengeIndex++));
+    await db.prepare(
+      `INSERT INTO login_challenges(challenge_id, community_id, community_origin, subject, message, expires_at)
+       VALUES(?, ?, ?, ?, 'expired', ?)`,
+    ).bind(challengeId, site.communityId, site.origin, hostWallet, Date.now() - 40 * 86_400_000).run();
+
+    hangMode = mode;
+    hangHit = Promise.withResolvers<void>();
+    releaseHang = Promise.withResolvers<void>();
+    afterRound = false;
+    lateDbWrites = 0;
+    lateBucketWrites = 0;
+    tickAt += 60_000;
+    const t0 = Date.now();
+    const tickPromise = worker.scheduled({ scheduledTime: new Date(tickAt) });
+    await hangHit.promise;
+
+    // Sibling job finishes promptly without waiting for the hanging call.
+    await waitFor(async () => {
+      const left = await db.prepare("SELECT count(*) AS n FROM login_challenges WHERE challenge_id=?")
+        .bind(challengeId).first<{ n: number }>();
+      return left?.n === 0;
+    }, 5_000, `sign_in_cleanup during ${label}`);
+
+    const res = await tickPromise;
+    const elapsed = Date.now() - t0;
+    assert.equal(res.outcome, "ok", label);
+    assert.ok(elapsed < 22_000, `${label} took ${elapsed} ms, must end well below 30 s lease`);
+
+    // Release the hanging promise AFTER the round has ended; nothing may write afterwards.
+    const probesAtEnd = authorProbes;
+    const filesAtEnd = bee.fileStarts.length;
+    const socsAtEnd = bee.socPosts.length;
+    afterRound = true;
+    hangMode = "none";
+    releaseHang.resolve();
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.equal(lateDbWrites, 0, `${label}: late continuation wrote to DB after deadline`);
+    assert.equal(lateBucketWrites, 0, `${label}: late continuation wrote to bucket after deadline`);
+    assert.equal(authorProbes, probesAtEnd, `${label}: late continuation probed author after deadline`);
+    assert.equal(bee.fileStarts.length, filesAtEnd, `${label}: late continuation uploaded file after deadline`);
+    assert.equal(bee.socPosts.length, socsAtEnd, `${label}: late continuation wrote feed after deadline`);
+    afterRound = false;
+  }
+
+  // 9a. Hanging upgrade hold.
+  await assertHangingRound("hold", "hanging UPGRADE_HOLD");
+  assert.equal(await db.prepare("SELECT admission_state FROM live_broadcasts WHERE broadcast_id=?")
+    .bind(started.broadcast.id).first("admission_state"), "live");
+
+  // 9b. Hanging database read (pre-check and recovery read).
+  await assertHangingRound("db-precheck", "hanging DB pre-check");
+  assert.equal(await db.prepare("SELECT admission_state FROM live_broadcasts WHERE broadcast_id=?")
+    .bind(started.broadcast.id).first("admission_state"), "live");
+  await assertHangingRound("db-events", "hanging DB events read");
+
+  // 9c. Hanging bucket read (bucket.get during media upload, then bucket.head during recordingBoundary).
+  await assertHangingRound("bucket-get", "hanging bucket.get");
+  const pubAfterGet = await db.prepare("SELECT lease_owner, lease_expires_at_ms FROM live_swarm_publications WHERE broadcast_id=?")
+    .bind(started.broadcast.id).first<{ lease_owner: string | null; lease_expires_at_ms: number }>();
+  assert.equal(pubAfterGet?.lease_owner, null);
+  assert.equal(pubAfterGet?.lease_expires_at_ms, 0);
+
+  // Let segment-2 confirm without hanging, then hang bucket.head in recordingBoundary.
+  const seg2Ref = sha256(segBytes(2));
+  bee.objects.set(seg2Ref, segBytes(2));
+  await db.prepare(
+    "UPDATE live_swarm_publication_events SET status='confirmed', reference=?, confirmed_at_ms=? WHERE broadcast_id=? AND path='segment-2.m4s'",
+  ).bind(seg2Ref, Date.now(), started.broadcast.id).run();
+  await assertHangingRound("bucket-head", "hanging bucket.head");
+
+  // Once healthy again, the next tick closes the replay cleanly.
+  tickAt += 60_000;
+  assert.equal((await worker.scheduled({ scheduledTime: new Date(tickAt) })).outcome, "ok");
+  const doneRow = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
+    .bind(started.broadcast.id).first<{ broadcast_json: string }>();
+  assert.equal((JSON.parse(doneRow!.broadcast_json) as { replayPending?: boolean }).replayPending, undefined);
   assert.deepEqual(unexpected, []);
 });
