@@ -4358,6 +4358,103 @@ class Upgrade(unittest.TestCase):
         s5.site_up = lambda: False
         assert_exit5_armed(s5, command(s5, "--continue"))
 
+    def test_late_live_refusal_after_two_missed_probes_clears_prior_down(self):
+        """When both probes at switch.py:202 and :270 miss and a Live that began after :173
+        triggers live_work_unfinished at :289 (with no Live given up), priorDown is cleared
+        before reopen(): silent old site -> exit 5 and armed; answering old site -> exit 1
+        and stopped=False. Another error at :289 or a given-up Live keeps priorDown as before."""
+        # 1. Both probes miss, late Live at :289, old site silent -> exit 5, stopped=True, armed.
+        s1 = Server()
+        s1.site_up = lambda: False
+        s1.site_answers = lambda: False
+        s1.late = "web2_live_capture_active"
+        self.assertEqual(command(s1), 5)
+        self.assertIn("old_site_does_not_answer", s1.said)
+        self.assertIs(s1.done.get("stopped"), True)
+        self.assertTrue(s1.armed)
+        self.assertNotIn("priorDown", s1.done)
+        self.assertEqual(s1.boot, 1)
+        self.assertIsNone(s1.last_upgrade_flags)
+
+        # 2. Same refusal at :289 with old site answering again -> exit 1, stopped=False, disarmed.
+        s2 = Server()
+        s2.site_up = lambda: False
+        s2.site_answers = lambda: True
+        s2.late = "web2_live_capture_active"
+        self.assertEqual(command(s2), 1)
+        self.assertIn("live_work_unfinished", s2.said)
+        self.assertIs(s2.done.get("stopped"), False)
+        self.assertFalse(s2.armed)
+        self.assertNotIn("priorDown", s2.done)
+        self.assertEqual(s2.boot, 1)
+        self.assertIsNone(s2.last_upgrade_flags)
+        self.ends(s2, 1)
+
+        # 3. Truly down site with another error at :289 (live_work_unknown) -> exit 1, stopped=False, disarmed.
+        s3 = Server()
+        s3.silent = True
+        s3.site_up = lambda: False
+        s3.site_answers = lambda: False
+        real_h3 = s3.helper
+        def helper_unknown_after_stop(action, **kw):
+            if action == "live-work" and s3.done.get("stopped"):
+                return {"code": "web2_live_paid_state_unavailable", "why": "busy"}
+            return real_h3(action, **kw)
+        s3.helper = helper_unknown_after_stop
+        self.assertEqual(command(s3), 1)
+        self.assertIn("live_work_unknown", s3.said)
+        self.assertIs(s3.done.get("stopped"), False)
+        self.assertFalse(s3.armed)
+        self.assertNotIn("priorDown", s3.done)
+        self.assertEqual(s3.boot, 1)
+        self.assertIsNone(s3.last_upgrade_flags)
+
+        # 4. With a given-up Live on a truly down site:
+        #    (a) normal --give-up-live still upgrades as before;
+        #    (b) live_work_unfinished at :289 while giveUpLive is set keeps priorDown for reopen().
+        detail = {
+            "id": "live-abc-123", "paid": True, "state": "live",
+            "replayUntil": "2027-01-01T12:00:00.000Z", "storageFundingUntil": None, "paymentState": "spent",
+        }
+        payload = host.live_give_up_payload("web2_live_paid_capture_active", detail)
+        cand_live = {**payload, "approvalNonce": "0" * 64}
+        now = [1000.0]
+        def fake_sleep(dt):
+            now[0] += dt
+        with (mock.patch.object(host, "DOWN_WAIT", 6),
+              mock.patch.object(host.time, "monotonic", lambda: now[0]),
+              mock.patch.object(host.time, "sleep", fake_sleep)):
+            s4a = Server()
+            s4a.silent = True
+            s4a.live, s4a.live_detail = "web2_live_paid_capture_active", detail
+            s4a.live_probe = lambda: "down"
+            s4a.done["candidate"]["giveUpLive"] = cand_live
+            self.assertEqual(command(s4a, give_up_live="live-abc-123"), 0)
+            self.assertEqual(s4a.boot, 2)
+            self.assertIn("--give-up-live", s4a.last_upgrade_flags)
+
+            s4b = Server()
+            s4b.silent = True
+            s4b.live, s4b.live_detail = "web2_live_paid_capture_active", detail
+            s4b.live_probe = lambda: "down"
+            s4b.site_answers = lambda: False
+            s4b.done["candidate"]["giveUpLive"] = cand_live
+            real_h4b = s4b.helper
+            def helper_second_live_after_stop(action, **kw):
+                if action == "live-work" and s4b.done.get("stopped"):
+                    return {"code": "web2_live_paid_capture_active", "blocking": {**detail, "id": "live-other-999"}}
+                return real_h4b(action, **kw)
+            s4b.helper = helper_second_live_after_stop
+            self.assertEqual(command(s4b, give_up_live="live-abc-123"), 1)
+            self.assertIn("live_work_unfinished", s4b.said)
+            self.assertIs(s4b.done.get("stopped"), False)
+            self.assertFalse(s4b.armed)
+            self.assertNotIn("priorDown", s4b.done)
+            self.assertNotIn("giveUpLive", s4b.done)
+            self.assertNotIn("giveUpLive", s4b.done.get("candidate") or {})
+            self.assertEqual(s4b.boot, 1)
+            self.assertIsNone(s4b.last_upgrade_flags)
+
     def test_the_model_notices_a_missing_guard(self):
         """Without this, a model that accepts everything would pass too."""
         nothing = lambda *_: None
