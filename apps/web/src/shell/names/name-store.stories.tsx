@@ -156,6 +156,10 @@ export const NotSold: Story = { name: "Auction ended: not sold", globals: phone,
   <Ended amount="$20" caption="Not sold" facts={[["Ended", "30 Dec 2026"]]} />) };
 export const Stopped: Story = { name: "Auction ended: cancelled", globals: phone, render: () => (
   <Ended amount="$140" caption="Cancelled" result={{ label: "Your bid came back", detail: "$140 is back in your wallet" }} facts={[["Bids", "11"], ["Ended", "30 Dec 2026"]]} />) };
+export const DropNotEnough: Story = { name: "Auction: not enough money", globals: phone, render: () => (
+  <NamesPage title="echo.harbor" onBack={() => {}}>
+    <NameAuction amount="$340" caption="Price now" action="Buy" disabled facts={DROP_FACTS} result={{ label: "Not enough $USDm", detail: "You have $60" }} />
+  </NamesPage>) };
 export const Sealed: Story = {
   name: "Auction: sealed bids",
   globals: { viewport: { value: "phone", isRotated: false } },
@@ -187,6 +191,10 @@ function Manage(props: { title: string; children: JSX.Element }) {
 }
 export const StartDropping: Story = { name: "For the moderator: new auction, price drops", globals: phone, render: () => (
   <Manage title="New auction"><NewAuction kind="drops" tld="harbor" label="echo" onStart={() => {}} /></Manage>) };
+export const OnlyDropping: Story = { name: "For the moderator: only the price can drop", globals: phone, render: () => (
+  <Manage title="New auction"><NewAuction kind="drops" kinds={["drops"]} tld="harbor" label="echo" onStart={() => {}} /></Manage>) };
+export const TakenName: Story = { name: "For the moderator: the name is taken", globals: phone, render: () => (
+  <Manage title="New auction"><NewAuction kind="drops" kinds={["drops"]} tld="harbor" label="nightowls" problem="Taken" onStart={() => {}} /></Manage>) };
 export const Auctions: Story = { name: "For the moderator: auctions", globals: phone, render: () => (
   <Manage title="Auctions"><AuctionList onOpen={() => {}} onAdd={() => {}} auctions={[
     { name: "echo.harbor", price: "$340", detail: "Price drops, 2 days left" },

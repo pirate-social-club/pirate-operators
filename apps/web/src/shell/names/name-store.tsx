@@ -98,6 +98,8 @@ export function NameAuction(props: {
   result?: { readonly label: string; readonly detail: string };
   /** None once it has ended, except for whoever won. */
   action?: "Bid" | "Buy" | "Handles" | "Cancel auction";
+  /** The money is not enough, or an earlier press is still running. */
+  disabled?: boolean;
   onAction?: () => void;
 }) {
   return (
@@ -117,7 +119,7 @@ export function NameAuction(props: {
         {(action) => (
           <PageActions>
             <Button size="lg" variant={action() === "Cancel auction" ? "outline" : undefined} class="w-full md:w-auto md:px-7"
-              onClick={() => props.onAction?.()}>{action()}</Button>
+              disabled={props.disabled} onClick={() => props.onAction?.()}>{action()}</Button>
           </PageActions>
         )}
       </Show>
@@ -203,32 +205,57 @@ const KINDS: readonly { kind: AuctionKind; label: string; detail: string }[] = [
   { kind: "sealed", label: "Sealed bids", detail: "Others get their money back at the end" },
 ];
 
+export interface NewAuctionTerms {
+  readonly kind: AuctionKind;
+  readonly label: string;
+  readonly start: string;
+  /** Only where the price drops. */
+  readonly lowest?: string;
+  readonly days: string;
+}
+
 /** The moderator starts an auction for one name. */
-export function NewAuction(props: { tld: string; label: string; kind?: AuctionKind; onStart: (kind: AuctionKind) => void }) {
+export function NewAuction(props: {
+  tld: string;
+  label: string;
+  kind?: AuctionKind;
+  /** The kinds that can be started. With one there is nothing to choose. */
+  kinds?: readonly AuctionKind[];
+  /** Why this name can't be auctioned, such as "Reserved". */
+  problem?: string;
+  onLabel?: (label: string) => void;
+  onStart: (auction: NewAuctionTerms) => void;
+}) {
   const group = createUniqueId();
+  const id = createUniqueId();
+  const kinds = () => KINDS.filter((item) => !props.kinds || props.kinds.includes(item.kind));
   const [label, setLabel] = createSignal(untrack(() => props.label));
-  const [kind, setKind] = createSignal<AuctionKind>(untrack(() => props.kind ?? "highest"));
+  const [kind, setKind] = createSignal<AuctionKind>(untrack(() => props.kind ?? props.kinds?.[0] ?? "highest"));
   const [start, setStart] = createSignal(untrack(() => (props.kind === "drops" ? "400" : "20")));
   const [lowest, setLowest] = createSignal("20");
-  const ready = () => label().trim() && Number(start()) > 0 && Number(days()) > 0
+  const ready = () => !props.problem && label().trim() && Number(start()) > 0 && Number(days()) > 0
     && (kind() !== "drops" || (Number(lowest()) > 0 && Number(lowest()) <= Number(start())));
   const [days, setDays] = createSignal("7");
   return (
     <>
       <div class="flex flex-col gap-1.5">
         <span aria-hidden="true" class="font-medium">Username</span>
-        <NameField label="Username" placeholder="name" value={label()} tld={props.tld} onInput={setLabel} />
+        <NameField label="Username" placeholder="name" value={label()} tld={props.tld} invalid={!!props.problem} describedBy={props.problem ? id : undefined}
+          onInput={(next) => { setLabel(next); props.onLabel?.(next); }} />
+        <Show when={props.problem}>{(line) => <p id={id} role="alert" class="text-destructive-text">{line()}</p>}</Show>
       </div>
-      <Group label="Type">
-        <Rows label="Type">
-          <For each={KINDS}>
-            {(item) => (
-              <ChoiceRow group={group} label={item.label} detail={item.detail} checked={item.kind === kind()}
-                onChoose={() => setKind(item.kind)} />
-            )}
-          </For>
-        </Rows>
-      </Group>
+      <Show when={kinds().length > 1}>
+        <Group label="Type">
+          <Rows label="Type">
+            <For each={kinds()}>
+              {(item) => (
+                <ChoiceRow group={group} label={item.label} detail={item.detail} checked={item.kind === kind()}
+                  onChoose={() => setKind(item.kind)} />
+              )}
+            </For>
+          </Rows>
+        </Group>
+      </Show>
       <Group label="In $USDm">
         <Rows>
           <Row label="Starts at" right={<AmountInput label="Starts at, USDm" dollar value={start()} onInput={setStart} />} />
@@ -241,7 +268,7 @@ export function NewAuction(props: { tld: string; label: string; kind?: AuctionKi
         <Row label="Days" right={<AmountInput label="Days" value={days()} onInput={setDays} />} />
       </Rows>
       <PageActions>
-        <Button size="lg" class="w-full md:w-auto md:px-7" disabled={!ready()} onClick={() => props.onStart(kind())}>Start</Button>
+        <Button size="lg" class="w-full md:w-auto md:px-7" disabled={!ready()} onClick={() => props.onStart({ kind: kind(), label: label().trim(), start: start(), days: days(), ...(kind() === "drops" ? { lowest: lowest() } : {}) })}>Start</Button>
       </PageActions>
     </>
   );
