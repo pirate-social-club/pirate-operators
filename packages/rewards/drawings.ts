@@ -318,7 +318,8 @@ export class ManagedDrawings {
   /** Signs and returns the insert. Its caller commits it before anything is sent. */
   private async sign(kind: Kind, nonce: string, commitment: string, terms: Terms) {
     const programId = this.store.program, { offerId } = terms;
-    const signed = await this.prepare({ programId, offerId, kind, nonce, commitment, terms });
+    const maxFee = kind === "open" ? DRAWING_MAX_FEE_PER_GAS : DRAWING_REPLACEMENT_MAX_FEE_PER_GAS;
+    const signed = await this.prepare({ programId, offerId, kind, nonce, commitment, terms }, maxFee);
     return this.store.statement(
       `INSERT INTO reward_drawing_intents(sender,nonce,program_id,offer_id,kind,commitment,
         terms_json,hash,raw,prepared_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,

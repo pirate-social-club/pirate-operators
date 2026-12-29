@@ -40,6 +40,13 @@ const items = () => [
     job: "drawing",
     reason: "reward_seal_found_on_chain",
   },
+  {
+    kind: "site_job_failing",
+    id: "drawing:3:drawing_fee_ceiling",
+    at: Date.now() - 165_000,
+    job: "drawing",
+    reason: "drawing_fee_ceiling",
+  },
   { kind: "storage_plan_full", id: "3", at: Date.now() - 180_000 },
   { kind: "storage_waiting", id: "5", at: Date.now() - 210_000 },
   { kind: "song_check_waiting", id: "4", at: Date.now() - 240_000 },
@@ -50,7 +57,7 @@ test("first-week owner bell notices render clearly in English with rewards link 
   vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: items() }));
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
-  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(7));
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(8));
 
   const rows = Array.from(host.querySelectorAll("li"));
   const texts = rows.map((li) => li.querySelector("span.flex-1")!.textContent!.trim());
@@ -58,6 +65,7 @@ test("first-week owner bell notices render clearly in English with rewards link 
     "A 5 test USDm prize was claimed and is waiting for payment. 1m",
     "The drawing account has too little ETH for the prize drawing; ask your server operator to add funds. 2m",
     "The chain already has a seal for this prize drawing, so the round is waiting and was not ended. Check the drawing on chain before opening a new one. 2m",
+    "Network fees are above 0.3 gwei, so the prize drawing is waiting. Nothing is lost; it continues when fees fall. 2m",
     "Your Filebase storage plan is full, so new posts are waiting. Raise the plan in the same Filebase account. 3m",
     "New posts have waited over 30 minutes for Filebase storage; check your Filebase account or ask your server operator. 3m",
     "A song has waited over an hour for its check; ask your server operator to look into it. 4m",
@@ -65,7 +73,7 @@ test("first-week owner bell notices render clearly in English with rewards link 
   ]);
   expect(rows[0]!.querySelector("a")?.getAttribute("href")).toBe("/operator/rewards");
   for (const text of texts) {
-    expect(text).not.toMatch(/drawing_balance_low|reward_seal_found_on_chain|Reason:|Settings|pirate/i);
+    expect(text).not.toMatch(/drawing_balance_low|drawing_fee_ceiling|reward_seal_found_on_chain|Reason:|Settings|pirate/i);
   }
 });
 
@@ -74,15 +82,16 @@ test("first-week owner bell notices render cleanly in Arabic RTL", async () => {
   history.replaceState(null, "", "/?lang=ar");
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
-  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(7));
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(8));
 
   const labels = Array.from(host.querySelectorAll('li span[lang="ar"][dir="rtl"]'));
-  expect(labels.length).toBe(7);
+  expect(labels.length).toBe(8);
   const texts = labels.map((el) => el.textContent!.trim());
   expect(texts).toEqual([
     "طولب بجائزة بقيمة 5 test USDm وهي بانتظار الدفع. 1m",
     "حساب السحب لا يملك ما يكفي من ETH لسحب الجوائز؛ اطلب من مشغّل الخادم إضافة رصيد. 2m",
     "تحمل السلسلة ختماً لهذا السحب بالفعل، لذا تنتظر الجولة ولم تُنهَ. راجع السحب على السلسلة قبل فتح سحب جديد. 2m",
+    "رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر سحب الجوائز. لم يُفقد شيء؛ سيستأنف السحب عندما تنخفض الرسوم. 2m",
     "خطة التخزين في Filebase ممتلئة، لذا تنتظر المنشورات الجديدة. ارفع الخطة في نفس حساب Filebase. 3m",
     "تنتظر المنشورات الجديدة تخزين Filebase منذ أكثر من 30 دقيقة؛ راجع حسابك في Filebase أو اطلب من مشغّل الخادم التحقّق من ذلك. 3m",
     "تنتظر أغنية فحصها منذ أكثر من ساعة؛ اطلب من مشغّل الخادم التحقّق من ذلك. 4m",
@@ -90,6 +99,6 @@ test("first-week owner bell notices render cleanly in Arabic RTL", async () => {
   ]);
   expect(host.querySelector("li a")?.getAttribute("href")).toBe("/operator/rewards");
   for (const text of texts) {
-    expect(text).not.toMatch(/drawing_balance_low|reward_seal_found_on_chain|Reason:|Settings|pirate/i);
+    expect(text).not.toMatch(/drawing_balance_low|drawing_fee_ceiling|reward_seal_found_on_chain|Reason:|Settings|pirate/i);
   }
 });

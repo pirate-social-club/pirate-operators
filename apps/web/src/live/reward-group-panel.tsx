@@ -33,7 +33,7 @@ type Terms = Omit<Extract<DrawingAction, { action: "open" }>, "action">;
 
 const refusals: Record<string, string> = {
   drawing_balance_low: "Add money for fees to the drawing account, then try again.",
-  drawing_fee_ceiling: "Fees are high. Try again later.",
+  drawing_fee_ceiling: "Network fees are above 0.3 gwei. Nothing is lost; try again when fees fall.",
   reward_seal_found_on_chain:
     "The chain already has a seal for this drawing, so it was not ended. Check the drawing on chain before opening a new one.",
   reward_drawing_lead: "Choose an opening time at least 30 minutes from now.",

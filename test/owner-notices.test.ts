@@ -1655,6 +1655,30 @@ test("bell notices cover claimed prizes, low drawing ETH, full storage plan, son
   await jobs.run("drawing", async () => {});
   assert.deepEqual(await read(owner.cookie), []);
 
+  // 3c. High drawing fees preserve drawing_fee_ceiling into the bell.
+  clock += MINUTE;
+  const feeStart = clock;
+  await jobs.run("drawing", async () => {
+    throw new CommunityError("drawing_fee_ceiling", 503);
+  });
+  clock += MINUTE;
+  await jobs.run("drawing", async () => {
+    throw new CommunityError("drawing_fee_ceiling", 503);
+  });
+  assert.deepEqual(await read(owner.cookie), [
+    {
+      kind: "site_job_failing",
+      id: `drawing:${feeStart}:drawing_fee_ceiling`,
+      at: feeStart,
+      job: "drawing",
+      reason: "drawing_fee_ceiling",
+    },
+  ]);
+  assert.deepEqual(await read(member.cookie), []);
+  clock += MINUTE;
+  await jobs.run("drawing", async () => {});
+  assert.deepEqual(await read(owner.cookie), []);
+
   // 4. Full storage plan (HTTP 402) reaches the owner's bell via storagePlanFull and mounted /api/notifications.
   storageFullAt = clock - 2 * MINUTE;
   assert.deepEqual(await read(owner.cookie), [

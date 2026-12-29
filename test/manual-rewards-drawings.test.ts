@@ -623,6 +623,36 @@ suite("a timely on-chain seal before the deadline stops a restored copy from re-
   assert.equal(await f.held(), "500");
 });
 
+suite("a fresh seal pays up to 0.3 gwei when base fee is above 0.03 gwei", async (f) => {
+  await f.attached();
+  f.chain.baseFee = 30_000_001;
+  f.at(f.terms.cutoffAt);
+  await f.tick();
+  const [, seal] = await f.intents();
+  assert.deepEqual([seal.kind, seal.nonce], ["seal", "8"]);
+  assert.equal(parseTransaction(f.sends.at(-1) as Hex).maxFeePerGas, 300_000_000n);
+  f.mine();
+  assert.equal((await f.tick()).phase, "sealed");
+});
+
+suite("a fresh miss marker waits above 0.3 gwei and pays up to 0.3 gwei below it", async (f) => {
+  await f.attached();
+  f.chain.baseFee = 300_000_001;
+  f.at(f.beforeMs);
+  assert.equal((await f.act("recover", "drawing_01", 503)).error, "drawing_fee_ceiling");
+  assert.deepEqual((await f.intents()).map((i) => i.kind), ["open"]);
+  assert.equal(await f.held(), "500");
+  f.chain.baseFee = 30_000_001;
+  f.mine();
+  await f.tick();
+  const [, miss] = await f.intents();
+  assert.deepEqual([miss.kind, miss.nonce], ["miss", "8"]);
+  assert.equal(parseTransaction(f.sends.at(-1) as Hex).maxFeePerGas, 300_000_000n);
+  f.mine();
+  assert.equal((await f.tick()).phase, "missed");
+  assert.equal(await f.held(), "0");
+});
+
 suite("a foreign opening nonce waits for the deadline, then frees the pair", async (f) => {
   f.chain.drop = true;
   await f.open();
