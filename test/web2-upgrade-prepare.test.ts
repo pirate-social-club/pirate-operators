@@ -5073,7 +5073,9 @@ describe("Web2 owner upgrade approval", () => {
           ...(giveUpLive ? { giveUpLive } : {}),
         }),
       };
-      const approvalFile = join(fx.root, "approval-" + label + ".json");
+      const approvalDir = join(fx.root, "approvals-" + label);
+      await mkdir(approvalDir, { mode: 0o700 });
+      const approvalFile = join(approvalDir, "approval.json");
       await writePrivateFile(
         approvalFile,
         JSON.stringify(signRecord(approvalBody, fx.approvalAuthority.trust, fx.approvalAuthority.privateKey)),
@@ -5369,7 +5371,7 @@ describe("Web2 owner upgrade approval", () => {
       { encoding: "utf8" },
     ).then(() => null, (error: Error & { stderr?: string }) => error);
     assert.ok(unpaired, "CLI must refuse --give-up-live without --give-up-live-nonce");
-    assert.match(String(unpaired.stderr ?? ""), /web2_upgrade_cli_arguments_invalid/);
+    assert.match(String(unpaired.stderr ?? ""), /web2_upgrade_cli_args_invalid/);
 
     // 4. Return from a copy: requiredLiveRecords preserves Live records and kept giveUpLive gives up no Live.
     const tables = new Set(["live_broadcasts", "live_swarm_publications", "live_swarm_publication_events", "live_paid_orders"]);

@@ -3325,6 +3325,14 @@ class Upgrade(unittest.TestCase):
         self.assertNotIn("ended", words_orphan.lower())
         self.assertNotIn("--give-up-live", words_orphan)
 
+        free_live = {
+            "id": "live-free-1", "paid": False, "state": "live",
+            "replayUntil": iso, "storageFundingUntil": None, "paymentState": "none",
+        }
+        words_free = host.down_live_words("web2_live_capture_active", free_live, False)
+        self.assertIn("no payment was made", words_free)
+        self.assertIn("no paid storage was purchased", words_free)
+
     def test_resume_recheck_inactive_unit_single_probe_clears_outage_flags(self):
         """Finding 2: recheck_active_on_resume probes health once (never twice) so an
         inactive unit whose first probe answers up clears both priorDown and priorLiveDown."""
@@ -3514,14 +3522,6 @@ class Upgrade(unittest.TestCase):
         self.assertFalse(s.done.get("stopped"))
         self.assertNotIn("giveUpLive", s.done)
         self.assertNotIn("giveUpLiveNonce", s.done)
-
-        free_live = {
-            "id": "live-free-1", "paid": False, "state": "live",
-            "replayUntil": iso, "storageFundingUntil": None, "paymentState": "none",
-        }
-        words_free = host.down_live_words("web2_live_capture_active", free_live, False)
-        self.assertIn("no payment was made", words_free)
-        self.assertIn("no paid storage was purchased", words_free)
 
     def test_the_model_notices_a_missing_guard(self):
         """Without this, a model that accepts everything would pass too."""

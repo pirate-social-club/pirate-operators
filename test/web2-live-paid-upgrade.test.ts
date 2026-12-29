@@ -751,7 +751,7 @@ test("orphan upload events without a matching live_broadcasts row refuse and can
     .run(community, "orphan-live-1", feedOwner, paid.swarmGatewayUrl);
   f.db.prepare(`INSERT INTO live_swarm_publication_events
     (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,feed_index)
-    VALUES (?,?,1,'seg0.ts','segment','uploading',128,?,NULL)`)
+    VALUES (?,?,1,'seg0.ts','media','uploading',128,?,NULL)`)
     .run(community, "orphan-live-1", now);
 
   const blocked = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true });
