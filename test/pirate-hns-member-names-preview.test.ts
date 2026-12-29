@@ -102,7 +102,8 @@ test("Member Names local preview server connects C1a, C1b, C2, and local Anvil e
 
   const setupRecords = mapOperatorRecordsToSetup(lightsRecRes.data);
   assert.ok(setupRecords.some((r) => r.type === "GLUE4" && r.status === "mismatch"));
-  assert.ok(setupRecords.some((r) => r.type === "NS" && r.status === "remove"));
+  // Removal-only legacy NS (expected === null) must never appear in Setup connect records
+  assert.ok(!setupRecords.some((r) => r.value === "ns1.legacy-host.example."));
 
   // Verify unreachable HSD maps to unknown state cleanly
   const modeRes = await getJson<{ lightsHsdMode: string }>(`${base}/api/preview/hsd-mode`, {
@@ -306,4 +307,31 @@ test("Member Names local preview server connects C1a, C1b, C2, and local Anvil e
   assert.equal(guardRes.status, 409);
   assert.equal(guardRes.data.error, "protected_entrance");
   assert.equal(guardRes.data.call, undefined);
+
+  // 4e. Regression: distinct long tiers (8/9/10-char) are preserved on shorter-tier edits,
+  // and royalty-only saves omit `tiers` completely.
+  const tenTierPolicy: OperatorPolicyJson = {
+    ...freshForGuard.data,
+    royaltyBps: 500,
+    hasExtraTiers: true,
+    distinctLongRenewals: true,
+    lengthPrices: [
+      ...freshForGuard.data.lengthPrices!.slice(0, 7),
+      { length: 8, repeats: false, primaryPrice: "not_for_sale", annualRenewalPrice: "1000000" },
+      { length: 9, repeats: false, primaryPrice: "not_for_sale", annualRenewalPrice: "500000" },
+      { length: 10, repeats: true, primaryPrice: "not_for_sale", annualRenewalPrice: "250000" },
+    ],
+  };
+  const tenTierUi = mapPolicyToLengthPrices(tenTierPolicy);
+  const royaltyOnlyChanges = buildC2PricingChanges(tenTierPolicy, tenTierUi, "6");
+  assert.equal(royaltyOnlyChanges.tiers, undefined);
+  assert.equal(royaltyOnlyChanges.royaltyBps, 600);
+
+  const shorterEditUi = tenTierUi.map((p, idx) => (idx === 2 ? { first: "12" } : p));
+  const shorterEditChanges = buildC2PricingChanges(tenTierPolicy, shorterEditUi, "5");
+  assert.ok(shorterEditChanges.tiers);
+  assert.equal(shorterEditChanges.tiers.length, 10);
+  assert.equal(shorterEditChanges.tiers[7]!.renewal, "1000000");
+  assert.equal(shorterEditChanges.tiers[8]!.renewal, "500000");
+  assert.equal(shorterEditChanges.tiers[9]!.renewal, "250000");
 });

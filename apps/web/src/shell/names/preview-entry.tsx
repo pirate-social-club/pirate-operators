@@ -120,12 +120,13 @@ function PreviewApp() {
   const [loading, setLoading] = createSignal(true);
   const [notice, setNotice] = createSignal<string | null>(null);
 
-  // Manage navigation
+  // Manage navigation (isolated from Setup TLD state)
   const [managePage, setManagePage] = createSignal<ManagePage>("list");
-  const [openWireTld, setOpenWireTld] = createSignal("harbor");
+  const [manageWireTld, setManageWireTld] = createSignal("harbor");
 
-  // Setup navigation
+  // Setup navigation (isolated from Manage TLD state)
   const [setupPage, setSetupPage] = createSignal<SetupPage>("list");
+  const [setupWireTld, setSetupWireTld] = createSignal("harbor");
   const [setupDraftPrices, setSetupDraftPrices] = createSignal<readonly SetupNamePrice[]>([]);
   const [setupEditingLength, setSetupEditingLength] = createSignal(0);
   const [setupAddedTld, setSetupAddedTld] = createSignal("");
@@ -146,19 +147,34 @@ function PreviewApp() {
   );
   const setupTlds = createMemo(() => rawTlds().map((item) => mapOperatorTldToSetup(item)));
 
-  const activeSummary = createMemo(() =>
-    manageTlds().find((t) => t.wireTld === openWireTld()) ?? manageTlds()[0],
+  const manageSummary = createMemo(() =>
+    manageTlds().find((t) => t.wireTld === manageWireTld()) ?? manageTlds()[0],
   );
-  const activePolicy = createMemo(() => policyByTld()[openWireTld()]);
-  const activeOverrides = createMemo(() => overridesByTld()[openWireTld()]);
-  const activeRecords = createMemo(() => recordsByTld()[openWireTld()]);
-
-  const activePrices = createMemo<LengthPrices>(() => {
-    const policy = activePolicy();
+  const managePolicy = createMemo(() => policyByTld()[manageWireTld()]);
+  const manageOverrides = createMemo(() => overridesByTld()[manageWireTld()]);
+  const manageRecords = createMemo(() => recordsByTld()[manageWireTld()]);
+  const managePrices = createMemo<LengthPrices>(() => {
+    const policy = managePolicy();
     return policy ? mapPolicyToLengthPrices(policy) : [];
   });
-  const activeMappedOverrides = createMemo(() => {
-    const overrides = activeOverrides();
+  const manageMappedOverrides = createMemo(() => {
+    const overrides = manageOverrides();
+    return overrides
+      ? mapOverridesToManage(overrides)
+      : { own: "club", premiums: [], reserved: [], countsKnown: false, totalOverrides: null, pricedCount: null, reservedCount: null };
+  });
+
+  const setupSummary = createMemo(() =>
+    manageTlds().find((t) => t.wireTld === setupWireTld()) ?? manageTlds()[0],
+  );
+  const setupPolicy = createMemo(() => policyByTld()[setupWireTld()]);
+  const setupOverrides = createMemo(() => overridesByTld()[setupWireTld()]);
+  const setupPrices = createMemo<LengthPrices>(() => {
+    const policy = setupPolicy();
+    return policy ? mapPolicyToLengthPrices(policy) : [];
+  });
+  const setupMappedOverrides = createMemo(() => {
+    const overrides = setupOverrides();
     return overrides
       ? mapOverridesToManage(overrides)
       : { own: "club", premiums: [], reserved: [], countsKnown: false, totalOverrides: null, pricedCount: null, reservedCount: null };
@@ -386,14 +402,15 @@ function PreviewApp() {
   const openManageTldByDisplay = (displayName: string) => {
     const match = manageTlds().find((t) => t.name === displayName);
     if (!match) return;
-    setOpenWireTld(match.wireTld);
+    setManageWireTld(match.wireTld);
     setManagePage("tld");
   };
 
   const openSetupTldByDisplay = (displayName: string) => {
     const match = manageTlds().find((t) => t.name === displayName);
     if (!match) return;
-    setOpenWireTld(match.wireTld);
+    setSetupWireTld(match.wireTld);
+    setSetupDraftPrices([]);
     setNotice(null);
     if (
       match.recordsStatus === "wrong" ||
@@ -539,28 +556,28 @@ function PreviewApp() {
                 />
               }
             >
-              <Show when={setupPage() === "switch" && activeSummary()}>
+              <Show when={setupPage() === "switch" && setupSummary()}>
                 {(tld) => (
                   <SwitchUsernameTldPage
                     name={tld().name}
-                    own={activeMappedOverrides().own}
+                    own={setupMappedOverrides().own}
                     onBack={() => setSetupPage("list")}
                     onOther={() => setSetupPage("list")}
                     onContinue={() => setSetupPage("tld")}
                   />
                 )}
               </Show>
-              <Show when={setupPage() === "tld" && activeSummary()}>
+              <Show when={setupPage() === "tld" && setupSummary()}>
                 {(tld) => (
                   <UsernameTldPage
                     name={tld().name}
                     claims={tld().claims}
-                    price={setupPriceRange(setupDraftPrices().length ? setupDraftPrices() : activePrices())}
-                    reserved={activeMappedOverrides().reserved.length + 1}
+                    price={setupPriceRange(setupDraftPrices().length ? setupDraftPrices() : setupPrices())}
+                    reserved={setupMappedOverrides().reserved.length + 1}
                     onBack={() => setSetupPage("list")}
                     onClaims={(on) => void handleClaimsToggle(tld(), on, "setup")}
                     onPrice={() => {
-                      setSetupDraftPrices(activePrices());
+                      setSetupDraftPrices(setupPrices());
                       setSetupPage("price");
                     }}
                     onReserved={() => setSetupPage("reserved")}
@@ -577,14 +594,19 @@ function PreviewApp() {
                     setSetupPage("length");
                   }}
                   onSave={() => {
-                    const policy = activePolicy();
+                    const policy = setupPolicy();
                     if (!policy) return;
+                    const changes = buildC2PricingChanges(policy, setupDraftPrices());
+                    if (Object.keys(changes).length === 0) {
+                      setSetupPage("tld");
+                      return;
+                    }
                     void startWrite(
-                      openWireTld(),
+                      setupWireTld(),
                       "setup",
                       "Save prices",
-                      `Update prices for .${openWireTld()}.`,
-                      buildC2PricingChanges(policy, setupDraftPrices()),
+                      `Update prices for .${setupSummary()?.name ?? setupWireTld()}.`,
+                      changes,
                     );
                   }}
                 />
@@ -602,16 +624,16 @@ function PreviewApp() {
                   }}
                 />
               </Show>
-              <Show when={setupPage() === "reserved" && activeSummary()}>
+              <Show when={setupPage() === "reserved" && setupSummary()}>
                 {(tld) => (
                   <UsernameReservedPage
                     tld={tld().name}
-                    own={activeMappedOverrides().own}
-                    names={activeMappedOverrides().reserved}
+                    own={setupMappedOverrides().own}
+                    names={setupMappedOverrides().reserved}
                     onBack={() => setSetupPage("tld")}
                     onDone={() => setSetupPage("tld")}
                     onChange={(nextNames) => {
-                      const overrides = activeOverrides();
+                      const overrides = setupOverrides();
                       if (!overrides) return;
                       const changes = buildC2ReservedChanges(overrides, nextNames);
                       if (Object.keys(changes).length > 0) {
@@ -657,7 +679,7 @@ function PreviewApp() {
             communityName="Harbor Collective"
             groups={GROUPS}
             active={USERNAMES}
-            title={managePage() === "list" ? undefined : MANAGE_TITLES[managePage()] ?? `.${activeSummary()?.name ?? openWireTld()}`}
+            title={managePage() === "list" ? undefined : MANAGE_TITLES[managePage()] ?? `.${manageSummary()?.name ?? manageWireTld()}`}
             onSection={() => setManagePage("list")}
             onBack={manageBack}
             onExit={() => setManagePage("list")}
@@ -673,13 +695,13 @@ function PreviewApp() {
                   }}
                 />
               </Show>
-              <Show when={managePage() === "tld" && activeSummary()}>
+              <Show when={managePage() === "tld" && manageSummary()}>
                 {(tld) => (
                   <TldPage
                     tld={tld()}
-                    price={priceRange(activePrices())}
-                    premium={activeMappedOverrides().premiums.length}
-                    reserved={activeMappedOverrides().reserved.length + 1}
+                    price={priceRange(managePrices())}
+                    premium={manageMappedOverrides().premiums.length}
+                    reserved={manageMappedOverrides().reserved.length + 1}
                     onClaims={(on) => void handleClaimsToggle(tld(), on, "manage")}
                     onPrice={() => setManagePage("price")}
                     onPremium={() => setManagePage("premium")}
@@ -689,33 +711,37 @@ function PreviewApp() {
                   />
                 )}
               </Show>
-              <Show when={managePage() === "price" && activePolicy()}>
+              <Show when={managePage() === "price" && managePolicy()}>
                 {(policy) => (
                   <PricePage
-                    prices={activePrices()}
+                    prices={managePrices()}
                     percents={{ discount: "0", royalty: formatRoyaltyPercent(policy().royaltyBps) }}
                     forceMobile={viewport() === "mobile"}
                     onSave={(nextPrices: LengthPrices, nextPercents) => {
                       const changes = buildC2PricingChanges(policy(), nextPrices as readonly PreviewNamePrice[], nextPercents.royalty);
+                      if (Object.keys(changes).length === 0) {
+                        setManagePage("tld");
+                        return;
+                      }
                       void startWrite(
-                        openWireTld(),
+                        manageWireTld(),
                         "manage",
                         "Save prices",
-                        `Update prices for .${openWireTld()}.`,
+                        `Update prices for .${manageSummary()?.name ?? manageWireTld()}.`,
                         changes,
                       );
                     }}
                   />
                 )}
               </Show>
-              <Show when={managePage() === "premium" && activeSummary()}>
+              <Show when={managePage() === "premium" && manageSummary()}>
                 {(tld) => (
                   <PremiumNamesPage
                     tld={tld().name}
-                    names={activeMappedOverrides().premiums}
+                    names={manageMappedOverrides().premiums}
                     forceMobile={viewport() === "mobile"}
                     onSave={(nextNames: readonly PremiumName[]) => {
-                      const overrides = activeOverrides();
+                      const overrides = manageOverrides();
                       if (!overrides) return;
                       const changes = buildC2PremiumChanges(overrides, nextNames);
                       if (changes.premiums && changes.premiums.length > 0) {
@@ -733,14 +759,14 @@ function PreviewApp() {
                   />
                 )}
               </Show>
-              <Show when={managePage() === "reserved" && activeSummary()}>
+              <Show when={managePage() === "reserved" && manageSummary()}>
                 {(tld) => (
                   <ReservedNamesPage
                     tld={tld().name}
-                    own={activeMappedOverrides().own}
-                    names={activeMappedOverrides().reserved}
+                    own={manageMappedOverrides().own}
+                    names={manageMappedOverrides().reserved}
                     onChange={(nextNames) => {
-                      const overrides = activeOverrides();
+                      const overrides = manageOverrides();
                       if (!overrides) return;
                       const changes = buildC2ReservedChanges(overrides, nextNames);
                       if (Object.keys(changes).length > 0) {
@@ -756,7 +782,7 @@ function PreviewApp() {
                   />
                 )}
               </Show>
-              <Show when={managePage() === "gift" && activeSummary()}>
+              <Show when={managePage() === "gift" && manageSummary()}>
                 {(tld) => (
                   <GiftNamePage
                     tld={tld().name}
@@ -764,8 +790,8 @@ function PreviewApp() {
                     after={(label) => {
                       const clean = label.trim().toLowerCase();
                       if (!clean) return undefined;
-                      const prem = activeMappedOverrides().premiums.find((one) => one.label.toLowerCase() === clean);
-                      const price = prem?.price ?? activePrices()[Math.max(0, 8 - [...clean].length)];
+                      const prem = manageMappedOverrides().premiums.find((one) => one.label.toLowerCase() === clean);
+                      const price = prem?.price ?? managePrices()[Math.max(0, 8 - [...clean].length)];
                       return price ? price.after ?? price.first : undefined;
                     }}
                     onGift={(label, to) => {
@@ -780,11 +806,11 @@ function PreviewApp() {
                   />
                 )}
               </Show>
-              <Show when={managePage() === "records" && activeRecords()}>
+              <Show when={managePage() === "records" && manageRecords()}>
                 {(rec) => (
                   <RecordsPage
                     records={mapOperatorRecordsToManage(rec())}
-                    onCheck={() => void refreshTldDetail(openWireTld())}
+                    onCheck={() => void refreshTldDetail(manageWireTld())}
                   />
                 )}
               </Show>

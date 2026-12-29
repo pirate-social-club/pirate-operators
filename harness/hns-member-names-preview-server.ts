@@ -133,7 +133,7 @@ function fallbackHtml(info: {
 <body>
   <main id="app" data-preview-fallback="true">
     <h1>Member Names Local Preview</h1>
-    <p>Client bundle not built yet. Run <code>npm --prefix apps/web exec -- vite build --config vite.names-preview.config.ts</code> or start with <code>buildClientIfMissing: true</code>.</p>
+    <p>Client bundle not built yet. Run <code>cd apps/web &amp;&amp; node_modules/.bin/vite build --config vite.names-preview.config.ts</code> or start with <code>buildClientIfMissing: true</code>.</p>
     <pre>${JSON.stringify(info, null, 2)}</pre>
   </main>
 </body>
@@ -701,10 +701,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   console.log(`Sample seeded handle: nightowl.harbor (${server.info().sampleMember.wallet})`);
   console.log(`Local Anvil operator: ${server.info().operator}`);
   console.log("Press Ctrl+C to stop.");
+  let stopping = false;
   const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
     await server.close();
     process.exit(0);
   };
+  // Replace synchronous exit listeners registered by Miniflare during startLocalV4Stack
+  // so Anvil and the temporary SQLite directory are always cleaned up before exit.
+  process.removeAllListeners("SIGINT");
+  process.removeAllListeners("SIGTERM");
   process.on("SIGINT", () => void shutdown());
   process.on("SIGTERM", () => void shutdown());
 }

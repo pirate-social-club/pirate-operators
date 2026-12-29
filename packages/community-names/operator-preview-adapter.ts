@@ -339,25 +339,23 @@ export function mapOperatorRecordsToManage(response: OperatorTldRecordsJson): Pr
   });
 }
 
-/** Map C1a record inspection rows to Setup ConnectUsernameTldPage rows. */
+/** Map C1a record inspection rows to Setup ConnectUsernameTldPage rows.
+ * Excludes removal-only rows (`expected === null`) so Setup's Copy buttons never copy a legacy record to remove. */
 export function mapOperatorRecordsToSetup(response: OperatorTldRecordsJson): PreviewHandshakeConnectRecord[] {
   const mapped: PreviewHandshakeConnectRecord[] = [];
   for (const row of response.records) {
-    const value = row.expected ?? (row.found && row.found.length > 0 ? row.found.join(", ") : "");
-    if (!value) continue;
+    if (!row.expected) continue;
     const status =
-      !row.expected && row.found?.length
-        ? "remove"
-        : row.status === "ok"
-          ? "matched"
-          : row.status === "missing"
-            ? "not-found"
-            : row.status === "wrong"
-              ? "mismatch"
-              : "unconfirmed";
+      row.status === "ok"
+        ? "matched"
+        : row.status === "missing"
+          ? "not-found"
+          : row.status === "wrong"
+            ? "mismatch"
+            : "unconfirmed";
     const connectType: PreviewHandshakeConnectRecord["type"] =
       row.type === "GLUE6" ? "AAAA" : row.type;
-    mapped.push({ type: connectType, value, status });
+    mapped.push({ type: connectType, value: row.expected, status });
   }
   return mapped;
 }
@@ -391,8 +389,8 @@ export function mapPolicyToLengthPrices(policy: OperatorPolicyJson): PreviewName
 }
 
 /** Convert UI LengthPrices (8+..1) back to C2 `tiers` (1..8+).
- * Preserves any extra tiers beyond 8 if already configured on-chain, and keeps
- * length >= minFreeLabelLength at primary="not_for_sale" as required by V5. */
+ * Preserves any extra tiers beyond 8 (including distinct 9/10-char renewals when 8+ renewal is unchanged)
+ * and keeps length >= minFreeLabelLength at primary="not_for_sale" as required by V5. */
 export function mapLengthPricesToC2Tiers(
   uiPrices: readonly PreviewNamePrice[],
   policy: Pick<OperatorPolicyJson, "lengthPrices" | "minFreeLabelLength">,
@@ -400,6 +398,9 @@ export function mapLengthPricesToC2Tiers(
   const minFree = policy.minFreeLabelLength ?? 8;
   const existing = policy.lengthPrices ?? [];
   const totalCount = Math.max(8, existing.length);
+  const priorTier8Renewal = existing[7]?.annualRenewalPrice;
+  const ui8Renewal = parseUsdmToUnits(uiPrices[0]?.after ?? "0");
+  const unchangedLongRenewal = priorTier8Renewal !== undefined && ui8Renewal === priorTier8Renewal;
   const result: C2PricePair[] = [];
 
   for (let length = 1; length <= totalCount; length++) {
@@ -409,7 +410,10 @@ export function mapLengthPricesToC2Tiers(
     const fallbackRenewal = prior ? prior.annualRenewalPrice : "100000";
 
     if (length >= minFree) {
-      const renewal = parseUsdmToUnits(uiPrice.after ?? "0");
+      const renewal =
+        length > 8 && prior && unchangedLongRenewal
+          ? prior.annualRenewalPrice
+          : parseUsdmToUnits(uiPrice.after ?? "0");
       result.push({ primary: "not_for_sale", renewal });
       continue;
     }
@@ -512,17 +516,26 @@ export function buildC2ReviewPin(policy: OperatorPolicyJson): C2ReviewPin {
   };
 }
 
-/** Build C2 changes for length prices and optional royalty bps. */
+/** Build C2 changes for length prices and optional royalty bps.
+ * Omits `tiers` completely when length tiers are unchanged (e.g. royalty-only save). */
 export function buildC2PricingChanges(
   policy: OperatorPolicyJson,
   nextUiPrices: readonly PreviewNamePrice[],
   nextRoyaltyPercent?: string,
 ): C2WriteChanges {
   const tiers = mapLengthPricesToC2Tiers(nextUiPrices, policy);
+  const existing = policy.lengthPrices ?? [];
+  const tiersChanged =
+    tiers.length !== existing.length ||
+    tiers.some(
+      (tier, i) =>
+        tier.primary !== existing[i]!.primaryPrice ||
+        tier.renewal !== existing[i]!.annualRenewalPrice,
+    );
   const royaltyBps =
     nextRoyaltyPercent !== undefined ? parseRoyaltyBps(nextRoyaltyPercent) : undefined;
   return {
-    tiers,
+    ...(tiersChanged ? { tiers } : {}),
     ...(royaltyBps !== undefined && royaltyBps !== policy.royaltyBps ? { royaltyBps } : {}),
   };
 }
