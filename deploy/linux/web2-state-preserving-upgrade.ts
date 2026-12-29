@@ -348,6 +348,13 @@ export interface Web2StatePreservingUpgradeInputs {
    * before the update began: skip prize drawing refusals while still enforcing
    * old in-flight reward payment refusals. */
   allowDrawingInterruption?: boolean;
+  /** Explicit opt-in from community-upgrade when the site was proven down
+   * before the update began: keep waiting paid orders and open quotes intact
+   * for the repaired release instead of refusing them. */
+  siteDownLive?: boolean;
+  /** Explicit opt-in from community-upgrade (only with siteDownLive): give up
+   * this exact blocking Live broadcast id without modifying the database. */
+  giveUpLiveId?: string;
   priorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
   successorBootstrap: SignedRecord<Web2BootstrapRelease>;
   successorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
@@ -5152,7 +5159,9 @@ async function runWeb2StatePreservingUpgrade(
     await verifyWeb2TelegramSecretCustody(successorGraph);
     await verifyWeb2LiveSecretCustody(successorGraph);
     // Refuse while the writer still runs, so a capture is never cut off here.
-    await requireSettledPaidLive(priorPolicy, now());
+    await requireSettledPaidLive(priorPolicy, now(), inputs.siteDownLive
+      ? { allowWaitingOrders: true, ...(inputs.giveUpLiveId ? { abandonLiveId: inputs.giveUpLiveId } : {}) }
+      : undefined);
     {
       const warnings: string[] = [];
       await requireNoOldRewardPayment(priorPolicy, {
@@ -5228,7 +5237,9 @@ async function runWeb2StatePreservingUpgrade(
     await checkLive();
     // Work may have begun between the first check and the stop barrier. Nothing
     // has been retired yet, so the ordinary rollback restarts this generation.
-    await requireSettledPaidLive(priorPolicy, now());
+    await requireSettledPaidLive(priorPolicy, now(), inputs.siteDownLive
+      ? { allowWaitingOrders: true, ...(inputs.giveUpLiveId ? { abandonLiveId: inputs.giveUpLiveId } : {}) }
+      : undefined);
     {
       const warnings: string[] = [];
       await requireNoOldRewardPayment(priorPolicy, {

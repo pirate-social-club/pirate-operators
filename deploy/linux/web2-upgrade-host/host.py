@@ -56,6 +56,31 @@ UNFINISHED = {
 }
 # The upgrade tool would refuse this too, but only after the stop.
 UNREADABLE = "The database of the site could not be read, so it is not known if work is unfinished. Nothing was stopped or changed. "
+DOWN_GIVABLE = frozenset(("web2_live_paid_capture_active", "web2_live_paid_replay_unsettled", "web2_live_capture_active"))
+
+
+def utc_words(iso):
+    return re.sub(r"\.\d+Z$|Z$", " UTC", iso.replace("T", " "))
+
+
+def down_live_words(code, detail, giving_up):
+    live_id = detail.get("id")
+    if not live_id:
+        return "The site is down and has an unfinished Live whose id could not be read safely. Nothing was stopped or changed."
+    storage_until = detail.get("storageUntil")
+    storage = f"its storage is paid until {utc_words(storage_until)}" if storage_until else "when its storage ends could not be read"
+    if code == "web2_live_paid_capture_active":
+        lost = f"Live {live_id} is still recorded as running or being prepared. Giving it up ends that broadcast for good; its payment cannot be reused, and {storage}."
+        kept = "Already stored pieces, any separate waiting payment, and the rest of the community's data are not lost."
+    elif code == "web2_live_paid_replay_unsettled":
+        lost = f"The replay of ended Live {live_id} is unfinished. Giving it up may lose that replay; the broadcast already ended, its payment cannot be reused, and {storage}."
+        kept = "Already confirmed replay pieces, any separate waiting payment, and the rest of the community's data are not lost."
+    else:
+        lost = f"Free Live {live_id} is still recorded as running or being prepared. Giving it up ends that broadcast for good; no payment was made."
+        kept = "Already stored pieces and the rest of the community's data are not lost."
+    if giving_up:
+        return f"The site is down and --give-up-live was given. {lost} {kept} The database is not changed, so a way back to the old version still works."
+    return f"The site is down, so it cannot finish this Live. {lost} {kept} Repeat with --give-up-live {live_id} to install this repair anyway."
 WHY = {
     "full": "It is copied beside the backups to look at it, and there is no room. Free or add space on that disk, then repeat the command.",
     "busy": "The site wrote to it during every try. Repeat the command, best when few people use the site.",
@@ -361,6 +386,9 @@ class Host(Machine):
     low_ports_restricted = staticmethod(low_ports_restricted)
     warned = False
     writer_noted = False
+    give_up_live = None
+    live_needed_down = False
+    live_noted = False
 
     def hold_updates(self, down=False):
         """To the end, except while the owner is awaited. An update can restart the key agent."""
@@ -421,13 +449,73 @@ class Host(Machine):
 
     def check_live(self):
         """While the site runs, so that it can finish the work and nobody has to
-        approve again."""
-        row = self.helper("live-work", service=self.facts["service"])
+        approve again. On a site proven down, waiting paid orders and open quotes
+        are kept for the repaired release, and one named blocking Live can be
+        given up explicitly with --give-up-live."""
+        stopped = bool(self.done.get("stopped"))
+        give_up = self.done.get("giveUpLive") if stopped else self.give_up_live
+        if not stopped and not give_up:
+            row = self.helper("live-work", service=self.facts["service"])
+            code = row.get("code")
+            if code is None:
+                return
+            require(code not in ("web2_live_paid_state_unavailable", "web2_live_state_unavailable"), "live_work_unknown", code=code,
+                    next=UNREADABLE + WHY[row.get("why")])
+        else:
+            row, code = None, None
+        down = bool(self.done.get("priorDown")) if stopped else site_down(self)
+        if not down:
+            if give_up:
+                raise Stop("give_up_live_requires_down_site", liveId=give_up,
+                           next="The site is running, so --give-up-live cannot be used. End the Live on the running site and repeat without --give-up-live.")
+            if row is None:
+                row = self.helper("live-work", service=self.facts["service"])
+                code = row.get("code")
+                require(code not in ("web2_live_paid_state_unavailable", "web2_live_state_unavailable"), "live_work_unknown", code=code,
+                        next=UNREADABLE + WHY[row.get("why")])
+            until = row.get("until")
+            require(code is None, "live_work_unfinished", code=code, **({"until": until} if until else {}),
+                    next=UNFINISHED.get(code, "The state of the lives does not fit this site. Repeating does not help."))
+            return
+        row = self.helper("live-work", service=self.facts["service"], siteDown=True,
+                          **({"giveUpLive": give_up} if give_up else {}))
         code, until = row.get("code"), row.get("until")
         require(code not in ("web2_live_paid_state_unavailable", "web2_live_state_unavailable"), "live_work_unknown", code=code,
                 next=UNREADABLE + WHY[row.get("why")])
-        require(code is None, "live_work_unfinished", code=code, **({"until": until} if until else {}),
-                next=UNFINISHED.get(code, "The state of the lives does not fit this site. Repeating does not help."))
+        if code is not None:
+            blocking = row.get("blocking") if isinstance(row.get("blocking"), dict) else None
+            live_id = blocking.get("id") if blocking else None
+            storage_until = blocking.get("storageUntil") if blocking else None
+            note = (down_live_words(code, blocking, False) if code in DOWN_GIVABLE and blocking
+                    else UNFINISHED.get(code, "The state of the lives does not fit this site. Repeating does not help."))
+            raise Stop("live_work_unfinished", code=code,
+                       **({"until": until} if until else {}),
+                       **({"liveId": live_id} if live_id else {}),
+                       **({"storageUntil": storage_until} if storage_until else {}),
+                       next=note)
+        abandoned = row.get("abandoned") if isinstance(row.get("abandoned"), dict) else None
+        waiting = row.get("waitingOrders") if isinstance(row.get("waitingOrders"), dict) else None
+        if give_up and not abandoned and not stopped:
+            raise Stop("give_up_live_not_needed", liveId=give_up,
+                       next="No blocking Live with that id was found. Waiting payments stay untouched and do not need --give-up-live. Repeat without --give-up-live.")
+        if abandoned or waiting:
+            self.live_needed_down = True
+        if not self.live_noted:
+            if abandoned:
+                say(warning="live_given_up", code=abandoned.get("code"), liveId=abandoned.get("id"),
+                    **({"storageUntil": abandoned["storageUntil"]} if abandoned.get("storageUntil") else {}),
+                    next=down_live_words(abandoned.get("code"), abandoned, True))
+            if waiting:
+                parts = []
+                if waiting.get("paid"):
+                    parts.append("a paid but unused Live" if waiting["paid"] == 1 else f"{waiting['paid']} paid but unused Lives")
+                if waiting.get("quote"):
+                    parts.append("an open Live quote")
+                if parts:
+                    say(warning="live_waiting_order_kept", waitingOrders=waiting,
+                        next=f"The site is down with {' and '.join(parts)}. Nothing is given up: the database is unchanged and the repaired release goes on with it.")
+            if abandoned or waiting:
+                self.live_noted = True
 
     def drawing_container_running(self):
         """Whether the installed container that runs scheduled drawings is running.
