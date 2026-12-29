@@ -511,7 +511,8 @@ async function forward(p: PublicIngress, pool: Pool, req: IncomingMessage, res: 
   } finally { reply.destroy(); }
 }
 
-function phoneSigner(dataDirectory: string, phone: PhoneAddress, communityId: string) {
+export function phoneSigner(dataDirectory: string, phone: PhoneAddress, communityId: string,
+  afterRead?: () => Promise<void>) {
   const file = phoneKeyFile(dataDirectory), dir = dirname(file);
   const uid = BigInt(process.getuid!());
   let cached: { key: KeyObject; dirStamp: string; fileStamp: string } | undefined;
@@ -542,11 +543,11 @@ function phoneSigner(dataDirectory: string, phone: PhoneAddress, communityId: st
       } finally { bytes.fill(0); }
     } finally { await fd.close(); }
     assert(publicKey === phone.publicKey);
+    await afterRead?.();
     const [afterDir, afterFile] = await Promise.all([lstat(dir, { bigint: true }), lstat(file, { bigint: true })]);
-    if (validDir(afterDir) && validFile(afterFile) &&
-        stamp(afterDir, false) === dirStamp && stamp(afterFile, true) === openedStamp) {
-      cached = { key, dirStamp, fileStamp: openedStamp };
-    }
+    assert(validDir(afterDir) && validFile(afterFile) &&
+      stamp(afterDir, false) === dirStamp && stamp(afterFile, true) === openedStamp);
+    cached = { key, dirStamp, fileStamp: openedStamp };
     return key;
   }
   return {

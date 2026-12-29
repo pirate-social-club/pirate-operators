@@ -26,6 +26,7 @@ import { phoneActions } from "./phone-actions.ts";
 import { phoneResume } from "./phone-resume.ts";
 import { phoneIssuer } from "./phone-issuer.ts";
 import { phoneCertificateLateAt } from "../../deploy/linux/phone-certificate.ts";
+import { phoneSigner } from "../../deploy/linux/phone-entrance.ts";
 
 const ip = "192.0.2.1", page = "https://page.example", name = "upstream.test";
 const api = "/api/feed", post = "0x" + "ab".repeat(32);
@@ -318,6 +319,22 @@ async function exercise() {
       await chmod(join(f.root, "phone"), 0o755);
       try { assert.equal((await read(proof + answer.nonce)).status, 503); }
       finally { await chmod(join(f.root, "phone"), 0o700); }
+      assert.equal((await read(proof + answer.nonce)).status, 200);
+      // A key change while loading refuses the current proof too and keeps nothing.
+      let mutate = true;
+      const raceSigner = phoneSigner(p.dataDirectory, phone, post, async () => {
+        if (!mutate) return;
+        mutate = false;
+        await rename(file, file + ".held");
+        await writeFile(file, otherKey, { mode: 0o600 });
+      });
+      try {
+        await assert.rejects(() => raceSigner.answer(answer.nonce));
+        await assert.rejects(() => raceSigner.answer(answer.nonce));
+      } finally {
+        await rename(file + ".held", file).catch(() => {});
+        raceSigner.close();
+      }
       assert.equal((await read(proof + answer.nonce)).status, 200);
       for (const extra of [{ Origin: "https://foreign.example" }, { Origin: [page, page] }, { Cookie: "a=b" },
         { Authorization: "Bearer fixture" }, { "Proxy-Authorization": "fixture" }, { "Sec-Fetch-Mode": "navigate" },
