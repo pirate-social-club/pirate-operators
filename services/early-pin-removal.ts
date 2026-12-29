@@ -50,3 +50,47 @@ export async function removeEarlyPins(db: D1Database, release: () => FirstSongDr
   // The next look asks again. One file must not hold up the others.
   if (errors.length) throw errors[0];
 }
+
+/** Files of songs the owner withdrew. Uses the same pin-removal queue as
+ * removed videos and early song pins: each step runs once, failures repeat on
+ * the next tick, and shared CIDs stay while another post still uses them. */
+export async function removeWithdrawnSongPins(
+  db: D1Database,
+  communityId: string,
+  release: () => FirstSongDriverPorts["release"],
+) {
+  const { results } = await db.withSession("first-primary").prepare(
+    `SELECT o.operation_id,o.job_id,o.step,k.key AS state_key
+     FROM external_operations o
+     JOIN publication_jobs j ON j.job_id=o.job_id
+     JOIN media_submissions s ON s.submission_id=j.submission_id
+     JOIN karaoke_state k ON k.key=?||s.post_id
+     WHERE json_extract(k.value,'$.withdrawnAt') IS NOT NULL
+       AND o.step IN ('pin_audio','pin_lyrics','pin_manifest')
+       AND o.status IN ('prepared','running','uncertain','confirmed')
+       AND json_extract(k.value,'$.unpinned_'||o.step) IS NULL
+     ORDER BY random() LIMIT ${REMOVED_AT_ONCE}`,
+  ).bind(`publicSong:${communityId}:`).all<{ operation_id: string; job_id: string; step: string; state_key: string }>();
+  if (!results.length) return;
+  const ports = release();
+  if (!ports.communityStorage) return;
+  const errors: unknown[] = [];
+  for (const row of results) {
+    const role = roles[row.step];
+    if (!role) continue;
+    try {
+      const { body } = await managedRequest(ports.client, OWNER_PIN_REMOVE_PATH, "release_pin_remove",
+        { jobId: row.job_id, role });
+      const kept = body.kept === "community_return";
+      insist(kept || body.removed === true, "withdrawn_song_pin_removal_pending", 503);
+      await db.prepare(
+        `UPDATE karaoke_state
+         SET value=json_set(value, ?, ?)
+         WHERE key=? AND json_extract(value,'$.withdrawnAt') IS NOT NULL`,
+      ).bind(`$.unpinned_${row.step}`, kept ? "kept" : "removed", row.state_key).run();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length) throw errors[0];
+}

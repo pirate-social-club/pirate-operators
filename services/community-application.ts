@@ -68,7 +68,7 @@ import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
 import { communityInstallFile } from "./community-install-files.ts";
 import { communityNotificationsApi } from "./community-notifications.ts";
 import { lastPrizeWallets, prizeWallets, rememberPrizeWallets } from "./community-account-block.ts";
-import { removeEarlyPins } from "./early-pin-removal.ts";
+import { removeEarlyPins, removeWithdrawnSongPins } from "./early-pin-removal.ts";
 import { cancelEndedSongs } from "./ended-song-cancel.ts";
 import { failureCode, ScheduledJobs, urgent, usual } from "./scheduled-jobs.ts";
 import { call } from "./service-call.ts";
@@ -2872,7 +2872,19 @@ async function communityFetchBusiness(
         checkedConfiguration(await freshAuthority(ports, deployment)()),
       now: ports.now,
     });
-    if (songChanged) return reply(songChanged);
+    if (songChanged) {
+      if ("withdrawn" in songChanged && songChanged.withdrawn && env.COMMUNITY_PIN_SERVICE && env.LIVE_WAIT_UNTIL) {
+        env.LIVE_WAIT_UNTIL((async () => {
+          const c = await configuration();
+          await removeWithdrawnSongPins(
+            env.DB,
+            context.communityId,
+            () => firstSongRuntime(env, c, freshAuthority(ports, deployment), deployment).release,
+          );
+        })().catch(() => {}));
+      }
+      return reply(songChanged);
+    }
     const returned = await returnReleaseApi(request, env, {
       context,
       freshController: async () =>
@@ -4604,12 +4616,14 @@ async function maintainWeb2Community(
           ...await cleanOwnRecords(env, deployment, ports, run, { posting: async () => {
             const runtime = () => ports.releaseRuntime?.(config) ??
               firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment);
-            const [files, cancels] = await Promise.allSettled([
+            const [files, withdrawnFiles, cancels] = await Promise.allSettled([
               removeEarlyPins(env.DB, () => firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).release, ports.now?.()),
+              removeWithdrawnSongPins(env.DB, config.communityId, () => firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).release),
               cancelEndedSongs(env.DB, runtime, config, ports.now?.()),
             ]);
             if (cancels.status === "rejected") throw cancels.reason;
             if (files.status === "rejected") throw files.reason;
+            if (withdrawnFiles.status === "rejected") throw withdrawnFiles.reason;
           }, then: async () => (await Promise.all([
             run("study", () => maintainWeb2Study(env, deployment, ports, config)),
             run("karaoke", async () => {
