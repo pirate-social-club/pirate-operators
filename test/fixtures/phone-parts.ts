@@ -124,6 +124,12 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
       return transfer;
     };
     const slow = async (data: string) => (await send(Buffer.from(data), "PUT", {}, undefined, "slow")).status;
+    // The refusal is sent in the moment that the upload is cut, so the
+    // application can hear of it just after the phone.
+    const cut = async (count: number) => {
+      for (let i = 0; i < 20 && abandoned < count; i++) await delay(10);
+      assert.equal(abandoned, count);
+    };
     // A change between the first owner read and the last byte must release
     // the old owner's slot before another request can use the account.
     await start();
@@ -141,7 +147,7 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
     assert.equal(await slow("abc"), 409, "repeats extended the total deadline");
     offset = 3;
     assert.equal(await piece("def"), 409);
-    assert.equal(abandoned, 3);
+    await cut(3);
 
     // Neither older bytes nor a known length mismatch keep a PUT alive.
     size = 9;
@@ -150,10 +156,10 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
     assert.equal(await piece("def"), 204);
     offset = 0;
     assert.equal(await slow("abc"), 409);
-    assert.equal(abandoned, 4);
+    await cut(4);
     await start("ab");
     assert.equal(await slow("abc"), 409);
-    assert.equal(abandoned, 5);
+    await cut(5);
 
     // Both places must be available again. Lose two acknowledgements at
     // a nonzero offset without writing that part to the application twice.
