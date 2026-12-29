@@ -1733,3 +1733,69 @@ for (const activity of ["study", "sing", "missing", "dance"] as const)
     if (activity === "sing") await withWorklet(site, host, visit);
     else await visit(page);
   });
+
+test("busy 429, 503 and named calls reuse fresh proof while wrong or moved addresses still stop at once", async ({ page }) => {
+  const visitor = await phone(page, host);
+  await page.goto(host + "/#/community");
+  await expect(page).toHaveTitle(name);
+  const proofs = () => visitor.reads.filter(path => path === proof).length;
+  const baseline = proofs();
+  const cors = { "access-control-allow-origin": host, "cache-control": "no-store" };
+  let mode: "ok" | "429" | "503" | "404" | "abort" = "ok";
+  await page.route(origin + "/api/named/actions/profile/owner", route => {
+    if (mode === "abort") return route.abort("connectionreset");
+    const status = mode === "ok" ? 200 : Number(mode);
+    return route.fulfill({ status, headers: cors, json: { ok: status === 200 } });
+  });
+  await page.route(origin + "/api/public/community", route => {
+    if (mode === "503") return route.fulfill({ status: 503, headers: cors, json: { error: "busy" } });
+    return route.fulfill({ status: 200, headers: cors, json: { communityId, name } });
+  });
+  const call = (path: string) => page.evaluate(async url => {
+    try { return (await window.pirateAddressGuard!(fetch, url, { credentials: "omit" })).status; }
+    catch { return -1; }
+  }, origin + path);
+
+  // Repeated /api/named/ calls within the 30 s window do not force a new proof.
+  expect(await call("/api/named/actions/profile/owner")).toBe(200);
+  expect(await call("/api/named/actions/profile/owner")).toBe(200);
+  expect(proofs()).toBe(baseline);
+
+  // 429 and 503 do not force a new proof either.
+  mode = "429";
+  expect(await call("/api/named/actions/profile/owner")).toBe(429);
+  mode = "503";
+  expect(await call("/api/named/actions/profile/owner")).toBe(503);
+  expect(await call("/api/public/community")).toBe(503);
+  await pause(150);
+  expect(proofs()).toBe(baseline);
+
+  // A non-busy error (404) when the server has moved forces proof and stops at once.
+  visitor.setReply({ ...answer, origin: "https://192.0.2.2" });
+  mode = "404";
+  expect(await call("/api/named/actions/profile/owner")).toBe(404);
+  await expect(page.getByText(failure, { exact: true })).toBeVisible();
+  expect(proofs()).toBeGreaterThan(baseline);
+
+  // A transport error when the server has moved also forces proof and stops at once.
+  visitor.setReply(answer);
+  mode = "ok";
+  await page.reload();
+  await expect(page).toHaveTitle(name);
+  const afterReload = proofs();
+  visitor.setReply({ ...answer, origin: "https://192.0.2.2" });
+  mode = "abort";
+  expect(await call("/api/named/actions/profile/owner")).toBe(-1);
+  await expect(page.getByText(failure, { exact: true })).toBeVisible();
+  expect(proofs()).toBeGreaterThan(afterReload);
+
+  // A wrong communityId on /api/feed still stops at once without waiting for proof expiry.
+  visitor.setReply(answer);
+  await page.reload();
+  await expect(page).toHaveTitle(name);
+  await page.route(origin + "/api/feed", route => route.fulfill({
+    status: 200, headers: cors, json: { schema: "pirate.community-feed/1", communityId: "0x" + "0".repeat(64), posts: [] },
+  }));
+  expect(await call("/api/feed")).toBe(-1);
+  await expect(page.getByText(failure, { exact: true })).toBeVisible();
+});

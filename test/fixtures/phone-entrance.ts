@@ -1,7 +1,7 @@
 import { phonePractice } from "./phone-practice.ts";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
-import { createPublicKey, verify } from "node:crypto";
+import { createPublicKey, generateKeyPairSync, verify } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { get, type IncomingHttpHeaders } from "node:http";
@@ -302,7 +302,11 @@ async function exercise() {
       assert.equal((await read(proof + answer.nonce, { ...headers, Origin: "https://foreign.example" })).status, 403);
       await rename(file, file + ".held");
       assert.equal((await read(proof + answer.nonce)).status, 503);
+      const otherKey = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "der" });
+      await writeFile(file, otherKey, { mode: 0o600 });
+      assert.equal((await read(proof + answer.nonce)).status, 503);
       await rename(file + ".held", file);
+      assert.equal((await read(proof + answer.nonce)).status, 200);
       for (const extra of [{ Origin: "https://foreign.example" }, { Origin: [page, page] }, { Cookie: "a=b" },
         { Authorization: "Bearer fixture" }, { "Proxy-Authorization": "fixture" }, { "Sec-Fetch-Mode": "navigate" },
         { "Sec-Fetch-Dest": "document" }]) {
