@@ -1594,8 +1594,8 @@ export function createSwarmLiveTransport(
   async function claimPartition(broadcast: LiveBroadcastView, runtime: Runtime, deadline: number) {
     let backoff = 125;
     const minTurn = scheduled ? SCHEDULED_RESERVE_MS : MIN_TURN_MS;
-    const pendingFilter = scheduled
-      ? "(e.status IN ('pending','uploading') OR (e.kind='media' AND e.status='failed' AND e.error LIKE '% [retry_after=%]'))"
+    const pendingFilter = (scheduled || "paidOwner" in config)
+      ? `(e.status IN ('pending','uploading') OR (e.kind='media' AND e.status='failed' AND e.attempts<${MEDIA_ATTEMPT_LIMIT} AND e.error LIKE '% [retry_after=%]'))`
       : "e.status IN ('pending','uploading')";
     while (!closed && !scheduledSignal?.aborted && Date.now() + minTurn < deadline) {
       const state = await db.prepare(
