@@ -816,7 +816,7 @@ suite("a reverted contract creation releases with contractAddress null, and wait
   assert.equal(await f.held(), "0");
 });
 
-suite("our own missed marker mined after beforeMs stays released, and a stale close before foreign seal still holds", async (f) => {
+suite("our own missed marker mined after beforeMs stays released", async (f) => {
   await f.attached();
   f.at(f.beforeMs);
   await f.tick();

@@ -38,7 +38,7 @@ const panelCopy = {
     openingReplaceFeeCeiling:
       "Network fees are above 0.3 gwei, so the drawing opening is waiting to go through. Try again when fees fall.",
     missFeeCeiling:
-      "Network fees are above 0.3 gwei, so recording the missed drawing is waiting. The round pays nobody and the prize stays with the community once recorded.",
+      "Network fees are above 0.3 gwei, so finishing this drawing is waiting. If no seal went through in time, the round pays nobody and the prize stays with the community.",
     sealFeeCeiling: (deadline: string | undefined) =>
       deadline
         ? `Network fees are above 0.3 gwei, so the seal is waiting. It must go through before ${deadline}; if the deadline passes, the round pays nobody and the prize stays with the community.`
@@ -46,7 +46,7 @@ const panelCopy = {
     sealingBeforeDeadline: (deadline: string) =>
       `Sealing the entries. The deadline is ${deadline}.`,
     sealingAfterDeadline:
-      "The seal deadline passed. Recording the missed drawing.",
+      "The seal deadline passed. Checking the chain for the result.",
     sealOnChain:
       "The chain already has a seal for this drawing, so the round is waiting and was not ended. New drawings wait until your server operator resolves it.",
   },
@@ -56,7 +56,7 @@ const panelCopy = {
     openingReplaceFeeCeiling:
       "رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر فتح السحب إتمامه على السلسلة. حاول مجدداً عندما تنخفض الرسوم.",
     missFeeCeiling:
-      "رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر تسجيل الجولة الفائتة. لا تدفع هذه الجولة لأحد وتبقى الجائزة لدى المجتمع عند التسجيل.",
+      "رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر إنهاء هذا السحب. إذا لم يُسجَّل ختم في الوقت المحدد، لا تدفع الجولة لأحد وتبقى الجائزة لدى المجتمع.",
     sealFeeCeiling: (deadline: string | undefined) =>
       deadline
         ? `رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر الختم. يجب أن يكتمل قبل ${deadline}؛ وإذا فات الموعد لا تدفع الجولة لأحد وتبقى الجائزة لدى المجتمع.`
@@ -64,7 +64,7 @@ const panelCopy = {
     sealingBeforeDeadline: (deadline: string) =>
       `جارٍ ختم المشاركات. آخر موعد هو ${deadline}.`,
     sealingAfterDeadline:
-      "فات موعد انتهاء الختم. جارٍ تسجيل الجولة الفائتة.",
+      "فات موعد الختم. جارٍ التحقق من النتيجة على السلسلة.",
     sealOnChain:
       "تحمل السلسلة ختماً لهذا السحب بالفعل، لذا تنتظر الجولة ولم تُنهَ. تنتظر السحوبات الجديدة حتى يعالج مشغّل الخادم الأمر.",
   },
@@ -95,9 +95,9 @@ function explain(error: unknown, action: DrawingAction["action"], status: Drawin
   if (error instanceof CommunityRequestError) {
     if (error.code === "drawing_fee_ceiling") {
       if (action === "open") return copy.openFeeCeiling;
-      if (status.phase === "opening") return copy.openingReplaceFeeCeiling;
       const pastDeadline = status.sealBeforeMs !== undefined && at >= status.sealBeforeMs;
       if (pastDeadline || status.phase === "missed") return copy.missFeeCeiling;
+      if (status.phase === "opening") return copy.openingReplaceFeeCeiling;
       return copy.sealFeeCeiling(
         status.sealBeforeMs !== undefined ? time(status.sealBeforeMs) : undefined,
       );
