@@ -72,7 +72,7 @@ test("defect 1A: a delivery that stays unknown is repeated a few times, then end
   outbox.enqueue(actor, "home-1:pin", { kind: "pin", targetEffect: "home-1" });
   outbox.enqueue(actor, "msg-2", { kind: "text", text: "Follow-up prompt" });
 
-  for (const pause of [5_000, 30_000, 120_000]) {
+  for (const pause of [5_000, 30_000, 120_000, 600_000, 1_800_000, 3_600_000]) {
     await outbox.drain(actor);
     const { nextAt } = f.store.get<TelegramOutbound>(
       `outbox:${actorKey(actor)}:0000000000000001`,
@@ -83,10 +83,10 @@ test("defect 1A: a delivery that stays unknown is repeated a few times, then end
   await outbox.drain(actor);
   await outbox.drain(actor);
 
-  // Four tries, pin cancelled without hitting API, follow-up message
+  // Seven tries, pin cancelled without hitting API, follow-up message
   // delivered cleanly, and outbox-ready cleared.
   assert.deepEqual(calls, [
-    ...Array.from({ length: 4 }, () => ({ method: "sendMessage", text: "Home" })),
+    ...Array.from({ length: 7 }, () => ({ method: "sendMessage", text: "Home" })),
     { method: "sendMessage", text: "Follow-up prompt" },
   ]);
   assert.equal(f.store.entries("outbox-ready:").length, 0);
@@ -98,7 +98,7 @@ test("defect 1A: a delivery that stays unknown is repeated a few times, then end
   assert.equal(rows[0]!.state, "unknown");
   assert.equal(rows[0]!.unrecoverable, true);
   assert.equal(typeof rows[0]!.escalatedAt, "number");
-  assert.equal(rows[0]!.tries, 4);
+  assert.equal(rows[0]!.tries, 7);
   assert.equal(rows[1]!.state, "cancelled");
   assert.equal(rows[2]!.state, "sent");
 
@@ -216,7 +216,7 @@ test("defect 1B: telegramRuntime schedules earliest due nextAt/retryAt instead o
   );
   await runtime502.tick();
   assert.deepEqual(alarms, [f.now() + 15_000, f.now() + 5_000]);
-  for (const pause of [5_000, 30_000, 120_000]) {
+  for (const pause of [5_000, 30_000, 120_000, 600_000, 1_800_000, 3_600_000]) {
     alarms.length = 0;
     f.advance(pause);
     await runtime502.tick();
@@ -1030,4 +1030,87 @@ test("r2 finding 4 (P2): telegramRuntime.nextDueAt schedules immediately when pu
     [f.now()],
     "publication needing initialization must wake immediately even when publication-ready has future entries",
   );
+});
+
+// Failure modes for extended unconfirmed outbox retries (10, 30, 60 min):
+// 1. An hour-long Telegram outage drops a reply after ~3 minutes instead of delivering when it returns.
+// 2. A delivered retry is sent a second time on a later tick.
+// 3. A message whose document expired or whose lesson moved on is still sent after a long pause.
+// 4. One member waiting on a 10/30/60 min pause blocks deliveries to other members.
+test("hour-long Telegram outage retries across 10/30/60 minute pauses without duplicates, stale sends or blocking others", async (t) => {
+  const f = await botFixture();
+  t.after(f.dispose);
+  const memberA = chatActor(95001);
+  const memberB = chatActor(95002);
+  const memberC = chatActor(95003);
+  for (const who of [memberA, memberB, memberC]) f.grants.start(who);
+
+  let telegramDown = true;
+  const delivered: Array<{ chatId: string; text: string }> = [];
+  const api = telegramApi(apiConfig, (async (url, init) => {
+    const method = String(url).split("/").pop()!;
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      chat_id?: string | number;
+      text?: string;
+    };
+    if (telegramDown && String(body.chat_id) !== memberB.chatId) {
+      return new Response("bad gateway", { status: 502 });
+    }
+    delivered.push({ chatId: String(body.chat_id), text: body.text ?? method });
+    return Response.json({ ok: true, result: { message_id: 900 + delivered.length } });
+  }) as typeof fetch);
+
+  const outbox = new TelegramOutbox(f.grants, api);
+  const bot = new TelegramBot({ ...f.botOptions, outbox });
+  outbox.enqueue(memberA, "outage-reply", { kind: "text", text: "Still valid after outage" });
+  outbox.enqueue(memberC, "stale-doc", {
+    kind: "document",
+    filename: "history.txt",
+    content: "private",
+    expiresAt: f.now() + 20 * 60_000,
+  });
+
+  // Fail through 5s, 30s, 2m, 10m, 30m pauses (~42m35s elapsed).
+  // Member C's document expires at 20m and is cancelled before sending when due at 42m35s.
+  for (const pause of [5_000, 30_000, 120_000, 600_000]) {
+    await bot.tick();
+    const rowA = f.store.get<TelegramOutbound>(`outbox:${actorKey(memberA)}:0000000000000001`)!;
+    assert.equal(rowA.state, "pending", `memberA must stay pending for pause ${pause}`);
+    assert.equal(rowA.nextAt - f.now(), pause);
+    f.advance(pause);
+  }
+  await bot.tick();
+  const rowA30 = f.store.get<TelegramOutbound>(`outbox:${actorKey(memberA)}:0000000000000001`)!;
+  assert.equal(rowA30.state, "pending");
+  assert.equal(rowA30.nextAt - f.now(), 1_800_000);
+
+  // While member A is waiting 30 minutes, member B receives messages immediately.
+  outbox.enqueue(memberB, "other-member", { kind: "text", text: "Hello B" });
+  await bot.tick();
+  assert.deepEqual(delivered, [{ chatId: memberB.chatId, text: "Hello B" }]);
+
+  // Advance past 30m (total ~42m35s > 20m expiry of member C's document), fail once more
+  // so member A schedules the 60m pause, then bring Telegram back.
+  f.advance(1_800_000);
+  await bot.tick();
+  const rowA60 = f.store.get<TelegramOutbound>(`outbox:${actorKey(memberA)}:0000000000000001`)!;
+  assert.equal(rowA60.state, "pending");
+  assert.equal(rowA60.nextAt - f.now(), 3_600_000);
+  const rowC = f.store.get<TelegramOutbound>(`outbox:${actorKey(memberC)}:0000000000000001`)!;
+  assert.equal(rowC.state, "cancelled", "expired document must be cancelled instead of sent");
+
+  // Telegram recovers during the 60m pause; member A receives their reply exactly once.
+  telegramDown = false;
+  f.advance(3_600_000);
+  await bot.tick();
+  await bot.tick();
+  assert.deepEqual(delivered, [
+    { chatId: memberB.chatId, text: "Hello B" },
+    { chatId: memberA.chatId, text: "Still valid after outage" },
+  ]);
+  assert.equal(
+    f.store.get<TelegramOutbound>(`outbox:${actorKey(memberA)}:0000000000000001`)?.state,
+    "sent",
+  );
+  assert.equal(f.store.entries("outbox-ready:").length, 0);
 });

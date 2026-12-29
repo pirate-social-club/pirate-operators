@@ -30,7 +30,14 @@ const MAX_RETRY_DELAY_MS = 3600_000;
 const SEND_LEASE_MS = 30_000;
 /** Telegram has no way to ask whether a message arrived. A reply that may be
  * lost is sent again after these pauses: seeing it twice is better than never. */
-const UNCONFIRMED_PAUSES_MS = [5_000, 30_000, 120_000];
+const UNCONFIRMED_PAUSES_MS = [
+  5_000,
+  30_000,
+  120_000,
+  600_000,
+  1_800_000,
+  3_600_000,
+];
 const unconfirmedPause = (row: TelegramOutbound) =>
   // A whole song is large, and slow to repeat.
   row.payload.kind === "song" && row.tries > 1
