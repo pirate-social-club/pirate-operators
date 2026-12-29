@@ -308,11 +308,19 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
     assert.deepEqual(await fromMemory(), { status: [200, 200, 200], songs: 1, clips: ids });
   });
 
-  await t.test("without its full check an opened page is gone after 45 s", async () => {
+  await t.test("without its full check an opened page is gone after 45 s on an ordinary day and after 24 h in an outage", async () => {
     restart();
     assert.equal(await openPublicPage(env), "opened");
-    now += 45_001;
-    await refused();
+    const savedNow = now;
+    try {
+      now += 45_001;
+      assert.equal(store.peek(`songs:${communityId}`), undefined, "gone from normal 90 s reuse after 45 s");
+      assert.deepEqual(await fromMemory(), { status: [200, 200, 200], songs: 1, clips: ids });
+      now += 24 * 60 * MINUTE;
+      await refused();
+    } finally {
+      now = savedNow + 45_001;
+    }
   });
 
   await t.test("the first save does not write fewer clips than are known", async () => {
@@ -326,7 +334,7 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
     // Also when the opening itself had no answer.
     restart();
     f.chain.unavailable(true);
-    assert.equal(await openPublicPage(env), "nothing");
+    assert.equal(await openPublicPage(env), "opened");
     f.chain.unavailable(false);
     await check();
     store.drop(`playback:${communityId}:${ids[0]}`);
@@ -347,14 +355,14 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
     await write(before);
   });
 
-  await t.test("a chain that does not answer opens nothing and leaves the saved state", async () => {
+  await t.test("a chain that does not answer opens the saved page for outage reading and leaves the saved state", async () => {
     const before = await file();
     restart();
     f.chain.unavailable(true);
-    assert.equal(await openPublicPage(env), "nothing");
+    assert.equal(await openPublicPage(env), "opened");
     assert.equal(await save(), "unchanged");
+    assert.deepEqual(await fromMemory(), { status: [200, 200, 200], songs: 1, clips: ids });
     f.chain.unavailable(false);
-    await refused();
     assert.deepEqual(await file(), before);
   });
 

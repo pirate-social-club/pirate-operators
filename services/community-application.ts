@@ -251,7 +251,7 @@ import { ownerAuthorizationRecord } from "../packages/community/owner-authorizat
 import { validateOwnerGrant } from "../packages/release/owner-grant.ts";
 import { retireCommunity, retireSongAudio } from "./public-result-local.ts";
 import { practising, publicReading, requireOnlySlow, runningBroadcast, takingAway } from "./public-slow-chain.ts";
-import { createPublicResults, publicOpening, publicSongFeed } from "./public-song-feed.ts";
+import { createPublicResults, publicOpening, publicSongFeed, publicSongPage } from "./public-song-feed.ts";
 import { CLIPS, saveCheckedState } from "./public-checked-state.ts";
 import { openCheckedState } from "./public-state-opening.ts";
 import { PUBLIC_WARM_IDLE_MS, warmDuring, warmPublicResults } from "./public-result-warmup.ts";
@@ -1714,13 +1714,18 @@ async function communityFetchBusiness(
   const url = new URL(request.url),
     visitor = !isInternalProbe(request, url.pathname, env),
     store = env.PUBLIC_RESULTS,
-    security = headers(env),
-    reply = (value: unknown, status = 200) => {
-      if (publicCors) security.set("access-control-allow-origin", "*");
-      security.set("date", new Date((ports.now ?? Date.now)()).toUTCString());
-      security.set("server-timing", timing.header());
-      return Response.json(value, { status, headers: security });
-    };
+    security = headers(env);
+  let publicStale = false;
+  const reply = (value: unknown, status = 200) => {
+    if (publicCors) security.set("access-control-allow-origin", "*");
+    if (publicStale) {
+      security.set("x-pirate-public-stale", "1");
+      if (publicCors) security.set("access-control-expose-headers", "X-Pirate-Public-Stale");
+    }
+    security.set("date", new Date((ports.now ?? Date.now)()).toUTCString());
+    security.set("server-timing", timing.header());
+    return Response.json(value, { status, headers: security });
+  };
   try {
     insist(url.origin === deployment.origin, "wrong_community_host", 403);
     // Before any chain read: these come only from the signed name and picture.
@@ -1867,6 +1872,11 @@ async function communityFetchBusiness(
     const engagement = web2 && /^\/api\/(public\/)?posts\/(0x[0-9a-f]{64})\/engagement$/.exec(url.pathname);
     if (engagement) {
       const postId = engagement[2], now = ports.now ?? Date.now;
+      const publicEngagementRead =
+        !!engagement[1] &&
+        request.method === "GET" &&
+        !request.headers.has("X-Pirate-Setup-Nonce") &&
+        !!env.PUBLIC_RESULTS;
       security.set("cache-control", "no-store");
       const run = async (verify?: SongVerification) => reply(await songEngagement(request, {
         db: env.DB, context, postId, now, verify,
@@ -1874,6 +1884,34 @@ async function communityFetchBusiness(
         upgradeHold: env.UPGRADE_HOLD,
         settled: settledMember,
         published: async () => {
+          if (publicEngagementRead) {
+            const page = await publicSongPage(
+              {
+                store: env.PUBLIC_RESULTS!,
+                communityId: context.communityId,
+                configuration,
+                reads: publicReads,
+                attempt: ports.freshPublicAttempt
+                  ? () => {
+                      const next = ports.freshPublicAttempt!();
+                      return {
+                        configuration: async () => checkedConfiguration(await next.configuration()),
+                        reads: next.reads,
+                      };
+                    }
+                  : undefined,
+                background: env.LIVE_WAIT_UNTIL ?? (() => {}),
+                db: env.DB,
+              },
+              postId,
+            );
+            if (page.stale) publicStale = true;
+            insist(page.view.transactionHash, "public_song_not_found", 404);
+            const origin = request.headers.get("origin");
+            const pageApproved = !page.stale && !!ports.freshConfiguration && !!ports.settledConfiguration && !ports.onlySlow?.() &&
+              (origin === null || origin === context.origin || memberAccess(page.config)?.origins.includes(origin) === true);
+            return { controller: page.config.controller, transaction: page.view.transactionHash, pageApproved };
+          }
           const current = await configuration(!engagement[1]);
           const records = await publicSongs(env.DB, current, publicReads, postId);
           insist(records.length === 1, "public_song_not_found", 404);
@@ -2023,6 +2061,11 @@ async function communityFetchBusiness(
       if (response) {
         if (publicRead || publicControl)
           response.headers.set("server-timing", timing.header());
+        if (reused?.stale) {
+          response.headers.set("x-pirate-public-stale", "1");
+          if (response.headers.has("access-control-allow-origin"))
+            response.headers.set("access-control-expose-headers", "X-Pirate-Public-Stale");
+        }
         return response;
       }
     }
@@ -3213,16 +3256,22 @@ async function communityFetchBusiness(
           wakePublicPage(env, store, `configuration:${context.communityId}`, providedPorts);
       }
     }
-    const audioPostId =
+    const publicPostMatch =
       web2 &&
       env.PUBLIC_RESULTS &&
       (request.method === "GET" || request.method === "HEAD") &&
       !url.search &&
       !request.headers.has("X-Pirate-Setup-Nonce")
-        ? /^\/api\/public\/posts\/(0x[0-9a-f]{64})\/audio$/.exec(url.pathname)?.[1]
+        ? /^\/api\/public\/posts\/(0x[0-9a-f]{64})(?:\/(audio|artwork))?$/.exec(url.pathname)
+        : null;
+    const audioPostId = publicPostMatch?.[2] ? publicPostMatch[1] : undefined;
+    const songPagePostId =
+      publicPostMatch && !publicPostMatch[2] && request.method === "GET"
+        ? publicPostMatch[1]
         : undefined;
     let config: CommunityConfig;
     let songs: Awaited<ReturnType<typeof publicSongFeed>> | undefined;
+    let keptSongPage: Awaited<ReturnType<typeof publicSongPage>> | undefined;
     let keptAudio: ProvedSongAudio | undefined;
     const freshAttempt = ports.freshPublicAttempt
       ? () => {
@@ -3234,7 +3283,7 @@ async function communityFetchBusiness(
         }
       : undefined;
     const kept =
-      web2 && env.PUBLIC_RESULTS && request.method === "GET"
+      web2 && env.PUBLIC_RESULTS && (request.method === "GET" || request.method === "HEAD")
         ? {
             store: env.PUBLIC_RESULTS,
             communityId: context.communityId,
@@ -3258,6 +3307,8 @@ async function communityFetchBusiness(
         },
         audioPostId,
       );
+    } else if (songPagePostId && kept) {
+      keptSongPage = await publicSongPage({ ...kept, db: env.DB }, songPagePostId);
     }
     const expected = web2 && env.PUBLIC_RESULTS && request.method === "POST" && url.pathname === "/api/study/lessons"
       ? expectedAuthority(env.PUBLIC_RESULTS, context.communityId) : undefined;
@@ -3269,7 +3320,7 @@ async function communityFetchBusiness(
           connectedTelegramBot(env),
         ])
       : undefined;
-    if (kept && (url.pathname === "/api/feed" || url.pathname === "/api/public/community"))
+    if (kept && request.method === "GET" && (url.pathname === "/api/feed" || url.pathname === "/api/public/community"))
       songs = await publicSongFeed({ ...kept, db: env.DB });
     // Unattended .eth IPNS renewal checks its own running page over loopback
     // TLS through Caddy. Serve client bootstrap from the verified signed
@@ -3296,9 +3347,16 @@ async function communityFetchBusiness(
       };
       return reply(boot);
     }
-    const keptOpening = kept && ["/.well-known/pirate-client.json", openingCapabilitiesPath].includes(url.pathname)
+    const keptOpening = kept && [
+      "/.well-known/pirate-client.json",
+      openingCapabilitiesPath,
+      "/api/public/community/avatar.jpg",
+      "/api/public/community/cover.jpg",
+    ].includes(url.pathname)
       ? await publicOpening(kept) : undefined;
-    config = keptAudio?.config ?? songs?.config ?? keptOpening?.config ?? await configuration();
+    if (keptAudio?.stale || keptSongPage?.stale || songs?.stale || keptOpening?.stale)
+      publicStale = true;
+    config = keptAudio?.config ?? keptSongPage?.config ?? songs?.config ?? keptOpening?.config ?? await configuration();
     const named = web2 && !url.search && /^\/api\/named\/(challenge|verify|session|logout)$/.exec(url.pathname);
     if (named && config.schema === "pirate.community-config/4" && config.app.memberOrigins?.length &&
         config.configurationRevision > 2) insist(false, "named_member_revision_unsupported", 409);
@@ -3630,6 +3688,9 @@ async function communityFetchBusiness(
       env,
     );
     if (referenceAudio) return referenceAudio;
+    if (keptSongPage) {
+      return reply(keptSongPage.view);
+    }
     const songResourceMatch =
       web2 && env.PUBLIC_RESULTS
         ? /^\/api\/public\/posts\/(0x[0-9a-f]{64})(?:\/(audio|proof|artwork))?$/.exec(url.pathname)
@@ -3664,6 +3725,11 @@ async function communityFetchBusiness(
     }
     if (publicResource) {
       publicResource.headers.set("server-timing", timing.header());
+      if (publicStale) {
+        publicResource.headers.set("x-pirate-public-stale", "1");
+        if (publicResource.headers.has("access-control-allow-origin"))
+          publicResource.headers.set("access-control-expose-headers", "X-Pirate-Public-Stale");
+      }
       return publicResource;
     }
     const karaokePorts = {
@@ -4966,7 +5032,7 @@ export const keptPublicAnswers = createPublicResults();
 
 /** After a restart: opens the public page on what the last process had checked,
  * if the chain confirms it. Only for what `communityTick` saves. Never throws. */
-export async function openPublicPage(env: CommunityEnv, now?: () => number) {
+export async function openPublicPage(env: CommunityEnv, now?: () => number, allowOutage = true) {
   const deployment = deploymentProfile(env);
   if (!isWeb2Deployment(deployment) || env.DANCE_PRODUCTION_INPUTS) return "nothing" as const;
   return openCheckedState({
@@ -4979,6 +5045,7 @@ export async function openPublicPage(env: CommunityEnv, now?: () => number) {
     origin: deployment.origin,
     maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds),
     now,
+    allowOutage,
   });
 }
 const scheduledJobs = new ScheduledJobs(() => Date.now());
@@ -5078,7 +5145,7 @@ function wakePublicPage(
     now < state.reopenNotBefore
   )
     return;
-  const opening = openPublicPage(env)
+  const opening = openPublicPage(env, undefined, false)
     .then((result) => {
       if (result !== "opened" || !store.peek(neededKey))
         state.reopenNotBefore = store.now() + REOPEN_RETRY_MS;

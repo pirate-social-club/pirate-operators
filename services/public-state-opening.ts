@@ -5,7 +5,7 @@ import {
   type Hex,
   type PublicClient,
 } from "viem";
-import { canonical, hashText, insist } from "../packages/community/common.ts";
+import { canonical, CommunityError, hashText, insist } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import {
   checkPostsDeployment,
@@ -27,7 +27,8 @@ import {
   type SavedBlock,
 } from "./public-checked-state.ts";
 import { openClips } from "./public-clips.ts";
-import type { PublicResultStore } from "./public-result-store.ts";
+import { chainUnreachable } from "./public-chain-watch.ts";
+import { PUBLIC_RESULT_OUTAGE_MAX_MS, type PublicResultStore } from "./public-result-store.ts";
 import { newestIsYoung } from "./public-slow-chain.ts";
 import { openSongs } from "./public-song-feed.ts";
 
@@ -47,6 +48,8 @@ interface OpeningInput {
   maxSafeBlockAgeSeconds: bigint;
   /** For the age of blocks. */
   now?: () => number;
+  /** Whether an unreachable chain may open the saved state for outage reading. */
+  allowOutage?: boolean;
 }
 
 /** Fills an empty store after a restart from the last saved state, if the chain
@@ -111,9 +114,26 @@ async function open(input: OpeningInput, at: number, expired: () => boolean) {
       ...rows.flatMap(({ id, videoPost, publicSong }) =>
         shown.has(id) && videoPost && publicSong ? [videoPost.postId, publicSong.postId] : [],
       ),
-    ]),
-    judge = await changesSince(input, state, expected, [...asked]),
-    unchanged = (block: SavedBlock, ...postIds: string[]) => judge(block, ...postIds) === "unchanged";
+    ]);
+    let judge: Awaited<ReturnType<typeof changesSince>> | undefined;
+    try {
+      judge = await changesSince(input, state, expected, [...asked]);
+    } catch (error) {
+      // Only open without live confirmation when the chain could not be reached
+      // at all on the opening round, never on a refusal, reorg, lagging node,
+      // or stale-block answer.
+      if (
+        input.allowOutage === false ||
+        !(error instanceof ChainSilent) ||
+        expired() ||
+        at < state.savedAt ||
+        at - state.savedAt > PUBLIC_RESULT_OUTAGE_MAX_MS
+      )
+        throw error;
+    }
+    const outageOpened = judge === undefined;
+    const unchanged = (block: SavedBlock, ...postIds: string[]) =>
+      outageOpened ? true : judge!(block, ...postIds) === "unchanged";
   const views = songs.filter(({ view }) => unchanged(state.songs.block, view.manifest.postId)),
     lookedSongSet = new Set(state.looked.songs),
     songsComplete =
@@ -133,15 +153,20 @@ async function open(input: OpeningInput, at: number, expired: () => boolean) {
         return !savedClipIds.has(record.id) && lookedClipIds.has(record.id)
           ? { record, refused: true as const }
           : { record };
-      // By the clip's own block: it may be older than that of the songs.
-      const verdict = judge(clip.block, video, song);
-      if (verdict !== "unchanged") {
-        // A block this node does not have yet says nothing: check afresh, never hide.
-        if (verdict === "changed") {
-          forget(clip.id);
-          return { record, refused: true as const };
+      if (outageOpened) {
+        if (at < clip.provedAt || at - clip.provedAt > PUBLIC_RESULT_OUTAGE_MAX_MS)
+          return { record };
+      } else {
+        // By the clip's own block: it may be older than that of the songs.
+        const verdict = judge!(clip.block, video, song);
+        if (verdict !== "unchanged") {
+          // A block this node does not have yet says nothing: check afresh, never hide.
+          if (verdict === "changed") {
+            forget(clip.id);
+            return { record, refused: true as const };
+          }
+          return { record };
         }
-        return { record };
       }
       const { title, artist, published, block, provedAt } = clip;
       return {
@@ -154,14 +179,16 @@ async function open(input: OpeningInput, at: number, expired: () => boolean) {
   // An empty or incomplete feed needs a real check.
   if (!views.length || (!songsComplete && !clipsComplete) || expired()) return "nothing" as const;
   const config = state.configuration.value;
+  if (outageOpened) store.noteOutage();
   openSongs(
     store,
     { config, block: head(state.configuration.block) },
     songsComplete ? { posts: views.map(({ view }) => view), songs: local, block: head(state.songs.block) } : undefined,
     at,
     state.savedAt,
+    outageOpened,
   );
-  openClips(store, config, local, CLIPS, page, at, state.savedAt);
+  openClips(store, config, local, CLIPS, page, at, state.savedAt, outageOpened);
   return "opened" as const;
 }
 
@@ -197,6 +224,8 @@ const head = (block: SavedBlock): VideoHead => ({
  * that block fails instead of answering for another. What no question can tell
  * is that the endpoint as a whole is behind. Then this is as old as the full
  * check would be, and no older than the same limit. */
+class ChainSilent extends Error {}
+
 async function changesSince(
   input: OpeningInput,
   state: CheckedState,
@@ -207,11 +236,15 @@ async function changesSince(
     config = state.configuration.value,
     { communityId } = directory;
   const [chainId, latest, safe] = await together([
-      client.getChainId(),
-      client.getBlock({ blockTag: "latest" }),
-      client.getBlock({ blockTag: "safe" }),
-    ]),
-    seconds = BigInt(Math.floor((input.now ?? Date.now)() / 1000));
+    client.getChainId(),
+    client.getBlock({ blockTag: "latest" }),
+    client.getBlock({ blockTag: "safe" }),
+  ]).catch((error: unknown): never => {
+    if (!(error instanceof CommunityError) && chainUnreachable(error))
+      throw new ChainSilent("chain_silent", { cause: error });
+    throw error;
+  });
+  const seconds = BigInt(Math.floor((input.now ?? Date.now)() / 1000));
   insist(chainId === directory.chainId, "wrong_application_chain", 503);
   // An older safe block only means a chain that is slow to confirm.
   insist(

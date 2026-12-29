@@ -4,6 +4,14 @@ import { CommunityError } from "../packages/community/common.ts";
 export const PUBLIC_RESULT_FRESH_MS = 15_000;
 /** After that it is still served, while one refresh runs, up to this age. */
 export const PUBLIC_RESULT_MAX_MS = 90_000;
+/** While the chain cannot be reached, a proven public answer may still be
+ * served up to this age, with calm background retries. */
+export const PUBLIC_RESULT_OUTAGE_MAX_MS = 24 * 60 * 60_000;
+/** Calm pause between background retries for a key after the chain could not be reached. */
+export const PUBLIC_RESULT_OUTAGE_RETRY_MS = 60_000;
+/** Maximum time a visitor with nothing stored waits on a cold check before
+ * getting a retryable network-wait response while the check finishes behind it. */
+export const PUBLIC_RESULT_COLD_WAIT_MS = 6_000;
 
 interface Entry {
   readonly value: unknown;
@@ -13,6 +21,18 @@ interface Entry {
   readonly provedAt?: number;
   /** True when restored from a saved state rather than proved by this process. */
   readonly opened?: true;
+  /** True when restored from a saved state while the chain could not be reached. */
+  readonly outageOpened?: true;
+}
+
+export interface PublicReadOptions {
+  /** Allow serving the last proven answer up to `outageMaxMs` while the chain
+   * cannot be reached, and cap cold waits for an attended visitor. Never set
+   * for private, paid, signed, or member-authority reads. */
+  readonly outage?: boolean;
+  /** Called when the returned answer is older than `PUBLIC_RESULT_MAX_MS` or
+   * was opened from saved state without live chain confirmation. */
+  readonly onStale?: () => void;
 }
 
 /** What one verification may say about the answer it is replacing. */
@@ -86,11 +106,19 @@ export class PublicResultStore {
   private readonly refusals = new Set<string>();
   /** The opening of a saved state that is running, if any. */
   private opened: object | undefined;
+  /** When the current chain-unreachable streak began, or undefined when the
+   * chain has not been unreachable since the last live answer. */
+  private outageSince: number | undefined;
+  /** Earliest time the next outage retry may start for a given key. */
+  private readonly retryNotBefore = new Map<string, number>();
   readonly now: () => number;
   readonly unreachable: (error: unknown) => boolean;
   private readonly wait: (ms: number) => Promise<void>;
   private readonly limit: number;
   private readonly places: Readonly<Record<string, number>>;
+  private readonly outageMaxMs: number;
+  private readonly outageRetryMs: number;
+  private readonly coldWaitMs: number | undefined;
 
   constructor(options: {
     now: () => number;
@@ -101,12 +129,59 @@ export class PublicResultStore {
     limit?: number;
     /** Checks at a time over all keys that share the part before ":". */
     places?: Readonly<Record<string, number>>;
+    outageMaxMs?: number;
+    outageRetryMs?: number;
+    coldWaitMs?: number;
   }) {
     this.now = options.now;
     this.unreachable = options.unreachable;
     this.wait = options.wait ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
     this.limit = options.limit ?? 1_024;
     this.places = options.places ?? {};
+    this.outageMaxMs = options.outageMaxMs ?? PUBLIC_RESULT_OUTAGE_MAX_MS;
+    this.outageRetryMs = options.outageRetryMs ?? PUBLIC_RESULT_OUTAGE_RETRY_MS;
+    this.coldWaitMs = options.coldWaitMs;
+  }
+
+  /** Whether the store has observed an unreachable chain without a subsequent
+   * live answer (success or refusal). A clock rollback clears it. */
+  isOutage(): boolean {
+    if (this.outageSince === undefined) return false;
+    if (this.now() < this.outageSince) {
+      this.outageSince = undefined;
+      this.retryNotBefore.clear();
+      return false;
+    }
+    return true;
+  }
+
+  /** Marks that the chain could not be reached, e.g. when opening a saved state
+   * after a restart during chain silence. */
+  noteOutage(key?: string) {
+    const now = this.now();
+    if (this.outageSince === undefined || now < this.outageSince) this.outageSince = now;
+    if (key !== undefined) this.retryNotBefore.set(key, now + this.outageRetryMs);
+  }
+
+  /** Maximum age currently permitted for a public outage-eligible proof. */
+  maxAge(outage = false): number {
+    return outage && this.isOutage() ? this.outageMaxMs : PUBLIC_RESULT_MAX_MS;
+  }
+
+  private isStale(entry: Entry): boolean {
+    const age = this.now() - entry.verifiedAt;
+    return entry.outageOpened === true || age > PUBLIC_RESULT_MAX_MS;
+  }
+
+  private mayRetryNow(key: string): boolean {
+    const until = this.retryNotBefore.get(key);
+    if (until === undefined) return true;
+    const now = this.now();
+    if (now >= until || now < until - this.outageRetryMs) {
+      this.retryNotBefore.delete(key);
+      return true;
+    }
+    return false;
   }
 
   /** `background` keeps a refresh alive after the response, as waitUntil does. */
@@ -114,12 +189,24 @@ export class PublicResultStore {
     key: string,
     verify: (check: PublicCheck) => Promise<T>,
     background: (refresh: Promise<unknown>) => void,
+    options?: PublicReadOptions,
   ): Promise<T> {
-    const entry = this.held(key, PUBLIC_RESULT_MAX_MS);
-    if (entry) {
-      if (!this.held(key, PUBLIC_RESULT_FRESH_MS - 1)) background(this.refresh(key, verify));
+    const allowOutage = options?.outage === true;
+    const unattended = withoutVisitors.has(background);
+    const max = allowOutage && this.isOutage() ? this.outageMaxMs : PUBLIC_RESULT_MAX_MS;
+    const entry = this.held(key, max);
+    if (entry && (!entry.outageOpened || allowOutage)) {
+      const stale = this.isStale(entry);
+      if (stale) options?.onStale?.();
+      if (
+        (entry.outageOpened || !this.held(key, PUBLIC_RESULT_FRESH_MS - 1)) &&
+        (!allowOutage || !stale || this.mayRetryNow(key))
+      )
+        background(this.refresh(key, verify));
       return entry.value as T;
     }
+    const coldLimit =
+      allowOutage && !unattended && this.coldWaitMs !== undefined ? this.coldWaitMs : undefined;
     const since = this.now();
     let checks: number,
       opening = false;
@@ -135,31 +222,103 @@ export class PublicResultStore {
             waited >= (this.warming(key) ? WARMING_MS : PATIENCE_MS)))
       )
         break;
+      if (coldLimit !== undefined && waited >= coldLimit) {
+        const fallback = this.held(key, this.outageMaxMs);
+        if (fallback) {
+          this.noteOutage(key);
+          if (this.isStale(fallback)) options?.onStale?.();
+          return fallback.value as T;
+        }
+        throw new CommunityError("community_authority_unavailable", 503);
+      }
       if (waited > LOST_MS) throw new CommunityError("public_result_busy", 503);
       await this.wait(POLL_MS);
-      const found = this.held(key, PUBLIC_RESULT_MAX_MS);
-      if (!found) continue;
+      const curMax = allowOutage && this.isOutage() ? this.outageMaxMs : PUBLIC_RESULT_MAX_MS;
+      const found = this.held(key, curMax);
+      if (!found || (found.outageOpened && !allowOutage)) continue;
+      const stale = this.isStale(found);
+      if (stale) options?.onStale?.();
       // What was opened meanwhile still needs its full check, as above.
-      if (opening && !this.held(key, PUBLIC_RESULT_FRESH_MS - 1))
+      if (
+        opening &&
+        (found.outageOpened || !this.held(key, PUBLIC_RESULT_FRESH_MS - 1)) &&
+        (!allowOutage || !stale || this.mayRetryNow(key))
+      )
         background(this.refresh(key, verify));
       return found.value as T;
     }
-    const answer = this.check(key, verify, withoutVisitors.has(background));
+    const answer = this.check(key, verify, unattended);
     // Finish it for the others even if this visitor leaves.
     background(answer.catch(() => {}));
-    return checks || opening ? this.first(key, answer) : answer;
+    const waited = checks || opening ? this.first(key, answer, allowOutage, options?.onStale) : answer;
+    const bounded =
+      coldLimit !== undefined
+        ? this.withColdLimit(key, waited, since, coldLimit, allowOutage, options?.onStale)
+        : waited;
+    try {
+      return await bounded;
+    } catch (error) {
+      if (allowOutage && this.unreachable(error)) {
+        const fallback = this.held(key, this.outageMaxMs);
+        if (fallback) {
+          this.noteOutage(key);
+          if (this.isStale(fallback)) options?.onStale?.();
+          return fallback.value as T;
+        }
+      }
+      throw error;
+    }
+  }
+
+  /** Caps how long a cold attended visitor waits for a hanging check. */
+  private withColdLimit<T>(
+    key: string,
+    work: Promise<T>,
+    since: number,
+    limit: number,
+    allowOutage: boolean,
+    onStale?: () => void,
+  ): Promise<T> {
+    let ended = false;
+    const done = () => { ended = true; };
+    work.then(done, done);
+    const guard = async (): Promise<T> => {
+      while (!ended) {
+        if (this.now() - since >= limit) {
+          const fallback = allowOutage ? this.held(key, this.outageMaxMs) : undefined;
+          if (fallback) {
+            this.noteOutage(key);
+            if (this.isStale(fallback)) onStale?.();
+            return fallback.value as T;
+          }
+          throw new CommunityError("community_authority_unavailable", 503);
+        }
+        await this.wait(POLL_MS);
+      }
+      return work;
+    };
+    return Promise.race([work, guard()]);
   }
 
   /** This request's own check, or the answer of the one it has watched so far
    * if that ends before: a second check must never make anybody wait longer. */
-  private first<T>(key: string, own: Promise<T>): Promise<T> {
+  private first<T>(
+    key: string,
+    own: Promise<T>,
+    allowOutage = false,
+    onStale?: () => void,
+  ): Promise<T> {
     let ended = false;
     const done = () => { ended = true; },
       watch = async () => {
         while (!ended) {
           await this.wait(POLL_MS);
-          const found = this.held(key, PUBLIC_RESULT_MAX_MS);
-          if (found) return found.value as T;
+          const max = allowOutage && this.isOutage() ? this.outageMaxMs : PUBLIC_RESULT_MAX_MS;
+          const found = this.held(key, max);
+          if (found && (!found.outageOpened || allowOutage)) {
+            if (this.isStale(found)) onStale?.();
+            return found.value as T;
+          }
         }
         return own;
       };
@@ -181,9 +340,21 @@ export class PublicResultStore {
   }
 
   /** What would be served now, so the caller can compare it with its database.
-   * `younger` asks for an answer proved less than that long ago. */
+   * `younger` asks for an answer proved less than that long ago. Never returns
+   * an answer past 90 s or opened without chain confirmation. */
   peek<T>(key: string, younger = PUBLIC_RESULT_MAX_MS + 1) {
-    return this.held(key, younger - 1)?.value as T | undefined;
+    const entry = this.held(key, younger - 1);
+    return entry && !entry.outageOpened ? (entry.value as T) : undefined;
+  }
+
+  /** Like `peek`, but during an unreachable-chain outage also returns a proven
+   * answer up to `outageMaxMs` old (or opened from saved state during silence). */
+  peekOutage<T>(key: string): { readonly value: T; readonly stale: boolean } | undefined {
+    const max = this.isOutage() ? this.outageMaxMs : PUBLIC_RESULT_MAX_MS;
+    const entry = this.held(key, max);
+    if (!entry) return undefined;
+    if (entry.outageOpened && !this.isOutage()) return undefined;
+    return { value: entry.value as T, stale: this.isStale(entry) };
   }
 
   /** The scheduler's check: also of an answer that is still fresh, and after a
@@ -236,10 +407,12 @@ export class PublicResultStore {
     value: unknown,
     verifiedAt: number,
     provedAt?: number,
+    outageOpened = false,
   ) {
     if (this.refusals.has(key)) return;
     const now = this.now(),
-      held = this.held(key, PUBLIC_RESULT_MAX_MS);
+      max = outageOpened ? this.outageMaxMs : PUBLIC_RESULT_MAX_MS,
+      held = this.held(key, max);
     if (held && !held.opened) return;
     const stamp = provedAt ?? verifiedAt,
       floor = this.floorOf(key, now);
@@ -250,7 +423,13 @@ export class PublicResultStore {
       (held.provedAt ?? held.verifiedAt) > stamp
     )
       return;
-    this.keep(key, { value, verifiedAt, provedAt, opened: true });
+    this.keep(key, {
+      value,
+      verifiedAt,
+      provedAt,
+      opened: true,
+      ...(outageOpened ? { outageOpened: true as const } : {}),
+    });
   }
 
   /** Forgets an answer that a check begun at `since` has refused. */
@@ -275,6 +454,7 @@ export class PublicResultStore {
     if (entryTime !== undefined && entryTime <= this.now() && entryTime > since)
       return false;
     this.entries.delete(key);
+    this.retryNotBefore.delete(key);
     for (const [other, floor] of this.floors)
       if (this.now() - floor > PUBLIC_RESULT_MAX_MS + LOST_MS) this.floors.delete(other);
     this.floors.set(key, Math.max(since, this.floors.get(key) ?? since));
@@ -318,9 +498,17 @@ export class PublicResultStore {
       // Dropped or superseded while this ran: what it read may predate the reason.
       if (complete && current() && (!allowed || allowed()))
         this.keep(key, { value, verifiedAt: run.startedAt });
+      this.outageSince = undefined;
+      this.retryNotBefore.clear();
       return value;
     } catch (error) {
-      if (complete && current() && !this.unreachable(error)) this.refuse(key, run.startedAt);
+      if (this.unreachable(error)) {
+        this.noteOutage(key);
+      } else {
+        this.outageSince = undefined;
+        this.retryNotBefore.clear();
+        if (complete && current()) this.refuse(key, run.startedAt);
+      }
       throw error;
     } finally {
       runs.delete(run);
@@ -360,9 +548,16 @@ export class PublicResultStore {
 
   /** A clock that went back proves nothing about age. */
   private held(key: string, max: number) {
-    const entry = this.entries.get(key),
-      age = entry ? this.now() - entry.verifiedAt : -1;
-    return entry && age >= 0 && age <= max ? entry : undefined;
+    const entry = this.entries.get(key);
+    if (!entry) return undefined;
+    const now = this.now(),
+      age = now - entry.verifiedAt;
+    if (age < 0 || age > max) return undefined;
+    if (max > PUBLIC_RESULT_MAX_MS && entry.provedAt !== undefined) {
+      const provedAge = now - entry.provedAt;
+      if (provedAge < 0 || provedAge > max) return undefined;
+    }
+    return entry;
   }
 
   private floorOf(key: string, now: number) {

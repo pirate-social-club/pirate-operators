@@ -701,7 +701,7 @@ export async function publicSongResource(
     });
   }
   let record: Awaited<ReturnType<typeof publicSongs>>[number];
-  if (match[2] === "audio" && provedAudio) {
+  if (provedAudio) {
     record = provedAudio.record;
   } else {
     const records = await publicSongs(db, config, ports, match[1], undefined, "posted");
@@ -713,16 +713,19 @@ export async function publicSongResource(
       "x-content-type-options": "nosniff",
       "access-control-allow-origin": "*",
     });
-  if (match[2] === "proof")
+  if (match[2] === "proof") {
+    await provedAudio?.revalidate();
     return Response.json(
       { schema: "pirate.community-publication-proof/1", ...record },
       { headers },
     );
+  }
   if (match[2] === "artwork") {
     const artwork = await ports.artwork?.read(
       record.post.communityId,
       record.post.postId,
     );
+    await provedAudio?.revalidate();
     insist(artwork, "artwork_not_found", 404);
     const etag = `"${artwork.digest}"`;
     headers.set("content-type", artwork.contentType);
