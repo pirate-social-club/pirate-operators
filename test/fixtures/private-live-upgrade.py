@@ -133,6 +133,10 @@ class Installed(model["Server"]):
         generation = self.facts["generation"] + self.boot - 1
         return generation if generation > 1 else None
 
+    def status(self):
+        # The model counts from its first boot, and this site can start at a later generation.
+        return dict(super().status(), activeGeneration=self.facts["generation"] + self.boot - 1)
+
     def save_stage(self, stage):
         if stage in ("done", "rolled_back"):
             facts = self.answers[self.boot - 1]
