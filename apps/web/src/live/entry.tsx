@@ -3461,7 +3461,7 @@ function CommunityPage(props: {
   });
   const settingsServices = {
     get returnRelease() {
-      const current = boot() && !settling() ? session() : null;
+      const current = boot() && !settling() && !publicService ? session() : null;
       return current?.operator === true
         ? () => (
             <DeferredFeatureBoundary

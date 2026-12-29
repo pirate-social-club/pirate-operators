@@ -349,6 +349,7 @@ export async function namedMember(
     authorId: session.author_id,
     mossAddress: session.wallet, expiresAt: session.expires_at, expiresInMs: session.expires_at - now(),
     csrf: "", creator: null, pendingConnection: null, publicResults: "unavailable",
+    ...(context.config.controller.toLowerCase() === session.wallet.toLowerCase() && { operator: true }),
     ...(session.blocked && { blocked: true }),
     publisher: !session.blocked && await publisher(session.account_id, session.wallet),
   });

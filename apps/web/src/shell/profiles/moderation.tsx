@@ -1,6 +1,7 @@
 import { createSignal, onCleanup, onSettled, Show } from "solid-js";
 import type { PublicProfile } from "../../../../../packages/community-profile/contracts.ts";
 import { Button, toast, Type } from "../../design-system.ts";
+import { memberFetch } from "../../live/member-service.ts";
 import { recheckSessionOn401 } from "../../live/session-recheck.ts";
 import type { ProfileClient } from "./client.ts";
 
@@ -59,7 +60,7 @@ export function ProfileModeration(props: {
   }
 
   async function block(value?: boolean) {
-    const response = await fetch(
+    const response = await memberFetch(
       `/api/profile/operator/block/${props.member.authorId}`,
       {
         method: value === undefined ? "GET" : "POST",
@@ -147,7 +148,7 @@ export function ProfileModeration(props: {
     const { slot, mediaRef, expectedRevision } = chosen;
     setBusy(true);
     try {
-      const response = await fetch("/api/profile/operator/remove-media", {
+      const response = await memberFetch("/api/profile/operator/remove-media", {
         method: "POST",
         credentials: "same-origin",
         redirect: "error",
