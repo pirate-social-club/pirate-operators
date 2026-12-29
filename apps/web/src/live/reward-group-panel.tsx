@@ -35,6 +35,10 @@ const panelCopy = {
   en: {
     openFeeCeiling:
       "Network fees are above 0.03 gwei, so a new drawing can’t open yet. Try again when fees fall.",
+    openingReplaceFeeCeiling:
+      "Network fees are above 0.3 gwei, so the drawing opening is waiting to go through. Try again when fees fall.",
+    missFeeCeiling:
+      "Network fees are above 0.3 gwei, so recording the missed drawing is waiting. The round pays nobody and the prize stays with the community once recorded.",
     sealFeeCeiling: (deadline: string | undefined) =>
       deadline
         ? `Network fees are above 0.3 gwei, so the seal is waiting. It must go through before ${deadline}; if the deadline passes, the round pays nobody and the prize stays with the community.`
@@ -45,6 +49,10 @@ const panelCopy = {
   ar: {
     openFeeCeiling:
       "رسوم الشبكة أعلى من 0.03 gwei، لذا لا يمكن فتح سحب جديد الآن. حاول مجدداً عندما تنخفض الرسوم.",
+    openingReplaceFeeCeiling:
+      "رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر فتح السحب إتمامه على السلسلة. حاول مجدداً عندما تنخفض الرسوم.",
+    missFeeCeiling:
+      "رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر تسجيل الجولة الفائتة. لا تدفع هذه الجولة لأحد وتبقى الجائزة لدى المجتمع عند التسجيل.",
     sealFeeCeiling: (deadline: string | undefined) =>
       deadline
         ? `رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر الختم. يجب أن يكتمل قبل ${deadline}؛ وإذا فات الموعد لا تدفع الجولة لأحد وتبقى الجائزة لدى المجتمع.`
@@ -74,11 +82,14 @@ const refusals: Record<string, string> = {
   reward_unsafe_round:
     "Still working. Try again in a few minutes.",
 };
-function explain(error: unknown, action: DrawingAction["action"], status: DrawingStatus) {
+function explain(error: unknown, action: DrawingAction["action"], status: DrawingStatus, at: number) {
   const copy = panelCopy[liveStatusLocale()];
   if (error instanceof CommunityRequestError) {
     if (error.code === "drawing_fee_ceiling") {
       if (action === "open") return copy.openFeeCeiling;
+      const pastDeadline = status.sealBeforeMs !== undefined && at >= status.sealBeforeMs;
+      if (pastDeadline || status.phase === "missed") return copy.missFeeCeiling;
+      if (status.phase === "opening") return copy.openingReplaceFeeCeiling;
       return copy.sealFeeCeiling(
         status.sealBeforeMs !== undefined ? time(status.sealBeforeMs) : undefined,
       );
@@ -213,7 +224,7 @@ export function RewardGroupPanel(props: {
             ? after.offerId !== body.offerId
             : before && same(before, after))
         )
-          setError(explain(cause, body.action, after));
+          setError(explain(cause, body.action, after, Date.now()));
       }
     });
 

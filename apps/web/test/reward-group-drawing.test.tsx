@@ -639,6 +639,41 @@ test("fee ceiling refusal names 0.03 gwei for opening and 0.3 gwei with deadline
     expect(arSealAlert.textContent).toContain("0.3 gwei");
     expect(arSealAlert.textContent).toContain("تبقى الجائزة لدى المجتمع");
     expect(arSealAlert.getAttribute("dir")).toBe("rtl");
+    arSeal.close();
+
+    // Opening replacement names opening, not seal.
+    history.replaceState(null, "", "/");
+    s.state = { ...drawing, phase: "opening", next: "recover" };
+    const pOpenRep = await page();
+    pOpenRep.click("Continue opening");
+    await settle();
+    expect(pOpenRep.panel().querySelector("[role=alert]")!.textContent).toContain("drawing opening is waiting");
+    pOpenRep.close();
+
+    history.replaceState(null, "", "/?lang=ar");
+    const arOpenRep = await page();
+    arOpenRep.click("Continue opening");
+    await settle();
+    expect(arOpenRep.panel().querySelector("[role=alert]")!.textContent).toContain("ينتظر فتح السحب");
+    arOpenRep.close();
+
+    // Past the seal deadline names recording the missed drawing, with no past date.
+    history.replaceState(null, "", "/");
+    vi.setSystemTime(drawing.sealBeforeMs + minute);
+    s.state = { ...drawing, phase: "sealing", next: "recover" };
+    const pMiss = await page();
+    pMiss.click("Continue sealing");
+    await settle();
+    const missAlert = pMiss.panel().querySelector("[role=alert]")!.textContent!;
+    expect(missAlert).toContain("recording the missed drawing is waiting");
+    expect(missAlert).not.toContain("must go through before");
+    pMiss.close();
+
+    history.replaceState(null, "", "/?lang=ar");
+    const arMiss = await page();
+    arMiss.click("Continue sealing");
+    await settle();
+    expect(arMiss.panel().querySelector("[role=alert]")!.textContent).toContain("ينتظر تسجيل الجولة الفائتة");
   } finally {
     history.replaceState(null, "", "/");
   }
