@@ -12,7 +12,7 @@ import { openRegularNoSymlinkFile } from "./hns-redirect-entrance.ts";
 import { pipeline } from "node:stream/promises";
 import { createInterface } from "node:readline";
 import { phoneActions, type ActionTimes } from "./phone-actions.ts";
-import { chatCursor, liveEndPattern, liveResumePattern, songEngagementPattern, uploadPaths } from "../../packages/community/member-actions.ts";
+import { actionPrefix, chatCursor, liveEndPattern, liveResumePattern, songEngagementPattern, uploadPaths } from "../../packages/community/member-actions.ts";
 import { singleSong } from "../../packages/community/member-reads.ts";
 import { liveMetadata, phoneRead } from "../../packages/community/phone-reads.ts";
 import { hash, type OperationLease } from "./backend-state.ts";
@@ -208,6 +208,8 @@ function readLimits() {
     // Live pieces and playlists get their own 64 places (24 per address, 64 queued
     // per address) so long-held songs/videos and feed bursts cannot push out a Live.
     live: allowance(24, 64, 64),
+    // Live host uploads and broadcast controls stay apart from viewers' reads.
+    host: allowance(12, 24, 24),
     // Every page asks for one before anything else, and it takes no chain.
     proof: allowance(4, 10, 40),
   };
@@ -335,7 +337,7 @@ export async function applicationPools(p: PublicIngress, report: (reason?: strin
         assert(probe.authorized && probe.getPeerX509Certificate()?.fingerprint256 === leaf.fingerprint256 && valid());
       } finally { probe.destroy(); }
       const agent = new Agent({
-        keepAlive: true, maxTotalSockets: 178, maxSockets: 178, maxFreeSockets: 96,
+        keepAlive: true, maxTotalSockets: 210, maxSockets: 210, maxFreeSockets: 96,
         timeout: 4000, maxCachedSessions: 0, ca, servername: p.upstreamServerName,
         checkServerIdentity(host, cert) {
           const error = checkServerIdentity(host, cert);
@@ -569,7 +571,8 @@ export async function openPhoneEntrance(p: PublicIngress, fd: number, lease: Ope
     }
     const peer = req.headers["x-phone-peer"], generation = pools.generation;
     if (typeof peer !== "string" || !peer) return refuse(res, 403);
-    if (!await limits.short(peer, res) || res.destroyed) return;
+    const acquire = req.url?.startsWith(actionPrefix + "live/broadcast/") ? limits.host : limits.short;
+    if (!await acquire(peer, res) || res.destroyed) return;
     if (generation !== pools.generation) return refuse(res, 503);
     await actions.serve(req, res, upload);
   }
