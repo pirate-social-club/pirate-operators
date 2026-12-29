@@ -4497,6 +4497,51 @@ class Upgrade(unittest.TestCase):
                     self.assertNotIn("goes on by itself", wait_err.exception.facts.get("next", ""))
                     self.assertIn("/work/owner-access.txt", wait_err.exception.facts.get("next", ""))
 
+                    # Once the approval page returns, phase switches back to "preparing" BEFORE
+                    # updates.on(hold_updates) reacquires the system-update lock.
+                    holder.work = root / "work"
+                    holder.done.update(
+                        candidate={"keys": str(root / "keys"), "restartDeadlineAt": 1798588800000},
+                        first={"config": "/c", "configSha256": "1" * 64, "plan": "2" * 64,
+                               "requestSha256": "3" * 64, "reviewSha256": "4" * 64},
+                    )
+                    holder.put = lambda path, data: "5" * 64
+                    holder.present = lambda *paths: []
+                    reacquire_seen = []
+                    def check_during_reacquire():
+                        contender_re = host.Host("site", digest)
+                        contender_re.folder = lambda *_: None
+                        with self.assertRaises(base.Stop) as re_err:
+                            contender_re.open()
+                        contender_re.unlock()
+                        reacquire_seen.append(re_err.exception)
+                    holder.hold_updates = check_during_reacquire
+                    holder.updates = updates.Updates(SYSTEM_ROOT)
+                    self.assertTrue(holder.updates.hold(1, lambda: None))
+                    during_serve_seen = []
+                    def fake_approved_page(action, page, pin, check=True, seconds=None):
+                        if action == "serve":
+                            contender_sv = host.Host("site", digest)
+                            contender_sv.folder = lambda *_: None
+                            with self.assertRaises(base.Stop) as sv_err:
+                                contender_sv.open()
+                            contender_sv.unlock()
+                            during_serve_seen.append(sv_err.exception)
+                            return subprocess.CompletedProcess([], 0, b"", b"")
+                        return subprocess.CompletedProcess([], 0, json.dumps({"commitment": {"ok": True}}).encode(), b"")
+                    holder.page_tool = fake_approved_page
+                    ap_re = owner.Approved(holder, Path("/release"))
+                    ap_re.ports = lambda: [40001, 40002]
+                    ap_re.ssh = lambda: None
+                    with mock.patch("sys.stdout", io.StringIO()):
+                        ap_re.owner()
+                    self.assertEqual(len(during_serve_seen), 1)
+                    self.assertEqual(during_serve_seen[0].facts.get("phase"), "awaiting_owner_approval")
+                    self.assertEqual(len(reacquire_seen), 1)
+                    self.assertEqual(reacquire_seen[0].reason, "upgrade_already_running")
+                    self.assertEqual(reacquire_seen[0].facts.get("phase"), "preparing")
+                    self.assertNotIn("waiting for owner", reacquire_seen[0].facts.get("next", ""))
+
                     # Once switching begins: upgrade_already_running reports switching and journalctl.
                     holder.set_running("switching")
                     contender2 = host.Host("site", digest)
