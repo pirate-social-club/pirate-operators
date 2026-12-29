@@ -142,8 +142,22 @@ async function setupFixture(t: TestContext) {
     if (key.startsWith("runninglive:")) runningLiveWrites++;
     return origRefresh(key, verify);
   };
+  let queryHook: ((sql: string) => void) | undefined;
+  const wrappedDb = new Proxy(db, {
+    get(target, prop, receiver) {
+      if (prop === "prepare") {
+        return (sql: string) => {
+          queryHook?.(sql);
+          return target.prepare(sql);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
   const env = {
-    DB: db,
+    DB: wrappedDb,
     MEDIA: media,
     COMMUNITY_NAME: config.app.label,
     APPLICATION_PROFILE_HASH: h("a"),
@@ -342,6 +356,7 @@ async function setupFixture(t: TestContext) {
   return {
     db, state, origin, hostToken, otherToken, hostAccountId,
     runningLiveWrites: () => runningLiveWrites,
+    setQueryHook: (hook: ((sql: string) => void) | undefined) => { queryHook = hook; },
     send, settled, insertBroadcast, ethPut, ethPost, ethGet, ownPost, ownPut,
   };
 }
@@ -894,38 +909,35 @@ test("7. Live owner pre-check query count is constant with 10 vs 2,000 history r
 
   let totalQueries = 0;
   let historyQueries = 0;
-  const origPrepare = f.db.prepare.bind(f.db);
-  f.db.prepare = (sql: string) => {
+  const hook = (sql: string) => {
     totalQueries++;
     if (sql.includes("live_swarm_publication_events")) historyQueries++;
-    return origPrepare(sql);
   };
 
   const askOwner = async () => {
     totalQueries = 0;
     historyQueries = 0;
-    const res = await f.send(`${actionPrefix}live/broadcast/${live.id}/owner`, {
-      method: "GET",
-      headers: { origin: PAGE, authorization: `Bearer ${f.hostToken}` },
-    });
-    assert.equal(res.status, 200, await res.clone().text());
-    assert.deepEqual(await res.json(), {
-      communityId: f.state.config.communityId, accountId: f.hostAccountId, running: true,
-    });
-    return { totalQueries, historyQueries };
+    f.setQueryHook(hook);
+    try {
+      const res = await f.send(`${actionPrefix}live/broadcast/${live.id}/owner`, {
+        method: "GET",
+        headers: { origin: PAGE, authorization: `Bearer ${f.hostToken}` },
+      });
+      assert.equal(res.status, 200, await res.clone().text());
+      assert.deepEqual(await res.json(), {
+        communityId: f.state.config.communityId, accountId: f.hostAccountId, running: true,
+      });
+      return { totalQueries, historyQueries };
+    } finally {
+      f.setQueryHook(undefined);
+    }
   };
 
   const at10 = await askOwner();
   assert.equal(at10.totalQueries, 2);
   assert.equal(at10.historyQueries, 0);
 
-  f.db.prepare = origPrepare;
   await insertEvents(11, 2000);
-  f.db.prepare = (sql: string) => {
-    totalQueries++;
-    if (sql.includes("live_swarm_publication_events")) historyQueries++;
-    return origPrepare(sql);
-  };
 
   const at2000 = await askOwner();
   assert.equal(at2000.totalQueries, at10.totalQueries);
