@@ -715,8 +715,10 @@ class Host(Machine):
                 require(code not in ("web2_live_paid_state_unavailable", "web2_live_state_unavailable"), "live_work_unknown", code=code,
                         next=UNREADABLE + WHY[row.get("why")])
             until = row.get("until")
-            require(code is None, "live_work_unfinished", code=code, **({"until": until} if until else {}),
-                    next=UNFINISHED.get(code, "The state of the lives does not fit this site. Repeating does not help."))
+            note = UNFINISHED.get(code, "The state of the lives does not fit this site. Repeating does not help; ask for help before upgrading.")
+            if until:
+                note = f"{note} Look again after {utc_words(until)}."
+            require(code is None, "live_work_unfinished", code=code, **({"until": until} if until else {}), next=note)
             return
         row = self.helper("live-work", service=self.facts["service"], siteDown=True,
                           **({"giveUpLive": give_up} if give_up else {}))
@@ -729,7 +731,9 @@ class Host(Machine):
             replay_until = blocking.get("replayUntil") if blocking else None
             payment_state = blocking.get("paymentState") if blocking else None
             note = (down_live_words(code, blocking, False) if code in DOWN_GIVABLE and blocking
-                    else UNFINISHED.get(code, "The state of the lives does not fit this site. Repeating does not help."))
+                    else UNFINISHED.get(code, "The state of the lives does not fit this site. Repeating does not help; ask for help before upgrading."))
+            if until and not (code in DOWN_GIVABLE and blocking):
+                note = f"{note} Look again after {utc_words(until)}."
             raise Stop("live_work_unfinished", code=code,
                        **({"until": until} if until else {}),
                        **({"liveId": live_id} if live_id else {}),

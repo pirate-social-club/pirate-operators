@@ -416,7 +416,50 @@ test("an upgrade accepts expired pending rows from older releases without changi
     f.db.exec("DELETE FROM live_broadcasts WHERE setup_id LIKE 'invalid-%'");
   }
   f.event(String(now), "uploading");
-  await assert.rejects(f.check(), /web2_live_paid_replay_unsettled/);
+  await f.check();
+  f.broadcast("still-open", "ended", { replayPending: true, replayUntilMs: now + 1 }, null);
+  f.event("still-open", "uploading");
+  await assert.rejects(f.check(), /web2_live_paid_replay_unsettled: replay pending until/);
+});
+
+test("a left-behind upload event stops blocking when its replay expires while active lives and open payments still block", async t => {
+  const f = await database(t);
+  const future = now + 3_600_000;
+  const futureIso = new Date(future).toISOString();
+
+  // 1. Ended broadcast whose replay has expired: left-behind pending/uploading events stop blocking.
+  f.broadcast("expired-pending", "ended", { replayUntilMs: now - 1 }, null);
+  f.event("expired-pending", "pending");
+  f.broadcast("expired-uploading", "ended", { replayUntilMs: now }, null);
+  f.event("expired-uploading", "uploading");
+  assert.deepEqual(await inspectPaidLiveState(f.policy, now), { code: null });
+
+  // 2. Ended broadcast whose replay has NOT expired: left-behind event blocks and names until time.
+  f.broadcast("active-replay-upload", "ended", { replayUntilMs: future }, null);
+  f.event("active-replay-upload", "uploading");
+  const blockedUpload = await inspectPaidLiveState(f.policy, now);
+  assert.equal(blockedUpload.code, `web2_live_paid_replay_unsettled: replay pending until ${futureIso} (replayUntilMs ${future})`);
+  assert.equal(blockedUpload.until, futureIso);
+  f.db.exec("DELETE FROM live_swarm_publication_events WHERE broadcast_id='b-active-replay-upload'");
+  f.db.exec("DELETE FROM live_broadcasts WHERE broadcast_id='b-active-replay-upload'");
+
+  // 3. Running Live still blocks even if its replayUntilMs is in the past.
+  f.broadcast("running-live", "live", { replayUntilMs: now - 1 }, null);
+  f.event("running-live", "uploading");
+  const blockedLive = await inspectPaidLiveState(f.policy, now);
+  assert.equal(blockedLive.code, "web2_live_paid_capture_active");
+  f.db.exec("DELETE FROM live_swarm_publication_events WHERE broadcast_id='b-running-live'");
+  f.db.exec("DELETE FROM live_broadcasts WHERE broadcast_id='b-running-live'");
+
+  // 4. Open quote blocks and names its expiry time; open paid purchase still blocks.
+  const quoteEnd = now + 60_000;
+  f.order("open-quote", { expires: quoteEnd });
+  const blockedQuote = await inspectPaidLiveState(f.policy, now);
+  assert.equal(blockedQuote.code, "web2_live_paid_quote_open");
+  assert.equal(blockedQuote.until, new Date(quoteEnd).toISOString());
+  f.order("open-paid", { tx: "0x" + "01".repeat(32) });
+  const blockedPaid = await inspectPaidLiveState(f.policy, now);
+  assert.equal(blockedPaid.code, "web2_live_paid_purchase_outstanding");
 });
 
 test("an upgrade refused for a replay says until when", async t => {

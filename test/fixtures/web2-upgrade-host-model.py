@@ -185,7 +185,7 @@ class Server:
                 return {"code": None, "abandoned": {**self.live_detail, "code": code},
                         **({"waitingOrders": self.live_waiting} if self.live_waiting else {})}
             return {"code": code, "blocking": self.live_detail, **({"until": self.until} if self.until else {})}
-        return {"code": code, **({"why": self.why} if self.why else {})}
+        return {"code": code, **({"until": self.until} if code and self.until else {}), **({"why": self.why} if self.why else {})}
     def check_docker(self): pass
     check_writer = host.Host.check_writer
     writer_noted = False
@@ -4562,6 +4562,25 @@ class Upgrade(unittest.TestCase):
         finally:
             signal.signal(signal.SIGHUP, old_hup)
             signal.signal(signal.SIGINT, old_int)
+
+    def test_live_work_refusal_always_names_time_or_next_step(self):
+        """Point 3: live_work_unfinished refusals include the formatted UTC time in
+        next when until is present, and always name a next step, never nothing."""
+        for code in ("web2_live_paid_replay_unsettled", "web2_live_paid_quote_open"):
+            s = Server()
+            s.live = code
+            s.until = "2027-01-01T12:34:56.000Z"
+            with self.assertRaises(base.Stop) as caught:
+                s.check_live()
+            self.assertEqual(caught.exception.reason, "live_work_unfinished")
+            self.assertEqual(caught.exception.facts.get("until"), "2027-01-01T12:34:56.000Z")
+            self.assertIn("2027-01-01 12:34:56 UTC", caught.exception.facts.get("next", ""))
+
+        s_other = Server()
+        s_other.live = "web2_live_paid_state_mismatch"
+        with self.assertRaises(base.Stop) as caught_other:
+            s_other.check_live()
+        self.assertIn("ask for help", caught_other.exception.facts.get("next", "").lower())
 
     def test_the_model_notices_a_missing_guard(self):
         """Without this, a model that accepts everything would pass too."""
