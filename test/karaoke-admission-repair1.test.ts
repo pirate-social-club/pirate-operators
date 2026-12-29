@@ -792,3 +792,132 @@ test("refused upgrades reach communitySpeechService status and good tokens do no
     f.close();
   }
 });
+
+// Failure modes for per-take member charging when no start succeeds:
+// 1. Five uncertain starts on one failed take lock a member out of their day.
+// 2. Skipping member attribution also skips the site's paid budget cap.
+// 3. A refused (0-cost) first start exempts the second start from member charging.
+// 4. A member already at their daily limit bypasses the limit on a new take.
+// 5. A take that succeeds on retry charges the member twice, or a later
+//    post-success reconnect skips the member limit.
+test("a failed take counts at most once against the member while every uncertain start stays charged to the site", async () => {
+  const member = "0x" + "1".repeat(40);
+  const f = speechRepairFixture({
+    dailyUnits: 10,
+    websiteStudyReservedUnits: 1,
+    telegramTrialUnits: 0,
+    perAccountDailyUnits: 2,
+  });
+  let mode: "503" | "429-then-ok" | "503-then-ok" = "503";
+  let attempt = 0;
+  const sockets: SimulatedSocket[] = [];
+  const connect = makeElevenLabsKaraokeSocketConnect(async (_req, init) => {
+    if (init?.method === "POST") return Response.json({ token: "tok" });
+    attempt++;
+    if (mode === "503") return new Response(null, { status: 503 });
+    if (mode === "429-then-ok" && attempt === 1)
+      return new Response(null, { status: 429 });
+    if (mode === "503-then-ok" && attempt === 1)
+      return new Response(null, { status: 503 });
+    const socket = new SimulatedSocket();
+    sockets.push(socket);
+    return Object.assign(new Response(null), { webSocket: socket });
+  });
+  const makeRelay = (ticketId: string) =>
+    new KaraokeAudioRelay({
+      sessionId: ticketId,
+      attemptId: `attempt-${ticketId}`,
+      lines: [],
+      delay: async () => {},
+      createAdapter: () =>
+        admittedKaraokeAdapter({
+          env: f.env,
+          store: f.store,
+          ticketId,
+          member,
+          learnerGeneration: 1,
+          apiKey: "fixture-key",
+          admissionRequired: true,
+          connect,
+        }),
+    });
+  try {
+    // Take 1: 5 uncertain 503 starts -> 5 site units charged, only 1 member unit.
+    const failed = makeRelay("take-failed");
+    await failed.audio(audio(1));
+    await ready(() => failed.terminal !== null);
+    assert.equal(failed.terminal, "stt_reconnect_failed");
+    assert.equal(attempt, MAX_RECONNECT_ATTEMPTS);
+    for (let i = 1; i <= MAX_RECONNECT_ATTEMPTS; i++) {
+      const row = f.admission.get(`karaoke:take-failed:stream:${i}`);
+      assert.equal(row?.state, "unknown");
+      assert.equal(Boolean(row?.memberDigest), i === 1, `stream ${i} member attribution`);
+    }
+    await failed.close();
+
+    // Take 2: 429 refusal on stream 1 costs 0, so stream 2 still charges the member (2/2)
+    // and succeeds. Site now has 6/9 non-study units used.
+    mode = "429-then-ok";
+    attempt = 0;
+    const recovered = makeRelay("take-recovered");
+    await recovered.audio(audio(1));
+    await ready(() => sockets.length === 1);
+    assert.equal(f.admission.get("karaoke:take-recovered:stream:1")?.state, "refused");
+    const okRow = f.admission.get("karaoke:take-recovered:stream:2");
+    assert.equal(okRow?.state, "succeeded");
+    assert.equal(Boolean(okRow?.memberDigest), true);
+
+    // Post-success reconnect on take 2 still checks the member limit (now 2/2 -> refused).
+    sockets[0]!.drop();
+    await ready(() => recovered.terminal !== null);
+    assert.equal(recovered.terminal, "stt_speech_member_daily_limit_reached");
+    await recovered.close();
+
+    // Take 3: member is at 2/2, so a new take is refused immediately on stream 1.
+    mode = "503-then-ok";
+    attempt = 0;
+    const blocked = makeRelay("take-blocked");
+    await blocked.audio(audio(1));
+    assert.equal(blocked.terminal, "stt_speech_member_daily_limit_reached");
+    assert.equal(attempt, 0);
+    await blocked.close();
+
+    // Site budget still reflects all 5 uncertain starts + 1 succeeded start = 6 of 9 non-study units.
+    assert.equal(f.admission.hasCapacity("website-karaoke", 3), true);
+    assert.equal(f.admission.hasCapacity("website-karaoke", 4), false);
+
+    // Another member: stream 1 is uncertain (1 member unit, 1 site unit), stream 2 succeeds
+    // (0 extra member units, 1 extra site unit -> 1 member unit total, 2 site units total).
+    const otherMember = "0x" + "2".repeat(40);
+    mode = "503-then-ok";
+    attempt = 0;
+    const retryOk = new KaraokeAudioRelay({
+      sessionId: "take-retry-ok",
+      attemptId: "attempt-take-retry-ok",
+      lines: [],
+      delay: async () => {},
+      createAdapter: () =>
+        admittedKaraokeAdapter({
+          env: f.env,
+          store: f.store,
+          ticketId: "take-retry-ok",
+          member: otherMember,
+          learnerGeneration: 1,
+          apiKey: "fixture-key",
+          admissionRequired: true,
+          connect,
+        }),
+    });
+    await retryOk.audio(audio(1));
+    await ready(() => sockets.length === 2);
+    assert.equal(f.admission.get("karaoke:take-retry-ok:stream:1")?.state, "unknown");
+    assert.equal(Boolean(f.admission.get("karaoke:take-retry-ok:stream:1")?.memberDigest), true);
+    assert.equal(f.admission.get("karaoke:take-retry-ok:stream:2")?.state, "succeeded");
+    assert.equal(Boolean(f.admission.get("karaoke:take-retry-ok:stream:2")?.memberDigest), false);
+    assert.equal(f.admission.hasCapacity("website-karaoke", 1), true);
+    assert.equal(f.admission.hasCapacity("website-karaoke", 2), false);
+    await retryOk.close();
+  } finally {
+    f.close();
+  }
+});
