@@ -420,9 +420,9 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     await scenario("a mined mismatch permits the real hash when the renewal is " + state, async () => {
       const { q, call, poll, change, label } = await changingTerms("paid");
       const issued = paymentState(q).step;
-      const held = state.startsWith("held");
+      const held = state !== "retired";
       const conflict = state === "retired" || state === "held after conflict";
-      if (held) {
+      if (state.startsWith("held")) {
         const fork = await testClient.snapshot();
         await execute(call);
         assert.equal((await poll()).reason, "missing_transaction_hash");
@@ -440,6 +440,7 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
       assert.deepEqual([row.pending, row.step, row.issued_step, row.held, row.hold, row.proofs],
         [null, held ? issued : null, issued, Number(held), held ? "missing_transaction_hash" : null, 0]);
       assert.equal(row.conflict, conflict ? "terms_changed" : held ? null : "transaction_mismatch");
+      if (state === "active") assert.equal((await poll()).reason, "missing_transaction_hash");
       if (!held) assert.equal((await poll(409)).error, row.conflict);
       assert.equal((await resume(q, real, 200, "renew")).status, "complete");
       const done = paymentState(q);
@@ -447,6 +448,174 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
       const retry = async () => assert.equal((await preview(await renew(1, label), 200, "renew")).status, "ready");
       await retry();
       await at(BigInt(q.deadline) + 1n);
+      await retry();
+      db.exec("UPDATE pirate_v4_tlds SET enrollment_epoch=enrollment_epoch+1");
+      await retry();
+    });
+  }
+
+  async function unrelatedHash() {
+    const hash = await wallet.writeContract({ address: paymentToken, abi: parseAbi(["function mint(address,uint256)"]),
+      functionName: "mint", args: [memberB.address, unit] });
+    await stack.settle();
+    return hash;
+  }
+
+  await scenario("a wrong hint retires an active unsigned renewal without a hold", async () => {
+    const { q, quote, poll } = await changingTerms("paid");
+    const issued = paymentState(q).step;
+    assert.equal((await resume(q, await unrelatedHash(), 409, "renew")).error, "transaction_mismatch");
+    const row = paymentState(q);
+    assert.deepEqual([row.held, row.step, row.pending, row.issued_step], [0, null, null, issued]);
+    assert.equal((await poll(409)).error, "transaction_mismatch");
+    assert.equal((await preview(await quote(), 200, "renew")).status, "ready");
+  });
+
+  for (const mode of ["paid", "maximum allowance", "registration", "free"]) {
+    for (const pollFirst of [false, true]) {
+      await scenario(mode + " rollback after a wrong hint " + (pollFirst ? "with a prior poll" : "first"), async () => {
+        if (mode === "maximum allowance") await approve(maxUint256);
+        const { q, action, call, poll, quote } = await changingTerms(mode, mode !== "maximum allowance");
+        const wrong = await unrelatedHash();
+        lag = numberToHex((await publicClient.getBlock()).number);
+        const fork = await testClient.snapshot();
+        const tx = await fixedTransaction(call);
+        const real = await wallet.sendTransaction(tx);
+        await stack.settle();
+        assert.equal((await publicClient.getTransactionReceipt({ hash: real })).status, "success");
+        if (pollFirst) assert.equal((await poll()).reason, "heads_unsettled");
+        assert.equal((await resume(q, wrong, 409, action)).error, "transaction_mismatch");
+        const row = paymentState(q);
+        assert.deepEqual([row.held, row.hold, row.pending, row.conflict], [1, "heads_unsettled", null, null]);
+        if (!pollFirst) assert.equal((await poll()).reason, "heads_unsettled");
+        await testClient.revert({ id: fork });
+        lag = undefined;
+        await at(BigInt(q.latestBlock.timestamp) + 30n);
+        const fresh = await quote();
+        assert.notEqual(fresh.quoteId, q.quoteId);
+        assert.equal((await preview(fresh, 200, action)).reason, "reconcile_previous_payment");
+        assert.equal(await wallet.sendTransaction(tx), real);
+        await stack.settle();
+        const done = await resume(q, real, 200, action);
+        assert.equal(done.status, "complete");
+        assert.equal(BigInt(q.balance) - BigInt(done.balance), BigInt(q.terms.totalCost));
+        assert.equal(paymentState(q).proofs, 1);
+      });
+    }
+  }
+
+  for (const cause of ["settled", "historical", "race", "session loss", "pin rollback"]) {
+    await scenario("wrong hint preserves renewal evidence through " + cause, async () => {
+      const { q, call, quote } = await changingTerms("paid");
+      const wrong = await unrelatedHash();
+      const issued = paymentState(q).step;
+      if (cause === "historical") {
+        const store = paymentStore(join(dir, "plans-" + sequence + ".sqlite"));
+        store.hold(store.get(q.quoteId)!, "checkpoint_orphaned");
+      }
+      const fork = await testClient.snapshot();
+      if (cause !== "settled") lag = numberToHex((await publicClient.getBlock()).number);
+      await execute(call);
+      if (cause === "pin rollback") {
+        rollbackAtFinish = fork;
+        provisionalHeight = numberToHex((await publicClient.getBlock()).number);
+      }
+      let reads = 0;
+      const code = cause === "race" ? 200 : cause === "session loss" ? 401 : cause === "pin rollback" ? 503 : 409;
+      const response = await request("renew-resume", { quoteId: q.quoteId, transactionHash: wrong }, code, {
+        authenticate: async () => {
+          if (++reads === 2) {
+            if (cause === "session loss") return null;
+            if (cause === "race") {
+              // A second worker sees the rollback and retires the step first.
+              await testClient.revert({ id: fork });
+              lag = undefined;
+              assert.equal((await resume(q, wrong, 409, "renew")).error, "transaction_mismatch");
+              assert.equal(paymentState(q).step, null);
+            }
+          }
+          return session;
+        },
+      });
+      if (cause === "race") assert.equal(response.reason, "progress_changed");
+      if (code === 409) assert.equal(response.error, "transaction_mismatch");
+      const row = paymentState(q);
+      assert.deepEqual([row.held, row.hold, row.step, row.conflict],
+        [1, cause === "settled" ? "missing_transaction_hash" : "heads_unsettled", issued, null]);
+      if (cause !== "race" && cause !== "pin rollback") await testClient.revert({ id: fork });
+      lag = undefined;
+      await at(BigInt(q.latestBlock.timestamp) + 30n);
+      assert.equal((await preview(await quote(), 200, "renew")).reason, "reconcile_previous_payment");
+    });
+  }
+
+  for (const mode of ["paid", "free", "registration", "retired", "executed", "sticky"]) {
+    await scenario(mode + " prior wrong hint across re-enrollment", async () => {
+      const { q, call, action, change, poll, quote } = await changingTerms(mode);
+      const issued = paymentState(q).step;
+      if (mode === "retired") {
+        await change();
+        lag = undefined;
+        assert.equal((await poll(409)).error, "terms_changed");
+      }
+      if (mode === "sticky") {
+        const fork = await testClient.snapshot();
+        await execute(call);
+        assert.equal((await poll()).reason, "missing_transaction_hash");
+        await testClient.revert({ id: fork });
+      }
+      const replacement = mode === "retired" ? await preview(await quote(), 200, action) : undefined;
+      lag = numberToHex((await publicClient.getBlock()).number);
+      const wrong = await unrelatedHash();
+      assert.equal((await resume(q, wrong, 200, action)).reason, "receipt_unconfirmed");
+      assert.equal(paymentState(q).pending, wrong);
+      lag = undefined;
+      if (mode === "executed") await execute(call);
+      if (replacement) await execute(replacement.call);
+      db.exec("UPDATE pirate_v4_tlds SET enrollment_epoch=enrollment_epoch+1");
+      assert.equal((await poll(404)).error, "quote_not_found");
+      const fresh = async () => preview(await quote(), 200, action);
+      const first = await fresh();
+      const row = paymentState(q);
+      if (mode === "executed" || mode === "sticky") {
+        assert.equal(first.reason, "reconcile_previous_payment");
+        assert.deepEqual([row.held, row.hold, row.step], [1, "missing_transaction_hash", issued]);
+        return;
+      }
+      assert.equal(first.status, "ready");
+      assert.deepEqual([row.pending, row.held, row.step, row.issued_step, row.conflict],
+        [null, 0, null, issued, mode === "retired" ? "terms_changed" : "transaction_mismatch"]);
+      await at(BigInt(q.deadline) + 1n);
+      assert.equal((await fresh()).status, "ready");
+      db.exec("UPDATE pirate_v4_tlds SET enrollment_epoch=enrollment_epoch+1");
+      assert.equal((await fresh()).status, "ready");
+    });
+  }
+
+  for (const executed of [false, true]) {
+    await scenario("free renewal during unrelated approval " + (executed ? "with execution" : "without execution"), async () => {
+      await write("gift", "ship", signer);
+      const q = await renew();
+      const { call } = await preview(q, 200, "renew");
+      const other = await buy();
+      const approval = await preview(other);
+      lag = numberToHex((await publicClient.getBlock()).number);
+      const hash = await execute(approval.call);
+      const real = executed ? await execute(call) : undefined;
+      assert.equal((await resume(q, undefined, 200, "renew")).reason, "heads_unsettled");
+      const row = paymentState(q);
+      assert.deepEqual([row.held, row.hold], [Number(executed), executed ? "heads_unsettled" : null]);
+      lag = undefined;
+      assert.equal((await resume(other, hash)).call.method, "register");
+      if (real) {
+        assert.equal((await resume(q, real, 200, "renew")).status, "complete");
+        return;
+      }
+      assert.equal((await resume(q, undefined, 200, "renew")).status, "ready");
+      const retry = async () => assert.equal((await preview(await renew(), 200, "renew")).status, "ready");
+      await retry();
+      await at(BigInt(q.deadline) + 1n);
+      assert.equal((await resume(q, undefined, 409, "renew")).error, "deadline_expired");
       await retry();
       db.exec("UPDATE pirate_v4_tlds SET enrollment_epoch=enrollment_epoch+1");
       await retry();
@@ -1760,7 +1929,10 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     assert.equal((await preview(q)).call.method, "register");
     const gift = await write("gift", "dock", signer);
     assert.equal((await resume(q, gift, 409)).error, "transaction_mismatch");
-    assert.equal((await resume(q, undefined, 409)).error, "transaction_mismatch");
+    // The gift produced the same generation and registrant as the unsigned call.
+    assert.equal((await resume(q)).reason, "missing_transaction_hash");
+    const row = paymentState(q);
+    assert.deepEqual([row.held, row.hold, row.pending, row.proofs], [1, "missing_transaction_hash", null, 0]);
   });
 
   await scenario("free claims remain renewable and paid locks settle on renewal", async () => {

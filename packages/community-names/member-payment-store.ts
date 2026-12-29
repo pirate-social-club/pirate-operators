@@ -42,7 +42,8 @@ function heldProgress(observed: Progress, current: Progress, reason: string, iss
     const step: Step = decode(issued);
     if (!isDeepStrictEqual(step, observed.step)) return;
     return { ...current, step, hold: reason,
-      conflict: current.conflict === "already_consumed" ? undefined : current.conflict };
+      conflict: current.conflict === "already_consumed" || current.conflict === "transaction_mismatch"
+        ? undefined : current.conflict };
   }
   return { ...current, hold: reason };
 }
