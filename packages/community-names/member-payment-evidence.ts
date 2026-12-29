@@ -539,6 +539,7 @@ export type DecodedSimulationFailure =
   | { kind: "terms_changed"; errorName: string }
   | { kind: "not_renewable"; status: number }
   | { kind: "term_too_long" }
+  | { kind: "namespace_moved"; successor: Address }
   | { kind: "reverted"; errorName: string };
 
 function extractRevertHex(error: unknown): Hex | null {
@@ -594,6 +595,10 @@ export function decodeSimulationFailure(error: unknown): DecodedSimulationFailur
       case "TermTooLong":
       case "InvalidYears":
         return { kind: "term_too_long" };
+      case "NamespaceMoved": {
+        const [successor] = decoded.args as readonly [Address];
+        return { kind: "namespace_moved", successor: getAddress(successor) };
+      }
       default:
         return { kind: "reverted", errorName: decoded.errorName };
     }
@@ -701,9 +706,11 @@ function sumUsdmDebits(
   receipt: TransactionReceipt,
   usdmAsset: Address,
   payer: Address,
-): bigint | null {
+  registry: Address,
+): bigint {
   const asset = getAddress(usdmAsset);
   const sender = getAddress(payer);
+  const recipient = getAddress(registry);
   let total = 0n;
   for (const log of receipt.logs) {
     if (getAddress(log.address) !== asset) continue;
@@ -714,7 +721,11 @@ function sumUsdmDebits(
         topics: log.topics,
         strict: true,
       });
-      if (decoded.eventName === "Transfer" && getAddress(decoded.args.from) === sender) {
+      if (
+        decoded.eventName === "Transfer" &&
+        getAddress(decoded.args.from) === sender &&
+        getAddress(decoded.args.to) === recipient
+      ) {
         total += decoded.args.value;
       }
     } catch {
@@ -853,10 +864,6 @@ export async function verifyCanonicalStepReceipt(
             a.generation === intent.generation &&
             getAddress(a.recipient) === getAddress(intent.signerWallet) &&
             getAddress(a.payer) === getAddress(intent.signerWallet) &&
-            a.primaryPrice === intent.firstYearPrice &&
-            a.annualRenewalPrice === intent.annualRenewalPrice &&
-            a.royaltyBps === intent.royaltyBps &&
-            a.cost === intent.totalCost &&
             a.cost <= intent.maxCost &&
             (intent.maxRenewalPrice === null || a.annualRenewalPrice <= intent.maxRenewalPrice) &&
             (intent.maxRoyaltyBps === null || a.royaltyBps <= intent.maxRoyaltyBps);
@@ -872,11 +879,9 @@ export async function verifyCanonicalStepReceipt(
     if (!matchedReg) {
       return { state: "mismatch", reason: "transaction_mismatch" };
     }
-    if (matchedReg.cost > 0n) {
-      const debited = sumUsdmDebits(receipt, intent.usdmAsset, intent.signerWallet);
-      if (debited !== matchedReg.cost) {
-        return { state: "mismatch", reason: "transaction_mismatch" };
-      }
+    const debited = sumUsdmDebits(receipt, intent.usdmAsset, intent.signerWallet, intent.registry);
+    if (debited !== matchedReg.cost) {
+      return { state: "mismatch", reason: "transaction_mismatch" };
     }
     return {
       state: "confirmed",
@@ -929,11 +934,9 @@ export async function verifyCanonicalStepReceipt(
   if (!matchedRenew) {
     return { state: "mismatch", reason: "transaction_mismatch" };
   }
-  if (matchedRenew.cost > 0n) {
-    const debited = sumUsdmDebits(receipt, intent.usdmAsset, intent.signerWallet);
-    if (debited !== matchedRenew.cost) {
-      return { state: "mismatch", reason: "transaction_mismatch" };
-    }
+  const debited = sumUsdmDebits(receipt, intent.usdmAsset, intent.signerWallet, intent.registry);
+  if (debited !== matchedRenew.cost) {
+    return { state: "mismatch", reason: "transaction_mismatch" };
   }
   return {
     state: "confirmed",

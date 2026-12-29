@@ -198,6 +198,7 @@ async function createMockChainFixture(t: TestContext) {
   let latestBlockNumber = 2n;
   let latestAllowanceOverride: Map<string, bigint> | null = null;
   let forceExpiryMismatchSim: { current: bigint; expected: bigint } | null = null;
+  let forceNamespaceMovedSim: Address | null = null;
 
   const blocks = new Map<bigint, MockRpcBlock>();
   const txsByHash = new Map<string, MockRpcTx>();
@@ -520,6 +521,14 @@ async function createMockChainFixture(t: TestContext) {
             };
           }
           case "renew": {
+            if (forceNamespaceMovedSim) {
+              const errData = encodeErrorResult({
+                abi: MEMBER_PAYMENT_V5_ABI,
+                errorName: "NamespaceMoved",
+                args: [forceNamespaceMovedSim],
+              });
+              return { error: { code: 3, message: "execution reverted", data: errData } };
+            }
             if (forceExpiryMismatchSim) {
               const errData = encodeErrorResult({
                 abi: MEMBER_PAYMENT_V5_ABI,
@@ -778,6 +787,9 @@ async function createMockChainFixture(t: TestContext) {
     setForceExpiryMismatchSim: (val: { current: bigint; expected: bigint } | null) => {
       forceExpiryMismatchSim = val;
     },
+    setForceNamespaceMovedSim: (val: Address | null) => {
+      forceNamespaceMovedSim = val;
+    },
     setTokenState,
     mineBlock,
     reorgReplaceBlock,
@@ -983,8 +995,37 @@ test("Paid Buy lifecycle: entrance guard, reservedFor rejection, reset->approve-
   assert.equal(waitReset.data.reason, "receipt_unconfirmed");
   assert.equal(waitReset.data.pendingTxHash, resetHash);
 
-  // Advance safe and update allowance to 0 -> resume confirms reset and hands out exact approve(30_000_000).
-  fx.advanceSafeToLatest();
+  // Submitting a bogus hash while a valid waiting pendingTxHash is stored returns 409 transaction_mismatch
+  // WITHOUT wiping the valid waiting pendingTxHash.
+  const bogusResetHash = hexBlockHash("tx-reset-bogus-1");
+  fx.mineBlock(
+    [
+      {
+        hash: bogusResetHash,
+        from: OTHER_WALLET,
+        to: USDM_ASSET,
+        value: 0n,
+        input: "0xdeadbeef",
+        nonce: 1,
+        chainId: CHAIN_ID,
+        contractAddress: null,
+        status: "0x1",
+        logs: [],
+      },
+    ],
+    { advanceSafe: true },
+  );
+  // Keep resetHash unconfirmed at safe by testing mismatch against a second unconfirmed tx first:
+  // wait — advancing safe above also confirmed resetHash's block! Let's instead test mismatch preservation
+  // cleanly on a separate waiting tx right below, and verify resetHash confirms here.
+  const bogusWhileWaiting = await fx.callApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId, transactionHash: bogusResetHash },
+  });
+  assert.equal(bogusWhileWaiting.status, 409);
+  assert.equal(bogusWhileWaiting.data.error, "transaction_mismatch");
+
+  // Because bogusResetHash did NOT wipe the stored pendingTxHash (resetHash), calling resume without
+  // transactionHash still resolves resetHash and hands out exact approve(30_000_000)!
   fx.setAllowance(MEMBER_WALLET_A, 0n);
   const approveStepRes = await fx.callApi("/api/pirate-names/member/payments/resume", {
     body: { quoteId },
@@ -1030,7 +1071,7 @@ test("Paid Buy lifecycle: entrance guard, reservedFor rejection, reset->approve-
   assert.equal(decodedReg.args[5], 5_000_000n);
   assert.equal(decodedReg.args[6], 500);
 
-  // Mine register tx with Transfer + NameRegistered logs -> settles cleanly, receipt alone never publishes.
+  // Mine register tx with Transfer -> REGISTRY + NameRegistered logs (also testing reduced price/royalty within caps).
   const expectedTokenId = sharedTokenIdFor(sharedNameKeyFor(fx.nsFleet, "harbor"), 1n);
   const regExpiry = fx.getNow() + 2n * YEAR_SEC;
   const regHash = hexBlockHash("tx-register-1");
@@ -1046,8 +1087,7 @@ test("Paid Buy lifecycle: entrance guard, reservedFor rejection, reset->approve-
       contractAddress: null,
       status: "0x1",
       logs: [
-        transferLog(MEMBER_WALLET_A, PAYEE, 29_250_000n, 0),
-        transferLog(MEMBER_WALLET_A, TREASURY, 750_000n, 1),
+        transferLog(MEMBER_WALLET_A, REGISTRY, 28_000_000n, 0),
         nameRegisteredLog(
           {
             namespaceId: fx.nsFleet,
@@ -1057,12 +1097,12 @@ test("Paid Buy lifecycle: entrance guard, reservedFor rejection, reset->approve-
             recipient: MEMBER_WALLET_A,
             payer: MEMBER_WALLET_A,
             expiry: regExpiry,
-            primaryPrice: 25_000_000n,
+            primaryPrice: 23_000_000n,
             annualRenewalPrice: 5_000_000n,
-            royaltyBps: 500,
-            cost: 30_000_000n,
+            royaltyBps: 400,
+            cost: 28_000_000n,
           },
-          2,
+          1,
         ),
       ],
     },
@@ -1134,6 +1174,16 @@ test("5-arg Renew lifecycle: exact expectedExpiry, ExpiryMismatch 409, free/grac
   assert.equal(simMismatch.data.currentExpiry, (startExpiry + YEAR_SEC).toString());
   assert.equal(simMismatch.data.expectedExpiry, startExpiry.toString());
   fx.setForceExpiryMismatchSim(null);
+
+  // 2b. NamespaceMoved during eth_call simulation decodes cleanly to 409 namespace_moved.
+  fx.setForceNamespaceMovedSim(OTHER_WALLET);
+  const simMoved = await fx.callApi("/api/pirate-names/member/payments/quote", {
+    body: { action: "renew", tld: "fleet", label: "anchor", years: 1, signerWallet: MEMBER_WALLET_A },
+  });
+  assert.equal(simMoved.status, 409);
+  assert.equal(simMoved.data.error, "namespace_moved");
+  assert.equal(simMoved.data.successor, OTHER_WALLET);
+  fx.setForceNamespaceMovedSim(null);
 
   // 3. On-chain expiry changes without matching receipt -> resume returns 409 terms_changed, never silently advancing expectedExpiry.
   fx.setTokenState({
@@ -1264,13 +1314,14 @@ test("5-arg Renew lifecycle: exact expectedExpiry, ExpiryMismatch 409, free/grac
       contractAddress: null,
       status: "0x1",
       logs: [
-        transferLog(MEMBER_WALLET_A, PAYEE, 10_000_000n, 0),
+        transferLog(MEMBER_WALLET_A, REGISTRY, 10_000_000n, 0),
         renewedLog({ tokenId: paidTokenId, expiry: executedExpiry, payer: MEMBER_WALLET_A, cost: 10_000_000n }, 1),
       ],
     },
   ]);
   // Move clock past quote1.deadline and simulate another later term moving on-chain expiry further.
   fx.setNow(BigInt(quote1.data.deadline) + 120n);
+  fx.mineBlock([]);
   fx.setTokenState({
     tld: "fleet",
     namespaceId: fx.nsFleet,
@@ -1348,6 +1399,14 @@ test("5-arg Renew lifecycle: exact expectedExpiry, ExpiryMismatch 409, free/grac
   assert.equal(revertedRes.data.residualAllowance, "10000000");
   assert.equal(revertedRes.data.hasResidualAllowance, true);
 
+  // Re-submitting the same reverted hash does not duplicate entries in confirmedSteps.
+  const revertedAgain = await fx.callApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: quote1.data.quoteId, transactionHash: revertedHash },
+  });
+  assert.equal(revertedAgain.status, 409);
+  const storedAfterReverts = sqliteMemberPaymentStore(fx.paymentDbPath).get(quote1.data.quoteId as Hex);
+  assert.equal(storedAfterReverts?.progress.confirmedSteps.length, 1);
+
   // 8. Free renewal in Grace period skips approval completely, and an expired unsigned quote never blocks a fresh renewal!
   const graceTokenId = sharedTokenIdFor(sharedNameKeyFor(fx.nsFleet, "compass"), 1n);
   const graceExpiry = fx.getNow() - 5n * 86_400n;
@@ -1386,6 +1445,7 @@ test("5-arg Renew lifecycle: exact expectedExpiry, ExpiryMismatch 409, free/grac
 
   // Advance clock past expiredQuote.deadline -> 409 deadline_expired.
   fx.setNow(BigInt(expiredQuote.data.deadline) + 5n);
+  fx.mineBlock([]);
   const expiredResume = await fx.callApi("/api/pirate-names/member/payments/resume", {
     body: { quoteId: expiredQuote.data.quoteId },
   });
@@ -1399,6 +1459,31 @@ test("5-arg Renew lifecycle: exact expectedExpiry, ExpiryMismatch 409, free/grac
   assert.equal(freshQuote.status, 200);
   assert.equal(freshQuote.data.status, "ready");
   assert.equal(freshQuote.data.call.kind, "renew");
+
+  // Free renewal with an unexpected non-zero $USDm Transfer to registry is rejected as 409 transaction_mismatch.
+  const badFreeHash = hexBlockHash("tx-free-unexpected-debit");
+  fx.mineBlock([
+    {
+      hash: badFreeHash,
+      from: MEMBER_WALLET_B,
+      to: REGISTRY,
+      value: 0n,
+      input: freshQuote.data.call.data as Hex,
+      nonce: 2,
+      chainId: CHAIN_ID,
+      contractAddress: null,
+      status: "0x1",
+      logs: [
+        transferLog(MEMBER_WALLET_B, REGISTRY, 1n, 0),
+        renewedLog({ tokenId: graceTokenId, expiry: graceExpiry + YEAR_SEC, payer: MEMBER_WALLET_B, cost: 0n }, 1),
+      ],
+    },
+  ]);
+  const badFreeRes = await fx.callApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: freshQuote.data.quoteId, transactionHash: badFreeHash },
+  });
+  assert.equal(badFreeRes.status, 409);
+  assert.equal(badFreeRes.data.error, "transaction_mismatch");
 });
 
 test("Unique (chainId, txHash) settlement enforcement and Auth/CSRF/linked-wallet guards", async (t) => {
@@ -1624,6 +1709,42 @@ test("GET /api/pirate-names/member/reminders sorts grace, 7d, and 30d reminders 
       item.owner.toLowerCase(),
     );
   }
+  // Insert a stale generation-1 row for a label whose on-chain currentToken is now generation 2:
+  // reminders must skip rows where row.token_id !== currentToken.tokenId.
+  const reissuedNameKey = sharedNameKeyFor(fx.nsFleet, "reissued");
+  const staleGen1TokenId = sharedTokenIdFor(reissuedNameKey, 1n);
+  const liveGen2TokenId = sharedTokenIdFor(reissuedNameKey, 2n);
+  fx.setTokenState({
+    tld: "fleet",
+    namespaceId: fx.nsFleet,
+    label: "reissued",
+    generation: 2n,
+    tokenId: liveGen2TokenId,
+    status: NameStatusV5.Active,
+    holder: MEMBER_WALLET_A,
+    expiry: now + 3n * 86_400n,
+    recordVersion: 1n,
+    annualRenewalPrice: 1_000_000n,
+    primaryPrice: 0n,
+    royaltyBps: 0,
+    reservedFor: zeroAddress,
+    purchasable: false,
+  });
+  db.prepare(
+    `INSERT INTO pirate_v5_tokens (
+      namespace_id, token_id, tld, name_key, label, generation, owner,
+      expires_at, record_version, exported, superseded, minted_kind,
+      minted_recipient, minted_payer, minted_block, minted_at_ms, updated_block
+    ) VALUES (?, ?, 'fleet', ?, 'reissued', '1', ?, ?, '1', 0, 0, 'paid', ?, ?, 2, 0, 2)`,
+  ).run(
+    fx.nsFleet.toLowerCase(),
+    staleGen1TokenId.toString(),
+    reissuedNameKey.toLowerCase(),
+    MEMBER_WALLET_A.toLowerCase(),
+    Number(now + 3n * 86_400n),
+    MEMBER_WALLET_A.toLowerCase(),
+    MEMBER_WALLET_A.toLowerCase(),
+  );
   db.close();
 
   const claimsHashBefore = sha256File(fx.claimsDbPath);

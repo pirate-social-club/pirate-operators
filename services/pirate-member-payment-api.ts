@@ -586,6 +586,12 @@ function simulationFailureToError(
       });
     case "term_too_long":
       return new PaymentApiError(409, "term_too_long", { quoteId: intent.quoteId, ...exposure });
+    case "namespace_moved":
+      return new PaymentApiError(409, "namespace_moved", {
+        quoteId: intent.quoteId,
+        successor: failure.successor,
+        ...exposure,
+      });
     default:
       return new PaymentApiError(409, "simulation_reverted", {
         quoteId: intent.quoteId,
@@ -593,6 +599,17 @@ function simulationFailureToError(
         ...exposure,
       });
   }
+}
+
+function appendConfirmedStep(
+  existing: readonly ConfirmedPaymentStepProof[],
+  proof: ConfirmedPaymentStepProof,
+): ConfirmedPaymentStepProof[] {
+  const key = proof.txHash.toLowerCase();
+  if (existing.some((item) => item.txHash.toLowerCase() === key)) {
+    return [...existing];
+  }
+  return [...existing, proof];
 }
 
 function headsOrdered(
@@ -702,7 +719,7 @@ async function handleQuote(
       return json({ status: "waiting", reason: "heads_unsettled" });
     }
 
-    const now = latest.block.timestamp > v.checkTime() ? latest.block.timestamp : v.checkTime();
+    const now = latest.block.timestamp;
     const quoteId = `0x${randomBytes(32).toString("hex")}` as Hex;
 
     if (action === "buy") {
@@ -740,6 +757,10 @@ async function handleQuote(
         (safeSnap.status !== NameStatusV5.Unknown && safeSnap.status !== NameStatusV5.Released)
       ) {
         throw new PaymentApiError(409, "name_unavailable");
+      }
+
+      if (safeSnap.quote.paymentToken !== safeSnap.usdmAsset) {
+        throw new PaymentApiError(409, "terms_changed");
       }
 
       if (safeSnap.balance < safeSnap.quote.totalCost) {
@@ -1045,16 +1066,6 @@ async function handleResume(
       (intent.action === "buy" ? encodeRegisterStep(intent) : encodeRenewStep(intent));
 
     if (candidateHash) {
-      if (submittedTxHash && submittedTxHash !== record.progress.pendingTxHash) {
-        const saved = options.store.advance(record, {
-          ...record.progress,
-          handedOutStep: expectedStep,
-          pendingTxHash: submittedTxHash,
-        });
-        if (!saved.ok) throw new PaymentApiError(409, "progress_changed");
-        record = saved.record;
-      }
-
       const outcome = await verifyCanonicalStepReceipt(
         v.reader.client,
         v.reader.block.number,
@@ -1064,6 +1075,15 @@ async function handleResume(
       );
 
       if (outcome.state === "waiting") {
+        if (submittedTxHash && submittedTxHash !== record.progress.pendingTxHash) {
+          const saved = options.store.advance(record, {
+            ...record.progress,
+            handedOutStep: expectedStep,
+            pendingTxHash: submittedTxHash,
+          });
+          if (!saved.ok) throw new PaymentApiError(409, "progress_changed");
+          record = saved.record;
+        }
         const allowance = await readAllowance();
         await Promise.all([latest.verifyCanonical(), v.finish()]);
         finished = true;
@@ -1076,12 +1096,18 @@ async function handleResume(
       }
 
       if (outcome.state === "mismatch") {
-        // Drop the mismatched pendingTxHash so the member can submit the real hash.
-        const dropped = options.store.advance(record, {
-          ...record.progress,
-          pendingTxHash: null,
-        });
-        if (!dropped.ok) throw new PaymentApiError(409, "progress_changed");
+        // Clear pendingTxHash only if the mismatched hash is the stored pendingTxHash;
+        // never wipe a different existing valid waiting pendingTxHash.
+        if (
+          record.progress.pendingTxHash !== null &&
+          candidateHash.toLowerCase() === record.progress.pendingTxHash.toLowerCase()
+        ) {
+          const dropped = options.store.advance(record, {
+            ...record.progress,
+            pendingTxHash: null,
+          });
+          if (!dropped.ok) throw new PaymentApiError(409, "progress_changed");
+        }
         const allowance = await readAllowance();
         await Promise.all([latest.verifyCanonical(), v.finish()]);
         finished = true;
@@ -1097,7 +1123,7 @@ async function handleResume(
       }
 
       if (outcome.state === "reverted") {
-        const nextSteps = [...record.progress.confirmedSteps, outcome.proof];
+        const nextSteps = appendConfirmedStep(record.progress.confirmedSteps, outcome.proof);
         const saved = options.store.advance(record, {
           handedOutStep: expectedStep,
           pendingTxHash: null,
@@ -1133,7 +1159,7 @@ async function handleResume(
 
       // Confirmed success at safe!
       const isFinal = expectedStep.kind === "register" || expectedStep.kind === "renew";
-      const nextSteps = [...record.progress.confirmedSteps, outcome.proof];
+      const nextSteps = appendConfirmedStep(record.progress.confirmedSteps, outcome.proof);
       const advanced = options.store.advance(
         record,
         {
@@ -1153,7 +1179,12 @@ async function handleResume(
       );
       if (!advanced.ok) {
         if (advanced.reason === "settlement_tx_already_claimed") {
-          options.store.advance(record, { ...record.progress, pendingTxHash: null });
+          if (
+            record.progress.pendingTxHash !== null &&
+            candidateHash.toLowerCase() === record.progress.pendingTxHash.toLowerCase()
+          ) {
+            options.store.advance(record, { ...record.progress, pendingTxHash: null });
+          }
           const allowance = await readAllowance();
           await Promise.all([latest.verifyCanonical(), v.finish()]);
           finished = true;
@@ -1198,7 +1229,7 @@ async function handleResume(
     }
 
     // Step 4: No final settlement yet. Check deadline, freshness, drift, and hand out next step.
-    const now = latest.block.timestamp > v.checkTime() ? latest.block.timestamp : v.checkTime();
+    const now = latest.block.timestamp;
     if (now > intent.deadline) {
       const allowance = await readAllowance();
       if (record.progress.status !== "expired") {
@@ -1269,9 +1300,10 @@ async function handleResume(
         });
       }
       if (
-        safeSnap.quote.totalCost > intent.maxCost ||
-        (intent.maxRenewalPrice !== null && safeSnap.quote.annualRenewalPrice > intent.maxRenewalPrice) ||
-        (intent.maxRoyaltyBps !== null && safeSnap.quote.royaltyBps > intent.maxRoyaltyBps)
+        safeSnap.quote.paymentToken !== safeSnap.usdmAsset ||
+        safeSnap.quote.totalCost !== intent.totalCost ||
+        safeSnap.quote.annualRenewalPrice !== intent.annualRenewalPrice ||
+        safeSnap.quote.royaltyBps !== intent.royaltyBps
       ) {
         throw new PaymentApiError(409, "terms_changed", {
           quoteId: intent.quoteId,
@@ -1487,7 +1519,7 @@ async function handleReminders(
 
   const v = await verifySharedSourceV4(options.sourceOptions);
   try {
-    const now = v.checkTime();
+    const now = v.reader.block.timestamp;
     const [yearSeconds, graceSeconds, maxRemaining] = (await Promise.all([
       v.reader.read(v.source.registry, MEMBER_PAYMENT_V5_ABI, "YEAR", []),
       v.reader.read(v.source.registry, MEMBER_PAYMENT_V5_ABI, "GRACE", []),
@@ -1514,6 +1546,7 @@ async function handleReminders(
       const status = Number(rawStatus);
       if (
         generation === 0n ||
+        BigInt(row.token_id) !== tokenId ||
         (status !== NameStatusV5.Active && status !== NameStatusV5.Grace)
       ) {
         continue;
