@@ -278,7 +278,8 @@ export async function verifyCanonicalAuctionTx(
         const d = decodeEventLog({ abi: sharedFallingAuctionV5Abi, data: log.data, topics: log.topics, strict: true });
         if (d.eventName !== "LotCreated") continue;
         const a = d.args as unknown as { lotId: bigint; namespaceId: Hex; labelHash: Hex; lotHash: Hex; label: string; years_: number; startPrice: bigint; floorPrice: bigint; startTime: bigint; endTime: bigint; maxRenewalPrice: bigint; maxRoyaltyBps: number; operator: Address };
-        if (a.namespaceId.toLowerCase() === scope.namespaceId && a.label === payload.label && Number(a.years_) === payload.years &&
+        if (a.namespaceId.toLowerCase() === scope.namespaceId && a.labelHash.toLowerCase() === keccak256(stringToHex(payload.label)).toLowerCase() &&
+          a.label === payload.label && Number(a.years_) === payload.years &&
           a.startPrice === payload.startPrice && a.floorPrice === payload.floorPrice && a.startTime === payload.startTime &&
           a.endTime === payload.endTime && a.maxRenewalPrice === payload.maxRenewalPrice && Number(a.maxRoyaltyBps) === payload.maxRoyaltyBps &&
           getAddress(a.operator) === scope.signerWallet) {
@@ -312,7 +313,7 @@ export async function verifyCanonicalAuctionTx(
   if (matched.step === "buy" && payload.kind === "buy") {
     type SettledArgs = { lotId: bigint; namespaceId: Hex; labelHash: Hex; tokenId: bigint; buyer: Address; recipient: Address; price: bigint; years_: number; annualRenewalPrice: bigint; royaltyBps: number };
     let settled: SettledArgs | null = null;
-    let buyerDebited = 0n, buyerToAuction = false, auctionToRegistry = false;
+    const transfers: Array<{ from: Address; to: Address; value: bigint; logIndex: number }> = [];
     for (const log of receipt.logs) {
       const addr = getAddress(log.address);
       if (addr === scope.auction) {
@@ -322,20 +323,20 @@ export async function verifyCanonicalAuctionTx(
           const d = decodeEventLog({ abi: ERC20_MIN_ABI, data: log.data, topics: log.topics, strict: true });
           if (d.eventName === "Transfer") {
             const t = d.args as unknown as { from: Address; to: Address; value: bigint };
-            const fromA = getAddress(t.from), toA = getAddress(t.to);
-            if (fromA === scope.signerWallet) buyerDebited += t.value;
-            if (fromA === scope.signerWallet && toA === scope.auction) buyerToAuction = true;
-            if (fromA === scope.auction && toA === scope.registry) auctionToRegistry = true;
+            transfers.push({ from: getAddress(t.from), to: getAddress(t.to), value: t.value, logIndex: Number(log.logIndex) });
           }
         } catch {}
       }
     }
     const expectedLabelHash = keccak256(stringToHex(payload.label)).toLowerCase();
+    const buyerDebited = transfers.filter((t) => t.from === scope.signerWallet).reduce((s, t) => s + t.value, 0n);
+    const leg1 = settled ? transfers.find((t) => t.from === scope.signerWallet && t.to === scope.auction && t.value === settled!.price) : undefined;
+    const leg2 = settled && leg1 ? transfers.find((t) => t.from === scope.auction && t.to === scope.registry && t.value === settled!.price && t.logIndex > leg1.logIndex) : undefined;
     if (!settled || settled.lotId !== payload.lotId || settled.namespaceId.toLowerCase() !== scope.namespaceId ||
-      settled.labelHash.toLowerCase() !== expectedLabelHash ||
+      settled.labelHash.toLowerCase() !== expectedLabelHash || Number(settled.years_) !== payload.years ||
       getAddress(settled.buyer) !== scope.signerWallet || getAddress(settled.recipient) !== payload.recipient ||
       settled.price <= 0n || settled.price > payload.maxPrice || settled.annualRenewalPrice > payload.maxRenewalPrice ||
-      Number(settled.royaltyBps) > payload.maxRoyaltyBps || !buyerToAuction || !auctionToRegistry || buyerDebited !== settled.price) {
+      Number(settled.royaltyBps) > payload.maxRoyaltyBps || !leg1 || !leg2 || buyerDebited !== settled.price) {
       return { status: "mismatch", reason: "lot_settled_verification_failed" };
     }
     const actualBuyer = getAddress(settled.buyer);

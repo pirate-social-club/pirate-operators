@@ -41,7 +41,7 @@ export type AuctionIntentPayload =
   | { readonly kind: "cancel"; readonly lotId: bigint; readonly expectedLotHash: Hex; readonly label: string }
   | {
       readonly kind: "buy"; readonly lotId: bigint; readonly expectedLotHash: Hex; readonly label: string;
-      readonly recipient: Address; readonly maxPrice: bigint; readonly maxRenewalPrice: bigint;
+      readonly years: number; readonly recipient: Address; readonly maxPrice: bigint; readonly maxRenewalPrice: bigint;
       readonly maxRoyaltyBps: number; readonly deadline: bigint;
     };
 
