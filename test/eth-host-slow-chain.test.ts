@@ -175,7 +175,7 @@ async function setupFixture(t: TestContext) {
     COMMUNITY_PIN_SERVICE: { fetch: async () => Response.json({ bytes: LIVE_ROOM, below: 0 }) },
   } as unknown as CommunityEnv;
 
-  const writer = createSwarmLiveTransport(db, media, publicationConfiguration(env)!, { recoverOnStart: false });
+  const writer = createSwarmLiveTransport(wrappedDb, media, publicationConfiguration(env)!, { recoverOnStart: false });
   const ports: CommunityDependencies = {
     now: Date.now,
     configuration: readConfig,
