@@ -1,9 +1,10 @@
 import { DatabaseSync } from "node:sqlite";
 import { toFunctionSelector, zeroAddress, type Address, type Hex } from "viem";
-import { formatHnsBindingRecordV5, HNS_BINDING_PREFIX } from "./hns-binding.ts";
+import { formatHnsBindingRecordV5, parseHnsBindingRecordsV5 } from "./hns-binding.ts";
 import { computeDsFromDnskey, formatDsString, parseDnskeyString } from "./hns-ds-lifecycle.ts";
 import type { HsdRpcClient, HnsNameBindingObservation } from "./hns-regtest-dns.ts";
 import { V5_GRACE_PERIOD_SECONDS } from "./holdings-indexer.ts";
+import { parseNameLabel } from "./name-label.ts";
 import { normalizeFqdn, type PowerDnsClient, type StaticZonePolicy } from "./pirate-zone-publisher.ts";
 import { openReadOnlyClaimsDb, type StoredTldRecord } from "./tld-store.ts";
 import type { AuthorityStateV4, ScopeStateV4 } from "./v4-claims.ts";
@@ -58,13 +59,11 @@ function glueValue(type: "GLUE4" | "GLUE6", ns: string, address: string) {
 }
 
 function observedRecords(obs: HnsNameBindingObservation) {
-  const txt = obs.txtRecords.filter((rr) => rr.join("").startsWith(HNS_BINDING_PREFIX));
   // A Handshake GLUE record also delegates to its nameserver, even without a standalone NS.
   const servers = [...obs.nsTargets, ...obs.glue4.map(g => g.ns), ...obs.glue6.map(g => g.ns)];
   return {
     confirmations: obs.confirmations,
-    TXT: txt.map(rr => rr.join("")),
-    invalidTxt: txt.length > 1 || txt.some(rr => rr.length !== 1),
+    txtRecords: obs.txtRecords,
     NS: [...new Set(servers.map(normalizeFqdn))],
     GLUE4: obs.glue4.map(g => glueValue("GLUE4", g.ns, g.address)),
     GLUE6: obs.glue6.map(g => glueValue("GLUE6", g.ns, g.address)),
@@ -72,10 +71,35 @@ function observedRecords(obs: HnsNameBindingObservation) {
   };
 }
 
+function matchRecords(
+  type: Exclude<RecordCheck["type"], "TXT">,
+  expected: string[],
+  observed: string[] | undefined,
+): RecordCheck[] {
+  const remaining = [...(observed ?? [])];
+  // Reserve all exact matches before pairing replacements, even when several
+  // addresses belong to the same server or two keys overlap during rollover.
+  const rows = expected.map((value): RecordCheck => {
+    const index = remaining.indexOf(value);
+    if (index >= 0) return { type, expected: value, status: "ok", found: remaining.splice(index, 1) };
+    return { type, expected: value, status: observed ? "missing" : "unknown", found: observed ? [] : null };
+  });
+  for (const row of rows) {
+    if (row.status !== "missing") continue;
+    const index = remaining.findIndex(value =>
+      !type.startsWith("GLUE") || value.split(" ")[0] === row.expected!.split(" ")[0]);
+    if (index >= 0) {
+      row.status = "wrong";
+      row.found = remaining.splice(index, 1);
+    }
+  }
+  for (const value of remaining) rows.push({ type, expected: null, found: [value], status: "wrong" });
+  return rows;
+}
+
 async function inspectRecords(options: OperatorTldReadOptions, tld: string, chainId: number, registry: Address) {
   const plan = options.expected(tld);
-  const records: RecordCheck[] = [];
-  if (!plan) return { records, recordsStatus: "unknown", needsSwitch: null, confirmations: null };
+  if (!plan) return null;
   const binding = formatHnsBindingRecordV5({
     chainId, registry, controller: plan.controller, holder: plan.holder, nonce: plan.nonce, expectedNetwork: plan.network,
   });
@@ -88,22 +112,20 @@ async function inspectRecords(options: OperatorTldReadOptions, tld: string, chai
     available(() => signedDs(options.pdns, tld)),
   ]);
   const servers = plan.nameservers.map(normalizeFqdn);
-  function check(type: RecordCheck["type"], expected: string[]) {
-    const found = observed?.[type] ?? null;
-    const conflict = found?.some(value => !expected.includes(value)) || (type === "TXT" && observed?.invalidTxt);
-    for (const value of expected) {
-      let status: Status = "unknown";
-      if (found) status = conflict ? "wrong" : found.includes(value) ? "ok" : "missing";
-      records.push({ type, expected: value, found, status });
-    }
+  const txt: RecordCheck = { type: "TXT", expected: binding, found: null, status: "unknown" };
+  if (observed) {
+    const parsed = parseHnsBindingRecordsV5(observed.txtRecords, plan.network, { chainId, registry });
+    txt.status = parsed.status === "missing" ? "missing"
+      : parsed.status === "valid" && parsed.record.raw === binding ? "ok" : "wrong";
+    txt.found = observed.txtRecords.map(rr => rr.join("")).filter(value => /names-v5=/i.test(value));
   }
-  check("TXT", [binding]);
-  check("NS", servers);
+  const records = [txt, ...matchRecords("NS", servers, observed?.NS)];
   for (const type of ["GLUE4", "GLUE6"] as const) {
-    check(type, plan.glue.filter(g => g.type === (type === "GLUE4" ? "A" : "AAAA"))
-      .map(g => glueValue(type, g.name, g.address)));
+    const expected = plan.glue.filter(g => g.type === (type === "GLUE4" ? "A" : "AAAA"))
+      .map(g => glueValue(type, g.name, g.address));
+    records.push(...matchRecords(type, expected, observed?.[type]));
   }
-  if (ds?.length) check("DS", ds);
+  if (ds?.length) records.push(...matchRecords("DS", ds, observed?.DS));
   else records.push({ type: "DS", expected: null, found: observed?.DS ?? null, status: "unknown" });
   const recordsStatus = (["wrong", "missing", "unknown", "ok"] as const)
     .find(status => records.some(row => row.status === status))!;
@@ -131,7 +153,8 @@ async function readNamespace(v: VerifiedSource, row: StoredTldRecord, communityI
     }
     throw error;
   }
-  if (!authority.opened) return { ...unknownChain, authorityStatus: "unopened" };
+  // opened tracks the first activation of issuance. Configuration can precede it.
+  if (!authority.tld || authority.revision === 0n) return { ...unknownChain, authorityStatus: "unopened" };
   const [saleConfig, policy, scope, successor] = await Promise.all([
     read("saleConfig") as Promise<{ salesEnabled: boolean; operator: Address; payee: Address; pirateFeeBps: number; royaltyBps: number }>,
     read("policy") as Promise<{ totalClaimLimit: bigint; totalClaims: bigint; revision: bigint; minFreeLabelLength: number; configured: boolean }>,
@@ -185,8 +208,14 @@ function readLocal(options: OperatorTldReadOptions, tld: string | undefined, rec
 export async function readOperatorTlds(options: OperatorTldReadOptions, tld?: string, recordsOnly = false) {
   const { source, rows, indexedBlockNumber, indexedHash, totals } = readLocal(options, tld, recordsOnly);
   if (!rows.length) return [];
-  const inspections = Promise.all(rows.map(row => inspectRecords(options, row.tld, source.chainId, source.registry)));
-  if (recordsOnly) return (await inspections).map((inspection, i) => ({ tld: rows[i].tld, ...inspection }));
+  const inspections = Promise.all(rows.map(async ({ tld }) => {
+    const inspection = await available(() => inspectRecords(options, tld, source.chainId, source.registry));
+    return {
+      tld, displayTld: parseNameLabel(tld)?.display ?? tld,
+      ...(inspection ?? { records: [], recordsStatus: "unknown", needsSwitch: null, confirmations: null }),
+    };
+  }));
+  if (recordsOnly) return inspections;
   const [checks, chain] = await Promise.all([inspections, available(async () => {
     const v = await verifySharedSourceV4({ ...options.sourceOptions, cacheVerifiedDeployment: true });
     const states = await Promise.all(rows.map(row => available(() => readNamespace(v, row, options.communityId))));
@@ -196,9 +225,9 @@ export async function readOperatorTlds(options: OperatorTldReadOptions, tld?: st
   const current = chain && chain.safe.number === indexedBlockNumber && chain.safe.hash.toLowerCase() === indexedHash;
   return rows.map(({ tld, namespaceId, claimsEnabled, retired, backfilledBlock }, i) => {
     const total = current ? totals[i] : null;
-    const { recordsStatus, needsSwitch, confirmations } = checks[i];
+    const { displayTld, recordsStatus, needsSwitch, confirmations } = checks[i];
     return {
-      tld, namespaceId, claimsEnabled, retired, ...(chain?.states[i] ?? unknownChain),
+      tld, displayTld, namespaceId, claimsEnabled, retired, ...(chain?.states[i] ?? unknownChain),
       indexUpToDate: !!total, indexedBlockNumber, backfilledBlock, countsKnown: !!total,
       activeCount: total?.activeCount ?? null, graceCount: total?.graceCount ?? null,
       recordsStatus, needsSwitch, confirmations,

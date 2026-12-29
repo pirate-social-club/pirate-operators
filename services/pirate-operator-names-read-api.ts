@@ -27,8 +27,18 @@ export async function operatorNamesReadApi(request: Request, options: OperatorNa
     if (auth === "unauthenticated") return json({ error: "unauthenticated" }, 401);
     if (auth !== "operator") return json({ error: "forbidden" }, 403);
     if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
-    const tld = match[1] ? parseTldLabel(match[1]) : undefined;
-    if (tld === null) return json({ error: "invalid_tld" }, 400);
+    let tld: string | undefined;
+    if (match[1]) {
+      let segment: string;
+      try {
+        segment = decodeURIComponent(match[1]);
+      } catch {
+        return json({ error: "invalid_tld" }, 400);
+      }
+      const parsed = segment.includes("/") ? null : parseTldLabel(segment);
+      if (!parsed) return json({ error: "invalid_tld" }, 400);
+      tld = parsed;
+    }
     const tlds = await readOperatorTlds(options, tld, !!match[2]);
     if (!tld) return json({ tlds });
     return tlds.length ? json(tlds[0]) : json({ error: "tld_not_found" }, 404);

@@ -11,6 +11,7 @@ import type { Hex } from "viem";
 import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
 import { encodeHnsBech32Address } from "../packages/community-names/hns-binding.ts";
 import type { HnsNameBindingObservation } from "../packages/community-names/hns-regtest-dns.ts";
+import { planTldOpenV5 } from "../packages/community-names/tld-admission.ts";
 import { sharedNamespaceIdFor, V4RegistryError } from "../packages/community-names/v4-codec.ts";
 import { operatorNamesReadApi } from "../services/pirate-operator-names-read-api.ts";
 
@@ -33,7 +34,18 @@ test("operator list, detail and Handshake inspections", async (t) => {
     rmSync(dir, { recursive: true });
   });
   db.exec(readFileSync(new URL("../schema/pirate-name-claims-v4.sql", import.meta.url), "utf8"));
-  await stack.admitTld({ tld: "fleet", authTag: "fixture", scopeTag: "local", communityId, salesEnabled: true });
+  const fleetOpen = await stack.admitTld({ tld: "fleet", authTag: "fixture", scopeTag: "local", communityId, salesEnabled: true });
+  const staged = "stagedoff";
+  const controller = stack.accounts.admin.address;
+  const attestation = { ...fleetOpen.attestation, namespaceId: sharedNamespaceIdFor(staged), authorizationHash: communityId };
+  const plan = await planTldOpenV5(await stack.sourceOptions(), {
+    tld: staged, controller, operator: controller, payee: stack.accounts.treasury.address,
+    maxPirateFeeBps: 10000, annualRenewalPrice: 100_000n, namespaceClaimLimit: 80n,
+    issuanceEnabled: false, salesEnabled: false, attestation, checkerSignatures: await stack.signAttestation(attestation),
+  });
+  assert.equal(plan.status, "ready");
+  await stack.writeReg(0, "openNamespace", plan.actions[0]!.args);
+  await stack.settle();
   const sourceOptions = await stack.sourceOptions();
   const now = Number(sourceOptions.now!());
   const block = await stack.publicClient.getBlock({ blockTag: "safe" });
@@ -46,6 +58,10 @@ test("operator list, detail and Handshake inspections", async (t) => {
   add.run("fleet", sharedNamespaceIdFor("fleet"), 0, 0, 0, String(tip));
   add.run("anchor", sharedNamespaceIdFor("anchor"), 1, 1, 0, String(tip - 1));
   add.run("reef", sharedNamespaceIdFor("reef"), 2, 0, 1, null);
+
+  add.run(staged, attestation.namespaceId, 3, 0, 0, String(tip));
+  const wave = "xn--qg8h";
+  add.run(wave, sharedNamespaceIdFor(wave), 4, 0, 0, String(tip));
 
   let id = 0;
   function mint(kind: string, expiry: number, exported = 0, superseded = 0) {
@@ -65,7 +81,6 @@ test("operator list, detail and Handshake inspections", async (t) => {
   mint("gift", now, 0, 1);
 
   const holder = encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(7));
-  const controller = stack.accounts.admin.address;
   const nonce = "12".repeat(16);
   const binding = `names-v5=chain:31337;registry:${registry};controller:${controller.toLowerCase()};holder:${holder};nonce:${nonce}`;
   const good: HnsNameBindingObservation = {
@@ -83,7 +98,7 @@ test("operator list, detail and Handshake inspections", async (t) => {
     claimsDbPath, communityId, sourceOptions,
     authenticate: async (req: Request) => req.headers.get("authorization") === "operator"
       ? "operator" as const : req.headers.has("authorization") ? "forbidden" as const : "unauthenticated" as const,
-    expected: () => ({
+    expected: (_tld: string) => ({
       network: "regtest" as const, holder, controller, nonce, nameservers: [ns],
       glue: [{ name: ns, type: "A" as const, address: "192.0.2.1" },
         { name: ns, type: "AAAA" as const, address: "2001:db8::1" }],
@@ -120,20 +135,24 @@ test("operator list, detail and Handshake inspections", async (t) => {
   }
 
   await t.test("auth, methods, scope and sanitized failures precede provider access", async () => {
+    const unbound = readFileSync(claimsDbPath);
     assert.equal(await operatorNamesReadApi(request("/api/pirate-names/tlds"), options), null);
     await get("", 401, {}, "");
     await get("/fleet/records", 403, {}, "member");
     await get("/fleet", 405, {}, "operator", "POST");
     // The scope is immutable once bound. Exercise the unbound state before the initial insert.
     assert.equal((await get("", 503)).error, "indexer_scope_mismatch");
+    assert.deepEqual(readFileSync(claimsDbPath), unbound);
     db.prepare("INSERT INTO pirate_v5_db_scope VALUES (1, ?, ?, ?, ?, 0)").run(...scope);
     db.prepare("INSERT INTO pirate_v5_indexed_blocks VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)")
       .run(...scope, tip, block.hash, block.parentHash, Number(block.timestamp));
+    const bound = readFileSync(claimsDbPath);
     await get("/absent", 404);
     await get("", 503, { claimsDbPath: join(dir, "missing") });
     assert.equal((await get("", 503, { communityId: `0x${"cc".repeat(32)}` })).error,
       "indexer_scope_mismatch");
     assert.equal(reads, 0);
+    assert.deepEqual(readFileSync(claimsDbPath), bound);
   });
 
   await t.test("ordered TLDs retain off, retired, unopened, stale and unavailable states", async () => {
@@ -160,6 +179,69 @@ test("operator list, detail and Handshake inspections", async (t) => {
     const outage = await get("/fleet", 200, { sourceOptions: { ...sourceOptions, rpcUrl: "unavailable:" } });
     assert.deepEqual([outage.authorityStatus, outage.salesEnabled, outage.issuanceEnabled], ["unknown", null, null]);
     assert.equal(outage.recordsStatus, "ok");
+    assert.deepEqual([outage.countsKnown, outage.activeCount, outage.graceCount], [false, null, null]);
+  });
+
+  await t.test("configured namespaces retain settings before issuance is first enabled", async () => {
+    const row = await get("/" + staged);
+    assert.equal(row.authority.opened, false);
+    assert.deepEqual([row.authorityStatus, row.issuanceEnabled, row.salesEnabled], ["open", false, false]);
+    assert.equal(row.authorityValidUntil, String(attestation.validUntil));
+    assert.equal(row.policy.configured, true);
+    assert.equal(row.policy.totalClaimLimit, "80");
+    assert.deepEqual([row.countsKnown, row.activeCount, row.graceCount], [true, 0, 0]);
+  });
+
+  await t.test("decode one path segment and display the emoji alongside its wire label", async () => {
+    const path = "/" + encodeURIComponent("🌊");
+    const { tlds } = await get("");
+    for (const row of [tlds.at(-1), await get(path), await get(path + "/records"), await get("/" + wave)]) {
+      assert.deepEqual([row.tld, row.displayTld], [wave, "🌊\ufe0f"]);
+    }
+    for (const bad of ["/%ZZ", "/fleet%2Frecords", "/%2566leet"]) {
+      assert.equal((await get(bad, 400)).error, "invalid_tld");
+    }
+  });
+
+  await t.test("bad setup affects only its own inspection while scope failures still abort", async () => {
+    function expected(tld: string) {
+      const saved = options.expected(tld);
+      if (tld === "anchor") throw new Error("private provider detail");
+      if (tld === "reef") return { ...saved, holder: "invalid" };
+      if (tld === staged) return { ...saved, nonce: "" };
+      if (tld === wave) saved.glue[0]!.address = "invalid";
+      return saved;
+    }
+    const { tlds: [fleet, ...broken] } = await get("", 200, { expected });
+    assert.equal(fleet.recordsStatus, "ok");
+    for (const row of broken) {
+      assert.deepEqual([row.recordsStatus, row.needsSwitch, row.confirmations], ["unknown", null, null]);
+      assert.deepEqual((await get("/" + row.tld + "/records", 200, { expected })).records, []);
+    }
+    const failure = await get("/fleet", 503, { expected() {
+      throw new V4RegistryError("indexer_scope_mismatch", "private provider detail");
+    } });
+    assert.equal(failure.error, "indexer_scope_mismatch");
+  });
+
+  await t.test("a broken glue address or unexpected family leaves healthy siblings intact", async () => {
+    const saved = options.expected("fleet");
+    const ipv4 = { ...saved, glue: saved.glue.filter(g => g.type === "A") };
+    const extra = await get("/fleet/records", 200, { expected: () => ipv4 });
+    assert.deepEqual([extra.recordsStatus, extra.needsSwitch], ["wrong", false]);
+    assert.deepEqual(extra.records[3], {
+      type: "GLUE6", status: "wrong", expected: null, found: [ns + " 2001:db8::1"],
+    });
+    const second = "ns2.fleet.";
+    const two = { ...ipv4, nameservers: [ns, second],
+      glue: [...ipv4.glue, { name: second, type: "A" as const, address: "192.0.2.2" }] };
+    observation = { ...good, glue4: [{ ns: second, address: "192.0.2.3" }, ...good.glue4], glue6: [] };
+    const mixed = await get("/fleet/records", 200, { expected: () => two });
+    assert.deepEqual(mixed.records.slice(3, 5), [
+      { type: "GLUE4", status: "ok", expected: ns + " 192.0.2.1", found: [ns + " 192.0.2.1"] },
+      { type: "GLUE4", status: "wrong", expected: second + " 192.0.2.2", found: [second + " 192.0.2.3"] },
+    ]);
+    observation = good;
   });
 
   await t.test("record values remain copyable across confirming, conflicting, missing and unsigned states", async () => {
@@ -174,10 +256,16 @@ test("operator list, detail and Handshake inspections", async (t) => {
       dsRecords: [ds, { ...ds, keyTag: 1 }] };
     const wrong = await inspect();
     assert.deepEqual([wrong.recordsStatus, wrong.needsSwitch], ["wrong", true]);
-    assert.deepEqual(wrong.records.map((r: { status: string }) => r.status), ["wrong", "wrong", "ok", "ok", "wrong"]);
-    assert.equal(wrong.records[0].expected, binding);
-    assert.equal(wrong.records[1].expected, ns);
-    assert.equal(wrong.records[4].expected, "59409 13 2 " + ds.digest);
+    assert.deepEqual(wrong.records[0], { type: "TXT", status: "wrong", expected: binding, found: [binding, binding] });
+    assert.deepEqual(wrong.records[1], { type: "NS", status: "ok", expected: ns, found: [ns] });
+    assert.deepEqual(wrong.records[2], { type: "NS", status: "wrong", expected: null, found: ["other.example."] });
+    const expectedDs = "59409 13 2 " + ds.digest;
+    assert.deepEqual(wrong.records.at(-2), { type: "DS", status: "ok", expected: expectedDs, found: [expectedDs] });
+    assert.deepEqual(wrong.records.at(-1), { type: "DS", status: "wrong", expected: null, found: ["1 13 2 " + ds.digest] });
+    observation = { ...good, txtRecords: [...good.txtRecords, ["NAMES-V5=other"]] };
+    assert.deepEqual((await inspect()).records[0], {
+      type: "TXT", status: "wrong", expected: binding, found: [binding, "NAMES-V5=other"],
+    });
     const detail = await get("/fleet");
     assert.deepEqual([detail.claimsEnabled, detail.recordsStatus], [false, "wrong"]);
     observation = { ...good, txtRecords: [["names-v5=broken"]], glue4: [{ ns, address: "192.0.2.2" }] };
@@ -192,7 +280,7 @@ test("operator list, detail and Handshake inspections", async (t) => {
     signed = false;
     observation = good;
     const unsigned = await inspect();
-    assert.equal(unsigned.records.at(-1).status, "unknown");
+    assert.deepEqual(unsigned.records.at(-1), { type: "DS", expected: null, found: [expectedDs], status: "unknown" });
     assert.equal(unsigned.recordsStatus, "unknown");
     const unavailable = await get("/reef/records");
     assert.ok(unavailable.records.every((r: { status: string }) => r.status === "unknown"));
@@ -203,9 +291,32 @@ test("operator list, detail and Handshake inspections", async (t) => {
     assert.equal(scopeFailure.error, "indexer_scope_mismatch");
   });
 
+  await t.test("counts require a current source and a matching safe block number and hash", async () => {
+    function unknown(row: Awaited<ReturnType<typeof get>>) {
+      assert.deepEqual([row.indexUpToDate, row.countsKnown, row.activeCount, row.graceCount], [false, false, null, null]);
+    }
+    const replaceHash = db.prepare("UPDATE pirate_v5_indexed_blocks SET block_hash = ?");
+    replaceHash.run(communityId);
+    const fork = await get("/fleet");
+    assert.equal(fork.indexedBlockNumber, String(tip));
+    assert.equal(fork.authorityStatus, "open");
+    unknown(fork);
+    replaceHash.run(block.hash);
+    const stale = await get("/fleet", 200, { sourceOptions: {
+      ...sourceOptions, now: () => block.timestamp + BigInt(sourceOptions.maxAgeSeconds + 1),
+    } });
+    assert.equal(stale.authorityStatus, "unknown");
+    unknown(stale);
+    await stack.settle();
+    const advanced = await get("/fleet", 200, { sourceOptions: await stack.sourceOptions() });
+    assert.equal(advanced.authorityStatus, "open");
+    assert.equal(advanced.indexedBlockNumber, String(tip));
+    unknown(advanced);
+  });
+
   await t.test("missing index cursor suppresses counts", async () => {
     db.exec("DELETE FROM pirate_v5_indexed_blocks");
-    const row = await get("/fleet");
+    const row = await get("/fleet", 200, { sourceOptions: await stack.sourceOptions() });
     assert.deepEqual([row.indexedBlockNumber, row.countsKnown, row.activeCount, row.graceCount], [null, false, null, null]);
   });
 });
