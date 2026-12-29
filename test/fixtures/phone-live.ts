@@ -192,16 +192,27 @@ export async function phoneLive(f: Awaited<ReturnType<typeof ingressFixture>>, r
 
 export async function phoneOverload(f: Awaited<ReturnType<typeof ingressFixture>>, read: Read) {
   // Hold the admitted responses until the excess viewer has a retryable
-  // refusal. The named site must still work during admission and after it.
-  const release = Promise.withResolvers<void>(), full = Promise.withResolvers<void>();
+  // refusal. The named site and separate playback/Live buckets must still work.
+  const video = "/api/media/01234567-89ab-cdef-0123-456789abcdef/playback";
+  let release = Promise.withResolvers<void>();
+  let holdTarget = live + "segment-1.m4s";
   let admitted = 0;
   f.setApplicationHandler(async (req, res) => {
     if (req.url === "/") return void res.end("named page");
-    admitted++;
-    await release.promise;
-    res.writeHead(200, { "Content-Type": "video/mp4" }).end("piece");
+    if (req.url === holdTarget) {
+      admitted++;
+      await release.promise;
+      if (req.url === "/api/feed") return void res.writeHead(200, { "Content-Type": "application/json" }).end("{}");
+      return void res.writeHead(200, { "Content-Type": "video/mp4" }).end("piece");
+    }
+    if (req.url === "/api/feed") return void res.writeHead(200, { "Content-Type": "application/json" }).end("{}");
+    if (req.url === live + "live.m3u8") return void res.writeHead(200, { "Content-Type": "application/vnd.apple.mpegurl" }).end("#EXTM3U\n");
+    if (req.url === video) return void res.writeHead(200, { "Content-Type": "video/mp4" }).end("video");
+    if (req.url === live + "segment-1.m4s") return void res.writeHead(200, { "Content-Type": "video/mp4" }).end("piece");
+    res.writeHead(404).end();
   });
   const watch = (i: number) => read(live + "segment-1.m4s", headers, "GET", ip, "", "127.0.0." + (i + 2));
+  const full = Promise.withResolvers<void>();
   const crowd = Promise.all(Array.from({ length: 199 }, async (_, i) => {
     const response = await watch(i);
     if (response.status === 503) full.resolve();
@@ -215,12 +226,47 @@ export async function phoneOverload(f: Awaited<ReturnType<typeof ingressFixture>
     for (let i = 0; admitted < 64 && i < 100; i++) await delay(10);
     assert.equal(admitted, 64);
     assert.equal((await read("/", {}, "GET", name, name)).body, "named page");
+    // Full Live places must not push out video playback or feed reads.
+    const vid = await read(video, headers, "GET", ip, "", "127.0.0.210");
+    assert.equal(vid.status, 200, "full Live pushed out video playback");
+    assert.equal(vid.body, "video");
   } finally { release.resolve(); }
   const statuses = await crowd;
   assert(statuses.every(status => status === 200 || status === 503));
   await delay(1000);
   assert.equal((await watch(199)).body, "piece");
   assert.equal((await read("/", {}, "GET", name, name)).body, "named page");
+
+  // Full video playback places must not push out Live segments or playlists.
+  release = Promise.withResolvers<void>();
+  holdTarget = video;
+  admitted = 0;
+  const videos = Promise.all(Array.from({ length: 64 }, (_, i) =>
+    read(video, headers, "GET", ip, "", "127.0.0." + (i + 2))));
+  try {
+    for (let i = 0; admitted < 64 && i < 200; i++) await delay(10);
+    assert.equal(admitted, 64);
+    const livePiece = await read(live + "segment-1.m4s", headers, "GET", ip, "", "127.0.0.211");
+    assert.equal(livePiece.status, 200, "full video playback pushed out Live piece");
+    const livePlaylist = await read(live + "live.m3u8", headers, "GET", ip, "", "127.0.0.212");
+    assert.equal(livePlaylist.status, 200, "full video playback pushed out Live playlist");
+  } finally { release.resolve(); }
+  assert((await videos).every(r => r.status === 200));
+
+  // Full short places (feed reads) must not push out Live playlists.
+  release = Promise.withResolvers<void>();
+  holdTarget = "/api/feed";
+  admitted = 0;
+  const feeds = Promise.all(Array.from({ length: 50 }, (_, i) =>
+    read("/api/feed", headers, "GET", ip, "", "127.0.0." + (2 + (i % 3)))));
+  try {
+    for (let i = 0; admitted < 50 && i < 200; i++) await delay(10);
+    assert.equal(admitted, 50);
+    const livePlaylist = await read(live + "live.m3u8", headers, "GET", ip, "", "127.0.0.2");
+    assert.equal(livePlaylist.status, 200, "full short reads pushed out Live playlist");
+  } finally { release.resolve(); }
+  assert((await feeds).every(r => r.status === 200));
+
   const refused = statuses.filter(status => status === 503).length + 1;
   console.error("Viewer 200 passed", JSON.stringify({ refused }));
   return refused;
