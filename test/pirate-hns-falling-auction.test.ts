@@ -114,7 +114,8 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
 
   // Read-only RPC proxy to test safe head lag, placeholder/reverted/mutated receipts, and confirm handler never sends write RPCs.
   let safeLagBlockHex: string | null = null;
-  let receiptOverride: { txHash: string; mode: "placeholder" | "reverted" | "partialLeg2" | "splitLeg1" | "reversedLegs" | "wrongYears" | "wrongLabelHash" | "wrongPrice" | "wrongLotRenewal" | "wrongLotRoyalty" } | null = null;
+  let blockTimestampOverride: { blockNumberHex: string; timestampHex: string } | null = null;
+  let receiptOverride: { txHash: string; mode: "placeholder" | "reverted" | "partialLeg2" | "splitLeg1" | "reversedLegs" | "wrongYears" | "wrongLabelHash" | "wrongPrice" | "wrongLotRenewal" | "wrongLotRoyalty" | "refundTransfer" } | null = null;
   let onRpcHook: ((method: string) => void) | null = null;
   let forbiddenRpcCount = 0;
   const TRANSFER_TOPIC = toEventSelector("Transfer(address,address,uint256)");
@@ -135,6 +136,12 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
     }
     const upstream = await fetch(stack.rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(rpc) });
     const text = await upstream.text();
+    if (rpc.method === "eth_getBlockByNumber" && blockTimestampOverride && String(rpc.params?.[0] ?? "").toLowerCase() === blockTimestampOverride.blockNumberHex.toLowerCase()) {
+      const parsed = JSON.parse(text);
+      if (parsed.result) parsed.result.timestamp = blockTimestampOverride.timestampHex;
+      res.writeHead(upstream.status, { "content-type": "application/json" }).end(JSON.stringify(parsed));
+      return;
+    }
     if (rpc.method === "eth_getTransactionReceipt" && receiptOverride && String(rpc.params?.[0] ?? "").toLowerCase() === receiptOverride.txHash.toLowerCase()) {
       const parsed = JSON.parse(text);
       if (parsed.result) {
@@ -189,6 +196,12 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
           if (sLog) {
             const hex = String(sLog.data).slice(2);
             sLog.data = `0x${hex.slice(0, 6 * 64)}${(501n).toString(16).padStart(64, "0")}`;
+          }
+        } else if (mode === "refundTransfer") {
+          const tLogs = parsed.result.logs.filter((l: { topics: string[] }) => l.topics[0]?.toLowerCase() === TRANSFER_TOPIC.toLowerCase());
+          if (tLogs.length >= 2) {
+            const refund = { ...tLogs[1], topics: [tLogs[1].topics[0], pad(stack.registry, { size: 32 }), pad(memberA.address, { size: 32 })], data: encodeAbiParameters([{ type: "uint256" }], [1n]), logIndex: `0x${(parsed.result.logs.length + 5).toString(16)}` };
+            parsed.result.logs.push(refund);
           }
         }
       }
@@ -721,9 +734,9 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   assert.equal(badRoleGet.status, 403);
   assert.equal(badRoleGet.body.error, "forbidden");
 
-  // (b) Exact ordered two-leg Transfer, falling-price schedule, lot caps, LotSettled.years_, & LotCreated.labelHash rejection.
+  // (b) Exact ordered two-leg Transfer, net-delta refund rejection, falling-price schedule, lot caps, LotSettled.years_, & LotCreated.labelHash rejection.
   currentAuth = { subject: "member-a", role: "member", wallet: memberA.address, csrfVerified: true };
-  for (const mode of ["partialLeg2", "splitLeg1", "reversedLegs", "wrongYears", "wrongPrice", "wrongLotRenewal", "wrongLotRoyalty"] as const) {
+  for (const mode of ["partialLeg2", "splitLeg1", "reversedLegs", "refundTransfer", "wrongYears", "wrongPrice", "wrongLotRenewal", "wrongLotRoyalty"] as const) {
     receiptOverride = { txHash: buyTx.hash, mode };
     const badReceipt = await post("/api/pirate-names/auctions/resume", { intentId: buyIntentId });
     assert.equal(badReceipt.status, 409, `expected 409 for ${mode}`);
@@ -894,6 +907,51 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   assert.equal(afterDeadlineRes.body.outcome, "failed");
   assert.equal(afterDeadlineRes.body.reason, "deadline_passed");
   assert.equal(afterDeadlineRes.body.paidNothing, true);
+
+  // (g) Final closing regressions:
+  // 1. Absent lot (LOT_STATUS.None) before deadline returns waiting/lot_not_confirmed (no paidNothing), then settles once lot & tx confirm!
+  const absentIntentId = `0x${"77".repeat(32)}` as Hex;
+  const curHead = await stack.publicClient.getBlock({ blockTag: "safe" });
+  const absentIntent = store.create({
+    intentId: absentIntentId,
+    scope: store.get(revBuyIntentId)!.scope,
+    payload: {
+      ...((store.get(revBuyIntentId)!.payload) as Extract<typeof store extends { get(id: Hex): infer R } ? NonNullable<R>["payload"] : never, { kind: "buy" }>),
+      lotId: 99n,
+      deadline: curHead.timestamp + 600n,
+      lotEndTime: curHead.timestamp + 1000n,
+    },
+    pin: { number: curHead.number, hash: curHead.hash },
+    createdAtMs: Date.now(),
+  });
+  const absentRes = await post("/api/pirate-names/auctions/resume", { intentId: absentIntent.intentId });
+  assert.equal(absentRes.status, 200);
+  assert.equal(absentRes.body.status, "waiting");
+  assert.equal(absentRes.body.reason, "lot_not_confirmed");
+  assert.equal(absentRes.body.paidNothing, undefined);
+
+  // 2. Orphaned pin re-inclusion below intent.pin.number proceeds to full verification & settles; canonical pin below rejects 409.
+  const buyIntentStored = store.get(buyIntentId)!;
+  const orphanStore = sqliteFallingAuctionStore(join(dir, "orphan-store.sqlite"));
+  const orphanedPinId = `0x${"88".repeat(32)}` as Hex;
+  const orphanTargetBlock = buyTx.receipt.blockNumber + 1n;
+  orphanStore.create({
+    intentId: orphanedPinId,
+    scope: buyIntentStored.scope,
+    payload: buyIntentStored.payload,
+    pin: { number: orphanTargetBlock, hash: `0x${"12".repeat(32)}` as Hex }, // differs from canonical block hash -> proven orphaned pin!
+    createdAtMs: Date.now(),
+  });
+  const orphanReincRes = await post("/api/pirate-names/auctions/resume", { intentId: orphanedPinId, transactionHash: buyTx.hash }, {}, { store: orphanStore });
+  assert.equal(orphanReincRes.status, 200);
+  assert.equal(orphanReincRes.body.status, "settled");
+
+  // 3. Receipt with execTs > payload.deadline rejected with 409 transaction_mismatch (even though historical safe reads after deadline pass!).
+  blockTimestampOverride = { blockNumberHex: `0x${buyTx.receipt.blockNumber.toString(16)}`, timestampHex: `0x${(buyDeadline + 1n).toString(16)}` };
+  const pastDeadlineRes = await post("/api/pirate-names/auctions/resume", { intentId: buyIntentId });
+  blockTimestampOverride = null;
+  assert.equal(pastDeadlineRes.status, 409);
+  assert.equal(pastDeadlineRes.body.error, "transaction_mismatch");
 
   // 7. Verify zero write RPCs from API handler and claims DB bytes untouched after cove fixture setup.
   assert.equal(forbiddenRpcCount, 0);

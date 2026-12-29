@@ -413,10 +413,7 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
     }
 
     if (claimed && claimedRes?.status === "confirmed" && claimedRes.executedTerms) {
-      if (stringify(waitingHashes) !== stringify(pending)) {
-        const saved = options.store.advance(intent, { pendingTxHashes: waitingHashes, claimedFinalTxHash: claimed });
-        if (!saved.ok) throw new ApiError(409, saved.reason);
-      }
+      if (stringify(waitingHashes) !== stringify(pending)) { const saved = options.store.advance(intent, { pendingTxHashes: waitingHashes, claimedFinalTxHash: claimed }); if (!saved.ok) throw new ApiError(409, saved.reason); }
       return json({ status: "settled", outcome: "done", intentId: intent.intentId, kind: intent.payload.kind, executedTerms: claimedRes.executedTerms, actualBuyer: claimedRes.actualBuyer, published: false, confirmedSteps: [claimedRes.confirmed] });
     }
 
@@ -433,11 +430,7 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
       if (claimedConflict) { options.store.advance(intent, { pendingTxHashes: waitingHashes, claimedFinalTxHash: claimed }); throw new ApiError(409, "tx_already_claimed"); }
     }
 
-    if (stringify(waitingHashes) !== stringify(pending)) {
-      const adv = options.store.advance(intent, { pendingTxHashes: waitingHashes, claimedFinalTxHash: claimed });
-      if (!adv.ok) throw new ApiError(409, adv.reason);
-      intent = adv.intent;
-    }
+    if (stringify(waitingHashes) !== stringify(pending)) { const adv = options.store.advance(intent, { pendingTxHashes: waitingHashes, claimedFinalTxHash: claimed }); if (!adv.ok) throw new ApiError(409, adv.reason); intent = adv.intent; }
     const anyClaimWaiting = claimedRes?.status === "waiting" || priorClaims.some((h) => results.get(h)?.status === "waiting");
     if (waitingHashes.length > 0 || anyClaimWaiting) return json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: anyClaimWaiting ? "heads_unsettled" : "receipt_unconfirmed", pendingTxHashes: waitingHashes, confirmedSteps: [] });
     if (claimedRes?.status === "mismatch") throw new ApiError(409, "transaction_mismatch");
@@ -461,6 +454,12 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
       readBuyState(latest, v.source.registry, v.abi, intent.scope.auction, intent.scope.paymentToken, intent.payload.lotId, intent.scope.signerWallet),
     ]);
     if (!buyHeadsAgree(safeB, latestB)) { await v.finish(); return json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "heads_unsettled", confirmedSteps: [] }); }
+    if (safeB.lot.status === LOT_STATUS.None) {
+      await v.finish();
+      return v.reader.block.timestamp <= intent.payload.deadline && v.reader.block.timestamp <= intent.payload.lotEndTime
+        ? json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "lot_not_confirmed", confirmedSteps: [] })
+        : staleStoreResponse(claimed) ?? json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason: v.reader.block.timestamp > intent.payload.lotEndTime ? "auction_ended" : "deadline_passed", paidNothing: true, confirmedSteps: [] });
+    }
     if (safeB.lot.lotHash !== intent.payload.expectedLotHash) { await v.finish(); return staleStoreResponse(claimed) ?? json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason: "lot_mismatch", paidNothing: true, confirmedSteps: [] }); }
     if (safeB.lot.status === LOT_STATUS.Settled) {
       const winner = await findLotSettledBuyerAtSafe(v.reader, intent.scope.auction, BigInt(v.source.deployment.blockNumber), intent.payload.lotId);
@@ -487,7 +486,6 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
     return json({ status: "ready", outcome: "waiting", intentId: intent.intentId, step, call, allowance: latestB.allowance, balance: latestB.balance, currentPrice: latestB.currentPrice, published: false, confirmedSteps: [], checkedBlock: v.reader.block, latestBlock: latest.block });
   } catch (error) {
     if (error instanceof ApiError) return json({ error: error.code, ...(error.detail ? { detail: error.detail } : {}) }, error.status);
-    if (error instanceof V4RegistryError) return json({ error: error.code }, 503);
-    return json({ error: "service_unavailable" }, 503);
+    return json({ error: error instanceof V4RegistryError ? error.code : "service_unavailable" }, 503);
   }
 }

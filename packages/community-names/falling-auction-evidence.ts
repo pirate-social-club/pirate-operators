@@ -242,7 +242,12 @@ export async function verifyCanonicalAuctionTx(
   try { ({ block, transaction: tx } = await canonicalReceiptTransaction(reader.client, { hash: input.hash, receipt, head: reader.block.number })); } catch (error) {
     return { status: "waiting", reason: error instanceof CanonicalTransactionError ? error.code : "receipt_unconfirmed" };
   }
-  if (receipt.blockNumber < input.intent.pin.number) return { status: "mismatch", reason: "receipt_before_pin" };
+  if (receipt.blockNumber < input.intent.pin.number) {
+    if (reader.block.number < input.intent.pin.number) return { status: "waiting", reason: "receipt_unconfirmed" };
+    const pinBlock = await reader.client.getBlock({ blockNumber: input.intent.pin.number }).catch(() => null);
+    if (!pinBlock?.hash) return { status: "waiting", reason: "receipt_unconfirmed" };
+    if (pinBlock.hash.toLowerCase() === input.intent.pin.hash.toLowerCase()) return { status: "mismatch", reason: "receipt_before_pin" };
+  }
   const matched = input.candidates.find(
     (c) => (tx.chainId === undefined || Number(tx.chainId) === c.call.chainId) && getAddress(tx.from) === c.call.from &&
       tx.to !== null && getAddress(tx.to) === c.call.to && tx.value === 0n && tx.input.toLowerCase() === c.call.data.toLowerCase(),
@@ -330,12 +335,13 @@ export async function verifyCanonicalAuctionTx(
     }
     const execTs = BigInt(block.timestamp);
     const expectedPrice =
-      execTs < payload.lotStartTime || execTs > payload.lotEndTime ? -1n
+      execTs < payload.lotStartTime || execTs > payload.lotEndTime || execTs > payload.deadline ? -1n
       : execTs === payload.lotStartTime || payload.lotStartPrice === payload.lotFloorPrice ? payload.lotStartPrice
       : execTs === payload.lotEndTime ? payload.lotFloorPrice
       : payload.lotStartPrice - ((payload.lotStartPrice - payload.lotFloorPrice) * (execTs - payload.lotStartTime)) / (payload.lotEndTime - payload.lotStartTime);
     const expectedLabelHash = keccak256(stringToHex(payload.label)).toLowerCase();
     const buyerDebited = transfers.filter((t) => t.from === scope.signerWallet).reduce((s, t) => s + t.value, 0n);
+    const netDelta = (addr: Address) => transfers.reduce((s, t) => s + (t.to === addr ? t.value : 0n) - (t.from === addr ? t.value : 0n), 0n);
     const leg1 = settled ? transfers.find((t) => t.from === scope.signerWallet && t.to === scope.auction && t.value === settled!.price) : undefined;
     const leg2 = settled && leg1 ? transfers.find((t) => t.from === scope.auction && t.to === scope.registry && t.value === settled!.price && t.logIndex > leg1.logIndex) : undefined;
     if (!settled || settled.lotId !== payload.lotId || settled.namespaceId.toLowerCase() !== scope.namespaceId ||
@@ -344,7 +350,8 @@ export async function verifyCanonicalAuctionTx(
       settled.price <= 0n || settled.price !== expectedPrice || settled.price > payload.maxPrice ||
       settled.annualRenewalPrice > payload.maxRenewalPrice || settled.annualRenewalPrice > payload.lotMaxRenewalPrice ||
       Number(settled.royaltyBps) > payload.maxRoyaltyBps || Number(settled.royaltyBps) > payload.lotMaxRoyaltyBps ||
-      !leg1 || !leg2 || buyerDebited !== settled.price) {
+      !leg1 || !leg2 || buyerDebited !== settled.price ||
+      netDelta(scope.signerWallet) !== -settled.price || netDelta(scope.auction) !== 0n || netDelta(scope.registry) !== settled.price) {
       return { status: "mismatch", reason: "lot_settled_verification_failed" };
     }
     const actualBuyer = getAddress(settled.buyer);
