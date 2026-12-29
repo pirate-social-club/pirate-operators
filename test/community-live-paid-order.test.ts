@@ -1792,6 +1792,11 @@ test("paid grace expiry keeps a verified prefix when the final upload never reac
   f.bee.control.beforeFile=async()=>{throw new Error("fixture_file_lost");};
   await f.interrupt(41_000);
   await f.worker().recover();
+  assert.equal((await f.state()).current.replayPending,true);
+  // Once the final segment exhausts its retry budget, recovery closes the verified prefix.
+  await f.db.prepare("UPDATE live_swarm_publication_events SET attempts=477,error='fixture_file_lost [retry_after=1]' "+
+    "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(3)).run();
+  await f.worker().recover();
   assert.equal((await f.state()).current.replayPending,undefined);
   assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(2,true))]);
   assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(2,true))));
@@ -2388,6 +2393,12 @@ test("paid grace expiry: a newer playlist that never got a feed slot does not hi
   assert.deepEqual(before.map(row=>[row.status,row.feedIndex]),[["confirmed",index(0)],["pending",undefined]]);
   await f.interrupt(41_000);
   await f.worker().recover();
+  assert.equal((await f.state()).admission,"ended");
+  assert.equal((await f.state()).current.replayPending,true);
+  // Once the unconfirmed segment exhausts its retry budget, recovery closes the confirmed prefix.
+  await f.db.prepare("UPDATE live_swarm_publication_events SET attempts=477,error='fixture_file_lost [retry_after=1]' "+
+    "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(3)).run();
+  await f.worker().recover();
   const {current,admission}=await f.state();
   assert.equal(admission,"ended");
   assert.equal(current.endReason,"grace_expired");
@@ -2418,6 +2429,10 @@ test("paid grace expiry: a confirmed recording still waiting for admission survi
   assert.equal((await f.state()).admission,"live");
   await f.worker().recover();
   assert.equal((await f.state()).admission,"ended");
+  assert.equal((await f.state()).current.replayPending,true);
+  await f.db.prepare("UPDATE live_swarm_publication_events SET attempts=477,error='fixture_file_lost [retry_after=1]' "+
+    "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(2)).run();
+  await f.worker().recover();
   assert.equal((await f.state()).current.replayPending,undefined);
   assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(1,true))));
   assert.equal(f.bee.wire.length,2);
@@ -2472,7 +2487,7 @@ for (const storage of ["answers again","still refuses","never answers"] as const
       await new Promise((r)=>setTimeout(r,2_100));
     }
     // Once storage answers again, recovery uploads segment 2 and closes the complete 3-segment replay.
-    f.bee.control.beforeFile=undefined;
+    f.bee.control.beforeFile=async()=>{};
     await f.worker().recover();
     const after=await f.state();
     assert.equal(after.current.replayPending,undefined,"replayPending must clear once all three segments are sealed");
