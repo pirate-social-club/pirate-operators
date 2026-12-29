@@ -70,7 +70,7 @@ interface PaidSlot {
   where: { blockNumber: string; blockHash: Hex; transactionIndex: string };
 }
 
-function makePaidSlot(community: string, setupId: string, orderHex: Hex, txHex: Hex): PaidSlot {
+function makePaidSlot(community: string, setupId: string, orderHex: Hex, txHex: Hex, txIndex = 0): PaidSlot {
   const order = {
     community, setup: keccak256(toHex(JSON.stringify([community, setupId]))),
     order: orderHex, owner, payer, pricePerBlock: "209528", perChunk: "28965150720",
@@ -78,8 +78,8 @@ function makePaidSlot(community: string, setupId: string, orderHex: Hex, txHex: 
   };
   const { batch } = orderRequest(order);
   const v = snapshot(order, Date.now(), 21, 30, txHex, 600_000);
-  const where = { blockNumber: "0x14", blockHash: v.receipt.blockHash, transactionIndex: "0x0" };
-  const event = { ...v.receipt.logs[0], ...where, transactionHash: v.tx.hash, logIndex: "0x2" };
+  const where = { blockNumber: "0x14", blockHash: v.receipt.blockHash, transactionIndex: "0x" + txIndex.toString(16) };
+  const event = { ...v.receipt.logs[0], ...where, transactionHash: v.tx.hash, logIndex: "0x" + (txIndex + 2).toString(16) };
   return { setupId, order, batch, stamp: "/stamps/" + batch.slice(2), v, event, where };
 }
 
@@ -505,9 +505,9 @@ test("installed private Live scheduled recovery ends abandoned live, survives re
 
   const setup1 = crypto.randomUUID(), setup2 = crypto.randomUUID(), setup3 = crypto.randomUUID();
   const slots = [
-    makePaidSlot(site.communityId, setup1, h("5"), h("6")),
-    makePaidSlot(site.communityId, setup2, h("7"), h("8")),
-    makePaidSlot(site.communityId, setup3, h("9"), h("a")),
+    makePaidSlot(site.communityId, setup1, h("5"), h("6"), 0),
+    makePaidSlot(site.communityId, setup2, h("7"), h("8"), 1),
+    makePaidSlot(site.communityId, setup3, h("9"), h("a"), 2),
   ];
   const chain = createPaidChain(slots);
   const bee = new BeeMock();
@@ -825,8 +825,8 @@ test("outages neither fail nor stall scheduled and retry later; holds, reader-on
   const site = await siteBundle();
   const setup1 = crypto.randomUUID(), setup2 = crypto.randomUUID();
   const slots = [
-    makePaidSlot(site.communityId, setup1, h("5"), h("6")),
-    makePaidSlot(site.communityId, setup2, h("7"), h("8")),
+    makePaidSlot(site.communityId, setup1, h("5"), h("6"), 0),
+    makePaidSlot(site.communityId, setup2, h("7"), h("8"), 1),
   ];
   const chain = createPaidChain(slots);
   const bee = new BeeMock();
