@@ -40,6 +40,7 @@ class Host:
         self.setup = self.keys = self.library = self.runtime = self.system = self.writer_etc = root
         self.docker = self.socket = str(root / "unused")
         self.writer = root / "no-writer"
+        self.programs = root / "programs"
 
     @property
     def updates(self): return self
@@ -50,6 +51,12 @@ class Host:
     def identity(self): return {}
     def low_ports_restricted(self): return False
     def interactive(self): return False
+    def check(self): pass
+    def dance_tools(self):
+        """The real check, on the two programs of this test."""
+        real = setup.Host()
+        real.ffmpeg, real.ffprobe = str(self.programs / "ffmpeg"), str(self.programs / "ffprobe")
+        real.dance_tools()
 
 
 # A private primary after its approval, and each later run. Both programs are
@@ -196,9 +203,30 @@ def every_feature(root, run, layout, choices, path, journal, initial):
     1. A step refuses a combination that each feature passes by itself.
     2. The one request for the keys leaves out the drawing key, the entrance or the writer's right.
     3. The approved files differ from the choices, or a later run changes a file, a key or the journal.
+    4. Dance without ffmpeg goes on to the first approval, or stops only after something was made.
     """
     keys, state = initial.keys, root / "state"
+
+    def entrance(*flags):
+        """Setup's own entrance. This test holds the lock, so no step can begin."""
+        with open(initial.root / "lock", "a") as lock, contextlib.redirect_stderr(io.StringIO()) as errors:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            before = {(str(f), f.lstat().st_ino, f.lstat().st_ctime_ns) for f in root.rglob("*")}
+            assert setup.main([str(path), *flags], initial.h) == 1
+            assert {(str(f), f.lstat().st_ino, f.lstat().st_ctime_ns) for f in root.rglob("*")} == before
+        return json.loads(errors.getvalue())["error"]
+
     path.write_text(json.dumps({k: v for k, v in choices.items() if k not in ("services", "ensName")}))
+    assert entrance("--require-discussion", initial.agreed) == "dance_tools_missing"
+    initial.h.programs.mkdir()
+    for name in ("ffmpeg", "ffprobe"):
+        program = initial.h.programs / name
+        program.write_text(f"""#!/bin/sh
+if [ "$1" = -version ]; then echo "{name} version 6.1.1 Copyright"; exit; fi
+echo " V....D libx264 H.264"
+echo " A....D aac AAC"
+""")
+        program.chmod(0o755)
     begun = run("awaiting_services", ["identities"])
     sent = json.loads((initial.root / "requests/identities.json").read_bytes())
     assert {"serviceHash", "drawing", "redirect", "communityKey"} <= sent.keys()
@@ -219,6 +247,12 @@ def every_feature(root, run, layout, choices, path, journal, initial):
     composed.save("recognition", {"checkedSha256": composed.saved["files"]["provision.json"]})
     prepared = run("awaiting_review", ["ens", "compose", "check", "preflight", "setup-1"])
     commitment = prepared.done["prepare"]["commitment"]
+    # The first approval: with ffmpeg it gets as far as the lock, without it no further than the check.
+    assert entrance("--approve", commitment) == "setup_already_running"
+    ffmpeg = initial.h.programs / "ffmpeg"
+    ffmpeg.rename(ffmpeg.with_name("gone"))
+    assert entrance("--approve", commitment) == "dance_tools_missing"
+    ffmpeg.with_name("gone").rename(ffmpeg)
     run("approved_commitment_mismatch", ["compose"], "b" * 64)
     installed = run("returned", ["compose", "signed", "temporary_agent", "provisioned", *LAST], commitment)
     assert installed.done["review"] == commitment and installed.done["attempts"] == 1
