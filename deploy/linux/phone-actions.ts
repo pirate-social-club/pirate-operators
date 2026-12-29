@@ -396,7 +396,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       // consuming the whole PUT. Save that answer even between parts.
       const current = flow;
       function finish(reply?: Reply) {
-        if (reply) current.stop = undefined;
+        if (!part && reply) current.stop = undefined;
         if (part && !closed && current.received) {
           const { lastOffset, received } = current;
           const receipt = reply && !temporaryUploadStatus(reply.status)

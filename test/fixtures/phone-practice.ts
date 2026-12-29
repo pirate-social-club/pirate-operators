@@ -131,8 +131,19 @@ export async function phonePractice(f: Awaited<ReturnType<typeof ingressFixture>
   // while stalled senders are still cut by idleMs.
   const studyPath = prefix + "study/lessons/lesson-1234567890ab/attempts/attempt-1234567890/audio";
   const communityId = "0x" + "ab".repeat(32);
-  let studyBody = "";
+  let studyBody = "", heldFeeds = 0;
+  const releaseFeeds = Promise.withResolvers<void>();
   f.setApplicationHandler(async (req, res) => {
+    if (req.url === "/api/feed") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.write(" ");
+      heldFeeds++;
+      const tick = setInterval(() => { if (!res.destroyed) res.write(" "); }, 80);
+      await releaseFeeds.promise;
+      clearInterval(tick);
+      if (!res.destroyed) res.end("{}");
+      return;
+    }
     res.setHeader("Access-Control-Allow-Origin", page);
     if (req.url === prefix + "profile/owner") {
       return void res.writeHead(200, { "Content-Type": "application/json" })
@@ -196,26 +207,36 @@ export async function phonePractice(f: Awaited<ReturnType<typeof ingressFixture>
   ]);
   assert.deepEqual(afterStall.map(r => r.status), [200, 200], "clip places stayed occupied after stall cut");
 
-  // Older .eth pages send Study clips without the part header: a stalled clip
-  // must get 409 JSON at idleMs (not 502 plain text at idleMs * 2), freeing
-  // both the clip place and the entrance slot immediately.
-  const plainSignal = AbortSignal.timeout(4000);
-  const plainStart = performance.now();
-  const plainStalled = await Promise.all([
-    sendStudy(null, false, plainSignal),
-    sendStudy(null, false, plainSignal),
-  ]);
-  const plainMs = performance.now() - plainStart;
-  assert.equal(plainSignal.aborted, false, "client timeout fired on non-part stalled clip");
-  assert.ok(plainMs < 1500, "non-part stalled clip waited past idleMs: " + Math.round(plainMs) + " ms");
-  for (const cut of plainStalled) {
-    assert.equal(cut.status, 409);
-    assert.equal(cut.contentType, "application/json");
-    assert.equal(JSON.parse(cut.body).error, "member_request_refused");
+  // Older .eth pages send Study clips without the part header: fill the other
+  // 22 of 24 per-address entrance places so a stalled clip must free both its
+  // clip place and its entrance place at idleMs (900 ms, before idleMs * 2).
+  const feeds = Array.from({ length: 22 }, () => read("/api/feed", { Origin: page }));
+  for (let i = 0; i < 100 && heldFeeds < 22; i++) await delay(10);
+  assert.equal(heldFeeds, 22, "expected 22 held feed requests to occupy entrance places");
+  try {
+    const plainSignal = AbortSignal.timeout(4000);
+    const plainStart = performance.now();
+    const plainStalled = await Promise.all([
+      sendStudy(null, false, plainSignal),
+      sendStudy(null, false, plainSignal),
+    ]);
+    const plainMs = performance.now() - plainStart;
+    assert.equal(plainSignal.aborted, false, "client timeout fired on non-part stalled clip");
+    assert.ok(plainMs < 1500, "non-part stalled clip waited past idleMs: " + Math.round(plainMs) + " ms");
+    for (const cut of plainStalled) {
+      assert.equal(cut.status, 409);
+      assert.equal(cut.contentType, "application/json");
+      assert.equal(JSON.parse(cut.body).error, "member_request_refused");
+    }
+    const afterPlain = await Promise.all([
+      sendStudy(null, true),
+      sendStudy(null, true),
+    ]);
+    const totalMs = performance.now() - plainStart;
+    assert.deepEqual(afterPlain.map(r => r.status), [200, 200], "clip or entrance places stayed occupied after non-part stall");
+    assert.ok(totalMs < 1750, "entrance places waited until idleMs * 2: " + Math.round(totalMs) + " ms");
+  } finally {
+    releaseFeeds.resolve();
   }
-  const afterPlain = await Promise.all([
-    sendStudy(null, true),
-    sendStudy(null, true),
-  ]);
-  assert.deepEqual(afterPlain.map(r => r.status), [200, 200], "clip or entrance places stayed occupied after non-part stall");
+  for (const feed of await Promise.all(feeds)) assert.equal(feed.status, 200);
 }

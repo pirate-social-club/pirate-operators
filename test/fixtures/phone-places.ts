@@ -274,6 +274,21 @@ export async function phonePlaces(f: Awaited<ReturnType<typeof ingressFixture>>,
       for (const { client } of fresh) client.end("b");
       for (const { result } of fresh) assert.equal((await result).status, 200, "interrupted clip kept its place");
     });
+    await part("early upstream answer stops trickling part", async () => {
+      const uploadId = uuid(serial++), partId = uuid(serial++);
+      const target = "uploads/" + uploadId + "/audio";
+      early.add(actionPrefix + target);
+      const first = open(2, target, { "Content-Type": "audio/mpeg" }, [partId, 0, 2], 1);
+      first.client.end("a");
+      assert.equal((await first.result).status, 204);
+      const second = open(2, target, { "Content-Type": "audio/mpeg" }, [partId, 1, 2], 1);
+      const cut = await ended(second, 800);
+      second.client.destroy();
+      assert.equal(cut?.status, 503, "early upstream reply left trickling part open without a place: " + JSON.stringify(cut));
+      const retry = open(2, target, { "Content-Type": "audio/mpeg" }, [partId, 1, 2], 1);
+      retry.client.end("b");
+      assert.equal((await retry.result).status, 422, "retry after early-reply cut did not get kept 422 receipt");
+    });
     // From here on every upload has its answer, or gets it while pieces arrive.
     const period = actionTimes.idleMs / scale, block = 64 * 1024;
     function upload(member: number, length = block) {
