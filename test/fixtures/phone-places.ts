@@ -16,6 +16,8 @@ const host = 1, live = uuid(999), mib = 1024 * 1024;
 
 export async function phonePlaces(f: Awaited<ReturnType<typeof ingressFixture>>, p: PublicIngress, communityId: string) {
   const stored = new Map<string, number>(), early = new Set<string>(), late = new Set<string>();
+  const barriers = new Map<string, { promise: Promise<void>; release: () => void }>();
+  const waitOn = new Map<string, string>();
   let puts = 0;
   f.setApplicationHandler(async (req, res) => {
     const member = Number.parseInt(req.headers.authorization!.slice(7), 16);
@@ -34,8 +36,11 @@ export async function phonePlaces(f: Awaited<ReturnType<typeof ingressFixture>>,
     let size = 0;
     try { for await (const chunk of req) size += chunk.length; } catch { return; }
     stored.set(req.url!, size);
+    barriers.get(req.url!)?.release();
+    const pendingBarrier = waitOn.get(req.url!);
+    if (pendingBarrier) await barriers.get(pendingBarrier)?.promise;
     if (late.has(req.url!)) await delay(500);
-    res.end("{}");
+    if (!res.destroyed) res.end("{}");
   });
   const pools = await applicationPools(p, () => {});
   const entrance = phoneActions(p, pools, communityId, {
@@ -122,7 +127,7 @@ export async function phonePlaces(f: Awaited<ReturnType<typeof ingressFixture>>,
     await settle();
     await part("abandoned Live files", async () => {
       // The page has given these up, but their connections never said so.
-      const old = [piece(host, mib), piece(host, mib)].map(crawl);
+      const old = Array.from({ length: 6 }, () => crawl(piece(host, mib)));
       await delay(200);
       assert.equal(await whole(piece(host)), 429);
       const ends = await Promise.all(old.map(sent => ended(sent, 1300)));
@@ -130,6 +135,73 @@ export async function phonePlaces(f: Awaited<ReturnType<typeof ingressFixture>>,
       if (ends.includes(null)) await settle();
       assert(ends.every(end => end?.status === 503), "an abandoned Live file kept its place: " + JSON.stringify(ends));
       assert.equal(await whole(piece(host)), 200);
+    });
+    await part("Live stumble, End, ordinary peer and fake host", async () => {
+      const liveFields = {
+        "Content-Type": "application/octet-stream", "X-Live-Capture": live, "X-Live-Upload-Order": "contiguous",
+        "X-Live-Capture-Completed-At-Ms": "1798372800000", "X-Live-Segment-Timing": "2.0,2026-12-27T12:00:00.000Z",
+      };
+      const playlistFields = {
+        "Content-Type": "application/octet-stream", "X-Live-Capture": live, "X-Live-Upload-Order": "contiguous",
+        "X-Live-Capture-Completed-At-Ms": "1798372800000",
+      };
+      const seg = (member: number, n: number, length = 2) =>
+        open(member, "live/broadcast/" + live + "/file/segment-" + n + ".m4s", liveFields, [uuid(serial++), 0, length], length);
+      const playlist = (member: number, length = 2) =>
+        open(member, "live/broadcast/" + live + "/file/live.m3u8", playlistFields, [uuid(serial++), 0, length], length);
+      function makeBarrier(url: string) {
+        let release!: () => void;
+        const promise = new Promise<void>(resolve => { release = resolve; });
+        barriers.set(url, { promise, release });
+      }
+      // 1. Stumble: n+1..n+4 and live.m3u8 wait for missing piece n while
+      //    a second person's uploads run beside them and a fake host is capped.
+      const missing1 = actionPrefix + "live/broadcast/" + live + "/file/segment-500.m4s";
+      makeBarrier(missing1);
+      for (const name of ["segment-501.m4s", "segment-502.m4s", "segment-503.m4s", "segment-504.m4s", "live.m3u8"])
+        waitOn.set(actionPrefix + "live/broadcast/" + live + "/file/" + name, missing1);
+      const peerUploads = [song(2), song(2)];
+      for (const { client } of peerUploads) client.write("a");
+      const waiting1 = [seg(host, 501), seg(host, 502), seg(host, 503), seg(host, 504), playlist(host)];
+      for (const { client } of waiting1) client.end("ab");
+      await delay(150);
+      // A sender who only claims to be the host keeps the 2-per-account ordinary limit.
+      const fake = [seg(11, 701, mib), seg(11, 702, mib)];
+      for (const { client } of fake) client.write("a");
+      await delay(100);
+      assert.equal(await whole(seg(11, 703)), 429, "fake host took more than two places");
+      for (const { client } of fake) client.destroy();
+      await delay(50);
+      assert.equal(await whole(seg(host, 500)), 200, "missing piece n got refused while followers waited");
+      for (const { result } of waiting1) assert.equal((await result).status, 200, "waiting follower failed after n arrived");
+      for (const { client } of peerUploads) client.end("b");
+      for (const { result } of peerUploads) assert.equal((await result).status, 200, "ordinary peer lost its place to the Live");
+
+      // 2. An aborted mid-body Live upload frees its place at once.
+      const full = Array.from({ length: 6 }, () => seg(host, serial++, mib));
+      for (const { client } of full) client.write("a");
+      await delay(100);
+      assert.equal(await whole(seg(host, serial++)), 429);
+      full[0]!.client.destroy();
+      await delay(100);
+      assert.equal(await whole(seg(host, serial++)), 200, "aborted Live attempt did not free its place at once");
+      for (const { client } of full.slice(1)) client.destroy();
+      await delay(100);
+
+      // 3. End: n+1..n+4 and live.m3u8 wait while an earlier attempt of n lingers;
+      //    a repeat of n replaces the earlier one and finishes at the first press.
+      const missing2 = actionPrefix + "live/broadcast/" + live + "/file/segment-600.m4s";
+      makeBarrier(missing2);
+      for (const name of ["segment-601.m4s", "segment-602.m4s", "segment-603.m4s", "segment-604.m4s", "live.m3u8"])
+        waitOn.set(actionPrefix + "live/broadcast/" + live + "/file/" + name, missing2);
+      const stale = seg(host, 600, mib);
+      stale.client.write("a");
+      const waiting2 = [seg(host, 601), seg(host, 602), seg(host, 603), seg(host, 604), playlist(host)];
+      for (const { client } of waiting2) client.end("ab");
+      await delay(150);
+      assert.equal(await whole(seg(host, 600)), 200, "End repeat of missing piece n did not replace lingering attempt");
+      assert.equal((await ended(stale, 500))?.status, 503, "lingering attempt of n was not ended");
+      for (const { result } of waiting2) assert.equal((await result).status, 200, "End follower failed after n arrived");
     });
     // From here on every upload has its answer, or gets it while pieces arrive.
     const period = actionTimes.idleMs / scale, block = 64 * 1024;
