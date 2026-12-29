@@ -245,7 +245,7 @@ import { keptSongProofs, type KeptSongProofs } from "./kept-song-proof.ts";
 import { publicSongAudio, type ProvedSongAudio } from "./public-song-audio.ts";
 import { songAhead } from "./song-ahead.ts";
 import { openLessonHeader, openLessonReading } from "./open-lesson-first.ts";
-import { asksBeforePost, expectedAuthority, keepForRunningLive, keptAuthority, memberReading, reusedAuthority, runningLiveConfiguration, showsOnly, type KeptAuthority } from "./member-reading.ts";
+import { asksBeforePost, expectedAuthority, keepForRunningLive, keptAuthority, memberReading, peekRunningLiveConfiguration, reusedAuthority, runningLiveConfiguration, showsOnly, type KeptAuthority } from "./member-reading.ts";
 import { SameBlockReads } from "./same-block-reads.ts";
 import { ownerAuthorizationRecord } from "../packages/community/owner-authorization-typed-data.ts";
 import { validateOwnerGrant } from "../packages/release/owner-grant.ts";
@@ -1528,7 +1528,7 @@ export async function web2PublishingActivationEnvironment(
 export async function communityFetch(
   request: Request, env: CommunityEnv, provided?: CommunityDependencies,
   /** What the server's entry has already read for this very request. */
-  entry: { timing?: RequestTiming; original?: Web2InstalledOriginal; discussion?: SongDispatch } = {},
+  entry: { timing?: RequestTiming; original?: Web2InstalledOriginal; discussion?: SongDispatch; noRunningLiveCache?: boolean } = {},
 ): Promise<Response> {
   const timing = entry.timing ?? new RequestTiming();
   if ((env.PUBLIC_RESULTS || isMemberAction(request)) && request.method === "POST" && new URL(request.url).pathname === "/api/study/lessons") {
@@ -1536,7 +1536,7 @@ export async function communityFetch(
       reading = isWeb2Deployment(deployment) && await openLessonReading(request, env.DB,
         { communityId: deployment.directoryProfile.communityId, origin: deployment.origin });
     if (reading) {
-      const answer = await answerRequest(reading, env, provided, timing, entry.original, entry.discussion),
+      const answer = await answerRequest(reading, env, provided, timing, entry.original, entry.discussion, entry.noRunningLiveCache),
         lesson = answer.ok ? (await answer.clone().json()) as { status?: unknown } | null : null;
       if (lesson?.status === "active") {
         const headers = new Headers(answer.headers);
@@ -1546,11 +1546,12 @@ export async function communityFetch(
       }
     }
   }
-  return answerRequest(request, env, provided, timing, entry.original, entry.discussion);
+  return answerRequest(request, env, provided, timing, entry.original, entry.discussion, entry.noRunningLiveCache);
 }
 async function answerRequest(
   request: Request, env: CommunityEnv, provided: CommunityDependencies | undefined,
   timing: RequestTiming, installed: Web2InstalledOriginal | undefined, discussion?: SongDispatch,
+  noRunningLiveCache?: boolean,
 ): Promise<Response> {
   try {
     const deployment = provided?.deployment ?? deploymentProfile(env);
@@ -1593,7 +1594,7 @@ async function answerRequest(
     return timed(await nativeBusinessResponse({request,env:businessEnv,
       configuration:freshAuthority(actual, deployment),
       privateDance:actual.privateDance,
-      business:()=>communityFetchBusiness(request,businessEnv,actual,Boolean(provided?.privateDance),timing,images,provided,discussion)}), pathname, timing);
+      business:()=>communityFetchBusiness(request,businessEnv,actual,Boolean(provided?.privateDance),timing,images,provided,discussion,noRunningLiveCache)}), pathname, timing);
   } catch(error) {
     if(error instanceof CommunityError)return timed(Response.json({...(error.details??{}),error:error.code},{status:error.status,headers:{"cache-control":"no-store"}}),new URL(request.url).pathname,timing);
     throw error;
@@ -1703,6 +1704,7 @@ async function communityFetchBusiness(
   images?: CommunityImages,
   providedPorts?: CommunityDependencies,
   discussion?: SongDispatch,
+  noRunningLiveCache?: boolean,
 ): Promise<Response> {
   const deployment=ports?.deployment??deploymentProfile(env);
   const web2 = isWeb2Deployment(deployment);
@@ -1852,13 +1854,24 @@ async function communityFetchBusiness(
       insist(!ports.onlySlow?.(), "community_authority_unavailable", 503);
       return current;
     };
+    const runningLiveMember = env.PUBLIC_RESULTS && env.LIVE_WAIT_UNTIL
+      ? {
+          peek: () => {
+            const kept = peekRunningLiveConfiguration(env.PUBLIC_RESULTS!, context.communityId);
+            return kept ? checkedConfiguration(kept) : undefined;
+          },
+          read: async () => checkedConfiguration(await runningLiveConfiguration(
+            env.PUBLIC_RESULTS!, context.communityId, settledMember, env.LIVE_WAIT_UNTIL!)),
+        }
+      : undefined;
     if (web2 && url.pathname.startsWith(actionPrefix)) {
       const named = /^posts\/(0x[0-9a-f]{64})\/leaderboard$/.exec(url.pathname.slice(actionPrefix.length));
       const host = named ? await boardAuthority(named[1]) : undefined, now = ports.now ?? Date.now;
       return await namedAction(request, env.DB, deployment.planId, security, settledMember, now,
-        inner => communityFetch(inner, env, providedPorts, { timing, discussion }),
+        (inner, options) => communityFetch(inner, env, providedPorts, { timing, discussion, ...options }),
         host && (async (postId, origin, recheck) => reply(await launchSongBoard(
-          request, env.DB, deployment, bytes32(postId), host, now, { origin, recheck }))));
+          request, env.DB, deployment, bytes32(postId), host, now, { origin, recheck }))),
+        runningLiveMember);
     }
     // Only the installed server passes a dispatch. A profile that is damaged,
     // uncertain or not admitted still counts as selected.
@@ -2970,7 +2983,7 @@ async function communityFetchBusiness(
     const running = web2 && runningBroadcast(request);
     const runningOrFresh = async () => {
       const store = web2 ? env.PUBLIC_RESULTS : undefined;
-      if (!store || (running && !env.LIVE_WAIT_UNTIL)) return configuration(true);
+      if (!store || noRunningLiveCache || (running && !env.LIVE_WAIT_UNTIL)) return configuration(true);
       if (running) return checkedConfiguration(await runningLiveConfiguration(
         store, context.communityId, () => configuration(true), env.LIVE_WAIT_UNTIL!));
       const startedAt = store.now(), config = await configuration(true);

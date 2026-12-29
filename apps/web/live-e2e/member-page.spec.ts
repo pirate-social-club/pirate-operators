@@ -1733,3 +1733,93 @@ for (const activity of ["study", "sing", "missing", "dance"] as const)
     if (activity === "sing") await withWorklet(site, host, visit);
     else await visit(page);
   });
+
+test("public 429 and 503 skip forced proof while named calls verify address even without events", async ({ page }) => {
+  const visitor = await phone(page, host);
+  await page.goto(host + "/#/community");
+  await expect(page).toHaveTitle(name);
+  const proofs = () => visitor.reads.filter(path => path === proof).length;
+  const baseline = proofs();
+  const cors = { "access-control-allow-origin": host, "cache-control": "no-store" };
+  let publicMode: "ok" | "429" | "503" | "404" | "abort" = "ok";
+  let namedSent = 0;
+  await page.route(origin + "/api/public/community", route => {
+    if (publicMode === "abort") return route.abort("connectionreset");
+    if (publicMode !== "ok") return route.fulfill({ status: Number(publicMode), headers: cors, json: { error: "busy" } });
+    return route.fulfill({ status: 200, headers: cors, json: { communityId, name } });
+  });
+  await page.route(origin + "/api/named/**", route => {
+    namedSent++;
+    return route.fulfill({ status: 200, headers: cors, json: { ok: true } });
+  });
+  const call = (path: string, method = "GET") => page.evaluate(async ([url, verb]) => {
+    try { return (await window.pirateAddressGuard!(fetch, url, { method: verb, credentials: "omit" })).status; }
+    catch { return -1; }
+  }, [origin + path, method] as const);
+
+  // Public 429 and 503 do not force a new proof.
+  publicMode = "429";
+  expect(await call("/api/public/community")).toBe(429);
+  publicMode = "503";
+  expect(await call("/api/public/community")).toBe(503);
+  await pause(150);
+  expect(proofs()).toBe(baseline);
+  publicMode = "ok";
+
+  // Concurrent /api/named/ calls share one running proof check.
+  const beforeNamed = proofs();
+  const [a, b] = await page.evaluate(async base => {
+    const go = (p: string) => window.pirateAddressGuard!(fetch, base + p, { credentials: "omit" }).then(r => r.status);
+    return Promise.all([go("/api/named/actions/profile/owner"), go("/api/named/actions/uploads")]);
+  }, origin);
+  expect([a, b]).toEqual([200, 200]);
+  expect(proofs()).toBe(beforeNamed + 1);
+  namedSent = 0;
+
+  // Address reassigned without any event: login, action, and upload retry must
+  // never leave the page before proof fails and stops the tab.
+  for (const [label, path, method] of [
+    ["login", "/api/named/challenge", "POST"],
+    ["action", "/api/named/actions/profile/owner", "GET"],
+    ["upload retry", "/api/named/actions/uploads/11111111-1111-4111-8111-111111111111/audio", "PUT"],
+  ] as const) {
+    visitor.setReply({ ...answer, origin: "https://192.0.2.2" });
+    expect(await call(path, method), label).toBe(-1);
+    expect(namedSent, label + " left the page after address move").toBe(0);
+    await expect(page.getByText(failure, { exact: true })).toBeVisible();
+    visitor.setReply(answer);
+    await page.reload();
+    await expect(page).toHaveTitle(name);
+  }
+
+  // Public 404 when server moved still forces proof and stops at once.
+  const before404 = proofs();
+  visitor.setReply({ ...answer, origin: "https://192.0.2.2" });
+  publicMode = "404";
+  expect(await call("/api/public/community")).toBe(404);
+  await expect(page.getByText(failure, { exact: true })).toBeVisible();
+  expect(proofs()).toBeGreaterThan(before404);
+
+  // Public transport error when server moved still forces proof and stops at once.
+  visitor.setReply(answer);
+  publicMode = "ok";
+  await page.reload();
+  await expect(page).toHaveTitle(name);
+  const beforeAbort = proofs();
+  visitor.setReply({ ...answer, origin: "https://192.0.2.2" });
+  publicMode = "abort";
+  expect(await call("/api/public/community")).toBe(-1);
+  await expect(page.getByText(failure, { exact: true })).toBeVisible();
+  expect(proofs()).toBeGreaterThan(beforeAbort);
+
+  // Wrong communityId on /api/feed still stops at once.
+  visitor.setReply(answer);
+  publicMode = "ok";
+  await page.reload();
+  await expect(page).toHaveTitle(name);
+  await page.route(origin + "/api/feed", route => route.fulfill({
+    status: 200, headers: cors, json: { schema: "pirate.community-feed/1", communityId: "0x" + "0".repeat(64), posts: [] },
+  }));
+  expect(await call("/api/feed")).toBe(-1);
+  await expect(page.getByText(failure, { exact: true })).toBeVisible();
+});
