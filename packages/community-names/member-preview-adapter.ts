@@ -12,6 +12,7 @@ export interface PreviewMemberSummary {
 }
 
 export interface PreviewSessionResponse {
+  readonly instanceId: string;
   readonly activeMemberId: PreviewMemberId;
   readonly communityName: string;
   readonly communityHref: string;
@@ -34,6 +35,7 @@ export interface PreviewTldQuoteEntry {
   readonly claimsEnabled: boolean;
   readonly kind: PreviewAnswerKind;
   readonly price?: string;
+  readonly priceAtomic?: string;
   readonly renewal: string;
   readonly annualRenewalPriceAtomic?: string;
   readonly renewalToken?: string;
@@ -41,6 +43,9 @@ export interface PreviewTldQuoteEntry {
   readonly shownName?: string;
   readonly reason?: string;
 }
+
+export type PreviewWalletResponse = { wallet: string; balanceAtomic: string; chainNowSec: number; yearSeconds: number; renewalPrices: Record<string, string> };
+export type PreviewRenewChoice = { years: number; price: string; priceAtomic: string; expires: string; enough: boolean };
 
 export interface PreviewQuoteResponse {
   readonly label: string;
@@ -309,6 +314,53 @@ export function usedFreeTldsFromMine(mine: MineResponseDto | null): Set<string> 
     used.add(mine.tld);
   }
   return used;
+}
+
+export function formatUsdWorth(atomic: bigint | string): string {
+  const v = typeof atomic === "bigint" ? atomic : BigInt(atomic);
+  const c = v <= 0n ? 0n : v / 10_000n;
+  return `$${(c / 100n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",")}.${(c % 100n).toString().padStart(2, "0")}`;
+}
+
+export function buildRenewChoices(input: { currentExpirySec: number; yearSeconds: number; annualRenewalPriceAtomic: string; balanceAtomic: string }): PreviewRenewChoice[] {
+  const annual = BigInt(input.annualRenewalPriceAtomic);
+  const balance = BigInt(input.balanceAtomic);
+  return [1, 2, 5].map((years) => {
+    const cost = annual * BigInt(years);
+    return { years, price: formatUsdmAtomic(cost), priceAtomic: cost.toString(), expires: formatUtcDay(input.currentExpirySec + years * input.yearSeconds), enough: balance >= cost };
+  });
+}
+
+export type HoldingsSettlementVerdict = "settled" | "not_settled" | "unknown";
+
+export function classifyHoldingsSettlement(
+  holdingsRes: { readonly indexUpToDate: boolean; readonly holdings: readonly HoldingItemDto[] } | null,
+  pending: { readonly action: "buy" | "renew"; readonly name: string; readonly years: number; readonly expectedExpiry?: string; readonly yearSeconds?: number },
+): HoldingsSettlementVerdict {
+  if (!holdingsRes || holdingsRes.indexUpToDate !== true) return "unknown";
+  const match = findHoldingByShownName(holdingsRes.holdings, pending.name);
+  if (pending.action === "buy") return match ? "settled" : "not_settled";
+  if (!pending.expectedExpiry || !pending.yearSeconds) return "unknown";
+  const needed = BigInt(pending.expectedExpiry) + BigInt(pending.years) * BigInt(pending.yearSeconds);
+  return match && BigInt(match.expiresAt) >= needed ? "settled" : "not_settled";
+}
+
+export async function completeSettledPayment(opts: {
+  readonly isBuy: boolean;
+  readonly refresh: () => Promise<boolean>;
+  readonly setPrimary: () => Promise<void>;
+  readonly isConflict: (err: unknown) => boolean;
+}): Promise<"done" | "retry"> {
+  try {
+    if (!(await opts.refresh())) return "retry";
+    if (opts.isBuy) {
+      try { await opts.setPrimary(); } catch (err) { if (!opts.isConflict(err)) return "retry"; }
+      if (!(await opts.refresh())) return "retry";
+    }
+    return "done";
+  } catch {
+    return "retry";
+  }
 }
 
 export function buildClaimRequestBody(input: {

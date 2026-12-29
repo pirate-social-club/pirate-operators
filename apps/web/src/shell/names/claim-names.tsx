@@ -3,9 +3,8 @@
 // done and failed stay as they are there.
 import { For, Show, createSignal, createUniqueId, untrack } from "solid-js";
 import { Button, IconArrowSquareOut, IconPlus, Modal, ModalContent, ModalTitle } from "../../design-system.ts";
-import { StatusGlyph } from "../../ui/error-state.tsx";
 import { REMIND_DAYS, dollars, expiryLine, yearly, type OwnedName } from "./names-model.ts";
-import { ChoiceRow, Lines, NameField, Row, Rows, focusSheet } from "./names-parts.tsx";
+import { ChoiceRow, Lines, NameField, Row, Rows, SheetMessage, focusSheet } from "./names-parts.tsx";
 
 export type NameAnswer =
   /** `invalid`: it has a character no name can have. `used`: the member has their one free name on this TLD already. */
@@ -198,19 +197,7 @@ export function RenewName(props: {
         <Button size="lg" class="w-full" disabled={!chosen()} onClick={() => { const choice = chosen(); if (choice) props.onRenew(choice.years); }}>Renew</Button>
         </>}>
           {(now) => (
-            <div class="flex flex-col items-center text-center">
-              <div class="flex max-w-full flex-col items-center" role={now().kind === "failed" ? "alert" : "status"}
-                aria-busy={now().kind === "waiting" ? "true" : undefined}>
-                <StatusGlyph kind={now().kind} class={now().kind === "waiting" ? "text-primary" : undefined} />
-                <ModalTitle class="mt-4 max-w-full break-words text-center text-xl font-semibold leading-7"><bdi>{now().title}</bdi></ModalTitle>
-                <p class="mt-2 max-w-full break-words text-muted-foreground"><bdi>{now().line}</bdi></p>
-              </div>
-              <Show when={now().kind !== "waiting"}>
-                <Button class="mt-6 w-full" size="lg" onClick={() => (now().kind === "failed" ? props.onRetry?.() : props.onClose())}>
-                  {now().kind === "failed" ? "Try again" : "Done"}
-                </Button>
-              </Show>
-            </div>
+            <SheetMessage kind={now().kind} title={now().title} line={now().line} onRetry={() => props.onRetry?.()} onClose={() => props.onClose()} />
           )}
         </Show>
       </ModalContent>

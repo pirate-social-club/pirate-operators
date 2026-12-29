@@ -102,6 +102,7 @@ export function TldPage(props: {
   /** Later, once names can be auctioned. */
   auctions?: number;
   onClaims: (on: boolean) => void;
+  onSales?: (on: boolean) => void;
   onPrice: () => void;
   onPremium: () => void;
   onReserved: () => void;
@@ -120,6 +121,11 @@ export function TldPage(props: {
               onChange={(on: boolean) => props.onClaims(on)} />
           }
         />
+        {/* The switch does both. Either half can end up alone, on purpose or because the page closed in between. */}
+        <Show when={props.tld.sales !== undefined && props.tld.sales !== props.tld.claims}>
+          <Row label={props.tld.sales ? "Paid names are on" : "Paid names are off"}
+            right={<Button size="sm" variant="secondary" onClick={() => props.onSales?.(!props.tld.sales)}>{props.tld.sales ? "Turn off" : "Turn on"}</Button>} />
+        </Show>
         <Row label="Claimed" value={props.tld.claimed === undefined ? "Couldn’t check" : String(props.tld.claimed)} />
       </Rows>
       <Rows>

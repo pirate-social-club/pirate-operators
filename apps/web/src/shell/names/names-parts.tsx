@@ -3,14 +3,17 @@
 import type { JSX } from "@solidjs/web";
 import { For, Show, createUniqueId } from "solid-js";
 import {
+  Button,
   IconArrowLeft,
   IconButton,
   IconCaretRight,
   Input,
   MobilePageHeader,
+  ModalTitle,
   Type,
   cn,
 } from "../../design-system.ts";
+import { StatusGlyph } from "../../ui/error-state.tsx";
 
 const focusRing =
   "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
@@ -312,6 +315,32 @@ export function NamesPage(props: { title: string; onBack: () => void; children: 
         </div>
         {props.children}
       </main>
+    </div>
+  );
+}
+
+/** One centred message in a sheet: waiting, done or failed. Without `onRetry` a failure only closes. */
+export function SheetMessage(props: {
+  kind: "waiting" | "done" | "failed";
+  title: string;
+  line: string;
+  onRetry?: () => void;
+  onClose: () => void;
+}) {
+  const retry = () => props.kind === "failed" && props.onRetry;
+  return (
+    <div class="flex flex-col items-center text-center">
+      <div class="flex max-w-full flex-col items-center" role={props.kind === "failed" ? "alert" : "status"}
+        aria-busy={props.kind === "waiting" ? "true" : undefined}>
+        <StatusGlyph kind={props.kind} class={props.kind === "waiting" ? "text-primary" : undefined} />
+        <ModalTitle class="mt-4 max-w-full break-words text-center text-xl font-semibold leading-7"><bdi>{props.title}</bdi></ModalTitle>
+        <p class="mt-2 max-w-full break-words text-muted-foreground"><bdi>{props.line}</bdi></p>
+      </div>
+      <Show when={props.kind !== "waiting"}>
+        <Button class="mt-6 w-full" size="lg" onClick={() => (retry() ? props.onRetry?.() : props.onClose())}>
+          {retry() ? "Try again" : "Done"}
+        </Button>
+      </Show>
     </div>
   );
 }
