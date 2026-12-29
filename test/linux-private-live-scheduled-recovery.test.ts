@@ -284,7 +284,7 @@ async function createSiteBundle() {
       resolveDir: process.cwd(),
       contents: `
         import linux from "./services/linux-community.ts";
-        import { createPublicResults } from "./services/public-result-store.ts";
+        import { createPublicResults } from "./services/public-song-feed.ts";
         let clock = Date.now();
         const store = createPublicResults(() => clock);
         export default {
