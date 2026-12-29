@@ -2279,7 +2279,7 @@ export function createSwarmLiveTransport(
     if (tail.length && (alreadyClosed || !Number.isSafeInteger(target) || target < 1)) return;
     const inits = rows.filter(candidate => candidate.sequence > prior.sequence && /^init-r\d+\.m4s$/.test(candidate.path));
     let initCursor = 0;
-    const HEAD_BATCH = scheduled ? 32 : 1;
+    const HEAD_BATCH = scheduled ? 64 : 1;
     for (let start = 0; start < tail.length; start += HEAD_BATCH) {
       if (scheduledExhausted()) return;
       const batch: { offset: number; row: EventRow; initPath?: string }[] = [];

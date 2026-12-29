@@ -974,6 +974,17 @@ test("scheduled recovery saves progress within 13 s per round under worst-case 2
       assert.ok(view.recovery?.intent?.index, "round 1 must save closing intent within the 13 s working window");
     }
     if (view.replayPending === undefined) break;
+    // Simulate the 60 s interval before the next scheduled tick so SOC_QUIET_MS (30 s) has elapsed.
+    if (view.recovery?.intent?.index) {
+      await f.db
+        .prepare(
+          `UPDATE live_broadcasts
+           SET broadcast_json=json_set(broadcast_json,'$.recovery.intent.sentAtMs',?,'$.recovery.intent.nextAtMs',0)
+           WHERE community_id=? AND broadcast_id=?`,
+        )
+        .bind(Date.now() - 35_000, f.broadcast.communityId, f.broadcast.id)
+        .run();
+    }
   }
 
   const finalRow = await f.db
