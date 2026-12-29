@@ -2221,7 +2221,7 @@ export function createSwarmLiveTransport(
         .bind(...args, state.nextSequence, ...args, revision + 1, JSON.stringify(ended)),
       ...cleanupEvents,
     ]);
-    if (result.meta.changes) closeLiveChat(db, ended);
+    if (result.meta.changes) closeLiveChat(rawDb, ended);
     if (result.meta.changes && admitted && !scheduledExhausted()) await finishExpired(ended, revision + 1, { triedMedia });
     return true;
   }

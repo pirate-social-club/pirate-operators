@@ -1459,7 +1459,8 @@ test("hanging storage ends the scheduled round well below the 30 s maintenance l
 
   // Wire real maintainWeb2Drawing on the same installed site.
   const drawingKey = hashText("public drawing fixture key for hanging storage test");
-  const drawingWallet = privateKeyToAccount(drawingKey).address.toLowerCase() as Hex;
+  const drawingAccount = privateKeyToAccount(drawingKey);
+  const drawingWallet = drawingAccount.address.toLowerCase() as Hex;
   const authFixture = installedAuthorityFixture();
   const learning = {
     ...authFixture.learning,
@@ -1472,6 +1473,37 @@ test("hanging storage ends the scheduled round well below the 30 s maintenance l
       rpcUrl: "https://carrot.megaeth.com/rpc",
     },
   };
+  const drawingOfferId = "offer-hanging-storage-1";
+  const drawingCommitment = hashText("drawing-open-commitment-1");
+  const drawingNow = Date.now();
+  const drawingCutoffAt = drawingNow + 7_200_000;
+  const drawingDelayMs = authFixture.profile.quicknet!.delayMs;
+  const drawingTerms = {
+    offerId: drawingOfferId,
+    drawingId: String(1n + (BigInt(drawingCutoffAt + drawingDelayMs) - 1692803367000n + 2999n) / 3000n),
+    songKey: h("f"),
+    opensAt: drawingNow + 3_600_000,
+    cutoffAt: drawingCutoffAt,
+    ticketIds: [],
+    resultSources: [quicknetOffchainSource({
+      operator: learning.karaokeOperator.address,
+      issuer: site.config.publisher,
+      contract: site.config.learningRecords,
+      token: learning.karaokeOperator.paymentToken,
+    })],
+  };
+  const drawingRawTx = await drawingAccount.signTransaction({
+    type: "eip1559",
+    chainId: 6343,
+    nonce: 0,
+    to: drawingWallet,
+    value: 0n,
+    data: drawingCommitment,
+    gas: 150_000n,
+    maxFeePerGas: 30_000_000n,
+    maxPriorityFeePerGas: 0n,
+  });
+  const drawingTxHash = keccak256(drawingRawTx);
   const rewardsProfile = {
     ...authFixture.profile,
     rpcUrl: "https://carrot.megaeth.com/rpc",
@@ -1501,7 +1533,7 @@ test("hanging storage ends the scheduled round well below the 30 s maintenance l
   const readerProof = hashJson(identity);
   const authorProof = hashJson({ ...identity, role: "author" });
   const unexpected: string[] = [];
-  let drawingChecks = 0;
+  let drawingSubmissions = 0;
 
   const mf = new Miniflare({
     cf: false, modules: true, script: site.script,
@@ -1531,7 +1563,6 @@ test("hanging storage ends the scheduled round well below the 30 s maintenance l
         const path = new URL(req.url).pathname;
         if (path === "/practice-cleanup") return new LocalResponse("{}", { headers: { "content-type": "application/json" } });
         if (path === "/quicknet-karaoke-authority") {
-          drawingChecks++;
           const res = quicknetOperatorAuthority(remoteOperator as Parameters<typeof quicknetOperatorAuthority>[0]);
           return new LocalResponse(await res.text(), { status: res.status, headers: { "content-type": "application/json" } });
         }
@@ -1548,7 +1579,32 @@ test("hanging storage ends the scheduled round well below the 30 s maintenance l
       }
       if (req.method === "POST" && (req.url === site.rpcUrl || req.url === "https://carrot.megaeth.com/rpc")) {
         const calls = JSON.parse(await req.text());
-        const reply = Array.isArray(calls) ? calls.map(site.readPosts) : site.readPosts(calls);
+        const handleRpc = (call: { id: number; method: string; params?: unknown[] }) => {
+          if (call.method === "eth_chainId") return { jsonrpc: "2.0", id: call.id, result: "0x18c7" };
+          if (call.method === "eth_getTransactionCount") return { jsonrpc: "2.0", id: call.id, result: "0x0" };
+          if (call.method === "eth_getTransactionByHash" || call.method === "eth_getTransactionReceipt")
+            return { jsonrpc: "2.0", id: call.id, result: null };
+          if (call.method === "eth_getBlockByNumber") {
+            return {
+              jsonrpc: "2.0",
+              id: call.id,
+              result: {
+                number: "0x10",
+                hash: h("b"),
+                parentHash: h("a"),
+                timestamp: toHex(Math.floor(Date.now() / 1_000)),
+                baseFeePerGas: "0x100000",
+                transactions: [],
+              },
+            };
+          }
+          if (call.method === "eth_sendRawTransaction") {
+            if (call.params?.[0] === drawingRawTx) drawingSubmissions++;
+            return { jsonrpc: "2.0", id: call.id, result: drawingTxHash };
+          }
+          return site.readPosts(call);
+        };
+        const reply = Array.isArray(calls) ? calls.map(handleRpc) : handleRpc(calls);
         return new LocalResponse(JSON.stringify(reply), { headers: { "content-type": "application/json" } });
       }
       unexpected.push("outbound " + req.method + " " + req.url);
@@ -1566,6 +1622,17 @@ test("hanging storage ends the scheduled round well below the 30 s maintenance l
   }
   await db.prepare("INSERT INTO reward_programs(program_id,profile_hash) VALUES(?,?)")
     .bind(rewardsProfile.programId, hashJson(rewardsProfile)).run();
+  await db.prepare(
+    `INSERT INTO reward_anchor_slots(sender,program_id,offer_id,commitment,opening_nonce,seal_nonce)
+     VALUES(?,?,?,?,'0','1')`,
+  ).bind(drawingWallet, rewardsProfile.programId, drawingOfferId, drawingCommitment).run();
+  await db.prepare(
+    `INSERT INTO reward_drawing_intents(sender,nonce,program_id,offer_id,kind,commitment,terms_json,hash,raw,prepared_at)
+     VALUES(?,'0',?,?,'open',?,?,?,?,?)`,
+  ).bind(
+    drawingWallet, rewardsProfile.programId, drawingOfferId, drawingCommitment,
+    JSON.stringify(drawingTerms), drawingTxHash, drawingRawTx, drawingNow,
+  ).run();
 
   const worker = await mf.getWorker();
   const started = await startAndAdmit(mf, db, site.origin, host, setup1);
@@ -1583,8 +1650,8 @@ test("hanging storage ends the scheduled round well below the 30 s maintenance l
   const round1Start = Date.now();
   const round1Promise = worker.scheduled({ scheduledTime: new Date(tickAt) });
   await hangEntered.promise;
-  // Drawing completes without waiting for the hanging storage.
-  await waitFor(async () => drawingChecks > 0, 5_000, "drawing ran while storage hung");
+  // Drawing completes its own ManagedDrawings.tick() effect without waiting for the hanging storage.
+  await waitFor(async () => drawingSubmissions > 0, 5_000, "drawing submitted its opening transaction while storage hung");
   const drawingElapsed = Date.now() - round1Start;
   assert.ok(drawingElapsed < 5_000, `drawing took ${drawingElapsed} ms while storage hung`);
 
@@ -1603,13 +1670,13 @@ test("hanging storage ends the scheduled round well below the 30 s maintenance l
   assert.equal(pub1?.lease_expires_at_ms, 0);
 
   // Next round runs drawing cleanly again while storage still hangs, and still ends well below 30 s.
-  const drawingBeforeRound2 = drawingChecks;
+  const drawingBeforeRound2 = drawingSubmissions;
   tickAt += 60_000;
   const round2Start = Date.now();
   const round2 = await worker.scheduled({ scheduledTime: new Date(tickAt) });
   assert.equal(round2.outcome, "ok");
   assert.ok(Date.now() - round2Start < 22_000, "second hanging round must end well below 30 s lease");
-  assert.ok(drawingChecks > drawingBeforeRound2, "drawing must continue running on the next round");
+  assert.ok(drawingSubmissions > drawingBeforeRound2, "drawing must continue submitting on the next round");
 
   // Once storage returns, the next tick finishes segment-2 and closes the replay.
   bee.hang = false;
@@ -2479,9 +2546,14 @@ test("saved closing intent at an empty slot with 2 s slot reads and 7 s feed loo
 
   const savedRow = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
     .bind(broadcast.id).first<{ broadcast_json: string }>();
-  const savedJson = JSON.parse(savedRow!.broadcast_json) as { replayPending?: boolean; recovery?: { intent?: { index?: string; reference?: string } } };
+  const savedJson = JSON.parse(savedRow!.broadcast_json) as {
+    replayPending?: boolean;
+    recovery?: { intent?: { index?: string; hash?: string; reference?: string } };
+  };
   assert.equal(savedJson.replayPending, true);
-  assert.ok(savedJson.recovery?.intent?.index && savedJson.recovery.intent.reference);
+  assert.ok(savedJson.recovery?.intent?.index && savedJson.recovery.intent.hash && savedJson.recovery.intent.reference);
+  const savedIntentIndex = savedJson.recovery.intent.index;
+  const savedIntentHash = savedJson.recovery.intent.hash;
   // Move sentAtMs past SOC_QUIET_MS (30 s) so resend is due on the next round.
   await db.prepare(
     "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.recovery.intent.sentAtMs',?) WHERE broadcast_id=?",
@@ -2518,6 +2590,12 @@ test("saved closing intent at an empty slot with 2 s slot reads and 7 s feed loo
   const settledPub = await db.prepare("SELECT final_sequence FROM live_swarm_publications WHERE broadcast_id=?")
     .bind(broadcast.id).first<{ final_sequence: number | null }>();
   assert.ok(settledPub?.final_sequence);
+  const finalEvent = await db.prepare(
+    "SELECT status, feed_index, payload_sha256 FROM live_swarm_publication_events WHERE broadcast_id=? AND sequence=?",
+  ).bind(broadcast.id, settledPub.final_sequence).first<{ status: string; feed_index: string | null; payload_sha256: string | null }>();
+  assert.equal(finalEvent?.status, "confirmed");
+  assert.equal(finalEvent?.feed_index, savedIntentIndex, "final publication feed_index must match saved intent");
+  assert.equal(finalEvent?.payload_sha256, savedIntentHash, "final publication payload_sha256 must match saved intent");
 
   const replay = await mf.dispatchFetch(site.origin + `/api/public/live/${broadcast.postId}/live.m3u8`);
   const replayText = await replay.text();
@@ -2525,5 +2603,175 @@ test("saved closing intent at an empty slot with 2 s slot reads and 7 s feed loo
   assert(replayText.includes("#EXT-X-ENDLIST"));
 
   await runUpgradeCheck(t, db, site.origin);
+  assert.deepEqual(unexpected, []);
+});
+
+test("scheduled recovery refuses to settle when overlapping feed lookup disagrees with a landed closing slot", { timeout: 120_000 }, async (t) => {
+  const site = await siteBundle();
+  const setup1 = crypto.randomUUID();
+  const slots = [makePaidSlot(site.communityId, setup1, h("c"), h("d"), 0)];
+  const chain = createPaidChain(slots);
+  const bee = new BeeMock();
+  bee.addSlot(slots[0]!);
+  const { bindings, identity } = site.renderBindings("private", "e".repeat(64));
+  assert(identity);
+  const readerProof = hashJson(identity);
+  const authorProof = hashJson({ ...identity, role: "author" });
+  const unexpected: string[] = [];
+
+  const mf = new Miniflare({
+    cf: false, modules: true, script: site.script,
+    compatibilityDate: "2026-08-06", compatibilityFlags: ["nodejs_compat"],
+    bindings, d1Databases: ["DB"], r2Buckets: ["MEDIA"],
+    serviceBindings: {
+      COMMUNITY_LIVE_WRITER_SERVICE: async (req: LocalRequest) => {
+        const path = new URL(req.url).pathname;
+        if (req.method === "HEAD" && path === probe) return new LocalResponse(null, { status: 204, headers: { [header]: readerProof } });
+        if (req.method === "GET") return bee.handle(req, { [header]: readerProof });
+        unexpected.push("reader " + req.method + " " + path);
+        return new LocalResponse(null, { status: 403 });
+      },
+      COMMUNITY_LIVE_AUTHOR_SERVICE: async (req: LocalRequest) => {
+        const path = new URL(req.url).pathname;
+        if (req.method === "HEAD" && path === probe) return new LocalResponse(null, { status: 204, headers: { [header]: authorProof } });
+        return bee.handle(req, { [header]: authorProof });
+      },
+      UPGRADE_HOLD: async () => new LocalResponse("not found", { status: 404 }),
+      COMMUNITY_PIN_SERVICE: async () => new LocalResponse(JSON.stringify({ bytes: LIVE_ROOM, uploads: LIVE_ROOM })),
+    },
+    outboundService: async (req: LocalRequest) => {
+      const target = new URL(req.url).origin;
+      if (site.endpoints.some(url => url === target) && req.method === "POST") {
+        const { id, method, params } = JSON.parse(await req.text());
+        return new LocalResponse(JSON.stringify({ jsonrpc: "2.0", id, result: chain(method, params) }));
+      }
+      if (req.method === "POST" && req.url === site.rpcUrl) {
+        const calls = JSON.parse(await req.text());
+        const reply = Array.isArray(calls) ? calls.map(site.readPosts) : site.readPosts(calls);
+        return new LocalResponse(JSON.stringify(reply), { headers: { "content-type": "application/json" } });
+      }
+      unexpected.push("outbound " + req.method + " " + req.url);
+      return new LocalResponse(null, { status: 403 });
+    },
+  });
+  t.after(() => mf.dispose());
+
+  const { db, host } = await seedHostAndOrders(mf, site.communityId, site.origin, site.original, slots);
+  const worker = await mf.getWorker();
+  let tickAt = Date.now() + 60_000;
+  const runTick = async () => {
+    tickAt += 60_000;
+    const t0 = Date.now();
+    const res = await worker.scheduled({ scheduledTime: new Date(tickAt) });
+    assert.equal(res.outcome, "ok");
+    assert.ok(Date.now() - t0 < 22_000, "round must end well below 30 s lease");
+  };
+
+  const capture1 = crypto.randomUUID();
+  const go1 = await mf.dispatchFetch(site.origin + `/api/live/setup/${setup1}/go-live`, {
+    method: "POST", headers: { ...host, "x-live-capture": capture1 },
+  });
+  assert.equal(go1.status, 201, await go1.clone().text());
+  const { broadcast } = await go1.json() as { broadcast: { id: string; postId: string } };
+  await putFile(mf, site.origin, host, broadcast.id, capture1, "init.m4s", initBytes, "video/mp4");
+  await putFile(mf, site.origin, host, broadcast.id, capture1, "segment-1.m4s", segBytes(1), "video/mp4",
+    `2.000,${new Date().toISOString()}`);
+  const livePlaylist = [
+    "#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-TARGETDURATION:2",
+    '#EXT-X-MAP:URI="init.m4s"', "#EXTINF:2.000,", "segment-1.m4s", "",
+  ].join("\n");
+  await putFile(mf, site.origin, host, broadcast.id, capture1, "live.m3u8",
+    new TextEncoder().encode(livePlaylist), "application/vnd.apple.mpegurl");
+  await waitFor(async () => {
+    const row = await db.prepare("SELECT admission_state FROM live_broadcasts WHERE broadcast_id=?")
+      .bind(broadcast.id).first<{ admission_state: string }>();
+    const pub = await db.prepare("SELECT lease_owner FROM live_swarm_publications WHERE broadcast_id=?")
+      .bind(broadcast.id).first<{ lease_owner: string | null }>();
+    return row?.admission_state === "live" && pub?.lease_owner === null;
+  }, 10_000, "broadcast admission");
+
+  await db.prepare(
+    "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
+  ).bind(Date.now() - 45_000, broadcast.id).run();
+
+  // Save the closing intent, land its SOC on Bee, and leave replayPending=true by failing the follow-up feed read.
+  let feedCalls = 0;
+  bee.beforeFeed = async () => {
+    feedCalls++;
+    if (feedCalls >= 2) throw new Error("feed_read_unavailable_after_soc");
+  };
+  await runTick();
+  bee.beforeFeed = undefined;
+
+  const savedRow = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
+    .bind(broadcast.id).first<{ broadcast_json: string }>();
+  const savedJson = JSON.parse(savedRow!.broadcast_json) as {
+    replayPending?: boolean;
+    recovery?: { intent?: { index?: string; hash?: string } };
+  };
+  assert.equal(savedJson.replayPending, true);
+  assert.ok(savedJson.recovery?.intent?.index && savedJson.recovery.intent.hash);
+  const savedIntentIndex = savedJson.recovery.intent.index;
+  const savedIntentHash = savedJson.recovery.intent.hash;
+
+  // Move sentAtMs past SOC_QUIET_MS so attempt 0's 404 starts the overlapping newest-feed lookup.
+  await db.prepare(
+    "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.recovery.intent.sentAtMs',?) WHERE broadcast_id=?",
+  ).bind(Date.now() - 35_000, broadcast.id).run();
+
+  // First chunk read returns 404 (triggering the overlapping feed lookup), second chunk read sees the landed close,
+  // while BOTH the overlapping feed lookup and the fresh confirmation feed lookup still return the stale prior slot.
+  const priorChunk = [...bee.chunks.values()][0]!;
+  assert.ok(priorChunk, "expected prior feed chunk");
+  const priorPayload = priorChunk.slice(105);
+  let chunkReads = 0;
+  let staleFeedReads = 0;
+  const origHandle = bee.handle.bind(bee);
+  bee.handle = async (req: LocalRequest, extraHeaders?: Record<string, string>) => {
+    const path = new URL(req.url).pathname;
+    if (req.method === "GET" && path.startsWith("/chunks/")) {
+      chunkReads++;
+      if (chunkReads === 1) return new LocalResponse("not found", { status: 404, headers: extraHeaders });
+    }
+    if (req.method === "GET" && path.startsWith("/feeds/") && staleFeedReads < 2) {
+      staleFeedReads++;
+      return bytesResponse(priorPayload, {
+        status: 200,
+        headers: {
+          "content-type": "application/octet-stream",
+          "swarm-feed-index": "0000000000000000",
+          "swarm-feed-index-next": "0000000000000001",
+          ...(extraHeaders ?? {}),
+        },
+      });
+    }
+    return origHandle(req, extraHeaders);
+  };
+
+  const socBefore = bee.socPosts.length;
+  await runTick();
+  assert.equal(chunkReads, 2, "must see 404 on attempt 0 and match on attempt 1");
+  assert.equal(staleFeedReads, 2, "disagreeing overlapping lookup must trigger a fresh feed lookup");
+  assert.equal(bee.socPosts.length, socBefore, "must not resend when exact slot matched");
+  const stillPending = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
+    .bind(broadcast.id).first<{ broadcast_json: string }>();
+  assert.equal((JSON.parse(stillPending!.broadcast_json) as { replayPending?: boolean }).replayPending, true,
+    "must not settle from a disagreeing prior-slot feed lookup");
+
+  // Once the fresh feed lookup agrees with the landed slot, the next round settles with no extra upload.
+  await runTick();
+  assert.equal(bee.socPosts.length, socBefore, "must settle without another upload");
+  const settledRow = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
+    .bind(broadcast.id).first<{ broadcast_json: string }>();
+  assert.equal((JSON.parse(settledRow!.broadcast_json) as { replayPending?: boolean }).replayPending, undefined);
+  const settledPub = await db.prepare("SELECT final_sequence FROM live_swarm_publications WHERE broadcast_id=?")
+    .bind(broadcast.id).first<{ final_sequence: number | null }>();
+  assert.ok(settledPub?.final_sequence);
+  const finalEvent = await db.prepare(
+    "SELECT status, feed_index, payload_sha256 FROM live_swarm_publication_events WHERE broadcast_id=? AND sequence=?",
+  ).bind(broadcast.id, settledPub.final_sequence).first<{ status: string; feed_index: string | null; payload_sha256: string | null }>();
+  assert.equal(finalEvent?.status, "confirmed");
+  assert.equal(finalEvent?.feed_index, savedIntentIndex);
+  assert.equal(finalEvent?.payload_sha256, savedIntentHash);
   assert.deepEqual(unexpected, []);
 });
