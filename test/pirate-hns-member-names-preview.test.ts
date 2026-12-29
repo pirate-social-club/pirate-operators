@@ -207,7 +207,8 @@ test("Member Names local preview server connects C1a, C1b, C2, and local Anvil e
   }
 
   // 4a. Update length prices + royalty bps (2-step C2 plan: setLengthPrices + setRoyaltyBps)
-  const nextUiPrices = uiPrices.map((p, idx) => (idx === 1 ? { first: "10" } : p));
+  // UI index 2 is 6 characters ($5 -> $10), keeping monotonicity: 7-char $5 <= 6-char $10 <= 5-char $25.
+  const nextUiPrices = uiPrices.map((p, idx) => (idx === 2 ? { first: "10" } : p));
   const pricingDone = await previewSignAndResume(
     "harbor",
     buildC2PricingChanges(policyRes.data, nextUiPrices, "7.5"),
@@ -218,7 +219,7 @@ test("Member Names local preview server connects C1a, C1b, C2, and local Anvil e
   const policyAfterPricing = await getJson<OperatorPolicyJson>(`${base}/api/pirate-names/operator/tlds/harbor/policy`);
   assert.equal(policyAfterPricing.data.royaltyBps, 750);
   const pricesAfter = mapPolicyToLengthPrices(policyAfterPricing.data);
-  assert.deepEqual(pricesAfter[1], { first: "10" });
+  assert.deepEqual(pricesAfter[2], { first: "10" });
 
   // 4b. Toggle sales off then back on
   const salesOff = await previewSignAndResume("harbor", buildC2SalesToggleChanges(false), "setup");

@@ -194,7 +194,7 @@ export interface PreviewTldRecord {
 }
 
 export interface PreviewHandshakeConnectRecord {
-  readonly type: PreviewRecordType;
+  readonly type: "TXT" | "NS" | "GLUE4" | "AAAA" | "DS";
   readonly value: string;
   readonly status?: "matched" | "unconfirmed" | "not-found" | "mismatch" | "remove";
 }
@@ -355,7 +355,9 @@ export function mapOperatorRecordsToSetup(response: OperatorTldRecordsJson): Pre
             : row.status === "wrong"
               ? "mismatch"
               : "unconfirmed";
-    mapped.push({ type: row.type, value, status });
+    const connectType: PreviewHandshakeConnectRecord["type"] =
+      row.type === "GLUE6" ? "AAAA" : row.type;
+    mapped.push({ type: connectType, value, status });
   }
   return mapped;
 }
