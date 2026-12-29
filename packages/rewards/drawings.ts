@@ -386,6 +386,8 @@ export class ManagedDrawings {
       // An attached opening is known by its own hash, which may be one we outbid.
       const seen = [await this.source.sight(slot.opening_nonce, row?.purchase_hash ?? first?.hash),
         await this.source.sight(slot.seal_nonce, second?.hash)];
+      if (seen[1].state === "unsafe" && !second && row?.state !== "closed")
+        return { ...base, ...blocked };
       if (seen[1].state === "foreign" && row?.state !== "closed") {
         try {
           const hash = await this.source.spender(slot.seal_nonce);

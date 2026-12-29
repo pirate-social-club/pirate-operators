@@ -36,6 +36,13 @@ export function missedMarker(profileHash: string, offerId: string, commitment: s
 export const isSealWord = (value?: string): value is string =>
   typeof value === "string" && /^0x[0-9a-f]{64}$/.test(value);
 
+const hexBytes = (value: unknown): value is string =>
+  typeof value === "string" && /^0x(?:[0-9a-fA-F]{2})*$/.test(value);
+const hexQuantity = (value: unknown): value is string =>
+  typeof value === "string" && /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)$/.test(value);
+const hexAddress = (value: unknown): value is string =>
+  typeof value === "string" && /^0x[0-9a-fA-F]{40}$/.test(value);
+
 export interface AnchorSight {
   /** foreign: the nonce is consumed on the safe chain, but not by this hash. */
   state: "absent" | "unsafe" | "safe" | "foreign";
@@ -95,8 +102,11 @@ export function groupAnchors(
     const receipt = await client.request({ method: "eth_getTransactionReceipt", params: [hash] });
     insist(tx && receipt && tx.chainId === "0x18c7" && tx.hash === hash &&
       receipt.transactionHash === hash && (receipt.status === "0x1" || receipt.status === "0x0") &&
+      hexAddress(tx.from) && hexAddress(receipt.from) &&
       tx.from.toLowerCase() === operator && receipt.from.toLowerCase() === operator &&
-      tx.to?.toLowerCase() === receipt.to?.toLowerCase() &&
+      ((tx.to == null && receipt.to == null) ||
+        (hexAddress(tx.to) && hexAddress(receipt.to) && tx.to.toLowerCase() === receipt.to.toLowerCase())) &&
+      hexQuantity(tx.value) && hexBytes(tx.input) && hexQuantity(tx.nonce) &&
       agreesWithReceipt(tx, receipt),
       "reward_anchor_receipt", 409);
     const number = BigInt(receipt.blockNumber);
@@ -110,7 +120,7 @@ export function groupAnchors(
       (number !== safe.number || safe.hash === block.hash) &&
       numberToHex(BigInt(tx.nonce)) === tx.nonce,
       "reward_anchor_inclusion", 409);
-    const anchor = tx.to?.toLowerCase() === operator && tx.value === "0x0" ? tx.input : undefined;
+    const anchor = tx.to?.toLowerCase() === operator && tx.value === "0x0" ? tx.input.toLowerCase() : undefined;
     return { tx, index, anchor, proof: {
       transactionHash: hash, blockNumber: String(number), blockHash: block.hash,
       timestampMs, nonce: String(BigInt(tx.nonce)), status: receipt.status,
@@ -206,8 +216,18 @@ export function groupAnchors(
       const count = await client.request({
         method: "eth_getTransactionCount", params: [operator as Hex, numberToHex(safe.number)],
       });
+      insist(hexQuantity(count), "reward_anchor_nonce", 503);
       const consumed = BigInt(count) > BigInt(nonce);
-      if (hash === undefined) return { state: consumed ? "foreign" : "absent", safeMs };
+      if (hash === undefined) {
+        if (consumed) return { state: "foreign", safeMs };
+        // Without a stored hash, prove the nonce is also unused on the newest
+        // block so a mined-but-unsafe seal is never overwritten by close().
+        const latest = await client.request({
+          method: "eth_getTransactionCount", params: [operator as Hex, "latest"],
+        });
+        insist(hexQuantity(latest), "reward_anchor_nonce", 503);
+        return { state: BigInt(latest) > BigInt(nonce) ? "unsafe" : "absent", safeMs };
+      }
       const tx = await client.request({ method: "eth_getTransactionByHash", params: [bytes32(hash)] });
       // An early answer can still call a mined transaction pending. Only its
       // receipt then tells it apart from a foreign use of the nonce.

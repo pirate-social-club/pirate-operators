@@ -623,6 +623,56 @@ suite("a timely on-chain seal before the deadline stops a restored copy from re-
   assert.equal(await f.held(), "500");
 });
 
+suite("a restored open copy holds when the original seal is mined but unsafe, then safe", async (f) => {
+  await f.attached();
+  f.at(f.terms.cutoffAt + MINUTE);
+  f.chain.safeLag = 1;
+  f.foreign(8, rewardHash(99) as Hex);
+  f.setNow(f.terms.cutoffAt + 2 * MINUTE);
+
+  // Nonce 8 is used on latest but not yet safe: must not close or sign.
+  const waiting = await f.call("GET", "/drawings");
+  assert.deepEqual([waiting.phase, waiting.next], ["blocked", "wait"]);
+  assert.equal((await f.tick()).phase, "blocked");
+  assert.equal((await f.store.offer("drawing_01")).state, "open");
+  assert.deepEqual((await f.intents()).map((i) => i.kind), ["open"]);
+  assert.equal(await f.held(), "500");
+
+  // Once the block becomes safe, the timely seal holds the round with seal_on_chain.
+  f.chain.safeLag = 0;
+  const held = await f.call("GET", "/drawings");
+  assert.deepEqual([held.phase, held.next, held.reason], ["blocked", "wait", "seal_on_chain"]);
+  await assert.rejects(f.tick(), /reward_seal_found_on_chain/);
+  assert.equal((await f.store.offer("drawing_01")).state, "open");
+  assert.equal(await f.held(), "500");
+});
+
+for (const [label, badInput] of [
+  ["odd-length hex", "0x123"],
+  ["missing input", null],
+] as const) {
+  suite("malformed seal transaction input (" + label + ") waits and never marks missed", async (f) => {
+    await f.attached();
+    f.at(f.terms.cutoffAt + MINUTE);
+    f.foreign(8, badInput as unknown as Hex);
+    f.at(f.beforeMs + 5 * MINUTE);
+    await assert.rejects(f.tick(), /reward_anchor_receipt/);
+    assert.equal((await f.store.offer("drawing_01")).state, "open");
+    assert.equal(await f.held(), "500");
+  });
+}
+
+suite("an ordinary round on a quiet chain still closes and seals on the first cutoff tick", async (f) => {
+  await f.attached();
+  f.at(f.terms.cutoffAt);
+  const sealing = await f.tick();
+  assert.equal(sealing.phase, "sealing");
+  assert.equal((await f.store.offer("drawing_01")).state, "closed");
+  assert.deepEqual((await f.intents()).map((i) => i.kind), ["open", "seal"]);
+  f.mine();
+  assert.equal((await f.tick()).phase, "sealed");
+});
+
 suite("a fresh seal pays up to 0.3 gwei when base fee is above 0.03 gwei", async (f) => {
   await f.attached();
   f.chain.baseFee = 30_000_001;
