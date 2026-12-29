@@ -133,6 +133,7 @@ export function admittedKaraokeAdapter(options: {
       }),
       1,
       options.member,
+      false, // The ticket does not say whether the singer is proven.
     ).catch((error: unknown) => {
       // Trying again today cannot succeed, so the relay stops asking.
       const limit = speechDayLimit(error);

@@ -1,5 +1,6 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import { check, digest } from "../packages/protocol/index.ts";
+import { forUnproven } from "../packages/community/proven.ts";
 
 export const SPEECH_ADMISSION_SCHEMA = "pirate.speech-admission/1" as const;
 /** Default key generation used by standalone Telegram-only installs that do not
@@ -391,7 +392,11 @@ export class CommunitySpeechAdmission {
     );
     return input.memberDigest;
   }
-  reserve(request: SpeechReservationInput): SpeechReservation {
+  /** `proven`: whether this is for a member who has proven to be a person. If
+   * not, the day's last quarter is closed to it. Left out for the community's own
+   * work and where nobody can prove it. It is no part of the request and not
+   * saved, so a repeat after the proof is still the same request. */
+  reserve(request: SpeechReservationInput, proven?: boolean): SpeechReservation {
     const { memberDigest: _memberDigest, ...unattributed } = request,
       member = this.member(request),
       input: SpeechReservationInput = {
@@ -458,6 +463,11 @@ export class CommunitySpeechAdmission {
             .toArray().length === 0 &&
             usage.member + input.units <= this.limits.perAccountDailyUnits!,
           SPEECH_MEMBER_LIMIT,
+        );
+      if (proven === false)
+        check(
+          usage.total + input.units <= forUnproven(this.limits.dailyUnits),
+          SPEECH_COMMUNITY_LIMIT,
         );
       if (input.channel !== "website-study")
         check(

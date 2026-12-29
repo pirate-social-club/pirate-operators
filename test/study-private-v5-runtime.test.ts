@@ -9,6 +9,7 @@ import {
   path,
   recording,
 } from "./study-private-v5-runtime-fixture.ts";
+import { provenMembers } from "./fixtures/proven-members.ts";
 import {
   STUDY_OPEN_LESSON_MAX_MS,
   type StudyLesson,
@@ -1088,3 +1089,46 @@ for (const website of [true, false]) {
     },
   );
 }
+
+// Ways the proof can get lost between the page and the ledger: the learner says it
+// and not the site's own records; a take that was refused before Join is refused
+// after it, or one that was heard is heard and charged again; an account that only
+// signed in uses the last quarter; a site without the tables loses it.
+test(
+  "in Study the day's last quarter opens with the member's own proof",
+  { timeout: 60000 },
+  async () => {
+    const f = await privateStudyV5Fixture(19969, { dailyUnits: 6 });
+    try {
+      const auth = await f.login(), { lesson } = await f.start(auth);
+      const accountId = (await f.db.prepare("SELECT account_id FROM study_lessons WHERE lesson_id=?")
+        .bind(lesson.lessonId).first<string>("account_id"))!;
+      let at = lesson, sent = "";
+      const take = async () => {
+        const opened = await json<{ attempt: StudyAttempt }>(await f.post(path(lesson.lessonId) + "/attempts",
+          { presentationNumber: at.current!.presentationNumber, takeNumber: at.current!.takeNumber }, auth));
+        f.heard(opened.attempt.line.text);
+        sent = path(lesson.lessonId) + "/attempts/" + opened.attempt.attemptId + "/audio";
+        const init = recording(auth);
+        const result = await json<StudyLessonSubmission>(await f.call(sent,
+          { ...init, headers: { ...(init.headers as Record<string, string>), "x-proven": "true" } }));
+        at = result.lesson;
+        return result.attempt.failure ?? result.attempt.state;
+      };
+      const proofs = await provenMembers(f.db, f.config.communityId);
+      for (let i = 0; i < 5; i++) assert.equal(await take(), "assessed");
+      const heard = sent;
+      assert.equal(await take(), "speech_budget_exhausted");
+      assert.equal(f.calls(), 5);
+      await proofs.join(accountId);
+      // The answer to an earlier take got lost and it is sent once more.
+      assert.equal((await json<StudyLessonSubmission>(await f.call(heard, recording(auth)))).attempt.state, "assessed");
+      assert.equal(f.calls(), 5);
+      assert.equal(await take(), "assessed");
+      assert.equal(await take(), "speech_budget_exhausted");
+      assert.equal(f.calls(), 6);
+    } finally {
+      await f.dispose();
+    }
+  },
+);

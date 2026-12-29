@@ -892,6 +892,29 @@ test("the owner blocks a member, whose profile is hidden and comes back whole", 
   assert.equal((await f.call(before.avatarRef!)).status, 200);
 });
 
+// Ways the switch can go wrong: a member or a session that has ended turns it, another
+// site does it, or a second press turns it back.
+test("only the owner stops the videos of members", async (t) => {
+  const f = await removalFixture();
+  t.after(f.dispose);
+  const path = "/api/profile/operator/member-videos", { operator } = f;
+  const set = (stopped: unknown, headers: Record<string, string> = operator) => f.post(path, { stopped }, headers);
+  const state = async () => (await f.call(path, { headers: { cookie: operator.cookie } })).json();
+  assert.equal((await f.call(path)).status, 401);
+  assert.equal((await f.call(path, { headers: f.other })).status, 403);
+  for (const headers of [f.other, { cookie: operator.cookie }, { ...operator, origin: "https://other.example" }])
+    assert.equal((await set(true, headers)).status, 403);
+  assert.equal((await set("true")).status, 400);
+  assert.equal((await f.call(path, { method: "DELETE", headers: operator })).status, 405);
+  assert.deepEqual(await state(), { stopped: false });
+  for (const stopped of [true, true, false, false]) {
+    assert.deepEqual(await (await set(stopped)).json(), { stopped });
+    assert.deepEqual(await state(), { stopped });
+  }
+  assert.equal((await f.post("/api/logout", {}, operator)).status, 200);
+  assert.equal((await set(true)).status, 401);
+});
+
 test("the owner's account, the accounts of the prizes and the host of the Lives are never blocked", async (t) => {
   const f = await removalFixture();
   t.after(f.dispose);

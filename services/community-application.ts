@@ -5252,7 +5252,8 @@ export class TelegramSignupFreeStateImplementation {
       keyGeneration = policy.keyGeneration;
       sharedAdmission = true;
       admission = {
-        reserve: (reserveInput) => budget.reserve(reserveInput),
+        // Guests have no account, so none of them is a proven member.
+        reserve: (reserveInput) => budget.reserve(reserveInput, false),
         dispatch: (id) => budget.dispatch(id),
         get: (id) => budget.reservation(id),
         resolve: (id, state, evidenceDigest) =>

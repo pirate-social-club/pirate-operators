@@ -34,6 +34,8 @@ export async function dispatchStudySpeech(options: {
   channel: "website-study" | "telegram-linked";
   /** The learner's wallet from the operator's own lesson binding. */
   member?: string;
+  /** What the community says of the learner's proof, no part of the request. */
+  proven?: boolean;
   audio: Uint8Array;
   contentType: string;
   language: string;
@@ -54,6 +56,7 @@ export async function dispatchStudySpeech(options: {
       options.bodyHash,
       1,
       options.member,
+      options.proven,
     );
     check(
       !closedStudyPublication(store, parameters.lessonId) &&

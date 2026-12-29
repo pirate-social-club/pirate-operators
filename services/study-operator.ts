@@ -318,6 +318,8 @@ async function speak(
     expiresAtMs: binding.offer.expiresAt,
     channel: binding.offer.speechChannel ?? "website-study",
     member: binding.offer.learner,
+    // Telegram has no way to say that a member is proven.
+    proven: binding.offer.speechChannel === "telegram-linked" ? false : undefined,
     audio: audio.audio,
     contentType: audio.contentType,
     language: line.language,
