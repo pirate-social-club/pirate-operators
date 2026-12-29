@@ -90,10 +90,51 @@ async function verifyEffects(v: Verified, plan: Plan, step: Step, receipt: Trans
   return expiry;
 }
 
-async function canonical(reader: PinnedV4Reader, pin: Pin) {
+// An unavailable block is inconclusive. A shorter chain or a different
+// canonical hash rules out the original location of the receipt.
+export async function blockPlausible(reader: PinnedV4Reader, pin: Pin) {
+  if (pin.number > reader.block.number) return false;
+  const block = await reader.client.getBlock({ blockNumber: pin.number }).catch(() => null);
+  return block === null || (block.number === pin.number && block.hash === pin.hash);
+}
+
+export async function canonical(reader: PinnedV4Reader, pin: Pin) {
   evidence(pin.number <= reader.block.number, "checkpoint_orphaned");
   const block = await reader.client.getBlock({ blockNumber: pin.number }).catch(() => null);
   evidence(block?.hash === pin.hash && block.number === pin.number, "checkpoint_orphaned");
+}
+
+export class UnreportedEffect extends WriteIssue {
+  readonly expiry?: bigint;
+  constructor(reason: string, expiry?: bigint) {
+    super(202, reason);
+    this.expiry = expiry;
+  }
+}
+
+export async function exactEffect(v: Verified, latest: PinnedV4Reader, owner: Plan, candidate: Plan, proof: Proof) {
+  if (proof.reverted || proof.expiry === undefined) return false;
+  const { scope, terms } = candidate;
+  try {
+    return await agreed(v, latest, async reader => {
+      if (proof.method === "renew") {
+        return await reader.read(scope.registry, v.abi, "expiresAt", [terms.tokenId]) === proof.expiry;
+      }
+      if (proof.method !== "register" || owner.terms.action !== "buy" || terms.action !== "buy") return false;
+      const [, generation] = await reader.read(scope.registry, v.abi, "currentToken",
+        [scope.namespaceId, terms.label]) as [bigint, bigint, number];
+      return generation === owner.terms.generation;
+    });
+  } catch (error) {
+    if (error instanceof WriteIssue && error.status === 202) return false;
+    throw error;
+  }
+}
+
+export async function renewalEffect(v: Verified, latest: PinnedV4Reader, plan: Plan) {
+  const [safe, tip] = await Promise.all([v.reader, latest].map(reader =>
+    reader.read(plan.scope.registry, v.abi, "expiresAt", [plan.terms.tokenId]) as Promise<bigint>));
+  return { reason: safe === tip ? "missing_transaction_hash" : "heads_unsettled", expiry: safe > tip ? safe : tip };
 }
 
 // Check for an already executed handoff before evaluating fresh eligibility.
@@ -101,17 +142,18 @@ async function canonical(reader: PinnedV4Reader, pin: Pin) {
 export async function checkUnreported(v: Verified, latest: PinnedV4Reader, plan: Plan, step: Step, allowance: bigint) {
   await canonical(latest, step.baseline);
   const { terms, scope, order } = plan;
-  if (step.method === "approve" || step.method === "reset" || terms.totalCost > 0n) {
+  if (step.method === "approve" || step.method === "reset") {
     evidence(allowance === step.allowance, "missing_transaction_hash");
+    return;
   }
-  if (step.method === "approve" || step.method === "reset") return;
+  if (terms.action === "renew") {
+    const { reason, expiry } = await renewalEffect(v, latest, plan);
+    if (expiry >= terms.proposedExpiry) throw new UnreportedEffect(reason, expiry);
+    return;
+  }
   const observed = await agreed(v, latest, async reader => {
     const read = <T>(name: string, ...args: unknown[]) =>
       reader.read(scope.registry, v.abi, name, args) as Promise<T>;
-    if (terms.action === "renew") {
-      const expiry = await read<bigint>("expiresAt", terms.tokenId);
-      return expiry >= terms.proposedExpiry;
-    }
     const [, generation] = await read<[bigint, bigint, number]>("currentToken", scope.namespaceId, terms.label);
     return generation >= terms.generation && await read<Hex>("registrant", terms.tokenId) === order.signer;
   });

@@ -17,7 +17,8 @@ export type Consent = { maxRoyaltyBps: number; choice?: { makePrimary: boolean; 
 export type Step = { method: "reset" | "approve" | "register" | "renew"; baseline: Pin; allowance: bigint };
 export type Proof = Step & Pin & { hashTx: Hex; transactionIndex: number; expiry?: bigint; reverted: boolean };
 export type Progress = {
-  confirmed: Proof[]; step?: Step; pending?: Hex; hold?: string; inferred?: boolean; observed?: string; conflict?: string;
+  confirmed: Proof[]; step?: Step; pending?: Hex; hold?: string; inferred?: boolean;
+  inferredExpiry?: bigint; observed?: string; conflict?: string;
 };
 export type Plan = Quote & { quoteId: Hex; consent?: Consent; progress: Progress; version: number };
 export type CheckedPayment = { plan: Plan; progress: Progress };
@@ -27,16 +28,19 @@ export function historicalHold(reason?: string) {
 }
 
 function heldProgress(observed: Progress, current: Progress, reason: string, issued: unknown,
-                      inferred = false): Progress | undefined {
-  // Never downgrade a sticky hold to a temporary historical reason.
+                      inferred = false, expiry?: bigint): Progress | undefined {
+  const raised = expiry !== undefined && (current.inferredExpiry === undefined || expiry > current.inferredExpiry);
+  // Preserve the highest observed extension even if a shorter payment settles.
   if (current.hold && !historicalHold(current.hold)) {
-    if (inferred || historicalHold(reason) || !current.inferred) return;
-  } else if (current.hold === reason && (!current.inferred || inferred)) {
+    if (!current.inferred || historicalHold(reason) || (inferred && !raised)) return;
+    if (inferred) reason = current.hold;
+  } else if (current.hold === reason && (!current.inferred || (inferred && !raised))) {
     return;
   }
+  const indirect = inferred && (!current.hold || current.inferred);
   const update = {
-    hold: reason, observed: undefined,
-    inferred: inferred && (!current.hold || Boolean(current.inferred)) ? true : undefined,
+    hold: reason, observed: undefined, inferred: indirect || undefined,
+    inferredExpiry: indirect ? (raised ? expiry : current.inferredExpiry) : undefined,
   };
   if (current.confirmed.length !== observed.confirmed.length) return;
   if (!observed.step) {
@@ -102,7 +106,9 @@ export function explainsStep(owner: Plan, proof: Proof, candidate: Plan) {
   if (proof.reverted || proof.expiry === undefined || !step || step.method !== proof.method ||
       step.baseline.number >= proof.number) return false;
   if (proof.method === "renew") {
-    return candidate.terms.action === "renew" && proof.expiry >= candidate.terms.proposedExpiry;
+    const { inferredExpiry } = candidate.progress;
+    return candidate.terms.action === "renew" && proof.expiry >= candidate.terms.proposedExpiry &&
+      (inferredExpiry === undefined || proof.expiry >= inferredExpiry);
   }
   return proof.method === "register" && owner.terms.action === "buy" && candidate.terms.action === "buy" &&
     owner.terms.generation >= candidate.terms.generation;
@@ -166,14 +172,14 @@ export function paymentStore(path: string) {
   }
   // A poll can change the version or attach a hash without resolving the
   // observed step. Merge uncertainty into that step under the write lock.
-  function record(plan: Plan, reason: string, merge: typeof heldProgress, inferred = false) {
+  function record(plan: Plan, reason: string, merge: typeof heldProgress, inferred = false, expiry?: bigint) {
     use(db => {
       db.exec("BEGIN IMMEDIATE");
       try {
         const row = getRow(db, plan.quoteId);
         if (row) {
           const current = readPlan(row);
-          const progress = merge(plan.progress, current.progress, reason, row.issued_step, inferred);
+          const progress = merge(plan.progress, current.progress, reason, row.issued_step, inferred, expiry);
           // A receipt may have settled while the scan was reading the chain.
           const explained = progress && progress.inferred && priors(db, current).some(owner =>
             owner.progress.confirmed.some(proof => explainsStep(owner, proof, { ...current, progress })));
@@ -201,7 +207,7 @@ export function paymentStore(path: string) {
       });
     },
     hold: (plan: Plan, reason: string) => record(plan, reason, heldProgress),
-    holdPrior: (plan: Plan, reason: string) => record(plan, reason, heldProgress, true),
+    holdPrior: (plan: Plan, reason: string, expiry?: bigint) => record(plan, reason, heldProgress, true, expiry),
     observe: (plan: Plan, reason: string) => record(plan, reason, observedProgress),
     priors: (plan: Plan) => use(db => priors(db, plan)),
     quote(quote: Quote) {
@@ -212,7 +218,7 @@ export function paymentStore(path: string) {
     },
     // Only the initial acceptance can set consent. Consume proof and advance
     // that exact version together, including when two workers race on resume.
-    save(plan: Plan, progress: Progress, consent = plan.consent, verified?: CheckedPayment[]): Plan {
+    save(plan: Plan, progress: Progress, consent = plan.consent, verified?: CheckedPayment[], releaseInferred = true): Plan {
       return use(db => {
         function update(state: Progress, held: Hex | null) {
           const result = db.prepare(`UPDATE member_payment SET consent=coalesce(consent,?), progress=?, held_payment=?,
@@ -268,7 +274,7 @@ export function paymentStore(path: string) {
                 progress=json_object('confirmed', json_extract(progress,'$.confirmed'), 'conflict','already_consumed')
               WHERE held_payment=? AND json_extract(progress,'$.pending')=?
                 AND json_extract(progress,'$.hold') IS NULL`).run(key, proof.hashTx);
-            if (proof.reverted || proof.expiry === undefined) continue;
+            if (!releaseInferred || proof.reverted || proof.expiry === undefined) continue;
             // One payment can match more than one preview. Release only
             // matching inferences, in the same transaction as settlement.
             const candidates = db.prepare(`SELECT * FROM member_payment WHERE held_payment=? AND id<>?
@@ -278,7 +284,7 @@ export function paymentStore(path: string) {
               const candidate = readPlan(row);
               if (!explainsStep(owner, proof, candidate)) continue;
               db.prepare(`UPDATE member_payment SET held_payment=NULL, version=version+1,
-                progress=json_remove(progress,'$.hold','$.inferred') WHERE id=?`).run(candidate.quoteId);
+                progress=json_remove(progress,'$.hold','$.inferred','$.inferredExpiry') WHERE id=?`).run(candidate.quoteId);
             }
           }
           if (progress.step && !held && !progress.conflict) {
