@@ -233,15 +233,19 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
 
   // The phones share 50 places before any upload has one of its own. Pieces
   // for an answer that is kept already must leave them to everybody else.
-  const kept = { "X-Pirate-Upload": "8" + id.slice(1) + " 0 2", "Content-Length": 2 };
+  const kept = { "X-Pirate-Upload": "8" + id.slice(1) + " 0 64", "Content-Length": 64 };
   const once = start("a", path, kept);
-  once.client.end("xy");
+  once.client.end("x".repeat(64));
   assert.equal(await once.result, 200);
   const crowd = Array.from({ length: 51 }, (_, i) => {
     const again = start("a", path, kept, "127.0.0." + (2 + i % 3));
     again.client.write("x");
     return again;
   });
+  // Without these bytes the pieces would end by themselves after 900 ms.
+  const drip = setInterval(() => {
+    for (const { client } of crowd) if (!client.destroyed) client.write("x");
+  }, 200);
   try {
     await delay(300);
     const inTime = <T>(work: Promise<T>) => Promise.race([work, delay(1000).then(() => null)]);
@@ -252,6 +256,7 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
       "POST", ip, "", undefined, "{}")), inTime(live.result)]);
     assert.deepEqual([feed?.status, signIn?.status, file], [200, 200, 200], "repeated pieces kept the shared places");
   } finally {
+    clearInterval(drip);
     for (const { client } of crowd) client.destroy();
   }
 
