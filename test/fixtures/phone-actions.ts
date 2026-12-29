@@ -24,12 +24,13 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
     res.setHeader("Access-Control-Allow-Origin", page);
     res.setHeader("Content-Type", "application/json");
     res.setHeader("Set-Cookie", "private=never");
-    if (req.url === prefix + "profile/owner") {
+    if (req.url === prefix + "profile/owner" || req.url === prefix + "live/broadcast/" + id) {
       assert.equal(req.method, "GET");
       const token = req.headers.authorization!;
       if (token === auth("0")) res.statusCode = 401;
       const digit = token === auth("b") ? "2" : token === auth("c") ? "3" : token === auth("e") ? "4" : token === auth("f") ? "5" : "1";
-      return void res.end(JSON.stringify({ communityId: "0x" + "ab".repeat(32), accountId: digit + id.slice(1) }));
+      const account = { communityId: "0x" + "ab".repeat(32), accountId: digit + id.slice(1) };
+      return void res.end(JSON.stringify(req.url === prefix + "profile/owner" ? account : { broadcast: account }));
     }
     if (req.url === prefix + "live/active") return void res.end('{"active":null}');
     if (req.url === "/api/named/challenge") return void res.end('{"id":"1"}');

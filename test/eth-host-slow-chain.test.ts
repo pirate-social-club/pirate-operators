@@ -564,7 +564,16 @@ test("5. Through the real phone-actions entrance during chain silence, host part
     for (let i = 0; i < req.rawHeaders.length; i += 2) reqHeaders.append(req.rawHeaders[i], req.rawHeaders[i + 1]);
     const hasBody = req.method !== "GET" && req.method !== "HEAD" &&
       (req.headers["content-length"] !== undefined || req.headers["transfer-encoding"] !== undefined);
-    const body = hasBody ? Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)) : undefined;
+    let body: Buffer | undefined;
+    if (hasBody) {
+      const chunks: Buffer[] = [];
+      try {
+        for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      } catch {
+        return;
+      }
+      body = Buffer.concat(chunks);
+    }
     if (req.method === "PUT" && req.url?.endsWith("/file/segment-2.m4s")) segment2Puts++;
     const reply = await f.send(req.url!, {
       method: req.method,
@@ -578,6 +587,7 @@ test("5. Through the real phone-actions entrance during chain silence, host part
       drop();
       await pause(40);
     }
+    if (res.destroyed) return;
     res.writeHead(reply.status, Object.fromEntries(reply.headers));
     res.end(outBytes);
   });
@@ -665,24 +675,23 @@ test("5. Through the real phone-actions entrance during chain silence, host part
 
   // 1. Host sends segment-1.m4s in two parts through the real entrance.
   const seg1Id = crypto.randomUUID();
-  const seg1a = await relay("PUT", `live/broadcast/${live.id}/file/segment-1.m4s`,
-    livePutHeaders("segment-1.m4s", seg1Id, 0, 7), "pie");
+  const seg1Base = livePutHeaders("segment-1.m4s", seg1Id, 0, 7);
+  const seg1a = await relay("PUT", `live/broadcast/${live.id}/file/segment-1.m4s`, seg1Base, "pie");
   assert.equal(seg1a.status, 204, seg1a.body);
   const seg1b = await relay("PUT", `live/broadcast/${live.id}/file/segment-1.m4s`,
-    livePutHeaders("segment-1.m4s", seg1Id, 3, 7), "ce-1");
+    { ...seg1Base, [partHeader]: `${seg1Id} 3 7` }, "ce-1");
   assert.equal(seg1b.status, 201, seg1b.body);
   assert.equal(seg1b.body, '{"stored":true}');
 
   // 2. Host sends segment-2.m4s, loses the answer, and repeats the final part to recover the kept receipt.
   const seg2Id = crypto.randomUUID();
-  const lost = await relay("PUT", `live/broadcast/${live.id}/file/segment-2.m4s`,
-    livePutHeaders("segment-2.m4s", seg2Id, 0, 7), "piece-2", true);
+  const seg2Headers = livePutHeaders("segment-2.m4s", seg2Id, 0, 7);
+  const lost = await relay("PUT", `live/broadcast/${live.id}/file/segment-2.m4s`, seg2Headers, "piece-2", true);
   assert.equal(lost.status, 0);
   await pause(120);
   assert.equal(segment2Puts, 1);
 
-  const replayed = await relay("PUT", `live/broadcast/${live.id}/file/segment-2.m4s`,
-    livePutHeaders("segment-2.m4s", seg2Id, 0, 7), "piece-2");
+  const replayed = await relay("PUT", `live/broadcast/${live.id}/file/segment-2.m4s`, seg2Headers, "piece-2");
   assert.equal(replayed.status, 201, replayed.body);
   assert.equal(replayed.body, '{"stored":true}');
   assert.equal(segment2Puts, 1, "replay must serve the kept receipt without a second upstream PUT");
@@ -708,8 +717,7 @@ test("5. Through the real phone-actions entrance during chain silence, host part
   // 5. Blocked host is refused at once for both replay and new pieces during silence.
   await f.db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,?)")
     .bind(blockKey(f.hostAccountId), "{}").run();
-  const blockedReplay = await relay("PUT", `live/broadcast/${live.id}/file/segment-2.m4s`,
-    livePutHeaders("segment-2.m4s", seg2Id, 0, 7), "piece-2");
+  const blockedReplay = await relay("PUT", `live/broadcast/${live.id}/file/segment-2.m4s`, seg2Headers, "piece-2");
   assert.equal(blockedReplay.status, 403, blockedReplay.body);
   const blockedPut = await relay("PUT", `live/broadcast/${live.id}/file/segment-3.m4s`,
     livePutHeaders("segment-3.m4s", crypto.randomUUID(), 0, 7), "piece-3");
@@ -761,8 +769,18 @@ test("6. Preparing broadcast counts only while not expired; OPTIONS and unknown 
   assert.equal((await f.ethGet(`live/broadcast/${prep.id}`)).status, 200);
 
   // An expired preparing broadcast does not count as running during silence.
-  const expiredPrep = await f.insertBroadcast({
-    state: "preparing", slug: "eth-prep-expired", lastAtMs: Date.now() - 60_000,
+  await t.test("expired preparing broadcast is refused during silence", async (st) => {
+    const ef = await setupFixture(st);
+    const active = await ef.insertBroadcast({ state: "live", slug: "eth-seed" });
+    assert.equal((await ef.ethPost(`live/broadcast/${active.id}/heartbeat`, active.capture, { failed: false })).status, 200);
+    await ef.settled();
+    await ef.db.prepare("DELETE FROM live_broadcasts WHERE broadcast_id=?").bind(active.id).run();
+    const expiredPrep = await ef.insertBroadcast({
+      state: "preparing", slug: "eth-prep-expired", lastAtMs: Date.now() - 60_000,
+    });
+    ef.state.chainMode = "silent";
+    ef.state.later += 50_000;
+    assert.equal((await ef.ethGet(`live/broadcast/${expiredPrep.id}`)).status, 503);
+    assert.equal((await ef.ethGet("live/active")).status, 503);
   });
-  assert.equal((await f.ethGet(`live/broadcast/${expiredPrep.id}`)).status, 503);
 });
