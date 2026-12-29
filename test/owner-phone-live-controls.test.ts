@@ -334,9 +334,9 @@ test("owner can hide an ended Live replay for good and pause/reopen chat on a ru
   };
   assert.equal(pausedMeta.broadcast.chatPaused, true);
 
-  // Chat send is rejected while paused.
+  // Chat send is rejected while paused with 409 (not 403, so clients never treat it as a lost sign-in).
   const blockedChat = await sendChat(memberLogin.token, "while paused");
-  assert.equal(blockedChat.status, 403);
+  assert.equal(blockedChat.status, 409);
   assert.equal(((await blockedChat.json()) as { error?: string }).error, "live_chat_paused");
 
   // Owner reopens chat.

@@ -1168,7 +1168,7 @@ export function LiveWatchPage(props: {
                       view={chatView}
                       words={chatWords}
                     />
-                    <Show when={!current().chatPaused} fallback={
+                    <Show when={!current().chatPaused && !props.chat?.paused?.()} fallback={
                       <p class="rounded-full bg-black/60 px-3 py-1.5 text-sm font-medium text-white/90">{t("chatPaused")}</p>
                     }>
                       <LiveChatField chat={props.chat!} picture view={chatView} words={chatWords} />
@@ -1234,7 +1234,7 @@ export function LiveWatchPage(props: {
                   chat={shownChat()}
                   class={cn("h-[83dvh]", ratio() > 1 ? "w-[300px]" : "w-[340px]")}
                   hostId={broadcast()?.authorId}
-                  paused={broadcast()?.chatPaused}
+                  paused={broadcast()?.chatPaused || shownChat().paused?.()}
                   pausedLabel={t("chatPaused")}
                   view={chatView}
                   words={chatWords}

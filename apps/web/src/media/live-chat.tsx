@@ -23,7 +23,7 @@ export interface LiveChat {
   readonly messages: () => readonly LiveChatMessage[];
   readonly access: () => "ready" | "signed-out" | "signing-in";
   /** Answers once the message is in `messages`. Only a person's own Send calls it. */
-  readonly send: (text: string) => Promise<"sent" | "too-fast" | "failed">;
+  readonly send: (text: string) => Promise<"sent" | "too-fast" | "failed" | "paused">;
   /** Opens sign-in over the live, which keeps playing. */
   readonly signIn: () => void;
   /** True while the owner has paused chat on this running Live. */
@@ -184,6 +184,7 @@ export function LiveChatField(props: {
     setSending(true);
     const answer = await props.chat.send(text).catch(() => "failed" as const);
     setSending(false);
+    if (answer === "paused") return;
     if (answer !== "sent") return void setProblem(answer);
     setDraft("");
     setSent((count) => count + 1);
