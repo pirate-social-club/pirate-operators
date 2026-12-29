@@ -1211,3 +1211,63 @@ test("unguarded or unknown-kind messages default to short pauses while allowlist
   );
   assert.deepEqual(sent, []);
 });
+
+test("a daily-limit message unconfirmed at 23:50 is not sent at 00:20", async (t) => {
+  const f = await botFixture();
+  t.after(f.dispose);
+  const member = chatActor(95201);
+  f.grants.start(member);
+
+  // Align clock to 23:50:00 UTC.
+  const startOfDay = Math.floor(f.now() / 86_400_000) * 86_400_000;
+  const at2350 = startOfDay + 23 * 3_600_000 + 50 * 60_000;
+  if (at2350 > f.now()) f.advance(at2350 - f.now());
+
+  let telegramDown = true;
+  const sent: string[] = [];
+  const api = telegramApi(apiConfig, (async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
+    if (telegramDown) return new Response("bad gateway", { status: 502 });
+    sent.push(String(body.text ?? ""));
+    return Response.json({ ok: true, result: { message_id: 990 + sent.length } });
+  }) as typeof fetch);
+
+  const outbox = new TelegramOutbox(f.grants, api);
+  const bot = new TelegramBot({ ...f.botOptions, outbox });
+  f.store.set(`active-session:${actorKey(member)}`, "lesson-midnight");
+  f.store.set("speech-job:daily-limit-job", {
+    id: "daily-limit-job",
+    actor: member,
+    mode: "linked",
+    lessonId: "lesson-midnight",
+    songKey: "song-1",
+    line: { postId: "post-1" },
+    state: "applied",
+    grade: null,
+    failure: "speech_member_daily_limit_reached",
+    resultView: { id: "lesson-midnight", status: "active", mode: "linked" },
+    rendered: false,
+    nextAt: f.now(),
+  });
+  await bot.processWork("daily-limit-job");
+
+  // Short pauses exhaust at ~23:52:35 UTC; Telegram comes back at 00:20:00 UTC.
+  for (const pause of [5_000, 30_000, 120_000]) {
+    await outbox.drain(member);
+    const row = f.store.get<TelegramOutbound>(`outbox:${actorKey(member)}:0000000000000001`)!;
+    assert.equal(row.state, "pending");
+    assert.equal(row.nextAt - f.now(), pause);
+    f.advance(pause);
+  }
+  await outbox.drain(member);
+  const ended = f.store.get<TelegramOutbound>(`outbox:${actorKey(member)}:0000000000000001`)!;
+  assert.equal(ended.state, "unknown");
+  assert.equal(ended.unrecoverable, true);
+  assert.equal(ended.tries, 4);
+
+  // Advance to 00:20:00 UTC with Telegram healthy: nothing is sent.
+  telegramDown = false;
+  f.advance(27 * 60_000 + 25_000);
+  await bot.tick();
+  assert.deepEqual(sent, []);
+});

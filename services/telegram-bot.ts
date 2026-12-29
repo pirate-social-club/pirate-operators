@@ -743,8 +743,16 @@ export class TelegramBot {
     grants.store.transaction(() => {
       const current = grants.store.get<TelegramStudyWork>(`speech-job:${id}`)!;
       if (!current || current.rendered) return;
+      // Daily-limit replies say "Try again tomorrow" and lose their sense after
+      // midnight, so they omit sessionId and use the default short pauses.
+      const dailyLimit =
+        !withdrawn &&
+        !job.grade &&
+        (job.failure === "speech_member_daily_limit_reached" ||
+          job.failure === "speech_capacity_unavailable" ||
+          job.failure === "speech_budget_exhausted");
       const guard = {
-        ...(withdrawn ? {} : { sessionId: job.lessonId }),
+        ...(withdrawn || dailyLimit ? {} : { sessionId: job.lessonId }),
         ...(job.grant ? { grantId: job.grant.id, authorityVersion: job.grant.authorityVersion } : {}),
       };
       messages.forEach((message, index) => {
