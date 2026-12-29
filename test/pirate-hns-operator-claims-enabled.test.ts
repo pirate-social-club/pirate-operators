@@ -638,9 +638,12 @@ test("Operator claimsEnabled route (single-transaction): auth, CSRF, GET agreeme
 
     const snapSettledPause = await stack.testClient.snapshot();
     try {
+      const baseSrcSettled = await stack.sourceOptions();
+      let settledNow = baseSrcSettled.now!();
       const settledPause = await callApi("POST", "fleet", { claimsEnabled: true, reviewedVersion: closedVer }, {
         auth: "admin",
         patch: {
+          sourceOptions: { ...baseSrcSettled, rpcUrl: proxyUrl.href, rpcRetry: { maxRetries: 0 }, now: () => settledNow },
           verifySignerConfig: async () => {
             const now = await stack.currentNow();
             const pauseAtt = {
@@ -649,6 +652,7 @@ test("Operator claimsEnabled route (single-transaction): auth, CSRF, GET agreeme
             };
             await stack.writeReg(1, "pauseNamespace", [pauseAtt, await stack.signAttestation(pauseAtt)]);
             await stack.settle();
+            settledNow = await stack.currentNow();
             return { ok: true };
           },
         },
