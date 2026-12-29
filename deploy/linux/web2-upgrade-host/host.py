@@ -63,24 +63,81 @@ def utc_words(iso):
     return re.sub(r"\.\d+Z$|Z$", " UTC", iso.replace("T", " "))
 
 
-def down_live_words(code, detail, giving_up):
+def live_give_up_payload(code, detail):
+    if code not in DOWN_GIVABLE or not isinstance(detail, dict):
+        return None
     live_id = detail.get("id")
-    if not live_id:
-        return "The site is down and has an unfinished Live whose id could not be read safely. Nothing was stopped or changed."
-    storage_until = detail.get("storageUntil")
-    storage = f"its storage is paid until {utc_words(storage_until)}" if storage_until else "when its storage ends could not be read"
+    if not isinstance(live_id, str) or not live_id:
+        return None
+    paid = code != "web2_live_capture_active"
+    state = detail.get("state")
+    if state not in ("preparing", "live", "ended", None):
+        state = None
+    replay_until = detail.get("replayUntil") if isinstance(detail.get("replayUntil"), str) else None
+    payment_state = detail.get("paymentState")
+    if payment_state not in ("none", "releasable", "spent", "unknown"):
+        payment_state = "none" if not paid else "unknown"
+    if not paid:
+        payment_state = "none"
+    active_upload = bool(detail.get("activeUpload"))
     if code == "web2_live_paid_capture_active":
-        lost = f"Live {live_id} is still recorded as running or being prepared. Giving it up ends that broadcast for good; its payment cannot be reused, and {storage}."
-        kept = "Already stored pieces, any separate waiting payment, and the rest of the community's data are not lost."
+        if state == "preparing":
+            loss = f"Paid Live {live_id} is recorded as being prepared. Giving it up ends that broadcast start before it goes on air."
+        else:
+            loss = f"Paid Live {live_id} is recorded as running. Giving it up ends that broadcast for good and may lose unconfirmed pieces and its replay."
     elif code == "web2_live_paid_replay_unsettled":
-        lost = f"The replay of ended Live {live_id} is unfinished. Giving it up may lose that replay; the broadcast already ended, its payment cannot be reused, and {storage}."
-        kept = "Already confirmed replay pieces, any separate waiting payment, and the rest of the community's data are not lost."
+        if active_upload:
+            loss = f"Ended paid Live {live_id} still has unfinished media uploads for its replay. Giving it up may lose those unconfirmed pieces and that replay."
+        else:
+            loss = f"The replay of ended paid Live {live_id} is unfinished. Giving it up may lose that replay; the broadcast already ended."
     else:
-        lost = f"Free Live {live_id} is still recorded as running or being prepared. Giving it up ends that broadcast for good; no payment was made."
-        kept = "Already stored pieces and the rest of the community's data are not lost."
+        if state == "preparing":
+            loss = f"Free Live {live_id} is recorded as being prepared. Giving it up ends that broadcast start for good."
+        else:
+            loss = f"Free Live {live_id} is recorded as running. Giving it up ends that broadcast for good."
+    if payment_state == "none":
+        payment = "Payment: no payment was made for this Live."
+    elif payment_state == "releasable":
+        payment = "Payment: no playlist was confirmed for this preparing start, so retiring the failed start may still release its payment for reuse if enough paid storage remains."
+    elif payment_state == "spent":
+        payment = "Payment: its payment was already used and cannot be reused."
+    else:
+        payment = "Payment: whether its payment can be reused could not be determined from the local database."
+    if paid:
+        if replay_until:
+            replay_part = (f"Its planned replay window ends at {utc_words(replay_until)}." if state == "preparing"
+                           else f"Its replay expires at {utc_words(replay_until)}.")
+        else:
+            replay_part = "When its replay expires could not be read from the local database."
+        storage = f"Replay and storage: {replay_part} When its paid storage funding expires is not stored in the local database (unknown offline)."
+        kept = "Not lost: already stored and confirmed pieces, any separate waiting paid Live or open quote, and the rest of the community's data stay untouched. The database is not changed, so a way back to the old version still works."
+    else:
+        if replay_until:
+            storage = f"Replay: its replay window ends at {utc_words(replay_until)}; no paid storage was purchased."
+        else:
+            storage = "Replay: when its replay window ends could not be read; no paid storage was purchased."
+        kept = "Not lost: already stored pieces and the rest of the community's data stay untouched. The database is not changed, so a way back to the old version still works."
+    return {
+        "id": live_id,
+        "code": code,
+        "paid": paid,
+        "state": state,
+        "replayUntil": replay_until,
+        "storageFundingUntil": None,
+        "paymentState": payment_state,
+        **({"activeUpload": True} if active_upload else {}),
+        "consequences": [loss, payment, storage, kept],
+    }
+
+
+def down_live_words(code, detail, giving_up):
+    payload = live_give_up_payload(code, detail)
+    if payload is None:
+        return "The site is down and has an unfinished Live whose id could not be read safely. Nothing was stopped or changed."
+    summary = " ".join(payload["consequences"])
     if giving_up:
-        return f"The site is down and --give-up-live was given. {lost} {kept} The database is not changed, so a way back to the old version still works."
-    return f"The site is down, so it cannot finish this Live. {lost} {kept} Repeat with --give-up-live {live_id} to install this repair anyway."
+        return f"The site is down and --give-up-live was given. {summary}"
+    return f"The site is down, so it cannot finish this Live. {summary} Repeat with --give-up-live {payload['id']} to install this repair anyway."
 WHY = {
     "full": "It is copied beside the backups to look at it, and there is no room. Free or add space on that disk, then repeat the command.",
     "busy": "The site wrote to it during every try. Repeat the command, best when few people use the site.",
@@ -285,14 +342,16 @@ def private_units(h, stage, pins, running=True):
                     and h.show(unit, "NeedDaemonReload") == "no" and not h.show(unit, "DropInPaths"), reason)
 
 
-def site_down(h):
+def site_down(h, ignore_stopped=False):
     """No answer for a minute, so that one lost answer never counts. A site that
     this upgrade has stopped itself was down only if the switch saw that."""
-    if h.done.get("stopped") and not h.done.get("priorDown"):
+    if not ignore_stopped and h.done.get("stopped") and not h.done.get("priorDown"):
         return False
     deadline = time.monotonic() + DOWN_WAIT
+    probes = 0
     while not h.site_up():
-        if time.monotonic() >= deadline:
+        probes += 1
+        if time.monotonic() >= deadline and (probes >= 2 or DOWN_WAIT <= 0):
             return True
         time.sleep(3)
     return False
@@ -389,8 +448,14 @@ class Host(Machine):
     warned = False
     writer_noted = False
     give_up_live = None
+    live_down_confirmed = False
     live_needed_down = False
+    live_give_up = None
+    live_approval_required = False
     live_noted = False
+
+    def site_down_live(self, ignore_stopped=False):
+        return site_down(self, ignore_stopped=ignore_stopped)
 
     def hold_updates(self, down=False):
         """To the end, except while the owner is awaited. An update can restart the key agent."""
@@ -451,22 +516,32 @@ class Host(Machine):
 
     def check_live(self):
         """While the site runs, so that it can finish the work and nobody has to
-        approve again. On a site proven down, waiting paid orders and open quotes
-        are kept for the repaired release, and one named blocking Live can be
-        given up explicitly with --give-up-live."""
+        approve again. On a site proven down by sustained outage confirmation,
+        waiting paid orders and open quotes are kept for the repaired release,
+        and one named blocking Live can be given up after fresh owner approval
+        of that exact Live and its consequences."""
         stopped = bool(self.done.get("stopped"))
         give_up = self.done.get("giveUpLive") if stopped else self.give_up_live
         if not stopped and not give_up:
             row = self.helper("live-work", service=self.facts["service"])
             code = row.get("code")
             if code is None:
+                self.live_down_confirmed = False
+                self.live_needed_down = False
+                self.live_give_up = None
                 return
             require(code not in ("web2_live_paid_state_unavailable", "web2_live_state_unavailable"), "live_work_unknown", code=code,
                     next=UNREADABLE + WHY[row.get("why")])
         else:
             row, code = None, None
-        down = bool(self.done.get("priorDown")) if stopped else site_down(self)
+        if stopped:
+            # Separate confirmed outage evidence is required for the Live exception, never single-probe priorDown.
+            down = bool(self.done.get("priorLiveDown")) and not self.site_up()
+        else:
+            down = site_down(self)
+            self.live_down_confirmed = down
         if not down:
+            self.live_down_confirmed = False
             if give_up:
                 raise Stop("give_up_live_requires_down_site", liveId=give_up,
                            next="The site is running, so --give-up-live cannot be used. End the Live on the running site and repeat without --give-up-live.")
@@ -487,25 +562,48 @@ class Host(Machine):
         if code is not None:
             blocking = row.get("blocking") if isinstance(row.get("blocking"), dict) else None
             live_id = blocking.get("id") if blocking else None
-            storage_until = blocking.get("storageUntil") if blocking else None
+            replay_until = blocking.get("replayUntil") if blocking else None
+            payment_state = blocking.get("paymentState") if blocking else None
             note = (down_live_words(code, blocking, False) if code in DOWN_GIVABLE and blocking
                     else UNFINISHED.get(code, "The state of the lives does not fit this site. Repeating does not help."))
             raise Stop("live_work_unfinished", code=code,
                        **({"until": until} if until else {}),
                        **({"liveId": live_id} if live_id else {}),
-                       **({"storageUntil": storage_until} if storage_until else {}),
+                       **({"replayUntil": replay_until} if replay_until else {}),
+                       **({"paymentState": payment_state} if payment_state else {}),
                        next=note)
         abandoned = row.get("abandoned") if isinstance(row.get("abandoned"), dict) else None
         waiting = row.get("waitingOrders") if isinstance(row.get("waitingOrders"), dict) else None
         if give_up and not abandoned and not stopped:
             raise Stop("give_up_live_not_needed", liveId=give_up,
                        next="No blocking Live with that id was found. Waiting payments stay untouched and do not need --give-up-live. Repeat without --give-up-live.")
+        payload = live_give_up_payload(abandoned.get("code"), abandoned) if abandoned else None
+        if abandoned:
+            require(payload is not None, "live_work_unfinished", code=abandoned.get("code"),
+                    next="The site is down and has an unfinished Live whose id could not be read safely. Nothing was stopped or changed.")
+            self.live_give_up = payload
+            if getattr(self, "live_approval_required", False):
+                owner_row = self.done.get("owner")
+                approved = owner_row.get("giveUpLive") if isinstance(owner_row, dict) else None
+                if not (isinstance(approved, dict)
+                        and approved.get("id") == payload["id"]
+                        and approved.get("code") == payload["code"]
+                        and approved.get("consequenceSha256") == canonical_digest(payload)):
+                    if not stopped and hasattr(self, "drop"):
+                        self.drop("owner")
+                        self.save("attempt", self.attempt())
+                    raise Stop("owner_approval_needed_again", liveId=payload["id"],
+                               next="The owner must freshly approve giving up this exact Live and its current consequences on the approval page before anything is stopped.")
+        else:
+            self.live_give_up = None
         if abandoned or waiting:
             self.live_needed_down = True
         if not self.live_noted:
             if abandoned:
                 say(warning="live_given_up", code=abandoned.get("code"), liveId=abandoned.get("id"),
-                    **({"storageUntil": abandoned["storageUntil"]} if abandoned.get("storageUntil") else {}),
+                    **({"replayUntil": abandoned["replayUntil"]} if abandoned.get("replayUntil") else {}),
+                    storageFundingUntil=None,
+                    **({"paymentState": abandoned["paymentState"]} if abandoned.get("paymentState") else {}),
                     next=down_live_words(abandoned.get("code"), abandoned, True))
             if waiting:
                 parts = []
@@ -652,8 +750,16 @@ class Host(Machine):
                 raise Stop(reason, checkedPrimary={**self.facts["names"]["primary"], "origin": self.facts["origin"]})
         self.operation_file()
         row = self.done["owner"]
-        record = json.loads(self.page_tool("verify", row["page"], row["pageSha256"]).stdout)["commitment"]
+        verified = json.loads(self.page_tool("verify", row["page"], row["pageSha256"]).stdout)
+        record = verified["commitment"]
         require(canonical_digest(record) == row["commitmentSha256"], "owner_approval_changed")
+        give_up = self.done.get("giveUpLive") if self.done.get("stopped") else self.give_up_live
+        approved_live = row.get("giveUpLive")
+        if give_up:
+            require(isinstance(approved_live, dict) and verified.get("giveUpLive") == approved_live
+                    and approved_live.get("id") == give_up, "owner_approval_needed_again")
+        else:
+            require(approved_live is None and verified.get("giveUpLive") is None, "owner_approval_needed_again")
 
     def systemctl(self, *args):
         self.run(["/usr/bin/systemctl", *args])

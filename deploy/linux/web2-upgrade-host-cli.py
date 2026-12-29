@@ -88,7 +88,7 @@ def goes_on(*_):
 
 
 def arguments(argv):
-    rest, flags, site, units, give_up_live = [], set(), None, {}, None
+    rest, flags, site, units = [], set(), None, {}
     argv = list(argv)
     while argv:
         word = argv.pop(0)
@@ -96,8 +96,8 @@ def arguments(argv):
             flags.add(word)
         elif word == "--site" and argv:
             site = argv.pop(0)
-        elif word == "--give-up-live" and argv and give_up_live is None and LIVE_ID.fullmatch(argv[0]):
-            give_up_live = argv.pop(0)
+        elif word == "--give-up-live" and argv and "giveUpLive" not in units and LIVE_ID.fullmatch(argv[0]):
+            units["giveUpLive"] = argv.pop(0)
         elif word in SPEECH and argv and re.fullmatch("[1-9][0-9]{0,8}", argv[0]):
             units[SPEECH[word]] = int(argv.pop(0))
         else:
@@ -107,11 +107,11 @@ def arguments(argv):
     if len(rest) != 2 or not re.fullmatch("[0-9a-f]{64}", rest[1]) or (site and not re.fullmatch("[a-z0-9][a-z0-9-]{0,99}", site)):
         refuse("usage", usage=USAGE)
     if re.fullmatch("[0-9a-f]{40}", rest[0]) and not os.path.isdir(rest[0]):
-        return rest[0], rest[1], flags, site, units, give_up_live
+        return rest[0], rest[1], flags, site, units
     folder = os.path.abspath(rest[0])
     if UNSAFE.search(folder):
         refuse("release_folder_name_unsafe", next="Use a folder name without spaces or special characters.")
-    return Path(folder), rest[1], flags, site, units, give_up_live
+    return Path(folder), rest[1], flags, site, units
 
 
 def make_room(site, digest, busy):
@@ -312,6 +312,12 @@ def after_switch_silent(site, finished=True):
 
 
 def upgrade(folder, digest, flags, site, units=None, give_up_live=None):
+    units = dict(units) if units else {}
+    if give_up_live is None:
+        give_up_live = units.pop("giveUpLive", None)
+    else:
+        units.pop("giveUpLive", None)
+    units = units or None
     sys.path.insert(0, str(Path(__file__).resolve().parent / "web2-upgrade-host"))
     from base import PYTHON, Stop, say
     from clean import clean
@@ -394,7 +400,7 @@ def upgrade(folder, digest, flags, site, units=None, give_up_live=None):
         if not begun and "--continue" not in flags:
             if stage == "rolled_back":
                 say(status="last_attempt_went_back", next="This run prepares a new attempt and asks the owner again.")
-                for key in ("refused", "stopped", "priorDown", "priorActive", "priorContainerRunning", "giveUpLive"):
+                for key in ("refused", "stopped", "priorDown", "priorLiveDown", "priorActive", "priorAgentActive", "priorEnabled", "priorContainerRunning", "giveUpLive"):
                     h.done.pop(key, None)
                 h.save("stage", "ready")
             prepare = Approved(h, folder)
@@ -448,7 +454,8 @@ def upgrade(folder, digest, flags, site, units=None, give_up_live=None):
 
 
 def main(argv):
-    folder, digest, flags, site, units, give_up_live = arguments(argv)
+    folder, digest, flags, site, units = arguments(argv)
+    give_up_live = units.get("giveUpLive")
     if not (sys.flags.isolated and sys.dont_write_bytecode) or os.geteuid() != 0:
         refuse("run_as_root_with_python3_-I_-B")
     os.umask(0o022)

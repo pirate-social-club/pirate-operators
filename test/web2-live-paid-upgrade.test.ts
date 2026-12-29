@@ -619,8 +619,8 @@ test("the check reads a private copy, including the write-ahead log", async t =>
 
 test("on a down site, waiting orders stay intact and only the named blocking Live can be given up", async t => {
   const f = await database(t);
-  const storageUntil = now + 3_600_000;
-  const iso = new Date(storageUntil).toISOString();
+  const replayUntilMs = now + 3_600_000;
+  const iso = new Date(replayUntilMs).toISOString();
 
   // Paid unused order and open quote: up site refuses both; down site keeps both untouched.
   f.order("waiting-paid", { tx });
@@ -632,11 +632,13 @@ test("on a down site, waiting orders stay intact and only the named blocking Liv
   assert.equal(downWaiting.abandoned, undefined);
 
   // Active paid capture with a pending upload for the same broadcast_id.
-  f.broadcast("live-1", "live", { replayUntilMs: storageUntil, hostCapture: { id: "c1", lastAtMs: now } }, null);
+  f.broadcast("live-1", "live", { replayUntilMs, hostCapture: { id: "c1", lastAtMs: now } }, null);
   f.event("live-1", "uploading");
   const blocked = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true });
   assert.equal(blocked.code, "web2_live_paid_capture_active");
-  assert.deepEqual(blocked.blocking, { id: "b-live-1", paid: true, state: "live", storageUntil: iso });
+  assert.deepEqual(blocked.blocking, {
+    id: "b-live-1", paid: true, state: "live", replayUntil: iso, storageFundingUntil: null, paymentState: "spent",
+  });
 
   // Wrong id does not bypass.
   const wrong = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true, abandonLiveId: "other-live" });
@@ -648,15 +650,19 @@ test("on a down site, waiting orders stay intact and only the named blocking Liv
   assert.equal(givenUp.code, null);
   assert.equal(givenUp.abandoned?.id, "b-live-1");
   assert.equal(givenUp.abandoned?.code, "web2_live_paid_capture_active");
-  assert.equal(givenUp.abandoned?.storageUntil, iso);
+  assert.equal(givenUp.abandoned?.replayUntil, iso);
+  assert.equal(givenUp.abandoned?.storageFundingUntil, null);
+  assert.equal(givenUp.abandoned?.paymentState, "spent");
   assert.deepEqual(givenUp.waitingOrders, { paid: 1, quote: true });
 
   // A second blocking Live (unsettled replay) still refuses when only b-live-1 is named.
-  f.broadcast("live-2", "ended", { replayPending: true, replayUntilMs: storageUntil, endReason: "grace_expired", recovery: { source: 1, closing: 2, intent: { index: "00", hash: "ab" } } }, null);
+  f.broadcast("live-2", "ended", { replayPending: true, replayUntilMs, endReason: "grace_expired", recovery: { source: 1, closing: 2, intent: { index: "00", hash: "ab" } } }, null);
   const secondBlocked = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true, abandonLiveId: "b-live-1" });
   assert.match(secondBlocked.code ?? "", /^web2_live_paid_replay_unsettled/);
   assert.equal(secondBlocked.blocking?.id, "b-live-2");
-  assert.equal(secondBlocked.blocking?.storageUntil, iso);
+  assert.equal(secondBlocked.blocking?.replayUntil, iso);
+  assert.equal(secondBlocked.blocking?.storageFundingUntil, null);
+  assert.equal(secondBlocked.blocking?.paymentState, "spent");
 
   // Free live active capture: only exact id passes.
   const freePolicy = { ...f.policy, live: fixed };
@@ -664,6 +670,7 @@ test("on a down site, waiting orders stay intact and only the named blocking Liv
   assert.equal(freeBlocked.code, "web2_live_capture_active");
   assert.equal(freeBlocked.blocking?.id, "b-live-1");
   assert.equal(freeBlocked.blocking?.paid, false);
+  assert.equal(freeBlocked.blocking?.paymentState, "none");
   const freeGivenUp = await inspectFreeLiveState(freePolicy, now, { abandonLiveId: "b-live-1" });
   assert.equal(freeGivenUp.code, null);
   assert.equal(freeGivenUp.abandoned?.id, "b-live-1");

@@ -29,11 +29,15 @@ export interface LiveStateCheckOptions {
   abandonLiveId?: string;
 }
 
+export type LivePaymentState = "none" | "releasable" | "spent" | "unknown";
+
 export interface LiveWorkDetail {
   id: string | null;
   paid: boolean;
   state: "preparing" | "live" | "ended" | null;
-  storageUntil: string | null;
+  replayUntil: string | null;
+  storageFundingUntil: null;
+  paymentState: LivePaymentState;
   activeUpload?: boolean;
 }
 
@@ -79,16 +83,26 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
     any("SELECT 1 FROM live_swarm_publications WHERE replace(lower(feed_owner),'0x','')<>?", feedOwner))
     return refuse("web2_live_paid_state_mismatch");
   let abandoned: (LiveWorkDetail & { code: string }) | undefined;
-  const activeRows = db.prepare(`SELECT broadcast_id AS id, admission_state AS state,
-      CASE WHEN json_type(broadcast_json,'$.replayUntilMs') IN ('integer','real')
-        THEN json_extract(broadcast_json,'$.replayUntilMs') END AS until
-    FROM live_broadcasts WHERE admission_state IN ('preparing','live')
-    ORDER BY created_at_ms ASC, broadcast_id ASC`).all();
+  const activeRows = db.prepare(`SELECT b.broadcast_id AS id, b.admission_state AS state,
+      CASE WHEN json_type(b.broadcast_json,'$.replayUntilMs') IN ('integer','real')
+        THEN json_extract(b.broadcast_json,'$.replayUntilMs') END AS until,
+      EXISTS (SELECT 1 FROM live_swarm_publication_events e
+        WHERE e.community_id=b.community_id AND e.broadcast_id=b.broadcast_id
+          AND e.kind='playlist' AND e.status='confirmed') AS confirmed_playlist
+    FROM live_broadcasts b WHERE b.admission_state IN ('preparing','live')
+    ORDER BY b.created_at_ms ASC, b.broadcast_id ASC`).all();
   const blockingActive: LiveWorkDetail[] = [];
   for (const row of activeRows) {
     const id = safeLiveId(row.id);
+    const state = safeState(row.state);
     const untilMs = validUntilMs(row.until);
-    const detail: LiveWorkDetail = { id, paid: true, state: safeState(row.state), storageUntil: untilMs ? new Date(untilMs).toISOString() : null };
+    const paymentState: LivePaymentState = state === "preparing"
+      ? (row.confirmed_playlist === 1 ? "spent" : "releasable")
+      : (state === "live" ? "spent" : "unknown");
+    const detail: LiveWorkDetail = {
+      id, paid: true, state, replayUntil: untilMs ? new Date(untilMs).toISOString() : null,
+      storageFundingUntil: null, paymentState,
+    };
     if (abandonId && id === abandonId) {
       if (!abandoned) abandoned = { ...detail, code: "web2_live_paid_capture_active" };
     } else blockingActive.push(detail);
@@ -110,9 +124,12 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
   const blockingUploads: LiveWorkDetail[] = [];
   for (const row of uploadRows) {
     const id = safeLiveId(row.id);
+    const state = safeState(row.state);
     const untilMs = validUntilMs(row.until);
+    const paymentState: LivePaymentState = state === "ended" || state === "live" ? "spent" : "unknown";
     const detail: LiveWorkDetail = {
-      id, paid: true, state: safeState(row.state), storageUntil: untilMs ? new Date(untilMs).toISOString() : null, activeUpload: true,
+      id, paid: true, state, replayUntil: untilMs ? new Date(untilMs).toISOString() : null,
+      storageFundingUntil: null, paymentState, activeUpload: true,
     };
     if (abandonId && id === abandonId) {
       if (!abandoned) abandoned = { ...detail, code: UNSETTLED };
@@ -145,10 +162,15 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
   const blockingReplays: { detail: LiveWorkDetail; untilMs: number | null }[] = [];
   for (const row of replayRows) {
     const id = safeLiveId(row.id);
+    const state = safeState(row.state);
     const untilMs = validUntilMs(row.until);
     // Never repeat a stored value that is not a valid time.
     if (untilMs !== null && untilMs <= now) continue;
-    const detail: LiveWorkDetail = { id, paid: true, state: safeState(row.state), storageUntil: untilMs ? new Date(untilMs).toISOString() : null };
+    const paymentState: LivePaymentState = state === "ended" ? "spent" : "unknown";
+    const detail: LiveWorkDetail = {
+      id, paid: true, state, replayUntil: untilMs ? new Date(untilMs).toISOString() : null,
+      storageFundingUntil: null, paymentState,
+    };
     if (abandonId && id === abandonId) {
       if (!abandoned) abandoned = { ...detail, code: UNSETTLED };
     } else blockingReplays.push({ detail, untilMs });
@@ -247,7 +269,10 @@ export async function inspectFreeLiveState(
       const inspected = await paidLiveSnapshot(path, "database", policy.target.maintenanceDirectory, db => {
         const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map(row => row.name));
         if (!APPLICATION_TABLES.every(name => tables.has(name))) return undefined;
-        const rows = db.prepare(`SELECT b.broadcast_id AS id, b.admission_state AS state FROM live_broadcasts b
+        const rows = db.prepare(`SELECT b.broadcast_id AS id, b.admission_state AS state,
+            CASE WHEN json_valid(b.broadcast_json) AND json_type(b.broadcast_json,'$.replayUntilMs') IN ('integer','real')
+              THEN json_extract(b.broadcast_json,'$.replayUntilMs') END AS until
+          FROM live_broadcasts b
           WHERE admission_state IN ('preparing','live')
             AND (CASE WHEN json_valid(broadcast_json) THEN json_type(broadcast_json,'$.hostCapture') END IS NOT NULL
               OR MAX(created_at_ms, COALESCE((SELECT MAX(received_at_ms) FROM live_swarm_publication_events e
@@ -258,7 +283,12 @@ export async function inspectFreeLiveState(
         const blocking: LiveWorkDetail[] = [];
         for (const row of rows) {
           const id = safeLiveId(row.id);
-          const detail: LiveWorkDetail = { id, paid: false, state: safeState(row.state), storageUntil: null };
+          const untilMs = validUntilMs(row.until);
+          const detail: LiveWorkDetail = {
+            id, paid: false, state: safeState(row.state),
+            replayUntil: untilMs ? new Date(untilMs).toISOString() : null,
+            storageFundingUntil: null, paymentState: "none",
+          };
           if (abandonId && id === abandonId) {
             if (!abandoned) abandoned = { ...detail, code: "web2_live_capture_active" };
           } else blocking.push(detail);

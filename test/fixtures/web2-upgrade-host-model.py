@@ -143,8 +143,13 @@ class Server:
     def site_up(self): return WEB in self.running and self.lock == "service"
     check_rewards = host.Host.check_rewards
     check_live = host.Host.check_live
+    site_down_live = host.Host.site_down_live
+    drop = host.Host.drop
+    attempt = host.Host.attempt
     give_up_live = None
+    live_down_confirmed = False
     live_needed_down = False
+    live_give_up = None
     live_noted = False
     live_detail = None
     live_waiting = None
@@ -280,10 +285,11 @@ class Server:
             return True
         assert self.boot == 2 or self.running.get(AGENT) == "agent-2", "only the new agent can sign"
         self.last_upgrade_flags = flags
-        give_up = self.done.get("giveUpLive") if self.done.get("priorDown") else None
+        live_down = bool(self.done.get("priorLiveDown"))
+        give_up = self.done.get("giveUpLive") if live_down else None
         expected = ("--wait-for-chain-until", "1234567890123", "--start-stopped-predecessor",
                     *(("--allow-drawing-interruption",) if self.done.get("priorContainerRunning") is False else ()),
-                    *(("--site-down-live",) if self.done.get("priorDown") else ()),
+                    *(("--site-down-live",) if live_down else ()),
                     *(("--give-up-live", give_up) if give_up else ()))
         assert flags == expected, ("the site would stay closed past the signed moment", flags, expected)
         if self.moving:
@@ -310,7 +316,17 @@ class Owner:
     """Prepares and signs at once."""
     def __init__(self, h, folder): self.h = h
     def all(self, ask=False, speech_units=None): assert self.h.active(WEB)
-    def rest(self): self.h.done.update(owner=True, plan=PLAN)
+    def rest(self):
+        approved = True
+        if getattr(self.h, "give_up_live", None):
+            if getattr(self.h, "live_give_up", None) is None:
+                self.h.check_live()
+            payload = self.h.live_give_up
+            approved = {"giveUpLive": {
+                "id": payload["id"], "code": payload["code"],
+                "consequenceSha256": base.canonical_digest(payload), "approvalNonce": "0" * 64,
+            }}
+        self.h.done.update(owner=approved, plan=PLAN)
 
 
 def command(server, *flags, give_up_live=None):
@@ -2876,7 +2892,10 @@ class Upgrade(unittest.TestCase):
 
     def test_down_site_live_give_up_and_waiting_orders(self):
         """On a proven-down site, waiting orders pass untouched and one named Live can be given up; on an up site nothing changes."""
-        detail = {"id": "live-abc-123", "paid": True, "state": "live", "storageUntil": "2027-01-01T12:00:00.000Z"}
+        detail = {
+            "id": "live-abc-123", "paid": True, "state": "live",
+            "replayUntil": "2027-01-01T12:00:00.000Z", "storageFundingUntil": None, "paymentState": "spent",
+        }
 
         # 1. Up site refuses --give-up-live and leaves the running site untouched.
         with mock.patch.object(host, "DOWN_WAIT", 0):
@@ -2894,7 +2913,7 @@ class Upgrade(unittest.TestCase):
             self.assertIn("Repeat the command when it has ended.", s_up.said)
             self.assertNotIn("--give-up-live", s_up.said)
 
-            # 2. Down site without --give-up-live refuses with down-site words naming id, loss, storage time, and what is kept.
+            # 2. Down site without --give-up-live refuses with down-site words naming id, loss, replay expiry, unknown funding expiry, and what is kept.
             def down_server(live, live_detail=None, **kw):
                 srv = Server(**kw)
                 srv.running.pop(WEB)
@@ -2910,10 +2929,12 @@ class Upgrade(unittest.TestCase):
             err = json.loads(s_down.said.splitlines()[-1])
             self.assertEqual(err["error"], "live_work_unfinished")
             self.assertEqual(err["liveId"], "live-abc-123")
-            self.assertEqual(err["storageUntil"], "2027-01-01T12:00:00.000Z")
+            self.assertEqual(err["replayUntil"], "2027-01-01T12:00:00.000Z")
+            self.assertEqual(err["paymentState"], "spent")
             self.assertIn("--give-up-live live-abc-123", err["next"])
             self.assertIn("2027-01-01 12:00:00 UTC", err["next"])
-            self.assertIn("not lost", err["next"])
+            self.assertIn("not stored in the local database", err["next"])
+            self.assertIn("Not lost:", err["next"])
             self.assertFalse(s_down.trace)
 
             # Wrong id still refuses with the real id.
@@ -2929,7 +2950,8 @@ class Upgrade(unittest.TestCase):
                 self.assertEqual(command(s_ok, give_up_live="live-abc-123"), 0)
             self.assertIn("live_given_up", s_ok.said)
             self.assertIn("2027-01-01 12:00:00 UTC", s_ok.said)
-            self.assertIn("not lost", s_ok.said)
+            self.assertIn("not stored in the local database", s_ok.said)
+            self.assertIn("Not lost:", s_ok.said)
             self.assertIn("--site-down-live", s_ok.last_upgrade_flags)
             self.assertIn("--give-up-live", s_ok.last_upgrade_flags)
             self.assertIn("live-abc-123", s_ok.last_upgrade_flags)
@@ -2960,8 +2982,8 @@ class Upgrade(unittest.TestCase):
                 self.assertIn("give_up_live_not_needed", s_wait_gu.said)
 
             # 6. CLI argument parsing accepts --give-up-live once with safe id and rejects invalid or duplicate.
-            folder, digest, flags, site, units, gu = cli.arguments(["/srv/release", "0" * 64, "--give-up-live", "live-abc-123"])
-            self.assertEqual(gu, "live-abc-123")
+            folder, digest, flags, site, units = cli.arguments(["/srv/release", "0" * 64, "--give-up-live", "live-abc-123"])
+            self.assertEqual(units.get("giveUpLive"), "live-abc-123")
             for bad in (["/srv/release", "0" * 64, "--give-up-live", "bad id"],
                         ["/srv/release", "0" * 64, "--give-up-live", "a", "--give-up-live", "b"]):
                 with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()):
@@ -3044,6 +3066,30 @@ class Upgrade(unittest.TestCase):
             self.assertEqual(caught.exception.reason, "owner_approval_needed_again")
             self.assertNotIn("terminate " + WEB, s.trace)
 
+            # 3. Switch refuses if Live consequences changed since the owner approved.
+            prep_detail = {**detail, "state": "preparing", "paymentState": "releasable"}
+            prep_payload = host.live_give_up_payload("web2_live_paid_capture_active", prep_detail)
+            s_changed = Server()
+            s_changed.running.pop(WEB)
+            s_changed.lock = None
+            s_changed.container_running = False
+            s_changed.live, s_changed.live_detail = "web2_live_paid_capture_active", detail  # Now live/spent!
+            s_changed.give_up_live = "live-abc-123"
+            s_changed.done.update(
+                owner={"giveUpLive": {
+                    "id": "live-abc-123", "code": "web2_live_paid_capture_active",
+                    "consequenceSha256": base.canonical_digest(prep_payload), "approvalNonce": "0" * 64,
+                }},
+                plan=PLAN,
+            )
+            out2 = io.StringIO()
+            with (mock.patch.object(host, "Host", lambda *_: s_changed), mock.patch.object(cli.signal, "signal"),
+                  mock.patch("sys.stdout", out2), mock.patch("sys.stderr", out2)):
+                with self.assertRaises(base.Stop) as caught2:
+                    switch.Switch(s_changed, PLAN).run()
+            self.assertEqual(caught2.exception.reason, "owner_approval_needed_again")
+            self.assertNotIn("terminate " + WEB, s_changed.trace)
+
     def test_down_site_live_resume_after_stopped_rechecks_recovered_service(self):
         """Finding 2: interrupted after saving stopped=True on a down site with a Live
         exception, continuation when the site has recovered must health-check before
@@ -3059,7 +3105,7 @@ class Upgrade(unittest.TestCase):
                 s.health_checks = 0
                 def check_up(_s=s):
                     _s.health_checks += 1
-                    return WEB in _s.running and _s.lock == "service" and not _s.silent
+                    return WEB in _s.running and _s.lock == "service" and not (_s.silent and _s.boot == 1)
                 s.site_up = check_up
                 s.site_answers = check_up
                 s.live, s.live_detail = "web2_live_paid_capture_active", detail
@@ -3091,11 +3137,41 @@ class Upgrade(unittest.TestCase):
             self.assertFalse(s.done.get("priorDown"))
             self.assertFalse(s.done.get("priorLiveDown"))
 
+            # Also: waiting paid order on a down site (no --give-up-live), cut after saved stopped=True;
+            # site recovers -> continuation refuses without terminating healthy web.
+            def make_waiting_silent():
+                srv = Server()
+                srv.silent = True
+                def check_up(_s=srv):
+                    return WEB in _s.running and _s.lock == "service" and not (_s.silent and _s.boot == 1)
+                srv.site_up = check_up
+                srv.site_answers = check_up
+                srv.live = "web2_live_paid_purchase_outstanding"
+                return srv
+
+            probe_w = make_waiting_silent()
+            with mock.patch.object(Owner, "all", lambda *_: None):
+                self.assertEqual(command(probe_w), 0)
+            cut_w = probe_w.trace.index("save stopped") + 1
+            s_w = make_waiting_silent()
+            s_w.cut, s_w.after = cut_w, True
+            with mock.patch.object(Owner, "all", lambda *_: None), self.assertRaises(Cut):
+                command(s_w)
+            s_w.cut = None
+            s_w.silent = False
+            before_w = len(s_w.trace)
+            self.assertEqual(command(s_w, "--continue"), 1)
+            self.assertIn("live_work_unfinished", s_w.said)
+            self.assertNotIn("terminate " + WEB, s_w.trace[before_w:])
+            self.assertEqual(s_w.boot, 1)
+            self.assertFalse(s_w.done.get("stopped"))
+            self.assertFalse(s_w.done.get("priorLiveDown"))
+
     def test_single_missed_health_check_never_admits_live_exception(self):
         """Finding 3: one missed health check at hold() must not establish priorLiveDown
         or admit a late paid order with zero seconds of outage confirmation."""
         s = Server()
-        misses = [1]  # Exactly one transient missed health check!
+        misses = [2]  # Transient missed health checks with zero seconds of outage confirmation!
         def flaky_up():
             if WEB not in s.running or s.lock != "service":
                 return False
