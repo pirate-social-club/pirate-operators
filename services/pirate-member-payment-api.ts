@@ -341,7 +341,7 @@ async function settledResponse(
   await finalize();
   const executedTerms = buildExecutedTerms(intent, freshProof);
   return json(formatQuoteSummary(record, allowance, {
-    status: "settled", executedExpiry: executedTerms.expiry, executedTokenId: executedTerms.tokenId, executedTerms,
+    status: "settled", confirmedSteps: [freshProof], executedExpiry: executedTerms.expiry, executedTokenId: executedTerms.tokenId, executedTerms,
     currentOnChainState: currentState
       ? { status: currentState.status, holder: currentState.holder, currentExpiry: currentState.currentExpiry, recordVersion: currentState.recordVersion }
       : undefined,
@@ -506,7 +506,7 @@ async function handleResume(
       if (outcome.state === "waiting") {
         const allowance = await readAllowance();
         await finalize();
-        return json(formatQuoteSummary(record!, allowance, { status: "waiting", reason: "receipt_unconfirmed" }));
+        return json(formatQuoteSummary(record!, allowance, { status: "waiting", reason: "receipt_unconfirmed", confirmedSteps: [] }));
       }
       return conflict("transaction_mismatch");
     }
@@ -586,6 +586,7 @@ async function handleResume(
           return json(formatQuoteSummary(record!, allowance, { status: "waiting", reason: "receipt_unconfirmed" }));
         }
         if (revertedProof) {
+          await v.finish();
           const saved = options.store.advance(record!, {
             handedOutStep: finalStep, claimedPaymentTxHash: null, pendingTxHashes: [],
             confirmedSteps: appendConfirmedStep(record!.progress.confirmedSteps, revertedProof),

@@ -2674,7 +2674,7 @@ test("Deletion-first invariants: permanent final claim fresh re-verification, fo
   assert.equal(s1.status, 200);
   assert.equal(s1.data.status, "settled");
 
-  // Disappear on replaced block -> 200 waiting / receipt_unconfirmed (NEVER settled, claim stays permanent).
+  // Disappear on replaced block -> 200 waiting / receipt_unconfirmed (NEVER settled, claim stays permanent, no stale confirmedSteps).
   fx.reorgReplaceBlock(blk1.number, "disappear-1");
   const w1 = await fx.callApi("/api/pirate-names/member/payments/resume", {
     body: { quoteId: q1a.data.quoteId },
@@ -2682,6 +2682,7 @@ test("Deletion-first invariants: permanent final claim fresh re-verification, fo
   assert.equal(w1.status, 200);
   assert.equal(w1.data.status, "waiting");
   assert.equal(w1.data.reason, "receipt_unconfirmed");
+  assert.deepEqual(w1.data.confirmedSteps, []);
 
   // Return on a new canonical block -> 200 settled, and q1b still gets 409 settlement_tx_already_claimed!
   const blk2 = fx.mineBlock([
@@ -2779,9 +2780,9 @@ test("Deletion-first invariants: permanent final claim fresh re-verification, fo
   assert.equal(buySettle1.data.executedTerms.cost, "25000000");
   assert.equal(buySettle1.data.executedTerms.expiry, buyExp1.toString());
 
-  // Reorg & re-include same Buy tx at cheaper cost (10_000_000) and later expiry -> fresh read reflects new executedTerms!
+  // Reorg & re-include same Buy tx at cheaper cost (10_000_000) and later expiry -> fresh read reflects new executedTerms & fresh confirmedSteps!
   fx.reorgReplaceBlock(buyBlk1.number, "cheaper-buy-fork");
-  fx.mineBlock([
+  const buyBlk2 = fx.mineBlock([
     {
       hash: buyTxHash,
       from: MEMBER_WALLET_A,
@@ -2810,6 +2811,9 @@ test("Deletion-first invariants: permanent final claim fresh re-verification, fo
   assert.equal(buySettle2.data.executedTerms.cost, "10000000");
   assert.equal(buySettle2.data.executedTerms.annualRenewalPrice, "2000000");
   assert.equal(buySettle2.data.executedTerms.expiry, buyExp2.toString());
+  assert.equal(buySettle2.data.confirmedSteps.length, 1);
+  assert.equal(buySettle2.data.confirmedSteps[0].blockHash, buyBlk2.hash);
+  assert.equal(buySettle2.data.confirmedSteps[0].executedCost, "10000000");
 
   // 5. Approval block replaced/reorged while renewal payment hash is waiting -> no approval proof/claim stored;
   //    renewal payment hash is preserved and settles cleanly when included on the new fork!
