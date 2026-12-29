@@ -43,11 +43,14 @@ async function fixture(t: TestContext) {
     posts: { address: config.postsContract, runtimeCodeHash: h("b"), deploymentBlock: "1" },
     freshness: { maxSafeBlockAgeSeconds: "300" },
   };
-  const state = { time: Date.now() };
+  const state = { time: Date.now(), onFreshConfig: undefined as undefined | (() => Promise<void> | void) };
   const ports: Partial<CommunityDependencies> = {
     now: () => state.time,
     configuration: async () => current,
-    freshConfiguration: async () => current,
+    freshConfiguration: async () => {
+      await state.onFreshConfig?.();
+      return current;
+    },
     settledConfiguration: async () => current,
     verifyLogin: verifyLoginOffline,
     creatorHealth: async () => assert.fail("no creator service expected"),
@@ -241,7 +244,21 @@ test("named .eth session reports operator only for controller and admits owner m
     .run();
 
   assert.equal((await act(`media/${clipId}/revoke`, memberLogin.token, "POST")).status, 403);
-  const revokeRes = await act(`media/${clipId}/revoke`, ownerLogin.token, "POST");
+
+  // If the owner's session ends while freshConfiguration is waiting on the chain,
+  // the video removal is refused (401) and the video stays ready.
+  const ownerLoginToEnd = await login(owner);
+  state.onFreshConfig = async () => {
+    state.onFreshConfig = undefined;
+    await db.prepare("DELETE FROM community_sessions WHERE community_id=?").bind(current.communityId).run();
+  };
+  const midFlightRevoke = await act(`media/${clipId}/revoke`, ownerLoginToEnd.token, "POST");
+  assert.equal(midFlightRevoke.status, 401);
+  assert.equal((await repo.get(clipId)).state, "ready");
+
+  // Fresh owner login removes the video cleanly.
+  const ownerLoginFresh = await login(owner);
+  const revokeRes = await act(`media/${clipId}/revoke`, ownerLoginFresh.token, "POST");
   assert.equal(revokeRes.status, 204, await revokeRes.clone().text());
   const revoked = await repo.get(clipId);
   assert.equal(revoked.state, "revoked");

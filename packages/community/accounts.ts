@@ -426,7 +426,8 @@ export async function accountSession(
     const pathname = new URL(request.url).pathname;
     if (action.named && action.named.origin !== context.origin &&
         (pathname.startsWith("/api/karaoke/") || pathname.startsWith("/api/operator/") ||
-          pathname.startsWith("/api/profile/operator/") || pathname.startsWith("/api/live/"))) {
+          pathname.startsWith("/api/profile/operator/") || pathname.startsWith("/api/live/") ||
+          pathname.startsWith("/api/media/"))) {
       const current = await readSessionHash(db, action.named, action.session.session_hash, time, evenBlocked);
       insist(current.csrf_token === action.session.csrf_token && current.binding_id === action.session.binding_id &&
         current.account_id === action.session.account_id && current.wallet === action.session.wallet, "session_required", 401);
