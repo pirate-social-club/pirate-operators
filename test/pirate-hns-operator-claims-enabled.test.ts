@@ -89,6 +89,7 @@ test("Operator claimsEnabled route (simplified): auth, CSRF, GET head agreement,
         clockSkewSeconds: 30,
         issuers: [{ issuer: "community-lane-f", communityId: COMMUNITY_ID, publicKeyPem: issuerPubPem, keyId: "k1" }],
       },
+      suggestMaxAttempts: 6,
     },
     proofsByTld: {
       fleet: makeProofs(fleet.authHash, fleet.scopeAuth.evidenceHash),
@@ -113,7 +114,7 @@ test("Operator claimsEnabled route (simplified): auth, CSRF, GET head agreement,
   const seedClaim = await fetch(`${claimServer.url}/api/pirate-names/claims`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${memberToken}` },
-    body: JSON.stringify({ tld: "fleet", label: "sailor001", idempotencyKey: "seed-claim-1" }),
+    body: JSON.stringify({ tld: "fleet", label: "sailor001", idempotencyKey: "seed-claim-lane-f-0001" }),
   });
   assert.equal(seedClaim.status, 200, await seedClaim.text());
   await stack.settle();
@@ -338,7 +339,7 @@ test("Operator claimsEnabled route (simplified): auth, CSRF, GET head agreement,
       const blocked = await fetch(`${claimServer.url}/api/pirate-names/claims`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${memberToken}` },
-        body: JSON.stringify({ tld: "fleet", label: "sailor002", idempotencyKey: "blocked-after-stop" }),
+        body: JSON.stringify({ tld: "fleet", label: "sailor002", idempotencyKey: "blocked-after-stop-0001" }),
       });
       assert.notEqual(blocked.status, 200);
 
