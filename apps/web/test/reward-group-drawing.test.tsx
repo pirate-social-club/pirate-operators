@@ -582,13 +582,66 @@ test("blocked before the first drawing is visible and rereads without sending", 
   expect(s.writes).toEqual([]);
 });
 
-test("blocked by an on-chain seal tells the operator not to open a new round", async () => {
+test("blocked by an on-chain seal tells the operator that new drawings wait for the server operator in EN and AR", async () => {
   const s = server({ ...drawing, phase: "blocked", next: "wait", reason: "seal_on_chain", retryAfterMs: 5000 });
   const p = await page();
   expect(p.text()).toContain("already has a seal");
-  expect(p.text()).toContain("not ended");
+  expect(p.text()).toContain("New drawings wait until your server operator resolves it.");
   expect(p.buttons()).toEqual([]);
   expect(s.writes).toEqual([]);
+
+  p.close();
+  try {
+    history.replaceState(null, "", "/?lang=ar");
+    const ar = await page();
+    const statusEl = ar.panel().querySelector("[role=status]")!;
+    expect(statusEl.textContent).toContain("تحمل السلسلة ختماً لهذا السحب بالفعل");
+    expect(statusEl.textContent).toContain("مشغّل الخادم");
+    expect(statusEl.getAttribute("dir")).toBe("rtl");
+  } finally {
+    history.replaceState(null, "", "/");
+  }
+});
+
+test("fee ceiling refusal names 0.03 gwei for opening and 0.3 gwei with deadline for sealing in EN and AR", async () => {
+  const s = server({ phase: "idle", next: "open" });
+  s.write = () => ({ status: 503, body: { error: "drawing_fee_ceiling" } });
+  try {
+    const p = await page();
+    p.click("Open drawing");
+    await settle();
+    expect(p.panel().querySelector("[role=alert]")!.textContent).toContain("0.03 gwei");
+
+    p.close();
+    history.replaceState(null, "", "/?lang=ar");
+    const arOpen = await page();
+    arOpen.click("افتح السحب");
+    await settle();
+    expect(arOpen.panel().querySelector("[role=alert]")!.textContent).toContain("0.03 gwei");
+    expect(arOpen.panel().querySelector("[role=alert]")!.getAttribute("dir")).toBe("rtl");
+    arOpen.close();
+
+    history.replaceState(null, "", "/");
+    s.state = { ...drawing, phase: "sealing", next: "recover" };
+    const pSeal = await page();
+    pSeal.click("Continue sealing");
+    await settle();
+    const sealAlert = pSeal.panel().querySelector("[role=alert]")!.textContent!;
+    expect(sealAlert).toContain("0.3 gwei");
+    expect(sealAlert).toContain("pays nobody and the prize stays with the community");
+
+    pSeal.close();
+    history.replaceState(null, "", "/?lang=ar");
+    const arSeal = await page();
+    arSeal.click("Continue sealing");
+    await settle();
+    const arSealAlert = arSeal.panel().querySelector("[role=alert]")!;
+    expect(arSealAlert.textContent).toContain("0.3 gwei");
+    expect(arSealAlert.textContent).toContain("تبقى الجائزة لدى المجتمع");
+    expect(arSealAlert.getAttribute("dir")).toBe("rtl");
+  } finally {
+    history.replaceState(null, "", "/");
+  }
 });
 
 test("a stale opening form rereads before accepting the click", async () => {

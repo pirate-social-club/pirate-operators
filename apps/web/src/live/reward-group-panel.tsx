@@ -31,11 +31,31 @@ const FRESH_MS = 90000;
 
 type Terms = Omit<Extract<DrawingAction, { action: "open" }>, "action">;
 
+const panelCopy = {
+  en: {
+    openFeeCeiling:
+      "Network fees are above 0.03 gwei, so a new drawing can’t open yet. Try again when fees fall.",
+    sealFeeCeiling: (deadline: string | undefined) =>
+      deadline
+        ? `Network fees are above 0.3 gwei, so the seal is waiting. It must go through before ${deadline}; if the deadline passes, the round pays nobody and the prize stays with the community.`
+        : "Network fees are above 0.3 gwei, so the seal is waiting. It must go through before the seal deadline; if the deadline passes, the round pays nobody and the prize stays with the community.",
+    sealOnChain:
+      "The chain already has a seal for this drawing, so the round is waiting and was not ended. New drawings wait until your server operator resolves it.",
+  },
+  ar: {
+    openFeeCeiling:
+      "رسوم الشبكة أعلى من 0.03 gwei، لذا لا يمكن فتح سحب جديد الآن. حاول مجدداً عندما تنخفض الرسوم.",
+    sealFeeCeiling: (deadline: string | undefined) =>
+      deadline
+        ? `رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر الختم. يجب أن يكتمل قبل ${deadline}؛ وإذا فات الموعد لا تدفع الجولة لأحد وتبقى الجائزة لدى المجتمع.`
+        : "رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر الختم. يجب أن يكتمل قبل موعد انتهاء الختم؛ وإذا فات الموعد لا تدفع الجولة لأحد وتبقى الجائزة لدى المجتمع.",
+    sealOnChain:
+      "تحمل السلسلة ختماً لهذا السحب بالفعل، لذا تنتظر الجولة ولم تُنهَ. تنتظر السحوبات الجديدة حتى يعالج مشغّل الخادم الأمر.",
+  },
+} as const;
+
 const refusals: Record<string, string> = {
   drawing_balance_low: "Add money for fees to the drawing account, then try again.",
-  drawing_fee_ceiling: "Network fees are above 0.3 gwei. Nothing is lost; try again when fees fall.",
-  reward_seal_found_on_chain:
-    "The chain already has a seal for this drawing, so it was not ended. Check the drawing on chain before opening a new one.",
   reward_drawing_lead: "Choose an opening time at least 30 minutes from now.",
   reward_drawing_too_far: "Entries must close within 14 days. Check the closing date.",
   reward_anchor_busy: "Another drawing is still in progress. Finish it first.",
@@ -54,9 +74,18 @@ const refusals: Record<string, string> = {
   reward_unsafe_round:
     "Still working. Try again in a few minutes.",
 };
-function explain(error: unknown) {
-  if (error instanceof CommunityRequestError)
+function explain(error: unknown, action: DrawingAction["action"], status: DrawingStatus) {
+  const copy = panelCopy[liveStatusLocale()];
+  if (error instanceof CommunityRequestError) {
+    if (error.code === "drawing_fee_ceiling") {
+      if (action === "open") return copy.openFeeCeiling;
+      return copy.sealFeeCeiling(
+        status.sealBeforeMs !== undefined ? time(status.sealBeforeMs) : undefined,
+      );
+    }
+    if (error.code === "reward_seal_found_on_chain") return copy.sealOnChain;
     return refusals[error.code ?? ""] ?? error.message;
+  }
   return "Can’t connect. Check your connection.";
 }
 
@@ -184,7 +213,7 @@ export function RewardGroupPanel(props: {
             ? after.offerId !== body.offerId
             : before && same(before, after))
         )
-          setError(explain(cause));
+          setError(explain(cause, body.action, after));
       }
     });
 
@@ -284,7 +313,7 @@ export function RewardGroupPanel(props: {
       return "The seal deadline passed. This drawing pays nobody.";
     if (phase === "blocked")
       return value.reason === "seal_on_chain"
-        ? "The chain already has a seal for this drawing, so the round is waiting and was not ended. Check the drawing on chain before opening a new one."
+        ? panelCopy[liveStatusLocale()].sealOnChain
         : "The drawing can’t continue yet.";
     const record = props.offers.find((o) => o.offerId === value.offerId);
     return record?.state === "no_prize"
@@ -332,7 +361,7 @@ export function RewardGroupPanel(props: {
           <Show when={songTitle()}>
             <Type as="p">{songTitle()}</Type>
           </Show>
-          <Type as="p" role="status">
+          <Type as="p" role="status" {...wordsAttrs(text())}>
             {text()}
           </Type>
           <Show when={refill()}>

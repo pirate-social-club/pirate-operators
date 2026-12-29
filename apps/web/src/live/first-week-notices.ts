@@ -11,9 +11,9 @@ const copy = {
     drawing_balance_low:
       "The drawing account has too little ETH for the prize drawing; ask your server operator to add funds.",
     reward_seal_found_on_chain:
-      "The chain already has a seal for this prize drawing, so the round is waiting and was not ended. Check the drawing on chain before opening a new one.",
+      "The chain already has a seal for this prize drawing, so the round is waiting and was not ended. New drawings wait until your server operator resolves it.",
     drawing_fee_ceiling:
-      "Network fees are above 0.3 gwei, so the prize drawing is waiting. Nothing is lost; it continues when fees fall.",
+      "Network fees are above 0.3 gwei, so the drawing seal is waiting. It must go through before the seal deadline; if the deadline passes, the round pays nobody and the prize stays with the community.",
     storage_plan_full:
       "Your Filebase storage plan is full, so new posts are waiting. Raise the plan in the same Filebase account.",
     storage_waiting:
@@ -29,9 +29,9 @@ const copy = {
     drawing_balance_low:
       "حساب السحب لا يملك ما يكفي من ETH لسحب الجوائز؛ اطلب من مشغّل الخادم إضافة رصيد.",
     reward_seal_found_on_chain:
-      "تحمل السلسلة ختماً لهذا السحب بالفعل، لذا تنتظر الجولة ولم تُنهَ. راجع السحب على السلسلة قبل فتح سحب جديد.",
+      "تحمل السلسلة ختماً لهذا السحب بالفعل، لذا تنتظر الجولة ولم تُنهَ. تنتظر السحوبات الجديدة حتى يعالج مشغّل الخادم الأمر.",
     drawing_fee_ceiling:
-      "رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر سحب الجوائز. لم يُفقد شيء؛ سيستأنف السحب عندما تنخفض الرسوم.",
+      "رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر ختم السحب. يجب أن يكتمل قبل موعد انتهاء الختم؛ وإذا فات الموعد لا تدفع الجولة لأحد وتبقى الجائزة لدى المجتمع.",
     storage_plan_full:
       "خطة التخزين في Filebase ممتلئة، لذا تنتظر المنشورات الجديدة. ارفع الخطة في نفس حساب Filebase.",
     storage_waiting:
