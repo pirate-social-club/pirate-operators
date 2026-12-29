@@ -282,15 +282,19 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       check.upstream.end();
       return check.done;
     };
-    const checkOwner = () => ask("profile/owner");
-    function accountId(reply: Reply): string {
-      const account = JSON.parse(reply.bytes.toString());
-      assert(account.communityId === communityId && typeof account.accountId === "string" && account.accountId);
-      return account.accountId;
-    }
     // The application answers this only for the wallet that may go live. Any
     // other sender of a Live file competes for the ordinary places.
     const live = headers.has("x-live-capture"), clip = headers.has("x-study-duration-ms");
+    const liveBroadcast = live && path.startsWith(actionPrefix)
+      ? /^(live\/broadcast\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/file\/[^/]+$/.exec(path.slice(actionPrefix.length))?.[1]
+      : undefined;
+    const checkOwner = () => ask(liveBroadcast ?? "profile/owner");
+    function accountId(reply: Reply): string {
+      const parsed = JSON.parse(reply.bytes.toString());
+      const account = liveBroadcast ? parsed.broadcast : parsed;
+      assert(account?.communityId === communityId && typeof account.accountId === "string" && account.accountId);
+      return account.accountId;
+    }
     const [owner, host] = await Promise.all([checkOwner(),
       live && ask("live/active").then(reply => reply.status === 200, () => false)]);
     if (signal.aborted) return;

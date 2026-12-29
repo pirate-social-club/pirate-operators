@@ -245,7 +245,7 @@ import { keptSongProofs, type KeptSongProofs } from "./kept-song-proof.ts";
 import { publicSongAudio, type ProvedSongAudio } from "./public-song-audio.ts";
 import { songAhead } from "./song-ahead.ts";
 import { openLessonHeader, openLessonReading } from "./open-lesson-first.ts";
-import { asksBeforePost, expectedAuthority, keepForRunningLive, keptAuthority, memberReading, reusedAuthority, runningLiveConfiguration, showsOnly, type KeptAuthority } from "./member-reading.ts";
+import { asksBeforePost, expectedAuthority, keepForRunningLive, keptAuthority, memberReading, peekRunningLiveConfiguration, reusedAuthority, runningLiveConfiguration, showsOnly, type KeptAuthority } from "./member-reading.ts";
 import { SameBlockReads } from "./same-block-reads.ts";
 import { ownerAuthorizationRecord } from "../packages/community/owner-authorization-typed-data.ts";
 import { validateOwnerGrant } from "../packages/release/owner-grant.ts";
@@ -1853,8 +1853,14 @@ async function communityFetchBusiness(
       return current;
     };
     const runningLiveMember = env.PUBLIC_RESULTS && env.LIVE_WAIT_UNTIL
-      ? async () => checkedConfiguration(await runningLiveConfiguration(
-          env.PUBLIC_RESULTS!, context.communityId, settledMember, env.LIVE_WAIT_UNTIL!))
+      ? {
+          peek: () => {
+            const kept = peekRunningLiveConfiguration(env.PUBLIC_RESULTS!, context.communityId);
+            return kept ? checkedConfiguration(kept) : undefined;
+          },
+          read: async () => checkedConfiguration(await runningLiveConfiguration(
+            env.PUBLIC_RESULTS!, context.communityId, settledMember, env.LIVE_WAIT_UNTIL!)),
+        }
       : undefined;
     if (web2 && url.pathname.startsWith(actionPrefix)) {
       const named = /^posts\/(0x[0-9a-f]{64})\/leaderboard$/.exec(url.pathname.slice(actionPrefix.length));

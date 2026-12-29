@@ -13,14 +13,22 @@
 // - the community's own address changes its answers.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer as createHttpServer, request as httpRequest } from "node:http";
+import { Agent, createServer as createHttpsServer } from "node:https";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { setTimeout as pause } from "node:timers/promises";
 import { keccak256, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { phoneActions } from "../deploy/linux/phone-actions.ts";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
 import { blockKey } from "../packages/community/blocks.ts";
 import { CommunityError, hashJson } from "../packages/community/common.ts";
 import { LIVE_ROOM } from "../packages/community/live.ts";
-import { actionPrefix } from "../packages/community/member-actions.ts";
+import { actionPrefix, partHeader } from "../packages/community/member-actions.ts";
 import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
 import { communityFetch, type CommunityDependencies, type CommunityEnv } from "../services/community-application.ts";
 import { createSwarmLiveTransport, publicationConfiguration } from "../services/community-live-swarm.ts";
@@ -28,6 +36,7 @@ import { paidWriterRecord } from "../services/community-live-writer.ts";
 import { RUNNING_LIVE_MAX_MS } from "../services/member-reading.ts";
 import { createPublicResults } from "../services/public-song-feed.ts";
 import { communityRuntime } from "./community-runtime.ts";
+import { sharedLeaf } from "./fixtures/shared-ingress.ts";
 import { a, h, web2DirectoryFixture } from "./fixtures/web2-directory.ts";
 
 const NODE = "https://writer.example.invalid";
@@ -214,7 +223,7 @@ async function setupFixture(t: TestContext) {
   assert.ok(hostAccountRow);
   const hostAccountId = hostAccountRow.account_id;
 
-  const insertBroadcast = async (opts: { state: "live" | "ended"; slug: string }) => {
+  const insertBroadcast = async (opts: { state: "preparing" | "live" | "ended"; slug: string; lastAtMs?: number }) => {
     const id = crypto.randomUUID(), setupId = crypto.randomUUID(), capture = crypto.randomUUID();
     const postId = "0x" + createHash("sha256").update(id).digest("hex");
     const batch = "0x" + createHash("sha256").update("batch:" + id).digest("hex");
@@ -229,10 +238,10 @@ async function setupFixture(t: TestContext) {
       schema: "pirate.community-live-broadcast/1", id, setupId,
       communityId: state.config.communityId, accountId: hostAccountId, postId,
       slug: opts.slug, postPath: `/posts/${opts.slug}/`, title: opts.slug,
-      state: opts.state, startedAtMs: at,
+      state: opts.state === "ended" ? "ended" : "live", startedAtMs: at,
       ...(opts.state === "ended" ? { endedAtMs: at } : {}),
       replayUntilMs: at + 72 * 3_600_000, playlistPath: "live.m3u8", mediaTransport: "swarm",
-      createdAtMs: at, updatedAtMs: at, hostCapture: { id: capture, lastAtMs: at },
+      createdAtMs: at, updatedAtMs: at, hostCapture: { id: capture, lastAtMs: opts.lastAtMs ?? at },
       paidAdmission: {
         ...claim,
         writer: paidWriterRecord(
@@ -425,7 +434,7 @@ test("2. During silence another member, another Live, a new Live, wrong auth or 
 
   // Same host starting a new Live or calling another named action is refused as today.
   assert.equal((await f.ethPost("live/setup", null, { requestId: "eth-new-live-1234", title: "New" })).status, 503);
-  assert.equal((await f.ethGet("profile/owner")).status, 503);
+  assert.equal((await f.ethGet("uploads")).status, 503);
 
   // Wrong token and wrong origin are refused at once.
   assert.equal((await f.ethPost(`live/broadcast/${live.id}/heartbeat`, live.capture, { failed: false }, "0".repeat(64))).status, 401);
@@ -537,4 +546,223 @@ test("4. The community own address behaves byte for byte as before", async (t) =
   assert.equal(endRes.status, 200, await endRes.clone().text());
   const endBody = JSON.parse(await endRes.text()) as { broadcast: { state: string } };
   assert.equal(endBody.broadcast.state, "ended");
+});
+
+test("5. Through the real phone-actions entrance during chain silence, host parts, replay, heartbeat and End succeed while others and blocked host are refused", async (t) => {
+  const f = await setupFixture(t);
+  const live = await f.insertBroadcast({ state: "live", slug: "eth-entrance" });
+
+  const dir = await mkdtemp(join(tmpdir(), "eth-host-entrance-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const leaf = await sharedLeaf(dir, "DNS:localhost,IP:127.0.0.1", "localhost");
+  const [cert, key] = await Promise.all([readFile(leaf.tlsCertFile), readFile(leaf.tlsKeyFile)]);
+
+  let segment2Puts = 0;
+  let loseNextAnswer: (() => void) | undefined;
+  const upstreamServer = createHttpsServer({ cert, key }, async (req, res) => {
+    const reqHeaders = new Headers();
+    for (let i = 0; i < req.rawHeaders.length; i += 2) reqHeaders.append(req.rawHeaders[i], req.rawHeaders[i + 1]);
+    const hasBody = req.method !== "GET" && req.method !== "HEAD" &&
+      (req.headers["content-length"] !== undefined || req.headers["transfer-encoding"] !== undefined);
+    const body = hasBody ? Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>)) : undefined;
+    if (req.method === "PUT" && req.url?.endsWith("/file/segment-2.m4s")) segment2Puts++;
+    const reply = await f.send(req.url!, {
+      method: req.method,
+      headers: reqHeaders,
+      ...(body !== undefined ? { body } : {}),
+    });
+    const outBytes = Buffer.from(await reply.arrayBuffer());
+    if (loseNextAnswer && req.method === "PUT" && req.url?.endsWith("/file/segment-2.m4s")) {
+      const drop = loseNextAnswer;
+      loseNextAnswer = undefined;
+      drop();
+      await pause(40);
+    }
+    res.writeHead(reply.status, Object.fromEntries(reply.headers));
+    res.end(outBytes);
+  });
+  await once(upstreamServer.listen(0, "127.0.0.1"), "listening");
+  t.after(() => new Promise<void>(resolve => {
+    upstreamServer.closeAllConnections?.();
+    upstreamServer.close(() => resolve());
+  }));
+  const upstreamAddr = upstreamServer.address();
+  assert(upstreamAddr && typeof upstreamAddr !== "string");
+
+  const ac = new AbortController();
+  const agent = new Agent({ ca: cert, servername: "localhost", checkServerIdentity: () => undefined });
+  t.after(() => { ac.abort(); agent.destroy(); });
+  const entrance = phoneActions(
+    { origin: f.origin, upstream: "https://127.0.0.1:" + upstreamAddr.port, phone: { origins: [PAGE] } } as unknown as Parameters<typeof phoneActions>[0],
+    { get: async () => ({ agent, signal: ac.signal, invalidate: () => {} }) } as unknown as Parameters<typeof phoneActions>[1],
+    f.state.config.communityId,
+  );
+  t.after(() => entrance.close());
+
+  const relayServer = createHttpServer((req, res) => {
+    void entrance.serve(req, res, req.method === "PUT").catch(() => res.destroy());
+  });
+  await once(relayServer.listen(0, "127.0.0.1"), "listening");
+  t.after(() => new Promise<void>(resolve => {
+    relayServer.closeAllConnections?.();
+    relayServer.close(() => resolve());
+  }));
+  const relayAddr = relayServer.address();
+  assert(relayAddr && typeof relayAddr !== "string");
+
+  const relay = (
+    method: string,
+    subpath: string,
+    headers: Record<string, string>,
+    body?: string | Buffer,
+    dropOnAnswer = false,
+  ) => new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const payload = body === undefined ? undefined : Buffer.isBuffer(body) ? body : Buffer.from(body);
+    const req = httpRequest({
+      host: "127.0.0.1",
+      port: relayAddr.port,
+      method,
+      path: actionPrefix + subpath,
+      agent: false,
+      headers: {
+        Origin: PAGE,
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Dest": "empty",
+        ...headers,
+        ...(payload !== undefined ? { "Content-Length": String(payload.byteLength) } : {}),
+      },
+    }, res => {
+      let text = "";
+      res.on("data", chunk => { text += chunk; });
+      res.once("end", () => resolve({ status: res.statusCode!, body: text }));
+    });
+    req.once("error", error => dropOnAnswer ? resolve({ status: 0, body: "" }) : reject(error));
+    if (dropOnAnswer) loseNextAnswer = () => req.destroy(new Error("lost_answer"));
+    if (payload !== undefined) req.end(payload);
+    else req.end();
+  });
+
+  const livePutHeaders = (name: string, transferId: string, offset: number, total: number, token = f.hostToken) => ({
+    Authorization: `Bearer ${token}`,
+    "Content-Type": "application/octet-stream",
+    "X-Live-Capture": live.capture,
+    "X-Live-Upload-Order": "contiguous",
+    "X-Live-Capture-Completed-At-Ms": String(Date.now()),
+    ...(name.startsWith("segment-") ? { "X-Live-Segment-Timing": `1,${new Date().toISOString()}` } : {}),
+    [partHeader]: `${transferId} ${offset} ${total}`,
+  });
+
+  // Seed kept configuration while the chain is reachable via init.m4s through the entrance.
+  const initId = crypto.randomUUID();
+  const initRes = await relay("PUT", `live/broadcast/${live.id}/file/init.m4s`,
+    livePutHeaders("init.m4s", initId, 0, 4), "init");
+  assert.equal(initRes.status, 201, initRes.body);
+  await f.settled();
+
+  // Chain goes silent past 40 seconds.
+  f.state.chainMode = "silent";
+  f.state.later += 50_000;
+
+  // 1. Host sends segment-1.m4s in two parts through the real entrance.
+  const seg1Id = crypto.randomUUID();
+  const seg1a = await relay("PUT", `live/broadcast/${live.id}/file/segment-1.m4s`,
+    livePutHeaders("segment-1.m4s", seg1Id, 0, 7), "pie");
+  assert.equal(seg1a.status, 204, seg1a.body);
+  const seg1b = await relay("PUT", `live/broadcast/${live.id}/file/segment-1.m4s`,
+    livePutHeaders("segment-1.m4s", seg1Id, 3, 7), "ce-1");
+  assert.equal(seg1b.status, 201, seg1b.body);
+  assert.equal(seg1b.body, '{"stored":true}');
+
+  // 2. Host sends segment-2.m4s, loses the answer, and repeats the final part to recover the kept receipt.
+  const seg2Id = crypto.randomUUID();
+  const lost = await relay("PUT", `live/broadcast/${live.id}/file/segment-2.m4s`,
+    livePutHeaders("segment-2.m4s", seg2Id, 0, 7), "piece-2", true);
+  assert.equal(lost.status, 0);
+  await pause(120);
+  assert.equal(segment2Puts, 1);
+
+  const replayed = await relay("PUT", `live/broadcast/${live.id}/file/segment-2.m4s`,
+    livePutHeaders("segment-2.m4s", seg2Id, 0, 7), "piece-2");
+  assert.equal(replayed.status, 201, replayed.body);
+  assert.equal(replayed.body, '{"stored":true}');
+  assert.equal(segment2Puts, 1, "replay must serve the kept receipt without a second upstream PUT");
+
+  // 3. Host sends closing playlist and heartbeat through the entrance.
+  const listBody = playlist(2, true);
+  const listRes = await relay("PUT", `live/broadcast/${live.id}/file/live.m3u8`,
+    livePutHeaders("live.m3u8", crypto.randomUUID(), 0, Buffer.byteLength(listBody)), listBody);
+  assert.equal(listRes.status, 201, listRes.body);
+
+  const pulseRes = await relay("POST", `live/broadcast/${live.id}/heartbeat`, {
+    Authorization: `Bearer ${f.hostToken}`,
+    "Content-Type": "application/json",
+    "X-Live-Capture": live.capture,
+  }, JSON.stringify({ failed: false }));
+  assert.equal(pulseRes.status, 200, pulseRes.body);
+
+  // 4. Another account is refused through the entrance during silence.
+  const otherPut = await relay("PUT", `live/broadcast/${live.id}/file/segment-3.m4s`,
+    livePutHeaders("segment-3.m4s", crypto.randomUUID(), 0, 7, f.otherToken), "piece-3");
+  assert.equal(otherPut.status, 503, otherPut.body);
+
+  // 5. Blocked host is refused at once for both replay and new pieces during silence.
+  await f.db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,?)")
+    .bind(blockKey(f.hostAccountId), "{}").run();
+  const blockedReplay = await relay("PUT", `live/broadcast/${live.id}/file/segment-2.m4s`,
+    livePutHeaders("segment-2.m4s", seg2Id, 0, 7), "piece-2");
+  assert.equal(blockedReplay.status, 403, blockedReplay.body);
+  const blockedPut = await relay("PUT", `live/broadcast/${live.id}/file/segment-3.m4s`,
+    livePutHeaders("segment-3.m4s", crypto.randomUUID(), 0, 7), "piece-3");
+  assert.equal(blockedPut.status, 403, blockedPut.body);
+
+  // Unblock host and verify End succeeds through the entrance during silence.
+  await f.db.prepare("DELETE FROM karaoke_state WHERE key=?").bind(blockKey(f.hostAccountId)).run();
+  const endRes = await relay("POST", `live/broadcast/${live.id}/end`, {
+    Authorization: `Bearer ${f.hostToken}`,
+    "Content-Type": "application/json",
+    "X-Live-Capture": live.capture,
+  }, "{}");
+  assert.equal(endRes.status, 200, endRes.body);
+  assert.equal((JSON.parse(endRes.body) as { broadcast: { state: string } }).broadcast.state, "ended");
+});
+
+test("6. Preparing broadcast counts only while not expired; OPTIONS and unknown broadcast ids never fill or renew kept config", async (t) => {
+  const f = await setupFixture(t);
+  const unknownId = crypto.randomUUID();
+
+  // Cold store: unauthenticated OPTIONS and unknown broadcast id must not fill the kept config.
+  const coldOpt = await f.send(`${actionPrefix}live/broadcast/${unknownId}/heartbeat`, {
+    method: "OPTIONS",
+    headers: {
+      origin: PAGE,
+      "access-control-request-method": "POST",
+      "access-control-request-headers": "authorization, content-type, x-live-capture",
+    },
+  });
+  assert.equal(coldOpt.status, 204);
+  const coldUnknown = await f.ethPost(`live/broadcast/${unknownId}/heartbeat`, crypto.randomUUID(), { failed: false });
+  assert.equal(coldUnknown.status, 404);
+  await f.settled();
+
+  // Insert an active preparing broadcast; chain goes silent before any host request seeded the cache.
+  const prep = await f.insertBroadcast({ state: "preparing", slug: "eth-prep" });
+  f.state.chainMode = "silent";
+  assert.equal((await f.ethPost(`live/broadcast/${prep.id}/heartbeat`, prep.capture, { failed: false })).status, 503);
+
+  // Chain answers once for the preparing broadcast -> seeds kept config.
+  f.state.chainMode = "ok";
+  assert.equal((await f.ethPost(`live/broadcast/${prep.id}/heartbeat`, prep.capture, { failed: false })).status, 200);
+  await f.settled();
+
+  // During silence, live/active and broadcast read succeed for the active preparing row.
+  f.state.chainMode = "silent";
+  f.state.later += 50_000;
+  assert.equal((await f.ethGet("live/active")).status, 200);
+  assert.equal((await f.ethGet(`live/broadcast/${prep.id}`)).status, 200);
+
+  // An expired preparing broadcast does not count as running during silence.
+  const expiredPrep = await f.insertBroadcast({
+    state: "preparing", slug: "eth-prep-expired", lastAtMs: Date.now() - 60_000,
+  });
+  assert.equal((await f.ethGet(`live/broadcast/${expiredPrep.id}`)).status, 503);
 });
