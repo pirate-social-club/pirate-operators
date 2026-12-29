@@ -303,19 +303,28 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       check.upstream.end();
       return check.done;
     };
-    const checkOwner = () => ask("profile/owner");
-    function accountId(reply: Reply): string {
-      const account = JSON.parse(reply.bytes.toString());
-      assert(account.communityId === communityId && typeof account.accountId === "string" && account.accountId);
-      return account.accountId;
-    }
+    const askLiveOwner = (broadcast: string) => {
+      const check = connect(actionPrefix + broadcast + "/owner", "GET", ["authorization"],
+        { type: "application/json", fields: ["date", "retry-after"], limit: 1024 * 1024 });
+      res.once("close", () => check.upstream.destroy());
+      check.upstream.end();
+      return check.done;
+    };
     // The application answers this only for the wallet that may go live. Any
     // other sender of a Live file competes for the ordinary places.
     const live = headers.has("x-live-capture"), clip = headers.has("x-study-duration-ms"),
       profileSave = path === actionPrefix + "profile/owner",
       peer = headers.get("x-phone-peer") ?? req.socket.remoteAddress ?? "peer";
-    const [owner, host] = await Promise.all([checkOwner(),
-      live && ask("live/active").then(reply => reply.status === 200, () => false)]);
+    const liveBroadcast = live && path.startsWith(actionPrefix)
+      ? /^(live\/broadcast\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/file\/[^/]+$/.exec(path.slice(actionPrefix.length))?.[1]
+      : undefined;
+    const checkOwner = () => liveBroadcast ? askLiveOwner(liveBroadcast) : ask("profile/owner");
+    function ownerInfo(reply: Reply): { accountId: string; running: boolean } {
+      const account = JSON.parse(reply.bytes.toString());
+      assert(account?.communityId === communityId && typeof account.accountId === "string" && account.accountId);
+      return { accountId: account.accountId, running: account.running === true };
+    }
+    const owner = await checkOwner();
     if (signal.aborted) return;
     if (owner.status !== 200) {
       if ([401, 403, 409].includes(owner.status)) {
@@ -325,7 +334,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       return refuse(owner.status);
     }
     if (res.destroyed) return;
-    const key = accountId(owner);
+    const { accountId: key, running: host } = ownerInfo(owner);
     let flow = part && transfers.get(identity);
     let free: (() => void) | undefined;
     const end = (status: number) => {
@@ -478,7 +487,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
         refuse(409);
         return false;
       }
-      const status = current.status === 200 && accountId(current) !== key ? 409 : current.status;
+      const status = current.status === 200 && ownerInfo(current).accountId !== key ? 409 : current.status;
       if (status === 200) return true;
       if ([401, 403, 409].includes(status)) {
         if (live) selected.release();
