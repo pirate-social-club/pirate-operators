@@ -289,7 +289,7 @@ class Switch:
         try:
             self.check_switch_live()  # Nobody can begin one any more. One that just did can still go on.
         except Stop as error:
-            if error.reason == "live_work_unfinished" and not had_give_up:
+            if error.reason == "live_work_unfinished" and not had_give_up and self.was_active(self.web):
                 clear_live_exception(self.h, clear_prior_down=True)
             self.reopen()
             raise
