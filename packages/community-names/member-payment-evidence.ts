@@ -134,7 +134,22 @@ export async function exactEffect(v: Verified, latest: PinnedV4Reader, owner: Pl
 export async function renewalEffect(v: Verified, latest: PinnedV4Reader, plan: Plan) {
   const [safe, tip] = await Promise.all([v.reader, latest].map(reader =>
     reader.read(plan.scope.registry, v.abi, "expiresAt", [plan.terms.tokenId]) as Promise<bigint>));
-  return { reason: safe === tip ? "missing_transaction_hash" : "heads_unsettled", expiry: safe > tip ? safe : tip };
+  return { safe, tip, reason: safe === tip ? "missing_transaction_hash" : "heads_unsettled", expiry: safe > tip ? safe : tip };
+}
+
+// A receipt above safe can justify waiting, never settlement. The tip must
+// match it exactly and any earlier effect at safe needs independent proof.
+export async function pendingEffect(v: Verified, latest: PinnedV4Reader, owner: Plan, candidate: Plan,
+                                    proof: Proof, safeExpiries: Set<bigint>) {
+  if (proof.method === "renew" && candidate.terms.action === "renew") {
+    const { safe, tip } = await renewalEffect(v, latest, candidate);
+    return tip === proof.expiry && (safe < candidate.terms.proposedExpiry || safeExpiries.has(safe));
+  }
+  if (proof.method !== "register" || owner.terms.action !== "buy" || candidate.terms.action !== "buy") return false;
+  const { scope, terms } = candidate;
+  const [safe, tip] = await Promise.all([v.reader, latest].map(reader =>
+    reader.read(scope.registry, v.abi, "currentToken", [scope.namespaceId, terms.label]) as Promise<[bigint, bigint, number]>));
+  return tip[1] === owner.terms.generation && safe[1] < terms.generation;
 }
 
 // Check for an already executed handoff before evaluating fresh eligibility.

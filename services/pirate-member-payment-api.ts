@@ -10,7 +10,7 @@ import { agreed, funds, latestReader, terms, verifyAsset, YEAR, type Asset, type
   from "../packages/community-names/member-payment-terms.ts";
 import { explainsStep, historicalHold, paymentStore, type CheckedPayment, type Consent, type Plan, type Progress, type Proof, type Scope, type Step }
   from "../packages/community-names/member-payment-store.ts";
-import { blockPlausible, canonical, checkUnreported, confirm, drift, exactEffect, nextStep, renewalEffect,
+import { blockPlausible, canonical, checkUnreported, confirm, drift, exactEffect, nextStep, pendingEffect, renewalEffect,
   simulate, UnreportedEffect, verifyHistory } from "../packages/community-names/member-payment-evidence.ts";
 import { claimsSnapshot, reminders, selection } from "../packages/community-names/member-payment-reminders.ts";
 
@@ -110,20 +110,29 @@ function usesAllowance(step: Step) {
 }
 
 function clearHold(progress: Progress): Progress {
-  return { ...progress, hold: undefined, inferred: undefined, inferredExpiry: undefined };
+  return { ...progress, hold: undefined, inferred: undefined, inferredExpiry: undefined,
+    observed: undefined, observedExpiry: undefined };
 }
 
 function isMismatch(error: unknown): error is WriteIssue {
   return error instanceof WriteIssue && error.status === 409 && error.message === "transaction_mismatch";
 }
 
+type Payment = { owner: Plan; proof: Proof; fresh: boolean };
+type ActiveCheck = { reason: string; expiry?: bigint } | { explained: true };
+
+function canExplain(p: Progress) {
+  return !p.hold || historicalHold(p.hold) || p.inferred;
+}
+
 // A mismatched hash rules out that transaction alone. Before retiring an
 // active call, look for independent evidence that it may have executed.
 async function checkActiveStep(v: Verified, latest: PinnedV4Reader, store: ReturnType<typeof paymentStore>,
-                               plan: Plan, step: Step) {
+                               plan: Plan, step: Step, extraPayments: Payment[] = []): Promise<ActiveCheck | undefined> {
   try {
-    if ((!plan.progress.hold || historicalHold(plan.progress.hold)) &&
-        await explainedBySibling(v, latest, store, plan, step)) return;
+    if (canExplain(plan.progress) && await explainedBySibling(v, latest, store, plan, step, extraPayments)) {
+      return { explained: true };
+    }
     let allowance = step.allowance;
     if (usesAllowance(step)) {
       const { asset } = plan.scope;
@@ -134,7 +143,9 @@ async function checkActiveStep(v: Verified, latest: PinnedV4Reader, store: Retur
     }
     await checkUnreported(v, latest, plan, step, allowance);
   } catch (error) {
-    if (error instanceof WriteIssue && error.status === 202 && error.message !== "reconcile_previous_payment") return error.message;
+    if (error instanceof WriteIssue && error.status === 202 && error.message !== "reconcile_previous_payment") {
+      return { reason: error.message, expiry: error instanceof UnreportedEffect ? error.expiry : undefined };
+    }
     throw error;
   }
 }
@@ -142,17 +153,24 @@ async function checkActiveStep(v: Verified, latest: PinnedV4Reader, store: Retur
 // A sibling receipt only explains the cancelled call if both heads still
 // match that exact settlement. A further extension needs its own evidence.
 async function explainedBySibling(v: Verified, latest: PinnedV4Reader, store: ReturnType<typeof paymentStore>,
-                                  plan: Plan, step: Step) {
+                                  plan: Plan, step: Step, extraPayments: Payment[] = [], allowPending = false) {
   if (step.method !== "register" && step.method !== "renew") return false;
   await canonical(latest, step.baseline);
+  for (const { owner, proof } of extraPayments) {
+    if (explainsStep(owner, proof, plan) && await exactEffect(v, latest, owner, plan, proof)) return true;
+  }
   let uncertain = false;
-  for (const owner of store.priors(plan)) {
+  const siblings = store.priors(plan);
+  const safeExpiries = new Set<bigint>();
+  for (const owner of siblings) {
     const stored = owner.progress.confirmed.find(item => explainsStep(owner, item, plan));
     if (!stored) continue;
     try {
       const confirmed = await verifyHistory(v, owner, latest);
       const proof = confirmed.find(item => explainsStep(owner, item, plan));
-      if (proof && await exactEffect(v, latest, owner, plan, proof)) return true;
+      if (!proof) continue;
+      if (await exactEffect(v, latest, owner, plan, proof)) return true;
+      if (proof.method === "renew" && proof.expiry !== undefined) safeExpiries.add(proof.expiry);
     } catch (error) {
       if (!(error instanceof WriteIssue && error.status === 202)) throw error;
       // A temporary outage belongs to the receipt. A replacement branch
@@ -165,6 +183,25 @@ async function explainedBySibling(v: Verified, latest: PinnedV4Reader, store: Re
     }
   }
   evidence(!uncertain, "reconcile_previous_payment");
+  if (allowPending) {
+    for (const owner of siblings) {
+      const { pending, step: issued } = owner.progress;
+      if (!pending || issued?.method !== step.method) continue;
+      let proof: Proof;
+      try {
+        const history = await verifyHistory(v, owner, latest);
+        proof = await confirm({ ...v, reader: latest }, owner, issued, pending, history.at(-1));
+      } catch (error) {
+        // An unverified or mismatched hint cannot explain the effect.
+        if (error instanceof WriteIssue) continue;
+        throw error;
+      }
+      if (proof.number > v.reader.block.number && explainsStep(owner, proof, plan) &&
+          await pendingEffect(v, latest, owner, plan, proof, safeExpiries)) {
+        throw new WriteIssue(202, "reconcile_previous_payment");
+      }
+    }
+  }
   return false;
 }
 
@@ -181,7 +218,8 @@ async function priorPayments(v: Verified, latest: PinnedV4Reader, store: ReturnT
   // A blocker on one quote must not hide provisional effects on another.
   let pass1Blocker = false;
   const heldPriors: Hex[] = [];
-  const payments: { owner: Plan; proof: Proof; fresh: boolean }[] = [];
+  const payments: Payment[] = [];
+  const mismatches: { entry: CheckedPayment; step: Step; confirmed: Proof[] }[] = [];
   function noteSettlements(owner: Plan, proofs: Proof[]) {
     for (const [index, proof] of proofs.entries()) {
       if (!proof.reverted && proof.expiry !== undefined) {
@@ -216,20 +254,14 @@ async function priorPayments(v: Verified, latest: PinnedV4Reader, store: ReturnT
           confirmed.push(proof);
           entry.progress = proof.reverted ? { confirmed, conflict: "reverted" } : { confirmed };
         } catch (error) {
-          if (hold && !historicalHold(hold)) throw error;
+          if (!canExplain(prior.progress)) throw error;
           if (error instanceof WriteIssue && error.status === 202 && !conflict) {
-            const seen = await checkActiveStep(v, latest, store, prior, step);
-            if (seen) store.observe(prior, seen);
+            const active = await checkActiveStep(v, latest, store, prior, step);
+            if (active && "reason" in active) store.observe(prior, active.reason, active.expiry);
             throw error;
           }
           if (!isMismatch(error)) throw error;
-          const observed = conflict ? undefined : await checkActiveStep(v, latest, store, prior, step) ?? prior.progress.observed;
-          if (observed) {
-            store.hold(prior, observed);
-            throw error;
-          }
-          // Release only after final pin, session and prior version checks.
-          entry.progress = { confirmed, conflict: conflict ?? error.message };
+          mismatches.push({ entry, step, confirmed });
         }
       } else if (!equal(confirmed, prior.progress.confirmed) || (!step && hold)) {
         entry.progress = step ? { ...prior.progress, confirmed } : clearHold({ ...prior.progress, confirmed });
@@ -241,13 +273,37 @@ async function priorPayments(v: Verified, latest: PinnedV4Reader, store: ReturnT
       pass1Blocker = true;
     }
   }
+  // A correct sibling can sort after the wrong hint. Resolve mismatches only
+  // once every proof in this scan is available for the same atomic save.
+  for (const { entry, step, confirmed } of mismatches) {
+    const prior = entry.plan;
+    const { conflict, hold } = prior.progress;
+    try {
+      const active = conflict ? undefined : await checkActiveStep(v, latest, store, prior, step, payments);
+      if (!(active && "explained" in active)) {
+        const observed = active?.reason ?? prior.progress.observed;
+        if (observed || (hold && !historicalHold(hold))) {
+          if (observed) store.hold(prior, observed);
+          pass1Blocker = true;
+          continue;
+        }
+      }
+      entry.progress = { confirmed, conflict: conflict ?? "transaction_mismatch" };
+    } catch (error) {
+      if (!(error instanceof WriteIssue)) throw error;
+      pass1Blocker = true;
+    }
+  }
   for (const entry of verified) {
     const { plan: prior, progress } = entry;
     const { pending, step, hold, conflict } = progress;
     if (!step || pending) continue;
     // A receipt verified in this pass can release a matching inference
     // when save() atomically claims it. Independent holds still block.
-    if (!pass1Blocker && progress.inferred && await explainedExact(prior, true)) continue;
+    if (!pass1Blocker && progress.inferred && await explainedExact(prior, false)) {
+      if (!await explainedExact(prior, true)) entry.progress = clearHold(progress);
+      continue;
+    }
     const sticky = hold && !historicalHold(hold);
     if (sticky) {
       heldPriors.push(prior.quoteId);
@@ -352,13 +408,15 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
     }
     let next: Progress | undefined;
     let mismatchHold: string | undefined;
+    let mismatchExpiry: bigint | undefined;
     let mismatchChecked = false;
+    let mismatchExplained = false;
     let checked = false;
     try {
       const v = await verifySharedSourceV4(sourceOptions);
       let latest: PinnedV4Reader | undefined;
       let pendingChecked = false;
-      let pendingObserved: string | undefined;
+      let pendingObserved: Extract<ActiveCheck, { reason: string }> | undefined;
       let finished = false;
       async function finish() {
         try { await Promise.all([v.finish(), latest?.verifyCanonical()]); }
@@ -366,7 +424,7 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
           // A provisional effect may disappear even between reading latest
           // and verifying its pin. Persist uncertainty before surfacing 503.
           if (plan && pendingChecked) {
-            store.observe(plan, pendingObserved ?? "checkpoint_unconfirmed");
+            store.observe(plan, pendingObserved?.reason ?? "checkpoint_unconfirmed", pendingObserved?.expiry);
           } else if (plan && (plan.progress.step || plan.progress.confirmed.length) && (!plan.progress.pending || mismatchChecked)) {
             store.hold(plan, mismatchHold ?? plan.progress.observed ?? "checkpoint_unconfirmed");
           }
@@ -375,7 +433,7 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
           finished = true;
           try { await recheck(); }
           catch (error) {
-            if (plan && mismatchChecked) {
+            if (plan && mismatchChecked && !mismatchExplained) {
               const promote = mismatchHold ?? plan.progress.observed;
               if (promote) store.hold(plan, promote);
             }
@@ -406,11 +464,12 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
               const proof = await confirm(v, plan, p.step, p.pending, confirmed.at(-1));
               next = { confirmed: [...confirmed, proof] };
             } catch (error) {
-              if (!p.conflict && (!p.hold || historicalHold(p.hold))) {
+              if (!p.conflict && canExplain(p)) {
                 if (error instanceof WriteIssue && error.status === 202) {
                   pendingChecked = true;
-                  pendingObserved = await checkActiveStep(v, latest, store, plan, p.step);
-                  if (pendingObserved) {
+                  const active = await checkActiveStep(v, latest, store, plan, p.step);
+                  if (active && "reason" in active) {
+                    pendingObserved = active;
                     try {
                       // Report an agreed allowance on a pending payment, but never use
                       // wallet-wide changes as evidence that this payment executed.
@@ -420,11 +479,16 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
                         ]);
                         if (safe.allowance === tip.allowance) allowance = safe.allowance;
                       }
-                    } finally { store.observe(plan, pendingObserved); }
+                    } finally { store.observe(plan, active.reason, active.expiry); }
                   }
                 } else if (isMismatch(error)) {
                   mismatchChecked = true;
-                  mismatchHold = await checkActiveStep(v, latest, store, plan, p.step);
+                  const active = await checkActiveStep(v, latest, store, plan, p.step);
+                  mismatchExplained = Boolean(active && "explained" in active);
+                  if (active && "reason" in active) {
+                    mismatchHold = active.reason;
+                    mismatchExpiry = active.expiry;
+                  }
                 }
               }
               throw error;
@@ -444,8 +508,10 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
               if (expiry > last.expiry) {
                 for (const prior of store.priors(plan)) {
                   const { step, pending, conflict } = prior.progress;
-                  if (step?.method === "renew" && !pending && !conflict && prior.terms.action === "renew" &&
-                      prior.terms.proposedExpiry <= expiry) store.holdPrior(prior, reason, expiry);
+                  if (step?.method !== "renew" || conflict || prior.terms.action !== "renew" ||
+                      prior.terms.proposedExpiry > expiry) continue;
+                  if (!pending) store.holdPrior(prior, reason, expiry);
+                  else if (pending === last.hashTx) store.observe(prior, reason, expiry);
                 }
               }
             }
@@ -461,7 +527,7 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
         if (allowanceAgreed) allowance = money.allowance;
         if (plan && next?.step && !next.pending) {
           // A settled sibling invalidates these terms even during unrelated allowance lag.
-          if ((!next.hold || historicalHold(next.hold)) && await explainedBySibling(v, latest, store, plan, next.step)) {
+          if (canExplain(next) && await explainedBySibling(v, latest, store, plan, next.step, [], true)) {
             next = clearHold(next);
             throw new WriteIssue(409, latest.block.timestamp > plan.deadline ? "deadline_expired" : "terms_changed");
           }
@@ -545,15 +611,22 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
         // A proven mismatch disqualifies only the hint. Keep independent
         // evidence and the original conflict so the real hash can still settle.
         const mismatch = error.message === "transaction_mismatch";
-        const promote = mismatch ? mismatchHold ?? base.observed : undefined;
-        if (mismatch && mismatchChecked && !promote && historicalHold(base.hold)) base = clearHold(base);
+        const promote = mismatch && !mismatchExplained ? mismatchHold ?? base.observed : undefined;
+        if (mismatch && mismatchChecked && (mismatchExplained || (!promote && historicalHold(base.hold)))) {
+          base = clearHold(base);
+        }
         if (promote && historicalHold(base.hold)) base = { ...clearHold(base), hold: promote };
+        if (base.inferred && mismatchExpiry !== undefined &&
+            (base.inferredExpiry === undefined || mismatchExpiry > base.inferredExpiry)) {
+          base = { ...base, inferredExpiry: mismatchExpiry };
+        }
         const hold = base.hold ?? promote;
         const observed = mismatch ? undefined : base.observed;
+        const observedExpiry = mismatch ? undefined : base.observedExpiry;
         const pending = mismatch ? undefined : base.pending;
         const conflict = mismatch && (hold || base.conflict) ? base.conflict : error.message;
         const step = hold || pending ? base.step : undefined;
-        try { store.save(plan, { ...base, pending, step, hold, observed, conflict }); }
+        try { store.save(plan, { ...base, pending, step, hold, observed, observedExpiry, conflict }); }
         catch (saveError) {
           // A concurrent retirement can change the version without settling the call.
           if (promote) store.hold(plan, promote);

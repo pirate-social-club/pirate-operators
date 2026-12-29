@@ -18,7 +18,7 @@ export type Step = { method: "reset" | "approve" | "register" | "renew"; baselin
 export type Proof = Step & Pin & { hashTx: Hex; transactionIndex: number; expiry?: bigint; reverted: boolean };
 export type Progress = {
   confirmed: Proof[]; step?: Step; pending?: Hex; hold?: string; inferred?: boolean;
-  inferredExpiry?: bigint; observed?: string; conflict?: string;
+  inferredExpiry?: bigint; observed?: string; observedExpiry?: bigint; conflict?: string;
 };
 export type Plan = Quote & { quoteId: Hex; consent?: Consent; progress: Progress; version: number };
 export type CheckedPayment = { plan: Plan; progress: Progress };
@@ -39,7 +39,7 @@ function heldProgress(observed: Progress, current: Progress, reason: string, iss
   }
   const indirect = inferred && (!current.hold || current.inferred);
   const update = {
-    hold: reason, observed: undefined, inferred: indirect || undefined,
+    hold: reason, observed: undefined, observedExpiry: undefined, inferred: indirect || undefined,
     inferredExpiry: indirect ? (raised ? expiry : current.inferredExpiry) : undefined,
   };
   if (current.confirmed.length !== observed.confirmed.length) return;
@@ -64,16 +64,24 @@ function heldProgress(observed: Progress, current: Progress, reason: string, iss
 
 // Effects seen while a hint is pending may belong to that same receipt.
 // Keep them separate so another quote can still settle a shared hash.
-function observedProgress(observed: Progress, current: Progress, reason: string, issued: unknown): Progress | undefined {
+function observedProgress(observed: Progress, current: Progress, reason: string, issued: unknown,
+                          _inferred = false, expiry?: bigint): Progress | undefined {
   if (!observed.step || !observed.pending || current.confirmed.length !== observed.confirmed.length ||
-      (current.hold && !historicalHold(current.hold))) return;
+      (current.hold && !historicalHold(current.hold) && !current.inferred)) return;
   if (current.pending === observed.pending && isDeepStrictEqual(current.step, observed.step)) {
-    if (current.observed === reason || (current.observed && !historicalHold(current.observed))) return;
-    return { ...current, observed: reason };
+    const raised = expiry !== undefined && (current.observedExpiry === undefined || expiry > current.observedExpiry);
+    const sticky = current.observed && !historicalHold(current.observed);
+    if (!raised && (sticky || current.observed === reason)) return;
+    // A mismatch will discard the hint. Keep any higher threshold on the
+    // existing inference as well, so a shorter proof cannot release it later.
+    const inferredExpiry = current.inferred && expiry !== undefined &&
+      (current.inferredExpiry === undefined || expiry > current.inferredExpiry) ? expiry : current.inferredExpiry;
+    return { ...current, observed: sticky ? current.observed : reason, inferredExpiry,
+      observedExpiry: raised ? expiry : current.observedExpiry };
   }
   // Only a concurrent mismatch can turn this read into an independent hold.
   if (!current.pending && !current.step && current.conflict === "transaction_mismatch") {
-    return heldProgress(observed, current, reason, issued);
+    return heldProgress(observed, current, reason, issued, false, expiry);
   }
 }
 
@@ -106,12 +114,24 @@ export function explainsStep(owner: Plan, proof: Proof, candidate: Plan) {
   if (proof.reverted || proof.expiry === undefined || !step || step.method !== proof.method ||
       step.baseline.number >= proof.number) return false;
   if (proof.method === "renew") {
-    const { inferredExpiry } = candidate.progress;
+    const { inferredExpiry, observedExpiry } = candidate.progress;
     return candidate.terms.action === "renew" && proof.expiry >= candidate.terms.proposedExpiry &&
-      (inferredExpiry === undefined || proof.expiry >= inferredExpiry);
+      (inferredExpiry === undefined || proof.expiry >= inferredExpiry) &&
+      (observedExpiry === undefined || proof.expiry >= observedExpiry);
   }
   return proof.method === "register" && owner.terms.action === "buy" && candidate.terms.action === "buy" &&
     owner.terms.generation >= candidate.terms.generation;
+}
+
+function extraExpiry(progress: Progress, proof: Proof) {
+  const { observedExpiry } = progress;
+  if (proof.method === "renew" && !proof.reverted && proof.expiry !== undefined &&
+      observedExpiry !== undefined && observedExpiry > proof.expiry) return observedExpiry;
+}
+
+function inferDuplicate(p: Progress, reason: string, expiry?: bigint): Progress {
+  return { ...p, pending: undefined, observed: undefined, observedExpiry: undefined,
+    hold: reason, inferred: true, inferredExpiry: expiry };
 }
 
 function readPlan(row: Record<string, unknown>): Plan {
@@ -208,7 +228,7 @@ export function paymentStore(path: string) {
     },
     hold: (plan: Plan, reason: string) => record(plan, reason, heldProgress),
     holdPrior: (plan: Plan, reason: string, expiry?: bigint) => record(plan, reason, heldProgress, true, expiry),
-    observe: (plan: Plan, reason: string) => record(plan, reason, observedProgress),
+    observe: (plan: Plan, reason: string, expiry?: bigint) => record(plan, reason, observedProgress, false, expiry),
     priors: (plan: Plan) => use(db => priors(db, plan)),
     quote(quote: Quote) {
       const id = digest(quote);
@@ -252,6 +272,10 @@ export function paymentStore(path: string) {
           for (const proof of progress.confirmed.slice(plan.progress.confirmed.length)) {
             check(consume(plan, proof), "already_consumed");
           }
+          function savePrior(prior: Plan, state: Progress) {
+            db.prepare(`UPDATE member_payment SET progress=?, held_payment=?, issued_step=?, version=version+1 WHERE id=?`)
+              .run(encode(state), state.hold || state.pending ? key : null, issuedStep(prior.progress, state), prior.quoteId);
+          }
           // Only an unheld duplicate can yield its claim to a shared receipt.
           const ordered = (verified ?? []).toSorted((a, b) =>
             Number(Boolean(b.plan.progress.hold)) - Number(Boolean(a.plan.progress.hold)));
@@ -260,20 +284,44 @@ export function paymentStore(path: string) {
             let resolved = state;
             for (const proof of state.confirmed.slice(prior.progress.confirmed.length)) {
               if (consume(prior, proof)) continue;
-              evidence(!prior.progress.hold, "reconcile_previous_payment");
+              const winner = claimed.find(item => item.proof.hashTx === proof.hashTx);
+              evidence(!prior.progress.hold && extraExpiry(prior.progress, proof) === undefined &&
+                (!winner || extraExpiry(winner.owner.progress, proof) === undefined) &&
+                (releaseInferred || prior.progress.observed === undefined), "reconcile_previous_payment");
               resolved = { confirmed: prior.progress.confirmed, conflict: "already_consumed" };
             }
-            db.prepare(`UPDATE member_payment SET progress=?, held_payment=NULL, issued_step=?, version=version+1 WHERE id=?`)
-              .run(encode(resolved), issuedStep(prior.progress, resolved), prior.quoteId);
+            savePrior(prior, resolved);
           }
           for (const { owner, proof } of claimed) {
-            // A second quote waiting solely on this receipt has lost the claim.
-            // Preserve prior proofs and never release an independent hold.
-            db.prepare(`UPDATE member_payment SET held_payment=NULL, version=version+1,
-                issued_step=coalesce(issued_step, json_extract(progress,'$.step')),
-                progress=json_object('confirmed', json_extract(progress,'$.confirmed'), 'conflict','already_consumed')
-              WHERE held_payment=? AND json_extract(progress,'$.pending')=?
-                AND json_extract(progress,'$.hold') IS NULL`).run(key, proof.hashTx);
+            const ownerExtra = extraExpiry(owner.progress, proof);
+            // Sharing a hash only accounts for the extension in that receipt.
+            const duplicates = db.prepare(`SELECT * FROM member_payment WHERE held_payment=? AND id<>?
+              AND json_extract(progress,'$.pending')=? AND json_extract(progress,'$.hold') IS NULL`)
+              .all(key, owner.quoteId, proof.hashTx);
+            for (const row of duplicates) {
+              const candidate = readPlan(row);
+              const p = candidate.progress;
+              const own = extraExpiry(p, proof);
+              const extra = own !== undefined && (ownerExtra === undefined || own > ownerExtra) ? own : ownerExtra;
+              if (extra !== undefined || (!releaseInferred && p.observed !== undefined)) {
+                savePrior(candidate, inferDuplicate(p, p.observed ?? owner.progress.observed ?? "heads_unsettled",
+                  extra ?? p.observedExpiry));
+              } else {
+                savePrior(candidate, { confirmed: p.confirmed, conflict: "already_consumed" });
+              }
+            }
+            // The settling quote may be the only poll that saw a second renewal.
+            if (ownerExtra !== undefined) {
+              for (const candidate of priors(db, owner)) {
+                const p = candidate.progress;
+                if (p.step?.method !== "renew" || p.pending || p.conflict || candidate.terms.action !== "renew" ||
+                    candidate.terms.proposedExpiry > ownerExtra) continue;
+                // A new preview cannot itself be the earlier outstanding call.
+                if (candidate.quoteId === plan.quoteId && !plan.progress.step) continue;
+                const raised = heldProgress(p, p, owner.progress.observed ?? "heads_unsettled", null, true, ownerExtra);
+                if (raised) savePrior(candidate, raised);
+              }
+            }
             if (!releaseInferred || proof.reverted || proof.expiry === undefined) continue;
             // One payment can match more than one preview. Release only
             // matching inferences, in the same transaction as settlement.
@@ -284,12 +332,12 @@ export function paymentStore(path: string) {
               const candidate = readPlan(row);
               if (!explainsStep(owner, proof, candidate)) continue;
               db.prepare(`UPDATE member_payment SET held_payment=NULL, version=version+1,
-                progress=json_remove(progress,'$.hold','$.inferred','$.inferredExpiry') WHERE id=?`).run(candidate.quoteId);
+                progress=json_remove(progress,'$.hold','$.inferred','$.inferredExpiry','$.observed','$.observedExpiry') WHERE id=?`).run(candidate.quoteId);
             }
           }
           if (progress.step && !held && !progress.conflict) {
-            evidence(!db.prepare("SELECT 1 FROM member_payment WHERE held_payment=? AND id<>?")
-              .get(key, plan.quoteId), "reconcile_previous_payment");
+            evidence(!db.prepare("SELECT 1 FROM member_payment WHERE held_payment=?")
+              .get(key), "reconcile_previous_payment");
           }
           db.exec("COMMIT");
           return { ...plan, consent, progress, version: plan.version + 1 };
@@ -300,10 +348,15 @@ export function paymentStore(path: string) {
             if (p.hold) {
               // A duplicate hint cannot resolve a separate hold. Keep the
               // outstanding step so its own transaction can still be verified.
-              update({ ...p, pending: undefined, observed: undefined }, key);
-            } else {
-              update({ confirmed: p.confirmed, conflict: error.message }, null);
-            }
+              update({ ...p, pending: undefined, observed: undefined, observedExpiry: undefined }, key);
+            } else if (p.pending && p.observed && p.observedExpiry !== undefined) {
+              const row = db.prepare(`SELECT p.* FROM member_settlement s JOIN member_payment p ON s.id=p.id
+                WHERE s.chain=? AND s.hash=?`).get(plan.scope.chainId, p.pending);
+              const winner = row && readPlan(row).progress.confirmed.find(item => item.hashTx === p.pending);
+              if (winner?.expiry === undefined || winner.expiry < p.observedExpiry) {
+                update(inferDuplicate(p, p.observed, p.observedExpiry), key);
+              } else update({ confirmed: p.confirmed, conflict: error.message }, null);
+            } else update({ confirmed: p.confirmed, conflict: error.message }, null);
           }
           throw error;
         }
