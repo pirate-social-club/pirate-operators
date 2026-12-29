@@ -2,6 +2,7 @@
 // time: first every chain reply takes 3 s, then the chain fails for a minute, a
 // third of it each with HTTP 503 and with the two errors that workerd throws for
 // a connection that is refused, and for one that is dropped or has no address.
+// Then it is silent for an hour by the clock of what the site keeps.
 // Real: sign-in, the configuration on a local chain, the paid writer, D1 and R2.
 // Simulated: the storage node, and the purchase, whose stored row is written here.
 //
@@ -10,8 +11,11 @@
 //   falls behind and the page gives pulses up after its 4 s;
 // - a failure in words that no list knows counts as a refusal and ends it;
 // - every request reads the chain, or each one tries again while it fails;
-// - a host whose right was taken away, or a site nobody could check for longer
-//   than five minutes, goes on;
+// - an hour without the chain ends the Live, or the chain is not asked again when
+//   it is back, and the Live goes on with an old reading;
+// - a host whose right was taken away goes on, also when the chain says so once
+//   in the middle of an outage and is silent again;
+// - a site nobody could check for longer than 75 minutes goes on;
 // - what starts something is answered from the kept reading;
 // - the host cannot end a Live because the chain does not answer.
 import assert from "node:assert/strict";
@@ -231,7 +235,37 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
 
   chain.delayReplies(0);
   await settled();
-  assert.equal((await put("live.m3u8", playlist(PIECES, true))).status, 201);
+  const steps = 4;
+  await t.test("an hour without the chain, then the same Live goes on", async () => {
+    chain.unavailable(true);
+    for (let step = 1; step <= steps; step++) {
+      later += 15 * 60_000;
+      const n = PIECES + step, asked = readings;
+      assert.deepEqual([(await pulse()).status, (await put(`segment-${n}.m4s`, `piece ${n}`)).status,
+        (await put("live.m3u8", playlist(n))).status], [200, 201, 201], `${step * 15} minutes`);
+      await settled();
+      // Viewers share one playlist read for up to two seconds of real time.
+      await pause(2_100);
+      const view = await watch(), text = await view.text();
+      assert.deepEqual([view.status, text.match(/#EXTINF/g)?.length], [200, n], `${step * 15} minutes`);
+      await settled();
+      assert.ok(readings > asked, "the chain must be asked again all the time");
+    }
+    chain.unavailable(false);
+    later += 6_000;
+    assert.equal((await pulse()).status, 200);
+    await settled();
+    // Read anew: another whole outage fits in from here.
+    chain.unavailable(true);
+    later += 60 * 60_000;
+    assert.equal((await pulse()).status, 200);
+    await settled();
+    chain.unavailable(false);
+    later += 6_000;
+    assert.equal((await pulse()).status, 200);
+    await settled();
+  });
+  assert.equal((await put("live.m3u8", playlist(PIECES + steps, true))).status, 201);
   await settled();
 
   await t.test("nothing starts on the kept reading", async () => {
@@ -242,8 +276,8 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
     assert.ok(start.status >= 500, `${start.status} ${await start.text()}`);
   });
 
-  await t.test("after five minutes without the chain it stops, and goes on with it", async () => {
-    later += 5 * 60_000 + 1_000;
+  await t.test("after 75 minutes without the chain it stops, and goes on with it", async () => {
+    later += 75 * 60_000 + 1_000;
     assert.ok((await pulse()).status >= 500);
     assert.ok((await watch()).status >= 500);
     chain.unavailable(false);
@@ -251,13 +285,22 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
     await settled();
   });
 
-  await t.test("a host whose community has another owner is stopped by the next reading", async () => {
+  await t.test("a host whose community has another owner is stopped by the next reading, in an outage too", async () => {
+    chain.unavailable(true);
+    later += 30 * 60_000;
+    assert.equal((await pulse()).status, 200, "nobody can know yet");
+    await settled();
+    chain.unavailable(false);
     await chain.transferController(web2Other);
+    later += 6_000;
     assert.equal((await pulse()).status, 200, "kept, and read again behind it");
-    later += 16_000;
-    await pulse();
     await settled();
     assert.deepEqual(await answer(await pulse()), [403, "web2_publishing_attachment_changed"]);
+    chain.unavailable(true);
+    later += 6_000;
+    assert.notEqual((await pulse()).status, 200, "a refusal must outlast the next silence");
+    await settled();
+    chain.unavailable(false);
   });
 
   await t.test("the host ends it while the chain does not answer", async () => {

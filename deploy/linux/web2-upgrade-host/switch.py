@@ -67,6 +67,8 @@ class Switch:
         if failure.status == 1 and (self.armed or stage != "ready" or self.h.done.get("stopped") or getattr(self.h, "continuing", False)):
             self.h.disarm()  # Only our own boot unit, never a prior forward release's.
         failure.facts.setdefault("stage", stage)
+        if stage in ("held", "undo", "back") and self.h.done.get("refused"):
+            failure.facts.setdefault("refused", self.h.done["refused"])
         raise failure
 
     def advance(self):

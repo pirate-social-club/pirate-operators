@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
+import { publicService } from "../live/member-service.ts";
 import type {
   MediaCapability,
   MediaDanceIntent,
@@ -389,15 +390,17 @@ function CommunityVideoSession(
     },
   );
   // The picker and the selected excerpt own separate lifetimes. Use the
-  // verified song for mobile previews, including playback on the review page.
+  // verified song for mobile previews and on a named page, including playback
+  // on the review page.
   const ports = props.video;
+  const verifiedPlayback = flow.mobile || Boolean(publicService);
   const readSong: VideoComposerPorts["songReader"] = async (request, signal) => {
-    if (flow.mobile && signal && ports.readMobileSong) {
+    if (verifiedPlayback && signal && ports.readMobileSong) {
       return ports.readMobileSong(request, signal);
     }
     const song = await ports.songReader(request, signal);
     if (!song.audioUrl.startsWith("https:")) return song;
-    if (!flow.mobile || !signal)
+    if (!verifiedPlayback || !signal)
       return {
         ...song,
         // Only the drawing needs the whole file; playback streams without it.

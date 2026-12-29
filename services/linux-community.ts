@@ -1,4 +1,6 @@
-import { installedLiveAuthor, installedLiveRead, withoutLiveHandles } from "./linux-live-writer.ts";
+import {
+  hasInstalledLiveAuthor, installedLiveAuthor, installedLiveRead, installedLiveRecovery, withoutLiveHandles,
+} from "./linux-live-writer.ts";
 import { discussionPolicy } from "./linux-discussion-policy.ts";
 import type { SongServeAdmission } from "./song-engagement-verifier.ts";
 import { linuxDiscussion, type LinuxSongBoot } from "./linux-song-engagement.ts";
@@ -131,8 +133,14 @@ const background = {
   async scheduled(_event, env) {
     const deployment = readCommunityDeploymentProfile(env.COMMUNITY_DEPLOYMENT_PROFILE_JSON);
     const clean = applicationBindings(env);
-    const bound=isWeb2Deployment(deployment)?await installedOriginal(clean,deployment):clean;
-    await communityTick(bound);
+    const release = isWeb2Deployment(deployment) ? await web2ApplicationRelease(clean) : undefined;
+    const bound = isWeb2Deployment(deployment) ? await installedOriginal(clean, deployment, release?.original) : clean;
+    await communityTick(
+      bound,
+      isWeb2Deployment(deployment) && hasInstalledLiveAuthor(env)
+        ? (recover) => installedLiveRecovery(env, release, (scope, options) => recover({ ...bound, ...scope }, options))
+        : undefined,
+    );
   },
 } satisfies ExportedHandler<LinuxCommunityEnv, CommunityQueueJob>;
 

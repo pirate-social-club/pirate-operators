@@ -284,7 +284,9 @@ def check_private_boot(h, stage):
     if facts.get("hostnameMode") == "hns-primary" and facts.get("writer") == "here":
         generation = facts["nextGeneration" if stage == "done" else "generation"]
         fresh = private_proofs(h, generation)
-        require(h.done.get("privateBoot") and not set(fresh).intersection(h.done["privateBoot"]),
+        before = h.done.get("privateBoot")
+        unchanged = stage == "rolled_back" and fresh == before
+        require(before and (unchanged or not set(fresh).intersection(before)),
                 "private_live_playback_unavailable", 5)
 
 
@@ -709,7 +711,9 @@ class Host(Machine):
         done = self.release_tool("web2-upgrade-cli.ts", "--config", operation["file"], "--action", action,
                                  "--operation-sha256", operation["sha256"], *flags, docker_group=True, check=False, log=action, share_locks=True)
         if action == "upgrade":
-            self.save("refused", refusal(done.stderr) if done.returncode else None)
+            why = refusal(done.stderr) if done.returncode else None
+            if not done.returncode or (why and not self.done.get("refused")):
+                self.save("refused", why)
         return done.returncode == 0
 
     def status(self):

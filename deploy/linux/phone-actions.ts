@@ -79,6 +79,7 @@ interface Transfer {
   lastOffset: number;
   partPending: boolean;
   owner: string;
+  liveKey?: string;
   total: number;
   hashes: Map<number, string>;
   idle: NodeJS.Timeout;
@@ -106,15 +107,19 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     outcomes.set(id, saved);
     return saved;
   }
-  // The 25 MiB fixture added 64 MiB RSS. Budget 256 MiB per slot
-  // including the larger video handler and allocator headroom. Eight
-  // simultaneous uploads can use two of the site's eight GiB.
-  // Two places belong to the host of a Live, whose page waits only 20 s.
-  const siteLimit = 8, hostPlace = "live";
+  // The 25 MiB fixture added 64 MiB RSS (~2.6x). Budget 256 MiB per ordinary
+  // slot (up to 32 MiB video) -> 6 ordinary slots = 1.5 GiB.
+  // A Live file is capped at 16 MiB on the wire (~41 MiB RSS, ~48 MiB with
+  // headroom; real 2 s segments at 1.2 Mbit/s are ~300 KiB and playlists < 16 KiB).
+  // Six host places cover the page's full concurrent window (up to four segments,
+  // live.m3u8 and master.m3u8, or four waiting followers plus a playlist and the
+  // missing piece) at ~288 MiB worst-case, keeping total upload RSS under 2 GiB
+  // of the site's 8 GiB.
+  const ordinaryLimit = 6, hostLimit = 6, hostPlace = "live";
   let active = 0;
   function takePlace(place: string) {
     const count = accounts.get(place) ?? 0, ordinary = active - (accounts.get(hostPlace) ?? 0);
-    if (count >= 2 || (place !== hostPlace && ordinary >= siteLimit - 2)) return;
+    if (place === hostPlace ? count >= hostLimit : count >= 2 || ordinary >= ordinaryLimit) return;
     accounts.set(place, count + 1);
     active++;
     let held = true;
@@ -315,6 +320,14 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     if (flow?.partPending) return refuse(503);
     if (!flow && !receipt) {
       if (live && (!part || !total)) return refuse(400);
+      // A new attempt for the same Live file by the same owner supersedes any
+      // earlier lingering transfer of that path and frees its place at once.
+      const liveKey = live ? JSON.stringify([origin, path, key]) : undefined;
+      if (liveKey) {
+        for (const earlier of transfers.values()) {
+          if (earlier.liveKey === liveKey) earlier.release(503);
+        }
+      }
       const leave = takePlace(host ? hostPlace : key);
       if (!leave) return busy();
       const { upstream, done } = connect(path, method, route.fields);
@@ -338,7 +351,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
         // After 503 the page sends it again and gets the kept answer.
         current.stop?.(status);
       }
-      flow = { upstream, done, received: 0, lastOffset: 0, owner: key, total, hashes: new Map(), partPending: false, idle, fresh: 0, release };
+      flow = { upstream, done, received: 0, lastOffset: 0, owner: key, liveKey, total, hashes: new Map(), partPending: false, idle, fresh: 0, release };
       if (part) {
         forget(identity);
         transfers.set(identity, flow);
@@ -424,6 +437,12 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     let fresh = 0;
     const pace = setTimeout(end, times.idleMs, 503);
     const keep = () => { if (replay && outcomes.get(identity) === replay) replay.expiry.refresh(); };
+    // An aborted first-part Live upload has acknowledged nothing yet; free its
+    // place immediately instead of waiting for liveMs.
+    const onLiveAbort = () => {
+      if (live && flow && !flow.hashes.size && flow.received < flow.total) flow.release();
+    };
+    if (live && flow) res.once("close", onLiveAbort);
     try {
       const buffer = Buffer.allocUnsafe(length || Math.min(partBytes, total - offset));
       let size = 0;
@@ -492,6 +511,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       if (!res.destroyed) send(reply);
     } finally {
       clearTimeout(pace);
+      res.off("close", onLiveAbort);
       if (flow) {
         flow.partPending = false;
         flow.stop = undefined;
