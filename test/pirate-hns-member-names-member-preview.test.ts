@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -286,63 +288,73 @@ test("member preview wires multi-TLD quotes, real free claims, received names, a
 });
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
-  test(`CLI server exits cleanly on direct ${signal} with zero residual Anvil processes`, async () => {
-    const child = spawn(
-      process.execPath,
-      ["harness/hns-member-names-member-preview-server.ts", "--port=0", "--no-auto-build"],
-      { stdio: ["ignore", "pipe", "pipe"] },
-    );
-    let stdout = "";
-    let stderr = "";
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
-    });
-
-    const started = await new Promise<{ url: string; stateDir: string }>((resolveStart, rejectStart) => {
-      const timer = setTimeout(() => rejectStart(new Error(`startup timeout; stderr=${stderr}`)), 30_000);
-      child.once("exit", (code, sig) => {
-        clearTimeout(timer);
-        rejectStart(new Error(`exited early code=${String(code)} sig=${String(sig)} stderr=${stderr}`));
+  test(`CLI server exits cleanly on direct ${signal} with zero residual Anvil processes or miniflare temp dirs`, async () => {
+    const isolatedTmpDir = mkdtempSync(join(tmpdir(), `member-preview-test-tmp-${signal.toLowerCase()}-`));
+    try {
+      const child = spawn(
+        process.execPath,
+        ["harness/hns-member-names-member-preview-server.ts", "--port=0", "--no-auto-build"],
+        {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...process.env, TMPDIR: isolatedTmpDir },
+        },
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8");
       });
-      child.stdout?.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8");
-        for (const line of stdout.split("\n")) {
-          if (!line.trim().startsWith("{")) continue;
-          try {
-            const parsed = JSON.parse(line) as { event?: string; url?: string; stateDir?: string };
-            if (parsed.event === "member_preview_started" && parsed.url && parsed.stateDir) {
-              clearTimeout(timer);
-              resolveStart({ url: parsed.url, stateDir: parsed.stateDir });
-              return;
-            }
-          } catch {}
-        }
+
+      const started = await new Promise<{ url: string; stateDir: string }>((resolveStart, rejectStart) => {
+        const timer = setTimeout(() => rejectStart(new Error(`startup timeout; stderr=${stderr}`)), 30_000);
+        child.once("exit", (code, sig) => {
+          clearTimeout(timer);
+          rejectStart(new Error(`exited early code=${String(code)} sig=${String(sig)} stderr=${stderr}`));
+        });
+        child.stdout?.on("data", (chunk: Buffer) => {
+          stdout += chunk.toString("utf8");
+          for (const line of stdout.split("\n")) {
+            if (!line.trim().startsWith("{")) continue;
+            try {
+              const parsed = JSON.parse(line) as { event?: string; url?: string; stateDir?: string };
+              if (parsed.event === "member_preview_started" && parsed.url && parsed.stateDir) {
+                clearTimeout(timer);
+                resolveStart({ url: parsed.url, stateDir: parsed.stateDir });
+                return;
+              }
+            } catch {}
+          }
+        });
       });
-    });
 
-    const childrenBeforeStop = listChildPids(child.pid!);
-    assert.ok(childrenBeforeStop.length > 0, "expected local stack child processes");
+      const childrenBeforeStop = listChildPids(child.pid!);
+      assert.ok(childrenBeforeStop.length > 0, "expected local stack child processes");
 
-    const res = await fetch(`${started.url}/api/preview/session`);
-    assert.equal(res.status, 200);
+      const res = await fetch(`${started.url}/api/preview/session`);
+      assert.equal(res.status, 200);
 
-    const exitPromise = once(child, "exit");
-    child.kill(signal);
-    const [exitCode, exitSignal] = (await Promise.race([
-      exitPromise,
-      delay(15_000).then(() => {
-        child.kill("SIGKILL");
-        throw new Error(`timed out waiting for ${signal} shutdown`);
-      }),
-    ])) as [number | null, NodeJS.Signals | null];
+      const exitPromise = once(child, "exit");
+      child.kill(signal);
+      const [exitCode, exitSignal] = (await Promise.race([
+        exitPromise,
+        delay(15_000).then(() => {
+          child.kill("SIGKILL");
+          throw new Error(`timed out waiting for ${signal} shutdown`);
+        }),
+      ])) as [number | null, NodeJS.Signals | null];
 
-    assert.equal(exitCode, 0, `expected clean exit code 0 on ${signal}, got code=${String(exitCode)} sig=${String(exitSignal)} stderr=${stderr}`);
-    assert.equal(exitSignal, null);
+      assert.equal(exitCode, 0, `expected clean exit code 0 on ${signal}, got code=${String(exitCode)} sig=${String(exitSignal)} stderr=${stderr}`);
+      assert.equal(exitSignal, null);
 
-    await delay(300);
-    for (const proc of childrenBeforeStop) {
-      assert.equal(isPidAlive(proc.pid), false, `residual child process survived ${signal}: ${proc.pid} (${proc.comm})`);
+      await delay(300);
+      for (const proc of childrenBeforeStop) {
+        assert.equal(isPidAlive(proc.pid), false, `residual child process survived ${signal}: ${proc.pid} (${proc.comm})`);
+      }
+      assert.equal(existsSync(started.stateDir), false, `temporary stateDir survived ${signal}: ${started.stateDir}`);
+      const leftoverMiniflare = readdirSync(isolatedTmpDir).filter((name) => name.startsWith("miniflare-"));
+      assert.deepEqual(leftoverMiniflare, [], `leftover miniflare temp dirs survived ${signal}: ${leftoverMiniflare.join(", ")}`);
+    } finally {
+      rmSync(isolatedTmpDir, { recursive: true, force: true });
     }
-    assert.equal(existsSync(started.stateDir), false, `temporary stateDir survived ${signal}: ${started.stateDir}`);
   });
 }

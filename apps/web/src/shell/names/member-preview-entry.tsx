@@ -31,6 +31,7 @@ type PreviewTab = "claim" | "handles" | "site";
 type ViewportMode = "desktop" | "mobile";
 
 const NOTICE_AUTO_CLEAR_MS = 3500;
+const EMPTY_SITE_PLACEHOLDER = "yourname.harbor";
 
 class PreviewApiError extends Error {
   readonly status: number;
@@ -86,13 +87,18 @@ function EmbeddedMemberPreview(props: {
   const [quoteAnswers, setQuoteAnswers] = createSignal<Record<string, PreviewTldQuoteEntry>>({});
   const [claiming, setClaiming] = createSignal(false);
   const [notice, setNotice] = createSignal<string | null>(null);
-  const [lastShownSiteName, setLastShownSiteName] = createSignal<string>("nightowl.harbor");
 
   let quoteSeq = 0;
   let quoteTimer: ReturnType<typeof setTimeout> | undefined;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+  const hasParentShell = window.parent !== null && window.parent !== window;
 
-  const showNotice = (text: string | null) => {
+  const showNotice = (text: string | null, preferParentShell = false) => {
+    if (preferParentShell && hasParentShell) {
+      window.parent.postMessage({ type: "member-preview:notice", text }, window.location.origin);
+      setNotice(null);
+      return;
+    }
     if (noticeTimer) {
       clearTimeout(noticeTimer);
       noticeTimer = undefined;
@@ -104,6 +110,33 @@ function EmbeddedMemberPreview(props: {
         noticeTimer = undefined;
       }, NOTICE_AUTO_CLEAR_MS);
     }
+  };
+
+  const navigateTab = (next: PreviewTab) => {
+    setTab(next);
+    if (hasParentShell) {
+      window.parent.postMessage({ type: "member-preview:tab", tab: next }, window.location.origin);
+    }
+  };
+
+  const consumeHashNavigation = () => {
+    const hash = window.location.hash;
+    if (hash === "#claim" || hash === "#handles") {
+      showNotice(null);
+      navigateTab(hash === "#claim" ? "claim" : "handles");
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
+  };
+
+  const onDocumentClick = (event: MouseEvent) => {
+    const target = event.target as HTMLElement | null;
+    const anchor = target?.closest?.('a[href="#claim"], a[href="#handles"]') as HTMLAnchorElement | null;
+    if (!anchor) return;
+    event.preventDefault();
+    const href = anchor.getAttribute("href");
+    showNotice(null);
+    navigateTab(href === "#claim" ? "claim" : "handles");
+    window.history.replaceState(null, "", window.location.pathname + window.location.search);
   };
 
   const onParentMessage = (event: MessageEvent) => {
@@ -118,19 +151,16 @@ function EmbeddedMemberPreview(props: {
     }
   };
   window.addEventListener("message", onParentMessage);
+  window.addEventListener("hashchange", consumeHashNavigation);
+  document.addEventListener("click", onDocumentClick);
 
   onCleanup(() => {
     window.removeEventListener("message", onParentMessage);
+    window.removeEventListener("hashchange", consumeHashNavigation);
+    document.removeEventListener("click", onDocumentClick);
     if (quoteTimer) clearTimeout(quoteTimer);
     if (noticeTimer) clearTimeout(noticeTimer);
   });
-
-  const navigateTab = (next: PreviewTab) => {
-    setTab(next);
-    if (window.parent && window.parent !== window) {
-      window.parent.postMessage({ type: "member-preview:tab", tab: next }, window.location.origin);
-    }
-  };
 
   const apiFetch = async <T,>(
     path: string,
@@ -191,11 +221,6 @@ function EmbeddedMemberPreview(props: {
       setPrimary(primaryRes.primary);
       setSelectionRevision(primaryRes.selectionRevision);
       setUsedFreeTlds(usedFreeTldsFromMine(mineRes));
-      if (primaryRes.primary?.shownName) {
-        setLastShownSiteName(primaryRes.primary.shownName);
-      } else if (holdingsRes.holdings[0]?.shownName) {
-        setLastShownSiteName(holdingsRes.holdings[0].shownName);
-      }
       await fetchQuote(label(), active);
     } catch {
       showNotice("Could not refresh right now. Try again.");
@@ -233,7 +258,7 @@ function EmbeddedMemberPreview(props: {
   );
 
   const handleLabelInput = (next: string) => {
-    showNotice(null);
+    showNotice(null, true);
     setLabel(next.toLowerCase());
   };
 
@@ -243,13 +268,13 @@ function EmbeddedMemberPreview(props: {
     const entry = quoteAnswers()[targetTld];
     if (!entry) return;
     if (entry.kind === "priced") {
-      showNotice("Not in this preview yet.");
+      showNotice("Not in this preview yet.", true);
       return;
     }
     if (entry.kind !== "available") return;
 
     setClaiming(true);
-    showNotice(null);
+    showNotice(null, true);
     try {
       const body = buildClaimRequestBody({
         tld: targetTld,
@@ -270,7 +295,7 @@ function EmbeddedMemberPreview(props: {
       if (error instanceof PreviewApiError && error.status === 409) {
         await refreshMemberState();
       } else {
-        showNotice("Could not claim right now. Try again.");
+        showNotice("Could not claim right now. Try again.", true);
       }
     } finally {
       setClaiming(false);
@@ -315,11 +340,11 @@ function EmbeddedMemberPreview(props: {
           <CommunityPageShell
             community={{ id: "harbor-collective", name: communityName(), posts: [] }}
           />
-          <Show when={notice()}>
+          <Show when={!hasParentShell ? notice() : null}>
             {(text) => (
               <div
                 role="status"
-                class="fixed inset-x-0 bottom-4 z-[80] mx-auto w-[min(420px,calc(100%-32px))] rounded-xl border border-border bg-card px-4 py-3 text-sm text-foreground shadow-lg"
+                class="fixed inset-x-0 top-3 z-[80] mx-auto w-[min(420px,calc(100%-32px))] rounded-xl border border-border bg-card px-4 py-3 text-sm text-foreground shadow-lg"
               >
                 <span>{text()}</span>
               </div>
@@ -368,7 +393,7 @@ function EmbeddedMemberPreview(props: {
           when={primary()}
           fallback={
             <NameSiteEmpty
-              name={lastShownSiteName()}
+              name={EMPTY_SITE_PLACEHOLDER}
               communityName={communityName()}
               communityHref="#claim"
             />
@@ -413,8 +438,24 @@ function PreviewShell(props: { initialTab: PreviewTab; initialMember: PreviewMem
   const [viewport, setViewport] = createSignal<ViewportMode>("desktop");
   const [memberId, setMemberId] = createSignal<PreviewMemberId>(props.initialMember ?? "new-member");
   const [refreshTick, setRefreshTick] = createSignal(0);
+  const [shellNotice, setShellNotice] = createSignal<string | null>(null);
   let desktopFrame: HTMLIFrameElement | undefined;
   let mobileFrame: HTMLIFrameElement | undefined;
+  let shellNoticeTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const showShellNotice = (text: string | null) => {
+    if (shellNoticeTimer) {
+      clearTimeout(shellNoticeTimer);
+      shellNoticeTimer = undefined;
+    }
+    setShellNotice(text);
+    if (text !== null) {
+      shellNoticeTimer = setTimeout(() => {
+        setShellNotice(null);
+        shellNoticeTimer = undefined;
+      }, NOTICE_AUTO_CLEAR_MS);
+    }
+  };
 
   void (async () => {
     if (props.initialMember) return;
@@ -429,18 +470,26 @@ function PreviewShell(props: { initialTab: PreviewTab; initialMember: PreviewMem
 
   const onMessage = (event: MessageEvent) => {
     if (event.origin !== window.location.origin) return;
-    const payload = event.data as { type?: string; tab?: PreviewTab } | null;
+    const payload = event.data as { type?: string; tab?: PreviewTab; text?: string | null } | null;
     if (
       payload?.type === "member-preview:tab" &&
       (payload.tab === "claim" || payload.tab === "handles" || payload.tab === "site")
     ) {
       setTab(payload.tab);
+      return;
+    }
+    if (payload?.type === "member-preview:notice") {
+      showShellNotice(typeof payload.text === "string" ? payload.text : null);
     }
   };
   window.addEventListener("message", onMessage);
-  onCleanup(() => window.removeEventListener("message", onMessage));
+  onCleanup(() => {
+    window.removeEventListener("message", onMessage);
+    if (shellNoticeTimer) clearTimeout(shellNoticeTimer);
+  });
 
   const selectTab = (next: PreviewTab) => {
+    showShellNotice(null);
     setTab(next);
     const frame = viewport() === "mobile" ? mobileFrame : desktopFrame;
     if (frame?.contentWindow) {
@@ -455,12 +504,14 @@ function PreviewShell(props: { initialTab: PreviewTab; initialMember: PreviewMem
 
   const selectViewport = (next: ViewportMode) => {
     if (next === viewport()) return;
+    showShellNotice(null);
     setFrameBootTab(tab());
     setViewport(next);
   };
 
   const handleSwitchMember = async (nextId: PreviewMemberId) => {
     if (nextId === memberId()) return;
+    showShellNotice(null);
     setFrameBootTab(tab());
     setMemberId(nextId);
     try {
@@ -473,6 +524,7 @@ function PreviewShell(props: { initialTab: PreviewTab; initialMember: PreviewMem
   };
 
   const handleRefresh = () => {
+    showShellNotice(null);
     setFrameBootTab(tab());
     setRefreshTick((n) => n + 1);
   };
@@ -557,6 +609,14 @@ function PreviewShell(props: { initialTab: PreviewTab; initialMember: PreviewMem
           </button>
         </div>
       </header>
+
+      <Show when={shellNotice()}>
+        {(text) => (
+          <div class="member-preview-shell-notice" role="status">
+            <span>{text()}</span>
+          </div>
+        )}
+      </Show>
 
       <Show
         when={viewport() === "mobile"}

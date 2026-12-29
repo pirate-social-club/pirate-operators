@@ -797,11 +797,16 @@ async function runCli(): Promise<void> {
     void preview.stop().then(
       () => {
         process.stdout.write(`${JSON.stringify({ event: "member_preview_stopped", signal })}\n`);
-        process.exit(0);
+        // Let the event loop drain cleanly so Miniflare's async temp-dir cleanup finishes before exit.
+        process.exitCode = 0;
+        const guard = setTimeout(() => process.exit(0), 5_000);
+        guard.unref();
       },
       (error: unknown) => {
         console.error(error instanceof Error ? error.message : String(error));
-        process.exit(1);
+        process.exitCode = 1;
+        const guard = setTimeout(() => process.exit(1), 5_000);
+        guard.unref();
       },
     );
   };
