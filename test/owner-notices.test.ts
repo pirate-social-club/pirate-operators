@@ -1631,16 +1631,29 @@ test("bell notices cover claimed prizes, low drawing ETH, full storage plan, son
   await jobs.run("drawing", async () => {});
   assert.deepEqual(await read(owner.cookie), []);
 
-  // 3b. On-chain seal found after a copy return preserves reward_seal_found_on_chain into the bell.
+  // 3b. On-chain seal found after a copy return preserves reward_seal_found_on_chain into the bell
+  // and backs off instead of repeating 60 quick tries and every minute.
   clock += MINUTE;
   const sealStart = clock;
-  await jobs.run("drawing", async () => {
+  let sealCalls = 0;
+  const sealQuick = await jobs.run("drawing", async () => {
+    sealCalls += 1;
     throw new CommunityError("reward_seal_found_on_chain", 409);
-  });
+  }, () => ({ quick: 60, longestMs: MINUTE }));
+  assert.deepEqual(sealQuick, []);
   clock += MINUTE;
   await jobs.run("drawing", async () => {
+    sealCalls += 1;
     throw new CommunityError("reward_seal_found_on_chain", 409);
-  });
+  }, () => ({ quick: 60, longestMs: MINUTE }));
+  assert.equal(sealCalls, 2);
+  // After the second failure the backoff is 2 minutes, so a 1-minute tick is skipped.
+  clock += MINUTE;
+  await jobs.run("drawing", async () => {
+    sealCalls += 1;
+    throw new CommunityError("reward_seal_found_on_chain", 409);
+  }, () => ({ quick: 60, longestMs: MINUTE }));
+  assert.equal(sealCalls, 2);
   assert.deepEqual(await read(owner.cookie), [
     {
       kind: "site_job_failing",
@@ -1651,7 +1664,7 @@ test("bell notices cover claimed prizes, low drawing ETH, full storage plan, son
     },
   ]);
   assert.deepEqual(await read(member.cookie), []);
-  clock += MINUTE;
+  clock += 2 * MINUTE;
   await jobs.run("drawing", async () => {});
   assert.deepEqual(await read(owner.cookie), []);
 

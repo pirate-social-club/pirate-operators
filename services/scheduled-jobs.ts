@@ -25,6 +25,8 @@ export interface JobPause {
 export const usual: JobPause = { quick: 2, longestMs: 5 * MINUTE_MS };
 /** For work with a deadline of minutes, such as sealing a drawing. */
 export const urgent: JobPause = { quick: 60, longestMs: MINUTE_MS };
+/** A drawing held by an on-chain seal needs operator action, not rapid RPC polls. */
+const heldSealPause: JobPause = { quick: 0, longestMs: 15 * MINUTE_MS };
 
 interface JobState {
   startedAt: number;
@@ -97,7 +99,10 @@ export class ScheduledJobs {
       if (state.running !== current) return [];
       state.running = null;
       const code = failureCode(error),
-        { quick, longestMs } = pause(code),
+        { quick, longestMs } =
+          job === "drawing" && code === "reward_seal_found_on_chain"
+            ? heldSealPause
+            : pause(code),
         now = this.now();
       if (!state.failures++) state.since = startedAt;
       if (state.code !== code || (state.codeSince !== undefined && startedAt < state.codeSince))
