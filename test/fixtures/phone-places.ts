@@ -24,7 +24,7 @@ export async function phonePlaces(f: Awaited<ReturnType<typeof ingressFixture>>,
     const member = Number.parseInt(req.headers.authorization!.slice(7), 16);
     res.setHeader("Access-Control-Allow-Origin", page);
     res.setHeader("Content-Type", "application/json");
-    if (req.url === actionPrefix + "profile/owner")
+    if (req.method === "GET" && req.url === actionPrefix + "profile/owner")
       return void res.end(JSON.stringify({ communityId, accountId: uuid(member) }));
     if (req.url === actionPrefix + "live/active")
       return void res.writeHead(member === host ? 200 : 403).end('{"active":null}');
@@ -273,6 +273,42 @@ export async function phonePlaces(f: Awaited<ReturnType<typeof ingressFixture>>,
       await delay(50);
       for (const { client } of fresh) client.end("b");
       for (const { result } of fresh) assert.equal((await result).status, 200, "interrupted clip kept its place");
+    });
+    await part("profile saves", async () => {
+      const video = (member: number, length = 2) => open(member, "media/" + uuid(serial++) + "/upload", {
+        "Content-Type": "video/mp4", "X-Media-Account": uuid(member),
+      }, [uuid(serial++), 0, length], length);
+      const profileSave = (member: number, length = 2) => open(member, "profile/owner", {
+        "Content-Type": "application/json",
+      }, [uuid(serial++), 0, length], length);
+      // 1. All six ordinary places held by videos: a new member's profile save
+      //    and a video uploader's own profile save still pass.
+      const videos = [2, 2, 3, 3, 4, 4].map(member => video(member, 2));
+      try {
+        for (const { client } of videos) client.write("a");
+        await delay(100);
+        assert.equal(await whole(video(5)), 429, "seventh video was not refused while six were active");
+        assert.equal(await whole(profileSave(5)), 200, "profile save was blocked by six active videos");
+        assert.equal(await whole(profileSave(2)), 200, "profile save was blocked by account's own two videos");
+      } finally {
+        for (const { client } of videos) client.end("b");
+      }
+      for (const { result } of videos) assert.equal((await result).status, 200);
+
+      // 2. Profile saves have their own per-account and site-wide bounds,
+      //    and never push out an ordinary video upload.
+      const saves = [2, 3, 4, 5, 6, 7].map(member => profileSave(member, 2));
+      try {
+        for (const { client } of saves) client.write("a");
+        await delay(100);
+        assert.equal(await whole(profileSave(2)), 429, "second concurrent profile save for one account was not refused");
+        assert.equal(await whole(profileSave(8)), 429, "seventh concurrent profile save was not refused");
+        assert.equal(await whole(video(8)), 200, "video was blocked by active profile saves");
+      } finally {
+        for (const { client } of saves) client.end("b");
+      }
+      for (const { result } of saves) assert.equal((await result).status, 200);
+      assert.equal(await whole(profileSave(2)), 200, "profile save still refused after earlier saves finished");
     });
     await part("early upstream answer stops trickling part", async () => {
       const uploadId = uuid(serial++), partId = uuid(serial++);
