@@ -244,6 +244,8 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
       assert.deepEqual([(await pulse()).status, (await put(`segment-${n}.m4s`, `piece ${n}`)).status,
         (await put("live.m3u8", playlist(n))).status], [200, 201, 201], `${step * 15} minutes`);
       await settled();
+      // Viewers share one playlist read for up to two seconds of real time.
+      await pause(2_100);
       const view = await watch(), text = await view.text();
       assert.deepEqual([view.status, text.match(/#EXTINF/g)?.length], [200, n], `${step * 15} minutes`);
       await settled();
