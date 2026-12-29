@@ -1,7 +1,7 @@
-// End-to-end and behavioral tests for the unmounted operator `claimsEnabled`
-// route (`services/pirate-operator-claims-api.ts`) and dedicated store
-// (`packages/community-names/operator-claims-store.ts`) against live Anvil V5
-// and a real running `startPirateNameClaimServer`.
+// End-to-end and behavioral tests for the simplified unmounted operator
+// `claimsEnabled` route (`services/pirate-operator-claims-api.ts`) and audit
+// store (`packages/community-names/operator-claims-audit.ts`) against live
+// Anvil V5 and a real running `startPirateNameClaimServer`.
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -9,16 +9,9 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import {
-  decodeFunctionData,
-  getAddress,
-  keccak256,
-  stringToHex,
-  type Hex,
-  type TransactionSerializedEIP1559,
-} from "viem";
+import { getAddress, keccak256, stringToHex, type Hex, type TransactionSerializedEIP1559 } from "viem";
 import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
-import { sqliteOperatorClaimsStore } from "../packages/community-names/operator-claims-store.ts";
+import { sqliteOperatorClaimsAuditStore } from "../packages/community-names/operator-claims-audit.ts";
 import { openReadOnlyClaimsDb } from "../packages/community-names/tld-store.ts";
 import type { V4ScopeProofPort } from "../packages/community-names/v4-claims.ts";
 import { AttestationActionV5 } from "../packages/community-names/v4-codec.ts";
@@ -34,21 +27,21 @@ import {
 
 const TRUSTED_ORIGIN = "https://operator.example";
 const COMMUNITY_ID: Hex = `0x${"cd".repeat(32)}`;
+const reqHex = (tag: string): Hex => keccak256(stringToHex(tag));
 
-test("Operator claimsEnabled route: auth, CSRF, scope, emergency local stop, open guards, and live Anvil V5 C2 coordination", { timeout: 180_000 }, async (t) => {
+test("Operator claimsEnabled route (simplified): auth, CSRF, GET head agreement, immediate stop, open guards, idempotency, and audit", { timeout: 180_000 }, async (t) => {
   const stack = await startLocalV4Stack();
   t.after(() => stack.dispose());
   const tmpBase = process.env.TMPDIR ?? tmpdir();
   mkdirSync(tmpBase, { recursive: true });
   const dir = mkdtempSync(join(tmpBase, "operator-claims-api-"));
   const claimsDbPath = join(dir, "claims.sqlite");
-  const opsDbPath = join(dir, "operator-claims.sqlite");
+  const auditDbPath = join(dir, "operator-claims-audit.sqlite");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
   const fleet = await stack.admitTld({ tld: "fleet", communityId: COMMUNITY_ID, authTag: "fleet", scopeTag: "fleet-s" });
   const reef = await stack.admitTld({ tld: "reef", communityId: COMMUNITY_ID, authTag: "reef", scopeTag: "reef-s" });
 
-  // Enable sales initially on fleet so combined stop exercises C2 setSalesEnabled(false).
   await stack.writeReg(0, "setSalesEnabled", [fleet.namespaceId, true]);
   await stack.settle();
 
@@ -61,8 +54,6 @@ test("Operator claimsEnabled route: auth, CSRF, scope, emergency local stop, ope
     },
   });
 
-  // Start a real running claim server on fleet & reef so we prove serialized writer updates
-  // its in-memory `tldEntries` cache and claim endpoints immediately.
   const issuer = generateKeyPairSync("ed25519");
   const issuerPubPem = issuer.publicKey.export({ type: "spki", format: "pem" }).toString();
   const issuerPrivPem = issuer.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
@@ -113,30 +104,20 @@ test("Operator claimsEnabled route: auth, CSRF, scope, emergency local stop, ope
   });
   t.after(() => claimServer.close());
 
-  // Submit one real free claim on fleet so we prove existing holdings remain intact when claims stop.
   const iat = Math.floor(Date.now() / 1000);
   const memberToken = await signEd25519ClaimAuthToken(
     issuerPrivPem,
-    {
-      iss: "community-lane-f",
-      aud: audience,
-      communityId: COMMUNITY_ID,
-      subjectId: "member-subject-1",
-      recipient: stack.accounts.memberA.address,
-      iat,
-      exp: iat + 240,
-    },
+    { iss: "community-lane-f", aud: audience, communityId: COMMUNITY_ID, subjectId: "member-1", recipient: stack.accounts.memberA.address, iat, exp: iat + 240 },
     "k1",
   );
-  const claimRes = await fetch(`${claimServer.url}/api/pirate-names/claims`, {
+  const seedClaim = await fetch(`${claimServer.url}/api/pirate-names/claims`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${memberToken}` },
     body: JSON.stringify({ tld: "fleet", label: "sailor001", idempotencyKey: "seed-claim-1" }),
   });
-  assert.equal(claimRes.status, 200, await claimRes.text());
+  assert.equal(seedClaim.status, 200, await seedClaim.text());
   await stack.settle();
 
-  // Controllable RPC proxy for simulating outages and lagging safe heads.
   let rpcOutage = false;
   let lagSafeHex: string | undefined;
   let forceLatestDiff = false;
@@ -144,17 +125,12 @@ test("Operator claimsEnabled route: auth, CSRF, scope, emergency local stop, ope
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
     const rpc = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    if (rpcOutage) {
-      res.writeHead(503).end("rpc unavailable");
-      return;
-    }
+    if (rpcOutage) { res.writeHead(503).end("rpc unavailable"); return; }
     if (rpc.method === "eth_getBlockByNumber" && rpc.params?.[0] === "safe" && lagSafeHex) {
       rpc.params[0] = lagSafeHex;
     }
     const upstream = await fetch(stack.rpcUrl, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(rpc),
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(rpc),
     });
     const text = await upstream.text();
     if (forceLatestDiff && rpc.method === "eth_getBlockByNumber" && rpc.params?.[0] === "latest") {
@@ -172,19 +148,13 @@ test("Operator claimsEnabled route: auth, CSRF, scope, emergency local stop, ope
   assert.ok(proxyAddr && typeof proxyAddr !== "string");
   proxyUrl.port = String(proxyAddr.port);
 
-  // Serialized writer port wrapping the running claim server's in-memory + SQLite writer.
   let writerCalls = 0;
-  let failWriterOnce = false;
   let writeChain = Promise.resolve();
   const claimWriter: SerializedClaimsWriterPort = {
     async setClaimsEnabled(input) {
       let out!: Awaited<ReturnType<SerializedClaimsWriterPort["setClaimsEnabled"]>>;
       writeChain = writeChain.then(async () => {
         writerCalls += 1;
-        if (failWriterOnce) {
-          failWriterOnce = false;
-          throw new Error("simulated_writer_disconnect");
-        }
         const ro = openReadOnlyClaimsDb(claimsDbPath);
         const row = ro.listTlds({ includeRetired: true }).find((r) => r.tld === input.tld);
         ro.close();
@@ -201,29 +171,27 @@ test("Operator claimsEnabled route: auth, CSRF, scope, emergency local stop, ope
     },
   };
 
-  let pricingState: OperatorClaimsPricingState = "paid";
+  const pricingState: OperatorClaimsPricingState = "paid";
   let signerReady: { ok: true } | { ok: false; reason?: string } = { ok: true };
-  const store = sqliteOperatorClaimsStore(opsDbPath);
+  const auditStore = sqliteOperatorClaimsAuditStore(auditDbPath);
 
-  function readTldRow(tld: string) {
+  function readRow(tld: string) {
     const ro = openReadOnlyClaimsDb(claimsDbPath);
     try {
       const row = ro.listTlds({ includeRetired: true }).find((r) => r.tld === tld);
-      assert.ok(row, `missing row for ${tld}`);
+      assert.ok(row);
       return row;
-    } finally {
-      ro.close();
-    }
+    } finally { ro.close(); }
   }
 
   async function buildOptions(patch: Partial<OperatorClaimsApiOptions> = {}): Promise<OperatorClaimsApiOptions> {
-    const baseSource = await stack.sourceOptions();
+    const base = await stack.sourceOptions();
     return {
       claimsDbPath,
       communityId: COMMUNITY_ID,
-      sourceOptions: { ...baseSource, rpcUrl: proxyUrl.href, rpcRetry: { maxRetries: 0 } },
+      sourceOptions: { ...base, rpcUrl: proxyUrl.href, rpcRetry: { maxRetries: 0 } },
       trustedOrigin: TRUSTED_ORIGIN,
-      store,
+      auditStore,
       claimWriter,
       authenticate: (req): OperatorClaimsAuthResult => {
         const hdr = req.headers.get("x-test-auth");
@@ -246,14 +214,7 @@ test("Operator claimsEnabled route: auth, CSRF, scope, emergency local stop, ope
     method: string,
     tld: string,
     body?: unknown,
-    opts: {
-      auth?: string;
-      origin?: string | null;
-      secFetchSite?: string | null;
-      query?: string;
-      contentType?: string;
-      patch?: Partial<OperatorClaimsApiOptions>;
-    } = {},
+    opts: { auth?: string; origin?: string | null; secFetchSite?: string | null; query?: string; contentType?: string; patch?: Partial<OperatorClaimsApiOptions> } = {},
   ) {
     const headers: Record<string, string> = {};
     if (opts.auth !== undefined) headers["x-test-auth"] = opts.auth;
@@ -262,181 +223,200 @@ test("Operator claimsEnabled route: auth, CSRF, scope, emergency local stop, ope
       if (opts.secFetchSite !== undefined && opts.secFetchSite !== null) headers["sec-fetch-site"] = opts.secFetchSite;
       headers["content-type"] = opts.contentType ?? "application/json";
     }
-    const url = `${TRUSTED_ORIGIN}/api/pirate-names/operator/tlds/${tld}/claims-enabled${opts.query ?? ""}`;
-    const req = new Request(url, {
-      method,
-      headers,
-      body: method === "POST" ? (typeof body === "string" ? body : JSON.stringify(body ?? {})) : undefined,
+    const req = new Request(`${TRUSTED_ORIGIN}/api/pirate-names/operator/tlds/${tld}/claims-enabled${opts.query ?? ""}`, {
+      method, headers, body: method === "POST" ? (typeof body === "string" ? body : JSON.stringify(body ?? {})) : undefined,
     });
     const res = await operatorClaimsApi(req, await buildOptions(opts.patch));
-    assert.ok(res, "expected route match");
+    assert.ok(res);
     assert.equal(res.headers.get("cache-control"), "no-store");
     assert.equal(res.headers.get("vary"), "Cookie");
     assert.equal(res.headers.get("x-content-type-options"), "nosniff");
-    const data = JSON.parse(await res.text());
-    return { status: res.status, headers: res.headers, data };
+    return { status: res.status, headers: res.headers, data: JSON.parse(await res.text()) };
   }
 
-  await t.test("dedicated store refuses existing claims database", () => {
-    const badStore = sqliteOperatorClaimsStore(claimsDbPath);
-    assert.throws(() => badStore.listAudits("any"), /dedicated_claims_store_required/);
+  await t.test("dedicated audit store refuses existing claims database", () => {
+    const bad = sqliteOperatorClaimsAuditStore(claimsDbPath);
+    assert.throws(() => bad.listAudits("any"), /dedicated_claims_audit_store_required/);
   });
 
-  await t.test("auth boundaries, CSRF/Origin/Sec-Fetch-Site fail-closed, and request validation", async () => {
+  await t.test("auth boundaries, fail-closed Origin/Sec-Fetch-Site/CSRF, chain 4326, missing/retired/version", async () => {
     assert.equal((await callApi("GET", "fleet")).status, 401);
     assert.equal((await callApi("GET", "fleet", undefined, { auth: "forbidden" })).status, 403);
     assert.equal((await callApi("GET", "fleet", undefined, { auth: "delegate-reef" })).status, 403);
-    assert.equal((await callApi("GET", "fleet", undefined, { auth: "delegate-fleet" })).status, 200);
-    assert.equal((await callApi("GET", "fleet", undefined, { auth: "admin" })).status, 200);
+    const getOk = await callApi("GET", "fleet", undefined, { auth: "delegate-fleet" });
+    assert.equal(getOk.status, 200);
+    assert.equal(getOk.data.claimsEnabled, true);
+    assert.equal(getOk.data.salesEnabled, true);
+    assert.equal(getOk.data.salesHeadAgreement, "agreed");
+    assert.equal(getOk.data.pricingState, "paid");
+    assert.equal(getOk.data.existingClaimsPreserved, true);
 
     const badMethod = await callApi("DELETE", "fleet", undefined, { auth: "admin" });
     assert.equal(badMethod.status, 405);
     assert.equal(badMethod.headers.get("allow"), "GET, POST");
     assert.equal((await callApi("GET", "fleet", undefined, { auth: "admin", query: "?x=1" })).status, 400);
 
-    const payload = { requestId: "csrf-check", desiredClaimsEnabled: false, localOnly: true };
-    assert.equal((await callApi("POST", "fleet", payload, { auth: "admin", origin: "https://evil.example" })).data.error, "invalid_origin");
-    assert.equal((await callApi("POST", "fleet", payload, { auth: "admin", origin: null })).data.error, "invalid_origin");
-    assert.equal((await callApi("POST", "fleet", payload, { auth: "admin", secFetchSite: "cross-site" })).data.error, "cross_site_forbidden");
-    assert.equal((await callApi("POST", "fleet", payload, { auth: "admin", secFetchSite: "same-site" })).data.error, "cross_site_forbidden");
-    const noCsrf = await callApi("POST", "fleet", payload, { auth: "admin-no-csrf" });
+    const ver = readRow("fleet").updatedAtMs;
+    const body = { claimsEnabled: false, reviewedVersion: ver };
+    assert.equal((await callApi("POST", "fleet", body, { auth: "admin", origin: "https://evil.example" })).data.error, "invalid_origin");
+    assert.equal((await callApi("POST", "fleet", body, { auth: "admin", origin: null })).data.error, "invalid_origin");
+    assert.equal((await callApi("POST", "fleet", body, { auth: "admin", secFetchSite: "cross-site" })).data.error, "cross_site_forbidden");
+    const noCsrf = await callApi("POST", "fleet", body, { auth: "admin-no-csrf" });
     assert.equal(noCsrf.status, 403);
     assert.equal(noCsrf.data.error, "csrf_failed");
-    assert.equal((await callApi("POST", "fleet", payload, { auth: "admin", contentType: "text/plain" })).status, 400);
-    assert.equal((await callApi("POST", "fleet", JSON.stringify({ requestId: "big", desiredClaimsEnabled: false, pad: "a".repeat(20_000) }), { auth: "admin" })).status, 400);
+    assert.equal((await callApi("POST", "fleet", body, { auth: "admin", contentType: "text/plain" })).status, 400);
+    assert.equal((await callApi("POST", "fleet", JSON.stringify({ claimsEnabled: false, reviewedVersion: ver, extra: "x" }), { auth: "admin" })).status, 400);
+    assert.equal((await callApi("POST", "fleet", JSON.stringify({ claimsEnabled: false, reviewedVersion: ver, pad: "a".repeat(20_000) }), { auth: "admin" })).status, 400);
 
-    // Recheck authorization failure at commit time blocks mutation
+    // Commit-time auth revocation prevents mutation
     const beforeCalls = writerCalls;
-    const recheckFail = await callApi("POST", "fleet", { requestId: "recheck-fail", desiredClaimsEnabled: false, localOnly: true }, {
-      auth: "admin",
-      patch: { recheckAuthorization: () => ({ status: "forbidden" }) },
+    const revoked = await callApi("POST", "fleet", body, {
+      auth: "admin", patch: { recheckAuthorization: () => ({ status: "forbidden" }) },
     });
-    assert.equal(recheckFail.status, 403);
+    assert.equal(revoked.status, 403);
     assert.equal(writerCalls, beforeCalls);
-    assert.equal(readTldRow("fleet").claimsEnabled, true);
-  });
 
-  await t.test("scope, chain 4326 pin, missing/retired TLD, and epoch/version guards", async () => {
+    // Chain 4326 pin, wrong community, missing TLD, version mismatch, retired TLD
     const baseOpts = await buildOptions();
-    const chain4326 = await callApi("GET", "fleet", undefined, {
-      auth: "admin",
-      patch: { sourceOptions: { ...baseOpts.sourceOptions, source: { ...stack.source, chainId: 4326 } } },
-    });
-    assert.equal(chain4326.status, 503);
-    assert.equal(chain4326.data.error, "invalid_config");
-
-    const wrongCommunity = await callApi("GET", "fleet", undefined, {
-      auth: "admin",
-      patch: { communityId: `0x${"11".repeat(32)}` },
-    });
-    assert.equal(wrongCommunity.status, 503);
-    assert.equal(wrongCommunity.data.error, "indexer_scope_mismatch");
-
+    assert.equal((await callApi("GET", "fleet", undefined, {
+      auth: "admin", patch: { sourceOptions: { ...baseOpts.sourceOptions, source: { ...stack.source, chainId: 4326 } } },
+    })).status, 503);
+    assert.equal((await callApi("GET", "fleet", undefined, {
+      auth: "admin", patch: { communityId: `0x${"11".repeat(32)}` },
+    })).data.error, "indexer_scope_mismatch");
     assert.equal((await callApi("GET", "missingtld", undefined, { auth: "admin" })).status, 404);
-
-    const row = readTldRow("fleet");
-    const badEpoch = await callApi("POST", "fleet", {
-      requestId: "bad-epoch", desiredClaimsEnabled: false, localOnly: true, expectedEnrollmentEpoch: row.enrollmentEpoch + 1,
-    }, { auth: "admin" });
-    assert.equal(badEpoch.status, 409);
-    assert.equal(badEpoch.data.error, "enrollment_changed");
-
-    const badVer = await callApi("POST", "fleet", {
-      requestId: "bad-ver", desiredClaimsEnabled: false, localOnly: true, expectedUpdatedAtMs: row.updatedAtMs + 999,
-    }, { auth: "admin" });
-    assert.equal(badVer.status, 409);
-    assert.equal(badVer.data.error, "version_changed");
+    assert.equal((await callApi("POST", "fleet", { claimsEnabled: false, reviewedVersion: ver + 1 }, { auth: "admin" })).data.error, "version_changed");
 
     await claimServer.retireTld("reef");
-    const retiredRes = await callApi("GET", "reef", undefined, { auth: "admin" });
-    assert.equal(retiredRes.status, 409);
-    assert.equal(retiredRes.data.error, "tld_retired");
+    assert.equal((await callApi("GET", "reef", undefined, { auth: "admin" })).data.error, "tld_retired");
   });
 
-  await t.test("emergency localOnly stop during RPC outage updates live claim server while preserving holdings", async () => {
+  await t.test("GET salesHeadAgreement reports heads_unsettled and unavailable cleanly", async () => {
+    // Disagreement between safe and latest -> heads_unsettled with salesEnabled: null
+    const preSafe = await stack.publicClient.getBlock({ blockTag: "safe" });
+    const snap = await stack.testClient.snapshot();
+    try {
+      lagSafeHex = `0x${preSafe.number.toString(16)}`;
+      await stack.writeReg(0, "setSalesEnabled", [fleet.namespaceId, false]);
+      const unsettled = await callApi("GET", "fleet", undefined, { auth: "admin" });
+      assert.equal(unsettled.status, 200);
+      assert.equal(unsettled.data.salesHeadAgreement, "heads_unsettled");
+      assert.equal(unsettled.data.salesEnabled, null);
+    } finally {
+      lagSafeHex = undefined;
+      await stack.testClient.revert({ id: snap });
+    }
+
+    // RPC outage -> unavailable with salesEnabled: null
     rpcOutage = true;
     try {
-      const getOutage = await callApi("GET", "fleet", undefined, { auth: "admin" });
-      assert.equal(getOutage.status, 200);
-      assert.equal(getOutage.data.claimsEnabled, true);
-      assert.equal(getOutage.data.salesEnabled, null);
-      assert.equal(getOutage.data.existingClaimsPreserved, true);
+      const unavailable = await callApi("GET", "fleet", undefined, { auth: "admin" });
+      assert.equal(unavailable.status, 200);
+      assert.equal(unavailable.data.salesHeadAgreement, "unavailable");
+      assert.equal(unavailable.data.salesEnabled, null);
+    } finally {
+      rpcOutage = false;
+    }
+  });
 
+  await t.test("Stop works during RPC outage, updates live claim server immediately, preserves holdings, and writes one audit", async () => {
+    rpcOutage = true;
+    try {
+      const ver = readRow("fleet").updatedAtMs;
       const stop = await callApi("POST", "fleet", {
-        requestId: "emerg-stop-1", desiredClaimsEnabled: false, localOnly: true,
+        claimsEnabled: false, reviewedVersion: ver, requestId: reqHex("stop-outage-1"),
       }, { auth: "delegate-fleet", secFetchSite: "same-origin" });
       assert.equal(stop.status, 200);
-      assert.equal(stop.data.status, "complete");
-      assert.equal(stop.data.mode, "local_only_stop");
       assert.equal(stop.data.claimsEnabled, false);
+      assert.equal(stop.data.changed, true);
       assert.equal(stop.data.salesEnabled, null);
       assert.equal(stop.data.existingClaimsPreserved, true);
+      assert.ok(stop.data.auditId);
 
       // Running claim server's in-memory listTlds AND HTTP claim endpoint immediately reject new claims
       assert.equal(claimServer.listTlds().find((x) => x.tld === "fleet")?.claimsEnabled, false);
-      const blockedClaim = await fetch(`${claimServer.url}/api/pirate-names/claims`, {
+      const blocked = await fetch(`${claimServer.url}/api/pirate-names/claims`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${memberToken}` },
         body: JSON.stringify({ tld: "fleet", label: "sailor002", idempotencyKey: "blocked-after-stop" }),
       });
-      assert.notEqual(blockedClaim.status, 200);
+      assert.notEqual(blocked.status, 200);
 
-      // Existing holding stays intact in claims DB
+      // Existing holding stays intact
       const ro = openReadOnlyClaimsDb(claimsDbPath);
       const existing = ro.findClaimedName("fleet", "sailor001");
       ro.close();
       assert.ok(existing);
       assert.equal(existing.claimedWallet, getAddress(stack.accounts.memberA.address));
 
-      // Opening during RPC outage is refused
+      // Open during RPC outage is refused
       const openOutage = await callApi("POST", "fleet", {
-        requestId: "open-during-outage", desiredClaimsEnabled: true,
+        claimsEnabled: true, reviewedVersion: stop.data.version,
       }, { auth: "admin" });
       assert.equal(openOutage.status, 503);
+
+      // Scoped requestId idempotent replay returns stored response without re-writing or re-auditing
+      const callsBefore = writerCalls;
+      const replay = await callApi("POST", "fleet", {
+        claimsEnabled: false, reviewedVersion: ver, requestId: reqHex("stop-outage-1"),
+      }, { auth: "admin" });
+      assert.equal(replay.status, 200);
+      assert.deepEqual(replay.data, stop.data);
+      assert.equal(writerCalls, callsBefore);
+
+      // Conflicting requestId reuse -> 409 request_id_conflict
+      const conflict = await callApi("POST", "fleet", {
+        claimsEnabled: true, reviewedVersion: ver, requestId: reqHex("stop-outage-1"),
+      }, { auth: "admin" });
+      assert.equal(conflict.status, 409);
+      assert.equal(conflict.data.error, "request_id_conflict");
+
+      // Unchanged no-op skips claimWriter and audit insert
+      const noop = await callApi("POST", "fleet", {
+        claimsEnabled: false, reviewedVersion: stop.data.version,
+      }, { auth: "admin" });
+      assert.equal(noop.status, 200);
+      assert.equal(noop.data.changed, false);
+      assert.equal(writerCalls, callsBefore);
     } finally {
       rpcOutage = false;
     }
+
+    // Split state (claimsEnabled: false, salesEnabled: true) is reported cleanly with no inferred pending op
+    const splitGet = await callApi("GET", "fleet", undefined, { auth: "admin" });
+    assert.equal(splitGet.status, 200);
+    assert.equal(splitGet.data.claimsEnabled, false);
+    assert.equal(splitGet.data.salesEnabled, true);
+    assert.equal(splitGet.data.salesHeadAgreement, "agreed");
+    assert.equal(splitGet.data.recentAudits.length, 1);
   });
 
-  await t.test("free-only open enforces safe/latest binding, pause, lapse, active successor, signer readiness, and heads agreement", async () => {
+  await t.test("Open on live Anvil V5 enforces safe/latest agreement, pause, lapse, active successor, signer ready, and never mutates salesEnabled", async () => {
+    const ver = readRow("fleet").updatedAtMs;
+
+    // Bad signer rejected
     signerReady = { ok: false, reason: "signer_key_missing" };
-    const badSigner = await callApi("POST", "fleet", { requestId: "open-bad-signer", desiredClaimsEnabled: true }, { auth: "admin" });
-    assert.equal(badSigner.status, 409);
-    assert.equal(badSigner.data.error, "signer_key_missing");
+    assert.equal((await callApi("POST", "fleet", { claimsEnabled: true, reviewedVersion: ver }, { auth: "admin" })).data.error, "signer_key_missing");
     signerReady = { ok: true };
 
+    // Disagreeing heads rejected
     forceLatestDiff = true;
-    const unsettled = await callApi("POST", "fleet", { requestId: "open-unsettled", desiredClaimsEnabled: true }, { auth: "admin" });
+    const diff = await callApi("POST", "fleet", { claimsEnabled: true, reviewedVersion: ver }, { auth: "admin" });
     forceLatestDiff = false;
-    assert.equal(unsettled.status, 200);
-    assert.equal(unsettled.data.status, "waiting");
-    assert.equal(unsettled.data.reason, "heads_unsettled");
+    assert.equal(diff.status, 409);
+    assert.equal(diff.data.error, "heads_unsettled");
 
-    const badBinding = await callApi("POST", "fleet", {
-      requestId: "open-bad-binding",
-      desiredClaimsEnabled: true,
-      reviewedBinding: { bindingRevision: "999", authorizationHash: `0x${"aa".repeat(32)}` },
-    }, { auth: "admin" });
-    assert.equal(badBinding.status, 409);
-    assert.equal(badBinding.data.error, "binding_changed");
-
-    // Pause authority on-chain (using snapshot/revert so state restores cleanly)
+    // Paused authority rejected (while Stop stays allowed during pause)
     const snapPause = await stack.testClient.snapshot();
     try {
       const now = await stack.currentNow();
       const pauseAtt = {
-        ...fleet.attestation,
-        action: AttestationActionV5.Pause,
-        expectedRevision: 1n,
-        observedAt: now,
-        validUntil: now + 3600n,
-        submitBy: now + 3600n,
+        ...fleet.attestation, action: AttestationActionV5.Pause, expectedRevision: 1n,
+        observedAt: now, validUntil: now + 3600n, submitBy: now + 3600n,
       };
       await stack.writeReg(1, "pauseNamespace", [pauseAtt, await stack.signAttestation(pauseAtt)]);
       await stack.settle();
-      const pausedOpen = await callApi("POST", "fleet", { requestId: "open-paused", desiredClaimsEnabled: true }, { auth: "admin" });
-      assert.equal(pausedOpen.status, 409);
-      assert.equal(pausedOpen.data.error, "authority_paused");
+      assert.equal((await callApi("POST", "fleet", { claimsEnabled: true, reviewedVersion: ver }, { auth: "admin" })).data.error, "authority_paused");
     } finally {
       await stack.testClient.revert({ id: snapPause });
     }
@@ -446,9 +426,7 @@ test("Operator claimsEnabled route: auth, CSRF, scope, emergency local stop, ope
     try {
       await stack.testClient.increaseTime({ seconds: 10 * 86400 });
       await stack.settle();
-      const lapsedOpen = await callApi("POST", "fleet", { requestId: "open-lapsed", desiredClaimsEnabled: true }, { auth: "admin" });
-      assert.equal(lapsedOpen.status, 409);
-      assert.equal(lapsedOpen.data.error, "authority_lapsed");
+      assert.equal((await callApi("POST", "fleet", { claimsEnabled: true, reviewedVersion: ver }, { auth: "admin" })).data.error, "authority_lapsed");
     } finally {
       await stack.testClient.revert({ id: snapLapse });
     }
@@ -463,161 +441,36 @@ test("Operator claimsEnabled route: auth, CSRF, scope, emergency local stop, ope
       await stack.testClient.setNextBlockTimestamp({ timestamp: succ.activateAfter + 1n });
       await stack.writeReg(0, "activateSuccessor", [fleet.namespaceId]);
       await stack.settle();
-      const succOpen = await callApi("POST", "fleet", { requestId: "open-succ", desiredClaimsEnabled: true }, { auth: "admin" });
-      assert.equal(succOpen.status, 409);
-      assert.equal(succOpen.data.error, "successor_active");
+      assert.equal((await callApi("POST", "fleet", { claimsEnabled: true, reviewedVersion: ver }, { auth: "admin" })).data.error, "successor_active");
     } finally {
       await stack.testClient.revert({ id: snapSucc });
     }
 
-    // Healthy free-only open succeeds with NO on-chain transaction
-    const opened = await callApi("POST", "fleet", { requestId: "open-free-ok", desiredClaimsEnabled: true }, { auth: "admin" });
+    // Turn off on-chain salesEnabled to prove Open NEVER switches salesEnabled by itself
+    await stack.writeReg(0, "setSalesEnabled", [fleet.namespaceId, false]);
+    await stack.settle();
+
+    const opened = await callApi("POST", "fleet", {
+      claimsEnabled: true, reviewedVersion: ver, requestId: reqHex("open-ok-1"),
+    }, { auth: "admin" });
     assert.equal(opened.status, 200);
-    assert.equal(opened.data.status, "complete");
-    assert.equal(opened.data.mode, "free_only_open");
     assert.equal(opened.data.claimsEnabled, true);
-    assert.equal(claimServer.listTlds().find((x) => x.tld === "fleet")?.claimsEnabled, true);
-  });
-
-  await t.test("live Anvil V5 combined Stop: cancel, lagging safe head, tx claim conflict, completion, replay, and unchanged", async () => {
-    const startStop = await callApi("POST", "fleet", { requestId: "comb-stop-1", desiredClaimsEnabled: false }, { auth: "admin" });
-    assert.equal(startStop.status, 200);
-    assert.equal(startStop.data.status, "awaiting_sales_tx");
-    assert.equal(startStop.data.requiredSalesEnabled, false);
-    assert.equal(startStop.data.claimsCompleted, false);
-    assert.equal(startStop.data.salesCompleted, false);
-    assert.equal(startStop.data.existingClaimsPreserved, true);
-    const decoded = decodeFunctionData({ abi, data: startStop.data.call.data });
-    assert.equal(decoded.functionName, "setSalesEnabled");
-    assert.deepEqual(decoded.args, [fleet.namespaceId, false]);
-
-    // Cancel (do not sign): local claimsEnabled remains true
+    assert.equal(opened.data.changed, true);
+    assert.equal(opened.data.salesEnabled, false);
     assert.equal(claimServer.listTlds().find((x) => x.tld === "fleet")?.claimsEnabled, true);
 
-    // Pin safe behind the upcoming C2 tx to test lagging safe head preservation & unique tx claim
-    const preSafe = await stack.publicClient.getBlock({ blockTag: "safe" });
-    lagSafeHex = `0x${preSafe.number.toString(16)}`;
-    const tx = await stack.writeReg(0, "setSalesEnabled", [fleet.namespaceId, false]);
-    await stack.settle();
+    // On-chain salesEnabled remained false (Open never mutated it)
+    const saleAfter = (await stack.publicClient.readContract({
+      address: stack.registry, abi, functionName: "saleConfig", args: [fleet.namespaceId],
+    })) as { salesEnabled: boolean };
+    assert.equal(saleAfter.salesEnabled, false);
 
-    const lagging = await callApi("POST", "fleet", {
-      operationId: startStop.data.operationId, transactionHash: tx.transactionHash,
-    }, { auth: "admin" });
-    assert.equal(lagging.status, 200);
-    assert.equal(lagging.data.status, "waiting");
-    assert.equal(lagging.data.reason, "heads_unsettled");
-
-    // Claim is preserved while safe head lags
-    const otherOpId = `0x${"55".repeat(32)}` as Hex;
-    assert.equal(store.claimTx(31337, tx.transactionHash, otherOpId, clockMs).ok, false);
-
-    // Release safe lag and resume WITHOUT re-passing transactionHash (uses persisted pendingTxHashes)
-    lagSafeHex = undefined;
-    const doneStop = await callApi("POST", "fleet", { operationId: startStop.data.operationId }, { auth: "admin" });
-    assert.equal(doneStop.status, 200);
-    assert.equal(doneStop.data.status, "complete");
-    assert.equal(doneStop.data.mode, "combined_stop");
-    assert.equal(doneStop.data.claimsEnabled, false);
-    assert.equal(doneStop.data.salesEnabled, false);
-    assert.equal(doneStop.data.salesCompleted, true);
-    assert.equal(doneStop.data.claimsCompleted, true);
-    assert.equal(doneStop.data.c2Proof.txHash, tx.transactionHash.toLowerCase());
-    assert.equal(claimServer.listTlds().find((x) => x.tld === "fleet")?.claimsEnabled, false);
-
-    // Idempotent replay: zero extra writer calls, zero duplicate audit
-    const auditsAfterStop = (await callApi("GET", "fleet", undefined, { auth: "admin" })).data.recentAudits.length;
-    const callsBeforeReplay = writerCalls;
-    const replay = await callApi("POST", "fleet", { requestId: "comb-stop-1", desiredClaimsEnabled: false }, { auth: "admin" });
-    assert.equal(replay.status, 200);
-    assert.equal(replay.data.status, "complete");
-    assert.equal(writerCalls, callsBeforeReplay);
-    assert.equal((await callApi("GET", "fleet", undefined, { auth: "admin" })).data.recentAudits.length, auditsAfterStop);
-
-    // Conflicting requestId reuse -> 409 request_id_conflict
-    const conflict = await callApi("POST", "fleet", { requestId: "comb-stop-1", desiredClaimsEnabled: true }, { auth: "admin" });
-    assert.equal(conflict.status, 409);
-    assert.equal(conflict.data.error, "request_id_conflict");
-
-    // Unchanged state -> 200 unchanged with zero writer calls and zero audit row
-    const unchanged = await callApi("POST", "fleet", { requestId: "stop-noop", desiredClaimsEnabled: false }, { auth: "admin" });
-    assert.equal(unchanged.status, 200);
-    assert.equal(unchanged.data.status, "unchanged");
-    assert.equal(writerCalls, callsBeforeReplay);
-    assert.equal((await callApi("GET", "fleet", undefined, { auth: "admin" })).data.recentAudits.length, auditsAfterStop);
-  });
-
-  await t.test("live Anvil V5 combined Open: pricing gates, consent, partial_completion recovery without second tx", async () => {
-    pricingState = "unknown";
-    const unknownRes = await callApi("POST", "fleet", {
-      requestId: "comb-open-unknown", desiredClaimsEnabled: true, reopenSales: true, confirmReopenSales: true,
-    }, { auth: "admin" });
-    assert.equal(unknownRes.status, 409);
-    assert.equal(unknownRes.data.error, "pricing_refresh_required");
-
-    pricingState = "free_only";
-    const freeRes = await callApi("POST", "fleet", {
-      requestId: "comb-open-free", desiredClaimsEnabled: true, reopenSales: true, confirmReopenSales: true,
-    }, { auth: "admin" });
-    assert.equal(freeRes.status, 409);
-    assert.equal(freeRes.data.error, "no_paid_pricing_configured");
-
-    pricingState = "paid";
-    const noConfirm = await callApi("POST", "fleet", {
-      requestId: "comb-open-noconf", desiredClaimsEnabled: true, reopenSales: true,
-    }, { auth: "admin" });
-    assert.equal(noConfirm.status, 400);
-    assert.equal(noConfirm.data.error, "confirmation_required");
-
-    // Start two competing combined open operations to test 409 tx_already_claimed at HTTP level
-    const open1 = await callApi("POST", "fleet", {
-      requestId: "comb-open-1", desiredClaimsEnabled: true, reopenSales: true, confirmReopenSales: true,
-    }, { auth: "admin" });
-    const open2 = await callApi("POST", "fleet", {
-      requestId: "comb-open-2", desiredClaimsEnabled: true, reopenSales: true, confirmReopenSales: true,
-    }, { auth: "admin" });
-    assert.equal(open1.status, 200);
-    assert.equal(open1.data.status, "awaiting_sales_tx");
-    assert.equal(open2.status, 200);
-    assert.equal(open2.data.status, "awaiting_sales_tx");
-
-    const openTx = await stack.writeReg(0, "setSalesEnabled", [fleet.namespaceId, true]);
-    await stack.settle();
-
-    // Simulate local writer failure after salesCompleted === true -> partial_completion
-    failWriterOnce = true;
-    const partial = await callApi("POST", "fleet", {
-      operationId: open1.data.operationId, transactionHash: openTx.transactionHash,
-    }, { auth: "admin" });
-    assert.equal(partial.status, 503);
-    assert.equal(partial.data.status, "partial_completion");
-    assert.equal(partial.data.salesCompleted, true);
-    assert.equal(partial.data.claimsCompleted, false);
-
-    // Competing operation open2 trying to reuse openTx gets 409 tx_already_claimed via HTTP
-    const stolen = await callApi("POST", "fleet", {
-      operationId: open2.data.operationId, transactionHash: openTx.transactionHash,
-    }, { auth: "admin" });
-    assert.equal(stolen.status, 409);
-    assert.equal(stolen.data.error, "tx_already_claimed");
-
-    // Resume open1: retries ONLY claimWriter with zero second on-chain tx (even during RPC outage)
-    rpcOutage = true;
-    const resumed = await callApi("POST", "fleet", { operationId: open1.data.operationId }, { auth: "admin" });
-    rpcOutage = false;
-    assert.equal(resumed.status, 200);
-    assert.equal(resumed.data.status, "complete");
-    assert.equal(resumed.data.claimsEnabled, true);
-    assert.equal(resumed.data.salesEnabled, true);
-    assert.equal(resumed.data.salesCompleted, true);
-    assert.equal(resumed.data.claimsCompleted, true);
-    assert.equal(claimServer.listTlds().find((x) => x.tld === "fleet")?.claimsEnabled, true);
-
-    // Verify audit trail recorded once per completed transition
+    // Exactly 2 durable audit entries (1 stop + 1 open)
     const finalGet = await callApi("GET", "fleet", undefined, { auth: "admin" });
     assert.equal(finalGet.status, 200);
     assert.equal(finalGet.data.claimsEnabled, true);
-    assert.equal(finalGet.data.salesEnabled, true);
-    assert.equal(finalGet.data.recentAudits.length, 4);
-    assert.equal(finalGet.data.recentAudits[0].c2TxHash, openTx.transactionHash.toLowerCase());
+    assert.equal(finalGet.data.salesEnabled, false);
+    assert.equal(finalGet.data.salesHeadAgreement, "agreed");
+    assert.equal(finalGet.data.recentAudits.length, 2);
   });
 });
