@@ -40,9 +40,6 @@ test("operator list, detail and Handshake inspections", async (t) => {
   const tip = Number(block.number);
   const registry = stack.registry.toLowerCase();
   const scope = [communityId, 31337, registry, stack.source.deployment.blockNumber];
-  db.prepare("INSERT INTO pirate_v5_db_scope VALUES (1, ?, ?, ?, ?, 0)").run(...scope);
-  db.prepare("INSERT INTO pirate_v5_indexed_blocks VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)")
-    .run(...scope, tip, block.hash, block.parentHash, Number(block.timestamp));
   const add = db.prepare(`INSERT INTO pirate_v4_tlds
     (tld, namespace_id, sort_order, claims_enabled, retired, backfilled_block, updated_at_ms)
     VALUES (?, ?, ?, ?, ?, ?, 0)`);
@@ -127,6 +124,11 @@ test("operator list, detail and Handshake inspections", async (t) => {
     await get("", 401, {}, "");
     await get("/fleet/records", 403, {}, "member");
     await get("/fleet", 405, {}, "operator", "POST");
+    // The scope is immutable once bound. Exercise the unbound state before the initial insert.
+    assert.equal((await get("", 503)).error, "indexer_scope_mismatch");
+    db.prepare("INSERT INTO pirate_v5_db_scope VALUES (1, ?, ?, ?, ?, 0)").run(...scope);
+    db.prepare("INSERT INTO pirate_v5_indexed_blocks VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)")
+      .run(...scope, tip, block.hash, block.parentHash, Number(block.timestamp));
     await get("/absent", 404);
     await get("", 503, { claimsDbPath: join(dir, "missing") });
     assert.equal((await get("", 503, { communityId: `0x${"cc".repeat(32)}` })).error,
@@ -201,11 +203,9 @@ test("operator list, detail and Handshake inspections", async (t) => {
     assert.equal(scopeFailure.error, "indexer_scope_mismatch");
   });
 
-  await t.test("missing index cursor suppresses counts and unbound DB fails closed", async () => {
+  await t.test("missing index cursor suppresses counts", async () => {
     db.exec("DELETE FROM pirate_v5_indexed_blocks");
     const row = await get("/fleet");
     assert.deepEqual([row.indexedBlockNumber, row.countsKnown, row.activeCount, row.graceCount], [null, false, null, null]);
-    db.exec("DELETE FROM pirate_v5_db_scope");
-    assert.equal((await get("", 503)).error, "indexer_scope_mismatch");
   });
 });
