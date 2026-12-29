@@ -1,6 +1,6 @@
 # Bring a community back after its server is lost
 
-This puts a [copy](community-copy.md) of a community on a fresh server. The community keeps its identity, accounts, songs, lessons, records and keys. It is not registered again. The owner signs one new installation plan.
+This puts a [copy](community-copy.md) of a community on a fresh server. The community keeps its identity, accounts, songs, lessons, records and keys. It is not registered again. The owner signs one new installation plan. A community whose own address is a Handshake name also needs a [new approval from its registrar](#a-community-with-a-handshake-address), which the owner signs separately.
 
 It has been done twice from start to finish on a test server that was emptied first, the second time on 24 December 2026 in 16.5 minutes from the empty server to the open site.
 
@@ -21,7 +21,7 @@ You need:
 - the choices file of the first setup, with the new server's address. If it had a `reportUrl`, give it again: setup does not take it from the copy, and without it the returned site shows no Report. It must be an `https` page on a domain name, without `?` or `#`, and it is fixed once the owner signs the new plan;
 - the same `services.json` as on the lost server, unchanged. Setup does not compare it with the copy. With another file the community could come back with other rules or limits, and nothing would say so. Do not write speech units into it that an upgrade raised: setup takes those from the copy and shows them as `speechUnits` under `names_returned`. The speech limits in it must stay exactly as they were, because every Study lesson names them. With others, no lesson that was begun before can go on, and earlier Study results are not shown;
 - the services of the site as they were, at the same addresses. The signing site is asked by setup, and the owner signs the new plan there. The publishing Worker, with its database, queue and secrets, puts the permission to publish in force again. The recognition Worker, with its database, bucket, queue and the queue's subscription, checks new songs. Never remove any of them while the community exists, also not after the server is lost;
-- the registration Worker and its database. Keep them too. If the Worker is gone, setup says `registration_service_silent` and goes on, because the community is registered already;
+- the registration Worker and its database. Keep them too. If the Worker is gone, setup says `registration_service_silent` and goes on, because the community is registered already. That is enough only for a community with an ordinary domain. One whose own address is a Handshake name cannot open on a new server without them: the registrar must approve the new server, even one that kept its address, and it needs the earlier approval in that database for this;
 - the recognition binding file and the provider's access key, for the same project as before. Setup asks for the key again;
 - an empty server for the site, with room for the media twice while setup runs;
 - the community owner's wallet;
@@ -35,7 +35,7 @@ A copy that says `copy_report_missing` when it is opened is from an older versio
 
 ## 1. Point the hostname at the new server
 
-Change the DNS record from the old address to the new one, and wait until the old address is gone from it. A Handshake name has its own `A` record in its zone. Change that one too, and leave its `TLSA` record as it is, unless the copy says that the key is missing. An `.eth` name needs no change. If the server was rebuilt and kept its address, no record changes.
+Change the DNS record from the old address to the new one, and wait until the old address is gone from it. A Handshake name has its own `A` record in its zone. Change that one too, and leave its `TLSA` record as it is, unless the copy says that the key is missing. If the Handshake name is the community's own address, it is the only name whose record changes. The ENS record of an `.eth` name stays as it is. But its page for phones is a new one after every return, so the owner chooses “Publish update” in the Wizard once the community is live (step 5). If the server was rebuilt and kept its address, no record changes, but that page is published all the same.
 
 ## 2. Send the copy
 
@@ -97,11 +97,21 @@ It refuses, and changes nothing, in these cases:
 | `community_return_too_early` | Setup read the accounts less than five minutes ago. Wait and try again. |
 | `community_return_old_site_answers` | Another server still answers under the community's hostname. Destroy it. |
 | `community_return_keys_in_use` | An account of the site sent a transaction since it was last looked at. The old server is still running. Destroy it, wait five minutes and try again. The accounts are then compared with what they had at this refusal. |
-| `community_return_address_unread` | The hostname could not be looked up. Try again. |
+| `community_return_address_unread` | The hostname could not be looked up. Try again. This check is not made for a community whose own address is a Handshake name. |
 
 After a power cut the Wizard opens again. Continue there.
 
 Nobody can post when the site starts, and Study, Karaoke and Dance are off. Keep the Wizard's page open until it says that the community is live. It first puts the owner's permission to publish in force again. If the community used Study, Karaoke or Dance, it then looks on the chain for what the owner approved for them and switches them on again. The owner signs nothing more for this.
+
+### A community with a Handshake address
+
+This applies when the community's own address is a Handshake name, not when a Handshake name only leads to an ordinary domain. The copy holds the last approval of the registrar, but it names the old server. The site stays closed to members until there is one for the new server. A rebuilt server that kept its address needs one too, because the approval also names the machine.
+
+1. The name's `A` record must give the address of this server, and the site must run with the plan that the owner has just signed.
+2. The operator of the registrar enters the new server for this site: its address, its `hostFingerprint`, the digest of the certificate key that it serves, and as `previousSequence` the newest approval in the registrar's database. This must not be lower than `.body.sequence` in `wizard/primary-approval.json` of the site. It is rightly higher if the copy is older than the last approval: the Wizard then takes over the registrar's number. If the database is behind, its operator first puts the missing approvals back from the site's own files `wizard/primary-approval-N.json`.
+3. The Wizard shows the address of this server and asks for one more signature. The owner signs it with the same wallet. If the registrar is not ready yet, the Wizard keeps the request and asks again by itself.
+
+The site opens when the approval has arrived. A lost registrar database is restored first. Without the community's earlier approval in it, the registrar refuses, and nothing on the site's side replaces that.
 
 Study, Karaoke and Dance come back only if the chain still names the contract, the owner and the settings that are in the copy. If one of them is different, the Wizard cannot make the new plan and answers `install_current_authority_changed`. The site then does not start at all. Practice that was switched on after the copy was made is such a case, so use the newest copy.
 
