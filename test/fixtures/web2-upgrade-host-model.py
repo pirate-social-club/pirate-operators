@@ -4018,7 +4018,7 @@ class Upgrade(unittest.TestCase):
                     primaryPlacement={"liveSha256": "a" * 64, "writerSha256": writer_sha},
                     names={"primary": {"name": "site.hns"}},
                 )
-                srv.done["release"] = {"writerFiles": dict(writer_files)}
+                srv.done["release"] = {"root": "/srv/next", "writerFiles": dict(writer_files)}
                 srv.done["place"] = {"root": "/srv/next"}
                 srv.done["candidate"]["giveUpLive"] = cand_live
                 srv.done.update(
