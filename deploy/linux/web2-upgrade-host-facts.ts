@@ -21,7 +21,7 @@ import { canonicalDigest, readPrivateJSON, readPrivateText, verifyRecord, type S
 import { verifyWeb2BootstrapRelease, type Web2BootstrapRelease } from "./installed-release.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
-import { requireNoFreeLive, requireSettledPaidLive } from "./web2-live-paid-state.ts";
+import { inspectFreeLiveState, inspectPaidLiveState } from "./web2-live-paid-state.ts";
 import { requirePrivateWriter, selectsPaidLive, validateWeb2LivePolicy } from "./web2-live-release.ts";
 import { requireNoOldRewardPayment } from "./web2-reward-payment-state.ts";
 import { renderSystemdSystemUnit, resolveSystemdBootExecStart } from "./web2-host-provision.ts";
@@ -287,12 +287,33 @@ const actions = {
   // The upgrade tool asks this too, but only once the site has stopped. By then
   // nobody finishes the work, and the refusal has cost an outage. A free live is
   // asked about only here, and again right after the stop.
-  async "live-work"(input: { service: string }) {
+  async "live-work"(input: { service: string; siteDown?: boolean; giveUpLive?: string }) {
     const { policy } = await installed(input.service);
+    const down = input.siteDown === true;
+    const options = down
+      ? { allowWaitingOrders: true, ...(typeof input.giveUpLive === "string" ? { abandonLiveId: input.giveUpLive } : {}) }
+      : undefined;
     try {
-      await requireSettledPaidLive(policy, Date.now());
-      await requireNoFreeLive(policy, Date.now());
-      return { code: null };
+      const now = Date.now();
+      const paid = await inspectPaidLiveState(policy, now, options);
+      if (paid.code) {
+        const found = /^(web2_live_[a-z_]+)(?:: replay pending until ([0-9TZ:.+-]+) .*)?$/.exec(paid.code);
+        return {
+          code: found?.[1] ?? "web2_live_paid_state_unavailable",
+          ...(paid.until ? { until: paid.until } : found?.[2] ? { until: found[2] } : {}),
+          ...(down && paid.blocking ? { blocking: paid.blocking } : {}),
+        };
+      }
+      const free = await inspectFreeLiveState(policy, now, options);
+      if (free.code) {
+        return { code: free.code, ...(down && free.blocking ? { blocking: free.blocking } : {}) };
+      }
+      const abandoned = paid.abandoned ?? free.abandoned;
+      return {
+        code: null,
+        ...(down && abandoned ? { abandoned } : {}),
+        ...(down && paid.waitingOrders ? { waitingOrders: paid.waitingOrders } : {}),
+      };
     } catch (error) {
       const text = error instanceof Error ? error.message : "";
       const found = /^(web2_live_[a-z_]+)(?:: replay pending until ([0-9TZ:.+-]+) .*)?$/.exec(text);

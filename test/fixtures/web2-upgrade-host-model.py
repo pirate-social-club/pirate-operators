@@ -143,6 +143,11 @@ class Server:
     def site_up(self): return WEB in self.running and self.lock == "service"
     check_rewards = host.Host.check_rewards
     check_live = host.Host.check_live
+    give_up_live = None
+    live_needed_down = False
+    live_noted = False
+    live_detail = None
+    live_waiting = None
     post_room = {"left": 100 * 1024 ** 3, "low": False}
     def helper(self, action, **kwargs):
         if action == "post-room":  # This one copies nothing.
@@ -159,7 +164,18 @@ class Server:
                     **({"until": self.until} if code and self.until else {}),
                     **({"warnings": list(self.drawing_warnings)} if self.drawing_warnings and self.last_check_drawings else {}),
                     **({"why": self.why} if self.why else {})}
-        return {"code": self.live, **({"why": self.why} if self.why else {})}
+        site_down_arg = kwargs.get("siteDown", False)
+        give_up_arg = kwargs.get("giveUpLive")
+        code = self.live
+        if site_down_arg and code in ("web2_live_paid_purchase_outstanding", "web2_live_paid_quote_open"):
+            waiting = self.live_waiting or ({"paid": 1, "quote": False} if code == "web2_live_paid_purchase_outstanding" else {"paid": 0, "quote": True})
+            return {"code": None, "waitingOrders": waiting}
+        if site_down_arg and code in host.DOWN_GIVABLE and self.live_detail:
+            if give_up_arg and give_up_arg == self.live_detail.get("id"):
+                return {"code": None, "abandoned": {**self.live_detail, "code": code},
+                        **({"waitingOrders": self.live_waiting} if self.live_waiting else {})}
+            return {"code": code, "blocking": self.live_detail, **({"until": self.until} if self.until else {})}
+        return {"code": code, **({"why": self.why} if self.why else {})}
     def check_docker(self): pass
     check_writer = host.Host.check_writer
     writer_noted = False
@@ -264,8 +280,11 @@ class Server:
             return True
         assert self.boot == 2 or self.running.get(AGENT) == "agent-2", "only the new agent can sign"
         self.last_upgrade_flags = flags
+        give_up = self.done.get("giveUpLive") if self.done.get("priorDown") else None
         expected = ("--wait-for-chain-until", "1234567890123", "--start-stopped-predecessor",
-                    *(("--allow-drawing-interruption",) if self.done.get("priorContainerRunning") is False else ()))
+                    *(("--allow-drawing-interruption",) if self.done.get("priorContainerRunning") is False else ()),
+                    *(("--site-down-live",) if self.done.get("priorDown") else ()),
+                    *(("--give-up-live", give_up) if give_up else ()))
         assert flags == expected, ("the site would stay closed past the signed moment", flags, expected)
         if self.moving:
             return False
@@ -294,19 +313,19 @@ class Owner:
     def rest(self): self.h.done.update(owner=True, plan=PLAN)
 
 
-def command(server, *flags):
+def command(server, *flags, give_up_live=None):
     out = io.StringIO()
     try:
-        return command_into(out, server, *flags)
+        return command_into(out, server, *flags, give_up_live=give_up_live)
     finally:
         server.said = out.getvalue()
 
 
-def command_into(out, server, *flags):
+def command_into(out, server, *flags, give_up_live=None):
     with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(owner, "Approved", Owner), mock.patch.object(cli.signal, "signal"),
           mock.patch.object(clean, "clean", lambda *_: True),
           mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
-        return cli.upgrade(Path("/srv/release"), "0" * 64, set(flags), "site")
+        return cli.upgrade(Path("/srv/release"), "0" * 64, set(flags), "site", None, give_up_live)
 
 
 def unit(server):
@@ -2854,6 +2873,99 @@ class Upgrade(unittest.TestCase):
         self.assertFalse(s_ctr.done.get("stopped"))
         self.assertFalse(s_ctr.armed)
         self.ends(s_ctr, 1)
+
+    def test_down_site_live_give_up_and_waiting_orders(self):
+        """On a proven-down site, waiting orders pass untouched and one named Live can be given up; on an up site nothing changes."""
+        detail = {"id": "live-abc-123", "paid": True, "state": "live", "storageUntil": "2027-01-01T12:00:00.000Z"}
+
+        # 1. Up site refuses --give-up-live and leaves the running site untouched.
+        with mock.patch.object(host, "DOWN_WAIT", 0):
+            s = Server()
+            s.live, s.live_detail = "web2_live_paid_capture_active", detail
+            self.assertEqual(command(s, give_up_live="live-abc-123"), 1)
+            self.assertIn("give_up_live_requires_down_site", s.said)
+            self.assertFalse(s.trace)
+            self.assertTrue(s.site_up())
+
+            # Up site without --give-up-live refuses with existing up-site words (no --give-up-live hint).
+            s_up = Server()
+            s_up.live, s_up.live_detail = "web2_live_paid_capture_active", detail
+            self.assertEqual(command(s_up), 1)
+            self.assertIn("Repeat the command when it has ended.", s_up.said)
+            self.assertNotIn("--give-up-live", s_up.said)
+
+            # 2. Down site without --give-up-live refuses with down-site words naming id, loss, storage time, and what is kept.
+            def down_server(live, live_detail=None, **kw):
+                srv = Server(**kw)
+                srv.running.pop(WEB)
+                srv.lock = None
+                srv.container_running = False
+                srv.live = live
+                srv.live_detail = live_detail
+                return srv
+
+            s_down = down_server("web2_live_paid_capture_active", detail)
+            with mock.patch.object(Owner, "all", lambda *_: None):
+                self.assertEqual(command(s_down), 1)
+            err = json.loads(s_down.said.splitlines()[-1])
+            self.assertEqual(err["error"], "live_work_unfinished")
+            self.assertEqual(err["liveId"], "live-abc-123")
+            self.assertEqual(err["storageUntil"], "2027-01-01T12:00:00.000Z")
+            self.assertIn("--give-up-live live-abc-123", err["next"])
+            self.assertIn("2027-01-01 12:00:00 UTC", err["next"])
+            self.assertIn("not lost", err["next"])
+            self.assertFalse(s_down.trace)
+
+            # Wrong id still refuses with the real id.
+            s_wrong = down_server("web2_live_paid_capture_active", detail)
+            with mock.patch.object(Owner, "all", lambda *_: None):
+                self.assertEqual(command(s_wrong, give_up_live="other-id"), 1)
+            self.assertIn("live-abc-123", s_wrong.said)
+            self.assertFalse(s_wrong.trace)
+
+            # 3. Down site with exact --give-up-live prints warning naming what is lost/kept and completes upgrade.
+            s_ok = down_server("web2_live_paid_capture_active", detail)
+            with mock.patch.object(Owner, "all", lambda *_: None):
+                self.assertEqual(command(s_ok, give_up_live="live-abc-123"), 0)
+            self.assertIn("live_given_up", s_ok.said)
+            self.assertIn("2027-01-01 12:00:00 UTC", s_ok.said)
+            self.assertIn("not lost", s_ok.said)
+            self.assertIn("--site-down-live", s_ok.last_upgrade_flags)
+            self.assertIn("--give-up-live", s_ok.last_upgrade_flags)
+            self.assertIn("live-abc-123", s_ok.last_upgrade_flags)
+            self.assertEqual(s_ok.boot, 2)
+
+            # 4. Rollback survives --give-up-live and clears giveUpLive for the next attempt.
+            s_rb = down_server("web2_live_paid_capture_active", detail, fail_at="starting", always=True)
+            with mock.patch.object(Owner, "all", lambda *_: None):
+                self.assertEqual(command(s_rb, give_up_live="live-abc-123"), 4)
+            self.assertEqual(s_rb.boot, 1)
+            # Next attempt without --give-up-live must refuse again (does not reuse cleared giveUpLive).
+            with mock.patch.object(Owner, "all", lambda *_: None):
+                self.assertEqual(command(s_rb), 1)
+            self.assertIn("live_work_unfinished", s_rb.said)
+
+            # 5. Down site with waiting paid order or open quote passes without --give-up-live, and refuses --give-up-live.
+            for waiting_code in ("web2_live_paid_purchase_outstanding", "web2_live_paid_quote_open"):
+                s_wait = down_server(waiting_code)
+                with mock.patch.object(Owner, "all", lambda *_: None):
+                    self.assertEqual(command(s_wait), 0)
+                self.assertIn("live_waiting_order_kept", s_wait.said)
+                self.assertIn("--site-down-live", s_wait.last_upgrade_flags)
+                self.assertNotIn("--give-up-live", s_wait.last_upgrade_flags)
+
+                s_wait_gu = down_server(waiting_code)
+                with mock.patch.object(Owner, "all", lambda *_: None):
+                    self.assertEqual(command(s_wait_gu, give_up_live="live-abc-123"), 1)
+                self.assertIn("give_up_live_not_needed", s_wait_gu.said)
+
+            # 6. CLI argument parsing accepts --give-up-live once with safe id and rejects invalid or duplicate.
+            folder, digest, flags, site, units, gu = cli.arguments(["/srv/release", "0" * 64, "--give-up-live", "live-abc-123"])
+            self.assertEqual(gu, "live-abc-123")
+            for bad in (["/srv/release", "0" * 64, "--give-up-live", "bad id"],
+                        ["/srv/release", "0" * 64, "--give-up-live", "a", "--give-up-live", "b"]):
+                with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()):
+                    cli.arguments(bad)
 
     def test_the_model_notices_a_missing_guard(self):
         """Without this, a model that accepts everything would pass too."""

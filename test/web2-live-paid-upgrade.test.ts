@@ -32,6 +32,7 @@ import { signRecord } from "../deploy/linux/installed-records.ts";
 import { profileDigest } from "../deploy/linux/profile-canonical.ts";
 import { hashJson } from "../packages/community/common.ts";
 import { applyWeb2LiveToGraph, requireLiveContinuity, verifyLiveSigningPolicy } from "../deploy/linux/web2-live-release.ts";
+import { inspectFreeLiveState, inspectPaidLiveState } from "../deploy/linux/web2-live-paid-state.ts";
 import { closedPaidOrders } from "../deploy/linux/web2-live-paid-release.ts";
 import { validateWeb2PolicyFeatures, type Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { privateDirectories } from "./fixtures/private-directories.ts";
@@ -614,4 +615,62 @@ test("the check reads a private copy, including the write-ahead log", async t =>
   // A rollback journal means the main file alone is not a consistent state.
   await writeFile(join(directory, "application.sqlite-journal"), "hot", { mode: 0o600 });
   await assert.rejects(f.check(now, killed), /web2_live_paid_state_unavailable/);
+});
+
+test("on a down site, waiting orders stay intact and only the named blocking Live can be given up", async t => {
+  const f = await database(t);
+  const storageUntil = now + 3_600_000;
+  const iso = new Date(storageUntil).toISOString();
+
+  // Paid unused order and open quote: up site refuses both; down site keeps both untouched.
+  f.order("waiting-paid", { tx });
+  f.order("waiting-quote", { expires: now + 60_000 });
+  await assert.rejects(f.check(now), /web2_live_paid_purchase_outstanding/);
+  const downWaiting = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true });
+  assert.equal(downWaiting.code, null);
+  assert.deepEqual(downWaiting.waitingOrders, { paid: 1, quote: true });
+  assert.equal(downWaiting.abandoned, undefined);
+
+  // Active paid capture with a pending upload for the same broadcast_id.
+  f.broadcast("live-1", "live", { replayUntilMs: storageUntil, hostCapture: { id: "c1", lastAtMs: now } }, null);
+  f.event("live-1", "uploading");
+  const blocked = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true });
+  assert.equal(blocked.code, "web2_live_paid_capture_active");
+  assert.deepEqual(blocked.blocking, { id: "b-live-1", paid: true, state: "live", storageUntil: iso });
+
+  // Wrong id does not bypass.
+  const wrong = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true, abandonLiveId: "other-live" });
+  assert.equal(wrong.code, "web2_live_paid_capture_active");
+  assert.equal(wrong.blocking?.id, "b-live-1");
+
+  // Exact id bypasses both capture and its pending upload without modifying the database.
+  const givenUp = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true, abandonLiveId: "b-live-1" });
+  assert.equal(givenUp.code, null);
+  assert.equal(givenUp.abandoned?.id, "b-live-1");
+  assert.equal(givenUp.abandoned?.code, "web2_live_paid_capture_active");
+  assert.equal(givenUp.abandoned?.storageUntil, iso);
+  assert.deepEqual(givenUp.waitingOrders, { paid: 1, quote: true });
+
+  // A second blocking Live (unsettled replay) still refuses when only b-live-1 is named.
+  f.broadcast("live-2", "ended", { replayPending: true, replayUntilMs: storageUntil, endReason: "grace_expired", recovery: { source: 1, closing: 2, intent: { index: "00", hash: "ab" } } }, null);
+  const secondBlocked = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true, abandonLiveId: "b-live-1" });
+  assert.match(secondBlocked.code ?? "", /^web2_live_paid_replay_unsettled/);
+  assert.equal(secondBlocked.blocking?.id, "b-live-2");
+  assert.equal(secondBlocked.blocking?.storageUntil, iso);
+
+  // Free live active capture: only exact id passes.
+  const freePolicy = { ...f.policy, live: fixed };
+  const freeBlocked = await inspectFreeLiveState(freePolicy, now);
+  assert.equal(freeBlocked.code, "web2_live_capture_active");
+  assert.equal(freeBlocked.blocking?.id, "b-live-1");
+  assert.equal(freeBlocked.blocking?.paid, false);
+  const freeGivenUp = await inspectFreeLiveState(freePolicy, now, { abandonLiveId: "b-live-1" });
+  assert.equal(freeGivenUp.code, null);
+  assert.equal(freeGivenUp.abandoned?.id, "b-live-1");
+  assert.equal(freeGivenUp.abandoned?.paid, false);
+
+  // State mismatch is never bypassed by abandonLiveId.
+  f.db.prepare("UPDATE live_swarm_publications SET feed_owner=?").run("00".repeat(20));
+  const mismatch = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true, abandonLiveId: "b-live-1" });
+  assert.equal(mismatch.code, "web2_live_paid_state_mismatch");
 });
