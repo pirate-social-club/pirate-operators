@@ -43,6 +43,7 @@ const handle = "[a-f0-9]{64}", link = "payer/live/payer/live-(invite|payment)/" 
 const confirm = "live/payment-confirmation/" + handle;
 export const liveEndPattern = "^" + actionPrefix + broadcast + "/end$";
 export const liveResumePattern = "^" + actionPrefix + broadcast + "/resume$";
+export const songEngagementPattern = "^" + actionPrefix + "posts/" + post + "/engagement$";
 const capture = { "x-live-capture": uuid };
 const recording = { ...capture, "content-type": /^application\/octet-stream$/,
   "x-live-upload-order": /^contiguous$/, "x-live-capture-completed-at-ms": /^[1-9]\d{0,15}$/ };
@@ -64,9 +65,13 @@ const practice = [
   rule("GET", lesson + "(?:/publication|/streak)?", { request: study }),
   rule("POST", lesson + "/abandon", { request: study }),
   rule("POST", lesson + "/(attempts|history|publication)", studyWrite),
-  rule("PUT", lesson + "/attempts/" + lessonId + "/audio", { limit: 512 * 1024, request: {
-    ...study, "content-type": /^audio\/(webm|mp4|ogg|wav)$/, "x-study-duration-ms": /^[1-9]\d{0,4}$/,
-  } }),
+  rule("PUT", lesson + "/attempts/" + lessonId + "/audio", {
+    limit: 512 * 1024,
+    connection: { upload: "study/lessons/*/attempts/*/audio" },
+    request: {
+      ...study, "content-type": /^audio\/(webm|mp4|ogg|wav)$/, "x-study-duration-ms": /^[1-9]\d{0,4}$/,
+    },
+  }),
   rule("GET", "karaoke/posts/" + post + "/instrumental", {
     answer: { ...jsonAnswer, type: "audio/mpeg", limit: 25 * mib },
   }),

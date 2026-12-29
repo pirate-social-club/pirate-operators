@@ -12,7 +12,7 @@ import { openRegularNoSymlinkFile } from "./hns-redirect-entrance.ts";
 import { pipeline } from "node:stream/promises";
 import { createInterface } from "node:readline";
 import { phoneActions, type ActionTimes } from "./phone-actions.ts";
-import { chatCursor, liveEndPattern, liveResumePattern, uploadPaths } from "../../packages/community/member-actions.ts";
+import { chatCursor, liveEndPattern, liveResumePattern, songEngagementPattern, uploadPaths } from "../../packages/community/member-actions.ts";
 import { singleSong } from "../../packages/community/member-reads.ts";
 import { liveMetadata, phoneRead } from "../../packages/community/phone-reads.ts";
 import { hash, type OperationLease } from "./backend-state.ts";
@@ -23,7 +23,7 @@ import type { PublicIngress } from "./public-ingress.ts";
 // Each HTTP route checks its own pair before any request can leave Caddy.
 export function phoneSite({ ipv4 }: PhoneAddress) {
   const post = (pattern: string) => "method('POST') && {http.request.orig_uri}.matches('" + pattern + "')";
-  const end = post(liveEndPattern), resume = post(liveResumePattern);
+  const end = post(liveEndPattern), resume = post(liveResumePattern), engagement = post(songEngagementPattern);
   return `https://${ipv4} {
   tls {
     renewal_window_ratio 0.5
@@ -41,7 +41,8 @@ export function phoneSite({ ipv4 }: PhoneAddress) {
   }
   @liveEnd expression \`${end}\`
   @liveResume expression \`${resume}\`
-  @ordinary expression \`!(${end}) && !(${resume})\`
+  @songEngagement expression \`${engagement}\`
+  @ordinary expression \`!(${end}) && !(${resume}) && !(${engagement})\`
   @proxyAuth header Proxy-Authorization *
   @upgrade {
     header Upgrade *
@@ -71,6 +72,12 @@ export function phoneSite({ ipv4 }: PhoneAddress) {
     }
     # The outer clock also covers admission and handoff before the 30s wait.
     timeouts @liveResume {
+      read_timeout 5s
+      write_timeout 40s
+    }
+    # Palm verification can wait 15s for the bridge and 15s for the verifier;
+    # the outer clock covers admission and handoff before the 35s wait.
+    timeouts @songEngagement {
       read_timeout 5s
       write_timeout 40s
     }
@@ -427,6 +434,7 @@ async function forward(p: PublicIngress, pool: Pool, req: IncomingMessage, res: 
   try {
     const status = reply.statusCode!, h = reply.headers;
     const type = h["content-type"]?.split(";")[0].trim().toLowerCase();
+    if (h.date) res.setHeader("Date", h.date);
     if (binary && (status === 200 || status === 206 || status === 304)) {
       if (h["cache-control"]) res.setHeader("Cache-Control", h["cache-control"]);
       if (h.etag) res.setHeader("ETag", h.etag);
@@ -514,7 +522,7 @@ async function serve(p: PublicIngress, pools: Awaited<ReturnType<typeof applicat
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
   res.setHeader("X-Content-Type-Options", "nosniff");
-  res.setHeader("Access-Control-Expose-Headers", "Accept-Ranges, Content-Length, Content-Range, ETag, Retry-After");
+  res.setHeader("Access-Control-Expose-Headers", "Accept-Ranges, Content-Length, Content-Range, Date, ETag, Retry-After");
   const peer = h["x-phone-peer"];
   if (typeof peer !== "string" || !peer) return refuse(res, 403);
   const acquire = proof ? limits.proof :
