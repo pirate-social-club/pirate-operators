@@ -2775,6 +2775,86 @@ class Upgrade(unittest.TestCase):
         self.assertNotIn("--names", err2["repeat"])
         self.assertNotIn("--speech-units", err2["repeat"])
 
+    def test_resume_after_stopped_rechecks_active_services_before_terminate(self):
+        """Interrupted after saving stopped=True on a down site, a resume that finds
+        the site answering again or the drawing container running again must recheck
+        and restore prior state instead of stopping the healthy service."""
+        for mode in ("active_silent", "inactive"):
+            with self.subTest(private_boot_resume=mode):
+                def make_site():
+                    s = Server()
+                    s.done["privateBoot"] = []
+                    if mode == "inactive":
+                        s.running.pop(WEB)
+                        s.lock = None
+                        s.container_running = False
+                    else:
+                        s.silent = True
+                        s.site_up = lambda _s=s: (WEB in _s.running and _s.lock == "service" and not _s.silent)
+                        s.site_answers = s.site_up
+                    return s
+
+                probe = make_site()
+                with mock.patch.object(Owner, "all", lambda *_: None):
+                    command(probe)
+                cut_at = probe.trace.index("save stopped") + 1
+                s = make_site()
+                s.cut, s.after = cut_at, True
+                with mock.patch.object(Owner, "all", lambda *_: None), self.assertRaises(Cut):
+                    command(s)
+                s.cut = None
+                self.assertTrue(s.done.get("stopped"))
+                self.assertTrue(s.done.get("priorDown"))
+
+                # Site starts answering again after check_writer (before hold terminates web).
+                def recover(_s=s, _mode=mode):
+                    if _mode == "inactive":
+                        _s.running[WEB] = "web-1"
+                        _s.lock = "service"
+                    else:
+                        _s.silent = False
+                s.check_space = recover
+                before = len(s.trace)
+                self.assertEqual(command(s, "--continue"), 1)
+                self.assertIn("private_live_playback_unavailable", s.said)
+                self.assertNotIn("terminate " + WEB, s.trace[before:])
+                self.assertFalse(s.done.get("stopped"))
+                self.assertFalse(s.done.get("priorDown"))
+                self.assertFalse(s.armed)
+                self.assertTrue(s.site_up())
+                self.ends(s, 1)
+
+        # Also: interrupted after saving stopped=True with container_running=False; on resume
+        # container is running again with a closing prize drawing -> must refuse before terminate.
+        probe_ctr = Server()
+        probe_ctr.running.pop(WEB)
+        probe_ctr.lock = None
+        probe_ctr.container_running = False
+        with mock.patch.object(Owner, "all", lambda *_: None):
+            command(probe_ctr)
+        cut_ctr = probe_ctr.trace.index("save stopped") + 1
+        s_ctr = Server(cut=cut_ctr, after=True)
+        s_ctr.running.pop(WEB)
+        s_ctr.lock = None
+        s_ctr.container_running = False
+        with mock.patch.object(Owner, "all", lambda *_: None), self.assertRaises(Cut):
+            command(s_ctr)
+        s_ctr.cut = None
+        def container_back():
+            if not s_ctr.container_running:
+                s_ctr.running[WEB] = "web-1"
+                s_ctr.lock = "service"
+                s_ctr.container_running = True
+                s_ctr.payment = "web2_upgrade_reward_drawing_closing_soon"
+        s_ctr.check_live = container_back  # Happens right before hold() runs!
+        before_ctr = len(s_ctr.trace)
+        self.assertEqual(command(s_ctr, "--continue"), 1)
+        self.assertIn("reward_payment_unfinished", s_ctr.said)
+        self.assertNotIn("terminate " + WEB, s_ctr.trace[before_ctr:])
+        self.assertFalse(s_ctr.done.get("stopped"))
+        self.assertFalse(s_ctr.armed)
+        self.ends(s_ctr, 1)
+
     def test_the_model_notices_a_missing_guard(self):
         """Without this, a model that accepts everything would pass too."""
         nothing = lambda *_: None
