@@ -120,11 +120,11 @@ async function open(input: OpeningInput, at: number, expired: () => boolean) {
       judge = await changesSince(input, state, expected, [...asked]);
     } catch (error) {
       // Only open without live confirmation when the chain could not be reached
-      // at all, never on a refusal, reorg, or stale-block answer.
+      // at all on the opening round, never on a refusal, reorg, lagging node,
+      // or stale-block answer.
       if (
         input.allowOutage === false ||
-        error instanceof CommunityError ||
-        !chainUnreachable(error) ||
+        !(error instanceof ChainSilent) ||
         expired() ||
         at < state.savedAt ||
         at - state.savedAt > PUBLIC_RESULT_OUTAGE_MAX_MS
@@ -224,6 +224,8 @@ const head = (block: SavedBlock): VideoHead => ({
  * that block fails instead of answering for another. What no question can tell
  * is that the endpoint as a whole is behind. Then this is as old as the full
  * check would be, and no older than the same limit. */
+class ChainSilent extends Error {}
+
 async function changesSince(
   input: OpeningInput,
   state: CheckedState,
@@ -233,12 +235,21 @@ async function changesSince(
   const { client, directory, posts } = input,
     config = state.configuration.value,
     { communityId } = directory;
-  const [chainId, latest, safe] = await together([
+  let chainId: number,
+    latest: Awaited<ReturnType<PublicClient["getBlock"]>>,
+    safe: Awaited<ReturnType<PublicClient["getBlock"]>>;
+  try {
+    [chainId, latest, safe] = await together([
       client.getChainId(),
       client.getBlock({ blockTag: "latest" }),
       client.getBlock({ blockTag: "safe" }),
-    ]),
-    seconds = BigInt(Math.floor((input.now ?? Date.now)() / 1000));
+    ]);
+  } catch (error) {
+    if (!(error instanceof CommunityError) && chainUnreachable(error))
+      throw new ChainSilent("chain_silent", { cause: error });
+    throw error;
+  }
+  const seconds = BigInt(Math.floor((input.now ?? Date.now)() / 1000));
   insist(chainId === directory.chainId, "wrong_application_chain", 503);
   // An older safe block only means a chain that is slow to confirm.
   insist(

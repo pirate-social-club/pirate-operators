@@ -541,9 +541,16 @@ export class PublicResultStore {
 
   /** A clock that went back proves nothing about age. */
   private held(key: string, max: number) {
-    const entry = this.entries.get(key),
-      age = entry ? this.now() - entry.verifiedAt : -1;
-    return entry && age >= 0 && age <= max ? entry : undefined;
+    const entry = this.entries.get(key);
+    if (!entry) return undefined;
+    const now = this.now(),
+      age = now - entry.verifiedAt;
+    if (age < 0 || age > max) return undefined;
+    if (max > PUBLIC_RESULT_MAX_MS && entry.provedAt !== undefined) {
+      const provedAge = now - entry.provedAt;
+      if (provedAge < 0 || provedAge > max) return undefined;
+    }
+    return entry;
   }
 
   private floorOf(key: string, now: number) {
