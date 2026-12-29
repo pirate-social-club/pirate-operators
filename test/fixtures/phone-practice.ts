@@ -142,7 +142,7 @@ export async function phonePractice(f: Awaited<ReturnType<typeof ingressFixture>
     assert.equal(req.method, "PUT");
     assert.equal(req.headers["x-pirate-upload"], undefined);
     let body = "";
-    for await (const chunk of req) body += chunk;
+    try { for await (const chunk of req) body += chunk; } catch { return; }
     studyBody = body;
     res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: true }));
   });
