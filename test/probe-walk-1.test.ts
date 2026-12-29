@@ -194,6 +194,9 @@ test("PROBE walk", async t => {
     await s.provider.fetcher("https://rpc.filebase.io/api/v0/name/publish" + query).catch(() => {});
     s.provider.writes.pop();
   };
+  // A name can only show the new page after a server has published it, and that server pinned it first.
+  s.provider.importPage(site.rootCid);
+  await s.provider.fetcher("https://rpc.filebase.io/api/v0/dag/import");
   const file = join(site.root, journal), start = await s.saved(site), names = new Map([[old, "old"], [site.rootCid, "new"], [other, "other"]]);
   const older = twice ? s.first.rootCid : other;
   if (twice) names.set(older, "older");
