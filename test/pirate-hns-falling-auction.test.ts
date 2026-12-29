@@ -1,0 +1,454 @@
+// Live Anvil V5 + SharedNameFallingAuctionV5 integration tests for the unmounted falling auction API.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import {
+  createWalletClient, getAddress, http, keccak256, parseAbi, stringToHex, type Address, type Hex,
+} from "viem";
+import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
+import {
+  ERC20_MIN_ABI, sharedFallingAuctionV5Abi, sharedFallingAuctionV5Build, sharedFallingAuctionV5InitCode,
+  v5FallingAuctionArtifact,
+} from "../packages/community-names/falling-auction-evidence.ts";
+import { sqliteFallingAuctionStore } from "../packages/community-names/falling-auction-store.ts";
+import { AttestationActionV5, sharedNamespaceIdFor } from "../packages/community-names/v4-codec.ts";
+import {
+  fallingAuctionApi, type FallingAuctionApiOptions, type FallingAuctionAuth,
+} from "../services/pirate-falling-auction-api.ts";
+
+const COMMUNITY_ID: Hex = `0x${"cd".repeat(32)}`;
+const OTHER_COMMUNITY_ID: Hex = `0x${"ef".repeat(32)}`;
+const ORIGIN = "https://community.example";
+const MOCK_ERC20_MINT_ABI = parseAbi(["function mint(address to, uint256 amount)"]);
+
+function sha256File(path: string): string {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind cancel, and security guards", { timeout: 180_000 }, async (t) => {
+  // Verify vendored artifact provenance and byte lengths match dual-reviewed PR #7 (803f26643).
+  assert.equal(v5FallingAuctionArtifact.provenance.commit, "803f2664352db8900e241ddc4151973ce50ae266");
+  assert.equal(v5FallingAuctionArtifact.provenance.tree, "b1565abf4924cfcb755c3c4da614320867e7d92f");
+  assert.equal(sharedFallingAuctionV5Build.initCodeBytes, 14575);
+  assert.equal(sharedFallingAuctionV5Build.runtimeBytes, 14092);
+
+  const stack = await startLocalV4Stack();
+  t.after(() => stack.dispose());
+
+  const dir = mkdtempSync(join(tmpdir(), "falling-auction-api-"));
+  const claimsDbPath = join(dir, "claims.sqlite");
+  const storeDbPath = join(dir, "auction-store.sqlite");
+  const db = new DatabaseSync(claimsDbPath);
+  t.after(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  db.exec(readFileSync(new URL("../schema/pirate-name-claims-v4.sql", import.meta.url), "utf8"));
+  db.prepare("INSERT INTO pirate_v5_db_scope VALUES (1, ?, ?, ?, ?, 0)")
+    .run(COMMUNITY_ID, 31337, stack.registry.toLowerCase(), stack.source.deployment.blockNumber);
+
+  const { admin, memberA, memberB } = stack.accounts;
+  const { namespaceId: ns } = await stack.admitTld({
+    tld: "harbor",
+    communityId: COMMUNITY_ID,
+    authTag: "harbor-auth",
+    scopeTag: "harbor-scope",
+    salesEnabled: true,
+    royaltyBps: 500,
+    premiumLabels: [
+      { label: "alpha", price: stack.NOT_FOR_SALE, renewalPrice: 100_000n },
+      { label: "beta", price: stack.NOT_FOR_SALE, renewalPrice: 100_000n },
+      { label: "gamma", price: stack.NOT_FOR_SALE, renewalPrice: 100_000n },
+      { label: "delta", price: stack.NOT_FOR_SALE, renewalPrice: 100_000n },
+    ],
+  });
+  db.prepare(
+    "INSERT INTO pirate_v4_tlds (tld, namespace_id, sort_order, claims_enabled, retired, enrollment_epoch, updated_at_ms) VALUES (?, ?, 0, 1, 0, 1, 0)",
+  ).run("harbor", ns);
+  db.close();
+
+  const initialClaimsDigest = sha256File(claimsDbPath);
+
+  // Dedicated store guard must refuse claims DB.
+  assert.throws(() => sqliteFallingAuctionStore(claimsDbPath).get(`0x${"11".repeat(32)}`), /dedicated_auction_store_required/);
+  const store = sqliteFallingAuctionStore(storeDbPath);
+
+  const chain = {
+    id: 31337,
+    name: "anvil",
+    nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+    rpcUrls: { default: { http: [stack.rpcUrl] } },
+  } as const;
+  const walletClient = (acct: typeof admin) => createWalletClient({ chain, account: acct, transport: http(stack.rpcUrl) });
+
+  // Deploy SharedNameFallingAuctionV5 from vendored artifact.
+  const deployHash = await walletClient(admin).deployContract({
+    abi: sharedFallingAuctionV5Abi,
+    bytecode: sharedFallingAuctionV5InitCode,
+    args: [stack.registry],
+  });
+  const deployReceipt = await stack.publicClient.waitForTransactionReceipt({ hash: deployHash });
+  assert.equal(deployReceipt.status, "success");
+  const auction = getAddress(deployReceipt.contractAddress!);
+
+  // Approve auction as seller and reserve labels to auction on V5 registry.
+  await stack.writeReg(0, "setSeller", [ns, auction, true]);
+  await stack.writeReg(0, "setReservations", [
+    ns,
+    ["alpha", "beta", "gamma", "delta"],
+    [auction, auction, auction, auction],
+  ]);
+  // Mint $USDm to memberA and set a partial pre-existing allowance to exercise reset(0) -> approve(maxPrice) -> buy.
+  const mintHash = await walletClient(admin).writeContract({
+    address: stack.paymentToken, abi: MOCK_ERC20_MINT_ABI, functionName: "mint", args: [memberA.address, 50_000_000n],
+  });
+  await stack.publicClient.waitForTransactionReceipt({ hash: mintHash });
+  const partialApproveHash = await walletClient(memberA).writeContract({
+    address: stack.paymentToken, abi: ERC20_MIN_ABI, functionName: "approve", args: [auction, 123_456n],
+  });
+  await stack.publicClient.waitForTransactionReceipt({ hash: partialApproveHash });
+  await stack.settle();
+
+  // Read-only RPC proxy to test safe head lag and confirm handler never sends write RPCs.
+  let safeLagBlockHex: string | null = null;
+  let forbiddenRpcCount = 0;
+  const proxy = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const rpc = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (!/^eth_(chainId|get[A-Za-z]+|call|blockNumber)$/.test(rpc.method)) {
+      forbiddenRpcCount += 1;
+      res.writeHead(403).end();
+      return;
+    }
+    if (rpc.method === "eth_getBlockByNumber" && rpc.params?.[0] === "safe" && safeLagBlockHex) {
+      rpc.params[0] = safeLagBlockHex;
+    }
+    const upstream = await fetch(stack.rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(rpc) });
+    res.writeHead(upstream.status, { "content-type": "application/json" }).end(await upstream.text());
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  t.after(() => proxy.close());
+  const proxyPort = (proxy.address() as { port: number }).port;
+  const proxyRpcUrl = `http://127.0.0.1:${proxyPort}`;
+
+  let currentAuth: FallingAuctionAuth | null = { subject: "op-1", role: "operator", wallet: admin.address, csrfVerified: true };
+  let customVerifyCsrf: ((req: Request) => boolean) | undefined;
+
+  const makeOptions = async (overrides: Partial<FallingAuctionApiOptions> = {}): Promise<FallingAuctionApiOptions> => {
+    const now = await stack.currentNow();
+    return {
+      claimsDbPath,
+      communityId: COMMUNITY_ID,
+      auctionAddress: auction,
+      allowedOrigin: ORIGIN,
+      sourceOptions: { source: stack.source, expectedSourceSha256: stack.expectedSourceSha256, rpcUrl: proxyRpcUrl, maxAgeSeconds: 3600, now: () => now },
+      store,
+      authenticate: async () => currentAuth,
+      ...(customVerifyCsrf ? { verifyCsrf: customVerifyCsrf } : {}),
+      entranceLabel: () => "club",
+      ...overrides,
+    };
+  };
+
+  const post = async (path: string, body: unknown, headers: Record<string, string> = {}, optsOverride: Partial<FallingAuctionApiOptions> = {}) => {
+    const req = new Request(`${ORIGIN}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: ORIGIN, "sec-fetch-site": "same-origin", ...headers },
+      body: JSON.stringify(body),
+    });
+    const res = await fallingAuctionApi(req, await makeOptions(optsOverride));
+    assert.ok(res);
+    return { status: res.status, body: (await res.json()) as Record<string, unknown>, headers: res.headers };
+  };
+
+  const get = async (path: string, optsOverride: Partial<FallingAuctionApiOptions> = {}) => {
+    const req = new Request(`${ORIGIN}${path}`, { method: "GET" });
+    const res = await fallingAuctionApi(req, await makeOptions(optsOverride));
+    assert.ok(res);
+    return { status: res.status, body: (await res.json()) as Record<string, unknown>, headers: res.headers };
+  };
+
+  const signAndSend = async (acct: typeof admin, call: { to: Address; data: Hex }) => {
+    const hash = await walletClient(acct).sendTransaction({ to: call.to, data: call.data, value: 0n });
+    const receipt = await stack.publicClient.waitForTransactionReceipt({ hash });
+    return { hash, receipt };
+  };
+
+  // 1. Fail-closed CSRF & entrance label ("club") guard.
+  currentAuth = { subject: "op-1", role: "operator", wallet: admin.address }; // csrfVerified omitted, no verifyCsrf hook
+  const csrfFail = await post("/api/pirate-names/operator/tlds/harbor/auctions/create", { enrollmentEpoch: 1, label: "alpha" });
+  assert.equal(csrfFail.status, 403);
+  assert.equal(csrfFail.body.error, "csrf_failed");
+
+  customVerifyCsrf = () => false;
+  currentAuth = { subject: "op-1", role: "operator", wallet: admin.address, csrfVerified: true };
+  const csrfHookFail = await post("/api/pirate-names/operator/tlds/harbor/auctions/create", { enrollmentEpoch: 1, label: "alpha" });
+  assert.equal(csrfHookFail.status, 403);
+  assert.equal(csrfHookFail.body.error, "csrf_failed");
+  customVerifyCsrf = undefined;
+
+  const clubRes = await post("/api/pirate-names/operator/tlds/harbor/auctions/create", {
+    enrollmentEpoch: 1, label: "club", years: 1, startPrice: "10000000", floorPrice: "2000000",
+    startTime: String((await stack.currentNow()) + 10n), endTime: String((await stack.currentNow()) + 1000n),
+    maxRenewalPrice: "200000", maxRoyaltyBps: 500,
+  });
+  assert.equal(clubRes.status, 403);
+  assert.equal(clubRes.body.error, "entrance_label_forbidden");
+
+  // 2. Full lifecycle: list (empty) -> createLot preview + sign + resume -> list (1 active) -> member buy (reset -> approve -> buy at midpoint) -> historical settle after endTime.
+  const listEmpty = await get("/api/pirate-names/auctions");
+  assert.equal(listEmpty.status, 200);
+  assert.equal(listEmpty.headers.get("cache-control"), "no-store");
+  assert.deepEqual(listEmpty.body.lots, []);
+
+  const now0 = await stack.currentNow();
+  const startTime = now0;
+  const endTime = now0 + 1000n;
+  const startPrice = 10_000_000n;
+  const floorPrice = 2_000_000n;
+
+  const createPreview = await post("/api/pirate-names/operator/tlds/harbor/auctions/create", {
+    enrollmentEpoch: 1, label: "alpha", years: 2, startPrice: String(startPrice), floorPrice: String(floorPrice),
+    startTime: String(startTime), endTime: String(endTime), maxRenewalPrice: "200000", maxRoyaltyBps: 500,
+  });
+  assert.equal(createPreview.status, 200);
+  assert.equal(createPreview.body.status, "ready");
+  assert.equal(createPreview.body.step, "createLot");
+  const createIntentId = createPreview.body.intentId as Hex;
+
+  // Test unconfirmed replacement hash preservation before mining safe.
+  const fakeUnconfirmed1 = `0x${"aa".repeat(32)}` as Hex;
+  const fakeUnconfirmed2 = `0x${"bb".repeat(32)}` as Hex;
+  const wait1 = await post("/api/pirate-names/auctions/resume", { intentId: createIntentId, transactionHash: fakeUnconfirmed1 });
+  assert.equal(wait1.status, 200);
+  assert.equal(wait1.body.status, "waiting");
+  const wait2 = await post("/api/pirate-names/auctions/resume", { intentId: createIntentId, transactionHash: fakeUnconfirmed2 });
+  assert.equal(wait2.status, 200);
+  assert.deepEqual(wait2.body.pendingTxHashes, [fakeUnconfirmed1, fakeUnconfirmed2]);
+
+  // Sign & settle createLot.
+  const createTx = await signAndSend(admin, createPreview.body.call as { to: Address; data: Hex });
+  assert.equal(createTx.receipt.status, "success");
+  await stack.settle();
+
+  // Cross-community scope mismatch on resume must return 404 without mutating progress.
+  const crossComm = await post("/api/pirate-names/auctions/resume", { intentId: createIntentId, transactionHash: createTx.hash }, {}, { communityId: OTHER_COMMUNITY_ID });
+  assert.equal(crossComm.status, 404);
+  assert.equal(crossComm.body.error, "intent_not_found");
+
+  // Resume createLot on correct scope -> settled with LotCreated executedTerms.
+  const createSettled = await post("/api/pirate-names/auctions/resume", { intentId: createIntentId, transactionHash: createTx.hash });
+  assert.equal(createSettled.status, 200);
+  assert.equal(createSettled.body.status, "settled");
+  const createdTerms = createSettled.body.executedTerms as Record<string, unknown>;
+  assert.equal(createdTerms.kind, "create");
+  assert.equal(createdTerms.lotId, "1");
+  assert.equal(createdTerms.label, "alpha");
+  assert.ok(store.hasTxClaim(31337, createTx.hash));
+
+  // List lots -> shows lot 1 active.
+  const listOne = await get("/api/pirate-names/auctions");
+  assert.equal(listOne.status, 200);
+  assert.equal((listOne.body.lots as unknown[]).length, 1);
+
+  // Advance to falling midpoint (~500s into 1000s auction -> price ~6,000,000).
+  await stack.testClient.setNextBlockTimestamp({ timestamp: startTime + 500n });
+  await stack.settle();
+
+  // Member buy preview with partial allowance (123,456) -> must return resetAllowance first!
+  currentAuth = { subject: "member-a", role: "member", wallet: memberA.address, csrfVerified: true };
+  const nowMid = await stack.currentNow();
+  const maxPrice = 7_000_000n;
+  const buyDeadline = nowMid + 600n;
+
+  const buyPreview1 = await post("/api/pirate-names/member/auctions/1/buy", {
+    enrollmentEpoch: 1, maxPrice: String(maxPrice), maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String(buyDeadline),
+  });
+  assert.equal(buyPreview1.status, 200);
+  assert.equal(buyPreview1.body.status, "ready");
+  assert.equal(buyPreview1.body.step, "resetAllowance");
+  assert.equal(buyPreview1.body.published, false);
+  const buyIntentId = buyPreview1.body.intentId as Hex;
+
+  // Execute reset(0) -> resume -> should return approveAllowance(maxPrice).
+  const resetTx = await signAndSend(memberA, buyPreview1.body.call as { to: Address; data: Hex });
+  assert.equal(resetTx.receipt.status, "success");
+  await stack.settle();
+  const afterReset = await post("/api/pirate-names/auctions/resume", { intentId: buyIntentId, transactionHash: resetTx.hash });
+  assert.equal(afterReset.status, 200);
+  assert.equal(afterReset.body.status, "ready");
+  assert.equal(afterReset.body.step, "approveAllowance");
+
+  // Execute approve(auction, maxPrice) -> resume -> should return buy call.
+  const approveTx = await signAndSend(memberA, afterReset.body.call as { to: Address; data: Hex });
+  assert.equal(approveTx.receipt.status, "success");
+  await stack.settle();
+  const afterApprove = await post("/api/pirate-names/auctions/resume", { intentId: buyIntentId, transactionHash: approveTx.hash });
+  assert.equal(afterApprove.status, 200);
+  assert.equal(afterApprove.body.status, "ready");
+  assert.equal(afterApprove.body.step, "buy");
+
+  // Execute buy at falling midpoint, then advance past endTime AND deadline before resuming (historical settlement!).
+  const buyTx = await signAndSend(memberA, afterApprove.body.call as { to: Address; data: Hex });
+  assert.equal(buyTx.receipt.status, "success");
+  const buyBlockBeforeLag = buyTx.receipt.blockNumber;
+  await stack.testClient.setNextBlockTimestamp({ timestamp: endTime + 1200n });
+  await stack.settle();
+
+  const buySettled = await post("/api/pirate-names/auctions/resume", { intentId: buyIntentId, transactionHash: buyTx.hash });
+  assert.equal(buySettled.status, 200);
+  assert.equal(buySettled.body.status, "settled");
+  assert.equal(buySettled.body.published, false);
+  assert.equal(buySettled.body.actualBuyer, memberA.address);
+  const buyTerms = buySettled.body.executedTerms as Record<string, unknown>;
+  assert.equal(buyTerms.kind, "buy");
+  assert.equal(buyTerms.buyer, memberA.address);
+  assert.equal(buyTerms.recipient, memberA.address);
+  assert.equal(buyTerms.published, false);
+  const executedPrice = BigInt(buyTerms.price as string);
+  assert.ok(executedPrice > floorPrice && executedPrice < startPrice && executedPrice <= maxPrice);
+
+  // Verify residual allowance == maxPrice - executedPrice.
+  const residualAllowance = (await stack.publicClient.readContract({
+    address: stack.paymentToken, abi: ERC20_MIN_ABI, functionName: "allowance", args: [memberA.address, auction],
+  })) as bigint;
+  assert.equal(residualAllowance, maxPrice - executedPrice);
+
+  // Lagging safe head must preserve confirmed proof & claim (200 waiting / heads_unsettled, NOT orphaned!).
+  safeLagBlockHex = `0x${(buyBlockBeforeLag - 1n).toString(16)}`;
+  const laggedResume = await post("/api/pirate-names/auctions/resume", { intentId: buyIntentId });
+  assert.equal(laggedResume.status, 200);
+  assert.equal(laggedResume.body.status, "waiting");
+  assert.equal(laggedResume.body.reason, "heads_unsettled");
+  assert.ok(store.hasTxClaim(31337, buyTx.hash), "lagging safe head must NOT release tx claim");
+  safeLagBlockHex = null;
+
+  // Subsequent resume readback after safe catches up still returns executedTerms and actualBuyer.
+  const readbackSettled = await post("/api/pirate-names/auctions/resume", { intentId: buyIntentId });
+  assert.equal(readbackSettled.status, 200);
+  assert.equal(readbackSettled.body.status, "settled");
+  assert.equal(readbackSettled.body.actualBuyer, memberA.address);
+  assert.equal((readbackSettled.body.executedTerms as Record<string, unknown>).price, String(executedPrice));
+
+  // 3. Rollback ID-reuse (evm_snapshot / evm_revert): lot 2 for "beta" -> rollback -> lot 2 for "gamma" -> prepared buy & cancelLot for "beta" both revert LotMismatch with zero debit.
+  const snapId = (await stack.publicClient.request({ method: "evm_snapshot" as never })) as Hex;
+  const t2 = await stack.currentNow();
+  currentAuth = { subject: "op-1", role: "operator", wallet: admin.address, csrfVerified: true };
+  const betaCreatePrev = await post("/api/pirate-names/operator/tlds/harbor/auctions/create", {
+    enrollmentEpoch: 1, label: "beta", years: 1, startPrice: "5000000", floorPrice: "1000000",
+    startTime: String(t2), endTime: String(t2 + 1000n), maxRenewalPrice: "200000", maxRoyaltyBps: 500,
+  });
+  assert.equal(betaCreatePrev.status, 200);
+  await signAndSend(admin, betaCreatePrev.body.call as { to: Address; data: Hex });
+  await stack.settle();
+
+  // Prepare cancelLot and buy calls for lot 2 ("beta").
+  const betaCancelPrev = await post("/api/pirate-names/operator/tlds/harbor/auctions/2/cancel", { enrollmentEpoch: 1 });
+  assert.equal(betaCancelPrev.status, 200);
+  const preparedBetaCancelCall = betaCancelPrev.body.call as { to: Address; data: Hex };
+
+  // Give memberB funds + full allowance so member buy preview returns the buy call directly.
+  await stack.publicClient.waitForTransactionReceipt({
+    hash: await walletClient(admin).writeContract({ address: stack.paymentToken, abi: MOCK_ERC20_MINT_ABI, functionName: "mint", args: [memberB.address, 20_000_000n] }),
+  });
+  await stack.publicClient.waitForTransactionReceipt({
+    hash: await walletClient(memberB).writeContract({ address: stack.paymentToken, abi: ERC20_MIN_ABI, functionName: "approve", args: [auction, 10_000_000n] }),
+  });
+  await stack.settle();
+
+  currentAuth = { subject: "member-b", role: "member", wallet: memberB.address, csrfVerified: true };
+  const betaBuyPrev = await post("/api/pirate-names/member/auctions/2/buy", {
+    enrollmentEpoch: 1, maxPrice: "6000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 600n),
+  });
+  assert.equal(betaBuyPrev.status, 200);
+  assert.equal(betaBuyPrev.body.step, "buy");
+  const preparedBetaBuyCall = betaBuyPrev.body.call as { to: Address; data: Hex };
+
+  // Revert chain to before lot 2 ("beta") and create lot 2 for "gamma" instead!
+  await stack.publicClient.request({ method: "evm_revert" as never, params: [snapId] as never });
+  await stack.publicClient.waitForTransactionReceipt({
+    hash: await walletClient(admin).writeContract({ address: stack.paymentToken, abi: MOCK_ERC20_MINT_ABI, functionName: "mint", args: [memberB.address, 20_000_000n] }),
+  });
+  await stack.publicClient.waitForTransactionReceipt({
+    hash: await walletClient(memberB).writeContract({ address: stack.paymentToken, abi: ERC20_MIN_ABI, functionName: "approve", args: [auction, 10_000_000n] }),
+  });
+  const t3 = await stack.currentNow();
+  currentAuth = { subject: "op-1", role: "operator", wallet: admin.address, csrfVerified: true };
+  const gammaCreatePrev = await post("/api/pirate-names/operator/tlds/harbor/auctions/create", {
+    enrollmentEpoch: 1, label: "gamma", years: 1, startPrice: "5000000", floorPrice: "1000000",
+    startTime: String(t3), endTime: String(t3 + 1000n), maxRenewalPrice: "200000", maxRoyaltyBps: 500,
+  });
+  assert.equal(gammaCreatePrev.status, 200);
+  await signAndSend(admin, gammaCreatePrev.body.call as { to: Address; data: Hex });
+  await stack.settle();
+
+  const balBefore = (await stack.publicClient.readContract({
+    address: stack.paymentToken, abi: ERC20_MIN_ABI, functionName: "balanceOf", args: [memberB.address],
+  })) as bigint;
+
+  // Both prepared buy and cancelLot for lot 2 ("beta") MUST revert with LotMismatch and zero debit!
+  await assert.rejects(
+    () => stack.publicClient.call({ account: memberB.address, to: preparedBetaBuyCall.to, data: preparedBetaBuyCall.data }),
+    /LotMismatch|0x/,
+  );
+  await assert.rejects(
+    () => stack.publicClient.call({ account: admin.address, to: preparedBetaCancelCall.to, data: preparedBetaCancelCall.data }),
+    /LotMismatch|0x/,
+  );
+  const balAfter = (await stack.publicClient.readContract({
+    address: stack.paymentToken, abi: ERC20_MIN_ABI, functionName: "balanceOf", args: [memberB.address],
+  })) as bigint;
+  assert.equal(balAfter, balBefore);
+
+  // 4. Rebind namespace -> old lot 2 ("gamma") rejected with 409 binding_changed on member buy, YET operator cancelLot still succeeds!
+  const nowRebind = await stack.currentNow();
+  const checkerEpoch = (await stack.publicClient.readContract({
+    address: stack.registry, abi: (await stack.sourceOptions()).abi ?? (await import("../packages/community-names/v4-source.ts")).sharedRegistryV4Abi,
+    functionName: "checkerEpoch",
+  } as never)) as bigint;
+  const rebindAtt = {
+    action: AttestationActionV5.Rebind,
+    namespaceId: ns,
+    controller: admin.address,
+    authorizationHash: keccak256(stringToHex("harbor-rebind-2")),
+    evidenceHash: keccak256(stringToHex("harbor-rebind-2-ev")),
+    observedAt: nowRebind,
+    validUntil: nowRebind + 7n * 86400n,
+    submitBy: nowRebind + 3600n,
+    checkerEpoch,
+    expectedRevision: 1n,
+  };
+  const rebindSigs = await stack.signAttestation(rebindAtt);
+  await stack.writeReg(0, "rebindNamespace", [rebindAtt, rebindSigs]);
+  await stack.settle();
+
+  currentAuth = { subject: "member-b", role: "member", wallet: memberB.address, csrfVerified: true };
+  const buyAfterRebind = await post("/api/pirate-names/member/auctions/2/buy", {
+    enrollmentEpoch: 1, maxPrice: "6000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 600n),
+  });
+  assert.equal(buyAfterRebind.status, 409);
+  assert.equal(buyAfterRebind.body.error, "binding_changed");
+
+  currentAuth = { subject: "op-1", role: "operator", wallet: admin.address, csrfVerified: true };
+  const cancelAfterRebind = await post("/api/pirate-names/operator/tlds/harbor/auctions/2/cancel", { enrollmentEpoch: 1 });
+  assert.equal(cancelAfterRebind.status, 200);
+  assert.equal(cancelAfterRebind.body.status, "ready");
+  assert.equal(cancelAfterRebind.body.step, "cancelLot");
+  const cancelTx = await signAndSend(admin, cancelAfterRebind.body.call as { to: Address; data: Hex });
+  assert.equal(cancelTx.receipt.status, "success");
+  await stack.settle();
+  const cancelSettled = await post("/api/pirate-names/auctions/resume", {
+    intentId: cancelAfterRebind.body.intentId, transactionHash: cancelTx.hash,
+  });
+  assert.equal(cancelSettled.status, 200);
+  assert.equal(cancelSettled.body.status, "settled");
+  assert.equal((cancelSettled.body.executedTerms as Record<string, unknown>).kind, "cancel");
+
+  // 5. Verify zero write RPCs from API handler and claims DB bytes completely untouched.
+  assert.equal(forbiddenRpcCount, 0);
+  assert.equal(sha256File(claimsDbPath), initialClaimsDigest);
+});
