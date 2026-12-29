@@ -23,6 +23,9 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 const PRICES = ["500", "100", "50", "25", "25", "5", "5"];
+/** Every year after the first, as on the Price page. Names of 8 or more characters are free only the first year here. */
+const LATER = ["1,000", "200", "100", "25", "25", "5", "5"];
+const lengthOf = (label: string) => [...new Intl.Segmenter("en").segment(label)].length;
 const TAKEN: Record<string, readonly string[]> = { nightowls: ["harbor"], tidewater: ["harbor", "lights"] };
 const RESERVED = ["harbormaster", "support", "admin"];
 
@@ -32,7 +35,7 @@ function answerFor(label: string, tld: string): NameAnswer {
   if (label.includes("\u200d")) return { kind: "emoji" };
   if (RESERVED.includes(label)) return { kind: "reserved" };
   if (TAKEN[label]?.includes(tld)) return { kind: "taken" };
-  const length = [...new Intl.Segmenter("en").segment(label)].length;
+  const length = lengthOf(label);
   return length >= 8 ? { kind: "available" } : { kind: "priced", price: PRICES[length - 1]! };
 }
 
@@ -52,7 +55,7 @@ function Claim(props: { label: string; tld?: string; tlds?: readonly string[]; d
     <>
       <CommunityPageShell community={{ id: "harbor-collective", name: "Harbor Collective", posts: [] }} />
       <ChooseHandleOnTld open={open()} forceMobile={!start.desktop} label={label()} tld={tld()} tlds={start.tlds}
-        answer={(on) => answerFor(label(), on)} renewal={() => "0.10"} onLabel={write} onTld={setTld}
+        answer={(on) => answerFor(label(), on)} renewal={() => LATER[lengthOf(label()) - 1] ?? "0.10"} onLabel={write} onTld={setTld}
         onSubmit={() => setOpen(false)} onClose={() => setOpen(false)} />
     </>
   );
