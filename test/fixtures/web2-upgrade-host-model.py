@@ -3919,12 +3919,13 @@ class Upgrade(unittest.TestCase):
                         if mode == "give_up":
                             s_rc.live, s_rc.live_detail = "web2_live_paid_capture_active", detail
                             s_rc.done["candidate"]["giveUpLive"] = cand_live
-                            s_rc.done.update(stopped=True, priorActive=False, priorDown=True, priorLiveDown=True,
-                                             giveUpLive="live-abc-123", giveUpLiveNonce="0" * 64, owner=True, plan=PLAN)
+                            s_rc.done.update(stopped=True, priorActive=False, priorDown=True, stoppedWhileDown=True,
+                                             priorLiveDown=True, giveUpLive="live-abc-123", giveUpLiveNonce="0" * 64,
+                                             owner=True, plan=PLAN)
                         else:
                             s_rc.live = "web2_live_paid_purchase_outstanding"
-                            s_rc.done.update(stopped=True, priorActive=False, priorDown=True, priorLiveDown=True,
-                                             owner=True, plan=PLAN)
+                            s_rc.done.update(stopped=True, priorActive=False, priorDown=True, stoppedWhileDown=True,
+                                             priorLiveDown=True, owner=True, plan=PLAN)
                         probes = iter(["down", answer])
                         s_rc.live_probe = lambda: next(probes, answer)
                         with self.assertRaises(Cut):
@@ -3935,16 +3936,17 @@ class Upgrade(unittest.TestCase):
                             self.assertNotIn(key, s_rc.done)
                         if answer == "up":
                             self.assertNotIn("priorDown", s_rc.done)
-                        # Next --continue with a single failed probe must NOT enter the Live exception.
+                        # Next --continue with a single failed probe (and site_answers() really False)
+                        # must NOT enter the Live exception and must close stopped cleanly.
                         s_rc.cut = None
                         s_rc.live_probe = lambda: "down"
-                        if answer == "up":
-                            s_rc.site_answers = lambda: True
+                        self.assertFalse(s_rc.site_answers())
                         rc = command(s_rc, "--continue")
                         self.assertEqual(rc, 1)
                         self.assertEqual(s_rc.boot, 1)
                         self.assertIsNone(s_rc.last_upgrade_flags)
                         self.assertFalse(s_rc.done.get("stopped"))
+                        self.assertNotIn("stoppedWhileDown", s_rc.done)
                         self.assertNotIn("giveUpLive", s_rc.done.get("candidate") or {})
 
             # Part C: stale pre-stop fields without stopped=True are cleared on ordinary upgrade start.
@@ -3990,7 +3992,11 @@ class Upgrade(unittest.TestCase):
         check_writer() -> private_proofs() -> site_down() must use the three-state
         probe while a Live-exception record exists, clearing the record at once and
         refusing on both an error (`unclear`) and a healthy (`up`) answer — including
-        when a second cut fires before reopen() ends."""
+        when a second cut fires before reopen() ends, when site_answers() is really
+        False after the disappearance (for both inactive and active-silent old units),
+        leaving both a fresh attempt and another release unblocked, while an ordinary
+        healthy upgrade whose old site does not come back still refuses with
+        old_site_does_not_answer."""
         detail = {
             "id": "live-abc-123", "paid": True, "state": "live",
             "replayUntil": "2027-01-01T12:00:00.000Z", "storageFundingUntil": None, "paymentState": "spent",
@@ -4002,14 +4008,39 @@ class Upgrade(unittest.TestCase):
         writer_sha = base.canonical_digest(writer_public)
 
         with tempfile.TemporaryDirectory() as tmp:
-            etc_dir = Path(tmp)
+            etc_dir = Path(tmp) / "etc"
+            etc_dir.mkdir()
             (etc_dir / "sites.json").write_text(json.dumps(writer_public["sites"]))
             (etc_dir / "public.json").write_text(json.dumps(writer_public))
+            records_dir = Path(tmp) / "records"
+            setup_dir = Path(tmp) / "setup"
+            for folder in (records_dir, records_dir / "site", records_dir / "site" / ("0" * 16), setup_dir, setup_dir / "site"):
+                folder.mkdir(mode=0o700)
+                folder.chmod(0o700)
 
-            def make_cut_hns_server():
+            def check_other_release_open(saved_done, expect_blocked):
+                (records_dir / "site" / ("0" * 16) / "steps.json").write_text(json.dumps(saved_done))
+                with (mock.patch.object(machine, "RECORDS", records_dir),
+                      mock.patch.object(machine, "SETUP", setup_dir),
+                      mock.patch.object(machine, "give", lambda *_: None)):
+                    other = host.Host("site", "1" * 64)
+                    other.folder = lambda *_: None
+                    try:
+                        if expect_blocked:
+                            with self.assertRaises(base.Stop) as caught:
+                                other.open()
+                            self.assertEqual(caught.exception.reason, "another_upgrade_is_unfinished")
+                        else:
+                            other.open()
+                    finally:
+                        other.unlock()
+
+            def make_cut_hns_server(unit_active=False):
                 srv = Server()
-                srv.running.pop(WEB)
-                srv.lock = None
+                srv.silent = True
+                if not unit_active:
+                    srv.running.pop(WEB)
+                    srv.lock = None
                 srv.container_running = False
                 srv.facts.update(
                     hostnameMode="hns-primary", writer="here", generation=1, nextGeneration=2,
@@ -4022,8 +4053,8 @@ class Upgrade(unittest.TestCase):
                 srv.done["place"] = {"root": "/srv/next"}
                 srv.done["candidate"]["giveUpLive"] = cand_live
                 srv.done.update(
-                    stopped=True, priorActive=False, priorDown=True, priorLiveDown=True,
-                    giveUpLive="live-abc-123", giveUpLiveNonce="0" * 64,
+                    stopped=True, priorActive=unit_active, priorDown=True, stoppedWhileDown=True,
+                    priorLiveDown=True, giveUpLive="live-abc-123", giveUpLiveNonce="0" * 64,
                     owner=True, plan=PLAN,
                 )
                 srv.live, srv.live_detail = "web2_live_paid_capture_active", detail
@@ -4036,11 +4067,13 @@ class Upgrade(unittest.TestCase):
                                     priorRoot="/srv/prior" if srv.boot == 1 else "/srv/next")
                     return real_helper(action, **kwargs)
                 srv.helper = hns_helper
-                real_site_up = srv.site_up
+                def real_up():
+                    return WEB in srv.running and srv.lock == "service" and not (srv.silent and srv.boot == 1)
                 def guarded_site_up():
                     assert not host.has_live_exception(srv), "two-state site_up() called while Live-exception record exists"
-                    return real_site_up()
+                    return real_up()
                 srv.site_up = guarded_site_up
+                srv.site_answers = real_up
                 return srv
 
             def fake_private_answers(h, generation, running):
@@ -4062,50 +4095,91 @@ class Upgrade(unittest.TestCase):
                     return fn()
 
             # 1 & 2: Error ("unclear") and healthy ("up") answers during check_writer()'s minute,
-            #        both without a second cut and with a second cut before reopen() finishes.
-            for answer, expected_reason in (("unclear", "live_work_site_state_unclear"),
-                                            ("up", "private_live_playback_unavailable")):
-                for second_cut in (False, True):
-                    with self.subTest(answer=answer, second_cut=second_cut):
-                        s = make_cut_hns_server()
-                        probes = iter(["down", "down", answer])
-                        s.live_probe = lambda: next(probes, answer)
-                        if answer == "up":
-                            s.site_answers = lambda: True
-                        if second_cut:
-                            # Effect 1: clear_live_exception inside site_down(); Effect 2: enable inside reopen().
-                            s.cut, s.after = 2, True
-                            with self.assertRaises(Cut):
-                                run_with_minute(lambda: command(s, "--continue"))
-                            self.assertIs(s.done.get("stopped"), True)
-                            for key in host.LIVE_EXCEPTION_FIELDS:
+            #        with old unit inactive AND with old unit active-but-silent, both without and
+            #        with a second cut before reopen() ends, with site_answers() REALLY False after
+            #        the disappearance — then verifying both another release and a fresh attempt start.
+            for unit_active in (False, True):
+                for answer, expected_reason in (("unclear", "live_work_site_state_unclear"),
+                                                ("up", "private_live_playback_unavailable")):
+                    for second_cut in (False, True):
+                        with self.subTest(unit_active=unit_active, answer=answer, second_cut=second_cut):
+                            s = make_cut_hns_server(unit_active=unit_active)
+                            phase = ["resume"]
+                            writer_probes = [0]
+                            real_cw = s.check_writer
+                            def tracked_cw(folder=None, _cw=real_cw, _phase=phase):
+                                _phase[0] = "writer"
+                                return _cw(folder)
+                            s.check_writer = tracked_cw
+                            def staged_probe(_phase=phase, _wp=writer_probes, _ans=answer):
+                                if _phase[0] == "writer":
+                                    _wp[0] += 1
+                                    if _wp[0] == 2:
+                                        return _ans
+                                return "down"
+                            s.live_probe = staged_probe
+                            self.assertFalse(s.site_answers())
+                            if second_cut:
+                                # Effect 1: clear_live_exception inside site_down(); Effect 2: enable inside reopen().
+                                s.cut, s.after = 2, True
+                                with self.assertRaises(Cut):
+                                    run_with_minute(lambda: command(s, "--continue"))
+                                self.assertIs(s.done.get("stopped"), True)
+                                self.assertIs(s.done.get("stoppedWhileDown"), True)
+                                for key in host.LIVE_EXCEPTION_FIELDS:
+                                    self.assertNotIn(key, s.done)
+                                if answer == "up":
+                                    self.assertNotIn("priorDown", s.done)
+                                check_other_release_open(s.done, expect_blocked=True)
+                                # Listener disappears / site stays down; site_answers() is REALLY False.
+                                s.cut = None
+                                s.live_probe = lambda: "down"
+                                self.assertFalse(s.site_answers())
+                                rc = run_with_minute(lambda: command(s, "--continue"))
+                                self.assertEqual(rc, 1)
+                            else:
+                                rc = run_with_minute(lambda: command(s, "--continue"))
+                                self.assertEqual(rc, 1)
+                                self.assertIn(expected_reason, s.said)
+                            self.assertFalse(s.site_answers())
+                            self.assertEqual(s.boot, 1)
+                            self.assertIsNone(s.last_upgrade_flags)
+                            self.assertFalse(s.done.get("stopped"))
+                            self.assertNotIn("stoppedWhileDown", s.done)
+                            for key in host.OUTAGE_FIELDS:
                                 self.assertNotIn(key, s.done)
-                            if answer == "up":
-                                self.assertNotIn("priorDown", s.done)
-                            # Listener disappears / site goes down again; next --continue must NEVER reuse old minute.
-                            s.cut = None
+                            self.assertNotIn("giveUpLive", s.done.get("candidate") or {})
+                            # Another release can now open without being blocked by this release.
+                            check_other_release_open(s.done, expect_blocked=False)
+                            # A fresh attempt on the still-down site can now start and complete.
                             s.live_probe = lambda: "down"
-                            rc = run_with_minute(lambda: command(s, "--continue"))
-                            self.assertEqual(rc, 1)
-                        else:
-                            rc = run_with_minute(lambda: command(s, "--continue"))
-                            self.assertEqual(rc, 1)
-                            self.assertIn(expected_reason, s.said)
-                        self.assertEqual(s.boot, 1)
-                        self.assertIsNone(s.last_upgrade_flags)
-                        self.assertFalse(s.done.get("stopped"))
-                        for key in host.OUTAGE_FIELDS:
-                            self.assertNotIn(key, s.done)
-                        self.assertNotIn("giveUpLive", s.done.get("candidate") or {})
+                            with mock.patch.object(Owner, "all", lambda *_: None):
+                                self.assertEqual(run_with_minute(lambda: command(s, give_up_live="live-abc-123")), 0)
+                            self.assertEqual(s.boot, 2)
+                            self.assertIn("--give-up-live", s.last_upgrade_flags)
+                            for key in (*host.OUTAGE_FIELDS, "stopped", "stoppedWhileDown"):
+                                self.assertNotIn(key, s.done)
 
             # 3: Genuine continuation when site stays down for the whole minute still completes.
-            s_ok = make_cut_hns_server()
+            s_ok = make_cut_hns_server(unit_active=False)
             s_ok.live_probe = lambda: "down"
             self.assertEqual(run_with_minute(lambda: command(s_ok, "--continue")), 0)
             self.assertEqual(s_ok.boot, 2)
             self.assertIn("--give-up-live", s_ok.last_upgrade_flags)
-            for key in (*host.OUTAGE_FIELDS, "stopped"):
+            for key in (*host.OUTAGE_FIELDS, "stopped", "stoppedWhileDown"):
                 self.assertNotIn(key, s_ok.done)
+
+            # 4: Ordinary healthy upgrade whose old site does NOT come back still refuses
+            #    with old_site_does_not_answer (exit 5), keeping stopped=True and armed=True.
+            s_ord = Server()
+            s_ord.late = "web2_live_capture_active"
+            s_ord.site_answers = lambda: False
+            self.assertEqual(command(s_ord), 5)
+            self.assertIn("old_site_does_not_answer", s_ord.said)
+            self.assertIs(s_ord.done.get("stopped"), True)
+            self.assertTrue(s_ord.armed)
+            self.assertNotIn("stoppedWhileDown", s_ord.done)
+            check_other_release_open(s_ord.done, expect_blocked=True)
 
     def test_the_model_notices_a_missing_guard(self):
         """Without this, a model that accepts everything would pass too."""

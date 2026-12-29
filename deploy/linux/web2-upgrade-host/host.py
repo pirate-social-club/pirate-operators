@@ -38,7 +38,7 @@ AFTER_COPY = ("facts", "bind", "measure", "window", "candidate", "first", "owner
 # Written in one atomic save and cleared in one atomic save.
 LIVE_EXCEPTION_FIELDS = ("priorLiveDown", "giveUpLive", "giveUpLiveNonce")
 OUTAGE_FIELDS = ("priorDown", *LIVE_EXCEPTION_FIELDS)
-STOP_RECORD_FIELDS = ("priorActive", "priorAgentActive", "priorEnabled", "priorContainerRunning", *OUTAGE_FIELDS)
+STOP_RECORD_FIELDS = ("priorActive", "priorAgentActive", "priorEnabled", "priorContainerRunning", "stoppedWhileDown", *OUTAGE_FIELDS)
 
 
 def has_live_exception(h):
@@ -81,7 +81,7 @@ def clear_live_exception(h, *, clear_prior_down=True, set_stopped=None, remove_s
     remove = list(STOP_RECORD_FIELDS if remove_prior else (OUTAGE_FIELDS if clear_prior_down else LIVE_EXCEPTION_FIELDS))
     updates = {}
     if remove_stopped:
-        remove.append("stopped")
+        remove.extend(("stopped", "stoppedWhileDown"))
     elif set_stopped is not None:
         updates["stopped"] = set_stopped
     if drop_candidate:
