@@ -25,7 +25,8 @@ const PRACTICE = ["COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON", "STUDY_PRIVATE_V5_P
 export async function everyStart(policy: Web2RuntimeBindingPolicy, base: object, config: Web2CommunityConfig,
   directoryProfile: Web2CommunityDeploymentProfile["directoryProfile"]) {
   const template = policy.privatePracticeTemplate;
-  assert(template?.learning && template.dance && template.rewards && policy.telegram?.enabled && policy.live?.enabled);
+  assert(template?.learning?.study && template.learning.karaoke && template.dance && template.rewards &&
+    policy.telegram?.enabled && policy.live?.enabled);
   const deployment = { ...base as Web2CommunityDeploymentProfile, schema: "pirate.community-deployment/2" as const,
     name: config.app.label, origin: policy.origin, planId: "a".repeat(64), directoryProfile };
   const draft = { schema: "pirate.linux-web2-draft/1", name: config.app.label, origin: policy.origin,
