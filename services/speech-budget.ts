@@ -61,6 +61,9 @@ export class SpeechBudget extends DurableObject<{
   ) {
     return this.admission().resolve(requestId, state, evidenceDigest, exhaustMemberDay);
   }
+  async forgiveFailedKaraokeTake(ticketId: string) {
+    return this.admission().forgiveFailedKaraokeTake(ticketId);
+  }
   async claim() {
     check(!this.env.SPEECH_ADMISSION_CONFIG, "speech_admission_required");
     const limit = Number(this.env.SPEECH_DAILY_LIMIT);

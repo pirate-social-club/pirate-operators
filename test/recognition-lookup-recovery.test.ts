@@ -93,7 +93,7 @@ test("repeats follow their schedule for a day, then the song ends with every ans
   const s = await stallFixture({ windowSeconds: 3 * 86_400 });
   try {
     const waits = LOOKUP_REPEAT_DELAYS_MS;
-    assert.deepEqual(waits.slice(0, 7).map(ms => ms / minutes(1)), [1, 2, 4, 8, 16, 30, 60]);
+    assert.deepEqual(waits.slice(0, 16).map(ms => ms / minutes(1)), [1, 2, 4, 8, ...Array<number>(11).fill(10), 60]);
     assert.ok(Math.abs(waits.reduce((sum, ms) => sum + ms, 0) - minutes(24 * 60)) <= minutes(5));
     for (let i = 0; i <= waits.length + 3; i++) s.identify.push(new Response(`busy ${i}`, { status: 500 + i }));
     const song = await s.song();

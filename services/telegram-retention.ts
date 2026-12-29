@@ -155,10 +155,15 @@ export function telegramTrialRetention(
           // It waits here while the bot is away. Without a lesson of its own it
           // also outlives the lesson, which may end before the bot is back.
           if (undispatched)
-            outbox.enqueue(job.value.actor, `expired:${job.value.id}`, {
-              kind: "text",
-              text: "Your last answer waited too long and was not checked. It didn’t count. Please record the line again, or use /songs to pick a song.",
-            });
+            outbox.enqueue(
+              job.value.actor,
+              `expired:${job.value.id}`,
+              {
+                kind: "text",
+                text: "Your last answer waited too long and was not checked. It didn’t count. Please record the line again, or use /songs to pick a song.",
+              },
+              { longPauses: true },
+            );
         });
         handlesErased++;
       }

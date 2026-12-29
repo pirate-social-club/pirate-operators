@@ -30,12 +30,24 @@ const MAX_RETRY_DELAY_MS = 3600_000;
 const SEND_LEASE_MS = 30_000;
 /** Telegram has no way to ask whether a message arrived. A reply that may be
  * lost is sent again after these pauses: seeing it twice is better than never. */
-const UNCONFIRMED_PAUSES_MS = [5_000, 30_000, 120_000];
+/** Base short pauses are the default for every unconfirmed message. */
+const SHORT_UNCONFIRMED_PAUSES_MS = [5_000, 30_000, 120_000];
+/** Extended pauses (10, 30, 60 min) apply only when the sender explicitly marks
+ * `longPauses: true` on the outbox row at enqueue time. Unmarked rows and rows
+ * queued before the upgrade stay on the base short pauses. */
+const LONG_UNCONFIRMED_PAUSES_MS = [
+  ...SHORT_UNCONFIRMED_PAUSES_MS,
+  600_000,
+  1_800_000,
+  3_600_000,
+];
 const unconfirmedPause = (row: TelegramOutbound) =>
   // A whole song is large, and slow to repeat.
   row.payload.kind === "song" && row.tries > 1
     ? undefined
-    : UNCONFIRMED_PAUSES_MS[Math.max(0, row.tries - 1)];
+    : (row.longPauses === true
+        ? LONG_UNCONFIRMED_PAUSES_MS
+        : SHORT_UNCONFIRMED_PAUSES_MS)[Math.max(0, row.tries - 1)];
 
 /** Members whose reply was due while the bot's token no longer worked. */
 export const LOST_REPLY = "lost-reply:";
@@ -94,9 +106,19 @@ export class TelegramOutbox {
       authorityVersion?: string;
       sessionId?: string;
       notice?: TelegramNoticeGuard;
+      longPauses?: boolean;
     },
     receiptCreatedAt?: number,
   ) {
+    const longPauses = guard?.longPauses === true;
+    const identityGuard =
+      guard && Object.hasOwn(guard, "longPauses")
+        ? (() => {
+            const { longPauses: _ignore, ...rest } = guard;
+            return Object.keys(rest).length > 0 ? rest : undefined;
+          })()
+        : guard;
+    guard = identityGuard;
     if (payload.kind === "document" && payload.lessonId) {
       telegramCheck(
         !guard?.sessionId || guard.sessionId === payload.lessonId,
@@ -146,6 +168,7 @@ export class TelegramOutbox {
         sessionId: guard?.sessionId ?? null,
         notice: guard?.notice ?? null,
         state: "pending",
+        ...(longPauses ? { longPauses: true as const } : {}),
         tries: 0,
         nextAt: this.grants.now(),
         messageId: null,
@@ -281,7 +304,7 @@ export class TelegramOutbox {
     this.enqueue(row.actor, `${row.effectId}:unsent`, {
       kind: "text",
       text: "The song may not have arrived. Send /download to try again, or play it on the website.",
-    }, undefined, row.receiptCreatedAt);
+    }, { longPauses: true }, row.receiptCreatedAt);
   }
   /** The token no longer works, so nothing can be said now. */
   private noteLostReply(row: TelegramOutbound) {
@@ -293,7 +316,7 @@ export class TelegramOutbox {
     this.enqueue(actor, `lost-reply:${actor.generation}`, {
       kind: "text",
       text: "Send /resume to go on.",
-    });
+    }, { longPauses: true });
   }
   /** Once the bot has a new token, tells each of these members how to go on. */
   tellLostReplies(scope: BotScope) {
@@ -351,12 +374,15 @@ export class TelegramOutbox {
         current.actor,
         `${current.effectId}:pin`,
         { kind: "pin", targetEffect: current.effectId },
-        current.grantId
-          ? {
-              grantId: current.grantId,
-              authorityVersion: current.authorityVersion!,
-            }
-          : undefined,
+        {
+          ...(current.grantId
+            ? {
+                grantId: current.grantId,
+                authorityVersion: current.authorityVersion!,
+              }
+            : {}),
+          longPauses: true,
+        },
         current.receiptCreatedAt,
       );
     return true;
@@ -816,7 +842,7 @@ export class TelegramOutbox {
           this.enqueue(row.actor, `${row.effectId}:unpin`, {
             kind: "unpin",
             messageId: old,
-          }, undefined, row.receiptCreatedAt);
+          }, { longPauses: true }, row.receiptCreatedAt);
       }
       if (row.payload.kind === "text")
         for (const button of row.payload.buttons?.flat() ?? [])
