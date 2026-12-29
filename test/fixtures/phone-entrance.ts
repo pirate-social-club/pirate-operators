@@ -21,6 +21,7 @@ import { namedTransfer, phoneReads } from "./phone-reads.ts";
 import { phoneLive, phoneOverload, upstreamTimings } from "./phone-live.ts";
 import { poolRecovery, type MemberControls } from "./phone-pool.ts";
 import { phoneParts } from "./phone-parts.ts";
+import { phonePlaces } from "./phone-places.ts";
 import { phoneActions } from "./phone-actions.ts";
 import { phoneResume } from "./phone-resume.ts";
 import { phoneIssuer } from "./phone-issuer.ts";
@@ -60,6 +61,10 @@ async function exercise() {
   const p = ingress.publicIngressFrom({ ...primary, phone });
   if (process.argv[2] === "replays" || process.argv[2] === "restart") {
     process.stdout.write(JSON.stringify(await phoneParts(f, p, post, process.argv[2])));
+    return;
+  }
+  if (process.argv[2] === "places") {
+    process.stdout.write(JSON.stringify(await phonePlaces(f, p, post)));
     return;
   }
   assert(policyFiles({ origin: p.origin, ingress: p, graph: {} } as unknown as Web2RuntimeBindingPolicy).keys.includes(file));
@@ -126,7 +131,7 @@ async function exercise() {
     const gate = ingress.primaryStartupGate(f.lease.directory);
     assert("openPhoneEntrance" in ingress && typeof ingress.openPhoneEntrance === "function");
     const reads = site.phone && await ingress.openPhoneEntrance(site, gate.fd, f.lease, post, timings?.observe,
-      slowEnd || slowResume ? undefined : { idleMs: 900, totalMs: 5000, controlMs: 1200 });
+      slowEnd || slowResume ? undefined : { idleMs: 900, idleBytes: 1, liveMs: 5000, totalMs: 5000, controlMs: 1200 });
     const [command, ...args] = withoutCapabilities("/proc/self/fd/7", ["run", "--config", "-"]);
     const child = spawn(command, args, {
       cwd: p.dataDirectory, env: { HOME: f.root, XDG_CONFIG_HOME: f.root, XDG_DATA_HOME: f.root },
