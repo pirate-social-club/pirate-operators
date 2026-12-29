@@ -330,16 +330,19 @@ async function withPinnedHeads<T>(
   }
 }
 
-async function settledResponse(
-  record: StoredMemberPaymentIntent, freshProof: ConfirmedPaymentStepProof, v: VerifiedSource, finalize: () => Promise<void>,
-): Promise<Response> {
-  const { intent } = record;
-  const [allowance, currentState] = await Promise.all([
+async function readPostCheckState(intent: MemberPaymentIntentRecord, v: VerifiedSource) {
+  return Promise.all([
     v.reader.read(intent.usdmAsset, ERC20_PAYMENT_ABI, "allowance", [intent.signerWallet, intent.registry]) as Promise<bigint>,
-    intent.action === "renew" ? readRenewSnapshot(v.reader, intent.registry, intent.namespaceId, intent.label, intent.signerWallet) : Promise.resolve(null),
+    intent.action === "renew"
+      ? readRenewSnapshot(v.reader, intent.registry, intent.namespaceId, intent.label, intent.signerWallet)
+      : Promise.resolve(null),
   ]);
-  await finalize();
-  const executedTerms = buildExecutedTerms(intent, freshProof);
+}
+
+function formatSettledJson(
+  record: StoredMemberPaymentIntent, freshProof: ConfirmedPaymentStepProof, allowance: bigint, currentState: RenewSnapshot | null,
+): Response {
+  const executedTerms = buildExecutedTerms(record.intent, freshProof);
   return json(formatQuoteSummary(record, allowance, {
     status: "settled", confirmedSteps: [freshProof], executedExpiry: executedTerms.expiry, executedTokenId: executedTerms.tokenId, executedTerms,
     currentOnChainState: currentState
@@ -348,14 +351,9 @@ async function settledResponse(
   }));
 }
 
-async function revertedResponse(
-  intent: MemberPaymentIntentRecord, proof: ConfirmedPaymentStepProof, v: VerifiedSource, finalize: () => Promise<void>,
-): Promise<Response> {
-  const [allowance, currentRenew] = await Promise.all([
-    v.reader.read(intent.usdmAsset, ERC20_PAYMENT_ABI, "allowance", [intent.signerWallet, intent.registry]) as Promise<bigint>,
-    intent.action === "renew" ? readRenewSnapshot(v.reader, intent.registry, intent.namespaceId, intent.label, intent.signerWallet) : Promise.resolve(null),
-  ]);
-  await finalize();
+function formatRevertedJson(
+  intent: MemberPaymentIntentRecord, proof: ConfirmedPaymentStepProof, allowance: bigint, currentRenew: RenewSnapshot | null,
+): Response {
   return json({
     status: "reverted", error: "transaction_reverted", quoteId: intent.quoteId, proof,
     ...(currentRenew ? { expectedExpiry: intent.expectedExpiry, currentExpiry: currentRenew.currentExpiry } : {}),
@@ -492,41 +490,49 @@ async function handleResume(
     const finalStep = intent.action === "buy" ? encodeRegisterStep(intent) : encodeRenewStep(intent);
     const readAllowance = () =>
       v.reader.read(intent.usdmAsset, ERC20_PAYMENT_ABI, "allowance", [intent.signerWallet, intent.registry]) as Promise<bigint>;
-    const conflict = async (error: string, extra: Record<string, unknown> = {}) => {
-      const allowance = await readAllowance();
-      await finalize();
-      return json({ status: "conflict", error, quoteId: intent.quoteId, ...approvalExposure(intent, allowance), ...extra }, 409);
-    };
+    const conflictJson = (error: string, allowance: bigint, extra: Record<string, unknown> = {}) =>
+      json({ status: "conflict", error, quoteId: intent.quoteId, ...approvalExposure(intent, allowance), ...extra }, 409);
 
     // Case 1: Permanent final payment claim exists -> ALWAYS re-verify fresh at current safe head (never cached!).
     if (record!.progress.claimedPaymentTxHash) {
       const outcome = await verifyCanonicalStepReceipt(v.reader.client, v.reader.block.number, intent, finalStep, record!.progress.claimedPaymentTxHash);
-      if (outcome.state === "confirmed") return settledResponse(record!, outcome.proof, v, finalize);
-      if (outcome.state === "reverted") return revertedResponse(intent, outcome.proof, v, finalize);
-      if (outcome.state === "waiting") {
-        const allowance = await readAllowance();
+      if (outcome.state === "confirmed" || outcome.state === "reverted") {
+        const [allowance, currentState] = await readPostCheckState(intent, v);
         await finalize();
+        return outcome.state === "confirmed"
+          ? formatSettledJson(record!, outcome.proof, allowance, currentState)
+          : formatRevertedJson(intent, outcome.proof, allowance, currentState);
+      }
+      const allowance = await readAllowance();
+      await finalize();
+      if (outcome.state === "waiting") {
         return json(formatQuoteSummary(record!, allowance, { status: "waiting", reason: "receipt_unconfirmed", confirmedSteps: [] }));
       }
-      return conflict("transaction_mismatch");
+      return conflictJson("transaction_mismatch", allowance);
     }
 
-    // Case 2: Ephemeral read-only check when caller submits a hash for a reset/approve step (never stored or claimed).
+    // Case 2: Ephemeral read-only check when caller submits a hash while reset/approve is handed out.
+    // On mismatch against the approval step, fall through to Case 3 so a real register/renew receipt still settles!
     const handedOut = record!.progress.handedOutStep;
-    const isApprovalSubmission = Boolean(submittedTxHash && handedOut && (handedOut.kind === "reset" || handedOut.kind === "approve"));
-    if (isApprovalSubmission && submittedTxHash && handedOut) {
+    const isApprovalStep = Boolean(submittedTxHash && handedOut && (handedOut.kind === "reset" || handedOut.kind === "approve"));
+    let submittedFinalHash: Hex | null = submittedTxHash;
+    if (isApprovalStep && submittedTxHash && handedOut) {
       const outcome = await verifyCanonicalStepReceipt(v.reader.client, v.reader.block.number, intent, handedOut, submittedTxHash);
       if (outcome.state === "waiting") {
         const allowance = await readAllowance();
         await finalize();
         return json(formatQuoteSummary(record!, allowance, { status: "waiting", reason: "receipt_unconfirmed", pendingTxHash: submittedTxHash }));
       }
-      if (outcome.state === "reverted") return revertedResponse(intent, outcome.proof, v, finalize);
-      if (outcome.state === "mismatch") return conflict("transaction_mismatch");
+      if (outcome.state === "reverted") {
+        const [allowance, currentState] = await readPostCheckState(intent, v);
+        await finalize();
+        return formatRevertedJson(intent, outcome.proof, allowance, currentState);
+      }
+      if (outcome.state === "confirmed") submittedFinalHash = null;
+      // If outcome.state === "mismatch", keep submittedFinalHash = submittedTxHash and fall through to Case 3!
     }
 
     // Case 3: Check final register/renew candidates BEFORE deadline/expiry drift (historical settlement).
-    const submittedFinalHash = isApprovalSubmission ? null : submittedTxHash;
     const candidates: Hex[] = [];
     const seen = new Set<string>();
     for (const h of [...record!.progress.pendingTxHashes, ...(submittedFinalHash ? [submittedFinalHash] : [])]) {
@@ -564,48 +570,50 @@ async function handleResume(
       const keptWaiting = stillWaiting.slice(0, MAX_PENDING_TX_HASHES);
 
       if (confirmedEntries.length > 0) {
-        await v.finish();
+        // Complete all RPC reads and finalize() strictly BEFORE any SQLite write.
+        const [allowance, currentState] = await readPostCheckState(intent, v);
+        await finalize();
         let sawClaimConflict = false;
         for (const entry of confirmedEntries) {
           const advanced = options.store.advance(record!, {
             handedOutStep: null, claimedPaymentTxHash: entry.hash, pendingTxHashes: [],
             confirmedSteps: appendConfirmedStep(record!.progress.confirmedSteps, entry.proof), status: "settled", conflictReason: null,
           }, { claimTx: { chainId: intent.chainId, txHash: entry.hash, stepKind: finalStep.kind as "register" | "renew" } });
-          if (advanced.ok) return settledResponse(advanced.record, entry.proof, v, finalize);
+          if (advanced.ok) return formatSettledJson(advanced.record, entry.proof, allowance, currentState);
           if (advanced.reason === "settlement_tx_already_claimed") sawClaimConflict = true;
           else throw new PaymentApiError(409, "progress_changed");
         }
-        if (sawClaimConflict) { persistPending(keptWaiting); return conflict("settlement_tx_already_claimed"); }
+        if (sawClaimConflict) { persistPending(keptWaiting); return conflictJson("settlement_tx_already_claimed", allowance); }
       } else {
-        persistPending(keptWaiting);
-        if (overflow) return conflict("too_many_pending_transactions");
-        if (submittedMismatch) return conflict("transaction_mismatch");
+        const needsRenewState = Boolean(revertedProof && !overflow && !submittedMismatch && keptWaiting.length === 0);
+        const [allowance, currentState] = needsRenewState ? await readPostCheckState(intent, v) : [await readAllowance(), null];
+        await finalize();
+        if (overflow) { persistPending(keptWaiting); return conflictJson("too_many_pending_transactions", allowance); }
+        if (submittedMismatch) { persistPending(keptWaiting); return conflictJson("transaction_mismatch", allowance); }
         if (keptWaiting.length > 0) {
-          const allowance = await readAllowance();
-          await finalize();
+          persistPending(keptWaiting);
           return json(formatQuoteSummary(record!, allowance, { status: "waiting", reason: "receipt_unconfirmed" }));
         }
         if (revertedProof) {
-          await v.finish();
           const saved = options.store.advance(record!, {
             handedOutStep: finalStep, claimedPaymentTxHash: null, pendingTxHashes: [],
             confirmedSteps: appendConfirmedStep(record!.progress.confirmedSteps, revertedProof),
             status: "reverted", conflictReason: "transaction_reverted",
           });
           if (!saved.ok) throw new PaymentApiError(409, "progress_changed");
-          return revertedResponse(intent, revertedProof, v, finalize);
+          return formatRevertedJson(intent, revertedProof, allowance, currentState);
         }
-        if (anyMismatch) return conflict("transaction_mismatch");
+        if (anyMismatch) { persistPending(keptWaiting); return conflictJson("transaction_mismatch", allowance); }
       }
     }
 
     // Step 4: No final settlement yet. Check deadline, head freshness, drift, and hand out next step.
     if (latest.block.timestamp > intent.deadline) {
       const allowance = await readAllowance();
+      await finalize();
       if (record!.progress.status !== "expired") {
         options.store.advance(record!, { ...record!.progress, handedOutStep: null, pendingTxHashes: [], status: "expired", conflictReason: "deadline_expired" });
       }
-      await finalize();
       return json({ status: "expired", error: "deadline_expired", quoteId: intent.quoteId, deadline: intent.deadline, ...approvalExposure(intent, allowance) }, 409);
     }
     if (!headsOrdered(v.reader.block, latest.block)) {

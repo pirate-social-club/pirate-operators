@@ -206,6 +206,7 @@ async function createMockChainFixture(t: TestContext) {
   let forceExpiryMismatchSim: { current: bigint; expected: bigint } | null = null;
   let forceNamespaceMovedSim: Address | null = null;
   const receiptBlockHashOverrides = new Map<string, Hex>();
+  let dropSafeAfter: number | null = null;
 
   const blocks = new Map<bigint, MockRpcBlock>();
   const txsByHash = new Map<string, MockRpcTx>();
@@ -609,6 +610,10 @@ async function createMockChainFixture(t: TestContext) {
         case "eth_chainId":
           return { jsonrpc: "2.0", id: rpc.id, result: numberToHex(CHAIN_ID) };
         case "eth_getBlockByNumber": {
+          if (params[0] === "safe" && dropSafeAfter !== null) {
+            if (dropSafeAfter <= 0) return { jsonrpc: "2.0", id: rpc.id, result: null };
+            dropSafeAfter--;
+          }
           const blk = findBlock(params[0]);
           return { jsonrpc: "2.0", id: rpc.id, result: blk ? formatBlock(blk, Boolean(params[1])) : null };
         }
@@ -808,6 +813,9 @@ async function createMockChainFixture(t: TestContext) {
     setReceiptBlockHashOverride: (txHash: Hex, blockHash: Hex | null) => {
       if (blockHash === null) receiptBlockHashOverrides.delete(txHash.toLowerCase());
       else receiptBlockHashOverrides.set(txHash.toLowerCase(), blockHash);
+    },
+    setDropSafeAfter: (count: number | null) => {
+      dropSafeAfter = count;
     },
     setTokenState,
     mineBlock,
@@ -3001,4 +3009,164 @@ test("Deletion-first invariants: permanent final claim fresh re-verification, fo
   });
   assert.equal(firstSettled.status, 200);
   assert.equal(firstSettled.data.status, "settled");
+});
+
+test("Round 3 order-of-operations regressions: finalize() strictly before SQLite writes and real renew settling while handedOutStep is approve", async (t) => {
+  const fx = await createMockChainFixture(t);
+  const expiry = fx.getNow() + 20n * 86_400n;
+  const tok = sharedTokenIdFor(sharedNameKeyFor(fx.nsFleet, "orderops"), 1n);
+
+  fx.setTokenState({
+    tld: "fleet",
+    namespaceId: fx.nsFleet,
+    label: "orderops",
+    generation: 1n,
+    tokenId: tok,
+    status: NameStatusV5.Active,
+    holder: MEMBER_WALLET_A,
+    expiry,
+    recordVersion: 1n,
+    annualRenewalPrice: 5_000_000n,
+    primaryPrice: 25_000_000n,
+    royaltyBps: 500,
+    reservedFor: zeroAddress,
+    purchasable: false,
+  });
+
+  // 1. Disappearing safe tag before revert write leaves pendingTxHashes intact (zero SQLite writes if finalize() fails).
+  fx.setAllowance(MEMBER_WALLET_A, 5_000_000n);
+  const qRevFail = await fx.callApi("/api/pirate-names/member/payments/quote", {
+    body: { action: "renew", tld: "fleet", label: "orderops", years: 1, signerWallet: MEMBER_WALLET_A },
+  });
+  assert.equal(qRevFail.status, 200);
+  const revTxHash = hexBlockHash("tx-orderops-rev-1");
+  // Store revTxHash as waiting first.
+  const wRev = await fx.callApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: qRevFail.data.quoteId, transactionHash: revTxHash },
+  });
+  assert.equal(wRev.status, 200);
+  assert.equal(wRev.data.status, "waiting");
+
+  // Mine revTxHash as reverted, then make safe disappear on v.finish() (after initial open).
+  fx.mineBlock([
+    {
+      hash: revTxHash,
+      from: MEMBER_WALLET_A,
+      to: REGISTRY,
+      value: 0n,
+      input: qRevFail.data.call.data as Hex,
+      nonce: 40,
+      chainId: CHAIN_ID,
+      contractAddress: null,
+      status: "0x0",
+      logs: [],
+    },
+  ]);
+  fx.setDropSafeAfter(1);
+  const failFinalizeRev = await fx.callApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: qRevFail.data.quoteId },
+  });
+  fx.setDropSafeAfter(null);
+  assert.equal(failFinalizeRev.status, 503);
+  const storedAfterRevFail = sqliteMemberPaymentStore(fx.paymentDbPath).get(qRevFail.data.quoteId as Hex);
+  assert.equal(storedAfterRevFail?.progress.status, "open");
+  assert.deepEqual(storedAfterRevFail?.progress.pendingTxHashes, [revTxHash]);
+  assert.equal(storedAfterRevFail?.progress.confirmedSteps.length, 0);
+
+  // 2. Zero SQLite writes when finalize() fails on a confirmed settlement; subsequent retry settles cleanly.
+  const qSettleFail = await fx.callApi("/api/pirate-names/member/payments/quote", {
+    body: { action: "renew", tld: "fleet", label: "orderops", years: 1, signerWallet: MEMBER_WALLET_A },
+  });
+  const okTxHash = hexBlockHash("tx-orderops-settle-1");
+  fx.mineBlock([
+    {
+      hash: okTxHash,
+      from: MEMBER_WALLET_A,
+      to: REGISTRY,
+      value: 0n,
+      input: qSettleFail.data.call.data as Hex,
+      nonce: 41,
+      chainId: CHAIN_ID,
+      contractAddress: null,
+      status: "0x1",
+      logs: [
+        transferLog(MEMBER_WALLET_A, REGISTRY, 5_000_000n, 0),
+        renewedLog({ tokenId: tok, expiry: expiry + YEAR_SEC, payer: MEMBER_WALLET_A, cost: 5_000_000n }, 1),
+      ],
+    },
+  ]);
+  fx.setDropSafeAfter(1);
+  const failFinalizeSettle = await fx.callApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: qSettleFail.data.quoteId, transactionHash: okTxHash },
+  });
+  fx.setDropSafeAfter(null);
+  assert.equal(failFinalizeSettle.status, 503);
+  const storedAfterSettleFail = sqliteMemberPaymentStore(fx.paymentDbPath).get(qSettleFail.data.quoteId as Hex);
+  assert.equal(storedAfterSettleFail?.progress.claimedPaymentTxHash, null);
+  assert.equal(storedAfterSettleFail?.progress.status, "open");
+
+  // Retry once safe is healthy -> settles cleanly!
+  const retrySettled = await fx.callApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: qSettleFail.data.quoteId, transactionHash: okTxHash },
+  });
+  assert.equal(retrySettled.status, 200);
+  assert.equal(retrySettled.data.status, "settled");
+
+  // 3. Real renewal hash settles cleanly even while handedOutStep is `approve` (e.g. after approval reorg/refresh).
+  const tokApp = sharedTokenIdFor(sharedNameKeyFor(fx.nsFleet, "appfallthrough"), 1n);
+  fx.setTokenState({
+    tld: "fleet",
+    namespaceId: fx.nsFleet,
+    label: "appfallthrough",
+    generation: 1n,
+    tokenId: tokApp,
+    status: NameStatusV5.Active,
+    holder: MEMBER_WALLET_A,
+    expiry,
+    recordVersion: 1n,
+    annualRenewalPrice: 5_000_000n,
+    primaryPrice: 25_000_000n,
+    royaltyBps: 500,
+    reservedFor: zeroAddress,
+    purchasable: false,
+  });
+  fx.setAllowance(MEMBER_WALLET_A, 5_000_000n);
+  const qFall = await fx.callApi("/api/pirate-names/member/payments/quote", {
+    body: { action: "renew", tld: "fleet", label: "appfallthrough", years: 1, signerWallet: MEMBER_WALLET_A },
+  });
+  assert.equal(qFall.data.call.kind, "renew");
+  const renewCalldata = qFall.data.call.data as Hex;
+
+  // Simulate allowance dropping to 0 (approval reorg) and a resume handing out `approve` again.
+  fx.setAllowance(MEMBER_WALLET_A, 0n);
+  const refreshApprove = await fx.callApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: qFall.data.quoteId },
+  });
+  assert.equal(refreshApprove.status, 200);
+  assert.equal(refreshApprove.data.call.kind, "approve");
+
+  // Now the real renew tx lands at safe; submitting it while handedOutStep is `approve` falls through to Case 3 and settles!
+  const fallRenewHash = hexBlockHash("tx-orderops-fallthrough-renew");
+  fx.mineBlock([
+    {
+      hash: fallRenewHash,
+      from: MEMBER_WALLET_A,
+      to: REGISTRY,
+      value: 0n,
+      input: renewCalldata,
+      nonce: 42,
+      chainId: CHAIN_ID,
+      contractAddress: null,
+      status: "0x1",
+      logs: [
+        transferLog(MEMBER_WALLET_A, REGISTRY, 5_000_000n, 0),
+        renewedLog({ tokenId: tokApp, expiry: expiry + YEAR_SEC, payer: MEMBER_WALLET_A, cost: 5_000_000n }, 1),
+      ],
+    },
+  ]);
+  const fallSettled = await fx.callApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: qFall.data.quoteId, transactionHash: fallRenewHash },
+  });
+  assert.equal(fallSettled.status, 200);
+  assert.equal(fallSettled.data.status, "settled");
 });
