@@ -126,6 +126,8 @@ class Installed(model["Server"]):
 
     piece = "whole piece"
     fault = (None, None)
+    republish = True
+    half_republish = False
 
     def completed_generation(self, binding=None):
         generation = self.facts["generation"] + self.boot - 1
@@ -134,7 +136,15 @@ class Installed(model["Server"]):
     def save_stage(self, stage):
         if stage in ("done", "rolled_back"):
             facts = self.answers[self.boot - 1]
-            self.lifetime = publish(facts)
+            if self.half_republish:
+                current = json.loads((reader / "reader.json").read_text())
+                app = {**current, "bootId": os.urandom(32).hex()}
+                release = json.loads(Path(facts["service"]).read_text())["release"]["body"]
+                private(boot_dir / "serve-readback.json", dict(installationId=facts["installationId"], generation=facts["generation"],
+                        originalDigest=current["originalDigest"], artifactDigest=release["artifactDigest"], reply=dict(bootId=app["bootId"], initialized=True)))
+                listener.proof = "0x" + base.canonical_digest({**app, "role": "author"})
+            elif self.republish:
+                self.lifetime = publish(facts)
             host.check_private_boot(self, stage)
         super().save_stage(stage)
 
@@ -200,6 +210,54 @@ for rollback in (False, True):
     s = server(rollback)
     s.answers[boot - 1] = dict(s.answers[boot - 1], primaryPlacement=changed["primaryPlacement"])
     assert command(s) == 5 and "installed_site_changed" in s.said and model["WEB"] not in s.running, s.said
+
+# Refusal before the journal or at "staged" (before stopping) on a Handshake
+# site with private Live leaves the old container running, so both marks stay
+# equal to privateBoot and rolled_back returns exit 4 with the true reason.
+# One old and one new mark stays refused with the first refusal reason, and
+# "done" still demands new marks.
+s = server(current=prior)
+s.refuse.add("upgrade")
+s.done["refused"] = "web2_upgrade_activation_receipt_unsettled"
+s.republish = False
+assert command(s) == 4 and s.stage() == "rolled_back" and s.boot == 1 and s.site_answers(), s.said
+assert '"reason": "web2_upgrade_activation_receipt_unsettled"' in s.said, s.said
+
+# Refusal at "staged" after the journal exists, with the container never stopped.
+s = server(current=prior)
+s.fail_at = "staged"
+s.done["refused"] = "web2_live_paid_capture_active"
+s.republish = False
+assert command(s) == 4 and s.stage() == "rolled_back" and s.boot == 1 and s.site_answers(), s.said
+assert '"reason": "web2_live_paid_capture_active"' in s.said, s.said
+
+# An approval that runs out in upgrade() before any journal also goes back cleanly.
+s = server(current=prior)
+s.republish = False
+expiring = iter([False, True])
+s.approval_expired = lambda: next(expiring, True)
+assert command(s) == 4 and s.stage() == "rolled_back" and s.boot == 1 and s.site_answers(), s.said
+
+# One old and one new mark is refused on rolled_back and prints the first refusal reason.
+s = server(current=prior)
+s.refuse.add("upgrade")
+s.done["refused"] = "web2_upgrade_activation_receipt_unsettled"
+s.republish = False
+s.half_republish = True
+assert command(s) == 5 and "private_live_playback_unavailable" in s.said, s.said
+assert '"refused": "web2_upgrade_activation_receipt_unsettled"' in s.said, s.said
+
+# Container stopped and started again: new marks succeed with exit 4 and the true reason.
+s = server(rollback=True, current=prior)
+s.done["refused"] = "web2_upgrade_activation_receipt_unsettled"
+s.republish = True
+assert command(s) == 4 and s.stage() == "rolled_back" and s.boot == 1 and s.site_answers(), s.said
+assert '"reason": "web2_upgrade_activation_receipt_unsettled"' in s.said, s.said
+
+# The way forward ("done") still refuses unchanged marks.
+s = server(rollback=False, current=prior)
+s.republish = False
+assert command(s) == 5 and "private_live_playback_unavailable" in s.said, s.said
 # Repeat the last check from either running generation. Collect both
 # regressions even when the unguarded switch succeeds on the first one.
 raw = config.read_text()

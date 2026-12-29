@@ -25,7 +25,7 @@ import {
   type AccountSession,
   type AuthContext,
 } from "../packages/community/accounts.ts";
-import { CommunityError, exact, hashJson, insist, jsonBody, object, publicId, text } from "../packages/community/common.ts";
+import { CommunityError, emptyBody as requireEmptyPost, exact, hashJson, insist, jsonBody, object, publicId, text } from "../packages/community/common.ts";
 import {
   LIVE_BROADCAST_VERSION,
   LIVE_MIN_SESSION_MS,
@@ -141,25 +141,6 @@ async function writeJson(bucket: R2Bucket, objectKey: string, value: unknown) {
   await bucket.put(objectKey, JSON.stringify(value), {
     httpMetadata: { contentType: "application/json" },
   });
-}
-// An empty POST can reach a Worker as a stream with no bytes.
-async function requireEmptyPost(request: Request) {
-  if (!request.body) return;
-  const reader = request.body.getReader();
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return;
-      if (value.byteLength) {
-        void reader.cancel().catch(() => undefined);
-        throw new CommunityError("invalid_request", 400);
-      }
-    }
-  } catch {
-    throw new CommunityError("invalid_request", 400);
-  } finally {
-    reader.releaseLock();
-  }
 }
 
 // This private index holds only a setup pointer. Always reconstruct the

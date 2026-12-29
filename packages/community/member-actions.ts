@@ -64,9 +64,13 @@ const practice = [
   rule("GET", lesson + "(?:/publication|/streak)?", { request: study }),
   rule("POST", lesson + "/abandon", { request: study }),
   rule("POST", lesson + "/(attempts|history|publication)", studyWrite),
-  rule("PUT", lesson + "/attempts/" + lessonId + "/audio", { limit: 512 * 1024, request: {
-    ...study, "content-type": /^audio\/(webm|mp4|ogg|wav)$/, "x-study-duration-ms": /^[1-9]\d{0,4}$/,
-  } }),
+  rule("PUT", lesson + "/attempts/" + lessonId + "/audio", {
+    limit: 512 * 1024,
+    connection: { upload: "study/lessons/*/attempts/*/audio" },
+    request: {
+      ...study, "content-type": /^audio\/(webm|mp4|ogg|wav)$/, "x-study-duration-ms": /^[1-9]\d{0,4}$/,
+    },
+  }),
   rule("GET", "karaoke/posts/" + post + "/instrumental", {
     answer: { ...jsonAnswer, type: "audio/mpeg", limit: 25 * mib },
   }),
@@ -156,6 +160,8 @@ const routes = [
   rule("POST", media + "/retry", { request: account, danceRequest: dance }),
   rule("DELETE", media, { danceRequest: dance, query: "(?:\\?unless=held)?", request: account }),
 ];
+
+export const memberActionRoutes = routes;
 
 // Socket selection only. Admission still needs the complete rule below.
 export const uploadPaths = () => [...new Set(routes.flatMap(({ connection }) =>

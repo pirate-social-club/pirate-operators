@@ -115,11 +115,13 @@ export async function reusedAuthority<T extends Authority>(
 /** How old the configuration may get that a running broadcast stands on. It is
  * read again every 15 s beside the requests, so a host or a site that lost its
  * right on the chain stops within about that time. Only while the chain cannot
- * be asked does it get older, and then everything stops after these 5 minutes.
- * Until then nothing is paid, started or signed on it: the storage is paid for,
- * and the host's session, the stored broadcast and its purchase are read from
- * the database for every request. */
-export const RUNNING_LIVE_MAX_MS = 5 * 60_000;
+ * be asked does it get older, long enough to outlast an hour's outage, and then
+ * everything stops. In that time a host who has just lost the right can go on
+ * with this one broadcast and viewers can go on watching it or a replay. Nothing
+ * is paid, started or signed for the chain on it: the storage is paid for, and
+ * the host's session, the stored broadcast and its purchase are read from the
+ * database for every request. */
+export const RUNNING_LIVE_MAX_MS = 75 * 60_000;
 /** After a reading that failed, the next one waits this long. */
 const RUNNING_LIVE_RETRY_MS = 5_000;
 const runningLiveKey = (communityId: string) => `runninglive:${communityId}`;

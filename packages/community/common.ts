@@ -110,6 +110,62 @@ export const hashText = (value: string): Hex => {
 };
 export const hashJson = (value: unknown): Hex => hashText(canonical(value));
 export const now = () => Date.now();
+// 10 s covers three TCP retransmissions (1 + 2 + 4 s) while staying below the relay's 25 s controlMs limit.
+export async function emptyBody(
+  request: Pick<Request, "headers" | "body"> & { signal?: AbortSignal },
+  timeoutMs = 10_000,
+) {
+  const length = request.headers.get("content-length");
+  if (length !== null && length !== "0") {
+    void request.body?.cancel().catch(() => undefined);
+    throw new CommunityError("invalid_request", 400);
+  }
+  if (!request.body) return;
+  const open = () => {
+    try { return request.body!.getReader(); }
+    catch { throw new CommunityError("invalid_request", 400); }
+  };
+  const reader = open();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stop: (() => void) | undefined;
+  let timedOut = false;
+  const fail = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  const signal = request.signal;
+  const aborted = new Promise<never>((_, reject) => {
+    stop = () => {
+      timedOut = true;
+      reject(new CommunityError("invalid_request", 400));
+      fail();
+    };
+    if (signal?.aborted) return stop();
+    signal?.addEventListener("abort", stop, { once: true });
+    timer = setTimeout(stop, timeoutMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
+  });
+  void aborted.catch(() => undefined);
+  try {
+    for (;;) {
+      const read = reader.read();
+      void read.catch(() => undefined);
+      const { done, value } = await Promise.race([read, aborted]);
+      if (timedOut) throw new CommunityError("invalid_request", 400);
+      if (done) return;
+      if (value.byteLength) {
+        fail();
+        throw new CommunityError("invalid_request", 400);
+      }
+    }
+  } catch {
+    fail();
+    throw new CommunityError("invalid_request", 400);
+  } finally {
+    clearTimeout(timer);
+    if (stop) signal?.removeEventListener("abort", stop);
+    reader.releaseLock();
+  }
+}
 export async function jsonBody(
   request: Pick<Request, "headers" | "body">,
   maxBytes = 64 * 1024,

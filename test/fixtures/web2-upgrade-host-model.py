@@ -793,6 +793,48 @@ class Upgrade(unittest.TestCase):
         self.assertIn('"reason": "web2_live_paid_capture_active"', s.said)
         self.assertIn("Repeat the command when it has ended", s.said)
 
+    def test_a_failing_way_back_prints_the_first_refusal(self):
+        s = Server(fail_at="created", always=True)
+        s.refuse.add("rollback")
+        s.done["refused"] = "web2_upgrade_activation_receipt_unsettled"
+        self.assertEqual(command(s), 5)
+        self.assertIn('"refused": "web2_upgrade_activation_receipt_unsettled"', s.said)
+        # Host.tool keeps the first refusal reason across failed retries and clears it on success.
+        h = host.Host("site", "a" * 64)
+        h.done["operation"] = {"file": "/op.json", "sha256": "0" * 64}
+        saved = []
+        def fake_save(name, value):
+            h.done[name] = value
+            saved.append((name, value))
+            return value
+        h.save = fake_save
+        replies = iter([
+            subprocess.CompletedProcess([], 1, b"", b"Error: web2_upgrade_activation_receipt_unsettled\n"),
+            subprocess.CompletedProcess([], 1, b"", b"plain crash without code\n"),
+            subprocess.CompletedProcess([], 1, b"", b"Error: web2_upgrade_in_progress\n"),
+            subprocess.CompletedProcess([], 0, b"", b""),
+        ])
+        h.release_tool = lambda *args, **kwargs: next(replies)
+        self.assertFalse(h.tool("upgrade"))
+        self.assertEqual(h.done["refused"], "web2_upgrade_activation_receipt_unsettled")
+        self.assertFalse(h.tool("upgrade"))
+        self.assertEqual(h.done["refused"], "web2_upgrade_activation_receipt_unsettled")
+        self.assertFalse(h.tool("upgrade"))
+        self.assertEqual(h.done["refused"], "web2_upgrade_activation_receipt_unsettled")
+        self.assertTrue(h.tool("upgrade"))
+        self.assertIsNone(h.done["refused"])
+        self.assertEqual(saved, [("refused", "web2_upgrade_activation_receipt_unsettled"), ("refused", None)])
+        # A new attempt after rolled_back clears the earlier refusal reason.
+        s2 = Server()
+        s2.refuse.add("upgrade")
+        s2.done["refused"] = "web2_upgrade_activation_receipt_unsettled"
+        self.assertEqual(command(s2), 4)
+        self.assertIn('"reason": "web2_upgrade_activation_receipt_unsettled"', s2.said)
+        s2.refuse.clear()
+        s2.fail_at, s2.always = "staged", True
+        self.assertEqual(command(s2), 4)
+        self.assertNotIn("web2_upgrade_activation_receipt_unsettled", s2.said)
+
     def test_a_look_at_the_database_that_is_interrupted_leaves_no_copy(self):
         """A real program that Ctrl-C does not reach, because it has its own session."""
         h = host.Host("site", "a" * 64)

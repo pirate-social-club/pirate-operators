@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { request } from "node:https";
+import { setTimeout as delay } from "node:timers/promises";
 import { checkServerIdentity } from "node:tls";
 import { memberAction } from "../../packages/community/member-actions.ts";
 import { memberDancePages } from "./member-dance-pages.ts";
@@ -94,4 +95,86 @@ export async function phonePractice(f: Awaited<ReturnType<typeof ingressFixture>
   assert.equal(await connect(route + "&extra"), 403);
   assert.equal(await connect(route, "https://different.eth"), 403);
   assert.equal(await connect(route), 101);
+
+  // Slow progressing media downloads survive past @ordinary's 150 ms write
+  // deadline while stalled downloads are still cut.
+  const mediaId = "01234567-89ab-cdef-0123-456789abcdef";
+  const mediaPaths: [string, string, Record<string, string>][] = [
+    [path, "audio/mpeg", headers],
+    [prefix + "media/" + mediaId + "/playback", "video/mp4", headers],
+    ["/api/public/posts/" + post + "/audio", "audio/mpeg", { Origin: page }],
+    ["/api/media/" + mediaId + "/playback", "video/mp4", { Origin: page }],
+  ];
+  let stall = false;
+  f.setApplicationHandler(async (req, res) => {
+    const isNamed = req.url?.startsWith("/api/named/");
+    if (isNamed) res.setHeader("Access-Control-Allow-Origin", page);
+    const type = req.url?.endsWith("/playback") ? "video/mp4" : "audio/mpeg";
+    res.writeHead(200, { "Content-Type": type });
+    res.write("part1-");
+    if (stall) return;
+    await delay(180);
+    if (res.destroyed) return;
+    res.write("part2-");
+    await delay(180);
+    if (!res.destroyed) res.end("part3");
+  });
+  for (const [target, type, reqHeaders] of mediaPaths) {
+    const reply = await read(target, reqHeaders);
+    assert.deepEqual([reply.status, reply.body, reply.headers["content-type"]], [200, "part1-part2-part3", type], target);
+  }
+  stall = true;
+  await assert.rejects(() => read(mediaPaths[0][0], mediaPaths[0][2]), mediaPaths[0][0]);
+  stall = false;
+
+  // Study voice clip PUT uses @upload so slow phones are not cut by @ordinary,
+  // while stalled senders are still cut by idleMs.
+  const studyPath = prefix + "study/lessons/lesson-1234567890ab/attempts/attempt-1234567890/audio";
+  const communityId = "0x" + "ab".repeat(32);
+  let studyBody = "";
+  f.setApplicationHandler(async (req, res) => {
+    res.setHeader("Access-Control-Allow-Origin", page);
+    if (req.url === prefix + "profile/owner") {
+      return void res.writeHead(200, { "Content-Type": "application/json" })
+        .end(JSON.stringify({ communityId, accountId: first.accountId }));
+    }
+    assert.equal(req.url, studyPath);
+    assert.equal(req.method, "PUT");
+    assert.equal(req.headers["x-pirate-upload"], undefined);
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    studyBody = body;
+    res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: true }));
+  });
+  const sendStudy = (uploadId: string, finish: boolean) => new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const ip = "192.0.2.1";
+    const req = request({
+      hostname: "127.0.0.1", port: 443, ca, servername: "", agent: false, path: studyPath, method: "PUT",
+      signal: AbortSignal.timeout(4000),
+      checkServerIdentity: (_, peer) => checkServerIdentity(ip, peer),
+      headers: {
+        Host: ip, Origin: page, Authorization: headers.Authorization,
+        "Content-Type": "audio/webm", "X-Study-Account": "0x" + "a".repeat(40),
+        "X-Study-Duration-Ms": "1500", "X-Pirate-Upload": uploadId + " 0 12", "Content-Length": "12",
+      },
+    }, res => {
+      let body = "";
+      res.on("data", chunk => { body += chunk; });
+      res.once("error", reject);
+      res.once("end", () => {
+        req.destroy();
+        resolve({ status: res.statusCode!, body });
+      });
+    });
+    req.once("error", reject);
+    req.write("aaaa");
+    if (!finish) return;
+    setTimeout(() => req.write("bbbb"), 180);
+    setTimeout(() => req.end("cccc"), 360);
+  });
+  const uploaded = await sendStudy("11111111-1111-4111-8111-111111111111", true);
+  assert.equal(uploaded.status, 200);
+  assert.equal(studyBody, "aaaabbbbcccc");
+  const stalled = await sendStudy("22222222-2222-4222-8222-222222222222", false).catch(() => ({ status: 0, body: "" }));
+  assert.ok(stalled.status === 0 || stalled.status === 503, "expected stall cut, got " + stalled.status);
 }
