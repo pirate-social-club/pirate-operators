@@ -32,41 +32,20 @@ const SEND_LEASE_MS = 30_000;
  * lost is sent again after these pauses: seeing it twice is better than never. */
 /** Base short pauses are the default for every unconfirmed message. */
 const SHORT_UNCONFIRMED_PAUSES_MS = [5_000, 30_000, 120_000];
-/** Extended pauses (10, 30, 60 min) apply only to messages that carry a
- * staleness guard rechecked before each try (notice, lesson session excluding
- * :checking, expiring document, or target-checked pin) or are on this short
- * allowlist of messages that keep their sense an hour later:
- * - *:unsent (song download fallback still true and actionable)
- * - lost-reply:* (post-token-rotation /resume prompt still valid)
- * - expired:* (recording expired and did not count; outlives lesson)
- * - unpin (idempotent cleanup of superseded home message). */
+/** Extended pauses (10, 30, 60 min) apply only when the sender explicitly marks
+ * `longPauses: true` on the outbox row at enqueue time. Unmarked rows and rows
+ * queued before the upgrade stay on the base short pauses. */
 const LONG_UNCONFIRMED_PAUSES_MS = [
   ...SHORT_UNCONFIRMED_PAUSES_MS,
   600_000,
   1_800_000,
   3_600_000,
 ];
-const usesLongUnconfirmedPauses = (row: TelegramOutbound) => {
-  if (row.effectId.endsWith(":checking")) return false;
-  if (
-    row.notice !== null ||
-    row.sessionId !== null ||
-    row.payload.kind === "document" ||
-    row.payload.kind === "pin"
-  )
-    return true;
-  return (
-    row.effectId.endsWith(":unsent") ||
-    row.effectId.startsWith("lost-reply:") ||
-    row.effectId.startsWith("expired:") ||
-    row.payload.kind === "unpin"
-  );
-};
 const unconfirmedPause = (row: TelegramOutbound) =>
   // A whole song is large, and slow to repeat.
   row.payload.kind === "song" && row.tries > 1
     ? undefined
-    : (usesLongUnconfirmedPauses(row)
+    : (row.longPauses === true
         ? LONG_UNCONFIRMED_PAUSES_MS
         : SHORT_UNCONFIRMED_PAUSES_MS)[Math.max(0, row.tries - 1)];
 
@@ -127,9 +106,19 @@ export class TelegramOutbox {
       authorityVersion?: string;
       sessionId?: string;
       notice?: TelegramNoticeGuard;
+      longPauses?: boolean;
     },
     receiptCreatedAt?: number,
   ) {
+    const longPauses = guard?.longPauses === true;
+    const identityGuard =
+      guard && Object.hasOwn(guard, "longPauses")
+        ? (() => {
+            const { longPauses: _ignore, ...rest } = guard;
+            return Object.keys(rest).length > 0 ? rest : undefined;
+          })()
+        : guard;
+    guard = identityGuard;
     if (payload.kind === "document" && payload.lessonId) {
       telegramCheck(
         !guard?.sessionId || guard.sessionId === payload.lessonId,
@@ -179,6 +168,7 @@ export class TelegramOutbox {
         sessionId: guard?.sessionId ?? null,
         notice: guard?.notice ?? null,
         state: "pending",
+        ...(longPauses ? { longPauses: true as const } : {}),
         tries: 0,
         nextAt: this.grants.now(),
         messageId: null,
@@ -314,7 +304,7 @@ export class TelegramOutbox {
     this.enqueue(row.actor, `${row.effectId}:unsent`, {
       kind: "text",
       text: "The song may not have arrived. Send /download to try again, or play it on the website.",
-    }, undefined, row.receiptCreatedAt);
+    }, { longPauses: true }, row.receiptCreatedAt);
   }
   /** The token no longer works, so nothing can be said now. */
   private noteLostReply(row: TelegramOutbound) {
@@ -326,7 +316,7 @@ export class TelegramOutbox {
     this.enqueue(actor, `lost-reply:${actor.generation}`, {
       kind: "text",
       text: "Send /resume to go on.",
-    });
+    }, { longPauses: true });
   }
   /** Once the bot has a new token, tells each of these members how to go on. */
   tellLostReplies(scope: BotScope) {
@@ -384,12 +374,15 @@ export class TelegramOutbox {
         current.actor,
         `${current.effectId}:pin`,
         { kind: "pin", targetEffect: current.effectId },
-        current.grantId
-          ? {
-              grantId: current.grantId,
-              authorityVersion: current.authorityVersion!,
-            }
-          : undefined,
+        {
+          ...(current.grantId
+            ? {
+                grantId: current.grantId,
+                authorityVersion: current.authorityVersion!,
+              }
+            : {}),
+          longPauses: true,
+        },
         current.receiptCreatedAt,
       );
     return true;
@@ -849,7 +842,7 @@ export class TelegramOutbox {
           this.enqueue(row.actor, `${row.effectId}:unpin`, {
             kind: "unpin",
             messageId: old,
-          }, undefined, row.receiptCreatedAt);
+          }, { longPauses: true }, row.receiptCreatedAt);
       }
       if (row.payload.kind === "text")
         for (const button of row.payload.buttons?.flat() ?? [])

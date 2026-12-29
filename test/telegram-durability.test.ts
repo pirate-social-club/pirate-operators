@@ -1067,14 +1067,19 @@ test("hour-long Telegram outage retries across 10/30/60 minute pauses without du
     memberA,
     "outage-reply",
     { kind: "text", text: "Still valid after outage" },
-    { sessionId: "lesson-a" },
+    { sessionId: "lesson-a", longPauses: true },
   );
-  outbox.enqueue(memberC, "stale-doc", {
-    kind: "document",
-    filename: "history.txt",
-    content: "private",
-    expiresAt: f.now() + 20 * 60_000,
-  });
+  outbox.enqueue(
+    memberC,
+    "stale-doc",
+    {
+      kind: "document",
+      filename: "history.txt",
+      content: "private",
+      expiresAt: f.now() + 20 * 60_000,
+    },
+    { longPauses: true },
+  );
 
   // Fail through 5s, 30s, 2m, 10m, 30m pauses (~42m35s elapsed).
   // Member C's document expires at 20m and is cancelled before sending when due at 42m35s.
@@ -1175,11 +1180,13 @@ test("unguarded or unknown-kind messages default to short pauses while allowlist
     assert.equal(ended.tries, 4);
   }
 
-  // Allowlisted :unsent keeps its sense an hour later and gets the 10/30/60m pauses.
-  outbox.enqueue(memberAllowlisted, "song-1:unsent", {
-    kind: "text",
-    text: "The song may not have arrived.",
-  });
+  // Allowlisted :unsent marked with longPauses gets the 10/30/60m pauses.
+  outbox.enqueue(
+    memberAllowlisted,
+    "song-1:unsent",
+    { kind: "text", text: "The song may not have arrived." },
+    { longPauses: true },
+  );
   for (const pause of [5_000, 30_000, 120_000, 600_000]) {
     await outbox.drain(memberAllowlisted);
     const row = f.store.get<TelegramOutbound>(`outbox:${actorKey(memberAllowlisted)}:0000000000000001`)!;
@@ -1250,6 +1257,9 @@ test("a daily-limit message unconfirmed at 23:50 is not sent at 00:20", async (t
     nextAt: f.now(),
   });
   await bot.processWork("daily-limit-job");
+  const queued = f.store.get<TelegramOutbound>(`outbox:${actorKey(member)}:0000000000000001`)!;
+  assert.equal(queued.sessionId, "lesson-midnight", "daily-limit reply keeps sessionId guard");
+  assert.equal(queued.longPauses, undefined, "daily-limit reply stays unmarked (short pauses)");
 
   // Short pauses exhaust at ~23:52:35 UTC; Telegram comes back at 00:20:00 UTC.
   for (const pause of [5_000, 30_000, 120_000]) {
