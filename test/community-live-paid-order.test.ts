@@ -2343,7 +2343,7 @@ test("paid media recovery: an acknowledged segment returns after an outage witho
   const {sequence}=await media();
   await f.recoverScheduled();
   assert.equal(tries(),3,"retried without a delay");
-  // A long outage uses a fixed number of attempts, however often it is woken.
+  // A long outage keeps retrying past five minutes, and still stops after ~75 minutes.
   const counts:number[]=[];
   for(let i=0;i<10;i++) {
     clock.elapsed+=31_000;
@@ -2352,12 +2352,24 @@ test("paid media recovery: an acknowledged segment returns after an outage witho
     counts.push(tries());
   }
   assert.ok(counts[0]!>3,"a failed segment was never reopened");
-  assert.equal(counts.at(-1),counts.at(-2),"retries are unbounded");
+  assert.ok(counts.at(-1)!>counts.at(-2)!,"stopped retrying before the 75-minute window");
+  await f.db.prepare(
+    "UPDATE live_swarm_publication_events SET attempts=474 WHERE community_id=? AND broadcast_id=? AND sequence=?",
+  ).bind(...f.scope,sequence).run();
+  const late:number[]=[];
+  for(let i=0;i<4;i++) {
+    clock.elapsed+=31_000;
+    await f.interrupt(0);
+    await f.recoverScheduled();
+    late.push(tries());
+  }
+  assert.ok(late[0]!>counts.at(-1)!,"did not finish the remaining rounds");
+  assert.equal(late.at(-1),late.at(-2),"retries are unbounded");
   offline=false;
   await replay(f,render(manifest(2,true)));
   assert.equal((await media()).sequence,sequence);
   assert.equal((await f.journal()).filter(row=>row.path===segment(2)).length,1);
-  assert.equal(tries(),counts.at(-1)!+1);
+  assert.equal(tries(),late.at(-1)!+1);
 });
 
 test("paid grace expiry: a newer playlist that never got a feed slot does not hide the confirmed recording",async t=>{
