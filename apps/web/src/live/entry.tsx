@@ -4286,6 +4286,19 @@ function CommunityPage(props: {
               besideSidebar
               postId={postId}
               song={linkedSong()?.state}
+              ownerControls={
+                boot() && !settling() && session()?.operator === true
+                  ? {
+                      hideReplay: async (targetPostId: string) => {
+                        await post(`/api/operator/live/${targetPostId}/hide`, {}, session()?.csrf);
+                        void readLive();
+                      },
+                      setChatPaused: async (targetPostId: string, paused: boolean) => {
+                        await post(`/api/operator/live/${targetPostId}/chat`, { paused }, session()?.csrf);
+                      },
+                    }
+                  : undefined
+              }
               onRetry={() => linkedSong()?.retry()}
               onNavigate={navigateInApp}
               onBack={() => navigateInApp("/#/community")}

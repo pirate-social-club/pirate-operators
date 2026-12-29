@@ -71,6 +71,11 @@ export function LiveWatchPage(props: {
   readonly besideSidebar?: boolean;
   /** Shown while the live plays as it happens. A replay has none. */
   readonly chat?: LiveChat;
+  /** Owner-only Live controls: hide an ended replay, or pause/reopen chat. */
+  readonly ownerControls?: {
+    readonly hideReplay: (postId: string) => Promise<void>;
+    readonly setChatPaused: (postId: string, paused: boolean) => Promise<void>;
+  };
   readonly locale?: LocaleCode;
 }) {
   const locale = props.locale ?? liveStatusLocale();
@@ -753,8 +758,36 @@ export function LiveWatchPage(props: {
   const address = (current: PublicLiveBroadcastView) => new URL(current.postPath, location.origin).href;
   const menuRows = (): WatchMenuRow[] => {
     const current = broadcast(), href = publicReport(current?.reportUrl).reportUrl;
+    const owner = props.ownerControls;
     return [
       ...(state() === "ready" ? [{ label: t(muted() ? "unmute" : "mute"), run: () => setSound(!muted()) }] : []),
+      ...(current && owner && current.state === "live" ? [{
+        label: t(current.chatPaused ? "reopenChat" : "pauseChat"),
+        run: () => {
+          const next = !current.chatPaused;
+          void owner.setChatPaused(current.postId, next).then(
+            () => {
+              setBroadcast((prev) => prev && prev.postId === current.postId
+                ? (next ? { ...prev, chatPaused: true } : { ...prev, chatPaused: undefined })
+                : prev);
+              toast.success(t(next ? "chatPaused" : "chatReopened"));
+            },
+            () => toast.error(t("actionFailed")),
+          );
+        },
+      }] : []),
+      ...(current && owner && current.state === "ended" ? [{
+        label: t("hideReplay"),
+        run: () => {
+          void owner.hideReplay(current.postId).then(
+            () => {
+              toast.success(t("replayHidden"));
+              props.onBack?.();
+            },
+            () => toast.error(t("actionFailed")),
+          );
+        },
+      }] : []),
       // The page for reports knows nothing of this one, so the address goes along.
       ...(current && href ? [{
         label: t("report"), href, run: () => void navigator.clipboard?.writeText(address(current)).then(
@@ -1140,7 +1173,11 @@ export function LiveWatchPage(props: {
                       view={chatView}
                       words={chatWords}
                     />
-                    <LiveChatField chat={props.chat!} picture view={chatView} words={chatWords} />
+                    <Show when={!current().chatPaused} fallback={
+                      <p class="rounded-full bg-black/60 px-3 py-1.5 text-sm font-medium text-white/90">{t("chatPaused")}</p>
+                    }>
+                      <LiveChatField chat={props.chat!} picture view={chatView} words={chatWords} />
+                    </Show>
                   </div>
                 </>
               )}

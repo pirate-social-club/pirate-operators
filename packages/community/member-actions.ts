@@ -134,6 +134,7 @@ const routes = [
   rule("POST", "profile/operator/member-videos", write),
   rule("GET", "operator/songs/" + post + "/withdraw"),
   rule("POST", "operator/songs/" + post + "/(title|withdraw)", write),
+  rule("POST", "operator/live/" + post + "/(hide|chat)", write),
   rule("GET", "rewards/offers"),
   // A restriction leaves notices and already won prizes available.
   rule("GET", "notifications", { evenBlocked: true }),

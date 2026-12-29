@@ -69,6 +69,7 @@ export function appendChat(
   input: Awaited<ReturnType<typeof chatInput>>, now: number,
 ) {
   insist(chatOpen(broadcast, now), "live_chat_closed", 404);
+  insist(!broadcast.chatPaused, "live_chat_paused", 403);
   let sites = rooms.get(db);
   if (!sites) rooms.set(db, sites = new Map());
   let room = sites.get(broadcast.communityId);

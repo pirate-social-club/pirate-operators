@@ -3004,7 +3004,8 @@ async function communityFetchBusiness(
         firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment, timing.chainCall);
       writer = runtime.liveTransport;
       return { ports: runtime };
-    }, ports.now, paidStart, ports.liveOrderQuote).catch((error: unknown) => {
+    }, ports.now, paidStart, ports.liveOrderQuote, async () =>
+      checkedConfiguration(await freshAuthority(ports, deployment)()).controller).catch((error: unknown) => {
       logLiveRefusal(request, error);
       throw error;
     });

@@ -42,6 +42,13 @@ const liveWatchEn = {
   share: "Share",
   report: "Report",
   more: "More options",
+  hideReplay: "Hide replay",
+  replayHidden: "Replay hidden",
+  pauseChat: "Pause chat",
+  reopenChat: "Reopen chat",
+  chatPaused: "Chat paused",
+  chatReopened: "Chat reopened",
+  actionFailed: "That didn’t work. Try again.",
 } as const;
 
 export type LiveWatchStatusKey = keyof typeof liveWatchEn;
@@ -80,6 +87,13 @@ const liveWatchAr: MessageCatalog<LiveWatchStatusKey> = {
   share: "مشاركة",
   report: "إبلاغ",
   more: "خيارات أخرى",
+  hideReplay: "إخفاء الإعادة",
+  replayHidden: "تم إخفاء الإعادة",
+  pauseChat: "إيقاف الدردشة",
+  reopenChat: "إعادة فتح الدردشة",
+  chatPaused: "الدردشة متوقفة مؤقتاً",
+  chatReopened: "تمت إعادة فتح الدردشة",
+  actionFailed: "تعذّر تنفيذ ذلك. حاول مجدداً.",
 };
 
 export function liveWatchStatusCatalog(

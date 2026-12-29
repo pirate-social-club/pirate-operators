@@ -22,6 +22,7 @@ import {
   accountSession,
   authenticatedWrite,
   hostSessionUntil,
+  sessionOrigin,
   type AccountSession,
   type AuthContext,
 } from "../packages/community/accounts.ts";
@@ -115,6 +116,7 @@ type StoredLiveBroadcast = LiveBroadcastView & {
   hostCapture?: HostCapture;
   recovery?: unknown;
   replayMediaCleanedAtMs?: number;
+  hiddenAtMs?: number;
   replayCleanupAttempts?: number;
   replayLostAtMs?: number;
 };
@@ -253,11 +255,12 @@ const returnedStart = `CASE WHEN b.admission_state='ended' AND b.admitted_at_ms 
 ) ELSE 0 END`;
 
 // Pre-payment installations can have broadcasts without the order ledger.
+const ownerHidden = "json_extract(b.broadcast_json,'$.hiddenAtMs') IS NOT NULL";
 async function liveHistory(db: D1Database) {
   const row = await db.prepare(`SELECT (SELECT count(*) FROM sqlite_master
       WHERE type='table' AND name IN ('live_paid_orders','karaoke_state')) AS tables_present
     FROM sqlite_master WHERE type='table' AND name='live_broadcasts'`).first<{ tables_present: number }>();
-  return row && { hidden: row.tables_present === 2 ? returnedStart : "0" };
+  return row && { hidden: row.tables_present === 2 ? `(${returnedStart} OR ${ownerHidden})` : ownerHidden };
 }
 
 /** The live this wallet paid for, once viewers could see it. */
@@ -843,7 +846,8 @@ function publicBroadcast(row: StoredLiveBroadcast, reportUrl?: string, nowMs = D
     ...publicReport(reportUrl), ...(row.authorId ? { authorId: row.authorId } : {}),
     interrupted: hostView(row).interrupted, endReason: row.endReason, replayPending: row.replayPending,
     // An interrupted live has no sound for another reason.
-    ...(state === "live" && row.hostCapture?.micOff && !hostView(row).interrupted ? { micOff: true as const } : {}) };
+    ...(state === "live" && row.hostCapture?.micOff && !hostView(row).interrupted ? { micOff: true as const } : {}),
+    ...(state === "live" && row.chatPaused ? { chatPaused: true as const } : {}) };
 }
 export function publicExpiryReply(broadcast: Pick<StoredLiveBroadcast, "state" | "replayUntilMs" | "replayLostAtMs">, nowMs: number) {
   return broadcast.state === "ended" && (broadcast.replayLostAtMs !== undefined || nowMs >= broadcast.replayUntilMs);
@@ -986,8 +990,76 @@ export async function communityLiveApi(
   now: () => number = Date.now,
   paidStart?: LiveStartAdmission,
   orderQuote?: LiveOrderQuote,
+  freshController?: () => Promise<string>,
 ) {
   const url = new URL(request.url);
+  const ownerLive = /^\/api\/operator\/live\/(0x[0-9a-f]{64})\/(hide|chat)$/.exec(url.pathname);
+  if (ownerLive) {
+    insist(request.method === "POST", "method_not_allowed", 405);
+    insist(!url.search, "invalid_request", 400);
+    const postId = ownerLive[1]!;
+    const action = ownerLive[2] as "hide" | "chat";
+    const session = await authenticatedWrite(request, env.DB, context);
+    const body = await jsonBody(request, 1024);
+    let paused: boolean | undefined;
+    if (action === "hide") {
+      exact(body, []);
+    } else {
+      exact(body, ["paused"]);
+      insist(typeof body.paused === "boolean", "invalid_request", 400);
+      paused = body.paused;
+    }
+    insist(freshController, "fresh_community_authority_required", 503);
+    const controller = (await freshController()).toLowerCase();
+    insist(session.wallet.toLowerCase() === controller, "live_operator_required", 403);
+    const at = now();
+    const liveSessionGuard = `EXISTS (SELECT 1 FROM community_sessions s
+      JOIN credential_bindings b ON b.binding_id=s.binding_id AND b.account_id=s.account_id
+      JOIN application_identity i ON i.id=1 AND i.community_id=s.community_id AND i.community_origin=?
+      WHERE s.session_hash=? AND s.account_id=? AND s.binding_id=? AND s.csrf_token=?
+        AND s.community_id=? AND s.community_origin=? AND s.expires_at>?
+        AND b.namespace='moss' AND b.network=6343 AND b.subject=?)`;
+    const sessionBinds = [
+      context.origin, session.session_hash, session.account_id, session.binding_id,
+      session.csrf_token, context.communityId, sessionOrigin(request, context), at, controller,
+    ];
+    if (action === "hide") {
+      const result = await env.DB.prepare(
+        `UPDATE live_broadcasts
+         SET broadcast_json=json_set(broadcast_json,'$.hiddenAtMs',COALESCE(json_extract(broadcast_json,'$.hiddenAtMs'),?)),
+             revision=revision+1, updated_at_ms=MAX(updated_at_ms,?)
+         WHERE community_id=? AND post_id=? AND admission_state='ended' AND ${liveSessionGuard}`,
+      ).bind(at, at, context.communityId, postId, ...sessionBinds).run();
+      if (!result.meta.changes) {
+        await authenticatedWrite(request, env.DB, context);
+        const existing = await env.DB.prepare(
+          "SELECT admission_state FROM live_broadcasts WHERE community_id=? AND post_id=? LIMIT 1",
+        ).bind(context.communityId, postId).first<{ admission_state: string }>();
+        insist(existing, "live_broadcast_not_found", 404);
+        insist(existing.admission_state === "ended", "live_broadcast_still_live", 409);
+        insist(false, "live_broadcast_not_found", 404);
+      }
+      return reply({ postId, hidden: true });
+    }
+    const updateExpr = paused
+      ? "json_set(broadcast_json,'$.chatPaused',json('true'))"
+      : "json_remove(broadcast_json,'$.chatPaused')";
+    const result = await env.DB.prepare(
+      `UPDATE live_broadcasts
+       SET broadcast_json=${updateExpr}, revision=revision+1, updated_at_ms=MAX(updated_at_ms,?)
+       WHERE community_id=? AND post_id=? AND admission_state='live' AND ${liveSessionGuard}`,
+    ).bind(at, context.communityId, postId, ...sessionBinds).run();
+    if (!result.meta.changes) {
+      await authenticatedWrite(request, env.DB, context);
+      const existing = await env.DB.prepare(
+        "SELECT admission_state FROM live_broadcasts WHERE community_id=? AND post_id=? LIMIT 1",
+      ).bind(context.communityId, postId).first<{ admission_state: string }>();
+      insist(existing, "live_broadcast_not_found", 404);
+      insist(existing.admission_state === "live", "live_broadcast_ended", 409);
+      insist(false, "live_broadcast_not_found", 404);
+    }
+    return reply({ postId, chatPaused: paused });
+  }
   const chat = /^\/api\/live-chat\/(0x[0-9a-f]{64})$/.exec(url.pathname);
   if (chat) {
     insist(request.method === "POST", "method_not_allowed", 405);
