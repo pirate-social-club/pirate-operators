@@ -31,6 +31,7 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
       const digit = token === auth("b") ? "2" : token === auth("c") ? "3" : token === auth("e") ? "4" : token === auth("f") ? "5" : "1";
       return void res.end(JSON.stringify({ communityId: "0x" + "ab".repeat(32), accountId: digit + id.slice(1) }));
     }
+    if (req.url === prefix + "live/active") return void res.end('{"active":null}');
     if (req.url === segment) {
       assert.equal(req.headers["content-length"], "2");
       assert.equal(req.headers["x-live-capture"], id);
@@ -108,7 +109,7 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
     client.end("a");
     return result;
   };
-  for (const [i, token] of ["e", "e", "f", "f"].entries()) assert.equal(await pending(token, i), 204);
+  for (const [i, token] of ["e", "e"].entries()) assert.equal(await pending(token, i), 204);
   assert.equal(await refused(() => {
     const full = start("c");
     full.client.end("z");

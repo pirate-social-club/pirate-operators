@@ -63,7 +63,7 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
   });
   const pools = await applicationPools(p, () => {});
   const entrance = phoneActions(p, pools, communityId,
-    { idleMs: 1600, totalMs: mode ? 3000 : 60000, controlMs: 1000 });
+    { idleMs: 1600, idleBytes: 1, liveMs: 3000, totalMs: mode ? 3000 : 60000, controlMs: 1000 });
   const closing = phoneSite(p.phone!).includes(">Connection close");
   const server = createServer((req, res) => {
     if (closing && req.method === "PUT") res.setHeader("Connection", "close");
