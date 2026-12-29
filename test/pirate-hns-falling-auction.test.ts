@@ -448,7 +448,112 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   assert.equal(cancelSettled.body.status, "settled");
   assert.equal((cancelSettled.body.executedTerms as Record<string, unknown>).kind, "cancel");
 
-  // 5. Verify zero write RPCs from API handler and claims DB bytes completely untouched.
+  // 5. BuyingSheet outcomes (late vs failed vs waiting invariant) and ended lot states (sold, cancelled, not_sold).
+  // Re-create a lot for "delta" (lot 3) to test: memberB buys -> memberA is late ONLY once canonical at safe (never while pending or safe lagging);
+  // plus create lot 4 for "beta" that ends unsold -> lotState === "not_sold" and resume returns failed/paidNothing.
+  const t4 = await stack.currentNow();
+  currentAuth = { subject: "op-1", role: "operator", wallet: admin.address, csrfVerified: true };
+  const deltaCreate = await post("/api/pirate-names/operator/tlds/harbor/auctions/create", {
+    enrollmentEpoch: 1, label: "delta", years: 1, startPrice: "4000000", floorPrice: "1000000",
+    startTime: String(t4), endTime: String(t4 + 1000n), maxRenewalPrice: "200000", maxRoyaltyBps: 500,
+  });
+  assert.equal(deltaCreate.status, 200);
+  await signAndSend(admin, deltaCreate.body.call as { to: Address; data: Hex });
+  // Ensure memberA has allowance >= 5,000,000 for lot 3.
+  await stack.publicClient.waitForTransactionReceipt({
+    hash: await walletClient(memberA).writeContract({ address: stack.paymentToken, abi: ERC20_MIN_ABI, functionName: "approve", args: [auction, 10_000_000n] }),
+  });
+  await stack.settle();
+
+  currentAuth = { subject: "member-a", role: "member", wallet: memberA.address, csrfVerified: true };
+  const memberADeltaBuy = await post("/api/pirate-names/member/auctions/3/buy", {
+    enrollmentEpoch: 1, maxPrice: "5000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 600n),
+  });
+  assert.equal(memberADeltaBuy.status, 200);
+  const memberADeltaIntentId = memberADeltaBuy.body.intentId as Hex;
+
+  // Member B buys lot 3 first!
+  currentAuth = { subject: "member-b", role: "member", wallet: memberB.address, csrfVerified: true };
+  const memberBDeltaBuy = await post("/api/pirate-names/member/auctions/3/buy", {
+    enrollmentEpoch: 1, maxPrice: "5000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 600n),
+  });
+  assert.equal(memberBDeltaBuy.status, 200);
+  const memberBDeltaTx = await signAndSend(memberB, memberBDeltaBuy.body.call as { to: Address; data: Hex });
+  assert.equal(memberBDeltaTx.receipt.status, "success");
+
+  // While safe lags behind memberB's buy block, memberA resume MUST return waiting/heads_unsettled (NEVER late!).
+  safeLagBlockHex = `0x${(memberBDeltaTx.receipt.blockNumber - 1n).toString(16)}`;
+  currentAuth = { subject: "member-a", role: "member", wallet: memberA.address, csrfVerified: true };
+  const lateWhileSafeLagged = await post("/api/pirate-names/auctions/resume", { intentId: memberADeltaIntentId });
+  assert.equal(lateWhileSafeLagged.status, 200);
+  assert.equal(lateWhileSafeLagged.body.status, "waiting");
+  assert.equal(lateWhileSafeLagged.body.outcome, "waiting");
+  assert.equal(lateWhileSafeLagged.body.reason, "heads_unsettled");
+  safeLagBlockHex = null;
+  await stack.settle();
+
+  // Once lot 3 is canonically sold to memberB at safe with zero pending buy txs, memberA resume returns late with actualBuyer and paidNothing: true.
+  const lateCanonical = await post("/api/pirate-names/auctions/resume", { intentId: memberADeltaIntentId });
+  assert.equal(lateCanonical.status, 200);
+  assert.equal(lateCanonical.body.status, "late");
+  assert.equal(lateCanonical.body.outcome, "late");
+  assert.equal(lateCanonical.body.actualBuyer, memberB.address);
+  assert.equal(lateCanonical.body.paidNothing, true);
+
+  // Even after lot 3 is sold at safe, if memberA has an unverified pending buy tx, resume MUST stay waiting!
+  const fakePendingBuy = `0x${"cc".repeat(32)}` as Hex;
+  const lateWhilePendingTx = await post("/api/pirate-names/auctions/resume", { intentId: memberADeltaIntentId, transactionHash: fakePendingBuy });
+  assert.equal(lateWhilePendingTx.status, 200);
+  assert.equal(lateWhilePendingTx.body.status, "waiting");
+  assert.equal(lateWhilePendingTx.body.outcome, "waiting");
+  assert.equal(lateWhilePendingTx.body.reason, "receipt_unconfirmed");
+
+  // A fresh memberA intent with zero pending buy txs (or after canonical revert) resolves to late with actualBuyer === memberB and paidNothing: true.
+  // Create lot 4 for "beta" that expires unsold -> test not_sold in GET /auctions and failed/paidNothing in resume.
+  const t5 = await stack.currentNow();
+  currentAuth = { subject: "op-1", role: "operator", wallet: admin.address, csrfVerified: true };
+  const betaExpireCreate = await post("/api/pirate-names/operator/tlds/harbor/auctions/create", {
+    enrollmentEpoch: 1, label: "beta", years: 1, startPrice: "4000000", floorPrice: "1000000",
+    startTime: String(t5), endTime: String(t5 + 200n), maxRenewalPrice: "200000", maxRoyaltyBps: 500,
+  });
+  assert.equal(betaExpireCreate.status, 200);
+  await signAndSend(admin, betaExpireCreate.body.call as { to: Address; data: Hex });
+  await stack.settle();
+
+  currentAuth = { subject: "member-a", role: "member", wallet: memberA.address, csrfVerified: true };
+  const memberABetaBuy = await post("/api/pirate-names/member/auctions/4/buy", {
+    enrollmentEpoch: 1, maxPrice: "5000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 600n),
+  });
+  assert.equal(memberABetaBuy.status, 200);
+  const memberABetaIntentId = memberABetaBuy.body.intentId as Hex;
+
+  // Advance past lot 4 endTime so it ends unsold.
+  await stack.testClient.setNextBlockTimestamp({ timestamp: t5 + 300n });
+  await stack.settle();
+
+  const failedExpired = await post("/api/pirate-names/auctions/resume", { intentId: memberABetaIntentId });
+  assert.equal(failedExpired.status, 200);
+  assert.equal(failedExpired.body.status, "failed");
+  assert.equal(failedExpired.body.outcome, "failed");
+  assert.equal(failedExpired.body.reason, "auction_ended");
+  assert.equal(failedExpired.body.paidNothing, true);
+
+  // Verify GET /api/pirate-names/auctions reports all ended lot states accurately:
+  // lot 1: sold (actualBuyer = memberA), lot 2: cancelled, lot 3: sold (actualBuyer = memberB), lot 4: not_sold.
+  const finalList = await get("/api/pirate-names/auctions");
+  assert.equal(finalList.status, 200);
+  const lots = finalList.body.lots as Array<Record<string, unknown>>;
+  const byId = new Map(lots.map((l) => [String(l.lotId), l]));
+  assert.equal(byId.get("1")?.lotState, "sold");
+  assert.equal(byId.get("1")?.actualBuyer, memberA.address);
+  assert.equal(byId.get("2")?.lotState, "cancelled");
+  assert.equal(byId.get("2")?.actualBuyer, null);
+  assert.equal(byId.get("3")?.lotState, "sold");
+  assert.equal(byId.get("3")?.actualBuyer, memberB.address);
+  assert.equal(byId.get("4")?.lotState, "not_sold");
+  assert.equal(byId.get("4")?.actualBuyer, null);
+
+  // 6. Verify zero write RPCs from API handler and claims DB bytes completely untouched.
   assert.equal(forbiddenRpcCount, 0);
   assert.equal(sha256File(claimsDbPath), initialClaimsDigest);
 });

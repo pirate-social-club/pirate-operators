@@ -2,7 +2,7 @@
 // 3-state safe pin checks, and canonical safe receipt verification.
 import { readFileSync } from "node:fs";
 import {
-  decodeErrorResult, decodeEventLog, encodeFunctionData, getAddress, numberToHex, parseAbi, toEventSelector,
+  decodeErrorResult, decodeEventLog, encodeFunctionData, getAddress, numberToHex, pad, parseAbi, toEventSelector,
   type Abi, type Address, type Hex, type Log,
 } from "viem";
 import { CanonicalTransactionError, canonicalReceiptTransaction, isEarlyReceipt } from "../community/canonical-transaction.ts";
@@ -47,10 +47,15 @@ export type OnChainLot = {
   readonly authorizationHash: Hex; readonly lotHash: Hex; readonly startPrice: bigint;
   readonly floorPrice: bigint; readonly maxRenewalPrice: bigint;
 };
-export type ListedAuctionLot = OnChainLot & { readonly tld: string; readonly currentPrice: bigint | null; readonly createdBlockNumber: bigint; readonly createdTxHash: Hex };
+export type LotDisplayState = "active" | "sold" | "not_sold" | "cancelled";
+export type ListedAuctionLot = OnChainLot & {
+  readonly tld: string; readonly lotState: LotDisplayState; readonly actualBuyer: Address | null;
+  readonly currentPrice: bigint | null; readonly createdBlockNumber: bigint; readonly createdTxHash: Hex;
+};
 
 const COMBINED_ERROR_ABI: Abi = [...sharedFallingAuctionV5Abi, ...sharedRegistryV4Abi, ...ERC20_MIN_ABI];
 const LOT_CREATED_SELECTOR = toEventSelector(sharedFallingAuctionV5Abi.find((i) => i.type === "event" && i.name === "LotCreated") as never);
+const LOT_SETTLED_SELECTOR = toEventSelector(sharedFallingAuctionV5Abi.find((i) => i.type === "event" && i.name === "LotSettled") as never);
 
 const ERROR_NAME_MAP: Record<string, string> = {
   LotMismatch: "lot_mismatch", BindingChanged: "binding_changed", GenerationChanged: "generation_changed",
@@ -127,18 +132,21 @@ export async function readLotOnChain(reader: PinnedV4Reader, auction: Address, l
 export async function listLotsAtSafe(reader: PinnedV4Reader, auction: Address, fromBlock: bigint, tldsByNamespace: ReadonlyMap<Hex, string>): Promise<ListedAuctionLot[]> {
   if (tldsByNamespace.size === 0 || fromBlock > reader.block.number) return [];
   const created = new Map<bigint, { blockNumber: bigint; txHash: Hex }>();
+  const buyers = new Map<bigint, Address>();
   for (let start = fromBlock; start <= reader.block.number; start += 10_000n) {
     const end = start + 9_999n < reader.block.number ? start + 9_999n : reader.block.number;
     const rawLogs = (await reader.client.request({
-      method: "eth_getLogs", params: [{ address: auction, topics: [LOT_CREATED_SELECTOR], fromBlock: numberToHex(start), toBlock: numberToHex(end) }],
+      method: "eth_getLogs", params: [{ address: auction, topics: [[LOT_CREATED_SELECTOR, LOT_SETTLED_SELECTOR]], fromBlock: numberToHex(start), toBlock: numberToHex(end) }],
     } as never)) as Array<{ removed?: boolean; topics: Hex[]; data: Hex; blockNumber: Hex; transactionHash: Hex }>;
     for (const log of rawLogs) {
       if (log.removed) continue;
       const d = decodeEventLog({ abi: sharedFallingAuctionV5Abi, data: log.data, topics: log.topics as [Hex, ...Hex[]], strict: true });
-      if (d.eventName !== "LotCreated") continue;
-      const a = d.args as unknown as { lotId: bigint; namespaceId: Hex };
-      if (tldsByNamespace.has(a.namespaceId.toLowerCase() as Hex)) {
-        created.set(BigInt(a.lotId), { blockNumber: BigInt(log.blockNumber), txHash: log.transactionHash.toLowerCase() as Hex });
+      if (d.eventName === "LotCreated") {
+        const a = d.args as unknown as { lotId: bigint; namespaceId: Hex };
+        if (tldsByNamespace.has(a.namespaceId.toLowerCase() as Hex)) created.set(BigInt(a.lotId), { blockNumber: BigInt(log.blockNumber), txHash: log.transactionHash.toLowerCase() as Hex });
+      } else if (d.eventName === "LotSettled") {
+        const a = d.args as unknown as { lotId: bigint; buyer: Address };
+        buyers.set(BigInt(a.lotId), getAddress(a.buyer));
       }
     }
   }
@@ -148,9 +156,26 @@ export async function listLotsAtSafe(reader: PinnedV4Reader, auction: Address, f
     const tld = tldsByNamespace.get(lot.namespaceId);
     if (lot.status === LOT_STATUS.None || !tld) continue;
     const liveHash = ((await reader.read(auction, sharedFallingAuctionV5Abi, "lotHash", [lotId])) as Hex).toLowerCase() as Hex;
-    out.push({ ...lot, lotHash: liveHash, tld, currentPrice, createdBlockNumber: meta.blockNumber, createdTxHash: meta.txHash });
+    const lotState: LotDisplayState = lot.status === LOT_STATUS.Settled ? "sold" : lot.status === LOT_STATUS.Cancelled ? "cancelled" : reader.block.timestamp > lot.endTime ? "not_sold" : "active";
+    out.push({ ...lot, lotHash: liveHash, tld, lotState, actualBuyer: lotState === "sold" ? (buyers.get(lotId) ?? null) : null, currentPrice, createdBlockNumber: meta.blockNumber, createdTxHash: meta.txHash });
   }
   return out;
+}
+
+export async function findLotSettledBuyerAtSafe(reader: PinnedV4Reader, auction: Address, fromBlock: bigint, lotId: bigint): Promise<Address | null> {
+  const lotTopic = pad(numberToHex(lotId), { size: 32 });
+  for (let start = fromBlock; start <= reader.block.number; start += 10_000n) {
+    const end = start + 9_999n < reader.block.number ? start + 9_999n : reader.block.number;
+    const rawLogs = (await reader.client.request({
+      method: "eth_getLogs", params: [{ address: auction, topics: [LOT_SETTLED_SELECTOR, lotTopic], fromBlock: numberToHex(start), toBlock: numberToHex(end) }],
+    } as never)) as Array<{ removed?: boolean; topics: Hex[]; data: Hex }>;
+    for (const log of rawLogs) {
+      if (log.removed) continue;
+      const d = decodeEventLog({ abi: sharedFallingAuctionV5Abi, data: log.data, topics: log.topics as [Hex, ...Hex[]], strict: true });
+      if (d.eventName === "LotSettled") return getAddress((d.args as unknown as { buyer: Address }).buyer);
+    }
+  }
+  return null;
 }
 
 function extractRevertHex(error: unknown): Hex | null {
@@ -214,6 +239,7 @@ function checkOrderedLogs(logs: readonly Log[], receipt: { transactionHash: Hex;
 export type CanonicalTxResult =
   | { readonly status: "confirmed"; readonly confirmed: ConfirmedAuctionStep; readonly executedTerms?: ExecutedAuctionTerms; readonly actualBuyer?: Address }
   | { readonly status: "waiting"; readonly reason: string }
+  | { readonly status: "reverted"; readonly step: AuctionStepKind; readonly reason: string }
   | { readonly status: "mismatch"; readonly reason: string };
 
 export async function verifyCanonicalAuctionTx(
@@ -228,11 +254,11 @@ export async function verifyCanonicalAuctionTx(
   try { ({ transaction: tx } = await canonicalReceiptTransaction(reader.client, { hash: input.hash, receipt, head: reader.block.number })); } catch (error) {
     return { status: "waiting", reason: error instanceof CanonicalTransactionError ? error.code : "receipt_unconfirmed" };
   }
-  if (receipt.status !== "success") return { status: "mismatch", reason: "transaction_reverted" };
   const matched = input.candidates.find(
     (c) => (tx.chainId === undefined || Number(tx.chainId) === c.call.chainId) && getAddress(tx.from) === c.call.from &&
       tx.to !== null && getAddress(tx.to) === c.call.to && tx.value === 0n && tx.input.toLowerCase() === c.call.data.toLowerCase(),
   );
+  if (receipt.status !== "success") return matched ? { status: "reverted", step: matched.step, reason: "transaction_reverted" } : { status: "mismatch", reason: "transaction_reverted" };
   if (!matched) return { status: "mismatch", reason: "transaction_mismatch" };
   if (!checkOrderedLogs(receipt.logs, receipt)) return { status: "mismatch", reason: "logs_invalid" };
 

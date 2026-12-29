@@ -13,7 +13,7 @@ This document summarizes the unmounted server API for `SharedNameFallingAuctionV
 
 ### `GET /api/pirate-names/auctions`
 
-Authenticated read-only listing of active and recent falling-price lots across enrolled non-retired TLDs (optional `?tld=<tld>` filter). Reconciles `LotCreated` logs with live `getLot`, `lotHash`, and `currentPrice` at pinned `safe`. Never mutates the claims database and responds with `Cache-Control: no-store`.
+Authenticated read-only listing of active and recent falling-price lots across enrolled non-retired TLDs (optional `?tld=<tld>` filter). Reconciles `LotCreated` and `LotSettled` logs with live `getLot`, `lotHash`, and `currentPrice` at pinned `safe`, exposing canonical `lotState` (`active`, `sold` with `actualBuyer`, `not_sold`, `cancelled`). Never mutates the claims database and responds with `Cache-Control: no-store`.
 
 ### `POST /api/pirate-names/operator/tlds/:tld/auctions/create`
 
@@ -30,3 +30,5 @@ Member preview for buying an active lot. Requires explicit `maxPrice`, `maxRenew
 ### `POST /api/pirate-names/auctions/resume`
 
 Canonical `safe` receipt verification and resume for both operator and member intents. Immediately checks stored `(subject, communityId, chainId, registry, auction)` scope before reading proofs or mutating state (`404 intent_not_found` on mismatch). Uses 3-state pin checks (`canonical | unverified | orphaned`) so lagging `safe` heads or transient RPC failures never drop confirmed proofs or release `(chain_id, tx_hash)` claims. Retains waiting `pendingTxHashes` without overwriting unconfirmed hashes, drops only canonically mismatched hashes, verifies `LotCreated`, `LotCancelled`, `LotSettled`, `Approval`, and `$USDm` `Transfer` flows, allows historical settlement even after `deadline` or `endTime`, and returns `executedTerms` and `actualBuyer` on both initial settlement and subsequent reads.
+
+For buying intents, `resume` aligns with the BuyingSheet outcome model (`waiting`, `done`, `late`, `failed`): `late` (someone else canonically bought the lot at `safe`, returning `actualBuyer` and `paidNothing: true`) and `failed` (buyer tx canonically reverted at `safe`, or lot canonically cancelled, ended unsold, or mismatched at `safe`, returning `paidNothing: true`) are NEVER returned while any submitted buy transaction remains unverified or while `safe` and `latest` disagree; `resume` keeps returning `waiting` (`receipt_unconfirmed` / `heads_unsettled`) until the outcome is canonically certain at `safe`.
