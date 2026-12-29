@@ -1476,6 +1476,7 @@ async function handleReminders(
            JOIN pirate_v4_tlds t ON lower(t.namespace_id) = lower(tok.namespace_id)
            WHERE t.retired = 0
              AND tok.exported = 0
+             AND tok.superseded = 0
              AND lower(tok.owner) IN (${placeholders})`,
         )
         .all(...wallets) as unknown as TokenRow[];

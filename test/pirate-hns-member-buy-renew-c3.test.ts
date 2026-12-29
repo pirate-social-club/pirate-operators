@@ -923,6 +923,7 @@ test("Paid Buy lifecycle: entrance guard, reservedFor rejection, reset->approve-
   fx.setBalance(MEMBER_WALLET_A, 1_000_000_000n);
 
   // 4. Safe vs latest disagreement returns 200 waiting / heads_unsettled.
+  fx.mineBlock([], { advanceSafe: false });
   fx.setAllowance(MEMBER_WALLET_A, 500n);
   fx.setLatestAllowanceOverride(MEMBER_WALLET_A, 999n);
   const unsettledRes = await fx.callApi("/api/pirate-names/member/payments/quote", {
@@ -932,6 +933,7 @@ test("Paid Buy lifecycle: entrance guard, reservedFor rejection, reset->approve-
   assert.equal(unsettledRes.data.status, "waiting");
   assert.equal(unsettledRes.data.reason, "heads_unsettled");
   fx.setLatestAllowanceOverride(null);
+  fx.advanceSafeToLatest();
 
   // 5. Partial non-zero allowance (500 < 30_000_000) hands out `reset` (approve 0) first.
   const quoteRes = await fx.callApi("/api/pirate-names/member/payments/quote", {
@@ -1586,7 +1588,8 @@ test("GET /api/pirate-names/member/reminders sorts grace, 7d, and 30d reminders 
 
   const db = new DatabaseSync(fx.claimsDbPath);
   for (const item of entries) {
-    const tokenId = sharedTokenIdFor(sharedNameKeyFor(item.ns, item.label), 1n);
+    const nameKey = sharedNameKeyFor(item.ns, item.label);
+    const tokenId = sharedTokenIdFor(nameKey, 1n);
     fx.setTokenState({
       tld: item.tld,
       namespaceId: item.ns,
@@ -1605,22 +1608,20 @@ test("GET /api/pirate-names/member/reminders sorts grace, 7d, and 30d reminders 
     });
     db.prepare(
       `INSERT INTO pirate_v5_tokens (
-        community_id, chain_id, registry, namespace_id, tld, label, token_id, generation,
-        owner, payer, minted_kind, minted_block, last_tx_hash, last_log_index,
-        record_version, expires_at, exported, updated_at_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, '1', ?, ?, 'paid', 2, ?, 0, '1', ?, 0, 0)`,
+        namespace_id, token_id, tld, name_key, label, generation, owner,
+        expires_at, record_version, exported, superseded, minted_kind,
+        minted_recipient, minted_payer, minted_block, minted_at_ms, updated_block
+      ) VALUES (?, ?, ?, ?, ?, '1', ?, ?, '1', 0, 0, 'paid', ?, ?, 2, 0, 2)`,
     ).run(
-      COMMUNITY_ID,
-      CHAIN_ID,
-      REGISTRY.toLowerCase(),
       item.ns.toLowerCase(),
-      item.tld,
-      item.label,
       tokenId.toString(),
+      item.tld,
+      nameKey.toLowerCase(),
+      item.label,
+      item.owner.toLowerCase(),
+      Number(item.expiry),
       item.owner.toLowerCase(),
       item.owner.toLowerCase(),
-      hexBlockHash(`mint-${item.label}`),
-      item.expiry.toString(),
     );
   }
   db.close();
