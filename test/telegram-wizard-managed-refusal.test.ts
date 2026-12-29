@@ -446,9 +446,9 @@ test("post-upstream 503 and transport throw never set pre-dispatch header and re
 
   for (const failing of ["status503", "throw"] as const) {
     mode = failing;
-    for (let tries = 0; tries < 7; tries++) {
+    for (let tries = 0; tries < 4; tries++) {
       await outbox.drain(actor);
-      f.advance(3_600_000);
+      f.advance(120_000);
     }
   }
   mode = "ok";
@@ -456,8 +456,8 @@ test("post-upstream 503 and transport throw never set pre-dispatch header and re
   await outbox.drain(actor);
 
   assert.deepEqual(upstreamTexts, [
-    ...Array.from({ length: 7 }, () => "first-503"),
-    ...Array.from({ length: 7 }, () => "second-throw"),
+    ...Array.from({ length: 4 }, () => "first-503"),
+    ...Array.from({ length: 4 }, () => "second-throw"),
     "third-ok",
   ]);
   const rows = f.store
@@ -465,10 +465,10 @@ test("post-upstream 503 and transport throw never set pre-dispatch header and re
     .map((entry) => entry.value);
   assert.equal(rows[0]!.state, "unknown");
   assert.equal(rows[0]!.unrecoverable, true);
-  assert.equal(rows[0]!.tries, 7);
+  assert.equal(rows[0]!.tries, 4);
   assert.equal(rows[1]!.state, "unknown");
   assert.equal(rows[1]!.unrecoverable, true);
-  assert.equal(rows[1]!.tries, 7);
+  assert.equal(rows[1]!.tries, 4);
   assert.equal(rows[2]!.state, "sent");
   assert.equal(
     f.store.entries(`outbox-escalated:${actorKey(actor)}:`).length,

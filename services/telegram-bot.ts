@@ -548,14 +548,10 @@ export class TelegramBot {
           } else if (error instanceof TelegramReceiptPending) {
             if (!current.returnedAttemptId && grants.store.get(`control:${actorKey(update.actor)}`) === update.id) {
               const sessionId = grants.store.get<string>(`active-session:${actorKey(update.actor)}`);
-              const session = sessionId
-                ? grants.store.get<TelegramStudySession>(`session:${actorKey(update.actor)}:${sessionId}`)
-                : undefined;
-              const promptKey = session?.view.prompt?.key;
               this.outbox.enqueue(
                 update.actor,
                 `${key}:checking`,
-                { kind: "text", text: CHECKING_ANSWER, ...(promptKey ? { promptKey } : {}) },
+                { kind: "text", text: CHECKING_ANSWER },
                 sessionId ? { sessionId } : undefined,
                 current.createdAt,
               );

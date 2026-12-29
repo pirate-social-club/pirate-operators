@@ -30,22 +30,45 @@ const MAX_RETRY_DELAY_MS = 3600_000;
 const SEND_LEASE_MS = 30_000;
 /** Telegram has no way to ask whether a message arrived. A reply that may be
  * lost is sent again after these pauses: seeing it twice is better than never. */
-/** Short pauses for transient status notices (:checking, :failed) that lose
- * their sense if delivered long after the request was settled. */
+/** Base short pauses are the default for every unconfirmed message. */
 const SHORT_UNCONFIRMED_PAUSES_MS = [5_000, 30_000, 120_000];
-const UNCONFIRMED_PAUSES_MS = [
+/** Extended pauses (10, 30, 60 min) apply only to messages that carry a
+ * staleness guard rechecked before each try (notice, lesson session excluding
+ * :checking, expiring document, or target-checked pin) or are on this short
+ * allowlist of messages that keep their sense an hour later:
+ * - *:unsent (song download fallback still true and actionable)
+ * - lost-reply:* (post-token-rotation /resume prompt still valid)
+ * - expired:* (recording expired and did not count; outlives lesson)
+ * - unpin (idempotent cleanup of superseded home message). */
+const LONG_UNCONFIRMED_PAUSES_MS = [
   ...SHORT_UNCONFIRMED_PAUSES_MS,
   600_000,
   1_800_000,
   3_600_000,
 ];
+const usesLongUnconfirmedPauses = (row: TelegramOutbound) => {
+  if (row.effectId.endsWith(":checking")) return false;
+  if (
+    row.notice !== null ||
+    row.sessionId !== null ||
+    row.payload.kind === "document" ||
+    row.payload.kind === "pin"
+  )
+    return true;
+  return (
+    row.effectId.endsWith(":unsent") ||
+    row.effectId.startsWith("lost-reply:") ||
+    row.effectId.startsWith("expired:") ||
+    row.payload.kind === "unpin"
+  );
+};
 const unconfirmedPause = (row: TelegramOutbound) =>
   // A whole song is large, and slow to repeat.
   row.payload.kind === "song" && row.tries > 1
     ? undefined
-    : row.effectId.endsWith(":checking") || row.effectId.endsWith(":failed")
-      ? SHORT_UNCONFIRMED_PAUSES_MS[Math.max(0, row.tries - 1)]
-      : UNCONFIRMED_PAUSES_MS[Math.max(0, row.tries - 1)];
+    : (usesLongUnconfirmedPauses(row)
+        ? LONG_UNCONFIRMED_PAUSES_MS
+        : SHORT_UNCONFIRMED_PAUSES_MS)[Math.max(0, row.tries - 1)];
 
 /** Members whose reply was due while the bot's token no longer worked. */
 export const LOST_REPLY = "lost-reply:";
