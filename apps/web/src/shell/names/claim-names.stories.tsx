@@ -1,8 +1,10 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { createSignal, untrack } from "solid-js";
+import { Show, createSignal, untrack } from "solid-js";
 import { expect, userEvent, within } from "storybook/test";
 import { CommunityPageShell } from "../reference/community-page-shell.tsx";
-import { ChooseHandleOnTld, HandlesList, type NameAnswer } from "./claim-names.tsx";
+import { NotificationsContent } from "../notifications-content.tsx";
+import { ChooseHandleOnTld, HandlesList, RenewName, type NameAnswer, type RenewChoice } from "./claim-names.tsx";
+import { REMIND_DAYS, type OwnedName } from "./names-model.ts";
 import { NamesPage } from "./names-parts.tsx";
 import emojiPicture from "./pictures/emoji.svg";
 import expiredPicture from "./pictures/expired.svg";
@@ -23,39 +25,40 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 const PRICES = ["500", "100", "50", "25", "25", "5", "5"];
-/** Every year after the first, as on the Price page. Names of 8 or more characters are free only the first year here. */
+/** Every year after the first, as on the Price page. Names of 8 or more characters stay free there. */
 const LATER = ["1,000", "200", "100", "25", "25", "5", "5"];
 const lengthOf = (label: string) => [...new Intl.Segmenter("en").segment(label)].length;
 const TAKEN: Record<string, readonly string[]> = { nightowls: ["harbor"], tidewater: ["harbor", "lights"] };
 const RESERVED = ["harbormaster", "support", "admin"];
 
 /** Stands in for the claim service. One emoji counts as one character. */
-function answerFor(label: string, tld: string): NameAnswer {
+function answerFor(label: string, tld: string, used: readonly string[] = []): NameAnswer {
   if (!label) return { kind: "empty" };
   if (label.includes("\u200d")) return { kind: "emoji" };
   if (RESERVED.includes(label)) return { kind: "reserved" };
   if (TAKEN[label]?.includes(tld)) return { kind: "taken" };
   const length = lengthOf(label);
-  return length >= 8 ? { kind: "available" } : { kind: "priced", price: PRICES[length - 1]! };
+  return length >= 8 ? { kind: used.includes(tld) ? "used" : "available" } : { kind: "priced", price: PRICES[length - 1]! };
 }
 
-function Claim(props: { label: string; tld?: string; tlds?: readonly string[]; desktop?: boolean }) {
-  const start = untrack(() => ({ label: props.label, tlds: props.tlds ?? ["harbor", "lights"], tld: props.tld ?? "harbor", desktop: props.desktop }));
+function Claim(props: { label: string; tld?: string; tlds?: readonly string[]; desktop?: boolean; used?: readonly string[]; later?: string }) {
+  const start = untrack(() => ({ label: props.label, tlds: props.tlds ?? ["harbor", "lights"], tld: props.tld ?? "harbor", desktop: props.desktop, used: props.used ?? [] }));
   const [label, setLabel] = createSignal(start.label);
   const [tld, setTld] = createSignal(start.tld);
   const [open, setOpen] = createSignal(true);
-  const can = (name: string, on: string) => ["available", "priced"].includes(answerFor(name, on).kind);
+  const can = (name: string, on: string) => ["available", "priced"].includes(answerFor(name, on, start.used).kind);
   // Moves to a TLD where the name can be had, so a taken one is never in the way.
+  // Without one, the line is about a TLD where another name would still work.
   const write = (next: string) => {
     const name = next.toLowerCase();
     setLabel(name);
-    setTld((now) => (can(name, now) ? now : start.tlds.find((one) => can(name, one)) ?? now));
+    setTld((now) => (can(name, now) ? now : start.tlds.find((one) => can(name, one)) ?? start.tlds.find((one) => !start.used.includes(one)) ?? now));
   };
   return (
     <>
       <CommunityPageShell community={{ id: "harbor-collective", name: "Harbor Collective", posts: [] }} />
       <ChooseHandleOnTld open={open()} forceMobile={!start.desktop} label={label()} tld={tld()} tlds={start.tlds}
-        answer={(on) => answerFor(label(), on)} renewal={() => LATER[lengthOf(label()) - 1] ?? "0.10"} onLabel={write} onTld={setTld}
+        answer={(on) => answerFor(label(), on, start.used)} renewal={() => LATER[lengthOf(label()) - 1] ?? props.later ?? "0"} onLabel={write} onTld={setTld}
         onSubmit={() => setOpen(false)} onClose={() => setOpen(false)} />
     </>
   );
@@ -72,9 +75,13 @@ export const ChooseTld: Story = {
     const page = body(canvasElement);
     await userEvent.click(await page.findByRole("radio", { name: /nightowl\.lights/u }));
     await expect(page.getByRole("radio", { name: /nightowl\.lights/u })).toBeChecked();
-    await expect(page.getByText("Free, then $0.10 per year.")).toBeVisible();
+    await expect(page.getByText("Free.")).toBeVisible();
   },
 };
+/** Only where the owner set a price for the years after the first. */
+export const LaterYearsCost: Story = { name: "Free only in the first year", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="nightowl" later="1" /> };
+/** One free name per member on each TLD. */
+export const FreeOneUsed: Story = { name: "The free one on a TLD is used", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="wavemaker" tld="lights" used={["harbor"]} /> };
 export const OneTld: Story = { name: "With one TLD, as approved", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="nightowl" tlds={["harbor"]} /> };
 export const TakenHere: Story = {
   name: "Taken on one TLD, free on another",
@@ -94,11 +101,44 @@ export const OneEmoji: Story = { name: "Later: one emoji costs the same as one l
 export const EmojiRefused: Story = { name: "An emoji joined from several", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="👨‍👩‍👧" /> };
 export const Desktop: Story = { name: "On a computer", render: () => <Claim label="nightowl" desktop /> };
 
-function Handles() {
+const OWNED: readonly OwnedName[] = [
+  { name: "nightowl.harbor", expires: "28 Dec 2027", days: 364, renewBy: "27 Jan" },
+  { name: "nightowl.lights", expires: "3 Mar 2027", days: 64, renewBy: "2 Apr" },
+  { name: "dj.harbor", expires: "28 Dec 2027", days: 364, renewBy: "27 Jan" },
+];
+const PER_YEAR: Record<string, number> = { "nightowl.harbor": 0, "nightowl.lights": 5, "dj.harbor": 200 };
+const DAY = 86_400_000;
+const dayName = (time: number) => new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }).format(time);
+const later = (date: string, days: number) => dayName(Date.parse(`${date} UTC`) + days * DAY);
+/** As in the contract: a year is 365 days and starts where the last one ends, also for an expired name. */
+const renewalsOf = (owned: OwnedName, has: number): readonly RenewChoice[] => [1, 2, 5].map((years) => {
+  const price = PER_YEAR[owned.name]! * years;
+  return { years, price: price.toLocaleString("en-US"), expires: later(owned.expires, years * 365), enough: price <= has };
+});
+
+
+function Handles(props: { names?: readonly OwnedName[]; renewing?: string; empty?: boolean; desktop?: boolean; phase?: "waiting" | "done" | "failed" }) {
+  const start = untrack(() => ({ names: props.names ?? OWNED, renewing: props.renewing, has: props.empty ? 0 : 500, phase: props.phase, desktop: props.desktop }));
+  const [names, setNames] = createSignal(start.names);
   const [shown, setShown] = createSignal("nightowl.harbor");
+  const [renewing, setRenewing] = createSignal(start.renewing);
+  const [phase, setPhase] = createSignal(start.phase);
+  const choices = (name: string) => renewalsOf(names().find((one) => one.name === name)!, start.has);
   return (
     <NamesPage title="Handles" onBack={() => {}}>
-      <HandlesList names={["nightowl.harbor", "nightowl.lights", "dj.harbor"]} shown={shown()} onShow={setShown} onAdd={() => {}} market="https://opensea.io" />
+      <HandlesList names={names()} shown={shown()} onShow={setShown} onRenew={setRenewing} onAdd={() => {}} market="https://opensea.io" />
+      <Show when={renewing()} keyed>
+        {(name) => (
+          <RenewName open forceMobile={!start.desktop} name={name} choices={choices(name)} phase={phase()}
+            onRetry={() => setPhase(undefined)} onClose={() => { setRenewing(undefined); setPhase(undefined); }}
+            onRenew={(years) => {
+              const to = choices(name).find((choice) => choice.years === years)!.expires;
+              setNames((all) => all.map((one) => one.name === name
+                ? { ...one, expires: to, days: one.days + years * 365, renewBy: later(to, 30).replace(/ \d{4}$/u, "") } : one));
+              setRenewing(undefined);
+            }} />
+        )}
+      </Show>
     </NamesPage>
   );
 }
@@ -113,6 +153,51 @@ export const YourHandles: Story = {
     await userEvent.click(page.getByRole("radio", { name: /nightowl\.harbor/u }));
     (document.activeElement as HTMLElement | null)?.blur();
   },
+};
+/** Close to the day, and after it. An expired name is off the posts until it is renewed. */
+export const HandlesExpiring: Story = {
+  name: "Handles that run out",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <Handles names={[
+    OWNED[0]!,
+    { name: "nightowl.lights", expires: "10 Jan 2027", days: 12, renewBy: "9 Feb" },
+    { name: "dj.harbor", expires: "20 Dec 2026", days: -9, renewBy: "19 Jan" },
+  ]} />,
+};
+export const Renew: Story = {
+  name: "Renewing",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <Handles renewing="nightowl.lights" />,
+  play: async ({ canvasElement }) => {
+    const page = body(canvasElement);
+    await userEvent.click(await page.findByRole("radio", { name: /2 years/u }));
+    await expect(page.getByText("2 Mar 2029")).toBeVisible();
+    await expect(page.getByText("$10")).toBeVisible();
+  },
+};
+export const RenewFree: Story = { name: "Renewing a free name", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Handles renewing="nightowl.harbor" /> };
+export const RenewNotEnough: Story = { name: "Renewing without enough USDm", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Handles renewing="dj.harbor" empty /> };
+export const DesktopRenew: Story = { name: "Renewing on a computer", render: () => <Handles renewing="dj.harbor" desktop /> };
+export const RenewWaiting: Story = { name: "Renewing: waiting", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Handles renewing="nightowl.lights" phase="waiting" /> };
+export const RenewDone: Story = { name: "Renewing: done", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Handles renewing="nightowl.lights" phase="done" /> };
+export const RenewFailed: Story = {
+  name: "Renewing: failed",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <Handles renewing="nightowl.lights" phase="failed" />,
+};
+/** Twice before the day and once when it has passed. Each opens Handles with the sheet for that name. */
+export const Reminders: Story = {
+  name: "Reminders in Notifications",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => (
+    <NamesPage title="Notifications" onBack={() => {}}>
+      <NotificationsContent view={{ status: "ready", todos: [], results: [
+        { id: "expired", tone: "problem", text: "dj.harbor has expired. Renew by 19 Jan", age: "1h", unread: true, href: "#handles" },
+        { id: "week", tone: "not-passed", text: `nightowl.lights expires in ${REMIND_DAYS[1]} days`, age: "2d", href: "#handles" },
+        { id: "month", tone: "not-passed", text: `nightowl.lights expires in ${REMIND_DAYS[0]} days`, age: "23d", href: "#handles" },
+      ] }} />
+    </NamesPage>
+  ),
 };
 /** These four files are what the contract itself draws. */
 export const Pictures: Story = {

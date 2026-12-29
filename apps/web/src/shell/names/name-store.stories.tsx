@@ -33,7 +33,7 @@ const image = (src: string) => <img src={src} alt="" class="size-full" />;
 const tokens = () => [
   { symbol: "$USDm", amount: "25", worth: "$25.00", enough: true, icon: image(usdm) },
   { symbol: "$ETH", amount: "0.0164", worth: "$25.00", enough: false, icon: <TokenETH class="size-full" /> },
-  { symbol: "$HARBOR", note: "10% off", amount: "4,500", worth: "$22.50", enough: true, icon: image(harborCoin) },
+  { symbol: "$HARBOR", note: "10% off", amount: "22M", worth: "$22.50", enough: true, icon: image(harborCoin) },
 ];
 
 function Buy(props: { name: string }) {
