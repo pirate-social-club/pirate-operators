@@ -321,12 +321,13 @@ export async function verifyCanonicalAuctionTx(
   }
 
   if (matched.step === "buy" && payload.kind === "buy") {
-    let settled: { lotId: bigint; namespaceId: Hex; labelHash: Hex; tokenId: bigint; buyer: Address; recipient: Address; price: bigint; years_: number; annualRenewalPrice: bigint; royaltyBps: number } | null = null;
+    type SettledArgs = { lotId: bigint; namespaceId: Hex; labelHash: Hex; tokenId: bigint; buyer: Address; recipient: Address; price: bigint; years_: number; annualRenewalPrice: bigint; royaltyBps: number };
+    let settled: SettledArgs | null = null;
     let buyerDebited = 0n, buyerToAuction = false, auctionToRegistry = false;
     for (const log of receipt.logs) {
       const addr = getAddress(log.address);
       if (addr === scope.auction) {
-        try { const d = decodeEventLog({ abi: sharedFallingAuctionV5Abi, data: log.data, topics: log.topics, strict: true }); if (d.eventName === "LotSettled") settled = d.args as unknown as typeof settled; } catch {}
+        try { const d = decodeEventLog({ abi: sharedFallingAuctionV5Abi, data: log.data, topics: log.topics, strict: true }); if (d.eventName === "LotSettled") settled = d.args as unknown as SettledArgs; } catch {}
       } else if (addr === scope.paymentToken) {
         try {
           const d = decodeEventLog({ abi: ERC20_MIN_ABI, data: log.data, topics: log.topics, strict: true });

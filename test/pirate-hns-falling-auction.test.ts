@@ -423,7 +423,7 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
     expectedRevision: 1n,
   };
   const rebindSigs = await stack.signAttestation(rebindAtt);
-  await stack.writeReg(0, "rebindNamespace", [rebindAtt, rebindSigs]);
+  await stack.writeReg(0, "rebindNamespace", [rebindAtt, rebindSigs, admin.address, stack.accounts.treasury.address, 100_000n]);
   await stack.settle();
 
   currentAuth = { subject: "member-b", role: "member", wallet: memberB.address, csrfVerified: true };
@@ -449,7 +449,16 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   assert.equal((cancelSettled.body.executedTerms as Record<string, unknown>).kind, "cancel");
 
   // 5. BuyingSheet outcomes (late vs failed vs waiting invariant) and ended lot states (sold, cancelled, not_sold).
-  // Re-create a lot for "delta" (lot 3) to test: memberB buys -> memberA is late ONLY once canonical at safe (never while pending or safe lagging);
+  // Re-enable sales, seller approval, NOT_FOR_SALE premium locks, and reservations after rebindNamespace.
+  await stack.writeReg(0, "setSalesEnabled", [ns, true]);
+  await stack.writeReg(0, "setSeller", [ns, auction, true]);
+  await stack.writeReg(0, "setPremiumPrices", [ns, [
+    { label: "delta", primaryPrice: stack.NOT_FOR_SALE, annualRenewalPrice: 100_000n },
+    { label: "beta", primaryPrice: stack.NOT_FOR_SALE, annualRenewalPrice: 100_000n },
+  ]]);
+  await stack.writeReg(0, "setReservations", [ns, ["delta", "beta"], [auction, auction]]);
+  await stack.settle();
+  // Create a lot for "delta" (lot 3) to test: memberB buys -> memberA is late ONLY once canonical at safe (never while pending or safe lagging);
   // plus create lot 4 for "beta" that ends unsold -> lotState === "not_sold" and resume returns failed/paidNothing.
   const t4 = await stack.currentNow();
   currentAuth = { subject: "op-1", role: "operator", wallet: admin.address, csrfVerified: true };
