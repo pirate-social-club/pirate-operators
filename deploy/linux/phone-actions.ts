@@ -91,7 +91,7 @@ interface Transfer {
 
 export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof applicationPools>>, communityId: string,
   times: ActionTimes = actionTimes) {
-  const accounts = new Map<string, number>(), transfers = new Map<string, Transfer>();
+  const accounts = new Map<string, number>(), clipAccounts = new Map<string, number>(), transfers = new Map<string, Transfer>();
   // A failed stream leaves only a restart instruction. Never retain
   // temporary responses, file bytes, the upstream request or the bearer.
   const outcomes = new Map<string, Outcome & { expiry: NodeJS.Timeout }>();
@@ -115,21 +115,25 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
   // live.m3u8 and master.m3u8, or four waiting followers plus a playlist and the
   // missing piece) at ~288 MiB worst-case, keeping total upload RSS under 2 GiB
   // of the site's 8 GiB.
+  // Study voice clips are at most 512 KiB in memory; they take their own
+  // per-account bucket (2 per account, bounded globally by limits.short) so
+  // clips never compete with the 6 ordinary media slots or an account's 2.
   const ordinaryLimit = 6, hostLimit = 6, hostPlace = "live";
-  let active = 0;
-  function takePlace(place: string) {
-    const count = accounts.get(place) ?? 0, ordinary = active - (accounts.get(hostPlace) ?? 0);
-    if (place === hostPlace ? count >= hostLimit : count >= 2 || ordinary >= ordinaryLimit) return;
-    accounts.set(place, count + 1);
-    active++;
+  let ordinary = 0;
+  function takePlace(place: string, kind: "ordinary" | "host" | "clip" = "ordinary") {
+    const map = kind === "clip" ? clipAccounts : accounts;
+    const count = map.get(place) ?? 0;
+    if (kind === "host" ? count >= hostLimit : kind === "clip" ? count >= 2 : count >= 2 || ordinary >= ordinaryLimit) return;
+    map.set(place, count + 1);
+    if (kind === "ordinary") ordinary++;
     let held = true;
     return () => {
       if (!held) return;
       held = false;
-      active--;
-      const remaining = accounts.get(place)! - 1;
-      if (remaining) accounts.set(place, remaining);
-      else accounts.delete(place);
+      if (kind === "ordinary") ordinary--;
+      const remaining = map.get(place)! - 1;
+      if (remaining) map.set(place, remaining);
+      else map.delete(place);
     };
   }
   // The one request of each finished upload that waits for its answer or
@@ -266,7 +270,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     }
     // The application answers this only for the wallet that may go live. Any
     // other sender of a Live file competes for the ordinary places.
-    const live = headers.has("x-live-capture");
+    const live = headers.has("x-live-capture"), clip = headers.has("x-study-duration-ms");
     const [owner, host] = await Promise.all([checkOwner(),
       live && ask("live/active").then(reply => reply.status === 200, () => false)]);
     if (signal.aborted) return;
@@ -328,7 +332,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
           if (earlier.liveKey === liveKey) earlier.release(503);
         }
       }
-      const leave = takePlace(host ? hostPlace : key);
+      const leave = takePlace(host ? hostPlace : key, host ? "host" : clip ? "clip" : "ordinary");
       if (!leave) return busy();
       const { upstream, done } = connect(path, method, route.fields);
       // Live checks the whole file size before accepting its media stream.
@@ -430,7 +434,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       // A piece of a finished upload is read into memory as well. It counts
       // as an ordinary upload, except for the host of a Live.
       newest();
-      free = host ? undefined : takePlace(key);
+      free = host ? undefined : takePlace(key, clip ? "clip" : "ordinary");
       if (!host && !free) return busy();
     }
     // Any piece must keep the pace, whether or not its transfer goes on.

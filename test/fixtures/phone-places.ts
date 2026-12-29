@@ -203,6 +203,39 @@ export async function phonePlaces(f: Awaited<ReturnType<typeof ingressFixture>>,
       assert.equal((await ended(stale, 500))?.status, 503, "lingering attempt of n was not ended");
       for (const { result } of waiting2) assert.equal((await result).status, 200, "End follower failed after n arrived");
     });
+    await part("Study voice clips", async () => {
+      const video = (member: number, length = 2) => open(member, "media/" + uuid(serial++) + "/upload", {
+        "Content-Type": "video/mp4", "X-Media-Account": uuid(member),
+      }, [uuid(serial++), 0, length], length);
+      const clip = (member: number, length = 2) => open(
+        member,
+        "study/lessons/lesson-1234567890ab/attempts/attempt-" + String(serial++).padStart(10, "0") + "/audio",
+        { "Content-Type": "audio/webm", "X-Study-Account": "0x" + "a".repeat(40), "X-Study-Duration-Ms": "1500" },
+        [uuid(serial++), 0, length],
+        length,
+      );
+      // 1. All six ordinary places taken by videos, and a clip still passes
+      //    (both for another account and for an account holding two videos).
+      const videos = [2, 2, 3, 3, 4, 4].map(member => video(member, 2));
+      for (const { client } of videos) client.write("a");
+      await delay(100);
+      assert.equal(await whole(video(5)), 429, "seventh video was not refused while six were active");
+      assert.equal(await whole(clip(5)), 200, "clip was blocked when six videos held ordinary places");
+      assert.equal(await whole(clip(2)), 200, "clip was blocked by account's own two videos");
+      for (const { client } of videos) client.end("b");
+      for (const { result } of videos) assert.equal((await result).status, 200);
+
+      // 2. Many clips active at once, and a video still passes.
+      const clips = [2, 2, 3, 3, 4, 4, 5, 5].map(member => clip(member, 2));
+      for (const { client } of clips) client.write("a");
+      await delay(100);
+      assert.equal(await whole(video(6)), 200, "video was blocked by active clips");
+      // 3. A third clip of one account is refused.
+      assert.equal(await whole(clip(2)), 429, "third clip of one account was not refused");
+      for (const { client } of clips) client.end("b");
+      for (const { result } of clips) assert.equal((await result).status, 200);
+      assert.equal(await whole(clip(2)), 200, "clip still refused after earlier clips finished");
+    });
     // From here on every upload has its answer, or gets it while pieces arrive.
     const period = actionTimes.idleMs / scale, block = 64 * 1024;
     function upload(member: number, length = block) {
