@@ -2,11 +2,11 @@
 // 3-state safe pin checks, and canonical safe receipt verification.
 import { readFileSync } from "node:fs";
 import {
-  decodeErrorResult, decodeEventLog, encodeFunctionData, getAddress, numberToHex, pad, parseAbi, toEventSelector,
+  decodeErrorResult, decodeEventLog, encodeFunctionData, getAddress, keccak256, numberToHex, pad, parseAbi, stringToHex, toEventSelector,
   type Abi, type Address, type Hex, type Log,
 } from "viem";
 import { CanonicalTransactionError, canonicalReceiptTransaction, isEarlyReceipt } from "../community/canonical-transaction.ts";
-import type { AuctionPin, AuctionStepKind, ConfirmedAuctionStep, ExecutedAuctionTerms, StoredAuctionIntent } from "./falling-auction-store.ts";
+import type { AuctionStepKind, ConfirmedAuctionStep, ExecutedAuctionTerms, StoredAuctionIntent } from "./falling-auction-store.ts";
 import { requireNonzeroAddress, requireV4 } from "./v4-codec.ts";
 import { PinnedV4Reader, sharedRegistryV4Abi, type verifySharedSourceV4 } from "./v4-source.ts";
 
@@ -37,7 +37,6 @@ export const MAX_SELL_PRICE = 5n * ((1n << 128n) - 1n);
 export const LOT_STATUS = { None: 0, Active: 1, Settled: 2, Cancelled: 3 } as const;
 export type LotStatusCode = (typeof LOT_STATUS)[keyof typeof LOT_STATUS];
 export type VerifiedV5Source = Awaited<ReturnType<typeof verifySharedSourceV4>>;
-export type SafePinState = "canonical" | "unverified" | "orphaned";
 export type UnsignedAuctionCall = { readonly chainId: number; readonly from: Address; readonly to: Address; readonly data: Hex; readonly value: "0x0" };
 
 export type OnChainLot = {
@@ -212,17 +211,6 @@ export async function simulateAuctionCall(latest: PinnedV4Reader, call: Unsigned
   }
 }
 
-export async function checkPinAtSafe(reader: PinnedV4Reader, pin: AuctionPin): Promise<SafePinState> {
-  if (pin.number > reader.block.number) return "unverified";
-  try {
-    const block = await reader.client.getBlock({ blockNumber: pin.number });
-    if (!block || !block.hash) return "unverified";
-    return block.hash.toLowerCase() === pin.hash.toLowerCase() ? "canonical" : "orphaned";
-  } catch {
-    return "unverified";
-  }
-}
-
 function checkOrderedLogs(logs: readonly Log[], receipt: { transactionHash: Hex; transactionIndex: number; blockHash: Hex; blockNumber: bigint }): boolean {
   let prev = -1;
   for (const log of logs) {
@@ -254,6 +242,7 @@ export async function verifyCanonicalAuctionTx(
   try { ({ transaction: tx } = await canonicalReceiptTransaction(reader.client, { hash: input.hash, receipt, head: reader.block.number })); } catch (error) {
     return { status: "waiting", reason: error instanceof CanonicalTransactionError ? error.code : "receipt_unconfirmed" };
   }
+  if (receipt.blockNumber < input.intent.pin.number) return { status: "mismatch", reason: "receipt_before_pin" };
   const matched = input.candidates.find(
     (c) => (tx.chainId === undefined || Number(tx.chainId) === c.call.chainId) && getAddress(tx.from) === c.call.from &&
       tx.to !== null && getAddress(tx.to) === c.call.to && tx.value === 0n && tx.input.toLowerCase() === c.call.data.toLowerCase(),
@@ -341,7 +330,9 @@ export async function verifyCanonicalAuctionTx(
         } catch {}
       }
     }
+    const expectedLabelHash = keccak256(stringToHex(payload.label)).toLowerCase();
     if (!settled || settled.lotId !== payload.lotId || settled.namespaceId.toLowerCase() !== scope.namespaceId ||
+      settled.labelHash.toLowerCase() !== expectedLabelHash ||
       getAddress(settled.buyer) !== scope.signerWallet || getAddress(settled.recipient) !== payload.recipient ||
       settled.price <= 0n || settled.price > payload.maxPrice || settled.annualRenewalPrice > payload.maxRenewalPrice ||
       Number(settled.royaltyBps) > payload.maxRoyaltyBps || !buyerToAuction || !auctionToRegistry || buyerDebited !== settled.price) {

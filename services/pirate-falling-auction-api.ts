@@ -4,13 +4,13 @@
 import { createHash } from "node:crypto";
 import { getAddress, keccak256, stringToHex, zeroAddress, type Address, type Hex } from "viem";
 import {
-  checkPinAtSafe, encodeAllowanceCall, encodeBuyCall, encodeCancelLotCall, encodeCreateLotCall,
-  ERC20_MIN_ABI, findLotSettledBuyerAtSafe, listLotsAtSafe, LOT_STATUS, MAX_SELL_PRICE, readLotOnChain, sharedFallingAuctionV5Abi,
+  encodeAllowanceCall, encodeBuyCall, encodeCancelLotCall, encodeCreateLotCall, ERC20_MIN_ABI,
+  findLotSettledBuyerAtSafe, listLotsAtSafe, LOT_STATUS, MAX_SELL_PRICE, readLotOnChain, sharedFallingAuctionV5Abi,
   simulateAuctionCall, verifyCanonicalAuctionTx, verifyFallingAuctionContract, type UnsignedAuctionCall,
 } from "../packages/community-names/falling-auction-evidence.ts";
 import {
   MAX_PENDING_TX_HASHES, type AuctionIntentPayload, type AuctionIntentScope, type AuctionStepKind,
-  type ConfirmedAuctionStep, type ExecutedAuctionTerms, type FallingAuctionStore, type StoredAuctionIntent,
+  type ExecutedAuctionTerms, type FallingAuctionStore, type StoredAuctionIntent,
 } from "../packages/community-names/falling-auction-store.ts";
 import { parseNameLabel, parseTldLabel } from "../packages/community-names/name-label.ts";
 import { NOT_FOR_SALE } from "../packages/community-names/tld-admission.ts";
@@ -105,14 +105,19 @@ async function requireMutatingGuards(request: Request, options: FallingAuctionAp
 const makeIntentId = (scope: AuctionIntentScope, payload: AuctionIntentPayload, pinNumber: bigint, pinHash: Hex): Hex =>
   `0x${createHash("sha256").update(stringify([scope, payload, pinNumber, pinHash])).digest("hex")}` as Hex;
 
-function candidateCallsForIntent(intent: StoredAuctionIntent): { step: AuctionStepKind; call: UnsignedAuctionCall; expectedAllowance?: bigint }[] {
+function finalCandidateForIntent(intent: StoredAuctionIntent): { step: AuctionStepKind; call: UnsignedAuctionCall }[] {
   const { scope, payload } = intent;
   if (payload.kind === "create") return [{ step: "createLot", call: encodeCreateLotCall(scope.auction, scope.chainId, scope.signerWallet, { ...payload, namespaceId: scope.namespaceId }) }];
   if (payload.kind === "cancel") return [{ step: "cancelLot", call: encodeCancelLotCall(scope.auction, scope.chainId, scope.signerWallet, payload.lotId, payload.expectedLotHash) }];
+  return [{ step: "buy", call: encodeBuyCall(scope.auction, scope.chainId, scope.signerWallet, payload) }];
+}
+
+function approvalCandidatesForIntent(intent: StoredAuctionIntent): { step: AuctionStepKind; call: UnsignedAuctionCall; expectedAllowance: bigint }[] {
+  if (intent.payload.kind !== "buy") return [];
+  const { scope, payload } = intent;
   return [
     { step: "resetAllowance", call: encodeAllowanceCall(scope.paymentToken, scope.chainId, scope.signerWallet, scope.auction, 0n), expectedAllowance: 0n },
     { step: "approveAllowance", call: encodeAllowanceCall(scope.paymentToken, scope.chainId, scope.signerWallet, scope.auction, payload.maxPrice), expectedAllowance: payload.maxPrice },
-    { step: "buy", call: encodeBuyCall(scope.auction, scope.chainId, scope.signerWallet, payload) },
   ];
 }
 
@@ -147,6 +152,33 @@ async function readBuyState(reader: PinnedV4Reader, registry: Address, abi: Para
     reader.read(paymentToken, ERC20_MIN_ABI, "balanceOf", [wallet]) as Promise<bigint>,
   ]);
   return { lot, currentPrice, sale, authority, annualRenewalPrice: BigInt(priceOf[1]), generation: BigInt(token[1]), allowance: BigInt(allowance), balance: BigInt(balance) };
+}
+
+type BuyState = Awaited<ReturnType<typeof readBuyState>>;
+
+function buyHeadsAgree(s: BuyState, l: BuyState): boolean {
+  return (
+    s.lot.status === l.lot.status && s.lot.lotHash === l.lot.lotHash && s.allowance === l.allowance && s.balance === l.balance &&
+    s.annualRenewalPrice === l.annualRenewalPrice && s.sale?.royaltyBps === l.sale?.royaltyBps && s.generation === l.generation &&
+    s.authority?.bindingRevision === l.authority?.bindingRevision &&
+    s.authority?.authorizationHash?.toLowerCase() === l.authority?.authorizationHash?.toLowerCase()
+  );
+}
+
+function assertBuyableNow(latest: PinnedV4Reader, state: BuyState, terms: { maxPrice: bigint; maxRenewalPrice: bigint; maxRoyaltyBps: number; deadline: bigint }) {
+  const { lot } = state;
+  if (latest.block.timestamp > terms.deadline) throw new ApiError(409, "deadline_passed");
+  if (lot.status !== LOT_STATUS.Active) throw new ApiError(409, "lot_not_active");
+  if (latest.block.timestamp < lot.startTime) throw new ApiError(409, "auction_not_started");
+  if (latest.block.timestamp > lot.endTime) throw new ApiError(409, "auction_ended");
+  if (state.currentPrice === null || terms.maxPrice < state.currentPrice) throw new ApiError(409, "price_above_max");
+  if (state.balance < terms.maxPrice) throw new ApiError(409, "insufficient_funds");
+  if (state.annualRenewalPrice > terms.maxRenewalPrice || state.annualRenewalPrice > lot.maxRenewalPrice) throw new ApiError(409, "renewal_price_above_max");
+  if ((state.sale?.royaltyBps ?? 0) > terms.maxRoyaltyBps || (state.sale?.royaltyBps ?? 0) > lot.maxRoyaltyBps) throw new ApiError(409, "royalty_above_max");
+  if (state.authority && (BigInt(state.authority.bindingRevision) !== lot.bindingRevision || state.authority.authorizationHash.toLowerCase() !== lot.authorizationHash)) {
+    throw new ApiError(409, "binding_changed");
+  }
+  if (state.generation + 1n !== lot.expectedGeneration) throw new ApiError(409, "generation_changed");
 }
 
 function nextBuyStep(paymentToken: Address, chainId: number, wallet: Address, auction: Address, allowance: bigint, payload: Extract<AuctionIntentPayload, { kind: "buy" }>) {
@@ -300,25 +332,13 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
         readBuyState(latest, v.source.registry, v.abi, auction, paymentToken, lotId, wallet),
       ]);
       if (safeB.lot.status === LOT_STATUS.None && latestB.lot.status === LOT_STATUS.None) { await v.finish(); throw new ApiError(404, "lot_not_found"); }
-      if (safeB.lot.status !== latestB.lot.status || safeB.lot.lotHash !== latestB.lot.lotHash || safeB.allowance !== latestB.allowance || safeB.balance !== latestB.balance) {
-        await v.finish(); return json({ status: "waiting", reason: "heads_unsettled" });
-      }
+      if (!buyHeadsAgree(safeB, latestB)) { await v.finish(); return json({ status: "waiting", outcome: "waiting", reason: "heads_unsettled" }); }
       const lot = latestB.lot;
       const tldRow = withReadOnlyTlds(options, (rows) => rows.find((r) => r.namespaceId.toLowerCase() === lot.namespaceId));
       if (!tldRow || tldRow.retired) { await v.finish(); throw new ApiError(404, "tld_not_found"); }
       if (tldRow.enrollmentEpoch !== epoch) { await v.finish(); throw new ApiError(409, "enrollment_epoch_mismatch"); }
       checkEntranceForbidden(options, tldRow.tld, lot.label);
-      if (lot.status !== LOT_STATUS.Active) { await v.finish(); throw new ApiError(409, "lot_not_active"); }
-      if (latest.block.timestamp < lot.startTime) { await v.finish(); throw new ApiError(409, "auction_not_started"); }
-      if (latest.block.timestamp > lot.endTime) { await v.finish(); throw new ApiError(409, "auction_ended"); }
-      if (latestB.currentPrice === null || maxPrice < latestB.currentPrice) { await v.finish(); throw new ApiError(409, "price_above_max"); }
-      if (latestB.balance < maxPrice) { await v.finish(); throw new ApiError(409, "insufficient_funds"); }
-      if (latestB.annualRenewalPrice > maxRenewalPrice || latestB.annualRenewalPrice > lot.maxRenewalPrice) { await v.finish(); throw new ApiError(409, "renewal_price_above_max"); }
-      if ((latestB.sale?.royaltyBps ?? 0) > maxRoyaltyBps || (latestB.sale?.royaltyBps ?? 0) > lot.maxRoyaltyBps) { await v.finish(); throw new ApiError(409, "royalty_above_max"); }
-      if (latestB.authority && (BigInt(latestB.authority.bindingRevision) !== lot.bindingRevision || latestB.authority.authorizationHash.toLowerCase() !== lot.authorizationHash)) {
-        await v.finish(); throw new ApiError(409, "binding_changed");
-      }
-      if (latestB.generation + 1n !== lot.expectedGeneration) { await v.finish(); throw new ApiError(409, "generation_changed"); }
+      try { assertBuyableNow(latest, latestB, { maxPrice, maxRenewalPrice, maxRoyaltyBps, deadline }); } catch (e) { await v.finish(); throw e; }
 
       const expectedLotHash = ((await v.reader.read(auction, sharedFallingAuctionV5Abi, "lotHash", [lotId])) as Hex).toLowerCase() as Hex;
       const payload: Extract<AuctionIntentPayload, { kind: "buy" }> = {
@@ -336,7 +356,7 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
       };
       const intent = options.store.create({ intentId: makeIntentId(scope, payload, v.reader.block.number, v.reader.block.hash), scope, payload, pin: { number: v.reader.block.number, hash: v.reader.block.hash }, createdAtMs: Date.now() });
       return json({
-        status: "ready", intentId: intent.intentId, step, lotId, expectedLotHash, currentPrice: latestB.currentPrice,
+        status: "ready", outcome: "waiting", intentId: intent.intentId, step, lotId, expectedLotHash, currentPrice: latestB.currentPrice,
         allowance: latestB.allowance, balance: latestB.balance, published: false, call, checkedBlock: v.reader.block, latestBlock: latest.block,
       });
     }
@@ -354,70 +374,81 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
 
     const v = await verifySharedSourceV4(options.sourceOptions);
     await verifyFallingAuctionContract(v, options.auctionAddress);
+    const finalCandidates = finalCandidateForIntent(intent);
+    const approvalCandidates = approvalCandidatesForIntent(intent);
 
-    const orphanedSteps: ConfirmedAuctionStep[] = [], retainedConfirmed: ConfirmedAuctionStep[] = [];
-    for (const cs of intent.progress.confirmedSteps) {
-      const state = await checkPinAtSafe(v.reader, { number: cs.blockNumber, hash: cs.blockHash });
-      if (state === "unverified") return json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "heads_unsettled" });
-      if (state === "orphaned") orphanedSteps.push(cs);
-      else retainedConfirmed.push(cs);
-    }
-
-    if (intent.progress.status === "settled" && orphanedSteps.length === 0) {
+    // Permanent claimed final tx is freshly re-verified at current safe on EVERY read.
+    if (intent.progress.claimedFinalTxHash) {
+      const res = await verifyCanonicalAuctionTx(v.reader, { hash: intent.progress.claimedFinalTxHash, intent, candidates: finalCandidates });
       await v.finish();
-      return json({ status: "settled", outcome: "done", intentId: intent.intentId, kind: intent.payload.kind, executedTerms: intent.progress.executedTerms, actualBuyer: intent.progress.actualBuyer, published: false, confirmedSteps: intent.progress.confirmedSteps });
-    }
-    if (orphanedSteps.length > 0) {
-      await v.finish();
-      const rel = options.store.advance(intent, { status: "pending", pendingTxHashes: intent.progress.pendingTxHashes, confirmedSteps: retainedConfirmed }, { release: orphanedSteps.map((s) => ({ chainId: intent!.scope.chainId, txHash: s.txHash })) });
-      if (!rel.ok) throw new ApiError(409, rel.reason);
-      intent = rel.intent;
+      if (res.status === "confirmed") {
+        return json({ status: "settled", outcome: "done", intentId: intent.intentId, kind: intent.payload.kind, executedTerms: res.executedTerms, actualBuyer: res.actualBuyer, published: false, confirmedSteps: [res.confirmed] });
+      }
+      if (res.status === "waiting") {
+        return json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "heads_unsettled", confirmedSteps: [] });
+      }
+      if (res.status === "reverted") {
+        return json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason: "transaction_reverted", ...(intent.payload.kind === "buy" ? { paidNothing: true } : {}), confirmedSteps: [] });
+      }
+      throw new ApiError(409, "transaction_mismatch");
     }
 
     const incoming = txHash ? (txHash.toLowerCase() as Hex) : null;
-    const confirmedHashes = new Set(intent.progress.confirmedSteps.map((s) => s.txHash));
     let pendingList = [...intent.progress.pendingTxHashes];
-    if (incoming && !confirmedHashes.has(incoming) && !pendingList.includes(incoming)) {
-      if (pendingList.length >= MAX_PENDING_TX_HASHES) throw new ApiError(409, "pending_tx_limit_reached");
-      pendingList = [...pendingList, incoming];
-      const saved = options.store.advance(intent, { ...intent.progress, pendingTxHashes: pendingList });
-      if (!saved.ok) throw new ApiError(409, saved.reason);
-      intent = saved.intent;
-    }
-
-    const candidates = candidateCallsForIntent(intent);
-    const keptPending: Hex[] = [], allConfirmed: ConfirmedAuctionStep[] = [...intent.progress.confirmedSteps];
-    const newClaims: { chainId: number; txHash: Hex; kind: string }[] = [];
-    let settledTerms: ExecutedAuctionTerms | undefined;
-    let actualBuyer: Address | undefined;
+    const allCandidates = [...finalCandidates, ...approvalCandidates];
     let revertedBuy = false;
 
-    for (const hash of pendingList) {
-      if (confirmedHashes.has(hash)) continue;
-      const res = await verifyCanonicalAuctionTx(v.reader, { hash, intent, candidates });
-      if (res.status === "waiting") keptPending.push(hash);
-      else if (res.status === "reverted" && res.step === "buy") revertedBuy = true;
-      else if (res.status === "confirmed") {
-        allConfirmed.push(res.confirmed);
-        confirmedHashes.add(hash);
-        newClaims.push({ chainId: intent.scope.chainId, txHash: hash, kind: res.confirmed.step });
-        if (res.executedTerms) { settledTerms = res.executedTerms; actualBuyer = res.actualBuyer; }
+    if (incoming && !pendingList.includes(incoming)) {
+      const probe = await verifyCanonicalAuctionTx(v.reader, { hash: incoming, intent, candidates: allCandidates });
+      if (probe.status === "mismatch") { await v.finish(); throw new ApiError(409, "transaction_mismatch"); }
+      if (probe.status === "reverted" && probe.step === "buy") {
+        revertedBuy = true;
+      } else if (probe.status === "confirmed" && !probe.executedTerms) {
+        // Ephemeral approval confirmed at safe; never stored or claimed.
+      } else if (probe.status === "confirmed" && probe.executedTerms) {
+        await v.finish();
+        const adv = options.store.advance(intent, { pendingTxHashes: [], claimedFinalTxHash: incoming }, { chainId: intent.scope.chainId, txHash: incoming, kind: probe.confirmed.step });
+        if (!adv.ok) throw new ApiError(409, adv.reason);
+        return json({ status: "settled", outcome: "done", intentId: intent.intentId, kind: intent.payload.kind, executedTerms: probe.executedTerms, actualBuyer: probe.actualBuyer, published: false, confirmedSteps: [probe.confirmed] });
+      } else if (probe.status === "waiting") {
+        if (pendingList.length >= MAX_PENDING_TX_HASHES) { await v.finish(); throw new ApiError(409, "pending_tx_limit_reached"); }
+        pendingList = [...pendingList, incoming];
+        const saved = options.store.advance(intent, { pendingTxHashes: pendingList, claimedFinalTxHash: null });
+        if (!saved.ok) { await v.finish(); throw new ApiError(409, saved.reason); }
+        intent = saved.intent;
       }
     }
 
-    if (settledTerms) {
-      await v.finish();
-      const adv = options.store.advance(intent, { status: "settled", pendingTxHashes: [], confirmedSteps: allConfirmed, executedTerms: settledTerms, actualBuyer }, { claim: newClaims });
-      if (!adv.ok) throw new ApiError(409, adv.reason);
-      return json({ status: "settled", outcome: "done", intentId: intent.intentId, kind: intent.payload.kind, executedTerms: settledTerms, actualBuyer, published: false, confirmedSteps: allConfirmed });
+    const keptPending: Hex[] = [];
+    let settledRes: { hash: Hex; confirmed: Parameters<typeof json>[0]; executedTerms: ExecutedAuctionTerms; actualBuyer?: Address; step: AuctionStepKind } | null = null;
+    let incomingMismatched = false;
+
+    for (const hash of pendingList) {
+      const res = await verifyCanonicalAuctionTx(v.reader, { hash, intent, candidates: allCandidates });
+      if (res.status === "waiting") keptPending.push(hash);
+      else if (res.status === "reverted" && res.step === "buy") revertedBuy = true;
+      else if (res.status === "mismatch" && hash === incoming) incomingMismatched = true;
+      else if (res.status === "confirmed" && res.executedTerms && !settledRes) {
+        settledRes = { hash, confirmed: res.confirmed, executedTerms: res.executedTerms, actualBuyer: res.actualBuyer, step: res.confirmed.step };
+      }
     }
-    if (newClaims.length > 0 || keptPending.length !== pendingList.length) {
+
+    if (settledRes) {
       await v.finish();
-      const adv = options.store.advance(intent, { status: "pending", pendingTxHashes: keptPending, confirmedSteps: allConfirmed }, { claim: newClaims });
+      const adv = options.store.advance(intent, { pendingTxHashes: [], claimedFinalTxHash: settledRes.hash }, { chainId: intent.scope.chainId, txHash: settledRes.hash, kind: settledRes.step });
+      if (!adv.ok) throw new ApiError(409, adv.reason);
+      return json({ status: "settled", outcome: "done", intentId: intent.intentId, kind: intent.payload.kind, executedTerms: settledRes.executedTerms, actualBuyer: settledRes.actualBuyer, published: false, confirmedSteps: [settledRes.confirmed] });
+    }
+    if (keptPending.length !== pendingList.length) {
+      await v.finish();
+      const adv = options.store.advance(intent, { pendingTxHashes: keptPending, claimedFinalTxHash: null });
       if (!adv.ok) throw new ApiError(409, adv.reason);
       intent = adv.intent;
     }
-    if (keptPending.length > 0) return json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "receipt_unconfirmed", pendingTxHashes: keptPending, confirmedSteps: allConfirmed });
+    if (incomingMismatched) throw new ApiError(409, "transaction_mismatch");
+    if (keptPending.length > 0) {
+      return json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "receipt_unconfirmed", pendingTxHashes: keptPending, confirmedSteps: [] });
+    }
 
     if (intent.payload.kind === "buy") {
       const latest = await PinnedV4Reader.open(options.sourceOptions.rpcUrl, "latest", BigInt(source.chainId), options.sourceOptions.rpcRetry);
@@ -425,33 +456,37 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
         readBuyState(v.reader, v.source.registry, v.abi, intent.scope.auction, intent.scope.paymentToken, intent.payload.lotId, intent.scope.signerWallet),
         readBuyState(latest, v.source.registry, v.abi, intent.scope.auction, intent.scope.paymentToken, intent.payload.lotId, intent.scope.signerWallet),
       ]);
-      if (safeB.lot.status !== latestB.lot.status || safeB.lot.lotHash !== latestB.lot.lotHash || safeB.allowance !== latestB.allowance || safeB.balance !== latestB.balance) {
-        await v.finish(); return json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "heads_unsettled", confirmedSteps: allConfirmed });
+      if (!buyHeadsAgree(safeB, latestB)) {
+        await v.finish(); return json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "heads_unsettled", confirmedSteps: [] });
       }
       if (safeB.lot.lotHash !== intent.payload.expectedLotHash) {
-        await v.finish(); return json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason: "lot_mismatch", paidNothing: true, confirmedSteps: allConfirmed });
+        await v.finish(); return json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason: "lot_mismatch", paidNothing: true, confirmedSteps: [] });
       }
       if (safeB.lot.status === LOT_STATUS.Settled) {
         const winner = await findLotSettledBuyerAtSafe(v.reader, intent.scope.auction, BigInt(v.source.deployment.blockNumber), intent.payload.lotId);
         await v.finish();
         if (winner && winner !== intent.scope.signerWallet) {
-          return json({ status: "late", outcome: "late", intentId: intent.intentId, reason: "lot_already_sold", actualBuyer: winner, paidNothing: true, confirmedSteps: allConfirmed });
+          return json({ status: "late", outcome: "late", intentId: intent.intentId, reason: "lot_already_sold", actualBuyer: winner, paidNothing: true, confirmedSteps: [] });
         }
-        return json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "transaction_hash_required", confirmedSteps: allConfirmed });
+        return json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "transaction_hash_required", confirmedSteps: [] });
       }
       if (safeB.lot.status === LOT_STATUS.Cancelled || (safeB.lot.status === LOT_STATUS.Active && v.reader.block.timestamp > safeB.lot.endTime) || revertedBuy) {
         await v.finish();
         const reason = revertedBuy ? "transaction_reverted" : safeB.lot.status === LOT_STATUS.Cancelled ? "lot_cancelled" : "auction_ended";
-        return json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason, paidNothing: true, confirmedSteps: allConfirmed });
+        return json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason, paidNothing: true, confirmedSteps: [] });
       }
+      requireActiveTld(options, intent.scope.tld, intent.scope.enrollmentEpoch);
+      checkEntranceForbidden(options, intent.scope.tld, intent.payload.label);
+      try { assertBuyableNow(latest, latestB, intent.payload); } catch (e) { await v.finish(); throw e; }
       const { step, call } = nextBuyStep(intent.scope.paymentToken, source.chainId, intent.scope.signerWallet, intent.scope.auction, latestB.allowance, intent.payload);
       const sim = await simulateAuctionCall(latest, call);
       if (!sim.ok) { await v.finish(); throw new ApiError(409, sim.code, sim.detail); }
       await Promise.all([latest.verifyCanonical(), v.finish()]);
-      return json({ status: "ready", outcome: "waiting", intentId: intent.intentId, step, call, allowance: latestB.allowance, balance: latestB.balance, currentPrice: latestB.currentPrice, published: false, confirmedSteps: allConfirmed, checkedBlock: v.reader.block, latestBlock: latest.block });
+      requireActiveTld(options, intent.scope.tld, intent.scope.enrollmentEpoch);
+      return json({ status: "ready", outcome: "waiting", intentId: intent.intentId, step, call, allowance: latestB.allowance, balance: latestB.balance, currentPrice: latestB.currentPrice, published: false, confirmedSteps: [], checkedBlock: v.reader.block, latestBlock: latest.block });
     }
     await v.finish();
-    return json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "transaction_hash_required", pendingTxHashes: keptPending, confirmedSteps: allConfirmed });
+    return json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "transaction_hash_required", pendingTxHashes: [], confirmedSteps: [] });
   } catch (error) {
     if (error instanceof ApiError) return json({ error: error.code, ...(error.detail ? { detail: error.detail } : {}) }, error.status);
     if (error instanceof V4RegistryError) return json({ error: error.code }, 503);

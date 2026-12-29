@@ -112,8 +112,9 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   await stack.publicClient.waitForTransactionReceipt({ hash: partialApproveHash });
   await stack.settle();
 
-  // Read-only RPC proxy to test safe head lag and confirm handler never sends write RPCs.
+  // Read-only RPC proxy to test safe head lag, placeholder/reverted receipts, and confirm handler never sends write RPCs.
   let safeLagBlockHex: string | null = null;
+  let receiptOverride: { txHash: string; mode: "placeholder" | "reverted" } | null = null;
   let forbiddenRpcCount = 0;
   const proxy = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
@@ -128,7 +129,17 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
       rpc.params[0] = safeLagBlockHex;
     }
     const upstream = await fetch(stack.rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(rpc) });
-    res.writeHead(upstream.status, { "content-type": "application/json" }).end(await upstream.text());
+    const text = await upstream.text();
+    if (rpc.method === "eth_getTransactionReceipt" && receiptOverride && String(rpc.params?.[0] ?? "").toLowerCase() === receiptOverride.txHash.toLowerCase()) {
+      const parsed = JSON.parse(text);
+      if (parsed.result) {
+        if (receiptOverride.mode === "placeholder") parsed.result.blockHash = `0x${"f".repeat(64)}`;
+        if (receiptOverride.mode === "reverted") parsed.result.status = "0x0";
+      }
+      res.writeHead(upstream.status, { "content-type": "application/json" }).end(JSON.stringify(parsed));
+      return;
+    }
+    res.writeHead(upstream.status, { "content-type": "application/json" }).end(text);
   });
   await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
   t.after(() => proxy.close());
@@ -230,6 +241,12 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   assert.equal(wait2.status, 200);
   assert.deepEqual(wait2.body.pendingTxHashes, [fakeUnconfirmed1, fakeUnconfirmed2]);
 
+  // Explicit mismatched canonical txHash (e.g. partialApproveHash from before pin / wrong contract) returns 409 transaction_mismatch WITHOUT dropping waiting hashes.
+  const mismatchRes = await post("/api/pirate-names/auctions/resume", { intentId: createIntentId, transactionHash: partialApproveHash });
+  assert.equal(mismatchRes.status, 409);
+  assert.equal(mismatchRes.body.error, "transaction_mismatch");
+  assert.deepEqual(store.get(createIntentId)?.progress.pendingTxHashes, [fakeUnconfirmed1, fakeUnconfirmed2]);
+
   // Sign & settle createLot.
   const createTx = await signAndSend(admin, createPreview.body.call as { to: Address; data: Hex });
   assert.equal(createTx.receipt.status, "success");
@@ -274,7 +291,7 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   assert.equal(buyPreview1.body.published, false);
   const buyIntentId = buyPreview1.body.intentId as Hex;
 
-  // Execute reset(0) -> resume -> should return approveAllowance(maxPrice).
+  // Execute reset(0) -> resume -> should return approveAllowance(maxPrice), and NEVER store or claim approval tx!
   const resetTx = await signAndSend(memberA, buyPreview1.body.call as { to: Address; data: Hex });
   assert.equal(resetTx.receipt.status, "success");
   await stack.settle();
@@ -282,8 +299,9 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   assert.equal(afterReset.status, 200);
   assert.equal(afterReset.body.status, "ready");
   assert.equal(afterReset.body.step, "approveAllowance");
+  assert.equal(store.hasTxClaim(31337, resetTx.hash), false, "reset approval must never be claimed");
 
-  // Execute approve(auction, maxPrice) -> resume -> should return buy call.
+  // Execute approve(auction, maxPrice) -> resume -> should return buy call, and NEVER store or claim approval tx!
   const approveTx = await signAndSend(memberA, afterReset.body.call as { to: Address; data: Hex });
   assert.equal(approveTx.receipt.status, "success");
   await stack.settle();
@@ -291,6 +309,7 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   assert.equal(afterApprove.status, 200);
   assert.equal(afterApprove.body.status, "ready");
   assert.equal(afterApprove.body.step, "buy");
+  assert.equal(store.hasTxClaim(31337, approveTx.hash), false, "approve tx must never be claimed");
 
   // Execute buy at falling midpoint, then advance past endTime AND deadline before resuming (historical settlement!).
   const buyTx = await signAndSend(memberA, afterApprove.body.call as { to: Address; data: Hex });
@@ -318,19 +337,40 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   })) as bigint;
   assert.equal(residualAllowance, maxPrice - executedPrice);
 
-  // Lagging safe head must preserve confirmed proof & claim (200 waiting / heads_unsettled, NOT orphaned!).
+  // Lagging safe head must re-verify fresh and return waiting (confirmedSteps: []) while preserving permanent claim.
   safeLagBlockHex = `0x${(buyBlockBeforeLag - 1n).toString(16)}`;
   const laggedResume = await post("/api/pirate-names/auctions/resume", { intentId: buyIntentId });
   assert.equal(laggedResume.status, 200);
   assert.equal(laggedResume.body.status, "waiting");
+  assert.equal(laggedResume.body.outcome, "waiting");
   assert.equal(laggedResume.body.reason, "heads_unsettled");
-  assert.ok(store.hasTxClaim(31337, buyTx.hash), "lagging safe head must NOT release tx claim");
+  assert.deepEqual(laggedResume.body.confirmedSteps, []);
+  assert.ok(store.hasTxClaim(31337, buyTx.hash), "lagging safe head must NOT release permanent tx claim");
   safeLagBlockHex = null;
 
-  // Subsequent resume readback after safe catches up still returns executedTerms and actualBuyer.
+  // Unclosed placeholder blockHash on claimed final tx must also return waiting (NEVER settled!).
+  receiptOverride = { txHash: buyTx.hash, mode: "placeholder" };
+  const placeholderResume = await post("/api/pirate-names/auctions/resume", { intentId: buyIntentId });
+  assert.equal(placeholderResume.status, 200);
+  assert.equal(placeholderResume.body.status, "waiting");
+  assert.equal(placeholderResume.body.outcome, "waiting");
+  assert.deepEqual(placeholderResume.body.confirmedSteps, []);
+
+  // Re-inclusion revert on claimed final buy tx must return failed + paidNothing: true (NEVER settled!).
+  receiptOverride = { txHash: buyTx.hash, mode: "reverted" };
+  const revertedForkResume = await post("/api/pirate-names/auctions/resume", { intentId: buyIntentId });
+  assert.equal(revertedForkResume.status, 200);
+  assert.equal(revertedForkResume.body.status, "failed");
+  assert.equal(revertedForkResume.body.outcome, "failed");
+  assert.equal(revertedForkResume.body.paidNothing, true);
+  assert.deepEqual(revertedForkResume.body.confirmedSteps, []);
+  receiptOverride = null;
+
+  // Subsequent resume readback after safe catches up re-verifies fresh and returns executedTerms and actualBuyer.
   const readbackSettled = await post("/api/pirate-names/auctions/resume", { intentId: buyIntentId });
   assert.equal(readbackSettled.status, 200);
   assert.equal(readbackSettled.body.status, "settled");
+  assert.equal(readbackSettled.body.outcome, "done");
   assert.equal(readbackSettled.body.actualBuyer, memberA.address);
   assert.equal((readbackSettled.body.executedTerms as Record<string, unknown>).price, String(executedPrice));
 
@@ -479,6 +519,27 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   });
   assert.equal(memberABetaBuy.status, 200);
   const memberABetaIntentId = memberABetaBuy.body.intentId as Hex;
+
+  // Test expired-buy resume blocking BEFORE handing out approveAllowance (409 deadline_passed).
+  await stack.publicClient.waitForTransactionReceipt({
+    hash: await walletClient(memberA).writeContract({ address: stack.paymentToken, abi: ERC20_MIN_ABI, functionName: "approve", args: [auction, 0n] }),
+  });
+  await stack.settle();
+  const shortDeadline = (await stack.currentNow()) + 65n;
+  currentAuth = { subject: "member-a", role: "member", wallet: memberA.address, csrfVerified: true };
+  const expiredBuyPrev = await post("/api/pirate-names/member/auctions/4/buy", {
+    enrollmentEpoch: 1, maxPrice: "5000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String(shortDeadline),
+  });
+  assert.equal(expiredBuyPrev.status, 200);
+  assert.equal(expiredBuyPrev.body.step, "approveAllowance");
+  const expiredBuyIntentId = expiredBuyPrev.body.intentId as Hex;
+
+  // Advance past shortDeadline while lot 4 is STILL active (t5 + 100 < t5 + 200): resume MUST reject 409 deadline_passed before handing out approveAllowance!
+  await stack.testClient.setNextBlockTimestamp({ timestamp: shortDeadline + 10n });
+  await stack.settle();
+  const expiredResume = await post("/api/pirate-names/auctions/resume", { intentId: expiredBuyIntentId });
+  assert.equal(expiredResume.status, 409);
+  assert.equal(expiredResume.body.error, "deadline_passed");
 
   // Advance past lot 4 endTime so it ends unsold (lot 2 "gamma" remains active until t3 + 5000).
   await stack.testClient.setNextBlockTimestamp({ timestamp: t5 + 300n });

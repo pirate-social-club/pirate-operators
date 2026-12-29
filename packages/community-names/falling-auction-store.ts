@@ -1,4 +1,4 @@
-// Dedicated SQLite store for V5 falling-price auction intents and canonical tx claims.
+// Dedicated SQLite store for V5 falling-price auction intents and permanent final tx claims.
 // Refuses claims, policy, or payment databases; uses atomic BEGIN IMMEDIATE versioned updates.
 import { DatabaseSync } from "node:sqlite";
 import type { Address, Hex } from "viem";
@@ -46,12 +46,8 @@ export type AuctionIntentPayload =
     };
 
 export type AuctionIntentProgress = {
-  readonly status: "pending" | "settled" | "conflict";
   readonly pendingTxHashes: readonly Hex[];
-  readonly confirmedSteps: readonly ConfirmedAuctionStep[];
-  readonly executedTerms?: ExecutedAuctionTerms;
-  readonly actualBuyer?: Address;
-  readonly conflict?: string;
+  readonly claimedFinalTxHash: Hex | null;
 };
 
 export type StoredAuctionIntent = {
@@ -59,10 +55,7 @@ export type StoredAuctionIntent = {
   readonly pin: AuctionPin; readonly createdAtMs: number; readonly progress: AuctionIntentProgress; readonly version: number;
 };
 
-export type TxClaimMutation = {
-  readonly claim?: readonly { readonly chainId: number; readonly txHash: Hex; readonly kind: string }[];
-  readonly release?: readonly { readonly chainId: number; readonly txHash: Hex }[];
-};
+export type FinalTxClaim = { readonly chainId: number; readonly txHash: Hex; readonly kind: string };
 
 export type AdvanceResult =
   | { readonly ok: true; readonly intent: StoredAuctionIntent }
@@ -71,7 +64,7 @@ export type AdvanceResult =
 export interface FallingAuctionStore {
   get(intentId: Hex): StoredAuctionIntent | undefined;
   create(intent: Omit<StoredAuctionIntent, "progress" | "version">): StoredAuctionIntent;
-  advance(current: StoredAuctionIntent, next: AuctionIntentProgress, txClaims?: TxClaimMutation): AdvanceResult;
+  advance(current: StoredAuctionIntent, next: AuctionIntentProgress, claimTx?: FinalTxClaim): AdvanceResult;
   hasTxClaim(chainId: number, txHash: Hex): boolean;
 }
 
@@ -112,7 +105,7 @@ export function sqliteFallingAuctionStore(sqlitePath: string): FallingAuctionSto
     get: (intentId) => withDb((db) => find(db, intentId)),
     create: (intent) => withDb((db) => {
       const id = intent.intentId.toLowerCase() as Hex;
-      const initial: AuctionIntentProgress = { status: "pending", pendingTxHashes: [], confirmedSteps: [] };
+      const initial: AuctionIntentProgress = { pendingTxHashes: [], claimedFinalTxHash: null };
       db.exec("BEGIN IMMEDIATE");
       try {
         db.prepare("INSERT INTO falling_auction_intents (id, immutable, progress, version) VALUES (?, ?, ?, 0) ON CONFLICT(id) DO NOTHING")
@@ -122,27 +115,22 @@ export function sqliteFallingAuctionStore(sqlitePath: string): FallingAuctionSto
         return stored;
       } catch (err) { db.exec("ROLLBACK"); throw err; }
     }),
-    advance: (current, next, txClaims) => withDb((db) => {
+    advance: (current, next, claimTx) => withDb((db) => {
       const id = current.intentId.toLowerCase() as Hex;
-      const normalized: AuctionIntentProgress = { ...next, pendingTxHashes: next.pendingTxHashes.slice(0, MAX_PENDING_TX_HASHES) };
       db.exec("BEGIN IMMEDIATE");
       try {
-        for (const rel of txClaims?.release ?? []) {
-          db.prepare("DELETE FROM falling_auction_tx_claims WHERE chain_id = ? AND tx_hash = ? AND intent_id = ?").run(rel.chainId, rel.txHash.toLowerCase(), id);
-        }
-        const nowMs = Date.now();
-        for (const cl of txClaims?.claim ?? []) {
-          const hash = cl.txHash.toLowerCase();
-          const existing = db.prepare("SELECT intent_id FROM falling_auction_tx_claims WHERE chain_id = ? AND tx_hash = ?").get(cl.chainId, hash) as { intent_id: string } | undefined;
+        if (claimTx) {
+          const hash = claimTx.txHash.toLowerCase();
+          const existing = db.prepare("SELECT intent_id FROM falling_auction_tx_claims WHERE chain_id = ? AND tx_hash = ?").get(claimTx.chainId, hash) as { intent_id: string } | undefined;
           if (existing && existing.intent_id !== id) { db.exec("ROLLBACK"); return { ok: false, reason: "tx_already_claimed" }; }
           if (!existing) {
-            db.prepare("INSERT INTO falling_auction_tx_claims (chain_id, tx_hash, intent_id, kind, claimed_at_ms) VALUES (?, ?, ?, ?, ?)").run(cl.chainId, hash, id, cl.kind, nowMs);
+            db.prepare("INSERT INTO falling_auction_tx_claims (chain_id, tx_hash, intent_id, kind, claimed_at_ms) VALUES (?, ?, ?, ?, ?)").run(claimTx.chainId, hash, id, claimTx.kind, Date.now());
           }
         }
-        const res = db.prepare("UPDATE falling_auction_intents SET progress = ?, version = version + 1 WHERE id = ? AND version = ?").run(encode(normalized), id, current.version);
+        const res = db.prepare("UPDATE falling_auction_intents SET progress = ?, version = version + 1 WHERE id = ? AND version = ?").run(encode(next), id, current.version);
         if (res.changes !== 1) { db.exec("ROLLBACK"); return { ok: false, reason: "version_conflict" }; }
         db.exec("COMMIT");
-        return { ok: true, intent: { ...current, progress: normalized, version: current.version + 1 } };
+        return { ok: true, intent: { ...current, progress: next, version: current.version + 1 } };
       } catch (err) { db.exec("ROLLBACK"); throw err; }
     }),
     hasTxClaim: (chainId, txHash) => withDb((db) => Boolean(db.prepare("SELECT 1 FROM falling_auction_tx_claims WHERE chain_id = ? AND tx_hash = ?").get(chainId, txHash.toLowerCase()))),
