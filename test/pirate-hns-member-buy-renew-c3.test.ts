@@ -2019,7 +2019,7 @@ test("Live Anvil V5: paid buy, rollback replays in both orders, empty-DB restart
   assert.equal(qB.data.expectedExpiry, anchorE0.toString());
 
   // Snapshot before any approval/renewal so we can replay both mining orders cleanly.
-  const snapBaseline = await stack.testClient.snapshot();
+  let snapBaseline = await stack.testClient.snapshot();
 
   // Helper to obtain the renew calldata for a quote after approving.
   const approveA = qA.data.call as { to: Address; data: Hex };
@@ -2045,6 +2045,7 @@ test("Live Anvil V5: paid buy, rollback replays in both orders, empty-DB restart
     ["B-then-A", approveB, renewCallB, approveA, renewCallA],
   ] as const) {
     await stack.testClient.revert({ id: snapBaseline });
+    snapBaseline = await stack.testClient.snapshot();
     const bal0 = await readUsdmBalance(memberA);
     const rev0 = await totalRevenue();
 
