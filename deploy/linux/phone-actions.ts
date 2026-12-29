@@ -178,7 +178,10 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     if (upload !== fileSocket) return refuse(403);
     const limit = preflight ? 0 : route.limit;
     if ((!limit && headers.has("transfer-encoding")) || Number(headers.get("content-length")) > limit) return refuse(413);
-    res.setTimeout(upload ? times.idleMs : times.controlMs, () => res.destroy());
+    // Let idle/pace send a 409/503 refusal at idleMs before the raw socket
+    // timeout destroys upload.sock without a response (which leaves Caddy's
+    // reverse_proxy waiting on the stalled client body).
+    res.setTimeout(upload ? times.idleMs * 2 : times.controlMs, () => res.destroy());
     res.setHeader("Access-Control-Allow-Origin", origin);
     const { answer } = route;
     res.setHeader("Access-Control-Expose-Headers", [...answer.fields, ...(upload ? [restartHeader] : [])].join(", "));
