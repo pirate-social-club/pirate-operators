@@ -469,10 +469,12 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
         ? staleStoreResponse(claimed) ?? json({ status: "late", outcome: "late", intentId: intent.intentId, reason: "lot_already_sold", actualBuyer: winner, paidNothing: true, confirmedSteps: [] })
         : json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "transaction_hash_required", confirmedSteps: [] });
     }
-    if (safeB.lot.status === LOT_STATUS.Cancelled || (safeB.lot.status === LOT_STATUS.Active && v.reader.block.timestamp > safeB.lot.endTime) || revertedFinal) {
+    if (safeB.lot.status === LOT_STATUS.Cancelled || (safeB.lot.status === LOT_STATUS.Active && (v.reader.block.timestamp > safeB.lot.endTime || v.reader.block.timestamp > intent.payload.deadline))) {
       await v.finish();
-      return staleStoreResponse(claimed) ?? json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason: revertedFinal ? "transaction_reverted" : safeB.lot.status === LOT_STATUS.Cancelled ? "lot_cancelled" : "auction_ended", paidNothing: true, confirmedSteps: [] });
+      const reason = safeB.lot.status === LOT_STATUS.Cancelled ? "lot_cancelled" : v.reader.block.timestamp > safeB.lot.endTime ? "auction_ended" : "deadline_passed";
+      return staleStoreResponse(claimed) ?? json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason, paidNothing: true, confirmedSteps: [] });
     }
+    if (revertedFinal) { await v.finish(); return json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "deadline_not_elapsed", confirmedSteps: [] }); }
     if (wallet !== intent.scope.signerWallet) { await v.finish(); throw new ApiError(403, "wallet_mismatch"); }
     requireActiveTld(options, intent.scope.tld, intent.scope.enrollmentEpoch);
     checkEntranceForbidden(options, intent.scope.tld, intent.payload.label);

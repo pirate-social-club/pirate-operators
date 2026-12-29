@@ -629,12 +629,16 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   assert.equal(expiredBuyPrev.body.step, "approveAllowance");
   const expiredBuyIntentId = expiredBuyPrev.body.intentId as Hex;
 
-  // Advance past shortDeadline while lot 4 is STILL active (t5 + 100 < t5 + 200): resume MUST reject 409 deadline_passed before handing out approveAllowance!
+  // Advance past shortDeadline while lot 4 is STILL active (t5 + 100 < t5 + 200): resume MUST block approveAllowance handoff and return failed/deadline_passed/paidNothing: true once safe passes deadline!
   await stack.testClient.setNextBlockTimestamp({ timestamp: shortDeadline + 10n });
   await stack.settle();
   const expiredResume = await post("/api/pirate-names/auctions/resume", { intentId: expiredBuyIntentId });
-  assert.equal(expiredResume.status, 409);
-  assert.equal(expiredResume.body.error, "deadline_passed");
+  assert.equal(expiredResume.status, 200);
+  assert.equal(expiredResume.body.status, "failed");
+  assert.equal(expiredResume.body.outcome, "failed");
+  assert.equal(expiredResume.body.reason, "deadline_passed");
+  assert.equal(expiredResume.body.paidNothing, true);
+  assert.equal(expiredResume.body.call, undefined);
 
   // Advance past lot 4 endTime so it ends unsold (lot 2 "gamma" remains active until t3 + 5000).
   await stack.testClient.setNextBlockTimestamp({ timestamp: t5 + 300n });
@@ -849,6 +853,47 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   const disabledResume = await post("/api/pirate-names/auctions/resume", { intentId: waveIntentId });
   assert.equal(disabledResume.status, 409);
   assert.equal(disabledResume.body.error, "sales_disabled");
+
+  // (f) Chain-proven paidNothing rule: reverted buy while lot 5 is Active and safe.timestamp <= deadline returns waiting/deadline_not_elapsed (no paidNothing); after safe passes deadline returns failed + paidNothing: true.
+  await stack.writeReg(0, "setSalesEnabled", [ns2, true]);
+  await stack.publicClient.waitForTransactionReceipt({
+    hash: await walletClient(memberA).writeContract({ address: stack.paymentToken, abi: ERC20_MIN_ABI, functionName: "approve", args: [auction, 10_000_000n] }),
+  });
+  await stack.settle();
+  const revDeadline = (await stack.currentNow()) + 120n;
+  currentAuth = { subject: "member-a", role: "member", wallet: memberA.address, csrfVerified: true };
+  const revBuyPrev = await post("/api/pirate-names/member/auctions/5/buy", {
+    enrollmentEpoch: 1, expectedLotHash: lot5Hash, maxPrice: "5000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String(revDeadline),
+  });
+  assert.equal(revBuyPrev.status, 200);
+  assert.equal(revBuyPrev.body.step, "buy");
+  const revBuyIntentId = revBuyPrev.body.intentId as Hex;
+  // Drop allowance to 0 so the signed buy tx reverts on-chain while lot 5 remains Active and safe.timestamp <= revDeadline.
+  await stack.publicClient.waitForTransactionReceipt({
+    hash: await walletClient(memberA).writeContract({ address: stack.paymentToken, abi: ERC20_MIN_ABI, functionName: "approve", args: [auction, 0n] }),
+  });
+  const revCall = revBuyPrev.body.call as { to: Address; data: Hex };
+  const revHash = await walletClient(memberA).sendTransaction({ to: revCall.to, data: revCall.data, value: 0n, gas: 500_000n });
+  const revReceipt = await stack.publicClient.waitForTransactionReceipt({ hash: revHash });
+  assert.equal(revReceipt.status, "reverted");
+  await stack.settle();
+
+  const beforeDeadlineRes = await post("/api/pirate-names/auctions/resume", { intentId: revBuyIntentId, transactionHash: revHash });
+  assert.equal(beforeDeadlineRes.status, 200);
+  assert.equal(beforeDeadlineRes.body.status, "waiting");
+  assert.equal(beforeDeadlineRes.body.outcome, "waiting");
+  assert.equal(beforeDeadlineRes.body.reason, "deadline_not_elapsed");
+  assert.equal(beforeDeadlineRes.body.paidNothing, undefined);
+
+  // Advance safe past revDeadline (lot 5 still Active until t6 + 2000): now chain proves buy can never succeed -> failed + paidNothing: true.
+  await stack.testClient.setNextBlockTimestamp({ timestamp: revDeadline + 10n });
+  await stack.settle();
+  const afterDeadlineRes = await post("/api/pirate-names/auctions/resume", { intentId: revBuyIntentId });
+  assert.equal(afterDeadlineRes.status, 200);
+  assert.equal(afterDeadlineRes.body.status, "failed");
+  assert.equal(afterDeadlineRes.body.outcome, "failed");
+  assert.equal(afterDeadlineRes.body.reason, "deadline_passed");
+  assert.equal(afterDeadlineRes.body.paidNothing, true);
 
   // 7. Verify zero write RPCs from API handler and claims DB bytes untouched after cove fixture setup.
   assert.equal(forbiddenRpcCount, 0);
