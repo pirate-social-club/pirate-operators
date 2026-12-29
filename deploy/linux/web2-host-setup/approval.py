@@ -64,8 +64,12 @@ class ApprovalSteps(Record):
                 raise Stop("waiting_for_current_block", 3, checks=waiting)
             require(report["ok"] or later, "preflight_refused", refusals=[])
             if silent:
+                # A Handshake main address stays closed until its registrar has approved this very server.
+                without = ("is registered, so setup goes on. But it opens only after the registrar has approved this server, and that needs the "
+                           "registration service with its database: bring them back. " if "hostnameMode" in self.c else
+                           "is registered and comes back without it. ")
                 print(json.dumps({"status": "registration_service_silent", "next": "The registration service does not answer. This community "
-                                  "is registered and comes back without it. Check that the signing, publishing and recognition services are still there."}), flush=True)
+                                  + without + "Check that the signing, publishing and recognition services are still there."}), flush=True)
         self.writers()  # One can have appeared since the folders were clear.
         return True
 

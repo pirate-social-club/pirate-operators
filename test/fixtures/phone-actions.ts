@@ -31,6 +31,8 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
       const digit = token === auth("b") ? "2" : token === auth("c") ? "3" : token === auth("e") ? "4" : token === auth("f") ? "5" : "1";
       return void res.end(JSON.stringify({ communityId: "0x" + "ab".repeat(32), accountId: digit + id.slice(1) }));
     }
+    if (req.url === prefix + "live/active") return void res.end('{"active":null}');
+    if (req.url === "/api/named/challenge") return void res.end('{"id":"1"}');
     if (req.url === segment) {
       assert.equal(req.headers["content-length"], "2");
       assert.equal(req.headers["x-live-capture"], id);
@@ -47,8 +49,8 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
     req.on("data", chunk => { received += chunk.length; });
     req.on("end", () => res.end('{"uploaded":true}'));
   });
-  function start(digit: string, target = path, extra = {}) {
-    const client = request({ host: "127.0.0.1", ca, servername: "", agent: false, path: target,
+  function start(digit: string, target = path, extra = {}, localAddress?: string) {
+    const client = request({ host: "127.0.0.1", localAddress, ca, servername: "", agent: false, path: target,
       checkServerIdentity: (_, peer) => checkServerIdentity(ip, peer), signal: AbortSignal.timeout(9000),
       method: "PUT", headers: { Host: ip, Origin: page, Authorization: auth(digit),
         "Content-Type": "audio/mpeg", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty", ...extra } });
@@ -108,7 +110,7 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
     client.end("a");
     return result;
   };
-  for (const [i, token] of ["e", "e", "f", "f"].entries()) assert.equal(await pending(token, i), 204);
+  for (const [i, token] of ["e", "e"].entries()) assert.equal(await pending(token, i), 204);
   assert.equal(await refused(() => {
     const full = start("c");
     full.client.end("z");
@@ -228,5 +230,29 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
   assert.equal(await send(segment, piece(1)), 200);
   assert.equal(await send(segment, piece(1)), 200);
   assert.equal(recorded, "xx");
+
+  // The phones share 50 places before any upload has one of its own. Pieces
+  // for an answer that is kept already must leave them to everybody else.
+  const kept = { "X-Pirate-Upload": "8" + id.slice(1) + " 0 2", "Content-Length": 2 };
+  const once = start("a", path, kept);
+  once.client.end("xy");
+  assert.equal(await once.result, 200);
+  const crowd = Array.from({ length: 51 }, (_, i) => {
+    const again = start("a", path, kept, "127.0.0." + (2 + i % 3));
+    again.client.write("x");
+    return again;
+  });
+  try {
+    await delay(300);
+    const inTime = <T>(work: Promise<T>) => Promise.race([work, delay(1000).then(() => null)]);
+    const live = start("a", segment, { ...media, "X-Pirate-Upload": "9" + id.slice(1) + " 0 2", "Content-Length": 2 });
+    live.client.end("xx");
+    const [feed, signIn, file] = await Promise.all([inTime(read("/api/feed")), inTime(read("/api/named/challenge",
+      { Origin: page, "Content-Type": "application/json", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty" },
+      "POST", ip, "", undefined, "{}")), inTime(live.result)]);
+    assert.deepEqual([feed?.status, signIn?.status, file], [200, 200, 200], "repeated pieces kept the shared places");
+  } finally {
+    for (const { client } of crowd) client.destroy();
+  }
 
 }

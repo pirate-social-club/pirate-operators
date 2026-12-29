@@ -137,6 +137,88 @@ test("a copy without private Live takes no writer, and memberships keep the veri
   await permit(policy);
 });
 
+// Providers rebuild a server under its old address, and its owner could never come back. Allowed
+// too widely, the old machine or a snapshot of it opens on the decision that it already has.
+test("a rebuilt server comes back under its old address, and stays closed until the new decision", async t => {
+  const f = await closedCopy(t, false);
+  const { request, look, leaf, approval, ids, original } = f, { state, oldServer: serverIpv4 } = request;
+  const placed = await placeHostReturn({ ...request, serverIpv4, hostnameMode: "hns-primary" }, look);
+  assert("names" in placed && placed.names?.hns && "primary" in placed.names.hns);
+  const { tls } = placed.names.hns.primary, rebuilt = await f.moved(tls);
+  const moved = { ...rebuilt, facts: { ...rebuilt.facts, serverIpv4 } };
+  const hostFingerprint = await measuredHostFingerprint(moved.facts), placement = { ipv4: serverIpv4, ipv6: null, hostFingerprint };
+  const { ingress } = (await composeHost(moved)).provision.bindingPolicyBody;
+  assert.deepEqual(ingress.tls, { kind: "hns-primary", entrance: tls, placement });
+  assert.equal(await primaryAdmission(ingress, ids, true), "hns_primary_approval_mismatch");
+  await acceptPrimaryApproval(ingress, ids, issue({ ...approval, ...placement, sequence: 5 }));
+  assert.equal(await primaryAdmission(ingress, ids, true), null);
+
+  // The old server cannot be asked at an address that leads here. What it sends still gives it away.
+  const file = join(request.setup, "provision.json"), plans = join(state, "plans");
+  await f.put(file, (await composeHost(moved)).provision);
+  await permitHostReturn({ state, plans, issuerDir: moved.facts.paths.issuer, provision: file });
+  const { readAt } = JSON.parse(await readFile(join(state, "returned/site.json"), "utf8")) as ReturnedSite;
+  await assert.rejects(finishCommunityReturn({ maintenance: join(state, "maintenance"), plans, hostFingerprint, now: () => readAt + 300_001,
+    stores: { database: join(state, "data/db") }, plan: f.nativePlan(hostFingerprint), migrationPlan: async () => f.plan,
+    sourceHead: request.sourceHead, look: { ...look, primaryPins: leaf.allowedSpkiSha256 },
+    assertStopped: async () => {}, assertApproved: async () => assert.fail("unsettled transactions"),
+    transactions: async address => address === original.addresses.operator ? 6 : 5 }), /community_return_keys_in_use/);
+});
+
+test("private Live comes back on a rebuilt server with the same address, and only with a new writer", async t => {
+  const f = await closedCopy(t, true);
+  const { request, policy, look, approval, ids } = f, { state, setup, oldServer: serverIpv4 } = request, { live } = policy;
+  assert(live?.enabled && "privateWriter" in live && live.privateWriter);
+  const writer = { serviceHash: "8".repeat(64), paidOwner: "0x" + "8".repeat(40) };
+  const placed = await placeHostReturn({ ...request, serverIpv4, hostnameMode: "hns-primary", writer }, look);
+  assert("names" in placed && placed.names?.hns && "primary" in placed.names.hns);
+  const { tls } = placed.names.hns.primary, { facts } = await f.moved(tls, writer.serviceHash);
+  const hostFingerprint = await measuredHostFingerprint(facts), placement = { ipv4: serverIpv4, ipv6: null, hostFingerprint };
+  const ingress = { ...policy.ingress, tls: { kind: "hns-primary" as const, entrance: tls, placement } };
+  assert.equal(await primaryAdmission(ingress, ids, true), "hns_primary_approval_mismatch");
+  await acceptPrimaryApproval(ingress, ids, issue({ ...approval, ...placement, sequence: 5 }));
+  assert.equal(await primaryAdmission(ingress, ids, true), null);
+  // The same address does not make the old writer the new one.
+  const file = join(setup, "provision.json");
+  const permit = async (privateWriter: object) => {
+    await f.put(file, { bindingPolicyBody: { ...policy, hostFingerprint, live: { ...live, paidOwner: writer.paidOwner, privateWriter } } });
+    return permitHostReturn({ state, plans: join(state, "plans"), issuerDir: facts.paths.issuer, provision: file });
+  };
+  await assert.rejects(permit(live.privateWriter), /private_live_writer_reused/);
+  await permit({ ...live.privateWriter, serviceIP: serverIpv4, serviceHash: writer.serviceHash, playbackHash: "9".repeat(64) });
+});
+
+test("the old machine is refused with either address, before anything is placed and again when composing", async t => {
+  const f = await closedCopy(t, false);
+  const { request, look, leaf, policy, original } = f, { opened, state, oldServer, serverIpv4 } = request;
+  await new Promise<void>(resolve => f.prior.close(() => resolve()));
+  const { ingress } = policy;
+  assert(ingress.tls.kind === "hns-primary" && ingress.tls.placement);
+  // The lost site ran here: its signed policy names this very machine.
+  const hostFingerprint = await measuredHostFingerprint(f.replacement(leaf, original).facts);
+  const here = { bindingPolicy: f.sign({ ...policy, hostFingerprint,
+    ingress: { ...ingress, tls: { ...ingress.tls, placement: { ...ingress.tls.placement, hostFingerprint } } } }) };
+  const backend = "state/service/service-secrets/backend.json", signed = await readFile(join(opened, backend), "utf8");
+  const place = (address: string) => placeHostReturn({ ...request, serverIpv4: address, hostnameMode: "hns-primary" }, look);
+  const inventory = async () => (await readdir(dirname(state), { recursive: true })).sort();
+  const before = await inventory();
+  await f.put(join(opened, backend), here);
+  for (const address of [serverIpv4, oldServer]) {
+    await assert.rejects(place(address), { message: "community_return_other_machine" });
+    assert.deepEqual(await inventory(), before);
+  }
+  assert.deepEqual([f.methods, f.reads], [[], []]);
+
+  await f.put(join(opened, backend), signed);
+  const placed = await place(serverIpv4);
+  assert("names" in placed && placed.names?.hns && "primary" in placed.names.hns);
+  const moved = await f.moved(placed.names.hns.primary.tls);
+  await composeHost(moved);
+  await f.put(join(state, "returned", backend), here);
+  for (const address of [serverIpv4, oldServer])
+    await assert.rejects(composeHost({ ...moved, facts: { ...moved.facts, serverIpv4: address } }), { message: "community_return_other_machine" });
+});
+
 test("move an approved primary without Live to a closed replacement", async t => {
   const f = await closedCopy(t, false);
   assert.equal(Object.hasOwn(f.policy, "live"), false);

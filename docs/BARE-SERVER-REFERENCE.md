@@ -88,7 +88,7 @@ Paid storage has these limits. Tell the host and any sponsor before they rely on
 
 - It must be in the first signed policy of a fresh installation. It cannot be added, removed or swapped for storage you already hold by an upgrade, which stops with `web2_live_paid_fresh_only`. A site that has it can still take an upgrade, under [the rules below](BARE-SERVER-BUILDER.md#upgrade-a-site-with-paid-live).
 - The payer needs a direct browser wallet on Gnosis, chain `100`. A smart account is refused. The wallet needs xBZZ for storage and xDAI for fees. These are real funds, even though the community is on a testnet.
-- The payer signs in on the invitation with the browser wallet that pays, and the purchase must come from that address. This sign-in lasts a day, belongs to that one link, and after reserving moves on to the payment of that order alone. Whoever opens the payment link directly signs in there. It makes no member and leaves a host in the same browser signed in. The hosted signing window is not used, because its accounts cannot pay on Gnosis. No payment with real funds has been made through these pages yet.
+- The payer signs in on the invitation with the browser wallet that pays, and the purchase must come from that address. This sign-in lasts a day, belongs to that one link, and after reserving moves on to the payment of that order alone. Whoever opens the payment link directly signs in there. It makes no member and leaves a host in the same browser signed in. The hosted signing window is not used, because its accounts cannot pay on Gnosis. Two test Lives were paid through these pages with real funds, with a program in place of the wallet. Nobody has paid with an ordinary browser wallet yet.
 
 ### Prepare Rewards
 
@@ -1514,6 +1514,7 @@ After the first run, only `services`, `recognition`, `caddy` and, until the revi
 | Setup code | Meaning |
 | --- | --- |
 | `setup_part_changed`, `setup_program_not_from_this_release` | Extract the program and its folder again from this shipment |
+| `dance_tools_missing` | Dance needs `ffmpeg` and `ffprobe` of the same version 6.1 with the encoders `libx264` and `aac`. Run `sudo apt-get install --yes ffmpeg`, then setup again |
 | `service_user_must_be_uid_1000` | `serviceUser` names an account, but `existing` has ID `1000`. Remove `serviceUser` |
 | `state_directory_not_empty`, `release_already_installed`, `port_in_use` | This is not a new host. Nothing was changed |
 | `state_owner_mismatch` | Another installation owns the state folder. Nothing in it was changed. Do not continue this setup |
@@ -1596,7 +1597,7 @@ Only for a site whose own address is a Handshake name. Its registrar must name t
 | `enrollmentId` | `.prepared.enrollmentId` in the same file |
 | `ipv4`, `hostFingerprint` | `.body.ingress.tls.placement` in `$KEYS/signed/binding-policy.json` |
 | `spkiSha256` | The digest printed by the command below |
-| `previousSequence` | The number `0` for the first approval. For a recheck, `.body.sequence` in `$STATE/wizard/primary-approval.json` |
+| `previousSequence` | The number `0` for the first approval. For a recheck or a new server, the newest approval in the registrar’s database. It must not be lower than `.body.sequence` in `$STATE/wizard/primary-approval.json` of the site. If it is, the registrar’s operator first [puts the missing approvals back](self-hosting/community-return.md#a-community-with-a-handshake-address) |
 
 `hostFingerprint` and `spkiSha256` are 64 lowercase hex characters without `0x`. The administrator prints the second from the certificate that the signed policy names. It is the digest of the public key, not of the certificate.
 

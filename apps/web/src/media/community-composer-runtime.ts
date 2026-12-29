@@ -38,11 +38,15 @@ import { CoverError } from "./community-song-cover.ts";
 import { communityHttp, CommunityPortError } from "./community-http.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
 import { bindCommunitySongJob } from "./community-job-binding.ts";
+import type { MediaClient } from "./client.ts";
+import { watchPostedVideo } from "./video-watch.ts";
 import { SONG_NOT_UPLOADED, SONG_REPLY_LOST_TEXT, songSavedReason } from "./reference/src/features/posts/song-submission/song-failure.ts";
 
 export interface CommunityRuntimeOptions {
   current(): CommunityHostContext | null;
   refreshFeed(): Promise<void>;
+  /** The community page's videos: whether one is on show, and reading them again. */
+  videos?: { listed(id: string): boolean; refresh(): void };
   /** Opt-in form preview only. There is no delivery or generation port. */
   trivia?: { ready(): boolean };
   /** Explicit native-browser harness seams; defaults are actual platform/HTTP. */
@@ -564,6 +568,19 @@ export function createCommunityComposerRuntime(
         },
       };
     };
+    const watched = new Set<string>();
+    /** The server has this video; its form can close. */
+    const watchVideo = (id: string, client: Pick<MediaClient, "status">) => {
+      const videos = options.videos;
+      if (!videos || !active() || watched.has(id)) return;
+      watched.add(id);
+      void watchPostedVideo({
+        status: () => client.status(id, owner.accountId, owner.signal),
+        listed: () => videos.listed(id),
+        refresh: videos.refresh,
+        signal: owner.signal,
+      }).finally(() => watched.delete(id));
+    };
     const check = (id: string) => {
       owner.assert();
       if (!items().some((item) => item.submissionId === id)) return;
@@ -637,6 +654,7 @@ export function createCommunityComposerRuntime(
       unchecked,
       observer,
       items,
+      watchVideo,
       triviaReady,
       geniusLink,
       setGeniusLink: (value: string) => {

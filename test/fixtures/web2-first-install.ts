@@ -27,20 +27,23 @@ const { authorFileList } = await import("../../deploy/linux/private-live-service
 
 // Supply only disposable release inputs. The installer and composer own the
 // request, receipt, policy, playback configuration and paired unit descriptions.
-async function layout(root: string, hostname: string, communityId = h("c")) {
+async function layout(root: string, hostname: string, communityId = h("c"), everything = false) {
+  const every = everything ? await import("./every-feature.ts") : undefined;
   const services = await hostServicesFixture(communityId, ["live"]);
   const tls = await sharedLeaf(root, "DNS:" + hostname, hostname);
-  const { stdout } = await promisify(execFile)("/usr/bin/python3", ["-B", "deploy/linux/split-migrations.py",
+  const split = () => promisify(execFile)("/usr/bin/python3", ["-B", "deploy/linux/split-migrations.py",
     "apps/community-wizard/infra/migrations", JSON.stringify(["0002_first_song.sql", "0028_study_grader_v5.sql",
       "0029_live.sql", "0031_live_paid_orders.sql", "0033_song_engagement.sql"])]);
-  const migrations = JSON.parse(stdout) as { name: string; sha256: string }[];
+  const migrations = every ? await every.everyMigration()
+    : JSON.parse((await split()).stdout) as { name: string; sha256: string }[];
   const plan = JSON.stringify({ schema: "pirate.linux-migration-plan/1", migrations });
   await writeFile(join(root, "migration-plan.json"), plan);
   const author = JSON.stringify(["source/deploy/bee-writer/private-live-author.ts", "toolchain/node"]);
   await mkdir(join(root, "toolchain"), { recursive: true });
   await writeFile(join(root, authorFileList), author);
   const files = Object.fromEntries([...migrations.map(m => ["sql/" + m.name, m.sha256]),
-    ["migration-plan.json", hash(plan)], [authorFileList, hash(author)], ...["application.mjs", "source/services/community-application.ts", "toolchain/node",
+    ["migration-plan.json", hash(plan)], [authorFileList, hash(author)], ...[...(every ? ["operator.mjs", "dance-renderer.mjs"] : []),
+      "application.mjs", "source/services/community-application.ts", "toolchain/node",
       "source/deploy/bee-writer/private-live-author.ts",
       ...["bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py"]
         .map(name => "source/deploy/bee-writer/" + name)].map(name => [name, hash(name)])]);
@@ -111,6 +114,7 @@ export async function firstInstall(t: TestContext, mode: string, feature: string
   const lines = createInterface({ input: child.stdout });
   let firstValidation = true;
   let hasKey = false;
+  const everything = feature === "all";
   let lookups = 0, pageLookups = 0;
   for await (const line of lines) {
     const { request, root, hostname, provision, evidence, interruptPlan, validate, ens, action, observedKey, identify,
@@ -122,8 +126,11 @@ export async function firstInstall(t: TestContext, mode: string, feature: string
         await journey(approved, issuer, choices, identities);
         visited = true;
       } finally {
-        child.stdin.end("done\n");
-        await closed;
+        if (everything && visited) child.stdin.write("done\n"); // Setup runs again on the site that was visited.
+        else {
+          child.stdin.end("done\n");
+          await closed;
+        }
       }
       continue;
     }
@@ -199,9 +206,13 @@ export async function firstInstall(t: TestContext, mode: string, feature: string
       continue;
     }
     if (root && mode.startsWith("member")) {
-      const base = await layout(root, hostname, journey ? directoryInstanceId(6343, h("a")) : undefined);
-      if (journey) {
-        const { web2Controller, web2Publisher } = await import("./web2-first-song-chain.ts");
+      const base = await layout(root, hostname, journey || everything ? directoryInstanceId(6343, h("a")) : undefined, everything);
+      const { web2Controller, web2Publisher } = await import("./web2-first-song-chain.ts");
+      if (everything) {
+        const { everyFeature, everyService } = await import("./every-feature.ts");
+        Object.assign(base, { features: everyFeature, publisher: web2Publisher.address.toLowerCase(),
+          services: await everyService(base.services.communityId, web2Controller.address.toLowerCase()) });
+      } else if (journey) {
         Object.assign(base, { publisher: web2Publisher.address.toLowerCase() });
         Object.assign(base.services, { controller: web2Controller.address.toLowerCase(),
           songEngagement: { requested: true, veryAppId: "offline-song" } });
@@ -237,7 +248,8 @@ export async function firstInstall(t: TestContext, mode: string, feature: string
       }
     }
     const reply = ens ? await runHostCompose(action, ens).catch(error => ({ error: hostComposeError(error) }))
-      : identify ? await runHostCompose("identities", identify).catch(error => ({ error: hostComposeError(error) }))
+      : identify ? await (everything ? (await import("./every-feature.ts")).everyIdentity(identify)
+        : runHostCompose("identities", identify)).catch(error => ({ error: hostComposeError(error) }))
       : validate ? await runHostCompose("validate-playback", validate).catch(error => ({ error: hostComposeError(error) }))
       : evidence ? await runHostCompose("playback-attempt", evidence).catch(error => ({ error: hostComposeError(error) }))
       : provision ? await prepare(provision) : root ? await layout(root, hostname)

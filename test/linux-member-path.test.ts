@@ -14,11 +14,12 @@ test("a phone opens a packed name, signs in, posts across an outage, plays both 
     assert(result.audio > 10 && result.video > 2 && result.signedOut);
   });
 
-test("an approved named phone page keeps its first verified upvote across a store restart",
+for (const feature of ["live", "all"]) test("an approved named phone page keeps its first verified upvote across a store restart with " + feature,
   { timeout: 360000 }, async t => {
     const run = await lowPortNamespace(t, 350000, true);
     if (!run) return t.skip("this host does not allow a private network namespace");
-    const report = await run(80, "--test", "--test-reporter=tap", join(import.meta.dirname, "fixtures/member-vote.ts"));
+    const report = await run(80, "--test", "--test-reporter=tap", `--test-name-pattern=with ${feature}$`,
+      join(import.meta.dirname, "fixtures/member-vote.ts"));
     t.diagnostic(report);
     assert.match(report, /^# pass 1$/m);
   });

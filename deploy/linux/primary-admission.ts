@@ -33,6 +33,23 @@ export function primaryPlacement(value: unknown): PrimaryPlacement {
   return { ipv4, ipv6, hostFingerprint };
 }
 
+/** A community must come back on another machine. The old one, or a snapshot of it, would open
+ * on the approval that it already has. A rebuilt server is another machine and may keep its address. */
+export function requireOtherMachine(policy: { hostFingerprint: string; ingress: PublicIngress }, next: PrimaryPlacement) {
+  const { tls } = policy.ingress;
+  assert(tls.kind === "hns-primary", "hns_primary_placement_invalid");
+  const prior = primaryPlacement(tls.placement);
+  assert(prior.hostFingerprint === policy.hostFingerprint && prior.hostFingerprint !== next.hostFingerprint &&
+    prior.ipv6 === next.ipv6, "community_return_other_machine");
+  return prior;
+}
+
+/** No address belongs to both servers, except the one that this server took over. */
+export function requireReturnAddresses(site: { own: string[]; old: string[] }, prior: PrimaryPlacement, next: PrimaryPlacement) {
+  assert(site.own.includes(next.ipv4) && site.old.includes(prior.ipv4) &&
+    site.old.every(ip => ip === next.ipv4 || !site.own.includes(ip)), "community_return_site_invalid");
+}
+
 export function requireRegistrarPins() {
   const keys = primaryRegistrarKeys;
   assert(keys.length >= 1 && keys.length <= 2 && new Set(keys.map(k => k.keyId)).size === keys.length &&

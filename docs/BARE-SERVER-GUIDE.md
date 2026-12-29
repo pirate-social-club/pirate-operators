@@ -387,13 +387,13 @@ The administrator does this. First compare the server’s SSH host key fingerpri
 ```sh
 sudo true && echo administrator_can_use_sudo
 sudo apt-get update
-sudo apt-get install --yes jq openssl python3 curl ca-certificates
+sudo apt-get install --yes jq openssl python3 curl ca-certificates rsync
 sudo ss -lntp '( sport = :80 or sport = :443 )'
 getent passwd 1000
 sudo ufw status
 ```
 
-If the site will have Dance, also run `sudo apt-get install --yes ffmpeg` now and check that `ffmpeg -version` and `ffprobe -version` both say 6.1, because the service does not start with Dance without that version of both.
+If the site will have Dance, also run `sudo apt-get install --yes ffmpeg` now and check that `ffmpeg -version` and `ffprobe -version` both say 6.1, because setup and the service refuse Dance without that version of both.
 
 Nothing may listen on ports 80 and 443. If `ufw` is active, run `sudo ufw allow 80/tcp` and `sudo ufw allow 443/tcp`. If user ID `1000` exists, setup uses that account for the site. On a fresh Ubuntu server it is often the administrator’s own account. That works. If it belongs to something else, use another server.
 
@@ -546,6 +546,8 @@ Skip this without an ENS name. Ask the release builder first whether your releas
 4. The owner copies the value from that page and sets it in the ENS app as the Content record of the name. This costs a small Ethereum fee, once. Then they choose Check once. The page keeps looking by itself until it says Connected. If it stops, the Check button is back.
 
 Setup makes the page and signs it. It publishes nothing and never changes the ENS name. The server renews the page every day and needs no further Ethereum fee. New songs and pictures appear by themselves, because the page reads the site each time it opens. If renewal keeps failing, the name’s row in Settings says “Needs attention”, and its page says what the owner can do. That is after three failures in a row, or after two days without a renewal. A published page works for seven days without one.
+
+If you put a snapshot of the whole server back that is older than the last “Publish update”, the server does not know the page that the name shows, and says that the name points to an unexpected page. It publishes and renews nothing until you act, and the page stops working seven days after its last renewal. At Filebase, point the name’s key back at the page that was published before, which must still be pinned there. Then choose “Check again”, “Confirm published page” and “Publish update” in the Wizard. The key and the ENS record stay the same. Nobody has tried this at Filebase itself yet.
 
 Do not use `ensName` together with `ensMirrorAdmissionFile`. Setup refuses that with `choices_ens_name_and_admission_file`.
 
@@ -2105,7 +2107,7 @@ The forced reset restarted the kernel without a clean stop. A power cut can also
 
 Skip this without Live. It covers storage paid for each stream. With storage you already hold, the host goes straight to the title and camera. In the first minutes after setup the live pages say “Waiting for the network to confirm this new community. Paying opens in a few minutes.” Nobody can pay before that ends. Then choose “Try again”, or open the link again.
 
-An order buys eight days of storage, and the site needs at least 96 hours left at the start, so pay less than four days before the event. The payer needs a direct browser wallet on Gnosis, chain `100`, with real xBZZ for the storage and a little xDAI for fees. Both are bought on public exchanges, and the amount is shown in the order. The payer signs in with that same wallet, not with the site’s signing window. Never send xBZZ or xDAI to the address a member or the host signs in with: it cannot be spent on Gnosis. Browser tests with a simulated wallet cover this, and nobody has paid this way with real funds yet, so try it before you agree on a date.
+An order buys eight days of storage, and the site needs at least 96 hours left at the start, so pay less than four days before the event. The payer needs a direct browser wallet on Gnosis, chain `100`, with real xBZZ for the storage and a little xDAI for fees. Both are bought on public exchanges, and the amount is shown in the order. The payer signs in with that same wallet, not with the site’s signing window. Never send xBZZ or xDAI to the address a member or the host signs in with: it cannot be spent on Gnosis. On 24 December 2026 two test Lives were paid on these pages with real xBZZ, about 5.6 each. A program stood in for the wallet, so nobody has paid with an ordinary browser wallet yet. One of the payments waited 16 minutes for a block. Both Lives broke off after four and seven minutes, and neither “End live” nor ten minutes on air is proven. So try it before you agree on a date.
 
 1. The host signs in with the `hostWallet` account and opens the site’s live page. Enter a title and choose “Continue to payment”. A host who pays, in a browser with the Gnosis wallet, chooses “Pay”, which opens the link in a new tab. Otherwise choose “Copy link” and send it to the payer.
 2. The payer opens the link in the browser that has the wallet, signs in with it and chooses “Reserve”. The page then goes on to the price by itself, and the host’s page shows it too. A host who pays stays signed in as host.

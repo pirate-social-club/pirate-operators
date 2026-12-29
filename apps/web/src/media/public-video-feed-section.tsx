@@ -6,6 +6,7 @@ import {
   type MediaFeedPage,
 } from "../../../../packages/community-media/contracts.ts";
 import type { ShellPublicVideo } from "../shell/interfaces.ts";
+import { sameJson } from "../shell/renew-feed.ts";
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import { reportContent } from "../shell/reference/community-share.ts";
 import { PostedVideo } from "./posted-video.tsx";
@@ -87,7 +88,7 @@ export function PublicVideoFeedSection(props: {
       (from !== null && value.cursor === from)
     )
       throw new Error("public_videos_invalid");
-    return { videos: value.items.map(shownVideo), cursor: value.cursor ?? null };
+    return { videos: value.items.map(keptVideo), cursor: value.cursor ?? null };
   }
   /** From the newest one again, as far back as before. */
   async function load() {
@@ -140,6 +141,16 @@ export function PublicVideoFeedSection(props: {
       )
       .finally(() => { next = undefined; }));
   }
+  /** A video read again that has not changed stays the same object: its card is
+   * rebuilt, and stops playing, when it is not. */
+  const items = new WeakMap<ShellPublicVideo, MediaFeedItem>();
+  const keptVideo = (item: MediaFeedItem): ShellPublicVideo => {
+    const before = read.find(({ id }) => id === item.id);
+    if (before && sameJson(items.get(before), item)) return before;
+    const video = shownVideo(item);
+    items.set(video, item);
+    return video;
+  };
   const shownVideo = (item: MediaFeedItem): ShellPublicVideo => ({
     id: item.id,
     title: item.title,

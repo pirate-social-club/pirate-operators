@@ -577,7 +577,7 @@ test(
         "utf8",
       ),
       readFile(
-        new URL("../packages/community-media/schema.sql", import.meta.url),
+        new URL("../apps/community-wizard/infra/migrations/0015_community_media.sql", import.meta.url),
         "utf8",
       ),
       readFile(
@@ -1305,7 +1305,7 @@ test(
       }
     });
 
-    await page.goto(`${origin}/#/`);
+    await page.goto(`${origin}/#/community`);
     await page
       .getByRole("heading", { name: "Local Dance Web2" })
       .waitFor({ state: "visible" });
@@ -1389,7 +1389,7 @@ test(
     // Case B: Switch to song with allowsDerivatives: true, upload 6s clip on phone camera surface, post & render via FFmpeg.
     // Re-enter the composer fresh to pick the next song.
     await page.goto("about:blank");
-    await page.goto(`${origin}/#/`);
+    await page.goto(`${origin}/#/community`);
     await page
       .getByRole("heading", { name: "Local Dance Web2" })
       .waitFor({ state: "visible" });
@@ -1438,9 +1438,9 @@ test(
     await page.screenshot({ path: screenshotReview });
 
     await publishBtn.click();
-    await pollUntil("FFmpeg render and composer return to home feed", async () => {
+    await pollUntil("FFmpeg render and composer return to the community page", async () => {
       await processingPromise;
-      return page.url().endsWith("/#/") && ffmpegRenderCount >= 1 ? true : null;
+      return page.url().endsWith("/#/community") && ffmpegRenderCount >= 1 ? true : null;
     });
 
     await page
@@ -1496,7 +1496,7 @@ test(
       }
     });
 
-    await signedOutPage.goto(`${origin}/#/`);
+    await signedOutPage.goto(`${origin}/#/community`);
     const sessionCheck = await signedOutPage.evaluate(async () => {
       const r = await fetch("/api/session");
       return { status: r.status, body: await r.json() };

@@ -9,7 +9,7 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
   ["member-approved", "live"], ["member-local", "live"], ["member-pause", "live"], ["member-key", "live"],
   ["member-visits", "live"], ["member-pointer", "live"], ["member-reentry", "live"], ["member-resume", "live"],
   ["member-resolver", "live"], ["member-preset", "live"],
-  ["member-visible", "live"], ["member-empty", "live"],
+  ["member-visible", "live"], ["member-empty", "live"], ["member-approved", "all"],
   ...["first", "retry"].flatMap(stage => ["self", "dot", "dots", "ipns", "rpc"].map(field =>
     [`member-${stage}-${field}`, "live"])),
   ["validFrom", "live"], ["expiresAt", "live"], ["metadata", "live"],
@@ -20,7 +20,7 @@ for (const [mode, feature] of [["primary", "live"], ["ordinary", "live"], ["prim
     if (mode.startsWith("member") && process.getuid!() === 0) {
       const run = await lowPortNamespace(t, 120000);
       assert(run);
-      const report = await run(80, "--test", "--test-reporter=tap", "--test-name-pattern=with " + mode + " live", import.meta.filename);
+      const report = await run(80, "--test", "--test-reporter=tap", `--test-name-pattern=with ${mode} ${feature}$`, import.meta.filename);
       assert.match(report, /# pass 1/);
       t.diagnostic(report);
       return;

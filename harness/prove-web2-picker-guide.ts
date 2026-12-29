@@ -622,7 +622,7 @@ test(
         "utf8",
       ),
       readFile(
-        new URL("../packages/community-media/schema.sql", import.meta.url),
+        new URL("../apps/community-wizard/infra/migrations/0015_community_media.sql", import.meta.url),
         "utf8",
       ),
       readFile(
@@ -1275,7 +1275,7 @@ test(
 
     // --- MEMBER 1 PHONE SESSION:
     // (a) Locked song Dance page offers New dance (every song is danceable);
-    // (b) Ordinary 6.5s video via Home Post -> Post a video stays feed-only;
+    // (b) Ordinary 6.5s video via the community page: Post -> Post a video stays feed-only;
     // (c) Permitted song Dance page shows New dance -> opens preselected composer with danceIntent: "new_choreography" -> auto-projects routine ---
     const member1Context = await browser.newContext({
       viewport: { width: 390, height: 844 },
@@ -1319,8 +1319,8 @@ test(
       "New dance is available on an old allowsDerivatives:false song",
     );
 
-    // (b) Ordinary 6.5s public video via Home Post -> Post a video does NOT become a routine.
-    await m1Page.goto(`${origin}/#/`);
+    // (b) Ordinary 6.5s public video via the community page: Post -> Post a video does NOT become a routine.
+    await m1Page.goto(`${origin}/#/community`);
     await m1Page
       .getByRole("heading", { name: "Local Dance Web2" })
       .waitFor({ state: "visible" });
@@ -1351,7 +1351,7 @@ test(
     );
     // Re-enter the composer fresh to pick the next song.
     await m1Page.goto("about:blank");
-    await m1Page.goto(`${origin}/#/`);
+    await m1Page.goto(`${origin}/#/community`);
     await m1Page
       .getByRole("heading", { name: "Local Dance Web2" })
       .waitFor({ state: "visible" });
@@ -1399,7 +1399,7 @@ test(
     await publishOrdinaryBtn.click();
     await pollUntil("Ordinary 6.5s FFmpeg render and composer exit", async () => {
       await processingPromise;
-      return m1Page.url().endsWith("/#/") && ffmpegRenderCount >= 1
+      return m1Page.url().endsWith("/#/community") && ffmpegRenderCount >= 1
         ? true
         : null;
     });
@@ -1497,7 +1497,7 @@ test(
     await publishRoutineBtn.click();
     await pollUntil("Routine FFmpeg render, auto-projection, and composer exit", async () => {
       await processingPromise;
-      return m1Page.url().endsWith("/#/") && ffmpegRenderCount >= 2
+      return m1Page.url().endsWith("/#/community") && ffmpegRenderCount >= 2
         ? true
         : null;
     });
@@ -1679,21 +1679,18 @@ test(
     );
     await m2Page.screenshot({ path: screenshotReferencePlaying });
 
-    // Member 2 clicks "Do this dance" -> "Accept and continue", reserving capture bound to Member 1's routine.
+    // Member 2 clicks "Do this dance": the camera opens, with a capture reserved for Member 1's routine.
     await doThisDanceBtn.click();
-    const acceptBtn = m2Page.getByRole("button", {
-      name: "Accept and continue",
-      exact: true,
-    });
-    await acceptBtn.waitFor({ state: "visible" });
+    await m2Page
+      .getByRole("button", { name: "Record", exact: true })
+      .waitFor({ state: "visible" });
 
     const screenshotObjectives = join(
       evidenceDir,
-      "04-member2-phone-consent-objectives.png",
+      "04-member2-phone-camera.png",
     );
     await m2Page.screenshot({ path: screenshotObjectives });
 
-    await acceptBtn.click();
     const member2Capture = await pollUntil(
       "Member 2 POST /api/dance/captures and GET /access",
       async () =>

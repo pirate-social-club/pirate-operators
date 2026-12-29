@@ -263,10 +263,11 @@ test("bad files stay local and a rejected upload keeps the saved profile", async
   await input.setInputFiles({ ...file, buffer: file.buffer.subarray(0, 16) });
   await expect(page.getByText(/That image didn’t work/)).toBeVisible();
   expect(writes).toHaveLength(0);
-  // The same menu from the keyboard.
+  // The same menu from the keyboard. Playwright starts to listen in the background,
+  // so ask for the file window before the menu opens: a key press right after is too soon.
+  const chooser = page.waitForEvent("filechooser");
   await button(page, "Change avatar").press("Enter");
   await expect(page.getByRole("menuitem", { name: "New picture", exact: true })).toBeFocused();
-  const chooser = page.waitForEvent("filechooser");
   await page.keyboard.press("Enter");
   await (await chooser).setFiles(file);
   await expect(page.getByText(/That image didn’t work/)).toHaveCount(0);

@@ -8,6 +8,7 @@ import { publicationExecutionProfile } from "../packages/community/publication-p
 import { signCanonicalRequest } from "../packages/recognition/canonical-protocol.ts";
 import { originalOperationId, reservationId } from "../packages/recognition/intent.ts";
 import { selectionFor } from "../packages/release/managed-publishing-admission.ts";
+import type { CollectorPorts } from "../services/collector-operations.ts";
 import { runRecognitionCollector } from "../services/community-recognition-collector.ts";
 import { ownerSongRuntime } from "../services/first-song-runtime.ts";
 import { catalogCommunityFixture } from "./fixtures/recognition-community.ts";
@@ -37,6 +38,9 @@ for (const pause of ["owner block", "reserved", "source proof", "reservation pro
       const held = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
       const settled = Promise.withResolvers<void>(), answered = Promise.withResolvers<void>();
       let reserving = false, resumed = false, directoryReads = 0, sourceReads = 0, answers = 0;
+      // The loop reads the settings again 200 ms after a lost claim, for its
+      // next poll. Its first read, before any claim, shows which check is its own.
+      let loopCheck: unknown;
       async function hold() {
         held.resolve();
         await release.promise;
@@ -61,8 +65,8 @@ for (const pause of ["owner block", "reserved", "source proof", "reservation pro
         WEB2_PUBLISHING_ATTACHMENT_JSON: canonical({ ...attachment, digest: hashJson(attachment) }),
         WEB2_PUBLISHING_SELECTION_SHA256: selection.selectionDigest, OWNER_GRANT_ADMISSION_REFERENCE: selection.admissionReference,
         RECOGNITION_PROFILE_JSON: canonical(profile), CATALOG_ACCOUNT_FENCE: host.canonicalPorts.currentAccount,
-      }, config, async () => {
-        if (reserving && resumed) directoryReads++;
+      }, config, async check => {
+        if (reserving && resumed && (!check || check !== loopCheck)) directoryReads++;
         return config;
       }, undefined, f.draft.deployment);
       const ports = runtime.catalog!;
@@ -124,6 +128,10 @@ for (const pause of ["owner block", "reserved", "source proof", "reservation pro
       }
       const site = runRecognitionCollector({
         ...ports, db: observe(host.community.db),
+        currentConfiguration(check) {
+          loopCheck ??= check;
+          return (ports as CollectorPorts).currentConfiguration(check);
+        },
         async authorizeRecognition(...args) {
           reserving = true;
           try {

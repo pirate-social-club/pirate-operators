@@ -37,15 +37,15 @@ PARTS = {
     "download": "5fed2527823107c4bd9bfb44161cd188375f78ae392f70ecf68dc39e3288392b",
     "updates": "85ee3be9c5c8a7609c5b1c75874b515b9d51082ed22165135f9ff62ace2e5040",
     "choices": "4ebc5f46a3945814a2d3ba0d5ed07a1c65539d978cc00d488d662e3ffc9325bb",
-    "host": "03e68cf33cd274bb25f255f3450a4cb46870b0d7e0a0f43992e56ee0c1df1d56",
+    "host": "d74a93fd43c5c9e43a14d9de517a2c93ff56c873a896b331058b03711ed2ec25",
     "record": "36424f88829258eb60e2a2e220bc19f6a98ed5b9eeb7340b32baa69ea4735bb3",
     "room": "892f0ab71c04e0486f6f625853acbe768156811450d06617413f7edcaa7147f1",
     "space": "7fb04ef72eb9d38fed74bd5172d58dbdc115cce60b0dca787dc1bda9c1bb51b3",
     "release": "003a645138731fb69f62756c0772d9d45e0d232bce84cba76648293a0d8aae8d",
     "names": "3c0b9cac0f85622f2928a4893267febc802196d0d1be49167c2e915cad5d6fff",
     "writer": "f06c1ac01a43b0f12dfa1d2d3992cd67c11dfe4c6611fe5e530b03197c84ea7d",
-    "compose": "f0ed450594d610b90935bc980ca5bd80169a997d32e64b14c3ca6583605d1c1e",
-    "approval": "df2b110076b172bf99f55f83eb09e94b98f731e13155a1fd6a8c2be4d334167b",
+    "compose": "8895c8bee3efcd5c82d1435d00d421f1d75c6412a3f0f84494cde8b9fac810d3",
+    "approval": "8f77edc34df1f777474a7f9307c03aec84cfa7629b1ca87c40f2c34c998048de",
     "units": "f0642f10ef22ae0f4253244084c5111d1b8b8defec6eca3dc3069e39dc765e2a",
     "private": "7ce8b207a52bcf59e550c63347e6f245b00bf5a8aa9939161cf9a743ea4a9c7c",
     "attended": "f87b13d115adfcf9cee494820e998a9b91d278c3517d0ba3a31e1510699f7934",
@@ -99,6 +99,8 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, PrivateLiveSt
 
     def main(self, stop_attended=False):
         self.h.check()
+        if "dance" in self.c["features"] and not stop_attended:
+            self.h.dance_tools()
         if "serviceUser" not in self.c:
             self.c["serviceUser"] = service_user(self.h.resident() or "pirate")
         if not stop_attended and not os.path.lexists(self.root / "steps.json"):

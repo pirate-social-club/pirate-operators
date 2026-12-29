@@ -40,6 +40,7 @@ class Host:
         self.setup = self.keys = self.library = self.runtime = self.system = self.writer_etc = root
         self.docker = self.socket = str(root / "unused")
         self.writer = root / "no-writer"
+        self.programs = root / "programs"
 
     @property
     def updates(self): return self
@@ -50,6 +51,12 @@ class Host:
     def identity(self): return {}
     def low_ports_restricted(self): return False
     def interactive(self): return False
+    def check(self): pass
+    def dance_tools(self):
+        """The real check, on the two programs of this test."""
+        real = setup.Host()
+        real.ffmpeg, real.ffprobe = str(self.programs / "ffmpeg"), str(self.programs / "ffprobe")
+        real.dance_tools()
 
 
 # A private primary after its approval, and each later run. Both programs are
@@ -103,6 +110,13 @@ class Order(setup.Setup):
             assert sent["serviceHash"] == "2" * 64 and "playbackHash" not in sent
             if self.interrupt == "reserved":
                 raise setup.Stop("fixture_reserved")
+            if hasattr(self.h, "identified"):
+                print(json.dumps(dict(identify=request)), file=sys.__stdout__, flush=True)
+                reply = json.loads(input())
+                if "error" in reply:
+                    raise setup.Stop(reply["error"])
+                self.h.identified(reply["identities"])
+                return reply
             return self.h.synthetic_identity
         if action == "validate-playback" and self.interrupt == "pair":
             self.trace.append(action)
@@ -184,7 +198,84 @@ class Order(setup.Setup):
         self.trace.append("attend")
 
 
-def witness(root, primary, live, mode):
+def every_feature(root, run, layout, choices, path, journal, initial):
+    """One new site with everything, from the first run to a run after its first visit. Ways this can fail:
+    1. A step refuses a combination that each feature passes by itself.
+    2. The one request for the keys leaves out the drawing key, the entrance or the writer's right.
+    3. The approved files differ from the choices, or a later run changes a file, a key or the journal.
+    4. Dance without ffmpeg goes on to the first approval, or stops only after something was made.
+    """
+    keys, state = initial.keys, root / "state"
+
+    def entrance(*flags):
+        """Setup's own entrance. This test holds the lock, so no step can begin."""
+        with open(initial.root / "lock", "a") as lock, contextlib.redirect_stderr(io.StringIO()) as errors:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            before = {(str(f), f.lstat().st_ino, f.lstat().st_ctime_ns) for f in root.rglob("*")}
+            assert setup.main([str(path), *flags], initial.h) == 1
+            assert {(str(f), f.lstat().st_ino, f.lstat().st_ctime_ns) for f in root.rglob("*")} == before
+        return json.loads(errors.getvalue())["error"]
+
+    path.write_text(json.dumps({k: v for k, v in choices.items() if k not in ("services", "ensName")}))
+    assert entrance("--require-discussion", initial.agreed) == "dance_tools_missing"
+    initial.h.programs.mkdir()
+    for name in ("ffmpeg", "ffprobe"):
+        program = initial.h.programs / name
+        program.write_text(f"""#!/bin/sh
+if [ "$1" = -version ]; then echo "{name} version 6.1.1 Copyright"; exit; fi
+echo " V....D libx264 H.264"
+echo " A....D aac AAC"
+""")
+        program.chmod(0o755)
+    begun = run("awaiting_services", ["identities"])
+    sent = json.loads((initial.root / "requests/identities.json").read_bytes())
+    assert {"serviceHash", "drawing", "redirect", "communityKey"} <= sent.keys()
+    drawing = begun.done["identities"]["drawing"]
+    shown = begun.report["public"]
+    assert shown["drawingWallet"] == drawing["drawingWallet"] and shown["hnsRecords"]
+    assert drawing["drawingWallet"] not in (*shown["addresses"].values(), layout["services"]["controller"])
+    assert begun.done["choices"]["discussionAppId"] == layout["services"]["songEngagement"]["veryAppId"]
+    before = journal.read_bytes()
+    assert run("awaiting_services", []).report["public"] == shown and journal.read_bytes() == before
+
+    path.write_text(json.dumps({k: v for k, v in choices.items() if k != "services"}))
+    named = run("awaiting_services", ["member-proposal", "review", "issue-member", "validate-member", "ens"], asking=True)
+    assert run("awaiting_services", ["ens"]).done == named.done
+
+    path.write_text(json.dumps(choices))
+    composed = run("awaiting_recognition_check", ["ens", "compose"])
+    composed.save("recognition", {"checkedSha256": composed.saved["files"]["provision.json"]})
+    prepared = run("awaiting_review", ["ens", "compose", "check", "preflight", "setup-1"])
+    commitment = prepared.done["prepare"]["commitment"]
+    # The first approval: with ffmpeg it gets as far as the lock, without it no further than the check.
+    assert entrance("--approve", commitment) == "setup_already_running"
+    ffmpeg = initial.h.programs / "ffmpeg"
+    ffmpeg.rename(ffmpeg.with_name("gone"))
+    assert entrance("--approve", commitment) == "dance_tools_missing"
+    ffmpeg.with_name("gone").rename(ffmpeg)
+    run("approved_commitment_mismatch", ["compose"], "b" * 64)
+    installed = run("returned", ["compose", "signed", "temporary_agent", "provisioned", *LAST], commitment)
+    assert installed.done["review"] == commitment and installed.done["attempts"] == 1
+
+    provision, identities = prepared.host / "provision.json", initial.root / "public/identities.json"
+    tracked = [journal, path, identities, Path(choices["services"]["file"]), Path(drawing["drawingKeyFile"]),
+               keys / "ens/member.json", state / "phone/address-ed25519.pkcs8.der", Path(named.done["ens"]["admissionFile"]),
+               *sorted(prepared.host.iterdir()), *sorted((state / "inputs").iterdir()), *sorted((keys / "roles").iterdir())]
+
+    def kept():
+        return [(str(f), f.stat().st_ino, f.stat().st_ctime_ns, setup.sha256(f)) for f in tracked]
+
+    before = kept()
+    if sys.argv[3:] == ["journey"]:
+        print(json.dumps(dict(approved=str(provision), issuer=str(keys / "issuer"), choices=str(path),
+                              identities=str(identities))), file=sys.__stdout__, flush=True)
+        assert input() == "done" and kept() == before
+    for _ in range(2):
+        assert run("returned", AGAIN).done == installed.done
+    assert kept() == before
+
+
+def witness(root, primary, live, mode, everything=False):
     full = mode not in ("primary", "ordinary", "playback-pair")
     hostname = "club.eth" if mode == "member-preset" else "club.77c" if full else "site.example"
     journey = sys.argv[3:] == ["journey"]
@@ -201,11 +292,14 @@ def witness(root, primary, live, mode):
         layout = json.loads(input())
         services.write_text(json.dumps(layout["services"]))
     choices = dict(schema="pirate.web2-host-setup/1", hostname=hostname, serverIpv4=ip, serviceUser="operator",
-                   shipment=dict(directory=str(root), sha256="1" * 64), features=["live"] if live else [],
+                   shipment=dict(directory=str(root), sha256="1" * 64),
+                   features=layout["features"] if everything else ["live"] if live else [],
                    services=dict(file=str(services), sha256=setup.sha256(services)))
     if primary:
         choices["hostnameMode"] = "hns-primary"
-    if journey:
+    if everything:
+        choices.update(drawingSender=True, installDocker=True)
+    if journey or everything:
         # Exercise choices.py validation, Setup.fixed persistence and choices_changed refusal.
         # Setup.identities() is bypassed below by preseeded initial.done["identities"].
         choices["communityKey"] = "0x" + "a" * 64
@@ -226,7 +320,11 @@ def witness(root, primary, live, mode):
         assert json.loads(errors.getvalue()) == {"error": "hns_primary_trust_unavailable"}
 
     # Start at the measured layout boundary. Only the full case has a disposable TLS leaf.
+    if everything:  # The first run names the app for comments, and no services file yet.
+        path.write_text(json.dumps({k: v for k, v in choices.items() if k not in ("services", "ensName")}))
     initial = Order(host, setup.load_choices(path))
+    if everything:
+        initial.agreed = layout["services"]["songEngagement"]["veryAppId"]
     initial.root.mkdir()
     initial.recorded()
     wizard = root / "wizard"
@@ -256,7 +354,13 @@ def witness(root, primary, live, mode):
             bound = json.dumps(dict(pair, feedOwner=ids["addresses"]["live-feed"])).encode()
             admission.observation = (bound, rows, proxy, files, hashlib.sha256("".join(files).encode()).hexdigest())
 
-        if mode != "playback-pair":
+        if everything:
+            def identified(made):
+                ids["addresses"] = made["addresses"]
+                site["feedOwner"] = made["addresses"]["live-feed"].removeprefix("0x")
+                observe()
+            host.playback_admission, host.identified = admission, identified
+        elif mode != "playback-pair":
             # Existing witnesses start after the identities step.
             host.playback_admission = admission
             initial.done["playback_pair"] = admission.reserve(hostname, ip)
@@ -272,31 +376,43 @@ def witness(root, primary, live, mode):
         wizard = state / "wizard"
         inputs = state / "inputs"
         inputs.mkdir(mode=0o700)
-        initial.write(inputs / "upstream-ca.crt", "fixture")
+        if not everything:
+            initial.write(inputs / "upstream-ca.crt", "fixture")
         initial.write(inputs / "ingress-ca.pem", "fixture")
         initial.write(Path(host.docker), "fixture")
-        ids.update(schema="pirate.web2-host-identities/1", communityKey="0x" + "a" * 64,
-                   durableScope="fixture", upstreamCaSha256=setup.sha256(inputs / "upstream-ca.crt"))
+        if not everything:
+            ids.update(schema="pirate.web2-host-identities/1", communityKey="0x" + "a" * 64,
+                       durableScope="fixture", upstreamCaSha256=setup.sha256(inputs / "upstream-ca.crt"))
         if journey:
             ids["communityId"] = layout["services"]["communityId"]
         ids["addresses"]["publisher"] = layout["publisher"] if journey else "0x" + "1" * 40
         initial.inbox.mkdir(mode=0o700)
         (initial.root / "public").mkdir(mode=0o700)
         initial.write(initial.inbox / "bootstrap-body.json", json.dumps(layout["bootstrap"]))
-        initial.write(initial.root / "public/identities.json", json.dumps(ids))
+        if not everything:
+            initial.write(initial.root / "public/identities.json", json.dumps(ids))
         initial.done.update(verify=dict(plans=str(state / "plans"), release=str(root / "release")),
                             issuer=dict(issuerDigest="4" * 64, trust=dict(keyId="host", spki="fixture")),
                             identities=dict(identities=ids, redirect=dict(tls=layout["tls"])))
     fresh = mode in ("member-visits", "member-pointer", "member-resolver", "member-preset", "member-reentry", "member-resume",
                      "member-fresh", "member-unconfirmed", "member-conflict", "member-approved", "member-local")
-    if mode.startswith("member"):
+    if everything:
+        shutil.copytree(member["issuer"], initial.keys / "issuer")
+        initial.done["issuer"] = json.loads((initial.keys / "issuer/issuer-public.json").read_bytes())
+        for name in ("roles", "drawing", "redirect", "ens"):
+            (initial.keys / name).mkdir(mode=0o700, exist_ok=True)
+        # The real identities step makes every key. Docker's measurement and the import stay markers.
+        del initial.done["identities"]
+        host.layout_markers = dict(measure=initial.done.pop("measure"), install=True)
+    elif mode.startswith("member"):
         initial.done["identities"]["redirect"]["records"] = layout["records"]
         shutil.copytree(member["issuer"], initial.keys / "issuer")
         initial.done["issuer"] = json.loads((initial.keys / "issuer/issuer-public.json").read_bytes())
         if not fresh:
             (state / "phone").mkdir(mode=0o700)
             (root / "phone-fixture").rename(state / "phone/address-ed25519.pkcs8.der")
-    initial.done["install"] = True
+    if not everything:
+        initial.done["install"] = True
     if mode == "playback-pair":
         host.synthetic_identity = initial.done.pop("identities")
         host.synthetic_identity["redirect"]["records"] = []
@@ -325,6 +441,9 @@ def witness(root, primary, live, mode):
             assert "issuing" not in json.loads(journal.read_bytes()).get("member", {}), (result, current.trace, "reserved")
         assert (result, current.trace) == (expected, trace), (result, current.trace)
         return current
+
+    if everything:
+        return every_feature(root, run, layout, choices, path, journal, initial)
 
     if mode == "playback-pair":
         run("hns_primary_live_refused", [])
@@ -1431,4 +1550,4 @@ with tempfile.TemporaryDirectory(dir="/tmp") as folder, contextlib.redirect_stdo
     if sys.argv[1] == "playback-reservation":
         reservation(Path(folder))
     else:
-        witness(Path(folder), sys.argv[1] != "ordinary", sys.argv[2] == "live", sys.argv[1])
+        witness(Path(folder), sys.argv[1] != "ordinary", sys.argv[2] in ("live", "all"), sys.argv[1], sys.argv[2] == "all")
