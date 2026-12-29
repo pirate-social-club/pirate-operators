@@ -380,7 +380,7 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   currentAuth = { subject: "op-1", role: "operator", wallet: admin.address, csrfVerified: true };
   const gammaCreatePrev = await post("/api/pirate-names/operator/tlds/harbor/auctions/create", {
     enrollmentEpoch: 1, label: "gamma", years: 1, startPrice: "5000000", floorPrice: "1000000",
-    startTime: String(t3), endTime: String(t3 + 1000n), maxRenewalPrice: "200000", maxRoyaltyBps: 500,
+    startTime: String(t3), endTime: String(t3 + 5000n), maxRenewalPrice: "200000", maxRoyaltyBps: 500,
   });
   assert.equal(gammaCreatePrev.status, 200);
   await signAndSend(admin, gammaCreatePrev.body.call as { to: Address; data: Hex });
@@ -404,62 +404,7 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   })) as bigint;
   assert.equal(balAfter, balBefore);
 
-  // 4. Rebind namespace -> old lot 2 ("gamma") rejected with 409 binding_changed on member buy, YET operator cancelLot still succeeds!
-  const nowRebind = await stack.currentNow();
-  const checkerEpoch = (await stack.publicClient.readContract({
-    address: stack.registry, abi: (await stack.sourceOptions()).abi ?? (await import("../packages/community-names/v4-source.ts")).sharedRegistryV4Abi,
-    functionName: "checkerEpoch",
-  } as never)) as bigint;
-  const rebindAtt = {
-    action: AttestationActionV5.Rebind,
-    namespaceId: ns,
-    controller: admin.address,
-    authorizationHash: keccak256(stringToHex("harbor-rebind-2")),
-    evidenceHash: keccak256(stringToHex("harbor-rebind-2-ev")),
-    observedAt: nowRebind,
-    validUntil: nowRebind + 7n * 86400n,
-    submitBy: nowRebind + 3600n,
-    checkerEpoch,
-    expectedRevision: 1n,
-  };
-  const rebindSigs = await stack.signAttestation(rebindAtt);
-  await stack.writeReg(0, "rebindNamespace", [rebindAtt, rebindSigs, admin.address, stack.accounts.treasury.address, 100_000n]);
-  await stack.settle();
-
-  currentAuth = { subject: "member-b", role: "member", wallet: memberB.address, csrfVerified: true };
-  const buyAfterRebind = await post("/api/pirate-names/member/auctions/2/buy", {
-    enrollmentEpoch: 1, maxPrice: "6000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 600n),
-  });
-  assert.equal(buyAfterRebind.status, 409);
-  assert.equal(buyAfterRebind.body.error, "binding_changed");
-
-  currentAuth = { subject: "op-1", role: "operator", wallet: admin.address, csrfVerified: true };
-  const cancelAfterRebind = await post("/api/pirate-names/operator/tlds/harbor/auctions/2/cancel", { enrollmentEpoch: 1 });
-  assert.equal(cancelAfterRebind.status, 200);
-  assert.equal(cancelAfterRebind.body.status, "ready");
-  assert.equal(cancelAfterRebind.body.step, "cancelLot");
-  const cancelTx = await signAndSend(admin, cancelAfterRebind.body.call as { to: Address; data: Hex });
-  assert.equal(cancelTx.receipt.status, "success");
-  await stack.settle();
-  const cancelSettled = await post("/api/pirate-names/auctions/resume", {
-    intentId: cancelAfterRebind.body.intentId, transactionHash: cancelTx.hash,
-  });
-  assert.equal(cancelSettled.status, 200);
-  assert.equal(cancelSettled.body.status, "settled");
-  assert.equal((cancelSettled.body.executedTerms as Record<string, unknown>).kind, "cancel");
-
-  // 5. BuyingSheet outcomes (late vs failed vs waiting invariant) and ended lot states (sold, cancelled, not_sold).
-  // Re-enable sales, seller approval, NOT_FOR_SALE premium locks, and reservations after rebindNamespace.
-  await stack.writeReg(0, "setSalesEnabled", [ns, true]);
-  await stack.writeReg(0, "setSeller", [ns, auction, true]);
-  await stack.writeReg(0, "setPremiumPrices", [ns, [
-    { label: "delta", primaryPrice: stack.NOT_FOR_SALE, annualRenewalPrice: 100_000n },
-    { label: "beta", primaryPrice: stack.NOT_FOR_SALE, annualRenewalPrice: 100_000n },
-  ]]);
-  await stack.writeReg(0, "setReservations", [ns, ["delta", "beta"], [auction, auction]]);
-  await stack.settle();
-  // Create a lot for "delta" (lot 3) to test: memberB buys -> memberA is late ONLY once canonical at safe (never while pending or safe lagging);
-  // plus create lot 4 for "beta" that ends unsold -> lotState === "not_sold" and resume returns failed/paidNothing.
+  // 4. BuyingSheet outcomes (late vs failed vs waiting invariant) on lots 3 ("delta") and 4 ("beta").
   const t4 = await stack.currentNow();
   currentAuth = { subject: "op-1", role: "operator", wallet: admin.address, csrfVerified: true };
   const deltaCreate = await post("/api/pirate-names/operator/tlds/harbor/auctions/create", {
@@ -517,7 +462,6 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   assert.equal(lateWhilePendingTx.body.outcome, "waiting");
   assert.equal(lateWhilePendingTx.body.reason, "receipt_unconfirmed");
 
-  // A fresh memberA intent with zero pending buy txs (or after canonical revert) resolves to late with actualBuyer === memberB and paidNothing: true.
   // Create lot 4 for "beta" that expires unsold -> test not_sold in GET /auctions and failed/paidNothing in resume.
   const t5 = await stack.currentNow();
   currentAuth = { subject: "op-1", role: "operator", wallet: admin.address, csrfVerified: true };
@@ -536,7 +480,7 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   assert.equal(memberABetaBuy.status, 200);
   const memberABetaIntentId = memberABetaBuy.body.intentId as Hex;
 
-  // Advance past lot 4 endTime so it ends unsold.
+  // Advance past lot 4 endTime so it ends unsold (lot 2 "gamma" remains active until t3 + 5000).
   await stack.testClient.setNextBlockTimestamp({ timestamp: t5 + 300n });
   await stack.settle();
 
@@ -546,6 +490,50 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   assert.equal(failedExpired.body.outcome, "failed");
   assert.equal(failedExpired.body.reason, "auction_ended");
   assert.equal(failedExpired.body.paidNothing, true);
+
+  // 5. Rebind namespace -> old lot 2 ("gamma") rejected with 409 binding_changed on member buy, YET operator cancelLot still succeeds!
+  const nowRebind = await stack.currentNow();
+  const checkerEpoch = (await stack.publicClient.readContract({
+    address: stack.registry, abi: (await stack.sourceOptions()).abi ?? (await import("../packages/community-names/v4-source.ts")).sharedRegistryV4Abi,
+    functionName: "checkerEpoch",
+  } as never)) as bigint;
+  const rebindAtt = {
+    action: AttestationActionV5.Rebind,
+    namespaceId: ns,
+    controller: admin.address,
+    authorizationHash: keccak256(stringToHex("harbor-rebind-2")),
+    evidenceHash: keccak256(stringToHex("harbor-rebind-2-ev")),
+    observedAt: nowRebind,
+    validUntil: nowRebind + 7n * 86400n,
+    submitBy: nowRebind + 3600n,
+    checkerEpoch,
+    expectedRevision: 1n,
+  };
+  const rebindSigs = await stack.signAttestation(rebindAtt);
+  await stack.writeReg(0, "rebindNamespace", [rebindAtt, rebindSigs, admin.address, stack.accounts.treasury.address, 100_000n]);
+  await stack.settle();
+
+  currentAuth = { subject: "member-b", role: "member", wallet: memberB.address, csrfVerified: true };
+  const buyAfterRebind = await post("/api/pirate-names/member/auctions/2/buy", {
+    enrollmentEpoch: 1, maxPrice: "6000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 600n),
+  });
+  assert.equal(buyAfterRebind.status, 409);
+  assert.equal(buyAfterRebind.body.error, "binding_changed");
+
+  currentAuth = { subject: "op-1", role: "operator", wallet: admin.address, csrfVerified: true };
+  const cancelAfterRebind = await post("/api/pirate-names/operator/tlds/harbor/auctions/2/cancel", { enrollmentEpoch: 1 });
+  assert.equal(cancelAfterRebind.status, 200);
+  assert.equal(cancelAfterRebind.body.status, "ready");
+  assert.equal(cancelAfterRebind.body.step, "cancelLot");
+  const cancelTx = await signAndSend(admin, cancelAfterRebind.body.call as { to: Address; data: Hex });
+  assert.equal(cancelTx.receipt.status, "success");
+  await stack.settle();
+  const cancelSettled = await post("/api/pirate-names/auctions/resume", {
+    intentId: cancelAfterRebind.body.intentId, transactionHash: cancelTx.hash,
+  });
+  assert.equal(cancelSettled.status, 200);
+  assert.equal(cancelSettled.body.status, "settled");
+  assert.equal((cancelSettled.body.executedTerms as Record<string, unknown>).kind, "cancel");
 
   // Verify GET /api/pirate-names/auctions reports all ended lot states accurately:
   // lot 1: sold (actualBuyer = memberA), lot 2: cancelled, lot 3: sold (actualBuyer = memberB), lot 4: not_sold.
