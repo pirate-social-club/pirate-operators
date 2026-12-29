@@ -53,6 +53,7 @@ export function BuyName(props: {
   onBuy: () => void;
 }) {
   const group = createUniqueId();
+  const ready = () => props.tokens.some((token) => token.symbol === props.chosen && token.enough);
   return (
     <>
       <Lines lines={props.facts} />
@@ -64,7 +65,7 @@ export function BuyName(props: {
                 group={group}
                 label={token.symbol}
                 detail={token.note}
-                checked={token.symbol === props.chosen}
+                checked={token.symbol === props.chosen && token.enough}
                 disabled={!token.enough}
                 left={<span class="size-10 shrink-0 overflow-hidden rounded-full">{token.icon}</span>}
                 right={
@@ -80,7 +81,7 @@ export function BuyName(props: {
         </Rows>
       </Group>
       <PageActions>
-        <Button size="lg" class="w-full md:w-auto md:px-7" onClick={() => props.onBuy()}>Buy</Button>
+        <Button size="lg" class="w-full md:w-auto md:px-7" disabled={!ready()} onClick={() => props.onBuy()}>Buy</Button>
       </PageActions>
     </>
   );
