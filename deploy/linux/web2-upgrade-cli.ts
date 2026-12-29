@@ -146,6 +146,7 @@ export async function runWeb2UpgradeOperation(
   allowDrawingInterruption?: boolean,
   siteDownLive?: boolean,
   giveUpLiveId?: string,
+  giveUpLiveNonce?: string,
 ): Promise<
   | Web2StatePreservingUpgradeOutcome
   | Web2UpgradeOfflineStatus
@@ -527,6 +528,7 @@ export async function runWeb2UpgradeOperation(
         ...(allowDrawingInterruption ? { allowDrawingInterruption: true } : {}),
         ...(siteDownLive ? { siteDownLive: true } : {}),
         ...(siteDownLive && giveUpLiveId ? { giveUpLiveId } : {}),
+        ...(siteDownLive && giveUpLiveId && giveUpLiveNonce ? { giveUpLiveNonce } : {}),
         ...(openDanceRenderer ? { openDanceRenderer } : {}),
         priorPolicy: cfg.priorPolicy,
         successorBootstrap: cfg.successorBootstrap,
@@ -628,6 +630,7 @@ if (
   let allowDrawingInterruption = false;
   let siteDownLive = false;
   let giveUpLiveId: string | undefined;
+  let giveUpLiveNonce: string | undefined;
   let waitForChainUntil: number | undefined;
   for (let i = 0; i < args.length; ) {
     const flag = args[i];
@@ -665,6 +668,7 @@ if (
     else if (flag === "--expected-manifest-sha256") expectedDigestArg = value;
     else if (flag === "--wait-for-chain-until" && /^[0-9]{13}$/.test(value)) waitForChainUntil = Number(value);
     else if (flag === "--give-up-live" && giveUpLiveId === undefined && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value)) giveUpLiveId = value;
+    else if (flag === "--give-up-live-nonce" && giveUpLiveNonce === undefined && /^[0-9a-f]{64}$/.test(value)) giveUpLiveNonce = value;
     else assert(false, "web2_upgrade_cli_args_invalid");
     i += 2;
   }
@@ -673,11 +677,11 @@ if (
     "web2_upgrade_cli_args_invalid",
   );
   assert(
-    (waitForChainUntil === undefined && !startStoppedPredecessor && !allowDrawingInterruption && !siteDownLive && giveUpLiveId === undefined) || actionArg === "upgrade",
+    (waitForChainUntil === undefined && !startStoppedPredecessor && !allowDrawingInterruption && !siteDownLive && giveUpLiveId === undefined && giveUpLiveNonce === undefined) || actionArg === "upgrade",
     "web2_upgrade_cli_args_invalid",
   );
   assert(
-    giveUpLiveId === undefined || siteDownLive,
+    (giveUpLiveId === undefined && giveUpLiveNonce === undefined) || (siteDownLive && giveUpLiveId !== undefined && giveUpLiveNonce !== undefined),
     "web2_upgrade_cli_args_invalid",
   );
   assert(
@@ -688,7 +692,7 @@ if (
         actionArg === "restore-backup" ||
         actionArg === "abort-restore-pre-swap" ||
         actionArg === "release-control"),
-    "usage: web2-upgrade-cli.ts --config <absolute-private-json> --action <upgrade|rollback|status|restore-backup|abort-restore-pre-swap|release-control> [--operation-sha256 <sha256>] [--backup <path>] [--expected-manifest-sha256 <sha256>] [--allow-absent-pre-swap-successor] [--successor-never-opened] [--wait-for-chain-until <unix-ms>] [--start-stopped-predecessor] [--allow-drawing-interruption] [--site-down-live] [--give-up-live <live-id>]",
+    "usage: web2-upgrade-cli.ts --config <absolute-private-json> --action <upgrade|rollback|status|restore-backup|abort-restore-pre-swap|release-control> [--operation-sha256 <sha256>] [--backup <path>] [--expected-manifest-sha256 <sha256>] [--allow-absent-pre-swap-successor] [--successor-never-opened] [--wait-for-chain-until <unix-ms>] [--start-stopped-predecessor] [--allow-drawing-interruption] [--site-down-live] [--give-up-live <live-id> --give-up-live-nonce <sha256>]",
   );
   const cancellation = new AbortController();
   const abort = () =>
@@ -718,6 +722,7 @@ if (
       allowDrawingInterruption,
       siteDownLive,
       giveUpLiveId,
+      giveUpLiveNonce,
     );
     process.stdout.write(JSON.stringify(result) + "\n");
   } finally {

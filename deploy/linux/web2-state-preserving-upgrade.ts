@@ -107,7 +107,13 @@ import {
   liveUpgradeOrigins, requireLiveContinuity, requireLiveGraph, selectsPaidLive,
   verifyWeb2LiveSecretCustody, type Web2LiveOptIn,
 } from "./web2-live-release.ts";
-import { requireSettledPaidLive } from "./web2-live-paid-state.ts";
+import {
+  inspectFreeLiveState,
+  inspectPaidLiveState,
+  matchesGiveUpLiveDetail,
+  parseWeb2GiveUpLiveTransition,
+  type Web2GiveUpLiveTransition,
+} from "./web2-live-paid-state.ts";
 import { requireNoOldRewardPayment } from "./web2-reward-payment-state.ts";
 import { knownBackendConfigurationKeys } from "./web2-backend-configuration.ts";
 import {
@@ -355,6 +361,8 @@ export interface Web2StatePreservingUpgradeInputs {
   /** Explicit opt-in from community-upgrade (only with siteDownLive): give up
    * this exact blocking Live broadcast id without modifying the database. */
   giveUpLiveId?: string;
+  /** Fresh per-attempt approval nonce matching successorPolicy.target.giveUpLive. */
+  giveUpLiveNonce?: string;
   priorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
   successorBootstrap: SignedRecord<Web2BootstrapRelease>;
   successorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
@@ -1499,6 +1507,22 @@ async function validatePolicyContinuity(
   requireMaintenanceContinuity(prior, successor);
   requireDockerBinaryContinuity(prior, successor);
   requireLiveContinuity(prior, successor);
+  if (prior.target.giveUpLive !== undefined) {
+    parseWeb2GiveUpLiveTransition(prior.target.giveUpLive);
+  }
+  if (successor.target.giveUpLive !== undefined) {
+    const giveUp = parseWeb2GiveUpLiveTransition(successor.target.giveUpLive);
+    insist(
+      Boolean(prior.live?.enabled) && giveUp.paid === selectsPaidLive(prior.live),
+      "web2_live_give_up_invalid",
+      409,
+    );
+    insist(
+      giveUp.approvalNonce !== prior.target.giveUpLive?.approvalNonce,
+      "web2_live_give_up_nonce_reused",
+      409,
+    );
+  }
   await verifyBeeSuccessor(prior, successor, bootstrap);
   validateFeatureContinuity(prior, successor);
   // Validate opt-in privatePractice / telegram policies pre-stop and compute
@@ -3751,6 +3775,54 @@ async function runWeb2StatePreservingUpgrade(
     );
   }
   const priorTarget = withDockerBinary(priorPolicy.target, successorPolicy.target.dockerSha256);
+  const requestingGiveUp = inputs.giveUpLiveId !== undefined || inputs.giveUpLiveNonce !== undefined;
+  let authorizedGiveUp: Web2GiveUpLiveTransition | undefined;
+  if (requestingGiveUp) {
+    insist(
+      inputs.siteDownLive === true &&
+        typeof inputs.giveUpLiveId === "string" &&
+        typeof inputs.giveUpLiveNonce === "string" &&
+        successorPolicy.target.giveUpLive !== undefined,
+      "web2_live_give_up_approval_mismatch",
+      409,
+    );
+    const signedGiveUp = parseWeb2GiveUpLiveTransition(
+      successorPolicy.target.giveUpLive,
+      "web2_live_give_up_approval_mismatch",
+    );
+    insist(
+      signedGiveUp.id === inputs.giveUpLiveId &&
+        signedGiveUp.approvalNonce === inputs.giveUpLiveNonce,
+      "web2_live_give_up_approval_mismatch",
+      409,
+    );
+    authorizedGiveUp = signedGiveUp;
+  }
+  const requireSettledLiveForUpgrade = async () => {
+    const options = inputs.siteDownLive
+      ? { allowWaitingOrders: true, ...(authorizedGiveUp ? { abandonLiveId: authorizedGiveUp.id } : {}) }
+      : undefined;
+    const paidCheck = await inspectPaidLiveState(priorPolicy, now(), options);
+    if (paidCheck.code) throw new Error(paidCheck.code);
+    if (paidCheck.abandoned) {
+      insist(
+        authorizedGiveUp !== undefined && matchesGiveUpLiveDetail(authorizedGiveUp, paidCheck.abandoned),
+        "web2_live_give_up_approval_mismatch",
+        409,
+      );
+    }
+    if (authorizedGiveUp && !authorizedGiveUp.paid) {
+      const freeCheck = await inspectFreeLiveState(priorPolicy, now(), { abandonLiveId: authorizedGiveUp.id });
+      if (freeCheck.code) throw new Error(freeCheck.code);
+      if (freeCheck.abandoned) {
+        insist(
+          matchesGiveUpLiveDetail(authorizedGiveUp, freeCheck.abandoned),
+          "web2_live_give_up_approval_mismatch",
+          409,
+        );
+      }
+    }
+  };
   await validateWeb2SuccessorFeatures(priorPolicy, successorPolicy, bootstrap);
   await verifyOperatorSigner(priorPolicy, successorPolicy);
   await verifyWeb2DrawingKeySelection(
@@ -5159,9 +5231,7 @@ async function runWeb2StatePreservingUpgrade(
     await verifyWeb2TelegramSecretCustody(successorGraph);
     await verifyWeb2LiveSecretCustody(successorGraph);
     // Refuse while the writer still runs, so a capture is never cut off here.
-    await requireSettledPaidLive(priorPolicy, now(), inputs.siteDownLive
-      ? { allowWaitingOrders: true, ...(inputs.giveUpLiveId ? { abandonLiveId: inputs.giveUpLiveId } : {}) }
-      : undefined);
+    await requireSettledLiveForUpgrade();
     {
       const warnings: string[] = [];
       await requireNoOldRewardPayment(priorPolicy, {
@@ -5237,9 +5307,7 @@ async function runWeb2StatePreservingUpgrade(
     await checkLive();
     // Work may have begun between the first check and the stop barrier. Nothing
     // has been retired yet, so the ordinary rollback restarts this generation.
-    await requireSettledPaidLive(priorPolicy, now(), inputs.siteDownLive
-      ? { allowWaitingOrders: true, ...(inputs.giveUpLiveId ? { abandonLiveId: inputs.giveUpLiveId } : {}) }
-      : undefined);
+    await requireSettledLiveForUpgrade();
     {
       const warnings: string[] = [];
       await requireNoOldRewardPayment(priorPolicy, {
@@ -9533,6 +9601,8 @@ export function deriveWeb2SuccessorInputs(input: {
   ensPageChange?: Web2RuntimeBindingPolicy["target"]["ensPageChange"];
   /** The redirect of a new Handshake name. Omit it to keep the policy. */
   hnsRedirect?: HnsRedirectTls;
+  /** One-attempt owner commitment to give up a blocking Live on a proven-down site. */
+  giveUpLive?: Web2GiveUpLiveTransition;
   issuedAt: number;
   expiresAt: number;
 }) {
@@ -9620,7 +9690,30 @@ export function deriveWeb2SuccessorInputs(input: {
 
   // Transition authority is for one pair of generations. Later upgrades
   // inherit the new clock but never reissue the prior authorization.
-  const { maintenanceTransition: _previous, dockerBinaryTransition: _rotated, ...target } = prior.target;
+  const {
+    maintenanceTransition: _previous,
+    dockerBinaryTransition: _rotated,
+    giveUpLive: priorGiveUpLive,
+    ...target
+  } = prior.target;
+  if (priorGiveUpLive !== undefined) {
+    parseWeb2GiveUpLiveTransition(priorGiveUpLive);
+  }
+  const giveUpLive = input.giveUpLive === undefined
+    ? undefined
+    : parseWeb2GiveUpLiveTransition(structuredClone(input.giveUpLive));
+  if (giveUpLive !== undefined) {
+    insist(
+      Boolean(prior.live?.enabled) && giveUpLive.paid === selectsPaidLive(prior.live),
+      "web2_live_give_up_invalid",
+      409,
+    );
+    insist(
+      giveUpLive.approvalNonce !== priorGiveUpLive?.approvalNonce,
+      "web2_live_give_up_nonce_reused",
+      409,
+    );
+  }
   const dockerBinaryTransition = deriveDockerBinaryTransition(
     prior, successorBootstrapBody.artifactDigest, input.dockerSha256,
   );
@@ -9671,6 +9764,7 @@ export function deriveWeb2SuccessorInputs(input: {
       ...(dockerBinaryTransition
         ? { dockerSha256: dockerBinaryTransition.successorSha256, dockerBinaryTransition }
         : {}),
+      ...(giveUpLive ? { giveUpLive } : {}),
       containers,
     },
     graph: successorGraph,

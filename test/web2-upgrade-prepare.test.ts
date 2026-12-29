@@ -44,7 +44,9 @@ import type { Web2SigningAdmission } from "../deploy/linux/managed-key-channel.t
 import type { PublicIngress } from "../deploy/linux/public-ingress.ts";
 import { sharedLeaf } from "./fixtures/shared-ingress.ts";
 import { reviewWeb2Successor } from "../deploy/linux/web2-host-successor-issuer.ts";
-import type { Web2LivePolicySelection } from "../deploy/linux/web2-live-release.ts";
+import { applyWeb2LiveToGraph, type Web2LivePolicySelection } from "../deploy/linux/web2-live-release.ts";
+import { giveUpLiveConsequenceDigest, type Web2GiveUpLiveTransition } from "../deploy/linux/web2-live-paid-state.ts";
+import { deriveDockerBinaryTransition, requireDockerBinaryContinuity } from "../deploy/linux/web2-docker-transition.ts";
 import {
   LIVE_AFTER_STUDY_MIGRATION_NAME,
   LIVE_AFTER_STUDY_PROFILE_ID,
@@ -52,9 +54,16 @@ import {
 import { TEN_YEAR_OWNER_WINDOW_MS } from "../deploy/linux/web2-host-provision.ts";
 import type { Web2HostAdmission, Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts";
 import {
-  validateWeb2SuccessorFeatures, web2TargetDigest,
+  applyWeb2PolicyFeatures,
+  validateWeb2PolicyFeatures,
+  validateWeb2SuccessorFeatures,
+  web2TargetDigest,
   type Web2RuntimeBindingPolicy,
 } from "../deploy/linux/web2-runtime-binding.ts";
+import { resolveWeb2ServiceBootCommand } from "../deploy/linux/web2-service-boot.ts";
+import { requiredLiveRecords } from "../deploy/linux/community-copy-live.ts";
+import { requireSettledPaidLive } from "../deploy/linux/web2-live-paid-state.ts";
+import { DatabaseSync } from "node:sqlite";
 import {
   deriveWeb2SuccessorInputs,
   KNOWN_LEGACY_17KEY_COMPATIBLE_BOOTSTRAP_SHA256S,
@@ -469,6 +478,7 @@ interface SyntheticFixtureOptions {
   listener?: { prior?: boolean; candidate?: "listed" | "unlisted" | "changed" | "empty" };
   priorGeneration?: number;
   priorMaintenance?: NativeGraph["maintenanceConfiguration"];
+  priorLive?: Extract<Web2LivePolicySelection, { enabled: true }>;
   originalGeneration?: number;
   writePriorUpgradeLineage?: boolean;
   writeCurrentAdmission?: boolean;
@@ -515,13 +525,16 @@ async function createSyntheticFixture(
   const managedInputsIssuer = makeEd25519Anchor("managed-inputs-1");
 
   const liveAppend = opts.appendMigration === "live";
-  const baseline = { privateDance: liveAppend, studyGraderV5: liveAppend };
+  const priorLivePaid = Boolean(opts.priorLive && Object.hasOwn(opts.priorLive, "paidOwner"));
+  const baseline = opts.priorLive
+    ? { privateDance: true, studyGraderV5: true, liveAfterStudy: true, ...(priorLivePaid ? { livePaid: true } : {}) }
+    : { privateDance: liveAppend, studyGraderV5: liveAppend };
   const priorMigrationPlan = await loadMigrationAndSchemaPlan(
     "11".repeat(32),
     opts.appendMigration === true ? { frozenSchema: FIRST_RELEASE_SCHEMA } : baseline,
   );
   const candidateMigrationPlan = await loadMigrationAndSchemaPlan(
-    "22".repeat(32), { ...baseline, liveAfterStudy: liveAppend },
+    "22".repeat(32), { ...baseline, liveAfterStudy: liveAppend || Boolean(opts.priorLive) },
   );
 
   const priorLockRoot = Buffer.from(
@@ -676,8 +689,16 @@ async function createSyntheticFixture(
     probePlanFile: join(nativeRuntimeDir, "probe-plan.json"),
     readbackKeyFile: join(nativeRuntimeDir, "readback.key"),
     queueConfiguration: { scope: DURABLE_SCOPE },
-    maintenanceConfiguration: opts.priorMaintenance ?? { scope: DURABLE_SCOPE },
-    allowedOrigins: [ORIGIN],
+    maintenanceConfiguration: opts.priorMaintenance ?? (priorLivePaid
+      ? { version: 1, scope: DURABLE_SCOPE, name: "maintenance", intervalSeconds: 60, retryDelaySeconds: 30, leaseMs: 120_000 }
+      : { scope: DURABLE_SCOPE }),
+    allowedOrigins: opts.priorLive
+      ? [
+          ORIGIN,
+          new URL(opts.priorLive.swarmNodeUrl).origin,
+          ...("gnosisRpcUrls" in opts.priorLive ? opts.priorLive.gnosisRpcUrls.map((u) => new URL(u).origin) : []),
+        ]
+      : [ORIGIN],
     requiredRoles: ["application", "database", "objects", "jobs", "scheduler", "assets"],
     stateRoots: {
       configuration: bindingDir,
@@ -760,8 +781,12 @@ async function createSyntheticFixture(
     currentAdmissionFile,
     bindingDirectory: bindingDir,
     nativeRuntimeDirectory: nativeRuntimeDir,
+    ...(opts.priorLive ? { live: opts.priorLive } : {}),
     ...(opts.priorPolicyOverrides ?? {}),
   };
+  if (opts.priorLive && priorGeneration > 1) {
+    priorTarget.livePolicyDigest = canonicalDigest(opts.priorLive);
+  }
   if (opts.bee) {
     priorGraph.allowedOrigins = [ORIGIN, "https://writer.invalid"];
     priorPolicyBody.preassignedCommunityKey = COMMUNITY_KEY;
@@ -989,6 +1014,18 @@ async function createSyntheticFixture(
     );
   }
 
+  const priorLaunchBaseGraph: NativeGraph = {
+    ...priorGraph,
+    applicationBindings: [
+      ...priorGraph.applicationBindings,
+      { name: "COMMUNITY_NAME", text: originalPlanBody.draft.name },
+      { name: "PLAN_ID", text: originalPlanBody.draft.deployment.planId },
+    ],
+    directoryRuntimeBinding: JSON.stringify(originalPlanBody.draft.deployment),
+  };
+  const priorLaunchGraph = opts.priorLive
+    ? applyWeb2LiveToGraph(priorLaunchBaseGraph, opts.priorLive).graph
+    : priorLaunchBaseGraph;
   const priorFullRelease: FullRelease = {
     schema: "pirate.complete-linux-web2-release/1",
     sourceHead: priorBootstrapBody.sourceHead,
@@ -999,15 +1036,7 @@ async function createSyntheticFixture(
     files: priorBootstrapBody.files,
     sourceHashes: priorBootstrapBody.sourceHashes,
     requiredRoles: priorGraph.requiredRoles,
-    graph: {
-      ...priorGraph,
-      applicationBindings: [
-        ...priorGraph.applicationBindings,
-        { name: "COMMUNITY_NAME", text: originalPlanBody.draft.name },
-        { name: "PLAN_ID", text: originalPlanBody.draft.deployment.planId },
-      ],
-      directoryRuntimeBinding: JSON.stringify(originalPlanBody.draft.deployment),
-    },
+    graph: priorLaunchGraph,
     artifactDigest: priorBootstrapBody.artifactDigest,
     sourceDigest: priorBootstrapBody.sourceDigest,
     imageId: priorBootstrapBody.imageId,
@@ -4790,61 +4819,558 @@ describe("Web2 owner upgrade approval", () => {
     });
   });
 
-  it("requires fresh owner approval naming the given-up Live and its consequences", async (t) => {
-    const client = await chain(t);
-    const fx = await createSyntheticFixture();
-    t.after(() => fx.cleanup());
-    const { cfg, request } = await open(fx);
-    const { readApprovalConfiguration } = await import("../deploy/linux/web2-upgrade-approval.ts");
-    const giveUpLive = {
-      id: "live-down-1",
-      code: "web2_live_paid_capture_active" as const,
-      paid: true,
-      state: "preparing" as const,
-      replayUntil: "2027-01-01T12:00:00.000Z",
-      storageFundingUntil: null,
-      paymentState: "releasable" as const,
-      consequences: [
-        "Paid Live live-down-1 is recorded as being prepared. Giving it up ends that broadcast start before it goes on air.",
-        "Payment: no playlist was confirmed for this preparing start, so retiring the failed start may still release its payment for reuse if enough paid storage remains.",
-        "Replay and storage: Its planned replay window ends at 2027-01-01 12:00:00 UTC. When its paid storage funding expires is not stored in the local database (unknown offline).",
-        "Not lost: already stored and confirmed pieces, any separate waiting paid Live or open quote, and the rest of the community's data stay untouched. The database is not changed, so a way back to the old version still works.",
-      ],
-      approvalNonce: "a".repeat(64),
+  it("stored-digest parity: legacy policy and upgrade without giveUpLive produce byte-for-byte identical digests", () => {
+    const legacyOrigin = "https://legacy-stored.example.test";
+    const legacyIngress: PublicIngress = {
+      schema: "pirate.linux-public-ingress/1",
+      origin: legacyOrigin,
+      upstream: "https://127.0.0.1:18443",
+      upstreamServerName: "legacy-stored.example.test",
+      upstreamCaFile: "/srv/pirate/ingress/upstream-ca.pem",
+      upstreamCaSha256: "88".repeat(32),
+      executable: "/usr/bin/caddy",
+      executableSha256: "77".repeat(32),
+      configurationFile: "/srv/pirate/ingress/Caddyfile",
+      dataDirectory: "/srv/pirate/ingress/data",
+      httpPort: 80,
+      httpsPort: 443,
+      tls: { kind: "local-fixture-ca" },
     };
-    const pageFile = join(fx.root, "page-give-up.json");
-    await writePrivateFile(pageFile, JSON.stringify({ ...cfg, giveUpLive }));
-    const parsedCfg = await readApprovalConfiguration(pageFile);
-    const approval = await createUpgradeApproval(parsedCfg, { now: () => BASE_TIME, client });
+    const legacyPriorTarget: InstalledTarget = {
+      installationId: INSTALLATION_ID,
+      daemonId: "docker-legacy-1",
+      docker: "/usr/bin/docker",
+      dockerSha256: "99".repeat(32),
+      socket: "/var/run/docker.sock",
+      dockerConfig: "/srv/pirate/docker",
+      stateRoot: "/srv/pirate/state",
+      maintenanceDirectory: "/srv/pirate/maintenance",
+      resourceDirectory: "/srv/pirate/resources",
+      outputDirectory: "/srv/pirate/output",
+      cwd: "/srv/pirate/state",
+      environment: { PATH: "/usr/bin:/bin", TZ: "UTC" },
+      hostWriters: [],
+      allowedReadOnlyRoots: ["/srv/pirate/releases/gen-1"],
+      allowedWritableRoots: ["/srv/pirate/state"],
+      containers: [{
+        key: "application",
+        name: "pirate-web2-legacy-gen-1",
+        imageId: PRIOR_IMAGE_ID,
+        configurationDigest: "aa".repeat(32),
+        ingress: true,
+        user: "1000:1000",
+        network: "pirate-net",
+        roles: ["configuration", "database", "objects", "jobs", "scheduler", "readiness"],
+        ports: [{ ip: "127.0.0.1", host: 18443, container: 18443 }],
+        argv: [
+          "/srv/pirate/releases/gen-1/toolchain/node",
+          "/srv/pirate/releases/gen-1/full-launch.mjs",
+          "/srv/pirate/plans/web2-launch.json",
+        ],
+        mounts: [{ source: "/srv/pirate/state", target: "/srv/pirate/state", readOnly: false }],
+      }],
+    };
+    const legacyPriorPolicy: Web2RuntimeBindingPolicy = {
+      schema: "pirate.web2-runtime-binding-policy/1",
+      installationId: INSTALLATION_ID,
+      generation: 1,
+      issuedAt: 1760000000000,
+      expiresAt: 1760086400000,
+      origin: legacyOrigin,
+      hostFingerprint: "host-fp-legacy-stored-1",
+      bindingDirectory: "/srv/pirate/plans",
+      currentAdmissionFile: "/srv/pirate/plans/web2-admission.json",
+      nativeRuntimeDirectory: "/srv/pirate/native-runtime",
+      bootstrapArtifactDigest: "0x" + "cc".repeat(32),
+      bootstrapSourceDigest: "0x" + "dd".repeat(32),
+      ingress: legacyIngress,
+      target: legacyPriorTarget,
+      graph: {
+        installationId: INSTALLATION_ID,
+        durableScope: DURABLE_SCOPE,
+        releaseRoot: "/srv/pirate/releases/gen-1",
+        schemaPath: "/srv/pirate/releases/gen-1/workerd.capnp",
+        migrationPlanFile: "/srv/pirate/releases/gen-1/migration-plan.json",
+        socket: "/srv/pirate/native-runtime/workerd.sock",
+        listenAddress: "127.0.0.1:18443",
+        tls: {
+          keyFile: "/srv/pirate/native-runtime/tls.key",
+          certificateFile: "/srv/pirate/ingress/upstream-ca.pem",
+        },
+        probePlanFile: "/srv/pirate/native-runtime/probe-plan.json",
+        readbackKeyFile: "/srv/pirate/native-runtime/readback.key",
+        queueConfiguration: { scope: DURABLE_SCOPE },
+        maintenanceConfiguration: {
+          version: 1,
+          scope: DURABLE_SCOPE,
+          name: "maintenance",
+          intervalSeconds: 300,
+          retryDelaySeconds: 30,
+          leaseMs: 120000,
+        },
+        allowedOrigins: [legacyOrigin],
+        requiredRoles: ["application", "database", "objects", "jobs", "scheduler", "assets"],
+        stateRoots: {
+          configuration: "/srv/pirate/plans",
+          database: "/srv/pirate/state/database",
+          objects: "/srv/pirate/state/objects",
+          jobs: "/srv/pirate/state/jobs",
+          scheduler: "/srv/pirate/state/scheduler",
+          readiness: "/srv/pirate/state/readiness",
+        },
+        applicationBindings: [{ name: "COMMUNITY_ORIGIN", text: legacyOrigin }],
+        secretBindings: [],
+        actors: [],
+      },
+    };
+    const legacyProfile = web2ProfileDocument({
+      schema: "pirate.web2-directory/3",
+      chainId: 6343,
+      directory: "0x1111111111111111111111111111111111111111",
+      directoryCodeHash: directoryV3Build.runtimeCodeHash,
+      directoryAbiSha256: directoryV3Build.abiSha256,
+      sourceCommit: GEN1_SOURCE_HEAD,
+      deploymentBlock: 100n,
+      communityId: ("0x" + "55".repeat(32)) as Hex,
+      communityKey: COMMUNITY_KEY,
+      installationId: INSTALLATION_ID,
+    });
+    const legacyOriginalPlan = {
+      planId: "web2-legacy-stored-plan",
+      draft: {
+        enrollment: {
+          enrollmentId: ENROLLMENT_ID,
+          communityId: ("0x" + "55".repeat(32)) as Hex,
+          installationId: INSTALLATION_ID,
+          profile: legacyProfile,
+        },
+      },
+    } as unknown as Web2InstallPlan;
+
+    const derived = deriveWeb2SuccessorInputs({
+      sourceHead: "2".repeat(40),
+      sourceTree: "3".repeat(40),
+      installedReleaseRoot: "/srv/pirate/releases/gen-2",
+      imageId: CANDIDATE_IMAGE_ID,
+      builtArtifacts: {
+        files: {
+          "application.mjs": "11".repeat(32),
+          "migration-plan.json": "22".repeat(32),
+          "toolchain/node": "33".repeat(32),
+          workerd: "44".repeat(32),
+        },
+        sourceHashes: {
+          "services/community-application.ts": "55".repeat(32),
+          "services/linux-community.ts": "66".repeat(32),
+        },
+        execution: {
+          node: "toolchain/node",
+          nodeSha256: "33".repeat(32),
+          nodeVersion: "v24.18.1",
+          loader: "toolchain/node_modules/tsx/dist/loader.mjs",
+          tsxVersion: "4.20.6",
+          backend: "source/backend.ts",
+        },
+      },
+      priorPolicy: legacyPriorPolicy,
+      originalPlan: legacyOriginalPlan,
+      successorContainers: [{
+        key: "application",
+        name: "pirate-web2-legacy-gen-2",
+        configurationDigest: "ee".repeat(32),
+      }],
+      issuedAt: 1760010000000,
+      expiresAt: 1760096400000,
+    });
+
+    assert.equal(Object.hasOwn(derived.successorPolicyBody.target, "giveUpLive"), false);
+    assert.equal(canonicalDigest(legacyPriorPolicy), "012c660604bf1a13819243ebed683ec1be82efd3bf343b1ac89032a7a727bcb7");
+    assert.equal(
+      web2TargetDigest(legacyPriorPolicy.target, legacyPriorPolicy.ingress, legacyPriorPolicy.nativeRuntimeDirectory),
+      "034d71266e4eff782914c8ba07494c64cc699fa9f7ec82b125968ee5c0b7ebe8",
+    );
+    assert.equal(canonicalDigest(derived.successorPolicyBody), "b983593c6d3216f6d28cdae4dd5af883b86c557b1d45fe4a724d3a75556989fd");
+    assert.equal(derived.targetDigest, "573acb62764b1e72425ef9ba0ff7138aaedaa05c1f4e06fc3dba2ab8facc4155");
+    assert.equal(canonicalDigest(derived.unsignedControllerCommitment), "f4ba4833868866eebf31b9c9a448a2fd983172a79d1809322e012512178f6cbb");
+  });
+
+  it("binds target.giveUpLive into owner EIP-712 targetDigest, refuses reuse, and drops kept giveUpLive on the next upgrade", async (t) => {
+    const client = await chain(t);
+    const priorLive: Extract<Web2LivePolicySelection, { enabled: true }> = {
+      schema: "pirate.web2-live-policy/1",
+      enabled: true,
+      hostWallet: "0x" + "12".repeat(20),
+      swarmNodeUrl: "https://node.example.test:8443/api",
+      swarmGatewayUrl: "https://gateway.example.test:8444/content",
+      feedKeyFile: "/run/pirate-live/feed.key",
+      nodeAuthTokenFile: "/run/pirate-live/node.token",
+      paidOwner: "0x" + "34".repeat(20),
+      gnosisRpcUrls: ["https://gnosis-a.example.test", "https://gnosis-b.example.test"],
+    };
+    const fx = await createSyntheticFixture({ priorLive });
+    t.after(() => fx.cleanup());
+    await writePrivateFile(
+      join(fx.candidateReleaseRoot, "migration-plan.json"),
+      fx.candidateEntries.get("migration-plan.json")!.content,
+    );
+
+    const makeGiveUp = (
+      id: string,
+      nonce: string,
+      overrides: Partial<Pick<Web2GiveUpLiveTransition, "state" | "paymentState">> = {},
+    ): Web2GiveUpLiveTransition => {
+      const state = overrides.state ?? "preparing";
+      const paymentState = overrides.paymentState ?? "releasable";
+      const payload = {
+        id,
+        code: "web2_live_paid_capture_active" as const,
+        paid: true,
+        state,
+        replayUntil: "2027-01-01T12:00:00.000Z",
+        storageFundingUntil: null,
+        paymentState,
+        consequences: [
+          `Paid Live ${id} is recorded as ${state === "preparing" ? "being prepared" : "running"}. Giving it up ends that broadcast.`,
+          paymentState === "releasable"
+            ? "Payment: no playlist was confirmed for this preparing start, so retiring the failed start may still release its payment for reuse."
+            : "Payment: its payment was already used and cannot be reused.",
+          "Replay and storage: Its planned replay window ends at 2027-01-01 12:00:00 UTC. When its paid storage funding expires is not stored in the local database (unknown offline).",
+          "Not lost: already stored and confirmed pieces, any separate waiting paid Live or open quote, and the rest of the community's data stay untouched.",
+        ],
+      };
+      return {
+        schema: "pirate.web2-live-give-up/1",
+        ...payload,
+        consequenceSha256: giveUpLiveConsequenceDigest(payload),
+        approvalNonce: nonce,
+      };
+    };
+
+    const prepareWith = async (label: string, giveUpLive?: Web2GiveUpLiveTransition) => {
+      const outDir = join(fx.root, "out-" + label);
+      const { candidate } = fx.config;
+      const derived = deriveWeb2SuccessorInputs({
+        sourceHead: GEN2_SOURCE_HEAD,
+        sourceTree: CANDIDATE_TREE,
+        installedReleaseRoot: candidate.installedReleaseRoot,
+        imageId: candidate.imageId,
+        builtArtifacts: fx.primaryBuild.builtArtifacts,
+        priorPolicy: fx.priorPolicyBody,
+        originalPlan: fx.originalPlanBody,
+        successorContainers: candidate.successorContainers,
+        ...(giveUpLive ? { giveUpLive } : {}),
+        issuedAt: candidate.issuedAt,
+        expiresAt: fx.candidateExpiresAt,
+      });
+      const approvalBody: Web2ApprovedReleaseRecord = {
+        ...fx.approvalBody,
+        targetDigest: derived.targetDigest,
+        parametersDigest: canonicalDigest({
+          ...fx.approvalParameters,
+          ...(giveUpLive ? { giveUpLive } : {}),
+        }),
+      };
+      const approvalFile = join(fx.root, "approval-" + label + ".json");
+      await writePrivateFile(
+        approvalFile,
+        JSON.stringify(signRecord(approvalBody, fx.approvalAuthority.trust, fx.approvalAuthority.privateKey)),
+      );
+      const configFile = join(fx.root, "prepare-" + label + ".json");
+      const prepCfg: Web2UpgradePrepareConfiguration = {
+        ...fx.config,
+        approval: {
+          ...fx.config.approval,
+          recordFile: approvalFile,
+          expectedTrustPublicKeySha256: canonicalPublicKeyIdentity(fx.approvalAuthority.trust),
+        },
+        candidate: {
+          ...candidate,
+          ...(giveUpLive ? { giveUpLive } : {}),
+        },
+        outputs: { outputDirectory: outDir },
+      };
+      await writePrivateFile(configFile, JSON.stringify(prepCfg));
+      const outcome = await prepareWeb2UpgradeCandidate(configFile, { now: () => BASE_TIME });
+      const request = await readPrivateJSON<Web2UpgradeSigningRequest>(outcome.outputPaths.signingRequestFile);
+      const directory = join(fx.root, "owner-" + label);
+      await mkdir(directory, { mode: 0o700 });
+      const [frontPort, innerPort] = await availablePorts(2);
+      const pageCfg: Web2UpgradeApprovalConfiguration = {
+        schema: "pirate.web2-upgrade-approval-page/1",
+        prepareFile: configFile,
+        prepareSha256: sha256(await readFile(configFile)),
+        expectedTrustPublicKeySha256: canonicalPublicKeyIdentity(fx.approvalAuthority.trust),
+        planDigest: outcome.planDigest,
+        requestSha256: sha256(await readFile(outcome.outputPaths.signingRequestFile)),
+        reviewSha256: sha256(await readFile(outcome.outputPaths.reviewDiffFile)),
+        directory,
+        frontPort: frontPort!,
+        innerPort: innerPort!,
+      };
+      return { outcome, request, pageCfg, derived };
+    };
+
+    const plain = await prepareWith("plain");
+    const giveUpLive = makeGiveUp("live-down-1", "a".repeat(64));
+    const withGiveUp = await prepareWith("giveup", giveUpLive);
+
+    // 1. target.giveUpLive changes targetDigest and the EIP-712 InstallationPlan commitment signed by the owner.
+    assert.notEqual(withGiveUp.request.targetDigest, plain.request.targetDigest);
+    assert.notEqual(
+      canonicalDigest(withGiveUp.request.unsignedControllerCommitment),
+      canonicalDigest(plain.request.unsignedControllerCommitment),
+    );
+    assert.deepEqual(withGiveUp.request.successorPolicyBody.target.giveUpLive, giveUpLive);
+    assert.equal(Object.hasOwn(plain.request.successorPolicyBody.target, "giveUpLive"), false);
+
+    // 2. Owner approval view shows the Live, all consequence lines, consequence digest, and attempt nonce.
+    const approval = await createUpgradeApproval(withGiveUp.pageCfg, { now: () => BASE_TIME, client });
     const view = approval.snapshot();
     assert.equal(view.state, "review");
     assert(view.changes.some((row) => row.label === "Live given up" && row.text.includes("live-down-1")));
+    assert(view.changes.some((row) => row.label === "Live consequences" && row.text.includes("not stored in the local database")));
     for (const line of giveUpLive.consequences) assert(view.during.includes(line), line);
     assert(view.details.some((row) => row.label === "Live given up" && row.text === "live-down-1"));
+    assert(view.details.some((row) => row.label === "Live consequence digest" && row.text === giveUpLive.consequenceSha256));
+    assert(view.details.some((row) => row.label === "Live approval attempt" && row.text === giveUpLive.approvalNonce));
 
-    const signature = await sign(request);
-    await approval.approve({ planDigest: cfg.planDigest, requestDigest: view.signing.requestDigest, signature });
-    const verified = await verifyOwnerUpgradeApproval(parsedCfg, { now: () => BASE_TIME, client }) as unknown as Record<string, unknown>;
-    const recorded = verified.giveUpLive as Record<string, unknown>;
-    assert.equal(recorded?.id, "live-down-1");
-    assert.equal(recorded?.code, "web2_live_paid_capture_active");
-    assert.equal(recorded?.approvalNonce, giveUpLive.approvalNonce);
-    assert.match(String(recorded?.consequenceSha256 ?? ""), /^[0-9a-f]{64}$/);
+    // 3. An EIP-712 signature made for the plain plan (without giveUpLive) is rejected on the giveUpLive page!
+    const plainSignature = await sign(plain.request);
+    await assert.rejects(
+      approval.approve({ planDigest: withGiveUp.pageCfg.planDigest, requestDigest: view.signing.requestDigest, signature: plainSignature }),
+      /web2_upgrade_approval_signature_invalid/,
+    );
 
-    // Saved approval cannot be reused in serve/createUpgradeApproval when giveUpLive is present.
-    await assert.rejects(createUpgradeApproval(parsedCfg, { now: () => BASE_TIME, client }), /web2_upgrade_approval_fresh_required/);
+    // 4. Signing the exact giveUpLive EIP-712 typed data succeeds, and saved approval cannot be reused.
+    const giveUpSignature = await sign(withGiveUp.request);
+    await approval.approve({ planDigest: withGiveUp.pageCfg.planDigest, requestDigest: view.signing.requestDigest, signature: giveUpSignature });
+    const verified = await verifyOwnerUpgradeApproval(withGiveUp.pageCfg, { now: () => BASE_TIME, client });
+    assert.equal(verified.commitment.targetDigest, withGiveUp.request.targetDigest);
+    await assert.rejects(createUpgradeApproval(withGiveUp.pageCfg, { now: () => BASE_TIME, client }), /web2_upgrade_approval_fresh_required/);
 
-    // Different nonce, different Live id, changed consequences, or ordinary cfg without giveUpLive must fail verification.
+    // 5. Replaying the saved approval against a different nonce, different Live id, changed consequences, or plain plan fails.
     for (const [label, mutated] of [
-      ["different nonce", { ...cfg, giveUpLive: { ...giveUpLive, approvalNonce: "b".repeat(64) } }],
-      ["different Live id", { ...cfg, giveUpLive: { ...giveUpLive, id: "live-down-2", consequences: giveUpLive.consequences.map((s) => s.replace("live-down-1", "live-down-2")) } }],
-      ["changed consequences", { ...cfg, giveUpLive: { ...giveUpLive, state: "live", paymentState: "spent" } }],
-      ["ordinary cfg without giveUpLive", cfg],
+      ["nonce", makeGiveUp("live-down-1", "b".repeat(64))],
+      ["id", makeGiveUp("live-down-2", "c".repeat(64))],
+      ["consequences", makeGiveUp("live-down-1", "d".repeat(64), { state: "live", paymentState: "spent" })],
+      ["plain", undefined],
     ] as const) {
-      const otherFile = join(fx.root, `page-${label.replaceAll(" ", "-")}.json`);
-      await writePrivateFile(otherFile, JSON.stringify(mutated));
-      const otherCfg = await readApprovalConfiguration(otherFile);
-      await assert.rejects(verifyOwnerUpgradeApproval(otherCfg, { now: () => BASE_TIME, client }), /web2_upgrade_approval_mismatch/, label);
+      const other = await prepareWith("other-" + label, mutated);
+      await writePrivateFile(
+        join(other.pageCfg.directory, "owner-approval.json"),
+        await readFile(join(withGiveUp.pageCfg.directory, "owner-approval.json")),
+      );
+      await assert.rejects(
+        verifyOwnerUpgradeApproval(other.pageCfg, { now: () => BASE_TIME, client }),
+        /web2_upgrade_approval_mismatch/,
+        label,
+      );
     }
+
+    // 6. Next upgrade (gen 2 -> gen 3) from a policy carrying kept historical target.giveUpLive:
+    //    (a) without --give-up-live: drops target.giveUpLive cleanly; describeUpgrade accepts and shows no Live given up;
+    //    (b) with --give-up-live reusing the old nonce: refused (web2_live_give_up_nonce_reused);
+    //    (c) with --give-up-live using a fresh nonce: starts from a policy without the old giveUpLive and binds only the new one;
+    //    (d) Docker binary transition from a policy carrying kept target.giveUpLive works cleanly.
+    const gen2Policy = withGiveUp.request.successorPolicyBody;
+    const gen2Release = withGiveUp.request.successorBootstrapBody;
+    const nextBase = {
+      sourceHead: GEN2_SOURCE_HEAD,
+      sourceTree: CANDIDATE_TREE,
+      installedReleaseRoot: join(fx.root, "releases", "gen-3"),
+      imageId: fx.config.candidate.imageId,
+      builtArtifacts: fx.primaryBuild.builtArtifacts,
+      priorPolicy: gen2Policy,
+      originalPlan: fx.originalPlanBody,
+      successorContainers: fx.config.candidate.successorContainers.map((c) => ({ ...c, name: "pirate-web2-gen-3" })),
+      issuedAt: fx.config.candidate.issuedAt + 1000,
+      expiresAt: fx.candidateExpiresAt,
+    };
+    const gen3Plain = deriveWeb2SuccessorInputs(nextBase);
+    assert.equal(Object.hasOwn(gen3Plain.successorPolicyBody.target, "giveUpLive"), false);
+    const planBytes = fx.candidateEntries.get("migration-plan.json")!.content;
+    const gen3Desc = describeUpgrade({
+      prior: gen2Policy,
+      next: gen3Plain.successorPolicyBody,
+      priorRelease: gen2Release,
+      nextRelease: gen3Plain.successorBootstrapBody,
+      priorMigrationPlan: planBytes,
+      nextMigrationPlan: planBytes,
+    });
+    assert.equal(gen3Desc.changes.some((row) => row.label === "Live given up"), false);
+
+    assert.throws(
+      () => deriveWeb2SuccessorInputs({ ...nextBase, giveUpLive }),
+      /web2_live_give_up_nonce_reused/,
+    );
+    const gen3FreshGiveUp = makeGiveUp("live-down-3", "e".repeat(64));
+    const gen3WithGiveUp = deriveWeb2SuccessorInputs({ ...nextBase, giveUpLive: gen3FreshGiveUp });
+    assert.deepEqual(gen3WithGiveUp.successorPolicyBody.target.giveUpLive, gen3FreshGiveUp);
+    assert.notEqual(gen3WithGiveUp.targetDigest, gen3Plain.targetDigest);
+
+    // Tampered consequenceSha256 or reused nonce is refused by describeUpgrade too.
+    assert.throws(
+      () => describeUpgrade({
+        prior: gen2Policy,
+        next: {
+          ...gen3Plain.successorPolicyBody,
+          target: { ...gen3Plain.successorPolicyBody.target, giveUpLive },
+        },
+        priorRelease: gen2Release,
+        nextRelease: gen3Plain.successorBootstrapBody,
+        priorMigrationPlan: planBytes,
+        nextMigrationPlan: planBytes,
+      }),
+      /web2_upgrade_approval_unexplained_change/,
+    );
+    assert.throws(
+      () => describeUpgrade({
+        prior: gen2Policy,
+        next: {
+          ...gen3Plain.successorPolicyBody,
+          target: {
+            ...gen3Plain.successorPolicyBody.target,
+            giveUpLive: { ...gen3FreshGiveUp, consequenceSha256: "f".repeat(64) },
+          },
+        },
+        priorRelease: gen2Release,
+        nextRelease: gen3Plain.successorBootstrapBody,
+        priorMigrationPlan: planBytes,
+        nextMigrationPlan: planBytes,
+      }),
+      /web2_upgrade_approval_unexplained_change/,
+    );
+
+    // Docker client transition after a generation with kept target.giveUpLive strips giveUpLive and passes continuity.
+    const nextDockerSha = "12".repeat(32);
+    const dockerNext = deriveWeb2SuccessorInputs({ ...nextBase, dockerSha256: nextDockerSha });
+    assert.equal(Object.hasOwn(dockerNext.successorPolicyBody.target, "giveUpLive"), false);
+    assert.ok(deriveDockerBinaryTransition(gen2Policy, dockerNext.successorBootstrapBody.artifactDigest, nextDockerSha));
+    requireDockerBinaryContinuity(gen2Policy, dockerNext.successorPolicyBody);
+  });
+
+  it("kept target.giveUpLive authorizes nothing during renewal, restart, repair, or return from a copy", async (t) => {
+    const priorLive: Extract<Web2LivePolicySelection, { enabled: true }> = {
+      schema: "pirate.web2-live-policy/1",
+      enabled: true,
+      hostWallet: "0x" + "12".repeat(20),
+      swarmNodeUrl: "https://node.example.test:8443/api",
+      swarmGatewayUrl: "https://gateway.example.test:8444/content",
+      feedKeyFile: "/run/pirate-live/feed.key",
+      nodeAuthTokenFile: "/run/pirate-live/node.token",
+      paidOwner: "0x" + "34".repeat(20),
+      gnosisRpcUrls: ["https://gnosis-a.example.test", "https://gnosis-b.example.test"],
+    };
+    const fx = await createSyntheticFixture({ priorLive });
+    t.after(() => fx.cleanup());
+    const feedKeyFile = join(fx.root, "live-feed.key");
+    const feedKeyHex = "33".repeat(32);
+    await writePrivateFile(feedKeyFile, feedKeyHex + "\n");
+    const feedOwner = privateKeyToAccount(("0x" + feedKeyHex) as Hex).address.slice(2).toLowerCase();
+    const liveWithKey = { ...priorLive, feedKeyFile };
+    const giveUpPayload = {
+      id: "b-active-1",
+      code: "web2_live_paid_capture_active" as const,
+      paid: true,
+      state: "live" as const,
+      replayUntil: "2027-01-01T12:00:00.000Z",
+      storageFundingUntil: null,
+      paymentState: "spent" as const,
+      consequences: [
+        "Paid Live b-active-1 is recorded as running. Giving it up ends that broadcast for good.",
+        "Payment: its payment was already used and cannot be reused.",
+      ],
+    };
+    const keptGiveUp: Web2GiveUpLiveTransition = {
+      schema: "pirate.web2-live-give-up/1",
+      ...giveUpPayload,
+      consequenceSha256: giveUpLiveConsequenceDigest(giveUpPayload),
+      approvalNonce: "a".repeat(64),
+    };
+
+    // Create a minimal SQLite database with an active paid Live broadcast matching keptGiveUp.id.
+    const dbDir = join(fx.root, "state-live", "database", "d1");
+    const maintDir = join(fx.root, "state-live", "maintenance");
+    await mkdir(dbDir, { recursive: true, mode: 0o700 });
+    await mkdir(maintDir, { recursive: true, mode: 0o700 });
+    const dbPath = join(dbDir, "application.sqlite");
+    const db = new DatabaseSync(dbPath);
+    t.after(() => db.close());
+    db.exec(`
+      CREATE TABLE native_application_original (singleton INTEGER PRIMARY KEY);
+      CREATE TABLE _pirate_linux_migrations (name TEXT PRIMARY KEY);
+      CREATE TABLE _pirate_web2_schema (name TEXT PRIMARY KEY);
+      CREATE TABLE live_broadcasts (community_id TEXT, setup_id TEXT, broadcast_id TEXT, admission_state TEXT, created_at_ms INTEGER, broadcast_json TEXT);
+      CREATE TABLE live_swarm_publications (community_id TEXT, broadcast_id TEXT, feed_owner TEXT, feed_topic TEXT, final_sequence INTEGER);
+      CREATE TABLE live_swarm_publication_events (community_id TEXT, broadcast_id TEXT, sequence INTEGER, path TEXT, kind TEXT, status TEXT, byte_length INTEGER, received_at_ms INTEGER, feed_index TEXT);
+      CREATE TABLE live_paid_orders (community_id TEXT, setup_id TEXT, nonce TEXT, owner TEXT, host_wallet TEXT, tx TEXT, expires_ms INTEGER);
+    `);
+    db.prepare("INSERT INTO live_broadcasts VALUES (?,?,?,?,?,?)")
+      .run(COMMUNITY_ID, "s1", "b-active-1", "live", BASE_TIME, JSON.stringify({ replayUntilMs: BASE_TIME + 3_600_000 }));
+    db.prepare("INSERT INTO live_swarm_publications VALUES (?,?,?,?,NULL)")
+      .run(COMMUNITY_ID, "b-active-1", feedOwner, "00".repeat(32));
+    db.prepare("INSERT INTO live_paid_orders VALUES (?,?,?,?,?,?,?)")
+      .run(COMMUNITY_ID, "s-wait", "n1", liveWithKey.paidOwner, liveWithKey.hostWallet, "0x" + "11".repeat(32), BASE_TIME + 3_600_000);
+
+    const policyWithKeptGiveUp: Web2RuntimeBindingPolicy = {
+      ...fx.priorPolicyBody,
+      generation: 2,
+      live: liveWithKey,
+      target: {
+        ...fx.priorPolicyBody.target,
+        maintenanceDirectory: maintDir,
+        livePolicyDigest: canonicalDigest(liveWithKey),
+        giveUpLive: keptGiveUp,
+      },
+      graph: {
+        ...fx.priorPolicyBody.graph,
+        stateRoots: { ...fx.priorPolicyBody.graph.stateRoots, database: join(fx.root, "state-live", "database") },
+      },
+    };
+
+    // 1. Renewal: policy feature validation accepts kept historical giveUpLive and gives up no Live.
+    const priorPlanBytes = await readFile(join(fx.priorReleaseRoot, "migration-plan.json"));
+    await validateWeb2PolicyFeatures(policyWithKeptGiveUp, fx.priorBootstrapBody, priorPlanBytes);
+    await assert.rejects(requireSettledPaidLive(policyWithKeptGiveUp, BASE_TIME), /web2_live_paid_capture_active/);
+
+    // 2. Restart: boot resolution and applying policy features keep target.giveUpLive inert and give up no Live.
+    const boot = await resolveWeb2ServiceBootCommand(fx.serviceConfigurationFile);
+    assert.equal(boot.installationId, INSTALLATION_ID);
+    const appliedGraph = applyWeb2PolicyFeatures(
+      { ...policyWithKeptGiveUp.graph, directoryRuntimeBinding: JSON.stringify(fx.originalPlanBody.draft.deployment) },
+      policyWithKeptGiveUp,
+      fx.originalPlanBody.draft,
+    );
+    assert.equal(Object.hasOwn(appliedGraph, "giveUpLive"), false);
+    await assert.rejects(requireSettledPaidLive(policyWithKeptGiveUp, BASE_TIME), /web2_live_paid_capture_active/);
+
+    // 3. Repair: next repair upgrade without --give-up-live drops kept giveUpLive, and CLI refuses unpaired --give-up-live.
+    const repairDerived = deriveWeb2SuccessorInputs({
+      sourceHead: GEN2_SOURCE_HEAD,
+      sourceTree: CANDIDATE_TREE,
+      installedReleaseRoot: fx.config.candidate.installedReleaseRoot,
+      imageId: fx.config.candidate.imageId,
+      builtArtifacts: fx.primaryBuild.builtArtifacts,
+      priorPolicy: policyWithKeptGiveUp,
+      originalPlan: fx.originalPlanBody,
+      successorContainers: fx.config.candidate.successorContainers.map((c) => ({ ...c, name: "pirate-web2-gen-3" })),
+      issuedAt: fx.config.candidate.issuedAt,
+      expiresAt: fx.candidateExpiresAt,
+    });
+    assert.equal(Object.hasOwn(repairDerived.successorPolicyBody.target, "giveUpLive"), false);
+    const upgradeCliPath = join(process.cwd(), "deploy/linux/web2-upgrade-cli.ts");
+    const unpaired = await execFileAsync(
+      process.execPath,
+      [upgradeCliPath, "--config", fx.configFile, "--action", "upgrade", "--site-down-live", "--give-up-live", "b-active-1"],
+      { encoding: "utf8" },
+    ).then(() => null, (error: Error & { stderr?: string }) => error);
+    assert.ok(unpaired, "CLI must refuse --give-up-live without --give-up-live-nonce");
+    assert.match(String(unpaired.stderr ?? ""), /web2_upgrade_cli_arguments_invalid/);
+
+    // 4. Return from a copy: requiredLiveRecords preserves Live records and kept giveUpLive gives up no Live.
+    const tables = new Set(["live_broadcasts", "live_swarm_publications", "live_swarm_publication_events", "live_paid_orders"]);
+    const liveRecords = requiredLiveRecords(db, (name) => tables.has(name), new Set());
+    assert.equal(liveRecords.needed, true);
+    await assert.rejects(requireSettledPaidLive(policyWithKeptGiveUp, BASE_TIME), /web2_live_paid_capture_active/);
   });
 });

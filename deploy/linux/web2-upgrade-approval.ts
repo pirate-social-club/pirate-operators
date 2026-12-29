@@ -33,6 +33,7 @@ import { readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
 import { replacePrivateFile, servePairedPage } from "./web2-paired-page.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import { web2TargetDigest, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import { parseWeb2GiveUpLiveTransition } from "./web2-live-paid-state.ts";
 import { describeUpgrade, type Web2UpgradeApprovalView } from "./web2-upgrade-approval-view.ts";
 import { releaseFolders } from "./web2-upgrade-release.ts";
 import { assertNoInProgressRenewalOrActivationRestart } from "./web2-renewal-upgrade.ts";
@@ -54,31 +55,6 @@ const CHAIN_LATE = "web2_upgrade_approval_chain_late";
 /** A tracked file, so every build ships it and the release digest covers it. */
 export const RELEASE_NOTE = "source/deploy/linux/RELEASE-NOTE.txt";
 
-export type Web2UpgradeGiveUpLiveCode =
-  | "web2_live_paid_capture_active"
-  | "web2_live_paid_replay_unsettled"
-  | "web2_live_capture_active";
-
-export interface Web2UpgradeGiveUpLive {
-  id: string;
-  code: Web2UpgradeGiveUpLiveCode;
-  paid: boolean;
-  state: "preparing" | "live" | "ended" | null;
-  replayUntil: string | null;
-  storageFundingUntil: null;
-  paymentState: "none" | "releasable" | "spent" | "unknown";
-  activeUpload?: boolean;
-  consequences: string[];
-  approvalNonce: string;
-}
-
-export interface Web2UpgradeOwnerApprovalGiveUpLive {
-  id: string;
-  code: Web2UpgradeGiveUpLiveCode;
-  consequenceSha256: string;
-  approvalNonce: string;
-}
-
 export interface Web2UpgradeApprovalConfiguration {
   schema: typeof CONFIG;
   /** The first preparation pass and the digests the upgrade command kept. */
@@ -97,9 +73,6 @@ export interface Web2UpgradeApprovalConfiguration {
   innerPort: number;
   /** How the operator reaches this server, when known. */
   ssh?: { destination: string; port: number };
-  /** Only when giving up one named blocking Live on a proven-down site: shown
-   * to the owner and bound into a fresh approval for this exact run. */
-  giveUpLive?: Web2UpgradeGiveUpLive;
 }
 
 export interface Web2UpgradeOwnerApproval {
@@ -113,7 +86,6 @@ export interface Web2UpgradeOwnerApproval {
   /** The release approver's signed deadline. The page adds none of its own. */
   expiresAt: number;
   commitment: Web2InstallationPlanCommitment;
-  giveUpLive?: Web2UpgradeOwnerApprovalGiveUpLive;
 }
 
 interface Options {
@@ -126,55 +98,13 @@ interface Options {
 }
 
 const hex64 = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
-const GIVE_UP_CODES = new Set<string>([
-  "web2_live_paid_capture_active",
-  "web2_live_paid_replay_unsettled",
-  "web2_live_capture_active",
-]);
-const SAFE_LIVE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
-const PAYMENT_STATES = new Set<string>(["none", "releasable", "spent", "unknown"]);
-const BROADCAST_STATES = new Set<string>(["preparing", "live", "ended"]);
-
-function parseGiveUpLive(value: unknown, code: string): Web2UpgradeGiveUpLive {
-  const row = object(value);
-  exact(row, [
-    "id", "code", "paid", "state", "replayUntil", "storageFundingUntil", "paymentState", "consequences", "approvalNonce",
-    ...(Object.hasOwn(row, "activeUpload") ? ["activeUpload"] : []),
-  ]);
-  insist(typeof row.id === "string" && SAFE_LIVE_ID.test(row.id), code, 409);
-  insist(typeof row.code === "string" && GIVE_UP_CODES.has(row.code), code, 409);
-  insist(typeof row.paid === "boolean" && row.paid === (row.code !== "web2_live_capture_active"), code, 409);
-  insist(row.state === null || (typeof row.state === "string" && BROADCAST_STATES.has(row.state)), code, 409);
-  insist(row.replayUntil === null || (typeof row.replayUntil === "string" && ISO_UTC.test(row.replayUntil)), code, 409);
-  insist(row.storageFundingUntil === null, code, 409);
-  insist(typeof row.paymentState === "string" && PAYMENT_STATES.has(row.paymentState), code, 409);
-  insist(row.paid || row.paymentState === "none", code, 409);
-  if (row.activeUpload !== undefined) insist(typeof row.activeUpload === "boolean", code, 409);
-  insist(Array.isArray(row.consequences) && row.consequences.length > 0 && row.consequences.length <= 8 &&
-    row.consequences.every((line) => typeof line === "string" && line.length > 0 && line.length <= 400 && !/[\p{Cc}\p{Cf}\ufffd]/u.test(line)) &&
-    row.consequences.some((line) => (line as string).includes(row.id as string)), code, 409);
-  insist(hex64(row.approvalNonce), code, 409);
-  return row as unknown as Web2UpgradeGiveUpLive;
-}
-
-function giveUpLiveSummary(giveUp: Web2UpgradeGiveUpLive): Web2UpgradeOwnerApprovalGiveUpLive {
-  const { approvalNonce, ...payload } = giveUp;
-  return {
-    id: giveUp.id,
-    code: giveUp.code,
-    consequenceSha256: canonicalDigest(payload),
-    approvalNonce,
-  };
-}
 
 export async function readApprovalConfiguration(path: string): Promise<Web2UpgradeApprovalConfiguration> {
   const row = object(await readPrivateJSON<unknown>(path));
   const code = "web2_upgrade_approval_configuration_invalid";
   const pin = Object.hasOwn(row, "shipmentSha256") ? "shipmentSha256" : "expectedTrustPublicKeySha256";
   exact(row, ["schema", "prepareFile", "prepareSha256", pin, "planDigest", "requestSha256", "reviewSha256", "directory", "frontPort", "innerPort",
-    ...(Object.hasOwn(row, "ssh") ? ["ssh"] : []),
-    ...(Object.hasOwn(row, "giveUpLive") ? ["giveUpLive"] : [])]);
+    ...(Object.hasOwn(row, "ssh") ? ["ssh"] : [])]);
   insist(row.schema === CONFIG && [row.prepareSha256, row[pin], row.planDigest, row.requestSha256, row.reviewSha256].every(hex64), code);
   for (const value of [row.prepareFile, row.directory])
     insist(typeof value === "string" && isAbsolute(value) && normalize(value) === value, code);
@@ -186,7 +116,6 @@ export async function readApprovalConfiguration(path: string): Promise<Web2Upgra
     exact(ssh, ["destination", "port"]);
     insist(typeof ssh.destination === "string" && Number.isSafeInteger(ssh.port), code);
   }
-  if (row.giveUpLive !== undefined) parseGiveUpLive(row.giveUpLive, code);
   return row as unknown as Web2UpgradeApprovalConfiguration;
 }
 
@@ -381,8 +310,9 @@ export async function loadUpgradeReview(cfg: Web2UpgradeApprovalConfiguration, n
     admissionFile: prepared.candidate.ensMirrorAdmission.file, optional: false, expectedSha256: next.ensMirrorAdmissionSha256,
     trust: boot.trust, installationId: prior.installationId, canonicalOrigin: prior.origin });
   const plan = (from: Web2BootstrapRelease) => releaseFile(from, "migration-plan.json", MAX, "web2_upgrade_approval_database_plan_mismatch");
-  const giveUp = cfg.giveUpLive === undefined ? undefined : parseGiveUpLive(cfg.giveUpLive, "web2_upgrade_approval_configuration_invalid");
-  const giveUpSummary = giveUp === undefined ? undefined : giveUpLiveSummary(giveUp);
+  const giveUp = next.target.giveUpLive === undefined
+    ? undefined
+    : parseWeb2GiveUpLiveTransition(next.target.giveUpLive, "web2_upgrade_approval_configuration_invalid");
   const { details, ...description } = describeUpgrade({
     prior, next, priorRelease, nextRelease: release,
     priorMigrationPlan: await plan(priorRelease), nextMigrationPlan: await plan(release),
@@ -394,10 +324,6 @@ export async function loadUpgradeReview(cfg: Web2UpgradeApprovalConfiguration, n
     address: prior.origin,
     note: await releaseNote(priorRelease, release),
     ...description,
-    changes: [
-      ...(giveUp ? [{ label: "Live given up", text: `${giveUp.id} — ${giveUp.consequences[0]}` }] : []),
-      ...description.changes,
-    ],
     during: [
       ...(giveUp ? giveUp.consequences : []),
       "Your site goes offline while the new version is put in place.",
@@ -412,10 +338,6 @@ export async function loadUpgradeReview(cfg: Web2UpgradeApprovalConfiguration, n
       : { release: { version: release.sourceHead.slice(0, 12), digest: cfg.shipmentSha256! } }),
     approveBeforeMs: window.until,
     details: [
-      ...(giveUp && giveUpSummary ? [
-        { label: "Live given up", text: giveUp.id },
-        { label: "Live consequence digest", text: giveUpSummary.consequenceSha256 },
-      ] : []),
       { label: "Upgrade plan", text: cfg.planDigest },
       { label: "Commit", text: release.sourceHead },
       { label: reviewed ? "Release digest" : "Files digest", text: release.artifactDigest },
@@ -440,7 +362,7 @@ export async function loadUpgradeReview(cfg: Web2UpgradeApprovalConfiguration, n
   return { view, unsigned, data, controller, rpcUrl: backend.rpcTransportUrl, release, current, window,
     maxSafeBlockAgeSeconds: parsePolicyDocument(backend.wizard.policy).maxSafeBlockAgeSeconds,
     prior: { installationId: prior.installationId, generation: prior.generation },
-    giveUpLive: giveUpSummary };
+    giveUpLive: giveUp };
 }
 type Review = Awaited<ReturnType<typeof loadUpgradeReview>>;
 
@@ -476,12 +398,7 @@ async function savedApproval(cfg: Web2UpgradeApprovalConfiguration): Promise<unk
 
 function checkEnvelope(value: unknown, cfg: Web2UpgradeApprovalConfiguration, review: Review): Web2UpgradeOwnerApproval {
   const row = object(value);
-  const expectedGiveUp = review.giveUpLive;
-  insist(Object.hasOwn(row, "giveUpLive") === (expectedGiveUp !== undefined), "web2_upgrade_approval_mismatch", 409);
-  exact(row, [
-    "schema", "installationId", "priorGeneration", "generation", "planDigest", "requestSha256", "approvedAt", "expiresAt", "commitment",
-    ...(expectedGiveUp ? ["giveUpLive"] : []),
-  ]);
+  exact(row, ["schema", "installationId", "priorGeneration", "generation", "planDigest", "requestSha256", "approvedAt", "expiresAt", "commitment"]);
   const commitment = parseInstallationPlanCommitment(row.commitment);
   const { schema: _schema, controllerSignature: _signature, ...fields } = commitment;
   insist(
@@ -491,18 +408,7 @@ function checkEnvelope(value: unknown, cfg: Web2UpgradeApprovalConfiguration, re
       Number.isSafeInteger(row.approvedAt) && row.expiresAt === review.window.until &&
       canonicalDigest(fields) === canonicalDigest(review.unsigned),
     "web2_upgrade_approval_mismatch", 409);
-  if (expectedGiveUp !== undefined) {
-    const actual = row.giveUpLive !== null && typeof row.giveUpLive === "object" && !Array.isArray(row.giveUpLive)
-      ? row.giveUpLive as Record<string, unknown> : null;
-    insist(
-      actual !== null && Object.keys(actual).length === 4 &&
-        actual.id === expectedGiveUp.id &&
-        actual.code === expectedGiveUp.code &&
-        actual.consequenceSha256 === expectedGiveUp.consequenceSha256 &&
-        actual.approvalNonce === expectedGiveUp.approvalNonce,
-      "web2_upgrade_approval_mismatch", 409);
-  }
-  return { ...row, commitment, ...(expectedGiveUp ? { giveUpLive: expectedGiveUp } : {}) } as Web2UpgradeOwnerApproval;
+  return { ...row, commitment } as Web2UpgradeOwnerApproval;
 }
 
 /** What the upgrade command calls. It returns the exact record that preparation
@@ -572,8 +478,7 @@ export async function createUpgradeApproval(cfg: Web2UpgradeApprovalConfiguratio
         const envelope: Web2UpgradeOwnerApproval = {
           schema: ENVELOPE, installationId: shown.prior.installationId, priorGeneration: shown.prior.generation,
           generation: shown.prior.generation + 1, planDigest: cfg.planDigest, requestSha256: cfg.requestSha256,
-          approvedAt: now(), expiresAt: shown.window.until, commitment,
-          ...(shown.giveUpLive ? { giveUpLive: shown.giveUpLive } : {}) };
+          approvedAt: now(), expiresAt: shown.window.until, commitment };
         await replacePrivateFile(cfg.directory, APPROVAL + ".json", JSON.stringify(envelope) + "\n");
         approved = true;
         finish();

@@ -11,6 +11,8 @@ import os
 from pathlib import Path
 import runpy
 import signal
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -141,6 +143,9 @@ class Server:
     def completed_generation(self, binding=None): return self.boot if self.boot > 1 else None
     require_current_generation = machine.Machine.require_current_generation
     def site_up(self): return WEB in self.running and self.lock == "service"
+    live_probe_override = None
+    def live_probe(self):
+        return self.live_probe_override if self.live_probe_override is not None else ("up" if self.site_up() else "down")
     check_rewards = host.Host.check_rewards
     check_live = host.Host.check_live
     site_down_live = host.Host.site_down_live
@@ -206,6 +211,8 @@ class Server:
         def change():
             self.done["stage"] = stage
             if stage == "rolled_back":
+                if isinstance(self.done.get("candidate"), dict):
+                    self.done["candidate"].pop("giveUpLive", None)
                 self.done.pop("owner", None)
                 self.done.pop("plan", None)
                 self.done.pop("stopped", None)
@@ -287,10 +294,11 @@ class Server:
         self.last_upgrade_flags = flags
         live_down = bool(self.done.get("priorLiveDown"))
         give_up = self.done.get("giveUpLive") if live_down else None
+        give_up_nonce = self.done.get("giveUpLiveNonce") if give_up else None
         expected = ("--wait-for-chain-until", "1234567890123", "--start-stopped-predecessor",
                     *(("--allow-drawing-interruption",) if self.done.get("priorContainerRunning") is False else ()),
                     *(("--site-down-live",) if live_down else ()),
-                    *(("--give-up-live", give_up) if give_up else ()))
+                    *(("--give-up-live", give_up, "--give-up-live-nonce", give_up_nonce) if give_up else ()))
         assert flags == expected, ("the site would stay closed past the signed moment", flags, expected)
         if self.moving:
             return False
@@ -317,16 +325,14 @@ class Owner:
     def __init__(self, h, folder): self.h = h
     def all(self, ask=False, speech_units=None): assert self.h.active(WEB)
     def rest(self):
-        approved = True
+        candidate = dict(self.h.done.get("candidate") or {"restartDeadlineAt": 1234567890123})
+        candidate.pop("giveUpLive", None)
         if getattr(self.h, "give_up_live", None):
             if getattr(self.h, "live_give_up", None) is None:
                 self.h.check_live()
             payload = self.h.live_give_up
-            approved = {"giveUpLive": {
-                "id": payload["id"], "code": payload["code"],
-                "consequenceSha256": base.canonical_digest(payload), "approvalNonce": "0" * 64,
-            }}
-        self.h.done.update(owner=approved, plan=PLAN)
+            candidate["giveUpLive"] = {**payload, "approvalNonce": "0" * 64}
+        self.h.done.update(candidate=candidate, owner=True, plan=PLAN)
 
 
 def command(server, *flags, give_up_live=None):
@@ -3004,17 +3010,21 @@ class Upgrade(unittest.TestCase):
             self.assertIn("--site-down-live", s_ok.last_upgrade_flags)
             self.assertIn("--give-up-live", s_ok.last_upgrade_flags)
             self.assertIn("live-abc-123", s_ok.last_upgrade_flags)
+            self.assertIn("--give-up-live-nonce", s_ok.last_upgrade_flags)
             self.assertEqual(s_ok.boot, 2)
 
-            # 4. Rollback survives --give-up-live and clears giveUpLive for the next attempt.
+            # 4. Rollback survives --give-up-live and clears giveUpLive and giveUpLiveNonce for the next attempt.
             s_rb = down_server("web2_live_paid_capture_active", detail, fail_at="starting", always=True)
             with mock.patch.object(Owner, "all", lambda *_: None):
                 self.assertEqual(command(s_rb, give_up_live="live-abc-123"), 4)
             self.assertEqual(s_rb.boot, 1)
+            self.assertNotIn("giveUpLive", s_rb.done.get("candidate", {}))
             # Next attempt without --give-up-live must refuse again (does not reuse cleared giveUpLive).
             with mock.patch.object(Owner, "all", lambda *_: None):
                 self.assertEqual(command(s_rb), 1)
             self.assertIn("live_work_unfinished", s_rb.said)
+            self.assertNotIn("giveUpLive", s_rb.done)
+            self.assertNotIn("giveUpLiveNonce", s_rb.done)
 
             # 5. Down site with waiting paid order or open quote passes without --give-up-live, and refuses --give-up-live.
             for waiting_code in ("web2_live_paid_purchase_outstanding", "web2_live_paid_quote_open"):
@@ -3039,28 +3049,53 @@ class Upgrade(unittest.TestCase):
                     cli.arguments(bad)
 
     def test_give_up_live_requires_fresh_owner_approval_for_exact_live(self):
-        """Finding 1: owner approval page must show the exact Live and consequences,
-        never reuse a saved approval, and Switch must refuse any mismatch before stop."""
+        """Option 4A: prepare.Copy.candidate binds giveUpLive + fresh nonce into the
+        candidate policy (hashed into targetDigest), owner.Approved always opens a
+        fresh page, and Switch refuses any mismatch before stop."""
         detail = {
             "id": "live-abc-123", "paid": True, "state": "live",
             "replayUntil": "2027-01-01T12:00:00.000Z", "storageFundingUntil": None, "paymentState": "spent",
         }
-        # 1. Real owner.Approved: discards saved owner approval, writes giveUpLive with fresh
-        #    approvalNonce into page.json, and always serves the page (never reuses owner-approval.json).
+        # 1. Real prepare.Copy.candidate + owner.Approved: embeds giveUpLive with fresh
+        #    approvalNonce into candidate.value (not page.json), drops stale owner, and
+        #    always serves the approval page even if owner-approval.json already existed.
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             h = host.Host("site", "0" * 64)
             h.work = work
+            h.facts = {
+                "priorExpiresAt": int(time.time() * 1000) + 86_400_000,
+                "nextGeneration": 2,
+                "telegram": None,
+            }
             h.save = lambda name, value: h.done.__setitem__(name, value)
             h.done.update(
+                place={"root": "/srv/rel-2"},
+                verify={"imageId": "sha256:" + "a" * 64},
+                measure=[{"key": "application", "name": "pirate-web2-site-gen-2", "configurationDigest": "b" * 64}],
+                window={"issuedAt": int(time.time() * 1000), "expiresAt": int(time.time() * 1000) + 86_400_000},
                 first={"config": "/p.json", "configSha256": "1" * 64, "plan": "2" * 64, "requestSha256": "3" * 64, "reviewSha256": "4" * 64},
-                candidate={"keys": str(work / "keys")},
                 owner={"file": str(work / "old-owner.json"), "page": str(work / "old-page.json"), "pageSha256": "5" * 64, "commitmentSha256": "6" * 64},
             )
-            (work / "keys").mkdir()
             h.give_up_live = "live-abc-123"
             h.live_give_up = host.live_give_up_payload("web2_live_paid_capture_active", detail)
             self.assertIsNotNone(h.live_give_up)
+            self.assertEqual(h.live_give_up["schema"], "pirate.web2-live-give-up/1")
+            self.assertRegex(h.live_give_up["consequenceSha256"], r"^[0-9a-f]{64}$")
+
+            approved = APPROVED(h, work)
+            approved.named = lambda names: {}
+            cand = approved.candidate({})
+            gu_cand = cand.get("giveUpLive")
+            self.assertIsInstance(gu_cand, dict)
+            self.assertEqual(gu_cand["id"], "live-abc-123")
+            self.assertEqual(gu_cand["consequenceSha256"], h.live_give_up["consequenceSha256"])
+            self.assertRegex(gu_cand["approvalNonce"], r"^[0-9a-f]{64}$")
+            self.assertEqual(cand["value"]["giveUpLive"], gu_cand)
+            cand["keys"] = str(work / "keys")
+            (work / "keys").mkdir()
+            h.done["candidate"] = cand
+
             served, pages = [], {}
             h.put = lambda path, text: (pages.__setitem__(str(path), text), base.digest(text))[1]
             h.present = lambda *paths: list(paths)  # Pretend an old owner-approval.json already exists!
@@ -3069,19 +3104,10 @@ class Upgrade(unittest.TestCase):
                 if action == "serve":
                     served.append(cfg)
                     return subprocess.CompletedProcess([], 0, b"", b"")
-                gu = cfg.get("giveUpLive")
-                out = {"commitment": {"generation": 2}}
-                if gu:
-                    payload = {k: v for k, v in gu.items() if k != "approvalNonce"}
-                    out["giveUpLive"] = {
-                        "id": gu["id"], "code": gu["code"],
-                        "consequenceSha256": base.canonical_digest(payload), "approvalNonce": gu["approvalNonce"],
-                    }
-                return subprocess.CompletedProcess([], 0, json.dumps(out).encode(), b"")
+                return subprocess.CompletedProcess([], 0, json.dumps({"commitment": {"generation": 2}}).encode(), b"")
             h.page_tool = fake_page_tool
             h.updates = updates.Updates(SYSTEM_ROOT)
             h.hold_updates = lambda: None
-            approved = APPROVED(h, work)
             approved.ports = lambda: [20001, 20002]
             approved.ssh = lambda: None
             approved.issue = lambda: {"bootstrapFile": "/b", "bindingPolicyFile": "/p"}
@@ -3091,12 +3117,8 @@ class Upgrade(unittest.TestCase):
             approved.web = lambda: {"old": "w1", "new": "w2"}
             approved.rest()
             self.assertEqual(len(served), 1, "must open a fresh approval page even if owner/owner-approval.json existed")
-            gu_cfg = served[0].get("giveUpLive")
-            self.assertIsInstance(gu_cfg, dict)
-            self.assertEqual(gu_cfg["id"], "live-abc-123")
-            self.assertRegex(gu_cfg["approvalNonce"], r"^[0-9a-f]{64}$")
-            self.assertTrue(any("live-abc-123" in line for line in gu_cfg["consequences"]))
-            self.assertEqual(h.done["owner"]["giveUpLive"]["id"], "live-abc-123")
+            self.assertNotIn("giveUpLive", served[0], "Option 4A binds giveUpLive via targetDigest, not page.json")
+            self.assertIn(gu_cand["approvalNonce"][:16], served[0]["directory"])
 
         # 2. Switch refuses a plain saved owner approval or one whose Live consequences changed before stop.
         with mock.patch.object(host, "DOWN_WAIT", 0):
@@ -3106,7 +3128,7 @@ class Upgrade(unittest.TestCase):
             s.container_running = False
             s.live, s.live_detail = "web2_live_paid_capture_active", detail
             s.give_up_live = "live-abc-123"
-            s.done.update(owner=True, plan=PLAN)  # Saved ordinary approval with no giveUpLive!
+            s.done.update(owner=True, plan=PLAN)  # Saved ordinary candidate/approval with no giveUpLive!
             out = io.StringIO()
             with (mock.patch.object(host, "Host", lambda *_: s), mock.patch.object(cli.signal, "signal"),
                   mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
@@ -3124,13 +3146,8 @@ class Upgrade(unittest.TestCase):
             s_changed.container_running = False
             s_changed.live, s_changed.live_detail = "web2_live_paid_capture_active", detail  # Now live/spent!
             s_changed.give_up_live = "live-abc-123"
-            s_changed.done.update(
-                owner={"giveUpLive": {
-                    "id": "live-abc-123", "code": "web2_live_paid_capture_active",
-                    "consequenceSha256": base.canonical_digest(prep_payload), "approvalNonce": "0" * 64,
-                }},
-                plan=PLAN,
-            )
+            s_changed.done["candidate"]["giveUpLive"] = {**prep_payload, "approvalNonce": "0" * 64}
+            s_changed.done.update(owner=True, plan=PLAN)
             out2 = io.StringIO()
             with (mock.patch.object(host, "Host", lambda *_: s_changed), mock.patch.object(cli.signal, "signal"),
                   mock.patch("sys.stdout", out2), mock.patch("sys.stderr", out2)):
@@ -3297,6 +3314,202 @@ class Upgrade(unittest.TestCase):
         self.assertIn("cannot be reused", words_replay)
         self.assertIn("2027-01-01 12:00:00 UTC", words_replay)
         self.assertIn("not stored in the local database", words_replay)
+
+        # Finding 5: unknown/null broadcast state must refuse safely without claiming ended or hinting --give-up-live.
+        orphan = {
+            "id": "orphan-1", "paid": True, "state": None,
+            "replayUntil": None, "storageFundingUntil": None, "paymentState": "unknown", "activeUpload": True,
+        }
+        self.assertIsNone(host.live_give_up_payload("web2_live_paid_replay_unsettled", orphan))
+        words_orphan = host.down_live_words("web2_live_paid_replay_unsettled", orphan, False)
+        self.assertNotIn("ended", words_orphan.lower())
+        self.assertNotIn("--give-up-live", words_orphan)
+
+    def test_resume_recheck_inactive_unit_single_probe_clears_outage_flags(self):
+        """Finding 2: recheck_active_on_resume probes health once (never twice) so an
+        inactive unit whose first probe answers up clears both priorDown and priorLiveDown."""
+        s = Server()
+        s.running.pop(WEB)
+        s.done.update(stopped=True, priorActive=False, priorDown=True, priorLiveDown=True, giveUpLive="live-abc-123")
+        answers = iter(["up", "down"])
+        calls = [0]
+        def probe_once():
+            calls[0] += 1
+            return next(answers)
+        s.live_probe = probe_once
+        sw = switch.Switch(s, PLAN)
+        sw.recheck_active_on_resume()
+        self.assertEqual(calls[0], 1, "recheck_active_on_resume must probe health once")
+        self.assertFalse(s.done["priorDown"])
+        self.assertFalse(s.done["priorLiveDown"])
+
+        # Unclear probe on resume clears priorLiveDown immediately.
+        s2 = Server()
+        s2.running.pop(WEB)
+        s2.done.update(stopped=True, priorActive=False, priorDown=True, priorLiveDown=True, giveUpLive="live-abc-123")
+        s2.live_probe = lambda: "unclear"
+        switch.Switch(s2, PLAN).recheck_active_on_resume()
+        self.assertFalse(s2.done["priorLiveDown"])
+
+    def test_live_probe_distinguishes_down_from_unclear_and_refuses_unclear(self):
+        """Finding 3: only connection refused or stopped unit with no listener counts as
+        down; TLS/cert errors, non-200 HTTP, bad JSON, unhealthy /health, and timeouts
+        count as unclear and refuse the Live exception without stopping anything."""
+        # 1. Unused loopback port -> no_connection.
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            closed_port = unused.getsockname()[1]
+        self.assertEqual(host.live_probe_at(f"https://127.0.0.1:{closed_port}", "127.0.0.1"), "no_connection")
+
+        # 2. TCP server accepting and closing/sending non-TLS bytes -> unclear (TLS error).
+        def serve_once(handler):
+            srv = socket.socket()
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+            t = threading.Thread(target=handler, args=(srv,), daemon=True)
+            t.start()
+            return srv, port, t
+
+        def bad_tls(srv):
+            try:
+                conn, _ = srv.accept()
+                conn.sendall(b"HTTP/1.1 500 Internal Server Error\r\n\r\n")
+                conn.close()
+            finally:
+                srv.close()
+
+        _, tls_port, t1 = serve_once(bad_tls)
+        self.assertEqual(host.live_probe_at(f"https://127.0.0.1:{tls_port}", "127.0.0.1"), "unclear")
+        t1.join(timeout=5)
+
+        # 3. Accepted TCP that stalls past timeout -> unclear (not down!).
+        release_stall = threading.Event()
+        def stall_server(srv):
+            try:
+                conn, _ = srv.accept()
+                release_stall.wait(timeout=5)
+                conn.close()
+            finally:
+                srv.close()
+
+        _, stall_port, t2 = serve_once(stall_server)
+        real_create = socket.create_connection
+        try:
+            with mock.patch.object(socket, "create_connection", lambda addr, timeout=15: real_create(addr, timeout=0.2)):
+                self.assertEqual(host.live_probe_at(f"https://127.0.0.1:{stall_port}", "127.0.0.1"), "unclear")
+        finally:
+            release_stall.set()
+            t2.join(timeout=5)
+
+        # 4. Real HTTPS TLS server: untrusted cert -> unclear; trusted primary cert with HTTP 500,
+        #    bad JSON, signIn!=available -> unclear; healthy 200 -> up.
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_path, key_path = Path(tmp, "cert.pem"), Path(tmp, "key.pem")
+            subprocess.run([
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", str(key_path), "-out", str(cert_path),
+                "-days", "1", "-nodes", "-subj", "/CN=probe.test",
+                "-addext", "subjectAltName=DNS:probe.test",
+            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            cert_pem = cert_path.read_text()
+            cert_sha = base.sha256(cert_path)
+            primary_facts = {
+                "names": {"primary": {"name": "probe.test", "tlsCertSha256": cert_sha}},
+                "primaryCertificate": cert_pem,
+            }
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(str(cert_path), str(key_path))
+
+            def run_https(response_bytes, primary=primary_facts):
+                def handler(srv):
+                    try:
+                        conn, _ = srv.accept()
+                        try:
+                            with ctx.wrap_socket(conn, server_side=True) as tls_conn:
+                                tls_conn.recv(4096)
+                                tls_conn.sendall(response_bytes)
+                        except OSError:
+                            pass
+                        finally:
+                            conn.close()
+                    finally:
+                        srv.close()
+                _, port, thread = serve_once(handler)
+                result = host.live_probe_at(f"https://probe.test:{port}", "127.0.0.1", primary)
+                thread.join(timeout=5)
+                return result
+
+            ok_body = json.dumps({"schema": "pirate.community-application/1", "infrastructure": "provisioned", "signIn": "available"}).encode()
+            bad_sign_in = json.dumps({"schema": "pirate.community-application/1", "infrastructure": "provisioned", "signIn": "unavailable"}).encode()
+            # Untrusted self-signed cert (primary=None) -> unclear.
+            self.assertEqual(run_https(b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(ok_body)).encode() + b"\r\n\r\n" + ok_body, primary=None), "unclear")
+            # Trusted cert, HTTP 500 -> unclear.
+            self.assertEqual(run_https(b"HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n"), "unclear")
+            # Trusted cert, malformed JSON -> unclear.
+            self.assertEqual(run_https(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{{{"), "unclear")
+            # Trusted cert, signIn != available -> unclear.
+            self.assertEqual(run_https(b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(bad_sign_in)).encode() + b"\r\n\r\n" + bad_sign_in), "unclear")
+            # Trusted cert, healthy 200 -> up.
+            self.assertEqual(run_https(b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(ok_body)).encode() + b"\r\n\r\n" + ok_body), "up")
+
+        # 5. Host.live_probe with stopped unit + free port -> down.
+        h = host.Host("site", "0" * 64)
+        h.facts = {"origin": f"https://127.0.0.1:{closed_port}"}
+        h.show = lambda unit, prop, seconds=None: "inactive" if prop == "ActiveState" else "loaded"
+        self.assertEqual(h.live_probe(), "down")
+
+        # 6. Host.check_live / command with unclear live_probe immediately refuses without stopping anything.
+        detail = {
+            "id": "live-abc-123", "paid": True, "state": "live",
+            "replayUntil": "2027-01-01T12:00:00.000Z", "storageFundingUntil": None, "paymentState": "spent",
+        }
+        with mock.patch.object(host, "DOWN_WAIT", 0):
+            s_unclear_gu = Server()
+            s_unclear_gu.live, s_unclear_gu.live_detail = "web2_live_paid_capture_active", detail
+            s_unclear_gu.live_probe_override = "unclear"
+            with mock.patch.object(Owner, "all", lambda *_: None):
+                self.assertEqual(command(s_unclear_gu, give_up_live="live-abc-123"), 1)
+            self.assertIn("live_work_site_state_unclear", s_unclear_gu.said)
+            self.assertFalse(s_unclear_gu.trace)
+
+            s_unclear_wait = Server()
+            s_unclear_wait.live = "web2_live_paid_purchase_outstanding"
+            s_unclear_wait.live_probe_override = "unclear"
+            with mock.patch.object(Owner, "all", lambda *_: None):
+                self.assertEqual(command(s_unclear_wait), 1)
+            self.assertIn("live_work_site_state_unclear", s_unclear_wait.said)
+            self.assertFalse(s_unclear_wait.trace)
+
+    def test_approval_expired_before_stop_reopens_without_terminating(self):
+        """Approval expiry recheck directly before terminate(web) must reopen and refuse
+        last_moment_to_begin_passed without stopping the web service."""
+        s = Server()
+        s.container_running = False
+        s.done.update(owner=True, plan=PLAN)
+        # During hold(), container returns -> check_rewards() runs and approval expires right then!
+        real_drawing = s.drawing_container_running
+        checks = [0]
+        def returning_container():
+            checks[0] += 1
+            return checks[0] >= 2
+        s.drawing_container_running = returning_container
+        def expire_during_rewards():
+            if s.done.get("stopped"):
+                s.expired = True
+        s.check_rewards = expire_during_rewards
+        s.check_live = lambda: None
+        out = io.StringIO()
+        with (mock.patch.object(host, "Host", lambda *_: s), mock.patch.object(cli.signal, "signal"),
+              mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
+            with self.assertRaises(base.Stop) as caught:
+                switch.Switch(s, PLAN).run()
+        self.assertEqual(caught.exception.reason, "last_moment_to_begin_passed")
+        self.assertEqual(caught.exception.status, 1)
+        self.assertNotIn("terminate " + WEB, s.trace)
+        self.assertFalse(s.done.get("stopped"))
+        self.assertNotIn("giveUpLive", s.done)
+        self.assertNotIn("giveUpLiveNonce", s.done)
 
         free_live = {
             "id": "live-free-1", "paid": False, "state": "live",

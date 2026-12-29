@@ -46,15 +46,13 @@ class Approved(Names, Copy):
         """The one human approval on this machine. It comes from the page and from
         nowhere else. The command waits here while the page is open."""
         first, attempt = self.h.done["first"], self.h.attempt()
-        give_up = getattr(self.h, "live_give_up", None)
+        give_up = (self.h.done.get("candidate") or {}).get("giveUpLive")
         if getattr(self.h, "give_up_live", None):
-            require(isinstance(give_up, dict) and give_up.get("id") == self.h.give_up_live, "owner_approval_needed_again")
-            nonce = os.urandom(32).hex()
-            give_up_cfg = {**give_up, "approvalNonce": nonce}
-            folder = self.w / f"owner-{first['requestSha256'][:16]}-{attempt}-{nonce[:16]}"
+            require(isinstance(give_up, dict) and give_up.get("id") == self.h.give_up_live
+                    and isinstance(give_up.get("approvalNonce"), str), "owner_approval_needed_again")
+            folder = self.w / f"owner-{first['requestSha256'][:16]}-{attempt}-{give_up['approvalNonce'][:16]}"
         else:
-            nonce = None
-            give_up_cfg = None
+            require(give_up is None, "owner_approval_needed_again")
             folder = self.w / f"owner-{first['requestSha256'][:16]}-{attempt}"
         page, access = folder / "page.json", str(folder / "owner-access.txt")
         front, inner = self.ports()
@@ -64,10 +62,9 @@ class Approved(Names, Copy):
             "requestSha256": first["requestSha256"], "reviewSha256": first["reviewSha256"], "directory": str(folder),
             "prepareSha256": first["configSha256"], "shipmentSha256": self.h.release,
             "frontPort": front, "innerPort": inner,
-            **({"ssh": ssh} if ssh else {}),
-            **({"giveUpLive": give_up_cfg} if give_up_cfg else {})})
+            **({"ssh": ssh} if ssh else {})})
         pin = self.h.put(page, text)
-        if give_up_cfg is not None or not self.h.present(folder / "owner-approval.json"):
+        if give_up is not None or not self.h.present(folder / "owner-approval.json"):
             say(status="owner_page_opening", readThisFile=access, attempt=attempt, next="The page is being prepared until this file exists. It holds the SSH command and the link for the owner.")
             waiting = Stop("awaiting_owner_approval", 3, readThisFile=access, attempt=attempt)
             try:
@@ -82,21 +79,9 @@ class Approved(Names, Copy):
         # Check it now. A bad signature must not cost any downtime.
         verified = json.loads(self.h.page_tool("verify", str(page), pin).stdout)
         record = verified["commitment"]
-        approved_live = verified.get("giveUpLive")
-        if give_up_cfg is not None:
-            require(approved_live == {
-                "id": give_up["id"],
-                "code": give_up["code"],
-                "consequenceSha256": canonical_digest(give_up),
-                "approvalNonce": nonce,
-            }, "owner_approval_changed")
-        else:
-            require(approved_live is None, "owner_approval_changed")
         file = Path(self.h.done["candidate"]["keys"]) / "owner-approval.json"
         self.h.put(file, json.dumps(record))
-        return {"file": str(file), "page": str(page), "pageSha256": pin,
-                "commitmentSha256": canonical_digest(record),
-                **({"giveUpLive": approved_live} if give_up_cfg is not None else {})}
+        return {"file": str(file), "page": str(page), "pageSha256": pin, "commitmentSha256": canonical_digest(record)}
 
     def issue(self):
         """The issuer keeps a complete record that matches this exact plan, signs a
@@ -182,9 +167,8 @@ class Approved(Names, Copy):
                 **{side: {web: self.h.done["web"][side], agent: self.h.done["agent"][side]} for side in ("old", "new")}}
 
     def rest(self):
-        prior_owner = self.h.done.get("owner")
-        prior_live = prior_owner.get("giveUpLive") if isinstance(prior_owner, dict) else None
-        if getattr(self.h, "give_up_live", None) or prior_live is not None:
+        candidate = self.h.done.get("candidate")
+        if getattr(self.h, "give_up_live", None) or (isinstance(candidate, dict) and "giveUpLive" in candidate):
             if "owner" in self.h.done:
                 self.h.drop("owner")
                 self.h.save("attempt", self.h.attempt())

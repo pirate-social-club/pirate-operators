@@ -6,7 +6,9 @@ import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import type { Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { exact, insist, object } from "../../packages/community/common.ts";
 import { listSqliteFiles } from "./web2-host-inspect.ts";
+import { profileDigest } from "./profile-canonical.ts";
 import { allPaidOrdersReleased, paidLiveSnapshot, unreadableReason, type PaidOrder } from "./web2-live-paid-release.ts";
 import { readPrivateSecretText, selectsPaidLive, type Web2PaidLive } from "./web2-live-release.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
@@ -30,6 +32,10 @@ export interface LiveStateCheckOptions {
 }
 
 export type LivePaymentState = "none" | "releasable" | "spent" | "unknown";
+export type Web2GiveUpLiveCode =
+  | "web2_live_paid_capture_active"
+  | "web2_live_paid_replay_unsettled"
+  | "web2_live_capture_active";
 
 export interface LiveWorkDetail {
   id: string | null;
@@ -39,6 +45,104 @@ export interface LiveWorkDetail {
   storageFundingUntil: null;
   paymentState: LivePaymentState;
   activeUpload?: boolean;
+}
+
+export interface Web2GiveUpLiveTransition {
+  schema: "pirate.web2-live-give-up/1";
+  id: string;
+  code: Web2GiveUpLiveCode;
+  paid: boolean;
+  state: "preparing" | "live" | "ended";
+  replayUntil: string | null;
+  storageFundingUntil: null;
+  paymentState: LivePaymentState;
+  activeUpload?: boolean;
+  consequences: string[];
+  consequenceSha256: string;
+  approvalNonce: string;
+}
+
+const GIVE_UP_SCHEMA = "pirate.web2-live-give-up/1";
+const GIVE_UP_CODES = new Set<string>([
+  "web2_live_paid_capture_active",
+  "web2_live_paid_replay_unsettled",
+  "web2_live_capture_active",
+]);
+const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+const PAYMENT_STATES = new Set<string>(["none", "releasable", "spent", "unknown"]);
+const KNOWN_STATES = new Set<string>(["preparing", "live", "ended"]);
+
+export function giveUpLiveConsequenceDigest(value: {
+  id: string;
+  code: Web2GiveUpLiveCode;
+  paid: boolean;
+  state: "preparing" | "live" | "ended";
+  replayUntil: string | null;
+  storageFundingUntil: null;
+  paymentState: LivePaymentState;
+  activeUpload?: boolean;
+  consequences: string[];
+}): string {
+  return profileDigest({
+    id: value.id,
+    code: value.code,
+    paid: value.paid,
+    state: value.state,
+    replayUntil: value.replayUntil,
+    storageFundingUntil: value.storageFundingUntil,
+    paymentState: value.paymentState,
+    ...(value.activeUpload !== undefined ? { activeUpload: value.activeUpload } : {}),
+    consequences: value.consequences,
+  });
+}
+
+export function parseWeb2GiveUpLiveTransition(
+  value: unknown,
+  refusal = "web2_live_give_up_invalid",
+): Web2GiveUpLiveTransition {
+  const row = object(value);
+  exact(row, [
+    "schema", "id", "code", "paid", "state", "replayUntil", "storageFundingUntil",
+    "paymentState", "consequences", "consequenceSha256", "approvalNonce",
+    ...(Object.hasOwn(row, "activeUpload") ? ["activeUpload"] : []),
+  ]);
+  insist(row.schema === GIVE_UP_SCHEMA, refusal, 409);
+  insist(typeof row.id === "string" && SAFE_LIVE_ID.test(row.id), refusal, 409);
+  insist(typeof row.code === "string" && GIVE_UP_CODES.has(row.code), refusal, 409);
+  insist(typeof row.paid === "boolean" && row.paid === (row.code !== "web2_live_capture_active"), refusal, 409);
+  insist(typeof row.state === "string" && KNOWN_STATES.has(row.state), refusal, 409);
+  insist(row.replayUntil === null || (typeof row.replayUntil === "string" && ISO_UTC.test(row.replayUntil)), refusal, 409);
+  insist(row.storageFundingUntil === null, refusal, 409);
+  insist(typeof row.paymentState === "string" && PAYMENT_STATES.has(row.paymentState), refusal, 409);
+  insist(row.paid || row.paymentState === "none", refusal, 409);
+  if (row.activeUpload !== undefined) insist(typeof row.activeUpload === "boolean", refusal, 409);
+  insist(
+    Array.isArray(row.consequences) && row.consequences.length > 0 && row.consequences.length <= 8 &&
+      row.consequences.every((line) => typeof line === "string" && line.length > 0 && line.length <= 400 && !/[\p{Cc}\p{Cf}\ufffd]/u.test(line)) &&
+      row.consequences.some((line) => (line as string).includes(row.id as string)),
+    refusal,
+    409,
+  );
+  insist(typeof row.consequenceSha256 === "string" && HEX64.test(row.consequenceSha256), refusal, 409);
+  insist(typeof row.approvalNonce === "string" && HEX64.test(row.approvalNonce), refusal, 409);
+  const parsed = row as unknown as Web2GiveUpLiveTransition;
+  insist(parsed.consequenceSha256 === giveUpLiveConsequenceDigest(parsed), refusal, 409);
+  return parsed;
+}
+
+export function matchesGiveUpLiveDetail(
+  approved: Web2GiveUpLiveTransition,
+  detail: LiveWorkDetail & { code: string },
+): boolean {
+  return approved.id === detail.id &&
+    approved.code === detail.code &&
+    approved.paid === detail.paid &&
+    approved.state === detail.state &&
+    approved.replayUntil === detail.replayUntil &&
+    approved.storageFundingUntil === detail.storageFundingUntil &&
+    approved.paymentState === detail.paymentState &&
+    Boolean(approved.activeUpload) === Boolean(detail.activeUpload);
 }
 
 export interface LiveWorkInspection {
@@ -103,7 +207,7 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
       id, paid: true, state, replayUntil: untilMs ? new Date(untilMs).toISOString() : null,
       storageFundingUntil: null, paymentState,
     };
-    if (abandonId && id === abandonId) {
+    if (abandonId && id === abandonId && state !== null) {
       if (!abandoned) abandoned = { ...detail, code: "web2_live_paid_capture_active" };
     } else blockingActive.push(detail);
   }
@@ -131,7 +235,8 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
       id, paid: true, state, replayUntil: untilMs ? new Date(untilMs).toISOString() : null,
       storageFundingUntil: null, paymentState, activeUpload: true,
     };
-    if (abandonId && id === abandonId) {
+    // Refuse the Live exception if no matching live_broadcasts row establishes the broadcast state.
+    if (abandonId && id === abandonId && state !== null) {
       if (!abandoned) abandoned = { ...detail, code: UNSETTLED };
     } else blockingUploads.push(detail);
   }
@@ -171,7 +276,7 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
       id, paid: true, state, replayUntil: untilMs ? new Date(untilMs).toISOString() : null,
       storageFundingUntil: null, paymentState,
     };
-    if (abandonId && id === abandonId) {
+    if (abandonId && id === abandonId && state !== null) {
       if (!abandoned) abandoned = { ...detail, code: UNSETTLED };
     } else blockingReplays.push({ detail, untilMs });
   }
@@ -284,12 +389,13 @@ export async function inspectFreeLiveState(
         for (const row of rows) {
           const id = safeLiveId(row.id);
           const untilMs = validUntilMs(row.until);
+          const state = safeState(row.state);
           const detail: LiveWorkDetail = {
-            id, paid: false, state: safeState(row.state),
+            id, paid: false, state,
             replayUntil: untilMs ? new Date(untilMs).toISOString() : null,
             storageFundingUntil: null, paymentState: "none",
           };
-          if (abandonId && id === abandonId) {
+          if (abandonId && id === abandonId && state !== null) {
             if (!abandoned) abandoned = { ...detail, code: "web2_live_capture_active" };
           } else blocking.push(detail);
         }
