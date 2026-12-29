@@ -3651,7 +3651,7 @@ function CommunityPage(props: {
   });
   /** The controller reviews this community's dances. */
   const reviewsDances = createMemo(() =>
-    boot() && !settling() && session()?.operator === true &&
+    boot() && !settling() && !publicService && session()?.operator === true &&
     selectedDanceCapability(shownCapabilities(), boot()!.communityId) !== null);
   const dancesToReview = createDancesToReview({
     reviewer: () => reviewsDances() ? session()?.csrf : undefined,
