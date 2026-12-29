@@ -4,7 +4,8 @@
 // still gets a notice; several replies become several notices, or one for the whole song;
 // somebody else's replies reach me; comments that wait after a return, are turned off or
 // belong to a withdrawn or quarantined song are told; a site without the comment tables
-// loses its whole list; a long history slows every read of the bell.
+// loses its whole list; a long history slows every read of the bell; many new replies push
+// a warning that the owner must act on down the list, or change the order of the rest.
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
@@ -104,6 +105,27 @@ test("whoever posted a song hears of comments on it, and of a reply only once", 
     { kind: "comment_reply", id: `${mine}:${clock.time}`, at: clock.time, count: 1, postId: song.postId },
     { kind: "song_comment", id: `${song.postId}:${commented}`, at: commented, count: 2, postId: song.postId },
   ]);
+});
+
+test("warnings the owner must act on stand above 50 newer replies, the newest first in each group", async t => {
+  const site = await talkingSite(t), { operator, member, song, communityId, db, env, clock } = site;
+  const seed = db.prepare(`INSERT INTO song_comments(id,community_id,post_id,account_id,parent_id,created_at,body)
+    VALUES(?,?,?,?,?,?,'Busy')`);
+  const id = (name: string) => hashText(name).slice(2);
+  for (let index = 0; index < 50; index++) {
+    seed.run(id("mine" + index), communityId, song.postId, "operator", null, clock.time);
+    seed.run(id("reply" + index), communityId, song.postId, "member", id("mine" + index), clock.time + index);
+  }
+  const refusedAt = clock.time - 86_400_000, fullAt = refusedAt - 86_400_000;
+  const answers = (body: object) => ({ fetch: async () => Response.json(body) }) as unknown as Fetcher;
+  const warned = { ...env, COMMUNITY_SPEECH_SERVICE: answers({ refusedAt }),
+    COMMUNITY_PIN_SERVICE: answers({ bytes: 1e12, uploads: 1e12, storagePlanFullAt: fullAt }) } as CommunityEnv;
+  const items = await site.told(operator, warned);
+  assert.deepEqual(items.slice(0, 2).map(item => [item.kind, item.at]),
+    [["speech_refused", refusedAt], ["storage_plan_full", fullAt]]);
+  assert.deepEqual(items.slice(2).map(item => [item.kind, item.at]),
+    Array.from({ length: 50 }, (_, index) => ["comment_reply", clock.time + 49 - index]));
+  assert.deepEqual(await site.told(member, warned), [], "warnings are for the owner");
 });
 
 test("nothing is told of comments that nobody can read now", async t => {
