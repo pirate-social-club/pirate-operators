@@ -1026,14 +1026,10 @@ export async function communityLiveApi(
     if (action === "hide") {
       const result = await env.DB.prepare(
         `UPDATE live_broadcasts
-         SET broadcast_json=json_set(
-               json_remove(broadcast_json,'$.replayPending'),
-               '$.hiddenAtMs',COALESCE(json_extract(broadcast_json,'$.hiddenAtMs'),?),
-               '$.replayUntilMs',MIN(COALESCE(json_extract(broadcast_json,'$.replayUntilMs'),?),?)
-             ),
+         SET broadcast_json=json_set(broadcast_json,'$.hiddenAtMs',COALESCE(json_extract(broadcast_json,'$.hiddenAtMs'),?)),
              revision=revision+1, updated_at_ms=MAX(updated_at_ms,?)
          WHERE community_id=? AND post_id=? AND admission_state='ended' AND ${liveSessionGuard}`,
-      ).bind(at, at, at, at, context.communityId, postId, ...sessionBinds).run();
+      ).bind(at, at, context.communityId, postId, ...sessionBinds).run();
       if (!result.meta.changes) {
         await authenticatedWrite(request, env.DB, context);
         const existing = await env.DB.prepare(

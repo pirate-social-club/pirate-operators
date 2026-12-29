@@ -188,16 +188,76 @@ test("owner can hide an ended Live replay for good and pause/reopen chat on a ru
   // Hiding again is idempotent.
   assert.equal((await act(`operator/live/${endedPostId}/hide`, ownerLogin.token, {})).status, 200);
 
-  // Even an older server that ignores hiddenAtMs treats the replay as expired (replayUntilMs <= at).
+  // Hiding sets ONLY hiddenAtMs; replayUntilMs stays intact.
   const hiddenRow = await db
     .prepare("SELECT broadcast_json FROM live_broadcasts WHERE community_id=? AND post_id=?")
     .bind(current.communityId, endedPostId)
     .first<{ broadcast_json: string }>();
   assert.ok(hiddenRow);
-  const parsedHidden = JSON.parse(hiddenRow.broadcast_json) as { hiddenAtMs?: number; replayUntilMs?: number; replayPending?: unknown };
+  const parsedHidden = JSON.parse(hiddenRow.broadcast_json) as { hiddenAtMs?: number; replayUntilMs?: number };
   assert.equal(typeof parsedHidden.hiddenAtMs, "number");
-  assert.ok(typeof parsedHidden.replayUntilMs === "number" && parsedHidden.replayUntilMs <= state.time);
-  assert.equal(parsedHidden.replayPending, undefined);
+  assert.equal(parsedHidden.replayUntilMs, endedBroadcast.replayUntilMs);
+
+  // Hiding during replayPending leaves replayPending and replayUntilMs untouched so recovery,
+  // expiry, and upgrade unfinished-Live checks proceed normally while public routes hide it.
+  const pendingId = crypto.randomUUID();
+  const pendingPostId = h("a");
+  const pendingSlug = "pending-replay-slug";
+  const pendingBroadcast = {
+    schema: LIVE_BROADCAST_VERSION,
+    id: pendingId,
+    setupId: crypto.randomUUID(),
+    communityId: current.communityId,
+    accountId: ownerRow.account_id,
+    authorId: ownerLogin.session.authorId,
+    postId: pendingPostId,
+    slug: pendingSlug,
+    postPath: `/live/${pendingSlug}`,
+    title: "Pending Replay",
+    state: "ended",
+    replayPending: true,
+    startedAtMs: state.time - 300_000,
+    endedAtMs: state.time - 10_000,
+    replayUntilMs: state.time + 72 * 3_600_000,
+    playlistPath: "live.m3u8",
+    createdAtMs: state.time - 300_000,
+    updatedAtMs: state.time - 10_000,
+  };
+  await db
+    .prepare(
+      `INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,author_id,post_id,slug,admission_state,broadcast_json,revision,admitted_at_ms,created_at_ms,updated_at_ms)
+       VALUES(?,?,?,?,?,?,?,'ended',?,1,?,?,?)`,
+    )
+    .bind(
+      current.communityId,
+      pendingId,
+      pendingBroadcast.setupId,
+      ownerRow.account_id,
+      ownerLogin.session.authorId,
+      pendingPostId,
+      pendingSlug,
+      JSON.stringify(pendingBroadcast),
+      pendingBroadcast.startedAtMs,
+      pendingBroadcast.createdAtMs,
+      pendingBroadcast.updatedAtMs,
+    )
+    .run();
+  assert.equal((await act(`operator/live/${pendingPostId}/hide`, ownerLogin.token, {})).status, 200);
+  assert.equal((await send(`/api/public/live/${pendingPostId}`)).status, 404);
+  const pendingRow = await db
+    .prepare(
+      `SELECT admission_state, json_extract(broadcast_json,'$.replayPending') AS pending,
+              json_extract(broadcast_json,'$.replayUntilMs') AS until_ms,
+              json_extract(broadcast_json,'$.hiddenAtMs') AS hidden_ms
+       FROM live_broadcasts WHERE community_id=? AND post_id=?`,
+    )
+    .bind(current.communityId, pendingPostId)
+    .first<{ admission_state: string; pending: number; until_ms: number; hidden_ms: number }>();
+  assert.ok(pendingRow);
+  assert.equal(pendingRow.admission_state, "ended");
+  assert.equal(pendingRow.pending, 1);
+  assert.equal(pendingRow.until_ms, pendingBroadcast.replayUntilMs);
+  assert.equal(typeof pendingRow.hidden_ms, "number");
 
   // Seed a running Live broadcast for chat pause/reopen.
   const liveId = crypto.randomUUID();

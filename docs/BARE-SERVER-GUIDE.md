@@ -2101,7 +2101,7 @@ Sign in on another device (at the community's own address or its `.eth` address)
 
 ### Withdrawing a song
 
-Withdrawing a song removes it from the site, the `.eth` page, linked member videos, and practice, and queues its files to be unpinned from this site's Filebase storage (keeping any file another post still uses). The on-chain post record, its content addresses (CIDs), and any copies already fetched, cached, or pinned elsewhere cannot be erased or called back. If a site rolls back to an earlier release without Live moderation controls, a hidden replay stays unplayable because its replay window is ended, while a paused Live chat reopens until the newer release is restored.
+Withdrawing a song removes it from the site, the `.eth` page, linked member videos, and practice, and queues its files to be unpinned from this site's Filebase storage (keeping any file another post still uses). The on-chain post record, its content addresses (CIDs), and any copies already fetched, cached, or pinned elsewhere cannot be erased or called back.
 
 ### System updates on the permanent site
 
@@ -2161,7 +2161,7 @@ An order buys eight days of storage, and the site needs at least 96 hours left a
 7. The host’s own page finds the payment by itself. The host chooses “Open camera”, checks picture and sound and chooses “Go live”. Look at the post from another device.
 8. The host presses “End live”, confirms with “End live” and waits for “Live ended”. The remaining files are sent first. The time was not measured. Keep the page open, and after 5 minutes choose “End live” again. Then open the post every minute until the replay plays. After 30 minutes call the operator. The replay stays for 72 hours from the start.
 
-While a live is open, the browser asks before the tab closes or reloads. If the camera page closes, open Live again at once and choose “Resume live” within 30 seconds. To end it instead, resume it and press “End live”, or leave it. Viewers see a lost broadcast end after about 100 seconds, or after about two minutes when storage is slow. Other messages are in [Live messages and limits](BARE-SERVER-REFERENCE.md#live-messages-and-limits).
+While a live is open, the browser asks before the tab closes or reloads. If the camera page closes, open Live again at once and choose “Resume live” within 30 seconds. To end it instead, resume it and press “End live”, or leave it. Viewers see a lost broadcast end after about 100 seconds, or after about two minutes when storage is slow. Other messages are in [Live messages and limits](BARE-SERVER-REFERENCE.md#live-messages-and-limits). If a site rolls back to an earlier release that predates Live moderation controls, a hidden replay appears again until its 72-hour replay window ends, and a paused Live chat reopens until the newer release is restored.
 
 ## Run Rewards
 
