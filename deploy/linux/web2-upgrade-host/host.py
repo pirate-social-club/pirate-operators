@@ -38,7 +38,7 @@ AFTER_COPY = ("facts", "bind", "measure", "window", "candidate", "first", "owner
 # Written in one atomic save and cleared in one atomic save.
 LIVE_EXCEPTION_FIELDS = ("priorLiveDown", "giveUpLive", "giveUpLiveNonce")
 OUTAGE_FIELDS = ("priorDown", *LIVE_EXCEPTION_FIELDS)
-STOP_RECORD_FIELDS = ("priorActive", "priorAgentActive", "priorEnabled", "priorContainerRunning", "stoppedWhileDown", *OUTAGE_FIELDS)
+STOP_RECORD_FIELDS = ("priorActive", "priorAgentActive", "priorEnabled", "priorContainerRunning", *OUTAGE_FIELDS)
 
 
 def has_live_exception(h):
@@ -76,23 +76,12 @@ def clear_live_exception(h, *, clear_prior_down=True, set_stopped=None, remove_s
                          remove_prior=False, drop_candidate=False, drop_refused=False, stage=None):
     """Clear the Live-exception / outage record in one atomic save.
     Always removes priorLiveDown, giveUpLive, and giveUpLiveNonce, plus priorDown
-    when clear_prior_down is True. When clear_prior_down is True (an `up` answer)
-    and the old web unit is active, stoppedWhileDown is removed in the same atomic
-    save; an `up` while the old web unit is inactive cannot come from it and
-    leaves stoppedWhileDown intact. Optionally clears the full stop record,
+    when clear_prior_down is True, and optionally clears the full stop record,
     stopped, candidate..plan, refused, or updates stage in the same write."""
     remove = list(STOP_RECORD_FIELDS if remove_prior else (OUTAGE_FIELDS if clear_prior_down else LIVE_EXCEPTION_FIELDS))
-    if clear_prior_down and h.done.get("stoppedWhileDown") and hasattr(h, "id") and hasattr(h, "active"):
-        unit = f"pirate-web2-{h.id}.service"
-        try:
-            unit_active = bool(h.active(unit))
-        except (Stop, OSError):
-            unit_active = True  # Safe side: cannot confirm unit is inactive on an "up" answer.
-        if unit_active:
-            remove.append("stoppedWhileDown")
     updates = {}
     if remove_stopped:
-        remove.extend(("stopped", "stoppedWhileDown"))
+        remove.append("stopped")
     elif set_stopped is not None:
         updates["stopped"] = set_stopped
     if drop_candidate:
@@ -482,6 +471,7 @@ def site_down(h, ignore_stopped=False):
         if time.monotonic() >= deadline and (probes >= 2 or DOWN_WAIT <= 0):
             return True
         time.sleep(3)
+    clear_live_exception(h, clear_prior_down=True)
     return False
 
 

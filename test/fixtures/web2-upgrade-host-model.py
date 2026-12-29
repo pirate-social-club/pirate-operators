@@ -3913,18 +3913,19 @@ class Upgrade(unittest.TestCase):
                 for answer in ("up", "unclear"):
                     with self.subTest(reopen_cut_mode=mode, check_live_answer=answer):
                         s_rc = Server(cut=2, after=True)
+                        s_rc.armed = True
                         s_rc.running.pop(WEB)
                         s_rc.lock = None
                         s_rc.container_running = False
                         if mode == "give_up":
                             s_rc.live, s_rc.live_detail = "web2_live_paid_capture_active", detail
                             s_rc.done["candidate"]["giveUpLive"] = cand_live
-                            s_rc.done.update(stopped=True, priorActive=False, priorDown=True, stoppedWhileDown=True,
+                            s_rc.done.update(stopped=True, priorActive=False, priorDown=True,
                                              priorLiveDown=True, giveUpLive="live-abc-123", giveUpLiveNonce="0" * 64,
                                              owner=True, plan=PLAN)
                         else:
                             s_rc.live = "web2_live_paid_purchase_outstanding"
-                            s_rc.done.update(stopped=True, priorActive=False, priorDown=True, stoppedWhileDown=True,
+                            s_rc.done.update(stopped=True, priorActive=False, priorDown=True,
                                              priorLiveDown=True, owner=True, plan=PLAN)
                         probes = iter(["down", answer])
                         s_rc.live_probe = lambda: next(probes, answer)
@@ -3937,16 +3938,25 @@ class Upgrade(unittest.TestCase):
                         if answer == "up":
                             self.assertNotIn("priorDown", s_rc.done)
                         # Next --continue with a single failed probe (and site_answers() really False)
-                        # must NOT enter the Live exception and must close stopped cleanly.
+                        # must NEVER enter the Live exception; on "up" (priorDown cleared) it stays at
+                        # exit 5 and armed until the old site answers again.
                         s_rc.cut = None
                         s_rc.live_probe = lambda: "down"
                         self.assertFalse(s_rc.site_answers())
                         rc = command(s_rc, "--continue")
-                        self.assertEqual(rc, 1)
                         self.assertEqual(s_rc.boot, 1)
                         self.assertIsNone(s_rc.last_upgrade_flags)
+                        if answer == "up":
+                            self.assertEqual(rc, 5)
+                            self.assertIn("old_site_does_not_answer", s_rc.said)
+                            self.assertIs(s_rc.done.get("stopped"), True)
+                            self.assertTrue(s_rc.armed)
+                            s_rc.running[WEB] = "web-1"
+                            s_rc.lock = "service"
+                            self.assertEqual(command(s_rc, "--continue"), 1)
+                        else:
+                            self.assertEqual(rc, 1)
                         self.assertFalse(s_rc.done.get("stopped"))
-                        self.assertNotIn("stoppedWhileDown", s_rc.done)
                         self.assertNotIn("giveUpLive", s_rc.done.get("candidate") or {})
 
             # Part C: stale pre-stop fields without stopped=True are cleared on ordinary upgrade start.
@@ -4064,7 +4074,7 @@ class Upgrade(unittest.TestCase):
                 srv.done["place"] = {"root": "/srv/next"}
                 srv.done["candidate"]["giveUpLive"] = cand_live
                 srv.done.update(
-                    stopped=True, priorActive=unit_active, priorDown=True, stoppedWhileDown=True,
+                    stopped=True, priorActive=unit_active, priorDown=True,
                     priorLiveDown=True, giveUpLive="live-abc-123", giveUpLiveNonce="0" * 64,
                     owner=True, plan=PLAN,
                 )
@@ -4094,6 +4104,8 @@ class Upgrade(unittest.TestCase):
 
             def fake_private_answers(h, generation, running):
                 if running:
+                    if h.site_answers():
+                        return ["a" * 64, "b" * 64]
                     raise base.Stop("private_live_playback_unavailable")
                 return []
 
@@ -4146,10 +4158,6 @@ class Upgrade(unittest.TestCase):
                                     self.assertNotIn(key, s.done)
                                 if answer == "up":
                                     self.assertNotIn("priorDown", s.done)
-                                if unit_active and answer == "up":
-                                    self.assertNotIn("stoppedWhileDown", s.done)
-                                else:
-                                    self.assertIs(s.done.get("stoppedWhileDown"), True)
                                 check_other_release_open(s.done, expect_blocked=True)
                                 # Listener disappears / site stays down; site_answers() is REALLY False.
                                 s.cut = None
@@ -4161,29 +4169,47 @@ class Upgrade(unittest.TestCase):
                             self.assertFalse(s.site_answers())
                             self.assertEqual(s.boot, 1)
                             self.assertIsNone(s.last_upgrade_flags)
-                            if unit_active and answer == "up":
-                                # Active unit answered "up" once, then fell silent: safe side refuses with
-                                # old_site_does_not_answer (exit 5), keeping stopped=True and boot armed.
+                            if answer == "up":
+                                # Once an "up" cleared priorDown and the old site is silent again, reopen()
+                                # never disarms by itself: exit 5, stopped=True, boot armed, truthful hint.
                                 self.assertEqual(rc, 5)
                                 self.assertIn("old_site_does_not_answer", s.said)
+                                self.assertIn(f"sudo systemctl start {WEB}", s.said)
+                                self.assertIn("repeat this command", s.said)
+                                self.assertIn("nothing is lost by waiting", s.said)
                                 self.assertIs(s.done.get("stopped"), True)
                                 self.assertTrue(s.armed)
-                                self.assertNotIn("stoppedWhileDown", s.done)
                                 for key in host.OUTAGE_FIELDS:
                                     self.assertNotIn(key, s.done)
-                                # Once the active site answers again, --continue finishes reopen() cleanly.
+                                check_other_release_open(s.done, expect_blocked=True)
+                                # Once the old service answers again, repeating closes stopped=False cleanly
+                                # and a fresh ordinary upgrade (after Live ends) goes the ordinary way.
+                                s.running[WEB] = "web-1"
+                                s.lock = "service"
                                 s.silent = False
                                 self.assertTrue(s.site_answers())
                                 self.assertEqual(run_with_minute(lambda: command(s, "--continue")), 1)
                                 self.assertFalse(s.done.get("stopped"))
+                                self.assertFalse(s.armed)
                                 self.assertNotIn("giveUpLive", s.done.get("candidate") or {})
                                 check_other_release_open(s.done, expect_blocked=False)
+                                s.live = None
+                                s.live_probe = lambda: "up"
+                                with mock.patch.object(owner, "Approved", ServiceCheckOwner):
+                                    out_ord = io.StringIO()
+                                    with (mock.patch.object(host, "Host", lambda *_: s),
+                                          mock.patch.object(cli.signal, "signal"),
+                                          mock.patch.object(clean, "clean", lambda *_: True),
+                                          mock.patch("sys.stdout", out_ord), mock.patch("sys.stderr", out_ord)):
+                                        self.assertEqual(run_with_minute(lambda: cli.upgrade(
+                                            Path("/srv/release"), "0" * 64, set(), "site"
+                                        )), 0)
+                                self.assertEqual(s.boot, 2)
                                 continue
                             self.assertEqual(rc, 1)
                             if not second_cut:
                                 self.assertIn(expected_reason, s.said)
                             self.assertFalse(s.done.get("stopped"))
-                            self.assertNotIn("stoppedWhileDown", s.done)
                             for key in host.OUTAGE_FIELDS:
                                 self.assertNotIn(key, s.done)
                             self.assertNotIn("giveUpLive", s.done.get("candidate") or {})
@@ -4225,7 +4251,7 @@ class Upgrade(unittest.TestCase):
                                 self.assertEqual(rc_ok, 0)
                             self.assertEqual(s.boot, 2)
                             self.assertIn("--give-up-live", s.last_upgrade_flags)
-                            for key in (*host.OUTAGE_FIELDS, "stopped", "stoppedWhileDown"):
+                            for key in (*host.OUTAGE_FIELDS, "stopped"):
                                 self.assertNotIn(key, s.done)
 
             # 3: Genuine continuation when site stays down for the whole minute still completes.
@@ -4234,313 +4260,103 @@ class Upgrade(unittest.TestCase):
             self.assertEqual(run_with_minute(lambda: command(s_ok, "--continue")), 0)
             self.assertEqual(s_ok.boot, 2)
             self.assertIn("--give-up-live", s_ok.last_upgrade_flags)
-            for key in (*host.OUTAGE_FIELDS, "stopped", "stoppedWhileDown"):
+            for key in (*host.OUTAGE_FIELDS, "stopped"):
                 self.assertNotIn(key, s_ok.done)
 
-            # 4: Ordinary healthy upgrade whose old site does NOT come back still refuses
-            #    with old_site_does_not_answer (exit 5), keeping stopped=True and armed=True.
-            s_ord = Server()
-            s_ord.late = "web2_live_capture_active"
-            s_ord.site_answers = lambda: False
-            self.assertEqual(command(s_ord), 5)
-            self.assertIn("old_site_does_not_answer", s_ord.said)
-            self.assertIs(s_ord.done.get("stopped"), True)
-            self.assertTrue(s_ord.armed)
-            self.assertNotIn("stoppedWhileDown", s_ord.done)
-            check_other_release_open(s_ord.done, expect_blocked=True)
-
-    def test_missed_probe_then_healthy_before_terminate_requires_old_site_answer_on_late_live(self):
-        """stoppedWhileDown records only the last answer before terminate(web):
-        an ordinary upgrade that misses one health probe at switch.py:202, then
-        gets a healthy answer at switch.py:271, clears both priorDown and
-        stoppedWhileDown in one atomic save directly before terminate(web).
-        A late Live refusal after termination with the old site silent therefore
-        exits 5 (old_site_does_not_answer), keeping stopped=True and boot armed,
-        and a cut on either side of that save leaves the right value."""
-        def make_missed_once():
-            srv = Server()
-            srv.late = "web2_live_capture_active"
-            srv.site_answers = lambda: False
-            probes = iter([False, True])
-            srv.site_up = lambda: next(probes, True)
-            return srv
-
-        # 1. Full run: missed probe -> healthy -> terminate -> late Live -> silent reopen -> exit 5.
-        s = make_missed_once()
-        self.assertEqual(command(s), 5)
-        self.assertIn("old_site_does_not_answer", s.said)
-        self.assertIs(s.done.get("stopped"), True)
-        self.assertTrue(s.armed)
-        self.assertNotIn("priorDown", s.done)
-        self.assertNotIn("stoppedWhileDown", s.done)
-
-        # 2. Cut on either side of the exact save directly before terminate(web) (switch.py:272).
-        term_idx = s.trace.index("terminate " + WEB)
-        self.assertEqual(s.trace[term_idx - 1], "save -priorDown+-stoppedWhileDown")
-
-        # 2a. Cut immediately BEFORE that save: priorDown and stoppedWhileDown are still set,
-        #     terminate(web) has not run; resuming while healthy clears both before terminate(web)
-        #     and still refuses exit 5 if the old site is silent on late Live.
-        s_before = make_missed_once()
-        s_before.cut, s_before.after = term_idx, False
-        with self.assertRaises(Cut):
-            command(s_before)
-        self.assertIs(s_before.done.get("stopped"), True)
-        self.assertIs(s_before.done.get("priorDown"), True)
-        self.assertIs(s_before.done.get("stoppedWhileDown"), True)
-        self.assertNotIn("terminate " + WEB, s_before.trace)
-        s_before.cut = None
-        s_before.site_up = lambda: True
-        self.assertEqual(command(s_before, "--continue"), 5)
-        self.assertIn("old_site_does_not_answer", s_before.said)
-        self.assertIs(s_before.done.get("stopped"), True)
-        self.assertTrue(s_before.armed)
-        self.assertNotIn("priorDown", s_before.done)
-        self.assertNotIn("stoppedWhileDown", s_before.done)
-
-        # 2b. Cut immediately AFTER that save: both priorDown and stoppedWhileDown are gone
-        #     before terminate(web); resuming still requires old site to answer on late Live.
-        s_after = make_missed_once()
-        s_after.cut, s_after.after = term_idx, True
-        with self.assertRaises(Cut):
-            command(s_after)
-        self.assertIs(s_after.done.get("stopped"), True)
-        self.assertNotIn("priorDown", s_after.done)
-        self.assertNotIn("stoppedWhileDown", s_after.done)
-        self.assertNotIn("terminate " + WEB, s_after.trace)
-        s_after.cut = None
-        s_after.site_up = lambda: True
-        self.assertEqual(command(s_after, "--continue"), 5)
-        self.assertIn("old_site_does_not_answer", s_after.said)
-        self.assertIs(s_after.done.get("stopped"), True)
-        self.assertTrue(s_after.armed)
-        self.assertNotIn("priorDown", s_after.done)
-        self.assertNotIn("stoppedWhileDown", s_after.done)
-
-    def test_every_up_probe_with_active_unit_clears_stopped_while_down_and_requires_answer_in_reopen(self):
-        """One-function rule proof across EVERY place that sees an `up` answer:
-        an `up` while the old web unit is active removes stoppedWhileDown together
-        with priorDown in the same atomic save, so a site whose unit was active and
-        healthy at any time after the stop began is NEVER reopened without an answer.
-        An `up` while the old web unit is inactive cannot come from it and keeps
-        stoppedWhileDown intact."""
-        detail = {
-            "id": "live-abc-123", "paid": True, "state": "live",
-            "replayUntil": "2027-01-01T12:00:00.000Z", "storageFundingUntil": None, "paymentState": "spent",
-        }
-        payload = host.live_give_up_payload("web2_live_paid_capture_active", detail)
-        cand_live = {**payload, "approvalNonce": "0" * 64}
-
-        # 1. Exact path from t110b: down at switch.py:202, cut after switch.py:233,
-        #    healthy on resume at switch.py:150-151, Live begins, switch.py:271 misses,
-        #    terminate at switch.py:282, late Live refuses at switch.py:290, old site silent:
-        #    reopen() MUST require site_answers() -> exit 5, stopped=True, boot armed —
-        #    tested directly AND with a cut after EVERY save before terminate(web).
-        def make_resume_150_case():
-            srv = Server()
-            srv.site_up = lambda: False
-            srv.site_answers = lambda _s=srv: _s.boot == 2
-            return srv
-
-        probe_init = make_resume_150_case()
-        self.assertEqual(command(probe_init), 0)
-        stop_cut = probe_init.trace.index("save stopped") + 1
-
-        def cut_after_stop():
-            srv = make_resume_150_case()
-            srv.cut, srv.after = stop_cut, True
-            with self.assertRaises(Cut):
-                command(srv)
-            srv.cut = None
+    def test_all_five_silent_reopen_paths_exit_5_and_stay_armed(self):
+        """With stoppedWhileDown removed and site_down() clearing priorDown on healthy
+        answers, all five silent-reopen paths end in exit 5 (old_site_does_not_answer),
+        stopped=True, and boot unit armed — never disarming while the old site is silent."""
+        def assert_exit5_armed(srv, rc):
+            self.assertEqual(rc, 5)
+            self.assertIn("old_site_does_not_answer", srv.said)
+            self.assertIn(f"sudo systemctl start {WEB}", srv.said)
+            self.assertIn("nothing is lost by waiting", srv.said)
             self.assertIs(srv.done.get("stopped"), True)
-            self.assertIs(srv.done.get("priorDown"), True)
-            self.assertIs(srv.done.get("stoppedWhileDown"), True)
-            return srv
+            self.assertTrue(srv.armed)
+            self.assertNotIn("priorDown", srv.done)
 
-        def resume_150_then_miss_271(srv):
-            # Call 1 (switch.py:150 in recheck_active_on_resume): healthy ("up").
-            # Call 2 (switch.py:271 in hold before terminate): misses (False).
-            answers = iter([True, False])
-            srv.site_up = lambda: next(answers, False)
-            srv.late = "web2_live_capture_active"
-            srv.site_answers = lambda: False
-            return command(srv, "--continue")
+        # 1. Missed probe at switch.py:202, then healthy at switch.py:271, then late Live after terminate.
+        s1 = Server()
+        s1.late = "web2_live_capture_active"
+        s1.site_answers = lambda: False
+        probes1 = iter([False, True])
+        s1.site_up = lambda: next(probes1, True)
+        assert_exit5_armed(s1, command(s1))
 
-        s_150 = cut_after_stop()
-        self.assertEqual(resume_150_then_miss_271(s_150), 5)
-        self.assertIn("old_site_does_not_answer", s_150.said)
-        self.assertIs(s_150.done.get("stopped"), True)
-        self.assertTrue(s_150.armed)
-        self.assertNotIn("priorDown", s_150.done)
-        self.assertNotIn("stoppedWhileDown", s_150.done)
+        # 2. Reverse order: healthy at switch.py:202, then down at switch.py:271, then late Live after terminate.
+        s2 = Server()
+        s2.late = "web2_live_capture_active"
+        s2.site_answers = lambda: False
+        probes2 = iter([True, False])
+        s2.site_up = lambda: next(probes2, False)
+        assert_exit5_armed(s2, command(s2))
 
-        # Cut after EVERY effect on the resume path up to terminate(web):
-        resume_trace = s_150.trace[stop_cut:]
-        term_rel = resume_trace.index("terminate " + WEB)
-        self.assertEqual(resume_trace[0], "save -priorDown+-stoppedWhileDown")
-        for cut_rel in range(1, term_rel + 1):
-            with self.subTest(resume_150_cut=cut_rel, effect=resume_trace[cut_rel - 1]):
-                s_c = cut_after_stop()
-                s_c.cut, s_c.after = stop_cut + cut_rel, True
-                with self.assertRaises(Cut):
-                    resume_150_then_miss_271(s_c)
-                # After the very first save (switch.py:151), both priorDown and stoppedWhileDown are gone.
-                self.assertNotIn("priorDown", s_c.done)
-                self.assertNotIn("stoppedWhileDown", s_c.done)
-                s_c.cut = None
-                s_c.site_up = lambda: False
-                s_c.late = "web2_live_capture_active"
-                s_c.site_answers = lambda: False
-                self.assertEqual(command(s_c, "--continue"), 5)
-                self.assertIn("old_site_does_not_answer", s_c.said)
-                self.assertIs(s_c.done.get("stopped"), True)
-                self.assertTrue(s_c.armed)
-                self.assertNotIn("stoppedWhileDown", s_c.done)
+        # 3. Down at switch.py:202, cut after switch.py:233, healthy on resume at switch.py:150-151,
+        #    missed at switch.py:271, terminated at switch.py:282, late Live at switch.py:290.
+        probe3 = Server()
+        probe3.site_up = lambda: False
+        probe3.site_answers = lambda: probe3.boot == 2
+        self.assertEqual(command(probe3), 0)
+        stop_cut = probe3.trace.index("save stopped") + 1
+        s3 = Server(cut=stop_cut, after=True)
+        s3.site_up = lambda: False
+        s3.site_answers = lambda: False
+        with self.assertRaises(Cut):
+            command(s3)
+        s3.cut = None
+        probes3 = iter([True, False])
+        s3.site_up = lambda: next(probes3, False)
+        s3.late = "web2_live_capture_active"
+        assert_exit5_armed(s3, command(s3, "--continue"))
 
-        # 2. Full table of all remaining pre-termination `up` sites, both unit active and unit inactive:
-        #    (a) switch.py:140 (recheck_active_on_resume, Live exception)
-        #    (b) switch.py:150-151 (recheck_active_on_resume, non-Live, unit inactive)
-        #    (c) host.py:710 via switch.py:173 (check_live before termination)
-        #    (d) switch.py:258 (hold, Live exception)
-        #    (e) switch.py:271-272 (hold, non-Live with privateBoot == [])
-        def make_stopped_state(unit_active, live_exc=True, private_empty=False):
-            srv = Server()
-            srv.armed = True
-            if not unit_active:
-                srv.running.pop(WEB)
-                srv.lock = None
-            srv.container_running = False
-            srv.site_answers = lambda: False
-            srv.done.update(stopped=True, priorActive=unit_active, priorDown=True, stoppedWhileDown=True,
-                            owner=True, plan=PLAN)
-            if live_exc:
-                srv.live, srv.live_detail = "web2_live_paid_capture_active", detail
-                srv.done["candidate"]["giveUpLive"] = cand_live
-                srv.done.update(priorLiveDown=True, giveUpLive="live-abc-123", giveUpLiveNonce="0" * 64)
-            if private_empty:
-                srv.done["privateBoot"] = []
-            return srv
+        # 4. site_down() healthy bypass without Live exception: cut after switch.py:233, miss at 150,
+        #    then healthy answer during check_writer() -> private_proofs() -> site_down() clears priorDown.
+        with mock.patch.object(host, "DOWN_WAIT", 0), mock.patch.object(
+            host, "private_answers", side_effect=base.Stop("private_live_playback_unavailable")
+        ):
+            s4 = Server()
+            s4.armed = True
+            s4.facts.update(hostnameMode="hns-primary", writer="here", generation=1, nextGeneration=2,
+                            priorRoot="/srv/prior", installationId="inst-1", communityId="comm-1",
+                            serverIpv4="127.0.0.1", primaryPlacement={"liveSha256": "a" * 64, "writerSha256": "b" * 64},
+                            names={"primary": {"name": "site.hns"}})
+            s4.done["place"] = {"root": "/srv/next"}
+            s4.done.update(stopped=True, priorActive=True, priorDown=True, owner=True, plan=PLAN)
+            s4.check_writer = host.Host.check_writer.__get__(s4)
+            real_h4 = s4.helper
+            s4.helper = lambda action, **kw: (
+                dict(s4.facts, generation=s4.boot, priorRoot="/srv/prior") if action == "facts" else real_h4(action, **kw)
+            )
+            probes4 = iter([False, True])  # False at switch.py:150, True inside site_down() at host.py:482.
+            s4.site_up = lambda: next(probes4, False)
+            s4.site_answers = lambda: False
+            assert_exit5_armed(s4, command(s4, "--continue"))
 
-        with mock.patch.object(host, "DOWN_WAIT", 0):
-            # (a) switch.py:140 (recheck_active_on_resume, Live exception)
-            for unit_active in (True, False):
-                with self.subTest(site="switch.py:140", unit_active=unit_active):
-                    s = make_stopped_state(unit_active, live_exc=True)
-                    s.live_probe = lambda: "up"
-                    s.cut, s.after = 1, True
-                    with self.assertRaises(Cut):
-                        command(s, "--continue")
-                    self.assertNotIn("priorDown", s.done)
-                    for k in host.LIVE_EXCEPTION_FIELDS:
-                        self.assertNotIn(k, s.done)
-                    self.assertEqual("stoppedWhileDown" in s.done, not unit_active)
-                    s.cut = None
-                    s.live_probe = lambda: "down"
-                    rc = command(s, "--continue")
-                    self.assertEqual(rc, 5 if unit_active else 1)
-                    if unit_active:
-                        self.assertIn("old_site_does_not_answer", s.said)
-                        self.assertIs(s.done.get("stopped"), True)
-                    else:
-                        self.assertFalse(s.done.get("stopped"))
-
-            # (b) switch.py:150-151 (recheck_active_on_resume, non-Live, unit inactive -> keeps stoppedWhileDown)
-            s_150_inact = make_stopped_state(False, live_exc=False, private_empty=True)
-            s_150_inact.site_up = lambda: True
-            s_150_inact.cut, s_150_inact.after = 1, True
-            with self.assertRaises(Cut):
-                command(s_150_inact, "--continue")
-            self.assertNotIn("priorDown", s_150_inact.done)
-            self.assertIs(s_150_inact.done.get("stoppedWhileDown"), True)
-            s_150_inact.cut = None
-            self.assertEqual(command(s_150_inact, "--continue"), 1)
-            self.assertFalse(s_150_inact.done.get("stopped"))
-
-            # (c) host.py:710 via switch.py:173 (check_live before termination)
-            for unit_active in (True, False):
-                with self.subTest(site="host.py:710@173", unit_active=unit_active):
-                    s = make_stopped_state(unit_active, live_exc=True)
-                    # recheck_active_on_resume calls live_probe once (+ site_down_live once if active with DOWN_WAIT=0),
-                    # then check_live calls live_probe and gets "up".
-                    probes = iter(["down", "down", "up"] if unit_active else ["down", "up"])
-                    s.live_probe = lambda: next(probes, "down")
-                    s.cut, s.after = 1, True
-                    with self.assertRaises(Cut):
-                        command(s, "--continue")
-                    self.assertNotIn("priorDown", s.done)
-                    for k in host.LIVE_EXCEPTION_FIELDS:
-                        self.assertNotIn(k, s.done)
-                    self.assertEqual("stoppedWhileDown" in s.done, not unit_active)
-                    s.cut = None
-                    s.live_probe = lambda: "down"
-                    rc = command(s, "--continue")
-                    self.assertEqual(rc, 5 if unit_active else 1)
-                    if unit_active:
-                        self.assertIn("old_site_does_not_answer", s.said)
-                        self.assertIs(s.done.get("stopped"), True)
-                    else:
-                        self.assertFalse(s.done.get("stopped"))
-
-            # (d) switch.py:258 (hold post-stop, Live exception; effect #1 is "arm", effect #2 is clear_live_exception)
-            for unit_active in (True, False):
-                with self.subTest(site="switch.py:258", unit_active=unit_active):
-                    s = make_stopped_state(unit_active, live_exc=True)
-                    # recheck_active_on_resume (1 or 2 calls) + check_live (1 call) -> "down"; hold() -> "up".
-                    probes = iter(["down", "down", "down", "up"] if unit_active else ["down", "down", "up"])
-                    s.live_probe = lambda: next(probes, "down")
-                    s.cut, s.after = 2, True
-                    with self.assertRaises(Cut):
-                        command(s, "--continue")
-                    self.assertNotIn("priorDown", s.done)
-                    for k in host.LIVE_EXCEPTION_FIELDS:
-                        self.assertNotIn(k, s.done)
-                    self.assertEqual("stoppedWhileDown" in s.done, not unit_active)
-                    s.cut = None
-                    s.live_probe = lambda: "down"
-                    rc = command(s, "--continue")
-                    self.assertEqual(rc, 5 if unit_active else 1)
-                    if unit_active:
-                        self.assertIn("old_site_does_not_answer", s.said)
-                        self.assertIs(s.done.get("stopped"), True)
-                    else:
-                        self.assertFalse(s.done.get("stopped"))
-
-            # (e) switch.py:271-272 (hold post-stop, non-Live with privateBoot == []; effect #1 is "arm", #2 is clear)
-            for unit_active in (True, False):
-                with self.subTest(site="switch.py:272_privateBoot", unit_active=unit_active):
-                    s = make_stopped_state(unit_active, live_exc=False, private_empty=True)
-                    # recheck_active_on_resume: False; hold() at switch.py:271: True.
-                    ups = iter([False, True])
-                    s.site_up = lambda: next(ups, False)
-                    s.cut, s.after = 2, True
-                    with self.assertRaises(Cut):
-                        command(s, "--continue")
-                    self.assertNotIn("priorDown", s.done)
-                    self.assertEqual("stoppedWhileDown" in s.done, not unit_active)
-                    s.cut = None
-                    s.site_up = lambda: True
-                    rc = command(s, "--continue")
-                    self.assertEqual(rc, 5 if unit_active else 1)
-                    if unit_active:
-                        self.assertIn("old_site_does_not_answer", s.said)
-                        self.assertIs(s.done.get("stopped"), True)
-                    else:
-                        self.assertFalse(s.done.get("stopped"))
-
-            # 3. Post-termination `up` at switch.py:290 (host.py:710): old web unit was terminated
-            #    (inactive!), so stoppedWhileDown stays intact for a site that was genuinely down
-            #    at termination; reopen() closes stopped=False without locking out.
-            s_post = make_stopped_state(True, live_exc=True)
-            # recheck (2) + check_live (1) + hold (1) -> "down"; terminate(WEB); check_switch_live@290 -> "up".
-            probes_post = iter(["down", "down", "down", "down", "up"])
-            s_post.live_probe = lambda: next(probes_post, "down")
-            rc_post = command(s_post, "--continue")
-            self.assertEqual(rc_post, 1)
-            self.assertIn("give_up_live_requires_down_site", s_post.said)
-            self.assertFalse(s_post.done.get("stopped"))
-            self.assertNotIn("stoppedWhileDown", s_post.done)
-            for k in host.OUTAGE_FIELDS:
-                self.assertNotIn(k, s_post.done)
+        # 5. Unit-failing race: active unit answers healthy once then dies immediately; subsequent restart,
+        #    missed probe and late Live still require site_answers() in reopen() (exit 5, armed).
+        s5 = Server()
+        s5.armed = True
+        s5.done.update(stopped=True, priorActive=True, priorDown=True, owner=True, plan=PLAN)
+        def up_then_die():
+            s5.running.pop(WEB, None)
+            s5.lock = None
+            return True
+        s5.site_up = up_then_die
+        s5.site_answers = lambda: False
+        s5.late = "web2_live_capture_active"
+        # Cut right after switch.py:151 clears priorDown while unit died right after answering "up".
+        s5.cut, s5.after = 1, True
+        with self.assertRaises(Cut):
+            command(s5, "--continue")
+        self.assertNotIn("priorDown", s5.done)
+        self.assertNotIn(WEB, s5.running)
+        # Unit restarts, probe misses, late Live hits after terminate, old site silent -> exit 5 & armed.
+        s5.cut = None
+        s5.running[WEB] = "web-1"
+        s5.lock = "service"
+        s5.site_up = lambda: False
+        assert_exit5_armed(s5, command(s5, "--continue"))
 
     def test_the_model_notices_a_missing_guard(self):
         """Without this, a model that accepts everything would pass too."""

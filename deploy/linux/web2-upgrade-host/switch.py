@@ -221,7 +221,6 @@ class Switch:
                 record["priorContainerRunning"] = container_running
             if down:
                 record["priorDown"] = True
-                record["stoppedWhileDown"] = True
             if live_down:
                 record["priorLiveDown"] = True
                 if getattr(self.h, "give_up_live", None):
@@ -342,9 +341,12 @@ class Switch:
                 self.h.systemctl("start", unit)
                 require(self.h.settled_active(unit) is True, "unit_not_running", 5, unit=unit, **facts)
         require(self.units_as_before(), "units_not_restored", 5, **facts)
-        if not self.h.done.get("priorDown") and not self.h.done.get("stoppedWhileDown"):
+        if not self.h.done.get("priorDown"):
             require(self.h.site_answers(), "old_site_does_not_answer", 5,
-                    next="The old version is started but does not answer yet. Repeat the command. Nothing is lost.", **facts)
+                    next=(f"The old version is back, but the site does not answer yet. "
+                          f"Start it if stopped with: sudo systemctl start {self.web}, then repeat this command. "
+                          "If it stays silent, ask for help — nothing is lost by waiting, and the server keeps trying after each start."),
+                    **facts)
             require(self.units_as_before(), "units_not_restored", 5, **facts)
         saved = {key: self.h.done[key] for key in STOP_RECORD_FIELDS if key in self.h.done}
         clear_live_exception(self.h, clear_prior_down=True, set_stopped=False, remove_prior=True)
