@@ -2318,7 +2318,7 @@ export function createSwarmLiveTransport(
       }
       if (closed || scheduledExhausted()) return;
       const slot = await payloadState(writer, intent.index, intent.hash);
-      if (slot === "match") return revision;
+      if (slot === "match") return { revision, matched: true as const, latest: latestLookup };
       if (slot !== "absent") return;
       if (Date.now() < due) return;
       if (scheduled && !latestLookup && state.finalSequence === undefined) {
@@ -2361,7 +2361,7 @@ export function createSwarmLiveTransport(
     } catch {
       // Only verified readback can turn an uncertain send into a replay.
     }
-    return revision + 1;
+    return { revision: revision + 1 };
   }
 
   // Nothing is sent once a close has stopped, but its last request may still
@@ -2472,6 +2472,7 @@ export function createSwarmLiveTransport(
     let intent = boundary.intent;
     let verifiedAlreadyClosed = false;
     let verifiedSlot = false;
+    let overlappedLatest: ReturnType<LiveFeedWriter["downloadPayload"]> | undefined;
     if (!intent) {
       const latest = await writer.downloadPayload();
       const latestPayload = latest.payload.toUint8Array();
@@ -2520,15 +2521,22 @@ export function createSwarmLiveTransport(
     } else if ("paidOwner" in config && !stopped) {
       const current = await resendClosing(broadcast, revision, intent, expected, state, prior);
       if (current === undefined) return;
-      verifiedSlot = !!scheduled && current === revision;
-      revision = current;
+      verifiedSlot = !!scheduled && !!current.matched;
+      overlappedLatest = scheduled ? current.latest : undefined;
+      revision = current.revision;
     }
     if (scheduledExhausted() || (!verifiedSlot && !(await payloadMatches(writer, intent.index, intent.hash)))) return;
     if (!verifiedAlreadyClosed) {
       if (scheduledExhausted()) return;
-      const latest = await writer.downloadPayload();
-      const latestPayload = latest.payload.toUint8Array();
-      if (latest.feedIndex.toHex() !== intent.index || await sha256Hex(latestPayload) !== intent.hash) return;
+      let latest = overlappedLatest ? await overlappedLatest.catch(() => undefined) : undefined;
+      let latestPayload = latest?.payload.toUint8Array();
+      if (!latest || !latestPayload || latest.feedIndex.toHex() !== intent.index ||
+          await sha256Hex(latestPayload) !== intent.hash) {
+        if (scheduledExhausted()) return;
+        latest = await writer.downloadPayload();
+        latestPayload = latest.payload.toUint8Array();
+        if (latest.feedIndex.toHex() !== intent.index || await sha256Hex(latestPayload) !== intent.hash) return;
+      }
       if (scheduledExhausted()) return;
       const actual = scheduled ? await readPayloadPlaylist(latestPayload) : await downloadPlaylist(broadcast);
       if (!actual || new TextDecoder().decode(actual) !== expected) return;
