@@ -70,6 +70,8 @@ interface Runtime {
   slice?: { stop: number; expires: number; signal: AbortSignal };
   leaseOwner?: string;
   playablePlaylists: Set<number>;
+  blockedPlaylistPath?: string;
+  mediaConfirmedVersion: number;
   captureCompletedAtMs: Map<number, number>;
   ingestSha256: Map<number, string>;
   playlistReceipts: Map<number, LivePublicationJournalEvent["playlist"]>;
@@ -87,8 +89,9 @@ const LEASE_MS = 90_000;
 const UNCLAIMED_RECOVERY_DELAY_MS = 5_000;
 const FINALIZE_TIMEOUT_MS = 20_000;
 // The first round of a failed media file is RETRIES attempts. Later rounds
-// wait 2, 4, 8, 16, then 30 seconds. Only End or a new PUT renews the limit.
-const MEDIA_ATTEMPT_LIMIT = 8 * RETRIES;
+// wait 2, 4, 8, 16, then 30 seconds. 160 rounds last about 78 minutes with
+// the 30-second cap. Only End or a new PUT renews the limit.
+const MEDIA_ATTEMPT_LIMIT = 160 * RETRIES;
 // No client waits for a feed POST longer than 20 s. Leave another 10 s before
 // sending the same bytes to the same slot again.
 const SOC_QUIET_MS = 30_000;
@@ -245,7 +248,7 @@ function handedOffAt(row: EventRow) {
 const RETRY_AFTER = / \[retry_after=(\d+)\]$/;
 function withRetryAfter(message: string, attempts: number) {
   if (attempts >= MEDIA_ATTEMPT_LIMIT) return message;
-  const delay = Math.min(30_000, 2_000 * 2 ** (attempts / RETRIES - 1));
+  const delay = Math.min(30_000, 2_000 * 2 ** Math.min(4, attempts / RETRIES - 1));
   return `${message} [retry_after=${Date.now() + delay}]`;
 }
 function laterPlaylistConfirmed(rows: readonly EventRow[], row: EventRow) {
@@ -652,7 +655,7 @@ export function createSwarmLiveTransport(
     if (!runtime) {
       let wakeResolve!: () => void;
       const wakePromise = new Promise<void>((resolve) => { wakeResolve = resolve; });
-      runtime = { active: new Map(), feedChain: Promise.resolve(), workerFailures: new Map(), pumping: false, playablePlaylists: new Set(), captureCompletedAtMs: new Map(), ingestSha256: new Map(), playlistReceipts: new Map(), workVersion: 0, wakePromise, wakeResolve, admissionRetryNeeded: false, admissionRecoveryRunning: false };
+      runtime = { active: new Map(), feedChain: Promise.resolve(), workerFailures: new Map(), pumping: false, playablePlaylists: new Set(), mediaConfirmedVersion: 0, captureCompletedAtMs: new Map(), ingestSha256: new Map(), playlistReceipts: new Map(), workVersion: 0, wakePromise, wakeResolve, admissionRetryNeeded: false, admissionRecoveryRunning: false };
       runtimes.set(id, runtime);
     }
     return runtime;
@@ -958,6 +961,8 @@ export function createSwarmLiveTransport(
           current.path.endsWith(".m4s") || current.path.endsWith(".mp4") ? "video/mp4" : "application/octet-stream", runtime);
         if (closed) return;
         await finishEvent(broadcast, runtime, current.sequence, { status: "confirmed", reference: referenceHex(uploaded.reference) });
+        runtime.mediaConfirmedVersion++;
+        if (runtime.blockedPlaylistPath === current.path) delete runtime.blockedPlaylistPath;
         return;
       } catch (error) {
         const message = errorMessage(error);
@@ -981,17 +986,20 @@ export function createSwarmLiveTransport(
        WHERE community_id=? AND broadcast_id=? AND status='failed' AND kind='media' AND attempts<?
        ORDER BY sequence LIMIT 100`,
     ).bind(broadcast.communityId, broadcast.id, MEDIA_ATTEMPT_LIMIT).all<Record<string, unknown>>();
-    for (const row of failed.results.map(eventRow)) {
-      if (Number(RETRY_AFTER.exec(row.error ?? "")?.[1] ?? 0) > Date.now()) continue;
-      const fence = workerFence(broadcast, runtime);
-      await db.prepare(
+    const now = Date.now();
+    const fence = workerFence(broadcast, runtime);
+    const updates = failed.results.map(eventRow)
+      .filter((row) => Number(RETRY_AFTER.exec(row.error ?? "")?.[1] ?? 0) <= now)
+      .map((row) => db.prepare(
         `UPDATE live_swarm_publication_events SET status='pending', error=NULL
          WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='failed' AND attempts=?
          AND EXISTS (SELECT 1 FROM live_swarm_publications s
            WHERE s.community_id=? AND s.broadcast_id=? AND s.final_sequence IS NULL)${fence.sql}`,
       ).bind(row.communityId, row.broadcastId, row.sequence, row.attempts,
-        row.communityId, row.broadcastId, ...fence.args).run();
-    }
+        row.communityId, row.broadcastId, ...fence.args));
+    if (!updates.length) return false;
+    await db.batch(updates);
+    return true;
   }
   // Distinguish an unsent slot (including a staged pointer) from a POST that
   // can still commit. The marker also records when that POST was handed off.
@@ -1100,11 +1108,12 @@ export function createSwarmLiveTransport(
         const original = new TextDecoder().decode(await object.arrayBuffer());
         const rows = await events(broadcast);
         const state = await publication(broadcast);
-        const rewritten = rewritePlaylist(original, (path) => {
-          const candidates = rows.filter((candidate) =>
-            candidate.kind === "media" && candidate.path === path && candidate.sequence < current.sequence && candidate.reference);
-          return candidates.at(-1)?.reference;
-        }, state.gatewayUrl);
+        const references = new Map<string, string>();
+        for (const candidate of rows) {
+          if (candidate.kind === "media" && candidate.sequence < current.sequence && candidate.reference)
+            references.set(candidate.path, candidate.reference);
+        }
+        const rewritten = rewritePlaylist(original, (path) => references.get(path), state.gatewayUrl);
         const rewrittenBytes = new TextEncoder().encode(rewritten);
         // Select under the lease before a paid file POST can use up intake.
         // An index lookup is not a reservation. Persist only after the file ACK.
@@ -1228,38 +1237,109 @@ export function createSwarmLiveTransport(
       }
     }
   }
-  async function playlistPlayable(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow, rows?: EventRow[]) {
-    if (runtime.playablePlaylists.has(row.sequence)) return true;
+  /** Returns null when every media path in row is confirmed before row.sequence,
+   * the first unconfirmed path when blocked, or "" when the playlist object is missing. */
+  async function playlistBlocker(
+    broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow, rows: EventRow[],
+    mediaByPath?: ReadonlyMap<string, EventRow>,
+  ): Promise<string | null> {
+    if (runtime.playablePlaylists.has(row.sequence)) return null;
     const object = await bucket.get(versionKey(broadcast.communityId, broadcast.id, row));
-    if (!object) return false;
+    if (!object) return "";
     const original = new TextDecoder().decode(await object.arrayBuffer());
-    const allRows = rows ?? await events(broadcast);
-    const ready = playlistMediaPaths(original).every((path) => {
-      const candidates = allRows.filter((candidate) =>
-        candidate.kind === "media" && candidate.path === path && candidate.sequence < row.sequence);
-      const media = candidates.at(-1);
-      return media?.status === "confirmed" && !!media.reference;
-    });
-    if (ready) runtime.playablePlaylists.add(row.sequence);
-    return ready;
+    let stored = mediaByPath;
+    if (!stored) {
+      const latest = new Map<string, EventRow>();
+      for (const candidate of rows) {
+        if (candidate.kind === "media" && candidate.sequence < row.sequence) latest.set(candidate.path, candidate);
+      }
+      stored = latest;
+    }
+    for (const path of playlistMediaPaths(original)) {
+      const media = stored.get(path);
+      if (!(media?.status === "confirmed" && !!media.reference && media.sequence < row.sequence)) return path;
+    }
+    runtime.playablePlaylists.add(row.sequence);
+    return null;
   }
-  async function nextFeedPlaylist(broadcast: LiveBroadcastView, runtime: Runtime, rows: EventRow[], throughSequence?: number) {
+  async function nextFeedPlaylist(
+    broadcast: LiveBroadcastView, runtime: Runtime, rows: EventRow[], throughSequence?: number, observedConfirmed?: number,
+  ) {
     const intent = unresolvedFeedIntent(rows);
     if (intent) return runtime.deferredSOC === intent.sequence ? null : intent;
     const playlists = rows.filter((row) =>
       (throughSequence === undefined || row.sequence <= throughSequence) &&
       row.kind === "playlist" && (row.status === "pending" || row.status === "uploading" || row.status === "confirmed"));
+    // A paid playlist names everything the one before it names, and media paths
+    // are immutable, so playability is monotonic across waiting playlists.
+    if ("paidOwner" in config) {
+      delete runtime.blockedPlaylistPath;
+      const rememberBlocker = (path: string) => {
+        if (path && (observedConfirmed === undefined || runtime.mediaConfirmedVersion === observedConfirmed))
+          runtime.blockedPlaylistPath = path;
+      };
+      const lastConfirmed = playlists.findLastIndex((row) => row.status === "confirmed");
+      const waiting = playlists.slice(lastConfirmed + 1);
+      if (!waiting.length) return playlists[lastConfirmed] ?? null;
+      const mediaByPath = new Map<string, EventRow>();
+      let firstUnconfirmedMediaSeq = Number.POSITIVE_INFINITY;
+      for (const row of rows) {
+        if (row.kind !== "media") continue;
+        mediaByPath.set(row.path, row);
+        if (firstUnconfirmedMediaSeq === Number.POSITIVE_INFINITY && !(row.status === "confirmed" && !!row.reference))
+          firstUnconfirmedMediaSeq = row.sequence;
+      }
+      // Binary search [low, high) for the first unplayable waiting playlist.
+      let low = 0, high = waiting.length;
+      const beforeGap = waiting.findIndex((row) => row.sequence > firstUnconfirmedMediaSeq);
+      const split = beforeGap < 0 ? waiting.length : beforeGap;
+      if (split < waiting.length) {
+        const blocker = await playlistBlocker(broadcast, runtime, waiting[split]!, rows, mediaByPath);
+        if (blocker !== null) {
+          rememberBlocker(blocker);
+          high = split;
+        } else {
+          low = split + 1;
+        }
+      }
+      if (high > low && split === high) {
+        // Every media row before waiting[high - 1] is confirmed. Check it directly
+        // before falling back to binary search (for example if its R2 object is missing).
+        const lastBlocker = await playlistBlocker(broadcast, runtime, waiting[high - 1]!, rows, mediaByPath);
+        if (lastBlocker === null) return waiting[high - 1]!;
+        if (!runtime.blockedPlaylistPath) rememberBlocker(lastBlocker);
+        high = high - 1;
+      }
+      while (low < high) {
+        const middle = (low + high) >> 1;
+        const blocker = await playlistBlocker(broadcast, runtime, waiting[middle]!, rows, mediaByPath);
+        if (blocker === null) {
+          low = middle + 1;
+        } else {
+          rememberBlocker(blocker);
+          high = middle;
+        }
+      }
+      return waiting[low - 1] ?? playlists[lastConfirmed] ?? null;
+    }
     for (const row of [...playlists].reverse()) {
-      if (row.status === "confirmed" || await playlistPlayable(broadcast, runtime, row, rows)) return row;
+      if (row.status === "confirmed" || await playlistBlocker(broadcast, runtime, row, rows) === null) return row;
     }
     return null;
   }
   async function skipPlaylistsBefore(broadcast: LiveBroadcastView, runtime: Runtime, rows: EventRow[], sequence: number) {
-    for (const row of rows) {
-      if (row.kind !== "playlist" || row.sequence >= sequence || row.feedIndex) continue;
-      if ((row.status === "pending" || row.status === "uploading") && runtime.feedInFlight !== row.sequence)
-        await finishEvent(broadcast, runtime, row.sequence, { status: "skipped" });
-    }
+    const hasSkippable = rows.some((row) =>
+      row.kind === "playlist" && row.sequence < sequence && !row.feedIndex &&
+      (row.status === "pending" || row.status === "uploading") && runtime.feedInFlight !== row.sequence);
+    if (!hasSkippable) return;
+    if (!(await hasLease(broadcast, runtime))) return;
+    const fence = workerFence(broadcast, runtime);
+    await db.prepare(
+      `UPDATE live_swarm_publication_events SET status='skipped', confirmed_at_ms=?, error=NULL
+       WHERE community_id=? AND broadcast_id=? AND kind='playlist' AND sequence<? AND feed_index IS NULL
+       AND status IN ('pending','uploading') AND sequence<>?${fence.sql}`,
+    ).bind(Date.now(), broadcast.communityId, broadcast.id, sequence, runtime.feedInFlight ?? -1, ...fence.args).run();
+    if (!runtime.slice) await touchLease(broadcast, runtime).catch(() => undefined);
   }
   // A failed write blocks the feed while its slot is unresolved, so new work renews its bounded retries.
   async function reopenFeedIntent(broadcast: LiveBroadcastView, fence: string, args: readonly unknown[]) {
@@ -1273,14 +1353,27 @@ export function createSwarmLiveTransport(
     ).bind(broadcast.communityId, broadcast.id, ...args).run();
   }
   async function actionableEvents(broadcast: LiveBroadcastView, runtime: Runtime, throughSequence?: number) {
-    const rows = await db.prepare(
-      `SELECT * FROM live_swarm_publication_events
-       WHERE community_id=? AND broadcast_id=? AND status IN ('pending','uploading')
-       ORDER BY sequence LIMIT 100`,
-    ).bind(broadcast.communityId, broadcast.id).all<Record<string, unknown>>();
-    return rows.results.map(eventRow).filter((row) =>
+    // Query non-playlist work separately so a long queue of waiting playlists
+    // cannot push pending media past the page limit.
+    const [nonPlaylists, nextPlaylist] = await Promise.all([
+      db.prepare(
+        `SELECT * FROM live_swarm_publication_events
+         WHERE community_id=? AND broadcast_id=? AND kind<>'playlist' AND status IN ('pending','uploading')
+         ORDER BY sequence LIMIT 32`,
+      ).bind(broadcast.communityId, broadcast.id).all<Record<string, unknown>>(),
+      db.prepare(
+        `SELECT sequence FROM live_swarm_publication_events
+         WHERE community_id=? AND broadcast_id=? AND kind='playlist' AND status IN ('pending','uploading')
+         ORDER BY sequence LIMIT 1`,
+      ).bind(broadcast.communityId, broadcast.id).first<{ sequence: number }>(),
+    ]);
+    const rows = nonPlaylists.results.map(eventRow).filter((row) =>
       (throughSequence === undefined || row.sequence <= throughSequence) &&
-      !runtime.active.has(row.sequence) && runtime.feedInFlight !== row.sequence);
+      !runtime.active.has(row.sequence));
+    const hasPlaylist = nextPlaylist !== null &&
+      (throughSequence === undefined || nextPlaylist.sequence <= throughSequence) &&
+      runtime.feedInFlight !== nextPlaylist.sequence;
+    return { rows, hasPlaylist };
   }
   // Workers outlive the pump's awaits, so their promises must never reject. The row stays
   // unfinished in the journal; the pump starts it again, or stops once its retries are spent.
@@ -1305,6 +1398,7 @@ export function createSwarmLiveTransport(
     runtime.feedInFlight = row.sequence;
     runtime.feedChain = settleWorker(runtime, row, publishPlaylist(broadcast, runtime, row)).finally(() => {
       delete runtime.feedInFlight;
+      delete runtime.blockedPlaylistPath;
       runtime.workVersion++;
     });
   }
@@ -1389,7 +1483,9 @@ export function createSwarmLiveTransport(
       if (!acquired) return;
       runtime.workerFailures.clear();
       delete runtime.deferredSOC;
+      delete runtime.blockedPlaylistPath;
       await reopenMedia(broadcast, runtime);
+      let reopenedAtConfirmed = runtime.mediaConfirmedVersion;
       for (;;) {
         if (closed || !(await hasLease(broadcast, runtime))) return;
         for (const [sequence, failure] of runtime.workerFailures) {
@@ -1406,7 +1502,7 @@ export function createSwarmLiveTransport(
         const observedWork = runtime.workVersion;
         // A new PUT can replace the wake promise while these reads are pending.
         const observedWake = runtime.wakePromise;
-        const rows = await actionableEvents(broadcast, runtime, throughSequence);
+        const { rows, hasPlaylist } = await actionableEvents(broadcast, runtime, throughSequence);
         let startedMedia = false;
         for (const row of rows) {
           if (intakeClosed(runtime)) return true;
@@ -1419,14 +1515,21 @@ export function createSwarmLiveTransport(
             startedMedia = true;
           }
         }
+        if (!startedMedia && !rows.length && runtime.active.size < PARALLEL_MEDIA_UPLOADS &&
+            runtime.mediaConfirmedVersion > reopenedAtConfirmed) {
+          reopenedAtConfirmed = runtime.mediaConfirmedVersion;
+          if (await reopenMedia(broadcast, runtime)) continue;
+        }
         // Feed writes take several seconds. Pick the newest playable prefix
         // after each write settles, while media can continue in parallel.
         // The init and first media requests usually precede any playlist.
         // Select and retire snapshots from the same read. A concurrent
         // commit will be considered on the next wake.
-        const snapshots = runtime.feedInFlight === undefined && rows.some(row => row.kind === "playlist")
-          ? await events(broadcast) : undefined;
-        const playlist = snapshots && await nextFeedPlaylist(broadcast, runtime, snapshots, throughSequence);
+        const checkPlaylists = runtime.feedInFlight === undefined && hasPlaylist &&
+          (!("paidOwner" in config) || runtime.blockedPlaylistPath === undefined);
+        const observedConfirmed = runtime.mediaConfirmedVersion;
+        const snapshots = checkPlaylists ? await events(broadcast) : undefined;
+        const playlist = snapshots && await nextFeedPlaylist(broadcast, runtime, snapshots, throughSequence, observedConfirmed);
         let startedPlaylist = false;
         if (playlist && snapshots) {
           if (intakeClosed(runtime)) return true;
@@ -1450,11 +1553,11 @@ export function createSwarmLiveTransport(
               if (await Promise.race([...waiting, sleep(500).then(() => tick)]) !== tick) break;
               const probe = await db.prepare(
                 `SELECT sequence FROM live_swarm_publication_events
-                 WHERE community_id=? AND broadcast_id=? AND status IN ('pending','uploading')
-                 ORDER BY sequence LIMIT 100`,
+                 WHERE community_id=? AND broadcast_id=? AND kind<>'playlist' AND status IN ('pending','uploading')
+                 ORDER BY sequence LIMIT 32`,
               ).bind(broadcast.communityId, broadcast.id).all<{ sequence: number }>();
               const seen = probe.results.map(r => r.sequence)
-                .filter(n => !runtime.active.has(n) && runtime.feedInFlight !== n);
+                .filter(n => !runtime.active.has(n));
               if (seen.length !== same.length || seen.some((n, i) => n !== same[i])) break;
             }
             continue;
@@ -1943,20 +2046,24 @@ export function createSwarmLiveTransport(
       const references = new Set(media.filter(row => row.sequence < prior.sequence).map(row => row.path));
       if ([...included].some(path => !references.has(path))) return;
     }
-    const referenceFor = (path: string) =>
-      media.findLast(row => row.path === path && row.sequence < prior.sequence)?.reference;
-    const rewritten = rewritePlaylist(original, referenceFor, state.gatewayUrl);
+    const priorReferences = new Map<string, string>();
+    for (const row of media) {
+      if (row.sequence < prior.sequence && row.reference) priorReferences.set(row.path, row.reference);
+    }
+    const rewritten = rewritePlaylist(original, (path) => priorReferences.get(path), state.gatewayUrl);
     const alreadyClosed = original.split(/\r?\n/).some(line => line.trim() === "#EXT-X-ENDLIST");
     // Only append an unbroken suffix. A replacement init, duplicate path,
     // missing timing or unexplained gap must leave the replay unavailable.
     // A file the journal received but never delivered ends the suffix there.
-    const undelivered = (path: string) => rows.some(row => row.kind === "media" && row.path === path) &&
-      !media.some(row => row.path === path);
+    const allMediaPaths = new Set(rows.filter(row => row.kind === "media").map(row => row.path));
+    const confirmedMediaPaths = new Set(media.map(row => row.path));
+    const undelivered = (path: string) => allMediaPaths.has(path) && !confirmedMediaPaths.has(path);
     let appended = 0;
     let suffix = "";
     const later = crossed.concat(media.filter(row => row.sequence > prior.sequence));
     const part = broadcast.hostCapture?.continuation;
     const tail = later.filter(row => !/^init-r\d+\.m4s$/.test(row.path));
+    const inits = rows.filter(candidate => candidate.sequence > prior.sequence && /^init-r\d+\.m4s$/.test(candidate.path));
     const target = Number(/^#EXT-X-TARGETDURATION:(\d+)\r?$/m.exec(original)?.[1]);
     if (tail.length && (alreadyClosed || !Number.isSafeInteger(target) || target < 1)) return;
     for (const [offset, row] of tail.entries()) {
@@ -1967,8 +2074,7 @@ export function createSwarmLiveTransport(
       if (row.sequence < prior.sequence && meta?.customMetadata?.orderedsegment !== "1") return;
       const timing = segmentTiming(meta?.customMetadata?.segmenttiming ?? "");
       if (!timing) return;
-      const init = rows.findLast(candidate => candidate.sequence > prior.sequence &&
-        candidate.sequence < row.sequence && /^init-r\d+\.m4s$/.test(candidate.path));
+      const init = inits.findLast(candidate => candidate.sequence < row.sequence);
       if (part && prior.sequence < part.firstSequence && row.sequence >= part.firstSequence &&
           init?.path !== `init-r${part.revision}.m4s`) return;
       if (init && init.sequence > (tail[offset - 1]?.sequence ?? prior.sequence)) {
@@ -2259,7 +2365,9 @@ export function createSwarmLiveTransport(
     const close = (text: string, extra: string) =>
       // Only the appended pieces count: a close saved by an older release keeps its bytes.
       alreadyClosed ? text : coverPieces(text.trimEnd() + "\n" + extra + "#EXT-X-ENDLIST\n", extra);
-    const gatewaySuffix = rewritePlaylist(suffix, path => later.find(row => row.path === path)?.reference, state.gatewayUrl);
+    const laterReferences = new Map<string, string>();
+    for (const row of later) if (row.reference) laterReferences.set(row.path, row.reference);
+    const gatewaySuffix = rewritePlaylist(suffix, (path) => laterReferences.get(path), state.gatewayUrl);
     const body = new TextEncoder().encode(close(original, suffix));
     const expected = close(rewritten, gatewaySuffix);
     const writer = writerFor(state);
