@@ -1,15 +1,27 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer as createHttpServer, request as httpRequest } from "node:http";
+import { Agent, createServer as createHttpsServer } from "node:https";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Readable } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { parseSiweMessage } from "viem/siwe";
+import { phoneActions } from "../deploy/linux/phone-actions.ts";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
+import { CommunityError, emptyBody } from "../packages/community/common.ts";
+import { actionPrefix, memberActionRoutes } from "../packages/community/member-actions.ts";
 import { parseWeb2Configuration } from "../packages/community/web2-config-manifest.ts";
 import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
 import { communityFetch, type CommunityDependencies, type CommunityEnv } from "../services/community-application.ts";
 import { LIVE_ROOM } from "../packages/community/live.ts";
 import { liveOrders } from "../services/community-live-evidence.ts";
 import { createSwarmLiveTransport, publicationConfiguration } from "../services/community-live-swarm.ts";
+import { namedAction } from "../services/named-member.ts";
 import { communityRuntime } from "./community-runtime.ts";
+import { sharedLeaf } from "./fixtures/shared-ingress.ts";
 import { a, h, web2DirectoryFixture } from "./fixtures/web2-directory.ts";
 
 const lease = 12 * 60 * 60 * 1000;
@@ -738,4 +750,243 @@ test("named chat checks the host, member, origin and session before admitting ea
   assert.equal((await write(member, "Logged out")).status, 401);
   await db.prepare("UPDATE community_sessions SET expires_at=?").bind(state.time - 1).run();
   assert.equal((await write(token, "Expired")).status, 401);
+});
+
+// Ways to fail: a bodyless POST/DELETE arrives with Content-Length: 0 and a non-null empty
+// stream and is refused; namedAction forwards a consumed/non-null body to inner handlers;
+// a body with bytes (with true, untrue, or missing length) is accepted or refused without
+// access-control-allow-origin; a stalled stream waits forever; or OPTIONS on leaderboard
+// with Content-Length: 0 is rejected or refuses a body without access-control-allow-origin.
+test("every bodyless non-GET member action accepts an empty stream with Content-Length: 0 and refuses bytes or stalls", async t => {
+  const { db, current, origin, deployment, login, state, send } = await fixture(t, [page]);
+  const { token } = await login();
+  const uuid = "11111111-1111-4111-8111-111111111111";
+  const handle = "a".repeat(64);
+  const lessonId = "lesson_0123456789abcdef";
+  const samples: { method: string; path: string; headers?: Record<string, string> }[] = [
+    { method: "POST", path: actionPrefix + "study/lessons/" + lessonId + "/abandon", headers: { "x-study-account": address } },
+    { method: "POST", path: actionPrefix + "live/setup/" + uuid + "/payment-link" },
+    { method: "POST", path: actionPrefix + "live/setup/" + uuid + "/go-live", headers: { "x-live-capture": uuid } },
+    { method: "POST", path: actionPrefix + "live/payment-confirmation/" + handle, headers: { "x-live-durations": "1" } },
+    { method: "POST", path: actionPrefix + "payer/live/payer/live-invite/" + handle + "/continue" },
+    { method: "POST", path: actionPrefix + "payer/live/setup/reserve/" + handle },
+    { method: "POST", path: actionPrefix + "payer/live/payment-progress/" + handle + "/opened" },
+    { method: "DELETE", path: actionPrefix + "uploads/" + uuid + "/artwork" },
+    { method: "POST", path: actionPrefix + "media/" + uuid + "/retry", headers: { "x-media-account": uuid } },
+    { method: "DELETE", path: actionPrefix + "media/" + uuid, headers: { "x-media-account": uuid } },
+  ];
+  const emptyStream = () => new ReadableStream<Uint8Array>({ start(controller) { controller.close(); } });
+  const byteStream = () => new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new Uint8Array([1])); controller.close(); },
+  });
+  const rules = memberActionRoutes.filter(rule => !rule.limit && rule.method !== "GET");
+  assert.ok(rules.length >= 10);
+  for (const rule of rules) {
+    const sample = samples.find(s => s.method === rule.method && rule.path.test(s.path));
+    assert.ok(sample, "missing sample for bodyless rule: " + rule.method + " " + rule.path.source);
+    const payer = sample.path.slice(actionPrefix.length).startsWith("payer/");
+    const baseHeaders = { origin: page, authorization: "Bearer " + (payer ? handle : token), ...sample.headers };
+    let dispatched: Request | undefined;
+    const req = new Request(origin + sample.path, {
+      method: sample.method,
+      headers: { ...baseHeaders, "content-length": "0" },
+      body: emptyStream(),
+      duplex: "half",
+    } as RequestInit);
+    assert.notEqual(req.body, null, sample.path);
+    const res = await namedAction(req, db, deployment.planId, new Headers(), async () => current, () => state.time, async inner => {
+      dispatched = inner;
+      return Response.json({ ok: true });
+    });
+    assert.equal(res.status, 200, sample.path);
+    assert.ok(dispatched, sample.path);
+    assert.equal(dispatched.body, null, sample.path);
+
+    for (const lengthHeader of [{ "content-length": "1" }, { "content-length": "0" }, {}] as Record<string, string>[]) {
+      let called = false;
+      const badHeaders = new Headers();
+      const bad = new Request(origin + sample.path, {
+        method: sample.method,
+        headers: { ...baseHeaders, ...lengthHeader },
+        body: byteStream(),
+        duplex: "half",
+      } as RequestInit);
+      await assert.rejects(
+        () => namedAction(bad, db, deployment.planId, badHeaders, async () => current, () => state.time, async () => {
+          called = true;
+          return Response.json({ ok: true });
+        }),
+        (error: unknown) => error instanceof CommunityError && error.status === 400 && error.code === "invalid_request",
+        sample.path,
+      );
+      assert.equal(called, false, sample.path);
+      assert.equal(badHeaders.get("access-control-allow-origin"), page, sample.path);
+      assert.equal(badHeaders.get("cache-control"), "no-store", sample.path);
+      assert.equal(badHeaders.get("vary"), "Origin, Access-Control-Request-Method, Access-Control-Request-Headers", sample.path);
+    }
+  }
+
+  const refusedThroughFetch = await send(actionPrefix + "payer/live/setup/reserve/" + handle, {
+    method: "POST",
+    headers: { origin: page, authorization: "Bearer " + handle, "content-length": "0" },
+    body: byteStream(),
+    duplex: "half",
+  } as RequestInit);
+  assert.equal(refusedThroughFetch.status, 400);
+  assert.equal(refusedThroughFetch.headers.get("access-control-allow-origin"), page);
+  assert.equal(refusedThroughFetch.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await refusedThroughFetch.json(), { error: "invalid_request" });
+
+  let cancelled = false;
+  const stalled = new ReadableStream<Uint8Array>({ cancel() { cancelled = true; } });
+  const started = performance.now();
+  await assert.rejects(
+    () => emptyBody(
+      new Request(origin + actionPrefix + "payer/live/setup/reserve/" + handle, {
+        method: "POST",
+        headers: { origin: page, authorization: "Bearer " + handle },
+        body: stalled,
+        duplex: "half",
+      } as RequestInit),
+      50,
+    ),
+    (error: unknown) => error instanceof CommunityError && error.status === 400 && error.code === "invalid_request",
+  );
+  assert.equal(cancelled, true);
+  assert.ok(performance.now() - started < 1000, "stalled empty-body stream waited too long");
+
+  const boardPath = actionPrefix + "posts/" + h("a") + "/leaderboard";
+  const boardPreflight = (body: ReadableStream<Uint8Array>, contentLength?: string) => new Request(origin + boardPath, {
+    method: "OPTIONS",
+    headers: {
+      origin: page,
+      "access-control-request-method": "GET",
+      "access-control-request-headers": "authorization",
+      ...(contentLength !== undefined ? { "content-length": contentLength } : {}),
+    },
+    body,
+    duplex: "half",
+  } as RequestInit);
+  const boardOk = await namedAction(boardPreflight(emptyStream(), "0"), db, deployment.planId, new Headers(),
+    async () => current, () => state.time, async () => assert.fail("preflight must not dispatch"),
+    async () => Response.json({ ok: true }));
+  assert.equal(boardOk.status, 204);
+  const boardRefusalHeaders = new Headers();
+  await assert.rejects(
+    () => namedAction(boardPreflight(byteStream(), "0"), db, deployment.planId, boardRefusalHeaders,
+      async () => current, () => state.time, async () => assert.fail("preflight must not dispatch"),
+      async () => Response.json({ ok: true })),
+    (error: unknown) => error instanceof CommunityError && error.status === 400 && error.code === "invalid_request",
+  );
+  assert.equal(boardRefusalHeaders.get("access-control-allow-origin"), page);
+  assert.equal(boardRefusalHeaders.get("cache-control"), "no-store");
+  assert.equal(boardRefusalHeaders.get("vary"), "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
+});
+
+test("reserve, payment link, Go live and deleting a video pass through the real phone-actions relay without a body", async t => {
+  const { db, current, origin, deployment, login, state } = await fixture(t, [page]);
+  const { token } = await login();
+  const uuid = "11111111-1111-4111-8111-111111111111";
+  const handle = "a".repeat(64);
+  const dir = await mkdtemp(join(tmpdir(), "empty-post-relay-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const leaf = await sharedLeaf(dir, "DNS:localhost,IP:127.0.0.1", "localhost");
+  const [cert, key] = await Promise.all([readFile(leaf.tlsCertFile), readFile(leaf.tlsKeyFile)]);
+  const seen: { method: string; url: string; contentLength: string | undefined; hadBody: boolean; innerBody: Request["body"] }[] = [];
+  const upstreamServer = createHttpsServer({ cert, key }, async (req, res) => {
+    const reqHeaders = new Headers();
+    for (let i = 0; i < req.rawHeaders.length; i += 2) reqHeaders.append(req.rawHeaders[i], req.rawHeaders[i + 1]);
+    const hasBody = req.method !== "GET" && req.method !== "HEAD" &&
+      (req.headers["content-length"] !== undefined || req.headers["transfer-encoding"] !== undefined);
+    const webRequest = new Request(origin + req.url!, {
+      method: req.method,
+      headers: reqHeaders,
+      ...(hasBody ? { body: Readable.toWeb(req) as unknown as BodyInit, duplex: "half" } : {}),
+    } as RequestInit);
+    const security = new Headers();
+    try {
+      const reply = await namedAction(webRequest, db, deployment.planId, security, async () => current, () => state.time, async inner => {
+        seen.push({
+          method: req.method!,
+          url: req.url!,
+          contentLength: req.headers["content-length"],
+          hadBody: webRequest.body !== null,
+          innerBody: inner.body,
+        });
+        return Response.json({ ok: true });
+      });
+      res.writeHead(reply.status, Object.fromEntries(reply.headers));
+      res.end(Buffer.from(await reply.arrayBuffer()));
+    } catch (error) {
+      const status = error instanceof CommunityError ? error.status : 500;
+      const code = error instanceof CommunityError ? error.code : "internal_error";
+      res.writeHead(status, { ...Object.fromEntries(security), "content-type": "application/json" });
+      res.end(JSON.stringify({ error: code }));
+    }
+  });
+  await once(upstreamServer.listen(0, "127.0.0.1"), "listening");
+  t.after(() => new Promise<void>(resolve => {
+    upstreamServer.closeAllConnections?.();
+    upstreamServer.close(() => resolve());
+  }));
+  const upstreamAddr = upstreamServer.address();
+  assert(upstreamAddr && typeof upstreamAddr !== "string");
+  const ac = new AbortController();
+  const agent = new Agent({ ca: cert, servername: "localhost", checkServerIdentity: () => undefined });
+  t.after(() => { ac.abort(); agent.destroy(); });
+  const entrance = phoneActions(
+    { origin, upstream: "https://127.0.0.1:" + upstreamAddr.port, phone: { origins: [page] } } as unknown as Parameters<typeof phoneActions>[0],
+    { get: async () => ({ agent, signal: ac.signal, invalidate: () => {} }) } as unknown as Parameters<typeof phoneActions>[1],
+    current.communityId,
+  );
+  t.after(() => entrance.close());
+  const relayServer = createHttpServer((req, res) => {
+    void entrance.serve(req, res, false).catch(() => res.destroy());
+  });
+  await once(relayServer.listen(0, "127.0.0.1"), "listening");
+  t.after(() => new Promise<void>(resolve => {
+    relayServer.closeAllConnections?.();
+    relayServer.close(() => resolve());
+  }));
+  const relayAddr = relayServer.address();
+  assert(relayAddr && typeof relayAddr !== "string");
+  const sendRelay = (method: string, path: string, headers: Record<string, string>, body?: string) =>
+    new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = httpRequest({
+        host: "127.0.0.1", port: relayAddr.port, method, path, agent: false,
+        headers: {
+          Origin: page, "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty", ...headers,
+          ...(body !== undefined ? { "Content-Length": String(Buffer.byteLength(body)) } : {}),
+        },
+      }, res => {
+        let data = "";
+        res.on("data", chunk => { data += chunk; });
+        res.once("end", () => resolve({ status: res.statusCode!, body: data }));
+      });
+      req.once("error", reject);
+      req.end(body);
+    });
+
+  const actions: { method: string; path: string; headers: Record<string, string> }[] = [
+    { method: "POST", path: actionPrefix + "payer/live/setup/reserve/" + handle, headers: { Authorization: "Bearer " + handle } },
+    { method: "POST", path: actionPrefix + "live/setup/" + uuid + "/payment-link", headers: { Authorization: "Bearer " + token } },
+    { method: "POST", path: actionPrefix + "live/setup/" + uuid + "/go-live", headers: { Authorization: "Bearer " + token, "X-Live-Capture": uuid } },
+    { method: "DELETE", path: actionPrefix + "media/" + uuid, headers: { Authorization: "Bearer " + token, "X-Media-Account": uuid } },
+  ];
+  for (const action of actions) {
+    const answer = await sendRelay(action.method, action.path, action.headers, "");
+    assert.equal(answer.status, 200, action.path + ": " + answer.body);
+    assert.equal(answer.body, '{"ok":true}');
+  }
+  assert.equal(seen.length, 4);
+  for (const entry of seen) {
+    assert.equal(entry.innerBody, null, entry.url);
+    if (entry.method === "POST") {
+      assert.equal(entry.contentLength, "0", entry.url);
+      assert.equal(entry.hadBody, true, entry.url);
+    }
+  }
+  const refused = await sendRelay("POST", actionPrefix + "payer/live/setup/reserve/" + handle, { Authorization: "Bearer " + handle }, "x");
+  assert.equal(refused.status, 413);
+  assert.equal(seen.length, 4);
 });
