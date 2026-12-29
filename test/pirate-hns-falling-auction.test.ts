@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import {
-  createWalletClient, encodeAbiParameters, getAddress, http, keccak256, pad, parseAbi, stringToHex, toEventSelector, type Address, type Hex,
+  createWalletClient, decodeErrorResult, encodeAbiParameters, getAddress, http, keccak256, pad, parseAbi, stringToHex, toEventSelector, type Address, type Hex,
 } from "viem";
 import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
 import {
@@ -114,7 +114,7 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
 
   // Read-only RPC proxy to test safe head lag, placeholder/reverted/mutated receipts, and confirm handler never sends write RPCs.
   let safeLagBlockHex: string | null = null;
-  let receiptOverride: { txHash: string; mode: "placeholder" | "reverted" | "partialLeg2" | "splitLeg1" | "reversedLegs" | "wrongYears" | "wrongLabelHash" } | null = null;
+  let receiptOverride: { txHash: string; mode: "placeholder" | "reverted" | "partialLeg2" | "splitLeg1" | "reversedLegs" | "wrongYears" | "wrongLabelHash" | "wrongPrice" | "wrongLotRenewal" | "wrongLotRoyalty" } | null = null;
   let onRpcHook: ((method: string) => void) | null = null;
   let forbiddenRpcCount = 0;
   const TRANSFER_TOPIC = toEventSelector("Transfer(address,address,uint256)");
@@ -170,6 +170,26 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
         } else if (mode === "wrongLabelHash") {
           const cLog = parsed.result.logs.find((l: { topics: string[] }) => l.topics[0]?.toLowerCase() === LOT_CREATED_TOPIC.toLowerCase());
           if (cLog) cLog.topics[3] = `0x${"99".repeat(32)}`;
+        } else if (mode === "wrongPrice") {
+          const tLogs = parsed.result.logs.filter((l: { topics: string[] }) => l.topics[0]?.toLowerCase() === TRANSFER_TOPIC.toLowerCase());
+          for (const t of tLogs) t.data = encodeAbiParameters([{ type: "uint256" }], [1n]);
+          const sLog = parsed.result.logs.find((l: { topics: string[] }) => l.topics[0]?.toLowerCase() === LOT_SETTLED_TOPIC.toLowerCase());
+          if (sLog) {
+            const hex = String(sLog.data).slice(2);
+            sLog.data = `0x${hex.slice(0, 3 * 64)}${"0".repeat(63)}1${hex.slice(4 * 64)}`;
+          }
+        } else if (mode === "wrongLotRenewal") {
+          const sLog = parsed.result.logs.find((l: { topics: string[] }) => l.topics[0]?.toLowerCase() === LOT_SETTLED_TOPIC.toLowerCase());
+          if (sLog) {
+            const hex = String(sLog.data).slice(2);
+            sLog.data = `0x${hex.slice(0, 5 * 64)}${(250_000n).toString(16).padStart(64, "0")}${hex.slice(6 * 64)}`;
+          }
+        } else if (mode === "wrongLotRoyalty") {
+          const sLog = parsed.result.logs.find((l: { topics: string[] }) => l.topics[0]?.toLowerCase() === LOT_SETTLED_TOPIC.toLowerCase());
+          if (sLog) {
+            const hex = String(sLog.data).slice(2);
+            sLog.data = `0x${hex.slice(0, 6 * 64)}${(501n).toString(16).padStart(64, "0")}`;
+          }
         }
       }
       res.writeHead(upstream.status, { "content-type": "application/json" }).end(JSON.stringify(parsed));
@@ -224,6 +244,8 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
     const receipt = await stack.publicClient.waitForTransactionReceipt({ hash });
     return { hash, receipt };
   };
+  const getLotHash = async (lotId: bigint) =>
+    ((await stack.publicClient.readContract({ address: auction, abi: sharedFallingAuctionV5Abi, functionName: "lotHash", args: [lotId] })) as Hex).toLowerCase() as Hex;
 
   // 1. Fail-closed CSRF & entrance label ("club") guard.
   currentAuth = { subject: "op-1", role: "operator", wallet: admin.address }; // csrfVerified omitted, no verifyCsrf hook
@@ -318,12 +340,22 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   const maxPrice = 7_000_000n;
   const buyDeadline = nowMid + 600n;
 
+  const lot1Hash = await getLotHash(1n);
+  // Missing expectedLotHash must fail 400 invalid_expected_lot_hash.
+  const missingHashBuy = await post("/api/pirate-names/member/auctions/1/buy", {
+    enrollmentEpoch: 1, maxPrice: String(maxPrice), maxRenewalPrice: "300000", maxRoyaltyBps: 600, deadline: String(buyDeadline),
+  });
+  assert.equal(missingHashBuy.status, 400);
+  assert.equal(missingHashBuy.body.error, "invalid_expected_lot_hash");
+
   const buyPreview1 = await post("/api/pirate-names/member/auctions/1/buy", {
-    enrollmentEpoch: 1, maxPrice: String(maxPrice), maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String(buyDeadline),
+    enrollmentEpoch: 1, expectedLotHash: lot1Hash, maxPrice: String(maxPrice), maxRenewalPrice: "300000", maxRoyaltyBps: 600, deadline: String(buyDeadline),
   });
   assert.equal(buyPreview1.status, 200);
   assert.equal(buyPreview1.body.status, "ready");
   assert.equal(buyPreview1.body.step, "resetAllowance");
+  assert.equal(buyPreview1.body.label, "alpha");
+  assert.equal(buyPreview1.body.years, 2);
   assert.equal(buyPreview1.body.published, false);
   const buyIntentId = buyPreview1.body.intentId as Hex;
 
@@ -392,13 +424,14 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   assert.equal(placeholderResume.body.outcome, "waiting");
   assert.deepEqual(placeholderResume.body.confirmedSteps, []);
 
-  // Re-inclusion revert on claimed final buy tx must return failed + paidNothing: true (NEVER settled!).
+  // Re-inclusion revert on claimed final buy tx when signer actually won lot 1 on-chain MUST return waiting/transaction_hash_required (NEVER failed/paidNothing: true!).
   receiptOverride = { txHash: buyTx.hash, mode: "reverted" };
   const revertedForkResume = await post("/api/pirate-names/auctions/resume", { intentId: buyIntentId });
   assert.equal(revertedForkResume.status, 200);
-  assert.equal(revertedForkResume.body.status, "failed");
-  assert.equal(revertedForkResume.body.outcome, "failed");
-  assert.equal(revertedForkResume.body.paidNothing, true);
+  assert.equal(revertedForkResume.body.status, "waiting");
+  assert.equal(revertedForkResume.body.outcome, "waiting");
+  assert.equal(revertedForkResume.body.reason, "transaction_hash_required");
+  assert.equal(revertedForkResume.body.paidNothing, undefined);
   assert.deepEqual(revertedForkResume.body.confirmedSteps, []);
   receiptOverride = null;
 
@@ -423,7 +456,8 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   await stack.settle();
 
   // Prepare cancelLot and buy calls for lot 2 ("beta").
-  const betaCancelPrev = await post("/api/pirate-names/operator/tlds/harbor/auctions/2/cancel", { enrollmentEpoch: 1 });
+  const betaLotHash = await getLotHash(2n);
+  const betaCancelPrev = await post("/api/pirate-names/operator/tlds/harbor/auctions/2/cancel", { enrollmentEpoch: 1, expectedLotHash: betaLotHash });
   assert.equal(betaCancelPrev.status, 200);
   const preparedBetaCancelCall = betaCancelPrev.body.call as { to: Address; data: Hex };
 
@@ -438,7 +472,7 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
 
   currentAuth = { subject: "member-b", role: "member", wallet: memberB.address, csrfVerified: true };
   const betaBuyPrev = await post("/api/pirate-names/member/auctions/2/buy", {
-    enrollmentEpoch: 1, maxPrice: "6000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 600n),
+    enrollmentEpoch: 1, expectedLotHash: betaLotHash, maxPrice: "6000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 600n),
   });
   assert.equal(betaBuyPrev.status, 200);
   assert.equal(betaBuyPrev.body.step, "buy");
@@ -462,19 +496,34 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   await signAndSend(admin, gammaCreatePrev.body.call as { to: Address; data: Hex });
   await stack.settle();
 
+  // Stale expectedLotHash ("beta") on reused lot 2 ("gamma") MUST reject 409 lot_mismatch on BOTH buy preview and cancel preview!
+  const staleCancelPrev = await post("/api/pirate-names/operator/tlds/harbor/auctions/2/cancel", { enrollmentEpoch: 1, expectedLotHash: betaLotHash });
+  assert.equal(staleCancelPrev.status, 409);
+  assert.equal(staleCancelPrev.body.error, "lot_mismatch");
+  currentAuth = { subject: "member-b", role: "member", wallet: memberB.address, csrfVerified: true };
+  const staleBuyPrev = await post("/api/pirate-names/member/auctions/2/buy", {
+    enrollmentEpoch: 1, expectedLotHash: betaLotHash, maxPrice: "6000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 600n),
+  });
+  assert.equal(staleBuyPrev.status, 409);
+  assert.equal(staleBuyPrev.body.error, "lot_mismatch");
+
   const balBefore = (await stack.publicClient.readContract({
     address: stack.paymentToken, abi: ERC20_MIN_ABI, functionName: "balanceOf", args: [memberB.address],
   })) as bigint;
 
-  // Both prepared buy and cancelLot for lot 2 ("beta") MUST revert with LotMismatch and zero debit!
-  await assert.rejects(
-    () => stack.publicClient.call({ account: memberB.address, to: preparedBetaBuyCall.to, data: preparedBetaBuyCall.data }),
-    /LotMismatch|0x/,
-  );
-  await assert.rejects(
-    () => stack.publicClient.call({ account: admin.address, to: preparedBetaCancelCall.to, data: preparedBetaCancelCall.data }),
-    /LotMismatch|0x/,
-  );
+  // Both prepared buy and cancelLot for lot 2 ("beta") MUST revert with exact LotMismatch and zero debit!
+  for (const [acctAddr, call] of [[memberB.address, preparedBetaBuyCall], [admin.address, preparedBetaCancelCall]] as const) {
+    let errData: Hex | undefined;
+    try {
+      await stack.publicClient.call({ account: acctAddr, to: call.to, data: call.data });
+      assert.fail("expected LotMismatch revert");
+    } catch (e) {
+      const m = /(0x[0-9a-fA-F]{8,})/.exec(JSON.stringify(e, (_, v) => (typeof v === "bigint" ? String(v) : v)) + String(e));
+      errData = m?.[1] as Hex | undefined;
+    }
+    assert.ok(errData, "expected revert data");
+    assert.equal(decodeErrorResult({ abi: sharedFallingAuctionV5Abi, data: errData }).errorName, "LotMismatch");
+  }
   const balAfter = (await stack.publicClient.readContract({
     address: stack.paymentToken, abi: ERC20_MIN_ABI, functionName: "balanceOf", args: [memberB.address],
   })) as bigint;
@@ -495,9 +544,10 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   });
   await stack.settle();
 
+  const lot3Hash = await getLotHash(3n);
   currentAuth = { subject: "member-a", role: "member", wallet: memberA.address, csrfVerified: true };
   const memberADeltaBuy = await post("/api/pirate-names/member/auctions/3/buy", {
-    enrollmentEpoch: 1, maxPrice: "5000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 600n),
+    enrollmentEpoch: 1, expectedLotHash: lot3Hash, maxPrice: "5000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 600n),
   });
   assert.equal(memberADeltaBuy.status, 200);
   const memberADeltaIntentId = memberADeltaBuy.body.intentId as Hex;
@@ -505,7 +555,7 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   // Member B buys lot 3 first!
   currentAuth = { subject: "member-b", role: "member", wallet: memberB.address, csrfVerified: true };
   const memberBDeltaBuy = await post("/api/pirate-names/member/auctions/3/buy", {
-    enrollmentEpoch: 1, maxPrice: "5000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 600n),
+    enrollmentEpoch: 1, expectedLotHash: lot3Hash, maxPrice: "5000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 600n),
   });
   assert.equal(memberBDeltaBuy.status, 200);
   const memberBDeltaTx = await signAndSend(memberB, memberBDeltaBuy.body.call as { to: Address; data: Hex });
@@ -549,9 +599,10 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   await signAndSend(admin, betaExpireCreate.body.call as { to: Address; data: Hex });
   await stack.settle();
 
+  const lot4Hash = await getLotHash(4n);
   currentAuth = { subject: "member-a", role: "member", wallet: memberA.address, csrfVerified: true };
   const memberABetaBuy = await post("/api/pirate-names/member/auctions/4/buy", {
-    enrollmentEpoch: 1, maxPrice: "5000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 600n),
+    enrollmentEpoch: 1, expectedLotHash: lot4Hash, maxPrice: "5000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 600n),
   });
   assert.equal(memberABetaBuy.status, 200);
   const memberABetaIntentId = memberABetaBuy.body.intentId as Hex;
@@ -564,7 +615,7 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   const shortDeadline = (await stack.currentNow()) + 65n;
   currentAuth = { subject: "member-a", role: "member", wallet: memberA.address, csrfVerified: true };
   const expiredBuyPrev = await post("/api/pirate-names/member/auctions/4/buy", {
-    enrollmentEpoch: 1, maxPrice: "5000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String(shortDeadline),
+    enrollmentEpoch: 1, expectedLotHash: lot4Hash, maxPrice: "5000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String(shortDeadline),
   });
   assert.equal(expiredBuyPrev.status, 200);
   assert.equal(expiredBuyPrev.body.step, "approveAllowance");
@@ -610,15 +661,16 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   await stack.writeReg(0, "rebindNamespace", [rebindAtt, rebindSigs, admin.address, stack.accounts.treasury.address, 100_000n]);
   await stack.settle();
 
+  const gammaLotHash = await getLotHash(2n);
   currentAuth = { subject: "member-b", role: "member", wallet: memberB.address, csrfVerified: true };
   const buyAfterRebind = await post("/api/pirate-names/member/auctions/2/buy", {
-    enrollmentEpoch: 1, maxPrice: "6000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 600n),
+    enrollmentEpoch: 1, expectedLotHash: gammaLotHash, maxPrice: "6000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 600n),
   });
   assert.equal(buyAfterRebind.status, 409);
   assert.equal(buyAfterRebind.body.error, "binding_changed");
 
   currentAuth = { subject: "op-1", role: "operator", wallet: admin.address, csrfVerified: true };
-  const cancelAfterRebind = await post("/api/pirate-names/operator/tlds/harbor/auctions/2/cancel", { enrollmentEpoch: 1 });
+  const cancelAfterRebind = await post("/api/pirate-names/operator/tlds/harbor/auctions/2/cancel", { enrollmentEpoch: 1, expectedLotHash: gammaLotHash });
   assert.equal(cancelAfterRebind.status, 200);
   assert.equal(cancelAfterRebind.body.status, "ready");
   assert.equal(cancelAfterRebind.body.step, "cancelLot");
@@ -647,16 +699,19 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   assert.equal(byId.get("4")?.lotState, "not_sold");
   assert.equal(byId.get("4")?.actualBuyer, null);
 
-  // 6. Round 1 review regression checks:
-  // (a) Invalid runtime auth.role rejected with 403 forbidden.
+  // 6. Round 1 & Round 2 review regression checks:
+  // (a) Invalid runtime auth.role rejected with 403 forbidden on BOTH POST and GET /auctions.
   currentAuth = { subject: "bad-role", role: "superuser" as never, wallet: memberA.address, csrfVerified: true };
   const badRoleRes = await post("/api/pirate-names/auctions/resume", { intentId: buyIntentId });
   assert.equal(badRoleRes.status, 403);
   assert.equal(badRoleRes.body.error, "forbidden");
+  const badRoleGet = await get("/api/pirate-names/auctions");
+  assert.equal(badRoleGet.status, 403);
+  assert.equal(badRoleGet.body.error, "forbidden");
 
-  // (b) Exact ordered two-leg Transfer & LotSettled.years_ & LotCreated.labelHash rejection.
+  // (b) Exact ordered two-leg Transfer, falling-price schedule, lot caps, LotSettled.years_, & LotCreated.labelHash rejection.
   currentAuth = { subject: "member-a", role: "member", wallet: memberA.address, csrfVerified: true };
-  for (const mode of ["partialLeg2", "splitLeg1", "reversedLegs", "wrongYears"] as const) {
+  for (const mode of ["partialLeg2", "splitLeg1", "reversedLegs", "wrongYears", "wrongPrice", "wrongLotRenewal", "wrongLotRoyalty"] as const) {
     receiptOverride = { txHash: buyTx.hash, mode };
     const badReceipt = await post("/api/pirate-names/auctions/resume", { intentId: buyIntentId });
     assert.equal(badReceipt.status, 409, `expected 409 for ${mode}`);
@@ -675,7 +730,7 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   assert.equal(revertedCancel.body.reason, "transaction_reverted");
   receiptOverride = null;
 
-  // (c) Alternative pending tx retained when claimed tx reverts -> stays waiting (NEVER failed/paidNothing!).
+  // (c) Multi-rollback alternating winner A -> B -> A (listClaims) & concurrent version_conflict when saving waiting hash during settled A.
   currentAuth = { subject: "member-a", role: "member", wallet: memberA.address, csrfVerified: true };
   const altWaitingHash = `0x${"dd".repeat(32)}` as Hex;
   receiptOverride = { txHash: buyTx.hash, mode: "reverted" };
@@ -684,6 +739,32 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   assert.equal(revertedWithAlt.body.status, "waiting");
   assert.deepEqual(revertedWithAlt.body.pendingTxHashes, [altWaitingHash]);
   receiptOverride = null;
+
+  // Simulate B claimed after A (both claims on disk), then B reverts while A is confirmed again -> listClaims recovers A and returns settled!
+  const fakeClaimB = `0x${"fe".repeat(32)}` as Hex;
+  const curBuySnap = store.get(buyIntentId)!;
+  const claimBAdv = store.advance(curBuySnap, { pendingTxHashes: [], claimedFinalTxHash: fakeClaimB }, { chainId: 31337, txHash: fakeClaimB, kind: "buy" });
+  assert.equal(claimBAdv.ok, true);
+  assert.equal(store.listClaims(buyIntentId).length, 2);
+  const recoverARes = await post("/api/pirate-names/auctions/resume", { intentId: buyIntentId });
+  assert.equal(recoverARes.status, 200);
+  assert.equal(recoverARes.body.status, "settled");
+  assert.equal(store.get(buyIntentId)?.progress.claimedFinalTxHash, buyTx.hash.toLowerCase());
+
+  // Concurrent version_conflict while saving waiting hash during settled A MUST return 409 version_conflict (not silently drop!).
+  let bumpedDuringSettled = false;
+  onRpcHook = (method) => {
+    if (!bumpedDuringSettled && method === "eth_getTransactionReceipt") {
+      bumpedDuringSettled = true;
+      const s = store.get(buyIntentId)!;
+      store.advance(s, { pendingTxHashes: [`0x${"f1".repeat(32)}` as Hex], claimedFinalTxHash: s.progress.claimedFinalTxHash });
+    }
+  };
+  const conflictSaveRes = await post("/api/pirate-names/auctions/resume", { intentId: buyIntentId, transactionHash: `0x${"f2".repeat(32)}` });
+  onRpcHook = null;
+  assert.equal(conflictSaveRes.status, 409);
+  assert.equal(conflictSaveRes.body.error, "version_conflict");
+
   // Historical readback for same subject still works even after relinking wallet to memberB!
   currentAuth = { subject: "member-a", role: "member", wallet: memberB.address, csrfVerified: true };
   const relinkedReadback = await post("/api/pirate-names/auctions/resume", { intentId: buyIntentId });
@@ -733,9 +814,10 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   await signAndSend(admin, waveCreate.body.call as { to: Address; data: Hex });
   await stack.settle();
 
+  const lot5Hash = await getLotHash(5n);
   currentAuth = { subject: "member-a", role: "member", wallet: memberA.address, csrfVerified: true };
   const waveBuyPrev = await post("/api/pirate-names/member/auctions/5/buy", {
-    enrollmentEpoch: 1, maxPrice: "5000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 1000n),
+    enrollmentEpoch: 1, expectedLotHash: lot5Hash, maxPrice: "5000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 1000n),
   });
   assert.equal(waveBuyPrev.status, 200);
   assert.equal(waveBuyPrev.body.step, "approveAllowance");
@@ -752,7 +834,7 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   await stack.settle();
   currentAuth = { subject: "member-a", role: "member", wallet: memberA.address, csrfVerified: true };
   const disabledPreview = await post("/api/pirate-names/member/auctions/5/buy", {
-    enrollmentEpoch: 1, maxPrice: "5000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 1000n),
+    enrollmentEpoch: 1, expectedLotHash: lot5Hash, maxPrice: "5000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String((await stack.currentNow()) + 1000n),
   });
   assert.equal(disabledPreview.status, 409);
   assert.equal(disabledPreview.body.error, "sales_disabled");

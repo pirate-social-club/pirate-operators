@@ -238,8 +238,8 @@ export async function verifyCanonicalAuctionTx(
   try { receipt = await reader.client.getTransactionReceipt({ hash: input.hash }); } catch { return { status: "waiting", reason: "receipt_unconfirmed" }; }
   if (!receipt || isEarlyReceipt(receipt) || receipt.blockNumber > reader.block.number) return { status: "waiting", reason: "receipt_unconfirmed" };
 
-  let tx;
-  try { ({ transaction: tx } = await canonicalReceiptTransaction(reader.client, { hash: input.hash, receipt, head: reader.block.number })); } catch (error) {
+  let block, tx;
+  try { ({ block, transaction: tx } = await canonicalReceiptTransaction(reader.client, { hash: input.hash, receipt, head: reader.block.number })); } catch (error) {
     return { status: "waiting", reason: error instanceof CanonicalTransactionError ? error.code : "receipt_unconfirmed" };
   }
   if (receipt.blockNumber < input.intent.pin.number) return { status: "mismatch", reason: "receipt_before_pin" };
@@ -328,6 +328,12 @@ export async function verifyCanonicalAuctionTx(
         } catch {}
       }
     }
+    const execTs = BigInt(block.timestamp);
+    const expectedPrice =
+      execTs < payload.lotStartTime || execTs > payload.lotEndTime ? -1n
+      : execTs === payload.lotStartTime || payload.lotStartPrice === payload.lotFloorPrice ? payload.lotStartPrice
+      : execTs === payload.lotEndTime ? payload.lotFloorPrice
+      : payload.lotStartPrice - ((payload.lotStartPrice - payload.lotFloorPrice) * (execTs - payload.lotStartTime)) / (payload.lotEndTime - payload.lotStartTime);
     const expectedLabelHash = keccak256(stringToHex(payload.label)).toLowerCase();
     const buyerDebited = transfers.filter((t) => t.from === scope.signerWallet).reduce((s, t) => s + t.value, 0n);
     const leg1 = settled ? transfers.find((t) => t.from === scope.signerWallet && t.to === scope.auction && t.value === settled!.price) : undefined;
@@ -335,8 +341,10 @@ export async function verifyCanonicalAuctionTx(
     if (!settled || settled.lotId !== payload.lotId || settled.namespaceId.toLowerCase() !== scope.namespaceId ||
       settled.labelHash.toLowerCase() !== expectedLabelHash || Number(settled.years_) !== payload.years ||
       getAddress(settled.buyer) !== scope.signerWallet || getAddress(settled.recipient) !== payload.recipient ||
-      settled.price <= 0n || settled.price > payload.maxPrice || settled.annualRenewalPrice > payload.maxRenewalPrice ||
-      Number(settled.royaltyBps) > payload.maxRoyaltyBps || !leg1 || !leg2 || buyerDebited !== settled.price) {
+      settled.price <= 0n || settled.price !== expectedPrice || settled.price > payload.maxPrice ||
+      settled.annualRenewalPrice > payload.maxRenewalPrice || settled.annualRenewalPrice > payload.lotMaxRenewalPrice ||
+      Number(settled.royaltyBps) > payload.maxRoyaltyBps || Number(settled.royaltyBps) > payload.lotMaxRoyaltyBps ||
+      !leg1 || !leg2 || buyerDebited !== settled.price) {
       return { status: "mismatch", reason: "lot_settled_verification_failed" };
     }
     const actualBuyer = getAddress(settled.buyer);

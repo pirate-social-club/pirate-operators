@@ -42,7 +42,8 @@ export type AuctionIntentPayload =
   | {
       readonly kind: "buy"; readonly lotId: bigint; readonly expectedLotHash: Hex; readonly label: string;
       readonly years: number; readonly recipient: Address; readonly maxPrice: bigint; readonly maxRenewalPrice: bigint;
-      readonly maxRoyaltyBps: number; readonly deadline: bigint;
+      readonly maxRoyaltyBps: number; readonly deadline: bigint; readonly lotStartPrice: bigint; readonly lotFloorPrice: bigint;
+      readonly lotStartTime: bigint; readonly lotEndTime: bigint; readonly lotMaxRenewalPrice: bigint; readonly lotMaxRoyaltyBps: number;
     };
 
 export type AuctionIntentProgress = {
@@ -66,6 +67,7 @@ export interface FallingAuctionStore {
   create(intent: Omit<StoredAuctionIntent, "progress" | "version">): StoredAuctionIntent;
   advance(current: StoredAuctionIntent, next: AuctionIntentProgress, claimTx?: FinalTxClaim): AdvanceResult;
   hasTxClaim(chainId: number, txHash: Hex): boolean;
+  listClaims(intentId: Hex): Hex[];
 }
 
 export const MAX_PENDING_TX_HASHES = 8;
@@ -134,5 +136,6 @@ export function sqliteFallingAuctionStore(sqlitePath: string): FallingAuctionSto
       } catch (err) { db.exec("ROLLBACK"); throw err; }
     }),
     hasTxClaim: (chainId, txHash) => withDb((db) => Boolean(db.prepare("SELECT 1 FROM falling_auction_tx_claims WHERE chain_id = ? AND tx_hash = ?").get(chainId, txHash.toLowerCase()))),
+    listClaims: (intentId) => withDb((db) => (db.prepare("SELECT tx_hash FROM falling_auction_tx_claims WHERE intent_id = ? ORDER BY claimed_at_ms ASC").all(intentId.toLowerCase()) as Array<{ tx_hash: string }>).map((r) => r.tx_hash.toLowerCase() as Hex)),
   };
 }
