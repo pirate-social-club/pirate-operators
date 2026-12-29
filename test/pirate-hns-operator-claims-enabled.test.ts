@@ -9,7 +9,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { getAddress, keccak256, stringToHex, type Hex, type TransactionSerializedEIP1559 } from "viem";
+import { getAddress, keccak256, stringToHex, zeroAddress, type Hex, type TransactionSerializedEIP1559 } from "viem";
 import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
 import { sqliteOperatorClaimsAuditStore } from "../packages/community-names/operator-claims-audit.ts";
 import { openReadOnlyClaimsDb } from "../packages/community-names/tld-store.ts";
@@ -411,8 +411,8 @@ test("Operator claimsEnabled route (simplified): auth, CSRF, GET head agreement,
     try {
       const now = await stack.currentNow();
       const pauseAtt = {
-        ...fleet.attestation, action: AttestationActionV5.Pause, expectedRevision: 1n,
-        observedAt: now, validUntil: now + 3600n, submitBy: now + 3600n,
+        ...fleet.attestation, action: AttestationActionV5.Pause, controller: zeroAddress,
+        expectedRevision: 1n, observedAt: now, validUntil: 0n, submitBy: now + 3600n,
       };
       await stack.writeReg(1, "pauseNamespace", [pauseAtt, await stack.signAttestation(pauseAtt)]);
       await stack.settle();
