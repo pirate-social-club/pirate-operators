@@ -674,3 +674,55 @@ test("on a down site, waiting orders stay intact and only the named blocking Liv
   const mismatch = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true, abandonLiveId: "b-live-1" });
   assert.equal(mismatch.code, "web2_live_paid_state_mismatch");
 });
+
+test("down-site live inspection separates replay expiry, unknown funding expiry, and preparing payment state", async t => {
+  const f = await database(t);
+  const replayUntilMs = now + 3_600_000;
+  const iso = new Date(replayUntilMs).toISOString();
+
+  // 1. Paid preparing broadcast without confirmed playlist: replayUntil is replay expiry,
+  //    paid storage funding expiry is unknown (null), and payment is releasable on failed start.
+  f.broadcast("prep-free", "preparing", { replayUntilMs, hostCapture: { id: "c1", lastAtMs: now } }, null);
+  const prepUnconfirmed = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true });
+  assert.equal(prepUnconfirmed.code, "web2_live_paid_capture_active");
+  assert.deepEqual(prepUnconfirmed.blocking as unknown, {
+    id: "b-prep-free", paid: true, state: "preparing", replayUntil: iso, storageFundingUntil: null, paymentState: "releasable",
+  });
+  assert.equal("storageUntil" in (prepUnconfirmed.blocking as unknown as Record<string, unknown>), false);
+
+  // 2. Paid preparing broadcast WITH a confirmed playlist event: start cannot be retired, payment is spent.
+  f.db.prepare(`INSERT INTO live_swarm_publication_events
+    (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,feed_index)
+    VALUES (?,?,1,'live.m3u8','playlist','confirmed',1,1,'0000000000000000')`).run(community, "b-prep-free");
+  const prepConfirmed = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true });
+  assert.deepEqual(prepConfirmed.blocking as unknown, {
+    id: "b-prep-free", paid: true, state: "preparing", replayUntil: iso, storageFundingUntil: null, paymentState: "spent",
+  });
+
+  // 3. Paid live broadcast: payment is spent, funding expiry is unknown (null).
+  f.db.prepare("DELETE FROM live_swarm_publication_events").run();
+  f.db.prepare("UPDATE live_broadcasts SET admission_state='live' WHERE broadcast_id='b-prep-free'").run();
+  const activeLive = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true });
+  assert.deepEqual(activeLive.blocking as unknown, {
+    id: "b-prep-free", paid: true, state: "live", replayUntil: iso, storageFundingUntil: null, paymentState: "spent",
+  });
+
+  // 4. Paid ended broadcast with unsettled replay: replayUntil is replay expiry, funding expiry is null, payment is spent.
+  f.db.prepare("UPDATE live_broadcasts SET admission_state='ended', broadcast_json=? WHERE broadcast_id='b-prep-free'")
+    .run(JSON.stringify({ replayPending: true, replayUntilMs, endReason: "grace_expired", recovery: { source: 1, closing: 2, intent: { index: "00", hash: "ab" } } }));
+  const unsettled = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true });
+  assert.match(unsettled.code ?? "", /^web2_live_paid_replay_unsettled/);
+  assert.deepEqual(unsettled.blocking as unknown, {
+    id: "b-prep-free", paid: true, state: "ended", replayUntil: iso, storageFundingUntil: null, paymentState: "spent",
+  });
+
+  // 5. Free live: paymentState is none, replayUntil is read when present, storageFundingUntil is null.
+  f.db.prepare("UPDATE live_broadcasts SET admission_state='preparing', broadcast_json=? WHERE broadcast_id='b-prep-free'")
+    .run(JSON.stringify({ replayUntilMs, hostCapture: { id: "c1", lastAtMs: now } }));
+  const freePolicy = { ...f.policy, live: fixed };
+  const freeBlocked = await inspectFreeLiveState(freePolicy, now);
+  assert.equal(freeBlocked.code, "web2_live_capture_active");
+  assert.deepEqual(freeBlocked.blocking as unknown, {
+    id: "b-prep-free", paid: false, state: "preparing", replayUntil: iso, storageFundingUntil: null, paymentState: "none",
+  });
+});

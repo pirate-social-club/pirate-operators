@@ -2967,6 +2967,220 @@ class Upgrade(unittest.TestCase):
                 with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()):
                     cli.arguments(bad)
 
+    def test_give_up_live_requires_fresh_owner_approval_for_exact_live(self):
+        """Finding 1: owner approval page must show the exact Live and consequences,
+        never reuse a saved approval, and Switch must refuse any mismatch before stop."""
+        detail = {
+            "id": "live-abc-123", "paid": True, "state": "live",
+            "replayUntil": "2027-01-01T12:00:00.000Z", "storageFundingUntil": None, "paymentState": "spent",
+        }
+        # 1. Real owner.Approved: discards saved owner approval, writes giveUpLive with fresh
+        #    approvalNonce into page.json, and always serves the page (never reuses owner-approval.json).
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            h = host.Host("site", "0" * 64)
+            h.work = work
+            h.save = lambda name, value: h.done.__setitem__(name, value)
+            h.done.update(
+                first={"config": "/p.json", "configSha256": "1" * 64, "plan": "2" * 64, "requestSha256": "3" * 64, "reviewSha256": "4" * 64},
+                candidate={"keys": str(work / "keys")},
+                owner={"file": str(work / "old-owner.json"), "page": str(work / "old-page.json"), "pageSha256": "5" * 64, "commitmentSha256": "6" * 64},
+            )
+            (work / "keys").mkdir()
+            h.give_up_live = "live-abc-123"
+            h.live_give_up = host.live_give_up_payload("web2_live_paid_capture_active", detail)
+            self.assertIsNotNone(h.live_give_up)
+            served, pages = [], {}
+            h.put = lambda path, text: (pages.__setitem__(str(path), text), base.digest(text))[1]
+            h.present = lambda *paths: list(paths)  # Pretend an old owner-approval.json already exists!
+            def fake_page_tool(action, page, pin, **kw):
+                cfg = json.loads(pages[page])
+                if action == "serve":
+                    served.append(cfg)
+                    return subprocess.CompletedProcess([], 0, b"", b"")
+                gu = cfg.get("giveUpLive")
+                out = {"commitment": {"generation": 2}}
+                if gu:
+                    payload = {k: v for k, v in gu.items() if k != "approvalNonce"}
+                    out["giveUpLive"] = {
+                        "id": gu["id"], "code": gu["code"],
+                        "consequenceSha256": base.canonical_digest(payload), "approvalNonce": gu["approvalNonce"],
+                    }
+                return subprocess.CompletedProcess([], 0, json.dumps(out).encode(), b"")
+            h.page_tool = fake_page_tool
+            h.updates = updates.Updates(SYSTEM_ROOT)
+            h.hold_updates = lambda: None
+            approved = APPROVED(h, work)
+            approved.ports = lambda: [20001, 20002]
+            approved.ssh = lambda: None
+            approved.issue = lambda: {"bootstrapFile": "/b", "bindingPolicyFile": "/p"}
+            approved.second = lambda: {"review": str(work)}
+            approved.operation = lambda: {"file": "/op", "sha256": "7" * 64}
+            approved.agent = lambda: {"old": "a1", "new": "a2"}
+            approved.web = lambda: {"old": "w1", "new": "w2"}
+            approved.rest()
+            self.assertEqual(len(served), 1, "must open a fresh approval page even if owner/owner-approval.json existed")
+            gu_cfg = served[0].get("giveUpLive")
+            self.assertIsInstance(gu_cfg, dict)
+            self.assertEqual(gu_cfg["id"], "live-abc-123")
+            self.assertRegex(gu_cfg["approvalNonce"], r"^[0-9a-f]{64}$")
+            self.assertTrue(any("live-abc-123" in line for line in gu_cfg["consequences"]))
+            self.assertEqual(h.done["owner"]["giveUpLive"]["id"], "live-abc-123")
+
+        # 2. Switch refuses a plain saved owner approval or one whose Live consequences changed before stop.
+        with mock.patch.object(host, "DOWN_WAIT", 0):
+            s = Server()
+            s.running.pop(WEB)
+            s.lock = None
+            s.container_running = False
+            s.live, s.live_detail = "web2_live_paid_capture_active", detail
+            s.give_up_live = "live-abc-123"
+            s.done.update(owner=True, plan=PLAN)  # Saved ordinary approval with no giveUpLive!
+            out = io.StringIO()
+            with (mock.patch.object(host, "Host", lambda *_: s), mock.patch.object(cli.signal, "signal"),
+                  mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
+                with self.assertRaises(base.Stop) as caught:
+                    switch.Switch(s, PLAN).run()
+            self.assertEqual(caught.exception.reason, "owner_approval_needed_again")
+            self.assertNotIn("terminate " + WEB, s.trace)
+
+    def test_down_site_live_resume_after_stopped_rechecks_recovered_service(self):
+        """Finding 2: interrupted after saving stopped=True on a down site with a Live
+        exception, continuation when the site has recovered must health-check before
+        terminate, never stop the healthy service, and refuse."""
+        detail = {
+            "id": "live-abc-123", "paid": True, "state": "live",
+            "replayUntil": "2027-01-01T12:00:00.000Z", "storageFundingUntil": None, "paymentState": "spent",
+        }
+        with mock.patch.object(host, "DOWN_WAIT", 0):
+            def make_active_silent():
+                s = Server()
+                s.silent = True
+                s.health_checks = 0
+                def check_up(_s=s):
+                    _s.health_checks += 1
+                    return WEB in _s.running and _s.lock == "service" and not _s.silent
+                s.site_up = check_up
+                s.site_answers = check_up
+                s.live, s.live_detail = "web2_live_paid_capture_active", detail
+                return s
+
+            probe = make_active_silent()
+            with mock.patch.object(Owner, "all", lambda *_: None):
+                self.assertEqual(command(probe, give_up_live="live-abc-123"), 0)
+            cut_at = probe.trace.index("save stopped") + 1
+
+            s = make_active_silent()
+            s.cut, s.after = cut_at, True
+            with mock.patch.object(Owner, "all", lambda *_: None), self.assertRaises(Cut):
+                command(s, give_up_live="live-abc-123")
+            s.cut = None
+            self.assertTrue(s.done.get("stopped"))
+            self.assertIn(WEB, s.running)
+
+            # Site recovers while interrupted!
+            s.silent = False
+            before_checks, before_trace = s.health_checks, len(s.trace)
+            code = command(s, "--continue")
+            self.assertGreater(s.health_checks, before_checks, "continuation must recheck health before terminate")
+            self.assertEqual(code, 1)
+            self.assertNotIn("terminate " + WEB, s.trace[before_trace:])
+            self.assertEqual(s.boot, 1)
+            self.assertIn(WEB, s.running)
+            self.assertFalse(s.done.get("stopped"))
+            self.assertFalse(s.done.get("priorDown"))
+            self.assertFalse(s.done.get("priorLiveDown"))
+
+    def test_single_missed_health_check_never_admits_live_exception(self):
+        """Finding 3: one missed health check at hold() must not establish priorLiveDown
+        or admit a late paid order with zero seconds of outage confirmation."""
+        s = Server()
+        misses = [1]  # Exactly one transient missed health check!
+        def flaky_up():
+            if WEB not in s.running or s.lock != "service":
+                return False
+            if misses[0] > 0:
+                misses[0] -= 1
+                return False
+            return True
+        s.site_up = flaky_up
+        s.late = "web2_live_paid_purchase_outstanding"
+        now = [0.0]
+        def fake_sleep(sec):
+            now[0] += sec
+        with (mock.patch.object(host.time, "monotonic", lambda: now[0]),
+              mock.patch.object(host.time, "sleep", fake_sleep)):
+            code = command(s)
+        self.assertEqual(code, 1, f"one missed health check admitted a late paid order: {s.said}")
+        self.assertIn("live_work_unfinished", s.said)
+        self.assertEqual(s.boot, 1)
+        self.assertIsNone(s.last_upgrade_flags)
+        self.ends(s, 1)
+
+        # site_down with real DOWN_WAIT=60 requires sustained outage and at least 2 failed probes.
+        h = host.Host("site", "0" * 64)
+        clock = [0.0]
+        # One slow probe that takes 65s followed by a healthy answer must count as healthy.
+        answers = iter([False, True])
+        def slow_once():
+            ans = next(answers)
+            if not ans:
+                clock[0] += 65.0
+            return ans
+        h.site_up = slow_once
+        with (mock.patch.object(host.time, "monotonic", lambda: clock[0]),
+              mock.patch.object(host.time, "sleep", lambda sec: clock.__setitem__(0, clock[0] + sec))):
+            self.assertFalse(host.site_down(h))
+
+    def test_down_site_live_words_report_real_replay_funding_and_payment_state(self):
+        """Finding 4: report replay expiry (not storage expiry), disclose unknown paid
+        storage funding expiry, and do not mark a releasable preparing start irreusable."""
+        iso = "2027-01-01T12:00:00.000Z"
+        prep_releasable = {
+            "id": "live-prep-1", "paid": True, "state": "preparing",
+            "replayUntil": iso, "storageFundingUntil": None, "paymentState": "releasable",
+        }
+        words_prep = host.down_live_words("web2_live_paid_capture_active", prep_releasable, False)
+        self.assertNotIn("storage is paid until", words_prep)
+        self.assertNotIn("cannot be reused", words_prep)
+        self.assertIn("2027-01-01 12:00:00 UTC", words_prep)
+        self.assertIn("not stored in the local database", words_prep)
+        self.assertIn("release its payment for reuse", words_prep)
+
+        prep_spent = {**prep_releasable, "paymentState": "spent"}
+        words_prep_spent = host.down_live_words("web2_live_paid_capture_active", prep_spent, False)
+        self.assertIn("cannot be reused", words_prep_spent)
+        self.assertNotIn("storage is paid until", words_prep_spent)
+        self.assertIn("not stored in the local database", words_prep_spent)
+
+        live_spent = {
+            "id": "live-run-1", "paid": True, "state": "live",
+            "replayUntil": iso, "storageFundingUntil": None, "paymentState": "spent",
+        }
+        words_live = host.down_live_words("web2_live_paid_capture_active", live_spent, True)
+        self.assertNotIn("storage is paid until", words_live)
+        self.assertIn("cannot be reused", words_live)
+        self.assertIn("2027-01-01 12:00:00 UTC", words_live)
+        self.assertIn("not stored in the local database", words_live)
+
+        replay_spent = {
+            "id": "live-end-1", "paid": True, "state": "ended",
+            "replayUntil": iso, "storageFundingUntil": None, "paymentState": "spent",
+        }
+        words_replay = host.down_live_words("web2_live_paid_replay_unsettled", replay_spent, False)
+        self.assertNotIn("storage is paid until", words_replay)
+        self.assertIn("cannot be reused", words_replay)
+        self.assertIn("2027-01-01 12:00:00 UTC", words_replay)
+        self.assertIn("not stored in the local database", words_replay)
+
+        free_live = {
+            "id": "live-free-1", "paid": False, "state": "live",
+            "replayUntil": iso, "storageFundingUntil": None, "paymentState": "none",
+        }
+        words_free = host.down_live_words("web2_live_capture_active", free_live, False)
+        self.assertIn("no payment was made", words_free)
+        self.assertIn("no paid storage was purchased", words_free)
+
     def test_the_model_notices_a_missing_guard(self):
         """Without this, a model that accepts everything would pass too."""
         nothing = lambda *_: None

@@ -4789,4 +4789,62 @@ describe("Web2 owner upgrade approval", () => {
       }
     });
   });
+
+  it("requires fresh owner approval naming the given-up Live and its consequences", async (t) => {
+    const client = await chain(t);
+    const fx = await createSyntheticFixture();
+    t.after(() => fx.cleanup());
+    const { cfg, request } = await open(fx);
+    const { readApprovalConfiguration } = await import("../deploy/linux/web2-upgrade-approval.ts");
+    const giveUpLive = {
+      id: "live-down-1",
+      code: "web2_live_paid_capture_active" as const,
+      paid: true,
+      state: "preparing" as const,
+      replayUntil: "2027-01-01T12:00:00.000Z",
+      storageFundingUntil: null,
+      paymentState: "releasable" as const,
+      consequences: [
+        "Paid Live live-down-1 is recorded as being prepared. Giving it up ends that broadcast start before it goes on air.",
+        "Payment: no playlist was confirmed for this preparing start, so retiring the failed start may still release its payment for reuse if enough paid storage remains.",
+        "Replay and storage: Its planned replay window ends at 2027-01-01 12:00:00 UTC. When its paid storage funding expires is not stored in the local database (unknown offline).",
+        "Not lost: already stored and confirmed pieces, any separate waiting paid Live or open quote, and the rest of the community's data stay untouched. The database is not changed, so a way back to the old version still works.",
+      ],
+      approvalNonce: "a".repeat(64),
+    };
+    const pageFile = join(fx.root, "page-give-up.json");
+    await writePrivateFile(pageFile, JSON.stringify({ ...cfg, giveUpLive }));
+    const parsedCfg = await readApprovalConfiguration(pageFile);
+    const approval = await createUpgradeApproval(parsedCfg, { now: () => BASE_TIME, client });
+    const view = approval.snapshot();
+    assert.equal(view.state, "review");
+    assert(view.changes.some((row) => row.label === "Live given up" && row.text.includes("live-down-1")));
+    for (const line of giveUpLive.consequences) assert(view.during.includes(line), line);
+    assert(view.details.some((row) => row.label === "Live given up" && row.text === "live-down-1"));
+
+    const signature = await sign(request);
+    await approval.approve({ planDigest: cfg.planDigest, requestDigest: view.signing.requestDigest, signature });
+    const verified = await verifyOwnerUpgradeApproval(parsedCfg, { now: () => BASE_TIME, client }) as unknown as Record<string, unknown>;
+    const recorded = verified.giveUpLive as Record<string, unknown>;
+    assert.equal(recorded?.id, "live-down-1");
+    assert.equal(recorded?.code, "web2_live_paid_capture_active");
+    assert.equal(recorded?.approvalNonce, giveUpLive.approvalNonce);
+    assert.match(String(recorded?.consequenceSha256 ?? ""), /^[0-9a-f]{64}$/);
+
+    // Saved approval cannot be reused in serve/createUpgradeApproval when giveUpLive is present.
+    await assert.rejects(createUpgradeApproval(parsedCfg, { now: () => BASE_TIME, client }), /web2_upgrade_approval_fresh_required/);
+
+    // Different nonce, different Live id, changed consequences, or ordinary cfg without giveUpLive must fail verification.
+    for (const [label, mutated] of [
+      ["different nonce", { ...cfg, giveUpLive: { ...giveUpLive, approvalNonce: "b".repeat(64) } }],
+      ["different Live id", { ...cfg, giveUpLive: { ...giveUpLive, id: "live-down-2", consequences: giveUpLive.consequences.map((s) => s.replace("live-down-1", "live-down-2")) } }],
+      ["changed consequences", { ...cfg, giveUpLive: { ...giveUpLive, state: "live", paymentState: "spent" } }],
+      ["ordinary cfg without giveUpLive", cfg],
+    ] as const) {
+      const otherFile = join(fx.root, `page-${label.replaceAll(" ", "-")}.json`);
+      await writePrivateFile(otherFile, JSON.stringify(mutated));
+      const otherCfg = await readApprovalConfiguration(otherFile);
+      await assert.rejects(verifyOwnerUpgradeApproval(otherCfg, { now: () => BASE_TIME, client }), /web2_upgrade_approval_mismatch/, label);
+    }
+  });
 });
