@@ -3500,10 +3500,14 @@ class Upgrade(unittest.TestCase):
         s.check_rewards = expire_during_rewards
         s.check_live = lambda: None
         out = io.StringIO()
-        with (mock.patch.object(host, "Host", lambda *_: s), mock.patch.object(cli.signal, "signal"),
-              mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
-            with self.assertRaises(base.Stop) as caught:
-                switch.Switch(s, PLAN).run()
+        s.hold_updates()
+        try:
+            with (mock.patch.object(host, "Host", lambda *_: s), mock.patch.object(cli.signal, "signal"),
+                  mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
+                with self.assertRaises(base.Stop) as caught:
+                    switch.Switch(s, PLAN).run()
+        finally:
+            s.updates.release()
         self.assertEqual(caught.exception.reason, "last_moment_to_begin_passed")
         self.assertEqual(caught.exception.status, 1)
         self.assertNotIn("terminate " + WEB, s.trace)

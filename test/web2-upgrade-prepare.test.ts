@@ -696,7 +696,9 @@ async function createSyntheticFixture(
       ? [
           ORIGIN,
           new URL(opts.priorLive.swarmNodeUrl).origin,
-          ...("gnosisRpcUrls" in opts.priorLive ? opts.priorLive.gnosisRpcUrls.map((u) => new URL(u).origin) : []),
+          ...("gnosisRpcUrls" in opts.priorLive && opts.priorLive.gnosisRpcUrls
+            ? opts.priorLive.gnosisRpcUrls.map((u) => new URL(u).origin)
+            : []),
         ]
       : [ORIGIN],
     requiredRoles: ["application", "database", "objects", "jobs", "scheduler", "assets"],
@@ -785,7 +787,7 @@ async function createSyntheticFixture(
     ...(opts.priorPolicyOverrides ?? {}),
   };
   if (opts.priorLive && priorGeneration > 1) {
-    priorTarget.livePolicyDigest = canonicalDigest(opts.priorLive);
+    priorPolicyBody.target.livePolicyDigest = canonicalDigest(opts.priorLive);
   }
   if (opts.bee) {
     priorGraph.allowedOrigins = [ORIGIN, "https://writer.invalid"];
@@ -1552,6 +1554,7 @@ async function createSyntheticFixture(
     serviceDir,
     priorReleaseRoot,
     candidateReleaseRoot,
+    priorBootstrapBody,
     priorPolicyBody,
     originalPlanBody,
     approvalParameters,
@@ -4931,7 +4934,7 @@ describe("Web2 owner upgrade approval", () => {
       directoryAbiSha256: directoryV3Build.abiSha256,
       sourceCommit: GEN1_SOURCE_HEAD,
       deploymentBlock: 100n,
-      communityId: ("0x" + "55".repeat(32)) as Hex,
+      communityId: COMMUNITY_ID,
       communityKey: COMMUNITY_KEY,
       installationId: INSTALLATION_ID,
     });
@@ -4940,7 +4943,7 @@ describe("Web2 owner upgrade approval", () => {
       draft: {
         enrollment: {
           enrollmentId: ENROLLMENT_ID,
-          communityId: ("0x" + "55".repeat(32)) as Hex,
+          communityId: COMMUNITY_ID,
           installationId: INSTALLATION_ID,
           profile: legacyProfile,
         },
@@ -4991,7 +4994,7 @@ describe("Web2 owner upgrade approval", () => {
     );
     assert.equal(canonicalDigest(derived.successorPolicyBody), "b983593c6d3216f6d28cdae4dd5af883b86c557b1d45fe4a724d3a75556989fd");
     assert.equal(derived.targetDigest, "573acb62764b1e72425ef9ba0ff7138aaedaa05c1f4e06fc3dba2ab8facc4155");
-    assert.equal(canonicalDigest(derived.unsignedControllerCommitment), "f4ba4833868866eebf31b9c9a448a2fd983172a79d1809322e012512178f6cbb");
+    assert.equal(canonicalDigest(derived.unsignedControllerCommitment), "80a03338fb51d482ef64646eefe5c974b3f803d17086c1178e29c79e38b6e0d6");
   });
 
   it("binds target.giveUpLive into owner EIP-712 targetDigest, refuses reuse, and drops kept giveUpLive on the next upgrade", async (t) => {
@@ -5076,8 +5079,9 @@ describe("Web2 owner upgrade approval", () => {
         JSON.stringify(signRecord(approvalBody, fx.approvalAuthority.trust, fx.approvalAuthority.privateKey)),
       );
       const configFile = join(fx.root, "prepare-" + label + ".json");
+      const { signingAdmissionsFile: _admissions, ...baseConfig } = fx.config;
       const prepCfg: Web2UpgradePrepareConfiguration = {
-        ...fx.config,
+        ...baseConfig,
         approval: {
           ...fx.config.approval,
           recordFile: approvalFile,
@@ -5303,14 +5307,14 @@ describe("Web2 owner upgrade approval", () => {
       CREATE TABLE live_broadcasts (community_id TEXT, setup_id TEXT, broadcast_id TEXT, admission_state TEXT, created_at_ms INTEGER, broadcast_json TEXT);
       CREATE TABLE live_swarm_publications (community_id TEXT, broadcast_id TEXT, feed_owner TEXT, feed_topic TEXT, final_sequence INTEGER);
       CREATE TABLE live_swarm_publication_events (community_id TEXT, broadcast_id TEXT, sequence INTEGER, path TEXT, kind TEXT, status TEXT, byte_length INTEGER, received_at_ms INTEGER, feed_index TEXT);
-      CREATE TABLE live_paid_orders (community_id TEXT, setup_id TEXT, nonce TEXT, owner TEXT, host_wallet TEXT, tx TEXT, expires_ms INTEGER);
+      CREATE TABLE live_paid_orders (community_id TEXT, setup_id TEXT, account_id TEXT, nonce TEXT, owner TEXT, host_wallet TEXT, tx TEXT, expires_ms INTEGER);
     `);
     db.prepare("INSERT INTO live_broadcasts VALUES (?,?,?,?,?,?)")
       .run(COMMUNITY_ID, "s1", "b-active-1", "live", BASE_TIME, JSON.stringify({ replayUntilMs: BASE_TIME + 3_600_000 }));
     db.prepare("INSERT INTO live_swarm_publications VALUES (?,?,?,?,NULL)")
       .run(COMMUNITY_ID, "b-active-1", feedOwner, "00".repeat(32));
-    db.prepare("INSERT INTO live_paid_orders VALUES (?,?,?,?,?,?,?)")
-      .run(COMMUNITY_ID, "s-wait", "n1", liveWithKey.paidOwner, liveWithKey.hostWallet, "0x" + "11".repeat(32), BASE_TIME + 3_600_000);
+    db.prepare("INSERT INTO live_paid_orders VALUES (?,?,?,?,?,?,?,?)")
+      .run(COMMUNITY_ID, "s-wait", "acct-1", "n1", liveWithKey.paidOwner, liveWithKey.hostWallet, "0x" + "11".repeat(32), BASE_TIME + 3_600_000);
 
     const policyWithKeptGiveUp: Web2RuntimeBindingPolicy = {
       ...fx.priorPolicyBody,
@@ -5334,7 +5338,7 @@ describe("Web2 owner upgrade approval", () => {
     await assert.rejects(requireSettledPaidLive(policyWithKeptGiveUp, BASE_TIME), /web2_live_paid_capture_active/);
 
     // 2. Restart: boot resolution and applying policy features keep target.giveUpLive inert and give up no Live.
-    const boot = await resolveWeb2ServiceBootCommand(fx.serviceConfigurationFile);
+    const boot = await resolveWeb2ServiceBootCommand(fx.config.serviceConfigurationFile);
     assert.equal(boot.installationId, INSTALLATION_ID);
     const appliedGraph = applyWeb2PolicyFeatures(
       { ...policyWithKeptGiveUp.graph, directoryRuntimeBinding: JSON.stringify(fx.originalPlanBody.draft.deployment) },
@@ -5370,7 +5374,7 @@ describe("Web2 owner upgrade approval", () => {
     // 4. Return from a copy: requiredLiveRecords preserves Live records and kept giveUpLive gives up no Live.
     const tables = new Set(["live_broadcasts", "live_swarm_publications", "live_swarm_publication_events", "live_paid_orders"]);
     const liveRecords = requiredLiveRecords(db, (name) => tables.has(name), new Set());
-    assert.equal(liveRecords.needed, true);
+    assert.equal(liveRecords.orders.size, 1);
     await assert.rejects(requireSettledPaidLive(policyWithKeptGiveUp, BASE_TIME), /web2_live_paid_capture_active/);
   });
 });

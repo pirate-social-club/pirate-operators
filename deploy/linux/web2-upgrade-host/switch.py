@@ -178,7 +178,6 @@ class Switch:
             self.h.check_rewards()
             self.h.check_space()
             self.check_switch_live()  # Last, because a live can begin at any moment.
-            require(not self.h.approval_expired(), "last_moment_to_begin_passed")
         except Stop:
             if self.h.done.get("stopped"):
                 self.reopen()  # An earlier run was cut while it stopped the site.
@@ -253,11 +252,11 @@ class Switch:
         web_active = self.h.active(self.web)
         if web_active and self.h.done.get("priorActive") is False:
             self.h.save("priorActive", True)
-        if self.h.approval_expired():
+        live_exception = bool(self.h.done.get("priorLiveDown") or self.h.done.get("giveUpLive") or getattr(self.h, "live_needed_down", False))
+        if (container_returned or live_exception) and self.h.approval_expired():
             self.reopen()
             raise Stop("last_moment_to_begin_passed",
                        next="The approval expired before the site was stopped. Nothing was changed. Repeat the command to ask the owner again.")
-        live_exception = bool(self.h.done.get("priorLiveDown") or self.h.done.get("giveUpLive") or getattr(self.h, "live_needed_down", False))
         if live_exception:
             probe = self.h.live_probe()
             if probe != "down":

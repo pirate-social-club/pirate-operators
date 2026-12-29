@@ -746,8 +746,9 @@ test("down-site live inspection separates replay expiry, unknown funding expiry,
 test("orphan upload events without a matching live_broadcasts row refuse and cannot be bypassed by abandonLiveId", async t => {
   const f = await database(t);
   f.db.prepare(`INSERT INTO live_swarm_publications
-    (community_id,broadcast_id,feed_owner,feed_topic,final_sequence) VALUES (?,?,?,?,NULL)`)
-    .run(community, "orphan-live-1", feedOwner, "00".repeat(32));
+    (community_id,broadcast_id,feed_owner,feed_topic,gateway_url,next_sequence,final_sequence,created_at_ms,updated_at_ms)
+    VALUES (?,?,?,'topic',?,2,NULL,1,1)`)
+    .run(community, "orphan-live-1", feedOwner, paid.swarmGatewayUrl);
   f.db.prepare(`INSERT INTO live_swarm_publication_events
     (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,feed_index)
     VALUES (?,?,1,'seg0.ts','segment','uploading',128,?,NULL)`)
