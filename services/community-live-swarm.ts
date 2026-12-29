@@ -2125,7 +2125,7 @@ export function createSwarmLiveTransport(
     if (tail.length && (alreadyClosed || !Number.isSafeInteger(target) || target < 1)) return;
     const inits = rows.filter(candidate => candidate.sequence > prior.sequence && /^init-r\d+\.m4s$/.test(candidate.path));
     let initCursor = 0;
-    const HEAD_BATCH = 32;
+    const HEAD_BATCH = scheduled ? 32 : 1;
     for (let start = 0; start < tail.length; start += HEAD_BATCH) {
       if (scheduledExhausted()) return;
       const batch: { offset: number; row: EventRow }[] = [];
@@ -2465,6 +2465,7 @@ export function createSwarmLiveTransport(
     const digest = await sha256Hex(body);
     const args = [broadcast.communityId, broadcast.id];
     let intent = boundary.intent;
+    let verifiedAlreadyClosed = false;
     if (!intent) {
       const latest = await writer.downloadPayload();
       const latestPayload = latest.payload.toUint8Array();
@@ -2475,6 +2476,7 @@ export function createSwarmLiveTransport(
       if (!actual || new TextDecoder().decode(actual) !== rewritten) return;
       if (alreadyClosed) {
         intent = { index: prior.feedIndex, hash: prior.payloadSha256 };
+        verifiedAlreadyClosed = !!scheduled && new TextDecoder().decode(actual) === expected;
       } else {
         if (state.finalSequence !== undefined || scheduledExhausted()) return;
         const next = latest.feedIndexNext ?? latest.feedIndex.next();
@@ -2515,13 +2517,15 @@ export function createSwarmLiveTransport(
       revision = current;
     }
     if (scheduledExhausted() || !(await payloadMatches(writer, intent.index, intent.hash))) return;
-    if (scheduledExhausted()) return;
-    const latest = await writer.downloadPayload();
-    const latestPayload = latest.payload.toUint8Array();
-    if (latest.feedIndex.toHex() !== intent.index || await sha256Hex(latestPayload) !== intent.hash) return;
-    if (scheduledExhausted()) return;
-    const actual = scheduled ? await readPayloadPlaylist(latestPayload) : await downloadPlaylist(broadcast);
-    if (!actual || new TextDecoder().decode(actual) !== expected) return;
+    if (!verifiedAlreadyClosed) {
+      if (scheduledExhausted()) return;
+      const latest = await writer.downloadPayload();
+      const latestPayload = latest.payload.toUint8Array();
+      if (latest.feedIndex.toHex() !== intent.index || await sha256Hex(latestPayload) !== intent.hash) return;
+      if (scheduledExhausted()) return;
+      const actual = scheduled ? await readPayloadPlaylist(latestPayload) : await downloadPlaylist(broadcast);
+      if (!actual || new TextDecoder().decode(actual) !== expected) return;
+    }
     const now = Date.now();
     // Accepted pieces that the replay does not hold: one was never stored, and
     // those after it cannot follow a gap.

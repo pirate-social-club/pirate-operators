@@ -1192,6 +1192,7 @@ async function seedPendingSegments(
   durationSeconds: number,
   receivedAtMs: number,
   addUnsentPlaylist = false,
+  continuationBeforeSegment?: number,
 ) {
   const pub = await db.prepare("SELECT next_sequence FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?")
     .bind(communityId, broadcastId).first<{ next_sequence: number }>();
@@ -1199,6 +1200,21 @@ async function seedPendingSegments(
   let seq = pub.next_sequence;
   const statements: ReturnType<typeof db.prepare>[] = [];
   for (let seg = fromSegment; seg <= toSegment; seg++) {
+    if (continuationBeforeSegment === seg) {
+      const initDigest = sha256(initBytes);
+      const initName = "init-r1.m4s";
+      const initKey = `live/${communityId}/broadcast/${broadcastId}/swarm-version/${String(seq).padStart(8, "0")}/${initName}`;
+      await media.put(initKey, initBytes, {
+        httpMetadata: { contentType: "video/mp4" },
+        customMetadata: { ingestsha256: initDigest },
+      });
+      statements.push(db.prepare(
+        `INSERT INTO live_swarm_publication_events
+         (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts,ingest_sha256)
+         VALUES (?,?,?,?,'media','pending',?,?,0,?)`,
+      ).bind(communityId, broadcastId, seq, initName, initBytes.byteLength, receivedAtMs, initDigest));
+      seq++;
+    }
     const bytes = segBytes(seg);
     const digest = sha256(bytes);
     const name = `segment-${seg}.m4s`;
@@ -1682,9 +1698,10 @@ test("abandoned Live with an hour of backlog ends its replay over several rounds
       .bind(owed.broadcast.id),
   ]);
 
-  // Abandoned Live with an hour of backlog: 120 pending 30-second segments (= 3,600 s = 1 hour).
+  // Abandoned Live with an hour of backlog: 120 pending 30-second segments (= 3,600 s = 1 hour)
+  // plus a continuation init-r1.m4s placed right across the 32-head batch boundary (between segment 33 and 34).
   const backlog = await startAndAdmit(mf, db, site.origin, host, setup1);
-  await seedPendingSegments(db, media, site.communityId, backlog.broadcast.id, 2, 121, 30, Date.now() - 3_600_000, true);
+  await seedPendingSegments(db, media, site.communityId, backlog.broadcast.id, 2, 121, 30, Date.now() - 3_600_000, true, 34);
   await db.prepare(
     "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
   ).bind(Date.now() - 45_000, backlog.broadcast.id).run();
@@ -1755,10 +1772,19 @@ test("abandoned Live with an hour of backlog ends its replay over several rounds
   const replayText = await replayRes.text();
   assert.equal(replayRes.status, 200, replayText);
   assert(replayText.includes("#EXT-X-ENDLIST"));
-  const segmentLines = replayText.split(/\r?\n/).map(line => line.trim()).filter(line => /^segment-\d+\.m4s$/.test(line));
-  assert.equal(segmentLines.length, 121, "replay must preserve all 121 segments (1 hour of backlog + initial segment)");
-  assert.equal(segmentLines[0], "segment-1.m4s");
-  assert.equal(segmentLines.at(-1), "segment-121.m4s");
+  const replayLines = replayText.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const segmentLines = replayLines.filter(line => /^segment-\d+\.m4s$/.test(line));
+  assert.deepEqual(
+    segmentLines,
+    Array.from({ length: 121 }, (_, i) => `segment-${i + 1}.m4s`),
+    "replay must preserve the whole order of all 121 segments",
+  );
+  const seg33Idx = replayLines.indexOf("segment-33.m4s");
+  const seg34Idx = replayLines.indexOf("segment-34.m4s");
+  assert.ok(seg33Idx > 0 && seg34Idx > seg33Idx);
+  const boundarySlice = replayLines.slice(seg33Idx + 1, seg34Idx);
+  assert.ok(boundarySlice.includes("#EXT-X-DISCONTINUITY"), "missing discontinuity across 32-group boundary");
+  assert.ok(boundarySlice.includes('#EXT-X-MAP:URI="init-r1.m4s"'), "missing continuation init across 32-group boundary");
   assert.deepEqual(unexpected, []);
 });
 
@@ -1973,12 +1999,13 @@ async function runUpgradeCheck(
   await requireSettledPaidLive(policy, Date.now());
 }
 
-test("7 s feed lookups finish unsent close and saved indirect-playlist intent and clear the upgrade check", { timeout: 120_000 }, async (t) => {
+test("7 s feed lookups finish unsent close, already-closed playlist, and saved indirect-playlist intent and clear the upgrade check", { timeout: 120_000 }, async (t) => {
   const site = await siteBundle();
-  const setup1 = crypto.randomUUID(), setup2 = crypto.randomUUID();
+  const setup1 = crypto.randomUUID(), setup2 = crypto.randomUUID(), setup3 = crypto.randomUUID();
   const slots = [
     makePaidSlot(site.communityId, setup1, h("5"), h("6"), 0),
     makePaidSlot(site.communityId, setup2, h("7"), h("8"), 1),
+    makePaidSlot(site.communityId, setup3, h("9"), h("a"), 2),
   ];
   const chain = createPaidChain(slots);
   const bee = new BeeMock();
@@ -2120,7 +2147,45 @@ test("7 s feed lookups finish unsent close and saved indirect-playlist intent an
   assert.equal(replay2.status, 200, replay2Text);
   assert(replay2Text.includes("#EXT-X-ENDLIST"));
 
-  // Upgrade check now lets go.
+  // 8c. Already-closed playlist (#EXT-X-ENDLIST already confirmed on Bee before host disappeared) with 7 s per feed lookup.
+  const third = await startAndAdmit(mf, db, site.origin, host, setup3);
+  await putFile(mf, site.origin, host, third.broadcast.id, third.captureId, "live.m3u8",
+    new TextEncoder().encode(livePlaylist([1], true)), "application/vnd.apple.mpegurl");
+  await waitFor(async () => {
+    const confirmedPlaylists = await db.prepare(
+      "SELECT count(*) AS n FROM live_swarm_publication_events WHERE broadcast_id=? AND kind='playlist' AND status='confirmed'",
+    ).bind(third.broadcast.id).first<{ n: number }>();
+    const pub = await db.prepare("SELECT lease_owner FROM live_swarm_publications WHERE broadcast_id=?")
+      .bind(third.broadcast.id).first<{ lease_owner: string | null }>();
+    return (confirmedPlaylists?.n ?? 0) >= 2 && pub?.lease_owner === null;
+  }, 10_000, "already-closed playlist confirmed on Bee");
+  await db.prepare(
+    "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
+  ).bind(Date.now() - 45_000, third.broadcast.id).run();
+
+  bee.beforeFeed = async (_path, signal) => {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(resolve, 7_000);
+      signal.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+    });
+  };
+  await runTick();
+  bee.beforeFeed = undefined;
+
+  const thirdRow = await db.prepare("SELECT admission_state, broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
+    .bind(third.broadcast.id).first<{ admission_state: string; broadcast_json: string }>();
+  assert.equal(thirdRow?.admission_state, "ended");
+  assert.equal((JSON.parse(thirdRow!.broadcast_json) as { replayPending?: boolean }).replayPending, undefined,
+    "already-closed playlist must settle in one round even with 7 s feed lookup");
+  const thirdPub = await db.prepare("SELECT final_sequence FROM live_swarm_publications WHERE broadcast_id=?")
+    .bind(third.broadcast.id).first<{ final_sequence: number | null }>();
+  assert.ok(thirdPub?.final_sequence);
+  const replay3 = await mf.dispatchFetch(site.origin + `/api/public/live/${third.broadcast.postId}/live.m3u8`);
+  const replay3Text = await replay3.text();
+  assert.equal(replay3.status, 200, replay3Text);
+  assert(replay3Text.includes("#EXT-X-ENDLIST"));
+
+  // Upgrade check now lets go after all three (unsent, saved indirect intent, and already-closed) settled.
   await runUpgradeCheck(t, db, site.origin);
   assert.deepEqual(unexpected, []);
 });
