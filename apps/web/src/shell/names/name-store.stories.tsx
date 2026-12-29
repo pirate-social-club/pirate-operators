@@ -82,6 +82,20 @@ export const BuyAName: Story = {
     await expect(page.getByText("Not enough")).toBeVisible();
   },
 };
+export const NotEnough: Story = {
+  name: "Buying a name: not enough money",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => (
+    <NamesPage title="a.harbor" onBack={() => {}}>
+      <BuyName facts={[["Expires", "28 Dec 2027"], ["Renewal", "$1,000 per year"]]} chosen="$USDm" onChoose={() => {}} onBuy={() => {}}
+        tokens={[{ symbol: "$USDm", amount: "500", worth: "$500.00", enough: false, icon: image(usdm) }]} />
+    </NamesPage>
+  ),
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    await expect(await page.findByRole("button", { name: "Buy" })).toBeDisabled();
+  },
+};
 export const HighestBid: Story = { name: "Auction: highest bid wins", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Highest /> };
 export const Bidding: Story = {
   name: "Auction: placing a bid",
