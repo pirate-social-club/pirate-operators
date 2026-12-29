@@ -117,6 +117,34 @@ class Switch:
         self.h.disarm()
         return stage
 
+    def clear_down(self, *, clear_prior=True, clear_live=True):
+        """Clear saved outage flags in one atomic write so an interruption cannot
+        leave priorLiveDown=True after a healthy answer."""
+        updates = {}
+        if clear_prior and self.h.done.get("priorDown"):
+            updates["priorDown"] = False
+        if clear_live and self.h.done.get("priorLiveDown"):
+            updates["priorLiveDown"] = False
+        if not updates:
+            return
+        if hasattr(self.h, "save_many"):
+            self.h.save_many(updates)
+            return
+        items = list(updates.items())
+        last_key, last_val = items[-1]
+        prior = {k: self.h.done[k] for k, _ in items[:-1] if k in self.h.done}
+        for k, v in items[:-1]:
+            self.h.done[k] = v
+        try:
+            self.h.save(last_key, last_val)
+        except BaseException:
+            for k, _ in items[:-1]:
+                if k in prior:
+                    self.h.done[k] = prior[k]
+                else:
+                    self.h.done.pop(k, None)
+            raise
+
     def recheck_active_on_resume(self):
         """On continuation after stopped=True was saved, recheck every active
         service before trusting saved down-site flags or terminating anything."""
@@ -133,29 +161,18 @@ class Switch:
         if live_exception:
             probe = self.h.live_probe()
             if probe == "up":
-                if self.h.done.get("priorDown"):
-                    self.h.save("priorDown", False)
-                if self.h.done.get("priorLiveDown"):
-                    self.h.save("priorLiveDown", False)
+                self.clear_down()
             elif probe == "unclear":
-                if self.h.done.get("priorLiveDown"):
-                    self.h.save("priorLiveDown", False)
+                self.clear_down(clear_prior=False)
             elif web_active:
                 status = self.h.site_down_live(ignore_stopped=True)
                 if status == "up":
-                    if self.h.done.get("priorDown"):
-                        self.h.save("priorDown", False)
-                    if self.h.done.get("priorLiveDown"):
-                        self.h.save("priorLiveDown", False)
+                    self.clear_down()
                 elif status != "down":
-                    if self.h.done.get("priorLiveDown"):
-                        self.h.save("priorLiveDown", False)
+                    self.clear_down(clear_prior=False)
         elif web_active or self.h.done.get("priorDown"):
             if self.h.site_up():
-                if self.h.done.get("priorDown"):
-                    self.h.save("priorDown", False)
-                if self.h.done.get("priorLiveDown"):
-                    self.h.save("priorLiveDown", False)
+                self.clear_down()
 
     def check_switch_live(self):
         self.h.live_approval_required = True
@@ -253,18 +270,11 @@ class Switch:
         if web_active and self.h.done.get("priorActive") is False:
             self.h.save("priorActive", True)
         live_exception = bool(self.h.done.get("priorLiveDown") or self.h.done.get("giveUpLive") or getattr(self.h, "live_needed_down", False))
-        if (container_returned or live_exception) and self.h.approval_expired():
-            self.reopen()
-            raise Stop("last_moment_to_begin_passed",
-                       next="The approval expired before the site was stopped. Nothing was changed. Repeat the command to ask the owner again.")
         if live_exception:
             probe = self.h.live_probe()
             if probe != "down":
                 give_up = self.h.done.get("giveUpLive")
-                if probe == "up" and self.h.done.get("priorDown"):
-                    self.h.save("priorDown", False)
-                if self.h.done.get("priorLiveDown"):
-                    self.h.save("priorLiveDown", False)
+                self.clear_down(clear_prior=(probe == "up"))
                 self.reopen()
                 if probe == "unclear":
                     raise Stop("live_work_site_state_unclear", **({"liveId": give_up} if give_up else {}),
@@ -278,12 +288,15 @@ class Switch:
                 raise Stop("live_work_unfinished",
                            next="The site was down and answers again, so its Live must be checked on the running site. The site was not stopped. Repeat the command.")
         elif (web_active or self.h.done.get("priorDown") or self.h.done.get("privateBoot") == []) and self.h.site_up():
-            if self.h.done.get("priorDown"):
-                self.h.save("priorDown", False)
+            self.clear_down()
             if self.h.done.get("privateBoot") == []:
                 self.reopen()
                 raise Stop("private_live_playback_unavailable",
                            next="The site was down and answers again, so its private Live must be checked too. The site was not stopped. Repeat the command.")
+        if self.h.approval_expired():
+            self.reopen()
+            raise Stop("last_moment_to_begin_passed",
+                       next="The approval expired before the site was stopped. Nothing was changed. Repeat the command to ask the owner again.")
         if web_active:
             self.h.terminate(self.web)
         self.prior = self.expected_units()

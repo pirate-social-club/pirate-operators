@@ -743,6 +743,14 @@ class Host(Machine):
             note = f"{note} Look again at {when}."
         require(code is None, "reward_payment_unfinished", code=code, **({"until": until} if until else {}), next=note)
 
+    def save_many(self, updates):
+        if not updates:
+            return
+        if self.command and "command" not in self.done:
+            self.done["command"] = list(self.command)
+        self.done.update(updates)
+        write(self.state / "steps.json", json.dumps(self.done))
+
     def stage(self):
         return self.done.get("stage", "ready")
 

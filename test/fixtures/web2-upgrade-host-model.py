@@ -207,6 +207,11 @@ class Server:
     def save(self, name, value):
         self.effect(f"save {name}", lambda: self.done.__setitem__(name, value))
 
+    def save_many(self, updates):
+        if not updates:
+            return
+        self.effect("save " + "+".join(updates), lambda: self.done.update(updates))
+
     def save_stage(self, stage):
         def change():
             self.done["stage"] = stage
