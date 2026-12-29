@@ -289,7 +289,8 @@ export function deriveTldState(
   return "working";
 }
 
-/** Map a C1a TLD summary into the ManageNames view model. Unknown counts stay undefined (never 0). */
+/** Map a C1a TLD summary into the ManageNames view model.
+ * Unknown counts stay undefined (never 0), and `claims` reflects `claimsEnabled` alone. */
 export function mapOperatorTldToManage(summary: OperatorTldSummaryJson): PreviewUsernameTld {
   const state = deriveTldState(summary);
   const claimed =
@@ -298,7 +299,7 @@ export function mapOperatorTldToManage(summary: OperatorTldSummaryJson): Preview
     name: summary.displayTld,
     wireTld: summary.tld,
     state,
-    claims: summary.salesEnabled ?? summary.claimsEnabled,
+    claims: summary.claimsEnabled,
     claimed,
     claimsEnabled: summary.claimsEnabled,
     issuanceEnabled: summary.issuanceEnabled,

@@ -1,9 +1,8 @@
-// Isolated local preview entrypoint connecting ManageNames (#821) and UsernamesSetup (#880)
-// to real C1a, C1b, and C2 HTTP handlers on a local disposable Anvil V5 stack.
+// Isolated local preview entrypoint connecting ManageNames and UsernamesSetup
+// to real C1a, C1b, and C2 HTTP handlers on a local disposable V5 stack.
 import { render } from "@solidjs/web";
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import {
-  buildC2EntranceProbeChanges,
   buildC2GiftChanges,
   buildC2PremiumChanges,
   buildC2PricingChanges,
@@ -62,20 +61,14 @@ type ManagePage = "list" | "tld" | "price" | "premium" | "reserved" | "gift" | "
 type SetupPage = "list" | "tld" | "price" | "length" | "reserved" | "add" | "connect" | "switch";
 
 interface PreviewInfo {
-  chainId: number;
-  registry: string;
-  communityId: string;
-  operator: string;
-  entranceLabel: string;
-  sampleMember: { handle: string; wallet: string };
-  extraTestWallet: string;
   lightsHsdMode: "wrong" | "missing" | "unknown" | "ok";
 }
 
-interface PendingTxModal {
+interface PendingConfirmSheet {
   tld: string;
   surface: Surface;
   title: string;
+  summary: string;
   httpStatus: number;
   response: OperatorWritePreviewResponseJson;
   txHistory: Array<{ method: string; hash: string; blockNumber: string }>;
@@ -112,15 +105,20 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<{ status:
 }
 
 function PreviewApp() {
-  const [surface, setSurface] = createSignal<Surface>("manage");
+  const initialParams = new URLSearchParams(location.search);
+  const embedded = initialParams.get("embed") === "1";
+  const initialSurface: Surface = initialParams.get("view") === "setup" ? "setup" : "manage";
+
+  const [surface, setSurface] = createSignal<Surface>(initialSurface);
   const [viewport, setViewport] = createSignal<ViewportMode>("desktop");
-  const [info, setInfo] = createSignal<PreviewInfo | null>(null);
+  const [embedNonce, setEmbedNonce] = createSignal(0);
+  const [lightsMode, setLightsMode] = createSignal<PreviewInfo["lightsHsdMode"]>("wrong");
   const [rawTlds, setRawTlds] = createSignal<readonly OperatorTldSummaryJson[]>([]);
   const [recordsByTld, setRecordsByTld] = createSignal<Record<string, OperatorTldRecordsJson>>({});
   const [policyByTld, setPolicyByTld] = createSignal<Record<string, OperatorPolicyJson>>({});
   const [overridesByTld, setOverridesByTld] = createSignal<Record<string, OperatorOverridesJson>>({});
   const [loading, setLoading] = createSignal(true);
-  const [banner, setBanner] = createSignal<string | null>(null);
+  const [notice, setNotice] = createSignal<string | null>(null);
 
   // Manage navigation
   const [managePage, setManagePage] = createSignal<ManagePage>("list");
@@ -131,14 +129,17 @@ function PreviewApp() {
   const [setupDraftPrices, setSetupDraftPrices] = createSignal<readonly SetupNamePrice[]>([]);
   const [setupEditingLength, setSetupEditingLength] = createSignal(0);
   const [setupAddedTld, setSetupAddedTld] = createSignal("");
+  const [setupConnectName, setSetupConnectName] = createSignal("dock");
+  const [setupConnectRecords, setSetupConnectRecords] = createSignal<OperatorTldRecordsJson | null>(null);
+  const [setupConnectFrom, setSetupConnectFrom] = createSignal<"list" | "add">("list");
 
   // Live gift lookup cache
   const [lookupCache, setLookupCache] = createSignal<
     Record<string, Recipient | "checking" | "unavailable" | null>
   >({});
 
-  // C2 unsigned transaction preview / execution modal
-  const [txModal, setTxModal] = createSignal<PendingTxModal | null>(null);
+  // Confirmation sheet for on-chain changes
+  const [sheet, setSheet] = createSignal<PendingConfirmSheet | null>(null);
 
   const manageTlds = createMemo<readonly PreviewUsernameTld[]>(() =>
     rawTlds().map((item) => mapOperatorTldToManage(item)),
@@ -183,19 +184,19 @@ function PreviewApp() {
 
   async function refreshAll() {
     setLoading(true);
-    setBanner(null);
+    setNotice(null);
     try {
       const [infoRes, tldsRes] = await Promise.all([
         fetchJson<PreviewInfo>("/api/preview/info"),
         fetchJson<{ tlds: OperatorTldSummaryJson[] }>("/api/pirate-names/operator/tlds"),
       ]);
-      if (infoRes.status === 200) setInfo(infoRes.data);
+      if (infoRes.status === 200) setLightsMode(infoRes.data.lightsHsdMode);
       if (tldsRes.status === 200) {
         setRawTlds(tldsRes.data.tlds);
         await Promise.all(tldsRes.data.tlds.map((item) => refreshTldDetail(item.tld)));
       }
-    } catch (error) {
-      setBanner(error instanceof Error ? error.message : "Failed to load local preview state");
+    } catch {
+      setNotice("Couldn’t load.");
     } finally {
       setLoading(false);
     }
@@ -234,10 +235,16 @@ function PreviewApp() {
     return "checking";
   };
 
-  async function startC2Write(wireTld: string, writeSurface: Surface, title: string, changes: C2WriteChanges) {
+  async function startWrite(
+    wireTld: string,
+    writeSurface: Surface,
+    title: string,
+    summary: string,
+    changes: C2WriteChanges,
+  ) {
     const policy = policyByTld()[wireTld];
     if (!policy) {
-      setBanner("Policy snapshot unavailable; refresh first.");
+      setNotice("Couldn’t check.");
       return;
     }
     try {
@@ -253,24 +260,51 @@ function PreviewApp() {
           body: JSON.stringify({ review, changes }),
         },
       );
-      setTxModal({
+      setSheet({
         tld: wireTld,
         surface: writeSurface,
         title,
+        summary,
         httpStatus: status,
         response: data,
         txHistory: [],
         busy: false,
       });
-    } catch (error) {
-      setBanner(error instanceof Error ? error.message : "Failed to preview write");
+    } catch {
+      setNotice("Couldn’t save.");
     }
   }
 
-  async function executeCurrentStep() {
-    const current = txModal();
+  async function handleClaimsToggle(tld: PreviewUsernameTld, on: boolean, toggleSurface: Surface) {
+    setNotice(null);
+    const res = await fetchJson<{ tld?: string; claimsEnabled?: boolean }>(
+      `/api/preview/tlds/${encodeURIComponent(tld.wireTld)}/claims-enabled`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ claimsEnabled: on }),
+      },
+    );
+    if (res.status !== 200) {
+      setNotice("Couldn’t update.");
+      return;
+    }
+    await refreshAll();
+    if (!on && tld.salesEnabled === true) {
+      await startWrite(
+        tld.wireTld,
+        toggleSurface,
+        "Turn off sales",
+        `Stop paid sales on .${tld.name}.`,
+        buildC2SalesToggleChanges(false),
+      );
+    }
+  }
+
+  async function confirmCurrentStep() {
+    const current = sheet();
     if (!current || !current.response.call || !current.response.planId || current.busy) return;
-    setTxModal({ ...current, busy: true, executionError: undefined });
+    setSheet({ ...current, busy: true, executionError: undefined });
     try {
       const signRes = await fetchJson<{
         transactionHash?: string;
@@ -283,10 +317,10 @@ function PreviewApp() {
         body: JSON.stringify({ tld: current.tld, call: current.response.call }),
       });
       if (signRes.status !== 200 || !signRes.data.transactionHash) {
-        setTxModal({
+        setSheet({
           ...current,
           busy: false,
-          executionError: signRes.data.error ?? `Local sign failed (${signRes.status})`,
+          executionError: "Couldn’t confirm.",
         });
         return;
       }
@@ -311,10 +345,10 @@ function PreviewApp() {
         {
           method: signRes.data.method ?? current.response.call.method,
           hash: signRes.data.transactionHash,
-          blockNumber: signRes.data.blockNumber ?? "?",
+          blockNumber: signRes.data.blockNumber ?? "",
         },
       ];
-      setTxModal({
+      setSheet({
         ...current,
         httpStatus: resumeRes.status,
         response: resumeRes.data,
@@ -322,13 +356,21 @@ function PreviewApp() {
         busy: false,
       });
       await refreshAll();
-    } catch (error) {
-      setTxModal({
+    } catch {
+      setSheet({
         ...current,
         busy: false,
-        executionError: error instanceof Error ? error.message : "Execution failed",
+        executionError: "Couldn’t confirm.",
       });
     }
+  }
+
+  function finishSheet() {
+    const current = sheet();
+    setSheet(null);
+    if (!current) return;
+    if (current.surface === "manage") setManagePage("tld");
+    else setSetupPage("tld");
   }
 
   async function changeLightsMode(mode: PreviewInfo["lightsHsdMode"]) {
@@ -338,6 +380,7 @@ function PreviewApp() {
       body: JSON.stringify({ mode }),
     });
     await refreshAll();
+    setEmbedNonce((n) => n + 1);
   }
 
   const openManageTldByDisplay = (displayName: string) => {
@@ -351,112 +394,122 @@ function PreviewApp() {
     const match = manageTlds().find((t) => t.name === displayName);
     if (!match) return;
     setOpenWireTld(match.wireTld);
-    setSetupDraftPrices(mapPolicyToLengthPrices(policyByTld()[match.wireTld]!));
+    setNotice(null);
+    if (
+      match.recordsStatus === "wrong" ||
+      match.recordsStatus === "missing" ||
+      match.recordsStatus === "unknown"
+    ) {
+      setSetupConnectName(match.name);
+      setSetupConnectRecords(recordsByTld()[match.wireTld] ?? null);
+      setSetupConnectFrom("list");
+      setSetupPage("connect");
+      return;
+    }
+    const policy = policyByTld()[match.wireTld];
+    if (policy) setSetupDraftPrices(mapPolicyToLengthPrices(policy));
     setSetupPage(match.needsSwitch ? "switch" : "tld");
   };
+
+  async function continueAddTld() {
+    const clean = setupAddedTld().trim().replace(/^\./u, "").toLowerCase();
+    if (!clean) return;
+    setNotice(null);
+    const res = await fetchJson<OperatorTldRecordsJson & { error?: string }>(
+      `/api/preview/setup-records/${encodeURIComponent(clean)}`,
+    );
+    if (res.status !== 200) {
+      setNotice("Only .dock is available in this preview.");
+      return;
+    }
+    setSetupConnectName(res.data.displayTld);
+    setSetupConnectRecords(res.data);
+    setSetupConnectFrom("add");
+    setSetupPage("connect");
+  }
 
   const manageBack = () => setManagePage((now) => (now === "tld" || now === "list" ? "list" : "tld"));
 
   return (
     <div class="flex min-h-dvh flex-col bg-background text-foreground">
-      <header class="sticky top-0 z-40 flex flex-wrap items-center justify-between gap-3 border-b border-border bg-card/95 px-4 py-2.5 text-sm backdrop-blur">
-        <div class="flex flex-wrap items-center gap-2">
-          <span class="font-semibold">Local Member Names Preview</span>
-          <div class="flex items-center rounded-lg border border-border p-0.5">
-            <button
-              type="button"
-              class={cn(
-                "rounded-md px-2.5 py-1 text-xs font-medium",
-                surface() === "manage" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground",
-              )}
-              onClick={() => setSurface("manage")}
-            >
-              Manage (#821)
-            </button>
-            <button
-              type="button"
-              class={cn(
-                "rounded-md px-2.5 py-1 text-xs font-medium",
-                surface() === "setup" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground",
-              )}
-              onClick={() => setSurface("setup")}
-            >
-              Setup (#880)
-            </button>
+      <Show when={!embedded}>
+        <header class="sticky top-0 z-40 flex flex-wrap items-center justify-between gap-2 border-b border-border bg-card/95 px-4 py-2 text-xs backdrop-blur">
+          <div class="flex items-center gap-2">
+            <div class="flex items-center rounded-lg border border-border p-0.5">
+              <button
+                type="button"
+                class={cn(
+                  "rounded-md px-2.5 py-1 font-medium",
+                  surface() === "manage" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => setSurface("manage")}
+              >
+                Manage
+              </button>
+              <button
+                type="button"
+                class={cn(
+                  "rounded-md px-2.5 py-1 font-medium",
+                  surface() === "setup" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => setSurface("setup")}
+              >
+                Setup
+              </button>
+            </div>
+            <div class="flex items-center rounded-lg border border-border p-0.5">
+              <button
+                type="button"
+                class={cn(
+                  "rounded-md px-2.5 py-1 font-medium",
+                  viewport() === "desktop" ? "bg-muted text-foreground" : "text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => setViewport("desktop")}
+              >
+                Desktop
+              </button>
+              <button
+                type="button"
+                class={cn(
+                  "rounded-md px-2.5 py-1 font-medium",
+                  viewport() === "mobile" ? "bg-muted text-foreground" : "text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => setViewport("mobile")}
+              >
+                Mobile
+              </button>
+            </div>
           </div>
-          <div class="flex items-center rounded-lg border border-border p-0.5">
-            <button
-              type="button"
-              class={cn(
-                "rounded-md px-2.5 py-1 text-xs font-medium",
-                viewport() === "desktop" ? "bg-muted text-foreground" : "text-muted-foreground hover:text-foreground",
-              )}
-              onClick={() => setViewport("desktop")}
+          <div class="flex items-center gap-2">
+            <label class="flex items-center gap-1.5 text-muted-foreground">
+              <span>.lights</span>
+              <select
+                aria-label=".lights records"
+                class="rounded-md border border-input bg-background px-2 py-1 text-xs text-foreground"
+                value={lightsMode()}
+                onChange={(e) => void changeLightsMode(e.currentTarget.value as PreviewInfo["lightsHsdMode"])}
+              >
+                <option value="wrong">Wrong</option>
+                <option value="missing">Missing</option>
+                <option value="unknown">Couldn’t check</option>
+                <option value="ok">Working</option>
+              </select>
+            </label>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                void refreshAll();
+                setEmbedNonce((n) => n + 1);
+              }}
             >
-              Desktop
-            </button>
-            <button
-              type="button"
-              class={cn(
-                "rounded-md px-2.5 py-1 text-xs font-medium",
-                viewport() === "mobile" ? "bg-muted text-foreground" : "text-muted-foreground hover:text-foreground",
-              )}
-              onClick={() => setViewport("mobile")}
-            >
-              Mobile (390px)
-            </button>
+              {loading() ? "Refreshing…" : "Refresh"}
+            </Button>
           </div>
-        </div>
-        <div class="flex flex-wrap items-center gap-2 text-xs">
-          <label class="flex items-center gap-1.5 text-muted-foreground">
-            <span>.lights DNS:</span>
-            <select
-              aria-label=".lights Handshake record simulation"
-              class="rounded-md border border-input bg-background px-2 py-1 text-xs text-foreground"
-              value={info()?.lightsHsdMode ?? "wrong"}
-              onChange={(e) => void changeLightsMode(e.currentTarget.value as PreviewInfo["lightsHsdMode"])}
-            >
-              <option value="wrong">Wrong + Switch</option>
-              <option value="missing">Missing</option>
-              <option value="unknown">Unreachable</option>
-              <option value="ok">Valid</option>
-            </select>
-          </label>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() =>
-              void startC2Write(
-                openWireTld(),
-                surface(),
-                `Entrance guard check (club.${openWireTld()})`,
-                buildC2EntranceProbeChanges(info()?.entranceLabel ?? "club"),
-              )
-            }
-          >
-            Test club.{openWireTld()} guard
-          </Button>
-          <Button size="sm" variant="ghost" onClick={() => void refreshAll()}>
-            {loading() ? "Refreshing…" : "Refresh"}
-          </Button>
-        </div>
-      </header>
-
-      <Show when={info()}>
-        {(meta) => (
-          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border-soft bg-muted/30 px-4 py-1.5 text-xs text-muted-foreground">
-            <span>
-              Anvil chain {meta().chainId} · operator <code class="font-mono">{meta().operator.slice(0, 10)}…</code>
-            </span>
-            <span>
-              Seeded member handle: <code class="font-mono">{meta().sampleMember.handle}</code> (
-              <code class="font-mono">{meta().sampleMember.wallet}</code>)
-            </span>
-          </div>
-        )}
+        </header>
       </Show>
 
-      <Show when={banner()}>
+      <Show when={notice()}>
         {(msg) => (
           <div role="alert" class="border-b border-destructive/40 bg-destructive/10 px-4 py-2 text-sm text-destructive-text">
             {msg()}
@@ -464,12 +517,10 @@ function PreviewApp() {
         )}
       </Show>
 
-      <div
-        class={cn(
-          "flex-1",
-          viewport() === "mobile" && "mx-auto my-6 w-[390px] overflow-hidden rounded-3xl border border-border shadow-2xl",
-        )}
-      >
+      <Show
+        when={!embedded && viewport() === "mobile"}
+        fallback={
+          <div class="flex-1">
         <Show
           when={surface() === "manage"}
           fallback={
@@ -479,7 +530,10 @@ function PreviewApp() {
                 <UsernamesPage
                   tlds={setupTlds()}
                   onOpen={openSetupTldByDisplay}
-                  onAdd={() => setSetupPage("add")}
+                  onAdd={() => {
+                    setNotice(null);
+                    setSetupPage("add");
+                  }}
                   onContinue={() => setSurface("manage")}
                   onSkip={() => setSurface("manage")}
                 />
@@ -504,9 +558,7 @@ function PreviewApp() {
                     price={setupPriceRange(setupDraftPrices().length ? setupDraftPrices() : activePrices())}
                     reserved={activeMappedOverrides().reserved.length + 1}
                     onBack={() => setSetupPage("list")}
-                    onClaims={(on) =>
-                      void startC2Write(tld().wireTld, "setup", `Set sales ${on ? "on" : "off"} (.${tld().name})`, buildC2SalesToggleChanges(on))
-                    }
+                    onClaims={(on) => void handleClaimsToggle(tld(), on, "setup")}
                     onPrice={() => {
                       setSetupDraftPrices(activePrices());
                       setSetupPage("price");
@@ -527,10 +579,11 @@ function PreviewApp() {
                   onSave={() => {
                     const policy = activePolicy();
                     if (!policy) return;
-                    void startC2Write(
+                    void startWrite(
                       openWireTld(),
                       "setup",
-                      `Save length prices (.${openWireTld()})`,
+                      "Save prices",
+                      `Update prices for .${openWireTld()}.`,
                       buildC2PricingChanges(policy, setupDraftPrices()),
                     );
                   }}
@@ -562,7 +615,13 @@ function PreviewApp() {
                       if (!overrides) return;
                       const changes = buildC2ReservedChanges(overrides, nextNames);
                       if (Object.keys(changes).length > 0) {
-                        void startC2Write(tld().wireTld, "setup", `Update reserved names (.${tld().name})`, changes);
+                        void startWrite(
+                          tld().wireTld,
+                          "setup",
+                          "Save reserved names",
+                          `Update reserved names on .${tld().name}.`,
+                          changes,
+                        );
                       }
                     }}
                   />
@@ -572,17 +631,18 @@ function PreviewApp() {
                 <AddUsernameTldPage
                   value={setupAddedTld()}
                   onInput={setSetupAddedTld}
-                  onBack={() => setSetupPage("list")}
-                  onContinue={() => setSetupPage("connect")}
+                  onBack={() => {
+                    setNotice(null);
+                    setSetupPage("list");
+                  }}
+                  onContinue={() => void continueAddTld()}
                 />
               </Show>
               <Show when={setupPage() === "connect"}>
                 <ConnectUsernameTldPage
-                  name={setupAddedTld().trim().replace(/^\./u, "") || openWireTld()}
-                  records={
-                    activeRecords() ? mapOperatorRecordsToSetup(activeRecords()!) : []
-                  }
-                  onBack={() => setSetupPage("add")}
+                  name={setupConnectName()}
+                  records={setupConnectRecords() ? mapOperatorRecordsToSetup(setupConnectRecords()!) : []}
+                  onBack={() => setSetupPage(setupConnectFrom())}
                   onCheck={() => {
                     void refreshAll();
                     setSetupPage("list");
@@ -620,9 +680,7 @@ function PreviewApp() {
                     price={priceRange(activePrices())}
                     premium={activeMappedOverrides().premiums.length}
                     reserved={activeMappedOverrides().reserved.length + 1}
-                    onClaims={(on) =>
-                      void startC2Write(tld().wireTld, "manage", `Set sales ${on ? "on" : "off"} (.${tld().name})`, buildC2SalesToggleChanges(on))
-                    }
+                    onClaims={(on) => void handleClaimsToggle(tld(), on, "manage")}
                     onPrice={() => setManagePage("price")}
                     onPremium={() => setManagePage("premium")}
                     onReserved={() => setManagePage("reserved")}
@@ -639,7 +697,13 @@ function PreviewApp() {
                     forceMobile={viewport() === "mobile"}
                     onSave={(nextPrices: LengthPrices, nextPercents) => {
                       const changes = buildC2PricingChanges(policy(), nextPrices as readonly PreviewNamePrice[], nextPercents.royalty);
-                      void startC2Write(openWireTld(), "manage", `Save pricing & royalty (.${openWireTld()})`, changes);
+                      void startWrite(
+                        openWireTld(),
+                        "manage",
+                        "Save prices",
+                        `Update prices for .${openWireTld()}.`,
+                        changes,
+                      );
                     }}
                   />
                 )}
@@ -655,7 +719,13 @@ function PreviewApp() {
                       if (!overrides) return;
                       const changes = buildC2PremiumChanges(overrides, nextNames);
                       if (changes.premiums && changes.premiums.length > 0) {
-                        void startC2Write(tld().wireTld, "manage", `Save premium names (.${tld().name})`, changes);
+                        void startWrite(
+                          tld().wireTld,
+                          "manage",
+                          "Save premium names",
+                          `Update premium names on .${tld().name}.`,
+                          changes,
+                        );
                       } else {
                         setManagePage("tld");
                       }
@@ -674,7 +744,13 @@ function PreviewApp() {
                       if (!overrides) return;
                       const changes = buildC2ReservedChanges(overrides, nextNames);
                       if (Object.keys(changes).length > 0) {
-                        void startC2Write(tld().wireTld, "manage", `Update reserved names (.${tld().name})`, changes);
+                        void startWrite(
+                          tld().wireTld,
+                          "manage",
+                          "Save reserved names",
+                          `Update reserved names on .${tld().name}.`,
+                          changes,
+                        );
                       }
                     }}
                   />
@@ -693,7 +769,13 @@ function PreviewApp() {
                       return price ? price.after ?? price.first : undefined;
                     }}
                     onGift={(label, to) => {
-                      void startC2Write(tld().wireTld, "manage", `Gift ${label}.${tld().name}`, buildC2GiftChanges(label, to));
+                      void startWrite(
+                        tld().wireTld,
+                        "manage",
+                        "Gift name",
+                        `Gift ${label}.${tld().name}.`,
+                        buildC2GiftChanges(label, to),
+                      );
                     }}
                   />
                 )}
@@ -710,103 +792,96 @@ function PreviewApp() {
           </ManagementShell>
         </Show>
       </div>
+        }
+      >
+        <div class="flex flex-1 items-start justify-center p-6">
+          <iframe
+            title="Mobile preview"
+            src={`/?embed=1&view=${surface()}&rev=${embedNonce()}`}
+            class="h-[844px] w-[390px] rounded-3xl border border-border bg-background shadow-2xl"
+          />
+        </div>
+      </Show>
 
-      <Modal open={txModal() !== null} onOpenChange={(open) => { if (!open) setTxModal(null); }}>
-        <ModalContent class="flex w-full max-w-[560px] flex-col gap-4 p-6">
-          <Show when={txModal()}>
-            {(modal) => (
-              <>
-                <ModalTitle class="text-lg font-semibold">{modal().title}</ModalTitle>
-                <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                  <span class="rounded border border-border px-2 py-0.5 font-mono">HTTP {modal().httpStatus}</span>
-                  <span class="rounded border border-border px-2 py-0.5 font-mono">
-                    status: {modal().response.status ?? "error"}
-                  </span>
-                  <span class="rounded border border-border px-2 py-0.5 font-mono">surface: {modal().surface}</span>
-                </div>
-
-                <Show when={modal().response.error}>
-                  {(err) => (
-                    <div role="alert" class="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive-text">
-                      C2 refused write: <code class="font-mono">{err()}</code>
-                      <Show when={err() === "protected_entrance"}>
-                        <p class="mt-1 text-xs">
-                          The community entrance (<code class="font-mono">club.{modal().tld}</code>) cannot be unblocked, reserved away, or gifted.
-                        </p>
+      <Modal
+        open={sheet() !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            const current = sheet();
+            if (current && (current.response.status === "complete" || current.response.status === "noop")) {
+              finishSheet();
+            } else {
+              setSheet(null);
+            }
+          }
+        }}
+      >
+        <ModalContent mobileSide="bottom" class="flex w-full max-w-[440px] flex-col gap-4 p-6 max-md:max-w-none">
+          <Show when={sheet()}>
+            {(current) => {
+              const total = () => current().response.effects?.length ?? 0;
+              const completed = () => current().response.completed ?? 0;
+              const isDone = () => current().response.status === "complete" || current().response.status === "noop";
+              const isReady = () => current().response.status === "ready" && Boolean(current().response.call);
+              return (
+                <>
+                  <ModalTitle class="text-xl font-semibold">
+                    {isDone() ? (current().response.status === "noop" ? "No changes" : "Saved") : current().title}
+                  </ModalTitle>
+                  <p class="text-sm text-muted-foreground">{current().summary}</p>
+                  <Show when={isReady() && total() > 1}>
+                    <p class="text-sm text-muted-foreground">{`${completed() + 1} of ${total()}`}</p>
+                  </Show>
+                  <Show when={current().response.error || current().executionError}>
+                    {(err) => (
+                      <p role="alert" class="text-sm text-destructive-text">
+                        {current().executionError ?? (err() === "protected_entrance" ? "Your community address can’t be changed." : "Couldn’t save.")}
+                      </p>
+                    )}
+                  </Show>
+                  <details class="rounded-lg border border-border-soft px-3 py-2 text-xs text-muted-foreground">
+                    <summary class="cursor-pointer select-none font-medium text-foreground">Details</summary>
+                    <div class="mt-2 flex flex-col gap-2 font-mono text-[11px] break-all">
+                      <div>status: {current().response.status ?? "error"} ({current().httpStatus})</div>
+                      <Show when={current().response.error}>{(err) => <div>error: {err()}</div>}</Show>
+                      <Show when={current().response.call}>
+                        {(call) => (
+                          <>
+                            <div>method: {call().method}</div>
+                            <div>chain: {call().chainId}</div>
+                            <div>from: {call().from}</div>
+                            <div>to: {call().to}</div>
+                            <div class="max-h-20 overflow-y-auto">data: {call().data}</div>
+                          </>
+                        )}
+                      </Show>
+                      <Show when={current().txHistory.length > 0}>
+                        <For each={current().txHistory}>
+                          {(tx) => <div>tx: {tx.method} #{tx.blockNumber} {tx.hash}</div>}
+                        </For>
                       </Show>
                     </div>
-                  )}
-                </Show>
-
-                <Show when={modal().executionError}>
-                  {(err) => (
-                    <div role="alert" class="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive-text">
-                      {err()}
-                    </div>
-                  )}
-                </Show>
-
-                <Show when={modal().response.call}>
-                  {(call) => (
-                    <div class="flex flex-col gap-2 rounded-lg border border-border bg-muted/30 p-3 text-xs">
-                      <div class="flex items-center justify-between">
-                        <span class="font-medium">Unsigned C2 Transaction ({call().method})</span>
-                        <span class="font-mono text-muted-foreground">chain {call().chainId}</span>
-                      </div>
-                      <div class="grid grid-cols-[64px_1fr] gap-1 font-mono text-[11px] break-all">
-                        <span class="text-muted-foreground">from</span>
-                        <span>{call().from}</span>
-                        <span class="text-muted-foreground">to</span>
-                        <span>{call().to}</span>
-                        <span class="text-muted-foreground">data</span>
-                        <span class="max-h-24 overflow-y-auto">{call().data}</span>
-                      </div>
-                    </div>
-                  )}
-                </Show>
-
-                <Show when={modal().response.effects?.length}>
-                  <div class="flex flex-col gap-1 text-xs">
-                    <span class="font-medium text-muted-foreground">
-                      Planned effects ({modal().response.completed ?? 0}/{modal().response.effects!.length} confirmed)
-                    </span>
-                    <ul class="flex flex-col gap-1 font-mono text-[11px]">
-                      <For each={modal().response.effects}>
-                        {(effect, idx) => (
-                          <li class="rounded border border-border-soft px-2 py-1">
-                            #{idx() + 1} {effect.method} (policy rev {effect.policyRevision})
-                          </li>
-                        )}
-                      </For>
-                    </ul>
+                  </details>
+                  <div class="flex flex-col gap-2 pt-1 sm:flex-row sm:justify-end">
+                    <Show
+                      when={isDone()}
+                      fallback={
+                        <>
+                          <Button variant="outline" onClick={() => setSheet(null)}>Cancel</Button>
+                          <Show when={isReady()}>
+                            <Button disabled={current().busy} onClick={() => void confirmCurrentStep()}>
+                              {current().busy ? "Confirming…" : "Confirm"}
+                            </Button>
+                          </Show>
+                        </>
+                      }
+                    >
+                      <Button onClick={finishSheet}>Done</Button>
+                    </Show>
                   </div>
-                </Show>
-
-                <Show when={modal().txHistory.length > 0}>
-                  <div class="flex flex-col gap-1 text-xs">
-                    <span class="font-medium text-success">Executed on local Anvil</span>
-                    <For each={modal().txHistory}>
-                      {(tx) => (
-                        <div class="font-mono text-[11px] text-muted-foreground break-all">
-                          {tx.method} · block {tx.blockNumber} · {tx.hash}
-                        </div>
-                      )}
-                    </For>
-                  </div>
-                </Show>
-
-                <div class="flex justify-end gap-2 pt-2">
-                  <Button variant="outline" onClick={() => setTxModal(null)}>
-                    Close
-                  </Button>
-                  <Show when={modal().response.status === "ready" && modal().response.call}>
-                    <Button disabled={modal().busy} onClick={() => void executeCurrentStep()}>
-                      {modal().busy ? "Signing & confirming…" : "Sign & execute on local Anvil"}
-                    </Button>
-                  </Show>
-                </div>
-              </>
-            )}
+                </>
+              );
+            }}
           </Show>
         </ModalContent>
       </Modal>

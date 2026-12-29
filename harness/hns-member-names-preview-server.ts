@@ -19,8 +19,9 @@ import {
   type Hex,
 } from "viem";
 import { encodeHnsBech32Address, formatHnsBindingRecordV5 } from "../packages/community-names/hns-binding.ts";
-import { computeDsFromDnskey, parseDnskeyString } from "../packages/community-names/hns-ds-lifecycle.ts";
+import { computeDsFromDnskey, formatDsString, parseDnskeyString } from "../packages/community-names/hns-ds-lifecycle.ts";
 import type { HnsNameBindingObservation } from "../packages/community-names/hns-regtest-dns.ts";
+import { parseTldLabel } from "../packages/community-names/name-label.ts";
 import { syncOperatorPolicyIndex } from "../packages/community-names/operator-policy-index.ts";
 import { sqliteWritePlans } from "../packages/community-names/operator-write-store.ts";
 import { NOT_FOR_SALE } from "../packages/community-names/tld-admission.ts";
@@ -171,6 +172,7 @@ export async function startMemberNamesPreviewServer(options: PreviewServerOption
     const holder = encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(7));
     const harborNonce = "11".repeat(16);
     const lightsNonce = "22".repeat(16);
+    const dockNonce = "33".repeat(16);
 
     // Seed TLD 1: harbor (working, sales on, length tiers, premiums, reserved labels, club entrance)
     await stack.admitTld({
@@ -464,6 +466,54 @@ export async function startMemberNamesPreviewServer(options: PreviewServerOption
           }
           lightsHsdMode = parsed.mode as LightsHsdMode;
           return jsonResponse(res, 200, { lightsHsdMode });
+        }
+
+        const claimsMatch = /^\/api\/preview\/tlds\/([^/]+)\/claims-enabled$/.exec(url.pathname);
+        if (claimsMatch && req.method === "POST") {
+          const tld = parseTldLabel(decodeURIComponent(claimsMatch[1]!));
+          if (!tld) return jsonResponse(res, 400, { error: "invalid_tld" });
+          const raw = await readIncomingBody(req);
+          const parsed = JSON.parse(raw.toString("utf8")) as { claimsEnabled?: unknown };
+          if (typeof parsed.claimsEnabled !== "boolean") {
+            return jsonResponse(res, 400, { error: "invalid_claims_enabled" });
+          }
+          const updated = claimsDb
+            .prepare("UPDATE pirate_v4_tlds SET claims_enabled=?, updated_at_ms=? WHERE tld=? AND retired=0")
+            .run(parsed.claimsEnabled ? 1 : 0, Date.now(), tld);
+          if (updated.changes === 0) return jsonResponse(res, 404, { error: "tld_not_found" });
+          return jsonResponse(res, 200, { tld, claimsEnabled: parsed.claimsEnabled });
+        }
+
+        const setupRecordsMatch = /^\/api\/preview\/setup-records\/([^/]+)$/.exec(url.pathname);
+        if (setupRecordsMatch && req.method === "GET") {
+          const rawName = decodeURIComponent(setupRecordsMatch[1]!).trim().replace(/^\./u, "").toLowerCase();
+          if (rawName !== "dock") {
+            return jsonResponse(res, 400, { error: "preview_only_dock", allowed: ["dock"] });
+          }
+          const ns = "ns1.dock.";
+          const binding = formatHnsBindingRecordV5({
+            chainId: 31337,
+            registry: stack.registry,
+            controller: operator,
+            holder,
+            nonce: dockNonce,
+            expectedNetwork: "regtest",
+          });
+          const ds = formatDsString(dsForZone("dock"));
+          return jsonResponse(res, 200, {
+            tld: "dock",
+            displayTld: "dock",
+            recordsStatus: "missing",
+            needsSwitch: false,
+            confirmations: 0,
+            records: [
+              { type: "TXT", expected: binding, found: [], status: "missing" },
+              { type: "NS", expected: ns, found: [], status: "missing" },
+              { type: "GLUE4", expected: `${ns} 198.51.100.20`, found: [], status: "missing" },
+              { type: "GLUE6", expected: `${ns} 2001:db8::20`, found: [], status: "missing" },
+              { type: "DS", expected: ds, found: [], status: "missing" },
+            ],
+          });
         }
 
         if (url.pathname === "/api/preview/sign" && req.method === "POST") {

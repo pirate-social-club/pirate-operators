@@ -221,16 +221,53 @@ test("Member Names local preview server connects C1a, C1b, C2, and local Anvil e
   const pricesAfter = mapPolicyToLengthPrices(policyAfterPricing.data);
   assert.deepEqual(pricesAfter[2], { first: "10" });
 
-  // 4b. Toggle sales off then back on
+  // 4b. Toggle claimsEnabled via server setter (no tx) and salesEnabled via C2
+  const claimsOff = await getJson<{ tld: string; claimsEnabled: boolean }>(
+    `${base}/api/preview/tlds/harbor/claims-enabled`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ claimsEnabled: false }),
+    },
+  );
+  assert.equal(claimsOff.status, 200);
+  assert.equal(claimsOff.data.claimsEnabled, false);
+  const harborClaimsOff = await getJson<OperatorTldSummaryJson>(`${base}/api/pirate-names/operator/tlds/harbor`);
+  assert.equal(mapOperatorTldToManage(harborClaimsOff.data).claims, false);
+  assert.equal(harborClaimsOff.data.salesEnabled, true);
+
   const salesOff = await previewSignAndResume("harbor", buildC2SalesToggleChanges(false), "setup");
   assert.equal(salesOff.status, "complete");
   const policySalesOff = await getJson<OperatorPolicyJson>(`${base}/api/pirate-names/operator/tlds/harbor/policy`);
   assert.equal(policySalesOff.data.salesEnabled, false);
 
+  const claimsOn = await getJson<{ tld: string; claimsEnabled: boolean }>(
+    `${base}/api/preview/tlds/harbor/claims-enabled`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ claimsEnabled: true }),
+    },
+  );
+  assert.equal(claimsOn.status, 200);
+  assert.equal(claimsOn.data.claimsEnabled, true);
+
   const salesOn = await previewSignAndResume("harbor", buildC2SalesToggleChanges(true), "setup");
   assert.equal(salesOn.status, "complete");
   const policySalesOn = await getJson<OperatorPolicyJson>(`${base}/api/pirate-names/operator/tlds/harbor/policy`);
   assert.equal(policySalesOn.data.salesEnabled, true);
+
+  // 4b-2. Setup Add TLD serves dedicated .dock records and refuses other names cleanly
+  const dockRes = await getJson<OperatorTldRecordsJson>(`${base}/api/preview/setup-records/dock`);
+  assert.equal(dockRes.status, 200);
+  assert.equal(dockRes.data.tld, "dock");
+  const dockSetupRecords = mapOperatorRecordsToSetup(dockRes.data);
+  assert.ok(dockSetupRecords.some((r) => r.type === "NS" && r.value === "ns1.dock."));
+  assert.ok(dockSetupRecords.some((r) => r.type === "GLUE4" && r.value === "ns1.dock. 198.51.100.20"));
+  assert.ok(dockSetupRecords.some((r) => r.type === "AAAA" && r.value === "ns1.dock. 2001:db8::20"));
+  const otherAddRes = await getJson<{ error: string }>(`${base}/api/preview/setup-records/other`);
+  assert.equal(otherAddRes.status, 400);
+  assert.equal(otherAddRes.data.error, "preview_only_dock");
 
   // 4c. Gift a new name and verify C1a activeCount increments + gift lookup finds it
   const giftDone = await previewSignAndResume(
