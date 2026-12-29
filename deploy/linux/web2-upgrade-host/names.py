@@ -33,7 +33,6 @@ class Names:
         candidate = h.done.get("candidate", {})
         chosen, value = candidate.get("names", {}), candidate.get("value", {})
         adding = bool(chosen.get("ens")) or "ensMirrorAdmission" in value
-        replacing = chosen.get("page") == "replace" or (value.get("ensPageChange") or {}).get("action") == "replace"
 
         def refuse(dependent, message):
             # A rejected edit may sit beside an already approved ordinary plan.
@@ -60,23 +59,14 @@ class Names:
             if page == "previous":
                 require(choice.get("previous"), "ens_previous_page_missing")
             else:
-                if choice.get("listener") is not True:
-                    refuse(replacing, "Repeat without --update-ens-page to keep the member page. A new page needs a new signed selection.")
                 require(not choice.get("waiting"), "web2_upgrade_ens_page_changed",
                         next="Publish the waiting page or use --previous-ens-page to review keeping the published page.")
                 require(not choice["full"], "web2_upgrade_ens_mirrors_full",
                         next="All 16 mirror slots are in use. Repeat without --update-ens-page to keep renewing the current page, "
                              "or use --previous-ens-page to review a listed previous page if available.")
             h.save("names", {"page": page})
-        elif not ask and ((pending or {}).get("page") or (primary and replacing)):
-            # Omitting a page flag cancels it. Clear the saved proposal even
-            # if a later read of the publication journal fails.
-            if primary and replacing:
-                h.drop("candidate")
-            h.save("names", {})
-            if primary and h.facts["names"]["ens"] and (replacing or pending.get("page") == "replace"):
-                if h.helper("ens-page", current=h.facts["service"]).get("listener") is not True:
-                    raise Stop("web2_upgrade_ens_member_approval_required", next="Repeat to keep the current member page.")
+        elif not ask and (pending or {}).get("page"):
+            h.save("names", {})  # Omitting a page flag cancels it.
         elif ask:
             h.save("names", None)
         if "names" in h.done and h.done["names"] is None:
@@ -160,6 +150,8 @@ class Names:
         if "ens" in names or page:
             name = choice["ensName"] if page else names["ens"]
             key = {"ensKey": choice["ensKey"], "ensRpcUrl": choice["ensRpcUrl"]} if page else {}
+            if page and "member" in choice:  # A page for phones keeps its key and address.
+                key["next"] = {"previous": choice["member"]}
             folder = KEYS / h.id / "ens"
             h.folder(folder)
             made = self.compose("ens", installationId=h.id, hostname=self.hostname(), ensName=name, communityId=h.facts["communityId"], **key,

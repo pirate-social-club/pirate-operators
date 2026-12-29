@@ -6,8 +6,7 @@
 // Each answer of the check has its own heading. A check that got no answer is not
 // one: the controller asks again by itself, and speaks after the fifth.
 import type { JSX } from "@solidjs/web";
-import { createSignal, Match, onSettled, Show, Switch } from "solid-js";
-import QRCode from "qrcode";
+import { Match, Show, Switch } from "solid-js";
 import type { VerificationIntent } from "../../../../../packages/rewards/contracts.ts";
 import {
   Button,
@@ -18,16 +17,11 @@ import {
   Modal,
   ModalContent,
 } from "../../design-system.ts";
-import {
-  deviceRunsVerifierApp,
-  VERIFIER_APP_STORE_URLS,
-  verifierAppStore,
-  type VerifierAppStore,
-} from "../../lib/verifier-device.ts";
+import { deviceRunsVerifierApp } from "../../lib/verifier-device.ts";
 import { liveStatusLocaleAttrs } from "../../live-status-locale.ts";
 import type { LocaleCode } from "../../locale.ts";
 import { HumanCheckBody, ScanCode, type HumanCheckMark } from "../../verification/human-check.tsx";
-import { StoreLogo } from "../../ui/store-logos.tsx";
+import { STORES, StoreButtons, StoreCode, StoreLink, type GetAppProps } from "../../verification/get-app.tsx";
 import { humanCheckMessage, type HumanCheckKey } from "../../verification/human-check-locale.ts";
 
 export function isNativeVerifierScheme(url: string): boolean {
@@ -118,81 +112,6 @@ function CheckSheet(props: {
   );
 }
 
-/** Opens outside the app, and the opened page gets no hold on this one. */
-function StoreLink(props: GetAppProps & { locale: LocaleCode; main?: boolean }) {
-  const store = verifierAppStore();
-  return (
-    <a
-      href={VERIFIER_APP_STORE_URLS[store]}
-      target="_blank"
-      rel="noopener noreferrer"
-      onClick={() => props.onGetApp?.(store)}
-      class={cn(
-        buttonVariants({ variant: props.main ? "default" : "outline" }),
-        "inline-flex h-12 w-full items-center justify-center",
-      )}
-    >
-      <StoreLogo store={store} />
-      {humanCheckMessage(props.locale, "downloadApp")}
-    </a>
-  );
-}
-
-const STORES = {
-  apple: {
-    button: "downloadForApple",
-    view: { step: "getApple", title: "downloadApp", line: "veryForApple" },
-    caption: "scanWithIphone",
-  },
-  google: {
-    button: "downloadForGoogle",
-    view: { step: "getGoogle", title: "downloadApp", line: "veryForGoogle" },
-    caption: "scanWithCamera",
-  },
-} as const satisfies Record<
-  VerifierAppStore,
-  { button: HumanCheckKey; view: View; caption: HumanCheckKey }
->;
-
-/** Only on a computer, where the app is for another device: one for each store. */
-function StoreButtons(props: GetAppProps & { locale: LocaleCode }) {
-  const button = (store: VerifierAppStore) => (
-    <Button
-      type="button"
-      variant="outline"
-      class="h-12 w-full px-2"
-      aria-label={humanCheckMessage(props.locale, STORES[store].button)}
-      onClick={() => props.onGetApp?.(store)}
-    >
-      <StoreLogo store={store} />
-      {humanCheckMessage(props.locale, "downloadApp")}
-    </Button>
-  );
-  return (
-    <div class="grid grid-cols-2 gap-2">
-      {button("apple")}
-      {button("google")}
-    </div>
-  );
-}
-
-/** Only on a computer: a phone scans this one with its camera to get the app. */
-function StoreCode(props: { locale: LocaleCode; store: VerifierAppStore }) {
-  const [src, setSrc] = createSignal("");
-  const t = (key: HumanCheckKey) => humanCheckMessage(props.locale, key);
-  onSettled(() => {
-    void QRCode.toDataURL(VERIFIER_APP_STORE_URLS[props.store], { width: 672, margin: 2 }).then(setSrc);
-  });
-  return (
-    <ScanCode
-      src={src()}
-      alt={t(STORES[props.store].button)}
-      loading={t("loadingCode")}
-      caption={t(STORES[props.store].caption)}
-    />
-  );
-}
-
 function BackButton(props: GetAppProps & { locale: LocaleCode }) {
   return (
     <Button type="button" variant="outline" class="h-12 w-full" onClick={() => props.onBack?.()}>
@@ -200,13 +119,6 @@ function BackButton(props: GetAppProps & { locale: LocaleCode }) {
     </Button>
   );
 }
-
-type GetAppProps = {
-  /** The store that the member went to, until they come back for the scan. */
-  gettingApp?: VerifierAppStore | null;
-  onGetApp?: (store: VerifierAppStore) => void;
-  onBack?: () => void;
-};
 
 export function VeryClaimPrompt(props: GetAppProps & {
   problem?: ScanProblem | null;

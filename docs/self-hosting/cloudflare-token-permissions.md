@@ -6,9 +6,10 @@ smallest set of permissions that the source needs for each one, and the calls
 that need them.
 
 The mapping comes from reading the source and the pinned provider packages.
-Live minimal-token verification against a Cloudflare account is still pending.
-No token with exactly these permissions has been created or tried. Do not treat
-this page as proof that a token works or that it can do nothing else.
+On 28 December 2026 an enrollment runner with exactly the three permissions below
+created a registrar with a private service. Opening and closing it, and the other
+tokens, have no such live check yet. Do not treat this page as proof that a token
+works or that it can do nothing else.
 
 Source lines refer to commit `fcafa9354604f26d1ac0db7a95891fd1d6e44753`. Later
 changes can move them, so each row also names the function.
@@ -39,7 +40,19 @@ account.
 | D1 | Edit | Edit | Edit |
 | Queues | None | Edit | Read |
 | Workers R2 Storage | None | Edit | Read |
+| Connectivity Directory | Bind, see below | None | None |
 | Any zone permission, including DNS, Zone and Workers Routes | None | None | None |
+
+The enrollment runner needs `Connectivity Directory Bind` when the registrar
+checks Handshake main addresses. The package then has a `primary` part, and its
+Worker binds one existing Workers VPC service for each route
+(`harness/enrollment-bootstrap-alchemy.ts:102` at `02c79757e`). [Cloudflare asks for this
+permission](https://developers.cloudflare.com/workers-vpc/api/#required-roles)
+at every upload of such a Worker, so creating, opening and closing the registrar
+all need it. Without it Cloudflare refuses the upload with error 10196. `create`
+hides that error and stops after it has made the database, see
+[what to do then](../BARE-SERVER-GUIDE.md#if-create-fails-halfway). A registrar
+without private services does not need it.
 
 Edit includes read. Do not add Account Settings, API Tokens, Workers KV Storage,
 Workers Tail, Billing or Memberships. No reviewed call needs them.
@@ -65,17 +78,18 @@ is not checked.
 | `GET /workers/subdomain` | `harness/enrollment-bootstrap-readback.ts:83` | Workers Scripts Read |
 | `GET /d1/database?name=` | `harness/enrollment-bootstrap-readback.ts:84` | D1 Read |
 | `GET /workers/scripts/{prefix}`, expecting 404 | `harness/enrollment-bootstrap-alchemy.ts:127`, `scriptAbsent` | Workers Scripts Read |
-| Create one D1 database with its migrations and one Worker with a `workers.dev` address | `harness/enrollment-bootstrap-alchemy.ts:199`, `A.apply` | Workers Scripts Edit, D1 Edit |
+| Create one D1 database with its migrations and one Worker with a `workers.dev` address | `harness/enrollment-bootstrap-alchemy.ts:199`, `A.apply` | Workers Scripts Edit, D1 Edit, and Connectivity Directory Bind with a private service |
 | `GET /workers/scripts/{prefix}/deployments` | `harness/enrollment-origin-provider.ts:100`, `head` | Workers Scripts Read |
 | `GET /workers/workers/{id}`, `/d1/database/{id}`, script `/settings`, the Worker version with its modules, script `/subdomain` | `harness/enrollment-origin-provider.ts:110-111`, `inspect` | Workers Scripts Read, D1 Read |
 | `POST /d1/database/{id}/query`, `SELECT` only | `harness/enrollment-origin-provider.ts:134`, `query` | D1 Read or Edit, see below |
-| Update the Worker to add the registrar binding, and again to remove it | `harness/enrollment-origin-alchemy.ts:196`, `A.apply` | Workers Scripts Edit, D1 Read |
+| Update the Worker to add the registrar binding, and again to remove it | `harness/enrollment-origin-alchemy.ts:196`, `A.apply` | Workers Scripts Edit, D1 Read, and Connectivity Directory Bind with a private service |
 
 The request that expects no answer at the public address
 (`enrollment-bootstrap-alchemy.ts:133`, `originAbsent`) sends no token.
 
-Arming and disarming alone would need Workers Scripts Edit and only read access
-to D1. The same token also creates the database, so it needs D1 Edit. After the
+Arming and disarming alone would need Workers Scripts Edit, the same Bind
+permission and only read access to D1. The same token also creates the
+database, so it needs D1 Edit. After the
 bootstrap is complete an operator can replace it with a token without D1 Edit
 only if a live test shows that the query endpoint accepts D1 Read.
 

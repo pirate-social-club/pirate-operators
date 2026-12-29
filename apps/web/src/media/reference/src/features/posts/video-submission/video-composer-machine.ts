@@ -62,6 +62,8 @@ export type ComposerEvent =
     }
   | { readonly type: "CONTINUE" }
   | { readonly type: "BACK_FROM_SONG" }
+  /** The songs are listed again; the chosen one stays until another is. */
+  | { readonly type: "LIST_SONGS" }
   | { readonly type: "OPEN_SONG" }
   | { readonly type: "RECORD" }
   | { readonly type: "STOP" }
@@ -423,6 +425,9 @@ export function createVideoComposerMachine(
               actions: assign({ confirmRequested: true }),
             },
           ],
+          LIST_SONGS: {
+            actions: assign({ confirmRequested: false, playbackFailed: false, error: "" }),
+          },
           BACK_FROM_SONG: [
             {
               guard: "hasFile",
@@ -487,6 +492,7 @@ export function createVideoComposerMachine(
             target: "choosingSong",
             actions: assign({ songChoice: ({ event }) => event.choice }),
           },
+          LIST_SONGS: "choosingSong",
           BACK_FROM_SONG: [
             { guard: "hasFile", target: "review" },
             {

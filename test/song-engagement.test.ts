@@ -435,7 +435,7 @@ test("an isolated song challenge requires return and authenticated readback", { 
     read: () => success(call(path, { headers: { cookie: account.cookie } })),
     send: (command: object) => account.write(path, "POST", JSON.stringify(command), { "content-type": "application/json" }),
   });
-  const bearer = token(), at = time + 300_000;
+  const bearer = token(), at = time + 900_000;
   await db.prepare(`INSERT INTO community_sessions
     SELECT ?, community_id, ?, account_id, binding_id, ?, ? FROM community_sessions WHERE session_hash=?`)
     .bind(hashText(bearer), "named-member:" + hashJson([deployment.planId, configuration(), pages[0]]),
@@ -502,7 +502,7 @@ test("an isolated song challenge requires return and authenticated readback", { 
       assert.equal((await first.read()).viewer?.access, "verified");
       await result(first, draft, "cancel");
     } else {
-      assert.ok([409, 503].includes(returned.status), mode);
+      assert.equal(returned.status, mode === "error" || mode === "malformed" ? 403 : 409, mode);
       assert.ok(!(await returned.text()).includes("private fixture detail"));
     }
     enabled = true;
@@ -714,9 +714,9 @@ test("the engagement bridge binds each song command across ordinary and named ac
     returned = encrypt(JSON.stringify(proof), key);
     return post({ ...data, verification: "poll" });
   };
-  assert.equal((await launch(send, vote, "7654321", prize)).status, 503);
+  assert.equal((await launch(send, vote, "7654321", prize)).status, 403);
   assert.equal(verifies, 0);
-  assert.equal((await launch(send, vote)).status, 503);
+  assert.equal((await launch(send, vote)).status, 403);
   assert.equal(verifies, 1);
   assert.equal((await send(vote)).status, 403);
   valid = true;

@@ -8,7 +8,7 @@ RELEASE is the commit of a public release, which is then downloaded, or a folder
 with its six files. RELEASE_DIGEST is the digest that the person who approved the
 release gave you, never one from the page of the download. On a Web2 site,
 --names lets the owner add a Handshake name or an ENS name. A Handshake primary
-cannot add ENS here. --update-ens-page proposes a new listener page only.
+cannot add ENS here. --update-ens-page proposes this release's page for the name.
 --previous-ens-page proposes the last page instead. Either needs approval of
 the upgrade, then Publish in Settings. --speech-units raises how many speech units all members together may use
 in a day, --member-speech-units how many one member may use, and

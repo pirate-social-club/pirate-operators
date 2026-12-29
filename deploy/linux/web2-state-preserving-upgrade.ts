@@ -71,7 +71,6 @@ import {
   discussionBlockingRecovery,
   discussionPolicy,
   discussionRenewalFiles,
-  discussionReturnFiles,
   verifyUnopenedRestoreReceipt,
 } from "../../services/linux-discussion-policy.ts";
 import {
@@ -1055,10 +1054,9 @@ function verifyPriorLaunchConfigurationForRestore(options: {
   priorPolicy: Web2RuntimeBindingPolicy;
   originalNative: Web2NativeOriginal;
   trust: TrustAnchor;
-  dormantReturn: boolean;
   errorCode: string;
 }) {
-  const { launch, priorPolicy, originalNative, trust, dormantReturn, errorCode } = options;
+  const { launch, priorPolicy, originalNative, trust, errorCode } = options;
   const expectedKeys = [
     "applicationRelease",
     "currentAdmissionFile",
@@ -1098,7 +1096,7 @@ function verifyPriorLaunchConfigurationForRestore(options: {
   );
   requireMaintenanceGraph(priorPolicy, verifiedRelease.graph);
   requireLiveGraph(priorPolicy, verifiedRelease.graph);
-  requireDiscussionContinuity(priorPolicy.graph, verifiedRelease.graph, { dormant: dormantReturn });
+  requireDiscussionContinuity(priorPolicy.graph, verifiedRelease.graph);
   if (priorPolicy.generation === 1) {
     insist(
       !Object.hasOwn(launch, "upgradeDigest") &&
@@ -3892,10 +3890,9 @@ async function runWeb2StatePreservingUpgrade(
   // Refuse policy loss, a new grant, an unsupported successor or a recovery
   // before preparing the transition. Success would otherwise clear the restore receipt.
   const planFiles = await readdir(planDirectory);
-  const dormantReturn = discussionReturnFiles.some(name => planFiles.includes(name));
-  const requested = requireDiscussionContinuity(priorPolicy.graph, successorPolicy.graph, { dormant: dormantReturn });
-  requireDiscussionContinuity(priorPolicy.graph, existingRelease.graph, { dormant: dormantReturn });
-  if (requested && !dormantReturn) {
+  const requested = requireDiscussionContinuity(priorPolicy.graph, successorPolicy.graph);
+  requireDiscussionContinuity(priorPolicy.graph, existingRelease.graph);
+  if (requested) {
     const failure = "web2_upgrade_discussion_continuity_required";
     insist(![...discussionBlockingRecovery, ...discussionRenewalFiles].some(name => planFiles.includes(name)) &&
       originalPlan.generation === 1 && successorPolicy.generation === priorPolicy.generation + 1 &&
@@ -3964,7 +3961,7 @@ async function runWeb2StatePreservingUpgrade(
   const initialPriorRestoreReceiptSha256 =
     initialRestoreReceiptBytes !== null ? hash(initialRestoreReceiptBytes) : null;
 
-  if (requested && !dormantReturn && planFiles.includes(RESTORE_COMPLETED)) {
+  if (requested && planFiles.includes(RESTORE_COMPLETED)) {
     const failure = "web2_upgrade_discussion_continuity_required";
     try {
       const restoreCompletedBytes = await readPrivateBytes(
@@ -3984,7 +3981,6 @@ async function runWeb2StatePreservingUpgrade(
         priorPolicy,
         originalNative,
         trust: captured.trust,
-        dormantReturn,
         errorCode: failure,
       });
       let currentPriorReceipt: CompletedWeb2UpgradeReceipt | undefined;
@@ -4405,7 +4401,7 @@ async function runWeb2StatePreservingUpgrade(
         installationId: lease.installationId,
         durableScope: successorPolicy.graph.durableScope,
         originalDigest: originalNativeDigest,
-        activeDiscussion: Boolean(requested && !dormantReturn),
+        activeDiscussion: Boolean(requested),
         journal,
       });
       if (serviceBootPromotion) await serviceBootPromotion.promote(lease);
@@ -4978,7 +4974,7 @@ async function runWeb2StatePreservingUpgrade(
       }
     }
     const graph = buildGraph();
-    requireDiscussionContinuity(successorPolicy.graph, graph, { dormant: dormantReturn });
+    requireDiscussionContinuity(successorPolicy.graph, graph);
     requireMaintenanceGraph(successorPolicy, graph);
     requireLiveGraph(successorPolicy, graph);
     const releaseBody: FullRelease = {
@@ -5098,7 +5094,7 @@ async function runWeb2StatePreservingUpgrade(
       409,
     );
     const verifiedRelease = await verifyInstalledRelease(staged.release, captured.trust);
-    requireDiscussionContinuity(successorPolicy.graph, verifiedRelease.graph, { dormant: dormantReturn });
+    requireDiscussionContinuity(successorPolicy.graph, verifiedRelease.graph);
     if (requested) insist(verifiedRelease.artifactDigest === bootstrap.artifactDigest &&
       verifiedRelease.sourceDigest === bootstrap.sourceDigest &&
       staged.upgrade.record.body.generation === successorPolicy.generation &&
@@ -5624,7 +5620,7 @@ async function runWeb2StatePreservingUpgrade(
     installationId: lease.installationId,
     durableScope: successorPolicy.graph.durableScope,
     originalDigest: originalNativeDigest,
-    activeDiscussion: Boolean(requested && !dormantReturn),
+    activeDiscussion: Boolean(requested),
     journal,
   });
   if (serviceBootPromotion) await serviceBootPromotion.promote(lease);
@@ -6326,12 +6322,7 @@ async function runStoppedWeb2Rollback(
       Number.POSITIVE_INFINITY,
     );
     if (existingRestoreBytes !== null) {
-      const rollbackPlanFiles = await readdir(planDirectory);
-      const rollbackDormantReturn = discussionReturnFiles.some((name) =>
-        rollbackPlanFiles.includes(name),
-      );
       const rollbackActiveDiscussion =
-        !rollbackDormantReturn &&
         discussionRequest(priorPolicy.graph, { dormant: true }) !== undefined;
       if (rollbackActiveDiscussion) {
         await reattestRestoreReceiptAfterRollback({
@@ -6841,12 +6832,7 @@ async function recoverCompletedWeb2Upgrade(
     timeoutMs: captured.readback?.timeoutMs ?? SUCCESSOR_READBACK_TIMEOUT_MS,
     checkLive: checkHeld,
   });
-  const recoveryPlanFiles = await readdir(planDirectory);
-  const recoveryDormantReturn = discussionReturnFiles.some((name) =>
-    recoveryPlanFiles.includes(name),
-  );
   const recoveryActiveDiscussion =
-    !recoveryDormantReturn &&
     discussionRequest(priorPolicy.graph, { dormant: true }) !== undefined;
   const recoveryBackupsRoot = join(priorPolicy.target.maintenanceDirectory, "backups");
   await archiveAndClearPriorRestoreReceipt({
@@ -7604,12 +7590,7 @@ async function runWeb2BackupRestore(
   insist(!selectsPaidLive(priorPolicy.live) || (!opened &&
     (upgradeJournal ? unopened : Boolean(restoreJournal ?? existingRestoreCompleted))),
     "web2_restore_paid_live_forward_only", 409);
-  const restorePlanFiles = await readdir(planDirectory);
-  const restoreDormantReturn = discussionReturnFiles.some((name) =>
-    restorePlanFiles.includes(name),
-  );
   const activeDiscussion =
-    !restoreDormantReturn &&
     discussionRequest(priorPolicy.graph, { dormant: true }) !== undefined;
   // Without an active unopened upgrade journal, a restore journal may ONLY finish
   // verified Phase-8 completion cleanup (never re-enter successor stop or DB swap).

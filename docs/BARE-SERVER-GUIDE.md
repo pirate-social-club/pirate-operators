@@ -27,15 +27,16 @@ Collect everything in this table before you rent a server. Each item has a role,
 | Hostname, storage key and speech key | `community_owner` | A domain, a Filebase bucket with an IPFS RPC token, and an ElevenLabs key | Steps 3 and 7 | Your own accounts, with [a Filebase account for this site alone](#a-filebase-account-for-each-site). Choose its plan for videos: at the most 200 a day of 32 MiB, which is 6.25 GiB a day, and nothing is removed by itself |
 | First song | `community_owner` | Three MP3 files of up to 25 MB each: the full song, the instrumental and the vocals. For Study and Telegram also the lyrics, with at least four different lines | After setup | Music you have the right to publish. One ordinary MP3 is not enough |
 | Acceptance and approvals | `reviewer` | Written acceptance of the open risks below, and a check of every digest before a signature or a send | All steps | A person other than the one who prepared the file. Nobody is named for outside teams |
-| Swarm writer and gateway, for Live only | `service_operator` | Two more DNS names that point to the server, and an HTTPS address for Gnosis | Before step 5 | [Installed on the site’s own server](#for-live-only-install-the-storage-writer). It needs no money of its own |
-| Very app ID and a test site, for Rewards only | `service_operator` | The public app ID, and a second site on which both wallets were tried | Before step 5 | Nobody is named for either. Without both, leave Rewards out |
+| Swarm writer and gateway, for Live only | `service_operator` | An HTTPS address for Gnosis, and two more DNS names that point to the server. A site whose main address is a Handshake name needs no such names | Before step 5 | [Installed on the site’s own server](#for-live-only-install-the-storage-writer). It needs no money of its own |
+| Very app ID for song discussion | `service_operator` | The public application ID agreed for this community. Record it in writing with the community ID, separately from the setup files | Before the first run of setup in step 3 | Needed only for a site with votes and comments. A site started with `--without-comments` needs none, also with songs. No supplier is confirmed for outside teams. Do not start a site with votes and comments while the ID is missing or unconfirmed |
+| Very app ID and wallet checks for Rewards only | `service_operator` | The agreed prize app ID, which may be the same as the discussion ID, and a second site on which both wallets were tried | Before step 5 | Without both, leave Rewards out |
 
 The six release files are `shipment.json`, `release-primary.tar`, `image.tar`, `release-build-manifest.json`, `bootstrap-body.json` and `web2-release-shipment-cli.py`. A shipment with a seventh file is another kind, and the setup program refuses it.
 
 Ask the `release_builder` to confirm these points in writing.
 
 1. Both archives come from the same commit. `sourceHead` and `sourceTree` are equal in `operator-tools.json` and `release-build-manifest.json`.
-2. The release was built from `e5454a19c41fd0e71038403be0e03e968a166fd1` or a later commit that contains it. Earlier commits lack parts that this guide uses. They also refuse the [publishing terms](#publishing-terms) shown here with `invalid_integer`, because their largest numbers were smaller. The [builder document](BARE-SERVER-BUILDER.md#what-the-release-commit-contains) lists them.
+2. The release was built from `e5454a19c41fd0e71038403be0e03e968a166fd1` or a later commit that contains it. Earlier commits lack parts that this guide uses. They also refuse the [publishing terms](#publishing-terms) shown here with `invalid_integer`, because their largest numbers were smaller. The [builder document](BARE-SERVER-BUILDER.md#what-the-release-commit-contains) lists them. For v1, also confirm that the release includes `0033_song_engagement.sql`, host setup for `songEngagement`, `services/linux-discussion-policy.ts`, `services/linux-song-engagement.ts` and the setup options `--require-discussion` and `--without-comments`. A release without them does not ask about votes and comments, so do not use it for a new site. The commit floor alone does not establish this.
 3. The release was built for exactly the activities you want, with Live and Rewards only if you selected them. They cannot be added later. If the release does not exist yet, ask for a date. The recorded build and packing took 12:39 on the builder’s machine, and making the Worker file was not timed.
 4. The operator tools hold the [26 commands](#the-26-operator-commands) listed below, and the start test of that exact archive passed. The release build does this test itself. For an archive packed by hand, ask for its table, `COMMAND-SMOKE.md`.
 
@@ -75,13 +76,13 @@ The `reviewer` accepts these open risks in writing. The command that creates the
 
 ### Votes and comments
 
-Votes and comments on songs are off unless the owner asks for them before the first signature, and setup says nothing when the choice is missing. It cannot be added later, not even by an upgrade. To have them, the operator adds this line to `services.json` in [step 5](#step-5-describe-the-services-to-the-server), next to `funding`:
+The owner decides about votes and comments on songs before the first run of setup, which [starts only with that choice](#run-setup-for-the-first-time). They cannot be added later, not even by an upgrade. To have them, the first run names the agreed app ID, and the operator adds this line with the same ID to `services.json` in [step 5](#step-5-describe-the-services-to-the-server), next to `funding`:
 
-```json
+```text
 "songEngagement": { "requested": true, "veryAppId": "<Very app ID>" }
 ```
 
-Members prove once with a palm scan in the Very app that they are human, and the app ID belongs to that check. It is signed with the rest and cannot be changed, so try it with one real palm scan before step 6. In a source checkout, `npm run very:probe -- --live --app-id "$VERY_APP_ID"` opens a test page for that, and the verifier must answer `valid`. Without that answer, do not sign.
+Members prove once with a palm scan in the Very app that they are human, and the app ID belongs to that check. It is signed with the rest and cannot be changed, so try it with one real palm scan before the first run of setup in [step 3](#run-setup-for-the-first-time), which already fixes the ID. In a source checkout, `npm run very:probe -- --live --app-id "$VERY_APP_ID"` opens a test page for that, and the verifier must answer `valid`. Without that answer, do not start setup.
 
 When setup stops at `awaiting_review` in step 6, and before the reviewer approves, the administrator looks at what will be signed:
 
@@ -90,7 +91,7 @@ When setup stops at `awaiting_review` in step 6, and before the reviewer approve
 sudo jq '[.bindingPolicyBody.graph.applicationBindings[] | select(.name == "SONG_ENGAGEMENT_PROFILE_JSON").text | fromjson | {requested, appId}]' "$HOST_FILES/provision.json"
 ```
 
-It must show one entry with `"requested": true` and the app ID that was tried. An empty list `[]` means that votes and comments are off: stop and do not approve.
+It must show one entry with `"requested": true` and the app ID that was tried. An empty list `[]` means that votes and comments are off for good. That is right only if setup was started with `--without-comments`. Otherwise stop and do not approve. The owner sees the same choice as “Votes and comments” in Approval 1.
 
 ### What can never be changed
 
@@ -105,6 +106,7 @@ Decide these before step 2. They are signed or stored once, and no upgrade, page
 | Activities | Only Telegram can be added later | All that the community may ever want |
 | Paid Live: the host account (`hostWallet`), the two names of the storage writer and the two Gnosis addresses | Only the host account may broadcast. If it is lost, or one of the Gnosis addresses disappears, Live ends for good | A host account with a passkey that will not be lost, never a spare or test account, names under the community’s own domain, and two established providers |
 | Rewards: program wallet, payout account, drawing account, token, chance, prize, times and Very app ID | Every drawing has the same prize and chance. The upgrade’s approval page has labels for these fields, but the program refuses a changed value. With a wrong Very app ID no prize can be claimed | Accounts, a prize and an app ID that were tried on another site first. Once this site is funded, no other site may pay from its payout account, because a transfer that this site does not know stops all payouts and new drawings |
+| Song discussion | Ordinary upgrades refuse to add, drop or change the active request (`discussion_request_changed`). A site returned from a copy keeps discussion closed | Check the public app ID before the first installation. Keep discussion support in successor releases |
 | Publishing limits | By count, the largest numbers are enough for ten years at 1000 posts a day, which is 3,650,000 posts. How fast the recognition database is at that size was not measured. A song uses 1 of the 10,000,000 `songs` and 3 of the 30,000,000 `pinAdds`. A video uses 2 `pinAdds`, or 3 once it is hidden. When a smaller number is used up, songs and videos stop | The largest numbers, as in [the example](#publishing-terms) |
 | Publishing period | Publishing ends after ten years. New terms can begin then, but a site with renewed terms [cannot come back from a copy](self-hosting/community-copy.md) yet. The permission for Study, Karaoke and Dance also lasts ten years | Ten years, the only length that is accepted |
 | Speech units kept for Study, and whether one member has a limit | The other speech numbers can be raised, never lowered below the signed ones | A limit for one member, because it cannot be added later |
@@ -115,7 +117,7 @@ The server’s address is signed too. Another server means [bringing the communi
 
 ### The server
 
-The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. `timedatectl` must say `System clock synchronized: yes` and `RTC in local TZ: no`, before setup and after each restart of the server. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 14 GB, which is about 18 GB free for a 1.3 GB shipment. That is counted after the shipment has been copied to the server, so with the copy plan about 20 GB. Give a community a disk of 40 GB or more. Members’ videos may use all of it except the last 9 GiB plus eight times the size of the databases, which stay free for the site, its next upgrade and the daily copy. The server keeps an ordinary video while at least 5 GiB remain for new posts, and a dance that others can learn for good. Once room for new posts drops below 5 GiB, it removes local copies of ordinary videos older than 30 days once the community’s storage account in use says that it has the file and the file can be read from outside, and keeps a played video on the server again when room allows. It keeps an unconfirmed video longer, and asks again every day, until that check succeeds. So after a change to another bucket the videos that are still on the server stay there and take room. When the disk is that full, or its free space cannot be read, the site goes on and only refuses new songs, videos and dance recordings, and sells no new Live. A Live that is paid or on air goes on. The member reads only that posting is not possible right now, and the owner reads under Notifications that the disk is nearly full and what to do, until there is room again. The owner need not wait for that: Settings in the Wizard always says how much room is left for new posts, and warns once it is less than 5 GiB. A larger disk ends it. If space is short, setup stops with `disk_space_insufficient`, names each filesystem and has started no step. Processor count and memory have not been measured, so there is no tested minimum. For paid Live on the same server take at least 4 processor cores, 8 GB of memory and 40 GB of disk. The writer takes 8 GB of that disk for itself, and its installer refuses unless it leaves the site what setup then asks for, so 26 GiB must be free before it. On 40 GB about 12 GiB remain for posts after a second version is installed, and with the writer beside the site only about 4. That is enough for a quiet community. Songs and dances that others can learn stay for good, so take 80 GB or more if you expect many, or paid Lives with replays. All this is calculated and has not been measured. The operator machine is a second Linux x86-64 computer.
+The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. A Handshake main address and Live need [more ports](#more-ports-for-a-handshake-main-address-or-live). `timedatectl` must say `System clock synchronized: yes` and `RTC in local TZ: no`, before setup and after each restart of the server. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 14 GB, which is about 18 GB free for a 1.3 GB shipment. That is counted after the shipment has been copied to the server, so with the copy plan about 20 GB. Give a community a disk of 40 GB or more. Members’ videos may use all of it except the last 9 GiB plus eight times the size of the databases, which stay free for the site, its next upgrade and the daily copy. The server keeps an ordinary video while at least 5 GiB remain for new posts, and a dance that others can learn for good. Once room for new posts drops below 5 GiB, it removes local copies of ordinary videos older than 30 days once the community’s storage account in use says that it has the file and the file can be read from outside, and keeps a played video on the server again when room allows. It keeps an unconfirmed video longer, and asks again every day, until that check succeeds. So after a change to another bucket the videos that are still on the server stay there and take room. When the disk is that full, or its free space cannot be read, the site goes on and only refuses new songs, videos and dance recordings, and sells no new Live. A Live that is paid or on air goes on. The member reads only that posting is not possible right now, and the owner reads under Notifications that the disk is nearly full and what to do, until there is room again. The owner need not wait for that: Settings in the Wizard always says how much room is left for new posts, and warns once it is less than 5 GiB. A larger disk ends it. If space is short, setup stops with `disk_space_insufficient`, names each filesystem and has started no step. Processor count and memory have not been measured, so there is no tested minimum. For paid Live on the same server take at least 4 processor cores, 8 GB of memory and 40 GB of disk. The writer takes 8 GB of that disk for itself, and its installer refuses unless it leaves the site what setup then asks for, so 26 GiB must be free before it. On 40 GB about 12 GiB remain for posts after a second version is installed, and with the writer beside the site only about 4. That is enough for a quiet community. Songs and dances that others can learn stay for good, so take 80 GB or more if you expect many, or paid Lives with replays. All this is calculated and has not been measured. The operator machine is a second Linux x86-64 computer.
 
 You need no external name reader and no mirror file. Those belong to sites with a name outside public DNS.
 
@@ -380,7 +382,7 @@ Verifying Dance writes `launch-contracts-result.json`. Keep it and its SHA-256. 
 
 ## Step 3. Prepare the server
 
-The administrator does this. First compare the server’s SSH host key fingerprint with the one in the provider’s console. Then add the DNS-only A record for the hostname, and check that no old A, AAAA or CNAME record conflicts. If the hosting provider has a firewall, allow incoming TCP 80 and 443. Do not open any other port except SSH.
+The administrator does this. First compare the server’s SSH host key fingerprint with the one in the provider’s console. Then add the DNS-only A record for the hostname, and check that no old A, AAAA or CNAME record conflicts. If the hosting provider has a firewall, allow incoming TCP 80 and 443. Do not open any other port except SSH and [those named below](#more-ports-for-a-handshake-main-address-or-live).
 
 ```sh
 sudo true && echo administrator_can_use_sudo
@@ -394,6 +396,17 @@ sudo ufw status
 If the site will have Dance, also run `sudo apt-get install --yes ffmpeg` now and check that `ffmpeg -version` and `ffprobe -version` both say 6.1, because the service does not start with Dance without that version of both.
 
 Nothing may listen on ports 80 and 443. If `ufw` is active, run `sudo ufw allow 80/tcp` and `sudo ufw allow 443/tcp`. If user ID `1000` exists, setup uses that account for the site. On a fresh Ubuntu server it is often the administrator’s own account. That works. If it belongs to something else, use another server.
+
+#### More ports for a Handshake main address or Live
+
+Skip this for an ordinary web address without Live. Open each port in the provider’s firewall too.
+
+| Site | Incoming ports | If `ufw` is active |
+| --- | --- | --- |
+| Main address is a Handshake name | 53, TCP and UDP | `sudo ufw allow 53/tcp` and `sudo ufw allow 53/udp` |
+| Storage writer for Live beside the site | 1634, TCP | `sudo ufw allow 1634/tcp` |
+
+A site whose main address is a Handshake name runs its own name server for that name, beside the site. Setup neither installs nor checks one. `sudo ss -lntup '( sport = :53 )'` may show only `127.0.0.53` and `127.0.0.54`, which belong to Ubuntu. Let the name server listen on the server’s own address, not on all addresses. It must give signed answers over both UDP and TCP, and hold the `A` and `TLSA` records that setup prints as `hnsRecords`. After each reboot, check that it runs. This was rehearsed in a container with Knot DNS on 28 December 2026. The first run on a real server is still to come.
 
 Copy the six files to a private folder on the server with `rsync --partial --compress --bwlimit=<KB per second>`, which can resume. Set the limit to about half of your upload speed. At full speed the copy slows the chain requests of the steps beside it until they stop. The files are 1.3 GB, or about 430 MB compressed, which takes about 6 minutes at half of 20 Mbit/s. If the release builder says that the release is public, you can instead [download it on the server](self-hosting/upgrade.md#download-a-release), set `SHIPMENT` to its folder, use the same folder as `shipment.directory` below and go on with the `tar` line. On 24 December 2026 no release was public, and that command ended with `release_not_found`. Then check them as an ordinary user, because the receiver refuses to run as root. The three digests came by another route.
 
@@ -416,7 +429,7 @@ printf '%s  %s\n' "$SETUP_SHA256" web2-host-setup-cli.py | sha256sum --check -
 
 Do this before the setup program, because the writer first reads the Gnosis chain. That took 20 minutes in the run of 24 December 2026, and setup refuses paid Live until it is done. Paid Live can only be chosen in this first setup, never later.
 
-1. The owner adds two more A records at the registrar that point to this server, one name for uploads and one for viewers. The first signed policy names both, and [they can never be changed](#what-can-never-be-changed). If `ufw` is active, run `sudo ufw allow 1634/tcp`. If the provider has a firewall of its own, open TCP `1634` there too.
+1. The owner adds two more A records at the registrar that point to this server, one name for uploads and one for viewers. The first signed policy names both, and [they can never be changed](#what-can-never-be-changed). A site whose main address is a Handshake name needs neither: skip these two records, because its own address carries uploads and playback. If `ufw` is active, run `sudo ufw allow 1634/tcp`. If the provider has a firewall of its own, open TCP `1634` there too.
 2. Unpack the writer from the release that you just checked, and download Bee. The installer checks every program.
 
    ```sh
@@ -437,6 +450,8 @@ Do this before the setup program, because the writer first reads the Gnosis chai
      "lineMbit": 500
    }
    ```
+
+   If the main address is a Handshake name, leave out `writerHost` and `gatewayHost`. The installer then uses two names that exist only inside this server, and says so in its status.
 
 4. Install it. It ends with exit code 3 and `awaiting_site`, because the site does not exist yet.
 
@@ -653,9 +668,24 @@ Setup also writes `/etc/needrestart/conf.d/50-pirate-web2-<site>.conf`. With it 
 
 Every site needs this step, with or without a Handshake name. The administrator runs it in the home folder, where `choices.json` is.
 
+Votes and comments cannot be added later, so the first run says whether the site has them. For a site with votes and comments it names the agreed ID. The administrator takes `DISCUSSION_APP_ID` from the written agreement with the `service_operator`, never from a services file, and a second person compares it with the agreement. A wrong ID cannot be changed later. `services` must not be in `choices.json` yet. `SITE` is the hostname with hyphens in place of dots.
+
 ```sh
-sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json
+sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --require-discussion "$DISCUSSION_APP_ID"
+sudo jq -e --arg app "$DISCUSSION_APP_ID" '.choices.discussionAppId == $app' "/var/lib/pirate-web2-setup/$SITE/steps.json"
 ```
+
+Setup must print `requiredDiscussionAppId` with exactly the agreed ID, and the second command must print `true`. It reads the saved record, because setup prints the ID shortly before it saves it. A run can stop earlier, for example with `disk_space_insufficient` or `system_update_running`, and then nothing is saved. Repeat both commands, always with the option, until both show the agreed ID. Do not open the names page or go on to step 5 before that. Without the option setup stops with `comments_choice_required` and changes nothing. Afterwards the option is no longer needed, and repeating it with the same ID does no harm.
+
+If setup answers `choices_changed`, first undo any edit of the other recorded choices. If it still does, or the saved ID is different, stop. This setup record cannot become a site with the agreed ID. That needs a new or emptied server, with new server keys.
+
+Only a new site that shall never have comments starts with this command instead. Setup saves that too, and then refuses a services file with `songEngagement`.
+
+```sh
+sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --without-comments
+```
+
+Once either choice is saved, continue with `sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json`. A returning community starts with that command, without either option.
 
 This creates the service account, verifies the shipment again, loads the image, makes the host issuer, the server’s keys and certificates, measures the container and imports the release. It prints each step’s name. Each completed step appends its duration to `$SETUP/timing.jsonl`, and each release command and receiver part appends its breakdown to `$SETUP/timing-parts.jsonl`. In the recorded run the image load took 24 seconds, the container measurement 4 seconds and the import 75 seconds, so allow 5 minutes, and more if Docker must be installed. A single release command is given at most 15 minutes, and the import and image load an hour. Every stop is safe. Run the same command again to continue. It keeps finished steps and never replaces a key.
 
@@ -672,7 +702,7 @@ It ends with exit code 3 and the status `awaiting_services`. The output is publi
 
 ### Choose the names
 
-Skip this if the community will have neither a Handshake name nor an ENS name. Do it any time between the first run of setup and [step 6](#step-6-review-sign-and-open-the-setup-page), for example while the operator does step 4. Nobody has used this page on a server yet.
+Skip this if the community will have neither a Handshake name nor an ENS name. Do it any time between the first run of setup, for a site with votes and comments with its saved discussion ID checked, and [step 6](#step-6-review-sign-and-open-the-setup-page), for example while the operator does step 4. Nobody has used this page on a server yet.
 
 1. The administrator starts the page. The command waits until the owner has finished, so keep the terminal open.
 
@@ -741,7 +771,10 @@ Create exactly three account-owned API tokens for one account. Cloudflare calls 
 | D1 | Edit | Edit | Edit |
 | Queues | None | Edit | Read |
 | Workers R2 Storage | None | Edit | Read |
+| Connectivity Directory | Bind, for Handshake main addresses | None | None |
 | Any zone permission | None | None | None |
+
+Cloudflare’s name for the fifth one is `Connectivity Directory Bind`. The registration token needs it if the registrar checks Handshake main addresses, because its Worker then binds a private Workers VPC service. It needs it to create, open and close the registrar. Look at the token’s permissions before `create`: [without this one it fails halfway](#if-create-fails-halfway).
 
 The account needs three things first. It needs an R2 subscription, [as Cloudflare says](https://developers.cloudflare.com/r2/get-started/), and a `workers.dev` name, which you can see and change under “Workers & Pages”. It also needs the Workers Paid plan: the three Workers are set to 30 seconds of processor time per request, the [Free plan allows 10 milliseconds](https://developers.cloudflare.com/workers/platform/limits/#cpu-time), and only the paid plan lets you raise it. An installation on the Free plan has not been tried.
 
@@ -751,13 +784,14 @@ The creation and automation tokens need an expiry date, or they are refused. Let
 
 ### Infisical projects and secrets
 
-Create two projects in Infisical, one for the operator’s secrets and one for automation. The project ID is the UUID in the project’s settings. Both use the environment `staging` on `https://app.infisical.com`. The commands accept another site or environment, but that has no live record and the examples here do not cover it. In the automation project, create a machine identity. If Infisical answers only `BadRequest`, the plan’s number of identities is used up: on 24 December 2026 it refused the fifth in one account. Remove one of a retired site or take a larger plan. The identity can only read the folder `/services/<publishing prefix>/automation`. Keep its client ID and secret for step 9.
+Create two projects in Infisical, one for the operator’s secrets and one for automation. The project ID is the UUID in the project’s settings. Both use the environment `staging` on `https://app.infisical.com`. The commands accept another site or environment, but that has no live record and the examples here do not cover it. In the automation project, create a machine identity. If Infisical refuses it with status 400 and only `BadRequest`, the plan’s number of identities is used up: on 24 December 2026 it refused the fifth in one account, and on 28 December again. Remove one of a retired site or take a larger plan. The identity can only read the folder `/services/<publishing prefix>/automation`. Keep its client ID and secret for step 9.
 
 Create these folders and secrets. Never put a secret in a command, a file or a chat.
 
 | Project | Folder | Names |
 | --- | --- | --- |
 | Operator’s | `/runner` | `CLOUDFLARE_API_TOKEN`, the registration token, and `PIRATE_WIZARD_STATE_PASSWORD` |
+| Operator’s | `/services/hosted-enrollment` | The registrar’s key, and `HOSTED_PRIMARY_KEYS` if the registrar checks Handshake main addresses. The `service_operator` already keeps both |
 | Operator’s | `/services/<publishing prefix>/bootstrap` | `CLOUDFLARE_CREATE_TOKEN`, the creation token, `ACRCLOUD_ACCESS_KEY` and `ACRCLOUD_ACCESS_SECRET` |
 | Automation | `/services/<publishing prefix>/automation` | `CLOUDFLARE_API_TOKEN`, the automation token, `PIRATE_WIZARD_STATE_PASSWORD` and `ACRCLOUD_CATALOG_TOKEN` |
 
@@ -770,7 +804,7 @@ The `service_operator`, who holds the ACRCloud account, creates a new project an
 1. Use an account in the region of `https://api-v2.acrcloud.com` or `https://us-api-v2.acrcloud.com`. That address is `catalogOrigin`.
 2. Create one bucket of type File with private access and leave it empty. Its number is `bucketId`. On 24 December 2026 the plan in use allowed one File bucket for each account and refused the second with “Your bucket number exceeds limits”. Then use another account, a larger plan, or [the bucket of a retired site](#take-over-the-bucket-of-a-retired-site).
 3. Create one project for audio identification in the same account and region, with that bucket and no other. Its number is `projectId` and its host is `identifyHost`. Wait until the console shows the project, bucket and index as ready.
-4. Store the project’s access key and access secret, and a console token that can read the project and bucket and upload files, under the names in the table above.
+4. Store the project’s access key and access secret, and a console token that can read the project and bucket and upload and delete files, under the names in the table above.
 5. Before the capture, confirm in the console that the bucket holds 0 tracks. The reviewer confirms that no existing installation uses this pair of `projectId` and `bucketId`.
 
 Keep only the public values in the launch record: `projectId`, `bucketId`, `identifyHost` and `catalogOrigin`, and later `accessKeySha256`, which [a command calculates in memory](#journal-values-and-catalog-evidence). Never write the access key itself to a file on disk.
@@ -1019,6 +1053,16 @@ node harness/enrollment-bootstrap.ts create "$BOOTSTRAP_REQUEST" "$BOOTSTRAP_REV
 
 Go on from the first line only after `prompt_allowed`. `plan` prints `review`, which the reviewer approves as `BOOTSTRAP_REVIEW` after reading `plan.json`. It must name `owned-committed-lock`, the intended account and prefix, and the policy above. Require `disarmed` from `create`. No time was recorded. After an error or 10 minutes without output, assume that something may have changed, and repeat only the same `create` command. Keep `complete.json`. Its `deployment` and `target` are used in step 8.
 
+#### If create fails halfway
+
+The first `create` ends with `bootstrap_unconfirmed_preserve_operation`, and the repeat, which only reads, with `bootstrap_state_unconfirmed`. The command hides Cloudflare’s own message. On 28 December 2026 the cause was the missing `Connectivity Directory Bind`, which Cloudflare refuses with error `10196`. The database already existed, the Worker did not. A third `create` in the same folder cannot succeed. The reviewer approves each of these steps.
+
+1. Check the registration token’s permissions. If only this one is missing, add it to the same token. Its value stays, so nothing changes in Infisical. If nothing is missing, stop: the cause is another one.
+2. Confirm at Cloudflare that no Worker has the registration prefix as its name. If there is one, stop.
+3. Count the rows of every table in the database `<registration prefix>-hosted-db`. Ask the database itself, because Cloudflare’s list can still say 0 tables. Only `__alchemy_migrations` may hold rows, and `hosted_schema` exactly one. If there is any other row, stop.
+4. Delete only that database, by its ID, and see that it is gone. Otherwise `plan` refuses with `bootstrap_resource_collision`.
+5. Keep the old folder unchanged. Make a new empty one, enter it as `directory`, run `plan` again and have the new `review` approved. Then run `create` once. From here on use the new folder’s `complete.json`.
+
 ## Step 5. Describe the services to the server
 
 The operator writes `services.json`. Everything in it is public. Setup refuses a section for an activity you did not select, and any value that the server decides.
@@ -1064,6 +1108,7 @@ Setup refuses a misspelt field or an impossible value in `speechAdmission` with 
   "controller": "<controller wallet address>",
   "publishingWindow": { "validFrom": 1797900000, "expiresAt": 2113260000 },
   "funding": { "publisherMinimumWei": "10000000000000000" },
+  "songEngagement": { "requested": true, "veryAppId": "<VERY_APP_ID>" },
   "learning": {
     "contract": "<Learning address from launch-contracts-result.json>",
     "paymentToken": "<Karaoke test token>",
@@ -1089,6 +1134,28 @@ Setup refuses a misspelt field or an impossible value in `speechAdmission` with 
 ```
 
 Where the example shows a text for `policy`, `recognition` or `source`, put the object itself. Use `inputs-trust.json` for `managedInputsTrust`, not the service issuer’s record. `validFrom` is a time in seconds that must be in the past when you run the command, or it is refused. `date +%s` prints the current time, so take 60 less than that. `expiresAt` is exactly `315360000` later. Use the same two dates in the terms below and in `ownerWindow`. The consent text must contain the publicity text word for word. The sample texts only show the form, so the owner writes the real ones. For Live, add the section in [Prepare Live](BARE-SERVER-REFERENCE.md#prepare-live). For Rewards, add the one in [Prepare Rewards](BARE-SERVER-REFERENCE.md#prepare-rewards).
+
+### Check song discussion before sending the files
+
+After `--without-comments`, remove the whole `songEngagement` entry and skip this check. Setup itself refuses a file that still has the entry. For a new site with votes and comments, replace `<VERY_APP_ID>` with the agreed public discussion ID. Keep `requested` set to `true` and include only those two fields in `songEngagement`. For songs only (`"features": []`), remove `learning` and `dance` and keep `songEngagement`. For Rewards, also follow [Prepare Rewards](BARE-SERVER-REFERENCE.md#prepare-rewards), including the drawing sender and minimum. Rewards alone leaves discussion off.
+
+The operator and reviewer take `DISCUSSION_APP_ID` from the independent agreement with the `service_operator`, `COMMUNITY_ID` from step 2 and `REWARDS_APP_ID` from the agreed prize settings (set `REWARDS_APP_ID=''` without Rewards). Never read these expected values from the files under review. Use 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `_` and `-` for each app ID. Confirm with the issuer that the discussion ID is usable for this site. Matching text cannot prove that.
+
+Before sending, staging or pinning `services.json`, including for [setup with one start](self-hosting/launch-setup.md), run this on the finished local file.
+
+```sh discussion-input
+jq -es --arg app "$DISCUSSION_APP_ID" --arg community "$COMMUNITY_ID" --arg prize "$REWARDS_APP_ID" '
+  def app_id: type == "string" and test("^[A-Za-z0-9_-]{1,128}\\z");
+  length == 1 and (.[0] |
+    .schema == "pirate.web2-host-services/1" and .communityId == $community
+    and ($app | app_id)
+    and .songEngagement == {requested: true, veryAppId: $app}
+    and (if $prize == "" then (has("rewards") | not)
+         else ($prize | app_id) and .rewards.veryAppId == $prize end))
+' services.json
+```
+
+Require `true` and exit code 0. Otherwise stop here. Correct the unprepared file and repeat the check. With the ID saved in step 3, setup refuses any other request with `discussion_requirement_unmet` before it prepares anything. It does not check the prize ID. After `--without-comments` it refuses any request with `comments_not_chosen`. Only a setup that an older version began has neither choice saved, and then it accepts omission and some disabled requests. `launch-setup.ts --check` does not enforce this requirement. Record the checked file’s SHA-256 with `sha256sum services.json` and compare it with the server copy before using its digest in `choices.json`. Use the same bytes for the launch settings. Leave existing installations and returns on their original settings.
 
 ### Publishing terms
 
@@ -1173,9 +1240,40 @@ Redirecting stdin from `/dev/null` makes setup stop cleanly at `awaiting_review`
 | `host_setup_recognition_access_key_raw_sha256`, `host_setup_recognition_access_key_mismatch` | The binding has the wrong key digest. Make the binding, the evidence, the profile and `services.json` again |
 | `preflight_refused` | Correct the listed check and rerun. `endpoint_reachability` means that [the registration service](#registration-service) does not answer, normally because it has not been created yet. The missing storage and speech keys are expected and are not listed |
 | `waiting_for_current_block` | The newest block is too old. Rerun after a minute |
+| `discussion_requirement_unmet` | `songEngagement` does not request discussion with the ID saved in step 3. Nothing was prepared. Correct `services.json`, repeat [its check](#check-song-discussion-before-sending-the-files), and change its digest in `choices.json` |
+| `comments_not_chosen` | Setup was started with `--without-comments`, but `services.json` has `songEngagement` or is not valid. Nothing was prepared. Correct `services.json` and change its digest in `choices.json`. The choice itself cannot be changed on this server |
 | `awaiting_review` | This is the normal stop |
 
-At `awaiting_review` it prints a `review` object and a `commitment`. The recorded preflight took 10 seconds and the preparation about 5. The reviewer compares every value with the launch record: installation ID, origin, server address, community ID, all addresses, source commit, image, registrar, signing origin, allowed origins and dates. They reply with the approved commitment. After approval, changed services are refused. For Rewards, also run [the two checks before approval](BARE-SERVER-REFERENCE.md#check-the-payout-account) first.
+At `awaiting_review` it prints a `review` object and a `commitment`. The recorded preflight took 10 seconds and the preparation about 5. The reviewer compares every value with the launch record, including installation ID, origin, server address, community ID, all addresses, source commit, image, registrar, signing origin, allowed origins and dates. For Rewards, also run [the two checks before approval](BARE-SERVER-REFERENCE.md#check-the-payout-account).
+
+Before the reviewer approves the commitment or anyone funds or signs, the administrator reloads `. "$HOME/server.env"` and sets the same three variables from the independent records in step 5. Compare `review.servicesSha256` with the checked digest and `review.provisionSha256` with `sudo sha256sum "$HOST_FILES/provision.json"`. After `--without-comments`, the short check in [Votes and comments](#votes-and-comments) must show `[]`, and the rest of this check does not apply. For a new site with votes and comments, the reviewer gets the whole output of this run, because `requiredDiscussionAppId` is printed before the `review` object. If it is absent or differs from the agreed ID, stop here. The reviewer approves no commitment, and nobody funds or signs. The summary omits the discussion binding. Rewards alone can explain both Very origins. Check the prepared file itself.
+
+```sh discussion-policy
+sudo jq -es --arg app "$DISCUSSION_APP_ID" --arg community "$COMMUNITY_ID" --arg prize "$REWARDS_APP_ID" '
+  def scope: type == "string" and test("^[1-9][0-9]*\\z");
+  length == 1 and (.[0].bindingPolicyBody |
+    .privatePracticeTemplate.rewards as $r
+    | .graph
+    | [.applicationBindings[] | select(.name == "SONG_ENGAGEMENT_PROFILE_JSON")] as $rows
+    | ($rows | length) == 1
+      and (.fixtureTransport == null)
+      and (.allowedOrigins | index("https://bridge.very.org") != null)
+      and (.allowedOrigins | index("https://verify.very.org") != null)
+      and ($rows[0].text | fromjson |
+        .schema == "pirate.song-engagement/1" and .requested == true
+        and .purpose == "song-engagement" and .communityId == $community
+        and ($app | test("^[A-Za-z0-9_-]{1,128}\\z")) and .appId == $app
+        and (.scope | scope) and has("rewardsAppId") and has("rewardsScope")
+        and (if $prize == "" then
+               $r == null and .rewardsAppId == null and .rewardsScope == null
+             else
+               $r.profile.veryAppId == $prize and .rewardsAppId == $prize
+               and (.rewardsScope | scope) and .rewardsScope != .scope
+             end)))
+' "$HOST_FILES/provision.json"
+```
+
+This checks for positive, distinct scopes when Rewards is present. The runtime checks their exact derivation. Require matching digests, `true` and exit code 0 before replying with the approved commitment. On any mismatch stop and refer the prepared installation to the operator and reviewer for recovery. Preserve the journal and all prepared files. Preparation has already fixed the inputs. Editing the file can give `services_digest_mismatch` and changing its digest can give `inputs_changed_after_prepare`.
 
 Now fund the publisher. Nothing in this release does that for you. From any account that is not one of this site’s own, the operator sends 0.01 test ETH on chain `6343` to `addresses.publisher` from step 3, once. Read the balance.
 
@@ -1299,7 +1397,7 @@ There are four approvals. For each one the owner compares what the page shows wi
 
 | Approval | The page shows |
 | --- | --- |
-| 1 | Community, address and the full address of the connected wallet |
+| 1 | Community, address, “Votes and comments” and the full address of the connected wallet |
 | 2 | Community, address and “This server” |
 | 3 | The full address of the owner’s wallet, “This server” as publisher, the dates and the limits |
 | 4 | Community and address |
@@ -1339,6 +1437,8 @@ The owner chooses “Connect wallet” and checks the signing origin, account an
 If the page says “This server is set up for a different wallet.”, nothing was approved. It shows the connected wallet and, under “Wallet to use”, the `controller` from step 5. Choose “Use another wallet” and connect that one. If the wallet under “Wallet to use” is itself wrong, stop and call the operator.
 
 ### Approval 1, “Register your community”
+
+Before approving, the owner reads the row “Votes and comments”. It shows “On” or “Off, can’t be added later”. If that is not what the owner chose, stop: do not approve, and call the operator. Votes and comments cannot be added later, not even by an upgrade.
 
 The operator runs `setup`. Then the owner reviews and approves. Until then “Use another wallet” on this page changes the wallet. Once the plan is ready, the server requests the certificate for the public address, so that it can arrive before approval 2. Until the installation the address answers with an error. The recorded approval took 4 seconds. Registration stays closed until this is done.
 
@@ -1930,9 +2030,29 @@ It must report `closed`. Until then no other community can be registered with th
 3. Use music you have the right to publish. Add the full MP3 mix, the instrumental and the vocals in their own fields, enter a title, review and choose Post once. Add the lyrics too if the site has Study or Telegram, one sung line per line. A song with fewer than four different lines does not appear in the bot, which then says “No songs are ready yet.” Keep the post’s address.
 4. Open that address in a second browser. Play the song and move to another place in it. The home page alone proves nothing.
 5. Open `/health?firstSong=wait` on the site. `firstSong` should become `ready`. The time for a first song was not measured. Look once a minute. A song check without a usable answer is repeated after 1, 2, 4, 8, 16 and 30 minutes and then hourly, for about a day. After one hour, tell the operator and do not post again.
-6. To test a restart, the administrator runs `sudo systemctl restart "$WEB_UNIT"` while nobody is live, and looks at the same post again. The site should answer in about a minute.
-7. Do the reboot check below once, on the first day.
-8. If a Telegram bot is connected, the community page links to it with “Practice on Telegram”, under Links. In the Wizard, open the Telegram row in Settings and choose “Open in Telegram”. The bot shows each line as text. [Voice examples](self-hosting/telegram-reference-clips.md) are optional.
+6. Steps 6 through 8 are only for new sites with votes and comments. Check the saved song from outside the server’s network. With Rewards, wait for approval 4 and the restart that activates the prize profile. Set `SONG_URL` to the full saved address from step 3. Use the agreed site hostname and the community ID from step 2. The feed can change and playback can start before publication finishes.
+
+   ```sh discussion-public
+   (
+     set -euo pipefail
+     POST_ID=${SONG_URL##*#song-}
+     [[ "$SONG_URL" == "https://$SITE_HOSTNAME/#song-$POST_ID" && "$POST_ID" =~ ^0x[0-9a-f]{64}$ ]] || exit 1
+     curl --fail-with-body --silent --show-error --max-time 20 --write-out "%{stderr}HTTP %{response_code}\n" \
+       "https://$SITE_HOSTNAME/api/public/posts/$POST_ID/engagement" |
+       jq -es --arg post "$POST_ID" --arg community "$COMMUNITY_ID" '
+         length == 1 and (.[0] |
+           if .error then error(.error)
+           else .postId == $post and .communityId == $community and .participation == true end)
+       '
+   )
+   ```
+
+   Require HTTP 200, `true` and exit code 0. This route requires a published song. On `catalog_pending` wait for catalog completion and check the same link again. On `song_discussion_temporarily_unavailable` refer the hold to the operator. Neither 503 proves a missing binding. On missing or false participation check the prepared request, activation, page approval, storage and verifier readiness. Keep acceptance blocked on any failure. Never repost to clear a check.
+7. Open that same link and sign in as a member who has yet to verify for discussion here. Choose Upvote on the song once. Complete the Very palm check by scanning the desktop code or opening the Very.org app on the phone. Wait for Upvote to stay selected. An existing membership can skip the prompt and cannot prove a new verification.
+8. Enter a distinct public comment in Add a comment and choose Send comment. Find it, choose Reply under it, enter different text and choose Send reply. Complete any further prompt. Reload the saved address as the same member. Check the selected song vote, the comment and the reply attached to it, using More comments if needed. Record the community ID, post ID and results without verification links or codes. Keep acceptance blocked if any action or readback fails.
+9. To test a restart, the administrator runs `sudo systemctl restart "$WEB_UNIT"` while nobody is live, and looks at the same post again. The site should answer in about a minute.
+10. Do the reboot check below once, on the first day.
+11. If a Telegram bot is connected, the community page links to it with “Practice on Telegram”, under Links. In the Wizard, open the Telegram row in Settings and choose “Open in Telegram”. The bot shows each line as text. [Voice examples](self-hosting/telegram-reference-clips.md) are optional.
 
 If a song says “Waiting for funds to post.”, the operator sends the publisher another 0.01 test ETH. The saved song is tried again by itself. The time was not measured. If it has not moved 15 minutes after the balance shows at the safe block, call the operator.
 
@@ -2096,3 +2216,5 @@ It must print nothing. If a command stops with `ERR_MODULE_NOT_FOUND` or `ENOENT
 ## What has not been shown
 
 Nobody has followed this text word for word yet. The commands were read against the source of `0647af563dd4e337c753479025033e070cea4c1a`, and the builders for the registration, package, config and receiver files were compared with the records of one real installation. Setup has completed several sites on a test server that was emptied first, with a program that answered for the owner. The command that captures provider replies and the custody command have run against live services. The three small Cloudflare tokens have not. Setup has named a `.eth` name on a server, but nobody has pressed Publish. The takeover after a crash or a forced reset has automated tests and passed once in a virtual machine with a stand-in for the service, but has no record on a server. The recorded times come from one scripted run of `586a9e81` on a server that already held other sites, on 21 December 2026.
+
+A fresh installation with the agreed discussion ID and a real Very check through vote, comment, reply and reload remains unconfirmed.

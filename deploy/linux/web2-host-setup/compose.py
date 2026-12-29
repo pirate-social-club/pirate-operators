@@ -62,8 +62,14 @@ class ComposeSteps(WriterSteps):
         require(opened is not None, "return_folder_unsafe")
         require(self.h.interactive(), "return_needs_a_terminal")  # A script must not be able to confirm this.
         # It can take half an hour, so it is looked at before anybody answers and before the copy is in place.
-        if "services" in self.c and self.writer_here(self.services()):
-            self.writer_ready()
+        public = self.writer_ready() if "services" in self.c and self.writer_here(self.services()) else None
+        writer = None
+        if "hostnameMode" in self.c and "live" in self.c["features"]:
+            # Placement saves the site's identities, and after that no pair can be made.
+            require(public, "hns_primary_live_refused",
+                    next="Private Live needs a storage writer on this server, and the services file in the choices, before the copy "
+                         "is put in place. Nothing is in place yet.")
+            writer = {"serviceHash": self.playback_pair()["serviceHash"], "paidOwner": public["paidOwner"]}
         typed = self.h.ask(CONFIRM)
         self.h.own(opened)
         original = opened.lstat()
@@ -81,6 +87,7 @@ class ComposeSteps(WriterSteps):
                 "migrationPlan": str(Path(self.done["tools"]) / "migration-plan.json"),
                 **({"sourceHead": this_release} if this_release else {}),
                 **({"hostnameMode": self.c["hostnameMode"]} if "hostnameMode" in self.c else {}),
+                **({"writer": writer} if writer else {}),
                 **({"hnsHostname": self.c["hnsHostname"]} if "hnsHostname" in self.c else {})}), seconds=900 + size // SLOWEST_DISK)
         except Stop as stop:
             if stop.report.get("reason") == "community_return_chain_unreadable":
@@ -140,7 +147,7 @@ class ComposeSteps(WriterSteps):
                     next=f"The community had the {label} name {old}, and the new site would not have it. Correct the choices file and run setup again.")
         require(not ens or now["ens"], "return_name_missing", kind="ens", old=None, now=None,
                 next="The community had an .eth name, and the copy does not say which. Add ensName and ensKey to the choices file and run setup again.")
-        said = []
+        said, warning = [], {}
         if hns:
             said.append(f"Point the A record of {hns['name']} at this server. " + (
                 "The copy has no key that fits its certificate, so setup made a new one: publish the new TLSA record as well."
@@ -150,19 +157,29 @@ class ComposeSteps(WriterSteps):
         if now["ens"]:
             published = ens and ens.get("publishedRootCid")
             again = f"When the site runs, reconnect Filebase for {now['ens']}. "
-            if not published:
+            if not published and ens and ens.get("neverConfirmed") and ("ensKey" in ens or "ensKey" in self.c):
+                warning = {"warning": "ens_first_page_not_confirmed"}
+                said.append(f"No page of {now['ens']} was ever confirmed before the server was lost, though its storage key exists. "
+                            "On this server the owner cannot publish a page with that key, so the name does not go on opening the community. "
+                            "Do not approve before you have decided about that. A newer copy may have the confirmation: "
+                            "place it on an empty server.")
+            elif not published:
                 said.append(again + "Check the name and storage key in the Wizard before the first publication.")
             elif published == mirror["rootCid"]:
                 said.append(again + "If the signed page, original key and current target are verified and no write is pending, "
                             "the page is then renewed by itself.")
             elif "mirrors" in mirror and (published not in mirror["mirrors"] or mirror.get("returnedRootCid") != published):
-                said.append(f"Setup could not verify the published page of {now['ens']}. "
-                            "Check the copy and the key before relying on renewal or changing the page.")
+                warning = {"warning": "ens_page_not_verified"}
+                said.append(f"Setup could not verify the published page of {now['ens']}, and goes on without it. On this server that page is "
+                            "not renewed and the owner cannot publish another one, so at most seven days after its last renewal the name "
+                            "stops opening the community. Do not approve before you have decided about that. Another copy may still have the "
+                            "proof: place it on an empty server.")
             else:
                 said.append(again + "The owner publishes it once in the Wizard only if the same key still points to the old page, "
                             "both pages are verified and listed, and no earlier write is awaiting confirmation. "
-                            "Otherwise check the copy and Filebase first.")
-        print(json.dumps({"status": "names_returned", **now, **({"hnsRecords": self.redirect()["records"]} if self.redirect() else {}),
+                            "Otherwise check the copy and Filebase first." +
+                            (" Until then, phones that open this name try the old server." if ens.get("member") else ""))
+        print(json.dumps({"status": "names_returned", **now, **warning, **({"hnsRecords": self.redirect()["records"]} if self.redirect() else {}),
                           **({"speechUnits": self.done["returned"]["speechUnits"]} if self.done["returned"].get("speechUnits") else {}),
                           "next": " ".join(said) or "The community had no Handshake or .eth name."}), flush=True)
 
@@ -255,21 +272,36 @@ class ComposeSteps(WriterSteps):
         require(hashlib.sha256(data).hexdigest() == self.c["services"]["sha256"], "services_digest_mismatch")
         return data
 
+    def playback_pair(self):
+        """The local writer makes and reserves both rights. `compose` binds them."""
+        admission = getattr(self.h, "playback_admission", self)
+        try:
+            pair = admission.reserve(self.c["hostname"], self.c["serverIpv4"])
+        except (OSError, ValueError):
+            raise Stop("hns_primary_live_refused") from None
+        if "playback_pair" not in self.done:
+            require(not os.path.lexists(self.root / "public/identities.json"), "live_writer_admission_changed")
+            self.save("playback_pair", pair)
+        require(self.done["playback_pair"] == pair, "live_writer_admission_changed")
+        # Sync the journal rename before identities exist, including on a retry.
+        directory = os.open(self.root, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        return pair
+
     def identities(self):
         key = {k: self.c[k] for k in ("communityKey",) if k in self.c}
         row = {"record": str(self.root / "public"), "inputs": str(self.state / "inputs"), "roles": str(self.keys / "roles"),
                "hostname": self.c["hostname"], **key}
         if "hostnameMode" in self.c and "live" in self.c["features"]:
-            try:
-                site, = json.loads((self.h.writer_etc / "sites.json").read_bytes())
-                require(isinstance(site, dict) and site["serviceHash"] != site["playbackHash"]
-                        and site["id"] == self.id[:54].rstrip("-") and site["serviceIP"] == self.c["serverIpv4"]
-                        and site["allowedOrigins"] == ["https://" + self.c["hostname"]]
-                        and all(re.fullmatch("[0-9a-f]{64}", site[k]) and int(site[k], 16)
-                                for k in ("serviceHash", "playbackHash")), "live_writer_admission_changed")
-                row["serviceHash"] = site["serviceHash"]
-            except (OSError, KeyError, TypeError, ValueError):
-                raise Stop("hns_primary_live_refused") from None
+            require(not any(os.path.lexists(self.h.writer_etc / name) for name in ("sites.json", "public.json")),
+                    "live_writer_admission_changed")
+            require(not self.done.keys() & {"measure", "install", "playback_intent", "playback", "attempts",
+                                            "prepare", "review", "signed", "temporary_agent", "provisioned"},
+                    "live_writer_admission_changed")
+            row["serviceHash"] = self.playback_pair()["serviceHash"]
         if self.c["drawingSender"]:
             row["drawing"] = {"directory": str(self.keys / "drawing"), "stateRoots": [str(self.state), str(self.release)]}
         if ("hnsHostname" in self.c or "hostnameMode" in self.c) and not self.brought("hns"):
@@ -377,6 +409,9 @@ class ComposeSteps(WriterSteps):
             "installationId": self.id, "hostname": self.c["hostname"], **chosen, "identities": str(self.root / "public/identities.json"),
             "release": str(self.release), "bootstrap": str(self.inbox / "bootstrap-body.json"), "issuerDir": str(self.keys / "issuer"),
             "directory": str(self.directory(self.keys / "ens"))}
+        phones = (self.brought("ens") or {}).get("member")
+        if phones:  # The page keeps its key and moves to this server.
+            request["next"] = {"previous": phones, "returned": {"state": str(self.state), "serverIpv4": self.c["serverIpv4"]}}
         if "hostnameMode" in chosen:
             # Verify before pinning, then bind every retry before archive publication.
             request["selection"] = {"state": str(self.state), "serverIpv4": self.c["serverIpv4"],
@@ -483,19 +518,19 @@ class ComposeSteps(WriterSteps):
         try:
             site, = json.loads((etc / "sites.json").read_bytes())
             proxy = json.loads((etc / "public.json").read_bytes())
-            probe = json.loads((etc / "playback-probe.json").read_bytes())
+            probe = {k: self.done["playback_pair"][k] for k in ("probeReference", "probeSha256")}
             require(not os.path.lexists(self.state / "inputs/swarm-auth.txt"), "private_live_direct_token")
             writer = {"serviceIP": self.c["serverIpv4"], "serviceHash": made["swarmTokenSha256"],
                       "playbackHash": site["playbackHash"], "feedOwner": made["addresses"]["live-feed"]}
             expected = dict(writer, feedOwner=writer["feedOwner"].removeprefix("0x"), id=self.id[:54].rstrip("-"),
                             allowedOrigins=["https://" + self.c["hostname"]])
-            require(site == expected and proxy["sites"] == [expected] and set(probe) == {"probeReference", "probeSha256"}
+            require(site == expected and proxy["sites"] == [expected]
                     and public["swarmNodeUrl"] == "https://" + proxy["writerHost"]
                     and public["swarmGatewayUrl"] == "https://" + proxy["gatewayHost"], "live_writer_admission_changed")
             return {"writerHost": proxy["writerHost"], "gatewayHost": proxy["gatewayHost"],
                     "paidOwner": public["paidOwner"], "privateWriter": {**writer, **probe}}
         except (OSError, ValueError, KeyError, TypeError):
-            raise Stop("hns_primary_live_refused", next="This site needs a separate local playback right and a known readable piece.") from None
+            raise Stop("hns_primary_live_refused", next="The writer on this server does not hold the two rights of this site.") from None
 
     def compose(self):
         facts = self.facts()
@@ -506,13 +541,24 @@ class ComposeSteps(WriterSteps):
             facts["ensMirrorRootCid"] = self.done["ens"]["rootCid"]
         if "member" in self.done:
             facts["memberSha256"] = self.done["member"]["digest"]
+        elif "memberSha256" in self.done.get("ens", {}):
+            facts["memberSha256"] = self.done["ens"]["memberSha256"]
         services, text = self.root / "requests" / "services.json", self.services()
         if "primary" in facts and "live" in facts["features"]:
-            # Never send the legacy --site request: it replaces the playback right.
-            # No setup option issues this right. Require an existing local one.
+            # Never send the legacy --site request: it has no place for the playback right.
             require(self.writer_here(text), "hns_primary_live_refused",
                     next="A Handshake primary needs a local writer with a private playback connection.")
-            facts["playback"] = self.private_writer(self.writer_ready())
+            admission = getattr(self.h, "playback_admission", self)
+            require("playback_pair" in self.done, "hns_primary_live_refused")
+            public = self.writer_ready(reviewed="prepare" in self.done)
+            made = self.done["identities"]["identities"]
+            try:
+                expected = admission.bind(self.c["hostname"], self.c["serverIpv4"], self.done["playback_pair"],
+                                          made["swarmTokenSha256"], made["addresses"]["live-feed"])
+            except (OSError, KeyError, TypeError, ValueError):
+                raise Stop("hns_primary_live_refused") from None
+            facts["playback"] = self.private_writer(public)
+            require(facts["playback"] == expected, "live_writer_admission_changed")
         else:
             writer = self.writer(text)
             if writer:
@@ -523,7 +569,6 @@ class ComposeSteps(WriterSteps):
         prior = self.done.get("prepare")
         require(prior is None or prior["host"] == str(output), "inputs_changed_after_prepare")
         private = "playback" in facts
-        require(not private or "returning" not in facts, "private_live_return_refused")
         pinned = self.done.get("playback")
         require(pinned is None or private and pinned["host"] == str(output), "inputs_changed_after_prepare")
         request = {

@@ -3,12 +3,12 @@
  * private request file, so no value reaches the command line, and prints one
  * line of public JSON. Errors are fixed codes without paths or contents. */
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
-import { authorUnits, authorUid, playbackUnits } from "./private-live-service.ts";
+import { authorFileList, authorUnits, authorUid, playbackUnits } from "./private-live-service.ts";
 import { checkPrimaryIngress } from "./shared-ingress.ts";
 import { requireRegistrarPins } from "./primary-admission.ts";
 import assert from "node:assert/strict";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -23,10 +23,10 @@ import {
   createDrawingSender, createHostIdentities, createRedirectLeaf, createServiceCredential, hostRedirect, redirectRecords, type HostIdentities,
 } from "./web2-host-keys.ts";
 import { hostEnsMirror, type HostEnsMirror } from "./web2-host-ens-mirror.ts";
-import { setupMember } from "./web2-host-member.ts";
+import { prepareNextMember, setupMember } from "./web2-host-member.ts";
 import { validateHostEnsConfig } from "./web2-host-ens-name.ts";
 import { checkHostEnsInputs, prepareHostEns, readSetupMember, type HostEnsRequest } from "./web2-host-ens-setup.ts";
-import { permitHostReturn, placeHostReturn, type PlaceReturn } from "./web2-host-return.ts";
+import { checkReturnedVerification, permitHostReturn, placeHostReturn, type PlaceReturn } from "./web2-host-return.ts";
 import { hostRecognitionCheck, type RecognitionRequest } from "./web2-host-recognition.ts";
 
 const LIMIT = 16 * 1024 ** 2;
@@ -88,7 +88,23 @@ async function composeInputs(request: ComposeRequest, now: number) {
   const bootstrap = await readPrivateJSON<Web2BootstrapRelease>(request.bootstrap, LIMIT);
   const files = await composeHost({ facts: request.facts, services: JSON.parse(text), identities, issuer: request.issuer,
     bootstrap, now, firstSetup: request.playbackSetup === "first" });
+  const { returning, paths } = request.facts;
+  if (returning) await checkReturnedVerification(paths.state, paths.issuer, files.provision.bindingPolicyBody);
   return { files, identities, bootstrap };
+}
+
+/** What the author's own copy holds, with the digests of the reviewed release. */
+async function selectedAuthorFiles(tools: string, bootstrap: Web2BootstrapRelease) {
+  const missing = "private_live_writer_inventory_missing";
+  const text = await readFile(join(tools, authorFileList), "utf8").catch(() => assert.fail(missing));
+  assert(hash(text) === bootstrap.files[authorFileList], missing);
+  const names = JSON.parse(text) as string[];
+  for (const name of ["toolchain/node", "source/deploy/bee-writer/private-live-author.ts"]) assert(names.includes(name), missing);
+  return Object.fromEntries(names.map(name => {
+    const pin = bootstrap.files[name];
+    assert(pin && /^[0-9a-f]{64}$/.test(pin) && name.split("/").every(part => part && part !== "." && part !== ".."), missing);
+    return [name, pin];
+  }));
 }
 
 /** A finished set is checked and reused, so its approval window cannot move. */
@@ -156,11 +172,10 @@ async function compose(request: ComposeRequest) {
   })) digests[name] = await stageFile(name, value);
   const policy = files.provision.bindingPolicyBody;
   if (facts.playback) {
-    for (const key of ["toolchain/node", "source/deploy/bee-writer/private-live-author.ts"])
-      assert(/^[0-9a-f]{64}$/.test(bootstrap.files[key] ?? ""), "private_live_writer_inventory_missing");
+    const authorFiles = await selectedAuthorFiles(facts.paths.tools, bootstrap);
     digests["private-author.json"] = await stageFile("private-author.json", {
       schema: "pirate.private-live-author/1", role: "author", uid: authorUid, installationId: facts.installationId,
-      policy, identities, trust: request.issuer.trust, writerFiles, bootstrap, site: facts.playback,
+      policy, identities, trust: request.issuer.trust, writerFiles, bootstrap, files: authorFiles, site: facts.playback,
     });
     digests["private-author-units.json"] = await stageFile("private-author-units.json",
       authorUnits(policy as Web2RuntimeBindingPolicy, digests["private-author.json"]));
@@ -278,7 +293,8 @@ export async function runHostCompose(action: string, requestFile: string): Promi
   if (action === "compose") return compose(await readPrivateJSON<ComposeRequest>(requestFile, LIMIT));
   if (action === "ens" || action === "validate-member" || action === "member-proposal" || action === "issue-member") {
     // An upgrade names the community itself. It reads the installed plan.
-    const { identities, selection, ...request } = await readPrivateJSON<HostEnsRequest & { identities?: string;
+    const { identities, selection, next, ...request } = await readPrivateJSON<HostEnsRequest & { identities?: string;
+      next?: Parameters<typeof prepareNextMember>[1];
       selection?: { identities: HostIdentities; state: string; serverIpv4: string; issuer: HostIssuer; digest?: string };
     }>(requestFile);
     if (selection) {
@@ -299,8 +315,9 @@ export async function runHostCompose(action: string, requestFile: string): Promi
       return prepareHostEns(named);
     }
     assert(action === "ens" && !(identities && request.hostnameMode), "host_setup_ens_member_required");
-    return prepareHostEns(identities === undefined ? request
-      : { ...request, communityId: (await readPrivateJSON<HostIdentities>(identities)).communityId });
+    const named = identities === undefined ? request
+      : { ...request, communityId: (await readPrivateJSON<HostIdentities>(identities)).communityId };
+    return next ? prepareNextMember(named, next) : prepareHostEns(named);
   }
   if (action === "recognition") return hostRecognitionCheck(await readPrivateJSON<RecognitionRequest>(requestFile));
   if (action === "funding") return fundingStatus(await readPrivateJSON<Funding>(requestFile));

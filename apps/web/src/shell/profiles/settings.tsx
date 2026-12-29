@@ -32,14 +32,14 @@ export const openEditorNext = () => {
 export function CommunityAccountSettings(
   props: CommunityAccountProps & {
     profile?: boolean;
-    /** Opt-in comparison for BCK-0. The mounted app keeps the inline editor. */
-    standaloneEditor?: boolean;
   },
 ) {
   const [pending, setPending] = createSignal(false),
     [error, setError] = createSignal("");
   const [pendingAction, setPendingAction] = createSignal("");
   const [editing, setEditing] = createSignal<boolean | "paused">(editNext && !props.profile);
+  // Edit on the own profile leads back there, the row in this list back here.
+  let fromProfile = editNext && !props.profile;
   let editButton: HTMLButtonElement | undefined;
   editNext = false;
   let generation = 0,
@@ -65,22 +65,25 @@ export function CommunityAccountSettings(
     const view = props.integration.state().view;
     return view.kind === "ready" ? view.owner : undefined;
   };
-  // Back keeps the same form only for the lifetime of this authorized owner view.
-  const standalone = () => props.standaloneEditor && !props.profile;
   const editorOwner = () => {
-    const current = standalone() && editing() ? owner() : undefined;
+    const current = editing() ? owner() : undefined;
     return current?.capabilities.metadata ? current : undefined;
   };
   const onEditorPage = () => editing() === true && !!editorOwner();
-  const back = () => {
-    if (!onEditorPage()) return props.navigate("/#/account");
-    // A stalled receipt or PUT still belongs to the mounted editor.
-    setEditing("paused");
+  let leaving = false;
+  /** A stalled receipt or PUT still belongs to the mounted editor: "paused"
+   * keeps it for the lifetime of this authorized owner view. */
+  const leaveEditor = (state: false | "paused") => {
+    leaving = true;
+    setEditing(state);
+    if (state === false && fromProfile) props.navigate("/#/account");
+    fromProfile = false;
   };
   createEffect(
-    () => editing() === "paused",
-    (paused) => {
-      if (paused) editButton?.focus();
+    () => editing(),
+    (open) => {
+      if (leaving && open !== true) editButton?.focus();
+      leaving = false;
     },
   );
   const avatar = createMemberPicture(() => owner()?.profile.avatarRef ?? undefined);
@@ -132,39 +135,33 @@ export function CommunityAccountSettings(
           </header>
         }
       >
-        <header class={cn(
-          "flex items-center justify-between px-4 max-md:mt-[env(safe-area-inset-top)]",
-          onEditorPage() ? "min-h-14" : "h-14",
-        )}>
+        <header
+          hidden={onEditorPage()}
+          class={onEditorPage() ? undefined : "flex h-14 items-center justify-between px-4 max-md:mt-[env(safe-area-inset-top)]"}
+        >
           <IconButton
             aria-label="Back"
             variant="ghost"
-            onClick={back}
+            onClick={() => props.navigate("/#/account")}
           >
             <IconArrowLeft class="size-5 rtl:rotate-180" />
           </IconButton>
-          <Show when={onEditorPage()} fallback={<Type as="h1" variant="h3">Settings</Type>}>
-            <h1
-              tabindex={-1}
-              ref={(title) => queueMicrotask(() => title.focus())}
-              class="min-w-0 text-center text-lg font-semibold leading-tight"
-            >
-              Edit profile
-            </h1>
-          </Show>
+          <Type as="h1" variant="h3">Settings</Type>
           <span aria-hidden="true" class="size-10 shrink-0" />
         </header>
       </Show>
 
       <Show when={editorOwner()}>
         {(value) => (
-          <div hidden={!onEditorPage()} class="min-w-0 px-5">
-            <CommunityProfileEditor
-              integration={props.integration}
-              owner={value()}
-              onSaved={props.onProfileSaved}
-            />
-          </div>
+          <CommunityProfileEditor
+            integration={props.integration}
+            owner={value()}
+            paused={!onEditorPage()}
+            onClose={() => leaveEditor(false)}
+            onPause={() => leaveEditor("paused")}
+            onResume={() => setEditing(true)}
+            onSaved={props.onProfileSaved}
+          />
         )}
       </Show>
       <div hidden={onEditorPage()} class={onEditorPage() ? undefined : "flex flex-col px-5"}>
@@ -280,8 +277,7 @@ export function CommunityAccountSettings(
                     type="button"
                     class={settingsRowClass}
                     ref={(button) => { editButton = button; }}
-                    aria-expanded={standalone() ? undefined : editing() ? "true" : "false"}
-                    onClick={() => setEditing((open) => open !== true)}
+                    onClick={() => setEditing(true)}
                   >
                     <span>Edit profile</span>
                     <IconCaretRight
@@ -289,14 +285,6 @@ export function CommunityAccountSettings(
                       class="size-4 shrink-0 text-muted-foreground rtl:rotate-180"
                     />
                   </button>
-                  <Show when={editing() === true && !standalone()}>
-                    <CommunityProfileEditor
-                      integration={props.integration}
-                      owner={value()}
-                      onClose={() => setEditing(false)}
-                      onSaved={props.onProfileSaved}
-                    />
-                  </Show>
                 </Show>
                 <button
                   type="button"

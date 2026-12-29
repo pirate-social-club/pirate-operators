@@ -24,6 +24,7 @@ import {
 } from "./reward-gift.tsx";
 import { songPageText } from "./song-page-locale.ts";
 import { YourLivestream } from "./your-livestream.tsx";
+import { shareLink } from "../live/member-service.ts";
 
 export function CommunityFeedPage(
   props: CommunityPagesProps & { readonly posts: Accessor<CommunityPost[]> },
@@ -70,7 +71,7 @@ export function CommunityFeedPage(
     {
       label: songPageText("share"),
       run: () =>
-        void shareCommunityLink(`${location.origin}/#song-${song.id}`, song.title),
+        void shareCommunityLink(shareLink(`/#song-${song.id}`), song.title),
     },
     ...report(song.id),
   ];

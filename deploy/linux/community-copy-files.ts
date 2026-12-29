@@ -118,6 +118,7 @@ const LEFT_OUT: Record<CopyRoot, [pattern: RegExp, reason: string][]> = {
     [/^(output|docker-config|native|ingress-data|control|pairing|resources|Caddyfile)$/, "made again"],
     [/^wizard\/dance-renderer$/, "made again"],
     [/^inputs\/ingress-ca\.pem$/, "made again"],
+    [/^private-playback$/, "made again"],
     [/^plans\/web2-ingress-wait-observation\.json$/, "made again"],
   ],
   keys: [
@@ -132,6 +133,7 @@ const LEFT_OUT: Record<CopyRoot, [pattern: RegExp, reason: string][]> = {
     [/^tools-[a-z0-9_]{8}$/, "downloaded release"],
     [/^tmp[a-z0-9_]{8}$/, "work of a setup that was stopped"],
     [/^(lock|timing(-parts)?\.jsonl)$/, "made again"],
+    [/^public\/host-[0-9a-f]{16}\/private-(live|author)(-units)?\.json$/, "made again"],
     [/^requests\/(identities|layout|ens|compose|names|redirect|credential|recognition|inspect|writer-site)\.json$/, "made again"],
   ],
 };

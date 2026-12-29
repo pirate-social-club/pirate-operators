@@ -2,7 +2,7 @@
 // silently nor strand it. A lost key, changed authority, missing copy, wrong
 // target or uncertain write must never turn into permission to publish B.
 import assert from "node:assert/strict";
-import { cp, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -183,7 +183,6 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
         [saved, Buffer.from(JSON.stringify({ schema: "pirate.web2-ens-mirror-original/1", revision: 0,
           communityId: null, canonicalOrigin: null, ens: null, published: null, check: null }))],
         [saved, Buffer.from(JSON.stringify({ ...JSON.parse(before.toString()), publicationPin: "0".repeat(64) }))],
-        [saved, Buffer.from(JSON.stringify({ ...JSON.parse(before.toString()), pendingWrite: { ipns, rootCid: a, startedAt: now } }))],
       ];
       for (const [file, replacement] of failures) {
         const bytes = await readFile(file);
@@ -197,6 +196,31 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
         assert.equal(calls.length, 0);
         await writeFile(file, bytes, { mode: 0o600 });
       }
+      // Reversed on 29 December 2026: this used to be refused above. Refusing it for good let the page expire
+      // after one lost answer of a renewal. Now the next renewal makes it good, as on every other site.
+      const startedAt = now - 60, unanswered = JSON.stringify({ ...JSON.parse(before.toString()), pendingWrite: { ipns, rootCid: a, startedAt } });
+      await writeFile(saved, unanswered);
+      provider.changeTarget();
+      const moved = await reopen();
+      assert.equal((await moved.setup.renewIfDue()).outcome, "failed", "the name shows something else");
+      await assert.rejects(moved.publish(b), /write_unconfirmed/);
+      await moved.close();
+      assert.deepEqual([writes.length, provider.target()], [round, "/ipfs/" + third]);
+      provider.importPage(a);
+      provider.restore();
+      provider.importPage(b);
+      await writeFile(saved, unanswered);
+      const repaired = await reopen();
+      calls.length = 0;
+      await assert.rejects(repaired.publish(b), /write_unconfirmed/);
+      assert.equal(calls.length, 0, "Publish waits until that write is made good");
+      assert.equal((await repaired.setup.renewIfDue()).outcome, "renewed");
+      await repaired.close();
+      assert.deepEqual(JSON.parse(await readFile(saved, "utf8")).pendingWrite, { ipns, rootCid: a, startedAt, refreshed: true });
+      assert.deepEqual([writes.length, provider.target()], [round + 1, "/ipfs/" + a]);
+      writes.pop();
+      await writeFile(saved, before);
+      calls.length = 0;
       // A stale readback cannot override the signed list on restart.
       const graph = structuredClone(policy.body.graph);
       graph.applicationBindings.find(entry => entry.name === "COMMUNITY_MIRRORS_JSON")!.text = JSON.stringify([b]);
@@ -243,6 +267,7 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
   assert.deepEqual(writes, [a, a, a].map(root => "/ipfs/" + root));
   const { ensMirrorAdmissionFile } = JSON.parse(await readFile(provision, "utf8"));
   const current = JSON.parse(await readFile(at("keys/signed/binding-policy.json"), "utf8"));
+  const copied = await readFile(saved);
   const owner = await open(wizard, current, ensMirrorAdmissionFile);
   assert.equal((await owner.publish(b)).state, "published");
   await owner.close();
@@ -261,4 +286,31 @@ test("installed ENS after a site-only update, two returns and one confirmed swit
   await conflict.close();
   assert.equal(provider.target(), "/ipfs/" + third);
   assert.equal(writes.length, 5);
+
+  // The same copy is placed again. This page names no server, so it is the same one on any server,
+  // and the name already shows it. The journal is from before anybody ordered it.
+  provider.restore();
+  assert.equal(provider.target(), "/ipfs/" + b);
+  const returned = at("state/returned"), aside = at("aside");
+  const again = async () => { await writeFile(saved, copied); return open(wizard, current, ensMirrorAdmissionFile); };
+  // A site that did not come back has no proof of the old page, whatever the name shows.
+  await rename(returned, aside);
+  const other = await again();
+  assert.equal((await other.setup.renewIfDue()).outcome, "skipped");
+  await assert.rejects(other.publish(b), /verify_published_admission/);
+  const conflict2 = { ...JSON.parse(copied.toString()), targetConflict: true };
+  await other.close();
+  await writeFile(saved, JSON.stringify(conflict2));
+  const held = await open(wizard, current, ensMirrorAdmissionFile);
+  await held.refresh();
+  await assert.rejects(held.publish(b), /write_unconfirmed/);
+  await held.close();
+  await rename(aside, returned);
+  const placed = await again();
+  assert.notEqual((await placed.setup.renewIfDue()).outcome, "renewed");
+  assert.equal(writes.length, 5);
+  await placed.refresh();
+  assert.equal((await placed.publish(b)).state, "published");
+  await placed.close();
+  assert.deepEqual([writes.length, writes.at(-1), provider.target()], [6, "/ipfs/" + b, "/ipfs/" + b]);
 });

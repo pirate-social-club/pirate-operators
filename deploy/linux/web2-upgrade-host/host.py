@@ -210,7 +210,9 @@ def private_units(h, stage, pins):
         trusted(directory, True)
     trusted(config)
     require(writer_digest(config) == pins[config.name], reason)
-    files = json.loads(config.read_bytes())["bootstrap"]["files"]
+    record = json.loads(config.read_bytes())
+    files = record["files"]
+    require(all(record["bootstrap"]["files"][key] == pin for key, pin in files.items()), reason)
     seen, directories = set(), []
     def failed(error):
         raise error

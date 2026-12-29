@@ -121,6 +121,11 @@ function transport() {
       );
     if (url.pathname.startsWith("/api/study/lessons/")) {
       const id = decodeURIComponent(url.pathname.split("/")[4]!);
+      if (url.pathname.endsWith("/streak")) return response({ kind: "none" });
+      if (id === "lesson-done")
+        return response({ ...lesson(id, "post-a", communityId), status: "completed", completedAt: 2,
+          completionReason: "all_resolved", current: null,
+          progress: { total: 4, resolved: 4, mastered: 4, presentations: 4, presentationCap: 12, firstPassGraded: 4, firstPassCorrect: 4 } });
       if (id.startsWith("held"))
         return new Promise<Response>((resolve) => delayed.set(id, resolve));
       return response(lesson(id, "post-a", communityId));
@@ -164,6 +169,15 @@ test("the default source mount resumes the URL lesson and remounts for lesson tr
     http.requests.some((request) => request.url.pathname.endsWith("/lesson-b")),
   ).toBe(true);
   expect(view.host.querySelector('[aria-label="Exit study"]')).not.toBeNull();
+});
+
+test("a finished lesson asks the site for the streak it earned", async () => {
+  const http = transport();
+  const view = mount();
+  view.setScope((scope) => ({ ...scope, route: { ...scope.route!, lessonId: "lesson-done" } }));
+  const asked = () => http.requests.find(({ url }) => url.pathname === "/api/study/lessons/lesson-done/streak");
+  await vi.waitFor(() => expect(asked()).toBeDefined());
+  expect(new Headers(asked()!.init?.headers).get("x-study-account")).toBe("account-a");
 });
 
 test.each(["lesson", "account", "community", "csrf", "closed"] as const)(

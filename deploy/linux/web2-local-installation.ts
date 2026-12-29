@@ -1467,7 +1467,7 @@ export async function createWeb2Installation(
     const paidOwner = bound("LIVE_PAID_OWNER"), hostWallet = bound("LIVE_HOST_WALLET");
     const input: Parameters<typeof finishCommunityReturn>[0] = {
       ...(ingress.tls.kind === "hns-primary" && { look: { primaryPins: ingress.tls.entrance.allowedSpkiSha256 } }),
-      ...(paidOwner && hostWallet ? { live: { paidOwner, hostWallet } } : {}),
+      ...(paidOwner && hostWallet ? { live: { paidOwner, hostWallet, ...(release.graph.privatePlayback && { private: true as const }) } } : {}),
       maintenance: selected.target.maintenanceDirectory, plans: selected.planDirectory, hostFingerprint: selected.hostFingerprint,
       stores: { database: release.graph.stateRoots.database!, objects: release.graph.stateRoots.objects, telegram: release.graph.stateRoots.telegram,
         // The signed release names no store of a practice that is switched on later.

@@ -30,6 +30,8 @@ class Host:
     commands = Path("/usr/local/sbin")
     writer_etc = Path("/etc/pirate-writer")
     writer = Path("/opt/pirate-writer/install-writer.py")
+    author_programs = Path("/opt/pirate-live-author")
+    author_etc = Path("/etc/pirate-live-author")
     updates = Updates()
     docker = "/usr/bin/docker"
     socket = "/run/docker.sock"

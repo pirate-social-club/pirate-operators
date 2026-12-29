@@ -73,7 +73,7 @@ test("one community selects a Handshake primary, its .eth page and Live before i
   // accepting a redirect or returning success would all be unsafe.
   const before = (await readdir(root)).sort();
   const loaded = await selection(file);
-  const attempt = () => run("/usr/bin/python3", ["-I", "-B", machine, settings, program, file], { cwd: root }).then(
+  const attempt = () => run("/usr/bin/python3", ["-I", "-B", machine, settings, program, file, "--without-comments"], { cwd: root }).then(
     () => assert.fail("setup proceeded without independent evidence"),
     (failure: { code: number; stderr: string; stdout: string }) => {
       assert.equal(failure.code, 1);

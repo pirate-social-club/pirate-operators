@@ -83,7 +83,7 @@ exec unshare --mount bash -ec '
 
   // The server that will be lost gets its keys from setup. The site's own work is added.
   const old = await server("old");
-  assert.deepEqual(await old.setup({ serverIpv4: OLD }), reached);
+  assert.deepEqual(await old.setup({ serverIpv4: OLD }, "--without-comments"), reached);
   const identities = JSON.parse(await readFile(join(old.root, "public/identities.json"), "utf8"));
   const put = async (path: string, value: unknown) => {
     await mkdir(join(path, ".."), { recursive: true });

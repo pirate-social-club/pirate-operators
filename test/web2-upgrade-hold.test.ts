@@ -18,13 +18,14 @@ import { request } from "node:https";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { build } from "esbuild";
 import { renderFullNativeConfig, type NativeGraph } from "../deploy/linux/full-native-config.ts";
 import { RETURN_HOLD } from "../services/return-hold-file.ts";
+import { returnPermit } from "./fixtures/return-files.ts";
 import { UPGRADE_JOURNAL } from "../services/upgrade-hold.ts";
 
 const require = createRequire(import.meta.url), scope = "a".repeat(64);
@@ -185,6 +186,17 @@ test("the running site sees the hold of a return, and holds when it cannot read 
     assert.equal(await held(), true, text);
   }
   await rm(returnHold);
+  assert.equal(await held(), false);
+  // The hold is gone, and the permit beside it says that this site came back.
+  const permit = join(dirname(returnHold), "web2-return.json");
+  for (const text of [JSON.stringify(returnPermit({ copySha256: scope })), "{"]) {
+    await writeFile(permit, text, { mode: 0o600 });
+    assert.equal(await held(), true, text);
+  }
+  await rm(permit);
+  await mkdir(permit);
+  assert.equal(await held(), true, "something else has its name");
+  await rm(permit, { recursive: true });
   assert.equal(await held(), false);
 });
 

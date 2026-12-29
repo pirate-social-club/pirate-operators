@@ -2,7 +2,9 @@
 // still off, with only HTTP stubbed. Ways this can fail: drawings are offered
 // before the site can name the unfinished ones; the other work waits too; a
 // page that was opened earlier hides why the server refused; the owner is not told
-// who paid for a Live that the lost writer took with it.
+// who paid for a Live that the lost writer took with it; the site lost the record
+// of what is on hold, and Settings shows nothing, a passing fault or a start; the
+// owner opens comments without reading what shows again, and as of when.
 import { render } from "@solidjs/web";
 import { afterEach, expect, test, vi } from "vitest";
 import { ReturnRelease } from "../src/live/return-release.tsx";
@@ -23,8 +25,10 @@ const button = (name: string) =>
 function open(views: object[], replies: Response[] = []) {
   const released: unknown[] = [];
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (!String(input instanceof Request ? input.url : input).endsWith("/release"))
-      return Response.json(views.length > 1 ? views.shift() : views[0]);
+    if (!String(input instanceof Request ? input.url : input).endsWith("/release")) {
+      const view = views.length > 1 ? views.shift()! : views[0]!;
+      return view instanceof Response ? view.clone() : Response.json(view);
+    }
     released.push(JSON.parse(String(init?.body)));
     return replies.shift() ?? Response.json({ error: "community_return_rewards_off" }, { status: 409 });
   });
@@ -37,6 +41,46 @@ test("drawings wait for Rewards, payouts do not", async () => {
   await vi.waitFor(() => expect(document.body.textContent).toContain(wait));
   expect(button("Start drawings")).toBeUndefined();
   expect(button("Start payouts")).toBeDefined();
+});
+
+const refusal = (error: string, status: number) => Response.json({ error }, { status });
+const lost = "the record of what is on hold is missing or doesn’t match";
+
+test("a lost record of what is on hold is named, and nothing can be started", async () => {
+  open([refusal("community_return_hold_unconfirmed", 409), { held: ["payouts"], drawings: [] }]);
+  await vi.waitFor(() => expect(document.body.textContent).toContain(lost));
+  expect(document.body.textContent).toContain("Broadcasts, comments, prize payouts and drawings stay on hold.");
+  expect(document.body.textContent).not.toContain("Couldn’t check what is on hold.");
+  for (const work of ["broadcasts", "comments", "payouts", "drawings"]) expect(button("Start " + work)).toBeUndefined();
+  // The record is back.
+  button("Check again")!.click();
+  await vi.waitFor(() => expect(button("Start payouts")).toBeDefined());
+  expect(document.body.textContent).not.toContain(lost);
+});
+
+test("a page from before takes its start buttons away when the record is lost", async () => {
+  const gone = refusal("community_return_hold_unconfirmed", 409);
+  const released = open([{ held: ["payouts"], drawings: [] }, gone], [gone.clone()]);
+  await vi.waitFor(() => expect(button("Start payouts")).toBeDefined());
+  button("Start payouts")!.click();
+  await vi.waitFor(() => expect(button("Not yet")).toBeDefined());
+  button("Start payouts")!.click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain(lost));
+  await vi.waitFor(() => expect(button("Not yet")).toBeUndefined());
+  expect(button("Start payouts")).toBeUndefined();
+  expect(released).toEqual([{ work: "payouts" }]);
+});
+
+test("a failed read is not called a lost record", async () => {
+  open([refusal("community_return_unread", 503)]);
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Couldn’t check what is on hold."));
+  expect(document.body.textContent).not.toContain(lost);
+});
+
+test("the lost record is named in Arabic", async () => {
+  history.replaceState(null, "", "/?lang=ar");
+  open([refusal("community_return_hold_unconfirmed", 409)]);
+  await vi.waitFor(() => expect(document.querySelector('[lang="ar"][dir="rtl"]')?.textContent).toContain("مفقود"));
 });
 
 test("the owner reads which paid Live was lost with its writer", async () => {
@@ -132,4 +176,34 @@ test("the return review distinguishes spent storage from an uncertain start on t
   await vi.waitFor(() => expect(document.body.textContent).toContain("Publication was confirmed."));
   expect(document.body.textContent).toContain("The copy can’t show whether this storage was used.");
   expect(document.body.textContent).not.toContain("storage belonged to the old server");
+});
+
+test("before opening comments the owner reads the time of the copy and what shows again", async () => {
+  const copiedAt = "2026-12-28T03:00:00.000Z", dialog = () => document.querySelector('[role="dialog"]')?.textContent;
+  const released = open([{ held: ["comments"], drawings: [], copiedAt }], [Response.json({ held: [], drawings: [] })]);
+  await vi.waitFor(() => expect(button("Start comments")).toBeDefined());
+  button("Start comments")!.click();
+  await vi.waitFor(() => expect(dialog()).toContain(
+    `Comments and votes come back as they were at the last copy (${new Date(copiedAt).toLocaleString()}).`));
+  expect(dialog()).toContain("Anything deleted or anyone blocked after that shows again. Check this first.");
+  expect(dialog()).toContain("Until you start them, only you see the comments, and you can remove them and block people.");
+  expect(released).toEqual([]);
+  button("Start comments")!.click();
+  await vi.waitFor(() => expect(button("Start comments")).toBeUndefined());
+  expect(released).toEqual([{ work: "comments" }]);
+});
+
+test("a copy that does not name its time still gives the warning, also in Arabic", async () => {
+  open([{ held: ["comments"], drawings: [] }]);
+  await vi.waitFor(() => expect(button("Start comments")).toBeDefined());
+  button("Start comments")!.click();
+  await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')?.textContent)
+    .toContain("Comments and votes come back as they were at the last copy. Anything deleted"));
+  dispose?.();
+  document.body.replaceChildren();
+  history.replaceState(null, "", "/?lang=ar");
+  open([{ held: ["comments"], drawings: [] }]);
+  await vi.waitFor(() => expect(button("Start comments")).toBeDefined());
+  button("Start comments")!.click();
+  await vi.waitFor(() => expect(document.querySelector('[role="dialog"] [lang="ar"][dir="rtl"]')?.textContent).toContain("التعليقات"));
 });

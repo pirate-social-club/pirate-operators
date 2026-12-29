@@ -11,6 +11,8 @@ import { memberFetch, publicService } from "../live/member-service.ts";
 import { readTrack } from "../media/track-read.ts";
 import { songGoneWords, songIsGone } from "../study/closed-lesson.ts";
 import { memberTake } from "./member-take.ts";
+import { createStreakStep, type StudyCompletionCapability } from "../study/completion-flow.tsx";
+import { StudyingSurface } from "../study/presentation/studying-surface.tsx";
 import type { JSX } from "@solidjs/web";
 import { createEffect, createMemo, createSignal, onCleanup, Show, untrack } from "solid-js";
 import {
@@ -116,6 +118,8 @@ export interface KaraokePageProps {
   signInPermission?: boolean;
   /** Web2 private Karaoke uses the community session to authorize tickets. */
   privateKaraoke?: boolean;
+  /** Whether a finished take earned today's day. Without it no streak follows. */
+  completionCapability?: StudyCompletionCapability;
   onExit: () => void;
   onLearningActions?: (actions: LearningActions | null) => void;
 }
@@ -1047,6 +1051,16 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     link.click();
     URL.revokeObjectURL(url);
   }
+  const capability = untrack(() => props.completionCapability) ??
+    ({ state: "unavailable", reason: "streaks_not_supplied" } as const);
+  const streak = createStreakStep({
+    capability,
+    get target() {
+      const lessonId = finished()?.ticketId, communityId = props.communityId;
+      return lessonId && communityId
+        ? { account: owner.account, communityId, postId: owner.postId, lessonId } : undefined;
+    },
+  });
   async function checkResult() {
     const expected = finished()?.ticketId ?? take()?.ticketId;
     try {
@@ -1108,17 +1122,36 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     >
       <div class="live-karaoke" ref={container}>
         <Show
-          when={loaded()}
+          when={loaded() && !streak.shown()}
           fallback={
-            <ActivityStatusShell
-              title="Loading karaoke…"
-              loading
-              exitIcon="close"
-              exitLabel="Back"
-              onExit={props.onExit}
-              asMain
-              mainLabel="Loading karaoke"
-            />
+            <Show
+              when={streak.shown()}
+              fallback={
+                <ActivityStatusShell
+                  title="Loading karaoke…"
+                  loading
+                  exitIcon="close"
+                  exitLabel="Back"
+                  onExit={props.onExit}
+                  asMain
+                  mainLabel="Loading karaoke"
+                />
+              }
+            >
+              {(earned) => (
+                <main class="live-karaoke" aria-label={`Karaoke: ${props.title}`}>
+                  <h1 class="sr-only">{props.title}</h1>
+                  <StudyingSurface
+                    state={{
+                      kind: "complete", correctCount: 0, totalCount: 0, scorePercent: 0,
+                      streak: { currentStreak: earned().count, qualifiedToday: true },
+                      streakWeek: earned().week,
+                    }}
+                    onExit={() => streak.next(props.onExit)}
+                  />
+                </main>
+              )}
+            </Show>
           }
         >
           <Show
@@ -1280,7 +1313,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                       ? currentFeedback().rating
                       : null
                   }
-                  onExit={props.onExit}
+                  onExit={() => streak.next(props.onExit)}
                   onStartSinging={(ms) => void start(ms)}
                   onPlaybackElement={(element) => {
                     if (playback !== element) cancelPlaybackPosition?.();

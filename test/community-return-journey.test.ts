@@ -22,6 +22,7 @@ import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { heldAfterReturn } from "../services/return-hold.ts";
 import { RETURN_HOLD } from "../services/return-hold-file.ts";
+import { plansFolder, returnFiles } from "./fixtures/return-files.ts";
 import { readPublicKey } from "../deploy/linux/community-copy-format.ts";
 import { writeCommunityCopy } from "../deploy/linux/community-copy.ts";
 import { canonicalDigest, canonicalPublicKeyIdentity, signRecord } from "../deploy/linux/installed-records.ts";
@@ -98,6 +99,10 @@ test(destroyed ? "a destroyed host with an unreachable former address allows pla
       WHERE o.singleton=1 AND b.community_id=json_extract(o.original_json,'$.record.body.draft.enrollment.communityId')`)
       .run(lessonId, f.member.accountId, "lesson-request-half");
     assert.equal(Number(boundLesson.changes), 1, "expected native learning binding for half-finished lesson");
+    // Counted streak days and the moment counting began. Nothing can count them again.
+    for (const [key, value] of [["launchDayStart:v1:" + communityId, '{"at":1794000000}'],
+      ["launchDay:v1:6343:0x1:" + communityId + ":study:day", '{"kept":true}'], ["launchDayCounted:lesson", '{"version":1}']])
+      db.prepare("INSERT OR REPLACE INTO karaoke_state(key,value) VALUES(?,?)").run(key!, value!);
     db.close();
   }
   const rows = await f.storedRows();
@@ -334,7 +339,9 @@ test(destroyed ? "a destroyed host with an unreachable former address allows pla
     schema: string;
     copySha256: string;
     returnId: string;
+    copiedAt?: string;
   };
+  assert.equal(new Date(committedHoldBody.copiedAt ?? "").toISOString(), committedHoldBody.copiedAt, "the time that the copy itself names");
   assert.equal(committedHoldBody.schema, "pirate.community-return-hold/1");
   assert.equal(committedHoldBody.copySha256, sha("a"));
   assert.match(committedHoldBody.returnId, /^[a-f0-9]{64}$/);
@@ -364,6 +371,7 @@ test(destroyed ? "a destroyed host with an unreachable former address allows pla
     value: JSON.stringify({ heldRevision: 1, active: 1 }),
   })).sort();
   assert.deepEqual(settled.community_profiles, rows.community_profiles);
+  assert.equal(settled.karaoke_state!.filter(row => String(row).includes("launchDay")).length, 3, "counted days were lost");
   assert.deepEqual(settled.karaoke_state, [...(rows.karaoke_state ?? []), ...expectedTextHolds].sort());
   assert.equal(await readFile(join(root, "returned/plan.json"), "utf8"), keptPlan);
   t.diagnostic("replacement committed with the original guard intact and no start");
@@ -698,8 +706,8 @@ test(destroyed ? "a destroyed host with an unreachable former address allows pla
   await openCopy({ copy: again, privateKeyFile: privateKey, folder: join(root, "opened-again") });
   const copied = openSqliteD1(await returnedDatabase(join(root, "opened-again/state/data/db")));
   t.after(() => copied.close());
-  const held = (returnId: string) => heldAfterReturn({ DB: copied as unknown as D1Database, UPGRADE_HOLD: {
-    fetch: async () => Response.json({ schema: "pirate.community-return-hold/1", copySha256: sha("a"), returnId }) } as unknown as Fetcher }, "payouts");
+  const held = (returnId: string) => heldAfterReturn({ DB: copied as unknown as D1Database, UPGRADE_HOLD: plansFolder(
+    returnFiles({ schema: "pirate.community-return-hold/1", copySha256: sha("a"), returnId })) }, "payouts");
   assert.deepEqual([await held(returnId), await held(sha("b"))], [false, true]);
   await service.close();
 });

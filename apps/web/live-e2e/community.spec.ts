@@ -832,7 +832,15 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
     page.getByText("No posts yet", { exact: true }),
   ).toBeVisible();
   await expect(page.getByText(/followers|following/i)).toHaveCount(0);
+  // Edit opens a page of its own, and its cross leads back to the profile.
   await page.getByRole("link", { name: "Edit", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Edit profile", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(page.locator("[data-profile-layout]")).toBeVisible();
+  await page.getByRole("button", { name: "More profile options", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Settings", exact: true }),
   ).toBeVisible();

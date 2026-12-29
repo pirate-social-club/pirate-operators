@@ -1,11 +1,65 @@
-# Private Live playback on a Handshake primary
+# Private Live on a Handshake primary
 
-This path is for disabled development. Setup stages the configuration and
-unit text for review. It neither issues a playback right nor installs or
-enables the units. Keep the registrar pins empty in this release. A fresh
-site cannot yet obtain the required approval and playback right through
-setup. A public writer is always refused on this route. A remote writer
-cannot serve this loopback connection.
+A site whose main address is a Handshake name has no public writer address.
+The browser uploads to the site itself and plays from it. Two small programs
+beside the site connect it to the Swarm writer on the same server. Setup
+installs both. A writer on another server cannot serve this connection, and a
+public writer is always refused.
+
+Setup needs a release that carries the registrar's approval key. Without one
+it stops with `hns_primary_trust_unavailable` before it changes the server.
+
+## What setup installs
+
+| | Reader | Author |
+| --- | --- | --- |
+| Does | Fetches pieces of a Live for viewers | Uploads a Live to the writer |
+| Account | The site's service account, user ID 1000 | `pirate-live-author`, user ID 986, without a login |
+| Program | The installed release | `/opt/pirate-live-author/SITE`, owned by root, with only the files it loads |
+| Settings | `private-playback/private-live.json` in the state folder | `/etc/pirate-live-author/SITE/private-author.json` |
+| Right | `private-playback/token` in the state folder | `/var/lib/pirate-live-author/SITE/token` |
+| Units | `pirate-live.socket`, `pirate-live@.service` | `pirate-live-author.socket`, `pirate-live-author@.service` |
+
+The site's account cannot read the author's right or change its program. The
+writer makes both rights, and setup sees neither. Never copy a right to another
+place. An encrypted copy of the community leaves both out, and a return makes
+new ones.
+
+Each socket starts its program when the site connects. Both sockets start with
+the server, before the site. A socket takes one connection, so never connect to
+one as a test. Only setup does, once, before the site runs.
+
+## Order and repeats
+
+Setup makes and binds the two rights before the review. After the approval it
+copies the author's program, writes both settings, installs the units and
+starts the sockets. Then it asks the installed author, through its real socket,
+whether it is isolated from the site, has its right and knows the writer. Setup
+cannot try a bind, the reader or an upload, because these need the records that
+the Wizard's Apply signs. It lists them under `notTried`, and the test Live
+below is the proof. Setup can stop at any point, and the same command goes on.
+Before every start of the Wizard it checks all of it again and refuses
+anything that changed:
+
+| Stop | Meaning |
+| --- | --- |
+| `author_account_taken` | Another account already has the author's name or its user ID 986 |
+| `private_live_unsupported` | The server cannot start the two programs in a process namespace of their own. This stops before the review |
+| `installed_release_changed` | A file of the installed release differs from the reviewed release |
+| `private_live_installation_changed` | An installed program, setting or unit differs. `path` names it |
+| `private_live_socket_not_ready` | A socket does not listen. `next` has the command |
+| `private_live_author_refused` | The installed author does not start or refuses this server, so no Live could work. Look first at `systemctl status pirate-writer-proxy.service`, because the author needs that writer. If a repeat does not help, begin again on a new or emptied server, because paid Live is a fixed choice by then. The author itself writes only `private_live_author_refused` to the journal, without a reason. The check before it, `unshare` or Node's loader can print a path there too, but never a secret |
+| `unit_name_in_use` | Another unit already has one of the four names |
+
+If the author, the reader, the writer or Bee is away, the site stays open and
+only Live answers that it is unavailable. It comes back without a restart.
+
+## Before anyone sells a Live
+
+At every start the site reads a fixed test piece through the reader. It proves
+the socket, the right, the writer's proxy and unchanged bytes. It does not
+prove that Bee returns stored data. The first real installation therefore runs
+one test Live with a spending limit before anybody sells one.
 
 ## Upgrade of a prepared primary
 
@@ -20,7 +74,7 @@ cannot serve this loopback connection.
 2. Keep the existing writer and all paid records. The original peer
    configuration, running release and incoming release must agree on
    all five writer file digests. The reviewed `bee-proxy.mjs` SHA-256 is
-   `8147d90f5cc9267e748d3e6206513209f2acc2e76ada6bba6de8772907317841`.
+   `760a795faf722248c3aef28b1a79e8e8b1670c4cdc0eaf9461ecb8cc0aa56459`.
    A writer change needs a separate plan
    that works on both upgrade and return. Do not replace the writer to
    satisfy an incompatible shipment.
@@ -43,35 +97,12 @@ cannot serve this loopback connection.
    cannot read a dual-role entry. Never replace the binding ledger
    with an older copy.
 
-## First installation remains blocked
+## After a move
 
-Setup currently composes before the attended Wizard can obtain the
-approval that composition requires. Later installation work must separate
-preparation from admission, retain the approved configuration digest
-and define how the staged files reach the peer. Keep member and writer
-access closed until registrar approval and a verified playback path
-are both present. The upgrade check assumes an already running reader
-and cannot establish the first connection.
-
-The separate local admission has to match the current writer and the
-site's feed owner. The existing probe descriptor in the writer directory
-contains `probeReference` and `probeSha256` for a known whole piece.
-The private token belongs in the host state directory under
-`private-playback/token`, outside every container mount. Never copy it
-into the runtime directory. The private socket template accepts one
-connection at a time. The site starts without its reader or author,
-answers Live with 503 while either is away, and keeps connecting. Each
-new connection is checked in full. One failed read or upload ends alone. The manager owns the disposable child and
-keeps the mounted parent. After a crash, upgrade or permitted return,
-the next boot verifies the installed records again. A move also requires
-fencing the old writer, preserving paid bindings, fresh placement and
-registrar approval. Never copy a boot directory.
-
-A real installation still needs independent review, verification of
-effective PID and mount isolation on its machine, and an installed
-restart and recovery rehearsal. A Handshake primary with a .eth page
-also needs independent ENS mirror admission and readback. Neither that
-page nor an approved primary authorizes publication, checkout, a payment
-or a broadcast. The private peer is read-only. The ordinary public
-viewer gateway and the private publication path still need qualification
-before someone can host a Live on this profile.
+A site that comes back from a copy on another server gets a new writer beside it,
+with a new paying account and two new rights. Setup reserves them before it places
+anything, and refuses a copy whose own signed policy does not name a private writer
+(`private_live_return_refused`), a missing writer (`private_live_writer_required`)
+and one that uses the account or a right of the old one (`private_live_writer_reused`).
+Live stays off until the owner presses "Start broadcasts". What was paid to the old
+writer is lost with it, and copied recordings do not play again.

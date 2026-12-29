@@ -101,7 +101,7 @@ export function ensRenewalAlert(view: Web2EnsMirrorView): string | undefined {
     }[view.targetIssue];
     const retry = view.targetIssue === "previous" || view.targetIssue === "destination"
       ? " Choose Publish update to confirm the new page." : "";
-    return issue + retry + " Renewal is paused. Last confirmed publication was " +
+    return issue + retry + (view.renewalContinues ? "" : " Renewal is paused.") + " Last confirmed publication was " +
       new Date(view.published.publishedAt * 1000).toUTCString() + ".";
   }
   const code = view.renewal?.lastErrorCode;

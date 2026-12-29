@@ -1,4 +1,5 @@
 import { sharedNamespaceId } from "../packages/community/shared-identity.ts";
+import { ethPage } from "../packages/community/named-host.ts";
 import type { SongSite } from "./telegram-bot-view.ts";
 import { actionPrefix } from "../packages/community/member-actions.ts";
 import { publicEngagement } from "../packages/community/member-reads.ts";
@@ -8,6 +9,7 @@ import { memberAccess, namedAction, namedMember, namedSocket } from "./named-mem
 import { supportsOrdinarySignIn } from "../packages/community/ordinary-sign-in.ts";
 import { freeOutdatedNonce } from "./outdated-publisher-nonce.ts";
 import { earlierQuicknetPublisher, requireQuicknetAuthority } from "./quicknet-offchain-authority.ts";
+import { countLaunchDays, lessonStreak, songBoardAuthority, takeStreak } from "./launch-days.ts";
 import { launchSongBoard, type LaunchAuthority } from "./launch-leaderboard-host.ts";
 import { publicReport } from "../packages/community/public-report.ts";
 import {
@@ -249,7 +251,7 @@ import { ownerAuthorizationRecord } from "../packages/community/owner-authorizat
 import { validateOwnerGrant } from "../packages/release/owner-grant.ts";
 import { retireCommunity, retireSongAudio } from "./public-result-local.ts";
 import { practising, publicReading, requireOnlySlow, runningBroadcast, takingAway } from "./public-slow-chain.ts";
-import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
+import { createPublicResults, publicOpening, publicSongFeed } from "./public-song-feed.ts";
 import { CLIPS, saveCheckedState } from "./public-checked-state.ts";
 import { openCheckedState } from "./public-state-opening.ts";
 import { PUBLIC_WARM_IDLE_MS, warmDuring, warmPublicResults } from "./public-result-warmup.ts";
@@ -436,7 +438,7 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv, UpgradeHold
 }
 export interface CommunityDependencies {
   deployment?: CommunityDeploymentProfile;
-  /** No installed source. Only a private verified replay can supply this route. */
+  /** Tests only. An installed site reads the days that it has counted itself. */
   launchLeaderboard?: LaunchAuthority;
   /** Fresh canonical read for asynchronous publication fences; no request memo. */
   freshConfiguration?(check?: CollectorCheck):Promise<CommunityConfig>;
@@ -1248,6 +1250,14 @@ function dependencies(
   let historySnapshot: Promise<HistoryRead> | undefined;
   const loadHistorySnapshot = () =>
     (historySnapshot ??= timing.measure("configuration", readOrReuse));
+  /** The member pages that the owner approved, for a verified Handshake address alone. */
+  const approvedPages = ({ history, hnsNamespace }: HistoryRead) => {
+    const current = history.at(-1)!, grant = memberAccess(current);
+    if (!grant || !hnsNamespace) return;
+    const labels = new URL(deployment.origin).hostname.split(".");
+    if (labels.length !== 2 || sharedNamespaceId(labels[1]) !== hnsNamespace) return;
+    return { ...grant, origin: current.app.origin, communityId: current.communityId };
+  };
   const buildPublicReads = (loadSnapshot: () => Promise<HistoryRead>): PublicReadPorts => {
     const configurationHistory = async (): Promise<CommunityConfig[]> =>
       (await loadSnapshot()).history;
@@ -1283,6 +1293,10 @@ function dependencies(
         return read && !provisional ? { blockNumber: read.through, blockHash: read.blockHash } : undefined;
       },
       configurationProvisional: async () => (await loadSnapshot()).provisional === true,
+      shareOrigin: async () => {
+        const pages = approvedPages(await loadSnapshot());
+        return ethPage(pages, { origin: deployment.origin, communityId: deployment.directoryProfile.communityId });
+      },
       artwork: {
         posts: () => postsWithArtwork(env.DB),
         read: (communityId, postId) =>
@@ -1347,14 +1361,7 @@ function dependencies(
     awaitsSafe: async () => !!(await loadHistorySnapshot()).provisional,
     onlySlow: () => slow,
     settledConfiguration: async () => (await readSettledSnapshot(true)).history.at(-1)!,
-    async songSite() {
-      const { history, hnsNamespace } = await readSettledSnapshot(true);
-      const current = history.at(-1)!, grant = memberAccess(current);
-      if (!grant || !hnsNamespace) return;
-      const labels = new URL(deployment.origin).hostname.split(".");
-      if (labels.length !== 2 || sharedNamespaceId(labels[1]) !== hnsNamespace) return;
-      return { ...grant, origin: current.app.origin, communityId: current.communityId };
-    },
+    songSite: async () => approvedPages(await readSettledSnapshot(true)),
     publicReads: ordinaryPublicReads,
     freshPublicAttempt,
     async verifyLogin(address, proof, signature) {
@@ -1784,16 +1791,6 @@ async function communityFetchBusiness(
       communityId: deployment.directoryProfile.communityId,
       origin: deployment.origin,
     };
-    const board = web2 && /^\/api\/posts\/(0x[0-9a-f]{64})\/leaderboard$/.exec(url.pathname);
-    if (web2 && board) {
-      insist(ports.launchLeaderboard, "not_found", 404);
-      insist(request.method === "GET", "method_not_allowed", 405);
-      insist(!url.search && !request.body, "invalid_request", 400);
-      const origin = request.headers.get("origin");
-      insist(origin === null || origin === deployment.origin, "wrong_origin", 403);
-      return reply(await launchSongBoard(request, env.DB, deployment, bytes32(board[1]),
-        ports.launchLeaderboard, ports.now ?? Date.now));
-    }
     const publicReads = ports.publicReads ?? {
       client: megaethReadClient(undefined, deployment.rpcUrl),
       profile: publicPostsProfile(deployment),
@@ -1803,6 +1800,36 @@ async function communityFetchBusiness(
       checkedConfiguration(
         await (web2 && fresh ? freshAuthority(ports, deployment)() : ports.configuration()),
       );
+    const board = web2 && /^\/api\/posts\/(0x[0-9a-f]{64})\/leaderboard$/.exec(url.pathname);
+    // Song reads prove their song this way too, so the board shows no other.
+    const boardAuthority = async (postId: string) => ports.launchLeaderboard ??
+      (web2 ? await songBoardAuthority(env.DB, deployment, bytes32(postId), async id =>
+        (await publicSongs(env.DB, await configuration(), publicReads, id)).length === 1) : undefined);
+    if (web2 && board) {
+      const authority = await boardAuthority(board[1]);
+      insist(authority, "not_found", 404);
+      insist(request.method === "GET", "method_not_allowed", 405);
+      insist(!url.search && !request.body, "invalid_request", 400);
+      const origin = request.headers.get("origin");
+      insist(origin === null || origin === deployment.origin, "wrong_origin", 403);
+      return reply(await launchSongBoard(request, env.DB, deployment, bytes32(board[1]),
+        authority, ports.now ?? Date.now));
+    }
+    const streak = web2 &&
+      /^\/api\/(?:study\/lessons\/([a-zA-Z0-9_-]{16,128})|karaoke\/tickets\/(0x[0-9a-f]{64}))\/streak$/.exec(url.pathname);
+    if (web2 && streak) {
+      insist(env.KARAOKE_OPERATOR_ADDRESS, "not_found", 404);
+      insist(request.method === "GET", "method_not_allowed", 405);
+      insist(!url.search && !request.body, "invalid_request", 400);
+      const origin = request.headers.get("origin");
+      insist(origin === null || origin === deployment.origin, "wrong_origin", 403);
+      const now = ports.now ?? Date.now, session = await accountSession(request, env.DB, context, now());
+      const operator = env.KARAOKE_OPERATOR_ADDRESS as Address;
+      return reply(streak[1]
+        ? await lessonStreak(env.DB, deployment, { operator }, session.wallet, streak[1], now)
+        : await takeStreak(env.DB, deployment, { operator, issuer: (await configuration()).publisher },
+          session.wallet, bytes32(streak[2]), now));
+    }
     const hostAvailable = (wallet: string, sessionConfig: CommunityConfig | null) => {
       if (!livePaymentSelected(env, ports)) return isLiveHost(env, wallet);
       const owner = env.LIVE_PAID_OWNER;
@@ -1826,22 +1853,24 @@ async function communityFetchBusiness(
       return current;
     };
     if (web2 && url.pathname.startsWith(actionPrefix)) {
-      const host = ports.launchLeaderboard, now = ports.now ?? Date.now;
+      const named = /^posts\/(0x[0-9a-f]{64})\/leaderboard$/.exec(url.pathname.slice(actionPrefix.length));
+      const host = named ? await boardAuthority(named[1]) : undefined, now = ports.now ?? Date.now;
       return await namedAction(request, env.DB, deployment.planId, security, settledMember, now,
         inner => communityFetch(inner, env, providedPorts, { timing, discussion }),
         host && (async (postId, origin, recheck) => reply(await launchSongBoard(
           request, env.DB, deployment, bytes32(postId), host, now, { origin, recheck }))));
     }
+    // Only the installed server passes a dispatch. A profile that is damaged,
+    // uncertain or not admitted still counts as selected.
+    const withoutComments = () => !!discussion && (!("SONG_ENGAGEMENT_PROFILE_JSON" in env) ||
+      discussionTurnedOff(env.SONG_ENGAGEMENT_PROFILE_JSON, context.communityId, env.REWARDS_PROFILE_JSON));
     const engagement = web2 && /^\/api\/(public\/)?posts\/(0x[0-9a-f]{64})\/engagement$/.exec(url.pathname);
     if (engagement) {
       const postId = engagement[2], now = ports.now ?? Date.now;
       security.set("cache-control", "no-store");
       const run = async (verify?: SongVerification) => reply(await songEngagement(request, {
         db: env.DB, context, postId, now, verify,
-        // Only the installed server passes a dispatch. A profile that is damaged,
-        // uncertain or not admitted still counts as selected.
-        unselected: !!discussion && (!("SONG_ENGAGEMENT_PROFILE_JSON" in env) ||
-          discussionTurnedOff(env.SONG_ENGAGEMENT_PROFILE_JSON, context.communityId, env.REWARDS_PROFILE_JSON)),
+        unselected: withoutComments(),
         upgradeHold: env.UPGRADE_HOLD,
         settled: settledMember,
         published: async () => {
@@ -2838,6 +2867,7 @@ async function communityFetchBusiness(
         const profile = requirePrivateRewards(env, practice);
         return new RewardStore(env.DB, profile);
       },
+      withoutComments: withoutComments(),
       now: ports.now,
     });
     if (returned) return reply(returned);
@@ -3265,12 +3295,9 @@ async function communityFetchBusiness(
       };
       return reply(boot);
     }
-    config =
-      keptAudio?.config ??
-      songs?.config ??
-      (await (kept && ["/.well-known/pirate-client.json", openingCapabilitiesPath].includes(url.pathname)
-        ? publicConfiguration(kept)
-        : configuration()));
+    const keptOpening = kept && ["/.well-known/pirate-client.json", openingCapabilitiesPath].includes(url.pathname)
+      ? await publicOpening(kept) : undefined;
+    config = keptAudio?.config ?? songs?.config ?? keptOpening?.config ?? await configuration();
     const named = web2 && !url.search && /^\/api\/named\/(challenge|verify|session|logout)$/.exec(url.pathname);
     if (named && config.schema === "pirate.community-config/4" && config.app.memberOrigins?.length &&
         config.configurationRevision > 2) insist(false, "named_member_revision_unsupported", 409);
@@ -3405,7 +3432,11 @@ async function communityFetchBusiness(
       const withoutKaraoke = privateKaraoke
         ? await songsWithoutKaraoke(env.DB, config.communityId, (ports.now ?? Date.now)()).catch(() => [])
         : [];
+      // From the same configuration read, so it asks the chain for nothing more.
+      const shareOrigin = keptOpening ? keptOpening.shareOrigin
+        : await publicReads?.shareOrigin?.().catch(() => undefined);
       const capabilities: CommunityCapabilities = {
+        ...(shareOrigin ? { shareOrigin } : {}),
         ...(web2 ? {membership: false} : {}),
         ...(publicVideo ? { publicVideo: true, publicVideoPublishing } : {}),
         ...(danceCapability ? { dance: danceCapability } : {}),
@@ -3970,6 +4001,24 @@ async function recoverLivePublications(env: CommunityEnv) {
   } finally {
     transport.close();
   }
+}
+/** The days for the song leaderboards, from results that members have finished. */
+async function countWeb2LaunchDays(
+  env: CommunityEnv,
+  deployment: CommunityDeploymentProfile,
+  ports: CommunityDependencies,
+  config: CommunityConfig,
+) {
+  const activities = communityPrivatePractice(env, deployment)?.activities;
+  if (!isWeb2Deployment(deployment) || !activities || !env.KARAOKE_OPERATOR_ADDRESS) return;
+  // Results are checked against the site's own chain, and a refusal is final. A site
+  // that signs for another chain does not count, instead of losing every day.
+  if (Number(env.KARAOKE_SIGNATURE_CHAIN_ID ?? config.chainId) !== config.chainId) return;
+  await countLaunchDays(env.DB, deployment, {
+    operator: env.KARAOKE_OPERATOR_ADDRESS as Address,
+    ...(activities.karaoke ? { issuer: config.publisher } : {}),
+    dance: !!activities.dance,
+  }, ports.now);
 }
 /** Study recovery and Study Rewards of a Web2 community. */
 async function maintainWeb2Study(
@@ -4549,6 +4598,10 @@ async function maintainWeb2Community(
     ...await run("rewards", () => maintainWeb2Rewards(env, config, deployment, ports)),
     ...await songs,
     ...await drawing,
+    // Last of all, so that no other work of the round waits for it. A failure
+    // does not fail the round either: the next one, a minute later, tries again.
+    ...await run("leaderboard", () => countWeb2LaunchDays(env, deployment, ports, config),
+      () => ({ quick: 0, longestMs: 60_000 })),
   ]);
 }
 

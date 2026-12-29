@@ -567,7 +567,12 @@ export async function openSettings(page: Page) {
       .first()
       .click();
   }
-  await page.getByRole("link", { name: "Edit", exact: true }).click();
+  // Edit opens a page of its own; Settings is in the profile's menu.
+  await page.getByRole("button", { name: "More profile options", exact: true }).click();
+  await page
+    .getByRole("menuitem", { name: "Settings", exact: true })
+    .or(page.getByRole("button", { name: "Settings", exact: true }))
+    .click();
   await expect(
     page.getByRole("heading", { name: "Settings", exact: true }),
   ).toBeVisible();

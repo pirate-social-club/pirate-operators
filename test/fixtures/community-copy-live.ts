@@ -16,6 +16,7 @@ import { communityLiveApi } from "../../services/community-live.ts";
 import { liveOrders } from "../../services/community-live-evidence.ts";
 import { createSwarmLiveTransport } from "../../services/community-live-swarm.ts";
 import { snapshot } from "./live-paid-checkout.ts";
+import { plansFolder, returnFiles } from "./return-files.ts";
 import { a, h } from "./web2-directory.ts";
 
 export async function checkLiveLink(issuer: "host" | "payer", folder: string,
@@ -34,7 +35,7 @@ export async function checkLiveLink(issuer: "host" | "payer", folder: string,
   type Action = "reserve" | "before" | "after" | "recover" | "issue" | "retry" | "opened" | "confirm"
     | "return" | "return-empty" | "return-unpaid" | "return-missing";
   async function visit(root: string, action: Action, copySha256 = "") {
-    const hold = { schema: "pirate.community-return-hold/1", returnId: "b".repeat(64), copySha256 };
+    const hold = { schema: "pirate.community-return-hold/1" as const, returnId: "b".repeat(64), copySha256 };
     const returned = action.startsWith("return");
     if (returned) {
       const contents = await readFile(file(root));
@@ -88,7 +89,7 @@ export async function checkLiveLink(issuer: "host" | "payer", folder: string,
           DB: db, MEDIA: media, LIVE_HOST_WALLET: hostWallet, LIVE_PAID_OWNER: paidOwner,
           LIVE_SWARM_NODE_URL: nodeUrl, LIVE_SWARM_GATEWAY_URL: nodeUrl, LIVE_SWARM_FEED_PRIVATE_KEY: feedPrivateKey,
           COMMUNITY_PIN_SERVICE: { fetch: async () => Response.json({ bytes: LIVE_ROOM, below: 0 }) },
-          ...(returned ? { UPGRADE_HOLD: { fetch: async () => Response.json(hold) } as unknown as Fetcher } : {}),
+          ...(returned ? { UPGRADE_HOLD: plansFolder(returnFiles(hold)) } : {}),
         }, context, (value, status) => Response.json(value, { status: status ?? 200 }),
         async () => ({ ports: { liveTransport } }), () => now, admission, async () => {
           assert.equal(action, "reserve");

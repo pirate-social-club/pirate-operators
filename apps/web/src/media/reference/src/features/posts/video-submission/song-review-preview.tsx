@@ -193,7 +193,7 @@ export function SongReviewPreview(props: {
           <Type
             as="p"
             variant="caption"
-            class="pointer-events-none absolute inset-x-0 bottom-0 bg-black/75 p-3 text-white"
+            class="pointer-events-none absolute inset-x-0 bottom-[var(--review-footer,0px)] bg-black/75 p-3 text-white"
             role="alert"
           >
             {message()}

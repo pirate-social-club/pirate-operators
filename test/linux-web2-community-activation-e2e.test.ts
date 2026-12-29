@@ -4992,7 +4992,11 @@ test(
         // What the lost server may have done after the copy waits for the owner.
         const returnedOwner = await signIn(controllerAccount);
         const held = await callIngress("/api/operator/return", { headers: { cookie: returnedOwner.cookie } });
+        const { createdAt } = JSON.parse(await readFile(join(sandbox, "opened/copy-result.json"), "utf8")) as { createdAt: string };
+        // This community never had comments, so it is offered no start for them and no time of the copy.
         assert.deepEqual(await held.json(), { held: ["broadcasts", "payouts", "drawings"], drawings: [] });
+        const record = JSON.parse(await readFile(join(planDir, "web2-return-hold.json"), "utf8")) as { copiedAt: string };
+        assert.equal(record.copiedAt, new Date(createdAt).toISOString());
         const lostBot = await newTelegram.setup.read();
         assert.equal(lostBot.state, "disconnected");
         assert.equal((await connectBot(newTelegram, lostBot.generation)).state, "connected");

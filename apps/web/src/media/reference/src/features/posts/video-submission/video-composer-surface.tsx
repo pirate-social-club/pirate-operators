@@ -17,7 +17,7 @@ import {
 } from "../../../../../../design-system.ts";
 import { SongState, SongStateFrame } from "../song-submission/posted-song.tsx";
 import { PostingSteps, postingWords } from "../song-submission/posting-steps.tsx";
-import { SongExcerptComposer } from "../post-composer/song-excerpt-composer.tsx";
+import { SongExcerptComposer, type SongStep } from "../post-composer/song-excerpt-composer.tsx";
 import {
   OriginalVideoCaptureSurface,
   OriginalVideoReviewSurface,
@@ -75,8 +75,8 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
     playbackFailed,
     panelShown,
     songActive,
-    songSheetTitle,
     songLabel,
+    songArtist,
     approvedSelection,
     clipProblem,
     takeMismatch,
@@ -209,14 +209,27 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
   const choosing = () => songSheetOpen() || (page && !selection());
   const songReady = () =>
     Boolean(selection()) && ["ready", "checking", "measuring"].includes(songPlan().kind);
+  // Paper Flows/Posts/Video: Song, where one is ticked, then Start.
+  const [songStep, setSongStep] = createSignal<SongStep>({ kind: "list" });
+  const songSheetTitle = () => (songStep().kind === "list" ? "Song" : "Start");
+  const showStep = (step: SongStep) => {
+    // A Next still being checked must not leave the list behind the author's back.
+    if (step.kind === "list" && songStep().kind === "start") send({ type: "LIST_SONGS" });
+    setSongStep(step);
+  };
+  /** Where Next leads from here, once it can. */
+  const next = () => {
+    const step = songStep();
+    return step.kind === "list" ? step.next : songReady() ? confirmSound : undefined;
+  };
   const nextButton = (width: string, size?: "lg") => (
     <Button
       class={width}
       disabled={
-        !songReady() || confirmingSound() || checkingPlayback() || !profileReady()
+        !next() || confirmingSound() || checkingPlayback() || !profileReady()
       }
       loading={confirmingSound() || checkingPlayback()}
-      onClick={confirmSound}
+      onClick={() => next()?.()}
       size={size}
       type="button"
     >
@@ -256,6 +269,8 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
                 : (props.freshVideo.song ?? undefined)
             }
             songs={props.songPicker}
+            changeButton={page}
+            onStep={showStep}
             onPlan={(plan) => send({ type: "SONG_PLAN", plan })}
             onChoice={(choice) => send({ type: "SONG_CHOICE", choice })}
             onSource={(source) => send({ type: "SONG_SOURCE", source })}
@@ -305,6 +320,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
               status={captureStatus()}
               unavailableReason={fileRefusal()}
               songLabel={songLabel()}
+              songArtist={songArtist()}
               onSongTap={openSongSheet}
               onClose={props.onExit}
               onBack={openSongSheet}
@@ -390,22 +406,24 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
                 <MobilePageHeader
                   class="relative z-10"
                   title={songSheetTitle()}
-                  onBackClick={() => send({ type: "BACK_FROM_SONG" })}
+                  onBackClick={() => {
+                    const step = songStep();
+                    if (step.kind === "start") step.back();
+                  }}
+                  onCloseClick={
+                    songStep().kind === "list"
+                      ? () => {
+                          const step = songStep();
+                          if (step.kind === "list") step.close?.();
+                          send({ type: "BACK_FROM_SONG" });
+                        }
+                      : undefined
+                  }
                 />
               }
-              footerClass={
-                selection() &&
-                ["ready", "checking", "measuring"].includes(songPlan().kind)
-                  ? undefined
-                  : "hidden"
-              }
+              footerClass={next() ? undefined : "hidden"}
               footer={
-                <Show
-                  when={
-                    selection() &&
-                    ["ready", "checking", "measuring"].includes(songPlan().kind)
-                  }
-                >
+                <Show when={next()}>
                   <div class="mx-auto w-full max-w-md">
                     {nextButton("w-full")}
                   </div>
@@ -493,6 +511,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
             )
           }
           songLabel={songLabel()}
+          songArtist={songArtist()}
           onSongTap={record() ? undefined : openSongSheet}
           details={
             <div class="grid gap-3">

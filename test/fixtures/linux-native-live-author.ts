@@ -193,7 +193,7 @@ export async function nativeServe(t: TestContext, primary: boolean) {
 
 export const simulatedRight = "simulated-only-".repeat(4);
 export async function simulatedAuthor(endpoint: string, file: string, identity: object,
-  proxy: (path: string, signal: AbortSignal) => Promise<Response>, health = async () => Response.json({ status: "ok" })) {
+  proxy: (path: string, signal: AbortSignal) => Promise<Response>, health: (signal: AbortSignal) => Promise<Response> = async () => Response.json({ status: "ok" })) {
   const source = "../../deploy/bee-writer/private-live-author.ts";
   const { serveAuthor, writerRight } = await import(source);
   const peers = new Set<Socket>();
@@ -206,10 +206,10 @@ export async function simulatedAuthor(endpoint: string, file: string, identity: 
         identity, custody: async () => { await right(); },
         forward: async ({ path }: { path: string }, signal: AbortSignal) => {
           await right();
-          return path === "/health" ? health() : proxy(path, signal);
+          return path === "/health" ? health(signal) : proxy(path, signal);
         },
       };
-    });
+    }, async () => {});
   });
   await once(control.listen(endpoint), "listening");
   return { close: async () => {

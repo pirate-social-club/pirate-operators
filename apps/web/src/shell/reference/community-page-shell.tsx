@@ -42,6 +42,7 @@ import {
   type CommunityFeed,
   type CommunityPost,
 } from "./community-model.ts";
+import { shareLink } from "../../live/member-service.ts";
 export interface CommunityPageShellProps {
   community: CommunityData;
   following?: boolean;
@@ -344,7 +345,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
       label: "Share",
       run: () =>
         void shareCommunityLink(
-          props.shareUrl ?? window.location.href,
+          props.shareUrl ?? shareLink(window.location.href),
           community().name,
         ),
     },

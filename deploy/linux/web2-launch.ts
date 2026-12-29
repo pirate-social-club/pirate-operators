@@ -58,7 +58,6 @@ import {
   RESTORE_JOURNAL,
   classifyUpgradeJournal,
   discussionBlockingRecovery,
-  discussionReturnFiles,
   discussionUpgradeStaging,
   mergeRenewalExpectation,
   renewalCutoverPinFromBytes,
@@ -726,7 +725,6 @@ export async function verifyDiscussionServeRecovery(options: {
     planDirectory, maintenanceDirectory, entries, generation, original, trust,
     launchCanonicalDigest, upgradeDigest, upgradeReleaseSha256, previousUpgradeDigest,
   } = options;
-  if (discussionReturnFiles.some(name => entries.includes(name))) return false;
   try {
     await privateDirectory(planDirectory);
     const originalPlan = original.record.body;
@@ -875,7 +873,6 @@ export function createDiscussionLaunchHandler(options: DiscussionLaunchHandlerOp
         assert(ready() && !stopped() && live.generation === generation);
         await privateDirectory(planDirectory);
         const initialEntries = await readdir(planDirectory);
-        assert(!discussionReturnFiles.some(name => initialEntries.includes(name)));
         const restoreJournalRaw = await readTransient(RESTORE_JOURNAL, Number.POSITIVE_INFINITY);
         let journalRaw = await readTransient("web2-upgrade-journal.json");
         const cutoverRaw = await readTransient("web2-renewal-cutover.json", 4096);
@@ -905,8 +902,6 @@ export function createDiscussionLaunchHandler(options: DiscussionLaunchHandlerOp
             restoreJournalRaw,
             upgradeJournalRaw: journalRaw,
           });
-          const finalEntries = await readdir(planDirectory);
-          assert(!discussionReturnFiles.some(name => finalEntries.includes(name)));
           assert(!discussionOpened && ready() && !stopped());
           return { status: 425 as const };
         }
@@ -1849,12 +1844,10 @@ async function launch(
       feedOwner: placement.feedOwner.slice(2) };
     const bootId = randomBytes(32).toString("hex"), socket = join(scratch, mode + ".sock");
     let discussion: DiscussionLaunch | undefined;
-    const dormantRequest = mode === "serve" && discussionRequest(graph, { dormant: true });
     // Setup can request both features before the prize profile has been
     // activated. The activation restart supplies that effective profile.
-    const plans = dormantRequest && await readdir(graph.stateRoots.configuration!);
-    const returned = Boolean(plans && discussionReturnFiles.some(name => plans.includes(name)));
-    const request = dormantRequest && !returned ? discussionRequest(graph) : undefined;
+    const request = mode === "serve" ? discussionRequest(graph) : undefined;
+    const plans = request && await readdir(graph.stateRoots.configuration!);
     const parsedUpgradeForDiscussion = upgradeRaw ? (JSON.parse(upgradeRaw) as Web2NativeUpgrade) : undefined;
     const recoveryVerified = Boolean(
       request && plans && await verifyDiscussionServeRecovery({

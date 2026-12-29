@@ -669,7 +669,7 @@ if way == "reading":
     def slow(*args): print("ready", flush=True); time.sleep(0.7); return real(*args)
     os.path.samestat = slow
 if way != "root": m.Setup = Ends
-sys.exit(m.main([choices], m.Host() if way == "root" else Machine()))
+sys.exit(m.main([choices, "--without-comments"], m.Host() if way == "root" else Machine()))
 `;
 
 test("setup removes the provider key file on every exit", async t => {
@@ -796,7 +796,7 @@ class Begins(m.Setup):
     def space(self): pass
     def together(self, *names): raise m.Stop("reached_shipment", user=self.fixed["serviceUser"], made=made)
 m.Setup = Begins
-sys.exit(m.main([str(base / "choices.json")], Machine()))
+sys.exit(m.main([str(base / "choices.json"), "--without-comments"], Machine()))
 `;
 
 test("setup uses the account that has user ID 1000, and creates one only if there is none", async t => {
@@ -912,20 +912,84 @@ class Machine(m.Host):
         if name == "systemctl" and action == "enable": raise m.Stop("reached_docker")
         return 0, "enabled\\n" if action == "is-enabled" else "active\\n" if action == "is-active" else ""
 setup = m.Setup(Machine(), {"hostname": "a.example", "installDocker": True})
+setup.write = lambda path, data: journal.append(json.loads(data))
+journal, cut = [], sys.argv[3:] == ["cut"]
+if cut:  # The first run is gone while APT goes on and finishes.
+    real_packages, setup.packages = setup.packages, lambda *names: set() if installed() else real_packages(*names)
+    run = setup.h.run
+    def stopped(argv, **options):
+        run(argv, **options)
+        if "install" in argv: raise KeyboardInterrupt
+        return run(argv, **options)
+    setup.h.run = stopped
+    try: setup.engine()
+    except KeyboardInterrupt: pass
+    del setup.h.run, setup.packages
+    setup.done = journal[-1]
 try: setup.engine()
 except m.Stop as stop: print(json.dumps({"report": stop.report, "held": held}))
 `;
 
 test("setup holds the Docker packages it installed, says so, and holds no package that was there before", async () => {
-  const install = async (...before: string[]) => {
+  const install = async (before: string[] = [], ...cut: string[]) => {
     const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", INSTALLS, join(linux, "web2-host-setup-cli.py"),
-      ["unattended-upgrades", ...before].join(" ")]);
+      ["unattended-upgrades", ...before].join(" "), ...cut]);
     return stdout.trim().split("\n").map(row => JSON.parse(row) as object);
   };
   const all = ["containerd", "docker.io", "runc"], some = ["docker.io", "runc"];
   assert.deepEqual(await install(), [{ dockerPackagesHeld: all }, { report: { error: "reached_docker" }, held: all }]);
-  assert.deepEqual(await install("containerd"), [{ dockerPackagesHeld: some }, { held: some,
-    report: { error: "docker_packages_not_held", packages: ["containerd"], remedy: "sudo apt-mark hold containerd" } }]);
+  const refused = { held: some,
+    report: { error: "docker_packages_not_held", packages: ["containerd"], remedy: "sudo apt-mark hold containerd" } };
+  assert.deepEqual(await install(["containerd"]), [{ dockerPackagesHeld: some }, refused]);
+  // Stopped while APT installs: the next run still knows what was there before.
+  assert.deepEqual(await install([], "cut"), [{ dockerPackagesHeld: all }, { report: { error: "reached_docker" }, held: all }]);
+  assert.deepEqual(await install(["containerd"], "cut"), [{ dockerPackagesHeld: some }, refused]);
+});
+
+// A power cut can only be seen as an order: contents first, then the name, then the finished step.
+const SETTLES = `
+import hashlib, importlib.util, json, os, sys
+from pathlib import Path
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+base, seen = Path(sys.argv[2]), []
+from web2_host_setup_space import FILES
+source = base / "shipment"; source.mkdir()
+files = {}
+for name in sorted(FILES):
+    data = name.encode() * 1000
+    (source / name).write_bytes(data)
+    files[name] = dict(sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+index = json.dumps(dict(schema="pirate.web2-release-shipment/1", files=files)).encode()
+(source / "shipment.json").write_bytes(index)
+real_sync, real_link = os.fsync, os.link
+def fsync(fd):
+    info = os.fstat(fd); seen.append(("sync", info.st_ino, info.st_size)); real_sync(fd)
+def link(src, target, **rest):
+    info = os.stat(src); seen.append(("name", info.st_ino, info.st_size, Path(target).name)); real_link(src, target, **rest)
+os.fsync, os.link = fsync, link
+class Machine(m.Host):
+    def __init__(self): super().__init__(); self.setup = base / "setup"
+    def identity(self): return {}
+    def own(self, path): pass
+setup = m.Setup(Machine(), dict(hostname="a.example", shipment=dict(directory=str(source), sha256=hashlib.sha256(index).hexdigest())))
+setup.root.mkdir(parents=True)
+record = sys.modules["web2_host_setup_record"]
+real_settle = record.settle
+def settle(path): seen.append(("settled",)); real_settle(path)
+record.settle = settle
+real_save = setup.save
+setup.save = lambda *args: (seen.append(("done",)), real_save(*args))[1]
+setup.step("shipment", setup.shipment)
+named = [i for i, row in enumerate(seen) if row[0] == "name"]
+print(json.dumps(dict(names=sorted(seen[i][3] for i in named), early=[seen[i][3] for i in named if ("sync", *seen[i][1:3]) not in seen[:i]],
+                      end=[row[0] for row in seen if row[0] in ("settled", "done")])))
+`;
+
+test("a shipment file gets its name, and a step counts as done, only after the disk has the contents", async t => {
+  const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", SETTLES, join(linux, "web2-host-setup-cli.py"), await root(t)]);
+  const seen = JSON.parse(stdout.trim().split("\n").at(-1)!) as { names: string[]; early: string[]; end: string[] };
+  assert.deepEqual(seen, { early: [], end: ["settled", "done"], names: ["bootstrap-body.json", "image.tar", "release-build-manifest.json",
+    "release-primary.tar", "shipment.json", "web2-release-shipment-cli.py"] });
 });
 
 test("funding is read from the right chain and never sent", async t => {

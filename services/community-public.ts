@@ -99,6 +99,8 @@ export interface PublicReadPorts {
   configurationBlock?: () => Promise<VideoHead | undefined>;
   /** True when the configuration came from a provisional `latest` read before `safe`. */
   configurationProvisional?: () => Promise<boolean>;
+  /** The .eth page that the grant in this request's configuration read names for sharing. */
+  shareOrigin?: () => Promise<string | undefined>;
   manifestAvailable?: (hash: import("viem").Hex) => Promise<boolean>;
   /** The covers this community keeps for its songs. */
   artwork?: {

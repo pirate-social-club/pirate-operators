@@ -1337,7 +1337,7 @@ test(
       .click();
     await m1Page
       .getByRole("button", {
-        name: "Use Locked derivative song",
+        name: "Next",
         exact: true,
       })
       .click();
@@ -1368,7 +1368,7 @@ test(
       .click();
     await m1Page
       .getByRole("button", {
-        name: "Use Permitted reference song",
+        name: "Next",
         exact: true,
       })
       .click();

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prepare one fresh Linux host for a Web2 community, up to the attended Wizard.
 
-    sudo /usr/bin/python3 -I -B web2-host-setup-cli.py CHOICES [--approve DIGEST | --names | --stop-attended]
+    sudo /usr/bin/python3 -I -B web2-host-setup-cli.py CHOICES [--require-discussion APP_ID | --without-comments | --approve DIGEST | --names | --stop-attended]
 
 Pin this file before running it. It pins its own parts in `web2-host-setup/`, and
 runs none of them if one has changed. It needs only the Python standard library.
@@ -17,6 +17,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import signal
 import stat
 import subprocess
@@ -31,20 +33,21 @@ PRIMARY_REGISTRAR_SHA256 = "093f32f4110221df89b29c7e3bd04e0f9b31820dceeb701046e4
 # In load order. The digest of this file, which the operator compares, covers
 # every part. test/web2-host-setup-attended.test.ts prints the current values.
 PARTS = {
-    "base": "acb14b3a131d5a824a61c727ad0237039ab8ce89aff431a26cbd415bc211a302",
-    "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
+    "base": "596b472d44bac61869b29210496d9505bcdfa574b0c2bc05d8c7d35af5d5c60a",
+    "download": "5fed2527823107c4bd9bfb44161cd188375f78ae392f70ecf68dc39e3288392b",
     "updates": "85ee3be9c5c8a7609c5b1c75874b515b9d51082ed22165135f9ff62ace2e5040",
     "choices": "4ebc5f46a3945814a2d3ba0d5ed07a1c65539d978cc00d488d662e3ffc9325bb",
-    "host": "140bcf139e8670dfe3da5cd7787e1b7ca7f30d2d3f07cb2813463e9781a0c5ab",
-    "record": "ca0d05d07531d69cd539da87f5a7a216562578966a56359f96c99942e418c51b",
+    "host": "03e68cf33cd274bb25f255f3450a4cb46870b0d7e0a0f43992e56ee0c1df1d56",
+    "record": "36424f88829258eb60e2a2e220bc19f6a98ed5b9eeb7340b32baa69ea4735bb3",
     "room": "892f0ab71c04e0486f6f625853acbe768156811450d06617413f7edcaa7147f1",
     "space": "7fb04ef72eb9d38fed74bd5172d58dbdc115cce60b0dca787dc1bda9c1bb51b3",
-    "release": "ee80c3b54eeaf2ce781bdd6f8c8bac3754806615f90c8e69c95980fcba898d3d",
+    "release": "003a645138731fb69f62756c0772d9d45e0d232bce84cba76648293a0d8aae8d",
     "names": "3c0b9cac0f85622f2928a4893267febc802196d0d1be49167c2e915cad5d6fff",
-    "writer": "07a0799338cb73023593f1b80628f5fe2b6ff894ac45ef8edc7b9cf12cf8f4d3",
-    "compose": "f8eda8dcc5445614a4efcab8584eca8d5125ecfdcb5ea06cce289de6829768d7",
+    "writer": "f06c1ac01a43b0f12dfa1d2d3992cd67c11dfe4c6611fe5e530b03197c84ea7d",
+    "compose": "f0ed450594d610b90935bc980ca5bd80169a997d32e64b14c3ca6583605d1c1e",
     "approval": "df2b110076b172bf99f55f83eb09e94b98f731e13155a1fd6a8c2be4d334167b",
     "units": "f0642f10ef22ae0f4253244084c5111d1b8b8defec6eca3dc3069e39dc765e2a",
+    "private": "7ce8b207a52bcf59e550c63347e6f245b00bf5a8aa9939161cf9a743ea4a9c7c",
     "attended": "f87b13d115adfcf9cee494820e998a9b91d278c3517d0ba3a31e1510699f7934",
 }
 STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
@@ -77,12 +80,15 @@ from web2_host_setup_choices import KEY_AGAIN, load_choices, pinned, service_use
 from web2_host_setup_compose import ComposeSteps  # noqa: E402
 from web2_host_setup_host import Host  # noqa: E402
 from web2_host_setup_names import NamesSteps  # noqa: E402
+from web2_host_setup_private import PrivateLiveSteps  # noqa: E402
 from web2_host_setup_release import ReleaseSteps  # noqa: E402
 
 
-class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps):
+class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, PrivateLiveSteps, AttendedSteps):
     """The order of the steps. Each part holds the steps themselves."""
     asking = False  # Whether this run opens the names page.
+    agreed = None  # The app ID for comments that the first run names,
+    without = False  # or its word that the site has none.
 
     def program(self):
         folder = SELF.removesuffix("-cli.py")
@@ -129,6 +135,15 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
             fixed["hnsHostname"] = self.c["hnsHostname"]
         if "returning" in self.c:
             fixed["returning"] = self.c["returning"]["copySha256"]
+        agreed = self.agreed or self.done.get("choices", {}).get("discussionAppId")
+        without = self.without or "withoutComments" in self.done.get("choices", {})
+        require(not (agreed or without) or "returning" not in self.c, "discussion_requirement_return_refused")
+        if without:
+            fixed["withoutComments"] = True
+        if agreed:
+            # Record the ID before a services file is named, so a mismatch cannot be settled by restating it.
+            require("choices" in self.done or "services" not in self.c, "discussion_requirement_after_services")
+            fixed["discussionAppId"] = agreed
         self.fixed = fixed
         require(self.done.get("choices", fixed) == fixed, "choices_changed")
         # The copy must have a say first, so this name is fixed when the copy is in place.
@@ -141,12 +156,37 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
         self.name = "pirate-" + self.id[:80]
         self.owned(adopt)
 
+    def discussion(self):
+        """Compare the services file with the ID recorded before it. This cannot
+        prove who agreed the ID, or that the provider accepts it."""
+        agreed = self.fixed.get("discussionAppId")
+        if "withoutComments" in self.fixed:
+            if "services" in self.c:
+                try:
+                    chosen = json.loads(self.services())
+                except ValueError:
+                    chosen = None
+                require(type(chosen) is dict and "songEngagement" not in chosen, "comments_not_chosen",
+                        next="Nothing was prepared in this run. The first run said that this site has no comments, so the services file "
+                             "must be valid and have no songEngagement. Ask the service operator for the right file.")
+            print(json.dumps({"withoutComments": True}), flush=True)
+        if agreed is None:
+            return
+        if "services" in self.c:
+            try:
+                chosen = json.loads(self.services())["songEngagement"]
+            except (ValueError, KeyError, TypeError):
+                chosen = None
+            require(type(chosen) is dict and chosen.get("requested") is True
+                    and chosen == {"requested": True, "veryAppId": agreed}, "discussion_requirement_unmet",
+                    next="Nothing was prepared in this run. songEngagement in the services file must request discussion with the "
+                         "app ID that the first run recorded. Ask the service operator which ID is right.")
+        print(json.dumps({"requiredDiscussionAppId": agreed}), flush=True)
+
     def steps(self):
+        self.discussion()  # Before any step can use the services file.
         # A Unix socket path is limited to 107 bytes. Check before keys exist.
         require(len(str(self.keys / "agent/socket/temporary")) < 104, "choices_hostname_too_long")
-        if "returning" in self.c and "returned" in self.done:
-            require("playback" not in self.done and "playback_intent" not in self.done
-                    and not ("hostnameMode" in self.c and "live" in self.c["features"]), "private_live_return_refused")
         if self.asking:
             self.names_open()
         if "choices" in self.done:
@@ -172,7 +212,6 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
             trust = self.node("web2-host-compose-cli.ts", "--action", "primary-trust", "--request", self.root / "steps.json")
             require(trust == {"state": "challenge-only"}, "hns_primary_trust_unavailable")
         if "returning" in self.c:
-            require(not ("hostnameMode" in self.c and "live" in self.c["features"]), "private_live_return_refused")
             self.remove_opened()
         self.step("issuer", self.issuer)
         public = self.step("identities", self.identities)
@@ -190,6 +229,8 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
                 shown["hnsRecords"] = self.redirect()["records"]
             raise Stop("awaiting_services", 3, public=shown)
         self.saved = self.compose()  # Rechecked on every run.
+        if "playback" in self.done and "prepare" not in self.done:
+            self.private_start()
         if "returning" in self.c and "prepare" not in self.done:
             self.names_back()
         if "signed" not in self.done:
@@ -216,15 +257,14 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
         self.step("temporary_agent", self.temporary_agent)
         self.step("provisioned", self.provisioned)
         if "playback" in self.done:
-            # Staging cannot prove that either launch path has a working reader.
-            raise Stop("private_live_installation_required", ready=False,
-                       next="The site is closed. Setup still needs to install and verify the private playback right, "
-                            "author runtime, configurations, sockets and services before the Wizard can start.")
+            self.private_live()
         self.step("credential", self.credential)
         self.step("agent_unit", lambda: self.agent("emit-unit"))
         self.step("units", self.install_units)
         self.step("ready", self.ready)
         self.end_session()  # Nothing after setup may rely on its check.
+        if "playback" in self.done:
+            self.private_ready()  # On every run. A program or unit can have changed since.
         self.attend()
 
 
@@ -257,6 +297,16 @@ def check_return_choice(choices):
         os.close(folder)
 
 
+def require_comments_choice(choices, host, file):
+    """Comments cannot be added to a site later, so the first run must say. A return has the answer of the lost site, and
+    an installation begun by an older setup goes on without one. Before the provider key is taken or a folder is made."""
+    if "returning" in choices or os.path.lexists(host.setup / choices["hostname"].replace(".", "-") / "steps.json"):
+        return
+    command = f"sudo /usr/bin/python3 -I -B web2-host-setup-cli.py {shlex.quote(str(file))}"
+    raise Stop("comments_choice_required", next=f"Comments cannot be added later, so start with one of these two commands: "
+               f"{command} --require-discussion APP_ID (with comments, APP_ID is the agreed app) or {command} --without-comments")
+
+
 def main(args, host):
     key = setup = None
     try:
@@ -266,7 +316,10 @@ def main(args, host):
         try:
             stopping = args[1:] == ["--stop-attended"]
             naming = args[1:] == ["--names"]
-            choices = load_choices(args[0]) if len(args) in (1, 3) or stopping or naming else None
+            agreed = args[2] if len(args) == 3 and args[1] == "--require-discussion" else None
+            require(agreed is None or re.fullmatch("[A-Za-z0-9_-]{1,128}", agreed), "discussion_app_id_invalid")
+            without = args[1:] == ["--without-comments"]
+            choices = load_choices(args[0]) if len(args) in (1, 3) or stopping or naming or without else None
             if choices:
                 check_return_choice(choices)
             # Never take a recognition credential without its services file.
@@ -275,6 +328,8 @@ def main(args, host):
                 require(PRIMARY_REGISTRAR_SHA256
                         and ("recognition" not in choices or "services" in choices),
                         "hns_primary_trust_unavailable")
+            if choices and (len(args) == 1 or naming or args[1] == "--approve"):
+                require_comments_choice(choices, host, args[0])
             key = take_key(choices["recognition"]["credentials"]) if choices and "recognition" in choices else None
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, held)
@@ -282,9 +337,10 @@ def main(args, host):
         if len(args) == 3 and args[1] == "--approve":
             approve = pinned(args[2])
         else:
-            require(len(args) == 1 or stopping or naming, "usage: web2-host-setup-cli.py CHOICES [--approve DIGEST | --names | --stop-attended]")
+            require(len(args) == 1 or stopping or naming or agreed or without,
+                    "usage: web2-host-setup-cli.py CHOICES [--require-discussion APP_ID | --without-comments | --approve DIGEST | --names | --stop-attended]")
         setup = Setup(host, choices, approve, key)
-        setup.asking = naming
+        setup.asking, setup.agreed, setup.without = naming, agreed, without
         setup.main(stopping)
         return 0
     except Stop as stop:
