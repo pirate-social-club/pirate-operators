@@ -341,7 +341,8 @@ async function createSiteBundle() {
           args.importer.endsWith("/community-application.ts") ? { path: "publisher", namespace: "fixture" } : undefined);
         b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ resolveDir: process.cwd(), contents: `
           export * from "./services/first-song-runtime.ts";
-          export const firstSongRuntime = () => ({});
+          import { configuredSwarmLiveTransport } from "./services/community-live-swarm.ts";
+          export const firstSongRuntime = (env) => ({ liveTransport: configuredSwarmLiveTransport(env) ?? undefined });
         ` }));
       },
     }],
@@ -787,13 +788,18 @@ test("short silence, Resume, concurrent End and scheduled never cut off or doubl
   await putFile(mf, site.origin, host, broadcast.id, resumedCapture, "live.m3u8",
     new TextEncoder().encode(closingPlaylist), "application/vnd.apple.mpegurl");
 
+  const probesBeforeEnd = authorProbes;
   const endPromise = mf.dispatchFetch(site.origin + `/api/live/broadcast/${broadcast.id}/end`, {
     method: "POST",
     headers: { ...host, "x-live-capture": resumedCapture, "content-type": "application/json" },
     body: "{}",
   });
   await socEntered.promise;
-  // Even if grace expires while End holds the lease, scheduled must not cut off End or double-publish.
+  // Wait until End has passed author verification and entered finalize() before expiring grace.
+  await waitFor(async () => authorProbes > probesBeforeEnd, 5_000, "End author probe");
+  await new Promise(resolve => setTimeout(resolve, 150));
+  // Even if grace expires while the closing upload holds the lease and End is finalizing,
+  // scheduled must not cut off End or double-publish.
   await db.prepare(
     `UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?`,
   ).bind(Date.now() - 45_000, broadcast.id).run();
