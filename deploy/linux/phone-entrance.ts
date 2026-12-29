@@ -203,9 +203,11 @@ function readLimits() {
     // Mobile networks and Wi-Fi put many phones behind one address. Twenty can open
     // the feed at once, and more than half of the places stay for everybody else.
     short: allowance(24, 50, 320),
-    // One in-flight piece for each of 50 viewers, with 14 spare slots. A video keeps
-    // its slot while it plays. There is room for one more wave to wait.
+    // Songs and videos hold a place while they load. Keep them apart from Live.
     playback: allowance(24, 64, 32),
+    // Live pieces and playlists get their own 64 places (24 per address, 64 queued
+    // per address) so long-held songs/videos and feed bursts cannot push out a Live.
+    live: allowance(24, 64, 64),
     // Every page asks for one before anything else, and it takes no chain.
     proof: allowance(4, 10, 40),
   };
@@ -333,7 +335,7 @@ export async function applicationPools(p: PublicIngress, report: (reason?: strin
         assert(probe.authorized && probe.getPeerX509Certificate()?.fingerprint256 === leaf.fingerprint256 && valid());
       } finally { probe.destroy(); }
       const agent = new Agent({
-        keepAlive: true, maxTotalSockets: 114, maxSockets: 114, maxFreeSockets: 64,
+        keepAlive: true, maxTotalSockets: 178, maxSockets: 178, maxFreeSockets: 96,
         timeout: 4000, maxCachedSessions: 0, ca, servername: p.upstreamServerName,
         checkServerIdentity(host, cert) {
           const error = checkServerIdentity(host, cert);
@@ -526,7 +528,8 @@ async function serve(p: PublicIngress, pools: Awaited<ReturnType<typeof applicat
   const peer = h["x-phone-peer"];
   if (typeof peer !== "string" || !peer) return refuse(res, 403);
   const acquire = proof ? limits.proof :
-    kind === "audio" || kind === "video" || kind === "segment" ? limits.playback : limits.short;
+    kind === "audio" || kind === "video" ? limits.playback :
+    kind === "segment" || kind === "playlist" ? limits.live : limits.short;
   const queued = pools.observe ? performance.now() : 0, generation = pools.generation;
   if (!await acquire(peer, res) || res.destroyed) return;
   if (generation !== pools.generation) return refuse(res, 503);
