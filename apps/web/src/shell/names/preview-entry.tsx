@@ -139,12 +139,14 @@ function PreviewApp() {
   // Manage navigation (isolated from Setup TLD state)
   const [managePage, setManagePage] = createSignal<ManagePage>("list");
   const [manageWireTld, setManageWireTld] = createSignal("harbor");
+  const [managePriceBaselineRev, setManagePriceBaselineRev] = createSignal("");
 
   // Setup navigation (isolated from Manage TLD state)
   const [setupPage, setSetupPage] = createSignal<SetupPage>("list");
   const [setupWireTld, setSetupWireTld] = createSignal("harbor");
   const [setupPriceDraft, setSetupPriceDraft] = createSignal<SetupPriceDraft | null>(null);
   const [setupEditingLength, setSetupEditingLength] = createSignal(0);
+  const [setupToggleKey, setSetupToggleKey] = createSignal(0);
   const [setupAddedTld, setSetupAddedTld] = createSignal("");
   const [setupConnectName, setSetupConnectName] = createSignal("dock");
   const [setupConnectRecords, setSetupConnectRecords] = createSignal<OperatorTldRecordsJson | null>(null);
@@ -386,7 +388,13 @@ function PreviewApp() {
       }>("/api/preview/sign", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ tld: current.tld, call: current.response.call }),
+        body: JSON.stringify({
+          tld: current.tld,
+          call: current.response.call,
+          ...(current.postClaimsEnabled !== undefined
+            ? { setClaimsEnabled: current.postClaimsEnabled }
+            : {}),
+        }),
       });
       if (signRes.status !== 200 || !signRes.data.transactionHash) {
         setSheet({
@@ -420,24 +428,6 @@ function PreviewApp() {
           blockNumber: signRes.data.blockNumber ?? "",
         },
       ];
-      if (
-        current.postClaimsEnabled !== undefined &&
-        (resumeRes.data.status === "complete" || resumeRes.data.status === "noop")
-      ) {
-        const ok = await applyClaimsEnabled(current.tld, current.postClaimsEnabled);
-        if (!ok) {
-          setSheet({
-            ...current,
-            httpStatus: resumeRes.status,
-            response: resumeRes.data,
-            txHistory: nextHistory,
-            busy: false,
-            executionError: "Couldn’t update claims setting.",
-          });
-          await refreshAll();
-          return;
-        }
-      }
       setSheet({
         ...current,
         httpStatus: resumeRes.status,
@@ -452,6 +442,14 @@ function PreviewApp() {
         busy: false,
         executionError: "Couldn’t confirm.",
       });
+    }
+  }
+
+  function cancelSheet() {
+    const current = sheet();
+    setSheet(null);
+    if (current?.postClaimsEnabled !== undefined) {
+      setSetupToggleKey((k) => k + 1);
     }
   }
 
@@ -562,10 +560,11 @@ function PreviewApp() {
                   "rounded-md px-2.5 py-1 font-medium",
                   viewport() === "desktop" ? "bg-muted text-foreground" : "text-muted-foreground hover:text-foreground",
                 )}
-                onClick={() => {
-                  const wasMobile = viewport() === "mobile";
+                onClick={async () => {
+                  if (viewport() === "mobile") {
+                    await refreshAll();
+                  }
                   setViewport("desktop");
-                  if (wasMobile) void refreshAll();
                 }}
               >
                 Desktop
@@ -652,22 +651,29 @@ function PreviewApp() {
                   />
                 )}
               </Show>
-              <Show when={setupPage() === "tld" && setupSummary()}>
-                {(tld) => (
+              <Show
+                when={
+                  setupPage() === "tld" && setupSummary()
+                    ? { tld: setupSummary()!, key: setupToggleKey() }
+                    : undefined
+                }
+                keyed
+              >
+                {(entry) => (
                   <UsernameTldPage
-                    name={tld().name}
-                    claims={tld().claims}
+                    name={entry.tld.name}
+                    claims={entry.tld.claims}
                     price={setupPriceRange(
-                      setupPriceDraft()?.tld === tld().wireTld ? setupPriceDraft()!.prices : setupPrices(),
+                      setupPriceDraft()?.tld === entry.tld.wireTld ? setupPriceDraft()!.prices : setupPrices(),
                     )}
                     reserved={setupMappedOverrides().reserved.length + 1}
                     onBack={() => setSetupPage("list")}
-                    onClaims={(on) => void handleClaimsToggle(tld(), on, "setup")}
+                    onClaims={(on) => void handleClaimsToggle(entry.tld, on, "setup")}
                     onPrice={() => {
                       const policy = setupPolicy();
                       if (policy) {
                         setSetupPriceDraft({
-                          tld: tld().wireTld,
+                          tld: entry.tld.wireTld,
                           revision: policyRevisionKey(policy),
                           prices: mapPolicyToLengthPrices(policy),
                           dirty: false,
@@ -833,7 +839,10 @@ function PreviewApp() {
                     premium={manageMappedOverrides().premiums.length}
                     reserved={manageMappedOverrides().reserved.length + 1}
                     onClaims={(on) => void handleClaimsToggle(tld(), on, "manage")}
-                    onPrice={() => setManagePage("price")}
+                    onPrice={() => {
+                      setManagePriceBaselineRev(policyRevisionKey(managePolicy()));
+                      setManagePage("price");
+                    }}
                     onPremium={() => setManagePage("premium")}
                     onReserved={() => setManagePage("reserved")}
                     onGift={() => setManagePage("gift")}
@@ -841,14 +850,33 @@ function PreviewApp() {
                   />
                 )}
               </Show>
-              <Show when={managePage() === "price" && managePolicy()}>
-                {(policy) => (
+              <Show
+                when={
+                  managePage() === "price" && managePolicy()
+                    ? { policy: managePolicy()!, rev: policyRevisionKey(managePolicy()) }
+                    : undefined
+                }
+                keyed
+              >
+                {(entry) => (
                   <PricePage
-                    prices={managePrices()}
-                    percents={{ discount: "0", royalty: formatRoyaltyPercent(policy().royaltyBps) }}
+                    prices={mapPolicyToLengthPrices(entry.policy)}
+                    percents={{ discount: "0", royalty: formatRoyaltyPercent(entry.policy.royaltyBps) }}
                     forceMobile={viewport() === "mobile"}
                     onSave={(nextPrices: LengthPrices, nextPercents) => {
-                      const changes = buildC2PricingChanges(policy(), nextPrices as readonly PreviewNamePrice[], nextPercents.royalty);
+                      const latest = managePolicy();
+                      if (!latest) return;
+                      const latestRev = policyRevisionKey(latest);
+                      if (
+                        managePriceBaselineRev() &&
+                        managePriceBaselineRev() !== latestRev &&
+                        entry.rev !== latestRev
+                      ) {
+                        setManagePriceBaselineRev(latestRev);
+                        setNotice("Prices changed. Review the latest prices before saving.");
+                        return;
+                      }
+                      const changes = buildC2PricingChanges(latest, nextPrices as readonly PreviewNamePrice[], nextPercents.royalty);
                       if (Object.keys(changes).length === 0) {
                         setManagePage("tld");
                         return;
@@ -961,7 +989,7 @@ function PreviewApp() {
             if (current && (current.response.status === "complete" || current.response.status === "noop")) {
               finishSheet();
             } else {
-              setSheet(null);
+              cancelSheet();
             }
           }
         }}
@@ -1021,7 +1049,7 @@ function PreviewApp() {
                       when={isDone()}
                       fallback={
                         <>
-                          <Button variant="outline" onClick={() => setSheet(null)}>Cancel</Button>
+                          <Button variant="outline" onClick={cancelSheet}>Cancel</Button>
                           <Show when={isReady()}>
                             <Button disabled={current().busy} onClick={() => void confirmCurrentStep()}>
                               {current().busy ? "Confirming…" : "Confirm"}

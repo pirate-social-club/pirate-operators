@@ -339,11 +339,14 @@ test("Member Names local preview server connects C1a, C1b, C2, and local Anvil e
   assert.equal(shorterEditChanges.tiers[9]!.renewal, "250000");
 
   // 4f. Regression: gift renewal quote uses full policy.lengthPrices (actual visible length clamped
-  // to final repeating tier) and label-specific overrides, not clamped to 8-char row 0.
+  // to final repeating tier), emoji/punycode canonical visual length, and label-specific overrides.
   assert.equal(quoteGiftRenewalUsdm("lighthouse", tenTierPolicy, overridesRes.data), "0.25");
   assert.equal(quoteGiftRenewalUsdm("lighthous", tenTierPolicy, overridesRes.data), "0.5");
   assert.equal(quoteGiftRenewalUsdm("nightowl", tenTierPolicy, overridesRes.data), "1");
   assert.equal(quoteGiftRenewalUsdm("radio", tenTierPolicy, overridesRes.data), "180");
+  // Single emoji and its punycode form xn--qg8h are visually 1 character -> 1-char tier ($1000/yr)
+  assert.equal(quoteGiftRenewalUsdm("🌊", policyRes.data, overridesRes.data), "1000");
+  assert.equal(quoteGiftRenewalUsdm("xn--qg8h", policyRes.data, overridesRes.data), "1000");
   assert.equal(hasConfiguredPaidPrices(tenTierPolicy, overridesRes.data), true);
   assert.equal(
     formatGiftLockedTerms({

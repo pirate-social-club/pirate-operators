@@ -628,25 +628,100 @@ export function buildC2GiftChanges(label: string, recipient: string): C2WriteCha
   return { gift: { label: label.trim().toLowerCase(), recipient: recipient.trim() } };
 }
 
+const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/** Pure RFC 3492 punycode decoder (browser-safe, no node:url dependency). */
+function punycodeDecode(input: string): string | null {
+  const base = 36;
+  const tMin = 1;
+  const tMax = 26;
+  const skew = 38;
+  const damp = 700;
+  let n = 128;
+  let bias = 72;
+  let i = 0;
+  const output: number[] = [];
+
+  const delim = input.lastIndexOf("-");
+  const basicEnd = delim > 0 ? delim : 0;
+  for (let j = 0; j < basicEnd; j++) {
+    const code = input.charCodeAt(j);
+    if (code >= 0x80) return null;
+    output.push(code);
+  }
+
+  let index = basicEnd > 0 ? basicEnd + 1 : 0;
+  const len = input.length;
+  while (index < len) {
+    const oldi = i;
+    let w = 1;
+    for (let k = base; ; k += base) {
+      if (index >= len) return null;
+      const c = input.charCodeAt(index++);
+      const digit =
+        c >= 48 && c <= 57 ? c - 22 : c >= 65 && c <= 90 ? c - 65 : c >= 97 && c <= 122 ? c - 97 : base;
+      if (digit >= base) return null;
+      i += digit * w;
+      const t = k <= bias ? tMin : k >= bias + tMax ? tMax : k - bias;
+      if (digit < t) break;
+      w *= base - t;
+    }
+    const outLen = output.length + 1;
+    let delta = oldi === 0 ? Math.floor(i / damp) : (i - oldi) >> 1;
+    delta += Math.floor(delta / outLen);
+    let k = 0;
+    while (delta > ((base - tMin) * tMax) >> 1) {
+      delta = Math.floor(delta / (base - tMin));
+      k += base;
+    }
+    bias = k + Math.floor(((base - tMin + 1) * delta) / (delta + skew));
+    n += Math.floor(i / outLen);
+    i %= outLen;
+    if (n > 0x10ffff) return null;
+    output.splice(i++, 0, n);
+  }
+  return String.fromCodePoint(...output);
+}
+
+/** Browser-safe canonical label parser matching `parseNameLabel` (`ascii` + `visualLength`). */
+function parsePreviewLabel(raw: string): { ascii: string; display: string; visualLength: number } | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed.includes(".") || trimmed.includes("/") || trimmed.includes(" ")) return null;
+  let ascii: string;
+  try {
+    const host = new URL(`http://${trimmed}.invalid`).hostname;
+    if (!host.endsWith(".invalid")) return null;
+    ascii = host.slice(0, -".invalid".length);
+  } catch {
+    return null;
+  }
+  if (!/^[a-z0-9-]{1,63}$/u.test(ascii) || ascii.startsWith("-") || ascii.endsWith("-")) return null;
+  const display = ascii.startsWith("xn--") ? punycodeDecode(ascii.slice(4)) : ascii;
+  if (!display) return null;
+  let visualLength = 0;
+  for (const _ of GRAPHEME_SEGMENTER.segment(display)) visualLength++;
+  if (visualLength === 0) return null;
+  return { ascii, display, visualLength };
+}
+
 /** Quote the actual annual renewal price (in USDm display units) that V5 will lock for a gifted label,
- * using any label-specific override first, then the full policy.lengthPrices clamped to the final repeating tier. */
+ * using canonical `ascii` for override lookup and `visualLength` for tier lookup (matching `operator-write-plan.ts`). */
 export function quoteGiftRenewalUsdm(
   label: string,
   policy: OperatorPolicyJson | undefined,
   overrides: OperatorOverridesJson | undefined,
 ): string | undefined {
-  const clean = label.trim().toLowerCase();
-  if (!clean) return undefined;
+  const parsed = parsePreviewLabel(label);
+  if (!parsed) return undefined;
   const override = overrides?.overrides.find(
-    (item) => item.label === clean || item.displayLabel.toLowerCase() === clean,
+    (item) => item.label === parsed.ascii || item.displayLabel.toLowerCase() === parsed.display.toLowerCase(),
   );
   if (override && override.hasPremiumPrice && override.annualRenewalPrice !== null) {
     return formatUsdmUnits(override.annualRenewalPrice);
   }
   const tiers = policy?.lengthPrices;
   if (!tiers || tiers.length === 0) return undefined;
-  const visibleLength = [...clean].length;
-  const tier = tiers[Math.min(visibleLength, tiers.length) - 1]!;
+  const tier = tiers[Math.min(parsed.visualLength, tiers.length) - 1]!;
   return formatUsdmUnits(tier.annualRenewalPrice);
 }
 

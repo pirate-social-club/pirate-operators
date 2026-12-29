@@ -520,6 +520,7 @@ export async function startMemberNamesPreviewServer(options: PreviewServerOption
           const raw = await readIncomingBody(req);
           const body = JSON.parse(raw.toString("utf8")) as {
             tld?: string;
+            setClaimsEnabled?: boolean;
             call?: { chainId?: number; from?: string; to?: string; data?: string; value?: string };
           };
           const call = body.call;
@@ -587,6 +588,18 @@ export async function startMemberNamesPreviewServer(options: PreviewServerOption
           }
 
           await syncAllPolicyIndexes();
+
+          // Atomically update claims_enabled server-side when requested alongside setSalesEnabled
+          // so unmounting/closing the client mid-Confirm can never leave split claims/sales state.
+          if (typeof body.setClaimsEnabled === "boolean" && typeof body.tld === "string") {
+            const parsedTld = parseTldLabel(body.tld);
+            if (parsedTld) {
+              claimsDb
+                .prepare("UPDATE pirate_v4_tlds SET claims_enabled=?, updated_at_ms=? WHERE tld=? AND retired=0")
+                .run(body.setClaimsEnabled ? 1 : 0, Date.now(), parsedTld);
+            }
+          }
+
           return jsonResponse(res, 200, {
             transactionHash: txHash,
             blockNumber: receipt.blockNumber.toString(),
