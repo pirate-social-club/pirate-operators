@@ -103,6 +103,10 @@ After a power cut the Wizard opens again. Continue there.
 
 Nobody can post when the site starts, and Study, Karaoke and Dance are off. Keep the Wizard's page open until it says that the community is live. It first puts the owner's permission to publish in force again. If the community used Study, Karaoke or Dance, it then looks on the chain for what the owner approved for them and switches them on again. The owner signs nothing more for this.
 
+Study, Karaoke and Dance come back only if the chain still names the contract, the owner and the settings that are in the copy. If one of them is different, the Wizard cannot make the new plan and answers `install_current_authority_changed`. The site then does not start at all. Practice that was switched on after the copy was made is such a case, so use the newest copy.
+
+Members go on with the Study lessons that were half finished in the copy. Karaoke takes that were being sung are settled. For this, setup takes from the copy the release that the site was first installed with and the time window of its Karaoke tickets, as every upgrade does. The owner does not sign these values: the community's own issuer signed them, before the loss and again now. A site that was upgraded and then returned with an earlier version of setup has the wrong values for good. There a half-finished lesson says that it cannot be opened again and offers a new one.
+
 ### A community with a Handshake address
 
 This applies when the community's own address is a Handshake name, not when a Handshake name only leads to an ordinary domain. The copy holds the last approval of the registrar, but it names the old server. The site stays closed to members until there is one for the new server. A rebuilt server that kept its address needs one too, because the approval also names the machine.
@@ -112,10 +116,6 @@ This applies when the community's own address is a Handshake name, not when a Ha
 3. The Wizard shows the address of this server and asks for one more signature. The owner signs it with the same wallet. If the registrar is not ready yet, the Wizard keeps the request and asks again by itself.
 
 The site opens when the approval has arrived. A lost registrar database is restored first. Without the community's earlier approval in it, the registrar refuses, and nothing on the site's side replaces that.
-
-Study, Karaoke and Dance come back only if the chain still names the contract, the owner and the settings that are in the copy. If one of them is different, the Wizard cannot make the new plan and answers `install_current_authority_changed`. The site then does not start at all. Practice that was switched on after the copy was made is such a case, so use the newest copy.
-
-Members go on with the Study lessons that were half finished in the copy. Karaoke takes that were being sung are settled. For this, setup takes from the copy the release that the site was first installed with and the time window of its Karaoke tickets, as every upgrade does. The owner does not sign these values: the community's own issuer signed them, before the loss and again now. A site that was upgraded and then returned with an earlier version of setup has the wrong values for good. There a half-finished lesson says that it cannot be opened again and offers a new one.
 
 ## 5. The owner starts what is on hold
 
