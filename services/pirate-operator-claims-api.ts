@@ -154,7 +154,7 @@ function resolveExpectedScopeHash(options: OperatorClaimsApiOptions, v: Awaited<
   } catch { return null; }
 }
 
-async function verifyOpenChainAndSigner(options: OperatorClaimsApiOptions, communityId: Hex, row: StoredTldRecord) {
+async function verifyOpenChain(options: OperatorClaimsApiOptions, communityId: Hex, row: StoredTldRecord) {
   let v: Awaited<ReturnType<typeof verifySharedSourceV4>>, latest: PinnedV4Reader;
   try {
     v = await verifySharedSourceV4(options.sourceOptions);
@@ -190,12 +190,15 @@ async function verifyOpenChainAndSigner(options: OperatorClaimsApiOptions, commu
   if (!s.scope.enabled || s.scope.namespaceAuthorizationHash.toLowerCase() !== a.authorizationHash.toLowerCase() ||
       s.scope.namespaceAuthorizationRevision !== a.bindingRevision || !expectedScopeHash ||
       s.scope.authorizationHash.toLowerCase() !== expectedScopeHash.toLowerCase()) throw new ApiIssue(409, "scope_not_authorized");
-  const signer = await options.verifySignerConfig(row.tld);
-  if (!signer.ok) throw new ApiIssue(409, signer.reason || "signer_not_ready");
-  if (validUntil <= v.checkTime()) throw new ApiIssue(409, "authority_lapsed");
   await Promise.all([latest.verifyCanonical(), v.finish()]);
   if (validUntil <= v.checkTime()) throw new ApiIssue(409, "authority_lapsed");
   return { salesEnabled: s.sale.salesEnabled, validUntil, checkTime: v.checkTime };
+}
+
+async function verifyOpenChainAndSigner(options: OperatorClaimsApiOptions, communityId: Hex, row: StoredTldRecord) {
+  const signer = await options.verifySignerConfig(row.tld);
+  if (!signer.ok) throw new ApiIssue(409, signer.reason || "signer_not_ready");
+  return verifyOpenChain(options, communityId, row);
 }
 
 /** Unmounted operator HTTP handler for GET/POST `/api/pirate-names/operator/tlds/:tld/claims-enabled`. */
@@ -236,18 +239,26 @@ export async function operatorClaimsApi(request: Request, options: OperatorClaim
     const openCheck = desired ? await verifyOpenChainAndSigner(options, scope.communityId, row) : null;
     const rechecked = authorizeForTld(await (options.recheckAuthorization ?? options.authenticate)(request), row.tld);
     if (openCheck && openCheck.validUntil <= openCheck.checkTime()) throw new ApiIssue(409, "authority_lapsed");
+    let salesEnabled: boolean | null = openCheck?.salesEnabled ?? null;
     const auditId = deriveClaimsAuditId(scopeKey);
     const res = await options.claimWriter.setClaimsEnabled({
       tld: row.tld, enabled: desired, expectedEnrollmentEpoch: row.enrollmentEpoch, expectedUpdatedAtMs: row.updatedAtMs,
       ...(openCheck ? { notAfterUnixSec: openCheck.validUntil, nowUnixSec: openCheck.checkTime } : {}), scopeKey,
+      beforeCommit: async () => {
+        authorizeForTld(await (options.recheckAuthorization ?? options.authenticate)(request), row.tld);
+        if (!desired) return;
+        const fresh = await verifyOpenChain(options, scope.communityId, row);
+        salesEnabled = fresh.salesEnabled;
+        return { observedSalesEnabled: fresh.salesEnabled, notAfterUnixSec: fresh.validUntil, nowUnixSec: fresh.checkTime };
+      },
       audit: {
         auditId, actorId: rechecked.actorId || actor.actorId, actorRole: rechecked.role, timestampMs: options.nowMs?.() ?? Date.now(),
         ...scope, tld: row.tld, namespaceId: row.namespaceId, enrollmentEpoch: row.enrollmentEpoch,
-        beforeClaimsEnabled: row.claimsEnabled, afterClaimsEnabled: desired, observedSalesEnabled: openCheck?.salesEnabled ?? null, outcome: "completed",
+        beforeClaimsEnabled: row.claimsEnabled, afterClaimsEnabled: desired, observedSalesEnabled: salesEnabled, outcome: "completed",
       },
     });
     if (!res.ok) throw new ApiIssue(res.reason === "tld_not_found" ? 404 : 409, res.reason);
-    return json({ claimsEnabled: res.claimsEnabled, changed: true, version: res.updatedAtMs, enrollmentEpoch: row.enrollmentEpoch, salesEnabled: openCheck?.salesEnabled ?? null, existingClaimsPreserved: true, auditId });
+    return json({ claimsEnabled: res.claimsEnabled, changed: true, version: res.updatedAtMs, enrollmentEpoch: row.enrollmentEpoch, salesEnabled, existingClaimsPreserved: true, auditId });
   } catch (error) {
     if (error instanceof ApiIssue) return json({ error: error.message }, error.status);
     return json({ error: "internal_error" }, 503);

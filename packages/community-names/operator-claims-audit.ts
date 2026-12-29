@@ -11,10 +11,12 @@ export interface OperatorClaimsAuditEntry {
   readonly beforeClaimsEnabled: boolean; readonly afterClaimsEnabled: boolean;
   readonly observedSalesEnabled: boolean | null; readonly outcome: "completed";
 }
+export type BeforeCommitResult = { observedSalesEnabled?: boolean | null; notAfterUnixSec?: bigint; nowUnixSec?: () => bigint } | void;
 export interface SerializedClaimsWriterPort {
   setClaimsEnabled(input: {
     tld: string; enabled: boolean; expectedEnrollmentEpoch: number; expectedUpdatedAtMs: number;
-    notAfterUnixSec?: bigint; nowUnixSec?: () => bigint; scopeKey: string; audit: OperatorClaimsAuditEntry;
+    notAfterUnixSec?: bigint; nowUnixSec?: () => bigint; beforeCommit?: () => Promise<BeforeCommitResult>;
+    scopeKey: string; audit: OperatorClaimsAuditEntry;
   }): Promise<{ ok: true; claimsEnabled: boolean; updatedAtMs: number } | { ok: false; reason: "tld_not_found" | "tld_retired" | "enrollment_changed" | "version_changed" | "authority_lapsed" }>;
 }
 
@@ -44,13 +46,18 @@ const mapAudit = (r: Record<string, unknown>): OperatorClaimsAuditEntry => ({
 });
 
 /** Atomically update `pirate_v4_tlds.claims_enabled` and insert the durable audit row in ONE
- * `BEGIN IMMEDIATE` transaction in the claims SQLite DB. The claim server runs this inside its
- * own serialized queue and updates its in-memory TLD routing cache after commit. */
-export function writeClaimsEnabledWithAudit(
+ * `BEGIN IMMEDIATE` transaction in the claims SQLite DB. Runs `beforeCommit` right before
+ * `BEGIN IMMEDIATE`. The claim server runs this inside its serialized queue and updates its
+ * in-memory TLD routing cache after commit. */
+export async function writeClaimsEnabledWithAudit(
   claimsDbPath: string,
   input: Parameters<SerializedClaimsWriterPort["setClaimsEnabled"]>[0],
   nowMs: () => number = Date.now,
-): Awaited<ReturnType<SerializedClaimsWriterPort["setClaimsEnabled"]>> {
+): ReturnType<SerializedClaimsWriterPort["setClaimsEnabled"]> {
+  const fresh = await input.beforeCommit?.();
+  const notAfter = fresh?.notAfterUnixSec ?? input.notAfterUnixSec;
+  const nowUnix = fresh?.nowUnixSec ?? input.nowUnixSec;
+  const observedSales = fresh && "observedSalesEnabled" in fresh ? (fresh.observedSalesEnabled ?? null) : input.audit.observedSalesEnabled;
   const db = new DatabaseSync(claimsDbPath);
   try {
     db.exec("PRAGMA busy_timeout=150");
@@ -67,7 +74,7 @@ export function writeClaimsEnabledWithAudit(
       if (Number(row.retired) !== 0) return abort("tld_retired");
       if (Number(row.enrollment_epoch) !== input.expectedEnrollmentEpoch) return abort("enrollment_changed");
       if (Number(row.updated_at_ms) !== input.expectedUpdatedAtMs) return abort("version_changed");
-      if (input.notAfterUnixSec !== undefined && input.nowUnixSec && input.notAfterUnixSec <= input.nowUnixSec()) return abort("authority_lapsed");
+      if (notAfter !== undefined && nowUnix && notAfter <= nowUnix()) return abort("authority_lapsed");
       const nextMs = Math.max(nowMs(), input.expectedUpdatedAtMs + 1);
       const upd = db.prepare("UPDATE pirate_v4_tlds SET claims_enabled=?, updated_at_ms=? WHERE tld=? AND retired=0 AND enrollment_epoch=? AND updated_at_ms=?")
         .run(input.enabled ? 1 : 0, nextMs, input.tld, input.expectedEnrollmentEpoch, input.expectedUpdatedAtMs);
@@ -77,7 +84,7 @@ export function writeClaimsEnabledWithAudit(
         a.auditId.toLowerCase(), input.scopeKey, a.actorId, a.actorRole, nextMs, a.communityId.toLowerCase(),
         a.chainId, a.registry, a.tld, a.namespaceId.toLowerCase(), a.enrollmentEpoch,
         a.beforeClaimsEnabled ? 1 : 0, input.enabled ? 1 : 0,
-        a.observedSalesEnabled === null ? null : a.observedSalesEnabled ? 1 : 0, "completed",
+        observedSales === null ? null : observedSales ? 1 : 0, "completed",
       );
       db.exec("COMMIT");
       return { ok: true, claimsEnabled: input.enabled, updatedAtMs: nextMs };

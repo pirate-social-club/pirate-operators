@@ -155,7 +155,7 @@ test("Operator claimsEnabled route (single-transaction): auth, CSRF, GET agreeme
         writerCalls += 1;
         if (beforeWriterMutate) await beforeWriterMutate();
         clockMs += 100;
-        const result = writeClaimsEnabledWithAudit(claimsDbPath, input, () => clockMs);
+        const result = await writeClaimsEnabledWithAudit(claimsDbPath, input, () => clockMs);
         if (result.ok) {
           // Sync running claim server's in-memory `tldEntries` cache without bumping version twice.
           const savedClock = clockMs;
@@ -561,5 +561,104 @@ test("Operator claimsEnabled route (single-transaction): auth, CSRF, GET agreeme
     assert.equal(finalGet.data.salesHeadAgreement, "agreed");
     assert.equal(finalGet.data.recentAudits.length, 2);
     assert.equal(listOperatorClaimsAudits(claimsDbPath, `${COMMUNITY_ID.toLowerCase()}:31337:${stack.registry.toLowerCase()}:${stack.source.deployment.blockNumber}:fleet:${fleet.namespaceId.toLowerCase()}:1`).length, 2);
+  });
+
+  await t.test("Harm 3 regressions: actor revoked while queued in writer AND chain paused during verifySignerConfig (split & settled)", async () => {
+    // 1. Actor revoked while waiting in claimWriter queue -> 403 with zero mutation & zero audit (both Stop and Open)
+    const verOpen = readRow("fleet").updatedAtMs;
+    const auditsBefore = (await callApi("GET", "fleet", undefined, { auth: "admin" })).data.recentAudits.length;
+    let revokedInQueue = false;
+    beforeWriterMutate = () => { revokedInQueue = true; };
+    try {
+      const stopRevoked = await callApi("POST", "fleet", { claimsEnabled: false, reviewedVersion: verOpen }, {
+        auth: "admin",
+        patch: {
+          recheckAuthorization: () => revokedInQueue
+            ? { status: "forbidden" }
+            : { status: "authenticated", actorId: "admin-1", role: "community_admin", csrfVerified: true },
+        },
+      });
+      assert.equal(stopRevoked.status, 403);
+      assert.equal(readRow("fleet").claimsEnabled, true);
+      assert.equal((await callApi("GET", "fleet", undefined, { auth: "admin" })).data.recentAudits.length, auditsBefore);
+    } finally {
+      beforeWriterMutate = undefined;
+    }
+
+    // Move to closed for Open tests
+    const stopOk = await callApi("POST", "fleet", { claimsEnabled: false, reviewedVersion: verOpen }, { auth: "admin" });
+    assert.equal(stopOk.status, 200);
+    const closedVer = stopOk.data.version as number;
+    const auditsClosed = (await callApi("GET", "fleet", undefined, { auth: "admin" })).data.recentAudits.length;
+
+    revokedInQueue = false;
+    beforeWriterMutate = () => { revokedInQueue = true; };
+    try {
+      const openRevoked = await callApi("POST", "fleet", { claimsEnabled: true, reviewedVersion: closedVer }, {
+        auth: "admin",
+        patch: {
+          recheckAuthorization: () => revokedInQueue
+            ? { status: "forbidden" }
+            : { status: "authenticated", actorId: "admin-1", role: "community_admin", csrfVerified: true },
+        },
+      });
+      assert.equal(openRevoked.status, 403);
+      assert.equal(readRow("fleet").claimsEnabled, false);
+      assert.equal((await callApi("GET", "fleet", undefined, { auth: "admin" })).data.recentAudits.length, auditsClosed);
+    } finally {
+      beforeWriterMutate = undefined;
+    }
+
+    // 2. Chain paused during verifySignerConfig: split (safe unpaused, latest paused -> 409 heads_unsettled) AND settled (-> 409 authority_paused)
+    const snapSplitPause = await stack.testClient.snapshot();
+    try {
+      const preSafe = await stack.publicClient.getBlock({ blockTag: "safe" });
+      const splitPause = await callApi("POST", "fleet", { claimsEnabled: true, reviewedVersion: closedVer }, {
+        auth: "admin",
+        patch: {
+          verifySignerConfig: async () => {
+            lagSafeHex = `0x${preSafe.number.toString(16)}`;
+            const now = await stack.currentNow();
+            const pauseAtt = {
+              ...fleet.attestation, action: AttestationActionV5.Pause, controller: zeroAddress,
+              expectedRevision: 1n, observedAt: now, validUntil: 0n, submitBy: now + 3600n,
+            };
+            await stack.writeReg(1, "pauseNamespace", [pauseAtt, await stack.signAttestation(pauseAtt)]);
+            return { ok: true };
+          },
+        },
+      });
+      assert.equal(splitPause.status, 409);
+      assert.equal(splitPause.data.error, "heads_unsettled");
+      assert.equal(readRow("fleet").claimsEnabled, false);
+    } finally {
+      lagSafeHex = undefined;
+      await stack.testClient.revert({ id: snapSplitPause });
+    }
+
+    const snapSettledPause = await stack.testClient.snapshot();
+    try {
+      const settledPause = await callApi("POST", "fleet", { claimsEnabled: true, reviewedVersion: closedVer }, {
+        auth: "admin",
+        patch: {
+          verifySignerConfig: async () => {
+            const now = await stack.currentNow();
+            const pauseAtt = {
+              ...fleet.attestation, action: AttestationActionV5.Pause, controller: zeroAddress,
+              expectedRevision: 1n, observedAt: now, validUntil: 0n, submitBy: now + 3600n,
+            };
+            await stack.writeReg(1, "pauseNamespace", [pauseAtt, await stack.signAttestation(pauseAtt)]);
+            await stack.settle();
+            return { ok: true };
+          },
+        },
+      });
+      assert.equal(settledPause.status, 409);
+      assert.equal(settledPause.data.error, "authority_paused");
+      assert.equal(readRow("fleet").claimsEnabled, false);
+      assert.equal((await callApi("GET", "fleet", undefined, { auth: "admin" })).data.recentAudits.length, auditsClosed);
+    } finally {
+      await stack.testClient.revert({ id: snapSettledPause });
+    }
   });
 });

@@ -71,13 +71,15 @@ from server options (`parseSharedRegistrySourceV4`), rejecting chain `4326`
 pre-checks (`assertScopeMatches`).
 
 `packages/community-names/operator-claims-audit.ts` provides
-`writeClaimsEnabledWithAudit`, which updates `pirate_v4_tlds` (guarding
+`writeClaimsEnabledWithAudit`, which awaits `input.beforeCommit?.()` right
+before `BEGIN IMMEDIATE`, then updates `pirate_v4_tlds` (guarding
 `retired = 0`, `enrollment_epoch`, `updated_at_ms`, and `notAfterUnixSec`) and
 inserts the completed `operator_claims_audit` row inside ONE `BEGIN IMMEDIATE`
 SQLite transaction in the claims database: either both commit together or
-neither does. When mounted, the running claim server executes this writer
-inside its own serialized queue and updates its in-memory TLD routing cache
-after commit.
+neither does. When mounted, the running claim server (or any custom
+`SerializedClaimsWriterPort`) must execute `await input.beforeCommit?.()` after
+waiting for its serialized queue and immediately before starting the commit
+transaction, then update its in-memory TLD routing cache after commit.
 
 Unchanged requests (`row.claimsEnabled === desired`) short-circuit before Open
 RPC checks, skipping `claimWriter` and audit insertion and returning `200` with
