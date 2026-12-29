@@ -37,7 +37,7 @@ PARTS = {
     "download": "5fed2527823107c4bd9bfb44161cd188375f78ae392f70ecf68dc39e3288392b",
     "updates": "85ee3be9c5c8a7609c5b1c75874b515b9d51082ed22165135f9ff62ace2e5040",
     "choices": "4ebc5f46a3945814a2d3ba0d5ed07a1c65539d978cc00d488d662e3ffc9325bb",
-    "host": "03e68cf33cd274bb25f255f3450a4cb46870b0d7e0a0f43992e56ee0c1df1d56",
+    "host": "d74a93fd43c5c9e43a14d9de517a2c93ff56c873a896b331058b03711ed2ec25",
     "record": "36424f88829258eb60e2a2e220bc19f6a98ed5b9eeb7340b32baa69ea4735bb3",
     "room": "892f0ab71c04e0486f6f625853acbe768156811450d06617413f7edcaa7147f1",
     "space": "7fb04ef72eb9d38fed74bd5172d58dbdc115cce60b0dca787dc1bda9c1bb51b3",
@@ -99,6 +99,8 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, PrivateLiveSt
 
     def main(self, stop_attended=False):
         self.h.check()
+        if "dance" in self.c["features"] and not stop_attended:
+            self.h.dance_tools()
         if "serviceUser" not in self.c:
             self.c["serviceUser"] = service_user(self.h.resident() or "pirate")
         if not stop_attended and not os.path.lexists(self.root / "steps.json"):

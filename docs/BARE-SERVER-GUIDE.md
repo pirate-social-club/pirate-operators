@@ -393,7 +393,7 @@ getent passwd 1000
 sudo ufw status
 ```
 
-If the site will have Dance, also run `sudo apt-get install --yes ffmpeg` now and check that `ffmpeg -version` and `ffprobe -version` both say 6.1, because the service does not start with Dance without that version of both.
+If the site will have Dance, also run `sudo apt-get install --yes ffmpeg` now and check that `ffmpeg -version` and `ffprobe -version` both say 6.1, because setup and the service refuse Dance without that version of both.
 
 Nothing may listen on ports 80 and 443. If `ufw` is active, run `sudo ufw allow 80/tcp` and `sudo ufw allow 443/tcp`. If user ID `1000` exists, setup uses that account for the site. On a fresh Ubuntu server it is often the administrator’s own account. That works. If it belongs to something else, use another server.
 

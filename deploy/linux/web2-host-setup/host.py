@@ -36,6 +36,7 @@ class Host:
     docker = "/usr/bin/docker"
     socket = "/run/docker.sock"
     docker_data, containerd_data = "/var/lib/docker", "/var/lib/containerd"
+    ffmpeg, ffprobe = "/usr/bin/ffmpeg", "/usr/bin/ffprobe"
     # Roots of the one certificate authority that the policy selects. The whole
     # system bundle fails the lifetime check on an unrelated expiring root.
     roots = tuple(f"/usr/share/ca-certificates/mozilla/ISRG_Root_{name}.crt" for name in ("X1", "X2"))
@@ -49,6 +50,25 @@ class Host:
         require(os.path.isdir("/run/systemd/system"), "systemd_required")
         for tool in ("/usr/bin/openssl", "/usr/bin/tar", "/usr/bin/systemd-run", *self.roots):
             require(os.path.exists(tool), "host_tool_missing", path=tool)
+
+    def dance_tools(self):
+        """The same demand as community-dance-renderer-ffmpeg.ts, which the service
+        makes only at its start, after both approvals."""
+        def says(*argv):
+            try:
+                return self.run(argv, seconds=60)[1]
+            except (OSError, Stop, subprocess.TimeoutExpired):
+                return ""
+        found = {}
+        for name, path in (("ffmpeg", self.ffmpeg), ("ffprobe", self.ffprobe)):
+            version = re.match(name + r"\s+version\s+(\S+)", says(path, "-version"))
+            found[name] = version[1] if version else "no answer"
+        encoders = says(self.ffmpeg, "-hide_banner", "-encoders")
+        require(re.match(r"n?6\.1(?!\d)", found["ffmpeg"]) and found["ffmpeg"] == found["ffprobe"]
+                and all(re.search(rf"^\s*[A-Z.]{{6}}\s+{name}\b", encoders, re.M) for name in ("libx264", "aac")),
+                "dance_tools_missing", **found,
+                next="Dance needs ffmpeg and ffprobe of the same version 6.1, with the encoders libx264 and aac. "
+                     "Run sudo apt-get install --yes ffmpeg, then this command again. This run started no step.")
 
     def resident(self):
         """The account that already has the service account's user ID, if any."""
