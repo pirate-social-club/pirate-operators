@@ -41,8 +41,10 @@ Every `POST` fails closed unless `Origin` strictly matches `trustedOrigin`,
 and when `options.verifyCsrf` is provided `(await options.verifyCsrf(request)) === true`
 (otherwise `auth.csrfVerified === true`, else `403 csrf_failed`). Immediately
 before calling `claimWriter`, the handler rechecks authorization via
-`options.recheckAuthorization ?? options.authenticate` and re-verifies
-authority `validUntil` freshness for Open requests.
+`options.recheckAuthorization ?? options.authenticate`, re-verifies authority
+`validUntil` freshness after audit reservation, and passes `notAfterUnixSec`
+and `nowUnixSec` into `SerializedClaimsWriterPort.setClaimsEnabled` so the
+serialized writer enforces the deadline right before mutating `pirate_v4_tlds`.
 
 ## Combined Changes vs Independent Local Stop
 
@@ -72,12 +74,17 @@ in-memory routing state.
 
 Unchanged requests (`row.claimsEnabled === desired`) short-circuit before Open
 RPC checks, skipping `claimWriter` and audit insertion and returning `200` with
-`changed: false`. Before mutating `claimWriter`, `packages/community-names/operator-claims-audit.ts`
-atomically reserves both scoped `(scopeKey, requestId)` idempotency and a
-pending audit row in SQLite `BEGIN IMMEDIATE` (refusing to install into a
-claims or policy DB) so a locked audit DB aborts with `503` without un-audited
-mutation, overlapping identical requests return `409 request_in_progress`, and
-conflicting payloads return `409 request_id_conflict`.
+`changed: false`. Overlapping in-flight requests for the same `(scopeKey, requestId)`
+are serialized in-process (`409 request_in_progress` for identical payloads,
+`409 request_id_conflict` for conflicting payloads), while SQLite
+`operator_claims_idempotency` stores only completed responses. Inside a
+per-scope commit lock, `packages/community-names/operator-claims-audit.ts`
+inserts a commit-scoped `outcome = 'pending'` audit row (with `expected_version`
+and original `observed_sales_enabled`) strictly before calling `claimWriter`
+(aborting `503` if locked). Both `GET` and `POST` reconcile orphaned pending
+audits automatically: if `currentVersion > expected_version`, the audit is
+promoted to `completed` with its original `observed_sales_enabled` and
+completed idempotency response; otherwise the unapplied pending row is deleted.
 
 ## Verification
 
