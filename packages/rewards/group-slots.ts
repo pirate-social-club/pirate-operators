@@ -108,10 +108,11 @@ export async function bindSeal(store: RewardStore, id: string, openingHash: stri
     bytes32(seal.transactionHash), sender(store));
 }
 
-// A closed roster has exactly one valid seal. Without a local closed roster,
-// return undefined so a timely on-chain seal from before a copy return is kept.
+// A closed roster has exactly one valid seal. Without a local closed roster
+// (and, for a managed sender, our own stored seal intent proving closure came
+// before the nonce was spent), return undefined so a timely on-chain seal is kept.
 async function onlySeal(
-  store: RewardStore, input: RewardOfferInput, row: OfferRow | null,
+  store: RewardStore, input: RewardOfferInput, row: OfferRow | null, slot: Slot,
 ) {
   if (row?.state !== "closed") return undefined;
   const snapshot = await store.statement(
@@ -119,7 +120,15 @@ async function onlySeal(
     store.program, input.offerId,
   ).first<string>("snapshot_hash");
   insist(row.entries_json && snapshot, "reward_disposition_conflict", 409);
-  return sealCommitment(store.profile, input, row.entries_json, snapshot);
+  const commitment = sealCommitment(store.profile, input, row.entries_json, snapshot);
+  if (store.profile.drawingWallet !== undefined) {
+    const intent = await store.statement(
+      "SELECT kind,commitment FROM reward_drawing_intents WHERE sender=? AND nonce=?",
+      sender(store), slot.seal_nonce,
+    ).first<{ kind: string; commitment: string }>();
+    if (intent?.kind !== "seal" || intent.commitment !== commitment) return undefined;
+  }
+  return commitment;
 }
 
 // The terminal offer is the durable disposition, including for an opening
@@ -163,7 +172,7 @@ export async function resolveMissed(
     insist(managed ? verifyReleased : source.verifyMissed, "reward_sources_not_qualified", 503);
     const proof = managed
       ? await verifyReleased!(input.purchaseHash, nextHash, {
-        cutoffAt: input.cutoffAt, beforeMs, seal: await onlySeal(store, input, row) })
+        cutoffAt: input.cutoffAt, beforeMs, seal: await onlySeal(store, input, row, slot) })
       : await source.verifyMissed!(input.purchaseHash, nextHash, beforeMs);
     insist(proof.first.transactionHash === input.purchaseHash && proof.second.transactionHash === nextHash &&
       proof.first.nonce === slot.opening_nonce && proof.second.nonce === slot.seal_nonce &&

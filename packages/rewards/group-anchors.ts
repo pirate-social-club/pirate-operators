@@ -104,9 +104,15 @@ export function groupAnchors(
       receipt.transactionHash === hash && (receipt.status === "0x1" || receipt.status === "0x0") &&
       hexAddress(tx.from) && hexAddress(receipt.from) &&
       tx.from.toLowerCase() === operator && receipt.from.toLowerCase() === operator &&
-      ((tx.to == null && receipt.to == null) ||
+      ((tx.to === null && receipt.to === null && hexAddress(receipt.contractAddress)) ||
         (hexAddress(tx.to) && hexAddress(receipt.to) && tx.to.toLowerCase() === receipt.to.toLowerCase())) &&
       hexQuantity(tx.value) && hexBytes(tx.input) && hexQuantity(tx.nonce) &&
+      hexQuantity(tx.blockNumber) && hexQuantity(receipt.blockNumber) &&
+      tx.blockNumber === receipt.blockNumber &&
+      isBlockHash(tx.blockHash) && isBlockHash(receipt.blockHash) &&
+      tx.blockHash === receipt.blockHash &&
+      hexQuantity(tx.transactionIndex) && hexQuantity(receipt.transactionIndex) &&
+      tx.transactionIndex === receipt.transactionIndex &&
       agreesWithReceipt(tx, receipt),
       "reward_anchor_receipt", 409);
     const number = BigInt(receipt.blockNumber);
@@ -172,15 +178,19 @@ export function groupAnchors(
     return { first, second, safeNumber: String(safe.number), safeHash: bytes32(safe.hash),
       nextNonce: count };
   }
+  /** Single proof gate for releasing a round ("other kind" and "seal late" alike). */
+  function completeProof(second: Consumption, anchor: string | undefined, window: SealWindow) {
+    if (second.status === "0x0") return true;
+    if (second.timestampMs >= window.beforeMs || second.timestampMs < window.cutoffAt) return true;
+    if (!isSealWord(anchor)) return true;
+    return window.seal !== undefined && window.seal !== null && anchor !== bytes32(window.seal);
+  }
   return {
     nextNonce,
     verifyMissed: (first, second, beforeMs) =>
       consumedPair(first, second, (b) => b.timestampMs >= beforeMs),
-    verifyReleased: (first, second, { cutoffAt, beforeMs, seal }) =>
-      consumedPair(first, second, (b, anchor) => b.status === "0x0" ||
-        b.timestampMs >= beforeMs || b.timestampMs < cutoffAt ||
-        !isSealWord(anchor) ||
-        (seal !== undefined && seal !== null && anchor !== bytes32(seal))),
+    verifyReleased: (first, second, window) =>
+      consumedPair(first, second, (b, anchor) => completeProof(b, anchor, window)),
     async spender(nonce) {
       const n = BigInt(nonce), safe = await safeHead();
       const spentBy = async (block: bigint) => BigInt(await client.request({

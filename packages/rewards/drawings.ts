@@ -218,8 +218,10 @@ export class ManagedDrawings {
       const ahead = await this.outcome(slot.seal_nonce);
       if (isTimelySealOnChain(ahead, terms.cutoffAt, beforeMs))
         throw new CommunityError("reward_seal_found_on_chain", 409);
-      if (ahead.state === "unsafe") return;
-      if (!ahead.proof) {
+      // Only positive proof that the seal nonce is unused allows closing.
+      if (ahead.state !== "absent") {
+        if (!ahead.proof) return;
+      } else {
         await this.offers.close(id);
         row = await this.store.offer(id);
       }
@@ -231,12 +233,14 @@ export class ManagedDrawings {
       return;
     }
     // Whoever sent it, a timely transaction carrying the frozen commitment is
-    // the seal. Anything else is released only on proof that it cannot be one.
+    // the seal. Anything else is released only on complete proof that it cannot be one.
     const { status, timestampMs, transactionHash } = second.proof;
-    if (row?.state === "closed" && status === "0x1" && timestampMs >= terms.cutoffAt &&
-      timestampMs < beforeMs && second.anchor === (await this.offers.sealPlan(id)).commitment)
+    const expectedSeal = row?.state === "closed" ? (await this.offers.sealPlan(id)).commitment : undefined;
+    if (expectedSeal && status === "0x1" && timestampMs >= terms.cutoffAt &&
+      timestampMs < beforeMs && second.anchor === expectedSeal)
       await this.offers.confirmSeal(id, transactionHash);
-    else if (row?.state !== "closed" && isTimelySealOnChain(second, terms.cutoffAt, beforeMs))
+    else if (isTimelySealOnChain(second, terms.cutoffAt, beforeMs) &&
+      (!expectedSeal || (await this.stored(slot.seal_nonce))?.kind !== "seal"))
       throw new CommunityError("reward_seal_found_on_chain", 409);
     else await this.offers.resolveMissed({ ...terms, purchaseHash: purchaseHash! }, transactionHash);
   }
@@ -388,7 +392,7 @@ export class ManagedDrawings {
         await this.source.sight(slot.seal_nonce, second?.hash)];
       if (seen[1].state === "unsafe" && !second && row?.state !== "closed")
         return { ...base, ...blocked };
-      if (seen[1].state === "foreign" && row?.state !== "closed") {
+      if (seen[1].state === "foreign" && (row?.state !== "closed" || second?.kind !== "seal")) {
         try {
           const hash = await this.source.spender(slot.seal_nonce);
           if (hash) {
