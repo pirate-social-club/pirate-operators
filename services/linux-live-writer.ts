@@ -6,6 +6,8 @@ import { privatePlaybackOrigin } from "./private-playback-origin.ts";
 import { publicationConfiguration } from "./community-live-swarm.ts";
 import { invalidPaidWriter } from "./community-live-writer.ts";
 import { sharePieceRead } from "./community-live-playlist-share.ts";
+import { heldAfterReturn } from "./return-hold.ts";
+import { upgradeHeld } from "./upgrade-hold.ts";
 import type { PrivateFileRelease } from "./community-live.ts";
 import type { LinuxCommunityEnv } from "./linux-community.ts";
 import type { PrivateLiveWriter } from "./live-private-writer.ts";
@@ -255,6 +257,48 @@ function privateInstallation(env: LinuxCommunityEnv) {
     "NATIVE_LIVE_WRITER_JSON" in env || "LIVE_PRIVATE_WRITER" in env;
 }
 
+export function hasInstalledLiveAuthor(env: LinuxCommunityEnv) {
+  return "COMMUNITY_LIVE_AUTHOR_SERVICE" in env;
+}
+
+export type InstalledLiveScope = {
+  LIVE_PRIVATE_WRITER: PrivateLiveWriter;
+  LIVE_SWARM_NODE_URL: string;
+  LIVE_SWARM_FEED_PRIVATE_KEY?: string;
+};
+
+/** Scoped author access for scheduled Live recovery alone. Never passed to
+ * other scheduled jobs, warm-up fetches or queues, and retired on return. */
+export async function installedLiveRecovery(
+  env: LinuxCommunityEnv,
+  release: Release | undefined,
+  work: (scope: InstalledLiveScope) => Promise<void>,
+) {
+  if (!hasInstalledLiveAuthor(env)) return;
+  const held = async () => await upgradeHeld(env) || await heldAfterReturn(env, "broadcasts");
+  if (await held()) return;
+  const table = await env.DB.prepare(
+    "SELECT name FROM sqlite_master WHERE type='table' AND name='live_broadcasts'",
+  ).first();
+  if (!table) return;
+  const pending = await env.DB.prepare(
+    `SELECT 1 FROM live_broadcasts
+     WHERE admission_state IN ('preparing','live')
+        OR (admission_state='ended' AND json_valid(broadcast_json) AND json_extract(broadcast_json,'$.replayPending')=1)
+     LIMIT 1`,
+  ).first();
+  if (!pending) return;
+  const controller = new AbortController();
+  try {
+    const feedKey = env.LIVE_SWARM_FEED_PRIVATE_KEY;
+    const author = privateAuthor(env, controller.signal, release, false, held);
+    await author.verify();
+    await work({ ...author.scope, LIVE_SWARM_FEED_PRIVATE_KEY: feedKey });
+  } finally {
+    controller.abort();
+  }
+}
+
 function authorAction(request: Request, path: string) {
   const method = request.method;
   if (path.startsWith(actionPrefix))
@@ -275,7 +319,7 @@ export async function installedLiveAuthor(env: LinuxCommunityEnv, request: Reque
     (pathname === "/api/named/session" && request.method === "POST");
   if (!session && (search || !authorAction(request, pathname))) return;
   try {
-    const author = privateAuthor(env, request, release, session);
+    const author = privateAuthor(env, request.signal, release, session);
     await author.verify();
     return {
       scope: author.scope,
@@ -306,7 +350,13 @@ export async function installedLiveAuthor(env: LinuxCommunityEnv, request: Reque
   }
 }
 
-function privateAuthor(env: LinuxCommunityEnv, request: Request, release: Release | undefined, session: boolean) {
+function privateAuthor(
+  env: LinuxCommunityEnv,
+  callerSignal: AbortSignal,
+  release: Release | undefined,
+  session: boolean,
+  guard?: () => Promise<boolean>,
+) {
   const service = env.COMMUNITY_LIVE_AUTHOR_SERVICE, reader = env.COMMUNITY_LIVE_WRITER_SERVICE;
   if (!service || typeof service.fetch !== "function" || !reader || typeof reader.fetch !== "function" ||
       service === reader || "LIVE_PRIVATE_WRITER" in env || "LIVE_SWARM_NODE_URL" in env ||
@@ -325,7 +375,7 @@ function privateAuthor(env: LinuxCommunityEnv, request: Request, release: Releas
   const stop = new AbortController();
   const retire = (): never => { stop.abort(); return invalidPaidWriter(); };
   function current() {
-    if (request.signal.aborted || env.COMMUNITY_LIVE_AUTHOR_SERVICE !== service || service?.fetch !== send ||
+    if (callerSignal.aborted || env.COMMUNITY_LIVE_AUTHOR_SERVICE !== service || service?.fetch !== send ||
         env.COMMUNITY_LIVE_WRITER_SERVICE !== reader || env.NATIVE_LIVE_WRITER_JSON !== raw ||
         env.NATIVE_APPLICATION_ORIGINAL_JSON !== original || env.NATIVE_APPLICATION_UPGRADE_JSON !== upgrade ||
         env.LIVE_SWARM_FEED_PRIVATE_KEY !== feed || env.COMMUNITY_DEPLOYMENT_PROFILE_JSON !== deployment ||
@@ -347,15 +397,16 @@ function privateAuthor(env: LinuxCommunityEnv, request: Request, release: Releas
   }
   // Bound discovery even when the peer ignores cancellation. The peer
   // computes its own role and boot proof, never from a caller's header.
-  async function verify(signal = request.signal) {
+  async function verify(signal = callerSignal) {
     const deadline = AbortSignal.any([signal, stop.signal, AbortSignal.timeout(session ? 350 : 2000)]);
     const check = async () => {
+      if (guard && await guard()) retire();
       const response = await local(new Request(nodeUrl + "/pirate-writer/identity",
         { method: "HEAD", redirect: "manual", signal: deadline }));
       if (response.status !== 204) retire();
       const latest = await web2ApplicationRelease(env);
       if (latest.generation !== generation || nativeDigest(latest.original) !== originalDigest ||
-          deadline.aborted || !current()) retire();
+          (guard && await guard()) || deadline.aborted || !current()) retire();
     };
     let expired!: () => void;
     try {
@@ -372,7 +423,7 @@ function privateAuthor(env: LinuxCommunityEnv, request: Request, release: Releas
     async fetch(operation: Request) {
       if (session || operation.headers.has("authorization")) return retire();
       await verify(operation.signal);
-      const signal = AbortSignal.any([operation.signal, request.signal, stop.signal]);
+      const signal = AbortSignal.any([operation.signal, callerSignal, stop.signal]);
       const response = await local(new Request(operation, { signal }));
       if (!response.ok || !response.body) {
         await verify(signal);
