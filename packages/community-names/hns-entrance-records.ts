@@ -30,7 +30,7 @@ import {
   type PowerDnsCryptokey,
   type ZoneRrset,
 } from "./pirate-zone-publisher.ts";
-import { decodeA, decodeAAAA, encodeA, isCanonicalSharedLabel } from "./v4-codec.ts";
+import { decodeA, decodeAAAA, encodeA, isCanonicalSharedLabel, isCanonicalTldLabel } from "./v4-codec.ts";
 
 export interface ParsedEntranceHostname {
   label: string;
@@ -273,8 +273,8 @@ export function parseEntranceHostname(rawHostname: string): ParsedEntranceHostna
     throw new Error(`invalid_entrance_hostname: expected strict <label>.<tld>, got ${rawHostname}`);
   }
   const [label, tld] = parts as [string, string];
-  if (!isCanonicalSharedLabel(label, 1) || !isCanonicalSharedLabel(tld, 1)) {
-    throw new Error(`invalid_entrance_hostname: non-canonical LDH label in ${rawHostname}`);
+  if (!isCanonicalSharedLabel(label, 1) || !isCanonicalTldLabel(tld)) {
+    throw new Error(`invalid_entrance_hostname: non-canonical label or TLD in ${rawHostname}`);
   }
   const hostname = `${label}.${tld}`;
   const fqdn = `${hostname}.`;

@@ -503,7 +503,27 @@ test("Community server optional /api/pirate-names proxy stays 404 when unconfigu
       assert.equal(forgedBodyRes.status, 400);
       assert.equal(((await forgedBodyRes.json()) as Record<string, unknown>).error, "request_conflict");
 
-      // Valid POST /claims succeeds and binds recipient exclusively to the SIWE session wallet!
+      // POST /claims forwards maxAnnualRenewalPriceAtomic + renewalToken through the proxy:
+      // a cap below the live renewal quote is refused 409 renewal_price_changed before signing.
+      const tooLowCapRes = await callCommunity(enabledEnv, basePorts, "/api/pirate-names/claims", {
+        method: "POST",
+        headers: {
+          origin: firstSong.origin,
+          cookie: cookiePair,
+          "x-csrf-token": csrf,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          idempotencyKey: "proxy-lowcap-00001",
+          label: suggestion.label,
+          maxAnnualRenewalPriceAtomic: "0",
+          renewalToken: quote.renewalToken,
+        }),
+      });
+      assert.equal(tooLowCapRes.status, 409);
+      assert.equal(((await tooLowCapRes.json()) as Record<string, unknown>).error, "renewal_price_changed");
+
+      // Valid POST /claims with quoted renewal ceiling succeeds and binds recipient exclusively to the SIWE session wallet!
       const claimRes = await callCommunity(enabledEnv, basePorts, "/api/pirate-names/claims", {
         method: "POST",
         headers: {
@@ -512,7 +532,12 @@ test("Community server optional /api/pirate-names proxy stays 404 when unconfigu
           "x-csrf-token": csrf,
           "content-type": "application/json",
         },
-        body: JSON.stringify({ idempotencyKey: "proxy-claim-000001", label: suggestion.label }),
+        body: JSON.stringify({
+          idempotencyKey: "proxy-claim-000001",
+          label: suggestion.label,
+          maxAnnualRenewalPriceAtomic: quote.annualRenewalPriceAtomic,
+          renewalToken: quote.renewalToken,
+        }),
       });
       assert.equal(claimRes.status, 200);
       const claimView = (await claimRes.json()) as PirateClaimView;

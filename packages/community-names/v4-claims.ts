@@ -1,8 +1,9 @@
-// Independently owned V4 quote, grant-only free-claim preparation, resolution,
+// Independently owned V5 quote, grant-only free-claim preparation, resolution,
 // and canonical receipt reconciliation.
-// Provenance: adapted from pirate-social-club/pirate-registry main 491fc951020cfc4d83d860e982bf73c50f9e0112
-// (commit 9c6a951c870ad1d8242ba810a8766a46f22ee767, tree f2ff1ca5b187d96695469652b423e828176c1953,
-// packages/sdk/src/{shared-names-v4,shared-v4-receipts}.ts and packages/resolver/src/shared-v4-read.ts);
+// Provenance: adapted from pirate-social-club/pirate-registry feat/shared-names-v5-20261228
+// (contract src/ approved at 0fda099b731dda51c98dba9dbf46e4e52a7b737c, finalized PR #5 at
+// 617c63a12b7d20cb345aae0497c8a9a101868547, tree 8834420c5cc3d516e769457cac94847bb1f33c59,
+// packages/sdk/src/{shared-names-v5,shared-v5-receipts}.ts and packages/resolver/src/shared-v5-read.ts);
 // no workspace link back to pirate-registry.
 import { createHash } from "node:crypto";
 import {
@@ -25,8 +26,10 @@ import {
   decodeRdata,
   decodeRRset,
   dnsKey,
+  dnsRecordRelativeName,
   DNS_TYPES,
   requireCanonicalSharedLabel,
+  requireCanonicalTldLabel,
   requireNonzeroAddress,
   requireNonzeroBytes32,
   requireUint64,
@@ -36,6 +39,7 @@ import {
   sharedNamespaceIdFor,
   sharedTokenIdFor,
   textKey,
+  visibleLengthV5,
   type DnsType,
 } from "./v4-codec.ts";
 import {
@@ -49,6 +53,20 @@ import {
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000" as Address;
 const ZERO_DIGEST = `0x${"0".repeat(64)}` as Hex;
 const MAX_AUTHORITY_LIFETIME = 30n * 86400n;
+const DEFAULT_LOG_SCAN_CHUNK_BLOCKS = 2_000n;
+
+export interface NamespaceAttestationV5 {
+  action: number;
+  namespaceId: Hex;
+  controller: Address;
+  authorizationHash: Hex;
+  evidenceHash: Hex;
+  observedAt: bigint;
+  validUntil: bigint;
+  submitBy: bigint;
+  checkerEpoch: bigint;
+  expectedRevision: bigint;
+}
 
 export interface ScopeAuthorizationV4 {
   namespaceId: Hex;
@@ -73,8 +91,8 @@ export interface ScopeStateV4 {
 }
 
 export interface SharedV4SourceSelection {
-  schema: "pirate.shared-registry-v4-preparation/1";
-  protocolVersion: 4;
+  schema: "pirate.shared-registry-v5-preparation/1";
+  protocolVersion: 5;
   chainId: V4ChainId;
   registry: Address;
   sourceCommit: string;
@@ -102,17 +120,17 @@ export interface FreeClaimV4 {
 
 export interface AuthorityStateV4 {
   tld: string;
+  controller: Address;
   authorizationHash: Hex;
   evidenceHash: Hex;
   observedAt: bigint;
   validUntil: bigint;
-  maxAuthorityLifetime: bigint;
   revision: bigint;
+  bindingRevision: bigint;
   freshnessVersion: bigint;
-  migrationRequired: boolean;
   issuanceEnabled: boolean;
+  paused: boolean;
   opened: boolean;
-  migrationManifestHash: Hex;
 }
 
 export interface SharedV4QuoteSnapshot {
@@ -134,6 +152,7 @@ export interface SharedV4QuoteSnapshot {
     paidPrice: bigint;
     renewalToken: Address;
     annualRenewalPrice: bigint;
+    royaltyBps: number;
     namespaceClaimsRemaining: bigint;
     scopeClaimsRemaining: bigint;
     minFreeLabelLength: number;
@@ -175,8 +194,8 @@ export interface V4ScopeProofPort extends V4NamespaceProofPort {
 
 function assertSelectedSource(abi: Abi, source: SharedV4SourceSelection): void {
   requireV4(
-    source.schema === "pirate.shared-registry-v4-preparation/1" &&
-      source.protocolVersion === 4 &&
+    source.schema === "pirate.shared-registry-v5-preparation/1" &&
+      source.protocolVersion === 5 &&
       (source.chainId === 31337 || source.chainId === 6343 || source.chainId === 4326),
     "v4_profile_required",
   );
@@ -213,10 +232,36 @@ function abiTupleFields(abi: Abi, fnName: string, expectedNames: readonly string
 
 function eip712Domain(source: SharedV4SourceSelection) {
   return {
-    name: "PirateSharedNames",
-    version: "4",
+    name: "Community Names",
+    version: "5",
     chainId: source.chainId,
     verifyingContract: getAddress(source.registry),
+  };
+}
+
+export function attestationTypedDataV5(
+  abi: Abi,
+  source: SharedV4SourceSelection,
+  attestation: NamespaceAttestationV5,
+) {
+  assertSelectedSource(abi, source);
+  const fields = abiTupleFields(
+    abi,
+    "attestationHash",
+    [
+      "action", "namespaceId", "controller", "authorizationHash", "evidenceHash",
+      "observedAt", "validUntil", "submitBy", "checkerEpoch", "expectedRevision",
+    ],
+    1,
+  );
+  return {
+    domain: eip712Domain(source),
+    primaryType: "NamespaceAttestation" as const,
+    types: { NamespaceAttestation: fields },
+    message: {
+      ...attestation,
+      controller: getAddress(attestation.controller),
+    },
   };
 }
 
@@ -311,26 +356,26 @@ export function prepareSharedClaimV4(
   requireUint64(block.timestamp, false, "v4_clock");
   requireV4(now >= block.timestamp, "v4_clock");
   const authorizationHash = hashTypedData(scopeAuthorizationTypedDataV4(abi, source, authorization));
-  for (const val of [authority.observedAt, authority.validUntil, authority.maxAuthorityLifetime]) requireUint64(val);
+  requireNonzeroAddress(authority.controller, "v4_zero_address");
+  for (const val of [authority.observedAt, authority.validUntil]) requireUint64(val);
   requireNonzeroBytes32(authority.evidenceHash, "v4_invalid_digest");
   for (const val of [
     scope.revision, scope.namespaceAuthorizationRevision, quote.generation,
-    quote.authorityRevision, quote.policyRevision, authority.revision, authority.freshnessVersion,
+    quote.authorityRevision, quote.policyRevision, authority.revision,
+    authority.bindingRevision, authority.freshnessVersion,
   ]) {
     requireUint64(val, true);
   }
   const minLen = Number(quote.minFreeLabelLength);
   requireV4(Number.isInteger(minLen) && minLen >= 1 && minLen <= 63, "v4_policy");
-  requireV4(input.label.length >= minLen, "invalid_label", `label shorter than minFreeLabelLength (${minLen})`);
+  requireV4(visibleLengthV5(input.label) >= minLen, "invalid_label", `label shorter than minFreeLabelLength (${minLen})`);
   requireV4(
     authority.issuanceEnabled &&
-      !authority.migrationRequired &&
+      !authority.paused &&
       authority.validUntil > now &&
       externalValidUntil.namespace > now &&
       authority.observedAt <= block.timestamp &&
       authority.validUntil > authority.observedAt &&
-      authority.maxAuthorityLifetime > 0n &&
-      authority.maxAuthorityLifetime <= MAX_AUTHORITY_LIFETIME &&
       authority.validUntil - authority.observedAt <= MAX_AUTHORITY_LIFETIME,
     "authority_stale",
   );
@@ -366,6 +411,8 @@ export function prepareSharedClaimV4(
   requireV4(quote.issuanceEnabled && quote.initialPrice === 0n, "not_free", "label is not free-eligible");
   requireNonzeroAddress(quote.renewalToken, "v4_renewal_terms");
   requireV4(quote.annualRenewalPrice >= 0n && quote.annualRenewalPrice < 1n << 128n, "v4_renewal_terms");
+  const royaltyBps = Number(quote.royaltyBps);
+  requireV4(Number.isInteger(royaltyBps) && royaltyBps >= 0 && royaltyBps <= 10_000, "v4_royalty_terms");
   const totalMargin = timing.signingMarginSeconds + timing.inclusionMarginSeconds;
   requireV4(
     Number.isSafeInteger(timing.signingMarginSeconds) &&
@@ -399,7 +446,7 @@ export function prepareSharedClaimV4(
   const nameKey = sharedNameKeyFor(authorization.namespaceId, snapshot.label);
   const expectedTokenId = sharedTokenIdFor(nameKey, quote.generation);
   return Object.freeze({
-    schema: "pirate.member-name-claim/4" as const,
+    schema: "pirate.member-name-claim/5" as const,
     transactionReady: false as const,
     source: Object.freeze({ ...source }),
     authorization: Object.freeze({ ...authorization }),
@@ -410,6 +457,7 @@ export function prepareSharedClaimV4(
     quoteBlock: Object.freeze({ ...block }),
     renewalToken: getAddress(quote.renewalToken),
     annualRenewalPrice: quote.annualRenewalPrice,
+    royaltyBps,
     authorityValidUntil: authority.validUntil,
     verifiedValidUntil,
     externalValidUntil: Object.freeze({ ...externalValidUntil }),
@@ -436,11 +484,10 @@ async function resolutionNamespaceContext(v: VerifiedSource, tld: string, proofs
   const namespaceId = sharedNamespaceIdFor(tld);
   const authority = await readV4<AuthorityStateV4>(v, "authority", [namespaceId]);
   requireV4(authority.tld === tld, "namespace_mismatch", "registry namespace differs");
-  requireV4(!authority.migrationRequired, "migration_required", "namespace requires explicit migration");
   requireV4(
-    authority.revision > 0n && authority.authorizationHash !== ZERO_DIGEST,
+    authority.revision > 0n && authority.bindingRevision > 0n && authority.authorizationHash !== ZERO_DIGEST,
     "authority_stale",
-    "V4 namespace has never been attested",
+    "V5 namespace has never been attested",
   );
   const context: V4NamespaceContext = { tld, namespaceId, source: v.source, block: v.reader.block, authority };
   const proof = await proofs.verifyNamespace(structuredClone(context));
@@ -474,15 +521,16 @@ export async function quoteScopeClaim(
   const { authority } = ns.context;
   requireV4(
     authority.issuanceEnabled &&
+      !authority.paused &&
+      authority.controller !== ZERO_ADDRESS &&
+      authority.bindingRevision > 0n &&
       authority.freshnessVersion > 0n &&
       authority.evidenceHash !== ZERO_DIGEST &&
       authority.observedAt <= v.reader.block.timestamp &&
-      authority.maxAuthorityLifetime > 0n &&
-      authority.maxAuthorityLifetime <= MAX_AUTHORITY_LIFETIME &&
       authority.validUntil > authority.observedAt &&
       authority.validUntil - authority.observedAt <= MAX_AUTHORITY_LIFETIME,
     "authority_stale",
-    "V4 namespace issuance authority unavailable",
+    "V5 namespace issuance authority unavailable",
   );
   assertBeforeExpiry(v.checkTime(), authority.validUntil);
   const [scope, quote, policy, authorizationHash] = await Promise.all([
@@ -558,10 +606,12 @@ export async function resolveSharedNameV4(
   requireV4(/^[a-zA-Z0-9.-]+$/.test(name), "label_invalid", "expected ASCII DNS name");
   const labels = (name.endsWith(".") ? name.slice(0, -1) : name).toLowerCase().split(".");
   requireV4(labels.length >= 2, "label_invalid", "name requires label and TLD");
-  labels.forEach((part) => requireCanonicalSharedLabel(part));
   const tld = labels.at(-1)!;
   const label = labels.at(-2)!;
   const relative = labels.slice(0, -2).join(".");
+  requireCanonicalTldLabel(tld);
+  requireCanonicalSharedLabel(label);
+  labels.slice(0, -2).forEach((part) => requireCanonicalTldLabel(part));
   const v = await verifySharedSourceV4(options);
   const ns = await resolutionNamespaceContext(v, tld, proofs);
   const { namespaceId } = ns.context;
@@ -583,7 +633,7 @@ export async function resolveSharedNameV4(
   requireV4(tokenNamespace === namespaceId && getAddress(holder) !== ZERO_ADDRESS, "identity_mismatch");
   const dns: Partial<Record<DnsType, { ttl: number; values: (string | string[])[] }>> = {};
   for (const type of dnsTypes ?? DNS_TYPES) {
-    const raw = await readV4<Hex>(v, "record", [tokenId, dnsKey(relative, RRTYPE[type])]);
+    const raw = await readV4<Hex>(v, "record", [tokenId, dnsKey(dnsRecordRelativeName(type, relative), RRTYPE[type])]);
     if (raw === "0x") continue;
     const set = decodeRRset(raw);
     dns[type] = { ttl: set.ttl, values: set.rdatas.map((val) => decodeRdata(type, val)) };
@@ -630,6 +680,8 @@ export interface ResolvedBatchEntryV4 {
   label: string;
   name: string;
   usableUntil: bigint;
+  /** Remaining usable lifetime in seconds at the verified observation timestamp. */
+  maxTtlSeconds: number;
   token: { tokenId: bigint; generation: bigint; holder: Address; expiry: bigint; recordVersion: bigint };
   records: {
     dns: Partial<Record<DnsType, { ttl: number; values: (string | string[])[] }>>;
@@ -640,13 +692,22 @@ export interface ResolvedBatchEntryV4 {
 
 /** Resolve a complete or partial set of labels in one namespace against ONE pinned safe block.
  * When `enumerateFromChain` is true (or `labels` is omitted), discovers every issued label
- * from canonical FreeNameClaimed / NameRegistered / NameImported logs up to the pinned safe block. */
+ * from canonical FreeNameClaimed / NameRegistered logs in bounded block chunks up to the pinned safe block. */
 export async function resolveSharedNamesV4(
   options: SharedV4SourceOptions,
   input: {
     tld: string;
     labels?: readonly string[];
     enumerateFromChain?: boolean;
+    /** Pre-discovered complete label set from the canonical holdings index (avoids deployment-to-head log rescan). */
+    indexedLabels?: readonly string[];
+    /** Saved index tip block number & hash; verified against the live chain BEFORE trusting `indexedLabels`. */
+    indexedCursorBlock?: bigint;
+    indexedCursorBlockHash?: Hex;
+    /** When `indexedLabels` is verified against chain, scan only `[indexedDeltaFromBlock .. safeBlock]` to pick up
+     * any brand-new names minted after the holdings index cursor without rescanning from deployment. */
+    indexedDeltaFromBlock?: bigint;
+    logChunkBlocks?: bigint;
     dnsTypes?: DnsType[];
     textKeys?: string[];
     coinTypes?: bigint[];
@@ -656,7 +717,7 @@ export async function resolveSharedNamesV4(
   proofs: V4NamespaceProofPort,
 ) {
   const tld = input.tld.toLowerCase().replace(/\.$/, "");
-  requireCanonicalSharedLabel(tld);
+  requireCanonicalTldLabel(tld);
   const dnsTypes = input.dnsTypes ?? DNS_TYPES;
   const textKeys = input.textKeys ?? [];
   const coinTypes = input.coinTypes ?? [60n];
@@ -666,36 +727,79 @@ export async function resolveSharedNamesV4(
   const { namespaceId } = ns.context;
   if (input.onAfterOpen) await input.onAfterOpen(v.reader.block);
 
-  const enumerate = input.enumerateFromChain ?? input.labels === undefined;
+  let useIndexedLabels = false;
+  if (input.indexedLabels !== undefined) {
+    if (input.indexedCursorBlock !== undefined && input.indexedCursorBlockHash !== undefined) {
+      if (input.indexedCursorBlock <= v.reader.block.number) {
+        if (input.indexedCursorBlock === v.reader.block.number) {
+          useIndexedLabels =
+            input.indexedCursorBlockHash.toLowerCase() === v.reader.block.hash.toLowerCase();
+        } else {
+          const liveHdr = (await v.reader.client.request({
+            method: "eth_getBlockByNumber",
+            params: [`0x${input.indexedCursorBlock.toString(16)}`, false],
+          } as never)) as { hash?: string } | null;
+          useIndexedLabels =
+            liveHdr !== null &&
+            typeof liveHdr.hash === "string" &&
+            liveHdr.hash.toLowerCase() === input.indexedCursorBlockHash.toLowerCase();
+        }
+      }
+    } else if (input.indexedCursorBlock === undefined && input.indexedCursorBlockHash === undefined) {
+      useIndexedLabels = true;
+    }
+  }
+  const enumerate = !useIndexedLabels && (input.enumerateFromChain ?? input.labels === undefined);
   let coveredLabels: string[];
   let coverage: "complete" | "partial";
 
-  if (enumerate) {
-    const fromBlock = BigInt(v.source.deployment.blockNumber);
-    const toBlock = v.reader.block.number;
-    const eventNames = ["FreeNameClaimed", "NameRegistered", "NameImported"] as const;
-    const discovered = new Set<string>();
+  const scanIssuedLabelsInRange = async (startBlock: bigint, endBlock: bigint, into: Set<string>) => {
+    if (startBlock > endBlock) return;
+    const chunkSize = input.logChunkBlocks && input.logChunkBlocks > 0n ? input.logChunkBlocks : DEFAULT_LOG_SCAN_CHUNK_BLOCKS;
+    const eventNames = ["FreeNameClaimed", "NameRegistered"] as const;
     for (const eventName of eventNames) {
       const eventAbi = v.abi.find((item) => item.type === "event" && item.name === eventName);
-      requireV4(eventAbi?.type === "event", "abi_mismatch", `missing V4 event ${eventName}`);
-      const logs = await v.reader.client.getLogs({
-        address: v.source.registry,
-        event: eventAbi,
-        args: { namespaceId },
-        fromBlock,
-        toBlock,
-      });
-      const parsed = parseEventLogs({ abi: v.abi, eventName, logs, strict: true }) as Array<{
-        removed?: boolean;
-        args?: { namespaceId?: Hex; label?: string };
-      }>;
-      for (const entry of parsed) {
-        if (entry.removed) continue;
-        if (entry.args?.namespaceId === namespaceId && typeof entry.args.label === "string") {
-          discovered.add(entry.args.label.toLowerCase());
+      requireV4(eventAbi?.type === "event", "abi_mismatch", `missing V5 event ${eventName}`);
+      for (let fromBlock = startBlock; fromBlock <= endBlock; fromBlock += chunkSize) {
+        const toBlock = fromBlock + chunkSize - 1n <= endBlock ? fromBlock + chunkSize - 1n : endBlock;
+        const logs = await v.reader.client.getLogs({
+          address: v.source.registry,
+          event: eventAbi,
+          args: { namespaceId },
+          fromBlock,
+          toBlock,
+        });
+        const parsed = parseEventLogs({ abi: v.abi, eventName, logs, strict: true }) as Array<{
+          removed?: boolean;
+          args?: { namespaceId?: Hex; label?: string };
+        }>;
+        for (const entry of parsed) {
+          if (entry.removed) continue;
+          if (entry.args?.namespaceId === namespaceId && typeof entry.args.label === "string") {
+            into.add(entry.args.label.toLowerCase());
+          }
         }
       }
     }
+  };
+
+  if (useIndexedLabels) {
+    const unique = new Set<string>();
+    for (const raw of input.indexedLabels!) {
+      const normalized = raw.toLowerCase();
+      requireCanonicalSharedLabel(normalized);
+      unique.add(normalized);
+    }
+    if (input.indexedDeltaFromBlock !== undefined && input.indexedDeltaFromBlock <= v.reader.block.number) {
+      await scanIssuedLabelsInRange(input.indexedDeltaFromBlock, v.reader.block.number, unique);
+    }
+    coveredLabels = Array.from(unique).sort();
+    coverage = "complete";
+  } else if (enumerate) {
+    const startBlock = BigInt(v.source.deployment.blockNumber);
+    const endBlock = v.reader.block.number;
+    const discovered = new Set<string>();
+    await scanIssuedLabelsInRange(startBlock, endBlock, discovered);
     coveredLabels = Array.from(discovered).sort();
     coverage = "complete";
   } else {
@@ -729,7 +833,7 @@ export async function resolveSharedNamesV4(
     requireV4(tokenNamespace === namespaceId && getAddress(holder) !== ZERO_ADDRESS, "identity_mismatch");
     const dns: Partial<Record<DnsType, { ttl: number; values: (string | string[])[] }>> = {};
     for (const type of dnsTypes) {
-      const raw = await readV4<Hex>(v, "record", [tokenId, dnsKey("", RRTYPE[type])]);
+      const raw = await readV4<Hex>(v, "record", [tokenId, dnsKey(dnsRecordRelativeName(type, ""), RRTYPE[type])]);
       if (raw === "0x") continue;
       const set = decodeRRset(raw);
       dns[type] = { ttl: set.ttl, values: set.rdatas.map((val) => decodeRdata(type, val)) };
@@ -756,6 +860,7 @@ export async function resolveSharedNamesV4(
       label,
       name: `${label}.${tld}`,
       usableUntil,
+      maxTtlSeconds: 0,
       token: { tokenId, generation, holder: getAddress(holder), expiry, recordVersion },
       records: { dns, text, addr },
     });
@@ -767,8 +872,10 @@ export async function resolveSharedNamesV4(
   const filtered: ResolvedBatchEntryV4[] = [];
   for (const entry of activeEntries) {
     if (now >= entry.usableUntil) continue;
+    const remaining = Number(entry.usableUntil - now);
+    entry.maxTtlSeconds = remaining;
     for (const set of Object.values(entry.records.dns)) {
-      if (set) set.ttl = Math.min(set.ttl, Number(entry.usableUntil - now));
+      if (set) set.ttl = Math.min(set.ttl, remaining);
     }
     filtered.push(entry);
   }
@@ -810,6 +917,7 @@ interface ClaimEventArgs {
   recipient: Address;
   expiry: bigint;
   annualRenewalPrice: bigint;
+  royaltyBps: number | bigint;
 }
 
 export async function reconcileSharedClaimV4(
@@ -820,14 +928,14 @@ export async function reconcileSharedClaimV4(
   const saved = structuredClone(original);
   await authorizeRecovery(structuredClone(saved));
   const { prepared: op, signed } = saved;
-  requireV4(op.schema === "pirate.member-name-claim/4" && op.transactionReady === false, "operation_version");
+  requireV4(op.schema === "pirate.member-name-claim/5" && op.transactionReady === false, "operation_version");
   requireV4(saved.selectionSha256 === options.expectedSourceSha256, "source_mismatch");
   const v = await verifySharedSourceV4(options);
   const { source, reader, abi } = v;
   const c = op.claim;
   requireV4(
     op.source.schema === v.preparationSource.schema &&
-      op.source.protocolVersion === 4 &&
+      op.source.protocolVersion === 5 &&
       op.source.sourceCommit === source.sourceCommit &&
       op.source.sourceSha256 === source.sourceSha256 &&
       op.source.abiSha256 === source.abiSha256 &&
@@ -870,7 +978,7 @@ export async function reconcileSharedClaimV4(
     );
   }
   const recorded = await readV4<{ requestHash: Hex; tokenId: bigint; blockNumber: bigint }>(
-    v, "claimReceipt", [c.communityId, c.requestId],
+    v, "claimReceipt", [c.namespaceId, c.communityId, c.requestId],
   );
   const provenance = {
     observedBlock: reader.block,
@@ -933,7 +1041,8 @@ export async function reconcileSharedClaimV4(
       args.label === c.label &&
       getAddress(args.recipient) === getAddress(c.recipient) &&
       args.expiry === claimBlock.timestamp + 365n * 24n * 60n * 60n &&
-      args.annualRenewalPrice === op.annualRenewalPrice,
+      args.annualRenewalPrice === op.annualRenewalPrice &&
+      Number(args.royaltyBps) === Number(op.royaltyBps),
     "receipt_mismatch",
   );
   const receipt = await reader.client.getTransactionReceipt({ hash: event.transactionHash });
@@ -963,6 +1072,7 @@ export async function reconcileSharedClaimV4(
       recipient: getAddress(c.recipient),
       expiry: args.expiry,
       annualRenewalPrice: args.annualRenewalPrice,
+      royaltyBps: Number(args.royaltyBps),
       renewalToken: source.constructor.paymentToken,
     },
     claimBlock: { number: recorded.blockNumber, hash: claimBlock.hash },
