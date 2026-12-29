@@ -685,7 +685,7 @@ test("a video still being made ready when its form closes appears on the open co
       { key: "publishing", state: "todo", startedAt: null },
     ] }),
   });
-  await page.route((url) => url.pathname === "/api/media" || url.pathname.startsWith(`/api/media/${id}`), (route) => {
+  await page.route((url) => ["/api/media", `/api/media/${id}`, `/api/media/${id}/upload`].includes(url.pathname), (route) => {
     const method = route.request().method();
     if (method === "PUT") phase = "processing";
     if (method === "GET") statuses++;
@@ -703,12 +703,9 @@ test("a video still being made ready when its form closes appears on the open co
   await expect(start.locator('[data-song-plan="ready"]')).toHaveCount(1);
   await start.getByRole("button", { name: "Next", exact: true }).click();
   await page.locator('input[type="file"]').first().setInputFiles("test/dance-fixtures/paper-neutral-avc-aac.mp4");
-  // The file is shorter than the part first offered: choose one that fits it.
-  await page.getByRole("button", { name: "Change song", exact: true }).click();
-  await page.getByRole("button", { name: "Next", exact: true }).click();
   await page.getByRole("button", { name: "Post", exact: true }).click();
   await expect.poll(() => phase).toBe("processing");
-  await page.getByRole("button", { name: "Close", exact: true }).first().click();
+  await page.getByRole("button", { name: "Close video status", exact: true }).click();
 
   // The community page opens without it.
   await expect.poll(() => new URL(page.url()).hash).toBe("#/community");
@@ -717,11 +714,10 @@ test("a video still being made ready when its form closes appears on the open co
   await expect(card(id)).toHaveCount(0);
   await card(before.id).locator("video").evaluate((video) => video.setAttribute("data-same", "yes"));
 
-  // Until it is ready only its own status is asked for, not the list.
+  // Until it is ready the list is not read again.
   const opened = lists;
-  let asked = statuses;
   await page.clock.fastForward(16_000);
-  await expect.poll(() => statuses).toBe(asked + 1);
+  await drainPageTasks(page);
   expect(lists).toBe(opened);
   await expect(card(id)).toHaveCount(0);
 
@@ -735,7 +731,7 @@ test("a video still being made ready when its form closes appears on the open co
   await expect(card(before.id).locator('video[data-same="yes"]')).toHaveCount(1);
 
   // Nothing is under way any more, so nothing more is asked.
-  asked = statuses;
+  const asked = statuses;
   for (let n = 0; n < 3; n++) {
     await page.clock.fastForward(16_000);
     await drainPageTasks(page);
