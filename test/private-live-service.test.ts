@@ -16,7 +16,7 @@ import { WRITER_PORT } from "../deploy/linux/writer-ingress.ts";
 import { applyWeb2LiveToGraph } from "../deploy/linux/web2-live-release.ts";
 import { hashJson } from "../packages/community/common.ts";
 import { nativeDigest } from "../packages/community/native-business-binding.ts";
-import { preparePrivateLiveService } from "../deploy/linux/private-live-service.ts";
+import { authorUnits, playbackUnits, preparePrivateLiveService } from "../deploy/linux/private-live-service.ts";
 
 const writerToken = "d".repeat(64), token = "a".repeat(64), owner = "b".repeat(40), reference = "c".repeat(64);
 const media = "/bzz/" + reference + "/", chunk = "/chunks/" + reference, feed = "/feeds/" + owner + "/" + reference;
@@ -98,9 +98,18 @@ test("only matching installed authority yields an uninstalled peer unit for the 
   const args = { node: "/fixture/node", program: "/fixture/" + program, configPath: "/fixture/service.json" };
   const unit = plan.unit(args).split("\n");
   for (const line of ["User=1000", "RuntimeDirectory=fixture/private-live", "RuntimeDirectoryMode=0700",
-    "RuntimeDirectoryPreserve=no", "Restart=no", "InaccessiblePaths=/run/fixture/inputs",
+    "RuntimeDirectoryPreserve=no", "OOMScoreAdjust=900", "Restart=no", "InaccessiblePaths=/run/fixture/inputs",
     "ExecStart=!/usr/bin/unshare --pid --fork --mount-proc /usr/bin/setpriv --reuid=1000 --regid=1000 --clear-groups --bounding-set=-all " +
       [args.node, args.program, args.configPath, plan.digest].join(" ")]) assert(unit.includes(line), line);
+  const privatePolicy = {
+    installationId: "fixture-host", nativeRuntimeDirectory: "/run/fixture",
+    target: { stateRoot: "/var/lib/fixture", containers: [{ key: "application", user: "1000:1000",
+      mounts: [{ source: "/run/pirate-live-author/fixture-host", target: "/run/pirate-live-author/fixture-host", readOnly: true }] }] },
+    graph: { releaseRoot: "/fixture/release" },
+    live: { enabled: true, paidOwner: "0x" + "4".repeat(40), privateWriter: {}, feedKeyFile: "/var/lib/fixture/inputs/feed" },
+  } as unknown as Parameters<typeof playbackUnits>[0];
+  assert(playbackUnits(privatePolicy, "1".repeat(64)).service.split("\n").includes("OOMScoreAdjust=900"));
+  assert(authorUnits(privatePolicy, "2".repeat(64)).service.split("\n").includes("OOMScoreAdjust=900"));
   assert(!unit.includes("[Install]") && !unit.join("").includes(token) && !plan.config.includes(token));
   assert(!unit.join("").includes(writerToken) && !plan.config.includes(writerToken));
   assert.throws(() => plan.unit({ ...args, configPath: "/fixture/a\nUser=root" }));

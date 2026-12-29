@@ -169,6 +169,7 @@ function playbackUnit(paths: Program, runtime: string, writerInputs: string, uid
     "RuntimeDirectoryMode=0700",
     "RuntimeDirectoryPreserve=no",
     "UMask=0077",
+    "OOMScoreAdjust=900",
     // The socket belongs to the application UID. Hide its inputs and
     // other processes' filesystem views from the peer using that UID.
     "InaccessiblePaths=" + writerInputs,
@@ -244,7 +245,7 @@ export function authorUnits(policy: Web2RuntimeBindingPolicy, digest: string) {
       "Accept=yes", "MaxConnections=1", "RemoveOnStop=yes", ""].join("\n"),
     service: ["[Unit]", "Description=Private Live author", "After=pirate-writer-proxy.service",
       "BindsTo=pirate-writer-proxy.service", "CollectMode=inactive-or-failed", "", "[Service]", "User=" + authorUid, "Group=" + authorUid,
-      "StandardInput=socket", "Restart=no", "UMask=0077", "LimitCORE=0", "PrivateTmp=yes",
+      "StandardInput=socket", "Restart=no", "UMask=0077", "LimitCORE=0", "OOMScoreAdjust=900", "PrivateTmp=yes",
       // The first process of a namespace ignores SIGTERM. The author keeps nothing that a stop could lose.
       "KillSignal=SIGKILL",
       "ProtectSystem=strict", "ProtectHome=yes", ...isolation,
