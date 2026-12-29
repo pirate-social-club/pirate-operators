@@ -29,6 +29,7 @@ interface NamedChat {
 
 export function createLiveChat(auth: ChatAuth, watching?: () => string | undefined, named?: NamedChat) {
   const [available, setAvailable] = createSignal(false, { ownedWrite: true });
+  const [paused, setPaused] = createSignal(false, { ownedWrite: true });
   const [messages, setMessages] = createSignal<LiveChatMessage[]>([], { ownedWrite: true });
   const [rejected, setRejected] = createSignal("");
   let post = "", cursor = "start", revision = 0;
@@ -51,6 +52,7 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
     sending?.abort();
     sending = undefined;
     setAvailable(false);
+    setPaused(false);
     forgetRetry();
     cursor = "start";
     setMessages([]);
@@ -92,10 +94,11 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
         post = broadcast.postId;
       }
       setAvailable(true);
+      setPaused(broadcast.chatPaused === true);
       if (!sending) apply(update);
     } };
   }
-  async function send(raw: string): Promise<"sent" | "failed" | "too-fast"> {
+  async function send(raw: string): Promise<"sent" | "failed" | "too-fast" | "paused"> {
     const text = raw.trim(), token = auth.csrf(), target = post, currentRoom = room;
     const expected = watching?.();
     if (expected && expected !== target) return "failed";
@@ -126,6 +129,13 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
       });
       if (!current()) return "failed";
       if (response.status === 429) return "too-fast";
+      if (response.status === 409) {
+        const body = await response.json().catch(() => null) as { error?: unknown } | null;
+        if (body?.error === "live_chat_paused") {
+          setPaused(true);
+          return "paused";
+        }
+      }
       if (response.status === 401 || response.status === 403) {
         setRejected(token);
         void recheckSessionOn401();
@@ -146,7 +156,7 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
       if (sending === attempt) sending = undefined;
     }
   }
-  return { messages, access, signIn: () => auth.signIn(), send, read, clear, available };
+  return { messages, access, signIn: () => auth.signIn(), send, read, clear, available, paused };
 }
 
 export function hostChat(auth: ChatAuth, named?: NamedChat) {

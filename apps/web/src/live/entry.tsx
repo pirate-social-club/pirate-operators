@@ -1457,7 +1457,14 @@ function CommunityPage(props: {
       setHistoryGeneration((value) => value + 1);
     }
     if (before && (before.mossAddress !== next?.mossAddress || before.csrf !== next?.csrf)) joinIntent++;
-    setSession(next);
+    let normalized = next;
+    if (next && publicService) {
+      const { operator: _ignored, ...rest } = next;
+      normalized = Array.isArray(next.sessionActions) && next.sessionActions.includes("owner-moderation")
+        ? { ...rest, operator: true as const }
+        : rest;
+    }
+    setSession(normalized);
     if (!next) forgetEarlyReads();
     if (next) {
       if (!settling()) rememberSession(next.mossAddress);
@@ -3216,7 +3223,12 @@ function CommunityPage(props: {
     if (!session()) throw new Error("Sign in was not completed.");
     await profileIntegration.controller()?.load();
   };
-  function signOut(csrf: string) {
+  function signOut(csrf: string, everywhere = false) {
+    if (everywhere) {
+      return !publicService
+        ? post("/api/logout-all", {}, csrf)
+        : limitedRequest(signal => post("/api/logout-all", {}, csrf, undefined, undefined, signal));
+    }
     // The reply can be lost even when the service signed out.
     pendingVerification = undefined;
     forgetSignIn();
@@ -3225,22 +3237,33 @@ function CommunityPage(props: {
     setSession(null);
     return limitedRequest(signal => post("/api/logout", {}, csrf, undefined, undefined, signal));
   }
-  const profileLogout = async () => {
+  const profileLogout = async (everywhere = false) => {
     const current = session();
     if (!current || busy() || settling())
       throw new Error("Sign out is unavailable.");
-    clearPendingLearning();
+    const clearSignedOutState = () => {
+      pendingVerification = undefined;
+      forgetSignIn();
+      discardMemberReads();
+      clearPendingLearning();
+      sessionRead++;
+      invalidateDance();
+      composerRuntime.invalidate();
+      joinIntent++; membership.clear();
+      profileIntegration.controller()?.clear();
+      handleRuntime?.resetDisplayNameSync();
+      savedLearningHistory()?.karaoke.clear();
+    };
     setBusy(true);
-    sessionRead++;
-    invalidateDance();
-    composerRuntime.invalidate();
-    joinIntent++; membership.clear();
-    profileIntegration.controller()?.clear();
-    handleRuntime?.resetDisplayNameSync();
-    savedLearningHistory()?.karaoke.clear();
+    if (!everywhere) clearSignedOutState();
+    let confirmed = !everywhere;
     try {
       toast.clear();
-      await signOut(current.csrf);
+      await signOut(current.csrf, everywhere);
+      if (everywhere) {
+        clearSignedOutState();
+        confirmed = true;
+      }
       setSession(null);
       setSessionEnded(false);
       actionOwner.clear();
@@ -3249,7 +3272,7 @@ function CommunityPage(props: {
       setBusy(false);
       // The private owner controller resolves a lost response on its next read;
       // no account/wallet is inferred from the transport outcome.
-      await profileIntegration.controller()?.load({ notifyUnauthorized: false });
+      if (confirmed) await profileIntegration.controller()?.load({ notifyUnauthorized: false });
     }
   };
   // The first answer about the session is no older than the page. Asking again
@@ -3461,7 +3484,7 @@ function CommunityPage(props: {
   });
   const settingsServices = {
     get returnRelease() {
-      const current = boot() && !settling() ? session() : null;
+      const current = boot() && !settling() && !publicService ? session() : null;
       return current?.operator === true
         ? () => (
             <DeferredFeatureBoundary
@@ -3628,7 +3651,7 @@ function CommunityPage(props: {
   });
   /** The controller reviews this community's dances. */
   const reviewsDances = createMemo(() =>
-    boot() && !settling() && session()?.operator === true &&
+    boot() && !settling() && !publicService && session()?.operator === true &&
     selectedDanceCapability(shownCapabilities(), boot()!.communityId) !== null);
   const dancesToReview = createDancesToReview({
     reviewer: () => reviewsDances() ? session()?.csrf : undefined,
@@ -4002,7 +4025,8 @@ function CommunityPage(props: {
             )
           }
           signIn={profileSignIn}
-          logout={profileLogout}
+          logout={() => profileLogout(false)}
+          logoutAll={session()?.sessionActions?.includes("logout-all") ? () => profileLogout(true) : undefined}
           canSignIn={signInAvailable()}
           publicVideo={boot()?.publicVideo === true}
           canSignOut={!!session() && !settling()}
@@ -4284,6 +4308,19 @@ function CommunityPage(props: {
               besideSidebar
               postId={postId}
               song={linkedSong()?.state}
+              ownerControls={
+                boot() && !settling() && session()?.sessionActions?.includes("owner-moderation") === true
+                  ? {
+                      hideReplay: async (targetPostId: string) => {
+                        await post(`/api/operator/live/${targetPostId}/hide`, {}, session()?.csrf);
+                        void readLive();
+                      },
+                      setChatPaused: async (targetPostId: string, paused: boolean) => {
+                        await post(`/api/operator/live/${targetPostId}/chat`, { paused }, session()?.csrf);
+                      },
+                    }
+                  : undefined
+              }
               onRetry={() => linkedSong()?.retry()}
               onNavigate={navigateInApp}
               onBack={() => navigateInApp("/#/community")}

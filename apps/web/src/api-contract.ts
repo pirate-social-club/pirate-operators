@@ -88,6 +88,8 @@ export interface CommunitySessionView {
   /** Whether this account is the community's designated live host. Display
    * only: the Live API refuses every other account. */
   liveHost?: boolean;
+  /** Optional server-advertised actions supported for this session (e.g. "logout-all", "owner-moderation"). */
+  sessionActions?: readonly string[];
   /** Named hosts can extend their rolling lease up to this fixed end. */
   liveRemainingMs?: number;
   /** Only the designated host needs the paid setup controls. */

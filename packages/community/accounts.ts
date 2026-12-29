@@ -423,8 +423,12 @@ export async function accountSession(
     insist(context.communityId === action.context.communityId && context.origin === action.context.origin &&
       action.session.expires_at > time, "session_required", 401);
     insist(evenBlocked || !action.session.blocked, "account_blocked", 403);
-    if (action.named && action.named.origin !== context.origin && new URL(request.url).pathname.startsWith("/api/karaoke/")) {
-      const current = await readSessionHash(db, action.named, action.session.session_hash, time, false);
+    const pathname = new URL(request.url).pathname;
+    if (action.named && action.named.origin !== context.origin &&
+        (pathname.startsWith("/api/karaoke/") || pathname.startsWith("/api/operator/") ||
+          pathname.startsWith("/api/profile/operator/") || pathname.startsWith("/api/live/") ||
+          pathname.startsWith("/api/media/"))) {
+      const current = await readSessionHash(db, action.named, action.session.session_hash, time, evenBlocked);
       insist(current.csrf_token === action.session.csrf_token && current.binding_id === action.session.binding_id &&
         current.account_id === action.session.account_id && current.wallet === action.session.wallet, "session_required", 401);
       return current;

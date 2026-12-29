@@ -553,9 +553,9 @@ test("named posting authenticates before reading, retains ownership and never di
     assert.equal(answer.status, 204, path);
     assert.equal(answer.headers.get("access-control-allow-methods"), method);
   }
-  for (const path of ["new-feature", "operator/rewards", "profile/operator/blocked", "profile/owner/mutations/new",
+  for (const path of ["new-feature", "operator/rewards", "profile/owner/mutations/new",
     "setup", "_operator", "auth/verify", "live/setup", "uploads/new", "uploads?extra", "uploads/" + id + "/future",
-    "media/" + id + "/revoke", "media/" + id + "?unless=other", "media/feed", "media?cursor=x&other=y",
+    "media/" + id + "?unless=other", "media/feed", "media?cursor=x&other=y",
     "dance/queue", "jobs/unknown", "uploads%2Faudio", "uploads//audio", "named/session"]) {
     for (const method of ["GET", "POST", "PUT", "DELETE", "PATCH"]) {
       assert.ok(!(await preflight(path, method, "authorization")).ok, path);
@@ -773,6 +773,7 @@ test("every bodyless non-GET member action accepts an empty stream with Content-
     { method: "POST", path: actionPrefix + "payer/live/payment-progress/" + handle + "/opened" },
     { method: "DELETE", path: actionPrefix + "uploads/" + uuid + "/artwork" },
     { method: "POST", path: actionPrefix + "media/" + uuid + "/retry", headers: { "x-media-account": uuid } },
+    { method: "POST", path: actionPrefix + "media/" + uuid + "/revoke" },
     { method: "DELETE", path: actionPrefix + "media/" + uuid, headers: { "x-media-account": uuid } },
   ];
   const emptyStream = () => new ReadableStream<Uint8Array>({ start(controller) { controller.close(); } });

@@ -1,4 +1,4 @@
-import { authenticatedWrite } from "../packages/community/accounts.ts";
+import { authenticatedWrite, sessionOrigin } from "../packages/community/accounts.ts";
 import {
   bytes32,
   exact,
@@ -53,7 +53,7 @@ export async function removeProfileMedia(
        AND revision=? AND ${column}=?
        AND EXISTS (SELECT 1 FROM community_sessions s
          JOIN credential_bindings b ON b.binding_id=s.binding_id AND b.account_id=s.account_id
-         JOIN application_identity i ON i.id=1 AND i.community_id=s.community_id AND i.community_origin=s.community_origin
+         JOIN application_identity i ON i.id=1 AND i.community_id=s.community_id AND i.community_origin=?
          WHERE s.session_hash=? AND s.account_id=? AND s.binding_id=? AND s.csrf_token=?
            AND s.community_id=? AND s.community_origin=? AND s.expires_at>?
            AND b.namespace='moss' AND b.network=6343 AND b.subject=?)`,
@@ -63,12 +63,13 @@ export async function removeProfileMedia(
       author,
       revision,
       ref,
+      context.origin,
       session.session_hash,
       session.account_id,
       session.binding_id,
       session.csrf_token,
       context.communityId,
-      context.origin,
+      sessionOrigin(request, context),
       now(),
       controller,
     )
