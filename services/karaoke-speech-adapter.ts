@@ -27,8 +27,6 @@ export interface KaraokeSpeechDispatch {
   ordinal: number;
   learnerGeneration: number;
   outcome: "allocating" | "succeeded" | "refused" | "unknown";
-  /** True while this dispatch's reservation is held against the member's day. */
-  memberCharged?: boolean;
   evidence?: Record<string, unknown>;
 }
 
@@ -107,28 +105,13 @@ export function admittedKaraokeAdapter(options: {
   const start = adapter.start.bind(adapter);
   adapter.start = async (input) => {
     await requireApprovedLearning(options.env);
-    const { dispatch, chargeMember } = options.store.transaction(() => {
+    const dispatch = options.store.transaction(() => {
       const key = `karaokeSpeechSequence:${options.ticketId}`;
-      const previousOrdinal = options.store.get<number>(key) ?? 0;
-      const ordinal = previousOrdinal + 1;
+      const ordinal = (options.store.get<number>(key) ?? 0) + 1;
       check(
         Number.isSafeInteger(ordinal) && ordinal > 0,
         "karaoke_speech_sequence_exhausted",
       );
-      let hasSucceeded = false;
-      let hasMemberCharge = false;
-      for (let i = 1; i <= previousOrdinal; i++) {
-        const prior = options.store.get<KaraokeSpeechDispatch>(
-          `karaokeSpeechDispatch:karaoke:${options.ticketId}:stream:${i}`,
-        );
-        if (!prior) continue;
-        if (prior.outcome === "succeeded") {
-          hasSucceeded = true;
-          break;
-        }
-        if (prior.outcome === "unknown" || prior.memberCharged === true)
-          hasMemberCharge = true;
-      }
       options.store.set(key, ordinal);
       const value: KaraokeSpeechDispatch = {
         requestId: `karaoke:${options.ticketId}:stream:${ordinal}`,
@@ -137,17 +120,8 @@ export function admittedKaraokeAdapter(options: {
         outcome: "allocating",
       };
       options.store.set(`karaokeSpeechDispatch:${value.requestId}`, value);
-      return { dispatch: value, chargeMember: hasSucceeded || !hasMemberCharge };
+      return value;
     });
-    // A take whose initial starts fail counts at most once against the member's
-    // daily cap, while every uncertain start still counts against the site's
-    // paid budget (member: null omits memberDigest on website-karaoke).
-    const member =
-      options.member === undefined
-        ? undefined
-        : chargeMember
-          ? options.member
-          : null;
     const reservation = await reserveCommunitySpeech(
       options.env,
       "website-karaoke",
@@ -158,7 +132,7 @@ export function admittedKaraokeAdapter(options: {
         generation: options.learnerGeneration,
       }),
       1,
-      member,
+      options.member,
       false, // The ticket does not say whether the singer is proven.
     ).catch((error: unknown) => {
       // Trying again today cannot succeed, so the relay stops asking.
@@ -166,13 +140,6 @@ export function admittedKaraokeAdapter(options: {
       if (limit) input.onTerminalError?.(limit);
       throw error;
     });
-    const memberCharged = typeof member === "string";
-    if (memberCharged) {
-      options.store.set(`karaokeSpeechDispatch:${dispatch.requestId}`, {
-        ...dispatch,
-        memberCharged: true,
-      });
-    }
     const resolve = async (
       outcome: "succeeded" | "refused" | "unknown",
       evidence: Record<string, unknown>,
@@ -182,23 +149,9 @@ export function admittedKaraokeAdapter(options: {
       options.store.set(`karaokeSpeechDispatch:${dispatch.requestId}`, {
         ...dispatch,
         outcome,
-        ...(memberCharged ? { memberCharged: true } : {}),
         evidence,
       });
-      let resolved = false;
-      try {
-        await reservation.resolve(outcome, evidence);
-        resolved = true;
-      } catch {
-        // Keep memberCharged true if the budget refusal refund was lost.
-      }
-      if (memberCharged && outcome === "refused" && resolved) {
-        options.store.set(`karaokeSpeechDispatch:${dispatch.requestId}`, {
-          ...dispatch,
-          outcome,
-          evidence,
-        });
-      }
+      await reservation.resolve(outcome, evidence).catch(() => undefined);
     };
     try {
       await start(input);

@@ -69,6 +69,8 @@ export interface KaraokeAudioRelayOptions {
   maxAudioMs?: number;
   /** Real-time pacing envelope relative to the take's start clock. */
   rateLimit?: KaraokeAudioRateLimit;
+  /** Called once when the relay terminates with an error code. */
+  onTerminal?: (code: string) => Promise<void> | void;
 }
 export class KaraokeAudioError extends Error {
   readonly code: string;
@@ -100,6 +102,7 @@ export class KaraokeAudioRelay {
   private coveredMs = 0;
   private submittedMs = 0;
   private closed = false;
+  private terminalTask: Promise<void> | null = null;
   private state: KaraokeRelaySnapshot;
   private readonly delay: (ms: number) => Promise<void>;
   private cancelDelay: (() => void) | null = null;
@@ -326,6 +329,7 @@ export class KaraokeAudioRelay {
     const adapter = this.adapter;
     this.adapter = null;
     await adapter?.close().catch(() => undefined);
+    await this.terminalTask;
     this.save();
   }
 
@@ -518,6 +522,11 @@ export class KaraokeAudioRelay {
     this.adapter = null;
     void adapter?.close().catch(() => undefined);
     this.save();
+    if (this.options.onTerminal) {
+      this.terminalTask = Promise.resolve()
+        .then(() => this.options.onTerminal!(code))
+        .catch(() => undefined);
+    }
   }
 
   private save(): void {
