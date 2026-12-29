@@ -62,6 +62,7 @@ import {
 } from "../deploy/linux/web2-runtime-binding.ts";
 import { resolveWeb2ServiceBootCommand } from "../deploy/linux/web2-service-boot.ts";
 import { requiredLiveRecords } from "../deploy/linux/community-copy-live.ts";
+import { liveSetupKey } from "../services/community-live-setup.ts";
 import { requireSettledPaidLive } from "../deploy/linux/web2-live-paid-state.ts";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -5335,48 +5336,63 @@ describe("Web2 owner upgrade approval", () => {
     };
 
     // 1. Renewal: policy feature validation accepts kept historical giveUpLive and gives up no Live.
-    const priorPlanBytes = await readFile(join(fx.priorReleaseRoot, "migration-plan.json"));
-    await validateWeb2PolicyFeatures(policyWithKeptGiveUp, fx.priorBootstrapBody, priorPlanBytes);
-    await assert.rejects(requireSettledPaidLive(policyWithKeptGiveUp, BASE_TIME), /web2_live_paid_capture_active/);
+    await t.test("renewal with kept target.giveUpLive gives up no Live", async () => {
+      const priorPlanBytes = await readFile(join(fx.priorReleaseRoot, "migration-plan.json"));
+      await validateWeb2PolicyFeatures(policyWithKeptGiveUp, fx.priorBootstrapBody, priorPlanBytes);
+      await assert.rejects(requireSettledPaidLive(policyWithKeptGiveUp, BASE_TIME), /web2_live_paid_capture_active/);
+    });
 
     // 2. Restart: boot resolution and applying policy features keep target.giveUpLive inert and give up no Live.
-    const boot = await resolveWeb2ServiceBootCommand(fx.config.serviceConfigurationFile);
-    assert.equal(boot.installationId, INSTALLATION_ID);
-    const appliedGraph = applyWeb2PolicyFeatures(
-      { ...policyWithKeptGiveUp.graph, directoryRuntimeBinding: JSON.stringify(fx.originalPlanBody.draft.deployment) },
-      policyWithKeptGiveUp,
-      fx.originalPlanBody.draft,
-    );
-    assert.equal(Object.hasOwn(appliedGraph, "giveUpLive"), false);
-    await assert.rejects(requireSettledPaidLive(policyWithKeptGiveUp, BASE_TIME), /web2_live_paid_capture_active/);
+    await t.test("restart with kept target.giveUpLive gives up no Live", async () => {
+      const boot = await resolveWeb2ServiceBootCommand(fx.config.serviceConfigurationFile);
+      assert.equal(boot.installationId, INSTALLATION_ID);
+      const appliedGraph = applyWeb2PolicyFeatures(
+        { ...policyWithKeptGiveUp.graph, directoryRuntimeBinding: JSON.stringify(fx.originalPlanBody.draft.deployment) },
+        policyWithKeptGiveUp,
+        fx.originalPlanBody.draft,
+      );
+      assert.equal(Object.hasOwn(appliedGraph, "giveUpLive"), false);
+      await assert.rejects(requireSettledPaidLive(policyWithKeptGiveUp, BASE_TIME), /web2_live_paid_capture_active/);
+    });
 
     // 3. Repair: next repair upgrade without --give-up-live drops kept giveUpLive, and CLI refuses unpaired --give-up-live.
-    const repairDerived = deriveWeb2SuccessorInputs({
-      sourceHead: GEN2_SOURCE_HEAD,
-      sourceTree: CANDIDATE_TREE,
-      installedReleaseRoot: fx.config.candidate.installedReleaseRoot,
-      imageId: fx.config.candidate.imageId,
-      builtArtifacts: fx.primaryBuild.builtArtifacts,
-      priorPolicy: policyWithKeptGiveUp,
-      originalPlan: fx.originalPlanBody,
-      successorContainers: fx.config.candidate.successorContainers.map((c) => ({ ...c, name: "pirate-web2-gen-3" })),
-      issuedAt: fx.config.candidate.issuedAt,
-      expiresAt: fx.candidateExpiresAt,
+    await t.test("repair with kept target.giveUpLive gives up no Live", async () => {
+      const repairDerived = deriveWeb2SuccessorInputs({
+        sourceHead: GEN2_SOURCE_HEAD,
+        sourceTree: CANDIDATE_TREE,
+        installedReleaseRoot: fx.config.candidate.installedReleaseRoot,
+        imageId: fx.config.candidate.imageId,
+        builtArtifacts: fx.primaryBuild.builtArtifacts,
+        priorPolicy: policyWithKeptGiveUp,
+        originalPlan: fx.originalPlanBody,
+        successorContainers: fx.config.candidate.successorContainers.map((c) => ({ ...c, name: "pirate-web2-gen-3" })),
+        issuedAt: fx.config.candidate.issuedAt,
+        expiresAt: fx.candidateExpiresAt,
+      });
+      assert.equal(Object.hasOwn(repairDerived.successorPolicyBody.target, "giveUpLive"), false);
+      const upgradeCliPath = join(process.cwd(), "deploy/linux/web2-upgrade-cli.ts");
+      const unpaired = await execFileAsync(
+        process.execPath,
+        [upgradeCliPath, "--config", fx.configFile, "--action", "upgrade", "--site-down-live", "--give-up-live", "b-active-1"],
+        { encoding: "utf8" },
+      ).then(() => null, (error: Error & { stderr?: string }) => error);
+      assert.ok(unpaired, "CLI must refuse --give-up-live without --give-up-live-nonce");
+      assert.match(String(unpaired.stderr ?? ""), /web2_upgrade_cli_args_invalid/);
     });
-    assert.equal(Object.hasOwn(repairDerived.successorPolicyBody.target, "giveUpLive"), false);
-    const upgradeCliPath = join(process.cwd(), "deploy/linux/web2-upgrade-cli.ts");
-    const unpaired = await execFileAsync(
-      process.execPath,
-      [upgradeCliPath, "--config", fx.configFile, "--action", "upgrade", "--site-down-live", "--give-up-live", "b-active-1"],
-      { encoding: "utf8" },
-    ).then(() => null, (error: Error & { stderr?: string }) => error);
-    assert.ok(unpaired, "CLI must refuse --give-up-live without --give-up-live-nonce");
-    assert.match(String(unpaired.stderr ?? ""), /web2_upgrade_cli_args_invalid/);
 
     // 4. Return from a copy: requiredLiveRecords preserves Live records and kept giveUpLive gives up no Live.
-    const tables = new Set(["live_broadcasts", "live_swarm_publications", "live_swarm_publication_events", "live_paid_orders"]);
-    const liveRecords = requiredLiveRecords(db, (name) => tables.has(name), new Set());
-    assert.equal(liveRecords.orders.size, 1);
-    await assert.rejects(requireSettledPaidLive(policyWithKeptGiveUp, BASE_TIME), /web2_live_paid_capture_active/);
+    await t.test("return from a copy with kept target.giveUpLive gives up no Live", async () => {
+      const tables = new Set(["live_broadcasts", "live_swarm_publications", "live_swarm_publication_events", "live_paid_orders"]);
+      const missingCopy = requiredLiveRecords(db, (name) => tables.has(name), new Set());
+      assert.equal(missingCopy.gone.size, 1);
+      const presentCopy = requiredLiveRecords(
+        db,
+        (name) => tables.has(name),
+        new Set([liveSetupKey(COMMUNITY_ID, "s-wait")]),
+      );
+      assert.equal(presentCopy.orders.size, 1);
+      assert.equal(presentCopy.gone.size, 0);
+      await assert.rejects(requireSettledPaidLive(policyWithKeptGiveUp, BASE_TIME), /web2_live_paid_capture_active/);
+    });
   });
 });
