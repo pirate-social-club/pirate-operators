@@ -39,7 +39,9 @@ test("Operator claimsEnabled route (simplified): auth, CSRF, GET head agreement,
   const auditDbPath = join(dir, "operator-claims-audit.sqlite");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  const fleet = await stack.admitTld({ tld: "fleet", communityId: COMMUNITY_ID, authTag: "fleet", scopeTag: "fleet-s" });
+  const fleet = await stack.admitTld({
+    tld: "fleet", communityId: COMMUNITY_ID, authTag: "fleet", scopeTag: "fleet-s", authorityLifetimeSeconds: 30n * 86400n,
+  });
   const reef = await stack.admitTld({ tld: "reef", communityId: COMMUNITY_ID, authTag: "reef", scopeTag: "reef-s" });
 
   await stack.writeReg(0, "setSalesEnabled", [fleet.namespaceId, true]);
@@ -424,7 +426,7 @@ test("Operator claimsEnabled route (simplified): auth, CSRF, GET head agreement,
     // Lapsed authority rejected
     const snapLapse = await stack.testClient.snapshot();
     try {
-      await stack.testClient.increaseTime({ seconds: 10 * 86400 });
+      await stack.testClient.increaseTime({ seconds: 31 * 86400 });
       await stack.settle();
       assert.equal((await callApi("POST", "fleet", { claimsEnabled: true, reviewedVersion: ver }, { auth: "admin" })).data.error, "authority_lapsed");
     } finally {
