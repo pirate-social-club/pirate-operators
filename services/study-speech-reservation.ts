@@ -124,3 +124,18 @@ export async function reconcileCommunitySpeechDigest(
     evidenceDigest,
   );
 }
+
+/** Forgive extra uncertain starts on a failed Karaoke take for the member's
+ * day (up to the fixed per-day cap) while keeping every start charged to the site. */
+export async function forgiveFailedKaraokeTake(
+  env: SpeechAdmissionEnv,
+  ticketId: string,
+) {
+  if (!env.SPEECH_ADMISSION_CONFIG || !env.SPEECH_BUDGET) return { forgiven: 0 };
+  const policy = JSON.parse(
+    env.SPEECH_ADMISSION_CONFIG,
+  ) as SpeechAdmissionPolicy;
+  return env.SPEECH_BUDGET.getByName(
+    speechAdmissionObjectName(policy),
+  ).forgiveFailedKaraokeTake(ticketId);
+}
