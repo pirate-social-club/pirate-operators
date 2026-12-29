@@ -9,7 +9,9 @@ import {
   buildC2ReservedChanges,
   buildC2ReviewPin,
   buildC2SalesToggleChanges,
+  formatGiftLockedTerms,
   formatRoyaltyPercent,
+  hasConfiguredPaidPrices,
   mapGiftRecipientResponse,
   mapOperatorRecordsToManage,
   mapOperatorRecordsToSetup,
@@ -17,6 +19,7 @@ import {
   mapOperatorTldToSetup,
   mapOverridesToManage,
   mapPolicyToLengthPrices,
+  quoteGiftRenewalUsdm,
   type C2WriteChanges,
   type OperatorGiftRecipientJson,
   type OperatorOverridesJson,
@@ -69,11 +72,24 @@ interface PendingConfirmSheet {
   surface: Surface;
   title: string;
   summary: string;
+  postClaimsEnabled?: boolean;
   httpStatus: number;
   response: OperatorWritePreviewResponseJson;
   txHistory: Array<{ method: string; hash: string; blockNumber: string }>;
   busy: boolean;
   executionError?: string;
+}
+
+interface SetupPriceDraft {
+  readonly tld: string;
+  readonly revision: string;
+  readonly prices: readonly SetupNamePrice[];
+  readonly dirty: boolean;
+}
+
+function policyRevisionKey(policy: OperatorPolicyJson | undefined): string {
+  if (!policy) return "";
+  return `${policy.policyRevision ?? "0"}:${policy.safeBlockHash ?? ""}`;
 }
 
 const USERNAMES = "usernames" as ManagementSection;
@@ -127,7 +143,7 @@ function PreviewApp() {
   // Setup navigation (isolated from Manage TLD state)
   const [setupPage, setSetupPage] = createSignal<SetupPage>("list");
   const [setupWireTld, setSetupWireTld] = createSignal("harbor");
-  const [setupDraftPrices, setSetupDraftPrices] = createSignal<readonly SetupNamePrice[]>([]);
+  const [setupPriceDraft, setSetupPriceDraft] = createSignal<SetupPriceDraft | null>(null);
   const [setupEditingLength, setSetupEditingLength] = createSignal(0);
   const [setupAddedTld, setSetupAddedTld] = createSignal("");
   const [setupConnectName, setSetupConnectName] = createSignal("dock");
@@ -192,6 +208,16 @@ function PreviewApp() {
     }
     if (policyRes.status === 200) {
       setPolicyByTld((prev) => ({ ...prev, [wireTld]: policyRes.data }));
+      const draft = setupPriceDraft();
+      const nextRev = policyRevisionKey(policyRes.data);
+      if (draft && draft.tld === wireTld && !draft.dirty && draft.revision !== nextRev) {
+        setSetupPriceDraft({
+          tld: wireTld,
+          revision: nextRev,
+          prices: mapPolicyToLengthPrices(policyRes.data),
+          dirty: false,
+        });
+      }
     }
     if (overridesRes.status === 200) {
       setOverridesByTld((prev) => ({ ...prev, [wireTld]: overridesRes.data }));
@@ -257,6 +283,7 @@ function PreviewApp() {
     title: string,
     summary: string,
     changes: C2WriteChanges,
+    postClaimsEnabled?: boolean,
   ) {
     const policy = policyByTld()[wireTld];
     if (!policy) {
@@ -281,6 +308,7 @@ function PreviewApp() {
         surface: writeSurface,
         title,
         summary,
+        postClaimsEnabled,
         httpStatus: status,
         response: data,
         txHistory: [],
@@ -291,30 +319,58 @@ function PreviewApp() {
     }
   }
 
-  async function handleClaimsToggle(tld: PreviewUsernameTld, on: boolean, toggleSurface: Surface) {
-    setNotice(null);
+  async function applyClaimsEnabled(wireTld: string, claimsEnabled: boolean): Promise<boolean> {
     const res = await fetchJson<{ tld?: string; claimsEnabled?: boolean }>(
-      `/api/preview/tlds/${encodeURIComponent(tld.wireTld)}/claims-enabled`,
+      `/api/preview/tlds/${encodeURIComponent(wireTld)}/claims-enabled`,
       {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ claimsEnabled: on }),
+        body: JSON.stringify({ claimsEnabled }),
       },
     );
-    if (res.status !== 200) {
+    return res.status === 200;
+  }
+
+  async function handleClaimsToggle(tld: PreviewUsernameTld, on: boolean, toggleSurface: Surface) {
+    setNotice(null);
+    if (!on) {
+      if (tld.salesEnabled === true) {
+        await startWrite(
+          tld.wireTld,
+          toggleSurface,
+          "Stop claims",
+          `Stop claims and paid sales on .${tld.name}.`,
+          buildC2SalesToggleChanges(false),
+          false,
+        );
+        return;
+      }
+      if (!(await applyClaimsEnabled(tld.wireTld, false))) {
+        setNotice("Couldn’t update.");
+        return;
+      }
+      await refreshAll();
+      return;
+    }
+
+    const policy = policyByTld()[tld.wireTld];
+    const overrides = overridesByTld()[tld.wireTld];
+    if (tld.salesEnabled === false && hasConfiguredPaidPrices(policy, overrides)) {
+      await startWrite(
+        tld.wireTld,
+        toggleSurface,
+        "Open claims",
+        `Open claims and paid sales on .${tld.name}.`,
+        buildC2SalesToggleChanges(true),
+        true,
+      );
+      return;
+    }
+    if (!(await applyClaimsEnabled(tld.wireTld, true))) {
       setNotice("Couldn’t update.");
       return;
     }
     await refreshAll();
-    if (!on && tld.salesEnabled === true) {
-      await startWrite(
-        tld.wireTld,
-        toggleSurface,
-        "Turn off sales",
-        `Stop paid sales on .${tld.name}.`,
-        buildC2SalesToggleChanges(false),
-      );
-    }
   }
 
   async function confirmCurrentStep() {
@@ -364,6 +420,24 @@ function PreviewApp() {
           blockNumber: signRes.data.blockNumber ?? "",
         },
       ];
+      if (
+        current.postClaimsEnabled !== undefined &&
+        (resumeRes.data.status === "complete" || resumeRes.data.status === "noop")
+      ) {
+        const ok = await applyClaimsEnabled(current.tld, current.postClaimsEnabled);
+        if (!ok) {
+          setSheet({
+            ...current,
+            httpStatus: resumeRes.status,
+            response: resumeRes.data,
+            txHistory: nextHistory,
+            busy: false,
+            executionError: "Couldn’t update claims setting.",
+          });
+          await refreshAll();
+          return;
+        }
+      }
       setSheet({
         ...current,
         httpStatus: resumeRes.status,
@@ -410,7 +484,7 @@ function PreviewApp() {
     const match = manageTlds().find((t) => t.name === displayName);
     if (!match) return;
     setSetupWireTld(match.wireTld);
-    setSetupDraftPrices([]);
+    setSetupPriceDraft(null);
     setNotice(null);
     if (
       match.recordsStatus === "wrong" ||
@@ -424,7 +498,14 @@ function PreviewApp() {
       return;
     }
     const policy = policyByTld()[match.wireTld];
-    if (policy) setSetupDraftPrices(mapPolicyToLengthPrices(policy));
+    if (policy) {
+      setSetupPriceDraft({
+        tld: match.wireTld,
+        revision: policyRevisionKey(policy),
+        prices: mapPolicyToLengthPrices(policy),
+        dirty: false,
+      });
+    }
     setSetupPage(match.needsSwitch ? "switch" : "tld");
   };
 
@@ -481,7 +562,11 @@ function PreviewApp() {
                   "rounded-md px-2.5 py-1 font-medium",
                   viewport() === "desktop" ? "bg-muted text-foreground" : "text-muted-foreground hover:text-foreground",
                 )}
-                onClick={() => setViewport("desktop")}
+                onClick={() => {
+                  const wasMobile = viewport() === "mobile";
+                  setViewport("desktop");
+                  if (wasMobile) void refreshAll();
+                }}
               >
                 Desktop
               </button>
@@ -572,12 +657,22 @@ function PreviewApp() {
                   <UsernameTldPage
                     name={tld().name}
                     claims={tld().claims}
-                    price={setupPriceRange(setupDraftPrices().length ? setupDraftPrices() : setupPrices())}
+                    price={setupPriceRange(
+                      setupPriceDraft()?.tld === tld().wireTld ? setupPriceDraft()!.prices : setupPrices(),
+                    )}
                     reserved={setupMappedOverrides().reserved.length + 1}
                     onBack={() => setSetupPage("list")}
                     onClaims={(on) => void handleClaimsToggle(tld(), on, "setup")}
                     onPrice={() => {
-                      setSetupDraftPrices(setupPrices());
+                      const policy = setupPolicy();
+                      if (policy) {
+                        setSetupPriceDraft({
+                          tld: tld().wireTld,
+                          revision: policyRevisionKey(policy),
+                          prices: mapPolicyToLengthPrices(policy),
+                          dirty: false,
+                        });
+                      }
                       setSetupPage("price");
                     }}
                     onReserved={() => setSetupPage("reserved")}
@@ -587,7 +682,9 @@ function PreviewApp() {
               </Show>
               <Show when={setupPage() === "price"}>
                 <UsernamePricePage
-                  prices={setupDraftPrices()}
+                  prices={
+                    setupPriceDraft()?.tld === setupWireTld() ? setupPriceDraft()!.prices : setupPrices()
+                  }
                   onBack={() => setSetupPage("tld")}
                   onOpen={(index) => {
                     setSetupEditingLength(index);
@@ -595,8 +692,24 @@ function PreviewApp() {
                   }}
                   onSave={() => {
                     const policy = setupPolicy();
+                    const draft = setupPriceDraft();
                     if (!policy) return;
-                    const changes = buildC2PricingChanges(policy, setupDraftPrices());
+                    const currentRev = policyRevisionKey(policy);
+                    if (!draft || draft.tld !== setupWireTld() || !draft.dirty) {
+                      setSetupPage("tld");
+                      return;
+                    }
+                    if (draft.revision !== currentRev) {
+                      setSetupPriceDraft({
+                        tld: setupWireTld(),
+                        revision: currentRev,
+                        prices: mapPolicyToLengthPrices(policy),
+                        dirty: false,
+                      });
+                      setNotice("Prices changed. Review the latest prices before saving.");
+                      return;
+                    }
+                    const changes = buildC2PricingChanges(policy, draft.prices);
                     if (Object.keys(changes).length === 0) {
                       setSetupPage("tld");
                       return;
@@ -614,12 +727,29 @@ function PreviewApp() {
               <Show when={setupPage() === "length"}>
                 <UsernameLengthPage
                   length={setupEditingLength()}
-                  price={setupDraftPrices()[setupEditingLength()] ?? { first: "0" }}
+                  price={
+                    (setupPriceDraft()?.tld === setupWireTld()
+                      ? setupPriceDraft()!.prices
+                      : setupPrices())[setupEditingLength()] ?? { first: "0" }
+                  }
                   onBack={() => setSetupPage("price")}
                   onDone={(nextPrice) => {
-                    setSetupDraftPrices((list) =>
-                      list.map((one, idx) => (idx === setupEditingLength() ? nextPrice : one)),
-                    );
+                    const policy = setupPolicy();
+                    const current = setupPriceDraft();
+                    const basePrices =
+                      current && current.tld === setupWireTld() ? current.prices : setupPrices();
+                    const baseRev =
+                      current && current.tld === setupWireTld()
+                        ? current.revision
+                        : policyRevisionKey(policy);
+                    setSetupPriceDraft({
+                      tld: setupWireTld(),
+                      revision: baseRev,
+                      prices: basePrices.map((one, idx) =>
+                        idx === setupEditingLength() ? nextPrice : one,
+                      ),
+                      dirty: true,
+                    });
                     setSetupPage("price");
                   }}
                 />
@@ -787,13 +917,7 @@ function PreviewApp() {
                   <GiftNamePage
                     tld={tld().name}
                     find={findRecipient}
-                    after={(label) => {
-                      const clean = label.trim().toLowerCase();
-                      if (!clean) return undefined;
-                      const prem = manageMappedOverrides().premiums.find((one) => one.label.toLowerCase() === clean);
-                      const price = prem?.price ?? managePrices()[Math.max(0, 8 - [...clean].length)];
-                      return price ? price.after ?? price.first : undefined;
-                    }}
+                    after={(label) => quoteGiftRenewalUsdm(label, managePolicy(), manageOverrides())}
                     onGift={(label, to) => {
                       void startWrite(
                         tld().wireTld,
@@ -824,7 +948,7 @@ function PreviewApp() {
           <iframe
             title="Mobile preview"
             src={`/?embed=1&view=${surface()}&rev=${embedNonce()}`}
-            class="h-[844px] w-[390px] rounded-3xl border border-border bg-background shadow-2xl"
+            class="box-content h-[844px] w-[390px] rounded-3xl border border-border bg-background shadow-2xl"
           />
         </div>
       </Show>
@@ -849,12 +973,16 @@ function PreviewApp() {
               const completed = () => current().response.completed ?? 0;
               const isDone = () => current().response.status === "complete" || current().response.status === "noop";
               const isReady = () => current().response.status === "ready" && Boolean(current().response.call);
+              const giftTerms = () => formatGiftLockedTerms(current().response);
               return (
                 <>
                   <ModalTitle class="text-xl font-semibold">
                     {isDone() ? (current().response.status === "noop" ? "No changes" : "Saved") : current().title}
                   </ModalTitle>
                   <p class="text-sm text-muted-foreground">{current().summary}</p>
+                  <Show when={giftTerms()}>
+                    {(terms) => <p class="text-sm text-muted-foreground">{terms()}</p>}
+                  </Show>
                   <Show when={isReady() && total() > 1}>
                     <p class="text-sm text-muted-foreground">{`${completed() + 1} of ${total()}`}</p>
                   </Show>

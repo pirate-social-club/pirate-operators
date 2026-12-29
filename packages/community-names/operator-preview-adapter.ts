@@ -628,6 +628,64 @@ export function buildC2GiftChanges(label: string, recipient: string): C2WriteCha
   return { gift: { label: label.trim().toLowerCase(), recipient: recipient.trim() } };
 }
 
+/** Quote the actual annual renewal price (in USDm display units) that V5 will lock for a gifted label,
+ * using any label-specific override first, then the full policy.lengthPrices clamped to the final repeating tier. */
+export function quoteGiftRenewalUsdm(
+  label: string,
+  policy: OperatorPolicyJson | undefined,
+  overrides: OperatorOverridesJson | undefined,
+): string | undefined {
+  const clean = label.trim().toLowerCase();
+  if (!clean) return undefined;
+  const override = overrides?.overrides.find(
+    (item) => item.label === clean || item.displayLabel.toLowerCase() === clean,
+  );
+  if (override && override.hasPremiumPrice && override.annualRenewalPrice !== null) {
+    return formatUsdmUnits(override.annualRenewalPrice);
+  }
+  const tiers = policy?.lengthPrices;
+  if (!tiers || tiers.length === 0) return undefined;
+  const visibleLength = [...clean].length;
+  const tier = tiers[Math.min(visibleLength, tiers.length) - 1]!;
+  return formatUsdmUnits(tier.annualRenewalPrice);
+}
+
+/** Format the actual locked renewal terms from a C2 gift preview response for the confirmation sheet. */
+export function formatGiftLockedTerms(response: OperatorWritePreviewResponseJson): string | undefined {
+  const effect = response.effects?.find((item) => item.method === "gift");
+  if (!effect || !effect.after || typeof effect.after !== "object") return undefined;
+  const after = effect.after as { annualRenewalPrice?: unknown };
+  if (typeof after.annualRenewalPrice !== "string") return undefined;
+  const renewal = formatUsdmUnits(after.annualRenewalPrice);
+  return renewal === "0"
+    ? "First year free, then free."
+    : `First year free, then $${renewal} per year.`;
+}
+
+/** Return true if a TLD has any paid length tier or paid premium override configured. */
+export function hasConfiguredPaidPrices(
+  policy: OperatorPolicyJson | undefined,
+  overrides: OperatorOverridesJson | undefined,
+): boolean {
+  const minFree = policy?.minFreeLabelLength ?? 8;
+  const hasPaidTier = Boolean(
+    policy?.lengthPrices?.some(
+      (tier) => tier.length < minFree && tier.primaryPrice !== "not_for_sale" && tier.primaryPrice !== "0",
+    ),
+  );
+  if (hasPaidTier) return true;
+  return Boolean(
+    overrides?.overrides.some(
+      (item) =>
+        !item.isCommunityEntrance &&
+        item.hasPremiumPrice &&
+        !item.isBlocked &&
+        item.primaryPrice !== null &&
+        item.primaryPrice !== "0",
+    ),
+  );
+}
+
 /** Build a C2 probe attempting to unprotect the community entrance (`club.<tld>`),
  * which C2 must refuse with `409 Conflict` (`protected_entrance`). */
 export function buildC2EntranceProbeChanges(entranceLabel = "club"): C2WriteChanges {

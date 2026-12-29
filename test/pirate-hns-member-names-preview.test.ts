@@ -10,7 +10,9 @@ import {
   buildC2PricingChanges,
   buildC2ReviewPin,
   buildC2SalesToggleChanges,
+  formatGiftLockedTerms,
   formatRoyaltyPercent,
+  hasConfiguredPaidPrices,
   mapGiftRecipientResponse,
   mapOperatorRecordsToManage,
   mapOperatorRecordsToSetup,
@@ -18,6 +20,7 @@ import {
   mapOperatorTldToSetup,
   mapOverridesToManage,
   mapPolicyToLengthPrices,
+  quoteGiftRenewalUsdm,
   type OperatorGiftRecipientJson,
   type OperatorOverridesJson,
   type OperatorPolicyJson,
@@ -334,4 +337,19 @@ test("Member Names local preview server connects C1a, C1b, C2, and local Anvil e
   assert.equal(shorterEditChanges.tiers[7]!.renewal, "1000000");
   assert.equal(shorterEditChanges.tiers[8]!.renewal, "500000");
   assert.equal(shorterEditChanges.tiers[9]!.renewal, "250000");
+
+  // 4f. Regression: gift renewal quote uses full policy.lengthPrices (actual visible length clamped
+  // to final repeating tier) and label-specific overrides, not clamped to 8-char row 0.
+  assert.equal(quoteGiftRenewalUsdm("lighthouse", tenTierPolicy, overridesRes.data), "0.25");
+  assert.equal(quoteGiftRenewalUsdm("lighthous", tenTierPolicy, overridesRes.data), "0.5");
+  assert.equal(quoteGiftRenewalUsdm("nightowl", tenTierPolicy, overridesRes.data), "1");
+  assert.equal(quoteGiftRenewalUsdm("radio", tenTierPolicy, overridesRes.data), "180");
+  assert.equal(hasConfiguredPaidPrices(tenTierPolicy, overridesRes.data), true);
+  assert.equal(
+    formatGiftLockedTerms({
+      status: "ready",
+      effects: [{ method: "gift", before: {}, after: { annualRenewalPrice: "3000000" }, policyRevision: "1" }],
+    }),
+    "First year free, then $3 per year.",
+  );
 });
