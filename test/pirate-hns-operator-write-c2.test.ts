@@ -49,7 +49,7 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
 
   // Relay only reads from the handler. The driver alone uses the fixture wallet.
   let simulations = 0, forbidden = 0;
-  let corrupt: "orphan" | "truncate" | "outage" | "hideLogs" | "badBloom" | "fallback" | undefined;
+  let corrupt: "orphan" | "truncate" | "outage" | "hideLogs" | "hideBoth" | "badBloom" | "fallback" | undefined;
   let lag: string | undefined;
   let submitted: string | undefined;
   const server = createServer(async (req, res) => {
@@ -72,8 +72,9 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
     if (corrupt === "outage") return void res.writeHead(503).end("private detail");
     const upstream = await fetch(stack.rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(rpc) });
     const result = JSON.parse(await upstream.text());
-    if (method === "eth_getLogs" && corrupt === "hideLogs") result.result = [];
+    if (method === "eth_getLogs" && (corrupt === "hideLogs" || corrupt === "hideBoth")) result.result = [];
     if (method === "eth_getBlockReceipts" && result.result?.length) {
+      if (corrupt === "hideBoth") for (const receipt of result.result) receipt.logs = [];
       if (corrupt === "badBloom") result.result[0].logsBloom = "0x" + "00".repeat(256);
       if (corrupt === "fallback") result.result = null;
     }
@@ -133,7 +134,9 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
   }
   async function snapshot(tld = "fleet") {
     const opts = await options();
-    await syncOperatorPolicyIndex({ ...opts, sourceOptions: await stack.sourceOptions() }, tld);
+    const index = { ...opts, sourceOptions: await stack.sourceOptions() };
+    let tip = await syncOperatorPolicyIndex(index, tld);
+    while (!tip.snapshotReady) tip = await syncOperatorPolicyIndex(index, tld);
     const safe = await stack.publicClient.getBlock({ blockTag: "safe" });
     const row = db.prepare("SELECT enrollment_epoch FROM pirate_v4_tlds WHERE tld=?").get(tld)!;
     return { safeBlockHash: safe.hash, safeBlockNumber: String(safe.number),
@@ -435,6 +438,56 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
     assert.notEqual((await stack.publicClient.getBlock({ blockNumber: tx.blockNumber })).hash, tx.blockHash);
     assert.equal((await resume(plan.planId)).status, "waiting");
     assert.equal((await post(body)).status, "waiting");
+  });
+
+  await t.test("a payee change and reversal above safe withhold sales even with intact logs", async () => {
+    const plan = await preview({ salesEnabled: true });
+    assert.equal(plan.call.method, "setSalesEnabled");
+    lag = "0x" + BigInt(plan.checkedBlock.number).toString(16);
+    try {
+      await stack.writeReg(0, "setNamespacePayee", [ns, stack.accounts.payeeB.address]);
+      await stack.writeReg(0, "setNamespacePayee", [ns, treasury.address]);
+      const pending = await resume(plan.planId);
+      assert.deepEqual([pending.status, pending.reason], ["waiting", "heads_unsettled"]);
+    } finally {
+      lag = undefined;
+      await stack.settle();
+      await snapshot();
+    }
+    assert.equal((await resume(plan.planId, undefined, 409)).error, "intervening_change");
+  });
+
+  await t.test("a hidden new seller above safe withholds sales", async () => {
+    const plan = await preview({ salesEnabled: true });
+    assert.equal(plan.call.method, "setSalesEnabled");
+    lag = "0x" + BigInt(plan.checkedBlock.number).toString(16);
+    try {
+      await stack.writeReg(0, "setSeller", [ns, stack.accounts.holderC.address, true]);
+      corrupt = "hideLogs";
+      const pending = await resume(plan.planId);
+      assert.deepEqual([pending.status, pending.reason], ["waiting", "heads_unsettled"]);
+    } finally {
+      lag = undefined;
+      corrupt = undefined;
+      await stack.settle();
+    }
+  });
+
+  await t.test("stripped range and receipt logs cannot hide a settled seller reversal", async () => {
+    const plan = await preview({ salesEnabled: true });
+    assert.equal(plan.call.method, "setSalesEnabled");
+    await stack.writeReg(0, "setSeller", [ns, seller, false]);
+    await stack.writeReg(0, "setSeller", [ns, seller, true]);
+    await stack.settle();
+    await snapshot();
+    corrupt = "hideBoth";
+    try {
+      const pending = await resume(plan.planId);
+      assert.deepEqual([pending.status, pending.reason], ["waiting", "incomplete_logs"]);
+    } finally {
+      corrupt = undefined;
+    }
+    assert.equal((await resume(plan.planId, undefined, 409)).error, "intervening_change");
   });
 
   await t.test("stale policy, enrollment, same-revision handover and orphaned checkpoints", async () => {

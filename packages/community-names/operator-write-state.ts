@@ -5,6 +5,7 @@ import { parseNameLabel } from "./name-label.ts";
 import { readOperatorOverrides } from "./operator-policy-index.ts";
 import { enrollment, localPolicy, policyScope, readAuthority, readOverride,
   type PolicyOptions, type Verified } from "./operator-policy-read.ts";
+import { checkLatestHistory } from "./operator-write-evidence.ts";
 import { check, evidence, WriteIssue, type Intent, type Pair } from "./operator-write-intent.ts";
 import type { StoredTldRecord } from "./tld-store.ts";
 import type { ScopeStateV4 } from "./v4-claims.ts";
@@ -117,13 +118,7 @@ export async function observe(options: PolicyOptions, v: Verified, row: StoredTl
   ]);
   if (!isDeepStrictEqual(a.state.sellers, index.sellers.sort())) throw new WriteIssue(503, "seller_index_mismatch");
   evidence(matchesState(a.state, b.state, intent), "heads_unsettled");
-  if (latest.block.number > safe.number) {
-    const changes = await latest.client.getLogs({ address: v.source.registry, fromBlock: safe.number + 1n,
-      toBlock: latest.block.number, events: v.abi.filter(item => item.type === "event" &&
-        ["SellerSet", "NamespaceOperatorReplaced", "NamespaceOperatorHandoverAccepted"].includes(item.name)) as
-        import("viem").AbiEvent[] });
-    evidence(!changes.some(log => log.topics[1] === row.namespaceId), "heads_unsettled");
-  }
+  await checkLatestHistory({ ...v, reader: latest }, row.namespaceId, safe);
   const validUntil = a.validUntil < b.validUntil ? a.validUntil : b.validUntil;
   return { latest, validUntil, state: { ...a.state, recipient, overrideEpoch: index.overrideEpoch,
     paymentToken: v.source.constructor.paymentToken } };

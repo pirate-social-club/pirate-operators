@@ -151,11 +151,13 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
         const expected = confirmed.length ? steps[confirmed.length - 1].state : baseline;
         const drift = !matchesState(expected, state, intent);
         if (plan && remaining.length) {
-          if (!plan.pending && (plan.missingHash || matchesState(remaining[0].state, state, intent))) {
+          if (!plan.pending && matchesState(remaining[0].state, state, intent)) {
             throw new WriteIssue(202, "missing_transaction_hash");
           }
           check(!drift);
           await checkInterveningChanges(v, plan, steps, confirmed);
+          // Surface a confirmed intervening change even after a provisional hold.
+          evidence(plan.pending || !plan.missingHash, "missing_transaction_hash");
         }
         const requiresFresh = remaining.some(step => !step.reduction);
         function checkAuthority() {
