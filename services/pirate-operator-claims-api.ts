@@ -1,24 +1,14 @@
 // Unmounted operator HTTP handler for toggling local `claimsEnabled` with
-// fail-closed auth/Origin/CSRF, serialized claim-server writer handoff, and audit.
-import { createHash } from "node:crypto";
+// fail-closed auth/Origin/CSRF and a single atomic claim-DB write + audit.
 import { getAddress, hashTypedData, toFunctionSelector, zeroAddress, type Address, type Hex } from "viem";
 import { parseTldLabel } from "../packages/community-names/name-label.ts";
-import { claimsScopeKey, deriveClaimsAuditId, type OperatorClaimsAuditStore } from "../packages/community-names/operator-claims-audit.ts";
+import { claimsScopeKey, deriveClaimsAuditId, listOperatorClaimsAudits, type SerializedClaimsWriterPort } from "../packages/community-names/operator-claims-audit.ts";
 import { openReadOnlyClaimsDb, type StoredTldRecord } from "../packages/community-names/tld-store.ts";
 import { scopeAuthorizationTypedDataV4, type AuthorityStateV4, type ScopeAuthorizationV4, type ScopeStateV4 } from "../packages/community-names/v4-claims.ts";
 import { sharedNamespaceIdFor, V4RegistryError } from "../packages/community-names/v4-codec.ts";
 import { parseSharedRegistrySourceV4, PinnedV4Reader, sharedRegistryV4Abi, verifySharedSourceV4, type PinnedBlock, type SharedV4SourceOptions } from "../packages/community-names/v4-source.ts";
 
-export interface SerializedClaimsWriterPort {
-  setClaimsEnabled(input: {
-    tld: string; enabled: boolean; expectedEnrollmentEpoch: number; expectedUpdatedAtMs: number;
-    notAfterUnixSec?: bigint; nowUnixSec?: () => bigint;
-  }): Promise<
-    | { ok: true; claimsEnabled: boolean; updatedAtMs: number }
-    | { ok: false; reason: "tld_not_found" | "tld_retired" | "enrollment_changed" | "version_changed" | "authority_lapsed" }
-  >;
-}
-
+export type { SerializedClaimsWriterPort };
 export type OperatorClaimsAuthResult =
   | { status: "unauthenticated" } | { status: "forbidden" }
   | { status: "authenticated"; actorId: string; role: "community_admin" | "tld_delegate"; delegatedTlds?: readonly string[]; csrfVerified?: boolean };
@@ -27,7 +17,7 @@ export type SalesHeadAgreement = "agreed" | "heads_unsettled" | "unavailable";
 
 export interface OperatorClaimsApiOptions {
   claimsDbPath: string; communityId: Hex; sourceOptions: SharedV4SourceOptions; trustedOrigin: string;
-  auditStore: OperatorClaimsAuditStore; claimWriter: SerializedClaimsWriterPort;
+  claimWriter: SerializedClaimsWriterPort;
   authenticate(request: Request): Promise<OperatorClaimsAuthResult> | OperatorClaimsAuthResult;
   recheckAuthorization?(request: Request): Promise<OperatorClaimsAuthResult> | OperatorClaimsAuthResult;
   verifyCsrf?(request: Request): Promise<boolean> | boolean;
@@ -45,18 +35,6 @@ type SuccessorState = { active: Address; pending: Address; activateAfter: bigint
 const ROUTE_RE = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/claims-enabled$/;
 const UNKNOWN_NS = toFunctionSelector("NamespaceUnknown()");
 const MAX_BODY_BYTES = 16_384;
-const inFlightRequests = new Map<string, Hex>();
-const activeAudits = new Set<string>();
-const scopeCommitQueues = new Map<string, Promise<void>>();
-
-async function withScopeCommitLock<T>(scopeKey: string, fn: () => Promise<T>): Promise<T> {
-  const prev = scopeCommitQueues.get(scopeKey) ?? Promise.resolve();
-  let release!: () => void;
-  const tail = prev.then(() => new Promise<void>((r) => { release = r; }));
-  scopeCommitQueues.set(scopeKey, tail);
-  await prev;
-  try { return await fn(); } finally { release(); if (scopeCommitQueues.get(scopeKey) === tail) scopeCommitQueues.delete(scopeKey); }
-}
 
 const json = (value: unknown, status = 200, extra: Record<string, string> = {}) =>
   new Response(JSON.stringify(value, (_, v) => (typeof v === "bigint" ? String(v) : v)), {
@@ -105,16 +83,10 @@ async function readPostBody(request: Request) {
   finally { reader.releaseLock(); }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new ApiIssue(400, "invalid_request");
   const body = parsed as Record<string, unknown>;
-  if (Object.keys(body).some((k) => k !== "claimsEnabled" && k !== "reviewedVersion" && k !== "requestId")) throw new ApiIssue(400, "invalid_request");
-  const { claimsEnabled, reviewedVersion, requestId } = body;
+  if (Object.keys(body).some((k) => k !== "claimsEnabled" && k !== "reviewedVersion")) throw new ApiIssue(400, "invalid_request");
+  const { claimsEnabled, reviewedVersion } = body;
   if (typeof claimsEnabled !== "boolean" || typeof reviewedVersion !== "number" || !Number.isSafeInteger(reviewedVersion) || reviewedVersion < 0) throw new ApiIssue(400, "invalid_request");
-  let normalizedReqId: Hex | null = null;
-  if (requestId !== undefined) {
-    if (typeof requestId !== "string" || !/^0x[0-9a-f]{64}$/i.test(requestId) || /^0x0+$/i.test(requestId)) throw new ApiIssue(400, "invalid_request");
-    normalizedReqId = requestId.toLowerCase() as Hex;
-  }
-  const payloadHash = `0x${createHash("sha256").update(JSON.stringify({ claimsEnabled, reviewedVersion })).digest("hex")}` as Hex;
-  return { claimsEnabled, reviewedVersion, requestId: normalizedReqId, payloadHash };
+  return { claimsEnabled, reviewedVersion };
 }
 
 function readLocalScopeAndTld(options: OperatorClaimsApiOptions, tld: string) {
@@ -231,7 +203,6 @@ export async function operatorClaimsApi(request: Request, options: OperatorClaim
   const url = new URL(request.url);
   const match = ROUTE_RE.exec(url.pathname);
   if (!match) return null;
-  let inFlightKey: string | null = null;
   try {
     if (request.method !== "GET" && request.method !== "POST") return json({ error: "method_not_allowed" }, 405, { allow: "GET, POST" });
     if (url.search) throw new ApiIssue(400, "invalid_request");
@@ -240,81 +211,45 @@ export async function operatorClaimsApi(request: Request, options: OperatorClaim
     const tld = parseTldLabel(rawTld);
     if (!tld) throw new ApiIssue(400, "invalid_tld");
     const actor = authorizeForTld(await options.authenticate(request), tld);
-    if (request.method === "POST") await verifyPostGuards(request, actor, options);
-    const { scope, row } = readLocalScopeAndTld(options, tld);
-    const scopeKey = claimsScopeKey({ ...scope, tld: row.tld, namespaceId: row.namespaceId, enrollmentEpoch: row.enrollmentEpoch });
 
     if (request.method === "GET") {
-      try { options.auditStore.reconcilePending(scopeKey, row.updatedAtMs, activeAudits); } catch { /* ignore on read */ }
+      const { scope, row } = readLocalScopeAndTld(options, tld);
+      const scopeKey = claimsScopeKey({ ...scope, tld: row.tld, namespaceId: row.namespaceId, enrollmentEpoch: row.enrollmentEpoch });
       const { salesEnabled, salesHeadAgreement, safeBlock } = await readAgreedSales(options, row.namespaceId);
       let pricingState: OperatorClaimsPricingState = "unknown";
       try { pricingState = await options.readPricingState(tld, safeBlock); } catch { pricingState = "unknown"; }
       return json({
         tld: row.tld, namespaceId: row.namespaceId, claimsEnabled: row.claimsEnabled, salesEnabled, salesHeadAgreement,
         pricingState, version: row.updatedAtMs, enrollmentEpoch: row.enrollmentEpoch, existingClaimsPreserved: true,
-        recentAudits: options.auditStore.listAudits(scopeKey, 20),
+        recentAudits: listOperatorClaimsAudits(options.claimsDbPath, scopeKey, 20),
       });
     }
 
-    const { claimsEnabled: desired, reviewedVersion, requestId, payloadHash } = await readPostBody(request);
-    if (requestId) {
-      const key = `${scopeKey}:${requestId}`;
-      const existing = inFlightRequests.get(key);
-      if (existing) throw new ApiIssue(409, existing === payloadHash ? "request_in_progress" : "request_id_conflict");
-      inFlightRequests.set(key, payloadHash); inFlightKey = key;
-    }
-    try { options.auditStore.reconcilePending(scopeKey, row.updatedAtMs, activeAudits); } catch { throw new ApiIssue(503, "audit_store_unavailable"); }
-    if (requestId) {
-      let stored;
-      try { stored = options.auditStore.getIdempotency(scopeKey, requestId); } catch { throw new ApiIssue(503, "audit_store_unavailable"); }
-      if (stored) { if (stored.payloadHash !== payloadHash) throw new ApiIssue(409, "request_id_conflict"); return json(stored.response); }
-    }
+    await verifyPostGuards(request, actor, options);
+    const { claimsEnabled: desired, reviewedVersion } = await readPostBody(request);
+    const { scope, row } = readLocalScopeAndTld(options, tld);
+    const scopeKey = claimsScopeKey({ ...scope, tld: row.tld, namespaceId: row.namespaceId, enrollmentEpoch: row.enrollmentEpoch });
     if (reviewedVersion !== row.updatedAtMs) throw new ApiIssue(409, "version_changed");
-    const nowMs = options.nowMs?.() ?? Date.now();
     if (row.claimsEnabled === desired) {
-      const body = { claimsEnabled: row.claimsEnabled, changed: false, version: row.updatedAtMs, enrollmentEpoch: row.enrollmentEpoch, salesEnabled: null, existingClaimsPreserved: true };
-      if (requestId) { try { options.auditStore.recordIdempotency(scopeKey, requestId, payloadHash, body, nowMs); } catch { throw new ApiIssue(503, "audit_store_unavailable"); } }
-      return json(body);
+      return json({ claimsEnabled: row.claimsEnabled, changed: false, version: row.updatedAtMs, enrollmentEpoch: row.enrollmentEpoch, salesEnabled: null, existingClaimsPreserved: true });
     }
-
     const openCheck = desired ? await verifyOpenChainAndSigner(options, scope.communityId, row) : null;
     const rechecked = authorizeForTld(await (options.recheckAuthorization ?? options.authenticate)(request), row.tld);
     if (openCheck && openCheck.validUntil <= openCheck.checkTime()) throw new ApiIssue(409, "authority_lapsed");
-
-    return await withScopeCommitLock(scopeKey, async () => {
-      if (openCheck && openCheck.validUntil <= openCheck.checkTime()) throw new ApiIssue(409, "authority_lapsed");
-      const auditId = deriveClaimsAuditId(scopeKey, requestId);
-      activeAudits.add(auditId.toLowerCase());
-      let pendingReserved = false;
-      try {
-        try {
-          options.auditStore.reserveAudit(scopeKey, {
-            auditId, requestId, payloadHash, expectedVersion: row.updatedAtMs, actorId: rechecked.actorId || actor.actorId,
-            actorRole: rechecked.role, timestampMs: nowMs, ...scope, tld: row.tld, namespaceId: row.namespaceId,
-            enrollmentEpoch: row.enrollmentEpoch, beforeClaimsEnabled: row.claimsEnabled, afterClaimsEnabled: desired,
-            observedSalesEnabled: openCheck?.salesEnabled ?? null, outcome: "pending",
-          });
-          pendingReserved = true;
-        } catch { throw new ApiIssue(503, "audit_store_unavailable"); }
-        if (openCheck && openCheck.validUntil <= openCheck.checkTime()) throw new ApiIssue(409, "authority_lapsed");
-        const res = await options.claimWriter.setClaimsEnabled({
-          tld: row.tld, enabled: desired, expectedEnrollmentEpoch: row.enrollmentEpoch, expectedUpdatedAtMs: row.updatedAtMs,
-          ...(openCheck ? { notAfterUnixSec: openCheck.validUntil, nowUnixSec: openCheck.checkTime } : {}),
-        });
-        if (!res.ok) throw new ApiIssue(res.reason === "tld_not_found" ? 404 : 409, res.reason);
-        pendingReserved = false;
-        const body = { claimsEnabled: res.claimsEnabled, changed: true, version: res.updatedAtMs, enrollmentEpoch: row.enrollmentEpoch, salesEnabled: openCheck?.salesEnabled ?? null, existingClaimsPreserved: true, auditId };
-        try {
-          options.auditStore.finalizeTransition(scopeKey, auditId, { afterClaimsEnabled: res.claimsEnabled, observedSalesEnabled: openCheck?.salesEnabled ?? null, timestampMs: options.nowMs?.() ?? Date.now() }, requestId ? { requestId, payloadHash, response: body } : undefined);
-        } catch { throw new ApiIssue(503, "audit_store_unavailable"); }
-        return json(body);
-      } catch (err) {
-        if (pendingReserved) options.auditStore.releasePendingAudit(auditId);
-        throw err;
-      } finally { activeAudits.delete(auditId.toLowerCase()); }
+    const auditId = deriveClaimsAuditId(scopeKey);
+    const res = await options.claimWriter.setClaimsEnabled({
+      tld: row.tld, enabled: desired, expectedEnrollmentEpoch: row.enrollmentEpoch, expectedUpdatedAtMs: row.updatedAtMs,
+      ...(openCheck ? { notAfterUnixSec: openCheck.validUntil, nowUnixSec: openCheck.checkTime } : {}), scopeKey,
+      audit: {
+        auditId, actorId: rechecked.actorId || actor.actorId, actorRole: rechecked.role, timestampMs: options.nowMs?.() ?? Date.now(),
+        ...scope, tld: row.tld, namespaceId: row.namespaceId, enrollmentEpoch: row.enrollmentEpoch,
+        beforeClaimsEnabled: row.claimsEnabled, afterClaimsEnabled: desired, observedSalesEnabled: openCheck?.salesEnabled ?? null, outcome: "completed",
+      },
     });
+    if (!res.ok) throw new ApiIssue(res.reason === "tld_not_found" ? 404 : 409, res.reason);
+    return json({ claimsEnabled: res.claimsEnabled, changed: true, version: res.updatedAtMs, enrollmentEpoch: row.enrollmentEpoch, salesEnabled: openCheck?.salesEnabled ?? null, existingClaimsPreserved: true, auditId });
   } catch (error) {
     if (error instanceof ApiIssue) return json({ error: error.message }, error.status);
     return json({ error: "internal_error" }, 503);
-  } finally { if (inFlightKey) inFlightRequests.delete(inFlightKey); }
+  }
 }
