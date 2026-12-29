@@ -183,7 +183,7 @@ async function namedRequest(path: string, init: RequestInit, transport: typeof f
     throw new Error("Invalid named member request");
   if (session && session.until <= Date.now()) forgetNamedSession();
   const current = session;
-  if (logout) forgetNamedSession();
+  if (path === "/api/logout") forgetNamedSession();
   const request = read ? attempt : ++attempt;
   if ((read || logout) && !current) return new Response(null, { status: 401 });
   const response = await transport(publicService + "/api/named/" + action, {
@@ -220,6 +220,15 @@ async function namedRequest(path: string, init: RequestInit, transport: typeof f
     save(current.token, view.expiresInMs);
     // This value fences stale UI commands locally. It never goes on the wire.
     if (globalThis.window?.pirateAddressGuard) return Response.json({ ...view, csrf: current.marker });
+  }
+  if (action === "logout-all") {
+    if (!response.ok) return response;
+    const confirmed = await response.clone().json().catch(() => null) as { signedOut?: unknown; everywhere?: unknown } | null;
+    if (confirmed?.signedOut === true && confirmed.everywhere === true) {
+      if (session === current) forgetNamedSession();
+      return response;
+    }
+    return Response.json({ error: "logout_all_unconfirmed" }, { status: 502 });
   }
   if (action !== "verify" || !response.ok) return response;
   const result = await response.json() as { token?: string; expiresInMs: number };

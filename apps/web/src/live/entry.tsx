@@ -3220,31 +3220,46 @@ function CommunityPage(props: {
     await profileIntegration.controller()?.load();
   };
   function signOut(csrf: string, everywhere = false) {
+    if (everywhere) {
+      return !publicService
+        ? post("/api/logout-all", {}, csrf)
+        : limitedRequest(signal => post("/api/logout-all", {}, csrf, undefined, undefined, signal));
+    }
     // The reply can be lost even when the service signed out.
     pendingVerification = undefined;
     forgetSignIn();
     discardMemberReads();
-    const path = everywhere ? "/api/logout-all" : "/api/logout";
-    if (!publicService) return post(path, {}, csrf);
+    if (!publicService) return post("/api/logout", {}, csrf);
     setSession(null);
-    return limitedRequest(signal => post(path, {}, csrf, undefined, undefined, signal));
+    return limitedRequest(signal => post("/api/logout", {}, csrf, undefined, undefined, signal));
   }
   const profileLogout = async (everywhere = false) => {
     const current = session();
     if (!current || busy() || settling())
       throw new Error("Sign out is unavailable.");
-    clearPendingLearning();
+    const clearSignedOutState = () => {
+      pendingVerification = undefined;
+      forgetSignIn();
+      discardMemberReads();
+      clearPendingLearning();
+      sessionRead++;
+      invalidateDance();
+      composerRuntime.invalidate();
+      joinIntent++; membership.clear();
+      profileIntegration.controller()?.clear();
+      handleRuntime?.resetDisplayNameSync();
+      savedLearningHistory()?.karaoke.clear();
+    };
     setBusy(true);
-    sessionRead++;
-    invalidateDance();
-    composerRuntime.invalidate();
-    joinIntent++; membership.clear();
-    profileIntegration.controller()?.clear();
-    handleRuntime?.resetDisplayNameSync();
-    savedLearningHistory()?.karaoke.clear();
+    if (!everywhere) clearSignedOutState();
+    let confirmed = !everywhere;
     try {
       toast.clear();
       await signOut(current.csrf, everywhere);
+      if (everywhere) {
+        clearSignedOutState();
+        confirmed = true;
+      }
       setSession(null);
       setSessionEnded(false);
       actionOwner.clear();
@@ -3253,7 +3268,7 @@ function CommunityPage(props: {
       setBusy(false);
       // The private owner controller resolves a lost response on its next read;
       // no account/wallet is inferred from the transport outcome.
-      await profileIntegration.controller()?.load({ notifyUnauthorized: false });
+      if (confirmed) await profileIntegration.controller()?.load({ notifyUnauthorized: false });
     }
   };
   // The first answer about the session is no older than the page. Asking again
