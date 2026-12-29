@@ -1514,6 +1514,7 @@ After the first run, only `services`, `recognition`, `caddy` and, until the revi
 | Setup code | Meaning |
 | --- | --- |
 | `setup_part_changed`, `setup_program_not_from_this_release` | Extract the program and its folder again from this shipment |
+| `dance_tools_missing` | Dance needs `ffmpeg` and `ffprobe` of the same version 6.1 with the encoders `libx264` and `aac`. Run `sudo apt-get install --yes ffmpeg`, then setup again |
 | `service_user_must_be_uid_1000` | `serviceUser` names an account, but `existing` has ID `1000`. Remove `serviceUser` |
 | `state_directory_not_empty`, `release_already_installed`, `port_in_use` | This is not a new host. Nothing was changed |
 | `state_owner_mismatch` | Another installation owns the state folder. Nothing in it was changed. Do not continue this setup |
