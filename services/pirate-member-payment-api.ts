@@ -119,6 +119,7 @@ function isMismatch(error: unknown): error is WriteIssue {
 }
 
 type Payment = { owner: Plan; proof: Proof; fresh: boolean };
+type PendingMode = "none" | "wait" | "safe-explain";
 type ActiveCheck = { reason: string; expiry?: bigint } | { explained: true };
 
 function canExplain(p: Progress) {
@@ -128,9 +129,10 @@ function canExplain(p: Progress) {
 // A mismatched hash rules out that transaction alone. Before retiring an
 // active call, look for independent evidence that it may have executed.
 async function checkActiveStep(v: Verified, latest: PinnedV4Reader, store: ReturnType<typeof paymentStore>,
-                               plan: Plan, step: Step, extraPayments: Payment[] = []): Promise<ActiveCheck | undefined> {
+                               plan: Plan, step: Step, extraPayments: Payment[] = [],
+                               pendingMode: PendingMode = "none"): Promise<ActiveCheck | undefined> {
   try {
-    if (canExplain(plan.progress) && await explainedBySibling(v, latest, store, plan, step, extraPayments)) {
+    if (canExplain(plan.progress) && await explainedBySibling(v, latest, store, plan, step, extraPayments, pendingMode)) {
       return { explained: true };
     }
     let allowance = step.allowance;
@@ -153,7 +155,7 @@ async function checkActiveStep(v: Verified, latest: PinnedV4Reader, store: Retur
 // A sibling receipt only explains the cancelled call if both heads still
 // match that exact settlement. A further extension needs its own evidence.
 async function explainedBySibling(v: Verified, latest: PinnedV4Reader, store: ReturnType<typeof paymentStore>,
-                                  plan: Plan, step: Step, extraPayments: Payment[] = [], allowPending = false) {
+                                  plan: Plan, step: Step, extraPayments: Payment[] = [], pendingMode: PendingMode = "none") {
   if (step.method !== "register" && step.method !== "renew") return false;
   await canonical(latest, step.baseline);
   for (const { owner, proof } of extraPayments) {
@@ -183,24 +185,37 @@ async function explainedBySibling(v: Verified, latest: PinnedV4Reader, store: Re
     }
   }
   evidence(!uncertain, "reconcile_previous_payment");
-  if (allowPending) {
-    for (const owner of siblings) {
-      const { pending, step: issued } = owner.progress;
-      if (!pending || issued?.method !== step.method) continue;
-      let proof: Proof;
-      try {
-        const history = await verifyHistory(v, owner, latest);
-        proof = await confirm({ ...v, reader: latest }, owner, issued, pending, history.at(-1));
-      } catch (error) {
-        // An unverified or mismatched hint cannot explain the effect.
-        if (error instanceof WriteIssue) continue;
-        throw error;
+  if (pendingMode === "none") return false;
+  for (const owner of siblings) {
+    const { pending, step: issued } = owner.progress;
+    if (!pending || issued?.method !== step.method) continue;
+    let history: Proof[];
+    try { history = await verifyHistory(v, owner, latest); }
+    catch (error) {
+      if (error instanceof WriteIssue) continue;
+      throw error;
+    }
+    // Safe can advance before the sibling saves its receipt. Only that
+    // sibling may claim it, but a verified receipt can rule out a wrong hint.
+    let proof: Proof;
+    try { proof = await confirm(v, owner, issued, pending, history.at(-1)); }
+    catch (error) {
+      if (!(error instanceof WriteIssue)) throw error;
+      if (pendingMode !== "wait") continue;
+      try { proof = await confirm({ ...v, reader: latest }, owner, issued, pending, history.at(-1)); }
+      catch (tipError) {
+        if (tipError instanceof WriteIssue) continue;
+        throw tipError;
       }
       if (proof.number > v.reader.block.number && explainsStep(owner, proof, plan) &&
           await pendingEffect(v, latest, owner, plan, proof, safeExpiries)) {
         throw new WriteIssue(202, "reconcile_previous_payment");
       }
+      continue;
     }
+    if (!explainsStep(owner, proof, plan) || !await exactEffect(v, latest, owner, plan, proof)) continue;
+    if (pendingMode === "safe-explain") return true;
+    throw new WriteIssue(202, "reconcile_previous_payment");
   }
   return false;
 }
@@ -334,6 +349,15 @@ async function priorPayments(v: Verified, latest: PinnedV4Reader, store: ReturnT
   }
   if (pass1Blocker) throw new WriteIssue(202, "reconcile_previous_payment");
   if (heldPriors.length) throw new PriorHold(heldPriors);
+  const watermark = plan.terms.action === "renew" ? store.watermark(plan) : undefined;
+  if (watermark !== undefined) {
+    // Only a receipt that this save will claim can clear the watermark.
+    for (const { owner, proof, fresh } of payments) {
+      if (fresh && proof.method === "renew" && proof.expiry !== undefined && proof.expiry >= watermark &&
+          await exactEffect(v, latest, owner, plan, proof)) return verified;
+    }
+    throw new WriteIssue(202, "reconcile_previous_payment");
+  }
   return verified;
 }
 
@@ -483,7 +507,7 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
                   }
                 } else if (isMismatch(error)) {
                   mismatchChecked = true;
-                  const active = await checkActiveStep(v, latest, store, plan, p.step);
+                  const active = await checkActiveStep(v, latest, store, plan, p.step, [], "safe-explain");
                   mismatchExplained = Boolean(active && "explained" in active);
                   if (active && "reason" in active) {
                     mismatchHold = active.reason;
@@ -506,6 +530,7 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
             if (next !== p && !exact && last.method === "renew") {
               const { reason, expiry } = await renewalEffect(v, latest, plan);
               if (expiry > last.expiry) {
+                store.noteRenewal(plan, expiry);
                 for (const prior of store.priors(plan)) {
                   const { step, pending, conflict } = prior.progress;
                   if (step?.method !== "renew" || conflict || prior.terms.action !== "renew" ||
@@ -527,7 +552,7 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
         if (allowanceAgreed) allowance = money.allowance;
         if (plan && next?.step && !next.pending) {
           // A settled sibling invalidates these terms even during unrelated allowance lag.
-          if (canExplain(next) && await explainedBySibling(v, latest, store, plan, next.step, [], true)) {
+          if (canExplain(next) && await explainedBySibling(v, latest, store, plan, next.step, [], "wait")) {
             next = clearHold(next);
             throw new WriteIssue(409, latest.block.timestamp > plan.deadline ? "deadline_expired" : "terms_changed");
           }

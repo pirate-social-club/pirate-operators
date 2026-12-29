@@ -155,6 +155,33 @@ function priors(db: DatabaseSync, plan: Plan) {
     .all(plan.quoteId, plan.terms.nameKey, plan.order.signer).map(readPlan).filter(p => paymentKey(p) === key);
 }
 
+function maxConfirmedRenewal(db: DatabaseSync, plan: Plan) {
+  let max = 0n;
+  for (const owner of [plan, ...priors(db, plan)]) {
+    for (const proof of owner.progress.confirmed) {
+      if (proof.method === "renew" && !proof.reverted && proof.expiry !== undefined && proof.expiry > max) {
+        max = proof.expiry;
+      }
+    }
+  }
+  return max;
+}
+
+function readWatermark(db: DatabaseSync, key: Hex) {
+  const row = db.prepare("SELECT observed_expiry FROM member_renewal_watermark WHERE payment_key=?").get(key);
+  return row && BigInt(String(row.observed_expiry));
+}
+
+// A late observation can outlive both the pending hash and the step that
+// saw it. Keep the greatest unexplained expiry under the same payment lock.
+function raiseWatermark(db: DatabaseSync, plan: Plan, expiry: bigint) {
+  if (plan.terms.action !== "renew") return;
+  const key = paymentKey(plan);
+  if (expiry <= (readWatermark(db, key) ?? 0n) || expiry <= maxConfirmedRenewal(db, plan)) return;
+  db.prepare("INSERT OR REPLACE INTO member_renewal_watermark(payment_key, observed_expiry) VALUES (?, ?)")
+    .run(key, String(expiry));
+}
+
 // Never install even a single table into an existing claims, policy or write database.
 export function paymentStore(path: string) {
   function use<T>(run: (db: DatabaseSync) => T) {
@@ -162,7 +189,7 @@ export function paymentStore(path: string) {
     try {
       db.exec("PRAGMA busy_timeout=1000");
       if (db.prepare(`SELECT 1 FROM sqlite_schema WHERE type='table'
-        AND name NOT IN ('member_payment','member_settlement')`).get()) throw new Error("dedicated_store_required");
+        AND name NOT IN ('member_payment','member_settlement','member_renewal_watermark')`).get()) throw new Error("dedicated_store_required");
       db.exec(`CREATE TABLE IF NOT EXISTS member_payment (
         id TEXT PRIMARY KEY, quote TEXT NOT NULL, consent TEXT, progress TEXT NOT NULL, version INTEGER NOT NULL,
         held_payment TEXT, issued_step TEXT
@@ -173,6 +200,9 @@ export function paymentStore(path: string) {
       ) WHERE ${priorEvidence};
       CREATE TABLE IF NOT EXISTS member_settlement (
         chain INTEGER NOT NULL, hash TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(chain,hash)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS member_renewal_watermark (
+        payment_key TEXT PRIMARY KEY, observed_expiry TEXT NOT NULL
       ) STRICT`);
       // Reopened stores can retain steps that are still present in progress.
       const hasStep = () => db.prepare("SELECT 1 FROM pragma_table_info('member_payment') WHERE name='issued_step'").get();
@@ -192,14 +222,16 @@ export function paymentStore(path: string) {
   }
   // A poll can change the version or attach a hash without resolving the
   // observed step. Merge uncertainty into that step under the write lock.
-  function record(plan: Plan, reason: string, merge: typeof heldProgress, inferred = false, expiry?: bigint) {
+  function record(plan: Plan, expiry?: bigint, change?: { reason: string; merge: typeof heldProgress; inferred?: boolean }) {
     use(db => {
       db.exec("BEGIN IMMEDIATE");
       try {
         const row = getRow(db, plan.quoteId);
         if (row) {
           const current = readPlan(row);
-          const progress = merge(plan.progress, current.progress, reason, row.issued_step, inferred, expiry);
+          if (expiry !== undefined) raiseWatermark(db, current, expiry);
+          const progress = change?.merge(plan.progress, current.progress, change.reason, row.issued_step,
+            change.inferred, expiry);
           // A receipt may have settled while the scan was reading the chain.
           const explained = progress && progress.inferred && priors(db, current).some(owner =>
             owner.progress.confirmed.some(proof => explainsStep(owner, proof, { ...current, progress })));
@@ -226,9 +258,12 @@ export function paymentStore(path: string) {
         return typeof row.issued_step === "string" ? decode(row.issued_step) : undefined;
       });
     },
-    hold: (plan: Plan, reason: string) => record(plan, reason, heldProgress),
-    holdPrior: (plan: Plan, reason: string, expiry?: bigint) => record(plan, reason, heldProgress, true, expiry),
-    observe: (plan: Plan, reason: string, expiry?: bigint) => record(plan, reason, observedProgress, false, expiry),
+    hold: (plan: Plan, reason: string) => record(plan, undefined, { reason, merge: heldProgress }),
+    holdPrior: (plan: Plan, reason: string, expiry?: bigint) =>
+      record(plan, expiry, { reason, merge: heldProgress, inferred: true }),
+    observe: (plan: Plan, reason: string, expiry?: bigint) => record(plan, expiry, { reason, merge: observedProgress }),
+    noteRenewal: (plan: Plan, expiry: bigint) => record(plan, expiry),
+    watermark: (plan: Plan) => use(db => readWatermark(db, paymentKey(plan))),
     priors: (plan: Plan) => use(db => priors(db, plan)),
     quote(quote: Quote) {
       const id = digest(quote);
@@ -323,6 +358,12 @@ export function paymentStore(path: string) {
               }
             }
             if (!releaseInferred || proof.reverted || proof.expiry === undefined) continue;
+            if (proof.method === "renew") {
+              const watermark = readWatermark(db, key);
+              if (watermark !== undefined && proof.expiry >= watermark) {
+                db.prepare("DELETE FROM member_renewal_watermark WHERE payment_key=?").run(key);
+              }
+            }
             // One payment can match more than one preview. Release only
             // matching inferences, in the same transaction as settlement.
             const candidates = db.prepare(`SELECT * FROM member_payment WHERE held_payment=? AND id<>?
@@ -336,6 +377,8 @@ export function paymentStore(path: string) {
             }
           }
           if (progress.step && !held && !progress.conflict) {
+            // An observation can arrive after the scan without changing a quote version.
+            if (plan.terms.action === "renew") evidence(readWatermark(db, key) === undefined, "reconcile_previous_payment");
             evidence(!db.prepare("SELECT 1 FROM member_payment WHERE held_payment=?")
               .get(key), "reconcile_previous_payment");
           }
