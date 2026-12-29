@@ -207,21 +207,32 @@ class Server:
     def save(self, name, value):
         self.effect(f"save {name}", lambda: self.done.__setitem__(name, value))
 
-    def save_many(self, updates):
-        if not updates:
-            return
-        self.effect("save " + "+".join(updates), lambda: self.done.update(updates))
+    def write_stop_record(self, updates=None, remove=()):
+        updates = dict(updates or {})
+        remove = tuple(k for k in remove if k not in updates)
+        if not any(k in self.done for k in remove) and not any(k not in self.done or self.done[k] != v for k, v in updates.items()):
+            return False
+        def change():
+            for k in remove:
+                self.done.pop(k, None)
+            self.done.update(updates)
+        if "stopped" in updates:
+            label = "save stopped"
+        elif "stage" in updates:
+            label = "save " + updates["stage"]
+        else:
+            parts = [*updates.keys(), *(f"-{k}" for k in remove if k in self.done)]
+            label = "save " + "+".join(parts)
+        self.effect(label, change)
+        return True
 
     def save_stage(self, stage):
-        def change():
-            self.done["stage"] = stage
-            if stage == "rolled_back":
-                if isinstance(self.done.get("candidate"), dict):
-                    self.done["candidate"].pop("giveUpLive", None)
-                self.done.pop("owner", None)
-                self.done.pop("plan", None)
-                self.done.pop("stopped", None)
-        self.effect("save " + stage, change)
+        if stage == "rolled_back":
+            host.clear_live_exception(self, clear_prior_down=False, remove_stopped=True, drop_candidate=True, stage=stage)
+        elif stage == "done":
+            host.clear_live_exception(self, clear_prior_down=True, remove_stopped=True, stage=stage)
+        else:
+            self.write_stop_record({"stage": stage})
 
     def systemctl(self, action, unit=None):
         self.no_update(action)
@@ -1267,7 +1278,7 @@ class Upgrade(unittest.TestCase):
                         s.broken.add("agent-1")
                     refuse_live_in_hold(s)
                     real_systemctl = s.systemctl
-                    real_save = s.save
+                    real_write_stop = s.write_stop_record
                     if fail_kind == "enable_error":
                         def broken_enable(action, unit=None):
                             if action == "enable" and unit == WEB:
@@ -1288,11 +1299,12 @@ class Upgrade(unittest.TestCase):
                                 s.running.pop(AGENT, None)
                         s.systemctl = drop_agent_on_web_start
                     elif fail_kind == "dropped_after_reopen":
-                        def drop_after_clear(name, value):
-                            real_save(name, value)
-                            if name == "stopped" and value is False:
+                        def drop_after_clear(updates=None, remove=()):
+                            res = real_write_stop(updates, remove)
+                            if updates and updates.get("stopped") is False:
                                 s.on.discard(WEB)
-                        s.save = drop_after_clear
+                            return res
+                        s.write_stop_record = drop_after_clear
                     self.assertEqual(command(s), 5)
                     self.assertTrue(s.armed)
                     self.assertTrue(s.done.get("stopped"))
@@ -1302,7 +1314,7 @@ class Upgrade(unittest.TestCase):
                     elif fail_kind == "agent_drops_before_clear":
                         self.assertIn("units_not_restored", s.said)
                     # Unblock the unit failure while Live is STILL running.
-                    for attr in ("systemctl", "save", "check_live"):
+                    for attr in ("systemctl", "save", "write_stop_record", "check_live"):
                         if attr in s.__dict__:
                             delattr(s, attr)
                     s.broken.clear()
@@ -1930,13 +1942,27 @@ class Upgrade(unittest.TestCase):
                         assert AGENT in cluster.on
                     def save(self, name, value):
                         cluster.effect(f"save {name}", lambda: real_host.save(self, name, value))
+                    def write_stop_record(self, updates=None, remove=()):
+                        updates = dict(updates or {})
+                        remove = tuple(k for k in remove if k not in updates)
+                        if not any(k in self.done for k in remove) and not any(k not in self.done or self.done[k] != v for k, v in updates.items()):
+                            return False
+                        if "stopped" in updates:
+                            label = "save stopped"
+                        elif "stage" in updates:
+                            label = "save " + updates["stage"]
+                        else:
+                            parts = [*updates.keys(), *(f"-{k}" for k in remove if k in self.done)]
+                            label = "save " + "+".join(parts)
+                        cluster.effect(label, lambda: real_host.write_stop_record(self, updates, remove))
+                        return True
                     def save_stage(self, stage):
-                        def change():
-                            if stage == "rolled_back":
-                                self.drop("candidate")
-                                self.done.pop("stopped", None)
-                            real_host.save(self, "stage", stage)
-                        cluster.effect("save " + stage, change)
+                        if stage == "rolled_back":
+                            host.clear_live_exception(self, clear_prior_down=False, remove_stopped=True, drop_candidate=True, stage=stage)
+                        elif stage == "done":
+                            host.clear_live_exception(self, clear_prior_down=True, remove_stopped=True, stage=stage)
+                        else:
+                            self.write_stop_record({"stage": stage})
                     def write_unit(self, unit, data):
                         assert not cluster.on and unit not in cluster.running, "unit changed while boot could start it"
                         cluster.effect("write " + unit, lambda: real_host.write_unit(self, unit, data))
@@ -3353,16 +3379,21 @@ class Upgrade(unittest.TestCase):
         sw = switch.Switch(s, PLAN)
         sw.recheck_active_on_resume()
         self.assertEqual(calls[0], 1, "recheck_active_on_resume must probe health once")
-        self.assertFalse(s.done["priorDown"])
-        self.assertFalse(s.done["priorLiveDown"])
+        self.assertFalse(s.done.get("priorDown"))
+        self.assertFalse(s.done.get("priorLiveDown"))
+        self.assertNotIn("giveUpLive", s.done)
+        self.assertNotIn("giveUpLiveNonce", s.done)
 
-        # Unclear probe on resume clears priorLiveDown immediately.
+        # Unclear probe on resume clears priorLiveDown, giveUpLive, and giveUpLiveNonce immediately.
         s2 = Server()
         s2.running.pop(WEB)
-        s2.done.update(stopped=True, priorActive=False, priorDown=True, priorLiveDown=True, giveUpLive="live-abc-123")
+        s2.done.update(stopped=True, priorActive=False, priorDown=True, priorLiveDown=True,
+                       giveUpLive="live-abc-123", giveUpLiveNonce="0" * 64)
         s2.live_probe = lambda: "unclear"
         switch.Switch(s2, PLAN).recheck_active_on_resume()
-        self.assertFalse(s2.done["priorLiveDown"])
+        self.assertFalse(s2.done.get("priorLiveDown"))
+        self.assertNotIn("giveUpLive", s2.done)
+        self.assertNotIn("giveUpLiveNonce", s2.done)
 
     def test_live_probe_distinguishes_down_from_unclear_and_refuses_unclear(self):
         """Finding 3: only connection refused or stopped unit with no listener counts as
@@ -3552,6 +3583,8 @@ class Upgrade(unittest.TestCase):
         s.cut = None
         self.assertFalse(s.done.get("priorDown"), "first save must have cleared priorDown")
         self.assertFalse(s.done.get("priorLiveDown"), "priorLiveDown must clear in the same atomic write")
+        self.assertNotIn("giveUpLive", s.done)
+        self.assertNotIn("giveUpLiveNonce", s.done)
         # Next continuation with inactive unit and a single failed probe must not reuse the old minute of downtime.
         s.live_probe = lambda: "down"
         with self.assertRaises(base.Stop) as caught:
@@ -3570,6 +3603,8 @@ class Upgrade(unittest.TestCase):
             switch.Switch(s2, PLAN).hold()
         self.assertFalse(s2.done.get("priorDown"))
         self.assertFalse(s2.done.get("priorLiveDown"), "hold() must clear priorDown and priorLiveDown in one atomic write")
+        self.assertNotIn("giveUpLive", s2.done)
+        self.assertNotIn("giveUpLiveNonce", s2.done)
 
     def test_approval_expired_during_final_probe_reopens_on_every_path(self):
         """Point 2: approval expiry must be checked after the last network probe,
@@ -3770,6 +3805,185 @@ class Upgrade(unittest.TestCase):
         h_down.show = lambda unit, prop, seconds=None: "inactive" if prop == "ActiveState" else "loaded"
         with mock.patch.object(host, "live_probe_at", return_value="no_connection"):
             self.assertEqual(h_down.live_probe(), "down")
+
+    def test_cut_after_every_save_on_live_down_path_never_reuses_stale_evidence(self):
+        """One-rule invariant: cutting after every effect on the Live-down path (and
+        during reopen() after check_live() observes up/unclear) never leaves a partial
+        stop/Live-exception record and never lets a subsequent ordinary upgrade or
+        --continue enter the Live exception with stale evidence, while genuine
+        continuation mid-stop still completes."""
+        detail = {
+            "id": "live-abc-123", "paid": True, "state": "live",
+            "replayUntil": "2027-01-01T12:00:00.000Z", "storageFundingUntil": None, "paymentState": "spent",
+        }
+        payload = host.live_give_up_payload("web2_live_paid_capture_active", detail)
+        cand_live = {**payload, "approvalNonce": "0" * 64}
+
+        def make_down():
+            srv = Server()
+            srv.silent = True
+            def up(_s=srv):
+                return WEB in _s.running and _s.lock == "service" and not (_s.silent and _s.boot == 1)
+            srv.site_up = up
+            srv.site_answers = up
+            srv.live, srv.live_detail = "web2_live_paid_capture_active", detail
+            return srv
+
+        with mock.patch.object(host, "DOWN_WAIT", 0):
+            probe = make_down()
+            with mock.patch.object(Owner, "all", lambda *_: None):
+                self.assertEqual(command(probe, give_up_live="live-abc-123"), 0)
+            # After a finished upgrade, all outage/Live-exception fields and stopped are cleared.
+            for key in (*host.OUTAGE_FIELDS, "stopped"):
+                self.assertNotIn(key, probe.done)
+            stop_idx = probe.trace.index("save stopped") + 1
+            held_idx = probe.trace.index("save held")
+
+            # Part A: cut after EVERY effect from 1 up to just before "save held".
+            for cut_at in range(1, held_idx + 1):
+                with self.subTest(cut_at=cut_at, effect=probe.trace[cut_at - 1]):
+                    # 1. Atomic record invariant right after the cut.
+                    s_inv = make_down()
+                    s_inv.cut, s_inv.after = cut_at, True
+                    with mock.patch.object(Owner, "all", lambda *_: None), self.assertRaises(Cut):
+                        command(s_inv, give_up_live="live-abc-123")
+                    self.assertEqual("giveUpLive" in s_inv.done, "giveUpLiveNonce" in s_inv.done)
+                    if cut_at < stop_idx:
+                        for key in (*host.OUTAGE_FIELDS, "stopped"):
+                            self.assertNotIn(key, s_inv.done)
+                    else:
+                        self.assertIs(s_inv.done.get("stopped"), True)
+                        self.assertIs(s_inv.done.get("priorDown"), True)
+                        self.assertIs(s_inv.done.get("priorLiveDown"), True)
+                        self.assertEqual(s_inv.done.get("giveUpLive"), "live-abc-123")
+                        self.assertEqual(s_inv.done.get("giveUpLiveNonce"), "0" * 64)
+
+                    # 2. Site recovers, then an ordinary upgrade (no --give-up-live) runs:
+                    #    never enters the Live exception, clears stale fields, and refuses.
+                    s_ord = make_down()
+                    s_ord.cut, s_ord.after = cut_at, True
+                    with mock.patch.object(Owner, "all", lambda *_: None), self.assertRaises(Cut):
+                        command(s_ord, give_up_live="live-abc-123")
+                    s_ord.cut = None
+                    s_ord.silent = False
+                    s_ord.running[WEB] = "web-1"
+                    s_ord.lock = "service"
+                    self.assertEqual(command(s_ord), 1)
+                    self.assertEqual(s_ord.boot, 1)
+                    self.assertIsNone(s_ord.last_upgrade_flags)
+                    self.assertFalse(s_ord.done.get("stopped"))
+                    for key in host.OUTAGE_FIELDS:
+                        self.assertNotIn(key, s_ord.done)
+                    self.assertNotIn("giveUpLive", s_ord.done.get("candidate") or {})
+
+                    # 3. Site recovers, then --continue runs: never enters the Live exception.
+                    s_cont = make_down()
+                    s_cont.cut, s_cont.after = cut_at, True
+                    with mock.patch.object(Owner, "all", lambda *_: None), self.assertRaises(Cut):
+                        command(s_cont, give_up_live="live-abc-123")
+                    s_cont.cut = None
+                    s_cont.silent = False
+                    s_cont.running[WEB] = "web-1"
+                    s_cont.lock = "service"
+                    self.assertEqual(command(s_cont, "--continue"), 1)
+                    self.assertEqual(s_cont.boot, 1)
+                    self.assertIsNone(s_cont.last_upgrade_flags)
+                    self.assertFalse(s_cont.done.get("stopped"))
+                    for key in host.OUTAGE_FIELDS:
+                        self.assertNotIn(key, s_cont.done)
+                    self.assertNotIn("giveUpLive", s_cont.done.get("candidate") or {})
+
+                    # 4. Genuine continuation when site stays down after a mid-stop cut still completes.
+                    if cut_at >= stop_idx:
+                        s_go = make_down()
+                        s_go.cut, s_go.after = cut_at, True
+                        with mock.patch.object(Owner, "all", lambda *_: None), self.assertRaises(Cut):
+                            command(s_go, give_up_live="live-abc-123")
+                        s_go.cut = None
+                        self.assertEqual(command(s_go, "--continue"), 0)
+                        self.assertEqual(s_go.boot, 2)
+                        self.assertIn("--give-up-live", s_go.last_upgrade_flags)
+                        for key in (*host.OUTAGE_FIELDS, "stopped"):
+                            self.assertNotIn(key, s_go.done)
+
+            # Part B: cut inside reopen() right after host.check_live() sees "up" or "unclear":
+            # the outage/Live-exception record is ALREADY cleared before reopen() runs, so a next
+            # --continue with a single failed probe never reuses the old minute of downtime.
+            for mode in ("give_up", "waiting"):
+                for answer in ("up", "unclear"):
+                    with self.subTest(reopen_cut_mode=mode, check_live_answer=answer):
+                        s_rc = Server(cut=2, after=True)
+                        s_rc.running.pop(WEB)
+                        s_rc.lock = None
+                        s_rc.container_running = False
+                        if mode == "give_up":
+                            s_rc.live, s_rc.live_detail = "web2_live_paid_capture_active", detail
+                            s_rc.done["candidate"]["giveUpLive"] = cand_live
+                            s_rc.done.update(stopped=True, priorActive=False, priorDown=True, priorLiveDown=True,
+                                             giveUpLive="live-abc-123", giveUpLiveNonce="0" * 64, owner=True, plan=PLAN)
+                        else:
+                            s_rc.live = "web2_live_paid_purchase_outstanding"
+                            s_rc.done.update(stopped=True, priorActive=False, priorDown=True, priorLiveDown=True,
+                                             owner=True, plan=PLAN)
+                        probes = iter(["down", answer])
+                        s_rc.live_probe = lambda: next(probes, answer)
+                        with self.assertRaises(Cut):
+                            command(s_rc, "--continue")
+                        # Cut fired during reopen() while stopped=True is still on disk.
+                        self.assertIs(s_rc.done.get("stopped"), True)
+                        for key in host.LIVE_EXCEPTION_FIELDS:
+                            self.assertNotIn(key, s_rc.done)
+                        if answer == "up":
+                            self.assertNotIn("priorDown", s_rc.done)
+                        # Next --continue with a single failed probe must NOT enter the Live exception.
+                        s_rc.cut = None
+                        s_rc.live_probe = lambda: "down"
+                        if answer == "up":
+                            s_rc.site_answers = lambda: True
+                        rc = command(s_rc, "--continue")
+                        self.assertEqual(rc, 1)
+                        self.assertEqual(s_rc.boot, 1)
+                        self.assertIsNone(s_rc.last_upgrade_flags)
+                        self.assertFalse(s_rc.done.get("stopped"))
+                        self.assertNotIn("giveUpLive", s_rc.done.get("candidate") or {})
+
+            # Part C: stale pre-stop fields without stopped=True are cleared on ordinary upgrade start.
+            s_stale = Server()
+            s_stale.live, s_stale.live_detail = "web2_live_paid_capture_active", detail
+            s_stale.done.update(priorDown=True, priorLiveDown=True,
+                                giveUpLive="live-abc-123", giveUpLiveNonce="0" * 64)
+            self.assertEqual(command(s_stale), 1)
+            self.assertIn("live_work_unfinished", s_stale.said)
+            self.assertEqual(s_stale.boot, 1)
+            self.assertIsNone(s_stale.last_upgrade_flags)
+            for key in host.OUTAGE_FIELDS:
+                self.assertNotIn(key, s_stale.done)
+
+    def test_live_probe_listener_appearing_during_remote_probe_returns_unclear(self):
+        """Point 3: if a listener appears on the site's port during the remote probe,
+        live_probe() rechecks port_free(port) after live_probe_at(origin) and returns
+        unclear instead of down."""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+            probe_sock.bind(("127.0.0.1", 0))
+            port = probe_sock.getsockname()[1]
+        h = host.Host("site", "0" * 64)
+        h.facts = {"origin": f"https://site.example.test:{port}"}
+        h.show = lambda unit, prop, seconds=None: "active" if prop == "ActiveState" else "loaded"
+        listener = None
+        def appear_during_remote(origin, address=None, primary=None):
+            nonlocal listener
+            if address is None:
+                listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener.bind(("127.0.0.1", port))
+                listener.listen(1)
+            return "no_connection"
+        try:
+            with mock.patch.object(host, "live_probe_at", side_effect=appear_during_remote):
+                self.assertEqual(h.live_probe(), "unclear")
+        finally:
+            if listener is not None:
+                listener.close()
 
     def test_the_model_notices_a_missing_guard(self):
         """Without this, a model that accepts everything would pass too."""

@@ -321,7 +321,7 @@ def upgrade(folder, digest, flags, site, units=None, give_up_live=None):
     sys.path.insert(0, str(Path(__file__).resolve().parent / "web2-upgrade-host"))
     from base import PYTHON, Stop, say
     from clean import clean
-    from host import UNFINISHED, Host
+    from host import UNFINISHED, Host, clear_live_exception
     from owner import Approved
     from switch import Switch, check_primary
     site = site or only_site(SYSTEM)
@@ -391,13 +391,13 @@ def upgrade(folder, digest, flags, site, units=None, give_up_live=None):
             return finish(stage)
         web = f"pirate-web2-{site}.service"
         begun = "plan" in h.done and (stage != "ready" or bool(h.done.get("stopped")))
-        if "--continue" in flags and not begun and (give_up_live or (isinstance(h.done.get("candidate"), dict) and "giveUpLive" in h.done["candidate"])):
-            if isinstance(h.done.get("candidate"), dict) and "giveUpLive" in h.done["candidate"] and hasattr(h, "drop"):
-                h.drop("candidate")
-                h.save("attempt", h.attempt())
-            h.disarm()
-            raise Stop("give_up_live_needs_fresh_attempt",
-                       next="No upgrade has begun. Start a fresh attempt without --continue so the owner approves this Live again.")
+        if "--continue" in flags and not begun:
+            if give_up_live or (isinstance(h.done.get("candidate"), dict) and "giveUpLive" in h.done["candidate"]):
+                clear_live_exception(h, clear_prior_down=True, remove_stopped=True, remove_prior=True, drop_candidate=True)
+                h.disarm()
+                raise Stop("give_up_live_needs_fresh_attempt",
+                           next="No upgrade has begun. Start a fresh attempt without --continue so the owner approves this Live again.")
+            clear_live_exception(h, clear_prior_down=True, remove_prior=True)
         if "--continue" in flags and "plan" not in h.done:
             h.disarm()
             return 0
@@ -407,9 +407,14 @@ def upgrade(folder, digest, flags, site, units=None, give_up_live=None):
         if not begun and "--continue" not in flags:
             if stage == "rolled_back":
                 say(status="last_attempt_went_back", next="This run prepares a new attempt and asks the owner again.")
-                for key in ("refused", "stopped", "priorDown", "priorLiveDown", "priorActive", "priorAgentActive", "priorEnabled", "priorContainerRunning", "giveUpLive", "giveUpLiveNonce"):
-                    h.done.pop(key, None)
-                h.save("stage", "ready")
+            clear_live_exception(
+                h,
+                clear_prior_down=True,
+                remove_stopped=True,
+                remove_prior=True,
+                drop_refused=(stage == "rolled_back"),
+                stage=("ready" if stage == "rolled_back" else None),
+            )
             prepare = Approved(h, folder)
             page = flags & {"--update-ens-page", "--previous-ens-page"}
             prepare.all(next(iter(page), "--names" in flags), units)

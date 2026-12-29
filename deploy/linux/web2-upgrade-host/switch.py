@@ -1,7 +1,8 @@
 """The part of an upgrade with downtime."""
 from base import Stop, require, same, say
+from host import LIVE_EXCEPTION_FIELDS, OUTAGE_FIELDS, STOP_RECORD_FIELDS, clear_live_exception, write_stop_record
 
-PRIOR = ("priorActive", "priorAgentActive", "priorEnabled", "priorContainerRunning", "priorDown", "priorLiveDown", "giveUpLive", "giveUpLiveNonce")
+PRIOR = STOP_RECORD_FIELDS
 
 
 def check_primary(h, forward):
@@ -59,14 +60,14 @@ class Switch:
             elif not self.units_as_before():
                 if self.prior_saved is not None and stage == "ready":
                     try:
-                        self.h.done.update(self.prior_saved)
-                        self.h.save("stopped", True)
+                        restored = {k: v for k, v in self.prior_saved.items() if k not in LIVE_EXCEPTION_FIELDS}
+                        write_stop_record(self.h, {**restored, "stopped": True}, remove=LIVE_EXCEPTION_FIELDS)
                     except (Stop, OSError, ValueError, KeyError):
                         pass
                 failure.status = 5
-        if failure.status == 1 and isinstance(self.h.done.get("candidate"), dict) and "giveUpLive" in self.h.done["candidate"] and hasattr(self.h, "drop"):
-            self.h.drop("candidate")
-            self.h.save("attempt", self.h.attempt())
+        has_give_up = isinstance(self.h.done.get("candidate"), dict) and "giveUpLive" in self.h.done["candidate"]
+        if failure.status == 1 and (has_give_up or any(k in self.h.done for k in OUTAGE_FIELDS)):
+            clear_live_exception(self.h, clear_prior_down=True, drop_candidate=has_give_up)
         if failure.status == 1 and (self.armed or stage != "ready" or self.h.done.get("stopped") or getattr(self.h, "continuing", False)):
             self.h.disarm()  # Only our own boot unit, never a prior forward release's.
         failure.facts.setdefault("stage", stage)
@@ -120,34 +121,6 @@ class Switch:
         self.h.disarm()
         return stage
 
-    def clear_down(self, *, clear_prior=True, clear_live=True):
-        """Clear saved outage flags in one atomic write so an interruption cannot
-        leave priorLiveDown=True after a healthy answer."""
-        updates = {}
-        if clear_prior and self.h.done.get("priorDown"):
-            updates["priorDown"] = False
-        if clear_live and self.h.done.get("priorLiveDown"):
-            updates["priorLiveDown"] = False
-        if not updates:
-            return
-        if hasattr(self.h, "save_many"):
-            self.h.save_many(updates)
-            return
-        items = list(updates.items())
-        last_key, last_val = items[-1]
-        prior = {k: self.h.done[k] for k, _ in items[:-1] if k in self.h.done}
-        for k, v in items[:-1]:
-            self.h.done[k] = v
-        try:
-            self.h.save(last_key, last_val)
-        except BaseException:
-            for k, _ in items[:-1]:
-                if k in prior:
-                    self.h.done[k] = prior[k]
-                else:
-                    self.h.done.pop(k, None)
-            raise
-
     def recheck_active_on_resume(self):
         """On continuation after stopped=True was saved, recheck every active
         service before trusting saved down-site flags or terminating anything."""
@@ -160,22 +133,22 @@ class Switch:
         web_active = self.h.active(self.web)
         if web_active and self.h.done.get("priorActive") is False:
             self.h.save("priorActive", True)
-        live_exception = bool(self.h.done.get("priorLiveDown") or self.h.done.get("giveUpLive"))
+        live_exception = bool(self.h.done.get("priorLiveDown") or self.h.done.get("giveUpLive") or self.h.done.get("giveUpLiveNonce"))
         if live_exception:
             probe = self.h.live_probe()
             if probe == "up":
-                self.clear_down()
+                clear_live_exception(self.h, clear_prior_down=True)
             elif probe == "unclear":
-                self.clear_down(clear_prior=False)
+                clear_live_exception(self.h, clear_prior_down=False)
             elif web_active:
                 status = self.h.site_down_live(ignore_stopped=True)
                 if status == "up":
-                    self.clear_down()
+                    clear_live_exception(self.h, clear_prior_down=True)
                 elif status != "down":
-                    self.clear_down(clear_prior=False)
+                    clear_live_exception(self.h, clear_prior_down=False)
         elif web_active or self.h.done.get("priorDown"):
             if self.h.site_up():
-                self.clear_down()
+                clear_live_exception(self.h, clear_prior_down=True)
 
     def check_switch_live(self):
         self.h.live_approval_required = True
@@ -219,6 +192,7 @@ class Switch:
             if live_needed:
                 probe = self.h.live_probe()
                 if probe == "unclear":
+                    clear_live_exception(self.h, clear_prior_down=False)
                     raise Stop("live_work_site_state_unclear",
                                **({"liveId": self.h.give_up_live} if getattr(self.h, "give_up_live", None) else {}),
                                next="The site's state could not be confirmed as down (it answered with an error, a certificate problem, or timed out). Nothing was stopped or changed.")
@@ -230,30 +204,33 @@ class Switch:
             require(down or self.h.done.get("privateBoot") != [], "private_live_playback_unavailable",
                     next="The site was down and answers again, so its private Live must be checked too. The site was not stopped. Repeat the command.")
             if live_needed and not live_down:
+                clear_live_exception(self.h, clear_prior_down=(probe == "up"))
                 if getattr(self.h, "give_up_live", None):
                     raise Stop("give_up_live_requires_down_site", liveId=self.h.give_up_live,
                                next="The site was down and answers again, so --give-up-live cannot be used. End the Live on the running site and repeat without --give-up-live.")
                 raise Stop("live_work_unfinished",
                            next="The site was down and answers again, so its Live must be checked on the running site. The site was not stopped. Repeat the command.")
-            if not active or down or "priorActive" in self.h.done:
-                self.h.save("priorActive", active)
-            if not agent_active or "priorAgentActive" in self.h.done:
-                self.h.save("priorAgentActive", agent_active)
-            if not all(enabled.values()) or "priorEnabled" in self.h.done:
-                self.h.save("priorEnabled", enabled)
-            if not container_running or not active or down or "priorContainerRunning" in self.h.done:
-                self.h.save("priorContainerRunning", container_running)
-            if down or self.h.done.get("priorDown"):
-                self.h.save("priorDown", down)
-            if live_down or self.h.done.get("priorLiveDown"):
-                self.h.save("priorLiveDown", live_down)
-            if live_down and getattr(self.h, "give_up_live", None):
-                candidate_live = (self.h.done.get("candidate") or {}).get("giveUpLive")
-                require(isinstance(candidate_live, dict) and candidate_live.get("id") == self.h.give_up_live
-                        and isinstance(candidate_live.get("approvalNonce"), str), "owner_approval_needed_again")
-                self.h.save("giveUpLive", self.h.give_up_live)
-                self.h.save("giveUpLiveNonce", candidate_live["approvalNonce"])
-            self.h.save("stopped", True)
+            record = {"stopped": True}
+            if not active or down:
+                record["priorActive"] = active
+            if not agent_active:
+                record["priorAgentActive"] = agent_active
+            if not all(enabled.values()):
+                record["priorEnabled"] = enabled
+            if not container_running or not active or down:
+                record["priorContainerRunning"] = container_running
+            if down:
+                record["priorDown"] = True
+            if live_down:
+                record["priorLiveDown"] = True
+                if getattr(self.h, "give_up_live", None):
+                    candidate_live = (self.h.done.get("candidate") or {}).get("giveUpLive")
+                    require(isinstance(candidate_live, dict) and candidate_live.get("id") == self.h.give_up_live
+                            and isinstance(candidate_live.get("approvalNonce"), str), "owner_approval_needed_again")
+                    record["giveUpLive"] = self.h.give_up_live
+                    record["giveUpLiveNonce"] = candidate_live["approvalNonce"]
+            remove = tuple(key for key in STOP_RECORD_FIELDS if key not in record)
+            write_stop_record(self.h, record, remove=remove)
         self.down = True
         container_returned = self.h.done.get("priorContainerRunning") is False and self.h.drawing_container_running()
         if container_returned:
@@ -272,12 +249,13 @@ class Switch:
         web_active = self.h.active(self.web)
         if web_active and self.h.done.get("priorActive") is False:
             self.h.save("priorActive", True)
-        live_exception = bool(self.h.done.get("priorLiveDown") or self.h.done.get("giveUpLive") or getattr(self.h, "live_needed_down", False))
+        live_exception = bool(self.h.done.get("priorLiveDown") or self.h.done.get("giveUpLive")
+                              or self.h.done.get("giveUpLiveNonce") or getattr(self.h, "live_needed_down", False))
         if live_exception:
             probe = self.h.live_probe()
             if probe != "down":
-                give_up = self.h.done.get("giveUpLive")
-                self.clear_down(clear_prior=(probe == "up"))
+                give_up = self.h.done.get("giveUpLive") or getattr(self.h, "give_up_live", None)
+                clear_live_exception(self.h, clear_prior_down=(probe == "up"))
                 self.reopen()
                 if probe == "unclear":
                     raise Stop("live_work_site_state_unclear", **({"liveId": give_up} if give_up else {}),
@@ -291,7 +269,7 @@ class Switch:
                 raise Stop("live_work_unfinished",
                            next="The site was down and answers again, so its Live must be checked on the running site. The site was not stopped. Repeat the command.")
         elif (web_active or self.h.done.get("priorDown") or self.h.done.get("privateBoot") == []) and self.h.site_up():
-            self.clear_down()
+            clear_live_exception(self.h, clear_prior_down=True)
             if self.h.done.get("privateBoot") == []:
                 self.reopen()
                 raise Stop("private_live_playback_unavailable",
@@ -368,17 +346,8 @@ class Switch:
             require(self.h.site_answers(), "old_site_does_not_answer", 5,
                     next="The old version is started but does not answer yet. Repeat the command. Nothing is lost.", **facts)
             require(self.units_as_before(), "units_not_restored", 5, **facts)
-        saved = {key: self.h.done[key] for key in PRIOR if key in self.h.done}
-        was_stopped = self.h.done.get("stopped")
-        for key in PRIOR:
-            self.h.done.pop(key, None)
-        try:
-            self.h.save("stopped", False)
-        except (Stop, OSError, ValueError, KeyError):
-            self.h.done.update(saved)
-            if was_stopped is not None:
-                self.h.done["stopped"] = was_stopped
-            raise
+        saved = {key: self.h.done[key] for key in STOP_RECORD_FIELDS if key in self.h.done}
+        clear_live_exception(self.h, clear_prior_down=True, set_stopped=False, remove_prior=True)
         self.prior_saved = saved
         self.down = False
 

@@ -34,6 +34,61 @@ WRITER_LIB, WRITER_ETC, WRITER_STATE = Path("/opt/pirate-writer"), Path("/etc/pi
 WRITER_UNIT, WRITER_PORT = "pirate-writer-proxy.service", 17633
 # In order. All of them rest on the installed site, and from `candidate` on they rest on one attempt.
 AFTER_COPY = ("facts", "bind", "measure", "window", "candidate", "first", "owner", "issue", "second", "operation", "agent", "web", "plan")
+# One record for everything that can open the Live exception or describe the stopped site.
+# Written in one atomic save and cleared in one atomic save.
+LIVE_EXCEPTION_FIELDS = ("priorLiveDown", "giveUpLive", "giveUpLiveNonce")
+OUTAGE_FIELDS = ("priorDown", *LIVE_EXCEPTION_FIELDS)
+STOP_RECORD_FIELDS = ("priorActive", "priorAgentActive", "priorEnabled", "priorContainerRunning", *OUTAGE_FIELDS)
+
+
+def write_stop_record(h, updates=None, remove=()):
+    """Persist or clear the stop / Live-exception record in one atomic save."""
+    if hasattr(h, "write_stop_record"):
+        return h.write_stop_record(updates, remove=remove)
+    updates = dict(updates or {})
+    remove = tuple(k for k in remove if k not in updates)
+    if not any(k in h.done for k in remove) and not any(k not in h.done or h.done[k] != v for k, v in updates.items()):
+        return False
+    before = dict(h.done)
+    for k in remove:
+        h.done.pop(k, None)
+    try:
+        if updates:
+            items = list(updates.items())
+            for k, v in items[:-1]:
+                h.done[k] = v
+            h.save(items[-1][0], items[-1][1])
+        elif hasattr(h, "save"):
+            h.save("stage", h.done.get("stage", "ready"))
+    except BaseException:
+        h.done.clear()
+        h.done.update(before)
+        raise
+    return True
+
+
+def clear_live_exception(h, *, clear_prior_down=True, set_stopped=None, remove_stopped=False,
+                         remove_prior=False, drop_candidate=False, drop_refused=False, stage=None):
+    """Clear the Live-exception / outage record in one atomic save.
+    Always removes priorLiveDown, giveUpLive, and giveUpLiveNonce, plus priorDown
+    when clear_prior_down is True, and optionally clears the full stop record,
+    stopped, candidate..plan, refused, or updates stage in the same write."""
+    remove = list(STOP_RECORD_FIELDS if remove_prior else (OUTAGE_FIELDS if clear_prior_down else LIVE_EXCEPTION_FIELDS))
+    updates = {}
+    if remove_stopped:
+        remove.append("stopped")
+    elif set_stopped is not None:
+        updates["stopped"] = set_stopped
+    if drop_candidate:
+        cand_keys = AFTER_COPY[AFTER_COPY.index("candidate"):]
+        if any(k in h.done for k in cand_keys):
+            remove.extend(cand_keys)
+            updates["attempt"] = h.attempt() + 1 if hasattr(h, "attempt") else h.done.get("attempt", 1) + 1
+    if drop_refused:
+        remove.append("refused")
+    if stage is not None:
+        updates["stage"] = stage
+    return write_stop_record(h, updates, remove=tuple(dict.fromkeys(remove)))
 
 # Work that only the running version finishes, web2-live-paid-state.ts and web2-reward-payment-state.ts.
 UNFINISHED = {
@@ -522,12 +577,11 @@ class Host(Machine):
         except (Stop, OSError):
             active_state, load_state = "", ""
         unit_stopped = active_state in ("inactive", "failed") or load_state == "not-found"
-        free = port_free(port)
-        if unit_stopped and free:
+        if unit_stopped and port_free(port):
             return "down"
         remote = live_probe_at(origin)
         if remote == "no_connection":
-            return "down" if free else "unclear"
+            return "down" if port_free(port) else "unclear"
         return remote
 
     def site_down_live(self, ignore_stopped=False):
@@ -597,6 +651,8 @@ class Host(Machine):
         and one named blocking Live can be given up after fresh owner approval
         of that exact Live and its consequences."""
         stopped = bool(self.done.get("stopped"))
+        candidate_row = self.done.get("candidate")
+        candidate_give_up = candidate_row.get("giveUpLive") if isinstance(candidate_row, dict) else None
         give_up = self.done.get("giveUpLive") if stopped else self.give_up_live
         if not stopped and not give_up:
             row = self.helper("live-work", service=self.facts["service"])
@@ -605,6 +661,7 @@ class Host(Machine):
                 self.live_down_confirmed = False
                 self.live_needed_down = False
                 self.live_give_up = None
+                clear_live_exception(self, clear_prior_down=True)
                 return
             require(code not in ("web2_live_paid_state_unavailable", "web2_live_state_unavailable"), "live_work_unknown", code=code,
                     next=UNREADABLE + WHY[row.get("why")])
@@ -616,20 +673,23 @@ class Host(Machine):
                 probe = self.live_probe()
                 down, unclear = probe == "down", probe == "unclear"
             else:
-                down = False
-                unclear = bool(give_up) and self.live_probe() == "unclear"
+                probe = self.live_probe() if give_up else None
+                down, unclear = False, probe == "unclear"
         else:
-            status = live_down_status(self)
-            down, unclear = status == "down", status == "unclear"
+            probe = live_down_status(self)
+            down, unclear = probe == "down", probe == "unclear"
             self.live_down_confirmed = down
         if unclear:
             self.live_down_confirmed = False
+            clear_live_exception(self, clear_prior_down=False)
             raise Stop("live_work_site_state_unclear", **({"liveId": give_up} if give_up else {}),
                        next="The site's state could not be confirmed as down (it answered with an error, a certificate problem, or timed out). Nothing was stopped or changed.")
         if not down:
             self.live_down_confirmed = False
-            if give_up:
-                raise Stop("give_up_live_requires_down_site", liveId=give_up,
+            clear_live_exception(self, clear_prior_down=(probe == "up"))
+            if give_up or (stopped and isinstance(candidate_give_up, dict)):
+                live_id = give_up or (candidate_give_up.get("id") if isinstance(candidate_give_up, dict) else None)
+                raise Stop("give_up_live_requires_down_site", **({"liveId": live_id} if live_id else {}),
                            next="The site is running, so --give-up-live cannot be used. End the Live on the running site and repeat without --give-up-live.")
             if row is None:
                 row = self.helper("live-work", service=self.facts["service"])
@@ -678,9 +738,8 @@ class Host(Machine):
                         and approved.get("consequenceSha256") == payload["consequenceSha256"]
                         and isinstance(approved.get("approvalNonce"), str)
                         and HEX.fullmatch(approved["approvalNonce"])):
-                    if not stopped and hasattr(self, "drop"):
-                        self.drop("candidate")
-                        self.save("attempt", self.attempt())
+                    if not stopped:
+                        clear_live_exception(self, clear_prior_down=True, drop_candidate=True)
                     raise Stop("owner_approval_needed_again", liveId=payload["id"],
                                next="The owner must freshly approve giving up this exact Live and its current consequences on the approval page before anything is stopped.")
         else:
@@ -748,13 +807,34 @@ class Host(Machine):
             note = f"{note} Look again at {when}."
         require(code is None, "reward_payment_unfinished", code=code, **({"until": until} if until else {}), next=note)
 
-    def save_many(self, updates):
-        if not updates:
-            return
+    def write_stop_record(self, updates=None, remove=()):
+        """Persist or clear the stop / Live-exception record in one atomic save."""
+        updates = dict(updates or {})
+        remove = tuple(k for k in remove if k not in updates)
+        if not any(k in self.done for k in remove) and not any(k not in self.done or self.done[k] != v for k, v in updates.items()):
+            return False
+        before = dict(self.done)
         if self.command and "command" not in self.done:
             self.done["command"] = list(self.command)
-        self.done.update(updates)
-        write(self.state / "steps.json", json.dumps(self.done))
+        for k in remove:
+            self.done.pop(k, None)
+        try:
+            if "save" in self.__dict__:
+                if updates:
+                    items = list(updates.items())
+                    for k, v in items[:-1]:
+                        self.done[k] = v
+                    self.save(items[-1][0], items[-1][1])
+                else:
+                    self.save("stage", self.stage())
+            else:
+                self.done.update(updates)
+                write(self.state / "steps.json", json.dumps(self.done))
+        except BaseException:
+            self.done.clear()
+            self.done.update(before)
+            raise
+        return True
 
     def stage(self):
         return self.done.get("stage", "ready")
@@ -765,9 +845,11 @@ class Host(Machine):
         if stage in ("done", "rolled_back"):
             check_private_boot(self, stage)
         if stage == "rolled_back":
-            self.drop("candidate")
-            self.done.pop("stopped", None)
-        self.save("stage", stage)
+            clear_live_exception(self, clear_prior_down=False, remove_stopped=True, drop_candidate=True, stage=stage)
+        elif stage == "done":
+            clear_live_exception(self, clear_prior_down=True, remove_stopped=True, stage=stage)
+        else:
+            self.save("stage", stage)
 
     def drop(self, first):
         """Forget this step and all after it. The caller saves."""

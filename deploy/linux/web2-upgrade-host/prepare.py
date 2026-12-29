@@ -10,7 +10,7 @@ import time
 from base import (
     IMAGE, HEX, KEYS, SETUP, SRV, Stop, canonical_digest, digest, give, plain_path, require, require_space, same, say, utc,
 )
-from host import PAGE, WRITER_FILES
+from host import PAGE, WRITER_FILES, clear_live_exception
 
 WEEK = 7 * 24 * 3600 * 1000  # An approval is for this week, not for any later time.
 
@@ -185,8 +185,7 @@ class Copy:
             h.save("attempt", h.attempt())
             say(status="last_moment_to_begin_passed", attempt=h.attempt())
         if "candidate" in h.done and (getattr(h, "give_up_live", None) or "giveUpLive" in h.done["candidate"]):
-            h.drop("candidate")
-            h.save("attempt", h.attempt())
+            clear_live_exception(h, clear_prior_down=True, drop_candidate=True)
         h.facts, h.home = now, now["stateRoot"]
         h.clear_copies()  # Now the maintenance folder is known, also to the first run of a release.
         release = h.done["release"]
