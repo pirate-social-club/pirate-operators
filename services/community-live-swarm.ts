@@ -1359,7 +1359,7 @@ export function createSwarmLiveTransport(
       db.prepare(
         `SELECT * FROM live_swarm_publication_events
          WHERE community_id=? AND broadcast_id=? AND kind<>'playlist' AND status IN ('pending','uploading')
-         ORDER BY sequence LIMIT 32`,
+         ORDER BY sequence LIMIT 100`,
       ).bind(broadcast.communityId, broadcast.id).all<Record<string, unknown>>(),
       db.prepare(
         `SELECT sequence FROM live_swarm_publication_events
@@ -1551,11 +1551,19 @@ export function createSwarmLiveTransport(
             const tick = Symbol();
             while (!closed && !intakeClosed(runtime) && observedWork === runtime.workVersion) {
               if (await Promise.race([...waiting, sleep(500).then(() => tick)]) !== tick) break;
-              const probe = await db.prepare(
-                `SELECT sequence FROM live_swarm_publication_events
-                 WHERE community_id=? AND broadcast_id=? AND kind<>'playlist' AND status IN ('pending','uploading')
-                 ORDER BY sequence LIMIT 32`,
-              ).bind(broadcast.communityId, broadcast.id).all<{ sequence: number }>();
+              const [probe, nextPlaylist] = await Promise.all([
+                db.prepare(
+                  `SELECT sequence FROM live_swarm_publication_events
+                   WHERE community_id=? AND broadcast_id=? AND kind<>'playlist' AND status IN ('pending','uploading')
+                   ORDER BY sequence LIMIT 100`,
+                ).bind(broadcast.communityId, broadcast.id).all<{ sequence: number }>(),
+                !hasPlaylist && runtime.feedInFlight === undefined ? db.prepare(
+                  `SELECT sequence FROM live_swarm_publication_events
+                   WHERE community_id=? AND broadcast_id=? AND kind='playlist' AND status IN ('pending','uploading')
+                   ORDER BY sequence LIMIT 1`,
+                ).bind(broadcast.communityId, broadcast.id).first<{ sequence: number }>() : Promise.resolve(null),
+              ]);
+              if (nextPlaylist !== null) break;
               const seen = probe.results.map(r => r.sequence)
                 .filter(n => !runtime.active.has(n));
               if (seen.length !== same.length || seen.some((n, i) => n !== same[i])) break;
