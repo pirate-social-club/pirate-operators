@@ -489,6 +489,7 @@ function CommunityHostView(
       client={client}
       song={port}
       video={video}
+      onVideoHeld={(id) => r.watchVideo(id, client)}
       onLive={liveHost() ? props.onLive : undefined}
       initialMode={
         video && props.initialVideo

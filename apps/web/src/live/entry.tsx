@@ -350,6 +350,8 @@ function CommunityPage(props: {
       createSignal<CommunityCapabilities | null>(null),
     [feed, setFeed] = createSignal<CommunityFeed | null>(null),
     [videoFeedVersion, setVideoFeedVersion] = createSignal(0),
+    // Only the community page's list: Home would start again from its first video.
+    [communityVideosVersion, setCommunityVideosVersion] = createSignal(0),
     [morePublicVideos, setMorePublicVideos] = createSignal<{ read: () => Promise<boolean> } | undefined>(
       undefined, { ownedWrite: true }),
     [publicVideos, setPublicVideos] = createSignal<readonly ShellPublicVideo[] | undefined>(
@@ -2949,6 +2951,10 @@ function CommunityPage(props: {
                 throw new Error("The published feed changed community.");
               showFeed(read, posts);
             },
+            videos: {
+              listed: (id) => publicVideos()?.some((video) => video.id === id) === true,
+              refresh: () => setCommunityVideosVersion((value) => value + 1),
+            },
           }),
         );
         setComposerModule(() => mod);
@@ -3596,7 +3602,7 @@ function CommunityPage(props: {
     >
       <LazyPublicVideoFeedSection
         transport={videos.community}
-        refreshKey={videoFeedVersion()}
+        refreshKey={videoFeedVersion() + communityVideosVersion()}
         moderation={videoModeration()}
         onRevoked={onVideoRemoved}
         songs={songsShown()}
