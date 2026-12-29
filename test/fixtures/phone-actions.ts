@@ -11,33 +11,53 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
   const id = "11111111-1111-4111-8111-111111111111", path = prefix + "uploads/" + id + "/audio";
   const auth = (digit: string) => "Bearer " + digit.repeat(64);
   const segment = prefix + "live/broadcast/" + id + "/file/segment-1.m4s";
+  const heartbeat = prefix + "live/broadcast/" + id + "/heartbeat";
   const timing = "2.0,2026-12-27T12:00:00.000Z";
   let recorded = "";
   let uploadSocket: import("node:net").Socket | undefined;
-  let received = 0, uploads = 0, calls = 0;
-  f.setApplicationHandler((req, res) => {
+  let received = 0, uploads = 0, calls = 0, heldFeeds = 0, heldHostChecks = 0;
+  let holdFeed: Promise<void> | undefined, holdHostChecks: Promise<void> | undefined;
+  f.setApplicationHandler(async (req, res) => {
     calls++;
     assert.equal(req.headers.host, "upstream.test");
     assert.equal(req.headers.cookie, undefined);
-    if (req.url === "/api/feed") return void res.writeHead(200, { "Content-Type": "application/json" }).end("{}");
+    if (req.url === "/api/feed") {
+      if (holdFeed) { heldFeeds++; await holdFeed; }
+      return void res.writeHead(200, { "Content-Type": "application/json" }).end("{}");
+    }
     assert.equal(req.headers.origin, page);
     res.setHeader("Access-Control-Allow-Origin", page);
     res.setHeader("Content-Type", "application/json");
     res.setHeader("Set-Cookie", "private=never");
-    if (req.url === prefix + "profile/owner") {
+    if (req.url === prefix + "profile/owner" || req.url === prefix + "live/broadcast/" + id + "/owner") {
+      if (req.url === prefix + "profile/owner" && req.method === "PUT") {
+        req.resume();
+        req.on("end", () => res.end('{"saved":true}'));
+        return;
+      }
       assert.equal(req.method, "GET");
+      if (holdHostChecks) { heldHostChecks++; await holdHostChecks; }
       const token = req.headers.authorization!;
       if (token === auth("0")) res.statusCode = 401;
       const digit = token === auth("b") ? "2" : token === auth("c") ? "3" : token === auth("e") ? "4" : token === auth("f") ? "5" : "1";
-      return void res.end(JSON.stringify({ communityId: "0x" + "ab".repeat(32), accountId: digit + id.slice(1) }));
+      const account = { communityId: "0x" + "ab".repeat(32), accountId: digit + id.slice(1) };
+      return void res.end(JSON.stringify(req.url === prefix + "profile/owner" ? account : { ...account, running: true }));
     }
-    if (req.url === prefix + "live/active") return void res.end('{"active":null}');
+    if (req.url === prefix + "live/active") {
+      if (holdHostChecks) { heldHostChecks++; await holdHostChecks; }
+      return void res.end('{"active":null}');
+    }
+    if (req.url === heartbeat) {
+      req.resume();
+      req.on("end", () => res.end('{"ok":true}'));
+      return;
+    }
     if (req.url === "/api/named/challenge") return void res.end('{"id":"1"}');
-    if (req.url === segment) {
+    if (req.url?.startsWith(prefix + "live/broadcast/" + id + "/file/segment-")) {
       assert.equal(req.headers["content-length"], "2");
       assert.equal(req.headers["x-live-capture"], id);
       assert.equal(req.headers["x-live-segment-timing"], timing);
-      req.on("data", chunk => { recorded += chunk; });
+      req.on("data", chunk => { if (req.url === segment) recorded += chunk; });
       req.on("end", () => res.end('{"stored":true}'));
       return;
     }
@@ -258,6 +278,84 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
   } finally {
     clearInterval(drip);
     for (const { client } of crowd) client.destroy();
+  }
+
+  // Viewer reads filling limits.short (including all 24 on the host's own IP)
+  // must never queue or refuse the Live host's uploads or heartbeats.
+  const releaseFeeds = Promise.withResolvers<void>();
+  holdFeed = releaseFeeds.promise;
+  heldFeeds = 0;
+  const viewerReads = Promise.all(Array.from({ length: 50 }, (_, i) =>
+    read("/api/feed", { Origin: page, "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty" },
+      "GET", ip, "", i < 24 ? "127.0.0.1" : i < 37 ? "127.0.0.2" : "127.0.0.3")));
+  try {
+    for (let i = 0; heldFeeds < 50 && i < 200; i++) await delay(10);
+    assert.equal(heldFeeds, 50);
+    const inTime = <T>(work: Promise<T>) => Promise.race([work, delay(1000).then(() => null)]);
+    const hostUpload = start("a", segment, { ...media, "X-Pirate-Upload": "a" + id.slice(1) + " 0 2", "Content-Length": 2 }, "127.0.0.1");
+    hostUpload.client.end("xx");
+    const hostBeat = read(heartbeat, {
+      Origin: page, Authorization: auth("a"), "Content-Type": "application/json",
+      "X-Live-Capture": id, "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty",
+    }, "POST", ip, "", "127.0.0.1", "{}");
+    const profilePut = start("b", prefix + "profile/owner", {
+      "Content-Type": "application/json", "X-Pirate-Upload": "b" + id.slice(1) + " 0 2", "Content-Length": 2,
+    }, "127.0.0.1");
+    profilePut.client.end("{}");
+    const [uploadStatus, beatResult, profileStatus] = await Promise.all([
+      inTime(hostUpload.result), inTime(hostBeat), inTime(profilePut.result),
+    ]);
+    assert.deepEqual([uploadStatus, beatResult?.status, profileStatus], [200, 200, 200],
+      "host upload, heartbeat, or profile save waited behind viewer reads");
+  } finally {
+    holdFeed = undefined;
+    releaseFeeds.resolve();
+  }
+  assert((await viewerReads).every(r => r.status === 200));
+
+  // All 6 open host PUTs between parts + 23 admitted host uploads running
+  // their 2 parallel pre-checks (46 sockets; 52 total on hostAgent) must still
+  // leave an immediate socket for the 24th host request (heartbeat).
+  const openHost = Array.from({ length: 6 }, (_, i) => {
+    const seg = prefix + "live/broadcast/" + id + "/file/segment-" + (20 + i) + ".m4s";
+    const partId = (i + 1).toString(16) + "0" + id.slice(2);
+    const req = start("a", seg, { ...media, "X-Pirate-Upload": partId + " 0 2", "Content-Length": 1 }, "127.0.0.1");
+    req.client.end("x");
+    return { seg, partId, req };
+  });
+  for (const { req } of openHost) assert.equal(await req.result, 204);
+  const releaseChecks = Promise.withResolvers<void>();
+  holdHostChecks = releaseChecks.promise;
+  heldHostChecks = 0;
+  const checkingHost = Array.from({ length: 23 }, (_, i) => {
+    const seg = prefix + "live/broadcast/" + id + "/file/segment-" + (40 + i) + ".m4s";
+    const peer = i < 11 ? "127.0.0.1" : "127.0.0.2";
+    const partId = "c" + i.toString(16).padStart(2, "0") + id.slice(3);
+    const req = start("b", seg, { ...media, "X-Pirate-Upload": partId + " 0 2", "Content-Length": 2 }, peer);
+    req.client.end("xx");
+    return req;
+  });
+  try {
+    for (let i = 0; heldHostChecks < 23 && i < 200; i++) await delay(10);
+    assert.equal(heldHostChecks, 23, "expected 23 host pre-check sockets");
+    const beat = await Promise.race([
+      read(heartbeat, {
+        Origin: page, Authorization: auth("a"), "Content-Type": "application/json",
+        "X-Live-Capture": id, "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty",
+      }, "POST", ip, "", "127.0.0.1", "{}"),
+      delay(1000).then(() => null),
+    ]);
+    assert.equal(beat?.status, 200, "24th host request waited for a hostAgent socket");
+  } finally {
+    holdHostChecks = undefined;
+    releaseChecks.resolve();
+    for (const { client } of checkingHost) client.destroy();
+  }
+  for (const { result } of checkingHost) await result;
+  for (const { seg, partId } of openHost) {
+    const fin = start("a", seg, { ...media, "X-Pirate-Upload": partId + " 1 2", "Content-Length": 1 }, "127.0.0.1");
+    fin.client.end("y");
+    assert.equal(await fin.result, 200);
   }
 
 }

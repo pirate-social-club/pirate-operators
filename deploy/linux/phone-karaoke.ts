@@ -20,7 +20,7 @@ export function karaokeUpgrades(server: Server, p: PublicIngress, pools: Awaited
       !key || !/^[a-zA-Z0-9+/]{22}==$/.test(key) ||
       ["cookie","authorization","proxy-authorization","transfer-encoding","sec-websocket-protocol"].some(k => k in h) ||
       Number(h["content-length"] ?? 0) !== 0) return reject(403);
-    if (active >= 50 || (peers.get(peer) ?? 0) >= 10) return reject(429);
+    if (active >= 50 || (peers.get(peer) ?? 0) >= 24) return reject(429);
     active++;
     peers.set(peer, (peers.get(peer) ?? 0) + 1);
     const abort = new AbortController();
