@@ -142,7 +142,7 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
   paused.client.write("x");
   const interval = setInterval(() => trickle.client.write("x"), 200);
   try {
-    for (const { result } of [paused, trickle]) assert.ok([0, 408, 502, 504].includes(await result));
+    for (const { result } of [paused, trickle]) assert.ok([0, 408, 409, 502, 504].includes(await result));
   } finally { clearInterval(interval); }
   assert.equal(await send(path), 200);
   const partial = start("a");

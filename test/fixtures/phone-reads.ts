@@ -13,6 +13,8 @@ export type Read = (path?: string, fields?: Fields, method?: string, host?: stri
 
 const ip = "192.0.2.1", name = "upstream.test", origin = "https://page.example";
 const post = "0x" + "ab".repeat(32), feed = "/api/feed", live = "/api/public/live/" + post;
+const livePost = "/api/public/live-post/sample-live", livePayment = "/api/public/live-payment/" + "a".repeat(64);
+const upstreamDate = "Tue, 29 Dec 2026 06:00:00 GMT";
 const playlist = live + "/live.m3u8", segment = live + "/segment-1.m4s";
 const video = "/api/media/01234567-89ab-cdef-0123-456789abcdef/playback";
 const proof = "/.well-known/pirate-address.json?nonce=" + "cd".repeat(32);
@@ -116,7 +118,11 @@ export async function phoneReads(f: Awaited<ReturnType<typeof ingressFixture>>, 
       return void res.writeHead(200, { "Content-Type": imageType }).end("picture");
     }
     res.setHeader("Content-Type", "application/json");
-    if (path === live) return void res.writeHead(404).end('{"error":"live_broadcast_not_found"}');
+    if (path === live || path === livePost || path === livePayment) {
+      res.setHeader("Date", upstreamDate);
+      if (path === live) return void res.writeHead(404).end('{"error":"live_broadcast_not_found"}');
+      return void res.writeHead(200).end('{"ok":true}');
+    }
     if (path === "/api/media/feed?video=large") return void res.end(JSON.stringify("x".repeat(1024 * 1024)));
     res.end(JSON.stringify({ posts: [{ text: memberText, link: "https://" + req.headers.host + "/song" }] }));
   });
@@ -126,6 +132,13 @@ export async function phoneReads(f: Awaited<ReturnType<typeof ingressFixture>>, 
       assert.equal(phone.status, original.status);
       assert.equal(phone.body, original.body);
       assert(!phone.body.includes(ip));
+    }
+    for (const path of [live, livePost, livePayment]) {
+      const phone = await read(path);
+      assert.equal(phone.headers.date, upstreamDate, path);
+      const exposed = String(phone.headers["access-control-expose-headers"] ?? "")
+        .split(",").map(s => s.trim().toLowerCase());
+      assert(exposed.includes("date"), "Date missing from Access-Control-Expose-Headers on " + path);
     }
   });
   await check("member text", async () => {

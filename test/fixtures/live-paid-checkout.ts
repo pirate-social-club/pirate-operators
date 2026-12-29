@@ -188,7 +188,9 @@ function remoteCheckout(
     requests.push(url);
     const { origin, pathname } = new URL(url);
     const auth = new Headers(init.headers).get("authorization");
-    if (init.redirect !== "manual" || init.credentials !== "omit" || init.cache !== "no-store" || !init.signal)
+    // Writer reads omit cache because workerd's private-author socket refuses cache headers; chain RPC reads keep no-store.
+    const validCache = origin === site ? !("cache" in init) : init.cache === "no-store";
+    if (init.redirect !== "manual" || init.credentials !== "omit" || !validCache || !init.signal)
       unsafe.push("request_policy");
     if (origin === site) {
       const expectedMethod = pathname === checkPath ? "POST" : "GET";
