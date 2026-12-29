@@ -183,21 +183,11 @@ class Server:
 
     def save_stage(self, stage):
         def change():
-            previous = self.stage()
-            if stage == "undo":
-                self.done["touched"] = True
-                self.done.pop("untouched", None)
-            elif stage == "back":
-                if previous == "held" and not self.done.get("touched"):
-                    self.done["untouched"] = True
-                else:
-                    self.done.pop("untouched", None)
-            elif stage == "rolled_back":
+            self.done["stage"] = stage
+            if stage == "rolled_back":
                 self.done.pop("owner", None)
                 self.done.pop("plan", None)
-                for key in ("stopped", "touched", "untouched"):
-                    self.done.pop(key, None)
-            self.done["stage"] = stage
+                self.done.pop("stopped", None)
         self.effect("save " + stage, change)
 
     def systemctl(self, action, unit=None):
@@ -834,6 +824,16 @@ class Upgrade(unittest.TestCase):
         self.assertTrue(h.tool("upgrade"))
         self.assertIsNone(h.done["refused"])
         self.assertEqual(saved, [("refused", "web2_upgrade_activation_receipt_unsettled"), ("refused", None)])
+        # A new attempt after rolled_back clears the earlier refusal reason.
+        s2 = Server()
+        s2.refuse.add("upgrade")
+        s2.done["refused"] = "web2_upgrade_activation_receipt_unsettled"
+        self.assertEqual(command(s2), 4)
+        self.assertIn('"reason": "web2_upgrade_activation_receipt_unsettled"', s2.said)
+        s2.refuse.clear()
+        s2.fail_at, s2.always = "staged", True
+        self.assertEqual(command(s2), 4)
+        self.assertNotIn("web2_upgrade_activation_receipt_unsettled", s2.said)
 
     def test_a_look_at_the_database_that_is_interrupted_leaves_no_copy(self):
         """A real program that Ctrl-C does not reach, because it has its own session."""

@@ -285,7 +285,7 @@ def check_private_boot(h, stage):
         generation = facts["nextGeneration" if stage == "done" else "generation"]
         fresh = private_proofs(h, generation)
         before = h.done.get("privateBoot")
-        unchanged = stage == "rolled_back" and bool(h.done.get("untouched")) and not h.done.get("touched") and fresh == before
+        unchanged = stage == "rolled_back" and fresh == before
         require(before and (unchanged or not set(fresh).intersection(before)),
                 "private_live_playback_unavailable", 5)
 
@@ -445,21 +445,11 @@ class Host(Machine):
     def save_stage(self, stage):
         """Going back uses up the owner's approval, in the same write. The page
         takes an approval in its folder for done, so each attempt has its own."""
-        previous = self.stage()
         if stage in ("done", "rolled_back"):
             check_private_boot(self, stage)
-        if stage == "undo":
-            self.done["touched"] = True
-            self.done.pop("untouched", None)
-        elif stage == "back":
-            if previous == "held" and not self.done.get("touched"):
-                self.done["untouched"] = True
-            else:
-                self.done.pop("untouched", None)
-        elif stage == "rolled_back":
+        if stage == "rolled_back":
             self.drop("candidate")
-            for key in ("stopped", "touched", "untouched"):
-                self.done.pop(key, None)
+            self.done.pop("stopped", None)
         self.save("stage", stage)
 
     def drop(self, first):

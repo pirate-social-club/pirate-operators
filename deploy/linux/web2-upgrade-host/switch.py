@@ -295,16 +295,13 @@ class Switch:
         # The tool asks for a recent safe block once more, and may wait for it.
         wait = ("--wait-for-chain-until", str(self.h.done["candidate"]["restartDeadlineAt"]), "--start-stopped-predecessor",
                 *(("--allow-drawing-interruption",) if self.h.done.get("priorContainerRunning") is False else ()))
-        seen_journal = False
         for _attempt in (1, 2):
             state = self.h.status()
-            if state["state"] != "idle":
-                seen_journal = True
             if state["state"] in ("rolling_back", "restoring"):
                 return "undo"
             if state["state"] == "idle" and self.h.approval_expired():
                 say(status="last_moment_to_begin_passed")
-                return "undo" if seen_journal else "back"  # Nothing has been upgraded, so the old site can return.
+                return "back"  # Nothing has been upgraded, so the old site can return.
             # The tool removes the journal of a complete upgrade before it needs an agent.
             if state["state"] == "completed" and self.h.tool("upgrade", *wait):
                 return "forward"
@@ -320,16 +317,14 @@ class Switch:
             if self.h.tool("upgrade", *wait):
                 return "forward"
             state = self.h.status()
-            if state["state"] != "idle":
-                seen_journal = True
             if state["state"] == "idle":
-                return "undo" if seen_journal else "back"  # No journal, so the old container was not touched.
+                return "back"  # No journal, so the old container was not touched.
             if state["state"] != "completed" and state["journalPhase"] != "starting":
                 return "undo"
             # The reply was lost, or the new version did not answer yet.
         state = self.h.status()
         if state["state"] == "idle":
-            return "undo" if seen_journal else "back"
+            return "back"
         if state["state"] == "completed":
             self.require_cleaned(state)
             return "forward"

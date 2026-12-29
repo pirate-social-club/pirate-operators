@@ -211,33 +211,25 @@ for rollback in (False, True):
     s.answers[boot - 1] = dict(s.answers[boot - 1], primaryPlacement=changed["primaryPlacement"])
     assert command(s) == 5 and "installed_site_changed" in s.said and model["WEB"] not in s.running, s.said
 
-# Refusal before the journal on a Handshake site with private Live leaves the old
-# container untouched, so unchanged start marks return rolled_back (exit 4) with
-# the true reason. Once the journal is created, or on the way forward, new marks
-# stay demanded and a failing way back still prints the first refusal reason.
+# Refusal before the journal or at "staged" (before stopping) on a Handshake
+# site with private Live leaves the old container running, so both marks stay
+# equal to privateBoot and rolled_back returns exit 4 with the true reason.
+# One old and one new mark stays refused with the first refusal reason, and
+# "done" still demands new marks.
 s = server(current=prior)
 s.refuse.add("upgrade")
 s.done["refused"] = "web2_upgrade_activation_receipt_unsettled"
 s.republish = False
 assert command(s) == 4 and s.stage() == "rolled_back" and s.boot == 1 and s.site_answers(), s.said
 assert '"reason": "web2_upgrade_activation_receipt_unsettled"' in s.said, s.said
-cut_at = s.trace.index("save back") + 1
 
-# A kill right after saving stage=back preserves untouched across a repeat.
+# Refusal at "staged" after the journal exists, with the container never stopped.
 s = server(current=prior)
-s.refuse.add("upgrade")
-s.done["refused"] = "web2_upgrade_activation_receipt_unsettled"
+s.fail_at = "staged"
+s.done["refused"] = "web2_live_paid_capture_active"
 s.republish = False
-s.cut, s.after = cut_at, True
-try:
-    command(s)
-    raise AssertionError("expected cut after save back")
-except model["Cut"]:
-    pass
-assert s.stage() == "back" and s.done.get("untouched") is True, s.done
-s.cut = None
-assert command(s, "--continue") == 4 and s.stage() == "rolled_back" and s.boot == 1 and s.site_answers(), s.said
-assert '"reason": "web2_upgrade_activation_receipt_unsettled"' in s.said, s.said
+assert command(s) == 4 and s.stage() == "rolled_back" and s.boot == 1 and s.site_answers(), s.said
+assert '"reason": "web2_live_paid_capture_active"' in s.said, s.said
 
 # An approval that runs out in upgrade() before any journal also goes back cleanly.
 s = server(current=prior)
@@ -246,8 +238,7 @@ expiring = iter([False, True])
 s.approval_expired = lambda: next(expiring, True)
 assert command(s) == 4 and s.stage() == "rolled_back" and s.boot == 1 and s.site_answers(), s.said
 
-# Half-restarted marks (new application, old reader) are refused even when untouched,
-# and print the first refusal reason.
+# One old and one new mark is refused on rolled_back and prints the first refusal reason.
 s = server(current=prior)
 s.refuse.add("upgrade")
 s.done["refused"] = "web2_upgrade_activation_receipt_unsettled"
@@ -256,31 +247,14 @@ s.half_republish = True
 assert command(s) == 5 and "private_live_playback_unavailable" in s.said, s.said
 assert '"refused": "web2_upgrade_activation_receipt_unsettled"' in s.said, s.said
 
-# Once the journal existed (container touched), unchanged marks stay refused on
-# rollback and on repeat, printing the first refusal reason, until new marks exist.
+# Container stopped and started again: new marks succeed with exit 4 and the true reason.
 s = server(rollback=True, current=prior)
 s.done["refused"] = "web2_upgrade_activation_receipt_unsettled"
-s.republish = False
-assert command(s) == 5 and "private_live_playback_unavailable" in s.said, s.said
-assert '"refused": "web2_upgrade_activation_receipt_unsettled"' in s.said, s.said
-assert command(s, "--continue") == 5 and "private_live_playback_unavailable" in s.said, s.said
-assert '"refused": "web2_upgrade_activation_receipt_unsettled"' in s.said, s.said
 s.republish = True
-assert command(s, "--continue") == 4 and s.stage() == "rolled_back" and s.boot == 1 and s.site_answers(), s.said
+assert command(s) == 4 and s.stage() == "rolled_back" and s.boot == 1 and s.site_answers(), s.said
 assert '"reason": "web2_upgrade_activation_receipt_unsettled"' in s.said, s.said
 
-# A failed restore that returns stage to held keeps touched sticky, so a later
-# idle refusal cannot accept unchanged marks.
-s = server(rollback=True, current=prior)
-s.refuse.add("restore-backup")
-s.done["refused"] = "web2_upgrade_activation_receipt_unsettled"
-s.republish = False
-assert command(s) == 5 and s.stage() == "held" and s.done.get("touched") is True, (s.stage(), s.done, s.said)
-s.journal = s.moving = None
-s.refuse.add("upgrade")
-assert command(s, "--continue") == 5 and "private_live_playback_unavailable" in s.said and not s.done.get("untouched"), s.said
-
-# The way forward ("done") still demands new marks.
+# The way forward ("done") still refuses unchanged marks.
 s = server(rollback=False, current=prior)
 s.republish = False
 assert command(s) == 5 and "private_live_playback_unavailable" in s.said, s.said
