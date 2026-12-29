@@ -424,7 +424,12 @@ export async function publicSongFeed(
     });
   }
   // Single serve filter: never serve a song on the community's refused-song record.
+  const beforeRefusalFilter = posts.length;
   posts = posts.filter((post) => !isSongRefused(store, communityId, post.manifest.postId));
+  if (stale && beforeRefusalFilter > 0 && posts.length === 0) {
+    store.drop(key);
+    throw new CommunityError("community_authority_unavailable", 503);
+  }
   // A feed without pictures is still a feed.
   const covers = posts.length
     ? await ((current && early) || reads.artwork?.posts().catch(() => undefined))
