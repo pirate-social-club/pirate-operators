@@ -664,7 +664,7 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   }
   currentAuth = { subject: "op-1", role: "operator", wallet: admin.address, csrfVerified: true };
   receiptOverride = { txHash: createTx.hash, mode: "wrongLabelHash" };
-  const badLabelHash = await post("/api/pirate-names/auctions/resume", { intentId: createIntentId });
+  const badLabelHash = await post("/api/pirate-names/auctions/resume", { intentId: createIntentId, transactionHash: createTx.hash });
   assert.equal(badLabelHash.status, 409);
   assert.equal(badLabelHash.body.error, "transaction_mismatch");
   // Operator cancelLot canonical revert returns failed (not waiting).
