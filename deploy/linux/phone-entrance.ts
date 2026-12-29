@@ -427,6 +427,7 @@ async function forward(p: PublicIngress, pool: Pool, req: IncomingMessage, res: 
   try {
     const status = reply.statusCode!, h = reply.headers;
     const type = h["content-type"]?.split(";")[0].trim().toLowerCase();
+    if (h.date) res.setHeader("Date", h.date);
     if (binary && (status === 200 || status === 206 || status === 304)) {
       if (h["cache-control"]) res.setHeader("Cache-Control", h["cache-control"]);
       if (h.etag) res.setHeader("ETag", h.etag);
@@ -514,7 +515,7 @@ async function serve(p: PublicIngress, pools: Awaited<ReturnType<typeof applicat
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
   res.setHeader("X-Content-Type-Options", "nosniff");
-  res.setHeader("Access-Control-Expose-Headers", "Accept-Ranges, Content-Length, Content-Range, ETag, Retry-After");
+  res.setHeader("Access-Control-Expose-Headers", "Accept-Ranges, Content-Length, Content-Range, Date, ETag, Retry-After");
   const peer = h["x-phone-peer"];
   if (typeof peer !== "string" || !peer) return refuse(res, 403);
   const acquire = proof ? limits.proof :
