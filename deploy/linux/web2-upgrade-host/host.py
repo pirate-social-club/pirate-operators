@@ -506,9 +506,12 @@ class Host(Machine):
         times out, or returns an unhealthy /health answer counts as `unclear`."""
         facts = self.facts
         origin = facts["origin"]
+        port = urlsplit(origin).port or 443
         if facts.get("hostnameMode") == "hns-primary":
             state = live_probe_at(origin, facts.get("primaryAddress", "127.0.0.1"), facts)
-            return "down" if state == "no_connection" else state
+            if state == "no_connection":
+                return "down" if port_free(port) else "unclear"
+            return state
         local = live_probe_at(origin, "127.0.0.1")
         if local != "no_connection":
             return local
@@ -519,11 +522,13 @@ class Host(Machine):
         except (Stop, OSError):
             active_state, load_state = "", ""
         unit_stopped = active_state in ("inactive", "failed") or load_state == "not-found"
-        port = urlsplit(origin).port or 443
-        if unit_stopped and port_free(port):
+        free = port_free(port)
+        if unit_stopped and free:
             return "down"
         remote = live_probe_at(origin)
-        return "down" if remote == "no_connection" else remote
+        if remote == "no_connection":
+            return "down" if free else "unclear"
+        return remote
 
     def site_down_live(self, ignore_stopped=False):
         return live_down_status(self, ignore_stopped=ignore_stopped)

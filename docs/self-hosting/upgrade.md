@@ -265,8 +265,6 @@ Only for the first two rows of the table. The new version may have lost its cont
 - If it refuses with `web2_restore_successor_was_opened`, [stop](#if-you-have-to-stop).
 - After any other answer, repeat `community-upgrade`. It finishes the way back, or upgrades again. If it ends the same way again, stop there too.
 
-A way back to an older release opens members' videos again although the owner's switch is still on, and a later upgrade stops them again.
-
 ### Finish a restore that you began
 
 Only for the third row: you finished the upgrade by hand, then began a restore by hand, and that was cut. `community-upgrade` does not go on with it, because only you may give up what members did since. If members have used the new version, finishing the restore gives up everything they did since the upgrade, so decide that with the community owner. Then run the second command above with `--action restore-backup` in place of `--action status`, and repeat `community-upgrade`.

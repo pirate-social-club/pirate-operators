@@ -64,6 +64,9 @@ class Switch:
                     except (Stop, OSError, ValueError, KeyError):
                         pass
                 failure.status = 5
+        if failure.status == 1 and isinstance(self.h.done.get("candidate"), dict) and "giveUpLive" in self.h.done["candidate"] and hasattr(self.h, "drop"):
+            self.h.drop("candidate")
+            self.h.save("attempt", self.h.attempt())
         if failure.status == 1 and (self.armed or stage != "ready" or self.h.done.get("stopped") or getattr(self.h, "continuing", False)):
             self.h.disarm()  # Only our own boot unit, never a prior forward release's.
         failure.facts.setdefault("stage", stage)

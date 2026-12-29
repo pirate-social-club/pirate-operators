@@ -391,6 +391,13 @@ def upgrade(folder, digest, flags, site, units=None, give_up_live=None):
             return finish(stage)
         web = f"pirate-web2-{site}.service"
         begun = "plan" in h.done and (stage != "ready" or bool(h.done.get("stopped")))
+        if "--continue" in flags and not begun and (give_up_live or (isinstance(h.done.get("candidate"), dict) and "giveUpLive" in h.done["candidate"])):
+            if isinstance(h.done.get("candidate"), dict) and "giveUpLive" in h.done["candidate"] and hasattr(h, "drop"):
+                h.drop("candidate")
+                h.save("attempt", h.attempt())
+            h.disarm()
+            raise Stop("give_up_live_needs_fresh_attempt",
+                       next="No upgrade has begun. Start a fresh attempt without --continue so the owner approves this Live again.")
         if "--continue" in flags and "plan" not in h.done:
             h.disarm()
             return 0
@@ -448,7 +455,7 @@ def upgrade(folder, digest, flags, site, units=None, give_up_live=None):
         print(json.dumps({"status" if stop.status == 3 else "error": stop.reason, **stop.facts, "repeat": repeat}), file=sys.stderr, flush=True)
         # A 1 ends the boot unit for good. Only the switch knows that the old site
         # runs. Anything before it, such as a lock that is taken, can pass.
-        return 5 if stop.status == 1 and not switching and "--continue" in flags else stop.status
+        return 5 if stop.status == 1 and not switching and "--continue" in flags and stop.reason != "give_up_live_needs_fresh_attempt" else stop.status
     finally:
         h.unlock()
 
