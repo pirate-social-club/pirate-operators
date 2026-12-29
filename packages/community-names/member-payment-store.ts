@@ -1,0 +1,93 @@
+import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import type { Address, Hex } from "viem";
+import { check, evidence } from "./operator-write-intent.ts";
+import type { Asset, Enrollment, Order, Terms } from "./member-payment-terms.ts";
+
+export type Pin = { number: bigint; hash: Hex };
+export type Scope = Enrollment & {
+  communityId: Hex; chainId: number; registry: Address; deploymentBlock: string; subjectId: string; asset: Asset;
+};
+export type Quote = {
+  scope: Scope; order: Order; terms: Terms; pin: Pin; deadline: bigint; estimatedExpiry: bigint;
+  selectionRevision?: number;
+};
+export type Consent = { maxRoyaltyBps: number; choice?: { makePrimary: boolean; selectionRevision: number } };
+export type Step = { method: "reset" | "approve" | "register" | "renew"; baseline: Pin; allowance: bigint };
+export type Proof = Step & Pin & { hashTx: Hex; transactionIndex: number; expiry?: bigint; reverted: boolean };
+export type Progress = {
+  confirmed: Proof[]; step?: Step; pending?: Hex; hold?: string; conflict?: string;
+};
+export type Plan = Quote & { quoteId: Hex; consent?: Consent; progress: Progress; version: number };
+
+function encode(value: unknown) {
+  return JSON.stringify(value, (_, v) => typeof v === "bigint" ? { $integer: String(v) } : v);
+}
+function decode(value: string) {
+  return JSON.parse(value, (_, v) => v && typeof v === "object" && Object.hasOwn(v, "$integer")
+    ? BigInt(v.$integer) : v);
+}
+export function digest(value: unknown): Hex {
+  return `0x${createHash("sha256").update(encode(value)).digest("hex")}`;
+}
+
+// Never install even a single table into an existing claims, policy or write database.
+export function paymentStore(path: string) {
+  function use<T>(run: (db: DatabaseSync) => T) {
+    const db = new DatabaseSync(path);
+    try {
+      db.exec("PRAGMA busy_timeout=1000");
+      if (db.prepare(`SELECT 1 FROM sqlite_schema WHERE type='table'
+        AND name NOT IN ('member_payment','member_settlement')`).get()) throw new Error("dedicated_store_required");
+      db.exec(`CREATE TABLE IF NOT EXISTS member_payment (
+        id TEXT PRIMARY KEY, quote TEXT NOT NULL, consent TEXT, progress TEXT NOT NULL, version INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS member_settlement (
+        chain INTEGER NOT NULL, hash TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(chain,hash)
+      ) STRICT`);
+      return run(db);
+    } finally {
+      db.close();
+    }
+  }
+  function get(quoteId: Hex): Plan | undefined {
+    return use(db => {
+      const row = db.prepare("SELECT * FROM member_payment WHERE id=?").get(quoteId);
+      if (!row) return;
+      const quote = decode(String(row.quote));
+      check(digest(quote) === quoteId);
+      return { ...quote, quoteId, consent: row.consent && decode(String(row.consent)),
+        progress: decode(String(row.progress)), version: Number(row.version) };
+    });
+  }
+  return {
+    get,
+    quote(quote: Quote) {
+      const id = digest(quote);
+      use(db => db.prepare("INSERT INTO member_payment VALUES (?,?,NULL,?,0) ON CONFLICT(id) DO NOTHING")
+        .run(id, encode(quote), encode({ confirmed: [] })));
+      return id;
+    },
+    // Only the initial acceptance can set consent. Consume proof and advance
+    // that exact version together, including when two workers race on resume.
+    save(plan: Plan, progress: Progress, consent = plan.consent): Plan {
+      return use(db => {
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          for (const proof of progress.confirmed.slice(plan.progress.confirmed.length)) {
+            check(db.prepare("INSERT OR IGNORE INTO member_settlement VALUES (?,?,?)")
+              .run(plan.scope.chainId, proof.hashTx, plan.quoteId).changes === 1, "already_consumed");
+          }
+          const result = db.prepare(`UPDATE member_payment SET consent=coalesce(consent,?),progress=?,version=version+1
+            WHERE id=? AND version=?`).run(consent ? encode(consent) : null, encode(progress), plan.quoteId, plan.version);
+          evidence(result.changes === 1, "progress_changed");
+          db.exec("COMMIT");
+          return { ...plan, consent, progress, version: plan.version + 1 };
+        } catch (error) {
+          db.exec("ROLLBACK");
+          throw error;
+        }
+      });
+    },
+  };
+}

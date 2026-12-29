@@ -1,0 +1,263 @@
+import { isDeepStrictEqual as equal } from "node:util";
+import { getAddress, isAddress, zeroAddress, type Address, type Hex } from "viem";
+import { parseNameLabel, parseTldLabel } from "../packages/community-names/name-label.ts";
+import { check, evidence, readBody, valid, WriteIssue } from "../packages/community-names/operator-write-intent.ts";
+import { isCanonicalSharedLabel, requireV4, V4RegistryError } from "../packages/community-names/v4-codec.ts";
+import { parseSharedRegistrySourceV4, verifySharedSourceV4, type SharedV4SourceOptions }
+  from "../packages/community-names/v4-source.ts";
+import { agreed, funds, latestReader, terms, verifyAsset, YEAR, type Asset, type Order }
+  from "../packages/community-names/member-payment-terms.ts";
+import { paymentStore, type Consent, type Plan, type Progress, type Scope }
+  from "../packages/community-names/member-payment-store.ts";
+import { canonical, confirm, drift, nextStep, simulate, verifyHistory } from "../packages/community-names/member-payment-evidence.ts";
+import { enrollments, holdings, reminders, selection } from "../packages/community-names/member-payment-reminders.ts";
+
+export interface MemberPaymentOptions {
+  claimsDbPath: string;
+  paymentsDbPath: string;
+  communityId: Hex;
+  sourceOptions: SharedV4SourceOptions;
+  usdm: Asset;
+  entranceLabel(tld: string): string | null;
+  // The host resolves the current session, checks the CSRF token and
+  // re-reads proved wallet links on each call, including after network work.
+  authenticate(request: Request): Promise<null | {
+    subjectId: string; sessionWallet: Address; linkedWallets: readonly Address[]; csrfValid: boolean;
+  }>;
+}
+
+async function member(options: MemberPaymentOptions, request: Request) {
+  const session = await options.authenticate(request);
+  if (!session) throw new WriteIssue(401, "unauthenticated");
+  if (request.method === "POST" && request.headers.has("cookie") &&
+    (!session.csrfValid || request.headers.get("origin") !== new URL(request.url).origin)) {
+    throw new WriteIssue(403, "forbidden");
+  }
+  const wallets = [...new Set([session.sessionWallet, ...session.linkedWallets].map(w => getAddress(w)))].sort();
+  requireV4(session.subjectId.length > 0 && session.subjectId.length <= 128 && !wallets.includes(zeroAddress),
+    "invalid_session");
+  return { subjectId: session.subjectId, sessionWallet: getAddress(session.sessionWallet), wallets };
+}
+
+function fields(body: unknown, keys: string[]) {
+  valid(body && typeof body === "object" && !Array.isArray(body) && Object.keys(body).every(k => keys.includes(k)));
+  return body as Record<string, unknown>;
+}
+
+function hash(value: unknown) {
+  valid(typeof value === "string" && /^0x[0-9a-f]{64}$/i.test(value) && BigInt(value) !== 0n);
+  return value.toLowerCase() as Hex;
+}
+
+function parseOrder(body: unknown, action: string): Order {
+  const { signer, years, label, tokenId } = fields(body, ["signer", "years", action === "buy" ? "label" : "tokenId"]);
+  valid(typeof signer === "string" && isAddress(signer) && signer !== zeroAddress &&
+    typeof years === "number" && Number.isInteger(years) && years >= 1 && years <= 5);
+  if (action === "buy") {
+    valid(typeof label === "string" && parseNameLabel(label)?.ascii === label && isCanonicalSharedLabel(label));
+    return { action, signer: getAddress(signer), years, label };
+  }
+  valid(typeof tokenId === "string" && /^[1-9][0-9]{0,77}$/.test(tokenId) && BigInt(tokenId) < 1n << 256n);
+  return { action: "renew", signer: getAddress(signer), years, tokenId: BigInt(tokenId) };
+}
+
+function accept(body: unknown, plan: Plan): Consent {
+  if (plan.terms.action === "renew") {
+    fields(body, ["quoteId"]);
+    return { maxRoyaltyBps: 0 };
+  }
+  const { maxRoyaltyBps = 0, makePrimary, selectionRevision } =
+    fields(body, ["quoteId", "maxRoyaltyBps", "makePrimary", "selectionRevision"]);
+  valid(typeof maxRoyaltyBps === "number" && Number.isInteger(maxRoyaltyBps) && maxRoyaltyBps >= 0 && maxRoyaltyBps <= 10000);
+  check(maxRoyaltyBps === plan.terms.royaltyBps, "royalty_not_reviewed");
+  if (makePrimary === undefined && selectionRevision === undefined) return { maxRoyaltyBps };
+  valid(typeof makePrimary === "boolean" && typeof selectionRevision === "number" && Number.isSafeInteger(selectionRevision));
+  check(selectionRevision === plan.selectionRevision);
+  return { maxRoyaltyBps, choice: { makePrimary, selectionRevision } };
+}
+
+function json(value: unknown, status = 200, allow?: string) {
+  return new Response(JSON.stringify(value, (_, v) => typeof v === "bigint" ? String(v) : v), {
+    status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store",
+      "x-content-type-options": "nosniff", ...(allow && { allow }) },
+  });
+}
+
+const approvalWarning = "Approval has no deadline. Any remaining allowance can outlive a failed or expired payment.";
+function review(plan: Plan) {
+  const { order, terms, quoteId, deadline, estimatedExpiry, selectionRevision, scope, consent } = plan;
+  return { order, terms, quoteId, deadline, estimatedExpiry, selectionRevision, asset: scope.asset,
+    registry: scope.registry, tld: scope.tld, namespaceId: scope.namespaceId, enrollmentEpoch: scope.enrollmentEpoch,
+    choice: consent?.choice, confirmed: plan.progress.confirmed, approvalWarning, freshPreSignCheckRequired: true,
+    warning: order.action === "buy"
+      ? "V5 caps prices and royalty. Generation, price mix and revisions can change before mining."
+      : "Anyone can pay. V5 cannot bind the holder or prior expiry. A transfer or another renewal can change the result." };
+}
+
+function attachHint(plan: Plan, hint: Hex, store: ReturnType<typeof paymentStore>) {
+  const p = plan.progress;
+  if (p.confirmed.some(proof => proof.hashTx === hint)) return plan;
+  check(p.step && (!p.pending || p.pending === hint), "replacement_requires_review");
+  return p.pending ? plan : store.save(plan, { ...p, pending: hint });
+}
+
+// Unmounted. The only network dependency is a host-selected local read endpoint.
+export async function memberPaymentApi(request: Request, options: MemberPaymentOptions): Promise<Response | null> {
+  const url = new URL(request.url);
+  const route = /^\/api\/pirate-names\/member\/(?:reminders|tlds\/([^/]+)\/(buy|renew)-(quote|preview|resume))$/.exec(url.pathname);
+  if (!route) return null;
+  const [, segment, action, operation] = route;
+  const store = paymentStore(options.paymentsDbPath);
+  let plan: Plan | undefined;
+  let allowance: bigint | undefined;
+  let pins = {};
+  try {
+    const account = await member(options, request);
+    const { wallets, subjectId } = account;
+    const method = segment ? "POST" : "GET";
+    if (request.method !== method) return json({ error: "method_not_allowed" }, 405, method);
+    valid(!url.search);
+    let tld: string | null = null;
+    if (segment) {
+      try { tld = parseTldLabel(decodeURIComponent(segment)); } catch { valid(false); }
+      valid(tld);
+    }
+    const body = segment ? await readBody(request) : undefined;
+    const { claimsDbPath: path, sourceOptions, entranceLabel } = options;
+    const source = parseSharedRegistrySourceV4(sourceOptions.source);
+    const endpoint = new URL(sourceOptions.rpcUrl);
+    requireV4(source.chainId !== 4326 && /^0x[0-9a-f]{64}$/i.test(options.communityId) &&
+      endpoint.protocol === "http:" && ["127.0.0.1", "[::1]", "localhost"].includes(endpoint.hostname), "invalid_config");
+    const deployment = { chainId: source.chainId, registry: getAddress(source.registry),
+      deploymentBlock: source.deployment.blockNumber, communityId: options.communityId.toLowerCase() as Hex };
+    const asset = { ...options.usdm, address: getAddress(options.usdm.address) };
+    const rows = enrollments(path, deployment, entranceLabel);
+    const index = tld ? undefined : holdings(path, deployment, wallets);
+    const row = rows.find(r => r.tld === tld);
+    let scope: Scope | undefined, order: Order | undefined, consent: Consent | undefined;
+    if (tld) {
+      if (!row) throw new WriteIssue(404, "tld_not_found");
+      scope = { ...deployment, asset, tld, namespaceId: row.namespaceId, enrollmentEpoch: row.enrollmentEpoch,
+        entrance: row.entrance, subjectId };
+      let hint: Hex | undefined;
+      if (operation === "quote") order = parseOrder(body, action);
+      else {
+        const input = fields(body, operation === "resume" ? ["quoteId", "transactionHash"] :
+          ["quoteId", "makePrimary", "selectionRevision", "maxRoyaltyBps"]);
+        const stored = store.get(hash(input.quoteId));
+        if (!stored || !equal(stored.scope, scope) || stored.order.action !== action) throw new WriteIssue(404, "quote_not_found");
+        order = stored.order;
+        if (operation === "preview") {
+          consent = accept(body, stored);
+          check(!stored.consent || equal(consent, stored.consent), "consent_changed");
+        } else {
+          check(stored.consent, "acceptance_required");
+          if (input.transactionHash !== undefined) hint = hash(input.transactionHash);
+        }
+        plan = stored;
+      }
+      if (!wallets.includes(order.signer)) throw new WriteIssue(403, "forbidden");
+      if (plan && hint) plan = attachHint(plan, hint, store);
+    }
+
+    async function recheck() {
+      if (!equal(account, await member(options, request))) throw new WriteIssue(403, "forbidden");
+      const current = enrollments(path, deployment, entranceLabel);
+      if (index) check(equal(rows, current) && equal(index, holdings(path, deployment, wallets)), "index_changed");
+      else {
+        const active = current.find(r => r.tld === tld);
+        check(active && active.enrollmentEpoch === row?.enrollmentEpoch && active.entrance === row.entrance);
+      }
+    }
+    let next: Progress | undefined;
+    let checked = false;
+    try {
+      const v = await verifySharedSourceV4(sourceOptions);
+      let latest: Awaited<ReturnType<typeof latestReader>> | undefined;
+      let finished = false;
+      async function finish() {
+        try { await Promise.all([v.finish(), latest?.verifyCanonical()]); }
+        finally { finished = true; await recheck(); checked = true; }
+      }
+      try {
+        latest = await latestReader(v, sourceOptions);
+        pins = { checkedBlock: v.reader.block, latestBlock: latest.block };
+        await agreed(v, latest, reader => verifyAsset(v, reader, asset));
+        if (index) {
+          const result = await reminders(v, latest, deployment, subjectId, rows, index);
+          await finish();
+          return json({ ...result, ...pins, asset });
+        }
+        requireV4(row && order && scope, "invalid_config");
+        const money = await agreed(v, latest, reader => funds(v, reader, asset, order.signer));
+        allowance = money.allowance;
+        if (!plan) {
+          const current = await terms(v, latest, row, order);
+          const end = (current.action === "buy" ? current.authorityValidUntil : current.graceEnd) - 1n;
+          const short = latest.block.timestamp + 300n;
+          const deadline = short < end ? short : end;
+          const estimatedExpiry = current.action === "buy" ? latest.block.timestamp + BigInt(order.years) * YEAR
+            : current.proposedExpiry;
+          const { number, hash } = latest.block;
+          await finish();
+          const quote = { scope, order, terms: current, pin: { number, hash }, deadline, estimatedExpiry,
+            ...(action === "buy" && { selectionRevision: selection(path, deployment, subjectId) }) };
+          const quoteId = store.quote(quote);
+          return json({ status: "quote", ...pins, ...money, ...review({ ...quote, quoteId, progress: { confirmed: [] }, version: 0 }) });
+        }
+
+        await verifyHistory(v, plan);
+        const p = plan.progress;
+        next = p;
+        if (p.pending && p.step) {
+          const proof = await confirm(v, plan, p.step, p.pending, p.confirmed.at(-1));
+          next = { confirmed: [...p.confirmed, proof] };
+        }
+        const last = next.confirmed.at(-1);
+        if (last?.reverted) throw new WriteIssue(409, "reverted");
+        if (last?.expiry !== undefined) {
+          const changed = await drift(v, latest, plan, last.expiry);
+          await finish();
+          plan = store.save(plan, next);
+          return json({ status: "complete", ...review(plan), ...pins, ...money, drift: changed });
+        }
+        if (next.conflict) throw new WriteIssue(409, next.conflict);
+        check(latest.block.timestamp <= plan.deadline, "deadline_expired");
+        const current = await terms(v, latest, row, order);
+        check(equal(plan.terms, current), "terms_changed");
+        if (last) check(allowance === (last.method === "reset" ? 0n : current.totalCost), "allowance_changed");
+        evidence(!next.hold, next.hold);
+        if (next.step) {
+          await canonical(v, next.step.baseline);
+          evidence(next.step.allowance === allowance, "missing_transaction_hash");
+        }
+        const accepted = { ...plan, consent: plan.consent ?? consent };
+        const step = next.step ?? nextStep(accepted, allowance, latest);
+        const call = money.balance >= current.totalCost ? await simulate(latest, accepted, step) : undefined;
+        await finish();
+        if (!plan.consent && consent?.choice?.makePrimary) {
+          check(selection(path, deployment, subjectId) === plan.selectionRevision, "selection_changed");
+        }
+        plan = store.save(plan, call ? { ...next, step } : next, accepted.consent);
+        return json({ status: call ? "ready" : "insufficient_funds", ...review(plan), ...pins, ...money, call });
+      } finally {
+        if (!finished) await finish();
+      }
+    } catch (error) {
+      if (!checked) await recheck();
+      if (plan && plan.progress.step && error instanceof WriteIssue && error.message !== "progress_changed") {
+        const progress = next ?? plan.progress;
+        if (error.status === 202 && !progress.pending) store.save(plan, { ...progress, hold: error.message });
+        if (error.status === 409) store.save(plan, { ...progress, conflict: error.message });
+      }
+      throw error;
+    }
+  } catch (error) {
+    const status = error instanceof WriteIssue ? error.status : 503;
+    const reason = error instanceof WriteIssue ? error.message :
+      error instanceof V4RegistryError && error.code === "indexer_scope_mismatch" ? error.code : "source_unavailable";
+    const details = status === 403 || status === 401 ? {} : { ...pins, allowance, approvalWarning };
+    if (status === 202) return json({ status: "waiting", reason, ...details, ...(segment ? {} : { indexUpToDate: false, reminders: null }) });
+    return json({ status: status === 409 ? "conflict" : "error", error: reason, ...details }, status);
+  }
+}

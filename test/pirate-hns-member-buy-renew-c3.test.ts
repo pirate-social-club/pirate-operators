@@ -1,0 +1,433 @@
+// Real V5, local test accounts only. Protect against stale consent, ambiguous
+// receipts, repeat payments after restart and incomplete expiry notifications.
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { createWalletClient, decodeFunctionData, encodeFunctionResult, erc20Abi, getAddress, http, numberToHex,
+  parseAbi, zeroAddress, type Address, type Hex } from "viem";
+import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
+import { sharedRegistryV4Abi as abi } from "../packages/community-names/v4-source.ts";
+import { sharedNameKeyFor, sharedTokenIdFor } from "../packages/community-names/v4-codec.ts";
+import { claimTypedDataV4, type SharedV4QuoteSnapshot } from "../packages/community-names/v4-claims.ts";
+import { memberPaymentApi, type MemberPaymentOptions } from "../services/pirate-member-payment-api.ts";
+
+const communityId: Hex = `0x${"ab".repeat(32)}`;
+const day = 86400n, year = 365n * day;
+const unit = 1_000_000n;
+const origin = "https://member.example";
+
+test("C3 private member payments and reminders", { timeout: 180_000 }, async t => {
+  const stack = await startLocalV4Stack();
+  t.after(() => stack.dispose());
+  const dir = mkdtempSync(join(tmpdir(), "member-payments-"));
+  const claimsDbPath = join(dir, "claims.sqlite");
+  const db = new DatabaseSync(claimsDbPath);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true }); });
+  db.exec(readFileSync(new URL("../schema/pirate-name-claims-v4.sql", import.meta.url), "utf8"));
+  const { paymentToken, registry, testClient, publicClient } = stack;
+  const { memberA, memberB, treasury } = stack.accounts;
+  const signer = memberA.address;
+  const wallet = createWalletClient({ account: memberA, chain: testClient.chain, transport: http(stack.rpcUrl) });
+  const { namespaceId: ns, attestation } = await stack.admitTld({
+    tld: "fleet", communityId, authTag: "fleet", scopeTag: "fixture", salesEnabled: true, authorityLifetimeSeconds: 30n * day,
+    premiumLabels: ["dock", "club", "hold", "reef", "ship"].map(label =>
+      ({ label, price: 25n * unit, renewalPrice: label === "ship" ? 0n : 5n * unit })),
+    reservedLabels: ["hold"],
+  });
+  db.prepare("INSERT INTO pirate_v5_db_scope VALUES (1, ?, ?, ?, ?, 0)")
+    .run(communityId, 31337, registry.toLowerCase(), stack.source.deployment.blockNumber);
+  db.prepare(`INSERT INTO pirate_v4_tlds (tld,namespace_id,sort_order,claims_enabled,retired,updated_at_ms)
+    VALUES ('fleet',?,0,0,0,0)`).run(ns);
+  const read = (functionName: string, ...args: unknown[]) =>
+    publicClient.readContract({ address: registry, abi, functionName, args });
+  const id = (label: string) => sharedTokenIdFor(sharedNameKeyFor(ns, label), 1n);
+  async function write(method: string, ...args: unknown[]) {
+    const receipt = await stack.writeReg(0, method, [ns, ...args]);
+    await stack.settle();
+    return receipt.transactionHash;
+  }
+  async function execute(call: { data: Hex; to: Address }, revert = false) {
+    const hash = await wallet.sendTransaction({ to: call.to, data: call.data, gas: 3_000_000n });
+    const receipt = await publicClient.waitForTransactionReceipt({ hash });
+    assert.equal(receipt.status, revert ? "reverted" : "success");
+    await stack.settle();
+    return hash;
+  }
+  async function fund(amount: bigint) {
+    await wallet.writeContract({ address: paymentToken, abi: parseAbi(["function mint(address,uint256)"]),
+      functionName: "mint", args: [signer, amount] });
+    await stack.settle();
+  }
+  async function approve(amount: bigint) {
+    await wallet.writeContract({ address: paymentToken, abi: erc20Abi, functionName: "approve", args: [registry, amount] });
+    await stack.settle();
+  }
+  async function at(timestamp: bigint) {
+    await testClient.setNextBlockTimestamp({ timestamp });
+    await testClient.mine({ blocks: 1 });
+  }
+
+  let forbidden = 0, simulations = 0, sequence = 0;
+  let lag: Hex | undefined, corrupt: "false" | "orphan" | "transfer" | "outage" | "generation" | undefined;
+  let submitted: Hex | undefined;
+  const relay = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const rpc = JSON.parse(Buffer.concat(chunks).toString());
+    const { method, params } = rpc;
+    if (!/^eth_(chainId|get[A-Za-z]+|call)$/.test(method)) {
+      forbidden++;
+      return void res.writeHead(403).end();
+    }
+    // Deterministic finality, including the exact second of a boundary.
+    if (method === "eth_getBlockByNumber" && params[0] === "safe") params[0] = lag ?? "latest";
+    if (corrupt === "outage") return void res.writeHead(503).end("private detail");
+    const response = await fetch(stack.rpcUrl, { method: "POST", body: JSON.stringify(rpc),
+      headers: { "content-type": "application/json" } });
+    const result = await response.json() as { result: any };
+    if (method === "eth_call" && params[0].from) {
+      simulations++;
+      assert.equal(getAddress(params[0].from), signer);
+      assert.equal(params[1].requireCanonical, true);
+      if (corrupt === "false") result.result = numberToHex(0, { size: 32 });
+    }
+    if (corrupt === "generation" && method === "eth_call" && getAddress(params[0].to) === getAddress(registry)
+      && decodeFunctionData({ abi, data: params[0].data }).functionName === "currentToken") {
+      result.result = encodeFunctionResult({ abi, functionName: "currentToken", result: [1n, 2n ** 64n - 1n, 3] });
+    }
+    if (method === "eth_getTransactionReceipt" && params[0] === submitted && result.result) {
+      if (corrupt === "orphan") result.result.blockHash = communityId;
+      if (corrupt === "transfer") result.result.logs = result.result.logs.filter(
+        (log: { address: string }) => getAddress(log.address) !== getAddress(paymentToken));
+    }
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(result));
+  });
+  const endpoint = new URL(stack.rpcUrl);
+  await new Promise<void>(resolve => relay.listen(0, endpoint.hostname, resolve));
+  t.after(() => { relay.close(); });
+  const address = relay.address();
+  assert.ok(address && typeof address !== "string");
+  endpoint.port = String(address.port);
+  const session = { subjectId: "member", sessionWallet: memberB.address, linkedWallets: [signer, signer],
+    csrfValid: true };
+  async function request(route: string, body?: unknown, code = 200, patch: Partial<MemberPaymentOptions> = {},
+                         method = body === undefined ? "GET" : "POST") {
+    const options: MemberPaymentOptions = {
+      claimsDbPath, paymentsDbPath: join(dir, "plans-" + sequence + ".sqlite"), communityId,
+      sourceOptions: { ...await stack.sourceOptions(), rpcUrl: endpoint.href, rpcRetry: { maxRetries: 0 } },
+      usdm: { chainId: 31337, address: paymentToken, decimals: 6 },
+      entranceLabel: () => "club", authenticate: async () => session, ...patch,
+    };
+    const path = route === "reminders" ? route : "tlds/fleet/" + route;
+    const req = new Request(origin + "/api/pirate-names/member/" + path, { method,
+      headers: { origin, cookie: "session=fixture", "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body) });
+    const before = readFileSync(claimsDbPath), count = simulations;
+    const response = await memberPaymentApi(req, options);
+    assert.ok(response);
+    const text = await response.text();
+    assert.equal(response.status, code, route + " " + text);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+    if (code === 405) assert.equal(response.headers.get("allow"), "POST");
+    for (const secret of [dir, endpoint.href, stack.rpcUrl, "private detail"]) assert.ok(!text.includes(secret));
+    const value = JSON.parse(text);
+    if (value.status === "ready") {
+      const { call } = value;
+      assert.equal(simulations, count + 1);
+      assert.deepEqual([call.from, call.to, call.chainId, call.value],
+        [signer, getAddress(call.method === "approve" ? paymentToken : registry), 31337, "0"]);
+      const decoded = decodeFunctionData({ abi: call.method === "approve" ? erc20Abi : abi, data: call.data });
+      assert.equal(decoded.functionName, call.method);
+      assert.deepEqual(decoded.args?.map(x => typeof x === "bigint" ? String(x) : x), call.args);
+      assert.equal(text.match(/"data":/g)?.length, 1);
+    } else assert.ok(!("call" in value));
+    assert.equal(forbidden, 0);
+    assert.deepEqual(readFileSync(claimsDbPath), before);
+    return value;
+  }
+  const buy = (years = 1, label = "dock", code = 200) => request("buy-quote", { signer, label, years }, code);
+  const renew = (years = 1, label = "ship", code = 200) =>
+    request("renew-quote", { signer, tokenId: String(id(label)), years }, code);
+  const preview = (q: { quoteId: Hex }, code = 200, action = "buy") =>
+    request(action + "-preview", { quoteId: q.quoteId }, code);
+  const resume = (q: { quoteId: Hex }, transactionHash?: Hex, code = 200, action = "buy") =>
+    request(action + "-resume", { quoteId: q.quoteId, transactionHash }, code);
+  const scenario = (title: string, run: () => Promise<void>) => t.test(title, async () => {
+    const snapshot = await testClient.snapshot();
+    sequence++;
+    try { await run(); } finally {
+      lag = corrupt = submitted = undefined;
+      db.exec("DELETE FROM pirate_v5_indexed_blocks; DELETE FROM pirate_v5_tokens; UPDATE pirate_v4_tlds SET backfilled_block=NULL");
+      await testClient.revert({ id: snapshot });
+    }
+  });
+
+  await scenario("auth, linked wallet, strict inputs, scope and verified asset", async () => {
+    const body = { signer, years: 1, label: "dock" };
+    await request("buy-quote", body, 401, { authenticate: async () => null });
+    await request("buy-quote", body, 403, { authenticate: async () => ({ ...session, csrfValid: false }) });
+    await request("buy-quote", undefined, 405);
+    await request("buy-quote", { ...body, signer: treasury.address }, 403);
+    for (const extra of [{ years: 6 }, { years: 0.5 }, { label: "a.b" }, { label: "a".repeat(17000) },
+      { wallets: [signer] }, { receipt: {} }, { spender: registry }, { subjectId: "other" }]) {
+      await request("buy-quote", { ...body, ...extra }, 400);
+    }
+    let linked = true;
+    await request("buy-quote", body, 403, { authenticate: async () => {
+      const linkedWallets = linked ? [signer] : [];
+      linked = false;
+      return { ...session, linkedWallets };
+    } });
+    assert.equal((await request("buy-quote", body, 503, { communityId: ns })).error, "indexer_scope_mismatch");
+    for (const asset of [{ address: signer, decimals: 6 }, { address: paymentToken, decimals: 18 }]) {
+      await request("buy-quote", body, 503, { usdm: { chainId: 31337, ...asset } });
+    }
+    const quote = await read("quotePaid", ns, "hold", 1) as { purchasable: boolean };
+    assert.equal(quote.purchasable, true);
+    await buy(1, "hold", 403);
+    await write("setReservations", ["hold"], [signer]);
+    assert.equal((await buy(1, "hold")).terms.recipient, signer);
+    await buy(1, "club", 403);
+    await buy(1, "freeclaim", 409);
+    assert.equal((await preview(await buy())).status, "insufficient_funds");
+    corrupt = "generation";
+    await buy(1, "dock", 409);
+  });
+  await fund(500n * unit);
+
+  await scenario("reset, exact approval, replay and three-year canonical settlement", async () => {
+    await approve(1n);
+    const q = await buy(3);
+    assert.equal(q.terms.totalCost, "35000000");
+    const acceptance = { quoteId: q.quoteId, makePrimary: true, selectionRevision: 0 };
+    const reset = await request("buy-preview", acceptance);
+    assert.deepEqual(reset.call.args, [getAddress(registry), "0"]);
+    assert.deepEqual((await request("buy-preview", acceptance)).call, reset.call);
+    await preview(q, 409);
+    const resetHash = await execute(reset.call);
+    const exact = await resume(q, resetHash);
+    assert.deepEqual(exact.call.args, [getAddress(registry), "35000000"]);
+    assert.deepEqual((await resume(q, resetHash)).call, exact.call);
+    const hash = await execute(exact.call);
+    corrupt = "outage";
+    await resume(q, hash, 503);
+    corrupt = undefined;
+    const payment = await resume(q);
+    assert.deepEqual(payment.call.args, [ns, "dock", 3, signer, "35000000", "5000000", 0, q.deadline]);
+    submitted = await execute(payment.call);
+    corrupt = "orphan";
+    assert.equal((await resume(q, submitted)).status, "waiting");
+    corrupt = "transfer";
+    assert.equal((await resume(q)).status, "waiting");
+    corrupt = undefined;
+    const done = await resume(q);
+    assert.equal(done.status, "complete");
+    assert.equal(done.drift, false);
+    assert.equal(done.confirmed.length, 3);
+    assert.deepEqual(done.choice, { makePrimary: true, selectionRevision: 0 });
+    assert.deepEqual((await resume(q, submitted)).confirmed, done.confirmed);
+    await stack.writeReg(5, "transferFrom", [signer, memberB.address, id("dock")]);
+    await stack.settle();
+    assert.equal((await resume(q)).drift, true);
+    await request("renew-quote", { tokenId: String(id("dock")), years: 1, signer }, 403);
+    assert.equal((await request("renew-quote", { tokenId: String(id("dock")), years: 1,
+      signer: memberB.address })).terms.annualRenewalPrice, "5000000");
+  });
+
+  await scenario("unchanged totals cannot hide lock, royalty or price mix drift", async () => {
+    const edit = (primary: bigint, annual: bigint) => write("setPremiumPrices", [
+      { label: "dock", primaryPrice: primary * unit, annualRenewalPrice: annual * unit },
+    ]);
+    const first = await buy();
+    await edit(25n, 6n);
+    await preview(first, 409);
+    const second = await buy();
+    await write("setRoyaltyBps", 100);
+    await preview(second, 409);
+    const third = await buy(3);
+    await preview(third, 409);
+    await request("buy-preview", { quoteId: third.quoteId, maxRoyaltyBps: 10001 }, 400);
+    await edit(27n, 5n);
+    const current = await buy(3);
+    assert.equal(current.terms.totalCost, third.terms.totalCost);
+    await request("buy-preview", { quoteId: third.quoteId, maxRoyaltyBps: 100 }, 409);
+    const exact = await request("buy-preview", { quoteId: current.quoteId, maxRoyaltyBps: 100 });
+    const payment = await resume(current, await execute(exact.call));
+    assert.equal(payment.call.args[6], 100);
+  });
+
+  await scenario("approval exposure survives deadline and a reverted payment", async () => {
+    const q = await buy();
+    corrupt = "false";
+    await preview(q, 503);
+    corrupt = undefined;
+    const approved = await execute((await preview(q)).call);
+    const pay = await resume(q, approved);
+    assert.equal(pay.call.args[5], "5000000");
+    await at(BigInt(q.deadline));
+    assert.deepEqual((await resume(q)).call, pay.call);
+    await at(BigInt(q.deadline) + 1n);
+    assert.equal((await resume(q, undefined, 409)).allowance, "25000000");
+    const hash = await execute(pay.call, true);
+    assert.equal((await resume(q, hash, 409)).error, "reverted");
+    assert.equal((await resume(q, undefined, 409)).allowance, "25000000");
+  });
+
+  for (const lost of ["approval", "purchase", "renewal"]) {
+    await scenario("missing " + lost + " hash stays held after latest rolls back", async () => {
+      if (lost === "purchase") await approve(25n * unit);
+      if (lost === "renewal") await write("gift", "ship", signer);
+      const action = lost === "renewal" ? "renew" : "buy";
+      const q = lost === "renewal" ? await renew() : await buy();
+      const step = await preview(q, 200, action);
+      const fork = await testClient.snapshot();
+      lag = numberToHex((await publicClient.getBlock()).number);
+      await execute(step.call);
+      assert.equal((await resume(q, undefined, 200, action)).reason, "heads_unsettled");
+      await testClient.revert({ id: fork });
+      lag = undefined;
+      assert.equal((await preview(q, 200, action)).status, "waiting");
+    });
+  }
+
+  await scenario("an unrelated registration event cannot settle the payment", async () => {
+    await approve(25n * unit);
+    const q = await buy();
+    assert.equal((await preview(q)).call.method, "register");
+    const gift = await write("gift", "dock", signer);
+    assert.equal((await resume(q, gift, 409)).error, "transaction_mismatch");
+    assert.equal((await resume(q, undefined, 409)).error, "transaction_mismatch");
+  });
+
+  await scenario("free claims remain renewable and paid locks settle on renewal", async () => {
+    const label = "freeclaim";
+    const { generation, authorityRevision, policyRevision, scopeRevision, scopeAuthorizationHash } =
+      await read("quote", ns, communityId, label) as SharedV4QuoteSnapshot["quote"];
+    const issuedAt = await stack.currentNow();
+    const claim = { requestId: ns, communityId, namespaceId: ns, label, recipient: signer, generation,
+      authorityRevision, policyRevision, scopeRevision, scopeAuthorizationHash,
+      issuedAt, deadline: issuedAt + 600n, years_: 1, maxCost: 0n };
+    const typed = claimTypedDataV4(abi, stack.preparationSource, claim);
+    await stack.writeReg(4, "claimFreeName", [claim, await stack.accounts.grantSigner.signTypedData(typed as never)]);
+    await stack.settle();
+    const q = await renew(2, label);
+    const exact = await preview(q, 200, "renew");
+    assert.equal(exact.call.method, "approve");
+    assert.equal(BigInt(exact.call.args[1]), 2n * BigInt(q.terms.annualRenewalPrice));
+    const pay = await resume(q, await execute(exact.call), 200, "renew");
+    assert.equal(pay.call.method, "renew");
+    const hash = await execute(pay.call);
+    await stack.writeReg(5, "transferFrom", [signer, memberB.address, id(label)]);
+    await stack.settle();
+    const done = await resume(q, hash, 200, "renew");
+    assert.equal(done.status, "complete");
+    assert.equal(done.drift, true);
+  });
+
+  await scenario("transfer and intervening renewal invalidate consent", async () => {
+    await write("gift", "ship", signer);
+    const q = await renew();
+    await stack.writeReg(5, "transferFrom", [signer, memberB.address, id("ship")]);
+    await stack.writeReg(6, "transferFrom", [memberB.address, signer, id("ship")]);
+    await stack.settle();
+    await preview(q, 409, "renew");
+    const other = await renew();
+    await stack.writeReg(6, "renew", [id("ship"), 1, 0n, BigInt(other.deadline)]);
+    await stack.settle();
+    await preview(other, 409, "renew");
+  });
+
+  await scenario("paused, disabled, lapsed and successor namespaces still allow renewal until export", async () => {
+    await write("gift", "ship", signer);
+    await write("setSalesEnabled", false);
+    await write("setNamespaceIssuance", false);
+    async function extend() {
+      const q = await renew();
+      const pay = await preview(q, 200, "renew");
+      assert.equal(pay.call.method, "renew");
+      assert.equal(pay.call.args[2], "0");
+      assert.equal((await resume(q, await execute(pay.call), 200, "renew")).status, "complete");
+    }
+    await extend();
+    const fork = await testClient.snapshot();
+    const now = await stack.currentNow();
+    const authority = await read("authority", ns) as { bindingRevision: bigint };
+    const pause = { ...attestation, action: 4, controller: zeroAddress, validUntil: 0n,
+      observedAt: now, submitBy: now + 3600n, expectedRevision: authority.bindingRevision };
+    await stack.writeReg(1, "pauseNamespace", [pause, await stack.signAttestation(pause)]);
+    await stack.settle();
+    await extend();
+    await testClient.revert({ id: fork });
+    // Disposable successor receiver. Echo the import selector as bytes4.
+    const receiver = stack.accounts.holderC.address;
+    await testClient.setCode({ address: receiver, bytecode: "0x6004600060003760206000f3" });
+    await write("proposeSuccessor", receiver);
+    const successor = await read("successor", ns) as { activateAfter: bigint };
+    await at(successor.activateAfter + 1n);
+    await write("activateSuccessor");
+    await at(attestation.validUntil + 31n * day);
+    await extend();
+    await stack.writeReg(5, "exportToken", [id("ship")]);
+    await stack.settle();
+    await renew(1, "ship", 409);
+  });
+
+  await scenario("ten-year cap includes equality and rejects one second over", async () => {
+    await write("gift", "ship", signer);
+    await stack.writeReg(5, "renew", [id("ship"), 5, 0n, (await stack.currentNow()) + 600n]);
+    const expiry = await read("expiresAt", id("ship")) as bigint;
+    await at(expiry - 5n * year - 1n);
+    await renew(5, "ship", 409);
+    await at(expiry - 5n * year);
+    assert.equal((await preview(await renew(5), 200, "renew")).call.method, "renew");
+  });
+
+  await scenario("365-day years across leap day, grace, coverage and reminder thresholds", async () => {
+    await write("gift", "ship", signer);
+    const token = String(id("ship"));
+    const expiry = await read("expiresAt", id("ship")) as bigint;
+    const two = await renew(2);
+    const march = BigInt(Date.UTC(2027, 2, 3) / 1000);
+    assert.equal(march + BigInt(two.terms.proposedExpiry) - expiry, BigInt(Date.UTC(2029, 2, 2) / 1000));
+    db.prepare(`INSERT INTO pirate_v5_tokens
+      (namespace_id,token_id,tld,name_key,label,generation,owner,expires_at,record_version,minted_kind,
+       minted_recipient,minted_payer,minted_block,minted_at_ms,updated_block)
+      VALUES (?,?,'fleet',?,'ship','1',?,?,'0','gift',?,?,1,0,1)`)
+      .run(ns, token, sharedNameKeyFor(ns, "ship"), signer.toLowerCase(), expiry, signer.toLowerCase(), signer.toLowerCase());
+    let key: string | undefined;
+    for (const [left, threshold] of [[30n * day + 1n, null], [30n * day, "30d"], [7n * day + 1n, "30d"],
+      [7n * day, "7d"], [1n, "7d"], [0n, "grace"], [-9n * day, "grace"], [1n - 30n * day, "grace"],
+      [-30n * day, null]] as const) {
+      await at(expiry - left);
+      const stale = await request("reminders");
+      assert.equal(stale.indexUpToDate, false);
+      assert.equal(stale.reminders, null);
+      const b = await publicClient.getBlock();
+      db.prepare("INSERT INTO pirate_v5_indexed_blocks VALUES (?,31337,?,?,?,?,?,?,0)")
+        .run(communityId, registry.toLowerCase(), stack.source.deployment.blockNumber, b.number, b.hash, b.parentHash, b.timestamp);
+      assert.equal((await request("reminders")).indexUpToDate, false);
+      db.prepare("UPDATE pirate_v4_tlds SET backfilled_block=?").run(String(b.number));
+      const view = await request("reminders");
+      assert.equal(view.indexUpToDate, true);
+      assert.deepEqual(view.reminders.map((x: { threshold: string }) => x.threshold), threshold ? [threshold] : []);
+      if (threshold) {
+        key ??= view.reminders[0].key;
+        assert.equal(view.reminders[0].key, key);
+        assert.equal(view.reminders[0].graceEnd, String(expiry + 30n * day));
+        assert.deepEqual(view.reminders[0].availableYears, [1, 2, 3, 4, 5]);
+      }
+      if (left === -9n * day) {
+        const late = await renew();
+        assert.equal(late.terms.proposedExpiry, String(expiry + year));
+        assert.equal((await preview(late, 200, "renew")).call.method, "renew");
+      }
+      if (left === 1n - 30n * day) assert.equal((await renew()).deadline, String(expiry + 30n * day - 1n));
+      if (left === -30n * day) await renew(1, "ship", 409);
+    }
+  });
+});
