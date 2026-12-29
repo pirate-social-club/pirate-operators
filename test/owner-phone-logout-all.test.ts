@@ -248,4 +248,77 @@ test("sign out everywhere ends own and .eth sessions at once, including live upl
   assert.equal((await eth2.call("session", {}, eth2.token)).status, 401);
   assert.equal((await eth3.call("session", {}, eth3.token)).status, 401);
   assert.equal((await send("/api/session", { headers: { origin, cookie: otherSession.cookie } })).status, 200);
+
+  // In-flight Live upload, open chat, and immediate session readback:
+  // start a streaming PUT that pauses mid-body while logout-all runs on another device.
+  const uploader = await ownLogin(owner);
+  const killer = await ownLogin(owner);
+  assert.equal((await send("/api/session", { headers: { origin, cookie: uploader.cookie } })).status, 200);
+  // Open chat works right before logout-all.
+  const openChatBefore = await send(`/api/live-chat/${postId}`, {
+    method: "POST",
+    headers: {
+      origin,
+      ...json,
+      cookie: uploader.cookie,
+      "x-csrf-token": uploader.csrf,
+      [CHAT_HEADER]: "start",
+    },
+    body: JSON.stringify({ requestId: crypto.randomUUID(), text: "before-logout" }),
+  });
+  assert.equal(openChatBefore.status, 200);
+
+  let releaseBody!: () => void;
+  let bodyStarted!: () => void;
+  const started = new Promise<void>((resolve) => { bodyStarted = resolve; });
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      controller.enqueue(new Uint8Array([1, 2]));
+      bodyStarted();
+      await new Promise<void>((resolve) => { releaseBody = resolve; });
+      controller.enqueue(new Uint8Array([3, 4]));
+      controller.close();
+    },
+  });
+  const inFlightUpload = send(`/api/live/broadcast/${broadcastId}/file/init.m4s`, {
+    method: "PUT",
+    headers: {
+      origin,
+      cookie: uploader.cookie,
+      "x-csrf-token": uploader.csrf,
+      "x-live-capture": captureId,
+      "content-type": "application/octet-stream",
+      "content-length": "4",
+    },
+    body: stream,
+    duplex: "half",
+  } as RequestInit);
+
+  await started;
+  // Trigger logout-all while the upload stream is mid-flight.
+  const killRes = await send("/api/logout-all", {
+    method: "POST",
+    headers: { origin, ...json, cookie: killer.cookie, "x-csrf-token": killer.csrf },
+    body: "{}",
+  });
+  assert.equal(killRes.status, 200);
+  releaseBody();
+
+  const uploadResult = await inFlightUpload;
+  assert.equal(uploadResult.status, 401, "in-flight upload must be refused before committing bytes");
+  // Immediate next session read and open chat send are refused with no cached session answer.
+  assert.equal((await send("/api/session", { headers: { origin, cookie: uploader.cookie } })).status, 401);
+  state.time += 2_000;
+  const openChatAfter = await send(`/api/live-chat/${postId}`, {
+    method: "POST",
+    headers: {
+      origin,
+      ...json,
+      cookie: uploader.cookie,
+      "x-csrf-token": uploader.csrf,
+      [CHAT_HEADER]: "start",
+    },
+    body: JSON.stringify({ requestId: crypto.randomUUID(), text: "after-logout" }),
+  });
+  assert.equal(openChatAfter.status, 401);
 });

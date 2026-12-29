@@ -1929,6 +1929,9 @@ export async function communityLiveApi(
     ]);
     insist(body.byteLength === length, "invalid_live_media", 400);
     insist(disk === undefined || disk.bytes >= length, "live_disk_full", 507);
+    // Recheck the session after reading the body so sign-out-everywhere stops
+    // an upload that was already streaming before any bytes are committed.
+    await authenticatedWrite(request, env.DB, context);
     const uploadTransport = broadcastTransport(stored, configuredTransport);
     const captureHeader = Number(request.headers.get("x-live-capture-completed-at-ms"));
     const captureCompletedAtMs = Number.isSafeInteger(captureHeader) && captureHeader > 0 ? captureHeader : undefined;
