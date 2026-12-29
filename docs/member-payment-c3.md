@@ -35,3 +35,9 @@ Because single execution is enforced on-chain, the server does not maintain cros
 - `POST /api/pirate-names/member/payments/quote`
 - `POST /api/pirate-names/member/payments/resume`
 - `GET /api/pirate-names/member/reminders`
+
+## Known Limits
+
+- While an `approve` or `reset` step is outstanding, an unconfirmed hash is checked ephemerally at `safe` and returned without being queued in SQLite; the caller should retain it and resubmit once `safe` advances.
+- ERC-20 `approve` calls bind only token, spender, and exact amount and have no on-chain deadline.
+- Registration checks generation through simulation and receipt verification; renewal checks holder and `recordVersion` before signing. Those fields are not part of the on-chain calldata.

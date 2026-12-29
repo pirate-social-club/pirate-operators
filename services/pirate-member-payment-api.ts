@@ -493,21 +493,75 @@ async function handleResume(
     const conflictJson = (error: string, allowance: bigint, extra: Record<string, unknown> = {}) =>
       json({ status: "conflict", error, quoteId: intent.quoteId, ...approvalExposure(intent, allowance), ...extra }, 409);
 
+    const scanCandidates = async (raw: readonly Hex[], submitted: Hex | null, exclude?: Hex) => {
+      const seen = new Set<string>(exclude ? [exclude.toLowerCase()] : []);
+      const confirmed: Array<{ hash: Hex; proof: ConfirmedPaymentStepProof }> = [];
+      const waiting: Hex[] = [];
+      let reverted: ConfirmedPaymentStepProof | null = null;
+      let submittedMismatch = false;
+      let anyMismatch = false;
+      for (const h of [...raw, ...(submitted ? [submitted] : [])]) {
+        const hash = h.toLowerCase() as Hex;
+        if (seen.has(hash)) continue;
+        seen.add(hash);
+        const o = await verifyCanonicalStepReceipt(v.reader.client, v.reader.block.number, intent, finalStep, hash);
+        if (o.state === "confirmed") confirmed.push({ hash, proof: o.proof });
+        else if (o.state === "waiting") waiting.push(hash);
+        else if (o.state === "reverted" && !reverted) reverted = o.proof;
+        else if (o.state === "mismatch") {
+          anyMismatch = true;
+          if (submitted && hash === submitted.toLowerCase()) submittedMismatch = true;
+        }
+      }
+      return { confirmed, waiting, keptWaiting: waiting.slice(0, MAX_PENDING_TX_HASHES), overflow: waiting.length > MAX_PENDING_TX_HASHES, reverted, submittedMismatch, anyMismatch };
+    };
+
     // Case 1: Permanent final payment claim exists -> ALWAYS re-verify fresh at current safe head (never cached!).
+    // If claimed A no longer confirms (e.g. reorged out), also check queued/submitted replacement B without releasing A.
     if (record!.progress.claimedPaymentTxHash) {
-      const outcome = await verifyCanonicalStepReceipt(v.reader.client, v.reader.block.number, intent, finalStep, record!.progress.claimedPaymentTxHash);
-      if (outcome.state === "confirmed" || outcome.state === "reverted") {
+      const claimedA = record!.progress.claimedPaymentTxHash.toLowerCase() as Hex;
+      const outcomeA = await verifyCanonicalStepReceipt(v.reader.client, v.reader.block.number, intent, finalStep, claimedA);
+      if (outcomeA.state === "confirmed") {
         const [allowance, currentState] = await readPostCheckState(intent, v);
         await finalize();
-        return outcome.state === "confirmed"
-          ? formatSettledJson(record!, outcome.proof, allowance, currentState)
-          : formatRevertedJson(intent, outcome.proof, allowance, currentState);
+        return formatSettledJson(record!, outcomeA.proof, allowance, currentState);
+      }
+      const repl = await scanCandidates(record!.progress.pendingTxHashes, submittedTxHash, claimedA);
+      if (repl.confirmed.length > 0) {
+        const [allowance, currentState] = await readPostCheckState(intent, v);
+        await finalize();
+        let sawClaimConflict = false;
+        for (const entry of repl.confirmed) {
+          const advanced = options.store.advance(record!, {
+            handedOutStep: null, claimedPaymentTxHash: entry.hash,
+            pendingTxHashes: repl.keptWaiting.filter((h) => h !== entry.hash),
+            confirmedSteps: [entry.proof], status: "settled", conflictReason: null,
+          }, { claimTx: { chainId: intent.chainId, txHash: entry.hash, stepKind: finalStep.kind as "register" | "renew" } });
+          if (advanced.ok) return formatSettledJson(advanced.record, entry.proof, allowance, currentState);
+          if (advanced.reason === "settlement_tx_already_claimed") sawClaimConflict = true;
+          else throw new PaymentApiError(409, "progress_changed");
+        }
+        if (sawClaimConflict) return conflictJson("settlement_tx_already_claimed", allowance);
+      }
+      if (outcomeA.state === "waiting" || repl.waiting.length > 0) {
+        const allowance = await readAllowance();
+        await finalize();
+        if (repl.keptWaiting.length !== record!.progress.pendingTxHashes.length || repl.keptWaiting.some((h, i) => h !== record!.progress.pendingTxHashes[i])) {
+          const saved = options.store.advance(record!, { ...record!.progress, pendingTxHashes: repl.keptWaiting });
+          if (!saved.ok) throw new PaymentApiError(409, "progress_changed");
+          record = saved.record;
+        }
+        if (repl.overflow) return conflictJson("too_many_pending_transactions", allowance);
+        if (repl.submittedMismatch) return conflictJson("transaction_mismatch", allowance);
+        return json(formatQuoteSummary(record!, allowance, { status: "waiting", reason: "receipt_unconfirmed", confirmedSteps: [] }));
+      }
+      if (outcomeA.state === "reverted" || repl.reverted) {
+        const [allowance, currentState] = await readPostCheckState(intent, v);
+        await finalize();
+        return formatRevertedJson(intent, outcomeA.state === "reverted" ? outcomeA.proof : repl.reverted!, allowance, currentState);
       }
       const allowance = await readAllowance();
       await finalize();
-      if (outcome.state === "waiting") {
-        return json(formatQuoteSummary(record!, allowance, { status: "waiting", reason: "receipt_unconfirmed", confirmedSteps: [] }));
-      }
       return conflictJson("transaction_mismatch", allowance);
     }
 
@@ -529,81 +583,53 @@ async function handleResume(
         return formatRevertedJson(intent, outcome.proof, allowance, currentState);
       }
       if (outcome.state === "confirmed") submittedFinalHash = null;
-      // If outcome.state === "mismatch", keep submittedFinalHash = submittedTxHash and fall through to Case 3!
     }
 
     // Case 3: Check final register/renew candidates BEFORE deadline/expiry drift (historical settlement).
-    const candidates: Hex[] = [];
-    const seen = new Set<string>();
-    for (const h of [...record!.progress.pendingTxHashes, ...(submittedFinalHash ? [submittedFinalHash] : [])]) {
-      const k = h.toLowerCase();
-      if (!seen.has(k)) { seen.add(k); candidates.push(k as Hex); }
-    }
-
-    if (candidates.length > 0) {
-      const confirmedEntries: Array<{ hash: Hex; proof: ConfirmedPaymentStepProof }> = [];
-      let revertedProof: ConfirmedPaymentStepProof | null = null;
-      const stillWaiting: Hex[] = [];
-      let submittedMismatch = false;
-      let anyMismatch = false;
-
-      for (const hash of candidates) {
-        const outcome = await verifyCanonicalStepReceipt(v.reader.client, v.reader.block.number, intent, finalStep, hash);
-        if (outcome.state === "confirmed") confirmedEntries.push({ hash, proof: outcome.proof });
-        else if (outcome.state === "waiting") stillWaiting.push(hash);
-        else if (outcome.state === "reverted" && !revertedProof) revertedProof = outcome.proof;
-        else if (outcome.state === "mismatch") {
-          anyMismatch = true;
-          if (submittedFinalHash && hash === submittedFinalHash.toLowerCase()) submittedMismatch = true;
-        }
-      }
-
+    if (record!.progress.pendingTxHashes.length > 0 || submittedFinalHash) {
+      const scan = await scanCandidates(record!.progress.pendingTxHashes, submittedFinalHash);
       const persistPending = (nextPending: readonly Hex[]) => {
-        const changed = nextPending.length !== record!.progress.pendingTxHashes.length || nextPending.some((h, i) => h !== record!.progress.pendingTxHashes[i]);
-        if (!changed) return;
+        if (nextPending.length === record!.progress.pendingTxHashes.length && nextPending.every((h, i) => h === record!.progress.pendingTxHashes[i])) return;
         const saved = options.store.advance(record!, { ...record!.progress, handedOutStep: finalStep, pendingTxHashes: nextPending });
         if (!saved.ok) throw new PaymentApiError(409, "progress_changed");
         record = saved.record;
       };
 
-      const overflow = stillWaiting.length > MAX_PENDING_TX_HASHES;
-      const keptWaiting = stillWaiting.slice(0, MAX_PENDING_TX_HASHES);
-
-      if (confirmedEntries.length > 0) {
-        // Complete all RPC reads and finalize() strictly BEFORE any SQLite write.
+      if (scan.confirmed.length > 0) {
         const [allowance, currentState] = await readPostCheckState(intent, v);
         await finalize();
         let sawClaimConflict = false;
-        for (const entry of confirmedEntries) {
+        for (const entry of scan.confirmed) {
           const advanced = options.store.advance(record!, {
-            handedOutStep: null, claimedPaymentTxHash: entry.hash, pendingTxHashes: [],
+            handedOutStep: null, claimedPaymentTxHash: entry.hash,
+            pendingTxHashes: scan.keptWaiting.filter((h) => h !== entry.hash),
             confirmedSteps: appendConfirmedStep(record!.progress.confirmedSteps, entry.proof), status: "settled", conflictReason: null,
           }, { claimTx: { chainId: intent.chainId, txHash: entry.hash, stepKind: finalStep.kind as "register" | "renew" } });
           if (advanced.ok) return formatSettledJson(advanced.record, entry.proof, allowance, currentState);
           if (advanced.reason === "settlement_tx_already_claimed") sawClaimConflict = true;
           else throw new PaymentApiError(409, "progress_changed");
         }
-        if (sawClaimConflict) { persistPending(keptWaiting); return conflictJson("settlement_tx_already_claimed", allowance); }
+        if (sawClaimConflict) { persistPending(scan.keptWaiting); return conflictJson("settlement_tx_already_claimed", allowance); }
       } else {
-        const needsRenewState = Boolean(revertedProof && !overflow && !submittedMismatch && keptWaiting.length === 0);
+        const needsRenewState = Boolean(scan.reverted && !scan.overflow && !scan.submittedMismatch && scan.keptWaiting.length === 0);
         const [allowance, currentState] = needsRenewState ? await readPostCheckState(intent, v) : [await readAllowance(), null];
         await finalize();
-        if (overflow) { persistPending(keptWaiting); return conflictJson("too_many_pending_transactions", allowance); }
-        if (submittedMismatch) { persistPending(keptWaiting); return conflictJson("transaction_mismatch", allowance); }
-        if (keptWaiting.length > 0) {
-          persistPending(keptWaiting);
+        if (scan.overflow) { persistPending(scan.keptWaiting); return conflictJson("too_many_pending_transactions", allowance); }
+        if (scan.submittedMismatch) { persistPending(scan.keptWaiting); return conflictJson("transaction_mismatch", allowance); }
+        if (scan.keptWaiting.length > 0) {
+          persistPending(scan.keptWaiting);
           return json(formatQuoteSummary(record!, allowance, { status: "waiting", reason: "receipt_unconfirmed" }));
         }
-        if (revertedProof) {
+        if (scan.reverted) {
           const saved = options.store.advance(record!, {
             handedOutStep: finalStep, claimedPaymentTxHash: null, pendingTxHashes: [],
-            confirmedSteps: appendConfirmedStep(record!.progress.confirmedSteps, revertedProof),
+            confirmedSteps: appendConfirmedStep(record!.progress.confirmedSteps, scan.reverted),
             status: "reverted", conflictReason: "transaction_reverted",
           });
           if (!saved.ok) throw new PaymentApiError(409, "progress_changed");
-          return formatRevertedJson(intent, revertedProof, allowance, currentState);
+          return formatRevertedJson(intent, scan.reverted, allowance, currentState);
         }
-        if (anyMismatch) { persistPending(keptWaiting); return conflictJson("transaction_mismatch", allowance); }
+        if (scan.anyMismatch) { persistPending(scan.keptWaiting); return conflictJson("transaction_mismatch", allowance); }
       }
     }
 

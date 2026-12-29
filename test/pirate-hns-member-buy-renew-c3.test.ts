@@ -3170,3 +3170,140 @@ test("Round 3 order-of-operations regressions: finalize() strictly before SQLite
   assert.equal(fallSettled.status, 200);
   assert.equal(fallSettled.data.status, "settled");
 });
+
+test("Round 4 regression: same-nonce replacement B settles after claimed A reorgs out (pre-queued and post-reorg submitted) while neither A nor B can settle a second quote", async (t) => {
+  const fx = await createMockChainFixture(t);
+  const expiry = fx.getNow() + 20n * 86_400n;
+
+  for (const mode of ["pre-queued", "post-reorg"] as const) {
+    const label = mode === "pre-queued" ? "replpre" : "replpost";
+    const tok = sharedTokenIdFor(sharedNameKeyFor(fx.nsFleet, label), 1n);
+    fx.setTokenState({
+      tld: "fleet",
+      namespaceId: fx.nsFleet,
+      label,
+      generation: 1n,
+      tokenId: tok,
+      status: NameStatusV5.Active,
+      holder: MEMBER_WALLET_A,
+      expiry,
+      recordVersion: 1n,
+      annualRenewalPrice: 5_000_000n,
+      primaryPrice: 25_000_000n,
+      royaltyBps: 500,
+      reservedFor: zeroAddress,
+      purchasable: false,
+    });
+    fx.setAllowance(MEMBER_WALLET_A, 5_000_000n);
+
+    const q1 = await fx.callApi("/api/pirate-names/member/payments/quote", {
+      body: { action: "renew", tld: "fleet", label, years: 1, signerWallet: MEMBER_WALLET_A, deadlineSeconds: 600 },
+    });
+    const q2 = await fx.callApi("/api/pirate-names/member/payments/quote", {
+      body: { action: "renew", tld: "fleet", label, years: 1, signerWallet: MEMBER_WALLET_A, deadlineSeconds: 600 },
+    });
+    assert.equal(q1.status, 200);
+    assert.equal(q2.status, 200);
+
+    const hashA = hexBlockHash(`tx-repl-${mode}-A`);
+    const hashB = hexBlockHash(`tx-repl-${mode}-B`);
+
+    if (mode === "pre-queued") {
+      // Queue both A and B while unconfirmed before A settles.
+      const wA = await fx.callApi("/api/pirate-names/member/payments/resume", {
+        body: { quoteId: q1.data.quoteId, transactionHash: hashA },
+      });
+      const wB = await fx.callApi("/api/pirate-names/member/payments/resume", {
+        body: { quoteId: q1.data.quoteId, transactionHash: hashB },
+      });
+      assert.equal(wA.status, 200);
+      assert.equal(wB.status, 200);
+      assert.equal(wB.data.pendingTxHashes.length, 2);
+    }
+
+    // Include A at safe -> q1 settles on A (keeping B in pendingTxHashes in pre-queued mode!).
+    const blkA = fx.mineBlock([
+      {
+        hash: hashA,
+        from: MEMBER_WALLET_A,
+        to: REGISTRY,
+        value: 0n,
+        input: q1.data.call.data as Hex,
+        nonce: 50,
+        chainId: CHAIN_ID,
+        contractAddress: null,
+        status: "0x1",
+        logs: [
+          transferLog(MEMBER_WALLET_A, REGISTRY, 5_000_000n, 0),
+          renewedLog({ tokenId: tok, expiry: expiry + YEAR_SEC, payer: MEMBER_WALLET_A, cost: 5_000_000n }, 1),
+        ],
+      },
+    ]);
+    const settledA = await fx.callApi("/api/pirate-names/member/payments/resume", {
+      body: { quoteId: q1.data.quoteId, ...(mode === "post-reorg" ? { transactionHash: hashA } : {}) },
+    });
+    assert.equal(settledA.status, 200);
+    assert.equal(settledA.data.status, "settled");
+    assert.equal(settledA.data.claimedPaymentTxHash, hashA);
+
+    // Replace A's block and include same-nonce replacement B on the new canonical fork!
+    fx.reorgReplaceBlock(blkA.number, `reorg-${mode}`);
+    const blkB = fx.mineBlock([
+      {
+        hash: hashB,
+        from: MEMBER_WALLET_A,
+        to: REGISTRY,
+        value: 0n,
+        input: q1.data.call.data as Hex,
+        nonce: 50,
+        chainId: CHAIN_ID,
+        contractAddress: null,
+        status: "0x1",
+        logs: [
+          transferLog(MEMBER_WALLET_A, REGISTRY, 5_000_000n, 0),
+          renewedLog({ tokenId: tok, expiry: expiry + YEAR_SEC, payer: MEMBER_WALLET_A, cost: 5_000_000n }, 1),
+        ],
+      },
+    ]);
+
+    // Resume q1: in pre-queued mode no txHash is needed; in post-reorg mode submit hashB.
+    const settledB = await fx.callApi("/api/pirate-names/member/payments/resume", {
+      body: { quoteId: q1.data.quoteId, ...(mode === "post-reorg" ? { transactionHash: hashB } : {}) },
+    });
+    assert.equal(settledB.status, 200);
+    assert.equal(settledB.data.status, "settled");
+    assert.equal(settledB.data.claimedPaymentTxHash, hashB);
+    assert.equal(settledB.data.confirmedSteps[0].blockHash, blkB.hash);
+
+    // Neither B nor A can settle a different quote q2!
+    const stealB = await fx.callApi("/api/pirate-names/member/payments/resume", {
+      body: { quoteId: q2.data.quoteId, transactionHash: hashB },
+    });
+    assert.equal(stealB.status, 409);
+    assert.equal(stealB.data.error, "settlement_tx_already_claimed");
+
+    // Re-include A artificially on a test block to verify A's permanent claim is STILL reserved for q1!
+    fx.mineBlock([
+      {
+        hash: hashA,
+        from: MEMBER_WALLET_A,
+        to: REGISTRY,
+        value: 0n,
+        input: q2.data.call.data as Hex,
+        nonce: 51,
+        chainId: CHAIN_ID,
+        contractAddress: null,
+        status: "0x1",
+        logs: [
+          transferLog(MEMBER_WALLET_A, REGISTRY, 5_000_000n, 0),
+          renewedLog({ tokenId: tok, expiry: expiry + YEAR_SEC, payer: MEMBER_WALLET_A, cost: 5_000_000n }, 1),
+        ],
+      },
+    ]);
+    const stealA = await fx.callApi("/api/pirate-names/member/payments/resume", {
+      body: { quoteId: q2.data.quoteId, transactionHash: hashA },
+    });
+    assert.equal(stealA.status, 409);
+    assert.equal(stealA.data.error, "settlement_tx_already_claimed");
+  }
+});
