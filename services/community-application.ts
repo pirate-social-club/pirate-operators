@@ -3992,10 +3992,15 @@ async function communityFetchBusiness(
     );
   }
 }
-async function recoverLivePublications(env: CommunityEnv) {
+type ScheduledLiveRecovery = { deadlineMs: number; signal?: AbortSignal };
+async function recoverLivePublications(env: CommunityEnv, scheduled?: ScheduledLiveRecovery) {
   const config = publicationConfiguration(env);
   if (!config) return;
-  const transport = createSwarmLiveTransport(env.DB, env.MEDIA, config, { recoverOnStart: false, releaseRecoveredLease: true });
+  const transport = createSwarmLiveTransport(env.DB, env.MEDIA, config, {
+    recoverOnStart: false,
+    releaseRecoveredLease: true,
+    ...(scheduled ? { scheduledPrivate: scheduled } : {}),
+  });
   try {
     await transport.recover();
   } finally {
@@ -4505,6 +4510,10 @@ async function checkWeb2HostStatus(
     }, () => ({ quick: 0, longestMs: 60_000 })),
   ])).flat();
 }
+type LiveRecoveryScope = (
+  recover: (env: CommunityEnv, scheduled?: ScheduledLiveRecovery) => Promise<void>,
+) => Promise<void>;
+
 /** Each part stands alone: what fails or waits in one holds up no other. */
 async function maintainWeb2Community(
   env: CommunityEnv,
@@ -4516,12 +4525,18 @@ async function maintainWeb2Community(
   report: (errors: unknown[]) => void,
   karaokeSyncIdle = true,
   onKaraokeIdleSynced?: () => void,
+  recoverLive?: LiveRecoveryScope,
 ) {
   // A seal has a deadline, so the drawing step starts now and waits for none
   // of the work below. None of that work waits for the drawing either. Only the
   // public random value has no deadline: its sources are asked less and less.
   const drawing = run("drawing", () => maintainWeb2Drawing(env, config, deployment, ports),
     (code) => code === "reward_relay_unavailable" ? usual : urgent);
+  // Private Live recovery runs beside every other job so a missing or slow
+  // writer or storage neither holds up the round nor fails it as a whole.
+  const live = recoverLive
+    ? run("live_posts", () => recoverLive(recoverLivePublications), () => ({ quick: 0, longestMs: 60_000 }))
+    : undefined;
   const owned = env.OWNER_GRANT_JSON && env.OWNER_AUTHORIZATION_JSON;
   const songs = run("song_manifests", async () => {
     if (!ports.publicReads) return;
@@ -4568,7 +4583,7 @@ async function maintainWeb2Community(
         (async () => [
           ...await run("posts", async () => recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
             env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()))),
-          ...await run("live_posts", () => recoverLivePublications(env)),
+          ...(live ? [] : await run("live_posts", () => recoverLivePublications(env))),
           ...await cleanOwnRecords(env, deployment, ports, run, { posting: async () => {
             const runtime = () => ports.releaseRuntime?.(config) ??
               firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment);
@@ -4602,6 +4617,7 @@ async function maintainWeb2Community(
     // does not fail the round either: the next one, a minute later, tries again.
     ...await run("leaderboard", () => countWeb2LaunchDays(env, deployment, ports, config),
       () => ({ quick: 0, longestMs: 60_000 })),
+    ...(live ? await live : []),
   ]);
 }
 
@@ -4610,6 +4626,7 @@ export async function communityScheduled(
   provided?: CommunityDependencies,
   /** The scheduler's own clock for each job. Without it every job runs now. */
   jobs?: ScheduledJobs,
+  recoverLive?: LiveRecoveryScope,
 ) {
   const deployment=provided?.deployment??deploymentProfile(env);
   if (isWeb2Deployment(deployment)) {
@@ -4657,6 +4674,7 @@ export async function communityScheduled(
       report,
       karaokeSyncIdle,
       jobs ? () => karaokeRevisionChecks.set(jobs, now) : undefined,
+      recoverLive,
     );
     return;
   }
@@ -5097,11 +5115,11 @@ const lastController = new Map<string, string>();
 /** Less than the minute between two ticks, or two rounds in a long one. */
 const WARM_NOT_BEFORE_MS = 45_000;
 /** The scheduler tick of an entry point: maintenance, and warm public answers. */
-export async function communityTick(env: CommunityEnv) {
+export async function communityTick(env: CommunityEnv, recoverLive?: LiveRecoveryScope) {
   const deployment = deploymentProfile(env),
     store = env.PUBLIC_RESULTS ?? keptPublicAnswers,
     state = runtimeState(store),
-    maintenance = () => communityScheduled(env, undefined, state.jobs);
+    maintenance = () => communityScheduled(env, undefined, state.jobs, recoverLive);
   if (!isWeb2Deployment(deployment)) return maintenance();
   await warmDuring(maintenance, async () => {
     const now = store.now();

@@ -44,20 +44,30 @@ const ASK_AGAIN_MS = 2000;
 // Only the old version can run in these, on its own database, so it works on.
 const OLD_VERSION_WORKS = ["starting_predecessor", "prepared", "staged", "stopping", "rolling_back"];
 
-/** Ask at the start of every alarm that begins work. A held alarm asks again. */
-export async function heldForUpgrade(env: UpgradeHold, storage: UpgradeHoldAlarmStorage) {
+/** True while an upgrade journal holds work, or cannot be proven absent. */
+export async function upgradeHeld(env: UpgradeHold): Promise<boolean> {
   if (!env.UPGRADE_HOLD) return false;
-  let held = true;
   try {
     const answer = await env.UPGRADE_HOLD.fetch("http://upgrade-hold/" + UPGRADE_JOURNAL);
-    if (answer.status === 404) held = false;
-    else {
-      const { phase } = await answer.json<{ phase?: unknown }>();
-      held = !OLD_VERSION_WORKS.includes(phase as string);
+    if (answer.status === 404) {
+      await answer.body?.cancel().catch(() => {});
+      return false;
     }
+    if (answer.ok === false) {
+      await answer.body?.cancel().catch(() => {});
+      return true;
+    }
+    const { phase } = await answer.json<{ phase?: unknown }>();
+    return !OLD_VERSION_WORKS.includes(phase as string);
   } catch {
     // Only a journal that is certainly gone, or names such a phase, lets work begin.
+    return true;
   }
+}
+
+/** Ask at the start of every alarm that begins work. A held alarm asks again. */
+export async function heldForUpgrade(env: UpgradeHold, storage: UpgradeHoldAlarmStorage) {
+  const held = await upgradeHeld(env);
   if (held) await storage.setAlarm(Date.now() + ASK_AGAIN_MS);
   return held;
 }
