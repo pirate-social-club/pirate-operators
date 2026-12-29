@@ -123,6 +123,71 @@ test("a retry is charged once, and unused reservations return to both the member
   }
 });
 
+// Ways the last quarter of the day can go wrong: strangers reach it through Karaoke
+// or a Telegram guest; the timing of a song is stopped by it; the proof becomes part
+// of the request, so a repeat after Join is refused or charged again; a refusal costs
+// units; a day of one unit is closed; a ledger where nobody says it changes its rule.
+// Or it is closed though nobody in the community is proven, so that nobody can use it;
+// or the first proven member is refused and that they came is forgotten with it.
+test("the last quarter of the day is only for proven members in Study", async () => {
+  const f = speechRepairFixture({ dailyUnits: 8, websiteStudyReservedUnits: 1, telegramTrialUnits: 2 }),
+    spent = /^Error: speech_budget_exhausted$/;
+  const say = (id: string, proven?: boolean, channel: Parameters<typeof reserveCommunitySpeech>[1] = "website-study", member: string | null = ONE) =>
+    reserveCommunitySpeech(f.env, channel, id, PAYLOAD, 1, member, proven);
+  try {
+    // Nobody is proven: strangers and Karaoke use the whole day.
+    for (let i = 0; i < 6; i++) await say(`first-day-${i}`, false);
+    await say("first-day-karaoke", false, "website-karaoke");
+    await say("first-day-telegram", false, "telegram-linked");
+    assert.equal(charged(f), 8);
+    // Neither another community's member nor a malformed request changes that.
+    const wrong = { communityId: `0x${"e".repeat(64)}`, keyGeneration: f.policy.keyGeneration,
+      channel: "website-study" as const, requestId: "wrong", payloadDigest: PAYLOAD, units: 1 };
+    assert.throws(() => f.admission.reserve(wrong, true), /speech_admission_wrong_scope/);
+    assert.throws(() => f.admission.reserve({ ...wrong, communityId: f.policy.communityId, units: 0 }, true),
+      /speech_admission_request_invalid/);
+    f.advance(86400);
+    for (let i = 0; i < 8; i++) await say(`second-day-${i}`, false);
+    // The first proven member comes too late, and from the next day on has a share.
+    await assert.rejects(say("too-late", true), spent);
+    f.advance(86400);
+    const before = charged(f), today = () => charged(f) - before;
+
+    for (let i = 0; i < 5; i++) await say(`stranger-${i}`, false);
+    // Of two that ask at once at the border one is heard.
+    const border = await Promise.allSettled([say("border-1", false), say("border-2", false, "website-karaoke")]);
+    assert.deepEqual(border.map(({ status }) => status).sort(), ["fulfilled", "rejected"]);
+    for (const channel of ["website-study", "website-karaoke", "telegram-linked"] as const)
+      await assert.rejects(say(`more-${channel}`, false, channel), spent);
+    const guest = { communityId: f.policy.communityId, keyGeneration: f.policy.keyGeneration,
+      channel: "telegram-trial" as const, requestId: "guest", payloadDigest: PAYLOAD, units: 1 };
+    assert.throws(() => f.admission.reserve(guest, false), spent);
+    assert.equal(today(), 6);
+
+    // The same request again, after Join: known, and neither refused nor charged.
+    const { schema, day, expiresAt, state, evidenceDigest, ...sent } = f.admission.get("stranger-0")!;
+    for (const proven of [false, true, undefined]) assert.equal(f.admission.reserve(sent, proven).state, "dispatched");
+    assert.equal(today(), 6);
+    // One that was refused goes under the same name once its member is proven.
+    await say("more-website-study", true);
+    const timing = alignmentSpeech({ ...f.env, KARAOKE_SERVICE_MODE: "internal" } as Parameters<typeof alignmentSpeech>[0],
+      "timing", PAYLOAD as `0x${string}`);
+    await timing.beforeSend!();
+    await assert.rejects(say("over", true), spent);
+    assert.equal(today(), 8);
+  } finally {
+    f.close();
+  }
+  const one = speechRepairFixture({ dailyUnits: 1, websiteStudyReservedUnits: 1, telegramTrialUnits: 0 });
+  try {
+    await reserveCommunitySpeech(one.env, "website-study", "proven", PAYLOAD, 1, ONE, true);
+    one.advance(86400);
+    await reserveCommunitySpeech(one.env, "website-study", "only", PAYLOAD, 1, ONE, false);
+  } finally {
+    one.close();
+  }
+});
+
 test("with a member limit, a learner channel without an authenticated member is refused", async () => {
   const f = capped(3);
   try {

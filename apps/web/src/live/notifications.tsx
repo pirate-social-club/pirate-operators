@@ -1,5 +1,5 @@
-// The signed-in member's own list: a prize to claim, a reviewed dance, a video
-// that could not be posted
+// The signed-in member's own list: a prize to claim, a reviewed dance, replies
+// and comments, a video that could not be posted
 // and, for the operator, work of the site that keeps failing.
 import { createMemo, createSignal, onCleanup, Show } from "solid-js";
 import { formatUnits } from "viem";
@@ -191,6 +191,17 @@ const ownerNotices = {
   },
 } as const;
 
+const commentNotices = {
+  en: {
+    comment_reply: (count: number) => count === 1 ? "Someone replied to your comment" : `${count} replies to your comment`,
+    song_comment: (count: number) => count === 1 ? "Someone commented on your song" : `${count} comments on your song`,
+  },
+  ar: {
+    comment_reply: (count: number) => count === 1 ? "هناك رد على تعليقك" : `الردود على تعليقك: ${count}`,
+    song_comment: (count: number) => count === 1 ? "هناك تعليق على أغنيتك" : `التعليقات على أغنيتك: ${count}`,
+  },
+} as const;
+
 interface NotificationsProps {
   communityId: string;
   authorId: string;
@@ -245,6 +256,13 @@ function notificationList(props: NotificationsProps, { communityId, authorId }: 
         text: `You won ${formatUnits(BigInt(item.amountAtomic), item.tokenDecimals)} test USDm`,
         // Never /wallet?claim=, which claims as it loads.
         href: "/wallet",
+      };
+    if (item.kind === "comment_reply" || item.kind === "song_comment")
+      return {
+        ...shared,
+        tone: "neutral",
+        text: commentNotices[locale][item.kind](item.count),
+        href: `/#song-${item.postId}`,
       };
     if (item.kind === "site_job_failing" && item.job === "media_space" && item.reason === "post_room_low")
       return { ...shared, tone: "problem", text: notices.post_room_low };

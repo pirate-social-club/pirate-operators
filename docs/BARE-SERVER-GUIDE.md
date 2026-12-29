@@ -2009,7 +2009,7 @@ Use a separate Telegram bot for each site so that two sites never compete for th
 
 ### Clean up after the site is open
 
-Two things remain. Neither holds up the site.
+Two things remain. Neither holds up the site. Then [put away what must lie outside the server](#what-to-keep-outside-the-server).
 
 The machine approvals have done their work once `health` has passed. The Infisical administrator deletes any of these five values present in the automation folder and checks that all five names are absent. An unused recovery approval can already be absent. Check `MANAGED_ACCESS_APPROVAL_RECOVER`, `MANAGED_ACCESS_APPROVAL_INIT`, `MANAGED_ACCESS_APPROVAL_SEAL`, `MANAGED_ACCESS_APPROVAL_ATTACH` and `MANAGED_ACCESS_APPROVAL_HEALTH`. A later action needs a new approval. Then unset the machine login.
 
@@ -2024,6 +2024,41 @@ node harness/enrollment-origin-cli.ts observe "$REQUEST" "$REVIEW"
 ```
 
 It must report `closed`. Until then no other community can be registered with this registrar. If it does not say so after 20 minutes, call the reviewer. This is also what shows that the network kept the registration. Nothing sends a lost registration again by itself.
+
+## What to keep outside the server
+
+If the server is lost, [the daily copy](self-hosting/community-copy.md) alone does not bring the community back. A return also needs the files below. The copy holds only one of them, `services.json`, and setup uses that one just to compare. The operator puts them away on the day the site opens, in two places that are not the server, for example the operator machine and a USB stick that the owner keeps.
+
+| What | Why | Where it comes from |
+| --- | --- | --- |
+| The six release files of the version that runs, with `shipmentSha256`, `receiverSha256`, `setupSha256` and the commit | A copy comes back only with the release that it was made with | The `release_builder`. A release built on GitHub is deleted there after seven days, so do not rely on fetching it later |
+| `operator-tools.tar.gz` and `operator-tools.json` of the same commit, with the archive’s SHA-256 | They pull and open the copies and send one to a new server | As above, and just as briefly on GitHub |
+| `choices.json` | Setup on the new server starts from it | The folder where you ran setup |
+| `services.json`, unchanged | Setup refuses another one. If the signing site was deployed again since, take the new `signing.closureSha256` from its operator by the separate route | Step 5 |
+| `recognition-binding.json` | Setup asks for it and for the provider’s key | Step 4 |
+| For a Handshake main address: the zone file and the settings of the name server | The copy has neither, and setup installs no name server | The name server, see [more ports](#more-ports-for-a-handshake-main-address-or-live) |
+| For a Handshake main address: the zone key | Without it the owner has to change the name’s `DS` record | The name server. Secret |
+| The private key that opens the copies | Without it every copy is worthless | [Once: make the key](self-hosting/community-copy.md#once-make-the-key). Secret |
+| For Live: the copy of the writer’s keys, and its password | What was paid for storage belongs to them | [The storage writer](#for-live-only-install-the-storage-writer). Secret |
+
+Keep the secret ones apart from the rest: whoever has the key of the copies and a copy has the community’s keys, and whoever has the zone key can answer for its name. Never send them, and never put the key of the copies on the server or on the machine that pulls the copies.
+
+The Workers at Cloudflare, their databases, the Infisical projects and the accounts at the providers are not on the server either. Leave them as they are. The operator of the registrar keeps its key, its deployment folder and a backup of its database: a community with a Handshake main address cannot open on a new server without them.
+
+Check the release files with the digest that came by the separate route, not with one that you read from the same folder. `KEEP` is the folder with the six files on the operator machine:
+
+```sh
+chmod 700 "$KEEP" && chmod 600 "$KEEP"/*
+/usr/bin/python3 -I -B "$KEEP/web2-release-shipment-cli.py" verify "$KEEP" "$SHIPMENT_SHA256"
+```
+
+After you copied everything to the stick, eject it, plug it in again and compare. Only that shows that the files are really on it. `STICK` is the same folder there. It must print nothing:
+
+```sh
+diff -r "$KEEP" "$STICK"
+```
+
+Renew all of it after every upgrade, as soon as the new version runs and before the seven days of its build are over. Then the release files and the tools are new, and the other files usually stay. Keep the old release until a copy of the upgraded site has been pulled and opened, because the older copies still need it. Renew the zone file and the settings after every change to them, and the writer’s keys after every paid Live.
 
 ## Use the permanent site
 

@@ -2696,6 +2696,7 @@ async function communityFetchBusiness(
         context,
         rewards: rewards(),
         dance: web2 ? !!ports.privateDance : !!env.DANCE_PRODUCTION_INPUTS,
+        comments: web2 && !withoutComments() ? async () => !await heldAfterReturn(env, "comments") : undefined,
         failing: () => runtimeState(env.PUBLIC_RESULTS ?? keptPublicAnswers).jobs.failing(),
         speechRefused: env.COMMUNITY_SPEECH_SERVICE
           ? async () => {
@@ -5252,7 +5253,8 @@ export class TelegramSignupFreeStateImplementation {
       keyGeneration = policy.keyGeneration;
       sharedAdmission = true;
       admission = {
-        reserve: (reserveInput) => budget.reserve(reserveInput),
+        // Guests have no account, so none of them is a proven member.
+        reserve: (reserveInput) => budget.reserve(reserveInput, false),
         dispatch: (id) => budget.dispatch(id),
         get: (id) => budget.reservation(id),
         resolve: (id, state, evidenceDigest) =>

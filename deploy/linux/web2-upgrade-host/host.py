@@ -25,6 +25,7 @@ from names import hns_name
 GIB = 1024 ** 3
 UPDATE_WAIT = {False: 1800, True: 300}  # Seconds for an update of the server, less if the site is down.
 SITE_WAIT = 300  # Seconds until a started site must answer.
+DOWN_WAIT = 60  # Seconds without any answer until a site counts as down.
 STOP_WAIT = 310  # Seconds until a stopping unit must settle, past terminate's TimeoutStopSec=300.
 SHOW_WAIT = 15  # Seconds for one systemd state query; settled_active caps it by what is left of STOP_WAIT.
 PAGE = "web2-upgrade-approval-cli.ts"  # The release's own page, and the only way in for the owner.
@@ -193,7 +194,7 @@ sys.exit(0 if os.access(os.path.join(root, "toolchain/node"), os.X_OK) else 1)
 """
 
 
-def private_units(h, stage, pins):
+def private_units(h, stage, pins, running=True):
     reason = "private_live_playback_unavailable"
     for name, pin in pins.items():
         h.get(stage / name, pin, reason)
@@ -244,9 +245,13 @@ def private_units(h, stage, pins):
         pair = json.loads(h.get(stage / name, pins[name], reason))
         sock = stem + ".socket"
         require(h.show(sock, "ActiveState") == "active" and h.show(sock, "SubState") == "listening", reason)
-        instances = h.run(["/usr/bin/systemctl", "list-units", "--plain", "--no-legend", "--state=running",
-                           stem + "@*.service"]).stdout.decode().splitlines()
-        instance, = (line.split()[0] for line in instances if line.strip())
+        instance = stem + "@setup.service"  # As in setup: systemd shows a template only with some instance.
+        if running:
+            instances = h.run(["/usr/bin/systemctl", "list-units", "--plain", "--no-legend", "--state=running",
+                               stem + "@*.service"]).stdout.decode().splitlines()
+            found = [line.split()[0] for line in instances if line.strip()]
+            require(len(found) == 1, reason, program=stem)
+            instance = found[0]
         require(instance.startswith(stem + "@") and instance.endswith(".service"), reason)
         for unit, fragment, key in ((sock, sock, "socket"), (instance, stem + "@.service", "service")):
             path = SYSTEM / fragment
@@ -255,7 +260,32 @@ def private_units(h, stage, pins):
                     and h.show(unit, "NeedDaemonReload") == "no" and not h.show(unit, "DropInPaths"), reason)
 
 
-def private_proofs(h, generation):
+def site_down(h):
+    """No answer for a minute, so that one lost answer never counts. A site that
+    this upgrade has stopped itself was down only if the switch saw that."""
+    if h.done.get("stopped") and not h.done.get("priorDown"):
+        return False
+    deadline = time.monotonic() + DOWN_WAIT
+    while not h.site_up():
+        if time.monotonic() >= deadline:
+            return True
+        time.sleep(3)
+    return False
+
+
+def private_proofs(h, generation, repair=False):
+    """The site's own connection starts both programs, so a site that is down has
+    none. With `repair` such a site needs only what the next start uses, and the
+    answer is empty. check_private_boot looks at both once the new version is open."""
+    try:
+        return private_answers(h, generation, True)
+    except Stop as stop:
+        if not repair or stop.reason != "private_live_playback_unavailable" or not site_down(h):
+            raise
+    return private_answers(h, generation, False)
+
+
+def private_answers(h, generation, running):
     incompatible, unavailable = "private_live_writer_incompatible", "private_live_playback_unavailable"
     expected = h.done.get("release", {}).get("writerFiles") or {}
     require(set(expected) == set(WRITER_FILES), incompatible)
@@ -265,14 +295,18 @@ def private_proofs(h, generation):
         require(stage == journal["playback"]["host"] and set(pins) == {
             "private-live.json", "private-live-units.json", "private-author.json", "private-author-units.json"
         } and all(HEX.fullmatch(pin) for pin in pins.values()), unavailable)
-        private_units(h, Path(stage), pins)
-        answer = h.helper("private-playback", current=h.facts["service"], stage=stage, pins=pins,
+        private_units(h, Path(stage), pins, running)
+        answer = h.helper("private-playback", current=h.facts["service"], stage=stage, pins=pins, running=running,
                           originalBootstrap=str(KEYS / h.id / "signed/bootstrap.json"), generation=generation,
                           liveSha256=h.facts["primaryPlacement"]["liveSha256"], writerFiles=expected)
-    except (Stop, OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
-        raise Stop(unavailable) from None
+    except (Stop, OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+        program = error.facts.get("program") if isinstance(error, Stop) else None
+        raise Stop(unavailable, **({"program": program} if program else {})) from None
     require(answer != {"code": incompatible}, incompatible,
             next="Keep the current writer. This release cannot use the same writer on upgrade and return.")
+    if not running:
+        require(answer == {"code": None, "application": None, "reader": None}, unavailable)
+        return []
     require(isinstance(answer, dict) and set(answer) == {"code", "application", "reader"} and answer["code"] is None
             and all(isinstance(answer[k], str) and HEX.fullmatch(answer[k]) for k in ("application", "reader"))
             and answer["application"] != answer["reader"], unavailable)
@@ -283,10 +317,10 @@ def check_private_boot(h, stage):
     facts = h.facts or {}
     if facts.get("hostnameMode") == "hns-primary" and facts.get("writer") == "here":
         generation = facts["nextGeneration" if stage == "done" else "generation"]
-        fresh = private_proofs(h, generation)
-        before = h.done.get("privateBoot")
+        fresh = private_proofs(h, generation, repair=stage == "rolled_back")
+        before = h.done.get("privateBoot")  # Empty if the site was down.
         unchanged = stage == "rolled_back" and fresh == before
-        require(before and (unchanged or not set(fresh).intersection(before)),
+        require(before is not None and (unchanged or not set(fresh).intersection(before)),
                 "private_live_playback_unavailable", 5)
 
 
@@ -670,7 +704,10 @@ class Host(Machine):
                   "sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json .")
         expected = self.done.get("release", {}).get("writerFiles") or {}
         if self.facts.get("hostnameMode") == "hns-primary":
-            self.done["privateBoot"] = private_proofs(self, self.facts["generation"])
+            self.done["privateBoot"] = private_proofs(self, self.facts["generation"], repair=True)
+            if not self.done["privateBoot"]:
+                say(warning="private_live_not_running", next="The site is down, so its two programs for private Live cannot both run. "
+                    "Their files, units and sockets are right. The upgrade ends only when both run with the new version.")
         if set(expected) != set(WRITER_FILES) or any(writer_digest(WRITER_LIB / name) != expected[name] for name in WRITER_FILES):
             raise Stop("live_writer_outdated", cause="files_differ", command=update,
                        next="Update the storage writer on this server first, when no Live is running and no replay is still being prepared: "

@@ -148,6 +148,8 @@ class Switch:
             enabled = {unit: self.h.enabled(unit) for unit in (self.agent, self.web)}
             container_running = self.h.drawing_container_running()
             down = not active or not self.h.site_up()
+            require(down or self.h.done.get("privateBoot") != [], "private_live_playback_unavailable",
+                    next="The site was down and answers again, so its private Live must be checked too. The site was not stopped. Repeat the command.")
             if not active or down or "priorActive" in self.h.done:
                 self.h.save("priorActive", active)
             if not agent_active or "priorAgentActive" in self.h.done:

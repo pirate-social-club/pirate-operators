@@ -69,6 +69,8 @@ export interface CommunityMediaPorts {
   diskRoom?(): Promise<number | undefined>;
   /** The account of the community's owner, once there is one. */
   owner?(): Promise<string | undefined>;
+  /** Whether the community has a proven member. */
+  proofs?(): Promise<boolean>;
   /** Frozen by community/Dance admission, never selected by the browser. */
   privateReviewPolicy?: MediaDurationPolicy;
   /** Invoked when a public-feed record with danceIntent === "new_choreography" becomes ready. */

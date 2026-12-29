@@ -1,5 +1,6 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import { check, digest } from "../packages/protocol/index.ts";
+import { forUnproven } from "../packages/community/proven.ts";
 
 export const SPEECH_ADMISSION_SCHEMA = "pirate.speech-admission/1" as const;
 /** Default key generation used by standalone Telegram-only installs that do not
@@ -315,6 +316,10 @@ export class CommunitySpeechAdmission {
       storage.sql.exec(
         "CREATE TABLE IF NOT EXISTS speech_member_day_exhausted (day INTEGER NOT NULL, member_digest TEXT NOT NULL, PRIMARY KEY (day, member_digest))",
       );
+      // One row from the first request for a proven member on, for good.
+      storage.sql.exec(
+        "CREATE TABLE IF NOT EXISTS speech_proven_member (id INTEGER PRIMARY KEY CHECK(id=1))",
+      );
       const old = storage.sql
         .exec<{
           policy: string;
@@ -391,7 +396,12 @@ export class CommunitySpeechAdmission {
     );
     return input.memberDigest;
   }
-  reserve(request: SpeechReservationInput): SpeechReservation {
+  /** `proven`: whether this is for a member who has proven to be a person. If
+   * not, the day's last quarter is closed to it, on every channel, from the first
+   * request for a proven member on. Left out for the community's own work and where
+   * nobody can prove it. It is no part of the request and not saved with it, so a
+   * repeat after the proof is still the same request. */
+  reserve(request: SpeechReservationInput, proven?: boolean): SpeechReservation {
     const { memberDigest: _memberDigest, ...unattributed } = request,
       member = this.member(request),
       input: SpeechReservationInput = {
@@ -412,6 +422,9 @@ export class CommunitySpeechAdmission {
         input.units <= this.limits.dailyUnits,
       "speech_admission_request_invalid",
     );
+    // Before the transaction, because a refusal below undoes what is in it.
+    if (proven === true)
+      this.storage.sql.exec("INSERT OR IGNORE INTO speech_proven_member VALUES(1)");
     return this.storage.transactionSync(() => {
       const old = this.read(input.requestId);
       if (old) {
@@ -458,6 +471,14 @@ export class CommunitySpeechAdmission {
             .toArray().length === 0 &&
             usage.member + input.units <= this.limits.perAccountDailyUnits!,
           SPEECH_MEMBER_LIMIT,
+        );
+      if (
+        proven === false &&
+        this.storage.sql.exec("SELECT 1 FROM speech_proven_member").toArray().length
+      )
+        check(
+          usage.total + input.units <= forUnproven(this.limits.dailyUnits),
+          SPEECH_COMMUNITY_LIMIT,
         );
       if (input.channel !== "website-study")
         check(

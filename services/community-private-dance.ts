@@ -11,6 +11,7 @@ import type { DancePrivateVerdictPublisher } from "./dance-private-verdict-publi
 import type { DancePrivateActor } from "./dance-private-session.ts";
 import { projectReadyMediaRoutineSelection } from "./dance-reference-selection.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
+import { anyProven } from "../packages/community/proven.ts";
 import type { PublicReadPorts } from "./community-public.ts";
 import type { KeptSongProofs } from "./kept-song-proof.ts";
 import { DanceSource3Bindings as Source3 } from "./dance-source3-bindings.ts";
@@ -177,6 +178,7 @@ export class CommunityPrivateDance {
       room: input.room,
       diskRoom: input.diskRoom,
       owner: input.owner,
+      proofs: () => anyProven(input.db, input.communityId),
       publicPosting:
         input.publicPosting ??
         (input.privateV2

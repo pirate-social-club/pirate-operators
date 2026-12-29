@@ -42,7 +42,10 @@ checks the installed signed release, so a matching digest alone is not enough.
 Paid Live cannot be turned on, turned off or exchanged for a fixed batch by an
 upgrade, and it cannot be combined with the staged Bee client.
 
-An upgrade does not touch the storage writer on the same server. First fetch
+An upgrade does not touch the storage writer on the same server. A site whose
+main address is a Handshake name keeps its writer, see
+[Private Live](README-private-live.md#upgrade-of-a-prepared-primary). On any other
+site, first fetch
 and verify the new release ([the upgrade guide](../../docs/self-hosting/upgrade.md#download-a-release),
 or a verified private release folder), then update the storage writer before
 upgrading the site (using [The first time](../../docs/self-hosting/upgrade.md#the-first-time)

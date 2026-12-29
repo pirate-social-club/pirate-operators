@@ -39,8 +39,8 @@ export class SpeechBudget extends DurableObject<{
       },
     ));
   }
-  async reserve(input: SpeechReservationInput) {
-    return this.admission().reserve(input);
+  async reserve(input: SpeechReservationInput, proven?: boolean) {
+    return this.admission().reserve(input, proven);
   }
   async dispatch(requestId: string) {
     return this.admission().dispatch(requestId);

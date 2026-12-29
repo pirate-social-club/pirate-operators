@@ -197,7 +197,8 @@ const actions = {
 
   // A running peer has already read its token. Check the next boot's
   // files as the service account, then ask the current peer for the piece.
-  async "private-playback"(input: { current: string; stage: string; generation: number; liveSha256: string;
+  // A site that is down has no peer, and only its files are checked.
+  async "private-playback"(input: { current: string; stage: string; generation: number; liveSha256: string; running: boolean;
     originalBootstrap: string; pins: Record<string, string>; writerFiles: Record<string, string> }) {
     try {
       const { boot, backend, bootstrap, policy } = await installed(input.current);
@@ -241,6 +242,10 @@ const actions = {
 
       const token = (await readPrivateText(join(folder, "token"), 1026)).replace(/\r?\n$/, "");
       assert(/^[\x21-\x7e]{32,1024}$/.test(token) && hash(token) === writer.playbackHash);
+      if (input.running === false) {
+        await requirePlaybackRestart(nativeRuntimeDirectory, peer.policy, input.originalBootstrap, boot.trust);
+        return { code: null, application: null, reader: null };
+      }
       const directory = join(nativeRuntimeDirectory, "private-live");
       const { bootId, originalDigest } = await readPrivateJSON<{ bootId: string; originalDigest: string }>(
         join(directory, "reader.json"), 16_384);

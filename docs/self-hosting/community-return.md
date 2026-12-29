@@ -14,12 +14,12 @@ Bring one copy back on one server only. Setup looks for another server only befo
 
 Revoke the old Telegram, Swarm, Filebase and speech tokens at their providers, and make new ones. At Filebase that means [rotating the key pair of the account](../BARE-SERVER-GUIDE.md#a-filebase-account-for-each-site). They are not in the copy, and setup cannot tell whether the old ones still work.
 
-You need:
+You need the following. The list of [what to keep outside the server](../BARE-SERVER-GUIDE.md#what-to-keep-outside-the-server) says where the files among it should lie.
 
 - a copy, and the private key that opens it;
 - the same release as on the lost server. The sending command below prints its commit as `release`, or `null` if the copy does not name it. Bring the community back first and upgrade it afterwards;
-- the choices file of the first setup, with the new server's address. If it had a `reportUrl`, give it again: setup does not take it from the copy, and without it the returned site shows no Report. It must be an `https` page on a domain name, without `?` or `#`, and it is fixed once the owner signs the new plan;
-- the same `services.json` as on the lost server, unchanged. Setup does not compare it with the copy. With another file the community could come back with other rules or limits, and nothing would say so. Do not write speech units into it that an upgrade raised: setup takes those from the copy and shows them as `speechUnits` under `names_returned`. The speech limits in it must stay exactly as they were, because every Study lesson names them. With others, no lesson that was begun before can go on, and earlier Study results are not shown;
+- the choices file of the first setup, with the new server's address. After an upgrade, `shipment` in it still names the release of the first setup: change it to the one that ran last. If it had a `reportUrl`, give it again: setup does not take it from the copy, and without it the returned site shows no Report. It must be an `https` page on a domain name, without `?` or `#`, and it is fixed once the owner signs the new plan;
+- the same `services.json` as on the lost server, unchanged. Setup compares it with the one in the copy and stops with `return_other_services` if they differ, because the community would come back with other rules or limits. Other spacing or another order of the fields does not matter. Only two fields may be others: the Gnosis addresses in `live.gnosisRpcUrls`, for example because a provider is gone, and `signing.closureSha256`, which changes whenever the signing site is deployed again. Take its new value from the signing site's operator by the separate route, never from the site itself; setup still refuses a wrong one. For both, setup warns with `return_services_values_changed` and goes on. Every other field must stay, also every other address. If the copy does not hold the file, setup only warns with `return_services_not_compared`: then compare it yourself. Do not write speech units into it that an upgrade raised: setup takes those from the copy and shows them as `speechUnits` under `names_returned`. The speech limits in it must stay exactly as they were, because every Study lesson names them. With others, no lesson that was begun before can go on, and earlier Study results are not shown;
 - the services of the site as they were, at the same addresses. The signing site is asked by setup, and the owner signs the new plan there. The publishing Worker, with its database, queue and secrets, puts the permission to publish in force again. The recognition Worker, with its database, bucket, queue and the queue's subscription, checks new songs. Never remove any of them while the community exists, also not after the server is lost;
 - the registration Worker and its database. Keep them too. If the Worker is gone, setup says `registration_service_silent` and goes on, because the community is registered already. That is enough only for a community with an ordinary domain. One whose own address is a Handshake name cannot open on a new server without them: the registrar must approve the new server, even one that kept its address, and it needs the earlier approval in that database for this;
 - the recognition binding file and the provider's access key, for the same project as before. Setup asks for the key again;
@@ -84,6 +84,7 @@ For a community whose main address is a Handshake name, setup compares this serv
 | `return_not_confirmed` | You did not confirm that the old server is erased or gone. Run setup again when it is. |
 | `community_return_other_machine` | This is the machine that the community was lost from, or a snapshot of it. Have it rebuilt with an empty disk, or take another server, and send the copy again. The address may stay the same. |
 | `community_return_site_invalid` | This server has an address of the old server beside its own `serverIpv4`. Remove that address from the server and run setup again. |
+| `return_other_services` | The `services.json` that this run names is not the one of the lost site. `differs` names the sections. Name the lost site's own file, with its digest, and run setup again. If you named the file only after the copy was put in place, the copy stays in place and setup goes on from there. |
 | `private_live_writer_required` | The lost site had private Live, and this run names no new writer. Name the lost site's `services.json` and the same Live in the choices file, and install the new writer first. If setup then says `choices_changed`, begin again on an empty server. |
 | `private_live_return_refused` | The signed plan of the lost site has no private Live with a storage writer, but this run or a file of the first setup names one. Use the lost site's own `services.json` and choices, unchanged. If they are the ones, stop and ask the release builder. |
 
@@ -132,7 +133,7 @@ This applies when the community's own address is a Handshake name, not when a Ha
 
 1. The name's `A` record must give the address of this server, and the site must run with the plan that the owner has just signed.
 2. If the server has another address, the operator of the registrar first gives it to the Handshake verifier. In its [`site.json`](../../deploy/linux/README-hns-verifier.md#settings-for-one-site) it stands twice: in the `A` line of `hnsRecords`, and as the `host` of the name server under `authorities`. Then they run the settings program again and restart the verifier. Without this every approval is refused, and the Wizard only goes on waiting. At the same address nothing changes there.
-3. The operator of the registrar enters the new server for this site: its address, its `hostFingerprint`, the digest of the certificate key that it serves, and as `previousSequence` the newest approval in the registrar's database. This must not be lower than `.body.sequence` in `wizard/primary-approval.json` of the site. It is rightly higher if the copy is older than the last approval: the Wizard then takes over the registrar's number. If the database is behind, its operator first puts the missing approvals back from the site's own files `wizard/primary-approval-N.json`.
+3. The operator of the registrar enters the new server for this site: its address, its `hostFingerprint`, the digest of the certificate key that it serves, and as `previousSequence` the newest approval in the registrar's database. This must not be lower than `.body.sequence` in `wizard/primary-approval.json` of the site. It is rightly higher if the copy is older than the last approval: the Wizard then takes over the registrar's number. If the database is behind, its operator first puts the missing approvals back from the site's own files `wizard/primary-approval-N.json`. For a site with Study, Karaoke or Dance, the registrar's route must also hold the [`practice` pin](../../deploy/linux/README-hns-verifier.md). Without it the registrar refuses the new server. `site-plan` says so before anything is changed, with `site_practice_pin_missing`.
 4. The Wizard shows the address of this server and asks for one more signature. The owner signs it with the same wallet. If the registrar is not ready yet, the Wizard keeps the request and asks again by itself.
 
 The site opens when the approval has arrived. A lost registrar database is restored first. Without the community's earlier approval in it, the registrar refuses, and nothing on the site's side replaces that.
@@ -166,6 +167,39 @@ A prize that was paid from the payout wallet after the copy is not paid again. B
 While broadcasts are on hold, nobody can reserve or pay for the storage of a Live, because it could not start.
 
 Drawings cannot be started before Rewards is on again, because the site cannot say until then which of them are unfinished. Before starting them, read which drawings go on. The entries are shown when they are final, which is after a drawing closed. If its deadline passed in the meantime, it can no longer be completed and ends without a prize. A result that was drawn after the copy was made is not in the records either.
+
+## 6. Start the daily copy again
+
+The [daily copy](community-copy.md) does not find the new server by itself. A rebuilt or new server has another SSH host key, and the timer asks no questions, so every pull fails until somebody has checked that key. Until the first new copy is there, a second loss would take everything since the return. Do this on the day the community comes back, on the machine that pulls the copies and as the account that its timer uses.
+
+1. Stop the timer, so that no copy begins meanwhile. Keep all copies of the lost server.
+2. If the server has another address, enter it in the timer's command, and wherever a firewall or an SSH key names the old one.
+3. In the provider's console of the new server, print the fingerprint of its host key:
+
+   ```sh
+   ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+   ```
+
+4. On the machine that pulls, fetch the key and compare its fingerprint with that one. `SERVER` is the address or name in the timer's command:
+
+   ```sh
+   ssh-keyscan -t ed25519 SERVER > new-host-key
+   ssh-keygen -lf new-host-key
+   ```
+
+   Go on only if both are the same. Then put it in the place of the old one:
+
+   ```sh
+   ssh-keygen -R SERVER
+   cat new-host-key >> ~/.ssh/known_hosts
+   ```
+
+5. Give the timer's SSH key its access on the new server again, with `sudo` that asks for no password. It was lost with the old one.
+6. Use the operator tools of the release that runs now. The public key of the copies stays the same as long as the private one is still in its two places.
+7. Pull one copy by hand, with the timer's own command. It must end with code 0. [Check that it opens](community-copy.md#check-that-a-copy-opens), and look in the site's Settings for its time.
+8. Start the timer again, and look the next day that a second copy is there. Only then remove copies of the lost server, if you need the room.
+
+If the site has the storage writer on its own server, [copy its keys](../BARE-SERVER-GUIDE.md#for-live-only-install-the-storage-writer) again too, because the new writer has new ones. Then renew [what you keep outside the server](../BARE-SERVER-GUIDE.md#what-to-keep-outside-the-server): the address in `choices.json` and the settings of the name server have changed.
 
 ## Check files kept in storage
 

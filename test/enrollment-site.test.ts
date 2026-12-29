@@ -42,7 +42,9 @@ test("the approved site of a running registrar is set, read back and set again",
 
   const pair = generateKeyPairSync("ed25519");
   const route = (origin: string, binding: string) => ({ origin, endpoint: "https://verifier.invalid/check", binding, serviceId: randomUUID() });
-  const routes = [route("https://community.example", "HNS_FIRST"), route("https://second.example", "HNS_SECOND")];
+  // The first site has songs only. The registrar knows the practice contract of the second.
+  const routes = [route("https://community.example", "HNS_FIRST"), { ...route("https://second.example", "HNS_SECOND"),
+    practice: { learningRecords: a("9"), learningRecordsRuntimeHash: hashText("learning") } }];
   const keyPair = () => ({ requestKey: publicId().slice(2), answerKey: publicId().slice(2) });
   const primary = JSON.stringify({ privateKey: pair.privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"),
     routes: { HNS_FIRST: keyPair(), HNS_SECOND: keyPair() } });
@@ -88,8 +90,8 @@ test("the approved site of a running registrar is set, read back and set again",
   };
 
   const site = { origin: config.app.origin, communityId, installationId, enrollmentId: e.id, previousSequence: 0,
-    hostFingerprint: "b".repeat(64), ipv4: "192.0.2.1", spkiSha256: "a".repeat(64) };
-  const entry = (row: Row) => ({ ...row, ipv6: null, routeHash: hashJson(routes[0]!) });
+    hostFingerprint: "b".repeat(64), ipv4: "192.0.2.1", spkiSha256: "a".repeat(64), features: ["live"] };
+  const entry = ({ features: _, ...row }: Row) => ({ ...row, ipv6: null, routeHash: hashJson(routes[0]!) });
   const start = join(root, "start"), first = pkg.profileHash;
   await writeHostedCommunityPackage(start, pkg);
   await writeFile(join(start, "cloud.json"), JSON.stringify({ version: 0, bindings: [], tags: [], log: [] }));
@@ -170,6 +172,9 @@ test("the approved site of a running registrar is set, read back and set again",
       const other = { ...site, origin: "https://second.example" };
       const wrong: [string, Row][] = [
         ["site_preparation_mismatch", other],
+        ["site_preparation_mismatch", { ...other, features: ["study", "karaoke", "dance"] }],
+        ...["study", "karaoke", "dance"].map((name): [string, Row] => ["site_practice_pin_missing", { ...site, features: ["live", name] }]),
+        ["site_features_missing", { ...site, features: undefined }],
         ["site_route_missing", { ...site, origin: "https://third.example" }],
         ["site_preparation_missing", { ...site, enrollmentId: publicId() }],
         ["site_preparation_mismatch", { ...site, communityId: publicId() }],
