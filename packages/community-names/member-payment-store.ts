@@ -28,9 +28,11 @@ export function historicalHold(reason?: string) {
 
 function heldProgress(observed: Progress, current: Progress, reason: string, issued: unknown,
                       inferred = false): Progress | undefined {
-  // A direct observation takes precedence even when the reason is unchanged.
-  if (current.hold && !(current.inferred && !inferred)) {
-    if (current.hold === reason || !historicalHold(current.hold)) return;
+  // Never downgrade a sticky hold to a temporary historical reason.
+  if (current.hold && !historicalHold(current.hold)) {
+    if (inferred || historicalHold(reason) || !current.inferred) return;
+  } else if (current.hold === reason && (!current.inferred || inferred)) {
+    return;
   }
   const update = {
     hold: reason, observed: undefined,

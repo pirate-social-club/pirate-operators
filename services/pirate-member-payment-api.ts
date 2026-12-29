@@ -127,16 +127,47 @@ async function checkActiveStep(v: Verified, latest: PinnedV4Reader, plan: Plan, 
   }
 }
 
+// A sibling receipt only explains the cancelled call if both heads still
+// match that exact settlement. A further extension needs its own evidence.
+async function explainedBySibling(v: Verified, latest: PinnedV4Reader, store: ReturnType<typeof paymentStore>,
+                                  plan: Plan, step: Step) {
+  if (step.method !== "register" && step.method !== "renew") return false;
+  for (const owner of store.priors(plan)) {
+    if (!owner.progress.confirmed.some(proof => explainsStep(owner, proof, plan))) continue;
+    try {
+      const confirmed = await verifyHistory(v, owner, latest);
+      const proof = confirmed.find(item => explainsStep(owner, item, plan));
+      if (!proof || proof.expiry === undefined) continue;
+      const exact = await agreed(v, latest, async reader => {
+        if (proof.method === "renew") {
+          return await reader.read(plan.scope.registry, v.abi, "expiresAt", [plan.terms.tokenId]) === proof.expiry;
+        }
+        const [, generation] = await reader.read(plan.scope.registry, v.abi, "currentToken",
+          [plan.scope.namespaceId, plan.terms.label]) as [bigint, bigint, number];
+        return owner.terms.action === "buy" && generation === owner.terms.generation;
+      });
+      if (exact) return true;
+    } catch {
+      // Unverified history cannot excuse a possible payment.
+      continue;
+    }
+  }
+  return false;
+}
+
 class PriorHold extends WriteIssue {
-  readonly quoteId: Hex;
-  constructor(prior: Plan) {
+  readonly quoteIds: Hex[];
+  constructor(quoteIds: Hex[]) {
     super(202, "reconcile_previous_payment");
-    this.quoteId = prior.quoteId;
+    this.quoteIds = quoteIds;
   }
 }
 
 async function priorPayments(v: Verified, latest: PinnedV4Reader, store: ReturnType<typeof paymentStore>,
                              plan: Plan, current: Progress) {
+  // A blocker on one quote must not hide provisional effects on another.
+  let pass1Blocker = false;
+  const heldPriors: Hex[] = [];
   let settledPayment = 0n;
   function noteSettlement(proofs: Progress["confirmed"]) {
     for (const proof of proofs) {
@@ -185,7 +216,7 @@ async function priorPayments(v: Verified, latest: PinnedV4Reader, store: ReturnT
     } catch (error) {
       if (!(error instanceof WriteIssue)) throw error;
       if (!pending) store.hold(prior, error.message);
-      throw new WriteIssue(202, "reconcile_previous_payment");
+      pass1Blocker = true;
     }
   }
   for (const entry of verified) {
@@ -194,10 +225,13 @@ async function priorPayments(v: Verified, latest: PinnedV4Reader, store: ReturnT
     if (!step || pending) continue;
     // A receipt verified in this pass can release a matching inference
     // when save() atomically claims it. Independent holds still block.
-    if (progress.inferred && verified.some(owner => owner.plan.progress.pending &&
+    if (!pass1Blocker && progress.inferred && verified.some(owner => owner.plan.progress.pending &&
         owner.progress.confirmed.slice(owner.plan.progress.confirmed.length)
           .some(proof => explainsStep(owner.plan, proof, prior)))) continue;
-    if (hold && !historicalHold(hold)) throw new PriorHold(prior);
+    if (hold && !historicalHold(hold)) {
+      heldPriors.push(prior.quoteId);
+      continue;
+    }
     // Wallet-wide allowance changes cannot identify an unsigned approval.
     const approval = step.method === "approve" || step.method === "reset";
     if (!hold && (approval || step.baseline.number < settledPayment)) continue;
@@ -208,9 +242,11 @@ async function priorPayments(v: Verified, latest: PinnedV4Reader, store: ReturnT
     } catch (error) {
       if (!(error instanceof WriteIssue)) throw error;
       store.holdPrior(prior, error.message);
-      throw new PriorHold(prior);
+      heldPriors.push(prior.quoteId);
     }
   }
+  if (pass1Blocker) throw new WriteIssue(202, "reconcile_previous_payment");
+  if (heldPriors.length) throw new PriorHold(heldPriors);
   return verified;
 }
 
@@ -367,8 +403,12 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
         ]);
         const allowanceAgreed = money.allowance === tip.allowance;
         if (allowanceAgreed) allowance = money.allowance;
-        // Free renewals change expiry without using any token allowance.
         if (plan && next?.step && !next.pending) {
+          // A settled sibling invalidates these terms even during unrelated allowance lag.
+          if (!next.hold && await explainedBySibling(v, latest, store, plan, next.step)) {
+            throw new WriteIssue(409, latest.block.timestamp > plan.deadline ? "deadline_expired" : "terms_changed");
+          }
+          // Free renewals change expiry without using any token allowance.
           if (usesAllowance(plan, next.step)) evidence(allowanceAgreed, "heads_unsettled");
           await checkUnreported(v, latest, plan, next.step, money.allowance);
           if (historicalHold(next.hold)) next = { ...next, hold: undefined, inferred: undefined };
@@ -436,7 +476,7 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
     } catch (error) {
       if (!checked) await recheck();
       // A concurrent resume may have settled the earlier call during recheck.
-      if (error instanceof PriorHold) evidence(store.get(error.quoteId)?.progress.hold, "progress_changed");
+      if (error instanceof PriorHold) evidence(error.quoteIds.some(id => store.get(id)?.progress.hold), "progress_changed");
       if (plan && error instanceof WriteIssue && error.status === 409 &&
           error.message !== "already_consumed" && error.message !== "progress_changed" &&
           (plan.progress.step || (next && next !== plan.progress))) {
