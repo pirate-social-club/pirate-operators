@@ -259,6 +259,8 @@ export function LiveChatPanel(props: {
   readonly view: LiveChatView;
   readonly words: LiveChatWords;
   readonly hostId?: string;
+  readonly paused?: boolean;
+  readonly pausedLabel?: string;
   readonly class?: string;
 }) {
   return (
@@ -272,7 +274,11 @@ export function LiveChatPanel(props: {
         <LiveChatMessages chat={props.chat} class="p-4" hostId={props.hostId} picture={false} view={props.view} words={props.words} />
       </div>
       <div class="border-t border-border-soft p-3">
-        <LiveChatField chat={props.chat} picture={false} view={props.view} words={props.words} />
+        <Show when={!props.paused} fallback={
+          <p class="py-1 text-center text-sm font-medium text-muted-foreground">{props.pausedLabel}</p>
+        }>
+          <LiveChatField chat={props.chat} picture={false} view={props.view} words={props.words} />
+        </Show>
       </div>
     </section>
   );

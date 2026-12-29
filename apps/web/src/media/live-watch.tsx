@@ -1234,6 +1234,8 @@ export function LiveWatchPage(props: {
                   chat={shownChat()}
                   class={cn("h-[83dvh]", ratio() > 1 ? "w-[300px]" : "w-[340px]")}
                   hostId={broadcast()?.authorId}
+                  paused={broadcast()?.chatPaused}
+                  pausedLabel={t("chatPaused")}
                   view={chatView}
                   words={chatWords}
                 />
