@@ -14,6 +14,7 @@ model = runpy.run_path(str(Path(__file__).with_name("web2-upgrade-host-model.py"
 base, host, command = (model[k] for k in ("base", "host", "command"))
 prior, successor, third, changed, site = json.loads(sys.argv[2])
 root = Path(sys.argv[1])
+host.DOWN_WAIT = 0
 host.SYSTEM, host.WRITER_LIB, host.WRITER_ETC, host.WRITER_STATE = (root / p for p in ("system", "lib", "etc", "state"))
 for folder in (host.SYSTEM, host.WRITER_LIB, host.WRITER_ETC, host.WRITER_STATE):
     folder.mkdir(mode=0o700)
@@ -95,9 +96,10 @@ author.chmod(0o600)
 threading.Thread(target=listener.serve_forever, daemon=True).start()
 
 
-def simulated_units(h, stage_path, selected):
+# test/fixtures/web2-upgrade-author-executable.py runs the real one as root.
+def simulated_units(h, stage_path, selected, running=True):
     assert stage_path == stage and selected == pins
-    if h.fault[0] == "stopped author":
+    if h.fault[0] == "stopped author" or (running and not h.site_up()):
         raise base.Stop("private_live_playback_unavailable")
 
 
@@ -141,7 +143,7 @@ class Installed(model["Server"]):
     def helper(self, action, **kwargs):
         if action == "private-playback":
             kwargs["current"] = self.answers[self.boot - 1]["service"]
-            listener.authorized = self.fault[0] not in ("wrong author", "missing author", "replaced author")
+            listener.authorized = self.site_up() and self.fault[0] not in ("wrong author", "missing author", "replaced author")
             cli = model["LINUX"] / "web2-upgrade-host-facts.ts"
             transport = Path(__file__).with_name("private-live-upgrade-http.mjs")
             started = time.monotonic()
@@ -152,7 +154,7 @@ class Installed(model["Server"]):
                                              FIXTURE_FAULT=json.dumps(self.fault)))
             durations.append(time.monotonic() - started)
             assert "fixture-" not in result.stdout + result.stderr
-            if self.fault[0] in ("missing", "no listener", "corrupt", "substitute"):
+            if kwargs.get("running", True) and self.fault[0] in ("missing", "no listener", "corrupt", "substitute"):
                 assert "probe HEAD\nprobe GET\nprobe HEAD" in result.stderr, result.stderr
             return json.loads(result.stdout)
         if action == "facts":
@@ -299,6 +301,43 @@ for current in (prior, successor):
             if not (code == 1 and "private_live_playback_unavailable" in s.said and not s.trace
                     and s.boot == 1 and s.running == model["WHOLE"][0] and s.site_answers()):
                 failures.append((current["generation"], checkpoint, fault[0], Path(fault[1]).name, code, s.trace[:5]))
+
+
+def down(rollback=False, current=prior):
+    """The container stopped. Its end took both programs and the reader's record away."""
+    s = server(rollback, current)
+    s.running.pop(model["WEB"])
+    s.lock, s.container_running = None, False
+    (reader / "reader.json").unlink()
+    return s
+
+
+with patch.object(model["Owner"], "all", lambda *_: None):
+    for current in (prior, successor):
+        for rollback in (False, True):
+            s = down(rollback, current)
+            code = command(s)
+            if code != (4 if rollback else 0) or s.boot != (1 if rollback else 2):
+                failures.append(("down", current["generation"], rollback, code, s.said[-300:]))
+        # Everything that the next start needs is still read by the real helper.
+        for fault in (("ENOENT", policy["live"]["feedKeyFile"]), ("EACCES", str(etc / "sites.json")), ("no listener", str(control)),
+                      ("missing", str(control)), ("missing", str(first / node)), ("missing", str(first / author_program))):
+            s, path = down(current=current), Path(fault[1])
+            s.fault = fault
+            if fault[0] == "missing":
+                mode = path.parent.stat().st_mode & 0o777
+                path.parent.chmod(0o700)
+                path.rename(root / "held-file")
+                path.parent.chmod(mode)
+            try:
+                code = command(s)
+            finally:
+                if fault[0] == "missing":
+                    path.parent.chmod(0o700)
+                    (root / "held-file").rename(path)
+                    path.parent.chmod(mode)
+            if code != 1 or "private_live_playback_unavailable" not in s.said or s.trace:
+                failures.append(("down", current["generation"], fault[0], path.name, code, s.trace[:5]))
 listener.shutdown()
 listener.server_close()
 print(f"{len(durations)} private playback helpers, slowest {max(durations):.3f}s", file=sys.stderr)

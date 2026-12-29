@@ -5,7 +5,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 
 for (const direction of ["forward", "rollback"]) {
-  test(`private Live checks the separate author before stop and fresh boots on ${direction}`, {
+  test(`private Live checks the separate author before stop, a site that is down and fresh boots on ${direction}`, {
     skip: process.getuid!() !== 0 && "requires the root runner to switch to the author UID",
   }, async t => {
     const { stdout } = await promisify(execFile)("/usr/bin/python3", [
@@ -16,6 +16,8 @@ for (const direction of ["forward", "rollback"]) {
       generation: direction === "forward" ? 2 : 1,
       staleRefused: ["application", "reader"],
       refusedBeforeStop: ["0644", "0744", "parent", "module", "config"],
+      down: ["stopped", "crashing"],
+      dead: ["pirate-live", "pirate-live-author"],
     });
   });
 }
