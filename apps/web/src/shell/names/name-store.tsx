@@ -98,6 +98,8 @@ export function NameAuction(props: {
   result?: { readonly label: string; readonly detail: string };
   /** None once it has ended, except for whoever won. */
   action?: "Bid" | "Buy" | "Handles" | "Cancel auction";
+  /** The money is not enough, or an earlier press is still running. */
+  disabled?: boolean;
   onAction?: () => void;
 }) {
   return (
@@ -117,7 +119,7 @@ export function NameAuction(props: {
         {(action) => (
           <PageActions>
             <Button size="lg" variant={action() === "Cancel auction" ? "outline" : undefined} class="w-full md:w-auto md:px-7"
-              onClick={() => props.onAction?.()}>{action()}</Button>
+              disabled={props.disabled} onClick={() => props.onAction?.()}>{action()}</Button>
           </PageActions>
         )}
       </Show>

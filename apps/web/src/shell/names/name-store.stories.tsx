@@ -156,6 +156,10 @@ export const NotSold: Story = { name: "Auction ended: not sold", globals: phone,
   <Ended amount="$20" caption="Not sold" facts={[["Ended", "30 Dec 2026"]]} />) };
 export const Stopped: Story = { name: "Auction ended: cancelled", globals: phone, render: () => (
   <Ended amount="$140" caption="Cancelled" result={{ label: "Your bid came back", detail: "$140 is back in your wallet" }} facts={[["Bids", "11"], ["Ended", "30 Dec 2026"]]} />) };
+export const DropNotEnough: Story = { name: "Auction: not enough money", globals: phone, render: () => (
+  <NamesPage title="echo.harbor" onBack={() => {}}>
+    <NameAuction amount="$340" caption="Price now" action="Buy" disabled facts={DROP_FACTS} result={{ label: "Not enough $USDm", detail: "You have $60" }} />
+  </NamesPage>) };
 export const Sealed: Story = {
   name: "Auction: sealed bids",
   globals: { viewport: { value: "phone", isRotated: false } },
