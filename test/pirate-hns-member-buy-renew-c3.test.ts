@@ -415,6 +415,45 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     assert.equal((await preview(await buy())).status, "ready");
   });
 
+  const reordered = { usdm: { address: paymentToken, decimals: 6, chainId: 31337 } } as const;
+  await scenario("reordering asset fields preserves the quote and its accepted call", async () => {
+    const q = await buy();
+    const accepted = await preview(q);
+    const same = await request("buy-quote", { signer, label: "dock", years: 1 }, 200, reordered);
+    assert.equal(same.quoteId, q.quoteId);
+    assert.deepEqual((await request("buy-resume", { quoteId: q.quoteId }, 200, reordered)).call, accepted.call);
+  });
+
+  for (const [restart, patch] of [["reordered asset", reordered], ["new entrance", { entranceLabel: () => "port" }]] as const) {
+    for (const state of ["completed", "missing hash"]) {
+      await scenario(restart + " preserves a " + state + " renewal across rollback", async () => {
+        await write("gift", "reef", signer);
+        await approve(100n * unit);
+        const q = await renew(1, "reef");
+        const { call } = await preview(q, 200, "renew");
+        const fork = await testClient.snapshot();
+        const hash = await execute(call);
+        if (state === "completed") {
+          assert.equal((await resume(q, hash, 200, "renew")).status, "complete");
+          assert.equal(paymentState(q).held, 0);
+        } else {
+          assert.equal((await resume(q, undefined, 200, "renew")).reason, "missing_transaction_hash");
+          assert.equal(paymentState(q).held, 1);
+        }
+        await testClient.revert({ id: fork });
+        await at(BigInt(q.latestBlock.timestamp) + 25n);
+        await stack.settle();
+        const fresh = await request("renew-quote", { signer, tokenId: String(id("reef")), years: 1 }, 200, patch);
+        assert.equal(fresh.terms.proposedExpiry, q.terms.proposedExpiry);
+        const blocked = await request("renew-preview", { quoteId: fresh.quoteId }, 200, patch);
+        assert.equal(blocked.status, "waiting");
+        assert.equal(blocked.reason, "reconcile_previous_payment");
+        assert.equal(paymentState(q).held, 1);
+        assert.equal(paymentState(fresh).held, 0);
+      });
+    }
+  }
+
   await scenario("a free renewal lost in a fork still blocks a second extension before its deadline", async () => {
     await write("gift", "ship", signer);
     const q = await renew();
@@ -427,14 +466,54 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     assert.equal(paymentState(q).held, 1);
   });
 
+  async function fixedTransaction(call: { to: Address; data: Hex }) {
+    return { to: call.to, data: call.data, gas: 3_000_000n, gasPrice: 10_000_000_000n,
+      nonce: await publicClient.getTransactionCount({ address: signer }), type: "legacy" as const };
+  }
+
+  for (const first of ["renewal", "buy resume"]) {
+    await scenario("re-included registration updates expiry on " + first, async () => {
+      await approve(100n * unit);
+      const q = await buy();
+      const tx = await fixedTransaction((await preview(q)).call);
+      const fork = await testClient.snapshot();
+      const hash = await wallet.sendTransaction(tx);
+      await stack.settle();
+      const done = await resume(q, hash);
+      assert.equal(done.status, "complete");
+      await testClient.revert({ id: fork });
+      await at(BigInt(q.latestBlock.timestamp) + 55n);
+      assert.equal(await wallet.sendTransaction(tx), hash);
+      await stack.settle();
+      const receipt = await publicClient.getTransactionReceipt({ hash });
+      const block = await publicClient.getBlock({ blockHash: receipt.blockHash });
+      const expiry = block.timestamp + year;
+      assert.ok(block.timestamp <= BigInt(q.deadline));
+      assert.ok(expiry > BigInt(done.confirmed[0].expiry));
+      assert.equal(await read("expiresAt", id("dock")), expiry);
+      const renewal = async () => preview(await renew(1, "dock"), 200, "renew");
+      if (first === "renewal") assert.equal((await renewal()).status, "ready");
+      const prior = paymentState(q);
+      const restored = await resume(q, hash);
+      assert.equal(restored.status, "complete");
+      assert.equal(restored.drift, false);
+      assert.deepEqual(restored.confirmed, [{ ...done.confirmed[0], number: String(block.number),
+        hash: block.hash, transactionIndex: receipt.transactionIndex, expiry: String(expiry) }]);
+      if (first === "renewal") assert.deepEqual(paymentState(q), prior);
+      assert.equal(paymentState(q).proofs, 1);
+      assert.equal(paymentState(q).held, 0);
+      await at(BigInt(q.deadline) + 1n);
+      assert.equal((await renewal()).call.method, "renew");
+    });
+  }
+
   await scenario("re-inclusion at a later height replaces only the location of a renewal proof", async () => {
     await write("gift", "reef", signer);
     await approve(100n * unit);
     const q = await renew(1, "reef");
     const { call } = await preview(q, 200, "renew");
     const fork = await testClient.snapshot();
-    const tx = { to: call.to, data: call.data, gas: 3_000_000n, gasPrice: 10_000_000_000n,
-      nonce: await publicClient.getTransactionCount({ address: signer }), type: "legacy" as const };
+    const tx = await fixedTransaction(call);
     const hash = await wallet.sendTransaction(tx);
     await stack.settle();
     const done = await resume(q, hash, 200, "renew");

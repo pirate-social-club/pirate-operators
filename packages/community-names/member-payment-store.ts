@@ -33,7 +33,9 @@ export function digest(value: unknown): Hex {
 }
 
 function paymentKey(plan: Plan) {
-  return digest([plan.scope, plan.order.signer, plan.terms.nameKey]);
+  // Changes to enrollment or session metadata must not bypass an earlier payment.
+  const { chainId, registry, namespaceId } = plan.scope;
+  return digest([chainId, registry, namespaceId, plan.order.signer, plan.terms.nameKey]);
 }
 
 function readPlan(row: Record<string, unknown>): Plan {

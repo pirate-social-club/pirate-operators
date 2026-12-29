@@ -149,10 +149,12 @@ export async function verifyHistory(v: Verified, plan: Plan, latest = v.reader) 
   const confirmed: Proof[] = [];
   for (const proof of plan.progress.confirmed) {
     const current = await confirm(v, plan, proof, proof.hashTx, confirmed.at(-1));
-    // A re-included transaction can move. Recheck its full input and effects
-    // above, then allow only the canonical location to differ.
-    const { number, hash, transactionIndex } = current;
-    evidence(isDeepStrictEqual(current, { ...proof, number, hash, transactionIndex }), "checkpoint_orphaned");
+    // Only a successful registration derives expiry from the new block's
+    // timestamp. confirm verified its deadline and exact NameRegistered event.
+    const { number, hash, transactionIndex, expiry } = current;
+    const expected = { ...proof, number, hash, transactionIndex };
+    if (proof.method === "register" && !proof.reverted && expiry !== undefined) expected.expiry = expiry;
+    evidence(isDeepStrictEqual(current, expected), "checkpoint_orphaned");
     confirmed.push(current);
   }
   return confirmed;

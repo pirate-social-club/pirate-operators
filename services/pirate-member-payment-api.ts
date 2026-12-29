@@ -157,7 +157,8 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
       endpoint.protocol === "http:" && ["127.0.0.1", "[::1]", "localhost"].includes(endpoint.hostname), "invalid_config");
     const deployment = { chainId: source.chainId, registry: getAddress(source.registry),
       deploymentBlock: source.deployment.blockNumber, communityId: options.communityId.toLowerCase() as Hex };
-    const asset = { ...options.usdm, address: getAddress(options.usdm.address) };
+    const asset: Asset = { chainId: options.usdm.chainId, address: getAddress(options.usdm.address),
+      decimals: options.usdm.decimals };
     const snapshot = () => claimsSnapshot(path, deployment, entranceLabel, tld ? undefined : wallets);
     const { rows, index } = snapshot();
     const row = rows.find(r => r.tld === tld);
