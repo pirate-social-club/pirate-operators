@@ -239,8 +239,7 @@ export class ManagedDrawings {
     if (expectedSeal && status === "0x1" && timestampMs >= terms.cutoffAt &&
       timestampMs < beforeMs && second.anchor === expectedSeal)
       await this.offers.confirmSeal(id, transactionHash);
-    else if (isTimelySealOnChain(second, terms.cutoffAt, beforeMs) &&
-      (!expectedSeal || (await this.stored(slot.seal_nonce))?.kind !== "seal"))
+    else if (isTimelySealOnChain(second, terms.cutoffAt, beforeMs))
       throw new CommunityError("reward_seal_found_on_chain", 409);
     else await this.offers.resolveMissed({ ...terms, purchaseHash: purchaseHash! }, transactionHash);
   }
@@ -392,12 +391,13 @@ export class ManagedDrawings {
         await this.source.sight(slot.seal_nonce, second?.hash)];
       if (seen[1].state === "unsafe" && !second && row?.state !== "closed")
         return { ...base, ...blocked };
-      if (seen[1].state === "foreign" && (row?.state !== "closed" || second?.kind !== "seal")) {
+      if (seen[1].state === "foreign") {
         try {
           const hash = await this.source.spender(slot.seal_nonce);
           if (hash) {
             const spent = await this.source.sight(slot.seal_nonce, hash);
-            if (isTimelySealOnChain(spent, terms.cutoffAt, beforeMs))
+            if (isTimelySealOnChain(spent, terms.cutoffAt, beforeMs) &&
+              !(second?.kind === "seal" && spent.anchor === second.commitment))
               return { ...base, ...blocked, reason: "seal_on_chain" };
           }
         } catch {

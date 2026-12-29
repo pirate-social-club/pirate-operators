@@ -589,10 +589,19 @@ for (const carries of ["another roster", "the frozen commitment"]) {
     const valid = carries === "the frozen commitment";
     f.foreign(8, (valid ? seal : rewardHash(5)) as Hex);
     f.at(f.beforeMs + 5 * MINUTE);
-    assert.equal((await f.tick()).phase, valid ? "settled" : "missed");
-    if (valid) assert.equal(JSON.parse((await f.store.offer("drawing_01")).settlement_evidence!)
-      .seal.transactionHash, rewardHash(666));
-    else assert.equal(await f.held(), "0");
+    if (valid) {
+      assert.equal((await f.tick()).phase, "settled");
+      assert.equal(JSON.parse((await f.store.offer("drawing_01")).settlement_evidence!)
+        .seal.transactionHash, rewardHash(666));
+    } else {
+      // Any timely 32-byte self-call that is not our seal always holds, even with an own seal intent.
+      await assert.rejects(f.tick(), /reward_seal_found_on_chain/);
+      assert.deepEqual(
+        await f.call("GET", "/drawings").then((s) => [s.phase, s.next, s.reason]),
+        ["blocked", "wait", "seal_on_chain"],
+      );
+      assert.equal(await f.held(), "500");
+    }
   });
 }
 
@@ -708,10 +717,12 @@ suite("every missing or malformed transaction or receipt field waits and never m
     ["tx.to malformed", (tx) => { tx.to = "0x1234"; }],
     ["tx.value missing", (tx) => { delete tx.value; }],
     ["tx.value malformed", (tx) => { tx.value = "0x00"; }],
+    ["tx.value > 256 bits", (tx) => { tx.value = "0x1" + "0".repeat(64); }],
     ["tx.input missing", (tx) => { delete tx.input; }],
     ["tx.input malformed", (tx) => { tx.input = "0x123"; }],
     ["tx.nonce missing", (tx) => { delete tx.nonce; }],
     ["tx.nonce malformed", (tx) => { tx.nonce = "0x08"; }],
+    ["tx.nonce > 256 bits", (tx) => { tx.nonce = "0x1" + "0".repeat(64); }],
     ["tx.blockNumber missing", (tx) => { delete tx.blockNumber; }],
     ["tx.blockNumber malformed", (tx) => { tx.blockNumber = "not-hex"; }],
     ["tx.blockHash missing", (tx) => { delete tx.blockHash; }],
@@ -739,8 +750,10 @@ suite("every missing or malformed transaction or receipt field waits and never m
     ["receipt.to missing", (r) => { delete r.to; }],
     ["receipt.to malformed", (r) => { r.to = "0x1234"; }],
     ["receipt.blockNumber missing", (r) => { delete r.blockNumber; }],
+    ["receipt.blockNumber > 256 bits", (r) => { r.blockNumber = "0x1" + "0".repeat(64); }],
     ["receipt.blockHash missing", (r) => { delete r.blockHash; }],
     ["receipt.transactionIndex missing", (r) => { delete r.transactionIndex; }],
+    ["receipt.transactionIndex > 256 bits", (r) => { r.transactionIndex = "0x1" + "0".repeat(64); }],
   ];
   for (const [label, mutate] of receiptMutations) {
     f.chain.corruptReceipt = mutate;
@@ -799,6 +812,16 @@ suite("a reverted contract creation releases with contractAddress null, and wait
   assert.equal(await f.held(), "500");
 
   f.chain.corruptReceipt = (r) => { r.to = null; r.contractAddress = null; };
+  assert.equal((await f.tick()).phase, "missed");
+  assert.equal(await f.held(), "0");
+});
+
+suite("our own missed marker mined after beforeMs stays released, and a stale close before foreign seal still holds", async (f) => {
+  await f.attached();
+  f.at(f.beforeMs);
+  await f.tick();
+  assert.deepEqual((await f.intents()).map((i) => i.kind), ["open", "miss"]);
+  f.mine();
   assert.equal((await f.tick()).phase, "missed");
   assert.equal(await f.held(), "0");
 });

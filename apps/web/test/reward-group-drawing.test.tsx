@@ -657,11 +657,27 @@ test("fee ceiling refusal names 0.03 gwei for opening and 0.3 gwei with deadline
     expect(arOpenRep.panel().querySelector("[role=alert]")!.textContent).toContain("ينتظر فتح السحب");
     arOpenRep.close();
 
-    // Past the seal deadline names recording the missed drawing, with no past date.
+    // Past the seal deadline: overdue opening replacement still names opening, and sealing shows no past date.
     history.replaceState(null, "", "/");
     vi.setSystemTime(drawing.sealBeforeMs + minute);
+    s.state = { ...drawing, phase: "opening", next: "recover" };
+    const pOverdueOpen = await page();
+    pOverdueOpen.click("Continue opening");
+    await settle();
+    expect(pOverdueOpen.panel().querySelector("[role=alert]")!.textContent).toContain("drawing opening is waiting");
+    pOverdueOpen.close();
+
+    history.replaceState(null, "", "/?lang=ar");
+    const arOverdueOpen = await page();
+    arOverdueOpen.click("Continue opening");
+    await settle();
+    expect(arOverdueOpen.panel().querySelector("[role=alert]")!.textContent).toContain("ينتظر فتح السحب");
+    arOverdueOpen.close();
+
+    history.replaceState(null, "", "/");
     s.state = { ...drawing, phase: "sealing", next: "recover" };
     const pMiss = await page();
+    expect(pMiss.panel().querySelector("[role=status]")!.textContent).toContain("The seal deadline passed. Recording the missed drawing.");
     pMiss.click("Continue sealing");
     await settle();
     const missAlert = pMiss.panel().querySelector("[role=alert]")!.textContent!;
@@ -671,6 +687,7 @@ test("fee ceiling refusal names 0.03 gwei for opening and 0.3 gwei with deadline
 
     history.replaceState(null, "", "/?lang=ar");
     const arMiss = await page();
+    expect(arMiss.panel().querySelector("[role=status]")!.textContent).toContain("فات موعد انتهاء الختم");
     arMiss.click("Continue sealing");
     await settle();
     expect(arMiss.panel().querySelector("[role=alert]")!.textContent).toContain("ينتظر تسجيل الجولة الفائتة");

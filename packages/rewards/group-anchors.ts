@@ -38,8 +38,9 @@ export const isSealWord = (value?: string): value is string =>
 
 const hexBytes = (value: unknown): value is string =>
   typeof value === "string" && /^0x(?:[0-9a-fA-F]{2})*$/.test(value);
+/** Canonical JSON-RPC hex quantity, at most 256 bits (64 hex digits). */
 const hexQuantity = (value: unknown): value is string =>
-  typeof value === "string" && /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)$/.test(value);
+  typeof value === "string" && /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/.test(value);
 const hexAddress = (value: unknown): value is string =>
   typeof value === "string" && /^0x[0-9a-fA-F]{40}$/.test(value);
 
@@ -177,12 +178,12 @@ export function groupAnchors(
     return { first, second, safeNumber: String(safe.number), safeHash: bytes32(safe.hash),
       nextNonce: count };
   }
-  /** Single proof gate for releasing a round ("other kind" and "seal late" alike). */
+  /** Single proof gate for releasing a round ("other kind" and "seal late" alike).
+   * A successful 32-byte zero-value self-call in [cutoffAt, beforeMs) is never released. */
   function completeProof(second: Consumption, anchor: string | undefined, window: SealWindow) {
     if (second.status === "0x0") return true;
     if (second.timestampMs >= window.beforeMs || second.timestampMs < window.cutoffAt) return true;
-    if (!isSealWord(anchor)) return true;
-    return window.seal !== undefined && window.seal !== null && anchor !== bytes32(window.seal);
+    return !isSealWord(anchor);
   }
   return {
     nextNonce,

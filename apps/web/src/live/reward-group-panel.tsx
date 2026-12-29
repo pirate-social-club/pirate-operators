@@ -43,6 +43,10 @@ const panelCopy = {
       deadline
         ? `Network fees are above 0.3 gwei, so the seal is waiting. It must go through before ${deadline}; if the deadline passes, the round pays nobody and the prize stays with the community.`
         : "Network fees are above 0.3 gwei, so the seal is waiting. It must go through before the seal deadline; if the deadline passes, the round pays nobody and the prize stays with the community.",
+    sealingBeforeDeadline: (deadline: string) =>
+      `Sealing the entries. The deadline is ${deadline}.`,
+    sealingAfterDeadline:
+      "The seal deadline passed. Recording the missed drawing.",
     sealOnChain:
       "The chain already has a seal for this drawing, so the round is waiting and was not ended. New drawings wait until your server operator resolves it.",
   },
@@ -57,6 +61,10 @@ const panelCopy = {
       deadline
         ? `رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر الختم. يجب أن يكتمل قبل ${deadline}؛ وإذا فات الموعد لا تدفع الجولة لأحد وتبقى الجائزة لدى المجتمع.`
         : "رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر الختم. يجب أن يكتمل قبل موعد انتهاء الختم؛ وإذا فات الموعد لا تدفع الجولة لأحد وتبقى الجائزة لدى المجتمع.",
+    sealingBeforeDeadline: (deadline: string) =>
+      `جارٍ ختم المشاركات. آخر موعد هو ${deadline}.`,
+    sealingAfterDeadline:
+      "فات موعد انتهاء الختم. جارٍ تسجيل الجولة الفائتة.",
     sealOnChain:
       "تحمل السلسلة ختماً لهذا السحب بالفعل، لذا تنتظر الجولة ولم تُنهَ. تنتظر السحوبات الجديدة حتى يعالج مشغّل الخادم الأمر.",
   },
@@ -87,9 +95,9 @@ function explain(error: unknown, action: DrawingAction["action"], status: Drawin
   if (error instanceof CommunityRequestError) {
     if (error.code === "drawing_fee_ceiling") {
       if (action === "open") return copy.openFeeCeiling;
+      if (status.phase === "opening") return copy.openingReplaceFeeCeiling;
       const pastDeadline = status.sealBeforeMs !== undefined && at >= status.sealBeforeMs;
       if (pastDeadline || status.phase === "missed") return copy.missFeeCeiling;
-      if (status.phase === "opening") return copy.openingReplaceFeeCeiling;
       return copy.sealFeeCeiling(
         status.sealBeforeMs !== undefined ? time(status.sealBeforeMs) : undefined,
       );
@@ -314,8 +322,12 @@ export function RewardGroupPanel(props: {
         return `Entries close at ${time(cutoffAt)}.`;
       return "Waiting for the closing time to be confirmed.";
     }
-    if (phase === "sealing")
-      return `Sealing the entries. The deadline is ${time(sealBeforeMs)}.`;
+    if (phase === "sealing") {
+      const copy = panelCopy[liveStatusLocale()];
+      return sealBeforeMs !== undefined && now() >= sealBeforeMs
+        ? copy.sealingAfterDeadline
+        : copy.sealingBeforeDeadline(time(sealBeforeMs));
+    }
     if (phase === "sealed")
       return next === "settle"
         ? "The drawing is waiting for the random value. The site keeps trying by itself."
