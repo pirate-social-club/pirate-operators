@@ -3523,6 +3523,127 @@ class Upgrade(unittest.TestCase):
         self.assertNotIn("giveUpLive", s.done)
         self.assertNotIn("giveUpLiveNonce", s.done)
 
+    def test_interruption_clearing_outage_flags_never_preserves_stale_live_down(self):
+        """Point 1: priorDown and priorLiveDown must clear in one atomic write so an
+        interruption at that write can never leave priorLiveDown=True after a healthy answer."""
+        detail = {
+            "id": "live-abc-123", "paid": True, "state": "live",
+            "replayUntil": "2027-01-01T12:00:00.000Z", "storageFundingUntil": None, "paymentState": "spent",
+        }
+        payload = host.live_give_up_payload("web2_live_paid_capture_active", detail)
+        cand_live = {**payload, "approvalNonce": "0" * 64}
+
+        # 1. Cut immediately after the first save in recheck_active_on_resume() when probe == "up".
+        s = Server(cut=1, after=True)
+        s.running.pop(WEB)
+        s.lock = None
+        s.live, s.live_detail = "web2_live_paid_capture_active", detail
+        s.done["candidate"]["giveUpLive"] = cand_live
+        s.done.update(stopped=True, priorActive=False, priorDown=True, priorLiveDown=True,
+                      giveUpLive="live-abc-123", giveUpLiveNonce="0" * 64, owner=True, plan=PLAN)
+        s.live_probe = lambda: "up"
+        with self.assertRaises(Cut):
+            switch.Switch(s, PLAN).recheck_active_on_resume()
+        s.cut = None
+        self.assertFalse(s.done.get("priorDown"), "first save must have cleared priorDown")
+        self.assertFalse(s.done.get("priorLiveDown"), "priorLiveDown must clear in the same atomic write")
+        # Next continuation with inactive unit and a single failed probe must not reuse the old minute of downtime.
+        s.live_probe = lambda: "down"
+        with self.assertRaises(base.Stop) as caught:
+            s.check_live()
+        self.assertEqual(caught.exception.reason, "give_up_live_requires_down_site")
+
+        # 2. Cut immediately after the first save in hold() when probe == "up" on a Live exception.
+        s2 = Server(cut=1, after=True)
+        s2.running.pop(WEB)
+        s2.lock = None
+        s2.done["candidate"]["giveUpLive"] = cand_live
+        s2.done.update(stopped=True, priorActive=False, priorDown=True, priorLiveDown=True,
+                       giveUpLive="live-abc-123", giveUpLiveNonce="0" * 64, owner=True, plan=PLAN)
+        s2.live_probe = lambda: "up"
+        with self.assertRaises(Cut):
+            switch.Switch(s2, PLAN).hold()
+        self.assertFalse(s2.done.get("priorDown"))
+        self.assertFalse(s2.done.get("priorLiveDown"), "hold() must clear priorDown and priorLiveDown in one atomic write")
+
+    def test_approval_expired_during_final_probe_reopens_on_every_path(self):
+        """Point 2: approval expiry must be checked after the last network probe,
+        directly before terminate(web), on ordinary, Live-down, and continuation paths."""
+        detail = {
+            "id": "live-abc-123", "paid": True, "state": "live",
+            "replayUntil": "2027-01-01T12:00:00.000Z", "storageFundingUntil": None, "paymentState": "spent",
+        }
+        payload = host.live_give_up_payload("web2_live_paid_capture_active", detail)
+        cand_live = {**payload, "approvalNonce": "0" * 64}
+
+        def run_switch(srv):
+            out = io.StringIO()
+            srv.hold_updates()
+            try:
+                with (mock.patch.object(host, "Host", lambda *_: srv), mock.patch.object(cli.signal, "signal"),
+                      mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
+                    with self.assertRaises(base.Stop) as caught:
+                        switch.Switch(srv, PLAN).run()
+                    return caught.exception
+            finally:
+                srv.updates.release()
+
+        # 1. Ordinary up-site upgrade: approval expires during hold()'s final site_up() probe.
+        s_plain = Server()
+        s_plain.done.update(owner=True, plan=PLAN)
+        s_plain.check_rewards = lambda: None
+        s_plain.check_live = lambda: None
+        real_up_plain = s_plain.site_up
+        def expire_on_hold_probe_plain():
+            if s_plain.done.get("stopped"):
+                s_plain.expired = True
+            return real_up_plain()
+        s_plain.site_up = expire_on_hold_probe_plain
+        err1 = run_switch(s_plain)
+        self.assertEqual(err1.reason, "last_moment_to_begin_passed")
+        self.assertEqual(err1.status, 1)
+        self.assertNotIn("terminate " + WEB, s_plain.trace)
+        self.assertFalse(s_plain.done.get("stopped"))
+
+        # 2. Down-site Live exception: approval expires during hold()'s final live_probe().
+        with mock.patch.object(host, "DOWN_WAIT", 0):
+            s_live = Server()
+            s_live.live, s_live.live_detail = "web2_live_paid_capture_active", detail
+            s_live.give_up_live = "live-abc-123"
+            s_live.done["candidate"]["giveUpLive"] = cand_live
+            s_live.done.update(owner=True, plan=PLAN)
+            s_live.check_rewards = lambda: None
+            def expire_on_final_live_probe():
+                if s_live.done.get("stopped"):
+                    s_live.expired = True
+                return "down"
+            s_live.live_probe = expire_on_final_live_probe
+            s_live.site_up = lambda: False
+            err2 = run_switch(s_live)
+            self.assertEqual(err2.reason, "last_moment_to_begin_passed")
+            self.assertEqual(err2.status, 1)
+            self.assertNotIn("terminate " + WEB, s_live.trace)
+            self.assertFalse(s_live.done.get("stopped"))
+
+        # 3. Continuation path (stopped=True already saved): approval expires during hold()'s final probe.
+        s_cont = Server()
+        s_cont.done.update(stopped=True, owner=True, plan=PLAN)
+        s_cont.check_rewards = lambda: None
+        s_cont.check_live = lambda: None
+        real_up_cont = s_cont.site_up
+        probes = [0]
+        def expire_on_second_probe_cont():
+            probes[0] += 1
+            if probes[0] >= 2:  # Call 1 is recheck_active_on_resume(); Call 2 is hold()'s final probe.
+                s_cont.expired = True
+            return real_up_cont()
+        s_cont.site_up = expire_on_second_probe_cont
+        err3 = run_switch(s_cont)
+        self.assertEqual(err3.reason, "last_moment_to_begin_passed")
+        self.assertEqual(err3.status, 1)
+        self.assertNotIn("terminate " + WEB, s_cont.trace)
+        self.assertFalse(s_cont.done.get("stopped"))
+
     def test_the_model_notices_a_missing_guard(self):
         """Without this, a model that accepts everything would pass too."""
         nothing = lambda *_: None
