@@ -342,10 +342,11 @@ export async function applicationPools(p: PublicIngress, report: (reason?: strin
         assert(probe.authorized && probe.getPeerX509Certificate()?.fingerprint256 === leaf.fingerprint256 && valid());
       } finally { probe.destroy(); }
       // Shared agent covers all non-host groups full at once: 50 short + 64 playback
-      // + 64 live + 12 profile (6 incoming + 6 open PUTs) + 6 ordinary open PUTs
-      // + 50 Karaoke handshakes = 246 <= 256. The Live host gets its own 48-socket
-      // agent (24 host + 6 open host PUTs + 12 owner/live pre-checks = 42 <= 48)
-      // so host requests never wait behind viewers or other members.
+      // + 64 live + 6 profile incoming + 6 profile open PUTs + 6 ordinary open PUTs
+      // + 50 Karaoke handshakes = 246 <= 256. The Live host gets its own 64-socket
+      // agent: 24 limits.host * 2 pre-checks (profile/owner + live/active) = 48
+      // + 6 open host PUTs between parts = 54 (up to 60 with closing transfers) <= 64,
+      // so host requests never wait behind viewers, members, or each other's checks.
       const agentOptions = {
         keepAlive: true, timeout: 4000, maxCachedSessions: 0, ca, servername: p.upstreamServerName,
         checkServerIdentity(host: string, cert: PeerCertificate) {
@@ -357,7 +358,7 @@ export async function applicationPools(p: PublicIngress, report: (reason?: strin
         },
       };
       const agent = new Agent({ ...agentOptions, maxTotalSockets: 256, maxSockets: 256, maxFreeSockets: 96 });
-      const hostAgent = new Agent({ ...agentOptions, maxTotalSockets: 48, maxSockets: 48, maxFreeSockets: 16 });
+      const hostAgent = new Agent({ ...agentOptions, maxTotalSockets: 64, maxSockets: 64, maxFreeSockets: 24 });
       signal.addEventListener("abort", () => { agent.destroy(); hostAgent.destroy(); }, { once: true });
       backoff = 1000;
       report();
