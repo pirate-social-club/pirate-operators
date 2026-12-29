@@ -33,7 +33,7 @@ export interface ActionTimes {
 }
 // A phone at 0.3 Mbit/s brings 512 KiB in 14 s, so it may still pause for 76 s.
 export const actionTimes: ActionTimes = {
-  idleMs: 90000, idleBytes: 512 * 1024, liveMs: 10000, totalMs: 3600000, controlMs: 25000,
+  idleMs: 90000, idleBytes: 4096 * 1024, liveMs: 10000, totalMs: 3600000, controlMs: 25000,
 };
 
 type Answer = NonNullable<ReturnType<typeof memberAction>>["answer"];
