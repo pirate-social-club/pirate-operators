@@ -4,6 +4,7 @@ import {
   KaraokeAudioRelay,
   MAX_RECONNECT_ATTEMPTS,
   reconnectBackoffMs,
+  TERMINAL_CALLBACK_TIMEOUT_MS,
   type KaraokeRelaySnapshot,
 } from "../packages/karaoke/audio-relay.ts";
 import {
@@ -1081,6 +1082,64 @@ test("bounded failed-take forgiveness caps paid starts at daily units plus forgi
         forgiven: 0,
       });
       await okRelay.close();
+    } finally {
+      f.close();
+    }
+  }
+
+  // 5. If forgiveness stalls, close() waits at most TERMINAL_CALLBACK_TIMEOUT_MS (2s)
+  //    and leaves the starts charged.
+  {
+    const f = speechRepairFixture({
+      dailyUnits: 50,
+      websiteStudyReservedUnits: 1,
+      telegramTrialUnits: 0,
+      perAccountDailyUnits: dailyMember,
+    });
+    const connect = makeElevenLabsKaraokeSocketConnect(async (_req, init) => {
+      if (init?.method === "POST") return Response.json({ token: "tok" });
+      return new Response(null, { status: 503 });
+    });
+    let timeoutMs = -1;
+    let triggerTimeout: (() => void) | null = null;
+    try {
+      const relay = new KaraokeAudioRelay({
+        sessionId: "stalled-forgive",
+        attemptId: "attempt-stalled",
+        lines: [],
+        delay: async () => {},
+        setTimer: (cb, ms) => {
+          timeoutMs = ms;
+          triggerTimeout = cb;
+          return 1;
+        },
+        clearTimer: () => {},
+        onTerminal: () => new Promise<void>(() => {}),
+        createAdapter: () =>
+          admittedKaraokeAdapter({
+            env: f.env,
+            store: f.store,
+            ticketId: "stalled-forgive",
+            member,
+            learnerGeneration: 1,
+            apiKey: "fixture-key",
+            admissionRequired: true,
+            connect,
+          }),
+      });
+      await relay.audio(audio(1));
+      await ready(() => relay.terminal !== null);
+      const closing = relay.close();
+      await ready(() => triggerTimeout !== null);
+      assert.equal(timeoutMs, TERMINAL_CALLBACK_TIMEOUT_MS);
+      triggerTimeout!();
+      await closing;
+      for (let i = 1; i <= MAX_RECONNECT_ATTEMPTS; i++) {
+        assert.equal(
+          Boolean(f.admission.get(`karaoke:stalled-forgive:stream:${i}`)?.memberDigest),
+          true,
+        );
+      }
     } finally {
       f.close();
     }
