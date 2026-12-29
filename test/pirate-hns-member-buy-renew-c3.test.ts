@@ -71,7 +71,9 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     await testClient.mine({ blocks: 1 });
   }
 
-  let forbidden = 0, simulations = 0, sequence = 0;
+  let forbidden = 0, requestId = 0, sequence = 0;
+  // Concurrent resumes each have their own simulation count.
+  const simulations = new Map<string, number>();
   let lag: Hex | undefined, corrupt: "false" | "orphan" | "transfer" | "outage" | "generation" | undefined;
   let submitted: Hex | undefined, rollbackAtFinish: Hex | undefined;
   let provisionalHeight: Hex | undefined;
@@ -95,7 +97,7 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
       headers: { "content-type": "application/json" } });
     const result = await response.json() as { result: any };
     if (method === "eth_call" && params[0].from) {
-      simulations++;
+      simulations.set(req.url!, (simulations.get(req.url!) ?? 0) + 1);
       assert.equal(getAddress(params[0].from), signer);
       assert.equal(params[1].requireCanonical, true);
       if (corrupt === "false") result.result = numberToHex(0, { size: 32 });
@@ -121,9 +123,10 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     csrfValid: true };
   async function request(route: string, body?: unknown, code = 200, patch: Partial<MemberPaymentOptions> = {},
                          method = body === undefined ? "GET" : "POST", tld = "fleet") {
+    const rpcPath = "/read-" + ++requestId;
     const options: MemberPaymentOptions = {
       claimsDbPath, paymentsDbPath: join(dir, "plans-" + sequence + ".sqlite"), communityId,
-      sourceOptions: { ...await stack.sourceOptions(), rpcUrl: endpoint.href, rpcRetry: { maxRetries: 0 } },
+      sourceOptions: { ...await stack.sourceOptions(), rpcUrl: new URL(rpcPath, endpoint).href, rpcRetry: { maxRetries: 0 } },
       usdm: { chainId: 31337, address: paymentToken, decimals: 6 },
       entranceLabel: () => "club", authenticate: async () => session, ...patch,
     };
@@ -131,7 +134,7 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     const req = new Request(origin + "/api/pirate-names/member/" + path, { method,
       headers: { origin, cookie: "session=fixture", "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body) });
-    const before = readFileSync(claimsDbPath), count = simulations;
+    const before = readFileSync(claimsDbPath);
     const response = await memberPaymentApi(req, options);
     assert.ok(response);
     const text = await response.text();
@@ -143,7 +146,7 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     const value = JSON.parse(text);
     if (value.status === "ready") {
       const { call } = value;
-      assert.equal(simulations, count + 1);
+      assert.equal(simulations.get(rpcPath), 1);
       assert.deepEqual([call.from, call.to, call.chainId, call.value],
         [signer, getAddress(call.method === "approve" ? paymentToken : registry), 31337, "0"]);
       const decoded = decodeFunctionData({ abi: call.method === "approve" ? erc20Abi : abi, data: call.data });
@@ -381,6 +384,153 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
       assert.equal((await preview(fresh, 200, action)).reason, "reconcile_previous_payment");
     });
   }
+
+  await scenario("a branch shorter than the review pin holds the paid renewal", async () => {
+    await write("gift", "reef", signer);
+    await approve(100n * unit);
+    const fork = await testClient.snapshot();
+    await testClient.mine({ blocks: 8 });
+    const q = await renew(1, "reef");
+    const hash = await execute((await preview(q, 200, "renew")).call);
+    assert.equal((await resume(q, hash, 200, "renew")).status, "complete");
+    await testClient.revert({ id: fork });
+    await at(BigInt(q.latestBlock.timestamp) + 20n);
+    assert.ok((await publicClient.getBlock()).number < BigInt(q.latestBlock.number));
+    const lost = await resume(q, undefined, 200, "renew");
+    assert.equal(lost.status, "waiting");
+    assert.equal(lost.reason, "checkpoint_orphaned");
+    assert.equal(paymentState(q).held, 1);
+    await testClient.mine({ blocks: 12 });
+    const fresh = await renew(1, "reef");
+    assert.equal(fresh.terms.proposedExpiry, q.terms.proposedExpiry);
+    assert.equal((await preview(fresh, 200, "renew")).reason, "reconcile_previous_payment");
+  });
+
+  await scenario("re-inclusion at a later height replaces only the location of a renewal proof", async () => {
+    await write("gift", "reef", signer);
+    await approve(100n * unit);
+    const q = await renew(1, "reef");
+    const { call } = await preview(q, 200, "renew");
+    const fork = await testClient.snapshot();
+    const tx = { to: call.to, data: call.data, gas: 3_000_000n, gasPrice: 10_000_000_000n,
+      nonce: await publicClient.getTransactionCount({ address: signer }), type: "legacy" as const };
+    const hash = await wallet.sendTransaction(tx);
+    await stack.settle();
+    const done = await resume(q, hash, 200, "renew");
+    assert.equal(done.status, "complete");
+    await testClient.revert({ id: fork });
+    await at(BigInt(q.latestBlock.timestamp) + 20n);
+    await stack.settle();
+    assert.equal((await resume(q, undefined, 200, "renew")).status, "waiting");
+    assert.equal(paymentState(q).held, 1);
+    assert.equal(await wallet.sendTransaction(tx), hash);
+    await stack.settle();
+    const receipt = await publicClient.getTransactionReceipt({ hash });
+    assert.equal(receipt.status, "success");
+    assert.ok(receipt.blockNumber > BigInt(done.confirmed[0].number));
+    await at(BigInt(q.deadline) + 1n);
+    const restored = await resume(q, hash, 200, "renew");
+    assert.equal(restored.status, "complete");
+    assert.deepEqual(restored.confirmed, [{ ...done.confirmed[0], number: String(receipt.blockNumber),
+      hash: receipt.blockHash, transactionIndex: receipt.transactionIndex }]);
+    const saved = paymentState(q);
+    assert.equal(saved.proofs, 1);
+    assert.equal(saved.held, 0);
+    assert.deepEqual((await resume(q, undefined, 200, "renew")).confirmed, restored.confirmed);
+    assert.deepEqual(paymentState(q), saved);
+    assert.equal(restored.balance, String(495n * unit));
+    assert.equal(String(await read("expiresAt", id("reef"))), q.terms.proposedExpiry);
+  });
+
+  for (const recovery of ["top-up", "restoration", "restoration after deadline"]) {
+    await scenario("insufficient funds after approval recover on " + recovery, async () => {
+      const q = await buy();
+      submitted = await execute((await preview(q)).call);
+      await wallet.writeContract({ address: paymentToken, abi: erc20Abi, functionName: "transfer",
+        args: [treasury.address, 490n * unit] });
+      await stack.settle();
+      assert.equal((await resume(q, submitted)).status, "insufficient_funds");
+      assert.equal(paymentState(q).proofs, 1);
+      if (recovery === "top-up") {
+        lag = numberToHex((await publicClient.getBlock()).number);
+        await fund(20n * unit);
+        assert.equal((await resume(q)).reason, "heads_unsettled");
+        assert.equal(paymentState(q).held, 0);
+        lag = undefined;
+      } else {
+        corrupt = "orphan";
+        assert.equal((await resume(q)).reason, "receipt_unconfirmed");
+        assert.equal(paymentState(q).held, 1);
+        corrupt = undefined;
+        await fund(20n * unit);
+      }
+      if (recovery !== "restoration after deadline") {
+        const ready = await resume(q);
+        assert.equal(ready.status, "ready");
+        assert.equal(ready.call.method, "register");
+        assert.equal(paymentState(q).held, 0);
+      }
+      await at(BigInt(q.deadline) + 1n);
+      assert.equal((await resume(q, undefined, 409)).error, "deadline_expired");
+      assert.equal(paymentState(q).held, 0);
+      assert.equal((await preview(await buy())).call.method, "register");
+    });
+  }
+
+  for (const outage of [true, false]) {
+    await scenario("one shared approval settles " + (outage ? "after an outage" : "across simultaneous hints"), async () => {
+      const first = await buy();
+      const approval = await preview(first);
+      if (outage) await approve(1n);
+      else await stack.settle();
+      const second = await buy();
+      assert.notEqual(first.quoteId, second.quoteId);
+      const initial = await preview(second);
+      const shared = outage ? await resume(second, await execute(initial.call)) : initial;
+      assert.deepEqual(shared.call, approval.call);
+      const hash = await execute(approval.call);
+      let winner = first, other = second;
+      if (outage) {
+        corrupt = "outage";
+        await resume(first, hash, 503);
+        await resume(second, hash, 503);
+        corrupt = undefined;
+        assert.equal(paymentState(first).held, 1);
+        assert.equal(paymentState(second).held, 1);
+        assert.equal((await resume(first)).status, "ready");
+      } else {
+        const results = await Promise.all([resume(first, hash), resume(second, hash)]);
+        assert.deepEqual(results.map(r => r.reason ?? r.status).sort(), ["progress_changed", "ready"]);
+        if (results[1].status === "ready") [winner, other] = [second, first];
+      }
+      assert.equal(paymentState(winner).proofs, 1);
+      // A competing receipt claim cannot erase a previously confirmed reset.
+      assert.equal(paymentState(other).proofs, outage ? 1 : 0);
+      assert.equal(paymentState(winner).held, 0);
+      assert.equal(paymentState(other).held, 0);
+      assert.equal((await resume(other, hash, 409)).error, "already_consumed");
+      assert.equal((await resume(other, undefined, 409)).error, "already_consumed");
+      assert.equal((await resume(winner)).call.method, "register");
+    });
+  }
+
+  await scenario("a shared hash cannot release an independent hold on the other quote", async () => {
+    const first = await buy();
+    const approval = await preview(first);
+    await stack.settle();
+    const other = await buy();
+    assert.deepEqual((await preview(other)).call, approval.call);
+    const hash = await execute(approval.call);
+    assert.equal((await resume(other)).reason, "missing_transaction_hash");
+    corrupt = "outage";
+    await resume(other, hash, 503);
+    corrupt = undefined;
+    assert.equal((await resume(first, hash)).reason, "reconcile_previous_payment");
+    assert.equal(paymentState(first).proofs, 0);
+    assert.equal(paymentState(other).held, 1);
+    assert.equal((await resume(other)).call.method, "register");
+    assert.equal((await resume(first, undefined, 409)).error, "already_consumed");
+  });
 
   for (const initial of [0n, 1n]) {
     await scenario("balance-only lag is transient during " + (initial ? "reset" : "approval"), async () => {

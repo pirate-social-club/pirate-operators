@@ -90,6 +90,12 @@ export function paymentStore(path: string) {
           for (const proof of progress.confirmed.slice(plan.progress.confirmed.length)) {
             check(db.prepare("INSERT OR IGNORE INTO member_settlement VALUES (?,?,?)")
               .run(plan.scope.chainId, proof.hashTx, plan.quoteId).changes === 1, "already_consumed");
+            // A second quote waiting solely on this receipt has lost the claim.
+            // Preserve prior proofs and never release an independent hold.
+            db.prepare(`UPDATE member_payment SET held_payment=NULL, version=version+1,
+                progress=json_object('confirmed', json_extract(progress,'$.confirmed'), 'conflict','already_consumed')
+              WHERE held_payment=? AND id<>? AND json_extract(progress,'$.pending')=?
+                AND json_extract(progress,'$.hold') IS NULL`).run(key, plan.quoteId, proof.hashTx);
           }
           if (progress.step && !held && !progress.conflict) {
             evidence(!db.prepare("SELECT 1 FROM member_payment WHERE held_payment=? AND id<>?")

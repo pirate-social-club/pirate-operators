@@ -91,8 +91,9 @@ async function verifyEffects(v: Verified, plan: Plan, step: Step, receipt: Trans
 }
 
 export async function canonical(v: Verified, pin: Pin) {
-  const block = await v.reader.client.getBlock({ blockNumber: pin.number });
-  evidence(block.hash === pin.hash && block.number === pin.number, "checkpoint_orphaned");
+  evidence(pin.number <= v.reader.block.number, "checkpoint_orphaned");
+  const block = await v.reader.client.getBlock({ blockNumber: pin.number }).catch(() => null);
+  evidence(block?.hash === pin.hash && block.number === pin.number, "checkpoint_orphaned");
 }
 
 // Check for an already executed handoff before evaluating fresh eligibility.
@@ -143,12 +144,16 @@ export async function confirm(v: Verified, plan: Plan, step: Step, hash: Hex, la
 
 export async function verifyHistory(v: Verified, plan: Plan) {
   await canonical(v, plan.pin);
-  let previous: Proof | undefined;
+  const confirmed: Proof[] = [];
   for (const proof of plan.progress.confirmed) {
-    const current = await confirm(v, plan, proof, proof.hashTx, previous);
-    evidence(isDeepStrictEqual(current, proof), "checkpoint_orphaned");
-    previous = proof;
+    const current = await confirm(v, plan, proof, proof.hashTx, confirmed.at(-1));
+    // A re-included transaction can move. Recheck its full input and effects
+    // above, then allow only the canonical location to differ.
+    const { number, hash, transactionIndex } = current;
+    evidence(isDeepStrictEqual(current, { ...proof, number, hash, transactionIndex }), "checkpoint_orphaned");
+    confirmed.push(current);
   }
+  return confirmed;
 }
 
 export async function drift(v: Verified, latest: PinnedV4Reader, plan: Plan, expiry: bigint) {

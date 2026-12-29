@@ -202,12 +202,15 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
         }
         requireV4(row && order && scope, "invalid_config");
         if (plan) {
-          await verifyHistory(v, plan);
           const p = plan.progress;
-          next = p;
+          const confirmed = await verifyHistory(v, plan);
+          next = equal(confirmed, p.confirmed) ? p : { ...p, confirmed };
+          // With no outstanding handoff, verified history resolves the hold.
+          // A missing hash for an issued call still needs explicit evidence.
+          if (p.hold && !p.step && !p.pending) next = { ...p, confirmed, hold: undefined };
           if (p.pending && p.step) {
-            const proof = await confirm(v, plan, p.step, p.pending, p.confirmed.at(-1));
-            next = { confirmed: [...p.confirmed, proof] };
+            const proof = await confirm(v, plan, p.step, p.pending, confirmed.at(-1));
+            next = { confirmed: [...confirmed, proof] };
           }
           const last = next.confirmed.at(-1);
           if (last?.expiry !== undefined) {
@@ -226,9 +229,11 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
         const outstanding = next?.step;
         // An approval cannot move funds. Wait for an unrelated balance change
         // without requiring a hash for a step that has not taken effect.
-        if (money.balance !== tip.balance && outstanding?.allowance === money.allowance &&
-            (outstanding.method === "approve" || outstanding.method === "reset")) {
+        const unsignedApproval = outstanding?.allowance === money.allowance &&
+          (outstanding.method === "approve" || outstanding.method === "reset");
+        if (money.balance !== tip.balance && (!outstanding || unsignedApproval)) {
           await finish();
+          if (plan && next && !plan.progress.pending && next !== plan.progress) store.save(plan, next);
           return json({ status: "waiting", reason: "heads_unsettled", ...pins, approvalWarning });
         }
         evidence(money.balance === tip.balance, "heads_unsettled");
@@ -279,7 +284,7 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
             (p.step || p.confirmed.length) && !p.pending && p.hold !== error.message) {
           store.save(plan, { ...p, hold: error.message });
         }
-        if (error.status === 409 && p.step && error.message !== "already_consumed") {
+        if (error.status === 409 && (p.step || (next && next !== p)) && error.message !== "already_consumed") {
           store.save(plan, { ...(next ?? p), conflict: error.message });
         }
       }
