@@ -518,10 +518,18 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
       await stack.publicClient.call({ account: acctAddr, to: call.to, data: call.data });
       assert.fail("expected LotMismatch revert");
     } catch (e) {
-      const m = /(0x[0-9a-fA-F]{8,})/.exec(JSON.stringify(e, (_, v) => (typeof v === "bigint" ? String(v) : v)) + String(e));
-      errData = m?.[1] as Hex | undefined;
+      let cur: unknown = e;
+      while (cur && typeof cur === "object") {
+        const obj = cur as Record<string, unknown>;
+        if (typeof obj.data === "string" && /^0x[0-9a-fA-F]{136}$/.test(obj.data)) { errData = obj.data as Hex; break; }
+        cur = obj.cause;
+      }
+      if (!errData) {
+        const m = /(0x[0-9a-fA-F]{136})/.exec(String(e));
+        errData = m?.[1] as Hex | undefined;
+      }
     }
-    assert.ok(errData, "expected revert data");
+    assert.ok(errData, "expected 68-byte LotMismatch revert data");
     assert.equal(decodeErrorResult({ abi: sharedFallingAuctionV5Abi, data: errData }).errorName, "LotMismatch");
   }
   const balAfter = (await stack.publicClient.readContract({
