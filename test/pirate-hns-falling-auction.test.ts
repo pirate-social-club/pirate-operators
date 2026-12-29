@@ -912,15 +912,12 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   // 1. Absent lot (LOT_STATUS.None) before deadline returns waiting/lot_not_confirmed (no paidNothing), then settles once lot & tx confirm!
   const absentIntentId = `0x${"77".repeat(32)}` as Hex;
   const curHead = await stack.publicClient.getBlock({ blockTag: "safe" });
+  const revStored = store.get(revBuyIntentId)!;
+  assert.equal(revStored.payload.kind, "buy");
   const absentIntent = store.create({
     intentId: absentIntentId,
-    scope: store.get(revBuyIntentId)!.scope,
-    payload: {
-      ...((store.get(revBuyIntentId)!.payload) as Extract<typeof store extends { get(id: Hex): infer R } ? NonNullable<R>["payload"] : never, { kind: "buy" }>),
-      lotId: 99n,
-      deadline: curHead.timestamp + 600n,
-      lotEndTime: curHead.timestamp + 1000n,
-    },
+    scope: revStored.scope,
+    payload: { ...revStored.payload, lotId: 99n, deadline: curHead.timestamp + 600n, lotEndTime: curHead.timestamp + 1000n },
     pin: { number: curHead.number, hash: curHead.hash },
     createdAtMs: Date.now(),
   });
