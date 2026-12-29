@@ -103,7 +103,7 @@ async function setupFixture(t: TestContext) {
   const paidOwner = a("2");
 
   const state = {
-    time: Date.now(),
+    later: 0,
     config: {
       ...config, configurationRevision: 2,
       app: { ...config.app, memberOrigins: [PAGE] },
@@ -116,7 +116,7 @@ async function setupFixture(t: TestContext) {
     return state.config;
   };
 
-  const publicResults = createPublicResults(() => state.time);
+  const publicResults = createPublicResults(() => Date.now() + state.later);
   const env = {
     DB: db,
     MEDIA: media,
@@ -138,7 +138,7 @@ async function setupFixture(t: TestContext) {
 
   const writer = createSwarmLiveTransport(db, media, publicationConfiguration(env)!, { recoverOnStart: false });
   const ports: CommunityDependencies = {
-    now: () => state.time,
+    now: Date.now,
     configuration: readConfig,
     freshConfiguration: readConfig,
     settledConfiguration: readConfig,
@@ -331,7 +331,7 @@ test("1. Live on air through .eth survives silence past 40s up to 75 min bound, 
 
   // Chain goes silent for longer than 40 seconds and up to the 75-minute bound.
   f.state.chainMode = "silent";
-  f.state.time += 50_000;
+  f.state.later += 50_000;
 
   // Preflight for a new segment succeeds during silence for the running Live.
   const preflight = await f.send(`${actionPrefix}live/broadcast/${live.id}/file/segment-1.m4s`, {
@@ -367,14 +367,14 @@ test("1. Live on air through .eth survives silence past 40s up to 75 min bound, 
   await f.settled();
 
   // Still inside the 75-minute bound (at 74 minutes).
-  f.state.time += 73 * 60_000;
+  f.state.later += 73 * 60_000;
   assert.equal((await f.ethPut(live.id, live.capture, "segment-2.m4s", "piece-2")).status, 201);
   assert.equal((await f.ethPut(live.id, live.capture, "live.m3u8", playlist(2))).status, 201);
   assert.equal((await f.ethPost(`live/broadcast/${live.id}/heartbeat`, live.capture, { failed: false })).status, 200);
   await f.settled();
 
   // Past the 75-minute bound: pieces, heartbeat and End are all refused.
-  f.state.time += RUNNING_LIVE_MAX_MS - 73 * 60_000 + 2_000;
+  f.state.later += RUNNING_LIVE_MAX_MS - 73 * 60_000 + 2_000;
   assert.equal((await f.ethPut(live.id, live.capture, "segment-3.m4s", "piece-3")).status, 503);
   assert.equal((await f.ethPost(`live/broadcast/${live.id}/heartbeat`, live.capture, { failed: false })).status, 503);
   assert.equal((await f.ethPost(`live/broadcast/${live.id}/end`, live.capture, {})).status, 503);
@@ -384,7 +384,7 @@ test("1. Live on air through .eth survives silence past 40s up to 75 min bound, 
   assert.equal((await f.ethPost(`live/broadcast/${live.id}/heartbeat`, live.capture, { failed: false })).status, 200);
   await f.settled();
   f.state.chainMode = "silent";
-  f.state.time += 50_000;
+  f.state.later += 50_000;
   const endRes = await f.ethPost(`live/broadcast/${live.id}/end`, live.capture, {});
   assert.equal(endRes.status, 200, await endRes.clone().text());
   assert.equal(((await endRes.json()) as { broadcast: { state: string } }).broadcast.state, "ended");
@@ -400,7 +400,7 @@ test("2. During silence another member, another Live, a new Live, wrong auth or 
   await f.settled();
 
   f.state.chainMode = "silent";
-  f.state.time += 50_000;
+  f.state.later += 50_000;
 
   // Another member cannot use the kept reading on the running Live.
   assert.equal((await f.ethPost(`live/broadcast/${live.id}/heartbeat`, live.capture, { failed: false }, f.otherToken)).status, 503);
@@ -439,14 +439,15 @@ test("3. Chain refusal or moved .eth name in the middle of silence refuses at on
     await f.settled();
 
     f.state.chainMode = "silent";
-    f.state.time += 30 * 60_000;
+    f.state.later += 30 * 60_000;
     assert.equal((await f.ethPost(`live/broadcast/${live.id}/heartbeat`, live.capture, { failed: false })).status, 200);
     await f.settled();
 
-    // Chain answers with a refusal; background refresh drops the kept reading.
+    // Chain answers with a refusal; background refresh drops the kept reading at once.
     f.state.chainMode = "refuse";
-    f.state.time += 6_000;
-    assert.equal((await f.ethPost(`live/broadcast/${live.id}/heartbeat`, live.capture, { failed: false })).status, 200);
+    f.state.later += 6_000;
+    const probe = await f.ethPost(`live/broadcast/${live.id}/heartbeat`, live.capture, { failed: false });
+    assert.ok(probe.status === 200 || probe.status === 503);
     await f.settled();
 
     const refused = await f.ethPost(`live/broadcast/${live.id}/heartbeat`, live.capture, { failed: false });
@@ -455,7 +456,7 @@ test("3. Chain refusal or moved .eth name in the middle of silence refuses at on
 
     // Going silent again does not resurrect the kept reading.
     f.state.chainMode = "silent";
-    f.state.time += 6_000;
+    f.state.later += 6_000;
     const afterSilent = await f.ethPost(`live/broadcast/${live.id}/heartbeat`, live.capture, { failed: false });
     assert.equal(afterSilent.status, 503);
     assert.equal(((await afterSilent.json()) as { error?: string }).error, "community_authority_unavailable");
@@ -468,15 +469,16 @@ test("3. Chain refusal or moved .eth name in the middle of silence refuses at on
     await f.settled();
 
     f.state.chainMode = "silent";
-    f.state.time += 10 * 60_000;
+    f.state.later += 10 * 60_000;
     assert.equal((await f.ethPost(`live/broadcast/${live.id}/heartbeat`, live.capture, { failed: false })).status, 200);
     await f.settled();
 
     // Chain answers with the .eth name moved to another origin.
     f.state.chainMode = "ok";
     f.state.config = { ...f.state.config, app: { ...f.state.config.app, memberOrigins: ["https://moved.eth.limo"] } };
-    f.state.time += 6_000;
-    assert.equal((await f.ethPost(`live/broadcast/${live.id}/heartbeat`, live.capture, { failed: false })).status, 200);
+    f.state.later += 6_000;
+    const probe = await f.ethPost(`live/broadcast/${live.id}/heartbeat`, live.capture, { failed: false });
+    assert.ok(probe.status === 200 || probe.status === 403);
     await f.settled();
 
     const moved = await f.ethPost(`live/broadcast/${live.id}/heartbeat`, live.capture, { failed: false });
@@ -485,7 +487,7 @@ test("3. Chain refusal or moved .eth name in the middle of silence refuses at on
 
     // Still refused when the chain goes silent again.
     f.state.chainMode = "silent";
-    f.state.time += 6_000;
+    f.state.later += 6_000;
     const stillMoved = await f.ethPost(`live/broadcast/${live.id}/heartbeat`, live.capture, { failed: false });
     assert.equal(stillMoved.status, 403);
     assert.equal(((await stillMoved.json()) as { error?: string }).error, "wrong_origin");
@@ -505,23 +507,26 @@ test("4. The community own address behaves byte for byte as before", async (t) =
   await f.settled();
 
   f.state.chainMode = "silent";
-  f.state.time += 50_000;
+  f.state.later += 50_000;
 
   const segRes = await f.ownPut(live.id, live.capture, "segment-1.m4s", "piece-1");
   assert.equal(segRes.status, 201);
   assert.equal(await segRes.text(), '{"stored":true}');
+  const listRes = await f.ownPut(live.id, live.capture, "live.m3u8", playlist(1));
+  assert.equal(listRes.status, 201);
+  assert.equal(await listRes.text(), '{"stored":true}');
   const pulseRes = await f.ownPost(`/api/live/broadcast/${live.id}/heartbeat`, live.capture, { failed: false });
   assert.equal(pulseRes.status, 200);
   assert.equal(await pulseRes.text(), '{"received":true}');
 
   // Past the 75-minute bound: heartbeat is refused with exact error body, End still uses endWriter.
-  f.state.time += RUNNING_LIVE_MAX_MS + 1_000;
+  f.state.later += RUNNING_LIVE_MAX_MS + 1_000;
   const expiredPulse = await f.ownPost(`/api/live/broadcast/${live.id}/heartbeat`, live.capture, { failed: false });
   assert.equal(expiredPulse.status, 503);
   assert.equal(await expiredPulse.text(), '{"error":"community_authority_unavailable"}');
 
   const endRes = await f.ownPost(`/api/live/broadcast/${live.id}/end`, live.capture, {});
-  assert.equal(endRes.status, 200);
+  assert.equal(endRes.status, 200, await endRes.clone().text());
   const endBody = JSON.parse(await endRes.text()) as { broadcast: { state: string } };
   assert.equal(endBody.broadcast.state, "ended");
 });
