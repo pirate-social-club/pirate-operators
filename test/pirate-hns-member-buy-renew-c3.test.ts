@@ -410,7 +410,7 @@ async function createMockChainFixture(t: TestContext) {
               }),
             };
           case "currentToken": {
-            const [ns, label] = decoded.args;
+            const [ns, label] = decoded.args as readonly [Hex, string];
             const st = tokensByKey.get(nameMapKey(ns, label));
             return {
               result: encodeFunctionResult({
@@ -421,7 +421,7 @@ async function createMockChainFixture(t: TestContext) {
             };
           }
           case "reservedFor": {
-            const [ns, label] = decoded.args;
+            const [ns, label] = decoded.args as readonly [Hex, string];
             const st = tokensByKey.get(nameMapKey(ns, label));
             return {
               result: encodeFunctionResult({
@@ -432,7 +432,7 @@ async function createMockChainFixture(t: TestContext) {
             };
           }
           case "quotePaid": {
-            const [ns, label, yrs] = decoded.args;
+            const [ns, label, yrs] = decoded.args as readonly [Hex, string, number];
             const st = tokensByKey.get(nameMapKey(ns, label));
             const primaryPrice = st?.primaryPrice ?? 25_000_000n;
             const annualRenewalPrice = st?.annualRenewalPrice ?? 5_000_000n;
@@ -459,7 +459,7 @@ async function createMockChainFixture(t: TestContext) {
             };
           }
           case "registrant": {
-            const [tokenId] = decoded.args;
+            const [tokenId] = decoded.args as readonly [bigint];
             const st = tokensById.get(tokenId);
             return {
               result: encodeFunctionResult({
@@ -470,7 +470,7 @@ async function createMockChainFixture(t: TestContext) {
             };
           }
           case "expiresAt": {
-            const [tokenId] = decoded.args;
+            const [tokenId] = decoded.args as readonly [bigint];
             const st = tokensById.get(tokenId);
             return {
               result: encodeFunctionResult({
@@ -481,7 +481,7 @@ async function createMockChainFixture(t: TestContext) {
             };
           }
           case "recordVersion": {
-            const [tokenId] = decoded.args;
+            const [tokenId] = decoded.args as readonly [bigint];
             const st = tokensById.get(tokenId);
             return {
               result: encodeFunctionResult({
@@ -492,7 +492,7 @@ async function createMockChainFixture(t: TestContext) {
             };
           }
           case "lockedRenewalPrice": {
-            const [tokenId] = decoded.args;
+            const [tokenId] = decoded.args as readonly [bigint];
             const st = tokensById.get(tokenId);
             return {
               result: encodeFunctionResult({
@@ -503,7 +503,7 @@ async function createMockChainFixture(t: TestContext) {
             };
           }
           case "lockedRoyaltyBps": {
-            const [tokenId] = decoded.args;
+            const [tokenId] = decoded.args as readonly [bigint];
             const st = tokensById.get(tokenId);
             return {
               result: encodeFunctionResult({
@@ -514,7 +514,7 @@ async function createMockChainFixture(t: TestContext) {
             };
           }
           case "register": {
-            const [ns, label] = decoded.args;
+            const [ns, label] = decoded.args as readonly [Hex, string];
             const st = tokensByKey.get(nameMapKey(ns, label));
             const nextGen = (st?.generation ?? 0n) + 1n;
             const nextTokenId = sharedTokenIdFor(sharedNameKeyFor(ns, label), nextGen);
@@ -543,7 +543,7 @@ async function createMockChainFixture(t: TestContext) {
               });
               return { error: { code: 3, message: "execution reverted", data: errData } };
             }
-            const [tokenId, , expectedExpiry] = decoded.args;
+            const [tokenId, , expectedExpiry] = decoded.args as readonly [bigint, number, bigint];
             const st = tokensById.get(tokenId);
             if (st && st.expiry !== expectedExpiry) {
               const errData = encodeErrorResult({
@@ -777,6 +777,13 @@ async function createMockChainFixture(t: TestContext) {
     advanceSafeToLatest: () => {
       safeBlockNumber = latestBlockNumber;
     },
+    setSafeBlockNumber: (n: bigint) => {
+      safeBlockNumber = n;
+    },
+    getSafeBlockNumber: () => safeBlockNumber,
+    source,
+    expectedSourceSha256,
+    rpcUrl,
     setAllowance: (wallet: Address, value: bigint) => {
       allowances.set(wallet.toLowerCase(), value);
     },
@@ -974,7 +981,22 @@ test("Paid Buy lifecycle: entrance guard, reservedFor rejection, reset->approve-
   assert.ok(quoteRes.data.approvalWarning);
   const quoteId = quoteRes.data.quoteId as Hex;
 
-  // Mine reset tx at latest (NOT safe yet) -> 200 waiting / receipt_unconfirmed.
+  // Mine an unrelated bogus tx at safe BEFORE resetHash, then mine resetHash above safe (unconfirmed).
+  const bogusResetHash = hexBlockHash("tx-reset-bogus-1");
+  fx.mineBlock([
+    {
+      hash: bogusResetHash,
+      from: OTHER_WALLET,
+      to: USDM_ASSET,
+      value: 0n,
+      input: "0xdeadbeef",
+      nonce: 1,
+      chainId: CHAIN_ID,
+      contractAddress: null,
+      status: "0x1",
+      logs: [],
+    },
+  ]);
   const resetHash = hexBlockHash("tx-reset-1");
   fx.mineBlock(
     [
@@ -1001,37 +1023,17 @@ test("Paid Buy lifecycle: entrance guard, reservedFor rejection, reset->approve-
   assert.equal(waitReset.data.reason, "receipt_unconfirmed");
   assert.equal(waitReset.data.pendingTxHash, resetHash);
 
-  // Submitting a bogus hash while a valid waiting pendingTxHash is stored returns 409 transaction_mismatch
-  // WITHOUT wiping the valid waiting pendingTxHash.
-  const bogusResetHash = hexBlockHash("tx-reset-bogus-1");
-  fx.mineBlock(
-    [
-      {
-        hash: bogusResetHash,
-        from: OTHER_WALLET,
-        to: USDM_ASSET,
-        value: 0n,
-        input: "0xdeadbeef",
-        nonce: 1,
-        chainId: CHAIN_ID,
-        contractAddress: null,
-        status: "0x1",
-        logs: [],
-      },
-    ],
-    { advanceSafe: true },
-  );
-  // Keep resetHash unconfirmed at safe by testing mismatch against a second unconfirmed tx first:
-  // wait — advancing safe above also confirmed resetHash's block! Let's instead test mismatch preservation
-  // cleanly on a separate waiting tx right below, and verify resetHash confirms here.
+  // Submitting bogusResetHash (confirmed at safe as a mismatch) while resetHash is still waiting above safe
+  // returns 409 transaction_mismatch WITHOUT wiping the valid waiting resetHash.
   const bogusWhileWaiting = await fx.callApi("/api/pirate-names/member/payments/resume", {
     body: { quoteId, transactionHash: bogusResetHash },
   });
   assert.equal(bogusWhileWaiting.status, 409);
   assert.equal(bogusWhileWaiting.data.error, "transaction_mismatch");
 
-  // Because bogusResetHash did NOT wipe the stored pendingTxHash (resetHash), calling resume without
-  // transactionHash still resolves resetHash and hands out exact approve(30_000_000)!
+  // Advance safe and update allowance to 0 -> calling resume without transactionHash still resolves the
+  // preserved resetHash and hands out exact approve(30_000_000)!
+  fx.advanceSafeToLatest();
   fx.setAllowance(MEMBER_WALLET_A, 0n);
   const approveStepRes = await fx.callApi("/api/pirate-names/member/payments/resume", {
     body: { quoteId },
@@ -1069,6 +1071,7 @@ test("Paid Buy lifecycle: entrance guard, reservedFor rejection, reset->approve-
     data: registerStepRes.data.call.data as Hex,
   });
   assert.equal(decodedReg.functionName, "register");
+  assert.ok(decodedReg.args);
   assert.equal(decodedReg.args[0], fx.nsFleet);
   assert.equal(decodedReg.args[1], "harbor");
   assert.equal(decodedReg.args[2], 2);
@@ -1164,6 +1167,7 @@ test("5-arg Renew lifecycle: exact expectedExpiry, ExpiryMismatch 409, free/grac
     data: quote1.data.call.data as Hex,
   });
   assert.equal(decodedRenew.functionName, "renew");
+  assert.ok(decodedRenew.args);
   assert.equal(decodedRenew.args.length, 5);
   assert.equal(decodedRenew.args[0], paidTokenId);
   assert.equal(decodedRenew.args[1], 2);
@@ -2347,4 +2351,264 @@ test("Live Anvil V5: paid buy, rollback replays in both orders, empty-DB restart
   assert.equal(liveReminders.data.reminders[2].name, "rem30d.cove");
   assert.equal(liveReminders.data.reminders[2].annualRenewalPrice, "4000000");
   assert.equal(sha256File(claimsDbPath), claimsHashBeforeRem);
+});
+
+test("Round 1 review regressions: lagging safe pin preservation, multi-pending hash retention, community scope isolation, executedTerms on reduced Buy, and fail-closed CSRF", async (t) => {
+  const fx = await createMockChainFixture(t);
+  const expiry = fx.getNow() + 20n * 86_400n;
+  const tokenId = sharedTokenIdFor(sharedNameKeyFor(fx.nsFleet, "lagging"), 1n);
+
+  fx.setTokenState({
+    tld: "fleet",
+    namespaceId: fx.nsFleet,
+    label: "lagging",
+    generation: 1n,
+    tokenId,
+    status: NameStatusV5.Active,
+    holder: MEMBER_WALLET_A,
+    expiry,
+    recordVersion: 1n,
+    annualRenewalPrice: 0n,
+    primaryPrice: 0n,
+    royaltyBps: 0,
+    reservedFor: zeroAddress,
+    purchasable: false,
+  });
+
+  // Finding 1: Lagging safe head below quote A's settlement block must NOT drop proof or release settlement claim.
+  const qA = await fx.callApi("/api/pirate-names/member/payments/quote", {
+    body: { action: "renew", tld: "fleet", label: "lagging", years: 1, signerWallet: MEMBER_WALLET_A, deadlineSeconds: 600 },
+  });
+  const qB = await fx.callApi("/api/pirate-names/member/payments/quote", {
+    body: { action: "renew", tld: "fleet", label: "lagging", years: 1, signerWallet: MEMBER_WALLET_A, deadlineSeconds: 600 },
+  });
+  assert.equal(qA.status, 200);
+  assert.equal(qB.status, 200);
+
+  const settleTxHash = hexBlockHash("tx-lagging-safe-settle-1");
+  const settleBlock = fx.mineBlock([
+    {
+      hash: settleTxHash,
+      from: MEMBER_WALLET_A,
+      to: REGISTRY,
+      value: 0n,
+      input: qA.data.call.data as Hex,
+      nonce: 20,
+      chainId: CHAIN_ID,
+      contractAddress: null,
+      status: "0x1",
+      logs: [renewedLog({ tokenId, expiry: expiry + YEAR_SEC, payer: MEMBER_WALLET_A, cost: 0n }, 0)],
+    },
+  ]);
+  const settledA = await fx.callApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: qA.data.quoteId, transactionHash: settleTxHash },
+  });
+  assert.equal(settledA.status, 200);
+  assert.equal(settledA.data.status, "settled");
+  assert.equal(settledA.data.executedTerms.cost, "0");
+  assert.equal(settledA.data.executedTerms.expiry, (expiry + YEAR_SEC).toString());
+
+  // Lag safe head below settleBlock.number -> resume returns 200 waiting / heads_unsettled, keeping proof & claim intact!
+  fx.setSafeBlockNumber(settleBlock.number - 1n);
+  const laggingRes = await fx.callApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: qA.data.quoteId },
+  });
+  assert.equal(laggingRes.status, 200);
+  assert.equal(laggingRes.data.status, "waiting");
+  assert.equal(laggingRes.data.reason, "heads_unsettled");
+
+  // Once safe catches up, quote B still gets 409 settlement_tx_already_claimed and quote A remains settled.
+  fx.advanceSafeToLatest();
+  const claimStolen = await fx.callApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: qB.data.quoteId, transactionHash: settleTxHash },
+  });
+  assert.equal(claimStolen.status, 409);
+  assert.equal(claimStolen.data.error, "settlement_tx_already_claimed");
+  const stillSettledA = await fx.callApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: qA.data.quoteId },
+  });
+  assert.equal(stillSettledA.status, 200);
+  assert.equal(stillSettledA.data.status, "settled");
+
+  // Finding 2: Unconfirmed bogus/unrelated hash submitted while real renewal hash is waiting above safe
+  // must NOT overwrite the real waiting hash; once safe catches up, resume settles the real renewal automatically.
+  const tokenMulti = sharedTokenIdFor(sharedNameKeyFor(fx.nsFleet, "multipend"), 1n);
+  fx.setTokenState({
+    tld: "fleet",
+    namespaceId: fx.nsFleet,
+    label: "multipend",
+    generation: 1n,
+    tokenId: tokenMulti,
+    status: NameStatusV5.Active,
+    holder: MEMBER_WALLET_A,
+    expiry,
+    recordVersion: 1n,
+    annualRenewalPrice: 0n,
+    primaryPrice: 0n,
+    royaltyBps: 0,
+    reservedFor: zeroAddress,
+    purchasable: false,
+  });
+  const qMulti = await fx.callApi("/api/pirate-names/member/payments/quote", {
+    body: { action: "renew", tld: "fleet", label: "multipend", years: 1, signerWallet: MEMBER_WALLET_A },
+  });
+  assert.equal(qMulti.status, 200);
+  const realHash = hexBlockHash("tx-multipend-real");
+  const unrelatedApprovalHash = hexBlockHash("tx-multipend-unrelated-approval");
+  fx.mineBlock(
+    [
+      {
+        hash: realHash,
+        from: MEMBER_WALLET_A,
+        to: REGISTRY,
+        value: 0n,
+        input: qMulti.data.call.data as Hex,
+        nonce: 21,
+        chainId: CHAIN_ID,
+        contractAddress: null,
+        status: "0x1",
+        logs: [renewedLog({ tokenId: tokenMulti, expiry: expiry + YEAR_SEC, payer: MEMBER_WALLET_A, cost: 0n }, 0)],
+      },
+      {
+        hash: unrelatedApprovalHash,
+        from: MEMBER_WALLET_A,
+        to: USDM_ASSET,
+        value: 0n,
+        input: "0x095ea7b3",
+        nonce: 22,
+        chainId: CHAIN_ID,
+        contractAddress: null,
+        status: "0x1",
+        logs: [],
+      },
+    ],
+    { advanceSafe: false },
+  );
+  const wait1 = await fx.callApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: qMulti.data.quoteId, transactionHash: realHash },
+  });
+  assert.equal(wait1.status, 200);
+  assert.equal(wait1.data.status, "waiting");
+  const wait2 = await fx.callApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: qMulti.data.quoteId, transactionHash: unrelatedApprovalHash },
+  });
+  assert.equal(wait2.status, 200);
+  assert.equal(wait2.data.status, "waiting");
+  assert.equal(wait2.data.pendingTxHashes.length, 2);
+
+  // Advance safe and call resume WITHOUT resubmitting realHash -> drops unrelatedApprovalHash and settles realHash!
+  fx.advanceSafeToLatest();
+  const autoSettled = await fx.callApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: qMulti.data.quoteId },
+  });
+  assert.equal(autoSettled.status, 200);
+  assert.equal(autoSettled.data.status, "settled");
+  assert.equal(autoSettled.data.executedTerms.expiry, (expiry + YEAR_SEC).toString());
+
+  // Finding 3: Second community with its own scope-matched claims DB reusing the same payment store DB
+  // must receive 404 quote_not_found for the first community's quoteId.
+  const otherCommunityId: Hex = `0x${"ef".repeat(32)}`;
+  const otherDir = mkdtempSync(join(tmpdir(), "member-payment-c3-other-comm-"));
+  const otherClaimsDbPath = join(otherDir, "claims.sqlite");
+  t.after(() => rmSync(otherDir, { recursive: true, force: true }));
+  const otherDb = new DatabaseSync(otherClaimsDbPath);
+  otherDb.exec(readFileSync(new URL("../schema/pirate-name-claims-v4.sql", import.meta.url), "utf8"));
+  otherDb
+    .prepare("INSERT INTO pirate_v5_db_scope VALUES (1, ?, ?, ?, ?, 0)")
+    .run(otherCommunityId, CHAIN_ID, REGISTRY.toLowerCase(), "1");
+  otherDb
+    .prepare(
+      `INSERT INTO pirate_v4_tlds (tld, namespace_id, sort_order, claims_enabled, retired, enrollment_epoch, updated_at_ms)
+       VALUES ('fleet', ?, 0, 1, 0, 1, 0)`,
+    )
+    .run(fx.nsFleet);
+  otherDb.close();
+
+  const crossCommunityResume = await fx.callApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: qA.data.quoteId },
+    options: { communityId: otherCommunityId, claimsDbPath: otherClaimsDbPath },
+  });
+  assert.equal(crossCommunityResume.status, 404);
+  assert.equal(crossCommunityResume.data.error, "quote_not_found");
+
+  // Finding 4: Buy signed at 25_000_000 / 5_000_000 renewal, settled after price reduction to 12_000_000 / 2_000_000
+  // reports actual executedTerms on BOTH initial settlement and subsequent settled reads alongside residual allowance.
+  fx.setAllowance(MEMBER_WALLET_A, 25_000_000n);
+  const qBuyReduce = await fx.callApi("/api/pirate-names/member/payments/quote", {
+    body: { action: "buy", tld: "fleet", label: "reducedbuy", years: 1, signerWallet: MEMBER_WALLET_A },
+  });
+  assert.equal(qBuyReduce.status, 200);
+  assert.equal(qBuyReduce.data.call.kind, "register");
+  assert.equal(qBuyReduce.data.totalCost, "25000000");
+  assert.equal(qBuyReduce.data.annualRenewalPrice, "5000000");
+
+  const reducedTokenId = sharedTokenIdFor(sharedNameKeyFor(fx.nsFleet, "reducedbuy"), 1n);
+  const reducedExpiry = fx.getNow() + YEAR_SEC;
+  const reducedTxHash = hexBlockHash("tx-reduced-buy-1");
+  fx.mineBlock([
+    {
+      hash: reducedTxHash,
+      from: MEMBER_WALLET_A,
+      to: REGISTRY,
+      value: 0n,
+      input: qBuyReduce.data.call.data as Hex,
+      nonce: 23,
+      chainId: CHAIN_ID,
+      contractAddress: null,
+      status: "0x1",
+      logs: [
+        transferLog(MEMBER_WALLET_A, REGISTRY, 12_000_000n, 0),
+        nameRegisteredLog(
+          {
+            namespaceId: fx.nsFleet,
+            label: "reducedbuy",
+            tokenId: reducedTokenId,
+            generation: 1n,
+            recipient: MEMBER_WALLET_A,
+            payer: MEMBER_WALLET_A,
+            expiry: reducedExpiry,
+            primaryPrice: 12_000_000n,
+            annualRenewalPrice: 2_000_000n,
+            royaltyBps: 300,
+            cost: 12_000_000n,
+          },
+          1,
+        ),
+      ],
+    },
+  ]);
+  fx.setAllowance(MEMBER_WALLET_A, 13_000_000n);
+
+  const settledBuyInitial = await fx.callApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: qBuyReduce.data.quoteId, transactionHash: reducedTxHash },
+  });
+  const settledBuyFollowup = await fx.callApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: qBuyReduce.data.quoteId },
+  });
+  for (const res of [settledBuyInitial, settledBuyFollowup]) {
+    assert.equal(res.status, 200);
+    assert.equal(res.data.status, "settled");
+    assert.equal(res.data.totalCost, "25000000");
+    assert.equal(res.data.annualRenewalPrice, "5000000");
+    assert.equal(res.data.executedTerms.cost, "12000000");
+    assert.equal(res.data.executedTerms.primaryPrice, "12000000");
+    assert.equal(res.data.executedTerms.annualRenewalPrice, "2000000");
+    assert.equal(res.data.executedTerms.royaltyBps, 300);
+    assert.equal(res.data.residualAllowance, "13000000");
+  }
+
+  // Finding 5: Fail-closed CSRF on POST when neither verifyCsrf nor auth.csrfVerified === true is provided.
+  const failClosedCsrf = await fx.callApi("/api/pirate-names/member/payments/quote", {
+    body: { action: "renew", tld: "fleet", label: "lagging", years: 1, signerWallet: MEMBER_WALLET_A },
+    options: {
+      verifyCsrf: undefined,
+      authenticate: async () => ({
+        status: "authenticated",
+        subject: "member-subject-1",
+        linkedWallets: [MEMBER_WALLET_A],
+      }),
+    },
+  });
+  assert.equal(failClosedCsrf.status, 403);
+  assert.equal(failClosedCsrf.data.error, "csrf_failed");
 });

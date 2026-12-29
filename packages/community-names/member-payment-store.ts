@@ -12,10 +12,11 @@ import type {
 } from "./member-payment-evidence.ts";
 
 export type MemberPaymentStatus = "open" | "settled" | "reverted" | "expired" | "conflict";
+export const MAX_PENDING_TX_HASHES = 8;
 
 export interface MemberPaymentProgress {
   readonly handedOutStep: UnsignedPaymentStep | null;
-  readonly pendingTxHash: Hex | null;
+  readonly pendingTxHashes: readonly Hex[];
   readonly confirmedSteps: readonly ConfirmedPaymentStepProof[];
   readonly status: MemberPaymentStatus;
   readonly conflictReason: string | null;
@@ -47,9 +48,7 @@ export interface MemberPaymentStore {
 const ALLOWED_TABLES = new Set(["member_payment_intent", "member_payment_settlement_claim"]);
 
 function encodeJson(value: unknown): string {
-  return JSON.stringify(value, (_, item) =>
-    typeof item === "bigint" ? { $integer: item.toString() } : item,
-  );
+  return JSON.stringify(value, (_, item) => (typeof item === "bigint" ? { $integer: item.toString() } : item));
 }
 
 function decodeJson<T>(raw: string): T {
@@ -60,32 +59,46 @@ function decodeJson<T>(raw: string): T {
   ) as T;
 }
 
+function normalizeProgress(raw: MemberPaymentProgress & { pendingTxHash?: Hex | null }): MemberPaymentProgress {
+  const list = Array.isArray(raw.pendingTxHashes)
+    ? raw.pendingTxHashes
+    : raw.pendingTxHash
+      ? [raw.pendingTxHash]
+      : [];
+  const seen = new Set<string>();
+  const deduped: Hex[] = [];
+  for (const h of list) {
+    const key = h.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      deduped.push(key as Hex);
+    }
+  }
+  return {
+    handedOutStep: raw.handedOutStep,
+    pendingTxHashes: deduped.slice(-MAX_PENDING_TX_HASHES),
+    confirmedSteps: raw.confirmedSteps ?? [],
+    status: raw.status,
+    conflictReason: raw.conflictReason ?? null,
+  };
+}
+
 /** Dedicated local SQLite store. Refuses to install tables into a claims or policy database. */
 export function sqliteMemberPaymentStore(path: string): MemberPaymentStore {
   function use<T>(run: (db: DatabaseSync) => T): T {
     const db = new DatabaseSync(path);
     try {
       db.exec("PRAGMA busy_timeout = 1000;");
-      const foreign = db
-        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")
-        .all() as Array<{ name: string }>;
-      for (const row of foreign) {
-        if (!ALLOWED_TABLES.has(String(row.name))) {
-          throw new Error("dedicated_payment_store_required");
-        }
+      const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all() as Array<{ name: string }>;
+      for (const row of tables) {
+        if (!ALLOWED_TABLES.has(String(row.name))) throw new Error("dedicated_payment_store_required");
       }
       db.exec(`
         CREATE TABLE IF NOT EXISTS member_payment_intent (
-          id TEXT PRIMARY KEY,
-          immutable TEXT NOT NULL,
-          progress TEXT NOT NULL,
-          version INTEGER NOT NULL
+          id TEXT PRIMARY KEY, immutable TEXT NOT NULL, progress TEXT NOT NULL, version INTEGER NOT NULL
         ) STRICT;
         CREATE TABLE IF NOT EXISTS member_payment_settlement_claim (
-          chain_id INTEGER NOT NULL,
-          tx_hash TEXT NOT NULL,
-          quote_id TEXT NOT NULL,
-          step_kind TEXT NOT NULL,
+          chain_id INTEGER NOT NULL, tx_hash TEXT NOT NULL, quote_id TEXT NOT NULL, step_kind TEXT NOT NULL,
           PRIMARY KEY (chain_id, tx_hash)
         ) STRICT;
       `);
@@ -96,13 +109,12 @@ export function sqliteMemberPaymentStore(path: string): MemberPaymentStore {
   }
 
   function find(db: DatabaseSync, quoteId: Hex): StoredMemberPaymentIntent | undefined {
-    const row = db
-      .prepare("SELECT immutable, progress, version FROM member_payment_intent WHERE id = ?")
+    const row = db.prepare("SELECT immutable, progress, version FROM member_payment_intent WHERE id = ?")
       .get(quoteId.toLowerCase()) as { immutable: string; progress: string; version: number } | undefined;
     if (!row) return undefined;
     return {
       intent: decodeJson<MemberPaymentIntentRecord>(row.immutable),
-      progress: decodeJson<MemberPaymentProgress>(row.progress),
+      progress: normalizeProgress(decodeJson<MemberPaymentProgress>(row.progress)),
       version: Number(row.version),
     };
   }
@@ -113,9 +125,8 @@ export function sqliteMemberPaymentStore(path: string): MemberPaymentStore {
     create: (intent, initialProgress) =>
       use((db) => {
         const key = intent.quoteId.toLowerCase() as Hex;
-        db.prepare(
-          "INSERT INTO member_payment_intent (id, immutable, progress, version) VALUES (?, ?, ?, 0) ON CONFLICT(id) DO NOTHING",
-        ).run(key, encodeJson(intent), encodeJson(initialProgress));
+        db.prepare("INSERT INTO member_payment_intent (id, immutable, progress, version) VALUES (?, ?, ?, 0) ON CONFLICT(id) DO NOTHING")
+          .run(key, encodeJson(intent), encodeJson(normalizeProgress(initialProgress)));
         return find(db, key)!;
       }),
 
@@ -125,37 +136,24 @@ export function sqliteMemberPaymentStore(path: string): MemberPaymentStore {
         db.exec("BEGIN IMMEDIATE;");
         try {
           if (options?.releaseTxHashes?.length) {
-            const del = db.prepare(
-              "DELETE FROM member_payment_settlement_claim WHERE chain_id = ? AND tx_hash = ? AND quote_id = ?",
-            );
-            for (const txHash of options.releaseTxHashes) {
-              del.run(current.intent.chainId, txHash.toLowerCase(), key);
-            }
+            const del = db.prepare("DELETE FROM member_payment_settlement_claim WHERE chain_id = ? AND tx_hash = ? AND quote_id = ?");
+            for (const txHash of options.releaseTxHashes) del.run(current.intent.chainId, txHash.toLowerCase(), key);
           }
-
           if (options?.claimTx) {
             const claimHash = options.claimTx.txHash.toLowerCase();
-            const existing = db
-              .prepare(
-                "SELECT quote_id FROM member_payment_settlement_claim WHERE chain_id = ? AND tx_hash = ?",
-              )
+            const existing = db.prepare("SELECT quote_id FROM member_payment_settlement_claim WHERE chain_id = ? AND tx_hash = ?")
               .get(options.claimTx.chainId, claimHash) as { quote_id: string } | undefined;
             if (existing && existing.quote_id !== key) {
               db.exec("ROLLBACK;");
               return { ok: false, reason: "settlement_tx_already_claimed" };
             }
             if (!existing) {
-              db.prepare(
-                "INSERT INTO member_payment_settlement_claim (chain_id, tx_hash, quote_id, step_kind) VALUES (?, ?, ?, ?)",
-              ).run(options.claimTx.chainId, claimHash, key, options.claimTx.stepKind);
+              db.prepare("INSERT INTO member_payment_settlement_claim (chain_id, tx_hash, quote_id, step_kind) VALUES (?, ?, ?, ?)")
+                .run(options.claimTx.chainId, claimHash, key, options.claimTx.stepKind);
             }
           }
-
-          const updated = db
-            .prepare(
-              "UPDATE member_payment_intent SET progress = ?, version = version + 1 WHERE id = ? AND version = ?",
-            )
-            .run(encodeJson(next), key, current.version);
+          const updated = db.prepare("UPDATE member_payment_intent SET progress = ?, version = version + 1 WHERE id = ? AND version = ?")
+            .run(encodeJson(normalizeProgress(next)), key, current.version);
           if (updated.changes !== 1) {
             db.exec("ROLLBACK;");
             return { ok: false, reason: "version_conflict" };
@@ -163,11 +161,7 @@ export function sqliteMemberPaymentStore(path: string): MemberPaymentStore {
           db.exec("COMMIT;");
           return { ok: true, record: find(db, key)! };
         } catch (error) {
-          try {
-            db.exec("ROLLBACK;");
-          } catch {
-            // Ignore rollback errors after a failed statement.
-          }
+          try { db.exec("ROLLBACK;"); } catch { /* ignore */ }
           throw error;
         }
       }),
