@@ -4,6 +4,7 @@ import { nativeDigest } from "../packages/community/native-business-binding.ts";
 import { web2ApplicationRelease } from "./application-native-readback.ts";
 import { privatePlaybackOrigin } from "./private-playback-origin.ts";
 import { publicationConfiguration } from "./community-live-swarm.ts";
+import { LIVE_GRACE_MS, LIVE_SILENCE_MS } from "./community-live-health.ts";
 import { invalidPaidWriter } from "./community-live-writer.ts";
 import { sharePieceRead } from "./community-live-playlist-share.ts";
 import { heldAfterReturn } from "./return-hold.ts";
@@ -261,10 +262,17 @@ export function hasInstalledLiveAuthor(env: LinuxCommunityEnv) {
   return "COMMUNITY_LIVE_AUTHOR_SERVICE" in env;
 }
 
+export const SCHEDULED_LIVE_RECOVERY_MS = 15_000;
+
 export type InstalledLiveScope = {
   LIVE_PRIVATE_WRITER: PrivateLiveWriter;
   LIVE_SWARM_NODE_URL: string;
   LIVE_SWARM_FEED_PRIVATE_KEY?: string;
+};
+
+export type InstalledLiveRecoveryOptions = {
+  deadlineMs: number;
+  signal: AbortSignal;
 };
 
 /** Scoped author access for scheduled Live recovery alone. Never passed to
@@ -272,7 +280,7 @@ export type InstalledLiveScope = {
 export async function installedLiveRecovery(
   env: LinuxCommunityEnv,
   release: Release | undefined,
-  work: (scope: InstalledLiveScope) => Promise<void>,
+  work: (scope: InstalledLiveScope, options: InstalledLiveRecoveryOptions) => Promise<void>,
 ) {
   if (!hasInstalledLiveAuthor(env)) return;
   const held = async () => await upgradeHeld(env) || await heldAfterReturn(env, "broadcasts");
@@ -281,20 +289,29 @@ export async function installedLiveRecovery(
     "SELECT name FROM sqlite_master WHERE type='table' AND name='live_broadcasts'",
   ).first();
   if (!table) return;
+  const now = Date.now();
   const pending = await env.DB.prepare(
     `SELECT 1 FROM live_broadcasts
-     WHERE admission_state IN ('preparing','live')
+     WHERE (admission_state IN ('preparing','live')
+         AND json_valid(broadcast_json) AND (
+           (json_type(broadcast_json,'$.hostCapture.lastAtMs') IN ('integer','real')
+             AND json_extract(broadcast_json,'$.hostCapture.lastAtMs') + ${LIVE_SILENCE_MS + LIVE_GRACE_MS} <= ?)
+           OR (json_type(broadcast_json,'$.hostCapture.failedAtMs') IN ('integer','real')
+             AND json_extract(broadcast_json,'$.hostCapture.failedAtMs') + ${LIVE_GRACE_MS} <= ?)))
         OR (admission_state='ended' AND json_valid(broadcast_json) AND json_extract(broadcast_json,'$.replayPending')=1)
      LIMIT 1`,
-  ).first();
+  ).bind(now, now).first();
   if (!pending) return;
+  const deadlineMs = Date.now() + SCHEDULED_LIVE_RECOVERY_MS;
   const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error("live_recovery_deadline")), SCHEDULED_LIVE_RECOVERY_MS);
   try {
     const feedKey = env.LIVE_SWARM_FEED_PRIVATE_KEY;
     const author = privateAuthor(env, controller.signal, release, false, held);
     await author.verify();
-    await work({ ...author.scope, LIVE_SWARM_FEED_PRIVATE_KEY: feedKey });
+    await work({ ...author.scope, LIVE_SWARM_FEED_PRIVATE_KEY: feedKey }, { deadlineMs, signal: controller.signal });
   } finally {
+    clearTimeout(timer);
     controller.abort();
   }
 }

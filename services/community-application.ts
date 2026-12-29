@@ -3992,10 +3992,15 @@ async function communityFetchBusiness(
     );
   }
 }
-async function recoverLivePublications(env: CommunityEnv) {
+type ScheduledLiveRecovery = { deadlineMs: number; signal?: AbortSignal };
+async function recoverLivePublications(env: CommunityEnv, scheduled?: ScheduledLiveRecovery) {
   const config = publicationConfiguration(env);
   if (!config) return;
-  const transport = createSwarmLiveTransport(env.DB, env.MEDIA, config, { recoverOnStart: false, releaseRecoveredLease: true });
+  const transport = createSwarmLiveTransport(env.DB, env.MEDIA, config, {
+    recoverOnStart: false,
+    releaseRecoveredLease: true,
+    ...(scheduled ? { scheduledPrivate: scheduled } : {}),
+  });
   try {
     await transport.recover();
   } finally {
@@ -4505,7 +4510,9 @@ async function checkWeb2HostStatus(
     }, () => ({ quick: 0, longestMs: 60_000 })),
   ])).flat();
 }
-type LiveRecoveryScope = (recover: (env: CommunityEnv) => Promise<void>) => Promise<void>;
+type LiveRecoveryScope = (
+  recover: (env: CommunityEnv, scheduled?: ScheduledLiveRecovery) => Promise<void>,
+) => Promise<void>;
 
 /** Each part stands alone: what fails or waits in one holds up no other. */
 async function maintainWeb2Community(

@@ -17,6 +17,16 @@
 // 8. Private Live starts when switched off, reader-only, during an upgrade
 //    hold, or after a return before broadcasts are released.
 // 9. An ordinary domain (non-private Live) changes behavior in scheduled.
+// 10. A living Live with slow storage and a backlog is touched by scheduled
+//     (lease taken, upload started, or failed intent reopened), blocking
+//     upload, Resume, or End.
+// 11. Storage that accepts and never answers stalls scheduled past the 30 s
+//     maintenance lease or delays/overlaps sibling drawing runs.
+// 12. An abandoned Live with an hour of backlog drops segments or starts over
+//     every minute instead of finishing over several rounds, or starves other
+//     owed replays behind it.
+// 13. An abort in the middle of scheduled recovery leaves a lingering lease or
+//     active broadcast that blocks an immediate Go live.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -29,21 +39,26 @@ import { Miniflare, Response as LocalResponse, type Request as LocalRequest } fr
 import {
   encodeFunctionData, encodeFunctionResult, keccak256, toFunctionSelector, toHex, type Hex,
 } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
 import { renderFullNativeConfig } from "../deploy/linux/full-native-config.ts";
 import { applyWeb2LiveToGraph } from "../deploy/linux/web2-live-release.ts";
+import { buildWeb2PrivatePracticeFromPolicy } from "../deploy/linux/web2-private-practice-release.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
 import { LIVE_ROOM, LIVE_VERSION } from "../packages/community/live.ts";
 import { nativeDigest } from "../packages/community/native-business-binding.ts";
 import { postsAbi } from "../packages/community/post-chain.ts";
 import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
+import { quicknetOffchainSource } from "../packages/rewards/quicknet-authority.ts";
 import { batchCall, request as orderRequest } from "../services/community-live-receipt.ts";
 import { liveSetupKey } from "../services/community-live-setup.ts";
+import { quicknetOperatorAuthority } from "../services/quicknet-offchain-authority.ts";
 import { RETURN_HOLD } from "../services/return-hold-file.ts";
 import { UPGRADE_JOURNAL } from "../services/upgrade-hold.ts";
 import { gatewayUrl } from "../apps/web/live-e2e/fixtures/private-playback.ts";
 import { applyCatalogObligations, communityRuntime } from "./community-runtime.ts";
 import { snapshot } from "./fixtures/live-paid-checkout.ts";
 import { a, h, web2DirectoryFixture } from "./fixtures/web2-directory.ts";
+import { installedAuthorityFixture } from "./quicknet-authority-fixture.ts";
 
 const nodeUrl = "https://writer.invalid";
 const feed = hashText("public scheduled recovery test fixture only").slice(2);
@@ -138,9 +153,13 @@ class BeeMock {
   readonly chunks = new Map<string, Uint8Array>();
   readonly socPosts: { signer: string; id: string; payload: string }[] = [];
   readonly filePosts: string[] = [];
+  readonly fileStarts: string[] = [];
   readonly batches = new Set<string>();
   readonly stampReplies = new Map<string, unknown>();
   down = false;
+  hang = false;
+  onHang?: (method: string, path: string) => void;
+  beforeFile?: (name: string, signal: AbortSignal) => Promise<void>;
   beforeSoc?: (info: { signer: string; id: string; payload: string }) => Promise<void>;
 
   addSlot(slot: PaidSlot) {
@@ -151,6 +170,10 @@ class BeeMock {
   async handle(req: LocalRequest, extraHeaders: Record<string, string> = {}): Promise<LocalResponse> {
     const url = new URL(req.url), path = url.pathname;
     if (this.down) return new LocalResponse(null, { status: 503 });
+    if (this.hang && (path.startsWith("/bzz") || path.startsWith("/soc/") || path.startsWith("/feeds/") || path.startsWith("/chunks/"))) {
+      this.onHang?.(req.method, path);
+      return await new Promise<never>(() => {});
+    }
     if (req.method === "GET") {
       if (path === "/health") return new LocalResponse(JSON.stringify({ status: "ok" }), { headers: extraHeaders });
       if (path === "/readiness") return new LocalResponse(JSON.stringify({ status: "ready" }), { headers: extraHeaders });
@@ -199,8 +222,11 @@ class BeeMock {
       if (!this.batches.has(batch)) return new LocalResponse(null, { status: 403, headers: extraHeaders });
       const body = new Uint8Array(await req.arrayBuffer());
       const ref = sha256(body);
+      const name = url.searchParams.get("name") ?? ref;
+      this.fileStarts.push(name);
+      if (this.beforeFile) await this.beforeFile(name, req.signal);
       this.objects.set(ref, body);
-      this.filePosts.push(url.searchParams.get("name") ?? ref);
+      this.filePosts.push(name);
       return new LocalResponse(JSON.stringify({ reference: ref }), {
         status: 200, headers: { ...extraHeaders, "content-type": "application/json" },
       });
@@ -228,11 +254,13 @@ class BeeMock {
 }
 
 async function createSiteBundle() {
-  const { profile, config } = await web2DirectoryFixture(1, "", undefined, { chainId: 6343, controller: a("4") });
+  const { profile, config: rawConfig } = await web2DirectoryFixture(1, "", undefined, { chainId: 6343, controller: a("4") });
+  const config = { ...rawConfig, learningRecords: a("6") };
   const { communityId, installationId } = config, origin = config.app.origin;
-  const postsCode = "0x6000", block = { number: toHex(51), hash: h("b"), transactions: [] };
+  const postsCode = "0x6000";
+  const block = () => ({ number: toHex(51), hash: h("b"), timestamp: toHex(Math.floor(Date.now() / 1000)), transactions: [] });
   const deployment = {
-    schema: "pirate.community-deployment/2", origin, name: config.app.label,
+    schema: "pirate.community-deployment/2" as const, origin, name: config.app.label,
     planId: "a".repeat(64), postingPeriod: "synthetic", rpcUrl: "https://rpc.synthetic.invalid",
     ipfsGateways: ["https://ipfs.synthetic.invalid"], managedOrigin: "https://publish.synthetic.invalid",
     directoryProfile: web2ProfileDocument(profile), freshness: { maxSafeBlockAgeSeconds: "300" },
@@ -315,7 +343,7 @@ async function createSiteBundle() {
         b.onLoad({ filter: /community-web2-configuration-cache\.ts$/ }, () => ({ contents: `
           export const readAndCacheWeb2Configuration = async () => ({
             eligibility: { status: "available" }, history: [${JSON.stringify(config)}],
-            blockNumber: 51n, blockHash: "${block.hash}",
+            blockNumber: 51n, blockHash: "${h("b")}",
             configurationEvidence: { log: { blockNumber: 51n, args: { communityId: "${communityId}", revision: 1n } } }
           });
         ` }));
@@ -350,10 +378,11 @@ async function createSiteBundle() {
 
   function readPosts({ id, method, params = [] }: { id: number; method: string; params?: unknown[] }) {
     const ok = (result: unknown) => ({ jsonrpc: "2.0", id, result });
+    const b = block();
     if (method === "eth_chainId") return ok(toHex(config.chainId));
     if (method === "eth_blockNumber") return ok(toHex(52));
-    if (method === "eth_getBlockByNumber" && params[0] === block.number) return ok(block);
-    if (method === "eth_getCode" && params[0] === config.postsContract) return ok(postsCode);
+    if (method === "eth_getBlockByNumber" && (params[0] === b.number || params[0] === "safe" || params[0] === "latest")) return ok(b);
+    if (method === "eth_getCode") return ok(params[0] === config.postsContract ? postsCode : "0x");
     const input = params[0] as { to?: string; data?: string; address?: string } | undefined;
     if (method === "eth_getLogs" && input?.address === config.postsContract) return ok([]);
     if (method === "eth_call" && input?.to === config.postsContract &&
@@ -367,6 +396,9 @@ async function createSiteBundle() {
     renderBindings,
     origin,
     communityId,
+    config,
+    deployment,
+    scope,
     original,
     endpoints,
     rpcUrl: new URL(deployment.rpcUrl).href,
@@ -1087,4 +1119,737 @@ test("outages neither fail nor stall scheduled and retry later; holds, reader-on
   } finally {
     await ordinaryMf.dispose();
   }
+});
+
+async function seedPendingSegments(
+  db: Awaited<ReturnType<Miniflare["getD1Database"]>>,
+  media: Awaited<ReturnType<Miniflare["getR2Bucket"]>>,
+  communityId: string,
+  broadcastId: string,
+  fromSegment: number,
+  toSegment: number,
+  durationSeconds: number,
+  receivedAtMs: number,
+  addUnsentPlaylist = false,
+) {
+  const pub = await db.prepare("SELECT next_sequence FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?")
+    .bind(communityId, broadcastId).first<{ next_sequence: number }>();
+  assert(pub, "publication row must exist");
+  let seq = pub.next_sequence;
+  const statements: ReturnType<typeof db.prepare>[] = [];
+  for (let seg = fromSegment; seg <= toSegment; seg++) {
+    const bytes = segBytes(seg);
+    const digest = sha256(bytes);
+    const name = `segment-${seg}.m4s`;
+    const key = `live/${communityId}/broadcast/${broadcastId}/swarm-version/${String(seq).padStart(8, "0")}/${name}`;
+    const timing = `${durationSeconds}.000,${new Date(receivedAtMs + seg * 1000).toISOString()}`;
+    await media.put(key, bytes, {
+      httpMetadata: { contentType: "video/mp4" },
+      customMetadata: { ingestsha256: digest, orderedsegment: "1", segmenttiming: timing },
+    });
+    statements.push(db.prepare(
+      `INSERT INTO live_swarm_publication_events
+       (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts,ingest_sha256)
+       VALUES (?,?,?,?,'media','pending',?,?,0,?)`,
+    ).bind(communityId, broadcastId, seq, name, bytes.byteLength, receivedAtMs, digest));
+    seq++;
+  }
+  if (addUnsentPlaylist) {
+    const allSegments = Array.from({ length: toSegment }, (_, i) => i + 1);
+    const bytes = new TextEncoder().encode(livePlaylist(allSegments));
+    const digest = sha256(bytes);
+    const key = `live/${communityId}/broadcast/${broadcastId}/swarm-version/${String(seq).padStart(8, "0")}/live.m3u8`;
+    await media.put(key, bytes, {
+      httpMetadata: { contentType: "application/vnd.apple.mpegurl" },
+      customMetadata: { ingestsha256: digest },
+    });
+    statements.push(db.prepare(
+      `INSERT INTO live_swarm_publication_events
+       (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts,ingest_sha256)
+       VALUES (?,?,?,'live.m3u8','playlist','pending',?,?,0,?)`,
+    ).bind(communityId, broadcastId, seq, bytes.byteLength, receivedAtMs, digest));
+    seq++;
+  }
+  statements.push(db.prepare(
+    "UPDATE live_swarm_publications SET next_sequence=? WHERE community_id=? AND broadcast_id=?",
+  ).bind(seq, communityId, broadcastId));
+  for (let i = 0; i < statements.length; i += 40) {
+    await db.batch(statements.slice(i, i + 40));
+  }
+}
+
+test("living Live with slow storage and backlog is left alone by scheduled; upload, Resume and End succeed", { timeout: 120_000 }, async (t) => {
+  const site = await siteBundle();
+  const setup1 = crypto.randomUUID(), setup2 = crypto.randomUUID(), setup3 = crypto.randomUUID();
+  const slots = [
+    makePaidSlot(site.communityId, setup1, h("5"), h("6"), 0),
+    makePaidSlot(site.communityId, setup2, h("7"), h("8"), 1),
+    makePaidSlot(site.communityId, setup3, h("9"), h("a"), 2),
+  ];
+  const chain = createPaidChain(slots);
+  const bee = new BeeMock();
+  for (const slot of slots) bee.addSlot(slot);
+  const { bindings, identity } = site.renderBindings("private", "7".repeat(64));
+  assert(identity);
+  const readerProof = hashJson(identity);
+  const authorProof = hashJson({ ...identity, role: "author" });
+  const unexpected: string[] = [];
+  let authorProbes = 0;
+
+  const mf = new Miniflare({
+    cf: false, modules: true, script: site.script,
+    compatibilityDate: "2026-08-06", compatibilityFlags: ["nodejs_compat"],
+    bindings, d1Databases: ["DB"], r2Buckets: ["MEDIA"],
+    serviceBindings: {
+      COMMUNITY_LIVE_WRITER_SERVICE: async (req: LocalRequest) => {
+        const path = new URL(req.url).pathname;
+        if (req.method === "HEAD" && path === probe) return new LocalResponse(null, { status: 204, headers: { [header]: readerProof } });
+        if (req.method === "GET") return bee.handle(req, { [header]: readerProof });
+        unexpected.push("reader " + req.method + " " + path);
+        return new LocalResponse(null, { status: 403 });
+      },
+      COMMUNITY_LIVE_AUTHOR_SERVICE: async (req: LocalRequest) => {
+        const path = new URL(req.url).pathname;
+        if (req.method === "HEAD" && path === probe) {
+          authorProbes++;
+          return new LocalResponse(null, { status: 204, headers: { [header]: authorProof } });
+        }
+        return bee.handle(req, { [header]: authorProof });
+      },
+      UPGRADE_HOLD: async () => new LocalResponse("not found", { status: 404 }),
+      COMMUNITY_PIN_SERVICE: async () => new LocalResponse(JSON.stringify({ bytes: LIVE_ROOM, uploads: LIVE_ROOM })),
+    },
+    outboundService: async (req: LocalRequest) => {
+      const target = new URL(req.url).origin;
+      if (site.endpoints.some(url => url === target) && req.method === "POST") {
+        const { id, method, params } = JSON.parse(await req.text());
+        return new LocalResponse(JSON.stringify({ jsonrpc: "2.0", id, result: chain(method, params) }));
+      }
+      if (req.method === "POST" && req.url === site.rpcUrl) {
+        const calls = JSON.parse(await req.text());
+        const reply = Array.isArray(calls) ? calls.map(site.readPosts) : site.readPosts(calls);
+        return new LocalResponse(JSON.stringify(reply), { headers: { "content-type": "application/json" } });
+      }
+      unexpected.push("outbound " + req.method + " " + req.url);
+      return new LocalResponse(null, { status: 403 });
+    },
+  });
+  t.after(() => mf.dispose());
+
+  const { db, media, host } = await seedHostAndOrders(mf, site.communityId, site.origin, site.original, slots);
+  const worker = await mf.getWorker();
+  let tickAt = Date.now() + 60_000;
+
+  // 4a. Living Live alone with slow storage and an aged backlog: scheduled touches nothing.
+  const living = await startAndAdmit(mf, db, site.origin, host, setup1);
+  await seedPendingSegments(db, media, site.communityId, living.broadcast.id, 2, 3, 2, Date.now() - 10_000);
+  bee.beforeFile = async () => { await new Promise(resolve => setTimeout(resolve, 1_200)); };
+  const probesBefore = authorProbes;
+  const filesBefore = bee.fileStarts.length;
+  const startedAt = Date.now();
+  tickAt += 60_000;
+  assert.equal((await worker.scheduled({ scheduledTime: new Date(tickAt) })).outcome, "ok");
+  assert.ok(Date.now() - startedAt < 2_500, "scheduled must not wait for slow storage on a living Live");
+  assert.equal(authorProbes, probesBefore, "scheduled must not probe author when only a living Live exists");
+  assert.equal(bee.fileStarts.length, filesBefore, "scheduled must not start uploads for a living Live");
+  const pubAfter = await db.prepare("SELECT lease_owner, lease_expires_at_ms FROM live_swarm_publications WHERE broadcast_id=?")
+    .bind(living.broadcast.id).first<{ lease_owner: string | null; lease_expires_at_ms: number }>();
+  assert.equal(pubAfter?.lease_owner, null);
+  assert.equal(pubAfter?.lease_expires_at_ms, 0);
+  const stillPending = await db.prepare(
+    "SELECT count(*) AS n FROM live_swarm_publication_events WHERE broadcast_id=? AND path IN ('segment-2.m4s','segment-3.m4s') AND status='pending'",
+  ).bind(living.broadcast.id).first<{ n: number }>();
+  assert.equal(stillPending?.n, 2);
+
+  // 4b. With slow storage and concurrent scheduled runs, host upload, Resume and End all succeed.
+  // Also place an ended replayPending broadcast in D1 so scheduled DOES run transport.recover().
+  bee.beforeFile = async () => { await new Promise(resolve => setTimeout(resolve, 400)); };
+  const livingRow = await db.prepare("SELECT revision FROM live_broadcasts WHERE broadcast_id=?")
+    .bind(living.broadcast.id).first<{ revision: number }>();
+  tickAt += 60_000;
+  const [putOutcome, tick1] = await Promise.all([
+    putFile(mf, site.origin, host, living.broadcast.id, living.captureId, "segment-4.m4s", segBytes(4), "video/mp4",
+      `2.000,${new Date().toISOString()}`),
+    worker.scheduled({ scheduledTime: new Date(tickAt) }),
+  ]);
+  void putOutcome;
+  assert.equal(tick1.outcome, "ok");
+
+  // Resume succeeds even while slow storage is active and scheduled runs concurrently.
+  const resumedCapture = crypto.randomUUID();
+  tickAt += 60_000;
+  const [resumeRes, tick2] = await Promise.all([
+    mf.dispatchFetch(site.origin + `/api/live/broadcast/${living.broadcast.id}/resume`, {
+      method: "POST",
+      headers: { ...host, "x-live-capture": resumedCapture, "content-type": "application/json" },
+      body: JSON.stringify({ revision: livingRow!.revision }),
+    }),
+    worker.scheduled({ scheduledTime: new Date(tickAt) }),
+  ]);
+  assert.equal(tick2.outcome, "ok");
+  assert.equal(resumeRes.status, 200, await resumeRes.text());
+
+  // Upload continuation and End concurrently with scheduled.
+  await putFile(mf, site.origin, host, living.broadcast.id, resumedCapture, "init.m4s", initBytes, "video/mp4");
+  await putFile(mf, site.origin, host, living.broadcast.id, resumedCapture, "segment-1.m4s", segBytes(5), "video/mp4",
+    `2.000,${new Date().toISOString()}`);
+  const closing = [
+    "#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-TARGETDURATION:2",
+    '#EXT-X-MAP:URI="init.m4s"', "#EXTINF:2.000,", "segment-1.m4s", "#EXT-X-ENDLIST", "",
+  ].join("\n");
+  await putFile(mf, site.origin, host, living.broadcast.id, resumedCapture, "live.m3u8",
+    new TextEncoder().encode(closing), "application/vnd.apple.mpegurl");
+  tickAt += 60_000;
+  const [endRes, tick3] = await Promise.all([
+    mf.dispatchFetch(site.origin + `/api/live/broadcast/${living.broadcast.id}/end`, {
+      method: "POST",
+      headers: { ...host, "x-live-capture": resumedCapture, "content-type": "application/json" },
+      body: "{}",
+    }),
+    worker.scheduled({ scheduledTime: new Date(tickAt) }),
+  ]);
+  assert.equal(tick3.outcome, "ok");
+  assert.equal(endRes.status, 200, await endRes.text());
+  const sealed = await db.prepare("SELECT final_sequence FROM live_swarm_publications WHERE broadcast_id=?")
+    .bind(living.broadcast.id).first<{ final_sequence: number | null }>();
+  assert.ok(sealed?.final_sequence);
+
+  // 4c. Living Live with a failed feed intent beside an owed replay: scheduled closes the owed replay
+  // and does NOT reopen the living Live's failed intent or acquire its lease.
+  bee.beforeFile = undefined;
+  const owed = await startAndAdmit(mf, db, site.origin, host, setup2);
+  const owedRow = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
+    .bind(owed.broadcast.id).first<{ broadcast_json: string }>();
+  const owedPub = await db.prepare("SELECT next_sequence FROM live_swarm_publications WHERE broadcast_id=?")
+    .bind(owed.broadcast.id).first<{ next_sequence: number }>();
+  const owedLast = await db.prepare(
+    "SELECT MAX(sequence) AS seq FROM live_swarm_publication_events WHERE broadcast_id=? AND kind='playlist' AND status='confirmed'",
+  ).bind(owed.broadcast.id).first<{ seq: number }>();
+  await db.batch([
+    db.prepare("UPDATE live_broadcasts SET admission_state='ended', broadcast_json=?, revision=revision+1 WHERE broadcast_id=?")
+      .bind(JSON.stringify({
+        ...JSON.parse(owedRow!.broadcast_json),
+        state: "ended", endReason: "grace_expired", endedAtMs: Date.now(), replayPending: true,
+        recovery: { source: owedLast!.seq, closing: owedPub!.next_sequence },
+      }), owed.broadcast.id),
+    db.prepare("UPDATE live_swarm_publications SET next_sequence=next_sequence+1 WHERE broadcast_id=?")
+      .bind(owed.broadcast.id),
+  ]);
+
+  const living2 = await startAndAdmit(mf, db, site.origin, host, setup3);
+  const pub2 = await db.prepare("SELECT next_sequence FROM live_swarm_publications WHERE broadcast_id=?")
+    .bind(living2.broadcast.id).first<{ next_sequence: number }>();
+  await db.batch([
+    db.prepare(
+      `INSERT INTO live_swarm_publication_events
+       (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts,feed_index,payload_sha256,error)
+       VALUES (?,?,?,'live.m3u8','playlist','failed',10,?,3,'0000000000000001',?,'fixture_failed_intent')`,
+    ).bind(site.communityId, living2.broadcast.id, pub2!.next_sequence, Date.now() - 10_000, h("e").slice(2)),
+    db.prepare("UPDATE live_swarm_publications SET next_sequence=next_sequence+1 WHERE broadcast_id=?")
+      .bind(living2.broadcast.id),
+  ]);
+  tickAt += 60_000;
+  assert.equal((await worker.scheduled({ scheduledTime: new Date(tickAt) })).outcome, "ok");
+
+  const owedClosed = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
+    .bind(owed.broadcast.id).first<{ broadcast_json: string }>();
+  assert.equal((JSON.parse(owedClosed!.broadcast_json) as { replayPending?: boolean }).replayPending, undefined);
+  const failedIntent = await db.prepare(
+    "SELECT status FROM live_swarm_publication_events WHERE broadcast_id=? AND sequence=?",
+  ).bind(living2.broadcast.id, pub2!.next_sequence).first<{ status: string }>();
+  assert.equal(failedIntent?.status, "failed", "scheduled must not reopen a living Live's failed intent");
+  const living2Pub = await db.prepare("SELECT lease_owner, lease_expires_at_ms FROM live_swarm_publications WHERE broadcast_id=?")
+    .bind(living2.broadcast.id).first<{ lease_owner: string | null; lease_expires_at_ms: number }>();
+  assert.equal(living2Pub?.lease_owner, null);
+  assert.equal(living2Pub?.lease_expires_at_ms, 0);
+  assert.deepEqual(unexpected, []);
+});
+
+test("hanging storage ends the scheduled round well below the 30 s maintenance lease while drawing goes on", { timeout: 120_000 }, async (t) => {
+  const site = await siteBundle();
+  const setup1 = crypto.randomUUID();
+  const slots = [makePaidSlot(site.communityId, setup1, h("5"), h("6"), 0)];
+  const chain = createPaidChain(slots);
+  const bee = new BeeMock();
+  bee.addSlot(slots[0]!);
+
+  // Wire real maintainWeb2Drawing on the same installed site.
+  const drawingKey = hashText("public drawing fixture key for hanging storage test");
+  const drawingWallet = privateKeyToAccount(drawingKey).address.toLowerCase() as Hex;
+  const authFixture = installedAuthorityFixture();
+  const learning = {
+    ...authFixture.learning,
+    contract: site.config.learningRecords,
+    karaokeOperator: {
+      ...authFixture.learning.karaokeOperator,
+      origin: site.origin,
+      issuerAddress: site.config.publisher,
+      communityAddress: site.config.controller,
+      rpcUrl: "https://carrot.megaeth.com/rpc",
+    },
+  };
+  const rewardsProfile = {
+    ...authFixture.profile,
+    rpcUrl: "https://carrot.megaeth.com/rpc",
+    drawingWallet,
+    resultSourceHash: quicknetOffchainSource({
+      operator: learning.karaokeOperator.address,
+      issuer: site.config.publisher,
+      contract: site.config.learningRecords,
+      token: learning.karaokeOperator.paymentToken,
+    }),
+  };
+  const practiceRelease = buildWeb2PrivatePracticeFromPolicy(site.deployment, site.scope, {
+    schema: "pirate.web2-private-practice-policy/1",
+    learning,
+    rewards: { profile: rewardsProfile, drawingKeyFile: "/fixture/drawing.key" },
+  });
+  const practiceBindings = Object.fromEntries(practiceRelease.applicationBindings.map(b => [b.name, b.text]));
+  const remoteOperator = Object.fromEntries(
+    practiceRelease.actors.find(actor => actor.service === learning.karaokeOperator.service)!.bindings.map(b => [b.name, b.text]),
+  );
+
+  const { bindings, identity } = site.renderBindings("private", "8".repeat(64));
+  assert(identity);
+  const readerProof = hashJson(identity);
+  const authorProof = hashJson({ ...identity, role: "author" });
+  const unexpected: string[] = [];
+  let drawingChecks = 0;
+
+  const mf = new Miniflare({
+    cf: false, modules: true, script: site.script,
+    compatibilityDate: "2026-08-06", compatibilityFlags: ["nodejs_compat"],
+    bindings: {
+      ...bindings,
+      ...practiceBindings,
+      DRAWING_SIGNER_PRIVATE_KEY: drawingKey,
+      KARAOKE_SIGNER_PRIVATE_KEY: hashText("inert karaoke signer"),
+    },
+    d1Databases: ["DB"], r2Buckets: ["MEDIA"],
+    serviceBindings: {
+      COMMUNITY_LIVE_WRITER_SERVICE: async (req: LocalRequest) => {
+        const path = new URL(req.url).pathname;
+        if (req.method === "HEAD" && path === probe) return new LocalResponse(null, { status: 204, headers: { [header]: readerProof } });
+        if (req.method === "GET") return bee.handle(req, { [header]: readerProof });
+        unexpected.push("reader " + req.method + " " + path);
+        return new LocalResponse(null, { status: 403 });
+      },
+      COMMUNITY_LIVE_AUTHOR_SERVICE: async (req: LocalRequest) => {
+        const path = new URL(req.url).pathname;
+        if (req.method === "HEAD" && path === probe) return new LocalResponse(null, { status: 204, headers: { [header]: authorProof } });
+        return bee.handle(req, { [header]: authorProof });
+      },
+      KARAOKE_OPERATOR: async (req: LocalRequest) => {
+        const path = new URL(req.url).pathname;
+        if (path === "/practice-cleanup") return new LocalResponse("{}", { headers: { "content-type": "application/json" } });
+        if (path === "/quicknet-karaoke-authority") {
+          drawingChecks++;
+          const res = quicknetOperatorAuthority(remoteOperator as Parameters<typeof quicknetOperatorAuthority>[0]);
+          return new LocalResponse(await res.text(), { status: res.status, headers: { "content-type": "application/json" } });
+        }
+        return new LocalResponse("{}", { headers: { "content-type": "application/json" } });
+      },
+      UPGRADE_HOLD: async () => new LocalResponse("not found", { status: 404 }),
+      COMMUNITY_PIN_SERVICE: async () => new LocalResponse(JSON.stringify({ bytes: LIVE_ROOM, uploads: LIVE_ROOM })),
+    },
+    outboundService: async (req: LocalRequest) => {
+      const target = new URL(req.url).origin;
+      if (site.endpoints.some(url => url === target) && req.method === "POST") {
+        const { id, method, params } = JSON.parse(await req.text());
+        return new LocalResponse(JSON.stringify({ jsonrpc: "2.0", id, result: chain(method, params) }));
+      }
+      if (req.method === "POST" && (req.url === site.rpcUrl || req.url === "https://carrot.megaeth.com/rpc")) {
+        const calls = JSON.parse(await req.text());
+        const reply = Array.isArray(calls) ? calls.map(site.readPosts) : site.readPosts(calls);
+        return new LocalResponse(JSON.stringify(reply), { headers: { "content-type": "application/json" } });
+      }
+      unexpected.push("outbound " + req.method + " " + req.url);
+      return new LocalResponse(null, { status: 403 });
+    },
+  });
+  t.after(() => mf.dispose());
+
+  const { db, media, host } = await seedHostAndOrders(mf, site.communityId, site.origin, site.original, slots);
+  for (const file of ["0011_manual_rewards.sql", "0014_reward_closure_snapshots.sql",
+    "0024_reward_claim_expiry.sql", "0030_quicknet.sql", "0032_drawing_sender.sql"]) {
+    const sql = await readFile(`apps/community-wizard/infra/migrations/${file}`, "utf8");
+    const stmts = sql.replace(/--[^\n]*/g, "").split(";").map(s => s.trim()).filter(Boolean);
+    if (stmts.length) await db.batch(stmts.map(s => db.prepare(s)));
+  }
+  await db.prepare("INSERT INTO reward_programs(program_id,profile_hash) VALUES(?,?)")
+    .bind(rewardsProfile.programId, hashJson(rewardsProfile)).run();
+
+  const worker = await mf.getWorker();
+  const started = await startAndAdmit(mf, db, site.origin, host, setup1);
+  await seedPendingSegments(db, media, site.communityId, started.broadcast.id, 2, 2, 2, Date.now() - 10_000);
+  await db.prepare(
+    "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
+  ).bind(Date.now() - 45_000, started.broadcast.id).run();
+
+  // Storage accepts every request and never answers, ignoring AbortSignal.
+  const hangEntered = Promise.withResolvers<void>();
+  bee.hang = true;
+  bee.onHang = () => hangEntered.resolve();
+
+  let tickAt = Date.now() + 60_000;
+  const round1Start = Date.now();
+  const round1Promise = worker.scheduled({ scheduledTime: new Date(tickAt) });
+  await hangEntered.promise;
+  // Drawing completes without waiting for the hanging storage.
+  await waitFor(async () => drawingChecks > 0, 5_000, "drawing ran while storage hung");
+  const drawingElapsed = Date.now() - round1Start;
+  assert.ok(drawingElapsed < 5_000, `drawing took ${drawingElapsed} ms while storage hung`);
+
+  const round1 = await round1Promise;
+  const round1Elapsed = Date.now() - round1Start;
+  assert.equal(round1.outcome, "ok");
+  assert.ok(round1Elapsed < 22_000, `hanging round took ${round1Elapsed} ms, must end well below 30 s lease`);
+
+  const row1 = await db.prepare("SELECT admission_state, broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
+    .bind(started.broadcast.id).first<{ admission_state: string; broadcast_json: string }>();
+  assert.equal(row1?.admission_state, "ended");
+  assert.equal((JSON.parse(row1!.broadcast_json) as { replayPending?: boolean }).replayPending, true);
+  const pub1 = await db.prepare("SELECT lease_owner, lease_expires_at_ms FROM live_swarm_publications WHERE broadcast_id=?")
+    .bind(started.broadcast.id).first<{ lease_owner: string | null; lease_expires_at_ms: number }>();
+  assert.equal(pub1?.lease_owner, null);
+  assert.equal(pub1?.lease_expires_at_ms, 0);
+
+  // Next round runs drawing cleanly again while storage still hangs, and still ends well below 30 s.
+  const drawingBeforeRound2 = drawingChecks;
+  tickAt += 60_000;
+  const round2Start = Date.now();
+  const round2 = await worker.scheduled({ scheduledTime: new Date(tickAt) });
+  assert.equal(round2.outcome, "ok");
+  assert.ok(Date.now() - round2Start < 22_000, "second hanging round must end well below 30 s lease");
+  assert.ok(drawingChecks > drawingBeforeRound2, "drawing must continue running on the next round");
+
+  // Once storage returns, the next tick finishes segment-2 and closes the replay.
+  bee.hang = false;
+  bee.onHang = undefined;
+  tickAt += 60_000;
+  assert.equal((await worker.scheduled({ scheduledTime: new Date(tickAt) })).outcome, "ok");
+  const finished = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
+    .bind(started.broadcast.id).first<{ broadcast_json: string }>();
+  assert.equal((JSON.parse(finished!.broadcast_json) as { replayPending?: boolean }).replayPending, undefined);
+  const replay = await mf.dispatchFetch(site.origin + `/api/public/live/${started.broadcast.postId}/live.m3u8`);
+  const replayText = await replay.text();
+  assert.equal(replay.status, 200, replayText);
+  assert(replayText.includes("#EXT-X-ENDLIST"));
+  assert.deepEqual(unexpected, []);
+});
+
+test("abandoned Live with an hour of backlog ends its replay over several rounds without starving other replays", { timeout: 120_000 }, async (t) => {
+  const site = await siteBundle();
+  const setup1 = crypto.randomUUID(), setup2 = crypto.randomUUID();
+  const slots = [
+    makePaidSlot(site.communityId, setup1, h("5"), h("6"), 0),
+    makePaidSlot(site.communityId, setup2, h("7"), h("8"), 1),
+  ];
+  const chain = createPaidChain(slots);
+  const bee = new BeeMock();
+  for (const slot of slots) bee.addSlot(slot);
+  const { bindings, identity } = site.renderBindings("private", "9".repeat(64));
+  assert(identity);
+  const readerProof = hashJson(identity);
+  const authorProof = hashJson({ ...identity, role: "author" });
+  const unexpected: string[] = [];
+
+  const mf = new Miniflare({
+    cf: false, modules: true, script: site.script,
+    compatibilityDate: "2026-08-06", compatibilityFlags: ["nodejs_compat"],
+    bindings, d1Databases: ["DB"], r2Buckets: ["MEDIA"],
+    serviceBindings: {
+      COMMUNITY_LIVE_WRITER_SERVICE: async (req: LocalRequest) => {
+        const path = new URL(req.url).pathname;
+        if (req.method === "HEAD" && path === probe) return new LocalResponse(null, { status: 204, headers: { [header]: readerProof } });
+        if (req.method === "GET") return bee.handle(req, { [header]: readerProof });
+        unexpected.push("reader " + req.method + " " + path);
+        return new LocalResponse(null, { status: 403 });
+      },
+      COMMUNITY_LIVE_AUTHOR_SERVICE: async (req: LocalRequest) => {
+        const path = new URL(req.url).pathname;
+        if (req.method === "HEAD" && path === probe) return new LocalResponse(null, { status: 204, headers: { [header]: authorProof } });
+        return bee.handle(req, { [header]: authorProof });
+      },
+      UPGRADE_HOLD: async () => new LocalResponse("not found", { status: 404 }),
+      COMMUNITY_PIN_SERVICE: async () => new LocalResponse(JSON.stringify({ bytes: LIVE_ROOM, uploads: LIVE_ROOM })),
+    },
+    outboundService: async (req: LocalRequest) => {
+      const target = new URL(req.url).origin;
+      if (site.endpoints.some(url => url === target) && req.method === "POST") {
+        const { id, method, params } = JSON.parse(await req.text());
+        return new LocalResponse(JSON.stringify({ jsonrpc: "2.0", id, result: chain(method, params) }));
+      }
+      if (req.method === "POST" && req.url === site.rpcUrl) {
+        const calls = JSON.parse(await req.text());
+        const reply = Array.isArray(calls) ? calls.map(site.readPosts) : site.readPosts(calls);
+        return new LocalResponse(JSON.stringify(reply), { headers: { "content-type": "application/json" } });
+      }
+      unexpected.push("outbound " + req.method + " " + req.url);
+      return new LocalResponse(null, { status: 403 });
+    },
+  });
+  t.after(() => mf.dispose());
+
+  const { db, media, host } = await seedHostAndOrders(mf, site.communityId, site.origin, site.original, slots);
+  const worker = await mf.getWorker();
+
+  // Create a second owed replay first, then give it a newer updated_at_ms so it starts behind the backlog replay.
+  const owed = await startAndAdmit(mf, db, site.origin, host, setup2);
+  const owedRow = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
+    .bind(owed.broadcast.id).first<{ broadcast_json: string }>();
+  const owedPub = await db.prepare("SELECT next_sequence FROM live_swarm_publications WHERE broadcast_id=?")
+    .bind(owed.broadcast.id).first<{ next_sequence: number }>();
+  const owedLast = await db.prepare(
+    "SELECT MAX(sequence) AS seq FROM live_swarm_publication_events WHERE broadcast_id=? AND kind='playlist' AND status='confirmed'",
+  ).bind(owed.broadcast.id).first<{ seq: number }>();
+  await db.batch([
+    db.prepare("UPDATE live_broadcasts SET admission_state='ended', broadcast_json=?, revision=revision+1, updated_at_ms=? WHERE broadcast_id=?")
+      .bind(JSON.stringify({
+        ...JSON.parse(owedRow!.broadcast_json),
+        state: "ended", endReason: "grace_expired", endedAtMs: Date.now(), replayPending: true,
+        recovery: { source: owedLast!.seq, closing: owedPub!.next_sequence },
+      }), Date.now() - 1_000, owed.broadcast.id),
+    db.prepare("UPDATE live_swarm_publications SET next_sequence=next_sequence+1 WHERE broadcast_id=?")
+      .bind(owed.broadcast.id),
+  ]);
+
+  // Abandoned Live with an hour of backlog: 120 pending 30-second segments (= 3,600 s = 1 hour).
+  const backlog = await startAndAdmit(mf, db, site.origin, host, setup1);
+  await seedPendingSegments(db, media, site.communityId, backlog.broadcast.id, 2, 121, 30, Date.now() - 3_600_000, true);
+  await db.prepare(
+    "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
+  ).bind(Date.now() - 45_000, backlog.broadcast.id).run();
+
+  // 1.8 s per segment file upload with 8 parallel lanes => ~40-48 segments per 11 s intake window => 3 rounds.
+  const uploadedCounts = new Map<string, number>();
+  bee.beforeFile = async (name) => {
+    if (name.startsWith("segment-")) {
+      uploadedCounts.set(name, (uploadedCounts.get(name) ?? 0) + 1);
+      await new Promise(resolve => setTimeout(resolve, 1_800));
+    }
+  };
+
+  let tickAt = Date.now() + 60_000;
+  const confirmedCounts: number[] = [];
+  let rounds = 0;
+  let owedClosedAtRound = 0;
+  for (let i = 1; i <= 6; i++) {
+    rounds = i;
+    tickAt += 60_000;
+    const t0 = Date.now();
+    const res = await worker.scheduled({ scheduledTime: new Date(tickAt) });
+    const elapsed = Date.now() - t0;
+    assert.equal(res.outcome, "ok");
+    assert.ok(elapsed < 22_000, `round ${i} took ${elapsed} ms, must end well below 30 s lease`);
+
+    const pub = await db.prepare("SELECT lease_owner, lease_expires_at_ms FROM live_swarm_publications WHERE broadcast_id=?")
+      .bind(backlog.broadcast.id).first<{ lease_owner: string | null; lease_expires_at_ms: number }>();
+    assert.equal(pub?.lease_owner, null, `round ${i} left lease behind`);
+    assert.equal(pub?.lease_expires_at_ms, 0);
+
+    const confirmed = await db.prepare(
+      "SELECT count(*) AS n FROM live_swarm_publication_events WHERE broadcast_id=? AND kind='media' AND status='confirmed'",
+    ).bind(backlog.broadcast.id).first<{ n: number }>();
+    confirmedCounts.push(confirmed!.n);
+
+    if (!owedClosedAtRound) {
+      const owedState = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
+        .bind(owed.broadcast.id).first<{ broadcast_json: string }>();
+      if ((JSON.parse(owedState!.broadcast_json) as { replayPending?: boolean }).replayPending === undefined) {
+        owedClosedAtRound = i;
+      }
+    }
+
+    const row = await db.prepare("SELECT admission_state, broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
+      .bind(backlog.broadcast.id).first<{ admission_state: string; broadcast_json: string }>();
+    assert.equal(row?.admission_state, "ended");
+    if ((JSON.parse(row!.broadcast_json) as { replayPending?: boolean }).replayPending === undefined) break;
+  }
+
+  assert.ok(rounds >= 3, `expected multi-round drain over >= 3 rounds, got ${rounds}: ${JSON.stringify(confirmedCounts)}`);
+  assert.ok(confirmedCounts[0]! > 1 && confirmedCounts[0]! < 121, `round 1 should make partial progress: ${JSON.stringify(confirmedCounts)}`);
+  assert.ok(owedClosedAtRound > 0 && owedClosedAtRound <= 2, `owed replay must not starve behind backlog (closed at round ${owedClosedAtRound})`);
+  for (let i = 1; i < confirmedCounts.length; i++) {
+    assert.ok(confirmedCounts[i]! >= confirmedCounts[i - 1]!, `progress must not regress: ${JSON.stringify(confirmedCounts)}`);
+  }
+  const duplicates = [...uploadedCounts.entries()].filter(([, count]) => count > 1);
+  assert.deepEqual(duplicates, [], "segments must not restart from the beginning every minute");
+
+  const finalRow = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
+    .bind(backlog.broadcast.id).first<{ broadcast_json: string }>();
+  assert.equal((JSON.parse(finalRow!.broadcast_json) as { replayPending?: boolean }).replayPending, undefined);
+  const finalPub = await db.prepare("SELECT final_sequence FROM live_swarm_publications WHERE broadcast_id=?")
+    .bind(backlog.broadcast.id).first<{ final_sequence: number | null }>();
+  assert.ok(finalPub?.final_sequence);
+
+  const replayRes = await mf.dispatchFetch(site.origin + `/api/public/live/${backlog.broadcast.postId}/live.m3u8`);
+  const replayText = await replayRes.text();
+  assert.equal(replayRes.status, 200, replayText);
+  assert(replayText.includes("#EXT-X-ENDLIST"));
+  const segmentLines = replayText.split(/\r?\n/).filter(line => line.includes("/bzz/") && !line.startsWith("#"));
+  assert.equal(segmentLines.length, 121, "replay must preserve all 121 segments (1 hour of backlog + initial segment)");
+  assert.deepEqual(unexpected, []);
+});
+
+test("abort in the middle of scheduled recovery leaves no lingering lease and lets Go live succeed immediately", { timeout: 120_000 }, async (t) => {
+  const site = await siteBundle();
+  const root = await mkdtemp(join(tmpdir(), "private-live-abort-"));
+  const r2Root = join(root, "r2");
+  const d1Root = join(root, "d1");
+  let mf: Miniflare | undefined;
+  t.after(async () => {
+    await mf?.dispose();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const setup1 = crypto.randomUUID(), setup2 = crypto.randomUUID(), setup3 = crypto.randomUUID();
+  const slots = [
+    makePaidSlot(site.communityId, setup1, h("5"), h("6"), 0),
+    makePaidSlot(site.communityId, setup2, h("7"), h("8"), 1),
+    makePaidSlot(site.communityId, setup3, h("9"), h("a"), 2),
+  ];
+  const chain = createPaidChain(slots);
+  const bee = new BeeMock();
+  for (const slot of slots) bee.addSlot(slot);
+  const upgradeFiles = new Map<string, string>();
+  const unexpected: string[] = [];
+
+  async function boot(bootChar: string) {
+    await mf?.dispose();
+    const { bindings, identity } = site.renderBindings("private", bootChar.repeat(64));
+    assert(identity);
+    const readerProof = hashJson(identity);
+    const authorProof = hashJson({ ...identity, role: "author" });
+    mf = new Miniflare({
+      cf: false, modules: true, script: site.script,
+      compatibilityDate: "2026-08-06", compatibilityFlags: ["nodejs_compat"],
+      d1Databases: { DB: "site" }, d1Persist: d1Root,
+      r2Buckets: { MEDIA: "media" }, r2Persist: r2Root,
+      bindings,
+      serviceBindings: {
+        COMMUNITY_LIVE_WRITER_SERVICE: async (req: LocalRequest) => {
+          const path = new URL(req.url).pathname;
+          if (req.method === "HEAD" && path === probe) return new LocalResponse(null, { status: 204, headers: { [header]: readerProof } });
+          if (req.method === "GET") return bee.handle(req, { [header]: readerProof });
+          unexpected.push("reader " + req.method + " " + path);
+          return new LocalResponse(null, { status: 403 });
+        },
+        COMMUNITY_LIVE_AUTHOR_SERVICE: async (req: LocalRequest) => {
+          const path = new URL(req.url).pathname;
+          if (req.method === "HEAD" && path === probe) return new LocalResponse(null, { status: 204, headers: { [header]: authorProof } });
+          return bee.handle(req, { [header]: authorProof });
+        },
+        UPGRADE_HOLD: async (req: LocalRequest) => {
+          const name = new URL(req.url).pathname.slice(1);
+          const body = upgradeFiles.get(name);
+          return body === undefined
+            ? new LocalResponse("not found", { status: 404 })
+            : new LocalResponse(body, { status: 200, headers: { "content-type": "application/json" } });
+        },
+        COMMUNITY_PIN_SERVICE: async () => new LocalResponse(JSON.stringify({ bytes: LIVE_ROOM, uploads: LIVE_ROOM })),
+      },
+      outboundService: async (req: LocalRequest) => {
+        const target = new URL(req.url).origin;
+        if (site.endpoints.some(url => url === target) && req.method === "POST") {
+          const { id, method, params } = JSON.parse(await req.text());
+          return new LocalResponse(JSON.stringify({ jsonrpc: "2.0", id, result: chain(method, params) }));
+        }
+        if (req.method === "POST" && req.url === site.rpcUrl) {
+          const calls = JSON.parse(await req.text());
+          const reply = Array.isArray(calls) ? calls.map(site.readPosts) : site.readPosts(calls);
+          return new LocalResponse(JSON.stringify(reply), { headers: { "content-type": "application/json" } });
+        }
+        unexpected.push("outbound " + req.method + " " + req.url);
+        return new LocalResponse(null, { status: 403 });
+      },
+    });
+    return mf;
+  }
+
+  await boot("a");
+  let { db, media, host } = await seedHostAndOrders(mf!, site.communityId, site.origin, site.original, slots);
+  let tickAt = Date.now() + 60_000;
+
+  // 7a. Soft abort mid-upload (upgrade hold appears while uploading backlog): lease released immediately and Go live works.
+  const first = await startAndAdmit(mf!, db, site.origin, host, setup1);
+  await seedPendingSegments(db, media, site.communityId, first.broadcast.id, 2, 5, 2, Date.now() - 10_000);
+  await db.prepare(
+    "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
+  ).bind(Date.now() - 45_000, first.broadcast.id).run();
+
+  const uploadEntered = Promise.withResolvers<void>();
+  const releaseUpload = Promise.withResolvers<void>();
+  bee.beforeFile = async () => {
+    uploadEntered.resolve();
+    await releaseUpload.promise;
+  };
+  const worker1 = await mf!.getWorker();
+  const abortStart = Date.now();
+  tickAt += 60_000;
+  const tickPromise = worker1.scheduled({ scheduledTime: new Date(tickAt) });
+  await uploadEntered.promise;
+
+  // Already ended before slow uploads; lease bounded to round (well below 30 s, never 90 s).
+  const midRow1 = await db.prepare("SELECT admission_state FROM live_broadcasts WHERE broadcast_id=?")
+    .bind(first.broadcast.id).first<{ admission_state: string }>();
+  assert.equal(midRow1?.admission_state, "ended");
+  const midPub1 = await db.prepare("SELECT lease_owner, lease_expires_at_ms FROM live_swarm_publications WHERE broadcast_id=?")
+    .bind(first.broadcast.id).first<{ lease_owner: string | null; lease_expires_at_ms: number }>();
+  assert.ok(midPub1?.lease_owner);
+  assert.ok(midPub1!.lease_expires_at_ms <= abortStart + 18_000,
+    `scheduled lease ${midPub1!.lease_expires_at_ms - abortStart} ms outlives round`);
+
+  // Trigger mid-round abort via upgrade hold, then release the in-flight upload.
+  upgradeFiles.set(UPGRADE_JOURNAL, JSON.stringify({ phase: "starting" }));
+  releaseUpload.resolve();
+  bee.beforeFile = undefined;
+  assert.equal((await tickPromise).outcome, "ok");
+
+  const afterAbortPub = await db.prepare("SELECT lease_owner, lease_expires_at_ms FROM live_swarm_publications WHERE broadcast_id=?")
+    .bind(first.broadcast.id).first<{ lease_owner: string | null; lease_expires_at_ms: number }>();
+  assert.equal(afterAbortPub?.lease_owner, null, "lease must be released immediately after mid-round abort");
+  assert.equal(afterAbortPub?.lease_expires_at_ms, 0);
+
+  upgradeFiles.delete(UPGRADE_JOURNAL);
+  // Go live on setup2 succeeds immediately (and admits setup2 for part 7b).
+  const second = await startAndAdmit(mf!, db, site.origin, host, setup2);
+
+  // 7b. Hard abort (isolate disposed mid-upload before finally can run): lease stays bounded and Go live works immediately.
+  await seedPendingSegments(db, media, site.communityId, second.broadcast.id, 2, 5, 2, Date.now() - 10_000);
+  await db.prepare(
+    "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
+  ).bind(Date.now() - 45_000, second.broadcast.id).run();
+
+  const uploadEntered2 = Promise.withResolvers<void>();
+  bee.beforeFile = async () => {
+    uploadEntered2.resolve();
+    await new Promise<never>(() => {});
+  };
+  const hardStart = Date.now();
+  tickAt += 60_000;
+  const hardTick = worker1.scheduled({ scheduledTime: new Date(tickAt) }).catch(() => undefined);
+  await uploadEntered2.promise;
+
+  const midRow2 = await db.prepare("SELECT admission_state FROM live_broadcasts WHERE broadcast_id=?")
+    .bind(second.broadcast.id).first<{ admission_state: string }>();
+  assert.equal(midRow2?.admission_state, "ended");
+  const midPub2 = await db.prepare("SELECT lease_expires_at_ms FROM live_swarm_publications WHERE broadcast_id=?")
+    .bind(second.broadcast.id).first<{ lease_expires_at_ms: number }>();
+  assert.ok(midPub2!.lease_expires_at_ms <= hardStart + 18_000,
+    `scheduled lease ${midPub2!.lease_expires_at_ms - hardStart} ms must not outlive round even on hard crash`);
+
+  // Kill the worker isolate mid-upload and boot a fresh instance on the same D1/R2.
+  bee.beforeFile = undefined;
+  await boot("b");
+  await hardTick;
+  db = await mf!.getD1Database("DB");
+
+  const go3 = await mf!.dispatchFetch(site.origin + `/api/live/setup/${setup3}/go-live`, {
+    method: "POST",
+    headers: { ...host, "x-live-capture": crypto.randomUUID() },
+  });
+  const go3Text = await go3.text();
+  assert.equal(go3.status, 201, `Go live after hard mid-round abort failed: ${go3.status} ${go3Text}`);
+  assert.deepEqual(unexpected, []);
 });

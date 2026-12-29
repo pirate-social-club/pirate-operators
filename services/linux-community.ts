@@ -138,7 +138,7 @@ const background = {
     await communityTick(
       bound,
       isWeb2Deployment(deployment) && hasInstalledLiveAuthor(env)
-        ? (recover) => installedLiveRecovery(env, release, (scope) => recover({ ...bound, ...scope }))
+        ? (recover) => installedLiveRecovery(env, release, (scope, options) => recover({ ...bound, ...scope }, options))
         : undefined,
     );
   },
