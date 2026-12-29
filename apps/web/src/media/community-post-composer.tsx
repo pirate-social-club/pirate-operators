@@ -6,6 +6,7 @@ import type {
   ReadyMedia,
 } from "../../../../packages/community-media/contracts.ts";
 import type { MediaClient } from "./client.ts";
+import { mediaHeldByHost } from "./media-attempt.ts";
 import {
   useCommunityVideoFlow,
   type VideoComposerPorts,
@@ -73,6 +74,8 @@ export interface CommunityPostComposerProps {
   readonly text?: TextComposerPort;
   readonly song?: SongComposerPort;
   readonly onMediaReady?: (media: ReadyMedia) => void;
+  /** The server has the whole video and is still working on it. */
+  readonly onVideoHeld?: (id: string) => void;
   readonly onTextPublished?: (href: string) => void;
   readonly onCloseRefused?: () => void;
   readonly initialMode?: "text" | "song" | "video";
@@ -374,6 +377,17 @@ function CommunityVideoSession(
     onExit: props.onExit,
     onMediaReady: props.onMediaReady,
   });
+  createEffect(
+    () => {
+      const record = flow.record();
+      return mediaHeldByHost(record) && record?.status?.state !== "ready"
+        ? record?.status?.id
+        : undefined;
+    },
+    (id) => {
+      if (id) props.onVideoHeld?.(id);
+    },
+  );
   // The picker and the selected excerpt own separate lifetimes. Use the
   // verified song for mobile previews, including playback on the review page.
   const ports = props.video;
