@@ -109,19 +109,28 @@ function historicalHold(reason?: string) {
 async function priorPayments(v: Awaited<ReturnType<typeof verifySharedSourceV4>>, store: ReturnType<typeof paymentStore>,
                              plan: Plan) {
   const verified: CheckedPayment[] = [];
-  for (const prior of store.completed(plan)) {
+  for (const prior of store.priors(plan)) {
+    const { pending, step, hold } = prior.progress;
     // A free extension cannot cause a payment or execute again after its
     // deadline. Keep it in the version check without rewriting its evidence.
     if (prior.terms.totalCost === 0n && plan.terms.totalCost === 0n &&
-        prior.deadline < v.reader.block.timestamp && !prior.progress.hold) {
-      verified.push({ plan: prior, confirmed: prior.progress.confirmed });
+        prior.deadline < v.reader.block.timestamp && !pending && !hold) {
+      verified.push({ plan: prior, progress: prior.progress });
       continue;
     }
     try {
-      verified.push({ plan: prior, confirmed: await verifyHistory(v, prior) });
+      const confirmed = await verifyHistory(v, prior);
+      if (pending && step) {
+        // Only the original review can prove what the submitted hash authorized.
+        const proof = await confirm(v, prior, step, pending, confirmed.at(-1));
+        confirmed.push(proof);
+        verified.push({ plan: prior, progress: proof.reverted ? { confirmed, conflict: "reverted" } : { confirmed } });
+      } else {
+        verified.push({ plan: prior, progress: { ...prior.progress, confirmed, hold: undefined } });
+      }
     } catch (error) {
       if (!(error instanceof WriteIssue)) throw error;
-      if (!prior.progress.hold) store.save(prior, { ...prior.progress, hold: error.message });
+      if (!pending && !hold) store.save(prior, { ...prior.progress, hold: error.message });
       throw new WriteIssue(202, "reconcile_previous_payment");
     }
   }

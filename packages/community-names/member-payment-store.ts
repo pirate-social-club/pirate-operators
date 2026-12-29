@@ -19,7 +19,7 @@ export type Progress = {
   confirmed: Proof[]; step?: Step; pending?: Hex; hold?: string; conflict?: string;
 };
 export type Plan = Quote & { quoteId: Hex; consent?: Consent; progress: Progress; version: number };
-export type CheckedPayment = { plan: Plan; confirmed: Proof[] };
+export type CheckedPayment = { plan: Plan; progress: Progress };
 
 function encode(value: unknown) {
   return JSON.stringify(value, (_, v) => typeof v === "bigint" ? { $integer: String(v) } : v);
@@ -45,12 +45,17 @@ function readPlan(row: Record<string, unknown>): Plan {
     progress: decode(String(row.progress)), version: Number(row.version) };
 }
 
-// The partial index includes completions persisted by earlier versions too.
-function completed(db: DatabaseSync, plan: Plan) {
+// Reverts can disappear or succeed on a replacement branch. Pending hashes
+// still need verification even when the original quote is no longer accessible.
+const priorEvidence = `(json_type(progress,'$.confirmed[#-1].expiry') IS NOT NULL
+  OR json_extract(progress,'$.confirmed[#-1].reverted') = 1
+  OR (json_extract(progress,'$.pending') IS NOT NULL AND json_type(progress,'$.step') IS NOT NULL))`;
+
+function priors(db: DatabaseSync, plan: Plan) {
   const key = paymentKey(plan);
   return db.prepare(`SELECT * FROM member_payment WHERE id<>?
     AND json_extract(quote,'$.terms.nameKey')=? AND json_extract(quote,'$.order.signer')=?
-    AND json_type(progress,'$.confirmed[#-1].expiry') IS NOT NULL ORDER BY id`)
+    AND ${priorEvidence} ORDER BY id`)
     .all(plan.quoteId, plan.terms.nameKey, plan.order.signer).map(readPlan).filter(p => paymentKey(p) === key);
 }
 
@@ -67,9 +72,9 @@ export function paymentStore(path: string) {
         held_payment TEXT
       ) STRICT;
       CREATE INDEX IF NOT EXISTS payment_holds ON member_payment(held_payment) WHERE held_payment IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS payment_completions ON member_payment(
+      CREATE INDEX IF NOT EXISTS payment_history ON member_payment(
         json_extract(quote,'$.terms.nameKey'), json_extract(quote,'$.order.signer'), id
-      ) WHERE json_type(progress,'$.confirmed[#-1].expiry') IS NOT NULL;
+      ) WHERE ${priorEvidence};
       CREATE TABLE IF NOT EXISTS member_settlement (
         chain INTEGER NOT NULL, hash TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(chain,hash)
       ) STRICT`);
@@ -86,7 +91,7 @@ export function paymentStore(path: string) {
   }
   return {
     get,
-    completed: (plan: Plan) => use(db => completed(db, plan)),
+    priors: (plan: Plan) => use(db => priors(db, plan)),
     quote(quote: Quote) {
       const id = digest(quote);
       use(db => db.prepare("INSERT INTO member_payment VALUES (?,?,NULL,?,0,NULL) ON CONFLICT(id) DO NOTHING")
@@ -108,28 +113,44 @@ export function paymentStore(path: string) {
           // never circumvent a pending or orphaned step for the same name.
           const key = paymentKey(plan);
           if (verified) {
-            // No other completion may slip between the network reads and handoff.
-            const current = completed(db, plan);
+            // Detect any competing settlement or hint since the network reads.
+            const current = priors(db, plan);
             evidence(current.length === verified.length && current.every((prior, i) =>
               prior.quoteId === verified[i].plan.quoteId && prior.version === verified[i].plan.version), "progress_changed");
-            for (const { plan: prior, confirmed } of verified) {
-              if (!prior.progress.hold && encode(confirmed) === encode(prior.progress.confirmed)) continue;
-              db.prepare(`UPDATE member_payment SET progress=?, held_payment=NULL, version=version+1 WHERE id=?`)
-                .run(encode({ confirmed }), prior.quoteId);
-            }
           }
           const held = progress.pending || progress.hold ? key : null;
-          // Reject stale resumes before trying to consume the same receipt.
+          // Reject stale resumes first. A direct confirmation takes precedence
+          // over another quote waiting on the same hash.
           update(progress, held);
+          const claimed: Hex[] = [];
+          function consume(owner: Plan, proof: Proof) {
+            const result = db.prepare("INSERT OR IGNORE INTO member_settlement VALUES (?,?,?)")
+              .run(owner.scope.chainId, proof.hashTx, owner.quoteId);
+            if (!result.changes) return false;
+            claimed.push(proof.hashTx);
+            return true;
+          }
           for (const proof of progress.confirmed.slice(plan.progress.confirmed.length)) {
-            check(db.prepare("INSERT OR IGNORE INTO member_settlement VALUES (?,?,?)")
-              .run(plan.scope.chainId, proof.hashTx, plan.quoteId).changes === 1, "already_consumed");
+            check(consume(plan, proof), "already_consumed");
+          }
+          for (const { plan: prior, progress: state } of verified ?? []) {
+            if (encode(state) === encode(prior.progress)) continue;
+            let resolved = state;
+            for (const proof of state.confirmed.slice(prior.progress.confirmed.length)) {
+              if (consume(prior, proof)) continue;
+              evidence(!prior.progress.hold, "reconcile_previous_payment");
+              resolved = { confirmed: prior.progress.confirmed, conflict: "already_consumed" };
+            }
+            db.prepare(`UPDATE member_payment SET progress=?, held_payment=NULL, version=version+1 WHERE id=?`)
+              .run(encode(resolved), prior.quoteId);
+          }
+          for (const hash of claimed) {
             // A second quote waiting solely on this receipt has lost the claim.
             // Preserve prior proofs and never release an independent hold.
             db.prepare(`UPDATE member_payment SET held_payment=NULL, version=version+1,
                 progress=json_object('confirmed', json_extract(progress,'$.confirmed'), 'conflict','already_consumed')
-              WHERE held_payment=? AND id<>? AND json_extract(progress,'$.pending')=?
-                AND json_extract(progress,'$.hold') IS NULL`).run(key, plan.quoteId, proof.hashTx);
+              WHERE held_payment=? AND json_extract(progress,'$.pending')=?
+                AND json_extract(progress,'$.hold') IS NULL`).run(key, hash);
           }
           if (progress.step && !held && !progress.conflict) {
             evidence(!db.prepare("SELECT 1 FROM member_payment WHERE held_payment=? AND id<>?")
