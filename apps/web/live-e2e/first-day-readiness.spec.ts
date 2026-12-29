@@ -663,3 +663,83 @@ test("Use this song runs one loop without polling /proof, stops turning Next on 
   ).toHaveCount(1);
   expect(counts.proof).toBe(initialProofs + 1);
 });
+
+test("a video still being made ready when its form closes appears on the open community page", async ({ page }) => {
+  await page.clock.install();
+  const id = "00000000-0000-4000-8000-000000000002";
+  const clip = (n: number, readyAt: number) => ({
+    id: `00000000-0000-4000-8000-00000000000${n}`, songKey: freshSongKey, songRevision: 1,
+    title: `Harbor clip ${n}`, readyAt, durationMs: 4000,
+    playbackUrl: `/api/media/00000000-0000-4000-8000-00000000000${n}/playback`,
+  });
+  const before = clip(1, Date.now() - 60_000);
+  const state: FixtureState = {
+    posts: [freshFeedPost], videos: [before], karaokePhase: "ready", studyPending: false, mediaPending: false,
+  };
+  await serve(page, state);
+  let phase = "uploading", statuses = 0, lists = 0;
+  const status = () => ({
+    id, state: phase, purpose: "public-feed", canRetry: false, expiresAt: Date.now() + 86_400_000,
+    ...(phase === "uploading" ? {} : { observedAt: Date.now(), steps: [
+      { key: "converting", state: "current", startedAt: Date.now() },
+      { key: "publishing", state: "todo", startedAt: null },
+    ] }),
+  });
+  await page.route((url) => url.pathname === "/api/media" || url.pathname.startsWith(`/api/media/${id}`), (route) => {
+    const method = route.request().method();
+    if (method === "PUT") phase = "processing";
+    if (method === "GET") statuses++;
+    return route.fulfill({ json: status() });
+  });
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/api/media/feed") lists++;
+  });
+
+  // Post a video through the form.
+  await page.goto(`${origin}/#song-${freshPostId}`);
+  await page.getByRole("button", { name: "Post options" }).click();
+  await page.getByRole("menuitem", { name: "Make a video", exact: true }).click();
+  const start = page.getByRole("group", { name: "Start", exact: true });
+  await expect(start.locator('[data-song-plan="ready"]')).toHaveCount(1);
+  await start.getByRole("button", { name: "Next", exact: true }).click();
+  await page.locator('input[type="file"]').first().setInputFiles("test/dance-fixtures/paper-neutral-avc-aac.mp4");
+  // The file is shorter than the part first offered: choose one that fits it.
+  await page.getByRole("button", { name: "Change song", exact: true }).click();
+  await page.getByRole("button", { name: "Next", exact: true }).click();
+  await page.getByRole("button", { name: "Post", exact: true }).click();
+  await expect.poll(() => phase).toBe("processing");
+  await page.getByRole("button", { name: "Close", exact: true }).first().click();
+
+  // The community page opens without it.
+  await expect.poll(() => new URL(page.url()).hash).toBe("#/community");
+  const card = (video: string) => page.locator(`[data-community-post="${video}"]`);
+  await expect(card(before.id)).toHaveCount(1);
+  await expect(card(id)).toHaveCount(0);
+  await card(before.id).locator("video").evaluate((video) => video.setAttribute("data-same", "yes"));
+
+  // Until it is ready only its own status is asked for, not the list.
+  const opened = lists;
+  let asked = statuses;
+  await page.clock.fastForward(16_000);
+  await expect.poll(() => statuses).toBe(asked + 1);
+  expect(lists).toBe(opened);
+  await expect(card(id)).toHaveCount(0);
+
+  phase = "ready";
+  state.videos = [clip(2, Date.now()), before];
+  await drainPageTasks(page);
+  await page.clock.fastForward(16_000);
+  await expect(card(id)).toHaveCount(1);
+  expect(lists).toBe(opened + 1);
+  // The card that was already there is the same one, so a playing video goes on.
+  await expect(card(before.id).locator('video[data-same="yes"]')).toHaveCount(1);
+
+  // Nothing is under way any more, so nothing more is asked.
+  asked = statuses;
+  for (let n = 0; n < 3; n++) {
+    await page.clock.fastForward(16_000);
+    await drainPageTasks(page);
+  }
+  expect(statuses).toBe(asked);
+  expect(lists).toBe(opened + 1);
+});
