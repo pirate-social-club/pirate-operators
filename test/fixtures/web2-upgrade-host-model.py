@@ -3985,6 +3985,128 @@ class Upgrade(unittest.TestCase):
             if listener is not None:
                 listener.close()
 
+    def test_hns_local_writer_resume_uses_three_state_probe_and_clears_before_reopen(self):
+        """After a cut behind switch.py:233 on a Handshake site with a local writer,
+        check_writer() -> private_proofs() -> site_down() must use the three-state
+        probe while a Live-exception record exists, clearing the record at once and
+        refusing on both an error (`unclear`) and a healthy (`up`) answer — including
+        when a second cut fires before reopen() ends."""
+        detail = {
+            "id": "live-abc-123", "paid": True, "state": "live",
+            "replayUntil": "2027-01-01T12:00:00.000Z", "storageFundingUntil": None, "paymentState": "spent",
+        }
+        payload = host.live_give_up_payload("web2_live_paid_capture_active", detail)
+        cand_live = {**payload, "approvalNonce": "0" * 64}
+        writer_files = {name: "c" * 64 for name in host.WRITER_FILES}
+        writer_public = {"sites": ["inst-1"], "writerHost": "writer.test", "gatewayHost": "gw.test"}
+        writer_sha = base.canonical_digest(writer_public)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            etc_dir = Path(tmp)
+            (etc_dir / "sites.json").write_text(json.dumps(writer_public["sites"]))
+            (etc_dir / "public.json").write_text(json.dumps(writer_public))
+
+            def make_cut_hns_server():
+                srv = Server()
+                srv.running.pop(WEB)
+                srv.lock = None
+                srv.container_running = False
+                srv.facts.update(
+                    hostnameMode="hns-primary", writer="here", generation=1, nextGeneration=2,
+                    priorRoot="/srv/prior", installationId="inst-1", communityId="comm-1",
+                    serverIpv4="127.0.0.1",
+                    primaryPlacement={"liveSha256": "a" * 64, "writerSha256": writer_sha},
+                    names={"primary": {"name": "site.hns"}},
+                )
+                srv.done["release"] = {"writerFiles": dict(writer_files)}
+                srv.done["place"] = {"root": "/srv/next"}
+                srv.done["candidate"]["giveUpLive"] = cand_live
+                srv.done.update(
+                    stopped=True, priorActive=False, priorDown=True, priorLiveDown=True,
+                    giveUpLive="live-abc-123", giveUpLiveNonce="0" * 64,
+                    owner=True, plan=PLAN,
+                )
+                srv.live, srv.live_detail = "web2_live_paid_capture_active", detail
+                srv.check_writer = host.Host.check_writer.__get__(srv)
+                srv.writer_running = lambda: True
+                real_helper = srv.helper
+                def hns_helper(action, **kwargs):
+                    if action == "facts":
+                        return dict(srv.facts, generation=srv.boot,
+                                    priorRoot="/srv/prior" if srv.boot == 1 else "/srv/next")
+                    return real_helper(action, **kwargs)
+                srv.helper = hns_helper
+                real_site_up = srv.site_up
+                def guarded_site_up():
+                    assert not host.has_live_exception(srv), "two-state site_up() called while Live-exception record exists"
+                    return real_site_up()
+                srv.site_up = guarded_site_up
+                return srv
+
+            def fake_private_answers(h, generation, running):
+                if running:
+                    raise base.Stop("private_live_playback_unavailable")
+                return []
+
+            def run_with_minute(fn):
+                now = [1000.0]
+                def fake_sleep(dt):
+                    now[0] += dt
+                with (mock.patch.object(host, "DOWN_WAIT", 6),
+                      mock.patch.object(host.time, "monotonic", lambda: now[0]),
+                      mock.patch.object(host.time, "sleep", fake_sleep),
+                      mock.patch.object(host, "private_answers", fake_private_answers),
+                      mock.patch.object(host, "WRITER_ETC", etc_dir),
+                      mock.patch.object(host, "writer_digest", lambda _: "c" * 64),
+                      mock.patch.object(host, "writer_stamp_matches", lambda: True)):
+                    return fn()
+
+            # 1 & 2: Error ("unclear") and healthy ("up") answers during check_writer()'s minute,
+            #        both without a second cut and with a second cut before reopen() finishes.
+            for answer, expected_reason in (("unclear", "live_work_site_state_unclear"),
+                                            ("up", "private_live_playback_unavailable")):
+                for second_cut in (False, True):
+                    with self.subTest(answer=answer, second_cut=second_cut):
+                        s = make_cut_hns_server()
+                        probes = iter(["down", "down", answer])
+                        s.live_probe = lambda: next(probes, answer)
+                        if answer == "up":
+                            s.site_answers = lambda: True
+                        if second_cut:
+                            # Effect 1: clear_live_exception inside site_down(); Effect 2: enable inside reopen().
+                            s.cut, s.after = 2, True
+                            with self.assertRaises(Cut):
+                                run_with_minute(lambda: command(s, "--continue"))
+                            self.assertIs(s.done.get("stopped"), True)
+                            for key in host.LIVE_EXCEPTION_FIELDS:
+                                self.assertNotIn(key, s.done)
+                            if answer == "up":
+                                self.assertNotIn("priorDown", s.done)
+                            # Listener disappears / site goes down again; next --continue must NEVER reuse old minute.
+                            s.cut = None
+                            s.live_probe = lambda: "down"
+                            rc = run_with_minute(lambda: command(s, "--continue"))
+                            self.assertEqual(rc, 1)
+                        else:
+                            rc = run_with_minute(lambda: command(s, "--continue"))
+                            self.assertEqual(rc, 1)
+                            self.assertIn(expected_reason, s.said)
+                        self.assertEqual(s.boot, 1)
+                        self.assertIsNone(s.last_upgrade_flags)
+                        self.assertFalse(s.done.get("stopped"))
+                        for key in host.OUTAGE_FIELDS:
+                            self.assertNotIn(key, s.done)
+                        self.assertNotIn("giveUpLive", s.done.get("candidate") or {})
+
+            # 3: Genuine continuation when site stays down for the whole minute still completes.
+            s_ok = make_cut_hns_server()
+            s_ok.live_probe = lambda: "down"
+            self.assertEqual(run_with_minute(lambda: command(s_ok, "--continue")), 0)
+            self.assertEqual(s_ok.boot, 2)
+            self.assertIn("--give-up-live", s_ok.last_upgrade_flags)
+            for key in (*host.OUTAGE_FIELDS, "stopped"):
+                self.assertNotIn(key, s_ok.done)
+
     def test_the_model_notices_a_missing_guard(self):
         """Without this, a model that accepts everything would pass too."""
         nothing = lambda *_: None

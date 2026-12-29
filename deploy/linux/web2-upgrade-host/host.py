@@ -41,6 +41,11 @@ OUTAGE_FIELDS = ("priorDown", *LIVE_EXCEPTION_FIELDS)
 STOP_RECORD_FIELDS = ("priorActive", "priorAgentActive", "priorEnabled", "priorContainerRunning", *OUTAGE_FIELDS)
 
 
+def has_live_exception(h):
+    """Whether a saved Live-exception record exists in h.done."""
+    return any(h.done.get(key) for key in LIVE_EXCEPTION_FIELDS)
+
+
 def write_stop_record(h, updates=None, remove=()):
     """Persist or clear the stop / Live-exception record in one atomic save."""
     if hasattr(h, "write_stop_record"):
@@ -444,7 +449,19 @@ def live_down_status(h, ignore_stopped=False):
 
 def site_down(h, ignore_stopped=False):
     """No answer for a minute, so that one lost answer never counts. A site that
-    this upgrade has stopped itself was down only if the switch saw that."""
+    this upgrade has stopped itself was down only if the switch saw that. While
+    a Live-exception record exists, only the three-state probe may be used, and
+    an `up` or `unclear` answer clears the record at once and refuses."""
+    if has_live_exception(h):
+        give_up = h.done.get("giveUpLive")
+        state = live_down_status(h, ignore_stopped=ignore_stopped)
+        if state == "down":
+            return True
+        clear_live_exception(h, clear_prior_down=(state == "up"))
+        if state == "unclear":
+            raise Stop("live_work_site_state_unclear", **({"liveId": give_up} if give_up else {}),
+                       next="The site's state could not be confirmed as down (it answered with an error, a certificate problem, or timed out). Nothing was stopped or changed.")
+        return False
     if not ignore_stopped and h.done.get("stopped") and not h.done.get("priorDown"):
         return False
     deadline = time.monotonic() + DOWN_WAIT

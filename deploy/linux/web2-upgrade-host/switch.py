@@ -1,6 +1,6 @@
 """The part of an upgrade with downtime."""
 from base import Stop, require, same, say
-from host import LIVE_EXCEPTION_FIELDS, OUTAGE_FIELDS, STOP_RECORD_FIELDS, clear_live_exception, write_stop_record
+from host import LIVE_EXCEPTION_FIELDS, OUTAGE_FIELDS, STOP_RECORD_FIELDS, clear_live_exception, has_live_exception, write_stop_record
 
 PRIOR = STOP_RECORD_FIELDS
 
@@ -133,7 +133,7 @@ class Switch:
         web_active = self.h.active(self.web)
         if web_active and self.h.done.get("priorActive") is False:
             self.h.save("priorActive", True)
-        live_exception = bool(self.h.done.get("priorLiveDown") or self.h.done.get("giveUpLive") or self.h.done.get("giveUpLiveNonce"))
+        live_exception = has_live_exception(self.h)
         if live_exception:
             probe = self.h.live_probe()
             if probe == "up":
@@ -188,7 +188,7 @@ class Switch:
             agent_active = self.h.active(self.agent)
             enabled = {unit: self.h.enabled(unit) for unit in (self.agent, self.web)}
             container_running = self.h.drawing_container_running()
-            live_needed = bool(getattr(self.h, "live_needed_down", False) or getattr(self.h, "give_up_live", None))
+            live_needed = bool(getattr(self.h, "live_needed_down", False) or getattr(self.h, "give_up_live", None) or has_live_exception(self.h))
             if live_needed:
                 probe = self.h.live_probe()
                 if probe == "unclear":
@@ -249,8 +249,7 @@ class Switch:
         web_active = self.h.active(self.web)
         if web_active and self.h.done.get("priorActive") is False:
             self.h.save("priorActive", True)
-        live_exception = bool(self.h.done.get("priorLiveDown") or self.h.done.get("giveUpLive")
-                              or self.h.done.get("giveUpLiveNonce") or getattr(self.h, "live_needed_down", False))
+        live_exception = bool(has_live_exception(self.h) or getattr(self.h, "live_needed_down", False))
         if live_exception:
             probe = self.h.live_probe()
             if probe != "down":
