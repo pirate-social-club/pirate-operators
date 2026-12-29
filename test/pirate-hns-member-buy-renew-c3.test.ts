@@ -169,7 +169,8 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     const db = new DatabaseSync(join(dir, "plans-" + sequence + ".sqlite"), { readOnly: true });
     try {
       return db.prepare(`SELECT version, held_payment IS NOT NULL AS held, json_extract(progress,'$.conflict') AS conflict,
-        (SELECT count(*) FROM member_settlement WHERE id=p.id) AS proofs
+        json_extract(progress,'$.hold') AS hold, json_extract(progress,'$.step') AS step,
+        json_extract(progress,'$.pending') AS pending, (SELECT count(*) FROM member_settlement WHERE id=p.id) AS proofs
         FROM member_payment p WHERE id=?`).get(q.quoteId)!;
     } finally { db.close(); }
   }
@@ -724,23 +725,102 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     });
   }
 
+  async function matchingCalls(action: string) {
+    if (action === "renew") {
+      await write("gift", "dock", signer);
+      await approve(100n * unit);
+      // Both quotes use the same deadline at the end of grace.
+      await at((await read("expiresAt", id("dock")) as bigint) + 30n * day - 220n);
+    }
+    const quote = () => action === "renew" ? renew(1, "dock") : buy();
+    const first = await quote();
+    const { call } = await preview(first, 200, action);
+    assert.equal(call.method, action === "renew" ? "renew" : "approve");
+    await testClient.mine({ blocks: 2 });
+    const second = await quote();
+    assert.notEqual(first.quoteId, second.quoteId);
+    assert.deepEqual((await preview(second, 200, action)).call, call);
+    return { quote, first, second, call };
+  }
+
+  for (const action of ["renew", "buy"]) {
+    for (const outage of [false, true]) {
+      await scenario(action + " duplicate hash preserves a separate hold " + (outage ? "across re-enrollment" : "in place"), async () => {
+        const { quote, first, second, call } = await matchingCalls(action);
+        const original = await testClient.snapshot();
+        const owned = await execute(call);
+        assert.equal((await resume(first, owned, 200, action)).status, action === "renew" ? "complete" : "ready");
+        const tx = await fixedTransaction(call);
+        const fork = await testClient.snapshot();
+        lag = numberToHex((await publicClient.getBlock()).number);
+        const real = await wallet.sendTransaction(tx);
+        await stack.settle();
+        assert.notEqual(real, owned);
+        assert.equal((await publicClient.getTransactionReceipt({ hash: real })).status, "success");
+        const reason = action === "renew" ? "heads_unsettled" : "missing_transaction_hash";
+        assert.equal((await resume(second, undefined, 200, action)).reason, reason);
+        const before = paymentState(second);
+        assert.equal(before.hold, reason);
+        assert.ok(before.step);
+        await testClient.revert({ id: fork });
+        lag = undefined;
+        await testClient.mine({ blocks: 3 });
+        if (outage) {
+          corrupt = "outage";
+          await resume(second, owned, 503, action);
+          corrupt = undefined;
+          assert.equal(paymentState(second).pending, owned);
+        }
+        const rejected = await resume(second, outage ? undefined : owned, 409, action);
+        assert.equal(rejected.error, "already_consumed");
+        const after = paymentState(second);
+        assert.equal(after.pending, null);
+        assert.equal(after.hold, reason);
+        assert.equal(after.held, 1);
+        assert.equal(after.step, before.step);
+        assert.equal(after.conflict, null);
+        assert.equal(after.proofs, 0);
+        assert.equal(paymentState(first).proofs, 1);
+        if (outage) {
+          db.exec("UPDATE pirate_v4_tlds SET enrollment_epoch=enrollment_epoch+1");
+          assert.equal((await resume(second, real, 404, action)).error, "quote_not_found");
+        }
+        const blocked = async () => {
+          const retry = await preview(await quote(), 200, action);
+          assert.equal(retry.status, "waiting");
+          assert.equal(retry.reason, "reconcile_previous_payment");
+          assert.deepEqual(paymentState(second), after);
+        };
+        await blocked();
+        const active = await testClient.snapshot();
+        await at(BigInt(second.deadline) + 1n);
+        await blocked();
+        if (outage) return;
+
+        // Only one renewal can produce the reviewed expiry. Replace the first
+        // debit with an approval at its nonce before re-including the real hash.
+        await testClient.revert({ id: action === "renew" ? original : active });
+        if (action === "renew") await approve(100n * unit);
+        assert.equal(await wallet.sendTransaction(tx), real);
+        await stack.settle();
+        const recovered = await resume(second, real, 200, action);
+        assert.equal(recovered.confirmed[0].hashTx, real);
+        assert.equal(paymentState(second).held, 0);
+        assert.equal(paymentState(second).proofs, 1);
+        if (action === "buy") assert.equal(recovered.call.method, "register");
+        else {
+          assert.equal(recovered.status, "complete");
+          assert.equal(recovered.balance, String(495n * unit));
+          assert.equal(recovered.confirmed[0].expiry, second.terms.proposedExpiry);
+        }
+      });
+    }
+  }
+
   for (const action of ["renew", "buy"]) {
     for (const claim of ["higher ID held", "both held", "already owned"]) {
       await scenario(action + " shared hash after re-enrollment with " + claim, async () => {
-        if (action === "renew") {
-          await write("gift", "dock", signer);
-          await approve(100n * unit);
-          // Both quotes use the same deadline at the end of grace.
-          await at((await read("expiresAt", id("dock")) as bigint) + 30n * day - 220n);
-        }
-        const quote = () => action === "renew" ? renew(1, "dock") : buy();
-        const first = await quote();
-        const { call } = await preview(first, 200, action);
-        assert.equal(call.method, action === "renew" ? "renew" : "approve");
-        await testClient.mine({ blocks: 2 });
-        const second = await quote();
-        assert.notEqual(first.quoteId, second.quoteId);
-        assert.deepEqual((await preview(second, 200, action)).call, call);
+        const { quote, first, second, call } = await matchingCalls(action);
         const [low, high] = first.quoteId < second.quoteId ? [first, second] : [second, first];
         let owner;
         if (claim === "already owned") {
@@ -926,6 +1006,7 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     await at(BigInt(other.deadline) + 1n);
     assert.equal((await resume(other, hash, 409)).error, "already_consumed");
     assert.equal(paymentState(other).held, 0);
+    assert.equal(paymentState(other).conflict, "already_consumed");
     assert.equal(paymentState(other).proofs, 0);
     assert.equal((await preview(await buy())).call.method, "register");
   });

@@ -107,11 +107,11 @@ export function paymentStore(path: string) {
             WHERE id=? AND version=?`).run(consent ? encode(consent) : null, encode(state), held, plan.quoteId, plan.version);
           evidence(result.changes === 1, "progress_changed");
         }
+        // A different block or duration creates a different quote. It must
+        // never circumvent a pending or orphaned step for the same name.
+        const key = paymentKey(plan);
         db.exec("BEGIN IMMEDIATE");
         try {
-          // A different block or duration creates a different quote. It must
-          // never circumvent a pending or orphaned step for the same name.
-          const key = paymentKey(plan);
           if (verified) {
             // Detect any competing settlement or hint since the network reads.
             const current = priors(db, plan);
@@ -164,9 +164,14 @@ export function paymentStore(path: string) {
         } catch (error) {
           db.exec("ROLLBACK");
           if (error instanceof WriteIssue && error.message === "already_consumed") {
-            // Release the rejected hint even if it surfaced while saving a
-            // deadline conflict. Keep only this review's earlier proofs.
-            update({ confirmed: plan.progress.confirmed, conflict: error.message }, null);
+            const p = plan.progress;
+            if (p.hold) {
+              // A duplicate hint cannot resolve a separate hold. Keep the
+              // outstanding step so its own transaction can still be verified.
+              update({ ...p, pending: undefined }, key);
+            } else {
+              update({ confirmed: p.confirmed, conflict: error.message }, null);
+            }
           }
           throw error;
         }
