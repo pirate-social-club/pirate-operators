@@ -112,11 +112,11 @@ async function fixture(t: TestContext) {
     return { token, call };
   };
 
-  return { db, current, origin, owner, other, state, send, ownLogin, namedLogin };
+  return { db, media, current, origin, owner, other, state, send, ownLogin, namedLogin };
 }
 
 test("sign out everywhere ends own and .eth sessions at once, including live uploads and chat", async (t) => {
-  const { db, current, origin, owner, other, state, send, ownLogin, namedLogin } = await fixture(t);
+  const { db, media, current, origin, owner, other, state, send, ownLogin, namedLogin } = await fixture(t);
 
   const phone1 = await ownLogin(owner);
   const phone2 = await ownLogin(owner);
@@ -272,15 +272,23 @@ test("sign out everywhere ends own and .eth sessions at once, including live upl
   let releaseBody!: () => void;
   let bodyStarted!: () => void;
   const started = new Promise<void>((resolve) => { bodyStarted = resolve; });
+  const released = new Promise<void>((resolve) => { releaseBody = resolve; });
+  let pulls = 0;
   const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      controller.enqueue(new Uint8Array([1, 2]));
-      bodyStarted();
-      await new Promise<void>((resolve) => { releaseBody = resolve; });
+    async pull(controller) {
+      pulls++;
+      if (pulls === 1) {
+        // With highWaterMark: 0, pull runs only once the handler calls request.arrayBuffer()
+        // (after its opening authenticatedWrite check has already succeeded).
+        bodyStarted();
+        controller.enqueue(new Uint8Array([1, 2]));
+        return;
+      }
+      await released;
       controller.enqueue(new Uint8Array([3, 4]));
       controller.close();
     },
-  });
+  }, { highWaterMark: 0 });
   const inFlightUpload = send(`/api/live/broadcast/${broadcastId}/file/init.m4s`, {
     method: "PUT",
     headers: {
@@ -307,6 +315,7 @@ test("sign out everywhere ends own and .eth sessions at once, including live upl
 
   const uploadResult = await inFlightUpload;
   assert.equal(uploadResult.status, 401, "in-flight upload must be refused before committing bytes");
+  assert.equal(await media.get(`live/${current.communityId}/broadcast/${broadcastId}/media/init.m4s`), null);
   // Immediate next session read and open chat send are refused with no cached session answer.
   assert.equal((await send("/api/session", { headers: { origin, cookie: uploader.cookie } })).status, 401);
   state.time += 2_000;
