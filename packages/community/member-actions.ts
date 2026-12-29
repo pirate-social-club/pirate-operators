@@ -116,7 +116,7 @@ const routes = [
   rule("GET", "payer/live/payment-review/" + handle),
   rule("POST", "payer/live/payment-progress/" + handle + "/(opened|sent)"),
   rule("POST", "(challenge|verify)", { ...write, login: "public" }),
-  rule("POST", "(session|logout)", { ...write, login: "session" }),
+  rule("POST", "(session|logout|logout-all)", { ...write, login: "session" }),
   rule("GET", "posts/(?!0x0{64}/)" + post + "/leaderboard"),
   rule("GET", "posts/" + post + "/engagement", { query: "(?:\\?(?:cursor=[0-9a-f]{64}|view=vote))?", evenBlocked: true }),
   rule("GET", "posts/" + post + "/engagement", { query: moderationReceiptQuery }),
@@ -126,6 +126,15 @@ const routes = [
   rule("GET", "profile/owner"),
   rule("GET", "profile/owner/mutations/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"),
   rule("PUT", "profile/owner", { request: json, limit: 7 * mib, connection: { upload: "profile/owner" } }),
+  rule("GET", "profile/operator/blocked"),
+  rule("GET", "profile/operator/block/" + post),
+  rule("POST", "profile/operator/block/" + post, write),
+  rule("POST", "profile/operator/remove-media", write),
+  rule("GET", "profile/operator/member-videos"),
+  rule("POST", "profile/operator/member-videos", write),
+  rule("GET", "operator/songs/" + post + "/withdraw"),
+  rule("POST", "operator/songs/" + post + "/(title|withdraw)", write),
+  rule("POST", "operator/live/" + post + "/(hide|chat)", write),
   rule("GET", "rewards/offers"),
   // A restriction leaves notices and already won prizes available.
   rule("GET", "notifications", { evenBlocked: true }),
@@ -159,6 +168,7 @@ const routes = [
   rule("PUT", media + "/upload", { request: { ...video, ...account }, danceRequest: { ...video, ...dance },
     limit: 32 * mib, connection: { upload: "media/*/upload" } }),
   rule("POST", media + "/retry", { request: account, danceRequest: dance }),
+  rule("POST", media + "/revoke"),
   rule("DELETE", media, { danceRequest: dance, query: "(?:\\?unless=held)?", request: account }),
 ];
 

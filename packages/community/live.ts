@@ -78,6 +78,7 @@ export interface LiveBroadcastView {
   readonly interrupted?: boolean;
   readonly endReason?: "grace_expired";
   readonly replayPending?: boolean;
+  readonly chatPaused?: true;
   readonly startedAtMs: number;
   readonly endedAtMs?: number;
   readonly replayUntilMs: number;
@@ -100,6 +101,8 @@ export type PublicLiveBroadcastView = Pick<LiveBroadcastView,
   readonly authorId?: string;
   /** The host turned the microphone off, so the silence is meant. */
   readonly micOff?: true;
+  /** The owner paused chat for this running Live. */
+  readonly chatPaused?: true;
 };
 export interface LiveGoLiveResponse {
   readonly setup: LiveSetupView;
