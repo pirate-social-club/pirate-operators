@@ -1,0 +1,193 @@
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { decodeFunctionResult, zeroAddress, type Hex } from "viem";
+import { parseTldLabel } from "../packages/community-names/name-label.ts";
+import { enrollment, policyScope, stillEnrolled, type PolicyOptions } from "../packages/community-names/operator-policy-read.ts";
+import { canonicalPins, confirm } from "../packages/community-names/operator-write-evidence.ts";
+import { check, checkSurface, evidence, previewIntent, readBody, resumeHint, valid, WriteIssue,
+  type Intent } from "../packages/community-names/operator-write-intent.ts";
+import { planSteps, unsignedCall } from "../packages/community-names/operator-write-plan.ts";
+import { localBinding, observe } from "../packages/community-names/operator-write-state.ts";
+import type { StoredPlan, WritePlans } from "../packages/community-names/operator-write-store.ts";
+import { V4RegistryError } from "../packages/community-names/v4-codec.ts";
+import { verifySharedSourceV4 } from "../packages/community-names/v4-source.ts";
+import type { OperatorNamesReadApiOptions } from "./pirate-operator-names-read-api.ts";
+
+export interface OperatorWriteOptions extends PolicyOptions {
+  authenticate: OperatorNamesReadApiOptions["authenticate"];
+  surface: "setup" | "manage";
+  plans: WritePlans;
+}
+
+const stringify = (value: unknown) => JSON.stringify(value, (_, item) => typeof item === "bigint" ? String(item) : item);
+function json(value: unknown, status = 200) {
+  return new Response(stringify(value), { status, headers: {
+    "content-type": "application/json; charset=utf-8", "cache-control": "no-store",
+    "x-content-type-options": "nosniff", ...(status === 405 ? { allow: "POST" } : {}),
+  } });
+}
+
+function identity(options: OperatorWriteOptions, namespaceId: Hex, intent: Intent): Hex {
+  return `0x${createHash("sha256").update(stringify([policyScope(options), namespaceId, intent])).digest("hex")}`;
+}
+
+function completed(plan: StoredPlan) {
+  return plan.confirmed.length > 0 &&
+    plan.confirmed.length === planSteps(plan.scope, plan.baseline, plan.intent).length;
+}
+
+function problem(error: unknown, plan?: StoredPlan) {
+  if (error instanceof V4RegistryError && error.code === "indexer_scope_mismatch") {
+    return json({ error: error.code }, 503);
+  }
+  const reason = error instanceof WriteIssue ? error.message : "source_unavailable";
+  const code = error instanceof WriteIssue ? error.status : 503;
+  if (plan && completed(plan)) {
+    return json({ status: "complete", planId: plan.planId, scope: plan.scope,
+      completed: plan.confirmed.length, confirmed: plan.confirmed, drift: code === 409 ? true : null,
+      reason }, code === 503 ? 503 : 200);
+  }
+  if (code === 202 || code === 503) {
+    return json({ status: "waiting", planId: plan?.planId, reason, error: code === 503 ? reason : undefined },
+      code === 202 ? 200 : code);
+  }
+  return json({ status: code === 409 ? "conflict" : "error", error: reason, planId: plan?.planId }, code);
+}
+
+/** Unmounted. Only the host selects the authenticated surface, source and stores. */
+export async function operatorWriteApi(request: Request, options: OperatorWriteOptions): Promise<Response | null> {
+  const url = new URL(request.url);
+  const match = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/write-(preview|resume)$/.exec(url.pathname);
+  if (!match) return null;
+  let plan: StoredPlan | undefined;
+  try {
+    const auth = await options.authenticate(request);
+    if (auth === "unauthenticated") return json({ error: "unauthenticated" }, 401);
+    if (auth !== "operator") return json({ error: "forbidden" }, 403);
+    if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+    let segment: string;
+    try { segment = decodeURIComponent(match[1]); } catch { return json({ error: "invalid_tld" }, 400); }
+    const tld = parseTldLabel(segment);
+    if (!tld) return json({ error: "invalid_tld" }, 400);
+    valid(!url.search);
+    const row = enrollment(options, tld);
+    if (!row) return json({ error: "tld_not_found" }, 404);
+    const body = await readBody(request);
+    const store = options.plans;
+    let hint: Hex | null = null;
+    let intent: Intent;
+    if (match[2] === "resume") {
+      const { planId, transactionHash } = resumeHint(body);
+      plan = store.get(planId);
+      if (!plan || plan.scope.tld !== tld) return json({ error: "plan_not_found" }, 404);
+      intent = plan.intent;
+      hint = transactionHash;
+    } else {
+      intent = previewIntent(body);
+      plan = store.get(identity(options, row.namespaceId, intent));
+    }
+    checkSurface(intent, options.surface);
+    const scope = localBinding(options, row, intent);
+    const { review } = intent;
+    check(!row.retired && review.enrollmentEpoch === row.enrollmentEpoch &&
+      (!plan || isDeepStrictEqual(scope, plan.scope)));
+    if (plan?.conflict) throw new WriteIssue(409, plan.conflict);
+    if (plan && hint && !plan.confirmed.some(p => p.hashTx === hint)) {
+      check(!plan.pending || plan.pending === hint, "replacement_requires_review");
+      if (!plan.pending && plan.confirmed.length < planSteps(scope, plan.baseline, intent).length) {
+        // Remember a reported submission even across a source outage or process restart.
+        evidence(store.advance(plan, { pending: hint, confirmed: plan.confirmed }), "progress_changed");
+        plan = { ...plan, pending: hint, version: plan.version + 1 };
+      }
+    }
+
+    try {
+      const v = await verifySharedSourceV4(options.sourceOptions);
+      let finished = false;
+      try {
+        const { number, hash } = v.reader.block;
+        if (plan) await canonicalPins(v, plan);
+        else check(review.safeBlockNumber === number && review.safeBlockHash === hash);
+        const { latest, state, validUntil } = await observe(options, v, row, scope, intent);
+        const baseline = plan?.baseline ?? state;
+        check(baseline.sale.operator === scope.operator);
+        const steps = planSteps(scope, baseline, intent);
+        const split = !!intent.gift && baseline.authority.controller !== scope.operator;
+        const planId = identity(options, row.namespaceId, intent);
+        const confirmed = [...(plan?.confirmed ?? [])];
+        const terminal = confirmed.length === steps.length;
+        const expected = () => confirmed.at(-1) ? steps[confirmed.length - 1].state : baseline;
+        if (!terminal) {
+          const next = steps[confirmed.length];
+          if (plan?.pending) {
+            check(!split, "owner_approval_required");
+            try {
+              confirmed.push(await confirm(v, plan, next, plan.pending));
+            } catch (error) {
+              if (error instanceof WriteIssue) throw error;
+              throw new WriteIssue(202, "receipt_unconfirmed");
+            }
+          } else if (isDeepStrictEqual(state, next.state)) {
+            throw new WriteIssue(202, "missing_transaction_hash");
+          }
+          check(isDeepStrictEqual(expected(), state));
+        }
+        const remaining = steps.slice(confirmed.length);
+        const requiresFresh = remaining.some(step => !step.reduction);
+        function checkAuthority() {
+          if (!requiresFresh) return;
+          check(!state.authority.paused && validUntil > v.checkTime() && validUntil > latest.block.timestamp,
+            "authority_lapsed");
+          check(state.successor.active === zeroAddress, "successor_active");
+        }
+        checkAuthority();
+        const step = remaining[0];
+        const call = !split && step ? unsignedCall(scope, step) : undefined;
+        if (call) {
+          const result = await latest.client.request({ method: "eth_call", params: [
+            { from: call.from, to: call.to, data: call.data, value: "0x0" },
+            { blockHash: latest.block.hash, requireCanonical: true },
+          ] } as never) as Hex;
+          if (step.method === "gift") {
+            check(decodeFunctionResult({ abi: v.abi, functionName: "gift", data: result }) ===
+              step.state.labels[intent.gift!.label].tokenId, "gift_simulation_changed");
+          } else evidence(result === "0x", "simulation_unconfirmed");
+        }
+        await Promise.all([latest.verifyCanonical(), v.finish()]);
+        finished = true;
+        checkAuthority();
+        check(stillEnrolled(options, row) && isDeepStrictEqual(localBinding(options, row, intent), scope));
+        if (!plan) {
+          plan = store.create({ planId, scope, intent, baseline, pin: { number, hash } });
+          evidence(plan.version === 0 && isDeepStrictEqual(plan.baseline, baseline), "progress_changed");
+        } else if (confirmed.length !== plan.confirmed.length) {
+          evidence(store.advance(plan, { pending: null, confirmed }), "progress_changed");
+        } else evidence(store.get(planId)?.version === plan.version, "progress_changed");
+        const expires = v.checkTime() + 60n;
+        return json({
+          status: !steps.length ? "noop" : !step ? "complete" : split ? "blocked" : "ready",
+          planId, scope, checkedBlock: { number, hash }, latestBlock: latest.block,
+          expectedSigner: scope.operator, ownerApprovalRequired: split, contractSigner: "operator",
+          reason: split ? "product_owner_approval_required" : undefined,
+          expiresAt: requiresFresh && expires > validUntil ? validUntil : expires,
+          freshPreSignCheckRequired: true,
+          warning: "V5 has no on-chain revision or deadline guard. Expiry is advisory. Recheck before signing.",
+          paymentToken: state.paymentToken, policyRevision: state.policy.revision,
+          authorityValidUntil: validUntil, controller: baseline.authority.controller,
+          effects: steps.map(step => step.effect), completed: confirmed.length, confirmed,
+          drift: terminal && !isDeepStrictEqual(expected(), state), call,
+        });
+      } finally {
+        if (!finished) await v.finish();
+      }
+    } finally {
+      // Even pending/error paths must not disguise a swapped claims database.
+      check(stillEnrolled(options, row) && isDeepStrictEqual(localBinding(options, row, intent), scope));
+    }
+  } catch (error) {
+    if (plan && error instanceof WriteIssue && error.status === 409 && !plan.conflict && !completed(plan)) {
+      options.plans.advance(plan, { confirmed: plan.confirmed, pending: plan.pending, conflict: error.message });
+    }
+    return problem(error, plan);
+  }
+}
