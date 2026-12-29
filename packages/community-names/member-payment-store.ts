@@ -30,7 +30,11 @@ function heldProgress(observed: Progress, current: Progress, reason: string, iss
   if (current.hold === reason || (current.hold && !historicalHold(current.hold))) return;
   if (current.confirmed.length !== observed.confirmed.length) return;
   if (!observed.step) {
-    if (!observed.confirmed.length || current.step || current.pending) return;
+    // With no outstanding step, only hold receipts that priors() can
+    // reconcile. Head lag alone says nothing about a settled transaction.
+    const last = observed.confirmed.at(-1);
+    if (!last || (last.expiry === undefined && !last.reverted) || reason === "heads_unsettled" ||
+        current.step || current.pending || current.conflict === "already_consumed") return;
   } else if (!isDeepStrictEqual(current.step, observed.step)) {
     // A duplicate can be rejected while the observer is reading the chain.
     // Restore only its exact handoff, never a different or settled step.

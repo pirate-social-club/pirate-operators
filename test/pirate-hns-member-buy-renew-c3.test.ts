@@ -746,6 +746,31 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     });
   }
 
+  await scenario("a reverted renewal waits for head lag but retains a hold for an orphaned receipt", async () => {
+    await write("gift", "reef", signer);
+    await approve(100n * unit);
+    const q = await renew(1, "reef");
+    const { call } = await preview(q, 200, "renew");
+    const fork = await testClient.snapshot();
+    await at(BigInt(q.deadline) + 1n);
+    const hash = await execute(call, true);
+    assert.equal((await resume(q, hash, 409, "renew")).error, "reverted");
+    const reverted = paymentState(q);
+    assert.equal(reverted.held, 0);
+    const retry = await renew(1, "reef");
+    const next = await preview(retry, 200, "renew");
+    lag = numberToHex((await publicClient.getBlock()).number);
+    const paid = await execute(next.call);
+    assert.equal((await resume(q, undefined, 200, "renew")).reason, "heads_unsettled");
+    assert.deepEqual(paymentState(q), reverted);
+    lag = undefined;
+    assert.equal((await resume(retry, paid, 200, "renew")).status, "complete");
+    await testClient.revert({ id: fork });
+    await at(BigInt(q.deadline) + 30n);
+    assert.equal((await resume(q, undefined, 200, "renew")).reason, "receipt_unconfirmed");
+    assert.equal(paymentState(q).held, 1);
+  });
+
   await scenario("a pending reverted payment settles once and permits a retry", async () => {
     await write("gift", "reef", signer);
     await approve(100n * unit);
@@ -855,9 +880,12 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
         assert.equal(paymentState(q).held, 0);
         lag = undefined;
       } else {
+        const underfunded = paymentState(q);
+        assert.equal(underfunded.step, null);
+        assert.equal(underfunded.held, 0);
         corrupt = "orphan";
         assert.equal((await resume(q)).reason, "receipt_unconfirmed");
-        assert.equal(paymentState(q).held, 1);
+        assert.deepEqual(paymentState(q), underfunded);
         corrupt = undefined;
         await fund(20n * unit);
       }
@@ -871,6 +899,52 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
       assert.equal((await resume(q, undefined, 409)).error, "deadline_expired");
       assert.equal(paymentState(q).held, 0);
       assert.equal((await preview(await buy())).call.method, "register");
+    });
+  }
+
+  for (const path of ["direct", "verified", "claimed"]) {
+    await scenario("polling a rejected approval after reset leaves renewals open via " + path, async () => {
+      const first = await buy();
+      const approval = await preview(first);
+      await approve(1n);
+      const second = await buy();
+      const reset = await preview(second);
+      assert.equal(reset.call.args[1], "0");
+      assert.deepEqual((await resume(second, await execute(reset.call))).call, approval.call);
+      const hash = await execute(approval.call);
+      if (path !== "direct") {
+        corrupt = "outage";
+        await resume(second, hash, 503);
+        corrupt = undefined;
+      }
+      // Expiry settles the approval without issuing a new step, so the
+      // competing hint is released by settlement cleanup instead of preview.
+      let winner = first;
+      if (path === "claimed") {
+        await at(BigInt(second.deadline) + 1n);
+        assert.equal((await resume(first, hash, 409)).error, "deadline_expired");
+        winner = await buy();
+      }
+      const next = path === "claimed" ? await preview(winner) : await resume(first, hash);
+      assert.equal(next.call.method, "register");
+      if (path === "direct") assert.equal((await resume(second, hash, 409)).error, "already_consumed");
+      const rejected = paymentState(second);
+      assert.equal(rejected.conflict, "already_consumed");
+      assert.equal(rejected.proofs, 1);
+      assert.equal(rejected.step, null);
+      assert.equal(rejected.hold, null);
+      assert.equal(rejected.held, 0);
+      lag = numberToHex((await publicClient.getBlock()).number);
+      const paid = await execute(next.call);
+      assert.equal((await resume(second)).reason, "heads_unsettled");
+      assert.deepEqual(paymentState(second), rejected);
+      lag = undefined;
+      assert.equal((await resume(winner, paid)).status, "complete");
+      assert.equal((await resume(second, undefined, 409)).error, "already_consumed");
+      const retry = async () => preview(await renew(1, "dock"), 200, "renew");
+      assert.equal((await retry()).status, "ready");
+      db.exec("UPDATE pirate_v4_tlds SET enrollment_epoch=enrollment_epoch+1");
+      assert.equal((await retry()).status, "ready");
     });
   }
 
