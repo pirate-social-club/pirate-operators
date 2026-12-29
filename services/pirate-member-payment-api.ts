@@ -177,7 +177,18 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
       let finished = false;
       async function finish() {
         try { await Promise.all([v.finish(), latest?.verifyCanonical()]); }
-        finally { finished = true; await recheck(); checked = true; }
+        catch (error) {
+          // A provisional effect may disappear even between reading latest
+          // and verifying its pin. Persist uncertainty before surfacing 503.
+          if (plan?.progress.step && !plan.progress.pending) {
+            store.save(plan, { ...plan.progress, hold: "checkpoint_unconfirmed" });
+          }
+          throw error;
+        } finally {
+          finished = true;
+          await recheck();
+          checked = true;
+        }
       }
       try {
         latest = await latestReader(v, sourceOptions);

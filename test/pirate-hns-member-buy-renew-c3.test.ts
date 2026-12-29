@@ -73,7 +73,8 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
 
   let forbidden = 0, simulations = 0, sequence = 0;
   let lag: Hex | undefined, corrupt: "false" | "orphan" | "transfer" | "outage" | "generation" | undefined;
-  let submitted: Hex | undefined;
+  let submitted: Hex | undefined, rollbackAtFinish: Hex | undefined;
+  let provisionalHeight: Hex | undefined;
   const relay = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -86,6 +87,10 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     // Deterministic finality, including the exact second of a boundary.
     if (method === "eth_getBlockByNumber" && params[0] === "safe") params[0] = lag ?? "latest";
     if (corrupt === "outage") return void res.writeHead(503).end("private detail");
+    if (rollbackAtFinish && method === "eth_getBlockByNumber" && params[0] === provisionalHeight) {
+      await testClient.revert({ id: rollbackAtFinish });
+      rollbackAtFinish = undefined;
+    }
     const response = await fetch(stack.rpcUrl, { method: "POST", body: JSON.stringify(rpc),
       headers: { "content-type": "application/json" } });
     const result = await response.json() as { result: any };
@@ -161,7 +166,8 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     const snapshot = await testClient.snapshot();
     sequence++;
     try { await run(); } finally {
-      lag = corrupt = submitted = undefined;
+      lag = corrupt = submitted = rollbackAtFinish = undefined;
+      provisionalHeight = undefined;
       db.exec("DELETE FROM pirate_v5_indexed_blocks; DELETE FROM pirate_v5_tokens; UPDATE pirate_v4_tlds SET backfilled_block=NULL");
       await testClient.revert({ id: snapshot });
     }
@@ -295,6 +301,21 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     });
   }
 
+  await scenario("a reorg during final verification cannot erase a provisional hold", async () => {
+    const q = await buy();
+    const approval = await preview(q);
+    lag = numberToHex((await publicClient.getBlock()).number);
+    rollbackAtFinish = await testClient.snapshot();
+    await execute(approval.call);
+    provisionalHeight = numberToHex((await publicClient.getBlock()).number);
+    await resume(q, undefined, 503);
+    assert.equal(rollbackAtFinish, undefined);
+    lag = undefined;
+    await stack.settle();
+    assert.equal((await resume(q)).status, "waiting");
+    assert.equal((await preview(await buy())).status, "waiting");
+  });
+
   await scenario("an unrelated registration event cannot settle the payment", async () => {
     await approve(25n * unit);
     const q = await buy();
@@ -420,6 +441,14 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
         assert.equal(view.reminders[0].key, key);
         assert.equal(view.reminders[0].graceEnd, String(expiry + 30n * day));
         assert.deepEqual(view.reminders[0].availableYears, [1, 2, 3, 4, 5]);
+      }
+      if (left === 7n * day) {
+        const unlinked = await request("reminders", undefined, 200,
+          { authenticate: async () => ({ ...session, linkedWallets: [] }) });
+        assert.deepEqual(unlinked.reminders, []);
+        db.prepare("UPDATE pirate_v5_indexed_blocks SET block_hash=? WHERE block_number=?").run(ns, b.number);
+        assert.equal((await request("reminders")).indexUpToDate, false);
+        db.prepare("UPDATE pirate_v5_indexed_blocks SET block_hash=? WHERE block_number=?").run(b.hash, b.number);
       }
       if (left === -9n * day) {
         const late = await renew();

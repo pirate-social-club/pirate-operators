@@ -40,8 +40,10 @@ export function paymentStore(path: string) {
       if (db.prepare(`SELECT 1 FROM sqlite_schema WHERE type='table'
         AND name NOT IN ('member_payment','member_settlement')`).get()) throw new Error("dedicated_store_required");
       db.exec(`CREATE TABLE IF NOT EXISTS member_payment (
-        id TEXT PRIMARY KEY, quote TEXT NOT NULL, consent TEXT, progress TEXT NOT NULL, version INTEGER NOT NULL
+        id TEXT PRIMARY KEY, quote TEXT NOT NULL, consent TEXT, progress TEXT NOT NULL, version INTEGER NOT NULL,
+        held_payment TEXT
       ) STRICT;
+      CREATE INDEX IF NOT EXISTS payment_holds ON member_payment(held_payment) WHERE held_payment IS NOT NULL;
       CREATE TABLE IF NOT EXISTS member_settlement (
         chain INTEGER NOT NULL, hash TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(chain,hash)
       ) STRICT`);
@@ -64,7 +66,7 @@ export function paymentStore(path: string) {
     get,
     quote(quote: Quote) {
       const id = digest(quote);
-      use(db => db.prepare("INSERT INTO member_payment VALUES (?,?,NULL,?,0) ON CONFLICT(id) DO NOTHING")
+      use(db => db.prepare("INSERT INTO member_payment VALUES (?,?,NULL,?,0,NULL) ON CONFLICT(id) DO NOTHING")
         .run(id, encode(quote), encode({ confirmed: [] })));
       return id;
     },
@@ -78,8 +80,16 @@ export function paymentStore(path: string) {
             check(db.prepare("INSERT OR IGNORE INTO member_settlement VALUES (?,?,?)")
               .run(plan.scope.chainId, proof.hashTx, plan.quoteId).changes === 1, "already_consumed");
           }
-          const result = db.prepare(`UPDATE member_payment SET consent=coalesce(consent,?),progress=?,version=version+1
-            WHERE id=? AND version=?`).run(consent ? encode(consent) : null, encode(progress), plan.quoteId, plan.version);
+          // A different block or duration creates a different quote. It must
+          // never circumvent a pending or orphaned step for the same name.
+          const key = digest([plan.scope, plan.order.signer, plan.terms.nameKey]);
+          const held = progress.pending || progress.hold ? key : null;
+          if (progress.step && !held && !progress.conflict) {
+            evidence(!db.prepare("SELECT 1 FROM member_payment WHERE held_payment=? AND id<>?")
+              .get(key, plan.quoteId), "reconcile_previous_payment");
+          }
+          const result = db.prepare(`UPDATE member_payment SET consent=coalesce(consent,?),progress=?,held_payment=?,version=version+1
+            WHERE id=? AND version=?`).run(consent ? encode(consent) : null, encode(progress), held, plan.quoteId, plan.version);
           evidence(result.changes === 1, "progress_changed");
           db.exec("COMMIT");
           return { ...plan, consent, progress, version: plan.version + 1 };
