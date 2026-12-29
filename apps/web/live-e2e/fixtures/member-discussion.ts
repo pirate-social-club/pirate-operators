@@ -25,10 +25,7 @@ export async function memberDiscussion(
     const request = route.request();
     expect(await request.headerValue("authorization")).toMatch(/^Bearer /);
     if (request.method() === "GET") {
-      if (stage === "comment transport" && steps.includes("open") && !waiting) {
-        waiting = hold(wait);
-        void page.evaluate(() => dispatchEvent(new Event("online")));
-      }
+      if (stage === "comment transport" && steps.includes("open") && !waiting) waiting = hold(wait);
       steps.push("read");
       return route.fulfill({ headers, json: { communityId, postId, viewer: { authorId, access: "verified" },
         score: saved && vote ? 1 : 0, viewerVote: saved && vote ? "up" : null, voteVersion: saved && vote ? 1 : 0,
@@ -37,10 +34,7 @@ export async function memberDiscussion(
     const command = request.postDataJSON();
     steps.push(command.verification ?? "write");
     if (command.verification) {
-      if ((vote || cancel) && !waiting) {
-        waiting = hold(wait);
-        void page.evaluate(() => dispatchEvent(new Event("online")));
-      }
+      if ((vote || cancel) && !waiting) waiting = hold(wait);
       // A slow scan has its own time. It takes nothing from the comment's.
       if (stage === "comment transport" && !waiting) await page.evaluate(() => {
         const now = Date.now;

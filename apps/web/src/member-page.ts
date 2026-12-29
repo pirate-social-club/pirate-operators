@@ -172,7 +172,8 @@ const guarded: NonNullable<Window["pirateAddressGuard"]> = async (send, input, o
   if (request.origin !== origin) throw new Error("unexpected_member_service");
   const signal = options?.signal ? AbortSignal.any([active.signal, options.signal]) : active.signal;
   signal.throwIfAborted();
-  const check = confirmAddress();
+  const named = request.pathname.startsWith("/api/named/");
+  const check = confirmAddress(named);
   // A caller can leave the queue without cancelling confirmation for the rest.
   if (checking && options?.signal) {
     let cancel!: () => void;
@@ -195,7 +196,7 @@ const guarded: NonNullable<Window["pirateAddressGuard"]> = async (send, input, o
         throw new Error("wrong_community");
       }
     }
-    if (!response.ok && response.status !== 429 && response.status !== 503) void confirmAddress(true).catch(stop);
+    if (!response.ok && (named || (response.status !== 429 && response.status !== 503))) void confirmAddress(true).catch(stop);
     signal.throwIfAborted();
     return response;
   } catch (error) {
