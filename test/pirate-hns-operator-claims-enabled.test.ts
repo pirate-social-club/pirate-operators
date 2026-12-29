@@ -122,10 +122,12 @@ test("Operator claimsEnabled route (single-transaction): auth, CSRF, GET agreeme
 
   let rpcOutage = false;
   let lagSafeHex: string | undefined;
+  let onRpcCall: (() => void) | undefined;
   const proxy = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
     const rpc = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    onRpcCall?.();
     if (rpcOutage) { res.writeHead(503).end("rpc unavailable"); return; }
     if (rpc.method === "eth_getBlockByNumber" && rpc.params?.[0] === "safe" && lagSafeHex) {
       rpc.params[0] = lagSafeHex;
@@ -663,6 +665,28 @@ test("Operator claimsEnabled route (single-transaction): auth, CSRF, GET agreeme
       assert.equal((await callApi("GET", "fleet", undefined, { auth: "admin" })).data.recentAudits.length, auditsClosed);
     } finally {
       await stack.testClient.revert({ id: snapSettledPause });
+    }
+
+    // 3. Actor revoked WHILE beforeCommit awaits Open RPC -> 403, zero flag change, zero audit row
+    let revokedDuringBeforeCommitRpc = false;
+    let inBeforeCommit = false;
+    beforeWriterMutate = () => { inBeforeCommit = true; };
+    onRpcCall = () => { if (inBeforeCommit) revokedDuringBeforeCommitRpc = true; };
+    try {
+      const revokedMidRpc = await callApi("POST", "fleet", { claimsEnabled: true, reviewedVersion: closedVer }, {
+        auth: "admin",
+        patch: {
+          recheckAuthorization: () => revokedDuringBeforeCommitRpc
+            ? { status: "forbidden" }
+            : { status: "authenticated", actorId: "admin-1", role: "community_admin", csrfVerified: true },
+        },
+      });
+      assert.equal(revokedMidRpc.status, 403);
+      assert.equal(readRow("fleet").claimsEnabled, false);
+      assert.equal((await callApi("GET", "fleet", undefined, { auth: "admin" })).data.recentAudits.length, auditsClosed);
+    } finally {
+      beforeWriterMutate = undefined;
+      onRpcCall = undefined;
     }
   });
 });

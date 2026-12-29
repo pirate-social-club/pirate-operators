@@ -245,9 +245,10 @@ export async function operatorClaimsApi(request: Request, options: OperatorClaim
       tld: row.tld, enabled: desired, expectedEnrollmentEpoch: row.enrollmentEpoch, expectedUpdatedAtMs: row.updatedAtMs,
       ...(openCheck ? { notAfterUnixSec: openCheck.validUntil, nowUnixSec: openCheck.checkTime } : {}), scopeKey,
       beforeCommit: async () => {
+        const fresh = desired ? await verifyOpenChain(options, scope.communityId, row) : null;
         authorizeForTld(await (options.recheckAuthorization ?? options.authenticate)(request), row.tld);
-        if (!desired) return;
-        const fresh = await verifyOpenChain(options, scope.communityId, row);
+        if (!fresh) return;
+        if (fresh.validUntil <= fresh.checkTime()) throw new ApiIssue(409, "authority_lapsed");
         salesEnabled = fresh.salesEnabled;
         return { observedSalesEnabled: fresh.salesEnabled, notAfterUnixSec: fresh.validUntil, nowUnixSec: fresh.checkTime };
       },
