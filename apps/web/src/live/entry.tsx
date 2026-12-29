@@ -1457,7 +1457,10 @@ function CommunityPage(props: {
       setHistoryGeneration((value) => value + 1);
     }
     if (before && (before.mossAddress !== next?.mossAddress || before.csrf !== next?.csrf)) joinIntent++;
-    setSession(next);
+    const normalized = next && publicService
+      ? { ...next, operator: Array.isArray(next.sessionActions) && next.sessionActions.includes("owner-moderation") }
+      : next;
+    setSession(normalized);
     if (!next) forgetEarlyReads();
     if (next) {
       if (!settling()) rememberSession(next.mossAddress);
@@ -4004,7 +4007,7 @@ function CommunityPage(props: {
           }
           signIn={profileSignIn}
           logout={() => profileLogout(false)}
-          logoutAll={() => profileLogout(true)}
+          logoutAll={session()?.sessionActions?.includes("logout-all") ? () => profileLogout(true) : undefined}
           canSignIn={signInAvailable()}
           publicVideo={boot()?.publicVideo === true}
           canSignOut={!!session() && !settling()}
@@ -4287,7 +4290,7 @@ function CommunityPage(props: {
               postId={postId}
               song={linkedSong()?.state}
               ownerControls={
-                boot() && !settling() && session()?.operator === true
+                boot() && !settling() && session()?.sessionActions?.includes("owner-moderation") === true
                   ? {
                       hideReplay: async (targetPostId: string) => {
                         await post(`/api/operator/live/${targetPostId}/hide`, {}, session()?.csrf);

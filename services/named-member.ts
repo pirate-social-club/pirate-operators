@@ -349,13 +349,14 @@ export async function namedMember(
     return reply(everywhere ? { signedOut: true, everywhere: true } : { signedOut: true });
   }
   const live = host(session.wallet, context.config);
+  const ownerModeration = !session.blocked && context.config.controller.toLowerCase() === session.wallet.toLowerCase();
   return reply({
     ...(live.liveHost && { ...live, liveRemainingMs: namedSignInEnd(session) - now() }),
     authenticated: true, communityId: context.communityId, generation: context.generation,
     authorId: session.author_id,
     mossAddress: session.wallet, expiresAt: session.expires_at, expiresInMs: session.expires_at - now(),
     csrf: "", creator: null, pendingConnection: null, publicResults: "unavailable",
-    ...(context.config.controller.toLowerCase() === session.wallet.toLowerCase() && { operator: true }),
+    sessionActions: ["logout-all", ...(ownerModeration ? ["owner-moderation"] : [])],
     ...(session.blocked && { blocked: true }),
     publisher: !session.blocked && await publisher(session.account_id, session.wallet),
   });

@@ -141,8 +141,12 @@ test("named .eth session reports operator only for controller and admits owner m
   const ownerLogin = await login(owner);
   const memberLogin = await login(member);
 
-  assert.equal(ownerLogin.session.operator, true);
+  // Do not send `operator: true` on /api/named/session so older .eth pages
+  // (202dbf89c) never show controls they cannot dispatch. Advertise via sessionActions.
+  assert.equal(ownerLogin.session.operator, undefined);
+  assert.deepEqual(ownerLogin.session.sessionActions, ["logout-all", "owner-moderation"]);
   assert.equal(memberLogin.session.operator, undefined);
+  assert.deepEqual(memberLogin.session.sessionActions, ["logout-all"]);
 
   // Seed a published song revision so withdraw can act on it.
   const postId = h("1");

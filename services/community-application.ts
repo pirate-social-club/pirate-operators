@@ -2830,6 +2830,12 @@ async function communityFetchBusiness(
         ...(sessionConfig?.controller.toLowerCase() === session.wallet.toLowerCase()
           ? { operator: true }
           : {}),
+        sessionActions: [
+          "logout-all",
+          ...(!session.blocked && sessionConfig?.controller.toLowerCase() === session.wallet.toLowerCase()
+            ? ["owner-moderation"]
+            : []),
+        ],
         ...(rewards()?.operatorWallet === session.wallet.toLowerCase()
           ? { rewardsOperator: true }
           : {}),
