@@ -30,10 +30,12 @@ function heldProgress(observed: Progress, current: Progress, reason: string, iss
                       inferred = false): Progress | undefined {
   // A direct observation takes precedence even when the reason is unchanged.
   if (current.hold && !(current.inferred && !inferred)) {
-    if (inferred && !current.inferred) return;
     if (current.hold === reason || !historicalHold(current.hold)) return;
   }
-  const update = { hold: reason, observed: undefined, inferred: inferred || undefined };
+  const update = {
+    hold: reason, observed: undefined,
+    inferred: inferred && (!current.hold || Boolean(current.inferred)) ? true : undefined,
+  };
   if (current.confirmed.length !== observed.confirmed.length) return;
   if (!observed.step) {
     // With no outstanding step, only hold receipts that priors() can
@@ -171,7 +173,7 @@ export function paymentStore(path: string) {
           const current = readPlan(row);
           const progress = merge(plan.progress, current.progress, reason, row.issued_step, inferred);
           // A receipt may have settled while the scan was reading the chain.
-          const explained = progress && inferred && priors(db, current).some(owner =>
+          const explained = progress && progress.inferred && priors(db, current).some(owner =>
             owner.progress.confirmed.some(proof => explainsStep(owner, proof, { ...current, progress })));
           if (progress && !explained) db.prepare("UPDATE member_payment SET progress=?, held_payment=?, version=version+1 WHERE id=?")
             .run(encode(progress), paymentKey(current), plan.quoteId);
