@@ -3649,6 +3649,128 @@ class Upgrade(unittest.TestCase):
         self.assertNotIn("terminate " + WEB, s_cont.trace)
         self.assertFalse(s_cont.done.get("stopped"))
 
+    def test_ended_before_stop_drops_give_up_live_and_refuses_continue_without_begun_work(self):
+        """Point 3: an ended or reopened --give-up-live attempt drops candidate/owner/plan,
+        --continue --give-up-live without begun work is refused to start anew, and a true
+        continuation after a cut mid-stop still works."""
+        detail = {
+            "id": "live-abc-123", "paid": True, "state": "live",
+            "replayUntil": "2027-01-01T12:00:00.000Z", "storageFundingUntil": None, "paymentState": "spent",
+        }
+        payload = host.live_give_up_payload("web2_live_paid_capture_active", detail)
+        cand_live = {**payload, "approvalNonce": "0" * 64}
+
+        # 1. Ended in check_approval (before stop): drops candidate/owner/plan with giveUpLive.
+        with mock.patch.object(host, "DOWN_WAIT", 0):
+            s_chk = Server()
+            s_chk.running.pop(WEB)
+            s_chk.lock = None
+            s_chk.container_running = False
+            s_chk.live, s_chk.live_detail = "web2_live_paid_capture_active", detail
+            s_chk.give_up_live = "live-abc-123"
+            s_chk.done["candidate"]["giveUpLive"] = cand_live
+            s_chk.done.update(owner=True, plan=PLAN)
+            s_chk.expired = True
+            out = io.StringIO()
+            s_chk.hold_updates()
+            try:
+                with (mock.patch.object(host, "Host", lambda *_: s_chk), mock.patch.object(cli.signal, "signal"),
+                      mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
+                    with self.assertRaises(base.Stop) as caught:
+                        switch.Switch(s_chk, PLAN).run()
+            finally:
+                s_chk.updates.release()
+            self.assertEqual(caught.exception.reason, "last_moment_to_begin_passed")
+            self.assertNotIn("candidate", s_chk.done)
+            self.assertNotIn("owner", s_chk.done)
+            self.assertNotIn("plan", s_chk.done)
+
+            # 2. Reopened in hold() before terminate(web): drops candidate/owner/plan with giveUpLive.
+            s_reopen = Server()
+            s_reopen.live, s_reopen.live_detail = "web2_live_paid_capture_active", detail
+            s_reopen.give_up_live = "live-abc-123"
+            s_reopen.done["candidate"]["giveUpLive"] = cand_live
+            s_reopen.done.update(owner=True, plan=PLAN)
+            s_reopen.check_rewards = lambda: None
+            def expire_on_hold_probe():
+                if s_reopen.done.get("stopped"):
+                    s_reopen.expired = True
+                return "down"
+            s_reopen.live_probe = expire_on_hold_probe
+            s_reopen.site_up = lambda: False
+            out2 = io.StringIO()
+            s_reopen.hold_updates()
+            try:
+                with (mock.patch.object(host, "Host", lambda *_: s_reopen), mock.patch.object(cli.signal, "signal"),
+                      mock.patch("sys.stdout", out2), mock.patch("sys.stderr", out2)):
+                    with self.assertRaises(base.Stop) as caught2:
+                        switch.Switch(s_reopen, PLAN).run()
+            finally:
+                s_reopen.updates.release()
+            self.assertEqual(caught2.exception.reason, "last_moment_to_begin_passed")
+            self.assertNotIn("candidate", s_reopen.done)
+            self.assertNotIn("owner", s_reopen.done)
+            self.assertNotIn("plan", s_reopen.done)
+
+            # 3. --continue --give-up-live without begun work is refused and drops leftover giveUpLive.
+            s_cont_refuse = Server()
+            s_cont_refuse.running.pop(WEB)
+            s_cont_refuse.lock = None
+            s_cont_refuse.container_running = False
+            s_cont_refuse.live, s_cont_refuse.live_detail = "web2_live_paid_capture_active", detail
+            s_cont_refuse.done["candidate"]["giveUpLive"] = cand_live
+            s_cont_refuse.done.update(owner=True, plan=PLAN)  # stage=ready, stopped not set -> not begun!
+            self.assertEqual(command(s_cont_refuse, "--continue", give_up_live="live-abc-123"), 1)
+            self.assertIn("give_up_live_needs_fresh_attempt", s_cont_refuse.said)
+            self.assertIn("without --continue", s_cont_refuse.said)
+            self.assertNotIn("candidate", s_cont_refuse.done)
+            self.assertNotIn("owner", s_cont_refuse.done)
+            self.assertNotIn("plan", s_cont_refuse.done)
+            self.assertEqual(s_cont_refuse.boot, 1)
+
+            # 4. True continuation after a cut mid-stop (stopped=True) still completes cleanly.
+            def make_down_for_cut():
+                srv = Server()
+                srv.silent = True
+                def up(_s=srv):
+                    return WEB in _s.running and _s.lock == "service" and not (_s.silent and _s.boot == 1)
+                srv.site_up = up
+                srv.site_answers = up
+                srv.live, srv.live_detail = "web2_live_paid_capture_active", detail
+                return srv
+            probe = make_down_for_cut()
+            with mock.patch.object(Owner, "all", lambda *_: None):
+                self.assertEqual(command(probe, give_up_live="live-abc-123"), 0)
+            cut_at = probe.trace.index("save stopped") + 1
+            s_true = make_down_for_cut()
+            s_true.cut, s_true.after = cut_at, True
+            with mock.patch.object(Owner, "all", lambda *_: None), self.assertRaises(Cut):
+                command(s_true, give_up_live="live-abc-123")
+            s_true.cut = None
+            self.assertTrue(s_true.done.get("stopped"))
+            self.assertEqual(command(s_true, "--continue"), 0)
+            self.assertEqual(s_true.boot, 2)
+
+    def test_live_probe_active_unit_with_bound_listener_is_unclear_when_remote_refuses(self):
+        """Point 4: an active unit with a bound listener on the site's port must return
+        unclear (never down) when the public address refuses connection."""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            busy_port = listener.getsockname()[1]
+            h = host.Host("site", "0" * 64)
+            h.facts = {"origin": f"https://site.example.test:{busy_port}"}
+            h.show = lambda unit, prop, seconds=None: "active" if prop == "ActiveState" else "loaded"
+            with mock.patch.object(host, "live_probe_at", return_value="no_connection"):
+                self.assertEqual(h.live_probe(), "unclear")
+        # Once the unit is inactive and nothing listens on that port, it counts as down.
+        h_down = host.Host("site", "0" * 64)
+        h_down.facts = {"origin": f"https://site.example.test:{busy_port}"}
+        h_down.show = lambda unit, prop, seconds=None: "inactive" if prop == "ActiveState" else "loaded"
+        with mock.patch.object(host, "live_probe_at", return_value="no_connection"):
+            self.assertEqual(h_down.live_probe(), "down")
+
     def test_the_model_notices_a_missing_guard(self):
         """Without this, a model that accepts everything would pass too."""
         nothing = lambda *_: None
