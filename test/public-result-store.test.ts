@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { PublicResultStore } from "../services/public-result-store.ts";
+import { CommunityError } from "../packages/community/common.ts";
+import {
+  PUBLIC_RESULT_COLD_WAIT_MS,
+  PUBLIC_RESULT_OUTAGE_MAX_MS,
+  PUBLIC_RESULT_OUTAGE_RETRY_MS,
+  PublicResultStore,
+} from "../services/public-result-store.ts";
 import { warmPublicResults } from "../services/public-result-warmup.ts";
 
 const timeout = new Error("rpc timeout"),
@@ -608,4 +614,97 @@ test("beside another visitor's check a request still waits 3 s, not longer", asy
   assert.equal(await second, "own");
   f.runs[0]!.resolve("late");
   await first;
+});
+
+test("outage mode serves the last proven answer up to 24 h at a calm retry pace, and stops past 24 h", async () => {
+  const f = setup();
+  await f.hold("one");
+  f.pass(20_000);
+  let staleCalls = 0;
+  assert.equal(await f.store.read("feed", f.verify, () => {}, { outage: true, onStale: () => staleCalls++ }), "one");
+  assert.equal(staleCalls, 0, "still within 90 s");
+  f.runs[1]!.reject(timeout);
+  await settle();
+
+  // Past 90 s while unreachable: served immediately as stale, without hammering during cooldown.
+  f.pass(71_000);
+  assert.equal(await f.store.read("feed", f.verify, () => {}, { outage: true, onStale: () => staleCalls++ }), "one");
+  assert.equal(staleCalls, 1);
+  assert.equal(f.runs.length, 3, "cooldown elapsed after 71 s -> one calm retry");
+  f.runs[2]!.reject(timeout);
+  await settle();
+
+  // Within the 60 s cooldown: visitors get the kept answer without starting another check.
+  f.pass(PUBLIC_RESULT_OUTAGE_RETRY_MS - 1);
+  assert.equal(await f.store.read("feed", f.verify, () => {}, { outage: true, onStale: () => staleCalls++ }), "one");
+  assert.equal(staleCalls, 2);
+  assert.equal(f.runs.length, 3, "no extra retry inside cooldown");
+
+  // Non-outage readers never see an outage-extended answer past 90 s.
+  assert.equal(f.store.peek("feed"), undefined);
+
+  // Just before 24 h: still served.
+  f.pass(PUBLIC_RESULT_OUTAGE_MAX_MS - (20_000 + 71_000 + PUBLIC_RESULT_OUTAGE_RETRY_MS - 1));
+  assert.equal(await f.store.read("feed", f.verify, () => {}, { outage: true, onStale: () => staleCalls++ }), "one");
+  assert.equal(staleCalls, 3);
+  f.runs[3]!.reject(timeout);
+  await settle();
+
+  // Past 24 h: hard stop, no compounding from timeouts.
+  f.pass(1);
+  const expired = f.store.read("feed", f.verify, () => {}, { outage: true });
+  assert.equal(f.runs.length, 5);
+  f.runs[4]!.reject(timeout);
+  await assert.rejects(expired, timeout);
+});
+
+test("a refusal during a 24 h outage drops the answer at once", async () => {
+  const f = setup();
+  await f.hold("one");
+  f.pass(20_000);
+  await f.store.read("feed", f.verify, () => {}, { outage: true });
+  f.runs[1]!.reject(timeout);
+  await settle();
+  f.pass(100_000);
+  assert.equal(await f.store.read("feed", f.verify, () => {}, { outage: true }), "one");
+  f.runs[2]!.reject(refused);
+  await settle();
+  assert.equal(f.store.isOutage(), false);
+  const next = f.store.read("feed", f.verify, () => {}, { outage: true });
+  f.runs[3]!.reject(refused);
+  await assert.rejects(next, refused);
+});
+
+test("on an ordinary day after idle (> 90 s), a live check runs; if unreachable it falls back to kept answer", async () => {
+  const f = setup();
+  await f.hold("one");
+  f.pass(2 * 60 * 60_000); // 2 hours idle, no outage yet
+  assert.equal(f.store.isOutage(), false);
+  let stale = false;
+  const reading = f.store.read("feed", f.verify, () => {}, { outage: true, onStale: () => { stale = true; } });
+  assert.equal(f.runs.length, 2, "must ask the chain first when not in outage");
+  f.runs[1]!.reject(timeout);
+  assert.equal(await reading, "one");
+  assert.equal(stale, true);
+  assert.equal(f.store.isOutage(), true);
+});
+
+test("cold visitor with nothing stored gets a fast 503 within coldWaitMs instead of waiting 60 s", async () => {
+  let now = 1_000_000;
+  const store = new PublicResultStore({
+    now: () => now,
+    unreachable: (error) => error === timeout,
+    coldWaitMs: PUBLIC_RESULT_COLD_WAIT_MS,
+    wait: () => {
+      now += 1_000;
+      return settle();
+    },
+  });
+  const never = () => new Promise<string>(() => {});
+  const start = now;
+  await assert.rejects(
+    store.read("feed", never, () => {}, { outage: true }),
+    (err: unknown) => err instanceof CommunityError && err.code === "community_authority_unavailable",
+  );
+  assert.equal(now - start, PUBLIC_RESULT_COLD_WAIT_MS);
 });

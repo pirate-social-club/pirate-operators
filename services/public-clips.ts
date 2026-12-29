@@ -63,6 +63,7 @@ export interface PublicClipInput {
 export interface ReusedClips {
   readonly config: CommunityConfig;
   readonly reuse: PublicClipReuse;
+  readonly stale?: true;
 }
 
 const keys = (communityId: string) => ({
@@ -119,9 +120,10 @@ export function openClips(
   }[],
   at: number,
   provedAt?: number,
+  outageOpened = false,
 ) {
   const key = keys(config.communityId),
-    verifiedAt = at - OPENED_AGE_MS,
+    verifiedAt = outageOpened ? (provedAt ?? at) : at - OPENED_AGE_MS,
     complete = clips.some(({ proof }) => proof) && clips.every(({ proof, refused }) => proof || refused);
   for (const { record, proof, provedAt: clipProvedAt, refused } of clips) {
     const known: Refused = { config, record: canonical(withoutTrimNote(record)), songs, opened: true };
@@ -129,15 +131,16 @@ export function openClips(
       store.putOpened(
         key.clip(record.id),
         { ...known, ...proof },
-        verifiedAt,
+        outageOpened ? (clipProvedAt ?? provedAt ?? at) : verifiedAt,
         clipProvedAt ?? provedAt,
+        outageOpened,
       );
     else if (complete && refused && !store.peek(key.clip(record.id)))
-      store.putOpened(key.refused(record.id), known, verifiedAt, provedAt);
+      store.putOpened(key.refused(record.id), known, verifiedAt, provedAt, outageOpened);
   }
   const page: Page = { config, whole: false };
   // An empty or incomplete page needs a real check.
-  if (complete) store.putOpened(key.page(limit), page, verifiedAt, provedAt);
+  if (complete) store.putOpened(key.page(limit), page, verifiedAt, provedAt, outageOpened);
 }
 
 /** Whether the chain has refused this clip and not proved it again since. */
@@ -165,29 +168,33 @@ export async function publicClipFeed(
       songs = await localSongs(db, communityId);
     return rows.every(
       (row) =>
-        same(store.peek<Proof>(key.clip(row.id)), row, songs) ||
-        same(store.peek<Refused>(key.refused(row.id)), row, songs),
+        same(store.peekOutage<Proof>(key.clip(row.id))?.value, row, songs) ||
+        same(store.peekOutage<Refused>(key.refused(row.id))?.value, row, songs),
     );
   };
-  if (store.peek<Page>(pageKey) && !(await covered())) store.drop(pageKey);
+  if (store.peekOutage<Page>(pageKey) && !(await covered())) store.drop(pageKey);
   // What this request proved itself, in case it may not be kept. A clip it left
-  // out as young enough is not in here: that one ends with its own 90 s, also
-  // when the others took so long that it has run out meanwhile.
+  // out as young enough is not in here: that one ends with its own age limit.
   const own = new Map<string, Proof>(),
     prove = (check: PublicCheck) => provePage(input, limit, check, own, author);
+  let stale = false;
   const page = await (input.renew
     ? store.renew<Page>(pageKey, prove, async (page) => page.whole && (await covered()))
-    : store.read<Page>(pageKey, prove, input.background)
+    : store.read<Page>(pageKey, prove, input.background, {
+        outage: true,
+        onStale: () => { stale = true; },
+      })
   ).catch((error: unknown) => {
     throw reported(error);
   });
   const songs = await localSongs(db, communityId);
   return {
     config: page.config,
+    ...(stale ? { stale: true as const } : {}),
     reuse: {
       activeAuthors: (accountIds) => activeCommunityAccounts(db, accountIds),
       proof: async (record) =>
-        [store.peek<Proof>(key.clip(record.id)), own.get(record.id)].find((known) =>
+        [store.peekOutage<Proof>(key.clip(record.id))?.value, own.get(record.id)].find((known) =>
           same(known, record, songs),
         ),
     },
@@ -270,8 +277,9 @@ export async function publicClip(
     record = await new MediaRepository(db, communityId).get(id);
   if (record.publicationConsent !== VIDEO_CONSENT || record.purpose !== "public-feed") return;
   refuseLocally(record, await activeCommunityAccount(db, record), now);
-  const held = store.peek<Proof>(key);
+  const held = store.peekOutage<Proof>(key)?.value;
   if (held && !same(held, record, await localSongs(db, communityId))) store.drop(key);
+  let stale = false;
   const proof = await store
     .read<Proof>(
       key,
@@ -286,12 +294,14 @@ export async function publicClip(
           };
         }),
       input.background,
+      { outage: true, onStale: () => { stale = true; } },
     )
     .catch((error: unknown) => {
       throw reported(error);
     });
   return {
     config: proof.config,
+    ...(stale ? { stale: true as const } : {}),
     reuse: {
       proof: async (record) =>
         same(proof, record, await localSongs(db, communityId)) ? proof : undefined,

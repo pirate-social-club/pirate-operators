@@ -77,6 +77,7 @@ export interface PublicSongAudioInput {
 export interface ProvedSongAudio {
   readonly config: CommunityConfig;
   readonly record: PublicSongRecord;
+  readonly stale?: true;
   readonly revalidate: () => Promise<void>;
   /** Ends reuse of this song's kept proof in the shared store. */
   readonly drop?: () => void;
@@ -315,7 +316,7 @@ async function readBoundSongAnchor(
 
 function isProofLive(store: PublicResultStore, kept: KeptAudioSong): boolean {
   const age = store.now() - kept.verifiedAt;
-  if (age < 0 || age > PUBLIC_RESULT_MAX_MS) return false;
+  if (age < 0 || age > store.maxAge(true)) return false;
   const authorityOk = kept.provisional
     ? authorityGeneration(store, kept.config.communityId) === kept.authorityGeneration
     : authorityCurrent(store, kept.config, kept.authorityGeneration);
@@ -432,7 +433,7 @@ async function revalidateAudioSong(
   const { communityId, postId } = kept.record.post;
   const assertFreshAndCurrent = () => {
     const age = store.now() - kept.verifiedAt;
-    insist(age >= 0 && age <= PUBLIC_RESULT_MAX_MS, "public_audio_proof_expired", 503);
+    insist(age >= 0 && age <= store.maxAge(true), "public_audio_proof_expired", 503);
     if (!songAudioCurrent(store, communityId, postId, kept.songGeneration)) {
       if (songAudioRefused(store, communityId, postId)) {
         throw new CommunityError("public_song_not_found", 404);
@@ -480,7 +481,7 @@ export async function publicSongAudio(
   const key = audioKey(communityId, postId);
   const oldestStartedAt = store.now();
 
-  const held = store.peek<KeptAudioSong>(key);
+  const held = store.peekOutage<KeptAudioSong>(key)?.value;
   const entryRepair = !held ? activeRestorations.get(store)?.get(key) : undefined;
   let checkedHeld: KeptAudioSong | undefined;
   if (held) {
@@ -494,7 +495,7 @@ export async function publicSongAudio(
       }
       if (local === "ok" && isProofFreshAndCurrent(store, held)) {
         checkedHeld = held;
-      } else if (store.peek<KeptAudioSong>(key) === held) {
+      } else if (store.peekOutage<KeptAudioSong>(key)?.value === held) {
         store.drop(key);
       }
     }
@@ -656,28 +657,34 @@ export async function publicSongAudio(
     }
   };
 
+  let stale = false;
   const ask = (restorationId?: number, joinSongGen?: number) =>
     store
-      .read<KeptAudioSong>(key, (c) => prove(c, restorationId, joinSongGen), input.background)
+      .read<KeptAudioSong>(key, (c) => prove(c, restorationId, joinSongGen), input.background, {
+        outage: true,
+        onStale: () => { stale = true; },
+      })
       .catch((error: unknown) => {
         throw reported(error);
       });
 
   const dropIfStale = () => {
-    const current = store.peek<KeptAudioSong>(key);
+    const current = store.peekOutage<KeptAudioSong>(key)?.value;
     if (current && !isProofFreshAndCurrent(store, current)) store.drop(key);
   };
 
   const dropFound = (found: KeptAudioSong) => {
-    if (store.peek<KeptAudioSong>(key) === found) store.drop(key);
+    if (store.peekOutage<KeptAudioSong>(key)?.value === found) store.drop(key);
     else dropIfStale();
   };
 
   const makeProved = (kept: KeptAudioSong, rawForRefresh?: KeptAudioSong): ProvedSongAudio => {
     const cloned = structuredClone(kept);
+    const isStale = stale || store.now() - kept.verifiedAt > PUBLIC_RESULT_MAX_MS;
     return {
       config: cloned.config,
       record: cloned.record,
+      ...(isStale ? { stale: true as const } : {}),
       revalidate: () => revalidateAudioSong(store, db, cloned),
       drop: () => dropFound(kept),
       ...(rawForRefresh ? { verifyFresh: () => verifyFreshShared(rawForRefresh) } : {}),

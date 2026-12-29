@@ -1672,6 +1672,8 @@ function CommunityPage(props: {
   }
   /** The chain confirms slowly, or has not confirmed a change yet. */
   const [chainWaiting, setChainWaiting] = createSignal(false);
+  /** The server served an older proven public answer while the chain is silent. */
+  const [publicStale, setPublicStale] = createSignal(false);
   /** Incremented whenever a slow-chain wait clears, so an in-flight sign-in
    * session check cannot miss a recovery that happened while settling. */
   let chainRecoveries = 0;
@@ -1683,7 +1685,7 @@ function CommunityPage(props: {
   // What waits goes on without anybody asking: the page that could not load,
   // else what the page offers, and with it who may post.
   const chainTimer = setInterval(() => {
-    if (!chainWaiting() || bootPending() || document.visibilityState === "hidden") return;
+    if ((!chainWaiting() && !publicStale()) || bootPending() || document.visibilityState === "hidden") return;
     if (error()) {
       if (communityWaitsForChain && !settling() && !practiceRefused()) void refresh();
       return;
@@ -1691,7 +1693,10 @@ function CommunityPage(props: {
     // A slow answer still gets its full budget between chain checks.
     if (capabilitiesRead) return;
     void refreshCapabilities(bootGeneration).then(() => {
-      if (!chainWaiting() && !settling()) return refreshSession();
+      if (!chainWaiting() && !settling()) {
+        if (publicStale()) void refresh();
+        else return refreshSession();
+      }
     });
   }, CHAIN_WAIT_MS);
   onCleanup(() => clearInterval(chainTimer));
@@ -1780,11 +1785,15 @@ function CommunityPage(props: {
     const pair = new AbortController();
     const parent = signal ?? (!settling() && opening() ? firstRead?.signal : undefined);
     const current = parent ? AbortSignal.any([parent, pair.signal]) : pair.signal;
+    let sawStale = false;
+    const onResponse = (response: Response) => {
+      if (response.headers?.get("x-pirate-public-stale") === "1") sawStale = true;
+    };
     function publicRead<T>(path: string) {
       current.throwIfAborted();
       return !signal && settling()
-        ? limitedRequest((signal, onRefusal) => get<T>(path, { signal, onRefusal }), SIGN_IN_REQUEST_TIMEOUT_MS, current)
-        : get<T>(path, { signal: current, onRefusal });
+        ? limitedRequest((signal, onRefusal) => get<T>(path, { signal, onRefusal, onResponse }), SIGN_IN_REQUEST_TIMEOUT_MS, current)
+        : get<T>(path, { signal: current, onRefusal, onResponse });
     }
     const [config, community] = await Promise.all([
       publicRead<CommunityClientConfig>("/.well-known/pirate-client.json"),
@@ -1839,15 +1848,17 @@ function CommunityPage(props: {
         );
       posts = openingFeed(config.communityId, rawFeed.posts, rawFeed);
     }
-    return { config, community, communityName: community.name, posts };
+    return { config, community, communityName: community.name, posts, stale: sawStale };
   }
   async function loadPublicCommunity(gen: number) {
     const read = ++feedReads;
     // The answers already on their way serve the first load only.
     const early = gen === 1 ? earlyPublic : undefined;
     earlyPublic = undefined;
-    const { config, community, communityName, posts } = await (early ?? readPublic());
+    const { config, community, communityName, posts, stale } = await (early ?? readPublic());
     if (gen !== bootGeneration) return;
+    setPublicStale(stale);
+    if (stale) updateChainWaiting(true);
     const switched =
       boot() !== null && boot()!.communityId !== config.communityId;
     const stagedReady =
@@ -3779,6 +3790,12 @@ function CommunityPage(props: {
         </DeferredFeatureBoundary>
       </Show>
       <Show when={practiceOpen() && chainWaiting() && !error() && !canShow()}>
+        <p role="status" class="fixed inset-x-4 bottom-8 z-50 text-center text-sm text-muted-foreground"
+          {...wordsAttrs(chainWaitWords().title)}>
+          {`${chainWaitWords().title}. ${chainWaitWords().page}`}
+        </p>
+      </Show>
+      <Show when={publicStale() && boot() && !error() && !walletPage && !practiceOpen() && view() !== "publish"}>
         <p role="status" class="fixed inset-x-4 bottom-8 z-50 text-center text-sm text-muted-foreground"
           {...wordsAttrs(chainWaitWords().title)}>
           {`${chainWaitWords().title}. ${chainWaitWords().page}`}

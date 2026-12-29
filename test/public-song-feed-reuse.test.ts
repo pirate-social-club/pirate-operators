@@ -8,7 +8,7 @@ import test from "node:test";
 import { LIVE_BROADCAST_VERSION } from "../packages/community/live.ts";
 import { chainUnreachable } from "../services/public-chain-watch.ts";
 import { localSongs } from "../services/public-result-local.ts";
-import { PublicResultStore } from "../services/public-result-store.ts";
+import { PUBLIC_RESULT_OUTAGE_MAX_MS, PublicResultStore } from "../services/public-result-store.ts";
 import { createPublicResults } from "../services/public-song-feed.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
@@ -104,16 +104,30 @@ test("the public song feed is reused, refreshed and withdrawn as agreed", { time
     assert.equal(refreshes.length, 0);
   });
 
-  await t.test("an outage is bridged up to 90 s after the last proof, not longer", async () => {
+  await t.test("an outage is bridged up to 24 h after the last proof, not longer", async () => {
     f.chain.unavailable(true);
     now += 89_000;
-    assert.equal((await feed()).text, plain.text);
+    const at89 = await f.application.fetch("/api/feed");
+    assert.equal(at89.status, 200);
+    assert.equal(at89.headers.get("x-pirate-public-stale"), null);
+    assert.equal(await at89.text(), plain.text);
     await refreshed();
+    // Past 90 s while unreachable: still served, now marked stale.
     now += 2_000;
+    const at91 = await f.application.fetch("/api/feed");
+    assert.equal(at91.status, 200);
+    assert.equal(at91.headers.get("x-pirate-public-stale"), "1");
+    assert.equal(await at91.text(), plain.text);
+    await refreshed();
+    // Past 24 h: hard-stops.
+    now += PUBLIC_RESULT_OUTAGE_MAX_MS;
     assert.notEqual((await feed()).status, 200);
     await refreshed();
     f.chain.unavailable(false);
-    assert.equal((await feed()).text, plain.text);
+    const recovered = await f.application.fetch("/api/feed");
+    assert.equal(recovered.status, 200);
+    assert.equal(recovered.headers.get("x-pirate-public-stale"), null);
+    assert.equal(await recovered.text(), plain.text);
     await refreshed();
   });
 

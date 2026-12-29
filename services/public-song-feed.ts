@@ -1,3 +1,4 @@
+import { CommunityError, hashText, insist } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { songArtworkUrl } from "../packages/community/song-artwork.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
@@ -5,7 +6,12 @@ import { keepSongs } from "./kept-song-proof.ts";
 import { keepAudioSongs, observeProvedReceipts } from "./public-song-audio.ts";
 import { newestSongsEnd, publicSongViewsAt, type publicSongViews, type PublicReadPorts } from "./community-public.ts";
 import { authorityRefused, chainUnreachable, reported, watched } from "./public-chain-watch.ts";
-import { OPENED_AGE_MS, PublicResultStore, type PublicCheck } from "./public-result-store.ts";
+import {
+  OPENED_AGE_MS,
+  PUBLIC_RESULT_COLD_WAIT_MS,
+  PublicResultStore,
+  type PublicCheck,
+} from "./public-result-store.ts";
 import {
   authorityCurrent,
   authorityGeneration,
@@ -24,10 +30,11 @@ export const createPublicResults = (
 ) =>
   new PublicResultStore({
     now,
-    // Only a real refusal drops kept answers; outages and a stalled chain keep them for 90 s.
+    // Only a real refusal drops kept answers; outages keep them up to 24 h.
     unreachable: chainUnreachable,
+    coldWaitMs: PUBLIC_RESULT_COLD_WAIT_MS,
     // Page sizes share their places: a caller chooses the size freely.
-    places: { playback: 8, clips: 2, authorclips: 2, song: 8, songaudio: 8, songfacts: 8, songdance: 8 },
+    places: { playback: 8, clips: 2, authorclips: 2, song: 8, songaudio: 8, songview: 8, songfacts: 8, songdance: 8 },
     ...(wait ? { wait } : {}),
   });
 
@@ -93,15 +100,22 @@ async function openingConfiguration(input: ConfigurationInput, check: PublicChec
 
 /** The configuration for a public answer that shows nothing else from the
  * chain. Every check of the songs renews it on the way. */
-export async function publicOpening(input: ConfigurationInput): Promise<Pick<KeptConfiguration, "config" | "shareOrigin">> {
+export async function publicOpening(
+  input: ConfigurationInput,
+): Promise<Pick<KeptConfiguration, "config" | "shareOrigin"> & { readonly stale?: true }> {
   const key = configurationKey(input.communityId),
     prove = (check: PublicCheck) => openingConfiguration(input, check);
-  return await (input.renew
+  let stale = false;
+  const result = await (input.renew
     ? input.store.renew(key, prove)
-    : input.store.read(key, prove, input.background)
+    : input.store.read(key, prove, input.background, {
+        outage: true,
+        onStale: () => { stale = true; },
+      })
   ).catch((error: unknown) => {
     throw reported(error);
   });
+  return stale ? { ...result, stale: true } : result;
 }
 export const publicConfiguration = async (input: ConfigurationInput) => (await publicOpening(input)).config;
 
@@ -119,6 +133,45 @@ interface SongFeed {
   readonly opened?: true;
 }
 const songsKey = (communityId: string) => `songs:${communityId}`;
+const songViewKey = (communityId: string, postId: string) => `songview:${communityId}:${postId}`;
+
+interface LocalSongRow {
+  readonly post_id: string;
+  readonly revision: number;
+  readonly quarantined: number;
+  readonly change?: string | null;
+}
+
+/** Per-song row hash from `localSongs`, plus whether the song is currently
+ * active (not withdrawn, not quarantined, and still present in the database). */
+function localSongState(songs: string) {
+  const parts = JSON.parse(songs) as [LocalSongRow[], { post_id: string }[]];
+  const latest = new Map<string, LocalSongRow>();
+  for (const row of parts[0])
+    if (row.revision >= (latest.get(row.post_id)?.revision ?? 0)) latest.set(row.post_id, row);
+  const hash = (postId: string) =>
+    hashText(JSON.stringify(parts.map((rows) => rows.filter((row) => row.post_id === postId))));
+  const active = (postId: string) => {
+    const row = latest.get(postId);
+    if (!row || row.quarantined !== 0) return false;
+    if (row.change) {
+      try {
+        if ((JSON.parse(row.change) as { withdrawnAt?: number }).withdrawnAt) return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  };
+  return { hash, active };
+}
+
+interface KeptSongView {
+  readonly config: CommunityConfig;
+  readonly view: Awaited<ReturnType<typeof publicSongViews>>[number];
+  readonly rowHash: string;
+  readonly opened?: true;
+}
 
 /** What the feed has proved and may still serve. `refused` when the last word
  * on it was a refusal, and undefined when it has only run out. */
@@ -137,11 +190,36 @@ export function openSongs(
   feed: Omit<SongFeed, "opened" | "config"> | undefined,
   at: number,
   provedAt?: number,
+  outageOpened = false,
 ) {
   const { config } = opening,
-    verifiedAt = at - OPENED_AGE_MS;
-  store.putOpened(configurationKey(config.communityId), { ...opening, opened: true }, verifiedAt, provedAt);
-  if (feed) store.putOpened(songsKey(config.communityId), { ...feed, config, opened: true }, verifiedAt, provedAt);
+    verifiedAt = outageOpened ? (provedAt ?? at) : at - OPENED_AGE_MS;
+  store.putOpened(
+    configurationKey(config.communityId),
+    { ...opening, opened: true },
+    verifiedAt,
+    provedAt,
+    outageOpened,
+  );
+  if (feed) {
+    store.putOpened(
+      songsKey(config.communityId),
+      { ...feed, config, opened: true },
+      verifiedAt,
+      provedAt,
+      outageOpened,
+    );
+    const state = localSongState(feed.songs);
+    for (const view of feed.posts) {
+      store.putOpened(
+        songViewKey(config.communityId, view.manifest.postId),
+        { config, view, rowHash: state.hash(view.manifest.postId), opened: true } satisfies KeptSongView,
+        verifiedAt,
+        provedAt,
+        outageOpened,
+      );
+    }
+  }
 }
 
 /** The songs of the public feed. What the chain proved may be reused; the
@@ -152,12 +230,15 @@ export async function publicSongFeed(
 ) {
   const { store, db, communityId, reads } = input,
     key = songsKey(communityId);
-  const held = store.peek<SongFeed>(key);
+  const heldEntry = store.peekOutage<SongFeed>(key),
+    held = heldEntry?.value;
   // Beside the song rows. Without a kept answer the check may bring a new song,
   // so they are read after it.
   const early = held && reads.artwork?.posts().catch(() => undefined);
-  const current = held !== undefined && held.songs === (await localSongs(db, communityId));
-  if (held && !current) store.drop(key);
+  const local = await localSongs(db, communityId);
+  const current = held !== undefined && held.songs === local;
+  if (held && !current && !store.isOutage()) store.drop(key);
+  let stale = false;
   const prove = async (check: PublicCheck): Promise<SongFeed> => {
     const endFeed = beginSongFeedProof(store, communityId);
     try {
@@ -179,6 +260,14 @@ export async function publicSongFeed(
       check.guard?.(currentAuthority);
       if (settled && currentAuthority()) {
         keepSongs(store, config, songs, value.published, check.startedAt);
+        const state = localSongState(songs);
+        for (const view of value.views) {
+          store.put(
+            songViewKey(communityId, view.manifest.postId),
+            { config, view, rowHash: state.hash(view.manifest.postId) } satisfies KeptSongView,
+            check.startedAt,
+          );
+        }
         await keepAudioSongs(
           store,
           db,
@@ -196,29 +285,105 @@ export async function publicSongFeed(
     }
   };
   const ask = () =>
-    (input.renew ? store.renew(key, prove, async (feed) => feed.songs === (await localSongs(db, communityId))) : store.read(key, prove, input.background)).catch(
-      (error: unknown) => {
-        throw reported(error);
-      },
-    );
+    (input.renew
+      ? store.renew(key, prove, async (feed) => feed.songs === (await localSongs(db, communityId)))
+      : store.read(key, prove, input.background, {
+          outage: true,
+          onStale: () => { stale = true; },
+        })
+    ).catch((error: unknown) => {
+      throw reported(error);
+    });
   let feed = await ask();
+  let latestLocal = local;
   // Without a kept answer this may be the one of a check that another request
-  // began before a song was published. Then it is proved once more.
-  if (!current && !input.renew && feed.songs !== (await localSongs(db, communityId))) {
-    store.drop(key);
-    feed = await ask();
+  // began before a song was published. Then it is proved once more when live.
+  if (!current && !input.renew) {
+    latestLocal = await localSongs(db, communityId);
+    if (feed.songs !== latestLocal && !store.isOutage()) {
+      store.drop(key);
+      feed = await ask();
+      latestLocal = await localSongs(db, communityId);
+    }
+  }
+  // During an outage, if the local database changed (withdrawal, quarantine,
+  // edit), filter out any song whose local rows no longer match or are inactive.
+  let posts = feed.posts;
+  if (feed.songs !== latestLocal) {
+    const keptState = localSongState(feed.songs),
+      nowState = localSongState(latestLocal);
+    posts = posts.filter((post) => {
+      const id = post.manifest.postId;
+      return nowState.active(id) && keptState.hash(id) === nowState.hash(id);
+    });
   }
   // A feed without pictures is still a feed.
-  const covers = feed.posts.length
+  const covers = posts.length
     ? await ((current && early) || reads.artwork?.posts().catch(() => undefined))
     : undefined;
   return {
     config: feed.config,
     older: feed.older === undefined ? await newestSongsEnd(db, communityId) : feed.older,
-    posts: feed.posts.map((post) =>
+    posts: posts.map((post) =>
       covers?.has(post.manifest.postId)
         ? { ...post, artworkUrl: songArtworkUrl(post.manifest.postId) }
         : post,
     ),
+    ...(stale ? { stale: true as const } : {}),
   };
+}
+
+/** One public song view for a song page (`GET /api/public/posts/:postId`),
+ * reusing the feed's or its own kept proof up to 24 h while the chain is
+ * unreachable, and enforcing local withdrawals/quarantine on every call. */
+export async function publicSongPage(
+  input: ConfigurationInput & { db: D1Database; reads: PublicReadPorts },
+  postId: string,
+) {
+  const { store, db, communityId, reads } = input,
+    key = songViewKey(communityId, postId);
+  const local = await localSongs(db, communityId),
+    state = localSongState(local);
+  const heldEntry = store.peekOutage<KeptSongView>(key),
+    held = heldEntry?.value;
+  if (held && (!state.active(postId) || held.rowHash !== state.hash(postId))) {
+    store.drop(key);
+    if (!state.active(postId)) throw new CommunityError("public_song_not_found", 404);
+  }
+  let stale = false;
+  const prove = async (check: PublicCheck): Promise<KeptSongView> => {
+    const attempt = input.attempt
+      ? input.attempt()
+      : { configuration: input.configuration, reads: input.reads };
+    const { config, authorityGeneration: authGen, accepted } = await openingConfiguration(
+      { ...input, configuration: attempt.configuration, reads: attempt.reads },
+      check,
+    );
+    const { value, songs, settled } = await settledSongs(db, communityId, () =>
+      watched(() => publicSongViewsAt(db, config, { ...attempt.reads, artwork: undefined }, false, "posted", postId)),
+    );
+    insist(value.views.length === 1, "public_song_not_found", 404);
+    const currentAuthority = () => accepted && authorityCurrent(store, config, authGen);
+    check.guard?.(currentAuthority);
+    if (!settled || !currentAuthority()) check.incomplete();
+    return { config, view: value.views[0]!, rowHash: localSongState(songs).hash(postId) };
+  };
+  const found = await store
+    .read<KeptSongView>(key, prove, input.background, {
+      outage: true,
+      onStale: () => { stale = true; },
+    })
+    .catch((error: unknown) => {
+      throw reported(error);
+    });
+  const afterState = localSongState(await localSongs(db, communityId));
+  if (!afterState.active(postId) || found.rowHash !== afterState.hash(postId)) {
+    store.drop(key);
+    throw new CommunityError("public_song_not_found", 404);
+  }
+  const covers = await reads.artwork?.posts().catch(() => undefined);
+  const view = covers?.has(postId)
+    ? { ...found.view, artworkUrl: songArtworkUrl(postId) }
+    : found.view;
+  return { config: found.config, view, ...(stale ? { stale: true as const } : {}) };
 }

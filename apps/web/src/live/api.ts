@@ -64,6 +64,7 @@ export async function get<T>(
     headers?: Record<string, string>;
     signal?: AbortSignal;
     onRefusal?: (status: number) => void;
+    onResponse?: (response: Response) => void;
   } = {},
 ): Promise<T> {
   const sessionStart = path === "/api/session" ? { mono: performance.now(), wall: Date.now() } : undefined;
@@ -104,6 +105,7 @@ export async function get<T>(
       error.error,
     );
   }
+  options.onResponse?.(response);
   const receivedAt = performance.now();
   const body = (await response.json()) as T;
   if (sessionStart && body && typeof body === "object") {

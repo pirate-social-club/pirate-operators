@@ -47,6 +47,8 @@ import { publicIpfsCacheKey } from "../services/public-ipfs-cache.ts";
 import {
   PUBLIC_RESULT_FRESH_MS,
   PUBLIC_RESULT_MAX_MS,
+  PUBLIC_RESULT_OUTAGE_MAX_MS,
+  PUBLIC_RESULT_OUTAGE_RETRY_MS,
   PublicResultStore,
 } from "../services/public-result-store.ts";
 import {
@@ -447,7 +449,7 @@ test(
         await refreshed();
       }
 
-      // 3d. Crossing 90,000 ms (90,000 -> 91,000 ms) OR clock rollback INSIDE the
+      // 3d. Crossing the outage proof limit (24 h) OR clock rollback INSIDE the
       // final revalidateAudioSong D1 batch refuses GET 206, HEAD, 304, and 416.
       store.drop(audioStoreKey);
       const t0 = now;
@@ -460,10 +462,10 @@ test(
         req: { method?: string; headers?: Record<string, string> };
         jumpTo: number;
       }> = [
-        { label: "GET 206 crossing 90 s", req: { headers: { range: "bytes=0-63" } }, jumpTo: t0 + PUBLIC_RESULT_MAX_MS + 1_000 },
-        { label: "HEAD crossing 90 s", req: { method: "HEAD" }, jumpTo: t0 + PUBLIC_RESULT_MAX_MS + 1_000 },
-        { label: "304 crossing 90 s", req: { headers: { "if-none-match": audioEtag } }, jumpTo: t0 + PUBLIC_RESULT_MAX_MS + 1_000 },
-        { label: "416 crossing 90 s", req: { headers: { range: `bytes=${fullAudio.byteLength}-${fullAudio.byteLength + 100}` } }, jumpTo: t0 + PUBLIC_RESULT_MAX_MS + 1_000 },
+        { label: "GET 206 crossing 24 h", req: { headers: { range: "bytes=0-63" } }, jumpTo: t0 + PUBLIC_RESULT_OUTAGE_MAX_MS + 1_000 },
+        { label: "HEAD crossing 24 h", req: { method: "HEAD" }, jumpTo: t0 + PUBLIC_RESULT_OUTAGE_MAX_MS + 1_000 },
+        { label: "304 crossing 24 h", req: { headers: { "if-none-match": audioEtag } }, jumpTo: t0 + PUBLIC_RESULT_OUTAGE_MAX_MS + 1_000 },
+        { label: "416 crossing 24 h", req: { headers: { range: `bytes=${fullAudio.byteLength}-${fullAudio.byteLength + 100}` } }, jumpTo: t0 + PUBLIC_RESULT_OUTAGE_MAX_MS + 1_000 },
         { label: "GET 206 clock rollback", req: { headers: { range: "bytes=0-63" } }, jumpTo: t0 - 1_000 },
         { label: "HEAD clock rollback", req: { method: "HEAD" }, jumpTo: t0 - 1_000 },
         { label: "304 clock rollback", req: { headers: { "if-none-match": audioEtag } }, jumpTo: t0 - 1_000 },
@@ -471,8 +473,12 @@ test(
       ];
       f.chain.unavailable(true);
       try {
+        // Enter outage state via a failed background refresh.
+        now = t0 + PUBLIC_RESULT_FRESH_MS + 1_000;
+        assert.equal((await ask(audioPath, { headers: { range: "bytes=0-63" } })).status, 206);
+        await refreshed();
         for (const c of finalBatchCases) {
-          now = t0 + PUBLIC_RESULT_MAX_MS;
+          now = t0 + PUBLIC_RESULT_OUTAGE_MAX_MS;
           let singleSongBatchCount = 0;
           const restoreDb = interceptPrimaryBatches(env, async (sqls, run) => {
             const out = await run();
@@ -498,7 +504,7 @@ test(
           }
         }
       } finally {
-        now = t0 + PUBLIC_RESULT_MAX_MS + 2_000;
+        now = t0 + PUBLIC_RESULT_OUTAGE_MAX_MS + 2_000;
         f.chain.unavailable(false);
         await refreshed();
       }
@@ -694,7 +700,7 @@ test(
       await refreshed();
     });
 
-    await t.test("hard 90 s ceiling during chain outage matches video playback with zero TTL compounding", async () => {
+    await t.test("hard 24 h ceiling during chain outage matches video playback with zero TTL compounding", async () => {
       store.drop(audioStoreKey);
       store.drop(`playback:${config.communityId}:${videoId}`);
       const coldAudio = await ask(audioPath, { headers: { range: "bytes=0-63" } });
@@ -706,7 +712,7 @@ test(
       assert.ok(coldVideo.chainReads > 0);
 
       f.chain.unavailable(true);
-      // At 89 s (<= PUBLIC_RESULT_MAX_MS = 90 s): both still served.
+      // At 89 s (<= PUBLIC_RESULT_MAX_MS = 90 s): both still served, entering outage on refresh.
       now += PUBLIC_RESULT_MAX_MS - 1_000;
       const audioAt89 = await ask(audioPath, { headers: { range: "bytes=0-63" } });
       const videoAt89 = await ask(`/api/media/${videoId}/playback`, { headers: { range: "bytes=0-63" } });
@@ -714,15 +720,23 @@ test(
       assert.equal(audioAt89.status, 206);
       assert.equal(videoAt89.status, 206);
 
-      // Past 90 s (> PUBLIC_RESULT_MAX_MS): BOTH hard-stop (no compounding past 90 s).
+      // At 24 h - 1 s: both still served during chain silence.
+      now += PUBLIC_RESULT_OUTAGE_MAX_MS - PUBLIC_RESULT_MAX_MS;
+      const audioAt24h = await ask(audioPath, { headers: { range: "bytes=0-63" } });
+      const videoAt24h = await ask(`/api/media/${videoId}/playback`, { headers: { range: "bytes=0-63" } });
+      await refreshed();
+      assert.equal(audioAt24h.status, 206);
+      assert.equal(videoAt24h.status, 206);
+
+      // Past 24 h (> PUBLIC_RESULT_OUTAGE_MAX_MS): BOTH hard-stop (no compounding past 24 h).
       now += 2_000;
-      const audioPast90 = await ask(audioPath, { headers: { range: "bytes=0-63" } });
-      const videoPast90 = await ask(`/api/media/${videoId}/playback`, { headers: { range: "bytes=0-63" } });
+      const audioPast24h = await ask(audioPath, { headers: { range: "bytes=0-63" } });
+      const videoPast24h = await ask(`/api/media/${videoId}/playback`, { headers: { range: "bytes=0-63" } });
       f.chain.unavailable(false);
-      assert.notEqual(audioPast90.status, 206);
-      assert.notEqual(audioPast90.status, 200);
-      assert.notEqual(videoPast90.status, 206);
-      assert.notEqual(videoPast90.status, 200);
+      assert.notEqual(audioPast24h.status, 206);
+      assert.notEqual(audioPast24h.status, 200);
+      assert.notEqual(videoPast24h.status, 206);
+      assert.notEqual(videoPast24h.status, 200);
       await refreshed();
     });
 
@@ -1550,34 +1564,34 @@ test(
     assert.ok(configCalls > calls16);
     assert.ok(store.peek(key));
 
-    // t = 35 s: unmatched workerd disconnect on configuration() keeps the cached proof.
+    // After calm retry cooldown: unmatched workerd disconnect on configuration() keeps the cached proof.
     configError = new Error("Network connection lost.");
-    now += 19_000;
-    const calls35 = configCalls;
+    now += PUBLIC_RESULT_OUTAGE_RETRY_MS + 1_000;
+    const calls77 = configCalls;
     await (await publicSongAudio(input, intent.postId)).revalidate();
     await flushRefreshes();
-    assert.ok(configCalls > calls35);
-    assert.ok(store.peek(key));
+    assert.ok(configCalls > calls77);
+    assert.ok(store.peekOutage(key));
 
-    // t = 55 s: masked workerd disconnect on getTransactionReceipt keeps the cached proof.
+    // After calm retry cooldown: masked workerd disconnect on getTransactionReceipt keeps the cached proof.
     configError = undefined;
     receiptError = new Error("Network connection lost.");
-    now += 20_000;
-    const receipts55 = receiptCalls;
+    now += PUBLIC_RESULT_OUTAGE_RETRY_MS + 1_000;
+    const receipts138 = receiptCalls;
     await (await publicSongAudio(input, intent.postId)).revalidate();
     await flushRefreshes();
-    assert.ok(receiptCalls > receipts55);
-    assert.ok(store.peek(key));
+    assert.ok(receiptCalls > receipts138);
+    assert.ok(store.peekOutage(key));
 
-    // t = 89 s: still served up to 90 s.
-    now = 200_000 + PUBLIC_RESULT_MAX_MS - 1_000;
+    // t = 24 h - 1 s: still served up to 24 h during outage.
+    now = 200_000 + PUBLIC_RESULT_OUTAGE_MAX_MS - 1_000;
     await (await publicSongAudio(input, intent.postId)).revalidate();
     await flushRefreshes();
 
-    // t = 91 s: past 90 s hard-stops and cold request reports original 503 error.
+    // t = 24 h + 1 s: past 24 h hard-stops and cold request reports 503.
     configError = new CommunityError("community_authority_unavailable", 503);
     receiptError = undefined;
-    now = 200_000 + PUBLIC_RESULT_MAX_MS + 1_000;
+    now = 200_000 + PUBLIC_RESULT_OUTAGE_MAX_MS + PUBLIC_RESULT_OUTAGE_RETRY_MS + 1_000;
     await assert.rejects(
       () => publicSongAudio(input, intent.postId),
       (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "community_authority_unavailable",
@@ -1585,7 +1599,7 @@ test(
 
     // Contrast 1: real missing receipt (TransactionReceiptNotFoundError) must evict.
     configError = undefined;
-    now = 400_000;
+    now = 200_000 + PUBLIC_RESULT_OUTAGE_MAX_MS + 2 * PUBLIC_RESULT_OUTAGE_RETRY_MS + 10_000;
     const warm1 = await publicSongAudio(input, intent.postId);
     await warm1.revalidate();
     receiptError = Object.assign(new Error("Receipt not found"), { name: "TransactionReceiptNotFoundError" });
@@ -1600,7 +1614,7 @@ test(
 
     // Contrast 2: local decode error on empty receipt topics (RPC succeeded) must evict.
     receiptError = undefined;
-    now = 500_000;
+    now += 100_000;
     const warm2 = await publicSongAudio(input, intent.postId);
     await warm2.revalidate();
     corruptReceiptTopics = true;

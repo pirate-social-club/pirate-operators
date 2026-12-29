@@ -326,7 +326,7 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
     // Also when the opening itself had no answer.
     restart();
     f.chain.unavailable(true);
-    assert.equal(await openPublicPage(env), "nothing");
+    assert.equal(await openPublicPage(env), "opened");
     f.chain.unavailable(false);
     await check();
     store.drop(`playback:${communityId}:${ids[0]}`);
@@ -347,14 +347,14 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
     await write(before);
   });
 
-  await t.test("a chain that does not answer opens nothing and leaves the saved state", async () => {
+  await t.test("a chain that does not answer opens the saved page for outage reading and leaves the saved state", async () => {
     const before = await file();
     restart();
     f.chain.unavailable(true);
-    assert.equal(await openPublicPage(env), "nothing");
+    assert.equal(await openPublicPage(env), "opened");
     assert.equal(await save(), "unchanged");
+    assert.deepEqual(await fromMemory(), { status: [200, 200, 200], songs: 1, clips: ids });
     f.chain.unavailable(false);
-    await refused();
     assert.deepEqual(await file(), before);
   });
 
