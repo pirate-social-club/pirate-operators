@@ -1124,7 +1124,7 @@ test("outages neither fail nor stall scheduled and retry later; holds, reader-on
 
 async function seedPendingSegments(
   db: Awaited<ReturnType<Miniflare["getD1Database"]>>,
-  media: Awaited<ReturnType<typeof communityRuntime>>["media"],
+  media: { put(key: string, value: Uint8Array, options?: Record<string, unknown>): Promise<unknown> },
   communityId: string,
   broadcastId: string,
   fromSegment: number,
@@ -1429,6 +1429,7 @@ test("hanging storage ends the scheduled round well below the 30 s maintenance l
     bindings: {
       ...bindings,
       ...practiceBindings,
+      SPEECH_BUDGET: {},
       DRAWING_SIGNER_PRIVATE_KEY: drawingKey,
       KARAOKE_SIGNER_PRIVATE_KEY: hashText("inert karaoke signer"),
     },
@@ -1825,6 +1826,12 @@ test("abort in the middle of scheduled recovery leaves no lingering lease and le
   const second = await startAndAdmit(mf!, db, site.origin, host, setup2);
 
   // 7b. Hard abort (isolate disposed mid-upload before finally can run): lease stays bounded and Go live works immediately.
+  // Reboot before seeding so no request waitUntil from startAndAdmit can race with the scheduled tick,
+  // and clear first's pending row so uploadEntered2 is guaranteed to belong to second.
+  await boot("b");
+  db = await mf!.getD1Database("DB");
+  media = await mf!.getR2Bucket("MEDIA") as unknown as typeof media;
+  await db.prepare("DELETE FROM live_broadcasts WHERE broadcast_id=?").bind(first.broadcast.id).run();
   await seedPendingSegments(db, media, site.communityId, second.broadcast.id, 2, 5, 2, Date.now() - 10_000);
   await db.prepare(
     "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
@@ -1835,9 +1842,10 @@ test("abort in the middle of scheduled recovery leaves no lingering lease and le
     uploadEntered2.resolve();
     await new Promise<never>(() => {});
   };
+  const worker2 = await mf!.getWorker();
   const hardStart = Date.now();
   tickAt += 60_000;
-  const hardTick = worker1.scheduled({ scheduledTime: new Date(tickAt) }).catch(() => undefined);
+  const hardTick = worker2.scheduled({ scheduledTime: new Date(tickAt) }).catch(() => undefined);
   await uploadEntered2.promise;
 
   const midRow2 = await db.prepare("SELECT admission_state FROM live_broadcasts WHERE broadcast_id=?")
@@ -1850,7 +1858,7 @@ test("abort in the middle of scheduled recovery leaves no lingering lease and le
 
   // Kill the worker isolate mid-upload and boot a fresh instance on the same D1/R2.
   bee.beforeFile = undefined;
-  await boot("b");
+  await boot("c");
   await hardTick;
   db = await mf!.getD1Database("DB");
 
