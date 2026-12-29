@@ -39,7 +39,6 @@ export const ERC20_PAYMENT_ABI = [
 
 export type MemberPaymentAction = "buy" | "renew";
 export type PaymentStepKind = "reset" | "approve" | "register" | "renew";
-export type PinCanonicalState = "canonical" | "orphaned" | "unverified";
 
 export interface BuyChoiceMetadata {
   readonly mode: "keep_current" | "select_after_confirm";
@@ -235,20 +234,6 @@ export async function simulateUnsignedStep(
   }
 }
 
-/** 3-state pin check: distinguishes lagging/unreachable safe heads ("unverified") from confirmed reorg orphans ("orphaned"). */
-export async function classifyPinAtSafe(
-  safeClient: PublicClient, safeHeadNumber: bigint, blockNumber: bigint, blockHash: Hex,
-): Promise<PinCanonicalState> {
-  if (blockNumber > safeHeadNumber) return "unverified";
-  try {
-    const block = await safeClient.getBlock({ blockNumber });
-    if (!block || block.number !== blockNumber) return "unverified";
-    return block.hash.toLowerCase() === blockHash.toLowerCase() ? "canonical" : "orphaned";
-  } catch {
-    return "unverified";
-  }
-}
-
 export type CanonicalReceiptOutcome =
   | { state: "waiting"; reason: "receipt_unconfirmed" }
   | { state: "mismatch"; reason: "transaction_mismatch" }
@@ -299,7 +284,8 @@ export async function verifyCanonicalStepReceipt(
 
   const { transaction: tx } = matched;
   const txTo = tx.to ? getAddress(tx.to) : zeroAddress;
-  if ((tx.chainId !== undefined && tx.chainId !== expectedStep.chainId) || getAddress(tx.from) !== getAddress(expectedStep.from) ||
+  if (receipt.blockNumber < intent.pinnedBlockNumber ||
+      (tx.chainId !== undefined && tx.chainId !== expectedStep.chainId) || getAddress(tx.from) !== getAddress(expectedStep.from) ||
       txTo !== getAddress(expectedStep.to) || tx.value !== 0n || tx.input.toLowerCase() !== expectedStep.data.toLowerCase()) {
     return { state: "mismatch", reason: "transaction_mismatch" };
   }

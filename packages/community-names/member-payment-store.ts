@@ -1,13 +1,13 @@
 // Dedicated SQLite store for Small C3 member Buy and 5-argument Renew intents.
 // One durable record per accepted intent with atomic versioned updates and a
-// unique `(chain_id, tx_hash)` settlement claim table. No cross-quote holds,
-// inferred holds, observedExpiry, watermarks, or sibling scans.
+// permanent unique `(chain_id, tx_hash)` claim table for final register/renew
+// transactions only. No approval proofs/claims, no claim release, no holds,
+// watermarks, or sibling scans.
 import { DatabaseSync } from "node:sqlite";
 import type { Hex } from "viem";
 import type {
   ConfirmedPaymentStepProof,
   MemberPaymentIntentRecord,
-  PaymentStepKind,
   UnsignedPaymentStep,
 } from "./member-payment-evidence.ts";
 
@@ -16,6 +16,7 @@ export const MAX_PENDING_TX_HASHES = 8;
 
 export interface MemberPaymentProgress {
   readonly handedOutStep: UnsignedPaymentStep | null;
+  readonly claimedPaymentTxHash: Hex | null;
   readonly pendingTxHashes: readonly Hex[];
   readonly confirmedSteps: readonly ConfirmedPaymentStepProof[];
   readonly status: MemberPaymentStatus;
@@ -38,10 +39,7 @@ export interface MemberPaymentStore {
   advance(
     current: StoredMemberPaymentIntent,
     next: MemberPaymentProgress,
-    options?: {
-      claimTx?: { chainId: number; txHash: Hex; stepKind: PaymentStepKind };
-      releaseTxHashes?: readonly Hex[];
-    },
+    options?: { claimTx?: { chainId: number; txHash: Hex; stepKind: "register" | "renew" } },
   ): AdvanceResult;
 }
 
@@ -76,7 +74,8 @@ function normalizeProgress(raw: MemberPaymentProgress & { pendingTxHash?: Hex | 
   }
   return {
     handedOutStep: raw.handedOutStep,
-    pendingTxHashes: deduped.slice(-MAX_PENDING_TX_HASHES),
+    claimedPaymentTxHash: raw.claimedPaymentTxHash ? (raw.claimedPaymentTxHash.toLowerCase() as Hex) : null,
+    pendingTxHashes: deduped.slice(0, MAX_PENDING_TX_HASHES),
     confirmedSteps: raw.confirmedSteps ?? [],
     status: raw.status,
     conflictReason: raw.conflictReason ?? null,
@@ -135,10 +134,6 @@ export function sqliteMemberPaymentStore(path: string): MemberPaymentStore {
         const key = current.intent.quoteId.toLowerCase() as Hex;
         db.exec("BEGIN IMMEDIATE;");
         try {
-          if (options?.releaseTxHashes?.length) {
-            const del = db.prepare("DELETE FROM member_payment_settlement_claim WHERE chain_id = ? AND tx_hash = ? AND quote_id = ?");
-            for (const txHash of options.releaseTxHashes) del.run(current.intent.chainId, txHash.toLowerCase(), key);
-          }
           if (options?.claimTx) {
             const claimHash = options.claimTx.txHash.toLowerCase();
             const existing = db.prepare("SELECT quote_id FROM member_payment_settlement_claim WHERE chain_id = ? AND tx_hash = ?")

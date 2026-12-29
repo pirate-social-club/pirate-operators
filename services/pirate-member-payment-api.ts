@@ -5,44 +5,17 @@ import { randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { getAddress, isAddress, zeroAddress, type Address, type Hex } from "viem";
 import {
-  BUY_PUBLICATION_DISCLOSURE,
-  ERC20_PAYMENT_ABI,
-  HOLDER_BINDING_DISCLOSURE,
-  MEMBER_PAYMENT_V5_ABI,
-  classifyPinAtSafe,
-  encodeApproveStep,
-  encodeRegisterStep,
-  encodeRenewStep,
-  encodeResetStep,
-  simulateUnsignedStep,
-  verifyCanonicalStepReceipt,
-  type BuyChoiceMetadata,
-  type ConfirmedPaymentStepProof,
-  type DecodedSimulationFailure,
-  type MemberPaymentIntentRecord,
-  type UnsignedPaymentStep,
+  BUY_PUBLICATION_DISCLOSURE, ERC20_PAYMENT_ABI, HOLDER_BINDING_DISCLOSURE, MEMBER_PAYMENT_V5_ABI,
+  encodeApproveStep, encodeRegisterStep, encodeRenewStep, encodeResetStep, simulateUnsignedStep, verifyCanonicalStepReceipt,
+  type BuyChoiceMetadata, type ConfirmedPaymentStepProof, type DecodedSimulationFailure,
+  type MemberPaymentIntentRecord, type UnsignedPaymentStep,
 } from "../packages/community-names/member-payment-evidence.ts";
-import {
-  MAX_PENDING_TX_HASHES,
-  type MemberPaymentStore,
-  type StoredMemberPaymentIntent,
-} from "../packages/community-names/member-payment-store.ts";
+import { MAX_PENDING_TX_HASHES, type MemberPaymentStore, type StoredMemberPaymentIntent } from "../packages/community-names/member-payment-store.ts";
 import { formatShownName, parseNameLabel, parseTldLabel } from "../packages/community-names/name-label.ts";
 import { openReadOnlyClaimsDb, type StoredTldRecord } from "../packages/community-names/tld-store.ts";
 import type { AuthorityStateV4 } from "../packages/community-names/v4-claims.ts";
-import {
-  NameStatusV5,
-  V4RegistryError,
-  sharedNameKeyFor,
-  sharedNamespaceIdFor,
-  sharedTokenIdFor,
-} from "../packages/community-names/v4-codec.ts";
-import {
-  PinnedV4Reader,
-  parseSharedRegistrySourceV4,
-  verifySharedSourceV4,
-  type SharedV4SourceOptions,
-} from "../packages/community-names/v4-source.ts";
+import { NameStatusV5, V4RegistryError, sharedNameKeyFor, sharedNamespaceIdFor, sharedTokenIdFor } from "../packages/community-names/v4-codec.ts";
+import { PinnedV4Reader, parseSharedRegistrySourceV4, verifySharedSourceV4, type SharedV4SourceOptions } from "../packages/community-names/v4-source.ts";
 
 export type MemberAuthResult =
   | { status: "unauthenticated" }
@@ -81,13 +54,7 @@ function json(value: unknown, status = 200, allow?: string): Response {
   const body = JSON.stringify(value, (_, item) => (typeof item === "bigint" ? item.toString() : item));
   return new Response(body, {
     status,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "cache-control": "no-store",
-      vary: "Cookie",
-      "x-content-type-options": "nosniff",
-      ...(allow ? { allow } : {}),
-    },
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", vary: "Cookie", "x-content-type-options": "nosniff", ...(allow ? { allow } : {}) },
   });
 }
 
@@ -95,9 +62,7 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown>> 
   const limit = 16_384;
   const ct = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
   const cl = request.headers.get("content-length");
-  if (ct !== "application/json" || !request.body || (cl !== null && Number(cl) > limit)) {
-    throw new PaymentApiError(400, "invalid_request");
-  }
+  if (ct !== "application/json" || !request.body || (cl !== null && Number(cl) > limit)) throw new PaymentApiError(400, "invalid_request");
   const reader = request.body.getReader();
   try {
     const bytes = new Uint8Array(limit);
@@ -158,14 +123,9 @@ async function checkPostOriginAndCsrf(
   auth: Extract<MemberAuthResult, { status: "authenticated" }>,
 ): Promise<void> {
   const expectedOrigin = options.expectedOrigin ?? url.origin;
-  if (url.origin !== expectedOrigin || request.headers.get("origin") !== expectedOrigin) {
-    throw new PaymentApiError(403, "origin_mismatch");
-  }
+  if (url.origin !== expectedOrigin || request.headers.get("origin") !== expectedOrigin) throw new PaymentApiError(403, "origin_mismatch");
   const fetchSite = request.headers.get("sec-fetch-site");
-  if (fetchSite !== null && fetchSite !== "same-origin" && fetchSite !== "none") {
-    throw new PaymentApiError(403, "cross_site_request");
-  }
-  // Fail-closed CSRF: require explicit positive verification via verifyCsrf() or auth.csrfVerified === true.
+  if (fetchSite !== null && fetchSite !== "same-origin" && fetchSite !== "none") throw new PaymentApiError(403, "cross_site_request");
   if (auth.csrfVerified === false) throw new PaymentApiError(403, "csrf_failed");
   if (options.verifyCsrf) {
     if (!(await options.verifyCsrf(request))) throw new PaymentApiError(403, "csrf_failed");
@@ -177,12 +137,7 @@ async function checkPostOriginAndCsrf(
 function expectedClaimsScope(options: MemberPaymentApiOptions) {
   const source = parseSharedRegistrySourceV4(options.sourceOptions.source);
   if (!/^0x[0-9a-f]{64}$/i.test(options.communityId) || source.chainId === 4326) throw new PaymentApiError(503, "invalid_config");
-  return {
-    communityId: options.communityId.toLowerCase() as Hex,
-    chainId: source.chainId,
-    registry: getAddress(source.registry),
-    deploymentBlock: source.deployment.blockNumber,
-  };
+  return { communityId: options.communityId.toLowerCase() as Hex, chainId: source.chainId, registry: getAddress(source.registry), deploymentBlock: source.deployment.blockNumber };
 }
 
 function readEnrolledTld(options: MemberPaymentApiOptions, tld: string): StoredTldRecord {
@@ -192,9 +147,7 @@ function readEnrolledTld(options: MemberPaymentApiOptions, tld: string): StoredT
     if (!claims.assertScopeMatches(scope)) throw new V4RegistryError("indexer_scope_mismatch", "claims db scope mismatch");
     const row = claims.listTlds({ includeRetired: true }).find((item) => item.tld === tld);
     if (!row) throw new PaymentApiError(404, "tld_not_found");
-    if (row.namespaceId.toLowerCase() !== sharedNamespaceIdFor(tld).toLowerCase()) {
-      throw new V4RegistryError("indexer_scope_mismatch", "namespace id mismatch");
-    }
+    if (row.namespaceId.toLowerCase() !== sharedNamespaceIdFor(tld).toLowerCase()) throw new V4RegistryError("indexer_scope_mismatch", "namespace id mismatch");
     if (row.retired) throw new PaymentApiError(409, "tld_retired");
     return row;
   } finally {
@@ -245,12 +198,10 @@ async function readBuySnapshot(
   return {
     authorityPaused: authority.paused, authorityOpened: authority.opened, authorityValidUntil: authority.validUntil,
     salesEnabled: sale.salesEnabled, successorActive: getAddress(successor.active),
-    tokenId: tokenTuple[0], generation: tokenTuple[1], status: Number(tokenTuple[2]),
-    reservedFor: getAddress(reservedFor),
+    tokenId: tokenTuple[0], generation: tokenTuple[1], status: Number(tokenTuple[2]), reservedFor: getAddress(reservedFor),
     quote: {
-      ...quote, status: Number(quote.status), reservedFor: getAddress(quote.reservedFor),
-      paymentToken: getAddress(quote.paymentToken), payee: getAddress(quote.payee),
-      pirateFeeBps: Number(quote.pirateFeeBps), royaltyBps: Number(quote.royaltyBps),
+      ...quote, status: Number(quote.status), reservedFor: getAddress(quote.reservedFor), paymentToken: getAddress(quote.paymentToken),
+      payee: getAddress(quote.payee), pirateFeeBps: Number(quote.pirateFeeBps), royaltyBps: Number(quote.royaltyBps),
     },
     usdmAsset: asset, yearSeconds, allowance, balance,
   };
@@ -305,9 +256,7 @@ function selectNextStep(intent: MemberPaymentIntentRecord, allowance: bigint): U
 }
 
 const approvalExposure = (intent: MemberPaymentIntentRecord, allowance: bigint) => ({
-  approvalWarning: intent.totalCost > 0n
-    ? "ERC-20 approvals have no on-chain expiry guard; only exact required allowance is requested."
-    : null,
+  approvalWarning: intent.totalCost > 0n ? "ERC-20 approvals have no on-chain expiry guard; only exact required allowance is requested." : null,
   residualAllowance: allowance,
   hasResidualAllowance: allowance > 0n,
 });
@@ -331,16 +280,14 @@ const appendConfirmedStep = (existing: readonly ConfirmedPaymentStepProof[], pro
 const headsOrdered = (s: { number: bigint; hash: Hex; timestamp: bigint }, l: { number: bigint; hash: Hex; timestamp: bigint }) =>
   l.number >= s.number && l.timestamp >= s.timestamp && (l.number !== s.number || l.hash.toLowerCase() === s.hash.toLowerCase());
 
-function buildExecutedTerms(intent: MemberPaymentIntentRecord, proof?: ConfirmedPaymentStepProof) {
-  return {
-    cost: proof?.executedCost ?? intent.totalCost,
-    primaryPrice: intent.action === "buy" ? (proof?.executedPrimaryPrice ?? intent.firstYearPrice) : null,
-    annualRenewalPrice: proof?.executedAnnualRenewalPrice ?? intent.annualRenewalPrice,
-    royaltyBps: proof?.executedRoyaltyBps ?? intent.royaltyBps,
-    expiry: proof?.newExpiry ?? intent.proposedExpiry,
-    tokenId: proof?.tokenId ?? intent.tokenId,
-  };
-}
+const buildExecutedTerms = (intent: MemberPaymentIntentRecord, proof: ConfirmedPaymentStepProof) => ({
+  cost: proof.executedCost ?? intent.totalCost,
+  primaryPrice: intent.action === "buy" ? (proof.executedPrimaryPrice ?? intent.firstYearPrice) : null,
+  annualRenewalPrice: proof.executedAnnualRenewalPrice ?? intent.annualRenewalPrice,
+  royaltyBps: proof.executedRoyaltyBps ?? intent.royaltyBps,
+  expiry: proof.newExpiry ?? intent.proposedExpiry,
+  tokenId: proof.tokenId ?? intent.tokenId,
+});
 
 function formatQuoteSummary(record: StoredMemberPaymentIntent, allowance: bigint, extra: Record<string, unknown> = {}) {
   const { intent, progress } = record;
@@ -355,11 +302,9 @@ function formatQuoteSummary(record: StoredMemberPaymentIntent, allowance: bigint
     royaltyBps: intent.royaltyBps, maxRoyaltyBps: intent.maxRoyaltyBps, deadline: intent.deadline,
     holder: intent.holder, recordVersion: intent.recordVersion, holderBindingDisclosure: intent.holderBindingDisclosure,
     ...(intent.action === "buy" ? { choice: intent.choice, published: false, publicationDisclosure: BUY_PUBLICATION_DISCLOSURE } : {}),
-    confirmedSteps: progress.confirmedSteps,
-    pendingTxHash: progress.pendingTxHashes.at(-1) ?? null,
-    pendingTxHashes: progress.pendingTxHashes,
-    ...approvalExposure(intent, allowance),
-    ...extra,
+    claimedPaymentTxHash: progress.claimedPaymentTxHash, confirmedSteps: progress.confirmedSteps,
+    pendingTxHash: progress.pendingTxHashes.at(-1) ?? null, pendingTxHashes: progress.pendingTxHashes,
+    ...approvalExposure(intent, allowance), ...extra,
   };
 }
 
@@ -386,25 +331,36 @@ async function withPinnedHeads<T>(
 }
 
 async function settledResponse(
-  record: StoredMemberPaymentIntent, v: VerifiedSource, finalize: () => Promise<void>,
+  record: StoredMemberPaymentIntent, freshProof: ConfirmedPaymentStepProof, v: VerifiedSource, finalize: () => Promise<void>,
 ): Promise<Response> {
-  const { intent, progress } = record;
-  const finalProof = progress.confirmedSteps.find((s) => !s.reverted && (s.stepKind === "register" || s.stepKind === "renew"));
+  const { intent } = record;
   const [allowance, currentState] = await Promise.all([
     v.reader.read(intent.usdmAsset, ERC20_PAYMENT_ABI, "allowance", [intent.signerWallet, intent.registry]) as Promise<bigint>,
     intent.action === "renew" ? readRenewSnapshot(v.reader, intent.registry, intent.namespaceId, intent.label, intent.signerWallet) : Promise.resolve(null),
   ]);
   await finalize();
-  const executedTerms = buildExecutedTerms(intent, finalProof);
+  const executedTerms = buildExecutedTerms(intent, freshProof);
   return json(formatQuoteSummary(record, allowance, {
-    status: "settled",
-    executedExpiry: executedTerms.expiry,
-    executedTokenId: executedTerms.tokenId,
-    executedTerms,
+    status: "settled", executedExpiry: executedTerms.expiry, executedTokenId: executedTerms.tokenId, executedTerms,
     currentOnChainState: currentState
       ? { status: currentState.status, holder: currentState.holder, currentExpiry: currentState.currentExpiry, recordVersion: currentState.recordVersion }
       : undefined,
   }));
+}
+
+async function revertedResponse(
+  intent: MemberPaymentIntentRecord, proof: ConfirmedPaymentStepProof, v: VerifiedSource, finalize: () => Promise<void>,
+): Promise<Response> {
+  const [allowance, currentRenew] = await Promise.all([
+    v.reader.read(intent.usdmAsset, ERC20_PAYMENT_ABI, "allowance", [intent.signerWallet, intent.registry]) as Promise<bigint>,
+    intent.action === "renew" ? readRenewSnapshot(v.reader, intent.registry, intent.namespaceId, intent.label, intent.signerWallet) : Promise.resolve(null),
+  ]);
+  await finalize();
+  return json({
+    status: "reverted", error: "transaction_reverted", quoteId: intent.quoteId, proof,
+    ...(currentRenew ? { expectedExpiry: intent.expectedExpiry, currentExpiry: currentRenew.currentExpiry } : {}),
+    ...approvalExposure(intent, allowance),
+  }, 409);
 }
 
 async function handleQuote(
@@ -443,9 +399,7 @@ async function handleQuote(
         readBuySnapshot(latest, v.source.registry, row.namespaceId, label, years, signerWallet),
       ]);
       if (!buySnapshotsAgree(s, l)) { await finalize(); return json({ status: "waiting", reason: "heads_unsettled", residualAllowance: l.allowance }); }
-      if (!s.authorityOpened || s.authorityPaused || s.authorityValidUntil <= now || s.successorActive !== zeroAddress || !s.salesEnabled) {
-        throw new PaymentApiError(409, "sales_unavailable");
-      }
+      if (!s.authorityOpened || s.authorityPaused || s.authorityValidUntil <= now || s.successorActive !== zeroAddress || !s.salesEnabled) throw new PaymentApiError(409, "sales_unavailable");
       if (s.reservedFor !== zeroAddress && s.reservedFor !== signerWallet) throw new PaymentApiError(409, "name_reserved", { reservedFor: s.reservedFor });
       if (!s.quote.purchasable || (s.status !== NameStatusV5.Unknown && s.status !== NameStatusV5.Released)) throw new PaymentApiError(409, "name_unavailable");
       if (s.quote.paymentToken !== s.usdmAsset) throw new PaymentApiError(409, "terms_changed");
@@ -471,15 +425,11 @@ async function handleQuote(
         readRenewSnapshot(latest, v.source.registry, row.namespaceId, label, signerWallet),
       ]);
       if (!renewSnapshotsAgree(s, l)) { await finalize(); return json({ status: "waiting", reason: "heads_unsettled", residualAllowance: l.allowance }); }
-      if ((s.status !== NameStatusV5.Active && s.status !== NameStatusV5.Grace) || s.generation === 0n) {
-        throw new PaymentApiError(409, "not_renewable", { statusCode: s.status });
-      }
+      if ((s.status !== NameStatusV5.Active && s.status !== NameStatusV5.Grace) || s.generation === 0n) throw new PaymentApiError(409, "not_renewable", { statusCode: s.status });
       if (s.holder !== signerWallet) throw new PaymentApiError(403, "not_holder", { currentHolder: s.holder });
       if (s.status === NameStatusV5.Grace && now > s.currentExpiry + s.graceSeconds) throw new PaymentApiError(409, "not_renewable", { statusCode: s.status });
       const proposedExpiry = s.currentExpiry + BigInt(years) * s.yearSeconds;
-      if (proposedExpiry > now + s.maxRemaining) {
-        throw new PaymentApiError(409, "term_too_long", { currentExpiry: s.currentExpiry, proposedExpiry, maxExpiry: now + s.maxRemaining });
-      }
+      if (proposedExpiry > now + s.maxRemaining) throw new PaymentApiError(409, "term_too_long", { currentExpiry: s.currentExpiry, proposedExpiry, maxExpiry: now + s.maxRemaining });
       const totalCost = s.annualRenewalPrice * BigInt(years);
       if (s.balance < totalCost) throw new PaymentApiError(409, "insufficient_funds", { required: totalCost, balance: s.balance, residualAllowance: s.allowance });
 
@@ -504,7 +454,7 @@ async function handleQuote(
     if (!sim.ok) throw simulationFailureToError(sim.failure, intent, allowance);
 
     const record = options.store.create(intent, {
-      handedOutStep: step, pendingTxHashes: [], confirmedSteps: [], status: "open", conflictReason: null,
+      handedOutStep: step, claimedPaymentTxHash: null, pendingTxHashes: [], confirmedSteps: [], status: "open", conflictReason: null,
     });
     return json(formatQuoteSummary(record, allowance, {
       status: "ready", call: step,
@@ -539,135 +489,117 @@ async function handleResume(
 
   return withPinnedHeads(options.sourceOptions, async ({ v, latest, finalize }) => {
     const { intent } = record!;
+    const finalStep = intent.action === "buy" ? encodeRegisterStep(intent) : encodeRenewStep(intent);
     const readAllowance = () =>
       v.reader.read(intent.usdmAsset, ERC20_PAYMENT_ABI, "allowance", [intent.signerWallet, intent.registry]) as Promise<bigint>;
+    const conflict = async (error: string, extra: Record<string, unknown> = {}) => {
+      const allowance = await readAllowance();
+      await finalize();
+      return json({ status: "conflict", error, quoteId: intent.quoteId, ...approvalExposure(intent, allowance), ...extra }, 409);
+    };
 
-    // Step 1: 3-state pin check on confirmedSteps. Never drop proofs/claims on lagging/unverified safe head.
-    if (record!.progress.confirmedSteps.length > 0) {
-      const kept: ConfirmedPaymentStepProof[] = [];
-      const orphanedHashes: Hex[] = [];
-      let sawUnverified = false;
-      for (const proof of record!.progress.confirmedSteps) {
-        const pinState = await classifyPinAtSafe(v.reader.client, v.reader.block.number, proof.blockNumber, proof.blockHash);
-        if (pinState === "unverified") { sawUnverified = true; break; }
-        if (pinState === "canonical") kept.push(proof);
-        else orphanedHashes.push(proof.txHash);
-      }
-      if (sawUnverified) {
+    // Case 1: Permanent final payment claim exists -> ALWAYS re-verify fresh at current safe head (never cached!).
+    if (record!.progress.claimedPaymentTxHash) {
+      const outcome = await verifyCanonicalStepReceipt(v.reader.client, v.reader.block.number, intent, finalStep, record!.progress.claimedPaymentTxHash);
+      if (outcome.state === "confirmed") return settledResponse(record!, outcome.proof, v, finalize);
+      if (outcome.state === "reverted") return revertedResponse(intent, outcome.proof, v, finalize);
+      if (outcome.state === "waiting") {
         const allowance = await readAllowance();
         await finalize();
-        return json(formatQuoteSummary(record!, allowance, { status: "waiting", reason: "heads_unsettled" }));
+        return json(formatQuoteSummary(record!, allowance, { status: "waiting", reason: "receipt_unconfirmed" }));
       }
-      if (orphanedHashes.length > 0) {
-        // Verify pinned reads are still canonical before releasing any orphaned proof/claim.
-        await Promise.all([latest.verifyCanonical(), v.reader.verifyCanonical()]);
-        const reopened = options.store.advance(record!, {
-          handedOutStep: record!.progress.handedOutStep, pendingTxHashes: [], confirmedSteps: kept, status: "open", conflictReason: null,
-        }, { releaseTxHashes: orphanedHashes });
-        if (!reopened.ok) throw new PaymentApiError(409, "progress_changed");
-        record = reopened.record;
-      }
+      return conflict("transaction_mismatch");
     }
 
-    // Step 2: Already canonically settled.
-    if (record!.progress.status === "settled") return settledResponse(record!, v, finalize);
+    // Case 2: Ephemeral read-only check when caller submits a hash for a reset/approve step (never stored or claimed).
+    const handedOut = record!.progress.handedOutStep;
+    const isApprovalSubmission = Boolean(submittedTxHash && handedOut && (handedOut.kind === "reset" || handedOut.kind === "approve"));
+    if (isApprovalSubmission && submittedTxHash && handedOut) {
+      const outcome = await verifyCanonicalStepReceipt(v.reader.client, v.reader.block.number, intent, handedOut, submittedTxHash);
+      if (outcome.state === "waiting") {
+        const allowance = await readAllowance();
+        await finalize();
+        return json(formatQuoteSummary(record!, allowance, { status: "waiting", reason: "receipt_unconfirmed", pendingTxHash: submittedTxHash }));
+      }
+      if (outcome.state === "reverted") return revertedResponse(intent, outcome.proof, v, finalize);
+      if (outcome.state === "mismatch") return conflict("transaction_mismatch");
+    }
 
-    // Step 3: Check submitted + stored pendingTxHashes BEFORE deadline/expiry checks (historical settlement).
-    const expectedStep = record!.progress.handedOutStep ?? (intent.action === "buy" ? encodeRegisterStep(intent) : encodeRenewStep(intent));
+    // Case 3: Check final register/renew candidates BEFORE deadline/expiry drift (historical settlement).
+    const submittedFinalHash = isApprovalSubmission ? null : submittedTxHash;
     const candidates: Hex[] = [];
     const seen = new Set<string>();
-    for (const h of [...record!.progress.pendingTxHashes, ...(submittedTxHash ? [submittedTxHash] : [])]) {
+    for (const h of [...record!.progress.pendingTxHashes, ...(submittedFinalHash ? [submittedFinalHash] : [])]) {
       const k = h.toLowerCase();
       if (!seen.has(k)) { seen.add(k); candidates.push(k as Hex); }
     }
 
     if (candidates.length > 0) {
-      let confirmedEntry: { hash: Hex; proof: ConfirmedPaymentStepProof } | null = null;
+      const confirmedEntries: Array<{ hash: Hex; proof: ConfirmedPaymentStepProof }> = [];
       let revertedProof: ConfirmedPaymentStepProof | null = null;
       const stillWaiting: Hex[] = [];
       let submittedMismatch = false;
       let anyMismatch = false;
 
       for (const hash of candidates) {
-        const outcome = await verifyCanonicalStepReceipt(v.reader.client, v.reader.block.number, intent, expectedStep, hash);
-        if (outcome.state === "confirmed") { confirmedEntry = { hash, proof: outcome.proof }; break; }
-        if (outcome.state === "waiting") stillWaiting.push(hash);
+        const outcome = await verifyCanonicalStepReceipt(v.reader.client, v.reader.block.number, intent, finalStep, hash);
+        if (outcome.state === "confirmed") confirmedEntries.push({ hash, proof: outcome.proof });
+        else if (outcome.state === "waiting") stillWaiting.push(hash);
         else if (outcome.state === "reverted" && !revertedProof) revertedProof = outcome.proof;
         else if (outcome.state === "mismatch") {
           anyMismatch = true;
-          if (submittedTxHash && hash === submittedTxHash.toLowerCase()) submittedMismatch = true;
+          if (submittedFinalHash && hash === submittedFinalHash.toLowerCase()) submittedMismatch = true;
         }
       }
 
-      if (confirmedEntry) {
-        const isFinal = expectedStep.kind === "register" || expectedStep.kind === "renew";
-        const advanced = options.store.advance(record!, {
-          handedOutStep: isFinal ? null : expectedStep, pendingTxHashes: [],
-          confirmedSteps: appendConfirmedStep(record!.progress.confirmedSteps, confirmedEntry.proof),
-          status: isFinal ? "settled" : "open", conflictReason: null,
-        }, { claimTx: { chainId: intent.chainId, txHash: confirmedEntry.hash, stepKind: expectedStep.kind } });
-        if (!advanced.ok) {
-          if (advanced.reason === "settlement_tx_already_claimed") {
-            const remaining = record!.progress.pendingTxHashes.filter((h) => h.toLowerCase() !== confirmedEntry!.hash.toLowerCase());
-            if (remaining.length !== record!.progress.pendingTxHashes.length) {
-              options.store.advance(record!, { ...record!.progress, pendingTxHashes: remaining });
-            }
-            const allowance = await readAllowance();
-            await finalize();
-            return json({ status: "conflict", error: "settlement_tx_already_claimed", quoteId: intent.quoteId, ...approvalExposure(intent, allowance) }, 409);
-          }
-          throw new PaymentApiError(409, "progress_changed");
+      const persistPending = (nextPending: readonly Hex[]) => {
+        const changed = nextPending.length !== record!.progress.pendingTxHashes.length || nextPending.some((h, i) => h !== record!.progress.pendingTxHashes[i]);
+        if (!changed) return;
+        const saved = options.store.advance(record!, { ...record!.progress, handedOutStep: finalStep, pendingTxHashes: nextPending });
+        if (!saved.ok) throw new PaymentApiError(409, "progress_changed");
+        record = saved.record;
+      };
+
+      const overflow = stillWaiting.length > MAX_PENDING_TX_HASHES;
+      const keptWaiting = stillWaiting.slice(0, MAX_PENDING_TX_HASHES);
+
+      if (confirmedEntries.length > 0) {
+        await v.finish();
+        let sawClaimConflict = false;
+        for (const entry of confirmedEntries) {
+          const advanced = options.store.advance(record!, {
+            handedOutStep: null, claimedPaymentTxHash: entry.hash, pendingTxHashes: [],
+            confirmedSteps: appendConfirmedStep(record!.progress.confirmedSteps, entry.proof), status: "settled", conflictReason: null,
+          }, { claimTx: { chainId: intent.chainId, txHash: entry.hash, stepKind: finalStep.kind as "register" | "renew" } });
+          if (advanced.ok) return settledResponse(advanced.record, entry.proof, v, finalize);
+          if (advanced.reason === "settlement_tx_already_claimed") sawClaimConflict = true;
+          else throw new PaymentApiError(409, "progress_changed");
         }
-        record = advanced.record;
-        if (isFinal) return settledResponse(record, v, finalize);
+        if (sawClaimConflict) { persistPending(keptWaiting); return conflict("settlement_tx_already_claimed"); }
       } else {
-        const boundedWaiting = stillWaiting.slice(-MAX_PENDING_TX_HASHES);
-        const pendingChanged = boundedWaiting.length !== record!.progress.pendingTxHashes.length ||
-          boundedWaiting.some((h, i) => h !== record!.progress.pendingTxHashes[i]);
-        if (pendingChanged) {
-          const saved = options.store.advance(record!, { ...record!.progress, handedOutStep: expectedStep, pendingTxHashes: boundedWaiting });
-          if (!saved.ok) throw new PaymentApiError(409, "progress_changed");
-          record = saved.record;
-        }
-        if (submittedMismatch) {
-          const allowance = await readAllowance();
-          await finalize();
-          return json({ status: "conflict", error: "transaction_mismatch", quoteId: intent.quoteId, ...approvalExposure(intent, allowance) }, 409);
-        }
-        if (boundedWaiting.length > 0) {
+        persistPending(keptWaiting);
+        if (overflow) return conflict("too_many_pending_transactions");
+        if (submittedMismatch) return conflict("transaction_mismatch");
+        if (keptWaiting.length > 0) {
           const allowance = await readAllowance();
           await finalize();
           return json(formatQuoteSummary(record!, allowance, { status: "waiting", reason: "receipt_unconfirmed" }));
         }
         if (revertedProof) {
           const saved = options.store.advance(record!, {
-            handedOutStep: expectedStep, pendingTxHashes: [],
+            handedOutStep: finalStep, claimedPaymentTxHash: null, pendingTxHashes: [],
             confirmedSteps: appendConfirmedStep(record!.progress.confirmedSteps, revertedProof),
             status: "reverted", conflictReason: "transaction_reverted",
           });
           if (!saved.ok) throw new PaymentApiError(409, "progress_changed");
-          const [allowance, currentRenew] = await Promise.all([
-            readAllowance(),
-            intent.action === "renew" ? readRenewSnapshot(v.reader, intent.registry, intent.namespaceId, intent.label, intent.signerWallet) : Promise.resolve(null),
-          ]);
-          await finalize();
-          return json({
-            status: "reverted", error: "transaction_reverted", quoteId: intent.quoteId, proof: revertedProof,
-            ...(currentRenew ? { expectedExpiry: intent.expectedExpiry, currentExpiry: currentRenew.currentExpiry } : {}),
-            ...approvalExposure(intent, allowance),
-          }, 409);
+          return revertedResponse(intent, revertedProof, v, finalize);
         }
-        if (anyMismatch) {
-          const allowance = await readAllowance();
-          await finalize();
-          return json({ status: "conflict", error: "transaction_mismatch", quoteId: intent.quoteId, ...approvalExposure(intent, allowance) }, 409);
-        }
+        if (anyMismatch) return conflict("transaction_mismatch");
       }
     }
 
     // Step 4: No final settlement yet. Check deadline, head freshness, drift, and hand out next step.
-    const now = latest.block.timestamp;
-    if (now > intent.deadline) {
+    if (latest.block.timestamp > intent.deadline) {
       const allowance = await readAllowance();
       if (record!.progress.status !== "expired") {
         options.store.advance(record!, { ...record!.progress, handedOutStep: null, pendingTxHashes: [], status: "expired", conflictReason: "deadline_expired" });
@@ -690,13 +622,8 @@ async function handleResume(
       if (!buySnapshotsAgree(s, l)) { await finalize(); return json(formatQuoteSummary(record!, l.allowance, { status: "waiting", reason: "heads_unsettled" })); }
       const exp = { quoteId: intent.quoteId, ...approvalExposure(intent, s.allowance) };
       if (s.reservedFor !== zeroAddress && s.reservedFor !== intent.signerWallet) throw new PaymentApiError(409, "name_reserved", { ...exp, reservedFor: s.reservedFor });
-      if (!s.quote.purchasable || (s.status !== NameStatusV5.Unknown && s.status !== NameStatusV5.Released) || s.generation + 1n !== intent.generation) {
-        throw new PaymentApiError(409, "name_unavailable", exp);
-      }
-      if (s.quote.paymentToken !== s.usdmAsset || s.quote.totalCost !== intent.totalCost ||
-          s.quote.annualRenewalPrice !== intent.annualRenewalPrice || s.quote.royaltyBps !== intent.royaltyBps) {
-        throw new PaymentApiError(409, "terms_changed", exp);
-      }
+      if (!s.quote.purchasable || (s.status !== NameStatusV5.Unknown && s.status !== NameStatusV5.Released) || s.generation + 1n !== intent.generation) throw new PaymentApiError(409, "name_unavailable", exp);
+      if (s.quote.paymentToken !== s.usdmAsset || s.quote.totalCost !== intent.totalCost || s.quote.annualRenewalPrice !== intent.annualRenewalPrice || s.quote.royaltyBps !== intent.royaltyBps) throw new PaymentApiError(409, "terms_changed", exp);
       if (s.balance < intent.totalCost) throw new PaymentApiError(409, "insufficient_funds", { ...exp, required: intent.totalCost, balance: s.balance });
       allowance = s.allowance;
     } else {
@@ -706,18 +633,10 @@ async function handleResume(
       ]);
       if (!renewSnapshotsAgree(s, l)) { await finalize(); return json(formatQuoteSummary(record!, l.allowance, { status: "waiting", reason: "heads_unsettled" })); }
       const exp = { quoteId: intent.quoteId, ...approvalExposure(intent, s.allowance) };
-      if ((s.status !== NameStatusV5.Active && s.status !== NameStatusV5.Grace) || s.tokenId !== intent.tokenId) {
-        throw new PaymentApiError(409, "not_renewable", { ...exp, statusCode: s.status });
-      }
-      if (s.currentExpiry !== intent.expectedExpiry) {
-        throw new PaymentApiError(409, "terms_changed", { ...exp, expectedExpiry: intent.expectedExpiry, currentExpiry: s.currentExpiry });
-      }
-      if (s.holder !== intent.holder) {
-        throw new PaymentApiError(409, "holder_changed", { ...exp, holderChanged: true, reviewedHolder: intent.holder, currentHolder: s.holder, holderBindingDisclosure: HOLDER_BINDING_DISCLOSURE });
-      }
-      if (s.recordVersion !== intent.recordVersion) {
-        throw new PaymentApiError(409, "record_version_changed", { ...exp, recordVersionChanged: true, reviewedRecordVersion: intent.recordVersion, currentRecordVersion: s.recordVersion, holderBindingDisclosure: HOLDER_BINDING_DISCLOSURE });
-      }
+      if ((s.status !== NameStatusV5.Active && s.status !== NameStatusV5.Grace) || s.tokenId !== intent.tokenId) throw new PaymentApiError(409, "not_renewable", { ...exp, statusCode: s.status });
+      if (s.currentExpiry !== intent.expectedExpiry) throw new PaymentApiError(409, "terms_changed", { ...exp, expectedExpiry: intent.expectedExpiry, currentExpiry: s.currentExpiry });
+      if (s.holder !== intent.holder) throw new PaymentApiError(409, "holder_changed", { ...exp, holderChanged: true, reviewedHolder: intent.holder, currentHolder: s.holder, holderBindingDisclosure: HOLDER_BINDING_DISCLOSURE });
+      if (s.recordVersion !== intent.recordVersion) throw new PaymentApiError(409, "record_version_changed", { ...exp, recordVersionChanged: true, reviewedRecordVersion: intent.recordVersion, currentRecordVersion: s.recordVersion, holderBindingDisclosure: HOLDER_BINDING_DISCLOSURE });
       if (s.balance < intent.totalCost) throw new PaymentApiError(409, "insufficient_funds", { ...exp, required: intent.totalCost, balance: s.balance });
       allowance = s.allowance;
     }
