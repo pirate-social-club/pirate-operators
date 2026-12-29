@@ -416,6 +416,31 @@ test("a replacement repeats the stored call exactly, or is refused", async () =>
   assert.deepEqual(f.chain.state.sent, []);
 });
 
+test("a fresh seal or miss marker pays up to 0.3 gwei and waits above it", async () => {
+  const f = await fixture();
+  const commitment = await f.close(await f.attach());
+  f.at(cutoffAt + 60000, 8);
+  const seal = f.intent({ kind: "seal", nonce: "8", commitment });
+  f.chain.state.baseFee = 30_000_001;
+  const sealed = await f.sender.prepare(seal);
+  const sealTx = parseTransaction(sealed.raw as Hex);
+  assert.deepEqual([sealTx.nonce, sealTx.data, sealTx.gas, sealTx.maxFeePerGas, sealTx.maxPriorityFeePerGas],
+    [8, commitment, 150_000n, 300_000_000n, 1n]);
+  f.chain.state.baseFee = 300_000_001;
+  await assert.rejects(f.sender.prepare(seal), refusal("drawing_fee_ceiling"));
+
+  f.at(deadline + 1000, 8);
+  const miss = f.intent({ kind: "miss", nonce: "8", commitment: f.marker });
+  f.chain.state.baseFee = 30_000_001;
+  const missed = await f.sender.prepare(miss);
+  const missTx = parseTransaction(missed.raw as Hex);
+  assert.deepEqual([missTx.nonce, missTx.data, missTx.gas, missTx.maxFeePerGas, missTx.maxPriorityFeePerGas],
+    [8, f.marker, 150_000n, 300_000_000n, 1n]);
+  f.chain.state.baseFee = 300_000_001;
+  await assert.rejects(f.sender.prepare(miss), refusal("drawing_fee_ceiling"));
+  assert.deepEqual(f.chain.state.sent, []);
+});
+
 test("the authority refuses malformed song and time fields even with a matching commitment", async () => {
   const f = await fixture();
   for (const [change, code] of [

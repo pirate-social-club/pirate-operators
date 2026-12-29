@@ -25,6 +25,8 @@ export interface JobPause {
 export const usual: JobPause = { quick: 2, longestMs: 5 * MINUTE_MS };
 /** For work with a deadline of minutes, such as sealing a drawing. */
 export const urgent: JobPause = { quick: 60, longestMs: MINUTE_MS };
+/** A drawing held by an on-chain seal needs operator action, not rapid RPC polls. */
+const heldSealPause: JobPause = { quick: 0, longestMs: 15 * MINUTE_MS };
 
 interface JobState {
   startedAt: number;
@@ -97,7 +99,10 @@ export class ScheduledJobs {
       if (state.running !== current) return [];
       state.running = null;
       const code = failureCode(error),
-        { quick, longestMs } = pause(code),
+        { quick, longestMs } =
+          job === "drawing" && code === "reward_seal_found_on_chain"
+            ? heldSealPause
+            : pause(code),
         now = this.now();
       if (!state.failures++) state.since = startedAt;
       if (state.code !== code || (state.codeSince !== undefined && startedAt < state.codeSince))
@@ -144,8 +149,8 @@ export class ScheduledJobs {
       if (job === "backup_copy" && overdueSince !== undefined) return [{ job, since: overdueSince }];
       // Only here does the notice say why: the words that stay are a member's,
       // the live writer's disk is full, upload room is low before posting stops,
-      // or the drawing account has too little ETH.
-      return [{ job, since, ...((job === "practice_cleanup" || (job === "live_storage" && code === "live_disk_full") || (job === "media_space" && code === "post_room_low") || (job === "drawing" && code === "drawing_balance_low")) && { code }) }];
+      // or the drawing account has too little ETH, high fees, or an on-chain seal.
+      return [{ job, since, ...((job === "practice_cleanup" || (job === "live_storage" && code === "live_disk_full") || (job === "media_space" && code === "post_room_low") || (job === "drawing" && (code === "drawing_balance_low" || code === "drawing_fee_ceiling" || code === "reward_seal_found_on_chain"))) && { code }) }];
     });
   }
 }

@@ -101,6 +101,7 @@ import {
   validateLiveMigrations,
   type Web2LivePolicySelection,
 } from "./web2-live-release.ts";
+import { parseWeb2GiveUpLiveTransition, type Web2GiveUpLiveTransition } from "./web2-live-paid-state.ts";
 import {
   applyWeb2PirateNamesToGraph,
   assertDurablePirateNamesSigningKeyStorage,
@@ -131,6 +132,7 @@ export interface Web2RuntimeBindingPolicy {
     livePolicyDigest?: string;
     dockerBinaryTransition?: Web2DockerBinaryTransition;
     ensPageChange?: import("./web2-upgrade-names.ts").EnsPageChange;
+    giveUpLive?: Web2GiveUpLiveTransition;
   };
   ingress: PublicIngress;
   /** Public, non-secret publisher custody selection fixed at signing time. The
@@ -551,6 +553,7 @@ export async function createWeb2RuntimeBinder(
   policyMaintenance(policy);
   policyDockerBinary(policy);
   validateLiveTarget(policy);
+  if (Object.hasOwn(policy.target, "giveUpLive")) parseWeb2GiveUpLiveTransition(policy.target.giveUpLive);
   const chain = ownWeb2ChainAuthority({
     ...input.chain,
     initialSetup: policy.generation === 1 && input.chain.initialSetup === true,

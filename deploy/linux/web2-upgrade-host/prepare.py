@@ -10,7 +10,7 @@ import time
 from base import (
     IMAGE, HEX, KEYS, SETUP, SRV, Stop, canonical_digest, digest, give, plain_path, require, require_space, same, say, utc,
 )
-from host import PAGE, WRITER_FILES
+from host import PAGE, WRITER_FILES, clear_live_exception
 
 WEEK = 7 * 24 * 3600 * 1000  # An approval is for this week, not for any later time.
 
@@ -168,7 +168,10 @@ class Copy:
         unit = f"pirate-web2-{self.h.id}.service"
         _, root, config = installed(self.h, unit, "web2-service-boot.ts")
         require(self.h.active(unit) or self.h.after_upgrade(root), "web_service_not_running",
-                next="Start the site first. An upgrade needs a site that works.")
+                unit=unit,
+                next=(f"Start the site first with: sudo systemctl start {unit}, then repeat this command. "
+                      f"If it does not start, read: journalctl -n 100 -u {unit} and check the clock, disk space, and ports 80 and 443; "
+                      "if the first installation itself cannot run, return the site on a fresh server from an encrypted backup."))
         return config
 
     def look(self):
@@ -184,6 +187,8 @@ class Copy:
             h.drop("candidate")
             h.save("attempt", h.attempt())
             say(status="last_moment_to_begin_passed", attempt=h.attempt())
+        if "candidate" in h.done and (getattr(h, "give_up_live", None) or "giveUpLive" in h.done["candidate"]):
+            clear_live_exception(h, clear_prior_down=True, drop_candidate=True)
         h.facts, h.home = now, now["stateRoot"]
         h.clear_copies()  # Now the maintenance folder is known, also to the first run of a release.
         release = h.done["release"]
@@ -218,8 +223,14 @@ class Copy:
                 next="The signed window of the installed version has ended. This command cannot renew it. The site was not stopped.")
         # A release that went back leaves its signed records, and the issuer refuses
         # any other plan beside them. So each release has its folder, each window,
-        # and names or speech units that changed after the host had signed.
-        choices = {**names, **({"speechUnits": units} if units else {})}
+        # and names, speech units, or a fresh Live give-up attempt that changed.
+        give_up_record = None
+        if getattr(h, "give_up_live", None):
+            payload = getattr(h, "live_give_up", None)
+            require(isinstance(payload, dict) and payload.get("id") == h.give_up_live, "owner_approval_needed_again")
+            give_up_record = {**payload, "approvalNonce": os.urandom(32).hex()}
+        choices = {**names, **({"speechUnits": units} if units else {}),
+                   **({"giveUpLive": give_up_record} if give_up_record else {})}
         keys = KEYS / h.id / (f"gen-{h.facts['nextGeneration']}-{h.release[:16]}-{h.done['window']['issuedAt'] // 1000}"
                               + (f"-{canonical_digest(choices)[:8]}" if choices else ""))
         return {"value": {
@@ -228,8 +239,11 @@ class Copy:
             **({"expectedTelegram": h.facts["telegram"]} if h.facts["telegram"] else {}),
             **self.named(names),
             **(units or {}),
+            **({"giveUpLive": give_up_record} if give_up_record else {}),
             "signingAdmissionPaths": {"bootstrapFile": str(keys / "bootstrap.json"), "bindingPolicyFile": str(keys / "binding-policy.json")},
-        }, "restartDeadlineAt": min(latest, now + WEEK), "keys": str(keys), "names": names, **({"speechUnits": units} if units else {})}
+        }, "restartDeadlineAt": min(latest, now + WEEK), "keys": str(keys), "names": names,
+            **({"speechUnits": units} if units else {}),
+            **({"giveUpLive": give_up_record} if give_up_record else {})}
 
     def pass_config(self, number, signed=None):
         # A failed run can leave a partial folder, which the preparer refuses.
@@ -263,6 +277,11 @@ class Copy:
         target = policy["target"]
         require("dockerBinaryTransition" not in target and target["dockerSha256"] == self.h.facts["dockerSha256"],
                 "docker_client_change_needs_its_own_operation")
+        expected_give_up = self.h.done["candidate"].get("giveUpLive")
+        if expected_give_up is not None:
+            require(same(target.get("giveUpLive"), expected_give_up), "installed_site_changed")
+        else:
+            require("giveUpLive" not in target, "installed_site_changed")
         if self.h.done["candidate"].get("speechUnits"):
             self.h.save("speechUnits", self.h.done["candidate"]["speechUnits"])
         return row
@@ -313,5 +332,6 @@ def plain_diff(d, release, deadline):
         *(f"Speech:    {d[key]} units a day for {whom}" for key, whom in (
             ("speechDailyUnits", "all members together"), ("speechMemberDailyUnits", "one member"),
             ("speechGuestDailyUnits", "all Telegram guests together")) if key in d),
+        *([f"Live:      give up {d['giveUpLive']['id']}", *d["giveUpLive"]["consequences"]] if "giveUpLive" in d else []),
         f"Deadline:  the switch must begin before {utc(deadline)}",
         "The site is offline during the switch. If the new version does not pass its check, the old version and its data come back."])

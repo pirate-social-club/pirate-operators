@@ -546,9 +546,16 @@ export class TelegramBot {
           if (tries >= MAX_UPDATE_TRIES) {
             this.failUpdate(key, current, update, control, failure);
           } else if (error instanceof TelegramReceiptPending) {
-            if (!current.returnedAttemptId && grants.store.get(`control:${actorKey(update.actor)}`) === update.id)
-              this.outbox.enqueue(update.actor, `${key}:checking`,
-                { kind: "text", text: CHECKING_ANSWER }, undefined, current.createdAt);
+            if (!current.returnedAttemptId && grants.store.get(`control:${actorKey(update.actor)}`) === update.id) {
+              const sessionId = grants.store.get<string>(`active-session:${actorKey(update.actor)}`);
+              this.outbox.enqueue(
+                update.actor,
+                `${key}:checking`,
+                { kind: "text", text: CHECKING_ANSWER },
+                sessionId ? { sessionId } : undefined,
+                current.createdAt,
+              );
+            }
             grants.store.set(key, {
               ...current,
               returnedAttemptId: error.attemptId,
@@ -645,13 +652,17 @@ export class TelegramBot {
         };
         messages.forEach((message, index) => {
           const effect = `${key}:${index}`;
-          this.outbox.enqueue(update.actor, effect, message, guard, current.createdAt);
+          const rowGuard =
+            hasPrompt || message.kind === "document"
+              ? { ...guard, longPauses: true }
+              : guard;
+          this.outbox.enqueue(update.actor, effect, message, rowGuard, current.createdAt);
           if (message.kind === "text" && message.home && !message.editMessageId)
             this.outbox.enqueue(
               update.actor,
               `${key}:pin`,
               { kind: "pin", targetEffect: effect },
-              guard,
+              { ...guard, longPauses: true },
               current.createdAt,
             );
         });
@@ -736,15 +747,24 @@ export class TelegramBot {
     grants.store.transaction(() => {
       const current = grants.store.get<TelegramStudyWork>(`speech-job:${id}`)!;
       if (!current || current.rendered) return;
+      // Daily-limit replies say "Try again tomorrow" and lose their sense after
+      // midnight: keep sessionId (so lesson changes cancel them) but omit longPauses.
+      const dailyLimit =
+        !withdrawn &&
+        !job.grade &&
+        (job.failure === "speech_member_daily_limit_reached" ||
+          job.failure === "speech_capacity_unavailable" ||
+          job.failure === "speech_budget_exhausted");
       const guard = {
         ...(withdrawn ? {} : { sessionId: job.lessonId }),
         ...(job.grant ? { grantId: job.grant.id, authorityVersion: job.grant.authorityVersion } : {}),
+        ...(!withdrawn && !dailyLimit ? { longPauses: true } : {}),
       };
       messages.forEach((message, index) => {
         const effect = `outcome:${id}:${index}`;
         this.outbox.enqueue(job.actor, effect, message, guard);
         if (message.kind === "text" && message.home && !message.editMessageId)
-          this.outbox.enqueue(job.actor, `outcome:${id}:pin`, { kind: "pin", targetEffect: effect }, guard);
+          this.outbox.enqueue(job.actor, `outcome:${id}:pin`, { kind: "pin", targetEffect: effect }, { ...guard, longPauses: true });
       });
       grants.store.set(`speech-job:${id}`, { ...current, rendered: true });
       grants.store.delete(`job-ready:${id}`);
