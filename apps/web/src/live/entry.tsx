@@ -1457,9 +1457,13 @@ function CommunityPage(props: {
       setHistoryGeneration((value) => value + 1);
     }
     if (before && (before.mossAddress !== next?.mossAddress || before.csrf !== next?.csrf)) joinIntent++;
-    const normalized = next && publicService
-      ? { ...next, operator: Array.isArray(next.sessionActions) && next.sessionActions.includes("owner-moderation") }
-      : next;
+    let normalized = next;
+    if (next && publicService) {
+      const { operator: _ignored, ...rest } = next;
+      normalized = Array.isArray(next.sessionActions) && next.sessionActions.includes("owner-moderation")
+        ? { ...rest, operator: true as const }
+        : rest;
+    }
     setSession(normalized);
     if (!next) forgetEarlyReads();
     if (next) {

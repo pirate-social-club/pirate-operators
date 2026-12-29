@@ -4,7 +4,7 @@ import { generatePrivateKey, privateKeyToAccount, type PrivateKeyAccount } from 
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
 import { actionPrefix } from "../packages/community/member-actions.ts";
 import { CHAT_HEADER } from "../packages/community/live-chat.ts";
-import { LIVE_ROOM } from "../packages/community/live.ts";
+import { LIVE_BROADCAST_VERSION, LIVE_ROOM } from "../packages/community/live.ts";
 import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
 import { communityFetch, type CommunityDependencies, type CommunityEnv } from "../services/community-application.ts";
 import { communityRuntime } from "./community-runtime.ts";
@@ -133,7 +133,7 @@ test("sign out everywhere ends own and .eth sessions at once, including live upl
   const captureId = crypto.randomUUID();
   const postId = h("7");
   const broadcast = {
-    version: "pirate.live-broadcast/1",
+    schema: LIVE_BROADCAST_VERSION,
     id: broadcastId,
     setupId,
     communityId: current.communityId,
@@ -146,6 +146,7 @@ test("sign out everywhere ends own and .eth sessions at once, including live upl
     state: "live",
     startedAtMs: state.time,
     replayUntilMs: state.time + 72 * 3_600_000,
+    playlistPath: "live.m3u8",
     createdAtMs: state.time,
     updatedAtMs: state.time,
     hostCapture: { id: captureId, lastAtMs: state.time },
