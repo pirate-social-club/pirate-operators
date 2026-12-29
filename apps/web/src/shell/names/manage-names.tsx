@@ -24,6 +24,7 @@ import {
   dollars,
   isPercent,
   priceProblem,
+  shortRecord,
   thenPrice,
   yearly,
   type LengthPrices,
@@ -32,17 +33,28 @@ import {
   type TldState,
   type UsernameTld,
 } from "./names-model.ts";
-import { AmountInput, GiftTo, Group, NameField, Row, Rows, focusSheet, type FindRecipient } from "./names-parts.tsx";
+import { AmountInput, GiftTo, Group, NameField, Row, Rows, focusSheet, isRecipient, type FindRecipient } from "./names-parts.tsx";
 
-function TldMark(props: { state: TldState }) {
+function TldMark(props: { state: TldState; claims: boolean }) {
   return (
     <span class="grid size-6 shrink-0 place-items-center">
-      <Show when={props.state === "working"}><IconCheckCircle class="size-5 text-success" /></Show>
+      <Show when={props.state === "working" && props.claims}><IconCheckCircle class="size-5 text-success" /></Show>
       <Show when={props.state === "confirming"}><Spinner class="size-5" /></Show>
       <Show when={props.state === "not-working"}><IconWarningCircle class="size-5 text-warning" /></Show>
-      <Show when={props.state === "off"}><span class="size-4 rounded-full border-2 border-muted-foreground" /></Show>
+      <Show when={props.state === "unknown"}><IconWarningCircle class="size-5 text-muted-foreground" /></Show>
+      <Show when={props.state === "working" && !props.claims}><span class="size-4 rounded-full border-2 border-muted-foreground" /></Show>
     </span>
   );
+}
+
+const STATE_WORDS: Partial<Record<TldState, string>> = { "not-working": "Not working", unknown: "Couldn’t check" };
+
+/** The number of names. "Off" is said here only when the end of the line says something else. */
+function tldDetail(tld: UsernameTld): string | undefined {
+  if (tld.state === "confirming") return "Confirming";
+  const count = tld.claimed === undefined ? undefined : `${tld.claimed} claimed`;
+  if (tld.claims || !STATE_WORDS[tld.state]) return count;
+  return count ? `Off, ${count}` : "Off";
 }
 
 export function TldList(props: {
@@ -56,9 +68,9 @@ export function TldList(props: {
         {(tld) => (
           <Row
             label={`.${tld.name}`}
-            detail={tld.state === "confirming" ? "Confirming" : `${tld.claimed} claimed`}
-            left={<TldMark state={tld.state} />}
-            value={tld.state === "not-working" ? "Not working" : tld.state === "off" ? "Off" : undefined}
+            detail={tldDetail(tld)}
+            left={<TldMark state={tld.state} claims={tld.claims} />}
+            value={STATE_WORDS[tld.state] ?? (tld.claims ? undefined : "Off")}
             valueTone={tld.state === "not-working" ? "warning" : undefined}
             onOpen={() => props.onOpen(tld.name)}
           />
@@ -90,6 +102,7 @@ export function TldPage(props: {
   /** Later, once names can be auctioned. */
   auctions?: number;
   onClaims: (on: boolean) => void;
+  onSales?: (on: boolean) => void;
   onPrice: () => void;
   onPremium: () => void;
   onReserved: () => void;
@@ -104,11 +117,16 @@ export function TldPage(props: {
         <Row
           label="Members can claim"
           right={
-            <Switch aria-label="Members can claim" checked={props.tld.state !== "off"}
+            <Switch aria-label="Members can claim" checked={props.tld.claims}
               onChange={(on: boolean) => props.onClaims(on)} />
           }
         />
-        <Row label="Claimed" value={String(props.tld.claimed)} />
+        {/* The switch does both. Either half can end up alone, on purpose or because the page closed in between. */}
+        <Show when={props.tld.sales !== undefined && props.tld.sales !== props.tld.claims}>
+          <Row label={props.tld.sales ? "Paid names are on" : "Paid names are off"}
+            right={<Button size="sm" variant="secondary" onClick={() => props.onSales?.(!props.tld.sales)}>{props.tld.sales ? "Turn off" : "Turn on"}</Button>} />
+        </Show>
+        <Row label="Claimed" value={props.tld.claimed === undefined ? "Couldn’t check" : String(props.tld.claimed)} />
       </Rows>
       <Rows>
         <Row label="Price" value={props.price} onOpen={() => props.onPrice()} />
@@ -124,7 +142,7 @@ export function TldPage(props: {
       <Rows>
         <Row
           label="Handshake records"
-          value={wrong() ? "Not working" : <IconCheckCircle aria-hidden="false" aria-label="Correct" role="img" class="size-5 text-success" />}
+          value={props.tld.state !== "working" ? STATE_WORDS[props.tld.state] ?? "Confirming" : <IconCheckCircle aria-hidden="false" aria-label="Correct" role="img" class="size-5 text-success" />}
           valueTone={wrong() ? "warning" : undefined}
           onOpen={() => props.onRecords()}
         />
@@ -140,14 +158,15 @@ function PriceLines(props: {
   /** A short length can be off. For 8 or more characters the TLD's own switch does
    * that, and a premium name is removed instead. */
   canBeOff?: boolean;
-  canBeFree?: boolean;
+  /** Names of 8 or more characters: the first year is always free, only later ones have a price. */
+  firstFree?: boolean;
   onChange: (price: NamePrice) => void;
 }) {
   const same = () => props.value.after === undefined;
   const line = () => {
     if (props.value.off) return undefined;
-    if (!complete(props.value, true)) return props.canBeFree ? "0 is free." : undefined;
-    return complete(props.value, Boolean(props.canBeFree)) ? undefined : "Only 8 or more characters can be free.";
+    if (!complete(props.value, true)) return props.firstFree ? "0 is free." : undefined;
+    return complete(props.value, Boolean(props.firstFree)) ? undefined : "Only 8 or more characters can be free.";
   };
   return (
     <div class="flex flex-col gap-3">
@@ -156,7 +175,13 @@ function PriceLines(props: {
           <Row label="Available" right={<Switch aria-label="Available" checked={!props.value.off}
             onChange={(on: boolean) => props.onChange({ ...props.value, off: !on })} />} />
         </Show>
-        <Show when={!props.value.off}>
+        <Show when={props.firstFree}>
+          <Row label="First year" value="Free" />
+          <Row label="Every year after" right={
+            <AmountInput dollar label="Every year after, USDm" placeholder="0" value={props.value.after ?? "0"}
+              onInput={(after) => props.onChange({ first: "0", after })} />} />
+        </Show>
+        <Show when={!props.firstFree && !props.value.off}>
           <Row label={same() ? "Price per year" : "First year"} right={
             <AmountInput dollar label="First year, USDm" placeholder="0" value={props.value.first}
               onInput={(first) => props.onChange({ ...props.value, first })} />} />
@@ -237,7 +262,7 @@ function LengthList(props: {
       <PriceSheet open={at() !== null} title={LENGTHS[at() ?? 0]!} button="Done" forceMobile={props.forceMobile}
         ready={complete(draft(), free())} onClose={() => setAt(null)}
         onDone={() => { const index = at(); if (index !== null) props.onPrice(index, draft()); setAt(null); }}>
-        <PriceLines canBeOff={!free()} canBeFree={free()} value={draft()} onChange={setDraft} />
+        <PriceLines canBeOff={!free()} firstFree={free()} value={draft()} onChange={setDraft} />
       </PriceSheet>
     </>
   );
@@ -304,7 +329,7 @@ export function GiftNamePage(props: {
   const [label, setLabel] = createSignal(untrack(() => props.label ?? ""));
   const [to, setTo] = createSignal(untrack(() => props.to ?? ""));
   const after = () => props.after(label().trim());
-  const ready = () => after() !== undefined && Boolean(props.find(to().trim()));
+  const ready = () => after() !== undefined && isRecipient(props.find(to().trim()));
   return (
     <form class="contents" onSubmit={(event) => { event.preventDefault(); if (ready()) props.onGift(label().trim(), to().trim()); }}>
       <div class="flex flex-col gap-1.5">
@@ -425,29 +450,50 @@ export function ReservedNamesPage(props: {
 
 export interface TldRecord {
   readonly type: string;
-  readonly value: string;
-  readonly state: "ok" | "wrong";
+  /** What it has to be. Copy takes this one, whatever was found. Missing for a record
+   * that should not be there, and for a DS before the zone is signed. */
+  readonly value?: string;
+  /** What is there instead, when it is wrong. */
+  readonly found?: string;
+  readonly state: "ok" | "wrong" | "missing" | "unknown";
 }
 
 export function RecordsPage(props: { records: readonly TldRecord[]; onCheck: () => void }) {
-  const wrong = () => props.records.some((record) => record.state === "wrong");
+  const wrong = () => props.records.filter((record) => record.state === "wrong" || record.state === "missing").length;
+  const unknown = () => props.records.some((record) => record.state === "unknown");
   return (
     <>
-      <Show when={wrong()}><p role="alert" class="text-destructive-text">The marked record is wrong.</p></Show>
+      <Show when={wrong()}><p role="alert" class="text-destructive-text">{wrong() === 1 ? "The marked record is wrong." : "The marked records are wrong."}</p></Show>
+      <Show when={!wrong() && unknown()}><p role="status" class="text-muted-foreground">Couldn’t check the records.</p></Show>
       <Rows label="Handshake records">
         <For each={props.records}>
           {(record) => (
             <li class="flex items-center gap-3 py-2.5 ps-4 pe-2">
               <span class="w-14 shrink-0 text-sm text-muted-foreground">{record.type}</span>
-              <span dir="ltr" class="min-w-0 flex-1 break-all font-mono text-sm">{record.value}</span>
-              <Show when={record.state === "ok"}
-                fallback={<IconWarningCircle aria-hidden="false" aria-label="Wrong" role="img" class="size-5 shrink-0 text-destructive-text" />}>
+              <span class="flex min-w-0 flex-1 flex-col gap-0.5 text-sm">
+                <Show when={record.value ?? record.found} fallback={<span class="text-muted-foreground">Not ready yet</span>}>
+                  {(value) => <span dir="ltr" class="break-all font-mono">{shortRecord(value())}</span>}
+                </Show>
+                <Show when={!record.value && record.found}><span class="text-destructive-text">Remove this one</span></Show>
+                <Show when={record.state === "missing"}><span class="text-destructive-text">Missing</span></Show>
+                <Show when={record.state === "wrong" && record.value && record.found}>
+                  {(found) => <span class="text-destructive-text">Now <span dir="ltr" class="break-all font-mono">{shortRecord(found())}</span></span>}
+                </Show>
+              </span>
+              <Show when={record.state === "ok"}>
                 <IconCheckCircle aria-hidden="false" aria-label="Correct" role="img" class="size-5 shrink-0 text-success" />
               </Show>
-              <IconButton aria-label={`Copy ${record.type}`} variant="ghost"
-                onClick={() => void navigator.clipboard.writeText(record.value).catch(() => {})}>
-                <IconCopy class="size-[18px] text-muted-foreground" />
-              </IconButton>
+              <Show when={record.state === "wrong" || record.state === "missing"}>
+                <IconWarningCircle aria-hidden="false" aria-label="Wrong" role="img" class="size-5 shrink-0 text-destructive-text" />
+              </Show>
+              <Show when={record.value} fallback={<span aria-hidden="true" class="size-11 shrink-0" />}>
+                {(value) => (
+                  <IconButton aria-label={`Copy ${record.type}`} variant="ghost"
+                    onClick={() => void navigator.clipboard.writeText(value()).catch(() => {})}>
+                    <IconCopy class="size-[18px] text-muted-foreground" />
+                  </IconButton>
+                )}
+              </Show>
             </li>
           )}
         </For>

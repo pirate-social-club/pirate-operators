@@ -72,13 +72,20 @@ export function priceRange(prices: LengthPrices): string {
   return first === last ? first : `${first}–${last}`;
 }
 
-export type TldState = "working" | "confirming" | "not-working" | "off";
+/** What the Handshake records are like. Whether members can claim is separate: a TLD
+ * can be off and have a wrong record. */
+export type TldState = "working" | "confirming" | "not-working" | "unknown";
 
 export interface UsernameTld {
   /** Without the dot. An emoji TLD is kept as the emoji. */
   readonly name: string;
   readonly state: TldState;
-  readonly claimed: number;
+  /** Members can claim names on it. */
+  readonly claims: boolean;
+  /** Names with a price are for sale. Missing when none has one, or it couldn't be read. */
+  readonly sales?: boolean;
+  /** Missing while it could not be counted, which is not 0. */
+  readonly claimed?: number;
 }
 
 /** A name with its own price, whatever its length costs. */
@@ -86,3 +93,28 @@ export interface PremiumName {
   readonly label: string;
   readonly price: NamePrice;
 }
+
+/** A name in the member's wallet. */
+export interface OwnedName {
+  readonly name: string;
+  /** Such as "28 Dec 2027". */
+  readonly expires: string;
+  /** Whole days until then. Below 0 it has expired. */
+  readonly days: number;
+  /** An expired name can still be renewed until this day, such as "19 Jan". */
+  readonly renewBy: string;
+}
+
+export const REMIND_DAYS = [30, 7] as const;
+
+/** Under a name in Handles. */
+export function expiryLine(owned: OwnedName): string {
+  if (owned.days < 0) return `Expired. Renew by ${owned.renewBy}`;
+  if (owned.days === 0) return "Expires today";
+  if (owned.days === 1) return "Expires tomorrow";
+  return owned.days <= REMIND_DAYS[0] ? `Expires in ${owned.days} days` : `Expires ${owned.expires}`;
+}
+
+/** A long Handshake record, short enough to read. Copy always takes the whole one. */
+export const shortRecord = (value: string): string =>
+  value.length > 72 ? `${value.slice(0, 28)}…${value.slice(-8)}` : value;
