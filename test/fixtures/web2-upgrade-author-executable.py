@@ -154,6 +154,63 @@ def exercise_down():
     site.check_space = back
     assert command(site) == 1 and "private_live_playback_unavailable" in site.said, site.said
     assert model["WEB"] in site.running and not site.done.get("stopped") and not site.armed
+
+    # Interrupted after saving "stopped" on a down site, then resumed when it answers
+    # again after the writer check: it must not be stopped with empty privateBoot marks.
+    for mode, make in (("crashing", crashing), ("stopped", stopped)):
+        probe = make()
+        command(probe)
+        cut_at = probe.trace.index("save stopped") + 1
+        site = make()
+        site.cut, site.after = cut_at, True
+        try:
+            command(site)
+            raise AssertionError("not cut")
+        except model["Cut"]:
+            site.cut = None
+        assert site.done.get("stopped") is True and site.done.get("privateBoot") == [], (mode, site.done)
+        def resume_back(_site=site, _mode=mode):
+            if _mode == "stopped":
+                _site.running[model["WEB"]] = "web-1"
+                _site.lock = "service"
+            _site.silent = False
+        site.check_space = resume_back
+        before_trace = len(site.trace)
+        assert command(site) == 1 and "private_live_playback_unavailable" in site.said, (mode, site.said)
+        assert "terminate " + model["WEB"] not in site.trace[before_trace:], (mode, site.trace[before_trace:])
+        assert model["WEB"] in site.running and site.site_answers(), mode
+        assert not site.done.get("stopped") and not site.done.get("priorDown") and not site.armed, (mode, site.done)
+
+    # Recovery during the resumed rewards database read (after drawing container returns):
+    # the final health check must run after check_rewards(), directly before terminate.
+    probe_r = stopped()
+    command(probe_r)
+    cut_r = probe_r.trace.index("save stopped") + 1
+    site = stopped()
+    site.silent = True
+    site.cut, site.after = cut_r, True
+    try:
+        command(site)
+        raise AssertionError("not cut")
+    except model["Cut"]:
+        site.cut = None
+    assert site.done.get("stopped") is True and site.done.get("priorContainerRunning") is False and site.done.get("privateBoot") == []
+    def bring_container_back(_site=site):
+        if not _site.container_running:
+            _site.container_running = True
+            _site.running[model["WEB"]] = "web-1"
+            _site.lock = "service"
+    def recover_during_rewards(_site=site):
+        if _site.container_running and _site.silent:
+            _site.silent = False
+        return model["Server"].check_rewards(_site)
+    site.check_live = bring_container_back
+    site.check_rewards = recover_during_rewards
+    before_trace = len(site.trace)
+    assert command(site) == 1 and "private_live_playback_unavailable" in site.said, site.said
+    assert "terminate " + model["WEB"] not in site.trace[before_trace:], site.trace[before_trace:]
+    assert model["WEB"] in site.running and site.site_answers()
+    assert not site.done.get("stopped") and not site.done.get("priorDown") and not site.armed, site.done
     return dict(down=installed, dead=dead)
 
 

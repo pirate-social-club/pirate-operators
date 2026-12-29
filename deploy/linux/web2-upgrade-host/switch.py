@@ -162,15 +162,31 @@ class Switch:
                 self.h.save("priorDown", down)
             self.h.save("stopped", True)
         self.down = True
-        if self.h.done.get("priorContainerRunning") is False and self.h.drawing_container_running():
+        container_returned = self.h.done.get("priorContainerRunning") is False and self.h.drawing_container_running()
+        if container_returned:
             self.h.save("priorContainerRunning", True)
+            try:
+                self.h.check_rewards()
+            except (Stop, OSError, ValueError, KeyError):
+                if self.h.done.get("priorAgentActive") is False and self.h.active(self.agent):
+                    self.h.save("priorAgentActive", True)
+                if self.h.done.get("priorActive") is False and self.h.active(self.web):
+                    self.h.save("priorActive", True)
+                self.reopen()
+                raise
         if self.h.done.get("priorAgentActive") is False and self.h.active(self.agent):
             self.h.save("priorAgentActive", True)
-        if self.h.active(self.web):
-            if self.h.done.get("priorActive") is False:
-                self.h.save("priorActive", True)
-                if self.h.done.get("priorDown") and self.h.site_up():
-                    self.h.save("priorDown", False)
+        web_active = self.h.active(self.web)
+        if web_active and self.h.done.get("priorActive") is False:
+            self.h.save("priorActive", True)
+        if (web_active or self.h.done.get("priorDown") or self.h.done.get("privateBoot") == []) and self.h.site_up():
+            if self.h.done.get("priorDown"):
+                self.h.save("priorDown", False)
+            if self.h.done.get("privateBoot") == []:
+                self.reopen()
+                raise Stop("private_live_playback_unavailable",
+                           next="The site was down and answers again, so its private Live must be checked too. The site was not stopped. Repeat the command.")
+        if web_active:
             self.h.terminate(self.web)
         self.prior = self.expected_units()
         left = self.h.leftovers()
