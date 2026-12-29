@@ -34,7 +34,7 @@ async function installation(overrides: Partial<RewardsProfile> = { ...group, dra
   const blocks = [{ ms: f.now() - MINUTE, txs: [] as Mined[] }];
   const chain: {
     drop: boolean; lost: boolean; revert: boolean; pruned: boolean; safeLag: number; count: number; baseFee: number;
-    hideTxByHash?: Hex;
+    hideTxByHash?: { hash: Hex; after: number };
     corruptTx?: (tx: Record<string, unknown>) => void;
     corruptReceipt?: (receipt: Record<string, unknown>) => void;
   } = { drop: false, lost: false, revert: false, pruned: false, safeLag: 0, count: 7, baseFee: 1_000_000 };
@@ -78,7 +78,8 @@ async function installation(overrides: Partial<RewardsProfile> = { ...group, dra
       }
       case "eth_getTransactionByHash": {
         const tx = find();
-        if (tx && tx.hash !== chain.hideTxByHash) {
+        const hidden = tx && chain.hideTxByHash?.hash === tx.hash && chain.hideTxByHash.after-- <= 0;
+        if (tx && !hidden) {
           const reply: Record<string, unknown> = { ...place(tx), hash: tx.hash, chainId: "0x18c7", value: "0x0",
             nonce: numberToHex(tx.nonce), input: tx.data };
           if (tx.nonce === 8) chain.corruptTx?.(reply);
@@ -88,7 +89,7 @@ async function installation(overrides: Partial<RewardsProfile> = { ...group, dra
       }
       case "eth_getTransactionReceipt": {
         const tx = find();
-        if (tx?.block !== undefined && tx.hash !== chain.hideTxByHash) {
+        if (tx?.block !== undefined) {
           const reply: Record<string, unknown> = { ...place(tx), transactionHash: tx.hash, status: tx.reverted ? "0x0" : "0x1" };
           if (tx.nonce === 8) chain.corruptReceipt?.(reply);
           result = reply;
@@ -747,8 +748,8 @@ suite("a spent nonce returning foreign without proof holds and never closes, and
   f.foreign(8, rewardHash(99) as Hex);
   f.at(f.terms.cutoffAt + 2 * MINUTE);
 
-  // Spender finds hash, but eth_getTransactionByHash returns null -> sight returns foreign without proof.
-  f.chain.hideTxByHash = rewardHash(666) as Hex;
+  // Spender finds hash (1st lookup succeeds), then sight(nonce, hash) gets null -> foreign without proof.
+  f.chain.hideTxByHash = { hash: rewardHash(666) as Hex, after: 1 };
   assert.equal((await f.tick()).phase, "blocked");
   assert.equal((await f.store.offer("drawing_01")).state, "open");
   assert.equal(await f.held(), "500");
