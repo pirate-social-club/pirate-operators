@@ -1071,7 +1071,7 @@ export function createSwarmLiveTransport(
            WHERE p.community_id=live_swarm_publication_events.community_id
              AND p.broadcast_id=live_swarm_publication_events.broadcast_id
              AND p.final_sequence IS NULL AND p.lease_expires_at_ms<=?)`,
-    ).bind(now, broadcast.communityId, broadcast.id, now).run();
+    ).bind(String(now), broadcast.communityId, broadcast.id, now).run();
   }
   const mediaRecoverable = (row: EventRow) =>
     row.kind === "media" && (
