@@ -254,7 +254,11 @@ export async function publicSongFeed(
   const early = held && reads.artwork?.posts().catch(() => undefined);
   const local = held !== undefined ? await localSongs(db, communityId) : undefined;
   const current = held !== undefined && held.songs === local;
-  if (held && !current && !store.isOutage()) store.drop(key);
+  const allHeldRefused =
+    held !== undefined &&
+    held.posts.length > 0 &&
+    held.posts.every((post) => isSongRefused(store, communityId, post.manifest.postId));
+  if (allHeldRefused || (held && !current && !store.isOutage())) store.drop(key);
   let stale = false;
   const prove = async (check: PublicCheck): Promise<SongFeed> => {
     const endFeed = beginSongFeedProof(store, communityId);
@@ -420,11 +424,7 @@ export async function publicSongFeed(
     });
   }
   // Single serve filter: never serve a song on the community's refused-song record.
-  const beforeRefusalFilter = posts.length;
   posts = posts.filter((post) => !isSongRefused(store, communityId, post.manifest.postId));
-  if (beforeRefusalFilter > 0 && posts.length === 0) {
-    throw new CommunityError("community_authority_unavailable", 503);
-  }
   // A feed without pictures is still a feed.
   const covers = posts.length
     ? await ((current && early) || reads.artwork?.posts().catch(() => undefined))

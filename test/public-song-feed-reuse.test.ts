@@ -403,9 +403,15 @@ test("a site's first song is in the very next feed once its job is published", {
       f.chain.unavailable(false);
     }
 
-    // Recover fresh feed (clears song's refusal once the chain proves it again).
-    const recovered = await feed();
-    assert.deepEqual(recovered.posts, [second, song]);
+    // Recover fresh feed once the outage retry cooldown elapses (clears song's refusal).
+    now += 60_000;
+    env.PUBLIC_RESULTS_RENEW = true;
+    try {
+      const recovered = await feed();
+      assert.deepEqual(recovered.posts, [second, song]);
+    } finally {
+      env.PUBLIC_RESULTS_RENEW = undefined;
+    }
     assert.equal(isSongRefused(store, communityId, song), false);
     await Promise.allSettled(refreshes);
     refreshes.length = 0;
