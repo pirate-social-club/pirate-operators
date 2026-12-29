@@ -4047,6 +4047,7 @@ class Upgrade(unittest.TestCase):
 
             def make_cut_hns_server(unit_active=False):
                 srv = Server()
+                srv.armed = True
                 srv.silent = True
                 if not unit_active:
                     srv.running.pop(WEB)
@@ -4338,7 +4339,7 @@ class Upgrade(unittest.TestCase):
         def make_resume_150_case():
             srv = Server()
             srv.site_up = lambda: False
-            srv.site_answers = lambda: False
+            srv.site_answers = lambda _s=srv: _s.boot == 2
             return srv
 
         probe_init = make_resume_150_case()
@@ -4404,6 +4405,7 @@ class Upgrade(unittest.TestCase):
         #    (e) switch.py:271-272 (hold, non-Live with privateBoot == [])
         def make_stopped_state(unit_active, live_exc=True, private_empty=False):
             srv = Server()
+            srv.armed = True
             if not unit_active:
                 srv.running.pop(WEB)
                 srv.lock = None
