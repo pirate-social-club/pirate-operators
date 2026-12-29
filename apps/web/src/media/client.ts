@@ -88,6 +88,8 @@ const messages = {
     "Too many unfinished videos or dances. Withdraw a video in Settings, Your videos. Unfinished dances clear after 2 days.",
   media_capacity_full_community:
     "Too many videos are being posted here. Try later.",
+  media_capacity_full_members_stopped:
+    "Only the owner can post videos here right now. Try later.",
   media_capacity_full_today:
     "You’ve posted the most videos for one day. Try tomorrow.",
   media_capacity_full_dances_today:

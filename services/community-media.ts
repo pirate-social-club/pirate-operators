@@ -185,7 +185,7 @@ export class CommunityMedia {
   }
   /** The numbers alone, without asking the host for its disk. */
   async places() {
-    return { ...this.ports.quota, owner: await this.ports.owner?.() };
+    return { ...this.ports.quota, owner: await this.ports.owner?.(), proofs: await this.ports.proofs?.() };
   }
   async quota() {
     const places = await this.places();

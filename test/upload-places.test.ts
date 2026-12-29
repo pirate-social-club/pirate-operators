@@ -3,7 +3,10 @@ import test, { type TestContext } from "node:test";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import { POST_ROOM_LOW } from "../packages/community-media/room.ts";
 import { MAX_MEDIA_BYTES, MediaError, sha256 } from "../packages/community-media/validation.ts";
+import { MEMBER_VIDEOS_STOPPED, stopMemberVideos } from "../packages/community-media/member-videos.ts";
+import { anyProven } from "../packages/community/proven.ts";
 import { fixture } from "./community-media-fixture.ts";
+import { provenMembers } from "./fixtures/proven-members.ts";
 
 // Ways one person with many free wallets, or a repair against them, stops others:
 // 1. Reservations without a file take the community's places or the disk's room.
@@ -234,4 +237,138 @@ test("the last tenth of a day's posts is the owner's, also behind members that w
   assert.equal(await f.repository.allowed(f.repository.storageTurn(member, now, quota)), false);
   // The next day the member goes as well.
   assert.deepEqual((await f.repository.storageTurns(now + 86_400_001, 20, quota)).sort(), [member.id, post.id].sort());
+});
+
+// Ways the quarter for proven members can go wrong:
+// 1. Two at once take the last place, or both groups together go over the day.
+// 2. A proof that comes while the video waits is not seen, or one that ended still counts.
+// 3. Proven members wait behind a long row of strangers.
+// 4. A site without the tables fails, or keeps a quarter that nobody can use.
+// 5. The owner, who has no proof, is put with the strangers.
+// 6. The tables are there and nobody is proven, and still the quarter is closed.
+// 7. A proof in another community, or one that ended, closes it.
+async function day(t: TestContext, perCommunityDaily: number) {
+  const f = await site(t), now = f.now();
+  Object.assign(f.ports, { proofs: () => anyProven(f.db, f.repository.communityId) });
+  Object.assign(f.ports.quota, { perCommunityDaily });
+  let next = 0;
+  const video = async (accountId: string, changes: object = {}) => {
+    const { id } = await f.service.reserve({ accountId },
+      { ...f.intent, ...publicVideo, requestId: `daily_video_${++next}` });
+    return f.repository.save(await f.repository.get(id), { state: "publishing", ...changes });
+  };
+  type Video = Awaited<ReturnType<typeof video>>;
+  const turn = async (row: Video) => f.repository.storageTurn(row, now, await f.service.places());
+  /** What the publisher does: it looks, and takes the place in the same statement. */
+  const take = async (row: Video) => f.repository.save(row, { storedAt: now, waitingSince: undefined }, await turn(row))
+    .then(() => true, (error: Error) => {
+      assert.equal(error.message, "media_state_changed");
+      return false;
+    });
+  const may = async (row: Video) => f.repository.allowed(await turn(row));
+  const woken = async () => f.repository.storageTurns(now, 200, await f.service.places());
+  return { ...f, now, video, take, may, woken, turn };
+}
+
+test("strangers reach three quarters of a day's places, proven members all of them", { timeout: 60_000 }, async (t) => {
+  const f = await day(t, 8), proofs = await provenMembers(f.db, f.repository.communityId);
+  await proofs.join("proven");
+  for (let n = 0; n < 5; n++) await f.video(`stored-${n}`, { storedAt: f.now });
+  // One place is left for strangers. Of two that ask at once one gets it.
+  const strangers = await Promise.all([f.video("stranger-0"), f.video("stranger-1")]);
+  assert.deepEqual((await Promise.all(strangers.map(f.take))).sort(), [false, true]);
+  const late = await f.video("late", { waitingSince: f.now - 5 });
+  for (let n = 0; n < 4; n++) await f.video(`crowd-${n}`, { waitingSince: f.now - 4 });
+  assert.equal(await f.may(await f.video("newcomer")), false);
+  assert.deepEqual(await f.woken(), []);
+  // Behind the whole crowd, and still there is a place, waiting or not.
+  const waits = await f.video("proven", { waitingSince: f.now });
+  assert.deepEqual(await f.woken(), [waits.id]);
+  assert.equal(await f.may(await f.video("proven")), true);
+
+  // Read before Join and used after it: the proof counts when the place is taken.
+  const before = await f.turn(late), fresh = await f.video("joins-now"), direct = await f.turn(fresh);
+  assert.deepEqual([await f.repository.allowed(before), await f.repository.allowed(direct)], [false, false]);
+  await proofs.join("late");
+  await proofs.join("joins-now");
+  assert.deepEqual([await f.repository.allowed(before), await f.repository.allowed(direct)], [true, false]);
+  assert.deepEqual(await f.woken(), [late.id, waits.id]);
+  await proofs.end("late");
+  assert.deepEqual([await f.repository.allowed(before), await f.repository.allowed(direct)], [false, true]);
+  await proofs.join("last");
+  const last = await f.video("last", { waitingSince: f.now });
+  assert.deepEqual((await Promise.all([waits, last, fresh].map(f.take))).filter(Boolean).length, 2);
+  assert.deepEqual(await f.woken(), []);
+});
+
+test("the owner needs no proof, and a small day still has a place for a stranger", async (t) => {
+  const f = await day(t, 20);
+  await (await provenMembers(f.db, f.repository.communityId)).join("proven");
+  for (let n = 0; n < 19; n++) await f.video(`stored-${n}`, { storedAt: f.now });
+  assert.equal(await f.may(await f.video("stranger")), false);
+  assert.equal(await f.may(await f.video(owner.accountId)), true);
+  const small = await day(t, 1);
+  await (await provenMembers(small.db, small.repository.communityId)).join("proven");
+  assert.equal(await small.may(await small.video("stranger")), true);
+});
+
+test("a site without the tables of the proof has the same places as before", async (t) => {
+  const f = await day(t, 8);
+  for (let n = 0; n < 7; n++) await f.video(`stored-${n}`, { storedAt: f.now });
+  const last = await f.video("stranger"), waits = await f.video("another", { waitingSince: f.now });
+  assert.deepEqual(await f.woken(), [waits.id]);
+  assert.equal(await f.may(last), false);
+  assert.equal(await f.take(waits), true);
+  assert.deepEqual(await f.woken(), []);
+});
+
+test("until a member is proven all 190 places are for everybody", { timeout: 60_000 }, async (t) => {
+  const f = await day(t, 200), { communityId } = f.repository;
+  const proofs = await provenMembers(f.db, communityId);
+  const { id } = await f.video("stored", { state: "ready", storedAt: f.now });
+  // The same stored video under other names, up to one place before the last.
+  await f.db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<188)
+    INSERT INTO community_media
+    SELECT id||i, community_id, account_id||i, request_id, revision, state, purpose, expires_at, ready_at, body
+    FROM community_media, n WHERE id=?`).bind(id).run();
+  const stranger = await f.video("stranger");
+  assert.equal(await f.may(stranger), true);
+  await proofs.join("proven");
+  assert.equal(await f.may(stranger), false);
+  assert.equal(await f.may(await f.video("proven")), true);
+  // The only proof has ended, or is another community's.
+  await proofs.end("proven");
+  assert.equal(await f.may(stranger), true);
+  assert.equal(await anyProven(f.db, communityId), false);
+  await proofs.join("elsewhere", `0x${"e".repeat(64)}`);
+  assert.equal(await f.may(stranger), true);
+  assert.equal(await f.take(stranger), true);
+  assert.equal(await f.may(await f.video("too-late")), false);
+});
+
+// Ways the switch can go wrong where a video is reserved:
+// 1. A file or a second try goes round it. 2. It stops the owner or private practice.
+// 3. A repeat of a reservation that was made is refused, so its answer stays lost.
+test("the owner stops the videos of members, not the own ones and not practice", async (t) => {
+  const f = await site(t), stopped = refusal(MEMBER_VIDEOS_STOPPED);
+  const member = { accountId: "member" };
+  const intent = { ...f.intent, ...publicVideo, bytes: recording.length, recordingSha256: await sha256(recording), requestId: "before_switch" };
+  const reserved = await f.service.reserve(member, intent);
+  f.failing("media_processing_failed");
+  const failed = await f.send("another");
+  for (let n = 0; n < 5; n++) await f.service.process(failed).catch(() => {});
+  assert.equal((await f.repository.get(failed)).state, "failed");
+
+  await stopMemberVideos(f.db, true, f.now());
+  await stopMemberVideos(f.db, true, f.now() + 1);
+  await assert.rejects(f.reserve("member"), (error: MediaError) => stopped.test(String(error)) && error.status === 429);
+  await assert.rejects(f.service.upload(reserved.id, member, recording), stopped);
+  await assert.rejects(f.service.retry(failed, { accountId: "another" }), stopped);
+  assert.equal((await f.service.reserve(member, intent)).id, reserved.id);
+  await f.send(owner.accountId);
+  await f.service.reserve(member, { ...f.intent, requestId: "private_take" });
+
+  await stopMemberVideos(f.db, false, f.now());
+  assert.equal((await f.service.upload(reserved.id, member, recording)).state, "queued");
+  assert.equal((await f.service.retry(failed, { accountId: "another" })).state, "queued");
 });

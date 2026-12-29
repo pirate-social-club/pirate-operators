@@ -77,6 +77,7 @@ async function call<T>(
   parameters: Record<string, unknown> = {},
   beforeSend?: () => Promise<void>,
   afterReceive?: () => Promise<void>,
+  proven?: boolean,
 ) {
   const header = await authorizeStudyRequest(
     ports.authority,
@@ -85,6 +86,7 @@ async function call<T>(
     parameters,
     ports.issuerKey,
     Math.floor((ports.now ?? Date.now)() / 1000),
+    proven,
   );
   if (beforeSend) await beforeSend();
   const response = await ports.binding.fetch(`http://operator${path}`, {
@@ -328,6 +330,7 @@ export function managedPrivateStudyV5Transcriber(
   ports: StudyOperatorPorts,
   binding: import("../packages/study/private-v5.ts").StudyPrivateV5Binding,
   checkRequest: () => Promise<void>,
+  proven?: () => Promise<boolean | undefined>,
 ): StudyTranscriber {
   return {
     providerRetention: "stored",
@@ -348,6 +351,7 @@ export function managedPrivateStudyV5Transcriber(
         { ...context, contentType },
         checkRequest,
         checkRequest,
+        await proven?.(),
       );
       if (receipt.state === "assessed") {
         check(

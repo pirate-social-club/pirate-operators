@@ -31,6 +31,7 @@ import {
   type StudyPrivateV5Offer,
 } from "../packages/study/private-v5.ts";
 import type { DanceFence } from "../packages/dance/contracts.ts";
+import { provenMember } from "../packages/community/proven.ts";
 import type { DancePrivateRequestSession } from "./dance-private-session.ts";
 import type { StudyCommunityPorts } from "./study-community.ts";
 import { privateStudyV5Profile } from "./study-v5-profile.ts";
@@ -246,6 +247,7 @@ export function livePrivateStudyV5(
           operator,
           saved.binding,
           check,
+          () => provenMember(ports.db, owner.communityId, owner.accountId),
         ).transcribe(audio, contentType, language, context);
       },
       async recover(context, audioDigest) {

@@ -18,6 +18,7 @@ import { postRoomAfterUpgrade, readPostRoom } from "../deploy/linux/community-po
 import { readFilesystemSpace } from "../deploy/linux/web2-upgrade-space.ts";
 import { copyNeeds, DISK_RESERVE, mediaDisk, mediaRoom, POST_ROOM_LOW, postRoom, readMediaDisk, uploadsLeave, WRITE_BACK_ROOM_MIN } from "../packages/community-media/room.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
+import { stopMemberVideos } from "../packages/community-media/member-videos.ts";
 import { CommunityMedia } from "../services/community-media.ts";
 import { CommunityError } from "../packages/community/common.ts";
 import { VIDEO_HELD_PATH, VIDEO_PIN_PATH } from "../packages/community-media/video-pin.ts";
@@ -702,6 +703,69 @@ test("two new videos cannot both take the day's last place", async (t) => {
   const rows = await Promise.all(ids.map((id) => f.repository.get(id)));
   assert.equal(rows.filter((row) => row.videoPost).length, 1);
   assert.ok(rows.every((row) => row.state === "publishing" || row.state === "ready"));
+});
+
+// Ways the owner's switch can go wrong where a video is sent to storage:
+// 1. One reserved before it is sent after it, also if it comes between look and save.
+// 2. One the storage already has is held for ever, or sent again after a break.
+// 3. What was held is lost, forgets its turn, or holds up the owner.
+test("a member's video that was reserved before the owner's switch waits and goes later", async (t) => {
+  const f = await videos(t), video = f.service.ports.video!, { pin } = video;
+  const arrive = async (requestId: string) => {
+    const { id } = await f.reserve({ ...upload, requestId });
+    await f.service.upload(id, actor, f.source);
+    return id;
+  };
+  const posted = async (id: string) => {
+    await f.service.process(id);
+    f.posts.mine();
+    await f.service.process(id);
+    assert.equal((await f.repository.get(id)).state, "ready");
+  };
+  // The storage has this one and has not confirmed it when the switch comes.
+  video.pin = async () => Response.json({}, { status: 202 });
+  const begun = await arrive("already_stored"), [early, between, owned] =
+    [await arrive("before_switch"), await arrive("in_between"), await arrive("the_owners")];
+  await f.service.process(begun);
+  assert.equal((await f.repository.get(begun)).storedAt, f.now());
+  let pins = 0;
+  video.pin = async (request) => { pins++; return pin(request); };
+
+  // The switch comes after the look at the places and before the save.
+  const { getBalance } = video.posting().client, { client } = video.posting();
+  client.getBalance = async (...args) => {
+    await stopMemberVideos(f.db, true, f.now());
+    return getBalance(...args);
+  };
+  await f.service.process(between);
+  client.getBalance = getBalance;
+  await f.service.process(between);
+  await f.service.process(early);
+  for (const id of [between, early]) {
+    const held = await f.repository.get(id);
+    assert.deepEqual([held.state, held.storedAt, held.videoPost], ["publishing", undefined, undefined]);
+    assert.equal(held.waitingSince, f.now());
+  }
+  assert.equal(pins, 0);
+  const woken: string[] = [];
+  f.ports.enqueue = async (id: string) => void woken.push(id);
+  await f.service.recover();
+  assert.deepEqual(woken.sort(), [begun, owned].sort());
+  await posted(begun);
+
+  // The owner's own goes, and a day later the others still wait.
+  Object.assign(f.service.ports, { owner: async () => actor.accountId });
+  await posted(owned);
+  Object.assign(f.service.ports, { owner: undefined });
+  f.setNow(f.now() + 86_400_000);
+  woken.length = 0;
+  await f.service.recover();
+  assert.deepEqual(woken, []);
+
+  await stopMemberVideos(f.db, false, f.now());
+  await f.service.recover();
+  assert.deepEqual(woken.sort(), [early, between].sort());
+  for (const id of [early, between]) await posted(id);
 });
 
 test("community and byte ceilings apply independently, including competing intents and released copies", async (t) => {
