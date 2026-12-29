@@ -311,11 +311,13 @@ print(json.dumps([error, calls]))`, program, base, JSON.stringify({ returning: {
 
 // Ways to fail: the site comes back with other rules or limits and nobody is told; the refusal comes only after the
 // copy is in place; a file that was named or changed later is not looked at; other spacing counts as another file;
-// an older copy without the file can never come back.
+// an older copy without the file can never come back; a dead address of an outside provider keeps the site away for
+// good; another address of a provider passes in silence, or hides a change of something that was signed or stored.
 test("a return takes only the services file of the lost site", async (t) => {
   const base = await realpath(await mkdtemp(join(tmpdir(), "setup-return-"))), opened = join(base, "opened");
   t.after(() => rm(base, { recursive: true, force: true }));
-  const lost = { publisherMinimumWei: "100", speech: { daily: 5, monthly: 50 } };
+  const live = { hostWallet: "0x9", gnosisRpcUrls: ["https://one.example", "https://two.example"] };
+  const lost = { publisherMinimumWei: "100", speech: { daily: 5, monthly: 50 }, chainRpcUrl: "https://chain.example", live };
   const keep = async (folder: string) => {
     await mkdir(join(folder, "setup/requests"), { recursive: true, mode: 0o700 });
     await writeFile(join(folder, "setup/requests/services.json"), JSON.stringify(lost), { mode: 0o600 });
@@ -350,7 +352,7 @@ print(json.dumps([report.get("error"), report.get("differs"), report.get("next")
         services: { file: join(base, "services.json"), sha256: createHash("sha256").update(services).digest("hex") } }), step]);
     return JSON.parse(stdout) as [string | null, string[] | null, string | null, string[], string[]];
   };
-  const same = JSON.stringify({ speech: { monthly: 50, daily: 5 }, publisherMinimumWei: "100" }, null, 2);
+  const same = JSON.stringify({ live, chainRpcUrl: "https://chain.example", speech: { monthly: 50, daily: 5 }, publisherMinimumWei: "100" }, null, 2);
   const other = JSON.stringify({ ...lost, speech: { daily: 6, monthly: 50 }, rewards: {} });
   // A copy without the file is placed, and setup says before anybody signs that it could not compare.
   assert.deepEqual(await go("returned", other), [null, null, null, ["ask", "place"], []]);
@@ -367,6 +369,17 @@ print(json.dumps([report.get("error"), report.get("differs"), report.get("next")
   const late = await go("compose", other);
   assert.deepEqual([late[0], late[1], late[4]], ["return_other_services", ["rewards", "speech"], []]);
   assert.equal((await go("returned", "{"))[0], "return_other_services");
+  // Another provider for Gnosis: the site comes back, and setup says so before anybody signs.
+  const elsewhere = { ...live, gnosisRpcUrls: ["https://one.example", "https://three.example"] };
+  const moved = JSON.stringify({ ...lost, live: elsewhere });
+  assert.deepEqual(await go("returned", moved), [null, null, null, ["ask", "place"], []]);
+  assert.deepEqual(await go("compose", moved), ["goes_on", null, null, [], ["return_services_addresses_changed"]]);
+  // The chain's address is in what the owner signed, and the host's wallet is no address of a provider.
+  for (const [section, change] of [["chainRpcUrl", { chainRpcUrl: "https://other.example" }],
+    ["live", { live: { ...elsewhere, hostWallet: "0x8" } }]] as const) for (const step of ["returned", "compose"] as const) {
+    const refused = await go(step, JSON.stringify({ ...lost, live: elsewhere, ...change }));
+    assert.deepEqual([refused[0], refused[1], refused[3], refused[4]], ["return_other_services", [section], [], []]);
+  }
 });
 
 // Ways to fail: the copy is placed before the new writer reserved its rights, and then setup can

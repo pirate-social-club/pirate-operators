@@ -36,6 +36,15 @@ WRONG_SERVER = {
                                      "Remove that address from it and run setup again.",
 }
 
+# The only fields of the services file that may differ on a return: addresses of outside providers that no
+# signature and no stored record depends on. Every other field must be the same, also these addresses:
+# - chainRpcUrl, deployment.ipfsGateways and deployment.managedOrigin are in the deployment record. The owner's
+#   publishing permission names its digest, and the copy brings the old record back;
+# - rewards.rpcUrl is in the prize profile, whose digest the site stored;
+# - live.swarmGatewayUrl is stored with each broadcast, and live.swarmNodeUrl leads to the storage that was paid for;
+# - signing.origin, enrollment.policy and recognition.origin belong to what was signed.
+ADDRESSES = (("live", "gnosisRpcUrls"),)
+
 
 def checked_primary(reply, choices):
     """Only report the verified pair and the pins for this exact return, never a placement."""
@@ -68,21 +77,26 @@ class ComposeSteps(WriterSteps):
 
     def same_services(self, copy, **stopped):
         """The lost site's rules and limits are in this file, and nothing else would notice another one.
-        False if the copy does not have it. Then there is nothing to compare."""
+        Gives the addresses that changed, or None if the copy does not have the file."""
         kept = copy / "setup/requests/services.json"
         if kept.is_symlink() or not kept.is_file():
-            return False
-        old, new = kept.read_bytes(), self.services()
+            return None
+        old, new, moved = kept.read_bytes(), self.services(), []
         if old != new:
             try:
                 old, new = json.loads(old), json.loads(new)  # Spaces and the order of fields change nothing.
             except (ValueError, RecursionError):
                 old = new = None
             both = type(old) is dict and type(new) is dict
+            for section, field in ADDRESSES if both else ():
+                before, after = old.get(section), new.get(section)
+                if type(before) is dict and type(after) is dict and field in before and field in after and before[field] != after[field]:
+                    before[field] = after[field]
+                    moved.append(section + "." + field)
             differs = sorted(k for k in old.keys() | new.keys() if k not in old or k not in new
                              or json.dumps(old[k], sort_keys=True) != json.dumps(new[k], sort_keys=True)) if both else []
             require(both and not differs, "return_other_services", **({"differs": differs} if differs else {}), **stopped)
-        return True
+        return moved
 
     def returned(self):
         """Put an opened copy in place before setup makes any key of its own."""
@@ -584,10 +598,16 @@ class ComposeSteps(WriterSteps):
             facts["memberSha256"] = self.done["ens"]["memberSha256"]
         services, text = self.root / "requests" / "services.json", self.services()
         # The file can have been named, or changed, after the copy was put in place.
-        if "returning" in self.c and not self.same_services(self.state / "returned", next="The services file is not the one of the lost site. "
-                "Name the lost site's own services.json in the choices file and run setup again.") and "prepare" not in self.done:
-            print(json.dumps({"warning": "return_services_not_compared",
-                              "next": "The copy does not hold the services file of the lost site. Compare yours with the one that you kept."}), flush=True)
+        if "returning" in self.c:
+            moved = self.same_services(self.state / "returned", next="The services file is not the one of the lost site. "
+                                       "Name the lost site's own services.json in the choices file and run setup again.")
+            if moved is None and "prepare" not in self.done:
+                print(json.dumps({"warning": "return_services_not_compared",
+                                  "next": "The copy does not hold the services file of the lost site. Compare yours with the one that you kept."}), flush=True)
+            elif moved and "prepare" not in self.done:
+                print(json.dumps({"warning": "return_services_addresses_changed", "differs": moved,
+                                  "next": "The site comes back with other addresses of outside providers than the lost one had. "
+                                          "Do not approve if you did not mean to change them."}), flush=True)
         if "primary" in facts and "live" in facts["features"]:
             # Never send the legacy --site request: it has no place for the playback right.
             require(self.writer_here(text), "hns_primary_live_refused",
