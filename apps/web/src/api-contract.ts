@@ -23,6 +23,9 @@ export type CommunityNotification = Readonly<{ id: string; at: number }> &
   (
     | Readonly<{ kind: "claim_ready"; amountAtomic: string; tokenDecimals: number }>
     | Readonly<{ kind: "dance_reviewed"; verdict: "pass" | "not_passed" }>
+    /** Replies to one comment of the member, or comments on one song they posted.
+     * `id` ends in the time of the newest: only a later one than was shown is new. */
+    | Readonly<{ kind: "comment_reply" | "song_comment"; count: number; postId: string }>
     /** `reason` is the host's own code, when it gave one. */
     | Readonly<{ kind: "video_failed"; reason?: string; retryUntil?: number; uploadedAt?: number; songTitle?: string }>
     | Readonly<{ kind: "site_job_failing"; job: MaintenanceJob; reason?: string }>
@@ -46,7 +49,8 @@ export type CommunityNotification = Readonly<{ id: string; at: number }> &
     /** Only for the operator: the certificate that phones need for the .eth page was not renewed in time. */
     | Readonly<{ kind: "phone_certificate_late" }>
   );
-/** GET /api/notifications: the signed-in member's own list, newest first. */
+/** GET /api/notifications: the signed-in member's own list. What the operator must act on
+ * comes first, then the rest, each newest first. */
 export interface CommunityNotifications {
   readonly schema: "pirate.community-notifications/1";
   readonly communityId: string;
