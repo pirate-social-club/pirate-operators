@@ -4,7 +4,7 @@ import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import { POST_ROOM_LOW } from "../packages/community-media/room.ts";
 import { MAX_MEDIA_BYTES, MediaError, sha256 } from "../packages/community-media/validation.ts";
 import { MEMBER_VIDEOS_STOPPED, stopMemberVideos } from "../packages/community-media/member-videos.ts";
-import { canProve } from "../packages/community/proven.ts";
+import { anyProven } from "../packages/community/proven.ts";
 import { fixture } from "./community-media-fixture.ts";
 import { provenMembers } from "./fixtures/proven-members.ts";
 
@@ -245,9 +245,11 @@ test("the last tenth of a day's posts is the owner's, also behind members that w
 // 3. Proven members wait behind a long row of strangers.
 // 4. A site without the tables fails, or keeps a quarter that nobody can use.
 // 5. The owner, who has no proof, is put with the strangers.
+// 6. The tables are there and nobody is proven, and still the quarter is closed.
+// 7. A proof in another community, or one that ended, closes it.
 async function day(t: TestContext, perCommunityDaily: number) {
   const f = await site(t), now = f.now();
-  Object.assign(f.ports, { proofs: () => canProve(f.db) });
+  Object.assign(f.ports, { proofs: () => anyProven(f.db, f.repository.communityId) });
   Object.assign(f.ports.quota, { perCommunityDaily });
   let next = 0;
   const video = async (accountId: string, changes: object = {}) => {
@@ -301,12 +303,12 @@ test("strangers reach three quarters of a day's places, proven members all of th
 
 test("the owner needs no proof, and a small day still has a place for a stranger", async (t) => {
   const f = await day(t, 20);
-  await provenMembers(f.db, f.repository.communityId);
+  await (await provenMembers(f.db, f.repository.communityId)).join("proven");
   for (let n = 0; n < 19; n++) await f.video(`stored-${n}`, { storedAt: f.now });
   assert.equal(await f.may(await f.video("stranger")), false);
   assert.equal(await f.may(await f.video(owner.accountId)), true);
   const small = await day(t, 1);
-  await provenMembers(small.db, small.repository.communityId);
+  await (await provenMembers(small.db, small.repository.communityId)).join("proven");
   assert.equal(await small.may(await small.video("stranger")), true);
 });
 
@@ -318,6 +320,30 @@ test("a site without the tables of the proof has the same places as before", asy
   assert.equal(await f.may(last), false);
   assert.equal(await f.take(waits), true);
   assert.deepEqual(await f.woken(), []);
+});
+
+test("until a member is proven all 190 places are for everybody", { timeout: 60_000 }, async (t) => {
+  const f = await day(t, 200), { communityId } = f.repository;
+  const proofs = await provenMembers(f.db, communityId);
+  const { id } = await f.video("stored", { state: "ready", storedAt: f.now });
+  // The same stored video under other names, up to one place before the last.
+  await f.db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<188)
+    INSERT INTO community_media
+    SELECT id||i, community_id, account_id||i, request_id, revision, state, purpose, expires_at, ready_at, body
+    FROM community_media, n WHERE id=?`).bind(id).run();
+  const stranger = await f.video("stranger");
+  assert.equal(await f.may(stranger), true);
+  await proofs.join("proven");
+  assert.equal(await f.may(stranger), false);
+  assert.equal(await f.may(await f.video("proven")), true);
+  // The only proof has ended, or is another community's.
+  await proofs.end("proven");
+  assert.equal(await f.may(stranger), true);
+  assert.equal(await anyProven(f.db, communityId), false);
+  await proofs.join("elsewhere", `0x${"e".repeat(64)}`);
+  assert.equal(await f.may(stranger), true);
+  assert.equal(await f.take(stranger), true);
+  assert.equal(await f.may(await f.video("too-late")), false);
 });
 
 // Ways the switch can go wrong where a video is reserved:

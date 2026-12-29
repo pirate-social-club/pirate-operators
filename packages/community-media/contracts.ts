@@ -269,8 +269,8 @@ export interface MediaQuota {
   room?: number;
   /** The owner's account. Only it may use the last places, posts and room. */
   owner?: string;
-  /** Members can prove here that they are a person. Then a part of the day's
-   * places is only for those who have. */
+  /** Somebody here has proven to be a person. Then a part of the day's places is
+   * only for members who have. */
   proofs?: boolean;
 }
 export interface MediaStatus {

@@ -69,7 +69,7 @@ export interface CommunityMediaPorts {
   diskRoom?(): Promise<number | undefined>;
   /** The account of the community's owner, once there is one. */
   owner?(): Promise<string | undefined>;
-  /** Whether this site has the tables of the palm proof. */
+  /** Whether the community has a proven member. */
   proofs?(): Promise<boolean>;
   /** Frozen by community/Dance admission, never selected by the browser. */
   privateReviewPolicy?: MediaDurationPolicy;
