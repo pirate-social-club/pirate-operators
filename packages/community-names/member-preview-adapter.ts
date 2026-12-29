@@ -331,6 +331,38 @@ export function buildRenewChoices(input: { currentExpirySec: number; yearSeconds
   });
 }
 
+export type HoldingsSettlementVerdict = "settled" | "not_settled" | "unknown";
+
+export function classifyHoldingsSettlement(
+  holdingsRes: { readonly indexUpToDate: boolean; readonly holdings: readonly HoldingItemDto[] } | null,
+  pending: { readonly action: "buy" | "renew"; readonly name: string; readonly years: number; readonly expectedExpiry?: string; readonly yearSeconds?: number },
+): HoldingsSettlementVerdict {
+  if (!holdingsRes || holdingsRes.indexUpToDate !== true) return "unknown";
+  const match = findHoldingByShownName(holdingsRes.holdings, pending.name);
+  if (pending.action === "buy") return match ? "settled" : "not_settled";
+  if (!pending.expectedExpiry || !pending.yearSeconds) return "unknown";
+  const needed = BigInt(pending.expectedExpiry) + BigInt(pending.years) * BigInt(pending.yearSeconds);
+  return match && BigInt(match.expiresAt) >= needed ? "settled" : "not_settled";
+}
+
+export async function completeSettledPayment(opts: {
+  readonly isBuy: boolean;
+  readonly refresh: () => Promise<boolean>;
+  readonly setPrimary: () => Promise<void>;
+  readonly isConflict: (err: unknown) => boolean;
+}): Promise<"done" | "retry"> {
+  try {
+    if (!(await opts.refresh())) return "retry";
+    if (opts.isBuy) {
+      try { await opts.setPrimary(); } catch (err) { if (!opts.isConflict(err)) return "retry"; }
+      if (!(await opts.refresh())) return "retry";
+    }
+    return "done";
+  } catch {
+    return "retry";
+  }
+}
+
 export function buildClaimRequestBody(input: {
   readonly tld: string;
   readonly label: string;

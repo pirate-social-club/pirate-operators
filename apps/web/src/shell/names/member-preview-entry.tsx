@@ -3,6 +3,8 @@ import { render } from "@solidjs/web";
 import {
   buildClaimRequestBody,
   buildRenewChoices,
+  classifyHoldingsSettlement,
+  completeSettledPayment,
   findHoldingByShownName,
   formatUsdWorth,
   formatUtcDay,
@@ -39,7 +41,7 @@ type BuyDraft = { tld: string; label: string; name: string; price: string; price
 type RenewDraft = { tld: string; label: string; name: string; expectedExpiry: string; choices: readonly PreviewRenewChoice[] };
 type PendingPayment = {
   instanceId: string; action: "buy" | "renew"; quoteId: string; txHash: string | null;
-  tld: string; label: string; name: string; years: number;
+  tld: string; label: string; name: string; years: number; yearSeconds?: number;
   expectedExpiry?: string; selectionRevision?: number; buyDraft?: BuyDraft; choices?: readonly PreviewRenewChoice[];
 };
 type PaymentApiPayload = { status?: string; error?: string; quoteId?: string; tld?: string; label?: string; totalCost?: string; annualRenewalPrice?: string; expectedExpiry?: string; call?: { to: string; data: string; value?: string } };
@@ -112,7 +114,8 @@ function EmbeddedMemberPreview(props: {
   const [selectionRevision, setSelectionRevision] = createSignal<number>(0);
   const [usedFreeTlds, setUsedFreeTlds] = createSignal<Set<string>>(new Set());
   const [label, setLabel] = createSignal("");
-  const [quotedLabel, setQuotedLabel] = createSignal("");
+  const [quotedRawLabel, setQuotedRawLabel] = createSignal("");
+  const [quotedAsciiLabel, setQuotedAsciiLabel] = createSignal("");
   const [selectedTld, setSelectedTld] = createSignal("harbor");
   const [quoteAnswers, setQuoteAnswers] = createSignal<Record<string, PreviewTldQuoteEntry>>({});
   const [walletInfo, setWalletInfo] = createSignal<PreviewWalletResponse | null>(null);
@@ -239,7 +242,8 @@ function EmbeddedMemberPreview(props: {
       if (data.tlds.length > 0) {
         setTlds([...data.tlds]);
       }
-      setQuotedLabel(data.normalizedLabel);
+      setQuotedRawLabel(data.label.trim().toLowerCase());
+      setQuotedAsciiLabel(data.normalizedLabel);
       setQuoteAnswers(data.answers);
       setSelectedTld((current) => pickPreferredTld(data.tlds, current, data.answers));
     } catch {
@@ -247,7 +251,7 @@ function EmbeddedMemberPreview(props: {
     }
   };
 
-  const refreshMemberState = async (overrideMember?: PreviewMemberId) => {
+  const refreshMemberState = async (overrideMember?: PreviewMemberId): Promise<boolean> => {
     const active = overrideMember ?? memberId();
     try {
       const [tldsRes, holdingsRes, primaryRes, mineRes, walletRes] = await Promise.all([
@@ -268,8 +272,10 @@ function EmbeddedMemberPreview(props: {
       setUsedFreeTlds(usedFreeTldsFromMine(mineRes));
       setWalletInfo(walletRes);
       await fetchQuote(label(), active);
+      return true;
     } catch {
       showNotice("Could not refresh right now. Try again.");
+      return false;
     }
   };
 
@@ -324,15 +330,16 @@ function EmbeddedMemberPreview(props: {
 
   const handleLabelInput = (next: string) => {
     showNotice(null, true);
-    setQuotedLabel("");
+    setQuotedRawLabel("");
+    setQuotedAsciiLabel("");
     setQuoteAnswers({});
     setLabel(next.toLowerCase());
   };
 
-  const openBuyScreen = (targetTld: string, entry: PreviewTldQuoteEntry, normLabel = quotedLabel()) => {
+  const openBuyScreen = (targetTld: string, entry: PreviewTldQuoteEntry, asciiLabel = quotedAsciiLabel()) => {
     const w = walletInfo();
     setBuyDraft({
-      tld: targetTld, label: normLabel, name: entry.shownName ?? `${normLabel}.${targetTld}`,
+      tld: targetTld, label: asciiLabel, name: entry.shownName ?? `${asciiLabel}.${targetTld}`,
       price: entry.price ?? "0", priceAtomic: entry.priceAtomic ?? "0",
       renewal: entry.renewal, annualRenewalPriceAtomic: entry.annualRenewalPriceAtomic ?? "0",
       expires: formatUtcDay((w?.chainNowSec ?? Math.floor(Date.now() / 1000)) + (w?.yearSeconds ?? 365 * 86_400)),
@@ -359,27 +366,29 @@ function EmbeddedMemberPreview(props: {
     action === "buy" ? setBuyingPhase(code === "name_unavailable" ? "late" : "failed") : setRenewPhase("failed");
 
   const finishSettled = async (active: PreviewMemberId, pending: PendingPayment, token: number) => {
-    await refreshMemberState(active);
+    const outcome = await completeSettledPayment({
+      isBuy: pending.action === "buy",
+      refresh: () => refreshMemberState(active),
+      isConflict: (err) => err instanceof PreviewApiError && err.status === 409,
+      setPrimary: async () => {
+        const match = findHoldingByShownName(holdings(), pending.name);
+        if (!match) return;
+        await apiFetch<PrimaryHandleResponseDto>("/api/pirate-names/primary", {
+          method: "PUT", body: JSON.stringify({ tld: match.tld, label: match.label, expectedSelectionRevision: pending.selectionRevision ?? 0 }),
+        }, active);
+      },
+    });
     if (disposed || token !== loopToken) return;
-    if (pending.action === "buy") {
-      const match = findHoldingByShownName(holdings(), pending.name);
-      if (match) {
-        try { await apiFetch<PrimaryHandleResponseDto>("/api/pirate-names/primary", { method: "PUT", body: JSON.stringify({ tld: match.tld, label: match.label, expectedSelectionRevision: pending.selectionRevision ?? 0 }) }, active); }
-        catch (err) { if (!(err instanceof PreviewApiError && err.status === 409)) throw err; }
-        await refreshMemberState(active);
-      }
-    }
-    if (disposed || token !== loopToken) return;
+    if (outcome === "retry") { resumeTimer = setTimeout(() => void runResumeLoop(pending, active, token), 1200); return; }
     savePending(active, null);
     if (pending.action === "buy") setBuyingPhase("done"); else setRenewPhase("done");
   };
 
-  const syncAndCheckSettled = async (active: PreviewMemberId, pending: PendingPayment): Promise<boolean> => {
+  const syncAndCheckSettled = async (active: PreviewMemberId, pending: PendingPayment) => {
     try {
       const res = await apiFetch<HoldingsResponseDto>("/api/pirate-names/holdings", undefined, active);
-      const match = findHoldingByShownName(res.holdings, pending.name);
-      return pending.action === "buy" ? Boolean(match) : Boolean(match && pending.expectedExpiry && BigInt(match.expiresAt) > BigInt(pending.expectedExpiry));
-    } catch { return false; }
+      return classifyHoldingsSettlement(res, pending);
+    } catch { return "unknown" as const; }
   };
 
   const runResumeLoop = async (initial: PendingPayment, active: PreviewMemberId, token: number) => {
@@ -411,7 +420,10 @@ function EmbeddedMemberPreview(props: {
             pending = { ...pending, txHash: null }; savePending(active, pending); continue;
           }
           if (err.status === 409 && (err.code === "terms_changed" || (err.code && DEFINITE_FAIL_CODES.has(err.code)))) {
-            if (await syncAndCheckSettled(active, pending)) return await finishSettled(active, pending, token);
+            const verdict = await syncAndCheckSettled(active, pending);
+            if (disposed || token !== loopToken) return;
+            if (verdict === "settled") return await finishSettled(active, pending, token);
+            if (verdict === "unknown") { resumeTimer = setTimeout(() => void runResumeLoop(pending, active, token), 1200); return; }
             if (err.code === "terms_changed") return await handleTermsChanged(pending.action, active);
             savePending(active, null); await refreshMemberState(active); setPaymentFailed(pending.action, err.code); return;
           }
@@ -455,7 +467,7 @@ function EmbeddedMemberPreview(props: {
       (opts.expectedRenewalAtomic !== undefined && res.annualRenewalPrice !== opts.expectedRenewalAtomic) ||
       (opts.expectedExpiry !== undefined && res.expectedExpiry !== opts.expectedExpiry);
     if (drifted) return await handleTermsChanged(opts.action, active);
-    let pending: PendingPayment = { instanceId: session()?.instanceId ?? "", action: opts.action, quoteId: res.quoteId, txHash: null, tld: opts.tld, label: opts.label, name: opts.name, years: opts.years, expectedExpiry: opts.expectedExpiry, selectionRevision: rev, buyDraft: opts.buyDraft, choices: opts.choices };
+    let pending: PendingPayment = { instanceId: session()?.instanceId ?? "", action: opts.action, quoteId: res.quoteId, txHash: null, tld: opts.tld, label: opts.label, name: opts.name, years: opts.years, yearSeconds: w.yearSeconds, expectedExpiry: opts.expectedExpiry, selectionRevision: rev, buyDraft: opts.buyDraft, choices: opts.choices };
     savePending(active, pending);
     try {
       const signed = await apiFetch<{ transactionHash: string }>("/api/preview/sign", { method: "POST", body: JSON.stringify(res.call) }, active);
@@ -476,13 +488,14 @@ function EmbeddedMemberPreview(props: {
 
   const handleClaimSubmit = async () => {
     if (claiming()) return;
-    const norm = label().trim().toLowerCase();
-    if (!norm || norm !== quotedLabel()) return;
+    const raw = label().trim().toLowerCase();
+    const ascii = quotedAsciiLabel();
+    if (!raw || !ascii || raw !== quotedRawLabel()) return;
     const targetTld = selectedTld();
     const entry = quoteAnswers()[targetTld];
     if (!entry) return;
     if (entry.kind === "priced") {
-      openBuyScreen(targetTld, entry, norm);
+      openBuyScreen(targetTld, entry, ascii);
       return;
     }
     if (entry.kind !== "available") return;
@@ -492,7 +505,7 @@ function EmbeddedMemberPreview(props: {
     try {
       const body = buildClaimRequestBody({
         tld: targetTld,
-        label: label().trim().toLowerCase(),
+        label: ascii,
         quote: entry,
         idempotencyKey: makeIdempotencyKey(),
         selectAsPrimary: true,

@@ -9,7 +9,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   buildClaimRequestBody,
   buildRenewChoices,
+  classifyHoldingsSettlement,
+  completeSettledPayment,
   type ClaimResponseDto,
+  type HoldingItemDto,
   type HoldingsResponseDto,
   type PreviewQuoteResponse,
   type PreviewSessionResponse,
@@ -714,9 +717,100 @@ test("member preview polish: chain clock near today, instanceId, lost-sign / tra
   try {
     const session2 = (await fetchJson<PreviewSessionResponse>(preview2.url, "/api/preview/session")).data;
     assert.notEqual(session2.instanceId, firstInstanceId);
+
+    // 6. Valid emoji handle freshness + canonical ASCII label on live Anvil V5 (`night🌊` priced, `nightowl🌊` free).
+    const emojiPriced = await fetchJson<PreviewQuoteResponse>(
+      preview2.url,
+      `/api/preview/quote?label=${encodeURIComponent("night🌊")}`,
+      { member: "new-member" },
+    );
+    assert.equal(emojiPriced.status, 200);
+    assert.equal(emojiPriced.data.label.trim().toLowerCase(), "night🌊");
+    assert.match(emojiPriced.data.normalizedLabel, /^xn--/);
+    assert.equal(emojiPriced.data.answers.harbor?.kind, "priced");
+    assert.match(emojiPriced.data.answers.harbor?.shownName ?? "", /^night🌊\ufe0f?\.harbor$/u);
+
+    const emojiFree = await fetchJson<PreviewQuoteResponse>(
+      preview2.url,
+      `/api/preview/quote?label=${encodeURIComponent("nightowl🌊")}`,
+      { member: "new-member" },
+    );
+    assert.equal(emojiFree.status, 200);
+    assert.equal(emojiFree.data.label.trim().toLowerCase(), "nightowl🌊");
+    assert.match(emojiFree.data.normalizedLabel, /^xn--/);
+    assert.equal(emojiFree.data.answers.harbor?.kind, "available");
+    const emojiClaim = await fetchJson<ClaimResponseDto>(preview2.url, "/api/pirate-names/claims", {
+      method: "POST",
+      member: "new-member",
+      body: buildClaimRequestBody({
+        tld: "harbor",
+        label: emojiFree.data.normalizedLabel,
+        quote: emojiFree.data.answers.harbor!,
+        idempotencyKey: "test-emoji-free-claim",
+        selectAsPrimary: true,
+      }),
+    });
+    assert.equal(emojiClaim.status, 200);
+    assert.equal(emojiClaim.data.state, "consumed");
+    assert.match(emojiClaim.data.shownName, /^nightowl🌊\ufe0f?\.harbor$/u);
   } finally {
     await preview2.stop();
   }
+});
+
+test("settlement classification and finishSettled retry handle aborted holdings, stale index, 1y-vs-5y mismatch, and transient 500s", async () => {
+  const yearSeconds = 365 * 86_400;
+  const baseExpiry = 1_800_000_000;
+  const mkHolding = (shownName: string, expiresAt: number): HoldingItemDto => ({
+    tld: "harbor", label: shownName.split(".")[0]!, name: shownName, shownName,
+    tokenId: "1", generation: "1", owner: "0x0000000000000000000000000000000000000001",
+    recordVersion: "1", status: "active", expiresAt: String(expiresAt),
+    graceEndsAt: String(expiresAt + 30 * 86_400), renewable: true, selectable: true, mintedKind: "paid", isChosen: false,
+  });
+
+  // 1. Aborted /holdings twice (null) + indexUpToDate: false -> "unknown", then indexUpToDate: true -> "settled".
+  const buyPending = { action: "buy" as const, name: "wave.harbor", years: 1, yearSeconds };
+  assert.equal(classifyHoldingsSettlement(null, buyPending), "unknown");
+  assert.equal(classifyHoldingsSettlement(null, buyPending), "unknown");
+  assert.equal(classifyHoldingsSettlement({ indexUpToDate: false, holdings: [] }, buyPending), "unknown");
+  assert.equal(classifyHoldingsSettlement({ indexUpToDate: true, holdings: [] }, buyPending), "not_settled");
+  assert.equal(classifyHoldingsSettlement({ indexUpToDate: true, holdings: [mkHolding("wave.harbor", baseExpiry + yearSeconds)] }, buyPending), "settled");
+
+  // 2. 1y-vs-5y renewal mismatch: a +1y extension must NOT settle a 5y pending renewal.
+  const renew5y = { action: "renew" as const, name: "tide.harbor", years: 5, expectedExpiry: String(baseExpiry), yearSeconds };
+  assert.equal(classifyHoldingsSettlement({ indexUpToDate: true, holdings: [mkHolding("tide.harbor", baseExpiry + yearSeconds)] }, renew5y), "not_settled");
+  assert.equal(classifyHoldingsSettlement({ indexUpToDate: true, holdings: [mkHolding("tide.harbor", baseExpiry + 5 * yearSeconds)] }, renew5y), "settled");
+  assert.equal(classifyHoldingsSettlement({ indexUpToDate: false, holdings: [mkHolding("tide.harbor", baseExpiry + 5 * yearSeconds)] }, renew5y), "unknown");
+
+  // 3. finishSettled transient 500 / failed refresh -> "retry"; 409 on primary PUT -> "done".
+  assert.equal(
+    await completeSettledPayment({ isBuy: true, refresh: async () => false, setPrimary: async () => {}, isConflict: () => false }),
+    "retry",
+  );
+  let primaryAttempts = 0;
+  assert.equal(
+    await completeSettledPayment({
+      isBuy: true,
+      refresh: async () => true,
+      setPrimary: async () => { primaryAttempts++; throw Object.assign(new Error("500"), { status: 500 }); },
+      isConflict: (e) => (e as { status?: number })?.status === 409,
+    }),
+    "retry",
+  );
+  assert.equal(primaryAttempts, 1);
+  assert.equal(
+    await completeSettledPayment({
+      isBuy: true,
+      refresh: async () => true,
+      setPrimary: async () => { throw Object.assign(new Error("409"), { status: 409 }); },
+      isConflict: (e) => (e as { status?: number })?.status === 409,
+    }),
+    "done",
+  );
+  assert.equal(
+    await completeSettledPayment({ isBuy: false, refresh: async () => true, setPrimary: async () => {}, isConflict: () => false }),
+    "done",
+  );
 });
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
