@@ -8,7 +8,7 @@ import { parseSharedRegistrySourceV4, verifySharedSourceV4, type PinnedV4Reader,
   from "../packages/community-names/v4-source.ts";
 import { agreed, funds, latestReader, terms, verifyAsset, YEAR, type Asset, type Order }
   from "../packages/community-names/member-payment-terms.ts";
-import { historicalHold, paymentStore, type CheckedPayment, type Consent, type Plan, type Progress, type Scope, type Step }
+import { explainsStep, historicalHold, paymentStore, type CheckedPayment, type Consent, type Plan, type Progress, type Scope, type Step }
   from "../packages/community-names/member-payment-store.ts";
 import { checkUnreported, confirm, drift, nextStep, simulate, verifyHistory } from "../packages/community-names/member-payment-evidence.ts";
 import { claimsSnapshot, reminders, selection } from "../packages/community-names/member-payment-reminders.ts";
@@ -135,23 +135,13 @@ class PriorHold extends WriteIssue {
   }
 }
 
-async function checkPriorStep(v: Verified, latest: PinnedV4Reader, plan: Plan, step: Step) {
-  if (step.method === "approve" || step.method === "reset") {
-    const { asset } = plan.scope;
-    const { signer } = plan.order;
-    const [money, tip] = await Promise.all([funds(v, v.reader, asset, signer), funds(v, latest, asset, signer)]);
-    evidence(money.allowance === tip.allowance, "heads_unsettled");
-  }
-  // An unrelated name can change the same allowance. For a hashless call,
-  // look for a change to this name's generation or expiry instead.
-  await checkUnreported(v, latest, plan, step, step.allowance);
-}
-
 async function priorPayments(v: Verified, latest: PinnedV4Reader, store: ReturnType<typeof paymentStore>,
                              plan: Plan, current: Progress) {
-  let settled = 0n;
+  let settledPayment = 0n;
   function noteSettlement(proofs: Progress["confirmed"]) {
-    for (const proof of proofs) if (!proof.reverted && proof.number > settled) settled = proof.number;
+    for (const proof of proofs) {
+      if (!proof.reverted && proof.expiry !== undefined && proof.number > settledPayment) settledPayment = proof.number;
+    }
   }
   noteSettlement(current.confirmed);
   // Verify receipts before attributing effects, preserving ID order for save().
@@ -202,17 +192,22 @@ async function priorPayments(v: Verified, latest: PinnedV4Reader, store: ReturnT
     const { plan: prior, progress } = entry;
     const { pending, step, hold, conflict } = progress;
     if (!step || pending) continue;
-    // A later safe settlement accounts for the old preview's apparent effect.
-    // It cannot resolve independent evidence or a newer handoff.
-    if (!hold && step.baseline.number < settled) continue;
+    // A receipt verified in this pass can release a matching inference
+    // when save() atomically claims it. Independent holds still block.
+    if (progress.inferred && verified.some(owner => owner.plan.progress.pending &&
+        owner.progress.confirmed.slice(owner.plan.progress.confirmed.length)
+          .some(proof => explainsStep(owner.plan, proof, prior)))) continue;
     if (hold && !historicalHold(hold)) throw new PriorHold(prior);
+    // Wallet-wide allowance changes cannot identify an unsigned approval.
+    const approval = step.method === "approve" || step.method === "reset";
+    if (!hold && (approval || step.baseline.number < settledPayment)) continue;
     try {
       if (!progress.confirmed.length) await verifyHistory(v, prior, latest);
-      if (!conflict) await checkPriorStep(v, latest, prior, step);
-      if (hold) entry.progress = { ...progress, hold: undefined };
+      if (!conflict) await checkUnreported(v, latest, prior, step, step.allowance);
+      if (hold) entry.progress = { ...progress, hold: undefined, inferred: undefined };
     } catch (error) {
       if (!(error instanceof WriteIssue)) throw error;
-      store.hold(prior, error.message);
+      store.holdPrior(prior, error.message);
       throw new PriorHold(prior);
     }
   }
@@ -338,7 +333,7 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
           next = equal(confirmed, p.confirmed) ? p : { ...p, confirmed };
           // With no outstanding handoff, verified history resolves the hold.
           // A missing hash for an issued call still needs explicit evidence.
-          if (p.hold && !p.step && !p.pending) next = { ...p, confirmed, hold: undefined };
+          if (p.hold && !p.step && !p.pending) next = { ...p, confirmed, hold: undefined, inferred: undefined };
           if (p.pending && p.step) {
             try {
               const proof = await confirm(v, plan, p.step, p.pending, confirmed.at(-1));
@@ -376,13 +371,13 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
         if (plan && next?.step && !next.pending) {
           if (usesAllowance(plan, next.step)) evidence(allowanceAgreed, "heads_unsettled");
           await checkUnreported(v, latest, plan, next.step, money.allowance);
-          if (historicalHold(next.hold)) next = { ...next, hold: undefined };
+          if (historicalHold(next.hold)) next = { ...next, hold: undefined, inferred: undefined };
         }
-        // A prior payment can itself cause the lag. Observe it before a fresh
-        // preview waits on funds or terms, but only commit releases after finish.
+        // A shorter renewal can cause lag without reaching this step's expiry.
+        // Check sibling calls before waiting on funds or terms.
         const fundsLag = !allowanceAgreed || money.balance !== tip.balance;
-        const initialPriors = plan && next && !next.step && !next.pending && !next.conflict &&
-          !next.confirmed.at(-1)?.reverted && (fundsLag || money.balance >= plan.terms.totalCost)
+        const initialPriors = plan && next && !next.pending && !next.conflict &&
+          !next.confirmed.at(-1)?.reverted && (fundsLag || next.step || money.balance >= plan.terms.totalCost)
           ? await priorPayments(v, latest, store, plan, next) : undefined;
         if (fundsLag) {
           await finish();

@@ -17,7 +17,7 @@ export type Consent = { maxRoyaltyBps: number; choice?: { makePrimary: boolean; 
 export type Step = { method: "reset" | "approve" | "register" | "renew"; baseline: Pin; allowance: bigint };
 export type Proof = Step & Pin & { hashTx: Hex; transactionIndex: number; expiry?: bigint; reverted: boolean };
 export type Progress = {
-  confirmed: Proof[]; step?: Step; pending?: Hex; hold?: string; observed?: string; conflict?: string;
+  confirmed: Proof[]; step?: Step; pending?: Hex; hold?: string; inferred?: boolean; observed?: string; conflict?: string;
 };
 export type Plan = Quote & { quoteId: Hex; consent?: Consent; progress: Progress; version: number };
 export type CheckedPayment = { plan: Plan; progress: Progress };
@@ -26,8 +26,14 @@ export function historicalHold(reason?: string) {
   return reason === "receipt_unconfirmed" || reason === "checkpoint_orphaned";
 }
 
-function heldProgress(observed: Progress, current: Progress, reason: string, issued: unknown): Progress | undefined {
-  if (current.hold === reason || (current.hold && !historicalHold(current.hold))) return;
+function heldProgress(observed: Progress, current: Progress, reason: string, issued: unknown,
+                      inferred = false): Progress | undefined {
+  // A direct observation takes precedence even when the reason is unchanged.
+  if (current.hold && !(current.inferred && !inferred)) {
+    if (inferred && !current.inferred) return;
+    if (current.hold === reason || !historicalHold(current.hold)) return;
+  }
+  const update = { hold: reason, observed: undefined, inferred: inferred || undefined };
   if (current.confirmed.length !== observed.confirmed.length) return;
   if (!observed.step) {
     // With no outstanding step, only hold receipts that priors() can
@@ -41,11 +47,11 @@ function heldProgress(observed: Progress, current: Progress, reason: string, iss
     if (current.step || !current.conflict || typeof issued !== "string") return;
     const step: Step = decode(issued);
     if (!isDeepStrictEqual(step, observed.step)) return;
-    return { ...current, step, hold: reason, observed: undefined,
+    return { ...current, step, ...update,
       conflict: current.conflict === "already_consumed" || current.conflict === "transaction_mismatch"
         ? undefined : current.conflict };
   }
-  return { ...current, hold: reason, observed: undefined };
+  return { ...current, ...update };
 }
 
 // Effects seen while a hint is pending may belong to that same receipt.
@@ -84,6 +90,18 @@ function paymentKey(plan: Plan) {
   // Changes to enrollment or session metadata must not bypass an earlier payment.
   const { chainId, registry, namespaceId } = plan.scope;
   return digest([chainId, registry, namespaceId, plan.order.signer, plan.terms.nameKey]);
+}
+
+// Callers restrict both plans to the same chain, registry, signer and name.
+export function explainsStep(owner: Plan, proof: Proof, candidate: Plan) {
+  const { step } = candidate.progress;
+  if (proof.reverted || proof.expiry === undefined || !step || step.method !== proof.method ||
+      step.baseline.number >= proof.number) return false;
+  if (proof.method === "renew") {
+    return candidate.terms.action === "renew" && proof.expiry >= candidate.terms.proposedExpiry;
+  }
+  return proof.method === "register" && owner.terms.action === "buy" && candidate.terms.action === "buy" &&
+    owner.terms.generation >= candidate.terms.generation;
 }
 
 function readPlan(row: Record<string, unknown>): Plan {
@@ -144,15 +162,18 @@ export function paymentStore(path: string) {
   }
   // A poll can change the version or attach a hash without resolving the
   // observed step. Merge uncertainty into that step under the write lock.
-  function record(plan: Plan, reason: string, merge: typeof heldProgress) {
+  function record(plan: Plan, reason: string, merge: typeof heldProgress, inferred = false) {
     use(db => {
       db.exec("BEGIN IMMEDIATE");
       try {
         const row = getRow(db, plan.quoteId);
         if (row) {
           const current = readPlan(row);
-          const progress = merge(plan.progress, current.progress, reason, row.issued_step);
-          if (progress) db.prepare("UPDATE member_payment SET progress=?, held_payment=?, version=version+1 WHERE id=?")
+          const progress = merge(plan.progress, current.progress, reason, row.issued_step, inferred);
+          // A receipt may have settled while the scan was reading the chain.
+          const explained = progress && inferred && priors(db, current).some(owner =>
+            owner.progress.confirmed.some(proof => explainsStep(owner, proof, { ...current, progress })));
+          if (progress && !explained) db.prepare("UPDATE member_payment SET progress=?, held_payment=?, version=version+1 WHERE id=?")
             .run(encode(progress), paymentKey(current), plan.quoteId);
         }
         db.exec("COMMIT");
@@ -176,6 +197,7 @@ export function paymentStore(path: string) {
       });
     },
     hold: (plan: Plan, reason: string) => record(plan, reason, heldProgress),
+    holdPrior: (plan: Plan, reason: string) => record(plan, reason, heldProgress, true),
     observe: (plan: Plan, reason: string) => record(plan, reason, observedProgress),
     priors: (plan: Plan) => use(db => priors(db, plan)),
     quote(quote: Quote) {
@@ -209,12 +231,12 @@ export function paymentStore(path: string) {
           // Reject stale resumes first. A direct confirmation takes precedence
           // over another quote waiting on the same hash.
           update(progress, held);
-          const claimed: Hex[] = [];
+          const claimed: { owner: Plan; proof: Proof }[] = [];
           function consume(owner: Plan, proof: Proof) {
             const result = db.prepare("INSERT OR IGNORE INTO member_settlement VALUES (?,?,?)")
               .run(owner.scope.chainId, proof.hashTx, owner.quoteId);
             if (!result.changes) return false;
-            claimed.push(proof.hashTx);
+            claimed.push({ owner, proof });
             return true;
           }
           for (const proof of progress.confirmed.slice(plan.progress.confirmed.length)) {
@@ -234,14 +256,26 @@ export function paymentStore(path: string) {
             db.prepare(`UPDATE member_payment SET progress=?, held_payment=NULL, issued_step=?, version=version+1 WHERE id=?`)
               .run(encode(resolved), issuedStep(prior.progress, resolved), prior.quoteId);
           }
-          for (const hash of claimed) {
+          for (const { owner, proof } of claimed) {
             // A second quote waiting solely on this receipt has lost the claim.
             // Preserve prior proofs and never release an independent hold.
             db.prepare(`UPDATE member_payment SET held_payment=NULL, version=version+1,
                 issued_step=coalesce(issued_step, json_extract(progress,'$.step')),
                 progress=json_object('confirmed', json_extract(progress,'$.confirmed'), 'conflict','already_consumed')
               WHERE held_payment=? AND json_extract(progress,'$.pending')=?
-                AND json_extract(progress,'$.hold') IS NULL`).run(key, hash);
+                AND json_extract(progress,'$.hold') IS NULL`).run(key, proof.hashTx);
+            if (proof.reverted || proof.expiry === undefined) continue;
+            // One payment can match more than one preview. Release only
+            // matching inferences, in the same transaction as settlement.
+            const candidates = db.prepare(`SELECT * FROM member_payment WHERE held_payment=? AND id<>?
+              AND json_extract(progress,'$.pending') IS NULL AND json_extract(progress,'$.inferred')=1`)
+              .all(key, owner.quoteId);
+            for (const row of candidates) {
+              const candidate = readPlan(row);
+              if (!explainsStep(owner, proof, candidate)) continue;
+              db.prepare(`UPDATE member_payment SET held_payment=NULL, version=version+1,
+                progress=json_remove(progress,'$.hold','$.inferred') WHERE id=?`).run(candidate.quoteId);
+            }
           }
           if (progress.step && !held && !progress.conflict) {
             evidence(!db.prepare("SELECT 1 FROM member_payment WHERE held_payment=? AND id<>?")
