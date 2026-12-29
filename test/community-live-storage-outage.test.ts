@@ -1086,7 +1086,8 @@ test("ordinary paid finishExpired with triedMedia and an unresolved feed intent 
     .bind(now - 120_000, now - 10_000, f.broadcast.communityId, f.broadcast.id)
     .run();
 
-  // Live 2: a healthy ended replay waiting behind Live 1 in the same community.
+  // Live 2: a healthy broadcast in another community waiting behind Live 1 in the same recover() pass.
+  const communityId2 = "0x" + word("community-2-" + crypto.randomUUID());
   const id2 = crypto.randomUUID();
   const setup2 = crypto.randomUUID();
   const postId2 = "0x" + word("post-2-" + crypto.randomUUID());
@@ -1094,6 +1095,7 @@ test("ordinary paid finishExpired with triedMedia and an unresolved feed intent 
   const claim2 = { order: hashJson("order2"), tx: hashJson("tx2"), batch: hashJson(BATCH), binding: hashJson("binding2") };
   const broadcast2: LiveBroadcastView & { hostCapture: { id: string; lastAtMs: number }; paidAdmission: unknown } = {
     ...f.broadcast,
+    communityId: communityId2,
     id: id2,
     setupId: setup2,
     postId: postId2,
@@ -1103,7 +1105,7 @@ test("ordinary paid finishExpired with triedMedia and an unresolved feed intent 
     paidAdmission: {
       ...claim2,
       writer: paidWriterRecord(
-        { communityId: f.broadcast.communityId, setupId: setup2, accountId: f.broadcast.accountId, hostWallet: HOST },
+        { communityId: communityId2, setupId: setup2, accountId: f.broadcast.accountId, hostWallet: HOST },
         OWNER, BATCH, claim2,
       ),
     },
@@ -1113,7 +1115,7 @@ test("ordinary paid finishExpired with triedMedia and an unresolved feed intent 
       `INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,broadcast_json,admitted_at_ms,created_at_ms,updated_at_ms)
        VALUES(?,?,?,?,?,?,'live',?,?,?,?)`,
     )
-    .bind(f.broadcast.communityId, id2, setup2, f.broadcast.accountId, postId2, broadcast2.slug, JSON.stringify(broadcast2), now, now, now)
+    .bind(communityId2, id2, setup2, f.broadcast.accountId, postId2, broadcast2.slug, JSON.stringify(broadcast2), now, now, now)
     .run();
   await tr.accept({
     broadcast: broadcast2, path: "init.m4s", bytes: bytes("init-2"), captureId: capture2,
@@ -1134,7 +1136,7 @@ test("ordinary paid finishExpired with triedMedia and an unresolved feed intent 
        SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?), updated_at_ms=?
        WHERE community_id=? AND broadcast_id=?`,
     )
-    .bind(now - 120_000, now, f.broadcast.communityId, id2)
+    .bind(now - 120_000, now, communityId2, id2)
     .run();
 
   // Hang only Live 1's pending media uploads until the request signal aborts.
@@ -1165,7 +1167,7 @@ test("ordinary paid finishExpired with triedMedia and an unresolved feed intent 
   // Live 2 must have received its turn and closed its replay in the same recover() call.
   const live2Row = await f.db
     .prepare("SELECT admission_state, broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?")
-    .bind(f.broadcast.communityId, id2)
+    .bind(communityId2, id2)
     .first<{ admission_state: string; broadcast_json: string }>();
   assert.equal(live2Row?.admission_state, "ended");
   assert.equal((JSON.parse(live2Row!.broadcast_json) as { replayPending?: boolean }).replayPending, undefined,
