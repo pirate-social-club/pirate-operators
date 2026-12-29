@@ -17,7 +17,7 @@ export type Consent = { maxRoyaltyBps: number; choice?: { makePrimary: boolean; 
 export type Step = { method: "reset" | "approve" | "register" | "renew"; baseline: Pin; allowance: bigint };
 export type Proof = Step & Pin & { hashTx: Hex; transactionIndex: number; expiry?: bigint; reverted: boolean };
 export type Progress = {
-  confirmed: Proof[]; step?: Step; pending?: Hex; hold?: string; conflict?: string;
+  confirmed: Proof[]; step?: Step; pending?: Hex; hold?: string; observed?: string; conflict?: string;
 };
 export type Plan = Quote & { quoteId: Hex; consent?: Consent; progress: Progress; version: number };
 export type CheckedPayment = { plan: Plan; progress: Progress };
@@ -41,11 +41,26 @@ function heldProgress(observed: Progress, current: Progress, reason: string, iss
     if (current.step || !current.conflict || typeof issued !== "string") return;
     const step: Step = decode(issued);
     if (!isDeepStrictEqual(step, observed.step)) return;
-    return { ...current, step, hold: reason,
+    return { ...current, step, hold: reason, observed: undefined,
       conflict: current.conflict === "already_consumed" || current.conflict === "transaction_mismatch"
         ? undefined : current.conflict };
   }
-  return { ...current, hold: reason };
+  return { ...current, hold: reason, observed: undefined };
+}
+
+// Effects seen while a hint is pending may belong to that same receipt.
+// Keep them separate so another quote can still settle a shared hash.
+function observedProgress(observed: Progress, current: Progress, reason: string, issued: unknown): Progress | undefined {
+  if (!observed.step || !observed.pending || current.confirmed.length !== observed.confirmed.length ||
+      (current.hold && !historicalHold(current.hold))) return;
+  if (current.pending === observed.pending && isDeepStrictEqual(current.step, observed.step)) {
+    if (current.observed === reason || (current.observed && !historicalHold(current.observed))) return;
+    return { ...current, observed: reason };
+  }
+  // Only a concurrent mismatch can turn this read into an independent hold.
+  if (!current.pending && !current.step && current.conflict === "transaction_mismatch") {
+    return heldProgress(observed, current, reason, issued);
+  }
 }
 
 function issuedStep(previous: Progress, next: Progress) {
@@ -127,6 +142,26 @@ export function paymentStore(path: string) {
   function getRow(db: DatabaseSync, quoteId: Hex) {
     return db.prepare("SELECT * FROM member_payment WHERE id=?").get(quoteId);
   }
+  // A poll can change the version or attach a hash without resolving the
+  // observed step. Merge uncertainty into that step under the write lock.
+  function record(plan: Plan, reason: string, merge: typeof heldProgress) {
+    use(db => {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const row = getRow(db, plan.quoteId);
+        if (row) {
+          const current = readPlan(row);
+          const progress = merge(plan.progress, current.progress, reason, row.issued_step);
+          if (progress) db.prepare("UPDATE member_payment SET progress=?, held_payment=?, version=version+1 WHERE id=?")
+            .run(encode(progress), paymentKey(current), plan.quoteId);
+        }
+        db.exec("COMMIT");
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    });
+  }
   return {
     get: (quoteId: Hex) => use(db => {
       const row = getRow(db, quoteId);
@@ -140,26 +175,8 @@ export function paymentStore(path: string) {
         return typeof row.issued_step === "string" ? decode(row.issued_step) : undefined;
       });
     },
-    // A poll can change the version or attach a hash without resolving the
-    // observed step. Merge uncertainty into that step under the write lock.
-    hold(plan: Plan, reason: string) {
-      use(db => {
-        db.exec("BEGIN IMMEDIATE");
-        try {
-          const row = getRow(db, plan.quoteId);
-          if (row) {
-            const current = readPlan(row);
-            const held = heldProgress(plan.progress, current.progress, reason, row.issued_step);
-            if (held) db.prepare("UPDATE member_payment SET progress=?, held_payment=?, version=version+1 WHERE id=?")
-              .run(encode(held), paymentKey(current), plan.quoteId);
-          }
-          db.exec("COMMIT");
-        } catch (error) {
-          db.exec("ROLLBACK");
-          throw error;
-        }
-      });
-    },
+    hold: (plan: Plan, reason: string) => record(plan, reason, heldProgress),
+    observe: (plan: Plan, reason: string) => record(plan, reason, observedProgress),
     priors: (plan: Plan) => use(db => priors(db, plan)),
     quote(quote: Quote) {
       const id = digest(quote);
@@ -239,7 +256,7 @@ export function paymentStore(path: string) {
             if (p.hold) {
               // A duplicate hint cannot resolve a separate hold. Keep the
               // outstanding step so its own transaction can still be verified.
-              update({ ...p, pending: undefined }, key);
+              update({ ...p, pending: undefined, observed: undefined }, key);
             } else {
               update({ confirmed: p.confirmed, conflict: error.message }, null);
             }
