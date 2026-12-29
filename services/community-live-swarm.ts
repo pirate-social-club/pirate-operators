@@ -2310,6 +2310,7 @@ export function createSwarmLiveTransport(
     state: PublicationRow, prior: EventRow) {
     const writer = writerFor(state), resends = intent.resends ?? 0;
     const due = intent.sentAtMs === undefined ? 0 : Math.max(intent.nextAtMs ?? 0, intent.sentAtMs + SOC_QUIET_MS);
+    let latestLookup: ReturnType<LiveFeedWriter["downloadPayload"]> | undefined;
     for (let attempt = 0; attempt < RETRIES; attempt++) {
       if (attempt) {
         if (scheduled && Date.now() + 500 * attempt >= scheduled.deadlineMs - SETTLE_MS) return;
@@ -2320,9 +2321,13 @@ export function createSwarmLiveTransport(
       if (slot === "match") return revision;
       if (slot !== "absent") return;
       if (Date.now() < due) return;
+      if (scheduled && !latestLookup && state.finalSequence === undefined) {
+        latestLookup = writer.downloadPayload();
+        latestLookup.catch(() => undefined);
+      }
     }
     if (state.finalSequence !== undefined || scheduledExhausted()) return;
-    const latest = await writer.downloadPayload();
+    const latest = await (latestLookup ?? writer.downloadPayload());
     if (latest.feedIndex.toHex() !== prior.feedIndex ||
         await sha256Hex(latest.payload.toUint8Array()) !== prior.payloadSha256) return;
     const payload = intent.reference
@@ -2466,6 +2471,7 @@ export function createSwarmLiveTransport(
     const args = [broadcast.communityId, broadcast.id];
     let intent = boundary.intent;
     let verifiedAlreadyClosed = false;
+    let verifiedSlot = false;
     if (!intent) {
       const latest = await writer.downloadPayload();
       const latestPayload = latest.payload.toUint8Array();
@@ -2514,9 +2520,10 @@ export function createSwarmLiveTransport(
     } else if ("paidOwner" in config && !stopped) {
       const current = await resendClosing(broadcast, revision, intent, expected, state, prior);
       if (current === undefined) return;
+      verifiedSlot = !!scheduled && current === revision;
       revision = current;
     }
-    if (scheduledExhausted() || !(await payloadMatches(writer, intent.index, intent.hash))) return;
+    if (scheduledExhausted() || (!verifiedSlot && !(await payloadMatches(writer, intent.index, intent.hash)))) return;
     if (!verifiedAlreadyClosed) {
       if (scheduledExhausted()) return;
       const latest = await writer.downloadPayload();
