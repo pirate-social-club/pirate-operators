@@ -9,7 +9,7 @@ import type { ingressFixture } from "./linux-web2-installation.ts";
 
 type Reply = { status: number; body: string; headers: IncomingHttpHeaders };
 type Fields = Record<string, string | string[] | undefined>;
-export type Read = (path?: string, fields?: Fields, method?: string, host?: string, sni?: string, localAddress?: string) => Promise<Reply>;
+export type Read = (path?: string, fields?: Fields, method?: string, host?: string, sni?: string, localAddress?: string, body?: string) => Promise<Reply>;
 
 const ip = "192.0.2.1", name = "upstream.test", origin = "https://page.example";
 const post = "0x" + "ab".repeat(32), feed = "/api/feed", live = "/api/public/live/" + post;
