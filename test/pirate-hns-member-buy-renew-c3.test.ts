@@ -13,7 +13,6 @@ import { test, type TestContext } from "node:test";
 import {
   bytesToHex,
   createWalletClient,
-  decodeErrorResult,
   decodeFunctionData,
   defineChain,
   encodeAbiParameters,
@@ -39,6 +38,7 @@ import {
   ERC20_PAYMENT_ABI,
   HOLDER_BINDING_DISCLOSURE,
   MEMBER_PAYMENT_V5_ABI,
+  decodeSimulationFailure,
 } from "../packages/community-names/member-payment-evidence.ts";
 import { sqliteMemberPaymentStore } from "../packages/community-names/member-payment-store.ts";
 import { NameStatusV5, sharedNameKeyFor, sharedNamespaceIdFor, sharedTokenIdFor } from "../packages/community-names/v4-codec.ts";
@@ -2099,18 +2099,17 @@ test("Live Anvil V5: paid buy, rollback replays in both orders, empty-DB restart
   assert.equal(balBeforeEmptyDb - (await readUsdmBalance(memberA)), 5_000_000n);
   assert.equal((await totalRevenue()) - revBeforeEmptyDb, 5_000_000n);
 
-  // Verify the exact ExpiryMismatch custom error from real V5 via eth_call.
+  // Verify the exact ExpiryMismatch custom error from real V5 via eth_call using our error decoder.
   try {
     await stack.publicClient.call({ account: memberA, to: qFirst.data.call.to, data: qFirst.data.call.data });
     assert.fail("expected ExpiryMismatch revert");
   } catch (err) {
-    const rawData =
-      (err as { data?: Hex; cause?: { data?: Hex } }).data ??
-      (err as { cause?: { data?: Hex } }).cause?.data;
-    assert.ok(rawData, "expected revert data for ExpiryMismatch");
-    const decoded = decodeErrorResult({ abi: MEMBER_PAYMENT_V5_ABI, data: rawData });
-    assert.equal(decoded.errorName, "ExpiryMismatch");
-    assert.deepEqual(decoded.args, [anchorE0 + YEAR_SEC, anchorE0]);
+    const decoded = decodeSimulationFailure(err);
+    assert.deepEqual(decoded, {
+      kind: "expiry_mismatch",
+      currentExpiry: anchorE0 + YEAR_SEC,
+      expectedExpiry: anchorE0,
+    });
   }
 
   // Genuinely new reviewed renewal on the fresh empty DB succeeds (extends to E0 + 2 * YEAR).
