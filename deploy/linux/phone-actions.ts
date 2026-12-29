@@ -24,17 +24,9 @@ function resumeBody(chunks: Buffer[]) {
 
 export interface ActionTimes {
   idleMs: number;
-  /** What a transfer must bring in each idle period to keep its place. */
-  idleBytes: number;
-  /** The host page gives up on one attempt at a Live file after 9 s. */
-  liveMs: number;
   totalMs: number;
   controlMs: number;
 }
-// A phone at 0.3 Mbit/s brings 512 KiB in 14 s, so it may still pause for 76 s.
-export const actionTimes: ActionTimes = {
-  idleMs: 90000, idleBytes: 512 * 1024, liveMs: 10000, totalMs: 3600000, controlMs: 25000,
-};
 
 type Answer = NonNullable<ReturnType<typeof memberAction>>["answer"];
 async function response(upstream: ClientRequest, origin: string, answer: Answer, media?: ServerResponse) {
@@ -82,10 +74,7 @@ interface Transfer {
   total: number;
   hashes: Map<number, string>;
   idle: NodeJS.Timeout;
-  fresh: number;
   release: () => void;
-  /** Ends the request whose part is still arriving. */
-  stop?: () => void;
 }
 
 export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof applicationPools>>, communityId: string,
@@ -109,15 +98,8 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
   // The 25 MiB fixture added 64 MiB RSS. Budget 256 MiB per slot
   // including the larger video handler and allocator headroom. Eight
   // simultaneous uploads can use two of the site's eight GiB.
-  // Two places belong to the host of a Live, whose page waits only 20 s.
-  const siteLimit = 8, hostPlace = "live";
+  const siteLimit = 8;
   let active = 0;
-  function progress(flow: Transfer, bytes: number) {
-    flow.fresh += bytes;
-    if (flow.fresh < times.idleBytes) return;
-    flow.fresh = 0;
-    flow.idle.refresh();
-  }
   async function serve(req: IncomingMessage, res: ServerResponse, fileSocket: boolean) {
     const path = req.url!, method = req.method!, headers = new Headers();
     for (let i = 0; i < req.rawHeaders.length; i += 2) headers.append(req.rawHeaders[i], req.rawHeaders[i + 1]);
@@ -223,25 +205,20 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     ])).digest("hex");
 
     // Check even an exact replay before reading its bytes or serving its receipt.
-    const ask = (name: string) => {
-      const target = actionPrefix + name;
-      const { fields, answer } = memberAction(target, "GET", new Headers({ authorization: headers.get("authorization")! }))!;
-      const check = connect(target, "GET", fields, answer);
+    const ownerPath = actionPrefix + "profile/owner";
+    const ownerRoute = memberAction(ownerPath, "GET", new Headers({ authorization: headers.get("authorization")! }))!;
+    const checkOwner = () => {
+      const check = connect(ownerPath, "GET", ownerRoute.fields, ownerRoute.answer);
       res.once("close", () => check.upstream.destroy());
       check.upstream.end();
       return check.done;
     };
-    const checkOwner = () => ask("profile/owner");
     function accountId(reply: Reply): string {
       const account = JSON.parse(reply.bytes.toString());
       assert(account.communityId === communityId && typeof account.accountId === "string" && account.accountId);
       return account.accountId;
     }
-    // The application answers this only for the wallet that may go live. Any
-    // other sender of a Live file competes for the ordinary places.
-    const live = headers.has("x-live-capture");
-    const [owner, host] = await Promise.all([checkOwner(),
-      live && ask("live/active").then(reply => reply.status === 200, () => false)]);
+    const owner = await checkOwner();
     if (signal.aborted) return;
     if (owner.status !== 200) {
       if ([401, 403, 409].includes(owner.status)) {
@@ -276,29 +253,22 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     if (!receipt && !flow && offset) return refuse(409);
     if (flow?.partPending) return refuse(503);
     if (!flow && !receipt) {
-      const place = host ? hostPlace : key, count = accounts.get(place) ?? 0;
-      const ordinary = active - (accounts.get(hostPlace) ?? 0);
-      if (count >= 2 || (!host && ordinary >= siteLimit - 2)) {
+      const count = accounts.get(key) ?? 0;
+      if (count >= 2 || active >= siteLimit) {
         res.setHeader("Retry-After", "2");
         return refuse(429, "member_upload_busy");
       }
       const { upstream, done } = connect(path, method, route.fields);
       // Live checks the whole file size before accepting its media stream.
-      if (live) {
+      if (headers.has("x-live-capture")) {
         if (!part || !total) { upstream.destroy(); return refuse(400); }
         upstream.setHeader("Content-Length", total);
       }
-      accounts.set(place, count + 1);
+      accounts.set(key, count + 1);
       active++;
-      const deadline = setTimeout(expire, live ? times.liveMs : times.totalMs);
-      const idle = setTimeout(expire, times.idleMs);
+      const deadline = setTimeout(release, times.totalMs);
+      const idle = setTimeout(release, times.idleMs);
       let closed = false;
-      // A part that still trickles in would keep its buffer without a place.
-      function expire() {
-        if (closed) return;
-        release();
-        current.stop?.();
-      }
       function release() {
         if (closed) return;
         closed = true;
@@ -308,11 +278,11 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
         if (part) transfers.delete(identity);
         upstream.destroy();
         active--;
-        const remaining = accounts.get(place)! - 1;
-        if (remaining) accounts.set(place, remaining);
-        else accounts.delete(place);
+        const remaining = accounts.get(key)! - 1;
+        if (remaining) accounts.set(key, remaining);
+        else accounts.delete(key);
       }
-      flow = { upstream, done, received: 0, lastOffset: 0, owner: key, total, hashes: new Map(), partPending: false, idle, fresh: 0, release };
+      flow = { upstream, done, received: 0, lastOffset: 0, owner: key, total, hashes: new Map(), partPending: false, idle, release };
       if (part) {
         forget(identity);
         transfers.set(identity, flow);
@@ -343,10 +313,9 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
         for await (const chunk of req) {
           transfer.received += chunk.length;
           if (transfer.received > limit) return refuse(413);
-          progress(transfer, chunk.length);
+          transfer.idle.refresh();
           if (!transfer.upstream.write(chunk)) await once(transfer.upstream, "drain");
         }
-        transfer.idle.refresh();
         transfer.upstream.end();
         return transfer.done;
       };
@@ -384,10 +353,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       refuse(status);
       return false;
     }
-    if (flow) {
-      flow.partPending = true;
-      flow.stop = () => refuse(live ? 503 : 409);
-    }
+    if (flow) flow.partPending = true;
     try {
       const buffer = Buffer.allocUnsafe(length || Math.min(partBytes, total - offset));
       let size = 0;
@@ -396,11 +362,10 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
         chunk.copy(buffer, size);
         size += chunk.length;
         const repeating = size <= repeatBytes && (!length || length === repeatBytes);
-        if (flow && (offset === flow.received || repeating) && transfers.get(identity) === flow) progress(flow, chunk.length);
+        if (flow && (offset === flow.received || repeating) && transfers.get(identity) === flow) flow.idle.refresh();
         if (replay && outcomes.get(identity) === replay) replay.expiry.refresh();
       }
-      if (signal.aborted || res.headersSent) return;
-      if (flow) flow.stop = undefined;
+      if (signal.aborted) return;
       if (!size || (length && size !== length)) return refuse(400);
       const bytes = buffer.subarray(0, size);
       const hash = createHash("sha256").update(bytes).digest("hex");
@@ -442,16 +407,11 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
         res.writeHead(204).end();
         return;
       }
-      // All bytes are here. The application has the whole period to answer.
-      flow.idle.refresh();
       flow.upstream.end(bytes);
       const reply = await flow.done;
       if (!res.destroyed) send(reply);
     } finally {
-      if (flow) {
-        flow.partPending = false;
-        flow.stop = undefined;
-      }
+      if (flow) flow.partPending = false;
     }
   }
   return { serve, close() {
@@ -459,3 +419,8 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     for (const id of outcomes.keys()) forget(id);
   } };
 }
+
+export interface ActionTimes { idleBytes: number; liveMs: number }
+export const actionTimes: ActionTimes = {
+  idleMs: 90000, idleBytes: 512 * 1024, liveMs: 10000, totalMs: 3600000, controlMs: 25000,
+};
