@@ -60,12 +60,17 @@ async function readState(v: Verified, row: StoredTldRecord, binding: Binding, in
       ]);
       if (override.claimant) sellers.add(override.claimant);
       if (generation > 0n) check(tokenId === sharedTokenIdFor(sharedNameKeyFor(ns, label), generation));
+      const [holder, recordVersion] = generation === 0n ? [null, null] : await Promise.all([
+        v.reader.read(v.source.registry, v.abi, "registrant", [tokenId]) as Promise<Address>,
+        v.reader.read(v.source.registry, v.abi, "recordVersion", [tokenId]) as Promise<bigint>,
+      ]);
       const parsed = parseNameLabel(label)!;
       return [label, { label, displayLabel: parsed.display, visibleLength: parsed.visualLength,
-        ...override, tokenId, generation, status }] as const;
+        ...override, tokenId, generation, status, recordVersion,
+        holder: holder && holder !== zeroAddress ? getAddress(holder) : null }] as const;
     })),
   ]);
-  check(authority?.opened && authority.bindingRevision > 0n && sale.operator !== zeroAddress, "namespace_unavailable");
+  check(authority && authority.bindingRevision > 0n && sale.operator !== zeroAddress, "namespace_unavailable");
   const enabled = await Promise.all([...sellers].map(async address =>
     await read<boolean>("isSeller", address) ? getAddress(address) : null));
   // A freshness renewal can change the evidence and deadline without a new binding.
@@ -78,6 +83,20 @@ async function readState(v: Verified, row: StoredTldRecord, binding: Binding, in
       sellers: enabled.filter((address): address is Address => !!address).sort(),
     },
   };
+}
+
+// Member claims consume quota without revising the operator's policy. Only
+// gift previews depend on that remaining capacity.
+type ChainState = Awaited<ReturnType<typeof readState>>["state"];
+export function matchesState(expected: ChainState, actual: ChainState, intent: Intent) {
+  if (intent.gift) return isDeepStrictEqual(expected, actual);
+  if (actual.policy.totalClaims < expected.policy.totalClaims ||
+      actual.scope.totalClaims < expected.scope.totalClaims) return false;
+  return isDeepStrictEqual(expected, {
+    ...actual,
+    policy: { ...actual.policy, totalClaims: expected.policy.totalClaims },
+    scope: { ...actual.scope, totalClaims: expected.scope.totalClaims },
+  });
 }
 
 export async function observe(options: PolicyOptions, v: Verified, row: StoredTldRecord, binding: Binding, intent: Intent) {
@@ -97,7 +116,7 @@ export async function observe(options: PolicyOptions, v: Verified, row: StoredTl
     recipientState(options, binding, intent),
   ]);
   if (!isDeepStrictEqual(a.state.sellers, index.sellers.sort())) throw new WriteIssue(503, "seller_index_mismatch");
-  evidence(isDeepStrictEqual(a.state, b.state), "heads_unsettled");
+  evidence(matchesState(a.state, b.state, intent), "heads_unsettled");
   if (latest.block.number > safe.number) {
     const changes = await latest.client.getLogs({ address: v.source.registry, fromBlock: safe.number + 1n,
       toBlock: latest.block.number, events: v.abi.filter(item => item.type === "event" &&

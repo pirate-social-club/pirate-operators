@@ -1,8 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
-import { decodeEventLog, getAddress, toEventSelector, type Hex, type TransactionReceipt } from "viem";
+import * as Bloom from "ox/Bloom";
+import { decodeEventLog, getAddress, numberToHex, toEventSelector, type Block, type Hex, type RpcLog,
+  type TransactionReceipt } from "viem";
 import { canonicalReceiptTransaction } from "../community/canonical-transaction.ts";
 import type { Verified } from "./operator-policy-read.ts";
-import { check, evidence } from "./operator-write-intent.ts";
+import { check, evidence, WriteIssue } from "./operator-write-intent.ts";
 import { unsignedCall, type Step } from "./operator-write-plan.ts";
 import type { StoredPlan } from "./operator-write-store.ts";
 import { sharedNameKeyFor } from "./v4-codec.ts";
@@ -15,6 +17,40 @@ export async function canonicalPins(v: Verified, plan: StoredPlan) {
   }
 }
 
+function identity(log: RpcLog) {
+  return JSON.stringify([log.blockHash, log.blockNumber, log.transactionHash, log.transactionIndex,
+    log.logIndex, log.address.toLowerCase(), log.topics, log.data]);
+}
+
+// V5 event discovery uses the same checks as the policy index. The index
+// itself stores only the current seller set, which loses reversed changes.
+async function receiptLogs(v: Verified, block: Block<bigint, false, "safe">, ns: Hex,
+                           topics: Hex[], expected: Set<string>) {
+  evidence(Bloom.validate(block.logsBloom));
+  if (!Bloom.contains(block.logsBloom, v.source.registry) || !Bloom.contains(block.logsBloom, ns)) return;
+  const { client } = v.reader;
+  const number = numberToHex(block.number);
+  const batch = await client.request({ method: "eth_getBlockReceipts", params: [number] }).catch(() => null);
+  evidence(batch === null || Array.isArray(batch) && batch.length === block.transactions.length);
+  let position = 0;
+  let combinedBloom = 0n;
+  for (const [i, hash] of block.transactions.entries()) {
+    const receipt = batch ? batch[i] : await client.request({ method: "eth_getTransactionReceipt", params: [hash] });
+    const index = numberToHex(i);
+    evidence(receipt && receipt.blockHash === block.hash && receipt.blockNumber === number &&
+      receipt.transactionHash === hash && receipt.transactionIndex === index && Bloom.validate(receipt.logsBloom));
+    combinedBloom |= BigInt(receipt.logsBloom);
+    for (const log of receipt.logs) {
+      evidence(!log.removed && log.blockHash === block.hash && log.blockNumber === number &&
+        log.transactionHash === hash && log.transactionIndex === index && log.logIndex === numberToHex(position++));
+      if (getAddress(log.address) === v.source.registry && log.topics[1] === ns && topics.includes(log.topics[0]!)) {
+        expected.add(identity(log));
+      }
+    }
+  }
+  evidence(combinedBloom === BigInt(block.logsBloom));
+}
+
 // The getters alone cannot detect a handover or seller change that was
 // subsequently reversed. Only the plan's own verified seller events may occur.
 export async function checkInterveningChanges(v: Verified, plan: StoredPlan, steps: Step[],
@@ -24,16 +60,35 @@ export async function checkInterveningChanges(v: Verified, plan: StoredPlan, ste
     "NamespaceOperatorSet", "NamespacePayeeSet", "PirateFeeBpsChanged", "SuccessorActivated"];
   const topics = v.abi.flatMap(item => item.type === "event" && tracked.includes(item.name)
     ? [toEventSelector(item)] : []);
-  const logs = await v.reader.client.request({ method: "eth_getLogs", params: [{
-    address: v.source.registry, topics: [topics, plan.scope.namespaceId],
-    fromBlock: `0x${(plan.pin.number + 1n).toString(16)}`, toBlock: `0x${v.reader.block.number.toString(16)}`,
-  }] });
   const sellers = new Set(confirmed.filter((_, i) => steps[i].method === "setSeller").map(pin => pin.hashTx));
-  for (const log of logs) {
-    evidence(!log.removed && log.transactionHash);
-    check(sellers.delete(log.transactionHash), "intervening_change");
+  const { client, block: head } = v.reader;
+  const ns = plan.scope.namespaceId;
+  let parent = plan.pin.hash;
+  let unexpected = false;
+  try {
+    for (let from = plan.pin.number + 1n; from <= head.number; from += 64n) {
+      const to = from + 63n < head.number ? from + 63n : head.number;
+      const expected = new Set<string>();
+      for (let n = from; n <= to; n++) {
+        const block = await client.getBlock({ blockNumber: n });
+        evidence(block.number === n && block.parentHash === parent);
+        await receiptLogs(v, block, ns, topics, expected);
+        parent = block.hash;
+      }
+      const logs = await client.request({ method: "eth_getLogs", params: [{
+        address: v.source.registry, topics: [topics, ns], fromBlock: numberToHex(from), toBlock: numberToHex(to),
+      }] });
+      for (const log of logs) {
+        evidence(!log.removed && log.transactionHash && expected.delete(identity(log)));
+        if (!sellers.delete(log.transactionHash)) unexpected = true;
+      }
+      evidence(!expected.size);
+    }
+    evidence(parent === head.hash && !sellers.size);
+  } catch {
+    throw new WriteIssue(202, "incomplete_logs");
   }
-  evidence(!sellers.size, "incomplete_logs");
+  check(!unexpected, "intervening_change");
 }
 
 function verifyLogs(v: Verified, plan: StoredPlan, step: Step, receipt: TransactionReceipt, timestamp: bigint, year: bigint) {

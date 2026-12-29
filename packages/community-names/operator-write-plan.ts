@@ -129,7 +129,8 @@ export function planSteps(scope: Binding, baseline: State, intent: Intent) {
     const before = describe(state, label);
     const terms = giftTerms(state, scope, label);
     policy.totalClaims++;
-    labels[label] = { ...labels[label], tokenId: terms.tokenId, generation: terms.generation, status: 1 };
+    labels[label] = { ...labels[label], tokenId: terms.tokenId, generation: terms.generation,
+      status: 1, holder: terms.wallet, recordVersion: 0n };
     add("gift", [label, terms.wallet], before, terms);
     return steps;
   }

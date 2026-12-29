@@ -11,6 +11,8 @@ import { decodeFunctionData, getAddress, zeroAddress, type Hex } from "viem";
 import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
 import { syncOperatorPolicyIndex } from "../packages/community-names/operator-policy-index.ts";
 import { sqliteWritePlans } from "../packages/community-names/operator-write-store.ts";
+import { planTldOpenV5 } from "../packages/community-names/tld-admission.ts";
+import { claimTypedDataV4, type SharedV4QuoteSnapshot } from "../packages/community-names/v4-claims.ts";
 import { sharedNamespaceIdFor } from "../packages/community-names/v4-codec.ts";
 import { sharedRegistryV4Abi as abi } from "../packages/community-names/v4-source.ts";
 import { operatorWriteApi, type OperatorWriteOptions } from "../services/pirate-operator-write-api.ts";
@@ -39,7 +41,7 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
   });
   const split = await stack.admitTld({ tld: "reef", communityId, authTag: "reef",
     scopeTag: "split", operatorIndex: 7 });
-  for (const [i, tld] of ["fleet", "reef"].entries()) {
+  for (const [i, tld] of ["fleet", "reef", "staged"].entries()) {
     db.prepare(`INSERT INTO pirate_v4_tlds
       (tld, namespace_id, sort_order, claims_enabled, retired, updated_at_ms) VALUES (?, ?, ?, 1, 0, 0)`)
       .run(tld, sharedNamespaceIdFor(tld), i);
@@ -47,13 +49,16 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
 
   // Relay only reads from the handler. The driver alone uses the fixture wallet.
   let simulations = 0, forbidden = 0;
-  let corrupt: "orphan" | "truncate" | "outage" | undefined;
+  let corrupt: "orphan" | "truncate" | "outage" | "hideLogs" | "badBloom" | "fallback" | undefined;
+  let lag: string | undefined;
   let submitted: string | undefined;
   const server = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = Buffer.concat(chunks).toString();
-    const { method, params } = JSON.parse(body);
+    const rpc = JSON.parse(body);
+    const { method, params } = rpc;
+    if (method === "eth_getBlockByNumber" && params[0] === "safe" && lag) params[0] = lag;
     if (!/^eth_(chainId|get[A-Za-z]+|call)$/.test(method)) {
       forbidden++;
       res.writeHead(403).end();
@@ -65,8 +70,13 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
       assert.equal(params[1].requireCanonical, true);
     }
     if (corrupt === "outage") return void res.writeHead(503).end("private detail");
-    const upstream = await fetch(stack.rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body });
+    const upstream = await fetch(stack.rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(rpc) });
     const result = JSON.parse(await upstream.text());
+    if (method === "eth_getLogs" && corrupt === "hideLogs") result.result = [];
+    if (method === "eth_getBlockReceipts" && result.result?.length) {
+      if (corrupt === "badBloom") result.result[0].logsBloom = "0x" + "00".repeat(256);
+      if (corrupt === "fallback") result.result = null;
+    }
     if (method === "eth_getTransactionReceipt" && submitted && params[0] === submitted) {
       if (corrupt === "orphan") result.result.blockHash = communityId;
       if (corrupt === "truncate") result.result.logs.pop();
@@ -112,7 +122,7 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
       assert.deepEqual([call.from, call.to, call.chainId, call.value], [operator, getAddress(stack.registry), 31337, "0"]);
       const decoded = decodeFunctionData({ abi, data: call.data });
       assert.equal(decoded.functionName, call.method);
-      assert.equal(decoded.args?.[0], ns);
+      assert.equal(decoded.args?.[0], sharedNamespaceIdFor(tld));
       assert.equal(text.match(/"data":/g)?.length, 1);
       assert.equal(value.freshPreSignCheckRequired, true);
     } else {
@@ -133,12 +143,12 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
     post({ review: await snapshot(), changes }, code, "preview", "fleet", patch);
   const resume = (planId: string, transactionHash?: string, code = 200) =>
     post({ planId, transactionHash }, code, "resume");
-  const execute = async (call: { data: Hex; method: string }, method: string) => {
+  const execute = async (call: { data: Hex; method: string }, method: string, tld = "fleet") => {
     const decoded = decodeFunctionData({ abi, data: call.data });
     assert.equal(decoded.functionName, method);
     const tx = await stack.writeReg(0, method, decoded.args!);
     await stack.settle();
-    await snapshot();
+    await snapshot(tld);
     return tx.transactionHash;
   };
   const apply = async (changes: unknown, method: string) => {
@@ -185,6 +195,30 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
     assert.equal(split.namespaceId, held.scope.namespaceId);
   });
 
+  await t.test("configure a new namespace before its first issuance", async () => {
+    const tld = "staged", namespaceId = sharedNamespaceIdFor(tld);
+    const att = { ...attestation, namespaceId, authorizationHash: communityId };
+    const open = await planTldOpenV5(await stack.sourceOptions(), {
+      tld, controller: operator, operator, payee: treasury.address, maxPirateFeeBps: 10000,
+      annualRenewalPrice: 100000n, namespaceClaimLimit: 80n, reservedLabels: ["gate"],
+      issuanceEnabled: false, salesEnabled: false, attestation: att, checkerSignatures: await stack.signAttestation(att),
+    });
+    assert.equal(open.status, "ready");
+    await stack.writeReg(0, "openNamespace", open.actions[0].args);
+    await stack.settle();
+    const authority = await stack.publicClient.readContract({ address: stack.registry, abi, functionName: "authority",
+      args: [namespaceId] }) as { opened: boolean; issuanceEnabled: boolean };
+    assert.deepEqual([authority.opened, authority.issuanceEnabled], [false, false]);
+    const tiers = Array.from({ length: 8 }, () => pair("not_for_sale", "33"));
+    const setup = { surface: "setup" } as const;
+    const first = await post({ review: await snapshot(tld), changes: { tiers, ...royalty } }, 200, "preview", tld, setup);
+    const advance = async (transactionHash: Hex) =>
+      post({ planId: first.planId, transactionHash }, 200, "resume", tld, setup);
+    const second = await advance(await execute(first.call, "setLengthPrices", tld));
+    const done = await advance(await execute(second.call, "setRoyaltyBps", tld));
+    assert.deepEqual([done.status, done.drift], ["complete", false]);
+  });
+
   await t.test("entrance requires a real block before widening eligibility", async () => {
     await preview(royalty, 409);
     for (const changes of [gift("Club"), { premiums: [block("dock"), { label: "CLUB", price: null }] },
@@ -193,7 +227,9 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
       await preview(changes, 409);
     }
     await preview({ premiums: [{ label: "port", price: null }] }, 403, { surface: "setup" });
-    const initial = await preview({ ...royalty, premiums: [block("club")] });
+    await stack.writeReg(0, "setPremiumPrices", [ns, [{ label: "club", primaryPrice: 97n, annualRenewalPrice: 33n }]]);
+    await stack.settle();
+    const initial = await preview({ ...royalty, premiums: [block("club")] }, 200, { surface: "setup" });
     const hash = await execute(initial.call, "setPremiumPrices");
     const next = await resume(initial.planId, hash);
     assert.equal(next.call.method, "setRoyaltyBps");
@@ -204,6 +240,42 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
     await resume(initial.planId, undefined, 409);
     await preview(royalty, 409);
     await apply(sellerEdit(false, treasury.address), "setSeller");
+  });
+
+  await t.test("Setup cannot erase a paid premium through a block or a Manage resume", async () => {
+    const changes = { premiums: [{ label: "port", price: pair("not_for_sale", "55") }] };
+    const setup = { surface: "setup" } as const;
+    const managed = await preview(changes);
+    assert.equal((await preview(changes, 403, setup)).error, "forbidden");
+    await post({ planId: managed.planId, transactionHash: communityId }, 403, "resume", "fleet", setup);
+    assert.equal((await resume(managed.planId)).status, "ready");
+  });
+
+  await t.test("a member free claim does not invalidate unrelated operator steps", async context => {
+    // Use the original scope before the issuance toggle changes authority.
+    const fork = await stack.testClient.snapshot();
+    context.after(() => stack.testClient.revert({ id: fork }));
+    const first = await preview({ premiums: [block("bay")], royaltyBps: 321 });
+    const hash = await execute(first.call, "setPremiumPrices");
+    const label = "freeclaim";
+    const quote = async () => await stack.publicClient.readContract({ address: stack.registry, abi,
+      functionName: "quote", args: [ns, communityId, label] }) as SharedV4QuoteSnapshot["quote"];
+    const before = await quote();
+    const { generation, authorityRevision, policyRevision, scopeRevision, scopeAuthorizationHash } = before;
+    const issuedAt = await stack.currentNow();
+    const claim = { requestId: ns, communityId, namespaceId: ns, label, recipient: wallet, generation,
+      authorityRevision, policyRevision, scopeRevision, scopeAuthorizationHash,
+      issuedAt, deadline: issuedAt + 600n, years_: 1, maxCost: 0n };
+    const typed = claimTypedDataV4(abi, stack.preparationSource, claim);
+    await stack.writeReg(4, "claimFreeName", [claim, await stack.accounts.grantSigner.signTypedData(typed as never)]);
+    await stack.settle();
+    await snapshot();
+    const after = await quote();
+    assert.equal(after.namespaceClaimsRemaining, before.namespaceClaimsRemaining - 1n);
+    assert.equal(after.scopeClaimsRemaining, before.scopeClaimsRemaining - 1n);
+    const second = await resume(first.planId, hash);
+    const done = await resume(first.planId, await execute(second.call, "setRoyaltyBps"));
+    assert.deepEqual([done.status, done.completed, done.drift], ["complete", 2, false]);
   });
 
   await t.test("stage ten tiers with issuance off and keep the free threshold and long renewals", async () => {
@@ -306,6 +378,7 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
 
   await t.test("sales-off gifts bind the live version, skip grace and respect the last slot", async () => {
     const done = await apply(gift("anchor"), "gift");
+    assert.equal(done.drift, false);
     assert.equal(done.effects[0].after.wallet, wallet);
     assert.equal(done.effects[0].after.annualRenewalPrice, "6");
     assert.equal(done.effects[0].after.royaltyBps, 10000);
@@ -324,6 +397,44 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
     await stack.writeReg(0, "configurePolicy", [ns, 100n, 8]);
     await stack.settle();
     assert.equal((await resume(done.planId)).status, "complete");
+  });
+
+  await t.test("a transfer before first gift confirmation reports drift without reissuing", async () => {
+    const first = await preview(gift("cargo", "anchor.fleet"));
+    const transactionHash = await execute(first.call, "gift");
+    const target = BigInt(first.effects[0].after.tokenId);
+    await stack.writeReg(5, "transferFrom", [wallet, seller, target]);
+    await stack.settle();
+    await snapshot();
+    for (const hint of [transactionHash, undefined, transactionHash]) {
+      const result = await resume(first.planId, hint);
+      assert.deepEqual([result.status, result.completed, result.drift], ["complete", 1, true]);
+      assert.deepEqual(result.effects[0].after.recipient, first.effects[0].after.recipient);
+    }
+    await stack.writeReg(6, "transferFrom", [seller, wallet, target]);
+    await stack.settle();
+    await snapshot();
+    assert.equal((await resume(first.planId)).drift, true);
+  });
+
+  await t.test("a latest-only lost submission stays held after rollback and restart", async () => {
+    const body = { review: await snapshot(), changes: { royaltyBps: 804 } };
+    const plan = await post(body);
+    const fork = await stack.testClient.snapshot();
+    lag = "0x" + BigInt(plan.checkedBlock.number).toString(16);
+    const tx = await stack.writeReg(0, "setRoyaltyBps", [ns, 804]);
+    try {
+      const observed = await resume(plan.planId);
+      assert.deepEqual([observed.status, observed.reason], ["waiting", "heads_unsettled"]);
+    } finally {
+      lag = undefined;
+      await stack.testClient.revert({ id: fork });
+    }
+    await stack.testClient.mine({ blocks: 5 });
+    await snapshot();
+    assert.notEqual((await stack.publicClient.getBlock({ blockNumber: tx.blockNumber })).hash, tx.blockHash);
+    assert.equal((await resume(plan.planId)).status, "waiting");
+    assert.equal((await post(body)).status, "waiting");
   });
 
   await t.test("stale policy, enrollment, same-revision handover and orphaned checkpoints", async () => {
@@ -357,7 +468,17 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
     await stack.writeReg(0, "setSeller", [ns, seller, true]);
     await stack.settle();
     await snapshot();
-    await resume(roundTrip.planId, undefined, 409);
+    try {
+      for (const fault of ["hideLogs", "badBloom"] as const) {
+        corrupt = fault;
+        const uncertain = await resume(roundTrip.planId);
+        assert.deepEqual([uncertain.status, uncertain.reason], ["waiting", "incomplete_logs"]);
+      }
+      corrupt = "fallback";
+      await resume(roundTrip.planId, undefined, 409);
+    } finally {
+      corrupt = undefined;
+    }
     const rollback = await stack.testClient.snapshot();
     const plan = await preview({ ...sellerEdit(false), royaltyBps: 555 });
     const hash = await execute(plan.call, "setSeller");
