@@ -2434,7 +2434,7 @@ test("paid grace expiry: a newer playlist whose feed write may have landed still
 
 // The host's page is lost while segment 2, which the site had accepted, is not stored yet.
 for (const storage of ["answers again","still refuses","never answers"] as const) {
-  test("paid grace expiry: an accepted segment gets one last try when storage "+storage,async t=>{
+  test("paid grace expiry: an accepted segment is retained across recovery when storage "+storage,async t=>{
     const f=await crossing(t);
     // Segment 3 reached Bee while segment 2 was still uploading.
     await f.db.prepare("UPDATE live_swarm_publication_events SET status='uploading',reference=NULL "+
@@ -2451,18 +2451,59 @@ for (const storage of ["answers again","still refuses","never answers"] as const
     await finishesWithin(f.worker().recover(),35_000,"the last try has no limit");
     const {current,admission}=await f.state();
     assert.equal(admission,"ended");
-    assert.equal(current.replayPending,undefined,"the confirmed recording was not recovered");
-    const kept=storage==="answers again" ? 3 : 1;
-    assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(kept,true))]);
-    assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(kept,true))));
     const tries=f.bee.started.length-before;
     assert.equal(tries,storage==="still refuses" ? 3 : 1);
+    if(storage==="answers again"){
+      assert.equal(current.replayPending,undefined,"the confirmed recording was not recovered");
+      assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(3,true))]);
+      assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(3,true))));
+      await f.worker().recover();
+      assert.equal(f.bee.started.length-before,tries,"tried again after the close");
+      assert.deepEqual(logged.filter(line=>line.includes("live_replay_ends_at_gap")),[]);
+      return;
+    }
+    // While segment 2 still has retry budget left, recovery must defer closing instead of discarding it.
+    assert.equal(current.replayPending,true,"recoverable media must keep replayPending open");
+    assert.deepEqual(f.bee.history,[render(manifest(1))],"must not close at the gap while segment 2 is recoverable");
+    if(storage==="still refuses"){
+      // An immediate recovery before retry_after elapses must not retry prematurely.
+      await f.worker().recover();
+      assert.equal(f.bee.started.length-before,tries,"retried before retry_after elapsed");
+      await new Promise((r)=>setTimeout(r,2_100));
+    }
+    // Once storage answers again, recovery uploads segment 2 and closes the complete 3-segment replay.
+    f.bee.control.beforeFile=undefined;
     await f.worker().recover();
-    assert.equal(f.bee.started.length-before,tries,"tried again after the close");
-    assert.deepEqual(logged.filter(line=>line.includes("live_replay_ends_at_gap")).map(line=>JSON.parse(line)),
-      kept===3 ? [] : [{level:"error",event:"live_replay_ends_at_gap",broadcastId:f.view.id,segments:1,lost:2}]);
+    const after=await f.state();
+    assert.equal(after.current.replayPending,undefined,"replayPending must clear once all three segments are sealed");
+    assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(3,true))]);
+    assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(3,true))));
+    assert.deepEqual(logged.filter(line=>line.includes("live_replay_ends_at_gap")),[]);
   });
 }
+
+test("paid grace expiry: once an unconfirmed segment uses up its retry limit, ordinary recovery closes at the gap",async t=>{
+  const f=await crossing(t);
+  await f.db.prepare("UPDATE live_swarm_publication_events SET status='uploading',reference=NULL "+
+    "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(2)).run();
+  const logged:string[]=[];
+  t.mock.method(console,"error",(line:unknown)=>{logged.push(String(line));});
+  f.bee.control.beforeFile=async()=>{throw new Error("fixture_file_lost");};
+  await f.interrupt(41_000);
+  await f.worker().recover();
+  assert.equal((await f.state()).current.replayPending,true);
+  // Advance segment 2 to its final retry burst (159 of 160 bursts used) and make it due now.
+  await f.db.prepare("UPDATE live_swarm_publication_events SET attempts=477,error='fixture_file_lost [retry_after=1]' "+
+    "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(2)).run();
+  await f.worker().recover();
+  const {current,admission}=await f.state();
+  assert.equal(admission,"ended");
+  assert.equal(current.replayPending,undefined,"replay must close at the gap once retry attempts are exhausted");
+  assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(1,true))]);
+  assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(1,true))));
+  assert.deepEqual(logged.filter(line=>line.includes("live_replay_ends_at_gap")).map(line=>JSON.parse(line)),
+    [{level:"error",event:"live_replay_ends_at_gap",broadcastId:f.view.id,segments:1,lost:2}]);
+});
 
 for (const saved of ["never sent","sent and dropped","sent with a lost reply"] as const) {
   test("paid grace expiry: a feed write "+saved+" is settled, then the replay closes",async t=>{

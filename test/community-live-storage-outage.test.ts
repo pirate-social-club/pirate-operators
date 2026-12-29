@@ -521,7 +521,8 @@ test("host leaving during a storage outage retains acknowledged media once stora
   await tr.recover!();
   assert.equal(f.bee.feedPayloads.length, 1);
 
-  // Storage returns: recovery uploads the retained segment 2 and closes the complete 2-segment replay.
+  // Wait past the 2 s retry_after backoff, then storage returns: recovery uploads segment 2 and closes the 2-segment replay.
+  await new Promise((r) => setTimeout(r, 2_100));
   f.bee.setOffline(false);
   await tr.recover!();
 
@@ -615,18 +616,40 @@ test("lost database reply after media confirmation does not strand waiting playl
     },
   });
 
-  const tr = f.makeTransport({ db: flakyDb });
-  const readsBefore = f.playlistReads;
+  let playlist2ReadWhileBlocked = false;
+  let uploadReleased = false;
+  const playlist2Inspected = Promise.withResolvers<void>();
+  const trackedMedia = new Proxy(f.media, {
+    get(target, prop, receiver) {
+      if (prop === "get") {
+        return async (key: string) => {
+          const obj = await target.get(key);
+          if (key.endsWith("/00000005/live.m3u8") && !uploadReleased) {
+            playlist2ReadWhileBlocked = true;
+            playlist2Inspected.resolve();
+          }
+          return obj;
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  const tr = f.makeTransport({ db: flakyDb, media: trackedMedia });
   await f.accept(tr, "segment-2.m4s", "piece-2");
   await f.accept(tr, "live.m3u8", manifest(2));
   const draining = tr.drain(f.broadcast);
   await uploadStarted.promise;
-  // Wait for nextFeedPlaylist to inspect playlist 2 and populate blockedPlaylistPath.
-  const deadline = Date.now() + 5_000;
-  while (f.playlistReads === readsBefore && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 10));
-  }
-  assert.ok(f.playlistReads > readsBefore, "expected nextFeedPlaylist to read playlist 2 before confirmation");
+  // Wait specifically for nextFeedPlaylist to read playlist 2 (sequence 5) while segment-2 is still blocked.
+  await Promise.race([
+    playlist2Inspected.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("timed out waiting for playlist 2 inspection")), 5_000)),
+  ]);
+  assert.equal(playlist2ReadWhileBlocked, true, "expected nextFeedPlaylist to inspect playlist 2 while segment-2 was blocked");
+  // Let playlistBlocker finish decoding and populate runtime.blockedPlaylistPath before releasing the upload.
+  await new Promise((r) => setTimeout(r, 25));
+  uploadReleased = true;
   releaseUpload.resolve();
   await draining;
 
@@ -774,4 +797,198 @@ test("scheduled recovery closes a 2,100-segment backlog within one 13 s round un
   const latest = f.bee.resolvePlaylist(f.bee.feedPayloads.at(-1)!);
   assert.ok(latest.includes("#EXT-X-ENDLIST"));
   assert.equal([...latest.matchAll(/#EXTINF:/g)].length, totalExtra + 1);
+});
+
+test("ordinary paid recovery drains a multi-round backlog before closing the complete replay", async (t) => {
+  const f = await setupBroadcast(t);
+  const tr = f.makeTransport();
+
+  await f.accept(tr, "init.m4s", "init");
+  await f.accept(tr, "segment-1.m4s", "piece-1");
+  await f.accept(tr, "live.m3u8", manifest(1));
+  await tr.drain(f.broadcast);
+  assert.equal(f.bee.feedPayloads.length, 1);
+
+  f.bee.setOffline(true);
+  for (let i = 2; i <= 7; i++) {
+    await f.accept(tr, `segment-${i}.m4s`, `piece-${i}`);
+  }
+  await f.accept(tr, "live.m3u8", manifest(7));
+  await tr.drain(f.broadcast);
+
+  await f.db
+    .prepare(
+      `UPDATE live_broadcasts
+       SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?)
+       WHERE community_id=? AND broadcast_id=?`,
+    )
+    .bind(Date.now() - 120_000, f.broadcast.communityId, f.broadcast.id)
+    .run();
+
+  const digestOf = (n: number) => sha(bytes(`piece-${n}`));
+  const readPending = async () => {
+    const row = await f.db
+      .prepare("SELECT admission_state, broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?")
+      .bind(f.broadcast.communityId, f.broadcast.id)
+      .first<{ admission_state: string; broadcast_json: string }>();
+    return {
+      admission: row?.admission_state,
+      replayPending: (JSON.parse(row!.broadcast_json) as { replayPending?: boolean }).replayPending,
+    };
+  };
+
+  // Round 1 (expiry): only segments 2..3 succeed; segments 4..7 still fail, so replay must stay pending.
+  f.bee.setOffline(false);
+  f.bee.setRejectFile((d) => ![digestOf(2), digestOf(3)].includes(d));
+  await tr.recover!();
+  assert.deepEqual(await readPending(), { admission: "ended", replayPending: true });
+  assert.equal(f.bee.feedPayloads.length, 1, "must not close at segment 3 while segments 4..7 are recoverable");
+
+  // Round 2 (after retry_after): segments 4..5 succeed; segments 6..7 still fail, so replay stays pending.
+  await f.db
+    .prepare(
+      `UPDATE live_swarm_publication_events SET error='retry [retry_after=1]'
+       WHERE community_id=? AND broadcast_id=? AND kind='media' AND status='failed'`,
+    )
+    .bind(f.broadcast.communityId, f.broadcast.id)
+    .run();
+  f.bee.setRejectFile((d) => ![digestOf(4), digestOf(5)].includes(d));
+  await tr.recover!();
+  assert.deepEqual(await readPending(), { admission: "ended", replayPending: true });
+  assert.equal(f.bee.feedPayloads.length, 1, "must not close at segment 5 while segments 6..7 are recoverable");
+
+  // Round 3: segments 6..7 succeed, closing the complete 7-segment replay.
+  await f.db
+    .prepare(
+      `UPDATE live_swarm_publication_events SET error='retry [retry_after=1]'
+       WHERE community_id=? AND broadcast_id=? AND kind='media' AND status='failed'`,
+    )
+    .bind(f.broadcast.communityId, f.broadcast.id)
+    .run();
+  f.bee.setRejectFile(undefined);
+  await tr.recover!();
+  assert.deepEqual(await readPending(), { admission: "ended", replayPending: undefined });
+  assert.equal(f.bee.feedPayloads.length, 2);
+  const replay = f.bee.resolvePlaylist(f.bee.feedPayloads.at(-1)!);
+  assert.ok(replay.includes("#EXT-X-ENDLIST"));
+  assert.equal([...replay.matchAll(/#EXTINF:/g)].length, 7);
+});
+
+test("scheduled recovery saves progress within 13 s per round under worst-case 2,100-segment backlog, 7 s feed lookup, and 2 s slot/file calls", async (t) => {
+  const f = await setupBroadcast(t);
+  const tr0 = f.makeTransport();
+  await f.accept(tr0, "init.m4s", "init");
+  await f.accept(tr0, "segment-1.m4s", "piece-1");
+  await f.accept(tr0, "live.m3u8", manifest(1));
+  await tr0.drain(f.broadcast);
+  assert.equal(f.bee.feedPayloads.length, 1);
+  tr0.close();
+
+  const totalExtra = 2_100;
+  const now = Date.now();
+  const baseSeq = 4;
+  for (let start = 0; start < totalExtra; start += 200) {
+    const end = Math.min(totalExtra, start + 200);
+    const stmts = [];
+    for (let i = start; i < end; i++) {
+      const segNum = i + 2;
+      const seq = baseSeq + i;
+      const ref = word(`worst-seg-ref-${segNum}`);
+      stmts.push(
+        f.db.prepare(
+          `INSERT INTO live_swarm_publication_events
+           (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts,ingest_sha256,capture_completed_at_ms,reference,confirmed_at_ms)
+           VALUES(?,?,?,?,?,'confirmed',16,?,1,?,?,?,?)`,
+        ).bind(f.broadcast.communityId, f.broadcast.id, seq, `segment-${segNum}.m4s`, "media", now, ref, now, ref, now),
+      );
+    }
+    await f.db.batch(stmts);
+  }
+  await f.db
+    .prepare("UPDATE live_swarm_publications SET next_sequence=?, lease_owner=NULL, lease_expires_at_ms=0 WHERE community_id=? AND broadcast_id=?")
+    .bind(baseSeq + totalExtra, f.broadcast.communityId, f.broadcast.id)
+    .run();
+  await f.db
+    .prepare(
+      `UPDATE live_broadcasts
+       SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?)
+       WHERE community_id=? AND broadcast_id=?`,
+    )
+    .bind(now - 120_000, f.broadcast.communityId, f.broadcast.id)
+    .run();
+
+  const slowHeadMedia = new Proxy(f.media, {
+    get(target, prop, receiver) {
+      if (prop === "head") {
+        return async (key: string) => {
+          await new Promise((r) => setTimeout(r, 7));
+          const match = /\/segment-(\d+)\.m4s$/.exec(key);
+          if (match) {
+            const n = Number(match[1]);
+            return { customMetadata: { segmenttiming: `2,${timeAt(n)}`, orderedsegment: "1" } };
+          }
+          return target.head(key);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  const abortableDelay = (ms: number, signal?: AbortSignal | null) =>
+    new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) { reject(signal.reason); return; }
+      const timer = setTimeout(resolve, ms);
+      signal?.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+    });
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const req = new Request(input, init);
+    const url = new URL(req.url);
+    if (url.origin === NODE) {
+      if (url.pathname.startsWith("/feeds/")) await abortableDelay(7_000, req.signal);
+      else if (url.pathname.startsWith("/chunks/") || url.pathname.startsWith("/bzz") || url.pathname.startsWith("/soc/"))
+        await abortableDelay(2_000, req.signal);
+    }
+    return origFetch(req);
+  };
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  const roundTimes: number[] = [];
+  for (let round = 0; round < 3; round++) {
+    const roundStart = Date.now();
+    // 15 s total deadline = 13 s working window + 2 s settle window (SCHEDULED_LIVE_RECOVERY_MS).
+    const scheduledTr = f.makeTransport({ media: slowHeadMedia, scheduled: { deadlineMs: roundStart + 15_000 } });
+    await scheduledTr.recover!();
+    const elapsed = Date.now() - roundStart;
+    roundTimes.push(elapsed);
+    assert.ok(elapsed < 15_000, `round ${round + 1} took ${elapsed} ms, exceeding 15 s scheduled deadline`);
+    const row = await f.db
+      .prepare("SELECT admission_state, broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?")
+      .bind(f.broadcast.communityId, f.broadcast.id)
+      .first<{ admission_state: string; broadcast_json: string }>();
+    const view = JSON.parse(row!.broadcast_json) as { replayPending?: boolean; recovery?: { intent?: { index?: string } } };
+    if (round === 0) {
+      assert.equal(row?.admission_state, "ended");
+      assert.ok(view.recovery?.intent?.index, "round 1 must save closing intent within the 13 s working window");
+    }
+    if (view.replayPending === undefined) break;
+  }
+
+  const finalRow = await f.db
+    .prepare("SELECT broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?")
+    .bind(f.broadcast.communityId, f.broadcast.id)
+    .first<{ broadcast_json: string }>();
+  assert.equal(
+    (JSON.parse(finalRow!.broadcast_json) as { replayPending?: boolean }).replayPending,
+    undefined,
+    `worst-case 2,100-segment scheduled close did not settle in 3 rounds (${roundTimes.join(", ")} ms)`,
+  );
+  const latest = f.bee.resolvePlaylist(f.bee.feedPayloads.at(-1)!);
+  assert.ok(latest.includes("#EXT-X-ENDLIST"));
+  assert.equal([...latest.matchAll(/#EXTINF:/g)].length, totalExtra + 1);
+  for (const [slot, writes] of f.bee.slotWrites) {
+    assert.equal(writes.length, 1, `feed slot ${slot} was written ${writes.length} times`);
+  }
 });

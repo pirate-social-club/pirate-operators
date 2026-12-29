@@ -2204,9 +2204,11 @@ export function createSwarmLiveTransport(
             WHERE community_id=? AND broadcast_id=? AND kind IN ('playlist','master') AND feed_index IS NULL
               AND status IN ('pending','uploading','failed') AND ${terminal}`)
             .bind(...args, ...args, revision + 1, JSON.stringify(ended)),
-          db.prepare(`UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
-            WHERE community_id=? AND broadcast_id=? AND kind='media' AND status='failed' AND ${terminal}`)
-            .bind(...args, ...args, revision + 1, JSON.stringify(ended)),
+          ...(scheduled
+            ? [db.prepare(`UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
+                WHERE community_id=? AND broadcast_id=? AND kind='media' AND status='failed' AND ${terminal}`)
+                .bind(...args, ...args, revision + 1, JSON.stringify(ended))]
+            : []),
         ]
       : [
           db.prepare(`UPDATE live_swarm_publication_events SET status='skipped',error='live_grace_expired'
@@ -2575,13 +2577,14 @@ export function createSwarmLiveTransport(
       revision = current;
     }
     let rows = await events(broadcast);
+    const retainPaidMedia = scheduled || "paidOwner" in config;
     const hasPendingMedia = (list: readonly EventRow[]) =>
       list.some(row => row.kind === "media" && (
         row.status === "pending" || row.status === "uploading" ||
-        (row.status === "failed" && RETRY_AFTER.test(row.error ?? ""))
+        (row.status === "failed" && row.attempts < MEDIA_ATTEMPT_LIMIT && RETRY_AFTER.test(row.error ?? ""))
       ));
-    const retryOrdinaryMedia = !scheduled && !opts?.triedMedia && "paidOwner" in config && hasPendingMedia(rows);
-    if (!boundary.intent && (unresolvedFeedIntent(rows) || (scheduled && hasPendingMedia(rows)) || retryOrdinaryMedia)) {
+    const pumpPaidMedia = retainPaidMedia && !opts?.triedMedia && hasPendingMedia(rows);
+    if (!boundary.intent && (unresolvedFeedIntent(rows) || pumpPaidMedia)) {
       // The usual feed rules apply: read the exact slot first, and repeat only
       // the same bytes after the quiet period. Nothing else is left to publish.
       if (unresolvedFeedIntent(rows)) {
@@ -2590,20 +2593,12 @@ export function createSwarmLiveTransport(
           scheduled ? ` AND EXISTS (SELECT 1 FROM live_broadcasts b WHERE b.community_id=? AND b.broadcast_id=? AND ${owedReplaySql})` : ""
         }`, scheduled ? [broadcast.communityId, broadcast.id, broadcast.communityId, broadcast.id] : [broadcast.communityId, broadcast.id]);
       }
-      if (retryOrdinaryMedia) {
-        await db.prepare(
-          `UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
-           WHERE community_id=? AND broadcast_id=? AND kind='media' AND status='failed'
-             AND EXISTS (SELECT 1 FROM live_swarm_publications p
-               WHERE p.community_id=? AND p.broadcast_id=? AND p.final_sequence IS NULL)`,
-        ).bind(broadcast.communityId, broadcast.id, broadcast.communityId, broadcast.id).run();
-      }
       const runtime = runtimeFor(broadcast);
-      await pump(broadcast, runtime, undefined, scheduled ? scheduled.deadlineMs : retryOrdinaryMedia ? Date.now() + DISPATCH_MS : undefined);
+      await pump(broadcast, runtime, undefined, scheduled ? scheduled.deadlineMs : pumpPaidMedia ? Date.now() + DISPATCH_MS : undefined);
       await waitForRuntime(runtime);
       rows = await events(broadcast);
-      if (unresolvedFeedIntent(rows) || (scheduled && hasPendingMedia(rows)) || expired() || scheduledExhausted()) return;
     }
+    if (!boundary.intent && (unresolvedFeedIntent(rows) || (retainPaidMedia && hasPendingMedia(rows)) || expired() || scheduledExhausted())) return;
     if (scheduledExhausted()) return;
     // A write settled after expiry is the newest recording. It is settled before
     // the closing intent is saved, so later turns select the same source.
