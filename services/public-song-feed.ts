@@ -19,6 +19,7 @@ import {
   localSongs,
   observeConfiguration,
   retireCommunity,
+  retireCommunitySongs,
   retireRefusedSong,
   settledSongs,
   snapshotSongGenerations,
@@ -254,12 +255,54 @@ export async function publicSongFeed(
         check,
       );
       const beforeSongGens = snapshotSongGenerations(store, communityId);
-      const { reads: observedReads, receipts } = observeProvedReceipts(attempt.reads);
-      const { value, songs, settled } = await settledSongs(db, communityId, async () => ({
-        // Covers are the community's own data and are added on every call.
-        ...(await watched(() => publicSongViewsAt(db, config, { ...observedReads, artwork: undefined }, true, "posted"))),
-        older: await newestSongsEnd(db, communityId),
-      }));
+      const { reads: observedReads, receipts, refusedTxHashes } = observeProvedReceipts(attempt.reads);
+      let settledFeed: Awaited<
+        ReturnType<
+          typeof settledSongs<
+            Awaited<ReturnType<typeof publicSongViewsAt>> & { readonly older: string | null }
+          >
+        >
+      >;
+      try {
+        settledFeed = await settledSongs(db, communityId, async () => ({
+          // Covers are the community's own data and are added on every call.
+          ...(await watched(() => publicSongViewsAt(db, config, { ...observedReads, artwork: undefined }, true, "posted"))),
+          older: await newestSongsEnd(db, communityId),
+        }));
+      } catch (error) {
+        if (!store.unreachable(error) && accepted && authorityCurrent(store, config, authGen)) {
+          let retiredSpecific = false;
+          if (refusedTxHashes.size > 0) {
+            const rows = (JSON.parse(await localSongs(db, communityId)) as [
+              { post_id: string; transaction_hash?: string | null }[],
+            ])[0];
+            const refusedPostIds = [
+              ...new Set(
+                rows
+                  .filter(
+                    (row) =>
+                      typeof row.transaction_hash === "string" &&
+                      refusedTxHashes.has(row.transaction_hash.toLowerCase()),
+                  )
+                  .map((row) => row.post_id),
+              ),
+            ];
+            if (refusedPostIds.length > 0) {
+              for (const refusedPostId of refusedPostIds) {
+                retireRefusedSong(store, communityId, refusedPostId, check.startedAt, {
+                  inLocal: true,
+                });
+              }
+              retiredSpecific = true;
+            }
+          }
+          if (!retiredSpecific) {
+            retireCommunitySongs(store, communityId, check.startedAt);
+          }
+        }
+        throw error;
+      }
+      const { value, songs, settled } = settledFeed;
       const currentAuthority = () => accepted && authorityCurrent(store, config, authGen);
       const songsCurrent = () =>
         value.views.every((view) =>

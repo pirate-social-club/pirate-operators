@@ -136,9 +136,11 @@ const isChainNotFoundError = (error: unknown): boolean =>
 export function observeProvedReceipts(reads: PublicReadPorts): {
   readonly reads: PublicReadPorts;
   readonly receipts: Map<string, ReceiptEvidence>;
+  readonly refusedTxHashes: Set<string>;
   readonly rpcTransportFailed: () => boolean;
 } {
   const receipts = new Map<string, ReceiptEvidence>();
+  const refusedTxHashes = new Set<string>();
   let transportFailed = false;
   const client = new Proxy(reads.client, {
     get(target, name, receiver) {
@@ -147,16 +149,27 @@ export function observeProvedReceipts(reads: PublicReadPorts): {
       return (...args: unknown[]) => {
         const result: unknown = Reflect.apply(value, target, args);
         if (!(result instanceof Promise)) return result;
+        const txHash =
+          name === "getTransactionReceipt" &&
+          args[0] &&
+          typeof args[0] === "object" &&
+          typeof (args[0] as { hash?: unknown }).hash === "string"
+            ? (args[0] as { hash: string }).hash.toLowerCase()
+            : undefined;
         return result.then(
           (resolved) => {
-            if (name === "getTransactionReceipt" && resolved && typeof resolved === "object") {
-              const r = resolved as {
-                status?: string;
-                transactionHash?: string;
-                blockHash?: string;
-                blockNumber?: bigint;
-              };
+            if (name === "getTransactionReceipt") {
+              const r =
+                resolved && typeof resolved === "object"
+                  ? (resolved as {
+                      status?: string;
+                      transactionHash?: string;
+                      blockHash?: string;
+                      blockNumber?: bigint;
+                    })
+                  : undefined;
               if (
+                r &&
                 r.status === "success" &&
                 typeof r.transactionHash === "string" &&
                 typeof r.blockHash === "string" &&
@@ -166,11 +179,16 @@ export function observeProvedReceipts(reads: PublicReadPorts): {
                   blockHash: r.blockHash,
                   blockNumber: r.blockNumber.toString(),
                 });
+              } else if (txHash) {
+                refusedTxHashes.add(txHash);
               }
             }
             return resolved;
           },
           (error: unknown) => {
+            if (txHash && (authorityRefused(error) || isChainNotFoundError(error))) {
+              refusedTxHashes.add(txHash);
+            }
             if (!authorityRefused(error) && !isChainNotFoundError(error)) {
               transportFailed = true;
             }
@@ -180,7 +198,12 @@ export function observeProvedReceipts(reads: PublicReadPorts): {
       };
     },
   });
-  return { reads: { ...reads, client }, receipts, rpcTransportFailed: () => transportFailed };
+  return {
+    reads: { ...reads, client },
+    receipts,
+    refusedTxHashes,
+    rpcTransportFailed: () => transportFailed,
+  };
 }
 
 /** Indexed production proofs always require a covering chain_scan_state cursor.

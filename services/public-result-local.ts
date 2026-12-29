@@ -479,6 +479,41 @@ export function retireRefusedSong(
   }
 }
 
+/** Withdraws every kept song proof (feed, views, audio, song facts, and clips)
+ * for a community and advances the song generation floor when a feed refusal
+ * does not identify which individual song failed. */
+export function retireCommunitySongs(
+  store: PublicResultStore,
+  communityId: string,
+  since: number,
+) {
+  const state = communityAuthorityState(store, communityId);
+  state.songFloor = state.maxSongGen + 1;
+  state.maxSongGen = state.songFloor;
+  state.songs.clear();
+  state.refusedSongs.clear();
+  store.retire((value) => {
+    if (!value || typeof value !== "object") return false;
+    const entry = value as {
+      config?: CommunityConfig;
+      posts?: unknown;
+      view?: unknown;
+      record?: unknown;
+      whole?: unknown;
+      value?: unknown;
+    };
+    if (entry.config?.communityId !== communityId) return false;
+    return (
+      Array.isArray(entry.posts) ||
+      entry.view !== undefined ||
+      entry.record !== undefined ||
+      typeof entry.whole === "boolean" ||
+      entry.value !== undefined
+    );
+  }, since);
+  store.refuse(`songs:${communityId}`, since);
+}
+
 /** Marks a song as validly proved and clears any prior refusal marker. */
 export function clearSongAudioRefusal(
   store: PublicResultStore,

@@ -247,9 +247,9 @@ test("a site's first song is in the very next feed once its job is published", {
   t.after(f.close);
   const { env, db } = f.application,
     { communityId } = f.application.configuration(),
-    owner = await f.login(),
-    now = Date.now(),
-    store = new LateStore({ now: () => now, unreachable: chainUnreachable }),
+    owner = await f.login();
+  let now = Date.now();
+  const store = new LateStore({ now: () => now, unreachable: chainUnreachable }),
     refreshes: Promise<unknown>[] = [],
     feed = async () => {
       const start = f.chain.rpcMethods.length,
@@ -303,6 +303,80 @@ test("a site's first song is in the very next feed once its job is published", {
     for (const sql of asked.slice(1)) {
       const { results: plan } = await db.prepare("EXPLAIN QUERY PLAN " + sql).bind(communityId).all<{ detail: string }>();
       assert.ok(plan.every(({ detail }) => !detail.startsWith("SCAN")), JSON.stringify(plan));
+    }
+  });
+
+  await t.test("a feed chain refusal on one song withdraws its page and audio while keeping an unrefused song during an outage", async () => {
+    await Promise.allSettled(refreshes);
+    refreshes.length = 0;
+    const kept = await feed();
+    assert.equal(kept.posts.length, 2);
+    const second = kept.posts[0]!;
+    assert.equal(kept.posts[1], song);
+    assert.ok(store.peek(`songview:${communityId}:${song}`));
+    assert.ok(store.peek(`songaudio:${communityId}:${song}`));
+    assert.ok(store.peek(`songview:${communityId}:${second}`));
+    assert.ok(store.peek(`songaudio:${communityId}:${second}`));
+
+    const refusedRow = (await db
+      .prepare("SELECT transaction_hash FROM public_post_revisions WHERE community_id=? AND post_id=? ORDER BY revision DESC LIMIT 1")
+      .bind(communityId, song)
+      .first<{ transaction_hash: string }>())!;
+    const refusedTx = refusedRow.transaction_hash.toLowerCase();
+
+    now += 20_000;
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (target, init) => {
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : [];
+      const calls = (Array.isArray(body) ? body : [body]) as { id: number; method?: string; params?: unknown[] }[];
+      const refusedIds = new Set(
+        calls
+          .filter(
+            (call) =>
+              call.method === "eth_getTransactionReceipt" &&
+              typeof call.params?.[0] === "string" &&
+              call.params[0].toLowerCase() === refusedTx,
+          )
+          .map((call) => call.id),
+      );
+      if (!refusedIds.size) return realFetch(target, init);
+      const response = await realFetch(target, init);
+      const payload = (await response.json()) as { id: number } | { id: number }[];
+      const refuse = (item: { id: number }) =>
+        refusedIds.has(item.id) ? { jsonrpc: "2.0", id: item.id, result: null } : item;
+      return Response.json(Array.isArray(payload) ? payload.map(refuse) : refuse(payload), { status: response.status });
+    };
+    env.PUBLIC_RESULTS_RENEW = true;
+    try {
+      const refusedFeed = await f.application.fetch("/api/feed");
+      assert.equal(refusedFeed.status, 503);
+    } finally {
+      env.PUBLIC_RESULTS_RENEW = undefined;
+      globalThis.fetch = realFetch;
+    }
+    assert.equal(heldSongs(store, communityId), "refused");
+
+    f.chain.unavailable(true);
+    try {
+      const outageFeed = await f.application.fetch("/api/feed");
+      assert.equal(outageFeed.status, 503);
+      assert.equal(store.isOutage(), true);
+      now += 60 * 60_000; // 1 hour later during silence
+      const refusedPage = await f.application.fetch(`/api/public/posts/${song}`);
+      const refusedAudio = await f.application.fetch(`/api/public/posts/${song}/audio`);
+      assert.equal(refusedPage.status, 503, "refused song page must not be served during outage");
+      assert.equal(refusedAudio.status, 503, "refused song audio must not be served during outage");
+
+      const keptPage = await f.application.fetch(`/api/public/posts/${second}`);
+      const keptAudio = await f.application.fetch(`/api/public/posts/${second}/audio`);
+      assert.equal(keptPage.status, 200, "unrefused second song page stays servable during outage");
+      assert.equal(keptPage.headers.get("x-pirate-public-stale"), "1");
+      assert.equal(keptAudio.status, 200, "unrefused second song audio stays servable during outage");
+      assert.equal(keptAudio.headers.get("x-pirate-public-stale"), "1");
+    } finally {
+      await Promise.allSettled(refreshes);
+      refreshes.length = 0;
+      f.chain.unavailable(false);
     }
   });
 });
