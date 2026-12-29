@@ -2604,28 +2604,74 @@ export function createSwarmLiveTransport(
     // the closing intent is saved, so later turns select the same source.
     const source = rows.findLast(row => row.kind === "playlist" && row.status === "confirmed" &&
       row.sequence < boundary.closing)?.sequence ?? boundary.source;
-    const snapshot = await recordingBoundary(broadcast, source);
-    if (!snapshot) {
-      if (scheduledExhausted()) return;
-      // Every recovery turn comes back here. One line for each process is enough.
-      if (!cannotClose.has(broadcast.id)) {
-        cannotClose.add(broadcast.id);
-        console.error(JSON.stringify({ level: "error", event: "live_replay_cannot_close", broadcastId: broadcast.id, source }));
+    let state: PublicationRow, prior: EventRow, alreadyClosed = false, body: Uint8Array, expected: string,
+      sequence: number, digest: string, offset: number, snapshotRows = rows, rewritten = "";
+    let reusedSavedClose = false;
+    if (scheduled && boundary.intent) {
+      const candidateState = await publication(broadcast);
+      const candidatePrior = rows.find(row => row.sequence === source);
+      if (candidatePrior && candidatePrior.kind === "playlist" && candidatePrior.status === "confirmed" &&
+          candidatePrior.feedIndex && candidatePrior.payloadSha256 &&
+          !rows.some(row => row.kind === "playlist" && row.status !== "confirmed" && row.feedIndex)) {
+        const savedObj = await bucket.get(
+          versionKey(broadcast.communityId, broadcast.id, { sequence: boundary.closing, path: candidatePrior.path }),
+        );
+        if (savedObj?.customMetadata?.ingestsha256) {
+          const savedBody = new Uint8Array(await savedObj.arrayBuffer());
+          const savedDigest = await sha256Hex(savedBody);
+          if (savedDigest === savedObj.customMetadata.ingestsha256) {
+            const bodyText = new TextDecoder().decode(savedBody);
+            const allRefs = new Map(
+              rows.filter(row => row.kind === "media" && row.status === "confirmed" && row.reference)
+                .map(row => [row.path, row.reference!]),
+            );
+            const candidateExpected = rewritePlaylist(bodyText, path => allRefs.get(path), candidateState.gatewayUrl);
+            const directOk = boundary.intent.reference !== undefined ||
+              await sha256Hex(new TextEncoder().encode(candidateExpected)) === boundary.intent.hash;
+            if (directOk) {
+              state = candidateState;
+              prior = candidatePrior;
+              body = savedBody;
+              expected = candidateExpected;
+              sequence = boundary.closing;
+              digest = savedDigest;
+              offset = bodyText.split(/\r?\n/).filter(line => /^segment-\d+\.m4s$/.test(line.trim())).length;
+              reusedSavedClose = true;
+            }
+          }
+        }
       }
-      return;
+    }
+    if (!reusedSavedClose) {
+      const snapshot = await recordingBoundary(broadcast, source);
+      if (!snapshot) {
+        if (scheduledExhausted()) return;
+        // Every recovery turn comes back here. One line for each process is enough.
+        if (!cannotClose.has(broadcast.id)) {
+          cannotClose.add(broadcast.id);
+          console.error(JSON.stringify({ level: "error", event: "live_replay_cannot_close", broadcastId: broadcast.id, source }));
+        }
+        return;
+      }
+      if (scheduledExhausted()) return;
+      state = snapshot.state;
+      prior = snapshot.prior;
+      alreadyClosed = snapshot.alreadyClosed;
+      rewritten = snapshot.rewritten;
+      snapshotRows = snapshot.rows;
+      offset = snapshot.offset;
+      const close = (text: string, extra: string) =>
+        // Only the appended pieces count: a close saved by an older release keeps its bytes.
+        alreadyClosed ? text : coverPieces(text.trimEnd() + "\n" + extra + "#EXT-X-ENDLIST\n", extra);
+      const laterRefs = new Map(snapshot.later.filter(row => row.reference).map(row => [row.path, row.reference!]));
+      const gatewaySuffix = rewritePlaylist(snapshot.suffix, path => laterRefs.get(path), state.gatewayUrl);
+      body = new TextEncoder().encode(close(snapshot.original, snapshot.suffix));
+      expected = close(rewritten, gatewaySuffix);
+      sequence = alreadyClosed ? prior.sequence : boundary.closing;
+      digest = await sha256Hex(body);
     }
     if (scheduledExhausted()) return;
-    const { state, prior, original, rewritten, alreadyClosed, suffix, later, offset } = snapshot;
-    const close = (text: string, extra: string) =>
-      // Only the appended pieces count: a close saved by an older release keeps its bytes.
-      alreadyClosed ? text : coverPieces(text.trimEnd() + "\n" + extra + "#EXT-X-ENDLIST\n", extra);
-    const laterRefs = new Map(later.filter(row => row.reference).map(row => [row.path, row.reference!]));
-    const gatewaySuffix = rewritePlaylist(suffix, path => laterRefs.get(path), state.gatewayUrl);
-    const body = new TextEncoder().encode(close(original, suffix));
-    const expected = close(rewritten, gatewaySuffix);
-    const writer = writerFor(state);
-    const sequence = alreadyClosed ? prior.sequence : boundary.closing;
-    const digest = await sha256Hex(body);
+    const writer = writerFor(state!);
     const args = [broadcast.communityId, broadcast.id];
     let intent = boundary.intent;
     let verifiedAlreadyClosed = false;
@@ -2634,26 +2680,26 @@ export function createSwarmLiveTransport(
     if (!intent) {
       const latest = await writer.downloadPayload();
       const latestPayload = latest.payload.toUint8Array();
-      if (latest.feedIndex.toHex() !== prior.feedIndex ||
-          await sha256Hex(latestPayload) !== prior.payloadSha256) return;
+      if (latest.feedIndex.toHex() !== prior!.feedIndex ||
+          await sha256Hex(latestPayload) !== prior!.payloadSha256) return;
       if (scheduledExhausted()) return;
       const actual = scheduled ? await readPayloadPlaylist(latestPayload) : await downloadPlaylist(broadcast);
       if (!actual || new TextDecoder().decode(actual) !== rewritten) return;
       if (alreadyClosed) {
-        intent = { index: prior.feedIndex, hash: prior.payloadSha256 };
-        verifiedAlreadyClosed = !!scheduled && new TextDecoder().decode(actual) === expected;
+        intent = { index: prior!.feedIndex, hash: prior!.payloadSha256 };
+        verifiedAlreadyClosed = !!scheduled && new TextDecoder().decode(actual) === expected!;
       } else {
-        if (state.finalSequence !== undefined || scheduledExhausted()) return;
+        if (state!.finalSequence !== undefined || scheduledExhausted()) return;
         const next = latest.feedIndexNext ?? latest.feedIndex.next();
-        await bucket.put(versionKey(broadcast.communityId, broadcast.id, { sequence, path: prior.path }), body, {
-          httpMetadata: { contentType: "application/vnd.apple.mpegurl" }, customMetadata: { ingestsha256: digest },
+        await bucket.put(versionKey(broadcast.communityId, broadcast.id, { sequence: sequence!, path: prior!.path }), body!, {
+          httpMetadata: { contentType: "application/vnd.apple.mpegurl" }, customMetadata: { ingestsha256: digest! },
         });
-        const bytes = new TextEncoder().encode(expected);
+        const bytes = new TextEncoder().encode(expected!);
         const batch = await postageFor(broadcast);
-        let payload = expected, reference: string | undefined;
+        let payload = expected!, reference: string | undefined;
         if (expired() || scheduledExhausted()) return;
         if (bytes.byteLength > MAX_DIRECT_FEED_PLAYLIST_BYTES) {
-          reference = referenceHex(await uploadFile(FEED_CALL_MS, batch, bytes, `playlist-${sequence}.m3u8`,
+          reference = referenceHex(await uploadFile(FEED_CALL_MS, batch, bytes, `playlist-${sequence!}.m3u8`,
             "application/vnd.apple.mpegurl"));
           payload = JSON.stringify({ schema: PLAYLIST_REFERENCE_SCHEMA, reference });
         }
@@ -2677,7 +2723,7 @@ export function createSwarmLiveTransport(
         }
       }
     } else if ("paidOwner" in config && !stopped) {
-      const current = await resendClosing(broadcast, revision, intent, expected, state, prior);
+      const current = await resendClosing(broadcast, revision, intent, expected!, state!, prior!);
       if (current === undefined) return;
       verifiedSlot = !!scheduled && !!current.matched;
       overlappedLatest = scheduled ? current.latest : undefined;
@@ -2697,20 +2743,20 @@ export function createSwarmLiveTransport(
       }
       if (scheduledExhausted()) return;
       const actual = scheduled ? await readPayloadPlaylist(latestPayload) : await downloadPlaylist(broadcast);
-      if (!actual || new TextDecoder().decode(actual) !== expected) return;
+      if (!actual || new TextDecoder().decode(actual) !== expected!) return;
     }
     const now = Date.now();
     // Accepted pieces that the replay does not hold: one was never stored, and
     // those after it cannot follow a gap.
-    const lost = snapshot.rows.filter(row => row.kind === "media" &&
-      Number(/^segment-(\d+)\.m4s$/.exec(row.path)?.[1]) > offset).length;
+    const lost = snapshotRows.filter(row => row.kind === "media" &&
+      Number(/^segment-(\d+)\.m4s$/.exec(row.path)?.[1]) > offset!).length;
     const journal = db.prepare(
       `INSERT INTO live_swarm_publication_events
        (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,confirmed_at_ms,attempts,
         ingest_sha256,feed_index,payload_sha256)
        SELECT ?,?,?,'live.m3u8','playlist','confirmed',?,?,?,1,?,?,?
        WHERE EXISTS (SELECT 1 FROM live_broadcasts WHERE community_id=? AND broadcast_id=? AND revision=?)`,
-    ).bind(...args, sequence, body.byteLength, broadcast.endedAtMs!, now, digest, intent.index, intent.hash, ...args, revision);
+    ).bind(...args, sequence!, body!.byteLength, broadcast.endedAtMs!, now, digest!, intent.index, intent.hash, ...args, revision);
     const settled = await db.batch([
       ...(alreadyClosed ? [] : [journal]),
       db.prepare(
@@ -2718,16 +2764,16 @@ export function createSwarmLiveTransport(
            final_confirmed_at_ms=?, next_sequence=MAX(next_sequence,?), final_error=NULL, updated_at_ms=?
          WHERE community_id=? AND broadcast_id=? AND final_sequence IS NULL
            AND EXISTS (SELECT 1 FROM live_broadcasts WHERE community_id=? AND broadcast_id=? AND revision=?)`,
-      ).bind(sequence, intent.index, intent.hash, now, sequence + 1, now, ...args, ...args, revision),
+      ).bind(sequence!, intent.index, intent.hash, now, sequence! + 1, now, ...args, ...args, revision),
       db.prepare(
         `UPDATE live_broadcasts SET broadcast_json=json_remove(broadcast_json,'$.replayPending','$.recovery'),
            revision=revision+1, updated_at_ms=? WHERE community_id=? AND broadcast_id=? AND revision=?
          AND EXISTS (SELECT 1 FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?
            AND final_sequence=? AND final_feed_index=? AND final_payload_sha256=?)`,
-      ).bind(now, ...args, revision, ...args, sequence, intent.index, intent.hash),
+      ).bind(now, ...args, revision, ...args, sequence!, intent.index, intent.hash),
     ]);
     if (lost && settled.at(-1)!.meta.changes) console.error(JSON.stringify({
-      level: "error", event: "live_replay_ends_at_gap", broadcastId: broadcast.id, segments: offset, lost,
+      level: "error", event: "live_replay_ends_at_gap", broadcastId: broadcast.id, segments: offset!, lost,
     }));
   }
 
