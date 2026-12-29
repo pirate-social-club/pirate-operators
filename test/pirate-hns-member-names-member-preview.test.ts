@@ -8,14 +8,19 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   buildClaimRequestBody,
+  buildRenewChoices,
   type ClaimResponseDto,
   type HoldingsResponseDto,
   type PreviewQuoteResponse,
   type PreviewSessionResponse,
+  type PreviewWalletResponse,
   type PrimaryHandleResponseDto,
   type ReceivedResponseDto,
 } from "../packages/community-names/member-preview-adapter.ts";
-import { startMemberPreviewServer } from "../harness/hns-member-names-member-preview-server.ts";
+import {
+  DEFAULT_MEMBER_PREVIEW_PORT,
+  startMemberPreviewServer,
+} from "../harness/hns-member-names-member-preview-server.ts";
 
 async function fetchJson<T>(
   baseUrl: string,
@@ -59,15 +64,14 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-test("member preview rejects reserved ports 4177 and 4178", async () => {
-  await assert.rejects(
-    () => startMemberPreviewServer({ port: 4177, autoBuild: false }),
-    /reserved/,
-  );
-  await assert.rejects(
-    () => startMemberPreviewServer({ port: 4178, autoBuild: false }),
-    /reserved/,
-  );
+test("member preview defaults to port 4181 and rejects reserved ports 4177, 4178, 4179, and 4180", async () => {
+  assert.equal(DEFAULT_MEMBER_PREVIEW_PORT, 4181);
+  for (const reserved of [4177, 4178, 4179, 4180]) {
+    await assert.rejects(
+      () => startMemberPreviewServer({ port: reserved, autoBuild: false }),
+      /reserved/,
+    );
+  }
 });
 
 test("member preview wires multi-TLD quotes, real free claims, received names, and primary switching/clearing", async () => {
@@ -214,10 +218,10 @@ test("member preview wires multi-TLD quotes, real free claims, received names, a
       { member: "existing-member" },
     );
     assert.equal(existingReceived.status, 200);
-    assert.equal(existingReceived.data.items.length, 1);
-    assert.equal(existingReceived.data.items[0]?.shownName, "harborbell.harbor");
-    assert.equal(existingReceived.data.items[0]?.message, "You received a name");
-    assert.equal(existingReceived.data.items[0]?.receivedKind, "gift");
+    const harborbellGift = existingReceived.data.items.find((i) => i.shownName === "harborbell.harbor");
+    assert.ok(harborbellGift, "expected gifted harborbell.harbor in received items");
+    assert.equal(harborbellGift.message, "You received a name");
+    assert.equal(harborbellGift.receivedKind, "gift");
 
     // 5. Existing member claims a second handle on .lights
     const secondClaimBody = buildClaimRequestBody({
@@ -242,7 +246,14 @@ test("member preview wires multi-TLD quotes, real free claims, received names, a
       { member: "existing-member" },
     );
     const heldNames = existingHoldings.data.holdings.map((h) => h.shownName).sort();
-    assert.deepEqual(heldNames, ["harborbell.harbor", "nightowl.harbor", "wavecaster.lights"]);
+    assert.deepEqual(heldNames, [
+      "beacon.lights",
+      "harborbell.harbor",
+      "hi.harbor",
+      "nightowl.harbor",
+      "tide.harbor",
+      "wavecaster.lights",
+    ]);
     // Existing primary (`nightowl.harbor`) is preserved when claiming a second handle.
     assert.equal(existingHoldings.data.primary?.shownName, "nightowl.harbor");
 
@@ -281,6 +292,273 @@ test("member preview wires multi-TLD quotes, real free claims, received names, a
       { member: "existing-member" },
     );
     assert.equal(afterClear.data.primary, null);
+  } finally {
+    await preview.stop();
+  }
+  assert.equal(existsSync(preview.stateDir), false);
+});
+
+type PaymentStepResp = {
+  status?: string;
+  error?: string;
+  reason?: string;
+  quoteId?: string;
+  totalCost?: string;
+  annualRenewalPrice?: string;
+  expectedExpiry?: string;
+  executedExpiry?: string;
+  call?: { kind: string; to: string; data: string; value?: string };
+};
+
+async function runCompletePayment(
+  baseUrl: string,
+  member: string,
+  quoteBody: Record<string, unknown>,
+): Promise<{ status: number; data: PaymentStepResp }> {
+  const quoted = await fetchJson<PaymentStepResp>(baseUrl, "/api/pirate-names/member/payments/quote", {
+    method: "POST",
+    member,
+    body: quoteBody,
+  });
+  if (quoted.status !== 200 || !quoted.data.quoteId || !quoted.data.call) return quoted;
+  let current = quoted.data;
+  const quoteId = quoted.data.quoteId;
+  for (let i = 0; i < 4; i++) {
+    const signed = await fetchJson<{ transactionHash: string }>(baseUrl, "/api/preview/sign", {
+      method: "POST",
+      member,
+      body: current.call,
+    });
+    assert.equal(signed.status, 200);
+    const resumed = await fetchJson<PaymentStepResp>(baseUrl, "/api/pirate-names/member/payments/resume", {
+      method: "POST",
+      member,
+      body: { quoteId, transactionHash: signed.data.transactionHash },
+    });
+    if (resumed.status !== 200 || resumed.data.status === "settled") return resumed;
+    assert.equal(resumed.data.status, "ready");
+    assert.ok(resumed.data.call);
+    current = resumed.data;
+  }
+  throw new Error("payment_did_not_settle");
+}
+
+test("member preview real Anvil V5 journeys: buy, renew (30d/free/grace), double renew, too late, not enough, reload while waiting, and terms changed", { timeout: 120_000 }, async () => {
+  const preview = await startMemberPreviewServer({ port: 0, autoBuild: false });
+  try {
+    const newWallet = (await fetchJson<PreviewWalletResponse>(preview.url, "/api/preview/wallet", { member: "new-member" })).data;
+    const existingWallet = (await fetchJson<PreviewWalletResponse>(preview.url, "/api/preview/wallet", { member: "existing-member" })).data;
+    assert.equal(newWallet.balanceAtomic, "40000000");
+    assert.equal(existingWallet.balanceAtomic, "40000000");
+
+    // 1. Not enough (Buy & Renew): New member cannot buy $100 dj.harbor; Existing member cannot renew $200/yr hi.harbor.
+    const buyTooExpensive = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/quote", {
+      method: "POST",
+      member: "new-member",
+      body: { action: "buy", tld: "harbor", label: "dj", years: 1, signerWallet: newWallet.wallet },
+    });
+    assert.equal(buyTooExpensive.status, 409);
+    assert.equal(buyTooExpensive.data.error, "insufficient_funds");
+    assert.equal(await preview.testHooks.readUsdmBalance("new-member"), 40_000_000n);
+
+    const hiChoices = buildRenewChoices({
+      currentExpirySec: existingWallet.chainNowSec + existingWallet.yearSeconds,
+      yearSeconds: existingWallet.yearSeconds,
+      annualRenewalPriceAtomic: existingWallet.renewalPrices["hi.harbor"]!,
+      balanceAtomic: existingWallet.balanceAtomic,
+    });
+    assert.deepEqual(hiChoices.map((c) => c.enough), [false, false, false]);
+    const renewTooExpensive = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/quote", {
+      method: "POST",
+      member: "existing-member",
+      body: { action: "renew", tld: "harbor", label: "hi", years: 1, signerWallet: existingWallet.wallet },
+    });
+    assert.equal(renewTooExpensive.status, 409);
+    assert.equal(renewTooExpensive.data.error, "insufficient_funds");
+    assert.equal(await preview.testHooks.readUsdmBalance("existing-member"), 40_000_000n);
+
+    // 2. Too late: another buyer registers surf.harbor before New member finishes -> 409 name_unavailable & $0 debit.
+    const surfQuote = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/quote", {
+      method: "POST",
+      member: "new-member",
+      body: { action: "buy", tld: "harbor", label: "surf", years: 1, signerWallet: newWallet.wallet },
+    });
+    assert.equal(surfQuote.status, 200);
+    await preview.testHooks.registerAsOther("harbor", "surf");
+    const surfResume = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/resume", {
+      method: "POST",
+      member: "new-member",
+      body: { quoteId: surfQuote.data.quoteId },
+    });
+    assert.equal(surfResume.status, 409);
+    assert.equal(surfResume.data.error, "name_unavailable");
+    assert.equal(await preview.testHooks.readUsdmBalance("new-member"), 40_000_000n);
+
+    // 3. Price/term changed (Rule 4): operator changes 4-char price after quote -> 409 terms_changed & $0 debit.
+    const duneQuote = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/quote", {
+      method: "POST",
+      member: "new-member",
+      body: { action: "buy", tld: "harbor", label: "dune", years: 1, signerWallet: newWallet.wallet },
+    });
+    assert.equal(duneQuote.status, 200);
+    await preview.testHooks.setHarborLengthPrices(30_000_000n);
+    const duneResume = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/resume", {
+      method: "POST",
+      member: "new-member",
+      body: { quoteId: duneQuote.data.quoteId },
+    });
+    assert.equal(duneResume.status, 409);
+    assert.equal(duneResume.data.error, "terms_changed");
+    assert.equal(await preview.testHooks.readUsdmBalance("new-member"), 40_000_000n);
+    await preview.testHooks.setHarborLengthPrices(25_000_000n);
+
+    // 4. Buy + Closing the page while waiting (Rule 1):
+    // Approve settles, register is sent WITHOUT mining safe blocks -> /resume stays "waiting" across reloads,
+    // then after safe advances, resuming the stored quoteId+hash settles with strictly 1 $25 debit and primary selection.
+    const buyStart = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/quote", {
+      method: "POST",
+      member: "new-member",
+      body: {
+        action: "buy",
+        tld: "harbor",
+        label: "wave",
+        years: 1,
+        signerWallet: newWallet.wallet,
+        choice: { mode: "select_after_confirm", selectionRevision: 0 },
+      },
+    });
+    assert.equal(buyStart.status, 200);
+    assert.equal(buyStart.data.call?.kind, "approve");
+    const approveSigned = await fetchJson<{ transactionHash: string }>(preview.url, "/api/preview/sign", {
+      method: "POST",
+      member: "new-member",
+      body: buyStart.data.call,
+    });
+    const afterApprove = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/resume", {
+      method: "POST",
+      member: "new-member",
+      body: { quoteId: buyStart.data.quoteId, transactionHash: approveSigned.data.transactionHash },
+    });
+    assert.equal(afterApprove.status, 200);
+    assert.equal(afterApprove.data.call?.kind, "register");
+
+    // Sign register with settle: false -> unconfirmed at safe (simulates closing/reopening page while waiting).
+    const regSigned = await fetchJson<{ transactionHash: string }>(preview.url, "/api/preview/sign", {
+      method: "POST",
+      member: "new-member",
+      body: { ...afterApprove.data.call, settle: false },
+    });
+    const waiting1 = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/resume", {
+      method: "POST",
+      member: "new-member",
+      body: { quoteId: buyStart.data.quoteId, transactionHash: regSigned.data.transactionHash },
+    });
+    assert.equal(waiting1.status, 200);
+    assert.equal(waiting1.data.status, "waiting");
+    assert.equal(waiting1.data.reason, "receipt_unconfirmed");
+
+    // Reopen page & resend stored quoteId + hash after safe advances -> settles once.
+    await preview.testHooks.settle();
+    const settledBuy = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/resume", {
+      method: "POST",
+      member: "new-member",
+      body: { quoteId: buyStart.data.quoteId, transactionHash: regSigned.data.transactionHash },
+    });
+    assert.equal(settledBuy.status, 200);
+    assert.equal(settledBuy.data.status, "settled");
+    assert.equal(await preview.testHooks.readUsdmBalance("new-member"), 15_000_000n);
+
+    // Select newly bought name as primary via PUT /api/pirate-names/primary (C3 never publishes on receipt).
+    const holdingsBeforePrimary = await fetchJson<HoldingsResponseDto>(preview.url, "/api/pirate-names/holdings", { member: "new-member" });
+    assert.equal(holdingsBeforePrimary.data.primary, null);
+    assert.ok(holdingsBeforePrimary.data.holdings.some((h) => h.shownName === "wave.harbor"));
+    const setPrimary = await fetchJson<PrimaryHandleResponseDto>(preview.url, "/api/pirate-names/primary", {
+      method: "PUT",
+      member: "new-member",
+      body: { tld: "harbor", label: "wave", expectedSelectionRevision: holdingsBeforePrimary.data.selectionRevision },
+    });
+    assert.equal(setPrimary.status, 200);
+    assert.equal(setPrimary.data.primary?.shownName, "wave.harbor");
+
+    // 5. Reminders + Renewals: 30d expiring (tide.harbor, $25), expired-in-grace (beacon.lights, $5), free (nightowl.harbor, $0).
+    const remindersBefore = await fetchJson<{ reminders: Array<{ shownName: string; bucket: string }> }>(
+      preview.url,
+      "/api/pirate-names/member/reminders",
+      { member: "existing-member" },
+    );
+    assert.equal(remindersBefore.status, 200);
+    assert.deepEqual(
+      remindersBefore.data.reminders.map((r) => `${r.shownName}:${r.bucket}`),
+      ["beacon.lights:grace", "tide.harbor:30d"],
+    );
+
+    // Free renewal (nightowl.harbor, $0/yr -> no Paid in line, 0 USDm debit).
+    const freeRenew = await runCompletePayment(preview.url, "existing-member", {
+      action: "renew", tld: "harbor", label: "nightowl", years: 1, signerWallet: existingWallet.wallet,
+    });
+    assert.equal(freeRenew.status, 200);
+    assert.equal(freeRenew.data.status, "settled");
+    assert.equal(freeRenew.data.totalCost, "0");
+    assert.equal(await preview.testHooks.readUsdmBalance("existing-member"), 40_000_000n);
+
+    // 6. Renew twice at once (beacon.lights in grace, $5/yr):
+    // Issue two quotes with the same expectedExpiry; first settles (-$5), second fails with 409 terms_changed (ExpiryMismatch), strictly 1 extension & 1 debit!
+    const graceQuoteA = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/quote", {
+      method: "POST",
+      member: "existing-member",
+      body: { action: "renew", tld: "lights", label: "beacon", years: 1, signerWallet: existingWallet.wallet },
+    });
+    const graceQuoteB = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/quote", {
+      method: "POST",
+      member: "existing-member",
+      body: { action: "renew", tld: "lights", label: "beacon", years: 1, signerWallet: existingWallet.wallet },
+    });
+    assert.equal(graceQuoteA.status, 200);
+    assert.equal(graceQuoteB.status, 200);
+    assert.equal(graceQuoteA.data.expectedExpiry, graceQuoteB.data.expectedExpiry);
+
+    // Execute quote A (approve + renew).
+    const approveA = await fetchJson<{ transactionHash: string }>(preview.url, "/api/preview/sign", {
+      method: "POST", member: "existing-member", body: graceQuoteA.data.call,
+    });
+    const stepA = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/resume", {
+      method: "POST", member: "existing-member", body: { quoteId: graceQuoteA.data.quoteId, transactionHash: approveA.data.transactionHash },
+    });
+    assert.equal(stepA.data.call?.kind, "renew");
+    const renewA = await fetchJson<{ transactionHash: string }>(preview.url, "/api/preview/sign", {
+      method: "POST", member: "existing-member", body: stepA.data.call,
+    });
+    const settledA = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/resume", {
+      method: "POST", member: "existing-member", body: { quoteId: graceQuoteA.data.quoteId, transactionHash: renewA.data.transactionHash },
+    });
+    assert.equal(settledA.status, 200);
+    assert.equal(settledA.data.status, "settled");
+    assert.equal(await preview.testHooks.readUsdmBalance("existing-member"), 35_000_000n);
+
+    // Resume concurrent quote B -> rejected with 409 terms_changed, zero second debit!
+    const failedB = await fetchJson<PaymentStepResp>(preview.url, "/api/pirate-names/member/payments/resume", {
+      method: "POST", member: "existing-member", body: { quoteId: graceQuoteB.data.quoteId },
+    });
+    assert.equal(failedB.status, 409);
+    assert.equal(failedB.data.error, "terms_changed");
+    assert.equal(await preview.testHooks.readUsdmBalance("existing-member"), 35_000_000n);
+
+    // Paid 30d expiring renewal (tide.harbor, $25/yr).
+    const paidRenew = await runCompletePayment(preview.url, "existing-member", {
+      action: "renew", tld: "harbor", label: "tide", years: 1, signerWallet: existingWallet.wallet,
+    });
+    assert.equal(paidRenew.status, 200);
+    assert.equal(paidRenew.data.status, "settled");
+    assert.equal(await preview.testHooks.readUsdmBalance("existing-member"), 10_000_000n);
+
+    // Both reminders cleared after renewal.
+    const remindersAfter = await fetchJson<{ reminders: Array<{ shownName: string }> }>(
+      preview.url,
+      "/api/pirate-names/member/reminders",
+      { member: "existing-member" },
+    );
+    assert.equal(remindersAfter.status, 200);
+    assert.deepEqual(remindersAfter.data.reminders, []);
   } finally {
     await preview.stop();
   }

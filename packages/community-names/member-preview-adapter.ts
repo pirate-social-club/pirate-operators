@@ -34,12 +34,29 @@ export interface PreviewTldQuoteEntry {
   readonly claimsEnabled: boolean;
   readonly kind: PreviewAnswerKind;
   readonly price?: string;
+  readonly priceAtomic?: string;
   readonly renewal: string;
   readonly annualRenewalPriceAtomic?: string;
   readonly renewalToken?: string;
   readonly royaltyBps?: number;
   readonly shownName?: string;
   readonly reason?: string;
+}
+
+export interface PreviewWalletResponse {
+  readonly wallet: string;
+  readonly balanceAtomic: string;
+  readonly chainNowSec: number;
+  readonly yearSeconds: number;
+  readonly renewalPrices: Record<string, string>;
+}
+
+export interface PreviewRenewChoice {
+  readonly years: number;
+  readonly price: string;
+  readonly priceAtomic: string;
+  readonly expires: string;
+  readonly enough: boolean;
 }
 
 export interface PreviewQuoteResponse {
@@ -309,6 +326,34 @@ export function usedFreeTldsFromMine(mine: MineResponseDto | null): Set<string> 
     used.add(mine.tld);
   }
   return used;
+}
+
+export function formatUsdWorth(atomic: bigint | string): string {
+  const value = typeof atomic === "bigint" ? atomic : BigInt(atomic);
+  const cents = value <= 0n ? 0n : value / 10_000n;
+  const whole = (cents / 100n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  const rem = (cents % 100n).toString().padStart(2, "0");
+  return `$${whole}.${rem}`;
+}
+
+export function buildRenewChoices(input: {
+  readonly currentExpirySec: number;
+  readonly yearSeconds: number;
+  readonly annualRenewalPriceAtomic: string;
+  readonly balanceAtomic: string;
+}): PreviewRenewChoice[] {
+  const annual = BigInt(input.annualRenewalPriceAtomic);
+  const balance = BigInt(input.balanceAtomic);
+  return [1, 2, 5].map((years) => {
+    const cost = annual * BigInt(years);
+    return {
+      years,
+      price: formatUsdmAtomic(cost),
+      priceAtomic: cost.toString(),
+      expires: formatUtcDay(input.currentExpirySec + years * input.yearSeconds),
+      enough: balance >= cost,
+    };
+  });
 }
 
 export function buildClaimRequestBody(input: {

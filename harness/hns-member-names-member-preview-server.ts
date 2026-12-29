@@ -10,7 +10,19 @@ import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { getAddress, keccak256, stringToHex, type Address, type Hex } from "viem";
+import {
+  createWalletClient,
+  defineChain,
+  getAddress,
+  http,
+  keccak256,
+  stringToHex,
+  type Abi,
+  type Address,
+  type Hex,
+} from "viem";
+import { ERC20_PAYMENT_ABI, MEMBER_PAYMENT_V5_ABI } from "../packages/community-names/member-payment-evidence.ts";
+import { sqliteMemberPaymentStore } from "../packages/community-names/member-payment-store.ts";
 import {
   formatUsdmAtomic,
   mapQuoteStateToAnswer,
@@ -21,12 +33,14 @@ import {
   type PreviewQuoteResponse,
   type PreviewSessionResponse,
   type PreviewTldQuoteEntry,
+  type PreviewWalletResponse,
 } from "../packages/community-names/member-preview-adapter.ts";
 import { formatShownName, parseNameLabel } from "../packages/community-names/name-label.ts";
 import { buildSafeLengthTiers, NOT_FOR_SALE, type SpecialNameRule } from "../packages/community-names/tld-admission.ts";
 import type { ScopeAuthorizationV4, V4ScopeProofPort } from "../packages/community-names/v4-claims.ts";
-import { sharedNamespaceIdFor } from "../packages/community-names/v4-codec.ts";
+import { AttestationActionV5, sharedNamespaceIdFor } from "../packages/community-names/v4-codec.ts";
 import { verifySharedSourceV4 } from "../packages/community-names/v4-source.ts";
+import { memberPaymentApi } from "../services/pirate-member-payment-api.ts";
 import {
   signEd25519ClaimAuthToken,
   startPirateNameClaimServer,
@@ -36,8 +50,10 @@ import {
 import { RECOMMENDED_LOCAL_CLAIM_GAS_LIMIT, type PirateClaimQuoteView } from "../services/pirate-name-claim-service.ts";
 import { startLocalV4Stack } from "./hns-v4-local-stack.ts";
 
-export const DEFAULT_MEMBER_PREVIEW_PORT = 4179;
-const FORBIDDEN_PORTS = new Set([4177, 4178, 4180]);
+export const DEFAULT_MEMBER_PREVIEW_PORT = 4181;
+const FORBIDDEN_PORTS = new Set([4177, 4178, 4179, 4180]);
+const SEED_USDM_BALANCE = 40_000_000n;
+const AUTHORITY_LIFETIME_SEC = 30n * 86_400n;
 const MAX_PREVIEW_BODY_BYTES = 16_384;
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000" as Address;
 const CONTAINS_EMOJI_RE = /\p{Extended_Pictographic}|\u200d|\ufe0f|\u20e3|\p{Regional_Indicator}/u;
@@ -185,6 +201,12 @@ export interface RunningMemberPreviewServer {
   readonly stateDir: string;
   readonly claimServerUrl: string;
   readonly tlds: readonly string[];
+  readonly testHooks: {
+    readonly settle: () => Promise<void>;
+    readonly readUsdmBalance: (memberId: PreviewMemberId) => Promise<bigint>;
+    readonly registerAsOther: (tld: string, label: string) => Promise<void>;
+    readonly setHarborLengthPrices: (fourCharPrice: bigint) => Promise<void>;
+  };
   readonly stop: () => Promise<void>;
 }
 
@@ -251,6 +273,7 @@ export async function startMemberPreviewServer(
       reservedLabels: harborReserved.map((r) => r.label),
       salesEnabled: true,
       royaltyBps: 0,
+      authorityLifetimeSeconds: AUTHORITY_LIFETIME_SEC,
     });
     const harborTiers = buildPreviewLengthTiers(0n);
     await stack.writeReg(0, "setLengthPrices", [harbor.namespaceId, harborTiers]);
@@ -264,9 +287,56 @@ export async function startMemberPreviewServer(
       reservedLabels: lightsReserved.map((r) => r.label),
       salesEnabled: true,
       royaltyBps: 0,
+      authorityLifetimeSeconds: AUTHORITY_LIFETIME_SEC,
     });
     const lightsTiers = buildPreviewLengthTiers(1_000_000n);
     await stack.writeReg(0, "setLengthPrices", [lights.namespaceId, lightsTiers]);
+    await stack.settle();
+
+    const localChain = defineChain({
+      id: 31337,
+      name: "pirate-v5-local",
+      nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+      rpcUrls: { default: { http: [stack.rpcUrl] } },
+    });
+    const walletFor = (account: typeof stack.accounts.memberA) =>
+      createWalletClient({ chain: localChain, account, transport: http(stack.rpcUrl) });
+    const mockUsdc = JSON.parse(
+      readFileSync(new URL("../fixtures/hns-v4-mock-usdc.json", import.meta.url), "utf8"),
+    ) as { abi: Abi };
+    const adminWallet = walletFor(stack.accounts.admin);
+    for (const recipient of [stack.accounts.memberA.address, stack.accounts.memberB.address, stack.accounts.holderC.address]) {
+      const h = await adminWallet.writeContract({
+        address: stack.paymentToken,
+        abi: mockUsdc.abi,
+        functionName: "mint",
+        args: [recipient, recipient === stack.accounts.holderC.address ? 500_000_000n : SEED_USDM_BALANCE],
+      });
+      await stack.publicClient.waitForTransactionReceipt({ hash: h });
+    }
+    // Seed Existing member's expiry states on Anvil V5:
+    // 1) beacon.lights ($5/yr): expired 5 days into grace (renewable)
+    // 2) tide.harbor ($25/yr): expires in 15 days (within 30d reminder, renewable)
+    // 3) hi.harbor ($200/yr): exceeds $40 balance ("Not enough")
+    await stack.writeReg(0, "gift", [lights.namespaceId, "beacon", stack.accounts.memberB.address]);
+    await stack.testClient.increaseTime({ seconds: 20 * 86_400 });
+    await stack.testClient.mine({ blocks: 1 });
+    await stack.writeReg(0, "gift", [harbor.namespaceId, "tide", stack.accounts.memberB.address]);
+    await stack.testClient.increaseTime({ seconds: 350 * 86_400 });
+    await stack.testClient.mine({ blocks: 1 });
+    for (const item of [
+      { nsId: harbor.namespaceId, authHash: harbor.authHash, tag: "preview-harbor-refresh" },
+      { nsId: lights.namespaceId, authHash: lights.authHash, tag: "preview-lights-refresh" },
+    ]) {
+      const now = await stack.currentNow();
+      const att = {
+        action: AttestationActionV5.Refresh, namespaceId: item.nsId, controller: stack.accounts.admin.address,
+        authorizationHash: item.authHash, evidenceHash: keccak256(stringToHex(item.tag)),
+        observedAt: now, validUntil: now + AUTHORITY_LIFETIME_SEC, submitBy: now + 4n * 3600n, checkerEpoch: 1n, expectedRevision: 1n,
+      };
+      await stack.writeReg(0, "refreshNamespace", [att, await stack.signAttestation(att)]);
+    }
+    await stack.writeReg(0, "gift", [harbor.namespaceId, "hi", stack.accounts.memberB.address]);
     await stack.settle();
 
     const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -368,6 +438,12 @@ export async function startMemberPreviewServer(
     const memberById = new Map<PreviewMemberId, PreviewMemberAccount>(
       members.map((m) => [m.id, m]),
     );
+    const memberWalletById = new Map<PreviewMemberId, ReturnType<typeof walletFor>>([
+      ["new-member", walletFor(stack.accounts.memberA)],
+      ["existing-member", walletFor(stack.accounts.memberB)],
+    ]);
+    const paymentStore = sqliteMemberPaymentStore(join(stateDir, "member-payments.sqlite"));
+    const claimsDbPath = join(stateDir, "claims.sqlite");
     const tldSpecialRules = new Map<string, ReadonlySet<string>>([
       ["harbor", new Set(harborReserved.map((r) => r.label))],
       ["lights", new Set(lightsReserved.map((r) => r.label))],
@@ -577,7 +653,7 @@ export async function startMemberPreviewServer(
               tld: entry.tld,
               claimsEnabled: entry.claimsEnabled,
               kind: mapped.kind,
-              ...(mapped.price ? { price: mapped.price } : {}),
+              ...(mapped.price ? { price: mapped.price, priceAtomic: rawQuote.paidPrice.toString() } : {}),
               renewal: formatUsdmAtomic(rawQuote.annualRenewalPrice),
               annualRenewalPriceAtomic: rawQuote.annualRenewalPrice.toString(),
               renewalToken: getAddress(rawQuote.renewalToken),
@@ -703,6 +779,70 @@ export async function startMemberPreviewServer(
           return;
         }
 
+        if (pathname === "/api/preview/wallet") {
+          if (req.method !== "GET") return sendJson(res, 405, { error: "method_not_allowed" });
+          const member = resolveMember(req, url);
+          const readReg = (fn: string, args: readonly unknown[] = []) =>
+            stack.publicClient.readContract({ address: stack.registry, abi: MEMBER_PAYMENT_V5_ABI, functionName: fn, args } as never);
+          const [balance, yearSeconds, chainNow, holdingsRes] = await Promise.all([
+            stack.publicClient.readContract({ address: stack.paymentToken, abi: ERC20_PAYMENT_ABI, functionName: "balanceOf", args: [member.wallet] }) as Promise<bigint>,
+            readReg("YEAR") as Promise<bigint>,
+            stack.currentNow(),
+            fetch(`${claimServer!.url}/api/pirate-names/holdings`, { headers: { authorization: await bearerFor(member) } }),
+          ]);
+          const holdings = holdingsRes.ok ? ((await holdingsRes.json()) as { holdings: Array<{ shownName: string; tokenId: string }> }).holdings : [];
+          const renewalPrices: Record<string, string> = {};
+          await Promise.all(holdings.map(async (item) => {
+            renewalPrices[item.shownName] = ((await readReg("lockedRenewalPrice", [BigInt(item.tokenId)])) as bigint).toString();
+          }));
+          const payload: PreviewWalletResponse = {
+            wallet: member.wallet, balanceAtomic: balance.toString(), chainNowSec: Number(chainNow), yearSeconds: Number(yearSeconds), renewalPrices,
+          };
+          return sendJson(res, 200, payload);
+        }
+
+        if (pathname === "/api/preview/sign") {
+          if (req.method !== "POST") return sendJson(res, 405, { error: "method_not_allowed" });
+          const member = resolveMember(req, url);
+          const bodyBuf = await readBody(req);
+          const parsed = bodyBuf ? (JSON.parse(bodyBuf.toString("utf8")) as { to?: string; data?: Hex; value?: string; settle?: boolean }) : {};
+          if (typeof parsed.to !== "string" || typeof parsed.data !== "string" || !parsed.data.startsWith("0x")) return sendJson(res, 400, { error: "invalid_request" });
+          const target = getAddress(parsed.to);
+          if (target !== getAddress(stack.registry) && target !== getAddress(stack.paymentToken)) return sendJson(res, 403, { error: "forbidden_target" });
+          const txHash = await memberWalletById.get(member.id)!.sendTransaction({ to: target, data: parsed.data, value: parsed.value ? BigInt(parsed.value) : 0n });
+          if (parsed.settle !== false) {
+            await stack.publicClient.waitForTransactionReceipt({ hash: txHash });
+            await stack.settle();
+          }
+          return sendJson(res, 200, { transactionHash: txHash });
+        }
+
+        if (
+          pathname === "/api/pirate-names/member/payments/quote" ||
+          pathname === "/api/pirate-names/member/payments/resume" ||
+          pathname === "/api/pirate-names/member/reminders"
+        ) {
+          const member = resolveMember(req, url);
+          const bodyBuf = await readBody(req);
+          const headers = new Headers();
+          for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string") headers.set(k, v);
+          if (!headers.has("origin")) headers.set("origin", url.origin);
+          const webReq = new Request(url.toString(), { method: req.method ?? "GET", headers, ...(bodyBuf ? { body: new Uint8Array(bodyBuf) } : {}) });
+          const apiRes = await memberPaymentApi(webReq, {
+            claimsDbPath, communityId, sourceOptions: await stack.sourceOptions(), store: paymentStore,
+            entranceLabel: () => "club", expectedOrigin: url.origin,
+            authenticate: async () => ({ status: "authenticated", subject: member.subjectId, linkedWallets: [member.wallet], csrfVerified: true }),
+          });
+          const outBytes = Buffer.from(await apiRes!.arrayBuffer());
+          if (apiRes!.ok && pathname === "/api/pirate-names/member/payments/resume") {
+            try { if ((JSON.parse(outBytes.toString("utf8")) as { status?: string }).status === "settled") await claimServer!.syncHoldingsIndex(); } catch {}
+          }
+          const ct = apiRes!.headers.get("content-type");
+          res.writeHead(apiRes!.status, { "cache-control": "no-store", "x-content-type-options": "nosniff", ...(ct ? { "content-type": ct } : {}) });
+          res.end(outBytes);
+          return;
+        }
+
         if (pathname.startsWith("/api/pirate-names/") || pathname === "/healthz") {
           const member = resolveMember(req, url);
           await proxyToClaimServer(req, res, url, member);
@@ -762,6 +902,21 @@ export async function startMemberPreviewServer(
       stateDir,
       claimServerUrl: claimServer.url,
       tlds: claimServer.listTlds().map((t) => t.tld),
+      testHooks: {
+        settle: async () => { await stack.settle(); },
+        readUsdmBalance: (id: PreviewMemberId) =>
+          stack.publicClient.readContract({ address: stack.paymentToken, abi: ERC20_PAYMENT_ABI, functionName: "balanceOf", args: [memberById.get(id)!.wallet] }) as Promise<bigint>,
+        registerAsOther: async (tld: string, label: string) => {
+          await stack.writeReg(0, "gift", [sharedNamespaceIdFor(tld), label, stack.accounts.holderC.address]);
+          await stack.settle();
+          await claimServer!.syncHoldingsIndex();
+        },
+        setHarborLengthPrices: async (fourCharPrice: bigint) => {
+          const updated = harborTiers.map((t, i) => (i === 3 ? { ...t, primaryPrice: fourCharPrice } : t));
+          await stack.writeReg(0, "setLengthPrices", [harbor.namespaceId, updated]);
+          await stack.settle();
+        },
+      },
       stop,
     };
   } catch (error) {
