@@ -26,8 +26,8 @@ export async function phonePlaces(f: Awaited<ReturnType<typeof ingressFixture>>,
     res.setHeader("Content-Type", "application/json");
     if (req.method === "GET" && req.url === actionPrefix + "profile/owner")
       return void res.end(JSON.stringify({ communityId, accountId: uuid(member) }));
-    if (req.method === "GET" && req.url === actionPrefix + "live/broadcast/" + live)
-      return void res.end(JSON.stringify({ broadcast: { communityId, accountId: uuid(member) } }));
+    if (req.method === "GET" && req.url === actionPrefix + "live/broadcast/" + live + "/owner")
+      return void res.end(JSON.stringify({ communityId, accountId: uuid(member), running: member === host }));
     if (req.url === actionPrefix + "live/active")
       return void res.writeHead(member === host ? 200 : 403).end('{"active":null}');
     puts++;

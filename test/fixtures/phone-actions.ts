@@ -29,7 +29,7 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
     res.setHeader("Access-Control-Allow-Origin", page);
     res.setHeader("Content-Type", "application/json");
     res.setHeader("Set-Cookie", "private=never");
-    if (req.url === prefix + "profile/owner" || req.url === prefix + "live/broadcast/" + id) {
+    if (req.url === prefix + "profile/owner" || req.url === prefix + "live/broadcast/" + id + "/owner") {
       if (req.url === prefix + "profile/owner" && req.method === "PUT") {
         req.resume();
         req.on("end", () => res.end('{"saved":true}'));
@@ -41,7 +41,7 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
       if (token === auth("0")) res.statusCode = 401;
       const digit = token === auth("b") ? "2" : token === auth("c") ? "3" : token === auth("e") ? "4" : token === auth("f") ? "5" : "1";
       const account = { communityId: "0x" + "ab".repeat(32), accountId: digit + id.slice(1) };
-      return void res.end(JSON.stringify(req.url === prefix + "profile/owner" ? account : { broadcast: account }));
+      return void res.end(JSON.stringify(req.url === prefix + "profile/owner" ? account : { ...account, running: true }));
     }
     if (req.url === prefix + "live/active") {
       if (holdHostChecks) { heldHostChecks++; await holdHostChecks; }

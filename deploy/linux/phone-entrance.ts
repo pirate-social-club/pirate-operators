@@ -344,10 +344,10 @@ export async function applicationPools(p: PublicIngress, report: (reason?: strin
       // Shared agent covers all non-host groups full at once: 50 short + 64 playback
       // + 64 live + 6 profile incoming + 6 profile open PUTs + 6 ordinary open PUTs
       // + 50 Karaoke handshakes = 246 <= 256. The Live host gets its own 64-socket
-      // agent: 24 limits.host * 1 pre-check (live/broadcast/<id>, then live/active
-      // sequentially) = 24 + 6 open host PUTs between parts + up to 6 Live PUTs in
-      // ordinary places = 36 <= 64, so host requests never wait behind viewers,
-      // members, or each other's checks.
+      // agent: 24 limits.host * 1 pre-check (live/broadcast/<id>/owner) = 24
+      // + 6 open host PUTs between parts + up to 6 Live PUTs in ordinary places
+      // = 36 <= 64, so host requests never wait behind viewers, members, or each
+      // other's checks.
       const agentOptions = {
         keepAlive: true, timeout: 4000, maxCachedSessions: 0, ca, servername: p.upstreamServerName,
         checkServerIdentity(host: string, cert: PeerCertificate) {

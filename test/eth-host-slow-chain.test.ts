@@ -682,6 +682,12 @@ test("5. Through the real phone-actions entrance during chain silence, host part
     [partHeader]: `${transferId} ${offset} ${total}`,
   });
 
+  // Entrance must refuse the internal /owner check path from a page.
+  const externalOwner = await relay("GET", `live/broadcast/${live.id}/owner`, {
+    Authorization: `Bearer ${f.hostToken}`,
+  });
+  assert.equal(externalOwner.status, 403, externalOwner.body);
+
   // Before seeding: unknown or foreign Live PUT through the entrance must not ask live/active or fill runninglive:.
   const unknownPut = await relay("PUT", `live/broadcast/${crypto.randomUUID()}/file/segment-1.m4s`,
     livePutHeaders("segment-1.m4s", crypto.randomUUID(), 0, 7), "piece-1");
@@ -692,7 +698,6 @@ test("5. Through the real phone-actions entrance during chain silence, host part
   await f.settled();
   assert.equal(liveActiveBeforeSeed, 0, "entrance must not ask live/active after broadcast lookup refused");
   assert.equal(f.runningLiveWrites(), 0, "unknown/foreign entrance PUT must not fill runninglive:");
-  seeded = true;
 
   // Seed kept configuration while the chain is reachable via init.m4s through the entrance.
   const initId = crypto.randomUUID();
@@ -700,6 +705,19 @@ test("5. Through the real phone-actions entrance during chain silence, host part
     livePutHeaders("init.m4s", initId, 0, 4), "init");
   assert.equal(initRes.status, 201, initRes.body);
   await f.settled();
+
+  // An old upload of an ended broadcast while the host's next Live runs writes nothing to runninglive:.
+  const oldEnded = await f.insertBroadcast({ state: "ended", slug: "eth-old-ended" });
+  f.state.later += 20_000;
+  f.state.chainMode = "ok";
+  const writesBeforeOld = f.runningLiveWrites();
+  const oldEndedPut = await relay("PUT", `live/broadcast/${oldEnded.id}/file/segment-1.m4s`,
+    livePutHeaders("segment-1.m4s", crypto.randomUUID(), 0, 7), "piece-1");
+  assert.equal(oldEndedPut.status, 409, oldEndedPut.body);
+  await f.settled();
+  assert.equal(f.runningLiveWrites(), writesBeforeOld, "old ended broadcast upload must not renew runninglive:");
+  assert.equal(liveActiveBeforeSeed, 0, "entrance must never call live/active for Live file uploads");
+  seeded = true;
 
   // Chain goes silent past 40 seconds.
   f.state.chainMode = "silent";
@@ -854,4 +872,62 @@ test("6. Preparing broadcast counts only while not expired; OPTIONS and unknown 
       assert.equal(ef.runningLiveWrites(), writesAfterSeed, `${kind}: chain silent must not renew runninglive:`);
     }
   });
+});
+
+test("7. Live owner pre-check query count is constant with 10 vs 2,000 history rows and never reads publication history", async (t) => {
+  const f = await setupFixture(t);
+  const live = await f.insertBroadcast({ state: "live", slug: "eth-history-cost" });
+  const now = Date.now();
+  const insertEvents = (from: number, to: number) => f.db.prepare(
+    `WITH RECURSIVE cnt(x) AS (SELECT ? UNION ALL SELECT x + 1 FROM cnt WHERE x < ?)
+     INSERT INTO live_swarm_publication_events
+       (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts)
+     SELECT ?,?,x,'segment-'||x||'.m4s','media','confirmed',1024,?,1 FROM cnt`,
+  ).bind(from, to, f.state.config.communityId, live.id, now).run();
+
+  await insertEvents(1, 10);
+  // Seed kept config once.
+  assert.equal((await f.ethPost(`live/broadcast/${live.id}/heartbeat`, live.capture, { failed: false })).status, 200);
+  await f.settled();
+  f.state.chainMode = "silent";
+  f.state.later += 50_000;
+
+  let totalQueries = 0;
+  let historyQueries = 0;
+  const origPrepare = f.db.prepare.bind(f.db);
+  f.db.prepare = (sql: string) => {
+    totalQueries++;
+    if (sql.includes("live_swarm_publication_events")) historyQueries++;
+    return origPrepare(sql);
+  };
+
+  const askOwner = async () => {
+    totalQueries = 0;
+    historyQueries = 0;
+    const res = await f.send(`${actionPrefix}live/broadcast/${live.id}/owner`, {
+      method: "GET",
+      headers: { origin: PAGE, authorization: `Bearer ${f.hostToken}` },
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    assert.deepEqual(await res.json(), {
+      communityId: f.state.config.communityId, accountId: f.hostAccountId, running: true,
+    });
+    return { totalQueries, historyQueries };
+  };
+
+  const at10 = await askOwner();
+  assert.equal(at10.totalQueries, 2);
+  assert.equal(at10.historyQueries, 0);
+
+  f.db.prepare = origPrepare;
+  await insertEvents(11, 2000);
+  f.db.prepare = (sql: string) => {
+    totalQueries++;
+    if (sql.includes("live_swarm_publication_events")) historyQueries++;
+    return origPrepare(sql);
+  };
+
+  const at2000 = await askOwner();
+  assert.equal(at2000.totalQueries, at10.totalQueries);
+  assert.equal(at2000.historyQueries, 0);
 });

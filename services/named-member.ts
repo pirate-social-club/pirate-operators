@@ -91,16 +91,23 @@ async function hasRunningLive(
   }
 }
 
-async function hasOwnedBroadcast(db: D1Database, communityId: string, broadcastId: string, accountId: string): Promise<boolean> {
+async function readOwnedBroadcast(db: D1Database, communityId: string, broadcastId: string, accountId: string) {
   try {
-    const row = await db.prepare(
-      `SELECT 1 FROM live_broadcasts WHERE community_id=? AND broadcast_id=? AND account_id=? LIMIT 1`,
-    ).bind(communityId, broadcastId, accountId).first();
-    return row !== null;
+    return await db.prepare(
+      `SELECT admission_state, broadcast_json FROM live_broadcasts
+       WHERE community_id=? AND broadcast_id=? AND account_id=?
+       LIMIT 1`,
+    ).bind(communityId, broadcastId, accountId).first<{ admission_state: string; broadcast_json: string }>();
   } catch (error) {
-    if (error instanceof Error && /no such table:\s*live_broadcasts/i.test(error.message)) return false;
+    if (error instanceof Error && /no such table:\s*live_broadcasts/i.test(error.message)) return null;
     throw error;
   }
+}
+
+function broadcastIsRunning(row: { admission_state: string; broadcast_json: string } | null, now: number) {
+  if (!row || (row.admission_state !== "live" && row.admission_state !== "preparing")) return false;
+  const parsed = JSON.parse(row.broadcast_json) as { hostCapture?: HostCapture };
+  return !!parsed.hostCapture && !captureExpired(parsed.hostCapture, now);
 }
 
 export async function namedAction(
@@ -111,6 +118,65 @@ export async function namedAction(
   runningLive?: { peek: () => CommunityConfig | undefined; read: () => Promise<CommunityConfig> },
 ) {
   const url = new URL(request.url), path = url.pathname + url.search;
+  const liveOwner = request.method === "GET" && !url.search && path.startsWith(actionPrefix)
+    ? /^live\/broadcast\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/owner$/.exec(path.slice(actionPrefix.length))
+    : null;
+  if (liveOwner) {
+    insist(/^Bearer [a-f0-9]{64}$/.test(request.headers.get("authorization") ?? ""), "session_required", 401);
+    await emptyBody(request);
+    const { page, scope } = namedAuthority(request, planId, settled);
+    const contextOf = (config: CommunityConfig) => {
+      const ctx = {
+        communityId: config.communityId, origin: scope(config), config, service: config.app.origin,
+        generation: config.configurationRevision,
+      };
+      security.set("access-control-allow-origin", page);
+      security.set("cache-control", "no-store");
+      security.set("vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
+      security.set("content-type", "application/json");
+      return ctx;
+    };
+    const settledContext = async () => contextOf(await settled());
+    const broadcastId = liveOwner[1]!;
+    const kept = runningLive?.peek();
+    let context: ReturnType<typeof contextOf>;
+    let session: Awaited<ReturnType<typeof namedAccountSession>>;
+    let running = false;
+    if (kept) {
+      context = contextOf(kept);
+      session = await namedAccountSession(request, db, context, now(), "action", {});
+      const row = await readOwnedBroadcast(db, context.communityId, broadcastId, session.account_id);
+      running = broadcastIsRunning(row, now());
+      if (running) {
+        const current = contextOf(await runningLive!.read());
+        if (current.origin !== context.origin) {
+          context = current;
+          session = await namedAccountSession(request, db, context, now(), "action", {});
+        } else {
+          context = current;
+        }
+      } else {
+        const fresh = await settledContext();
+        if (fresh.origin !== context.origin) {
+          context = fresh;
+          session = await namedAccountSession(request, db, context, now(), "action", {});
+        } else {
+          context = fresh;
+        }
+        insist(row !== null, "live_broadcast_not_found", 404);
+      }
+    } else {
+      context = await settledContext();
+      session = await namedAccountSession(request, db, context, now(), "action", {});
+      const row = await readOwnedBroadcast(db, context.communityId, broadcastId, session.account_id);
+      insist(row !== null, "live_broadcast_not_found", 404);
+      running = broadcastIsRunning(row, now());
+    }
+    return new Response(
+      JSON.stringify({ communityId: context.communityId, accountId: session.account_id, running }),
+      { status: 200, headers: security },
+    );
+  }
   const route = memberAction(path, request.method, request.headers);
   insist(route && path.startsWith(actionPrefix), "not_found", 404);
   const name = path.slice(actionPrefix.length);
@@ -164,7 +230,7 @@ export async function namedAction(
         context = fresh;
       }
       if (target?.broadcastId && session)
-        insist(await hasOwnedBroadcast(db, context.communityId, target.broadcastId, session.account_id), "live_broadcast_not_found", 404);
+        insist(await readOwnedBroadcast(db, context.communityId, target.broadcastId, session.account_id) !== null, "live_broadcast_not_found", 404);
     }
   } else {
     context = await settledContext();
@@ -180,7 +246,7 @@ export async function namedAction(
       if (!running) {
         noRunningLiveCache = true;
         if (target.broadcastId && session)
-          insist(await hasOwnedBroadcast(db, context.communityId, target.broadcastId, session.account_id), "live_broadcast_not_found", 404);
+          insist(await readOwnedBroadcast(db, context.communityId, target.broadcastId, session.account_id) !== null, "live_broadcast_not_found", 404);
       }
     }
   }
