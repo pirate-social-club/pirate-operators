@@ -7,6 +7,7 @@ import { lstat, open, readFile, realpath } from "node:fs/promises";
 import { request } from "node:http";
 import { connect, Socket } from "node:net";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { exact, hashJson, object } from "../../packages/community/common.ts";
 import { hash } from "../linux/backend-state.ts";
 import { canonicalDigest } from "../linux/installed-records.ts";
@@ -136,28 +137,33 @@ export function serveAuthor(socket: Socket, admit: (records: LiveRecords) => Pro
       assert(peer && (command === "operation" || args === null));
       const cancel = new AbortController();
       if (command === "operation") operations.set(id, cancel);
-      await peer.custody();
-      if (command === "custody") return lifetime;
-      assert(command === "ready" || command === "operation");
-      const op = command === "ready" ? { method: "GET", path: "/health", headers: {}, body: "" } : args as Operation;
-      const size = allowed(op, peer.identity.feedOwner);
-      assert(!size || decode(op.body, size).length > 0);
-      if (command === "operation" && !ready) return null;
-      // A node that accepts and never answers is not ready. The channel stays.
-      const signal = AbortSignal.any([end.signal, cancel.signal, ...(command === "ready" ? [AbortSignal.timeout(5000)] : [])]);
-      let reply: Result | undefined;
       try {
-        signal.throwIfAborted();
-        reply = await result(op, await peer.forward(op, signal));
-      } catch {
-        // Only an authenticated complete response can carry a proof. A failure ends this operation alone.
+        await peer.custody();
+        if (command === "custody") return lifetime;
+        assert(command === "ready" || command === "operation");
+        const op = command === "ready" ? { method: "GET", path: "/health", headers: {}, body: "" } : args as Operation;
+        const size = allowed(op, peer.identity.feedOwner);
+        assert(!size || decode(op.body, size).length > 0);
+        if (command === "operation" && !ready) return null;
+        // A node that accepts and never answers is not ready. The channel stays.
+        const signal = AbortSignal.any([end.signal, cancel.signal, ...(command === "ready" ? [AbortSignal.timeout(5000)] : [])]);
+        let reply: Result | undefined;
+        try {
+          signal.throwIfAborted();
+          reply = await result(op, await peer.forward(op, signal));
+        } catch {
+          // Only an authenticated complete response can carry a proof. A failure ends this operation alone.
+        }
+        await peer.custody();
+        if (command === "ready") {
+          ready = !signal.aborted && reply?.status === 200;
+          return ready ? lifetime : null;
+        }
+        return signal.aborted ? null : reply ?? null;
+      } finally {
+        // Detach this operation's AbortSignal.any from the connection-wide end.signal.
+        cancel.abort();
       }
-      await peer.custody();
-      if (command === "ready") {
-        ready = !signal.aborted && reply?.status === 200;
-        return ready ? lifetime : null;
-      }
-      return signal.aborted ? null : reply ?? null;
     };
     void run().then(result => send({ id, nonce, result })).catch(() => {
       if (id === 1 && !socket.destroyed) refused();
@@ -170,21 +176,64 @@ export function serveAuthor(socket: Socket, admit: (records: LiveRecords) => Pro
   });
 }
 
+const acceptWaitMs = 1000, acceptPollMs = 10;
+const decimal = /^(?:0|[1-9][0-9]*)$/, positive = /^[1-9][0-9]*$/;
+const address = (port: number) => "0100007F:" + port.toString(16).toUpperCase().padStart(4, "0");
+
+async function writerProxyUid() {
+  const accounts = (await readFile("/etc/passwd", "utf8")).split("\n").filter(row => row.startsWith("pirate-writer-proxy:"));
+  const uid = Number(accounts[0]?.split(":")[2]);
+  assert(accounts.length === 1 && uid > 0 && uid !== authorUid && uid !== 1000);
+  return uid;
+}
+
+async function verifyProxyPeer(socket: Socket, port: number, uid: number, signal: AbortSignal,
+  readTcp: () => Promise<string>, waitMs: number, pollMs: number) {
+  assert(Number.isSafeInteger(uid) && uid > 0 && typeof socket.localPort === "number" && socket.localPort > 0);
+  const local = address(port), target = address(socket.localPort);
+  const deadline = performance.now() + waitMs;
+  for (;;) {
+    signal.throwIfAborted();
+    assert(!socket.destroyed && socket.writable);
+    const table = await readTcp();
+    signal.throwIfAborted();
+    assert(!socket.destroyed && socket.writable);
+    const rows = table.split("\n").map(s => s.trim().split(/\s+/));
+    const matches = rows.filter(r => r[1] === local && r[2] === target);
+    assert(matches.length === 1);
+    const row = matches[0]!;
+    assert(row[3] === "01" && decimal.test(row[7] ?? "") && decimal.test(row[9] ?? ""));
+    const peerUid = Number(row[7]);
+    // The deadline only ends further waiting; a proven peer on this read still passes.
+    if (peerUid === uid && positive.test(row[9]!)) return;
+    // Before accept(), the child sock has sk_socket == NULL (inode 0; uid 0 on
+    // Linux <= 6.8 via sock_i_uid, or the listener's uid on newer kernels via sk_uid).
+    const unaccepted = row[9] === "0" && (peerUid === 0 || peerUid === uid);
+    const listenerOwned = rows.some(r => r[1] === local && r[2] === "00000000:0000" &&
+      r[3] === "0A" && decimal.test(r[7] ?? "") && Number(r[7]) === uid && positive.test(r[9] ?? ""));
+    assert(unaccepted && listenerOwned);
+    const remaining = deadline - performance.now();
+    assert(remaining > 0);
+    await delay(Math.min(pollMs, remaining), undefined, { signal });
+  }
+}
+
 // Check the established reverse endpoint, not just the listener or its
 // startup stamp. No header is sent while another account owns the socket.
-async function proxy(op: Operation, signal: AbortSignal, site: { serviceIP: string; writerHost: string },
-  right: () => Promise<string>) {
-  const socket = connect({ host: "127.0.0.1", port: WRITER_PORT, signal });
+export async function proxy(op: Operation, signal: AbortSignal, site: { serviceIP: string; writerHost: string },
+  right: () => Promise<string>,
+  endpoint: { port?: number; uid?: () => Promise<number>; tcp?: () => Promise<string>; waitMs?: number; pollMs?: number } = {}) {
+  signal.throwIfAborted();
+  const port = endpoint.port ?? WRITER_PORT;
+  const socket = connect({ host: "127.0.0.1", port });
+  const abortSocket = () => socket.destroy();
+  signal.addEventListener("abort", abortSocket, { once: true });
   socket.on("error", () => socket.destroy());
   try {
-    await once(socket, "connect");
-    const accounts = (await readFile("/etc/passwd", "utf8")).split("\n").filter(row => row.startsWith("pirate-writer-proxy:"));
-    const uid = Number(accounts[0]?.split(":")[2]);
-    assert(accounts.length === 1 && uid > 0 && uid !== authorUid && uid !== 1000);
-    const address = (port: number) => "0100007F:" + port.toString(16).toUpperCase().padStart(4, "0");
-    const target = address(socket.localPort!);
-    const rows = (await readFile("/proc/self/net/tcp", "utf8")).split("\n").map(s => s.trim().split(/\s+/));
-    assert(rows.some(r => r[1] === address(WRITER_PORT) && r[2] === target && r[3] === "01" && Number(r[7]) === uid));
+    await once(socket, "connect", { signal });
+    const uid = await (endpoint.uid ?? writerProxyUid)();
+    await verifyProxyPeer(socket, port, uid, signal, endpoint.tcp ?? (() => readFile("/proc/self/net/tcp", "utf8")),
+      endpoint.waitMs ?? acceptWaitMs, endpoint.pollMs ?? acceptPollMs);
     const secret = await right();
     signal.throwIfAborted();
     assert(!socket.destroyed && socket.writable);
@@ -211,7 +260,10 @@ async function proxy(op: Operation, signal: AbortSignal, site: { serviceIP: stri
       if (typeof value === "string") headers.set(k, value);
     }
     return new Response(count ? new Uint8Array(data) : null, { status: reply.statusCode!, headers });
-  } finally { socket.destroy(); }
+  } finally {
+    signal.removeEventListener("abort", abortSocket);
+    socket.destroy();
+  }
 }
 
 async function installed() {

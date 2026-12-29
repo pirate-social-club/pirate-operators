@@ -84,7 +84,8 @@ sys.modules["web2_host_setup_record"].Record.directory(SimpleNamespace(h=host), 
       const socket = new Socket({ fd: 0, readable: true, writable: true });
       try {
         await isolated(JSON.parse(await readFile(process.argv[2]!, "utf8")).policy, "${role}");
-        socket.write(JSON.stringify([process.getuid!(), process.getgid!(), process.getgroups!()]) + "\\n");
+        const oom = (await readFile("/proc/self/oom_score_adj", "utf8")).trim();
+        socket.write(JSON.stringify([process.getuid!(), process.getgid!(), process.getgroups!(), oom]) + "\\n");
         socket.on("data", () => { process.stderr.write("one fixed line\\n"); process.exit(1); });
       } catch (error) {
         socket.end(String((error as Error).stack) + "\\n", () => process.exit(1));
@@ -151,7 +152,7 @@ except setup.Stop as stop:
     await t.test(name, async () => {
       const first = ask(path), answer = await first.answer;
       const journal = answer.startsWith("[") ? "" : (await run("journalctl", ["-b", "--no-pager", "-n", "30", "-u", name + "@*"])).stdout;
-      assert.equal(answer, `[${uid},${uid},[${uid}]]\n`, answer + journal);
+      assert.equal(answer, `[${uid},${uid},[${uid}],"900"]\n`, answer + journal);
       first.socket.write("fail");
       await first.closed;
       for (let i = 0; i < 50 && await left(name); i++) await new Promise(resolve => setTimeout(resolve, 100));
@@ -160,7 +161,7 @@ except setup.Stop as stop:
       for (let i = 0; i < 50 && !(await said()).includes("one fixed line\n"); i++) await new Promise(resolve => setTimeout(resolve, 100));
       assert.match(await said(), /^one fixed line$/m, "the program's reason is lost");
       const second = ask(path);
-      assert.equal(await second.answer, `[${uid},${uid},[${uid}]]\n`);
+      assert.equal(await second.answer, `[${uid},${uid},[${uid}],"900"]\n`);
       // The unit stops with the writer's proxy, and the proxy waits for that. This program has no handler for the stop.
       const began = performance.now();
       await run("systemctl", ["stop", proxy]);
