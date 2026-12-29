@@ -82,6 +82,8 @@ export interface UsernameTld {
   readonly state: TldState;
   /** Members can claim names on it. */
   readonly claims: boolean;
+  /** Names with a price are for sale. Missing when none has one, or it couldn't be read. */
+  readonly sales?: boolean;
   /** Missing while it could not be counted, which is not 0. */
   readonly claimed?: number;
 }
