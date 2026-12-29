@@ -724,6 +724,68 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     });
   }
 
+  for (const action of ["renew", "buy"]) {
+    for (const claim of ["higher ID held", "both held", "already owned"]) {
+      await scenario(action + " shared hash after re-enrollment with " + claim, async () => {
+        if (action === "renew") {
+          await write("gift", "dock", signer);
+          await approve(100n * unit);
+          // Both quotes use the same deadline at the end of grace.
+          await at((await read("expiresAt", id("dock")) as bigint) + 30n * day - 220n);
+        }
+        const quote = () => action === "renew" ? renew(1, "dock") : buy();
+        const first = await quote();
+        const { call } = await preview(first, 200, action);
+        assert.equal(call.method, action === "renew" ? "renew" : "approve");
+        await testClient.mine({ blocks: 2 });
+        const second = await quote();
+        assert.notEqual(first.quoteId, second.quoteId);
+        assert.deepEqual((await preview(second, 200, action)).call, call);
+        const [low, high] = first.quoteId < second.quoteId ? [first, second] : [second, first];
+        let owner;
+        if (claim === "already owned") {
+          await testClient.mine({ blocks: 2 });
+          owner = await quote();
+          assert.deepEqual((await preview(owner, 200, action)).call, call);
+        }
+        const hash = await execute(call);
+        if (owner) {
+          assert.equal((await resume(owner, hash, 200, action)).status, action === "renew" ? "complete" : "ready");
+          assert.equal(paymentState(owner).proofs, 1);
+        }
+        for (const q of claim === "both held" ? [high, low] : [high]) {
+          assert.equal((await resume(q, undefined, 200, action)).reason, "missing_transaction_hash");
+        }
+        corrupt = "outage";
+        for (const q of [low, high]) await resume(q, hash, 503, action);
+        corrupt = undefined;
+        db.exec("UPDATE pirate_v4_tlds SET enrollment_epoch=enrollment_epoch+1");
+        for (const q of [low, high]) {
+          assert.equal(paymentState(q).held, 1);
+          assert.equal(paymentState(q).proofs, 0);
+          assert.equal((await resume(q, hash, 404, action)).error, "quote_not_found");
+        }
+        const before = [paymentState(low), paymentState(high)];
+        const fresh = await quote();
+        const result = await preview(fresh, 200, action);
+        assert.equal(paymentState(fresh).proofs, 0);
+        if (claim === "higher ID held") {
+          assert.equal(result.status, "ready");
+          assert.equal(result.call.method, action === "renew" ? "renew" : "register");
+          assert.equal(paymentState(high).proofs, 1);
+          assert.equal(paymentState(high).held, 0);
+          assert.equal(paymentState(low).proofs, 0);
+          assert.equal(paymentState(low).held, 0);
+          assert.equal(paymentState(low).conflict, "already_consumed");
+        } else {
+          assert.equal(result.reason, "reconcile_previous_payment");
+          assert.deepEqual([paymentState(low), paymentState(high)], before);
+          if (owner) assert.equal(paymentState(owner).proofs, 1);
+        }
+      });
+    }
+  }
+
   await scenario("a shared hash cannot release an independent hold on the other quote", async () => {
     const first = await buy();
     const approval = await preview(first);

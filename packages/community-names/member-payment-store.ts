@@ -133,7 +133,10 @@ export function paymentStore(path: string) {
           for (const proof of progress.confirmed.slice(plan.progress.confirmed.length)) {
             check(consume(plan, proof), "already_consumed");
           }
-          for (const { plan: prior, progress: state } of verified ?? []) {
+          // Only an unheld duplicate can yield its claim to a shared receipt.
+          const ordered = (verified ?? []).toSorted((a, b) =>
+            Number(Boolean(b.plan.progress.hold)) - Number(Boolean(a.plan.progress.hold)));
+          for (const { plan: prior, progress: state } of ordered) {
             if (encode(state) === encode(prior.progress)) continue;
             let resolved = state;
             for (const proof of state.confirmed.slice(prior.progress.confirmed.length)) {
