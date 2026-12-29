@@ -34,6 +34,9 @@ import { openSongs } from "./public-song-feed.ts";
 
 /** The opening is given up after this long. The full check runs beside it. */
 const LIMIT_MS = 5_000;
+/** Round-1 chain reads must finish inside the opening deadline so a completely
+ * silent connection can still open saved state before the 5 s limit expires. */
+const ROUND1_LIMIT_MS = 3_500;
 
 interface OpeningInput {
   store: PublicResultStore;
@@ -61,6 +64,7 @@ interface OpeningInput {
 export async function openCheckedState(input: OpeningInput): Promise<"opened" | "nothing"> {
   let timer: ReturnType<typeof setTimeout> | undefined,
     expired = false;
+  const deadline = Date.now() + LIMIT_MS;
   const late = new Promise<"nothing">((done) => {
     timer = setTimeout(() => {
       expired = true;
@@ -69,7 +73,7 @@ export async function openCheckedState(input: OpeningInput): Promise<"opened" | 
   });
   return input.store.opening(() =>
     Promise.race([
-      open(input, input.store.now(), () => expired).catch(() => {
+      open(input, input.store.now(), deadline, () => expired).catch(() => {
         console.error("public_checked_state_not_opened");
         return "nothing" as const;
       }),
@@ -80,7 +84,7 @@ export async function openCheckedState(input: OpeningInput): Promise<"opened" | 
 
 /** Everything opened is as old as `at`, the start of the opening: older than any
  * check or refusal of this process. Once given up, it fills nothing any more. */
-async function open(input: OpeningInput, at: number, expired: () => boolean) {
+async function open(input: OpeningInput, at: number, deadline: number, expired: () => boolean) {
   const { store, db, bucket, directory, posts, origin } = input,
     installed = (value: CommunityConfig) => {
       const config = validateWeb2Configuration(value, directory);
@@ -117,7 +121,7 @@ async function open(input: OpeningInput, at: number, expired: () => boolean) {
     ]);
     let judge: Awaited<ReturnType<typeof changesSince>> | undefined;
     try {
-      judge = await changesSince(input, state, expected, [...asked]);
+      judge = await changesSince(input, state, expected, [...asked], deadline);
     } catch (error) {
       // Only open without live confirmation when the chain could not be reached
       // at all on the opening round, never on a refusal, reorg, lagging node,
@@ -126,6 +130,8 @@ async function open(input: OpeningInput, at: number, expired: () => boolean) {
         input.allowOutage === false ||
         !(error instanceof ChainSilent) ||
         expired() ||
+        !Number.isSafeInteger(state.savedAt) ||
+        state.savedAt <= 0 ||
         at < state.savedAt ||
         at - state.savedAt > PUBLIC_RESULT_OUTAGE_MAX_MS
       )
@@ -231,34 +237,61 @@ async function changesSince(
   state: CheckedState,
   expected: ReadonlyMap<string, Expected>,
   postIds: readonly string[],
+  deadline: number,
 ) {
   const { client, directory, posts } = input,
     config = state.configuration.value,
-    { communityId } = directory;
-  const [chainId, latest, safe] = await together([
-    client.getChainId(),
-    client.getBlock({ blockTag: "latest" }),
-    client.getBlock({ blockTag: "safe" }),
-  ]).catch((error: unknown): never => {
-    if (!(error instanceof CommunityError) && chainUnreachable(error))
-      throw new ChainSilent("chain_silent", { cause: error });
-    throw error;
+    { communityId } = directory,
+    { configuration, songs } = state;
+  const round1Ms = Math.max(1, Math.min(ROUND1_LIMIT_MS, deadline - Date.now() - 500));
+  let round1Timer: ReturnType<typeof setTimeout> | undefined;
+  const round1Timeout = new Promise<never>((_, reject) => {
+    round1Timer = setTimeout(() => reject(new ChainSilent("chain_silent")), round1Ms);
   });
+  const bounded = <T>(work: Promise<T>): Promise<T> => Promise.race([work, round1Timeout]);
+  const [chainIdResult, latestResult, safeResult] = await Promise.allSettled([
+    bounded(client.getChainId()),
+    bounded(client.getBlock({ blockTag: "latest" })),
+    bounded(client.getBlock({ blockTag: "safe" })),
+  ]).finally(() => clearTimeout(round1Timer));
   const seconds = BigInt(Math.floor((input.now ?? Date.now)() / 1000));
-  insist(chainId === directory.chainId, "wrong_application_chain", 503);
-  // An older safe block only means a chain that is slow to confirm.
-  insist(
-    newestIsYoung(latest.timestamp, seconds, input.maxSafeBlockAgeSeconds) &&
-      seconds >= safe.timestamp,
-    "community_authority_unavailable",
-    503,
+  // Individual replies take priority over silence so a wrong chain ID, stale
+  // block, future safe block, or lagging node never opens saved state.
+  if (chainIdResult.status === "fulfilled") {
+    insist(chainIdResult.value === directory.chainId, "wrong_application_chain", 503);
+  }
+  if (latestResult.status === "fulfilled") {
+    const latest = latestResult.value;
+    insist(
+      newestIsYoung(latest.timestamp, seconds, input.maxSafeBlockAgeSeconds),
+      "community_authority_unavailable",
+      503,
+    );
+    const through = latest.number - 1n;
+    insist(
+      BigInt(configuration.block.number) <= through && BigInt(songs.block.number) <= through,
+      "public_checked_state_ahead",
+      503,
+    );
+  }
+  if (safeResult.status === "fulfilled") {
+    insist(seconds >= safeResult.value.timestamp, "community_authority_unavailable", 503);
+  }
+  const failures = [chainIdResult, latestResult, safeResult].flatMap((result) =>
+    result.status === "rejected" ? [result.reason as unknown] : [],
   );
+  if (failures.length > 0) {
+    const refusal = failures.find(
+      (error) => error instanceof CommunityError || !chainUnreachable(error),
+    );
+    if (refusal !== undefined) throw refusal;
+    throw new ChainSilent("chain_silent", { cause: failures[0] });
+  }
+  const latest = (latestResult as PromiseFulfilledResult<Awaited<ReturnType<PublicClient["getBlock"]>>>).value;
   // One block back, as for every read of posts: not every node has the newest.
   const through = latest.number - 1n,
     at = { blockHash: latest.parentHash, requireCanonical: true } as const,
-    known = (block: SavedBlock) => BigInt(block.number) <= through,
-    { configuration, songs } = state;
-  insist(known(configuration.block) && known(songs.block), "public_checked_state_ahead", 503);
+    known = (block: SavedBlock) => BigInt(block.number) <= through;
   const heights = [
     ...new Set(
       [configuration.block, songs.block, ...state.clips.map((clip) => clip.block)]

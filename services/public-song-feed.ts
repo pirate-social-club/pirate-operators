@@ -19,8 +19,11 @@ import {
   localSongs,
   observeConfiguration,
   retireCommunity,
+  retireRefusedSong,
   settledSongs,
   snapshotSongGenerations,
+  songAudioCurrent,
+  songGenerationFromSnapshot,
 } from "./public-result-local.ts";
 
 /** One per process, shared by its requests and its scheduler tick. */
@@ -192,8 +195,9 @@ export function openSongs(
   provedAt?: number,
   outageOpened = false,
 ) {
+  if (outageOpened && (!Number.isSafeInteger(provedAt) || provedAt! <= 0)) return;
   const { config } = opening,
-    verifiedAt = outageOpened ? (provedAt ?? at) : at - OPENED_AGE_MS;
+    verifiedAt = outageOpened ? provedAt! : at - OPENED_AGE_MS;
   store.putOpened(
     configurationKey(config.communityId),
     { ...opening, opened: true },
@@ -257,8 +261,18 @@ export async function publicSongFeed(
         older: await newestSongsEnd(db, communityId),
       }));
       const currentAuthority = () => accepted && authorityCurrent(store, config, authGen);
-      check.guard?.(currentAuthority);
-      if (settled && currentAuthority()) {
+      const songsCurrent = () =>
+        value.views.every((view) =>
+          songAudioCurrent(
+            store,
+            communityId,
+            view.manifest.postId,
+            songGenerationFromSnapshot(beforeSongGens, view.manifest.postId),
+          ),
+        );
+      const currentProof = () => currentAuthority() && songsCurrent();
+      check.guard?.(currentProof);
+      if (settled && currentProof()) {
         keepSongs(store, config, songs, value.published, check.startedAt);
         const state = localSongState(songs);
         for (const view of value.views) {
@@ -359,14 +373,23 @@ export async function publicSongPage(
       { ...input, configuration: attempt.configuration, reads: attempt.reads },
       check,
     );
-    const { value, songs, settled } = await settledSongs(db, communityId, () =>
-      watched(() => publicSongViewsAt(db, config, { ...attempt.reads, artwork: undefined }, false, "posted", postId)),
-    );
-    insist(value.views.length === 1, "public_song_not_found", 404);
-    const currentAuthority = () => accepted && authorityCurrent(store, config, authGen);
-    check.guard?.(currentAuthority);
-    if (!settled || !currentAuthority()) check.incomplete();
-    return { config, view: value.views[0]!, rowHash: localSongState(songs).hash(postId) };
+    try {
+      const { value, songs, settled } = await settledSongs(db, communityId, () =>
+        watched(() => publicSongViewsAt(db, config, { ...attempt.reads, artwork: undefined }, false, "posted", postId)),
+      );
+      insist(value.views.length === 1, "public_song_not_found", 404);
+      const currentAuthority = () => accepted && authorityCurrent(store, config, authGen);
+      check.guard?.(currentAuthority);
+      if (!settled || !currentAuthority()) check.incomplete();
+      return { config, view: value.views[0]!, rowHash: localSongState(songs).hash(postId) };
+    } catch (error) {
+      if (!store.unreachable(error) && accepted && authorityCurrent(store, config, authGen)) {
+        retireRefusedSong(store, communityId, postId, check.startedAt, {
+          inLocal: state.active(postId),
+        });
+      }
+      throw error;
+    }
   };
   const found = await store
     .read<KeptSongView>(key, prove, input.background, {

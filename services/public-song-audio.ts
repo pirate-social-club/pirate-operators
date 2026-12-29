@@ -15,6 +15,7 @@ import {
   clearSongAudioRefusal,
   invalidateSongAudio,
   observeConfiguration,
+  retireRefusedSong,
   retireSongAudio,
   songAudioCurrent,
   songAudioGeneration,
@@ -604,7 +605,7 @@ export async function publicSongAudio(
         ) {
           if (stillValid()) {
             if (error instanceof CommunityError && error.status === 404) {
-              retireSongAudio(store, communityId, postId, attemptStartedAt, true);
+              retireRefusedSong(store, communityId, postId, attemptStartedAt, { selfActiveAudio: true });
             } else {
               invalidateSongAudio(store, communityId, postId, true);
             }
@@ -616,7 +617,7 @@ export async function publicSongAudio(
       }
       if (records.length !== 1) {
         if (!provisional && stillValid()) {
-          retireSongAudio(store, communityId, postId, attemptStartedAt, true);
+          retireRefusedSong(store, communityId, postId, attemptStartedAt, { selfActiveAudio: true });
         } else {
           check.incomplete();
         }

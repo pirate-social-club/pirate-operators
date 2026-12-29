@@ -337,14 +337,16 @@ function advanceSongAudioGeneration(
   communityId: string,
   postId: string,
   selfActive: boolean,
+  force = false,
 ): CommunityAuthorityState | undefined {
   const state = communityAuthorityState(store, communityId);
   const audioKey = `songaudio:${communityId}:${postId}`;
   const activeOthers = (state.activeSongs.get(postId) ?? 0) > (selfActive ? 1 : 0);
   const tracked =
+    force ||
     state.knownSongs.has(postId) ||
     state.songs.has(postId) ||
-    store.peek(audioKey) !== undefined ||
+    store.peekOutage(audioKey) !== undefined ||
     activeOthers ||
     state.activeFeeds > 0;
   if (!tracked) return undefined;
@@ -391,6 +393,90 @@ export function retireSongAudio(
   if (!state) return;
   lruAdd(state.refusedSongs, postId);
   store.refuse(`songaudio:${communityId}:${postId}`, since);
+}
+
+/** Invalidates kept and in-flight proofs across the feed, song views, audio,
+ * kept song facts, and dependent clips when the chain refuses one song, and
+ * marks the feed refused so saved state is removed instead of preserving it. */
+export function retireRefusedSong(
+  store: PublicResultStore,
+  communityId: string,
+  postId: string,
+  since: number,
+  options?: { readonly inLocal?: boolean; readonly selfActiveAudio?: boolean },
+) {
+  const state = communityAuthorityState(store, communityId);
+  const songsKey = `songs:${communityId}`;
+  let retiredFeed = false;
+  let retiredClip = false;
+  let retiredAny = false;
+  store.retire((value) => {
+    if (!value || typeof value !== "object") return false;
+    const entry = value as {
+      config?: CommunityConfig;
+      posts?: readonly { readonly manifest?: { readonly postId?: string } }[];
+      view?: { readonly manifest?: { readonly postId?: string } };
+      record?: string | { readonly post?: { readonly postId?: string } };
+      value?: unknown;
+    };
+    if (entry.config?.communityId !== communityId) return false;
+    if (Array.isArray(entry.posts) && entry.posts.some((post) => post.manifest?.postId === postId)) {
+      retiredFeed = true;
+      retiredAny = true;
+      return true;
+    }
+    if (entry.view?.manifest?.postId === postId) {
+      retiredAny = true;
+      return true;
+    }
+    if (typeof entry.record === "string" && entry.record.includes(`"postId":"${postId}"`)) {
+      retiredClip = true;
+      retiredAny = true;
+      return true;
+    }
+    if (entry.record && typeof entry.record === "object" && entry.record.post?.postId === postId) {
+      retiredAny = true;
+      return true;
+    }
+    if (
+      Array.isArray(entry.value) &&
+      entry.value.some((item) => (item as { post?: { postId?: string } })?.post?.postId === postId)
+    ) {
+      retiredAny = true;
+      return true;
+    }
+    return false;
+  }, since);
+  if (retiredClip) {
+    store.retire((value) => {
+      if (!value || typeof value !== "object") return false;
+      const entry = value as { config?: CommunityConfig; whole?: unknown };
+      return entry.config?.communityId === communityId && typeof entry.whole === "boolean";
+    }, since);
+  }
+  const relevant =
+    retiredFeed ||
+    retiredAny ||
+    options?.inLocal === true ||
+    state.activeFeeds > 0 ||
+    state.knownSongs.has(postId) ||
+    state.songs.has(postId);
+  if (relevant) {
+    const advanced = advanceSongAudioGeneration(
+      store,
+      communityId,
+      postId,
+      options?.selfActiveAudio === true,
+      true,
+    );
+    if (advanced) lruAdd(advanced.refusedSongs, postId);
+    store.refuse(songsKey, since);
+    store.refuse(`songview:${communityId}:${postId}`, since);
+    store.refuse(`songaudio:${communityId}:${postId}`, since);
+    store.refuse(`song:${communityId}:${postId}`, since);
+    store.refuse(`songfacts:${communityId}:${postId}`, since);
+    store.refuse(`songdance:${communityId}:${postId}`, since);
+  }
 }
 
 /** Marks a song as validly proved and clears any prior refusal marker. */

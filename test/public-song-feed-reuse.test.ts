@@ -9,7 +9,7 @@ import { LIVE_BROADCAST_VERSION } from "../packages/community/live.ts";
 import { chainUnreachable } from "../services/public-chain-watch.ts";
 import { localSongs } from "../services/public-result-local.ts";
 import { PUBLIC_RESULT_OUTAGE_MAX_MS, PublicResultStore } from "../services/public-result-store.ts";
-import { createPublicResults } from "../services/public-song-feed.ts";
+import { createPublicResults, heldSongs } from "../services/public-song-feed.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
 test("the public song feed is reused, refreshed and withdrawn as agreed", { timeout: 180_000 }, async (t) => {
@@ -164,6 +164,57 @@ test("the public song feed is reused, refreshed and withdrawn as agreed", { time
     env.PUBLIC_RESULTS = createPublicResults(() => now);
     await feed();
     await refreshed();
+  });
+
+  await t.test("a chain refusal on a song page invalidates the feed, blocks saving, and never returns during silence", async () => {
+    const { communityId } = f.application.configuration(),
+      store = env.PUBLIC_RESULTS!;
+    const before = await feed();
+    await refreshed();
+    assert.equal(before.status, 200);
+    assert.equal(before.posts, 1);
+    const postId = ((JSON.parse(before.text) as { posts: { manifest: { postId: string } }[] }).posts[0]!).manifest.postId;
+    assert.notEqual(heldSongs(store, communityId), "refused");
+    assert.ok(heldSongs(store, communityId));
+
+    // Expire the per-song view past 90 s (while the feed itself is still kept)
+    // and have the chain refuse this song's receipt on its song page.
+    store.drop(`songview:${communityId}:${postId}`);
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (target, init) => {
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : [];
+      const calls = (Array.isArray(body) ? body : [body]) as { id: number; method?: string }[];
+      const receiptIds = new Set(
+        calls.filter((call) => call.method === "eth_getTransactionReceipt").map((call) => call.id),
+      );
+      if (!receiptIds.size) return realFetch(target, init);
+      const response = await realFetch(target, init);
+      const payload = (await response.json()) as { id: number } | { id: number }[];
+      const refuse = (item: { id: number }) =>
+        receiptIds.has(item.id) ? { jsonrpc: "2.0", id: item.id, result: null } : item;
+      return Response.json(Array.isArray(payload) ? payload.map(refuse) : refuse(payload), { status: response.status });
+    };
+    try {
+      const songPage = await f.application.fetch(`/api/public/posts/${postId}`);
+      assert.notEqual(songPage.status, 200);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+
+    assert.equal(heldSongs(store, communityId), "refused", "feed must be marked refused so saved state is removed");
+    // An hour later during chain silence, the refused song must NOT come back into the feed.
+    f.chain.unavailable(true);
+    now += 60 * 60_000;
+    const duringSilence = await feed();
+    await refreshed();
+    f.chain.unavailable(false);
+    assert.notEqual(duringSilence.status, 200, "refused song must not be served from the feed during silence");
+
+    // Recover fresh feed for the remaining subtests.
+    const recovered = await feed();
+    await refreshed();
+    assert.equal(recovered.status, 200);
+    assert.equal(recovered.posts, 1);
   });
 
   await t.test("a song removed from the community's database is gone on the owner's next request", async () => {

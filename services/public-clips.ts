@@ -122,20 +122,23 @@ export function openClips(
   provedAt?: number,
   outageOpened = false,
 ) {
+  if (outageOpened && (!Number.isSafeInteger(provedAt) || provedAt! <= 0)) return;
   const key = keys(config.communityId),
-    verifiedAt = outageOpened ? (provedAt ?? at) : at - OPENED_AGE_MS,
+    verifiedAt = outageOpened ? provedAt! : at - OPENED_AGE_MS,
     complete = clips.some(({ proof }) => proof) && clips.every(({ proof, refused }) => proof || refused);
   for (const { record, proof, provedAt: clipProvedAt, refused } of clips) {
     const known: Refused = { config, record: canonical(withoutTrimNote(record)), songs, opened: true };
-    if (proof)
+    if (proof) {
+      const clipStamp =
+        Number.isSafeInteger(clipProvedAt) && clipProvedAt! > 0 ? clipProvedAt! : provedAt;
       store.putOpened(
         key.clip(record.id),
         { ...known, ...proof },
-        outageOpened ? (clipProvedAt ?? provedAt ?? at) : verifiedAt,
-        clipProvedAt ?? provedAt,
+        outageOpened ? clipStamp! : verifiedAt,
+        clipStamp,
         outageOpened,
       );
-    else if (complete && refused && !store.peek(key.clip(record.id)))
+    } else if (complete && refused && !store.peek(key.clip(record.id)))
       store.putOpened(key.refused(record.id), known, verifiedAt, provedAt, outageOpened);
   }
   const page: Page = { config, whole: false };

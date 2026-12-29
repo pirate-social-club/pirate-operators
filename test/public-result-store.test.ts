@@ -708,3 +708,114 @@ test("cold visitor with nothing stored gets a fast 503 within coldWaitMs instead
   );
   assert.equal(now - start, PUBLIC_RESULT_COLD_WAIT_MS);
 });
+
+test("local contention past coldWaitMs neither declares an outage nor serves an hour-old answer", async () => {
+  let now = 1_000_000;
+  const store = new PublicResultStore({
+    now: () => now,
+    unreachable: (error) => error === timeout,
+    places: { feed: 1 },
+    coldWaitMs: PUBLIC_RESULT_COLD_WAIT_MS,
+    wait: () => {
+      now += 1_000;
+      return settle();
+    },
+  });
+  await store.read("feed:a", async () => "hour-old", () => {}, { outage: true });
+  now += 60 * 60_000; // 1 hour later, no chain outage observed
+  assert.equal(store.isOutage(), false);
+
+  // Occupy the single feed place with slow local work on another key.
+  let releaseBlocker!: (value: string) => void;
+  const blocker = store.read(
+    "feed:b",
+    () => new Promise<string>((resolve) => { releaseBlocker = resolve; }),
+    () => {},
+    { outage: true },
+  );
+  let attemptedA = 0;
+  await assert.rejects(
+    store.read(
+      "feed:a",
+      async () => {
+        attemptedA++;
+        return "fresh";
+      },
+      () => {},
+      { outage: true },
+    ),
+    (err: unknown) => err instanceof CommunityError && err.code === "community_authority_unavailable",
+  );
+  assert.equal(attemptedA, 0, "local contention prevented attempting feed:a");
+  assert.equal(store.isOutage(), false, "contention alone must not declare a chain outage");
+  releaseBlocker("b");
+  await blocker;
+
+  // A slow check that has not failed as unreachable also must not declare an outage at coldWaitMs.
+  let releaseSlow!: (value: string) => void;
+  await assert.rejects(
+    store.read(
+      "feed:a",
+      () => new Promise<string>((resolve) => { releaseSlow = resolve; }),
+      () => {},
+      { outage: true },
+    ),
+    (err: unknown) => err instanceof CommunityError && err.code === "community_authority_unavailable",
+  );
+  assert.equal(store.isOutage(), false, "a slow unfinished check must not declare an outage");
+  releaseSlow("slow-done");
+  await settle();
+});
+
+test("outage cooldown applies immediately after the first unreachable result on a recently verified answer", async () => {
+  const f = setup();
+  await f.hold("one");
+  f.pass(20_000); // Past 15 s fresh window, still within 90 s (not stale)
+  assert.equal(await f.store.read("feed", f.verify, () => {}, { outage: true }), "one");
+  assert.equal(f.runs.length, 2);
+  f.runs[1]!.reject(timeout);
+  await settle();
+
+  // Eight reads over eight seconds during the 60 s cooldown must not start extra retries.
+  for (let i = 0; i < 8; i++) {
+    f.pass(1_000);
+    assert.equal(await f.store.read("feed", f.verify, () => {}, { outage: true }), "one");
+  }
+  assert.equal(f.runs.length, 2, "cooldown applies right after the first unreachable result");
+
+  // Once the 60 s cooldown elapses, the next read starts one calm retry.
+  f.pass(PUBLIC_RESULT_OUTAGE_RETRY_MS - 8_000);
+  assert.equal(await f.store.read("feed", f.verify, () => {}, { outage: true }), "one");
+  assert.equal(f.runs.length, 3);
+  f.runs[2]!.resolve("two");
+  await settle();
+});
+
+test("outage retry map sweeps expired records and stays bounded by limit", async () => {
+  let now = 1_000_000;
+  const store = new PublicResultStore({
+    now: () => now,
+    unreachable: (error) => error === timeout,
+    limit: 4,
+    outageRetryMs: PUBLIC_RESULT_OUTAGE_RETRY_MS,
+    wait: settle,
+  });
+
+  // Fail 16 distinct keys with zero cached answers; only the latest 4 may stay in the retry map.
+  for (let i = 0; i < 16; i++) {
+    await assert.rejects(
+      store.read(`k:${i}`, async () => { throw timeout; }, () => {}, { outage: true }),
+      timeout,
+    );
+  }
+  const retryMap = (store as unknown as { retryNotBefore: Map<string, number> }).retryNotBefore;
+  assert.equal(retryMap.size, 4, "retry map must be bounded by limit");
+
+  // Advance past cooldown and note one more unreachable key: all expired records are swept.
+  now += PUBLIC_RESULT_OUTAGE_RETRY_MS + 1;
+  await assert.rejects(
+    store.read("k:fresh", async () => { throw timeout; }, () => {}, { outage: true }),
+    timeout,
+  );
+  assert.equal(retryMap.size, 1, "expired retry records must be swept");
+});

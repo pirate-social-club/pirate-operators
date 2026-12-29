@@ -752,9 +752,9 @@ function CommunityPage(props: {
     try {
       // The feed does not list this one, so it is read again by itself.
       if (olderSongs.drop(postId)) await readLinkedSong(postId);
-      const next = await readFeed();
+      const { feed: next, stale } = await readFeed();
       if (gen === bootGeneration && next.communityId === boot()?.communityId && isValidFeedPosts(next.posts))
-        showFeed(read, next);
+        showFeed(read, next, stale);
     } catch {
       toast.info("Saved. Reload to see it.");
     }
@@ -967,7 +967,10 @@ function CommunityPage(props: {
    * shown after: from a link to an older one, or because somebody scrolled. */
   const olderSongs = createOlderSongs(async (after) => {
     const communityId = boot()?.communityId,
-      page = await get<CommunitySongPage>(`/api/public/songs?after=${after}`, { timeoutMs: 20_000 });
+      page = await get<CommunitySongPage>(`/api/public/songs?after=${after}`, {
+        timeoutMs: 20_000,
+        onResponse: notePublicStale,
+      });
     if (
       page.schema !== "pirate.community-songs/1" ||
       page.communityId !== communityId ||
@@ -1012,7 +1015,10 @@ function CommunityPage(props: {
     if (!mayBeOlderSong(postId)) return;
     let song: unknown;
     try {
-      song = await get<unknown>(`/api/public/posts/${postId}`, { timeoutMs: 20_000 });
+      song = await get<unknown>(`/api/public/posts/${postId}`, {
+        timeoutMs: 20_000,
+        onResponse: notePublicStale,
+      });
     } catch (failure) {
       if (!(failure instanceof CommunityRequestError && failure.status === 404)) throw failure;
       // A generic file or gateway 404 is not a song lookup result.
@@ -1571,19 +1577,25 @@ function CommunityPage(props: {
   let feedLeft = false;
   /** What is on show is read again once it is this old. */
   const FEED_FRESH_MS = 15_000;
-  async function readFeed(): Promise<CommunityFeed> {
+  async function readFeed(): Promise<{ feed: CommunityFeed; stale: boolean }> {
     feedReadsOpen++;
+    let stale = false;
     try {
       // One that never answers must not stop every later read.
-      const next = await get<CommunityFeed>("/api/feed", { timeoutMs: 30_000 });
+      const next = await get<CommunityFeed>("/api/feed", {
+        timeoutMs: 30_000,
+        onResponse(response) {
+          if (isStaleResponse(response)) stale = true;
+        },
+      });
       if (next.communityId === boot()?.communityId) setTelegramBot(next.telegramBot);
-      return next;
+      return { feed: next, stale };
     } finally {
       feedReadsOpen--;
       feedDueAt = performance.now() + FEED_FRESH_MS;
     }
   }
-  function showFeed(read: number, next: CommunityFeed): CommunityFeed {
+  function showFeed(read: number, next: CommunityFeed, stale = false): CommunityFeed {
     const found = feed();
     const before = found?.communityId === next.communityId ? found : null;
     const songs = !before || read >= feedShown;
@@ -1592,8 +1604,15 @@ function CommunityPage(props: {
     if (before && !songs && !live) return before;
     if (songs) {
       feedShown = read;
-      songsShownAt = performance.now();
-      feedDueAt = songsShownAt + FEED_FRESH_MS;
+      if (stale) {
+        setPublicStale(true);
+        updateChainWaiting(true);
+        feedDueAt = performance.now() + FEED_FRESH_MS;
+      } else {
+        songsShownAt = performance.now();
+        feedDueAt = songsShownAt + FEED_FRESH_MS;
+        setPublicStale(false);
+      }
     }
     if (live) liveShown = read;
     const { livePosts, ...rest } = next;
@@ -1674,6 +1693,15 @@ function CommunityPage(props: {
   const [chainWaiting, setChainWaiting] = createSignal(false);
   /** The server served an older proven public answer while the chain is silent. */
   const [publicStale, setPublicStale] = createSignal(false);
+  function isStaleResponse(response: Response) {
+    return response.headers?.get("x-pirate-public-stale") === "1";
+  }
+  function notePublicStale(response: Response) {
+    if (isStaleResponse(response)) {
+      setPublicStale(true);
+      updateChainWaiting(true);
+    }
+  }
   /** Incremented whenever a slow-chain wait clears, so an in-flight sign-in
    * session check cannot miss a recovery that happened while settling. */
   let chainRecoveries = 0;
@@ -1787,7 +1815,7 @@ function CommunityPage(props: {
     const current = parent ? AbortSignal.any([parent, pair.signal]) : pair.signal;
     let sawStale = false;
     const onResponse = (response: Response) => {
-      if (response.headers?.get("x-pirate-public-stale") === "1") sawStale = true;
+      if (isStaleResponse(response)) sawStale = true;
     };
     function publicRead<T>(path: string) {
       current.throwIfAborted();
@@ -1897,7 +1925,7 @@ function CommunityPage(props: {
       typeof community.description === "string" ? community.description : "",
     );
     document.title = communityName;
-    const shown = showFeed(read, posts);
+    const shown = showFeed(read, posts, stale);
     setError(false);
     if (stagedReady) {
       commitCapabilities(gen, stagedCapabilities!.caps);
@@ -2591,12 +2619,12 @@ function CommunityPage(props: {
     ) return;
     feedLeft = false;
     const read = ++feedReads;
-    void readFeed().then((posts) => {
+    void readFeed().then(({ feed: posts, stale }) => {
       if (
         posts.schema === "pirate.community-feed/1" &&
         posts.communityId === boot()?.communityId
       )
-        showFeed(read, posts);
+        showFeed(read, posts, stale);
     }).catch(() => setFeedMisses((count) => count + 1));
   }, 1_000);
   onCleanup(() => clearInterval(feedRefreshTimer));
@@ -2952,7 +2980,7 @@ function CommunityPage(props: {
               if (!owner) return;
               // Never joins a poll: one that is open may predate the post.
               const read = ++feedReads;
-              const posts = await readFeed();
+              const { feed: posts, stale } = await readFeed();
               if (!owner.active()) return;
               if (
                 posts.schema !== "pirate.community-feed/1" ||
@@ -2960,7 +2988,7 @@ function CommunityPage(props: {
                 !isValidFeedPosts(posts.posts)
               )
                 throw new Error("The published feed changed community.");
-              showFeed(read, posts);
+              showFeed(read, posts, stale);
             },
             videos: {
               listed: (id) => publicVideos()?.some((video) => video.id === id) === true,

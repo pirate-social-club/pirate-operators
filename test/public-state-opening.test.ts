@@ -16,7 +16,7 @@ import { openPublicPage } from "../services/community-application.ts";
 import { loadCheckedState, lookedSongs, saveCheckedState, type CheckedState } from "../services/public-checked-state.ts";
 import { localSongs } from "../services/public-result-local.ts";
 import type { PublicResultStore } from "../services/public-result-store.ts";
-import { createPublicResults } from "../services/public-song-feed.ts";
+import { createPublicResults, openSongs } from "../services/public-song-feed.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
 import { web2Admin, web2Other, web2Publisher } from "./fixtures/web2-first-song-chain.ts";
 
@@ -364,6 +364,79 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
     assert.deepEqual(await fromMemory(), { status: [200, 200, 200], songs: 1, clips: ids });
     f.chain.unavailable(false);
     assert.deepEqual(await file(), before);
+  });
+
+  await t.test("a wrong chain ID alongside a timed-out safe-block read opens nothing", async () => {
+    restart();
+    const real = globalThis.fetch;
+    globalThis.fetch = async (target, init) => {
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : [];
+      const calls = (Array.isArray(body) ? body : [body]) as { id: number; method?: string; params?: unknown[] }[];
+      if (calls.some((call) => call.method === "eth_getBlockByNumber" && call.params?.[0] === "safe")) {
+        throw new TypeError("fetch failed");
+      }
+      if (calls.some((call) => call.method === "eth_chainId")) {
+        const answers = calls.map((call) =>
+          call.method === "eth_chainId"
+            ? { jsonrpc: "2.0", id: call.id, result: "0x1" }
+            : { jsonrpc: "2.0", id: call.id, error: { code: -32000, message: "timeout" } },
+        );
+        return Response.json(Array.isArray(body) ? answers : answers[0]);
+      }
+      return real(target, init);
+    };
+    try {
+      assert.equal(await openPublicPage(env), "nothing");
+    } finally {
+      globalThis.fetch = real;
+    }
+    await refused();
+  });
+
+  await t.test("a completely silent connection still opens saved state before the 5 s opening deadline", async () => {
+    restart();
+    const real = globalThis.fetch;
+    let release!: () => void;
+    const held = new Promise<void>((done) => { release = done; });
+    globalThis.fetch = async () => {
+      await held;
+      throw new TypeError("fetch failed");
+    };
+    const started = Date.now();
+    try {
+      assert.equal(await openPublicPage(env), "opened");
+      assert.ok(Date.now() - started < 4_800, "round-1 reads must be bounded inside the 5 s opening deadline");
+    } finally {
+      release();
+      globalThis.fetch = real;
+    }
+    assert.deepEqual(await fromMemory(), { status: [200, 200, 200], songs: 1, clips: ids });
+  });
+
+  await t.test("a saved state without a valid savedAt is rejected and outage opening never fabricates a current timestamp", async () => {
+    const good = await file();
+    const { savedAt: _, ...missingSavedAt } = good;
+    await bucket.put(key, JSON.stringify(missingSavedAt));
+    try {
+      assert.equal(await loadCheckedState(bucket, communityId, () => {}), undefined);
+      restart();
+      f.chain.unavailable(true);
+      assert.equal(await openPublicPage(env), "nothing");
+      f.chain.unavailable(false);
+      await refused();
+      // Direct openSongs with outageOpened=true and no provedAt must not stamp `at`.
+      openSongs(
+        store,
+        { config: good.configuration.value },
+        undefined,
+        now,
+        undefined,
+        true,
+      );
+      assert.equal(store.peekOutage(`configuration:${communityId}`), undefined);
+    } finally {
+      await write(good);
+    }
   });
 
   await t.test("a chain whose newest block is too old opens nothing", async () => {

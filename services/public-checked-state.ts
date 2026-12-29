@@ -290,7 +290,9 @@ export async function loadCheckedState(
     const { configuration, songs, clips } = state;
     if (configuration.value.communityId !== communityId) return;
     installed(configuration.value);
-    return isBlock(configuration.block) &&
+    return Number.isSafeInteger(state.savedAt) &&
+      state.savedAt > 0 &&
+      isBlock(configuration.block) &&
       isBlock(songs.block) &&
       songs.posts.every(({ view, row }) => isHash(view.manifest.postId) && isHash(row)) &&
       clips.every(
@@ -302,7 +304,8 @@ export async function loadCheckedState(
           isHash(clip.song) &&
           isHash(clip.published.sha256) &&
           isBlock(clip.block) &&
-          Number.isSafeInteger(clip.provedAt),
+          Number.isSafeInteger(clip.provedAt) &&
+          clip.provedAt > 0,
       ) &&
       (state.looked === undefined ||
         (!!state.looked && Array.isArray(state.looked.songs) && state.looked.songs.every(text) &&

@@ -160,7 +160,17 @@ export class PublicResultStore {
   noteOutage(key?: string) {
     const now = this.now();
     if (this.outageSince === undefined || now < this.outageSince) this.outageSince = now;
-    if (key !== undefined) this.retryNotBefore.set(key, now + this.outageRetryMs);
+    if (key !== undefined) {
+      for (const [other, until] of this.retryNotBefore) {
+        if (now >= until || now < until - this.outageRetryMs) this.retryNotBefore.delete(other);
+      }
+      this.retryNotBefore.delete(key);
+      this.retryNotBefore.set(key, now + this.outageRetryMs);
+      for (const oldest of this.retryNotBefore.keys()) {
+        if (this.retryNotBefore.size <= this.limit) break;
+        this.retryNotBefore.delete(oldest);
+      }
+    }
   }
 
   /** Maximum age currently permitted for a public outage-eligible proof. */
@@ -200,7 +210,7 @@ export class PublicResultStore {
       if (stale) options?.onStale?.();
       if (
         (entry.outageOpened || !this.held(key, PUBLIC_RESULT_FRESH_MS - 1)) &&
-        (!allowOutage || !stale || this.mayRetryNow(key))
+        (!allowOutage || this.mayRetryNow(key))
       )
         background(this.refresh(key, verify));
       return entry.value as T;
@@ -223,11 +233,12 @@ export class PublicResultStore {
       )
         break;
       if (coldLimit !== undefined && waited >= coldLimit) {
-        const fallback = this.held(key, this.outageMaxMs);
-        if (fallback) {
-          this.noteOutage(key);
-          if (this.isStale(fallback)) options?.onStale?.();
-          return fallback.value as T;
+        if (this.isOutage()) {
+          const fallback = this.held(key, this.outageMaxMs);
+          if (fallback) {
+            if (this.isStale(fallback)) options?.onStale?.();
+            return fallback.value as T;
+          }
         }
         throw new CommunityError("community_authority_unavailable", 503);
       }
@@ -242,7 +253,7 @@ export class PublicResultStore {
       if (
         opening &&
         (found.outageOpened || !this.held(key, PUBLIC_RESULT_FRESH_MS - 1)) &&
-        (!allowOutage || !stale || this.mayRetryNow(key))
+        (!allowOutage || this.mayRetryNow(key))
       )
         background(this.refresh(key, verify));
       return found.value as T;
@@ -285,11 +296,12 @@ export class PublicResultStore {
     const guard = async (): Promise<T> => {
       while (!ended) {
         if (this.now() - since >= limit) {
-          const fallback = allowOutage ? this.held(key, this.outageMaxMs) : undefined;
-          if (fallback) {
-            this.noteOutage(key);
-            if (this.isStale(fallback)) onStale?.();
-            return fallback.value as T;
+          if (allowOutage && this.isOutage()) {
+            const fallback = this.held(key, this.outageMaxMs);
+            if (fallback) {
+              if (this.isStale(fallback)) onStale?.();
+              return fallback.value as T;
+            }
           }
           throw new CommunityError("community_authority_unavailable", 503);
         }
@@ -455,6 +467,13 @@ export class PublicResultStore {
       return false;
     this.entries.delete(key);
     this.retryNotBefore.delete(key);
+    const runs = this.running.get(key);
+    if (runs) {
+      for (const run of runs) {
+        if (run.startedAt <= since) runs.delete(run);
+      }
+      if (!runs.size) this.running.delete(key);
+    }
     for (const [other, floor] of this.floors)
       if (this.now() - floor > PUBLIC_RESULT_MAX_MS + LOST_MS) this.floors.delete(other);
     this.floors.set(key, Math.max(since, this.floors.get(key) ?? since));

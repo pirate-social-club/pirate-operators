@@ -35,6 +35,8 @@ let server: {
   communityFailures?: number;
   /** Held until the community is read, or fails to be. */
   community?: Promise<void>;
+  /** Whether /api/feed responds with X-Pirate-Public-Stale: 1. */
+  feedStale?: boolean;
 };
 /** Every path asked for, in order. */
 let asked: string[] = [];
@@ -66,7 +68,11 @@ async function answer(input: RequestInfo | URL): Promise<Response> {
   if (url.pathname === "/api/public/community") return Response.json({ communityId: id, name: "Harbor Collective", posts: [] });
   if (url.pathname === "/api/live/posts")
     return Response.json({ schema: "pirate.community-live-posts/1", communityId: id, livePosts: [] });
-  if (url.pathname === "/api/feed") return Response.json({ schema: "pirate.community-feed/1", communityId: id, posts: [] });
+  if (url.pathname === "/api/feed")
+    return Response.json(
+      { schema: "pirate.community-feed/1", communityId: id, posts: [] },
+      server.feedStale ? { headers: { "X-Pirate-Public-Stale": "1" } } : undefined,
+    );
   if (url.pathname === "/api/capabilities") await server.capabilities;
   if (url.pathname === "/api/capabilities")
     return Response.json({ schema: "pirate.community-capabilities/1", signIn: true, upload: true, publication: true,
@@ -364,5 +370,26 @@ test.each(["ready", "stalled"])("a shared watch keeps its player and existing se
     expect(asked.some(path => path.startsWith("/api/live-chat/"))).toBe(false);
   } finally {
     vi.doUnmock("../src/media/live-watch.tsx");
+  }
+});
+
+test("automatic feed refresh shows the waiting notice on X-Pirate-Public-Stale and clears it when fresh again", async () => {
+  let perfOffset = 0;
+  const realPerfNow = performance.now.bind(performance);
+  const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => realPerfNow() + perfOffset);
+  try {
+    await open({ feedStale: false }, "/");
+    await until(() => text().includes("Harbor Collective"));
+    expect(text()).not.toContain("Waiting for the network");
+
+    server.feedStale = true;
+    perfOffset += 20_000;
+    await until(() => times("/api/feed") >= 1 && text().includes("Waiting for the network"));
+
+    server.feedStale = false;
+    perfOffset += 20_000;
+    await until(() => times("/api/feed") >= 2 && !text().includes("Waiting for the network"));
+  } finally {
+    perfSpy.mockRestore();
   }
 });
