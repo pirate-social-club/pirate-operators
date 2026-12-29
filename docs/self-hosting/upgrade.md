@@ -10,7 +10,7 @@ An update waits or refuses while any of these are active: a running or preparing
 
 During the switch the site is usually away for 1–2 minutes (up to 10 minutes more if the network is slow to confirm a block after the stop). Member sessions survive and open pages reconnect by themselves.
 
-Before the new version opens, a failed check automatically returns the old version with all its data. Once the new version opens, there is no way back in place on a site with paid Live or comments and votes—only forward to a repaired release, keeping all data. Returning on a fresh server from an older encrypted copy pulled before the upgrade loses everything created since that copy and requires destroying the old server first; read [What is lost](community-return.md#what-is-lost) before you decide.
+Before the new version opens, a failed check automatically returns the old version with all its data. Once the new version opens, there is no way back in place on a site with paid Live or comments and votes—only forward to a repaired release, keeping all data. Returning on a fresh server from an older encrypted copy pulled before the upgrade can lose what was created since that copy, and the old server must be destroyed first; read [What is lost](community-return.md#what-is-lost) before you decide.
 
 Right before each upgrade, [pull a copy](community-copy.md#every-day-pull-a-copy) of the community to your own computer, and keep the release that belongs to it outside the server until a copy of the upgraded site has been pulled and opened ([what to keep outside the server](../BARE-SERVER-GUIDE.md#what-to-keep-outside-the-server)). While an upgrade is open, no copy can be made.
 
