@@ -96,8 +96,11 @@ export function NameAuction(props: {
   outbid?: string;
   /** Once it has ended: what it means for this member. */
   result?: { readonly label: string; readonly detail: string };
+  /** Money that could not be sent back by itself. It stays here until it is collected. */
+  refund?: string;
+  onRefund?: () => void;
   /** None once it has ended, except for whoever won. */
-  action?: "Bid" | "Buy" | "Handles" | "Cancel auction";
+  action?: "Bid" | "Buy" | "Get name" | "Get refund" | "Handles" | "Cancel auction";
   /** The money is not enough, or an earlier press is still running. */
   disabled?: boolean;
   onAction?: () => void;
@@ -113,6 +116,10 @@ export function NameAuction(props: {
       </Show>
       <Show when={props.result}>
         {(result) => <div role="status"><Rows><Row label={result().label} detail={result().detail} /></Rows></div>}
+      </Show>
+      <Show when={props.refund}>
+        {(amount) => <Rows><Row label="Refund available" detail={amount()}
+          right={<Button size="sm" variant="outline" onClick={() => props.onRefund?.()}>Collect</Button>} /></Rows>}
       </Show>
       <Lines lines={props.facts} />
       <Show when={props.action}>
