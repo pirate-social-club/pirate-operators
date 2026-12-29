@@ -420,6 +420,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
           progress(transfer, chunk.length);
           if (!transfer.upstream.write(chunk)) await once(transfer.upstream, "drain");
         }
+        transfer.stop = undefined;
         transfer.idle.refresh();
         transfer.upstream.end();
         return transfer.done;
