@@ -1816,6 +1816,7 @@ test("Live Anvil V5: paid buy, rollback replays in both orders, empty-DB restart
     payeeAddress: payee,
     royaltyBps: 500,
     salesEnabled: true,
+    authorityLifetimeSeconds: 30n * 86_400n,
     reservedLabels: ["club"],
     premiumLabels: [
       { label: "harbor", price: 25_000_000n, renewalPrice: 5_000_000n },
