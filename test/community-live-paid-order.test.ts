@@ -2542,7 +2542,9 @@ test("paid grace expiry: repeated hangs reach the retry limit, close at the gap,
     "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(2)).first<{status:string;attempts:number}>();
   assert.deepEqual(afterFirst,{status:"failed",attempts:479});
   assert.equal((await f.state()).current.replayPending,true);
-  await assert.rejects(upgradeCheck(t,f),/^Error: web2_live_paid_replay_unsettled/);
+  assert.deepEqual(f.bee.history,[render(manifest(1))],"must not close at the gap before attempt 480");
+  // Because the expired-lease uploading row settled to failed and no closing intent exists yet, the upgrade is not blocked.
+  await upgradeCheck(t,f);
 
   // Second hang counts attempt 480 (reaching MEDIA_ATTEMPT_LIMIT), settles to exhausted failed, closes at the gap, and frees the upgrade.
   await finishesWithin(f.worker().recover(),35_000,"final hanging round must stay bounded");
