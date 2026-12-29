@@ -252,7 +252,7 @@ import { validateOwnerGrant } from "../packages/release/owner-grant.ts";
 import { retireCommunity, retireSongAudio } from "./public-result-local.ts";
 import { practising, publicReading, requireOnlySlow, runningBroadcast, takingAway } from "./public-slow-chain.ts";
 import { createPublicResults, publicOpening, publicSongFeed, publicSongPage } from "./public-song-feed.ts";
-import { CLIPS, saveCheckedState } from "./public-checked-state.ts";
+import { attachCheckedStateBucket, CLIPS, saveCheckedState } from "./public-checked-state.ts";
 import { openCheckedState } from "./public-state-opening.ts";
 import { PUBLIC_WARM_IDLE_MS, warmDuring, warmPublicResults } from "./public-result-warmup.ts";
 import { runCommunityJob, recoverCommunityJobs } from "./community-jobs.ts";
@@ -3282,6 +3282,9 @@ async function communityFetchBusiness(
           };
         }
       : undefined;
+    if (web2 && env.PUBLIC_RESULTS && env.MEDIA) {
+      attachCheckedStateBucket(env.PUBLIC_RESULTS, context.communityId, env.MEDIA);
+    }
     const kept =
       web2 && env.PUBLIC_RESULTS && (request.method === "GET" || request.method === "HEAD")
         ? {

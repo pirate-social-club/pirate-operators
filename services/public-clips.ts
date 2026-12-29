@@ -15,10 +15,12 @@ import { activeCommunityAccount, activeCommunityAccounts } from "./dance-private
 import type { PublicReadPorts } from "./community-public.ts";
 import { reported, watched } from "./public-chain-watch.ts";
 import {
+  isSongRefused,
   localSongs,
   retireCommunity,
   retireOtherConfigurations,
   settledSongs,
+  songRefusalSeq,
 } from "./public-result-local.ts";
 import { OPENED_AGE_MS, type PublicCheck, type PublicResultStore } from "./public-result-store.ts";
 
@@ -171,6 +173,7 @@ export async function publicClipFeed(
       songs = await localSongs(db, communityId);
     return rows.every(
       (row) =>
+        (row.publicSong !== undefined && isSongRefused(store, communityId, row.publicSong.postId)) ||
         same(store.peekOutage<Proof>(key.clip(row.id))?.value, row, songs) ||
         same(store.peekOutage<Refused>(key.refused(row.id))?.value, row, songs),
     );
@@ -196,10 +199,13 @@ export async function publicClipFeed(
     ...(stale ? { stale: true as const } : {}),
     reuse: {
       activeAuthors: (accountIds) => activeCommunityAccounts(db, accountIds),
-      proof: async (record) =>
-        [store.peekOutage<Proof>(key.clip(record.id))?.value, own.get(record.id)].find((known) =>
+      proof: async (record) => {
+        if (record.publicSong && isSongRefused(store, communityId, record.publicSong.postId))
+          return undefined;
+        return [store.peekOutage<Proof>(key.clip(record.id))?.value, own.get(record.id)].find((known) =>
           same(known, record, songs),
-        ),
+        );
+      },
     },
   };
 }
@@ -221,7 +227,8 @@ async function provePage(
 ): Promise<Page> {
   const { store, db, communityId } = input,
     key = keys(communityId),
-    young = input.renew ? YOUNG_FOR_TICK_MS : YOUNG_MS;
+    young = input.renew ? YOUNG_FOR_TICK_MS : YOUNG_MS,
+    startedSeq = songRefusalSeq(store, communityId);
   return proveUnder(input, check, async (config, media) => {
     const {
       value: answers,
@@ -254,10 +261,13 @@ async function provePage(
       if (!settled || answers.some((answer) => answer.refused === false)) check.incomplete();
       for (const { record, clip, refused } of answers) {
         const known: Refused = { config, record: canonical(withoutTrimNote(record)), songs };
-        if (clip) {
+        const songRefused =
+          record.publicSong !== undefined &&
+          isSongRefused(store, communityId, record.publicSong.postId, startedSeq);
+        if (clip && !songRefused) {
           own.set(record.id, { ...known, ...clip });
           if (settled) store.put(key.clip(record.id), { ...known, ...clip }, check.startedAt);
-        } else if (refused) {
+        } else if (refused || songRefused) {
           store.refuse(key.clip(record.id), check.startedAt);
           if (settled) store.put(key.refused(record.id), known, check.startedAt);
         }
@@ -281,33 +291,49 @@ export async function publicClip(
   if (record.publicationConsent !== VIDEO_CONSENT || record.purpose !== "public-feed") return;
   refuseLocally(record, await activeCommunityAccount(db, record), now);
   const held = store.peekOutage<Proof>(key)?.value;
-  if (held && !same(held, record, await localSongs(db, communityId))) store.drop(key);
+  if (
+    (record.publicSong && isSongRefused(store, communityId, record.publicSong.postId)) ||
+    (held && !same(held, record, await localSongs(db, communityId)))
+  )
+    store.drop(key);
   let stale = false;
   const proof = await store
     .read<Proof>(
       key,
-      (check) =>
-        proveUnder(input, check, async (config, media) => {
+      (check) => {
+        const startedSeq = songRefusalSeq(store, communityId);
+        const songStillAllowed = () =>
+          !record.publicSong || !isSongRefused(store, communityId, record.publicSong.postId, startedSeq);
+        check.guard?.(songStillAllowed);
+        return proveUnder(input, check, async (config, media) => {
           const { value, songs, settled } = await settledSongs(db, communityId, () =>
             watched(() => media.provePublicClip(id)),
           );
           return () => {
-            if (!settled) check.incomplete();
+            if (!settled || !songStillAllowed()) check.incomplete();
             return { config, record: canonical(withoutTrimNote(value.record)), songs, ...value.clip };
           };
-        }),
+        });
+      },
       input.background,
       { outage: true, onStale: () => { stale = true; } },
     )
     .catch((error: unknown) => {
       throw reported(error);
     });
+  if (record.publicSong && isSongRefused(store, communityId, record.publicSong.postId)) {
+    store.drop(key);
+    throw new CommunityError("community_authority_unavailable", 503);
+  }
   return {
     config: proof.config,
     ...(stale ? { stale: true as const } : {}),
     reuse: {
       proof: async (record) =>
-        same(proof, record, await localSongs(db, communityId)) ? proof : undefined,
+        !(record.publicSong && isSongRefused(store, communityId, record.publicSong.postId)) &&
+        same(proof, record, await localSongs(db, communityId))
+          ? proof
+          : undefined,
     },
   };
 }

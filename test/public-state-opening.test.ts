@@ -14,7 +14,7 @@ import { postsAbi } from "../packages/community/post-chain.ts";
 import { directoryV3Abi } from "../packages/community/web2-directory.ts";
 import { openPublicPage } from "../services/community-application.ts";
 import { loadCheckedState, lookedSongs, saveCheckedState, type CheckedState } from "../services/public-checked-state.ts";
-import { localSongs } from "../services/public-result-local.ts";
+import { allSongsRefused, localSongs, recordSongRefusal } from "../services/public-result-local.ts";
 import type { PublicResultStore } from "../services/public-result-store.ts";
 import { createPublicResults, openSongs } from "../services/public-song-feed.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
@@ -439,6 +439,96 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
       );
       assert.equal(store.peekOutage(`configuration:${communityId}`), undefined);
     } finally {
+      await write(good);
+    }
+  });
+
+  await t.test("a saved file with an unreadable refusal record counts as all refused", async () => {
+    const good = await file();
+    await bucket.put(key, JSON.stringify({ ...good, refusedSongs: "unreadable" }));
+    try {
+      restart();
+      assert.equal(await openPublicPage(env), "nothing");
+      assert.equal(allSongsRefused(store, communityId), true);
+      await refused();
+    } finally {
+      await write(good);
+    }
+  });
+
+  await t.test("a visitor-triggered song refusal invalidates the saved state in R2 immediately before any save tick", async () => {
+    const good = await file();
+    const songPostId = good.songs.posts[0]!.view.manifest.postId;
+    restart();
+    await check();
+    assert.ok(await bucket.get(key), "saved state exists before refusal");
+    store.drop(`songview:${communityId}:${songPostId}`);
+    const real = globalThis.fetch;
+    globalThis.fetch = async (target, init) => {
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : [];
+      const calls = (Array.isArray(body) ? body : [body]) as { id: number; method?: string }[];
+      const receiptIds = new Set(
+        calls.filter((call) => call.method === "eth_getTransactionReceipt").map((call) => call.id),
+      );
+      if (!receiptIds.size) return real(target, init);
+      const response = await real(target, init);
+      const payload = (await response.json()) as { id: number } | { id: number }[];
+      const refuse = (item: { id: number }) =>
+        receiptIds.has(item.id) ? { jsonrpc: "2.0", id: item.id, result: null } : item;
+      return Response.json(Array.isArray(payload) ? payload.map(refuse) : refuse(payload), { status: response.status });
+    };
+    try {
+      const res = await f.application.fetch(`/api/public/posts/${songPostId}`);
+      assert.notEqual(res.status, 200);
+    } finally {
+      globalThis.fetch = real;
+    }
+    // Without running save(), restart during chain silence: saved state must not restore the refused song.
+    restart();
+    f.chain.unavailable(true);
+    try {
+      assert.equal(await openPublicPage(env), "nothing");
+    } finally {
+      f.chain.unavailable(false);
+    }
+    await refused();
+    await write(good);
+  });
+
+  await t.test("an in-flight clip check without a cached entry cannot save or serve a refused song's clip", async () => {
+    const good = await file();
+    const songPostId = good.songs.posts[0]!.view.manifest.postId;
+    const clipId = ids[0]!;
+    restart();
+    const real = globalThis.fetch;
+    let entered!: () => void;
+    let release!: () => void;
+    const atChain = new Promise<void>((done) => { entered = done; });
+    const released = new Promise<void>((done) => { release = done; });
+    let paused = false;
+    globalThis.fetch = async (target, init) => {
+      if (!paused) {
+        paused = true;
+        entered();
+        await released;
+      }
+      return real(target, init);
+    };
+    const playbackPromise = f.application.fetch(`/api/media/${clipId}/playback`);
+    await atChain;
+    assert.equal(store.peekOutage(`playback:${communityId}:${clipId}`), undefined, "no cached clip entry");
+    await recordSongRefusal(store, communityId, songPostId, now, "chain_refused", { force: true });
+    release();
+    try {
+      const playback = await playbackPromise;
+      assert.notEqual(playback.status, 200, "in-flight clip check must not serve a refused song's clip");
+      assert.equal(
+        store.peekOutage(`playback:${communityId}:${clipId}`),
+        undefined,
+        "in-flight clip check must not cache a refused song's clip",
+      );
+    } finally {
+      globalThis.fetch = real;
       await write(good);
     }
   });

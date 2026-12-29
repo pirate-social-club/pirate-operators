@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { CommunityError } from "../packages/community/common.ts";
+import { chainUnreachable } from "../services/public-chain-watch.ts";
+import {
+  allSongsRefused,
+  clearCommunitySongsRefusal,
+  isSongRefused,
+  MAX_SONG_TRACKING,
+  recordSongRefusal,
+  songRefusalSeq,
+} from "../services/public-result-local.ts";
 import {
   PUBLIC_RESULT_COLD_WAIT_MS,
   PUBLIC_RESULT_OUTAGE_MAX_MS,
@@ -709,11 +718,11 @@ test("cold visitor with nothing stored gets a fast 503 within coldWaitMs instead
   assert.equal(now - start, PUBLIC_RESULT_COLD_WAIT_MS);
 });
 
-test("local contention past coldWaitMs neither declares an outage nor serves an hour-old answer", async () => {
+test("local contention and 6 s cold deadline never declare an outage under production chainUnreachable", async () => {
   let now = 1_000_000;
   const store = new PublicResultStore({
     now: () => now,
-    unreachable: (error) => error === timeout,
+    unreachable: chainUnreachable,
     places: { feed: 1 },
     coldWaitMs: PUBLIC_RESULT_COLD_WAIT_MS,
     wait: () => {
@@ -750,7 +759,8 @@ test("local contention past coldWaitMs neither declares an outage nor serves an 
   releaseBlocker("b");
   await blocker;
 
-  // A slow check that has not failed as unreachable also must not declare an outage at coldWaitMs.
+  // A slow check that hits the 6 s local deadline must NOT enter the outage catch
+  // even though production chainUnreachable accepts community_authority_unavailable.
   let releaseSlow!: (value: string) => void;
   await assert.rejects(
     store.read(
@@ -761,9 +771,35 @@ test("local contention past coldWaitMs neither declares an outage nor serves an 
     ),
     (err: unknown) => err instanceof CommunityError && err.code === "community_authority_unavailable",
   );
-  assert.equal(store.isOutage(), false, "a slow unfinished check must not declare an outage");
+  assert.equal(store.isOutage(), false, "local 6 s deadline must not declare an outage");
   releaseSlow("slow-done");
   await settle();
+});
+
+test("bounded refused-song record escalates to allSongsRefused on overflow instead of dropping entries", async () => {
+  const f = setup();
+  const communityId = `0x${"11".repeat(32)}`;
+  const other = `0x${"ff".repeat(32)}`;
+  for (let i = 0; i < MAX_SONG_TRACKING; i++) {
+    const postId = `0x${i.toString(16).padStart(64, "0")}`;
+    await recordSongRefusal(f.store, communityId, postId, 1_000_000, "refused", { force: true });
+  }
+  assert.equal(allSongsRefused(f.store, communityId), false);
+  assert.equal(isSongRefused(f.store, communityId, other), false);
+
+  // One more distinct refused song overflows the bound -> allSongsRefused applies.
+  const overflowId = `0x${MAX_SONG_TRACKING.toString(16).padStart(64, "0")}`;
+  await recordSongRefusal(f.store, communityId, overflowId, 1_000_001, "refused", { force: true });
+  assert.equal(allSongsRefused(f.store, communityId), true);
+  assert.equal(isSongRefused(f.store, communityId, other), true);
+  assert.equal(isSongRefused(f.store, communityId, `0x${"0".repeat(64)}`), true);
+
+  // An older check seq cannot clear it; a new full proof seq begun afterwards clears it.
+  const beforeSeq = songRefusalSeq(f.store, communityId) - 1;
+  clearCommunitySongsRefusal(f.store, communityId, beforeSeq);
+  assert.equal(allSongsRefused(f.store, communityId), true);
+  clearCommunitySongsRefusal(f.store, communityId, songRefusalSeq(f.store, communityId));
+  assert.equal(allSongsRefused(f.store, communityId), false);
 });
 
 test("outage cooldown applies immediately after the first unreachable result on a recently verified answer", async () => {

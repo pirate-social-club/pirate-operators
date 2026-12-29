@@ -6,7 +6,14 @@ import { MediaRepository } from "../packages/community-media/repository.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
 import type { ProvedClip } from "./community-media.ts";
 import { clipRefused, heldClips, heldRefusedClipIds, withoutTrimNote } from "./public-clips.ts";
-import { localSongs } from "./public-result-local.ts";
+import {
+  allSongsRefused,
+  isSongRefused,
+  localSongs,
+  onSongRefusal,
+  refusedSongsOf,
+  type PersistedSongRefusal,
+} from "./public-result-local.ts";
 import type { PublicResultStore } from "./public-result-store.ts";
 import { heldSongs } from "./public-song-feed.ts";
 
@@ -67,6 +74,11 @@ export interface CheckedState {
     readonly songs: readonly string[];
     readonly clips: readonly string[];
   };
+  /** Songs refused by the chain, persisted immediately on refusal so a restart
+   * during silence never restores them. */
+  readonly refusedSongs?: readonly PersistedSongRefusal[];
+  /** Set when all songs of the community were refused or the record overflowed. */
+  readonly allSongsRefusedAt?: number;
 }
 type SavedClip = CheckedState["clips"][number];
 
@@ -96,6 +108,58 @@ const running = new WeakMap<PublicResultStore, { readonly since: number }>();
 
 const stateKey = (communityId: string) =>
   `public-checked-state/v1/${encodeURIComponent(communityId)}.json`;
+
+/** Attaches the community's R2 bucket to the store so any song refusal updates
+ * or removes the saved state at once, before the next scheduled save tick. */
+export function attachCheckedStateBucket(
+  store: PublicResultStore,
+  communityId: string,
+  bucket: R2Bucket,
+) {
+  onSongRefusal(store, communityId, async (refusals, allAt) => {
+    const key = stateKey(communityId);
+    written.delete(store);
+    if (allAt !== undefined) {
+      await bucket.delete(key);
+      written.delete(store);
+      return;
+    }
+    const object = await bucket.get(key);
+    if (!object) return;
+    if (object.size > MAX_BYTES) {
+      await object.body.cancel();
+      await bucket.delete(key);
+      return;
+    }
+    let state: CheckedState;
+    try {
+      state = JSON.parse(await object.text()) as CheckedState;
+    } catch {
+      await bucket.delete(key);
+      return;
+    }
+    if (state.schema !== SCHEMA || state.communityId !== communityId || !Array.isArray(state.songs?.posts)) {
+      await bucket.delete(key);
+      return;
+    }
+    const refusedIds = new Set(refusals.map((entry) => entry.postId));
+    const remaining = state.songs.posts.filter(({ view }) => !refusedIds.has(view.manifest.postId));
+    if (remaining.length === 0) {
+      await bucket.delete(key);
+      written.delete(store);
+      return;
+    }
+    const updated: CheckedState = {
+      ...state,
+      songs: { ...state.songs, posts: remaining },
+      refusedSongs: refusals,
+    };
+    await bucket.put(key, JSON.stringify(updated), {
+      httpMetadata: { contentType: "application/json" },
+    });
+    written.delete(store);
+  });
+}
 const saved = (block: VideoHead): SavedBlock => ({
   number: block.blockNumber.toString(),
   hash: block.blockHash,
@@ -168,8 +232,9 @@ export async function saveCheckedState(
 }
 /** `current` is false once a later save no longer waited for this one. */
 async function save(input: SaveInput, current: () => boolean) {
-  const { store, db, bucket, communityId } = input,
-    held = heldSongs(store, communityId);
+  const { store, db, bucket, communityId } = input;
+  attachCheckedStateBucket(store, communityId, bucket);
+  const held = heldSongs(store, communityId);
   const remove = async () => {
     written.delete(store);
     await bucket.delete(stateKey(communityId));
@@ -177,7 +242,7 @@ async function save(input: SaveInput, current: () => boolean) {
     written.delete(store);
     return "removed" as const;
   };
-  if (held === "refused") return remove();
+  if (held === "refused" || allSongsRefused(store, communityId)) return remove();
   if (!held?.opening.block || !held.feed.block) return "unchanged" as const;
   const { opening, feed } = held;
   // Opened from this very state. Only a check of this process may replace it.
@@ -195,6 +260,7 @@ async function save(input: SaveInput, current: () => boolean) {
     known = new Map<string, Known>();
   for (const record of rows) {
     if (record.publicationConsent !== VIDEO_CONSENT || !record.publicSong) continue;
+    if (isSongRefused(store, communityId, record.publicSong.postId)) continue;
     const proof = clipProofs.get(record.id),
       facts = { record: hashJson(withoutTrimNote(record)), song: row(record.publicSong.postId) },
       before = earlier?.get(record.id);
@@ -217,6 +283,9 @@ async function save(input: SaveInput, current: () => boolean) {
       known.set(record.id, before);
   }
   proved.set(store, known);
+  const keptPosts = feed.posts.filter((view) => !isSongRefused(store, communityId, view.manifest.postId));
+  const { songs: refusedList, allAt } = refusedSongsOf(store, communityId);
+  if (allAt !== undefined || (!keptPosts.length && refusedList.length > 0)) return remove();
   const clips = [...known.values()].map(({ clip }) => clip),
     refusedIds = heldRefusedClipIds(store, communityId, rows, songs),
     looked = {
@@ -232,10 +301,11 @@ async function save(input: SaveInput, current: () => boolean) {
     configuration: { value: opening.config, block: saved(held.opening.block) },
     songs: {
       block: saved(held.feed.block),
-      posts: feed.posts.map((view) => ({ view, row: row(view.manifest.postId) })),
+      posts: keptPosts.map((view) => ({ view, row: row(view.manifest.postId) })),
     },
     clips,
     looked,
+    ...(refusedList.length > 0 ? { refusedSongs: refusedList } : {}),
   };
   const content = hashText(
       JSON.stringify([
@@ -243,6 +313,7 @@ async function save(input: SaveInput, current: () => boolean) {
         state.songs.posts,
         state.clips.map(({ block: _, provedAt: __, ...clip }) => clip),
         looked,
+        refusedList,
       ]),
     ),
     last = written.get(store);
@@ -253,7 +324,7 @@ async function save(input: SaveInput, current: () => boolean) {
     httpMetadata: { contentType: "application/json" },
   });
   // Refused while this was being written: what was written must not outlive it.
-  if (heldSongs(store, communityId) === "refused") return remove();
+  if (heldSongs(store, communityId) === "refused" || allSongsRefused(store, communityId)) return remove();
   if (!current()) {
     // It may have replaced a newer state. The next tick writes that one again.
     written.delete(store);
@@ -277,6 +348,9 @@ export async function loadCheckedState(
   communityId: string,
   /** Throws for a configuration that is not this installation's. */
   installed: (config: CommunityConfig) => unknown,
+  /** Called when a saved file carries a malformed/unreadable refusal record,
+   * which must be treated as all songs refused until the next full proof. */
+  onCorruptRefusal?: () => void,
 ): Promise<CheckedState | undefined> {
   try {
     const object = await bucket.get(stateKey(communityId));
@@ -290,6 +364,25 @@ export async function loadCheckedState(
     const { configuration, songs, clips } = state;
     if (configuration.value.communityId !== communityId) return;
     installed(configuration.value);
+    const validRefusedSongs =
+      state.refusedSongs === undefined ||
+      (Array.isArray(state.refusedSongs) &&
+        state.refusedSongs.every(
+          (entry) =>
+            !!entry &&
+            typeof entry === "object" &&
+            isHash(entry.postId) &&
+            Number.isSafeInteger(entry.at) &&
+            entry.at > 0 &&
+            text(entry.reason),
+        ));
+    const validAllRefused =
+      state.allSongsRefusedAt === undefined ||
+      (Number.isSafeInteger(state.allSongsRefusedAt) && state.allSongsRefusedAt > 0);
+    if (!validRefusedSongs || !validAllRefused) {
+      onCorruptRefusal?.();
+      return;
+    }
     return Number.isSafeInteger(state.savedAt) &&
       state.savedAt > 0 &&
       isBlock(configuration.block) &&

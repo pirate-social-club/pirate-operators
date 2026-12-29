@@ -13,18 +13,23 @@ import {
   type PublicCheck,
 } from "./public-result-store.ts";
 import {
+  allSongsRefused,
   authorityCurrent,
   authorityGeneration,
   beginSongFeedProof,
+  clearCommunitySongsRefusal,
+  clearSongAudioRefusal,
+  isSongRefused,
   localSongs,
   observeConfiguration,
+  recordCommunitySongsRefusal,
+  recordSongRefusal,
   retireCommunity,
-  retireCommunitySongs,
-  retireRefusedSong,
   settledSongs,
   snapshotSongGenerations,
   songAudioCurrent,
   songGenerationFromSnapshot,
+  songRefusalSeq,
 } from "./public-result-local.ts";
 
 /** One per process, shared by its requests and its scheduler tick. */
@@ -146,6 +151,9 @@ interface LocalSongRow {
   readonly change?: string | null;
 }
 
+const refusalReason = (error: unknown) =>
+  error instanceof CommunityError ? error.code : error instanceof Error ? error.name : "song_refused";
+
 /** Per-song row hash from `localSongs`, plus whether the song is currently
  * active (not withdrawn, not quarantined, and still present in the database). */
 function localSongState(songs: string) {
@@ -167,7 +175,8 @@ function localSongState(songs: string) {
     }
     return true;
   };
-  return { hash, active };
+  const activeIds = () => [...latest.keys()].filter(active).slice(0, 100);
+  return { hash, active, activeIds };
 }
 
 interface KeptSongView {
@@ -181,9 +190,12 @@ interface KeptSongView {
  * on it was a refusal, and undefined when it has only run out. */
 export function heldSongs(store: PublicResultStore, communityId: string) {
   const keys = [configurationKey(communityId), songsKey(communityId)] as const;
-  if (keys.some((key) => store.refused(key))) return "refused" as const;
+  if (keys.some((key) => store.refused(key)) || allSongsRefused(store, communityId))
+    return "refused" as const;
   const opening = store.peek<KeptConfiguration>(keys[0]),
     feed = store.peek<SongFeed>(keys[1]);
+  if (feed && feed.posts.length > 0 && feed.posts.every((p) => isSongRefused(store, communityId, p.manifest.postId)))
+    return "refused" as const;
   return opening && feed ? { opening, feed } : undefined;
 }
 
@@ -255,7 +267,8 @@ export async function publicSongFeed(
         check,
       );
       const beforeSongGens = snapshotSongGenerations(store, communityId);
-      const { reads: observedReads, receipts, refusedTxHashes } = observeProvedReceipts(attempt.reads);
+      const startedSeq = songRefusalSeq(store, communityId);
+      const { reads: observedReads, receipts, sawPerSongRead } = observeProvedReceipts(attempt.reads);
       let settledFeed: Awaited<
         ReturnType<
           typeof settledSongs<
@@ -270,52 +283,84 @@ export async function publicSongFeed(
           older: await newestSongsEnd(db, communityId),
         }));
       } catch (error) {
-        if (!store.unreachable(error) && accepted && authorityCurrent(store, config, authGen)) {
-          let retiredSpecific = false;
-          if (refusedTxHashes.size > 0) {
-            const rows = (JSON.parse(await localSongs(db, communityId)) as [
-              { post_id: string; transaction_hash?: string | null }[],
-            ])[0];
-            const refusedPostIds = [
-              ...new Set(
-                rows
-                  .filter(
-                    (row) =>
-                      typeof row.transaction_hash === "string" &&
-                      refusedTxHashes.has(row.transaction_hash.toLowerCase()),
-                  )
-                  .map((row) => row.post_id),
+        if (
+          accepted &&
+          authorityCurrent(store, config, authGen) &&
+          (!store.unreachable(error) || sawPerSongRead())
+        ) {
+          const activeIds = localSongState(await localSongs(db, communityId)).activeIds();
+          const verdicts = await Promise.allSettled(
+            activeIds.map((postId) =>
+              watched(() =>
+                publicSongViewsAt(db, config, { ...attempt.reads, artwork: undefined }, false, "posted", postId),
               ),
-            ];
-            if (refusedPostIds.length > 0) {
-              for (const refusedPostId of refusedPostIds) {
-                retireRefusedSong(store, communityId, refusedPostId, check.startedAt, {
-                  inLocal: true,
-                });
-              }
-              retiredSpecific = true;
+            ),
+          );
+          const refusedIds: { readonly postId: string; readonly reason: string }[] = [];
+          const provedIds: string[] = [];
+          let firstUnreachable: unknown;
+          for (let i = 0; i < activeIds.length; i++) {
+            const postId = activeIds[i]!;
+            const verdict = verdicts[i]!;
+            if (verdict.status === "fulfilled") {
+              if (verdict.value.views.length === 1) provedIds.push(postId);
+              else refusedIds.push({ postId, reason: "public_song_not_found" });
+            } else if (!store.unreachable(verdict.reason)) {
+              refusedIds.push({ postId, reason: refusalReason(verdict.reason) });
+            } else if (firstUnreachable === undefined) {
+              firstUnreachable = verdict.reason;
             }
           }
-          if (!retiredSpecific) {
-            retireCommunitySongs(store, communityId, check.startedAt);
+          // Every actual refusal takes priority over silence.
+          for (const { postId, reason } of refusedIds) {
+            await recordSongRefusal(store, communityId, postId, check.startedAt, reason, {
+              force: true,
+            });
           }
+          for (const postId of provedIds) {
+            clearSongAudioRefusal(store, communityId, postId, startedSeq);
+          }
+          if (refusedIds.length > 0) {
+            const prev = store.peekOutage<SongFeed>(key) ?? heldEntry;
+            const remaining = prev?.value.posts.filter(
+              (post) => !isSongRefused(store, communityId, post.manifest.postId),
+            );
+            if (prev && remaining && remaining.length > 0) {
+              // Serve the previously proved feed without the refused song(s)
+              // and without renewing its verifiedAt age.
+              check.incomplete();
+              if (prev.stale) stale = true;
+              return prev.value;
+            }
+            throw error;
+          }
+          if (!store.unreachable(error)) {
+            await recordCommunitySongsRefusal(store, communityId, check.startedAt, refusalReason(error));
+            throw error;
+          }
+          throw firstUnreachable ?? error;
         }
         throw error;
       }
       const { value, songs, settled } = settledFeed;
       const currentAuthority = () => accepted && authorityCurrent(store, config, authGen);
       const songsCurrent = () =>
-        value.views.every((view) =>
-          songAudioCurrent(
-            store,
-            communityId,
-            view.manifest.postId,
-            songGenerationFromSnapshot(beforeSongGens, view.manifest.postId),
-          ),
+        value.views.every(
+          (view) =>
+            songAudioCurrent(
+              store,
+              communityId,
+              view.manifest.postId,
+              songGenerationFromSnapshot(beforeSongGens, view.manifest.postId),
+            ) && !isSongRefused(store, communityId, view.manifest.postId, startedSeq),
         );
       const currentProof = () => currentAuthority() && songsCurrent();
       check.guard?.(currentProof);
       if (settled && currentProof()) {
+        clearCommunitySongsRefusal(store, communityId, startedSeq);
+        for (const view of value.views) {
+          clearSongAudioRefusal(store, communityId, view.manifest.postId, startedSeq);
+        }
         keepSongs(store, config, songs, value.published, check.startedAt);
         const state = localSongState(songs);
         for (const view of value.views) {
@@ -374,6 +419,12 @@ export async function publicSongFeed(
       return nowState.active(id) && keptState.hash(id) === nowState.hash(id);
     });
   }
+  // Single serve filter: never serve a song on the community's refused-song record.
+  const beforeRefusalFilter = posts.length;
+  posts = posts.filter((post) => !isSongRefused(store, communityId, post.manifest.postId));
+  if (beforeRefusalFilter > 0 && posts.length === 0) {
+    throw new CommunityError("community_authority_unavailable", 503);
+  }
   // A feed without pictures is still a feed.
   const covers = posts.length
     ? await ((current && early) || reads.artwork?.posts().catch(() => undefined))
@@ -403,12 +454,16 @@ export async function publicSongPage(
     state = localSongState(local);
   const heldEntry = store.peekOutage<KeptSongView>(key),
     held = heldEntry?.value;
-  if (held && (!state.active(postId) || held.rowHash !== state.hash(postId))) {
+  if (
+    isSongRefused(store, communityId, postId) ||
+    (held && (!state.active(postId) || held.rowHash !== state.hash(postId)))
+  ) {
     store.drop(key);
     if (!state.active(postId)) throw new CommunityError("public_song_not_found", 404);
   }
   let stale = false;
   const prove = async (check: PublicCheck): Promise<KeptSongView> => {
+    const startedSeq = songRefusalSeq(store, communityId);
     const attempt = input.attempt
       ? input.attempt()
       : { configuration: input.configuration, reads: input.reads };
@@ -421,14 +476,21 @@ export async function publicSongPage(
         watched(() => publicSongViewsAt(db, config, { ...attempt.reads, artwork: undefined }, false, "posted", postId)),
       );
       insist(value.views.length === 1, "public_song_not_found", 404);
-      const currentAuthority = () => accepted && authorityCurrent(store, config, authGen);
-      check.guard?.(currentAuthority);
-      if (!settled || !currentAuthority()) check.incomplete();
+      const currentProof = () =>
+        accepted &&
+        authorityCurrent(store, config, authGen) &&
+        !isSongRefused(store, communityId, postId, startedSeq);
+      check.guard?.(currentProof);
+      if (settled && currentProof()) {
+        clearSongAudioRefusal(store, communityId, postId, startedSeq);
+      } else {
+        check.incomplete();
+      }
       return { config, view: value.views[0]!, rowHash: localSongState(songs).hash(postId) };
     } catch (error) {
       if (!store.unreachable(error) && accepted && authorityCurrent(store, config, authGen)) {
-        retireRefusedSong(store, communityId, postId, check.startedAt, {
-          inLocal: state.active(postId),
+        await recordSongRefusal(store, communityId, postId, check.startedAt, refusalReason(error), {
+          force: state.active(postId) || held !== undefined,
         });
       }
       throw error;
@@ -442,6 +504,10 @@ export async function publicSongPage(
     .catch((error: unknown) => {
       throw reported(error);
     });
+  if (isSongRefused(store, communityId, postId)) {
+    store.drop(key);
+    throw new CommunityError("community_authority_unavailable", 503);
+  }
   const afterState = localSongState(await localSongs(db, communityId));
   if (!afterState.active(postId) || found.rowHash !== afterState.hash(postId)) {
     store.drop(key);

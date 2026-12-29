@@ -262,23 +262,24 @@ export class PublicResultStore {
     // Finish it for the others even if this visitor leaves.
     background(answer.catch(() => {}));
     const waited = checks || opening ? this.first(key, answer, allowOutage, options?.onStale) : answer;
-    const bounded =
-      coldLimit !== undefined
-        ? this.withColdLimit(key, waited, since, coldLimit, allowOutage, options?.onStale)
-        : waited;
-    try {
-      return await bounded;
-    } catch (error) {
-      if (allowOutage && this.unreachable(error)) {
-        const fallback = this.held(key, this.outageMaxMs);
-        if (fallback) {
-          this.noteOutage(key);
-          if (this.isStale(fallback)) options?.onStale?.();
-          return fallback.value as T;
+    const verified = (async () => {
+      try {
+        return await waited;
+      } catch (error) {
+        if (allowOutage && this.unreachable(error)) {
+          const fallback = this.held(key, this.outageMaxMs);
+          if (fallback) {
+            this.noteOutage(key);
+            if (this.isStale(fallback)) options?.onStale?.();
+            return fallback.value as T;
+          }
         }
+        throw error;
       }
-      throw error;
-    }
+    })();
+    return coldLimit !== undefined
+      ? this.withColdLimit(key, verified, since, coldLimit, allowOutage, options?.onStale)
+      : verified;
   }
 
   /** Caps how long a cold attended visitor waits for a hanging check. */

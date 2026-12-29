@@ -7,7 +7,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { LIVE_BROADCAST_VERSION } from "../packages/community/live.ts";
 import { chainUnreachable } from "../services/public-chain-watch.ts";
-import { localSongs } from "../services/public-result-local.ts";
+import { isSongRefused, localSongs } from "../services/public-result-local.ts";
 import { PUBLIC_RESULT_OUTAGE_MAX_MS, PublicResultStore } from "../services/public-result-store.ts";
 import { createPublicResults, heldSongs } from "../services/public-song-feed.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
@@ -352,19 +352,39 @@ test("a site's first song is in the very next feed once its job is published", {
     };
     env.PUBLIC_RESULTS_RENEW = true;
     try {
-      const refusedFeed = await f.application.fetch("/api/feed");
-      assert.equal(refusedFeed.status, 503);
+      // With a second unrefused song still in the previously proved feed, /api/feed
+      // and /api/public/community stay up without the refused song and without
+      // renewing the feed's original verifiedAt age.
+      const partialFeed = await f.application.fetch("/api/feed");
+      assert.equal(partialFeed.status, 200);
+      const partialPosts = ((await partialFeed.json()) as { posts: { manifest: { postId: string } }[] }).posts;
+      assert.deepEqual(partialPosts.map((p) => p.manifest.postId), [second]);
+
+      const opening = await f.application.fetch("/api/public/community");
+      assert.equal(opening.status, 200);
+      const openingPosts = ((await opening.json()) as { posts: { manifest: { postId: string } }[] }).posts;
+      assert.deepEqual(openingPosts.map((p) => p.manifest.postId), [second]);
     } finally {
       env.PUBLIC_RESULTS_RENEW = undefined;
       globalThis.fetch = realFetch;
     }
-    assert.equal(heldSongs(store, communityId), "refused");
+    assert.equal(isSongRefused(store, communityId, song), true);
+    assert.equal(isSongRefused(store, communityId, second), false);
+
+    // Original age was NOT renewed at +20 s: advancing 71 s (91 s total) expires 90 s peek.
+    now += 71_000;
+    assert.equal(store.peek(`songs:${communityId}`), undefined, "partial refusal must not renew feed age");
 
     f.chain.unavailable(true);
     try {
+      // Enter outage mode while the feed is past 90 s.
       const outageFeed = await f.application.fetch("/api/feed");
-      assert.equal(outageFeed.status, 503);
+      assert.equal(outageFeed.status, 200);
+      assert.equal(outageFeed.headers.get("x-pirate-public-stale"), "1");
+      const outagePosts = ((await outageFeed.json()) as { posts: { manifest: { postId: string } }[] }).posts;
+      assert.deepEqual(outagePosts.map((p) => p.manifest.postId), [second]);
       assert.equal(store.isOutage(), true);
+
       now += 60 * 60_000; // 1 hour later during silence
       const refusedPage = await f.application.fetch(`/api/public/posts/${song}`);
       const refusedAudio = await f.application.fetch(`/api/public/posts/${song}/audio`);
@@ -382,5 +402,82 @@ test("a site's first song is in the very next feed once its job is published", {
       refreshes.length = 0;
       f.chain.unavailable(false);
     }
+
+    // Recover fresh feed (clears song's refusal once the chain proves it again).
+    const recovered = await feed();
+    assert.deepEqual(recovered.posts, [second, song]);
+    assert.equal(isSongRefused(store, communityId, song), false);
+    await Promise.allSettled(refreshes);
+    refreshes.length = 0;
+  });
+
+  await t.test("a transport failure on one song in a feed batch does not conceal a contract refusal on another song", async () => {
+    await Promise.allSettled(refreshes);
+    refreshes.length = 0;
+    const kept = await feed();
+    assert.equal(kept.posts.length, 2);
+    const second = kept.posts[0]!;
+    const songRow = (await db
+      .prepare("SELECT transaction_hash FROM public_post_revisions WHERE community_id=? AND post_id=? ORDER BY revision DESC LIMIT 1")
+      .bind(communityId, song)
+      .first<{ transaction_hash: string }>())!;
+    const songTx = songRow.transaction_hash.toLowerCase();
+    const secondBare = second.slice(2).toLowerCase();
+
+    now += 20_000;
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (target, init) => {
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : [];
+      const calls = (Array.isArray(body) ? body : [body]) as { id: number; method?: string; params?: unknown[] }[];
+      const hasSongTransport = calls.some(
+        (call) =>
+          call.method === "eth_getTransactionReceipt" &&
+          typeof call.params?.[0] === "string" &&
+          call.params[0].toLowerCase() === songTx,
+      );
+      const secondCallIds = new Set(
+        calls
+          .filter(
+            (call) =>
+              call.method === "eth_call" &&
+              typeof (call.params?.[0] as { data?: unknown } | undefined)?.data === "string" &&
+              ((call.params?.[0] as { data: string }).data).toLowerCase().includes(secondBare),
+          )
+          .map((call) => call.id),
+      );
+      if (hasSongTransport && !secondCallIds.size) {
+        throw new TypeError("fetch failed");
+      }
+      if (!hasSongTransport && !secondCallIds.size) return realFetch(target, init);
+      const response = await realFetch(target, init);
+      const payload = (await response.json()) as { id: number } | { id: number }[];
+      const mutate = (item: { id: number }) => {
+        const call = calls.find((c) => c.id === item.id);
+        if (
+          call?.method === "eth_getTransactionReceipt" &&
+          typeof call.params?.[0] === "string" &&
+          call.params[0].toLowerCase() === songTx
+        ) {
+          return { jsonrpc: "2.0", id: item.id, error: { code: -32000, message: "timeout" } };
+        }
+        if (secondCallIds.has(item.id)) {
+          return { jsonrpc: "2.0", id: item.id, error: { code: 3, message: "execution reverted", data: "0x5c3e1b74" } };
+        }
+        return item;
+      };
+      return Response.json(Array.isArray(payload) ? payload.map(mutate) : mutate(payload), { status: response.status });
+    };
+    env.PUBLIC_RESULTS_RENEW = true;
+    try {
+      const res = await f.application.fetch("/api/feed");
+      assert.equal(res.status, 200);
+      const posts = ((await res.json()) as { posts: { manifest: { postId: string } }[] }).posts;
+      assert.deepEqual(posts.map((p) => p.manifest.postId), [song]);
+    } finally {
+      env.PUBLIC_RESULTS_RENEW = undefined;
+      globalThis.fetch = realFetch;
+    }
+    assert.equal(isSongRefused(store, communityId, second), true, "refusal on second must not be concealed by transport error on first");
+    assert.equal(isSongRefused(store, communityId, song), false, "transport error alone must not mark first refused");
   });
 });

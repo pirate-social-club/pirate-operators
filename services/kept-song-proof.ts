@@ -1,7 +1,7 @@
 import { canonical } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { reported, watched } from "./public-chain-watch.ts";
-import { localSongs, settledSongs } from "./public-result-local.ts";
+import { isSongRefused, localSongs, settledSongs, songRefusalSeq } from "./public-result-local.ts";
 import { PUBLIC_RESULT_MAX_MS, type PublicResultStore } from "./public-result-store.ts";
 
 interface Kept<T> {
@@ -57,6 +57,7 @@ export function keptSongProofs(input: {
       key = keyOf(kind, communityId, id),
       under = canonical(config),
       fits = async (kept: Kept<T>) =>
+        !isSongRefused(store, communityId, id) &&
         store.now() - kept.provedAt <= PUBLIC_RESULT_MAX_MS &&
         canonical(kept.config) === under &&
         kept.songs === (await localSongs(db, communityId)) &&
@@ -68,10 +69,13 @@ export function keptSongProofs(input: {
         .read<Kept<T>>(
           key,
           async (check) => {
+            const startedSeq = songRefusalSeq(store, communityId);
+            check.guard?.(() => !isSongRefused(store, communityId, id, startedSeq));
             let since = check.startedAt;
             const { value, songs, settled } = await settledSongs(db, communityId, () =>
               watched(() => prove((at) => { since = Math.min(since, at); })));
-            if (!settled || !proved(value)) check.incomplete();
+            if (!settled || !proved(value) || isSongRefused(store, communityId, id, startedSeq))
+              check.incomplete();
             return { config, songs, provedAt: since, value };
           },
           input.background,

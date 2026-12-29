@@ -18,6 +18,7 @@ import { validateWeb2Configuration } from "../packages/community/web2-config-man
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
 import {
+  attachCheckedStateBucket,
   carryOver,
   CLIPS,
   fittingState,
@@ -28,6 +29,12 @@ import {
 } from "./public-checked-state.ts";
 import { openClips } from "./public-clips.ts";
 import { chainUnreachable } from "./public-chain-watch.ts";
+import {
+  allSongsRefused,
+  isSongRefused,
+  recordCommunitySongsRefusal,
+  restoreSongRefusals,
+} from "./public-result-local.ts";
 import { PUBLIC_RESULT_OUTAGE_MAX_MS, type PublicResultStore } from "./public-result-store.ts";
 import { newestIsYoung } from "./public-slow-chain.ts";
 import { openSongs } from "./public-song-feed.ts";
@@ -85,8 +92,10 @@ export async function openCheckedState(input: OpeningInput): Promise<"opened" | 
 /** Everything opened is as old as `at`, the start of the opening: older than any
  * check or refusal of this process. Once given up, it fills nothing any more. */
 async function open(input: OpeningInput, at: number, deadline: number, expired: () => boolean) {
-  const { store, db, bucket, directory, posts, origin } = input,
-    installed = (value: CommunityConfig) => {
+  const { store, db, bucket, directory, posts, origin } = input;
+  attachCheckedStateBucket(store, directory.communityId, bucket);
+  let corruptRefusal = false;
+  const installed = (value: CommunityConfig) => {
       const config = validateWeb2Configuration(value, directory);
       insist(
         config.app.origin === origin && config.postsContract === posts.address,
@@ -94,8 +103,18 @@ async function open(input: OpeningInput, at: number, deadline: number, expired: 
         503,
       );
     },
-    state = await loadCheckedState(bucket, directory.communityId, installed);
+    state = await loadCheckedState(bucket, directory.communityId, installed, () => {
+      corruptRefusal = true;
+    });
+  if (corruptRefusal) {
+    await recordCommunitySongsRefusal(store, directory.communityId, at, "saved_refusals_unreadable");
+    return "nothing" as const;
+  }
   if (!state?.looked || expired()) return "nothing" as const;
+  if (state.refusedSongs?.length || state.allSongsRefusedAt !== undefined) {
+    restoreSongRefusals(store, directory.communityId, state.refusedSongs ?? [], state.allSongsRefusedAt);
+  }
+  if (allSongsRefused(store, directory.communityId)) return "nothing" as const;
   // A node that lags could agree with a file from before the last revision.
   const { communityId, configurationRevision } = state.configuration.value,
     newer = await db
@@ -140,11 +159,15 @@ async function open(input: OpeningInput, at: number, deadline: number, expired: 
     const outageOpened = judge === undefined;
     const unchanged = (block: SavedBlock, ...postIds: string[]) =>
       outageOpened ? true : judge!(block, ...postIds) === "unchanged";
-  const views = songs.filter(({ view }) => unchanged(state.songs.block, view.manifest.postId)),
+  const views = songs.filter(
+      ({ view }) =>
+        !isSongRefused(store, communityId, view.manifest.postId) &&
+        unchanged(state.songs.block, view.manifest.postId),
+    ),
     lookedSongSet = new Set(state.looked.songs),
     songsComplete =
       views.length > 0 &&
-      views.length === state.songs.posts.length &&
+      views.length === state.songs.posts.filter(({ view }) => !isSongRefused(store, communityId, view.manifest.postId)).length &&
       lookedSongs(local).every((entry) => lookedSongSet.has(entry)),
     fitting = new Map(clips.map((clip) => [clip.id, clip])),
     savedClipIds = new Set(state.clips.map((clip) => clip.id)),
@@ -153,7 +176,7 @@ async function open(input: OpeningInput, at: number, deadline: number, expired: 
       const clip = fitting.get(record.id),
         video = record.videoPost?.postId,
         song = record.publicSong?.postId;
-      if (record.publicationConsent !== VIDEO_CONSENT || !video || !song)
+      if (record.publicationConsent !== VIDEO_CONSENT || !video || !song || isSongRefused(store, communityId, song))
         return { record, refused: true as const };
       if (!clip)
         return !savedClipIds.has(record.id) && lookedClipIds.has(record.id)

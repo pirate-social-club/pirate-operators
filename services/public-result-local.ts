@@ -61,7 +61,24 @@ export async function settledSongs<T>(
 
 /** Maximum distinct songs retained per community in invalidation tracking so
  * unbounded probes cannot grow process heap memory. */
-const MAX_SONG_TRACKING = 1_024;
+export const MAX_SONG_TRACKING = 1_024;
+
+export interface PersistedSongRefusal {
+  readonly postId: string;
+  readonly at: number;
+  readonly reason: string;
+}
+
+interface SongRefusal {
+  readonly at: number;
+  readonly seq: number;
+  readonly reason: string;
+}
+
+type RefusalPersister = (
+  songs: readonly PersistedSongRefusal[],
+  allAt: number | undefined,
+) => Promise<void>;
 
 interface CommunityAuthorityState {
   /** Monotonic invalidation counter: increments whenever the community's
@@ -79,11 +96,22 @@ interface CommunityAuthorityState {
   /** Per-community monotonic song invalidation generations (bounded <= MAX_SONG_TRACKING). */
   readonly songs: Map<string, number>;
   /** Monotonic rollover floor: raised strictly above maxSongGen on overflow before
-   * clearing `songs` and `refusedSongs`, so eviction can never revive stale checks. */
+   * clearing `songs`, so eviction can never revive stale checks. */
   songFloor: number;
   maxSongGen: number;
-  /** Songs in this community whose most recent live chain verdict was a refusal. */
-  readonly refusedSongs: Set<string>;
+  /** Monotonic sequence for refused-song entries so in-flight checks started
+   * before a refusal can never clear or overwrite it, even in the same ms. */
+  refusalSeq: number;
+  /** Single record of refused songs for this community (bounded <= MAX_SONG_TRACKING;
+   * overflow escalates to `allSongsRefused` rather than silently dropping entries). */
+  readonly refusedSongs: Map<string, SongRefusal>;
+  /** Set when a refusal does not identify one song, the refused-song record
+   * overflows, or a saved refusal record cannot be read. Cleared only by a new
+   * full feed proof begun after `allSongsRefused.seq`. */
+  allSongsRefused: SongRefusal | undefined;
+  /** Optional persistence hook registered by `public-checked-state.ts` to
+   * update or remove the R2 saved state immediately on refusal. */
+  persistRefusals: RefusalPersister | undefined;
   /** Songs in this community that have been validly proved or seeded (bounded LRU). */
   readonly knownSongs: Set<string>;
   /** Active in-flight audio proofs per `postId` in this community. */
@@ -115,7 +143,10 @@ function communityAuthorityState(
       songs: new Map(),
       songFloor: 0,
       maxSongGen: 0,
-      refusedSongs: new Set(),
+      refusalSeq: 0,
+      refusedSongs: new Map(),
+      allSongsRefused: undefined,
+      persistRefusals: undefined,
       knownSongs: new Set(),
       activeSongs: new Map(),
       activeFeeds: 0,
@@ -323,13 +354,105 @@ export function songAudioCurrent(
   return songAudioGeneration(store, communityId, postId) === generation;
 }
 
-/** Whether this song's last live chain verdict was a refusal (before any rollover). */
+/** Current refusal sequence for this community; captured at check start so
+ * only a check begun after a refusal can clear it. */
+export function songRefusalSeq(store: PublicResultStore, communityId: string): number {
+  return communityAuthorityState(store, communityId).refusalSeq;
+}
+
+/** Single serve/save filter: true if `postId` is currently refused (or all songs
+ * of the community are refused) after `startedSeq` (or at all when omitted). */
+export function isSongRefused(
+  store: PublicResultStore,
+  communityId: string,
+  postId: string,
+  startedSeq?: number,
+): boolean {
+  const state = communityAuthorityState(store, communityId);
+  if (
+    state.allSongsRefused !== undefined &&
+    (startedSeq === undefined || startedSeq < state.allSongsRefused.seq)
+  ) {
+    return true;
+  }
+  const refusal = state.refusedSongs.get(postId);
+  return refusal !== undefined && (startedSeq === undefined || startedSeq < refusal.seq);
+}
+
+/** Whether all songs of this community are currently marked refused. */
+export function allSongsRefused(store: PublicResultStore, communityId: string): boolean {
+  return communityAuthorityState(store, communityId).allSongsRefused !== undefined;
+}
+
+/** Snapshot of the community's refused-song record for saving to R2. */
+export function refusedSongsOf(
+  store: PublicResultStore,
+  communityId: string,
+): { readonly songs: readonly PersistedSongRefusal[]; readonly allAt: number | undefined } {
+  const state = communityAuthorityState(store, communityId);
+  return {
+    songs: [...state.refusedSongs.entries()].map(([postId, { at, reason }]) => ({
+      postId,
+      at,
+      reason,
+    })),
+    allAt: state.allSongsRefused?.at,
+  };
+}
+
+/** Registers the R2 persistence callback for immediate saved-state invalidation. */
+export function onSongRefusal(
+  store: PublicResultStore,
+  communityId: string,
+  persist: RefusalPersister,
+) {
+  communityAuthorityState(store, communityId).persistRefusals = persist;
+}
+
+/** Restores persisted song refusals when opening a saved state after restart. */
+export function restoreSongRefusals(
+  store: PublicResultStore,
+  communityId: string,
+  songs: readonly PersistedSongRefusal[],
+  allAt?: number,
+) {
+  const state = communityAuthorityState(store, communityId);
+  if (allAt !== undefined) {
+    state.refusalSeq++;
+    state.allSongsRefused = {
+      at: Math.max(allAt, state.allSongsRefused?.at ?? allAt),
+      seq: state.refusalSeq,
+      reason: "saved_all_refused",
+    };
+    return;
+  }
+  for (const entry of songs) {
+    if (!state.refusedSongs.has(entry.postId) && state.refusedSongs.size >= MAX_SONG_TRACKING) {
+      state.refusalSeq++;
+      state.allSongsRefused = {
+        at: Math.max(entry.at, state.allSongsRefused?.at ?? entry.at),
+        seq: state.refusalSeq,
+        reason: "refusal_record_full",
+      };
+      return;
+    }
+    const prev = state.refusedSongs.get(entry.postId);
+    state.refusalSeq++;
+    state.refusedSongs.set(entry.postId, {
+      at: Math.max(entry.at, prev?.at ?? entry.at),
+      seq: state.refusalSeq,
+      reason: entry.reason,
+    });
+  }
+}
+
+/** Whether this song's last live chain verdict was a refusal. */
 export function songAudioRefused(
   store: PublicResultStore,
   communityId: string,
   postId: string,
 ): boolean {
-  return communityAuthorityState(store, communityId).refusedSongs.has(postId);
+  return isSongRefused(store, communityId, postId);
 }
 
 function advanceSongAudioGeneration(
@@ -354,13 +477,81 @@ function advanceSongAudioGeneration(
     state.songFloor = state.maxSongGen + 1;
     state.maxSongGen = state.songFloor;
     state.songs.clear();
-    state.refusedSongs.clear();
   }
   const next = state.maxSongGen + 1;
   state.maxSongGen = next;
   state.songs.delete(postId);
   state.songs.set(postId, next);
   return state;
+}
+
+async function persistNow(store: PublicResultStore, communityId: string) {
+  const state = communityAuthorityState(store, communityId);
+  if (!state.persistRefusals) return;
+  const { songs, allAt } = refusedSongsOf(store, communityId);
+  await state.persistRefusals(songs, allAt).catch(() => {});
+}
+
+/** Records a confirmed chain refusal for one song in the community's single
+ * refused-song record and immediately persists it to saved state. When the
+ * bounded record is full, escalates to `allSongsRefused` instead of dropping
+ * an earlier refusal silently. */
+export async function recordSongRefusal(
+  store: PublicResultStore,
+  communityId: string,
+  postId: string,
+  at: number,
+  reason: string,
+  options?: { readonly selfActiveAudio?: boolean; readonly force?: boolean },
+): Promise<void> {
+  const state = communityAuthorityState(store, communityId);
+  const relevant =
+    options?.force === true ||
+    state.knownSongs.has(postId) ||
+    state.songs.has(postId) ||
+    state.refusedSongs.has(postId) ||
+    state.activeFeeds > 0 ||
+    (state.activeSongs.get(postId) ?? 0) > (options?.selfActiveAudio ? 1 : 0) ||
+    store.peekOutage(`songaudio:${communityId}:${postId}`) !== undefined ||
+    store.peekOutage(`songview:${communityId}:${postId}`) !== undefined;
+  if (!relevant) return;
+  if (!state.refusedSongs.has(postId) && state.refusedSongs.size >= MAX_SONG_TRACKING) {
+    await recordCommunitySongsRefusal(store, communityId, at, "refusal_record_full");
+    return;
+  }
+  const prev = state.refusedSongs.get(postId);
+  state.refusalSeq++;
+  state.refusedSongs.set(postId, {
+    at: Math.max(at, prev?.at ?? at),
+    seq: state.refusalSeq,
+    reason,
+  });
+  advanceSongAudioGeneration(store, communityId, postId, options?.selfActiveAudio === true, true);
+  store.refuse(`songview:${communityId}:${postId}`, at);
+  store.refuse(`songaudio:${communityId}:${postId}`, at);
+  await persistNow(store, communityId);
+}
+
+/** Marks all songs of a community refused until the next full feed proof, and
+ * immediately invalidates the saved state in R2. */
+export async function recordCommunitySongsRefusal(
+  store: PublicResultStore,
+  communityId: string,
+  at: number,
+  reason: string,
+): Promise<void> {
+  const state = communityAuthorityState(store, communityId);
+  state.refusalSeq++;
+  state.allSongsRefused = {
+    at: Math.max(at, state.allSongsRefused?.at ?? at),
+    seq: state.refusalSeq,
+    reason,
+  };
+  state.songFloor = state.maxSongGen + 1;
+  state.maxSongGen = state.songFloor;
+  state.songs.clear();
+  store.refuse(`songs:${communityId}`, at);
+  await persistNow(store, communityId);
 }
 
 /** Generation-only invalidation for one song (revision update or transient
@@ -377,11 +568,7 @@ export function invalidateSongAudio(
   store.drop(`songaudio:${communityId}:${postId}`);
 }
 
-/** Invalidates kept and in-flight audio proofs for one song on a confirmed
- * refusal without retaining state for unknown missing IDs that have no kept
- * entry, prior valid proof, or other active reader. On capacity overflow,
- * advances the community rollover floor above all prior generations before
- * clearing the map so eviction can never revive stale work. */
+/** Local withdrawal/missing invalidation for one song's audio proof. */
 export function retireSongAudio(
   store: PublicResultStore,
   communityId: string,
@@ -391,138 +578,43 @@ export function retireSongAudio(
 ) {
   const state = advanceSongAudioGeneration(store, communityId, postId, selfActive);
   if (!state) return;
-  lruAdd(state.refusedSongs, postId);
+  if (state.refusedSongs.has(postId) || state.refusedSongs.size < MAX_SONG_TRACKING) {
+    state.refusalSeq++;
+    state.refusedSongs.set(postId, { at: since, seq: state.refusalSeq, reason: "local_withdrawn" });
+  } else {
+    state.refusalSeq++;
+    state.allSongsRefused = { at: since, seq: state.refusalSeq, reason: "refusal_record_full" };
+  }
   store.refuse(`songaudio:${communityId}:${postId}`, since);
 }
 
-/** Invalidates kept and in-flight proofs across the feed, song views, audio,
- * kept song facts, and dependent clips when the chain refuses one song, and
- * marks the feed refused so saved state is removed instead of preserving it. */
-export function retireRefusedSong(
-  store: PublicResultStore,
-  communityId: string,
-  postId: string,
-  since: number,
-  options?: { readonly inLocal?: boolean; readonly selfActiveAudio?: boolean },
-) {
-  const state = communityAuthorityState(store, communityId);
-  const songsKey = `songs:${communityId}`;
-  let retiredFeed = false;
-  let retiredClip = false;
-  let retiredAny = false;
-  store.retire((value) => {
-    if (!value || typeof value !== "object") return false;
-    const entry = value as {
-      config?: CommunityConfig;
-      posts?: readonly { readonly manifest?: { readonly postId?: string } }[];
-      view?: { readonly manifest?: { readonly postId?: string } };
-      record?: string | { readonly post?: { readonly postId?: string } };
-      value?: unknown;
-    };
-    if (entry.config?.communityId !== communityId) return false;
-    if (Array.isArray(entry.posts) && entry.posts.some((post) => post.manifest?.postId === postId)) {
-      retiredFeed = true;
-      retiredAny = true;
-      return true;
-    }
-    if (entry.view?.manifest?.postId === postId) {
-      retiredAny = true;
-      return true;
-    }
-    if (typeof entry.record === "string" && entry.record.includes(`"postId":"${postId}"`)) {
-      retiredClip = true;
-      retiredAny = true;
-      return true;
-    }
-    if (entry.record && typeof entry.record === "object" && entry.record.post?.postId === postId) {
-      retiredAny = true;
-      return true;
-    }
-    if (
-      Array.isArray(entry.value) &&
-      entry.value.some((item) => (item as { post?: { postId?: string } })?.post?.postId === postId)
-    ) {
-      retiredAny = true;
-      return true;
-    }
-    return false;
-  }, since);
-  if (retiredClip) {
-    store.retire((value) => {
-      if (!value || typeof value !== "object") return false;
-      const entry = value as { config?: CommunityConfig; whole?: unknown };
-      return entry.config?.communityId === communityId && typeof entry.whole === "boolean";
-    }, since);
-  }
-  const relevant =
-    retiredFeed ||
-    retiredAny ||
-    options?.inLocal === true ||
-    state.activeFeeds > 0 ||
-    state.knownSongs.has(postId) ||
-    state.songs.has(postId);
-  if (relevant) {
-    const advanced = advanceSongAudioGeneration(
-      store,
-      communityId,
-      postId,
-      options?.selfActiveAudio === true,
-      true,
-    );
-    if (advanced) lruAdd(advanced.refusedSongs, postId);
-    store.refuse(songsKey, since);
-    store.refuse(`songview:${communityId}:${postId}`, since);
-    store.refuse(`songaudio:${communityId}:${postId}`, since);
-    store.refuse(`song:${communityId}:${postId}`, since);
-    store.refuse(`songfacts:${communityId}:${postId}`, since);
-    store.refuse(`songdance:${communityId}:${postId}`, since);
-  }
-}
-
-/** Withdraws every kept song proof (feed, views, audio, song facts, and clips)
- * for a community and advances the song generation floor when a feed refusal
- * does not identify which individual song failed. */
-export function retireCommunitySongs(
-  store: PublicResultStore,
-  communityId: string,
-  since: number,
-) {
-  const state = communityAuthorityState(store, communityId);
-  state.songFloor = state.maxSongGen + 1;
-  state.maxSongGen = state.songFloor;
-  state.songs.clear();
-  state.refusedSongs.clear();
-  store.retire((value) => {
-    if (!value || typeof value !== "object") return false;
-    const entry = value as {
-      config?: CommunityConfig;
-      posts?: unknown;
-      view?: unknown;
-      record?: unknown;
-      whole?: unknown;
-      value?: unknown;
-    };
-    if (entry.config?.communityId !== communityId) return false;
-    return (
-      Array.isArray(entry.posts) ||
-      entry.view !== undefined ||
-      entry.record !== undefined ||
-      typeof entry.whole === "boolean" ||
-      entry.value !== undefined
-    );
-  }, since);
-  store.refuse(`songs:${communityId}`, since);
-}
-
-/** Marks a song as validly proved and clears any prior refusal marker. */
+/** Marks a song as validly proved and clears any prior refusal that preceded
+ * `startedSeq`. An older check begun before the refusal never clears it. */
 export function clearSongAudioRefusal(
   store: PublicResultStore,
   communityId: string,
   postId: string,
+  startedSeq?: number,
 ) {
   const state = communityAuthorityState(store, communityId);
-  state.refusedSongs.delete(postId);
+  const refusal = state.refusedSongs.get(postId);
+  if (refusal !== undefined && (startedSeq === undefined || startedSeq >= refusal.seq)) {
+    state.refusedSongs.delete(postId);
+  }
   lruAdd(state.knownSongs, postId);
+}
+
+/** Clears `allSongsRefused` (and any per-song refusals on proved songs) once a
+ * full feed proof begun after the refusal succeeds. */
+export function clearCommunitySongsRefusal(
+  store: PublicResultStore,
+  communityId: string,
+  startedSeq: number,
+) {
+  const state = communityAuthorityState(store, communityId);
+  if (state.allSongsRefused !== undefined && startedSeq >= state.allSongsRefused.seq) {
+    state.allSongsRefused = undefined;
+  }
 }
 
 /** Bounded internal size counters for testing that missing-ID probes do not leak

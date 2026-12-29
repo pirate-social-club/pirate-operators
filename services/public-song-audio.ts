@@ -14,13 +14,15 @@ import {
   beginSongAudioProof,
   clearSongAudioRefusal,
   invalidateSongAudio,
+  isSongRefused,
   observeConfiguration,
-  retireRefusedSong,
+  recordSongRefusal,
   retireSongAudio,
   songAudioCurrent,
   songAudioGeneration,
   songAudioRefused,
   songGenerationFromSnapshot,
+  songRefusalSeq,
   type SongGenerationSnapshot,
 } from "./public-result-local.ts";
 import {
@@ -136,40 +138,30 @@ const isChainNotFoundError = (error: unknown): boolean =>
 export function observeProvedReceipts(reads: PublicReadPorts): {
   readonly reads: PublicReadPorts;
   readonly receipts: Map<string, ReceiptEvidence>;
-  readonly refusedTxHashes: Set<string>;
+  readonly sawPerSongRead: () => boolean;
   readonly rpcTransportFailed: () => boolean;
 } {
   const receipts = new Map<string, ReceiptEvidence>();
-  const refusedTxHashes = new Set<string>();
+  let perSongRead = false;
   let transportFailed = false;
   const client = new Proxy(reads.client, {
     get(target, name, receiver) {
       const value = Reflect.get(target, name, receiver);
       if (typeof value !== "function") return value;
       return (...args: unknown[]) => {
+        if (name === "getTransactionReceipt" || name === "readContract") perSongRead = true;
         const result: unknown = Reflect.apply(value, target, args);
         if (!(result instanceof Promise)) return result;
-        const txHash =
-          name === "getTransactionReceipt" &&
-          args[0] &&
-          typeof args[0] === "object" &&
-          typeof (args[0] as { hash?: unknown }).hash === "string"
-            ? (args[0] as { hash: string }).hash.toLowerCase()
-            : undefined;
         return result.then(
           (resolved) => {
-            if (name === "getTransactionReceipt") {
-              const r =
-                resolved && typeof resolved === "object"
-                  ? (resolved as {
-                      status?: string;
-                      transactionHash?: string;
-                      blockHash?: string;
-                      blockNumber?: bigint;
-                    })
-                  : undefined;
+            if (name === "getTransactionReceipt" && resolved && typeof resolved === "object") {
+              const r = resolved as {
+                status?: string;
+                transactionHash?: string;
+                blockHash?: string;
+                blockNumber?: bigint;
+              };
               if (
-                r &&
                 r.status === "success" &&
                 typeof r.transactionHash === "string" &&
                 typeof r.blockHash === "string" &&
@@ -179,16 +171,11 @@ export function observeProvedReceipts(reads: PublicReadPorts): {
                   blockHash: r.blockHash,
                   blockNumber: r.blockNumber.toString(),
                 });
-              } else if (txHash) {
-                refusedTxHashes.add(txHash);
               }
             }
             return resolved;
           },
           (error: unknown) => {
-            if (txHash && (authorityRefused(error) || isChainNotFoundError(error))) {
-              refusedTxHashes.add(txHash);
-            }
             if (!authorityRefused(error) && !isChainNotFoundError(error)) {
               transportFailed = true;
             }
@@ -201,7 +188,7 @@ export function observeProvedReceipts(reads: PublicReadPorts): {
   return {
     reads: { ...reads, client },
     receipts,
-    refusedTxHashes,
+    sawPerSongRead: () => perSongRead,
     rpcTransportFailed: () => transportFailed,
   };
 }
@@ -341,6 +328,7 @@ async function readBoundSongAnchor(
 function isProofLive(store: PublicResultStore, kept: KeptAudioSong): boolean {
   const age = store.now() - kept.verifiedAt;
   if (age < 0 || age > store.maxAge(true)) return false;
+  if (isSongRefused(store, kept.config.communityId, kept.record.post.postId)) return false;
   const authorityOk = kept.provisional
     ? authorityGeneration(store, kept.config.communityId) === kept.authorityGeneration
     : authorityCurrent(store, kept.config, kept.authorityGeneration);
@@ -458,6 +446,9 @@ async function revalidateAudioSong(
   const assertFreshAndCurrent = () => {
     const age = store.now() - kept.verifiedAt;
     insist(age >= 0 && age <= store.maxAge(true), "public_audio_proof_expired", 503);
+    if (isSongRefused(store, communityId, postId)) {
+      throw new CommunityError("public_song_not_found", 404);
+    }
     if (!songAudioCurrent(store, communityId, postId, kept.songGeneration)) {
       if (songAudioRefused(store, communityId, postId)) {
         throw new CommunityError("public_song_not_found", 404);
@@ -552,6 +543,7 @@ export async function publicSongAudio(
         : Math.min(oldestStartedAt, check.startedAt);
       const beforeAuthGen = authorityGeneration(store, communityId);
       const beforeSongGen = songAudioGeneration(store, communityId, postId);
+      const startedSeq = songRefusalSeq(store, communityId);
       const attempt = input.attempt
         ? input.attempt()
         : { configuration: input.configuration, reads: input.reads };
@@ -591,7 +583,8 @@ export async function publicSongAudio(
           age >= 0 &&
           age <= PUBLIC_RESULT_MAX_MS &&
           authorityOk &&
-          songAudioCurrent(store, communityId, postId, beforeSongGen)
+          songAudioCurrent(store, communityId, postId, beforeSongGen) &&
+          !isSongRefused(store, communityId, postId, startedSeq)
         );
       };
       check.guard?.(stillValid);
@@ -628,7 +621,9 @@ export async function publicSongAudio(
         ) {
           if (stillValid()) {
             if (error instanceof CommunityError && error.status === 404) {
-              retireRefusedSong(store, communityId, postId, attemptStartedAt, { selfActiveAudio: true });
+              await recordSongRefusal(store, communityId, postId, attemptStartedAt, error.code, {
+                selfActiveAudio: true,
+              });
             } else {
               invalidateSongAudio(store, communityId, postId, true);
             }
@@ -640,7 +635,14 @@ export async function publicSongAudio(
       }
       if (records.length !== 1) {
         if (!provisional && stillValid()) {
-          retireRefusedSong(store, communityId, postId, attemptStartedAt, { selfActiveAudio: true });
+          await recordSongRefusal(
+            store,
+            communityId,
+            postId,
+            attemptStartedAt,
+            "public_song_not_found",
+            { selfActiveAudio: true },
+          );
         } else {
           check.incomplete();
         }
@@ -660,7 +662,7 @@ export async function publicSongAudio(
         check.incomplete();
         throw new AuthoritySupersededError();
       }
-      if (!provisional) clearSongAudioRefusal(store, communityId, postId);
+      if (!provisional) clearSongAudioRefusal(store, communityId, postId, startedSeq);
       const result: KeptAudioSong = {
         config,
         authorityGeneration: authGen,
