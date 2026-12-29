@@ -94,8 +94,9 @@ test("release workerd sends paidLiveIssuer reads through openAuthor while unknow
   });
 
   const readerAlive = new AbortController();
+  const reader = { signal: readerAlive.signal, check: async () => {} };
   const playback = {
-    reader: () => ({ signal: readerAlive.signal, check: async () => {} }),
+    reader: () => reader,
     renew() {},
     retire() { readerAlive.abort(); },
   } as unknown as Parameters<ReturnType<typeof openAuthor>["listen"]>[1];
@@ -227,18 +228,20 @@ const config :Workerd.Config = (
     });
   }
 
+  let lastReady = "none";
   for (const end = Date.now() + 10_000; ; ) {
     try {
       const ready = await ask("/ready");
+      lastReady = JSON.stringify(ready);
       if (ready.status === 200 && ready.body.status === 204 && ready.body.lifetime === lifetime &&
           forwarded.includes("GET /health")) {
         await delay(50);
         break;
       }
-    } catch {
-      // Wait for workerd and openAuthor readiness.
+    } catch (error) {
+      lastReady = String(error);
     }
-    assert(child.exitCode === null && Date.now() < end, "workerd did not become ready\n" + log);
+    assert(child.exitCode === null && Date.now() < end, `workerd did not become ready (last=${lastReady}, forwarded=${JSON.stringify(forwarded)})\n${log}`);
     await delay(50);
   }
 
