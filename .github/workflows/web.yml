@@ -88,7 +88,14 @@ jobs:
           key: ${{ steps.pw-cache-keys.outputs.browser_key }}
       - run: npm run check:storybook:interactions -- "$RUNNER_TEMP/web-storybook"
       - run: npm run test:e2e
-      - run: npm run test:e2e:live
+      - name: Page tests of the live app
+        id: live-pages
+        run: npm run test:e2e:live -- --project=live
+      # In real time and after the page tests, also when one of those is red. The
+      # own folder keeps the pictures of a red page test for the upload below.
+      - name: Live broadcast tests
+        if: ${{ !cancelled() && steps.live-pages.outcome != 'skipped' }}
+        run: npm run test:e2e:live -- --project=live-demo --no-deps --output=test-results/live-demo
       - name: Wallet identity and Send recovery browser regressions
         run: npm run test:e2e:wallet
       - name: Profile, player and browser storage regressions
