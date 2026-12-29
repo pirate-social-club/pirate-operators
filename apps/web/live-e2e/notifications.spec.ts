@@ -9,7 +9,9 @@
 //  7. The bell has no dot while something is new, keeps it once the page was
 //     opened, or shows one to a visitor or when nothing is new.
 //  8. A page that stays open never hears of anything new.
-//  9. Dances already shown count as new because a newer one was judged.
+//  9. Dances already shown count as new because a newer one was judged, or
+//     replies because the newest was deleted.
+// 10. A reply opens another page than its song, or is not told in Arabic.
 import { expect, test } from "@playwright/test";
 import { origin as accountOrigin, serveAccounts } from "./account-fixture.ts";
 import { catalogAuthorId, communityId, origin, ownerAuthorId, serveCommunity as serve } from "./community-fixture.ts";
@@ -363,6 +365,31 @@ test("dances that were already shown give no dot once the newest is judged", asy
   told = 6;
   await readAgain();
   await expect(dot).toBeVisible();
+});
+
+test("replies open their song, are told in Arabic, and only a later one is new", async ({ page }) => {
+  const mine = "c".repeat(64), postId = "0x" + "d".repeat(64), start = Date.now() - 5 * hour;
+  let at = start + 2, count = 2;
+  await serve(page, true, false, true, "strict-origin", options());
+  await page.route(`${origin}/api/notifications`, (route) => route.fulfill({
+    json: { schema: "pirate.community-notifications/1", communityId, viewerAuthorId: ownerAuthorId, items: [
+      { kind: "comment_reply", id: `${mine}:${at}`, at, count, postId },
+      { kind: "song_comment", id: `${postId}:${start}`, at: start, count: 1, postId },
+    ] },
+  }));
+  const rows = page.getByRole("list", { name: "Activity" }).getByRole("listitem");
+  await page.goto(origin + "/#/notifications");
+  await expect(rows).toHaveText(["2 replies to your comment 5hNew", "Someone commented on your song 5hNew"]);
+  [at, count] = [start + 1, 1];
+  await page.reload();
+  await expect(rows).toHaveText(["Someone replied to your comment 5h", "Someone commented on your song 5h"]);
+  [at, count] = [start + 3, 2];
+  await page.goto(origin + "/?lang=ar#/notifications");
+  await expect(rows).toHaveText(["الردود على تعليقك: 2 5hNew", "هناك تعليق على أغنيتك 5h"]);
+  await expect(rows.first().locator('[lang="ar"][dir="rtl"]')).toBeVisible();
+  await page.screenshot({ path: test.info().outputPath("replies-ar.png") });
+  await rows.first().click();
+  await expect(page).toHaveURL(`${origin}/?lang=ar#song-${postId}`);
 });
 
 test("a visitor's bell has no dot and asks for nothing", async ({ page }) => {
