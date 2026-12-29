@@ -169,6 +169,7 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
     assert.equal(await save(), "unchanged", "what was only opened is not saved as proved");
     assert.deepEqual(await file(), first);
     await f.chain.rpc("anvil_mine", ["0x1", "0x0"]);
+    now += MINUTE; // Past the outage retry cooldown triggered by fromMemory()
     assert.equal((await f.application.fetch("/api/feed")).status, 200);
     assert.equal((await f.application.fetch("/api/media/feed")).status, 200);
     assert.ok(refreshes.length >= 2, "both checks have started");
@@ -262,6 +263,7 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
     const mem = await fromMemory();
     assert.equal(mem.songs, 1);
     assert.equal(mem.clips, undefined);
+    now += MINUTE; // Past the outage retry cooldown triggered by fromMemory()
     await check();
     store.drop(`playback:${communityId}:${ids[0]}`);
     assert.equal(await save(), "saved");
@@ -372,16 +374,18 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
     globalThis.fetch = async (target, init) => {
       const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : [];
       const calls = (Array.isArray(body) ? body : [body]) as { id: number; method?: string; params?: unknown[] }[];
-      if (calls.some((call) => call.method === "eth_getBlockByNumber" && call.params?.[0] === "safe")) {
-        throw new TypeError("fetch failed");
-      }
-      if (calls.some((call) => call.method === "eth_chainId")) {
+      const hasChainId = calls.some((call) => call.method === "eth_chainId");
+      const hasSafe = calls.some((call) => call.method === "eth_getBlockByNumber" && call.params?.[0] === "safe");
+      if (hasChainId) {
         const answers = calls.map((call) =>
           call.method === "eth_chainId"
             ? { jsonrpc: "2.0", id: call.id, result: "0x1" }
             : { jsonrpc: "2.0", id: call.id, error: { code: -32000, message: "timeout" } },
         );
         return Response.json(Array.isArray(body) ? answers : answers[0]);
+      }
+      if (hasSafe) {
+        throw new TypeError("fetch failed");
       }
       return real(target, init);
     };
@@ -1048,6 +1052,7 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
     f.chain.unavailable(false);
     await settle();
     assert.notEqual(playback.status, 200);
+    now += MINUTE; // Past the outage retry cooldown triggered by fromMemory()
     await check();
     assert.equal(await save(), "saved");
     assert.deepEqual(listed(await file()), ids.slice(1));

@@ -287,7 +287,8 @@ async function changesSince(
     if (refusal !== undefined) throw refusal;
     throw new ChainSilent("chain_silent", { cause: failures[0] });
   }
-  const latest = (latestResult as PromiseFulfilledResult<Awaited<ReturnType<PublicClient["getBlock"]>>>).value;
+  if (latestResult.status !== "fulfilled") throw new ChainSilent("chain_silent");
+  const latest = latestResult.value;
   // One block back, as for every read of posts: not every node has the newest.
   const through = latest.number - 1n,
     at = { blockHash: latest.parentHash, requireCanonical: true } as const,

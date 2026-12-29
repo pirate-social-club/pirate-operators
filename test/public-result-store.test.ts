@@ -731,7 +731,6 @@ test("local contention past coldWaitMs neither declares an outage nor serves an 
     "feed:b",
     () => new Promise<string>((resolve) => { releaseBlocker = resolve; }),
     () => {},
-    { outage: true },
   );
   let attemptedA = 0;
   await assert.rejects(
