@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type { Address, Hex } from "viem";
-import { check, evidence } from "./operator-write-intent.ts";
+import { check, evidence, WriteIssue } from "./operator-write-intent.ts";
 import type { Asset, Enrollment, Order, Terms } from "./member-payment-terms.ts";
 
 export type Pin = { number: bigint; hash: Hex };
@@ -74,27 +74,36 @@ export function paymentStore(path: string) {
     // that exact version together, including when two workers race on resume.
     save(plan: Plan, progress: Progress, consent = plan.consent): Plan {
       return use(db => {
+        function update(state: Progress, held: Hex | null) {
+          const result = db.prepare(`UPDATE member_payment SET consent=coalesce(consent,?),progress=?,held_payment=?,version=version+1
+            WHERE id=? AND version=?`).run(consent ? encode(consent) : null, encode(state), held, plan.quoteId, plan.version);
+          evidence(result.changes === 1, "progress_changed");
+        }
         db.exec("BEGIN IMMEDIATE");
         try {
-          for (const proof of progress.confirmed.slice(plan.progress.confirmed.length)) {
-            check(db.prepare("INSERT OR IGNORE INTO member_settlement VALUES (?,?,?)")
-              .run(plan.scope.chainId, proof.hashTx, plan.quoteId).changes === 1, "already_consumed");
-          }
           // A different block or duration creates a different quote. It must
           // never circumvent a pending or orphaned step for the same name.
           const key = digest([plan.scope, plan.order.signer, plan.terms.nameKey]);
           const held = progress.pending || progress.hold ? key : null;
+          // Reject stale resumes before trying to consume the same receipt.
+          update(progress, held);
+          for (const proof of progress.confirmed.slice(plan.progress.confirmed.length)) {
+            check(db.prepare("INSERT OR IGNORE INTO member_settlement VALUES (?,?,?)")
+              .run(plan.scope.chainId, proof.hashTx, plan.quoteId).changes === 1, "already_consumed");
+          }
           if (progress.step && !held && !progress.conflict) {
             evidence(!db.prepare("SELECT 1 FROM member_payment WHERE held_payment=? AND id<>?")
               .get(key, plan.quoteId), "reconcile_previous_payment");
           }
-          const result = db.prepare(`UPDATE member_payment SET consent=coalesce(consent,?),progress=?,held_payment=?,version=version+1
-            WHERE id=? AND version=?`).run(consent ? encode(consent) : null, encode(progress), held, plan.quoteId, plan.version);
-          evidence(result.changes === 1, "progress_changed");
           db.exec("COMMIT");
           return { ...plan, consent, progress, version: plan.version + 1 };
         } catch (error) {
           db.exec("ROLLBACK");
+          if (error instanceof WriteIssue && error.message === "already_consumed") {
+            // Release the rejected hint even if it surfaced while saving a
+            // deadline conflict. Keep only this review's earlier proofs.
+            update({ confirmed: plan.progress.confirmed, conflict: error.message }, null);
+          }
           throw error;
         }
       });

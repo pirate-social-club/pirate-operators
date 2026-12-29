@@ -97,6 +97,7 @@ function review(plan: Plan) {
 function attachHint(plan: Plan, hint: Hex, store: ReturnType<typeof paymentStore>) {
   const p = plan.progress;
   if (p.confirmed.some(proof => proof.hashTx === hint)) return plan;
+  check(p.conflict !== "already_consumed", "already_consumed");
   check(p.step && (!p.pending || p.pending === hint), "replacement_requires_review");
   return p.pending ? plan : store.save(plan, { ...p, pending: hint });
 }
@@ -180,7 +181,7 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
         catch (error) {
           // A provisional effect may disappear even between reading latest
           // and verifying its pin. Persist uncertainty before surfacing 503.
-          if (plan?.progress.step && !plan.progress.pending) {
+          if (plan && (plan.progress.step || plan.progress.confirmed.length) && !plan.progress.pending) {
             store.save(plan, { ...plan.progress, hold: "checkpoint_unconfirmed" });
           }
           throw error;
@@ -214,11 +215,23 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
             const money = await funds(v, latest, asset, order.signer);
             const changed = await drift(v, latest, plan, last.expiry);
             await finish();
-            if (next !== p) plan = store.save(plan, next);
+            if (next !== p || next.hold) plan = store.save(plan, { confirmed: next.confirmed });
             return json({ status: "complete", ...review(plan), ...pins, ...money, drift: changed });
           }
         }
-        const money = await agreed(v, latest, reader => funds(v, reader, asset, order.signer));
+        const [money, tip] = await Promise.all([
+          funds(v, v.reader, asset, order.signer), funds(v, latest, asset, order.signer),
+        ]);
+        evidence(money.allowance === tip.allowance, "heads_unsettled");
+        const outstanding = next?.step;
+        // An approval cannot move funds. Wait for an unrelated balance change
+        // without requiring a hash for a step that has not taken effect.
+        if (money.balance !== tip.balance && outstanding?.allowance === money.allowance &&
+            (outstanding.method === "approve" || outstanding.method === "reset")) {
+          await finish();
+          return json({ status: "waiting", reason: "heads_unsettled", ...pins, approvalWarning });
+        }
+        evidence(money.balance === tip.balance, "heads_unsettled");
         allowance = money.allowance;
         if (!plan) {
           const current = await terms(v, latest, row, order);
@@ -259,10 +272,16 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
       }
     } catch (error) {
       if (!checked) await recheck();
-      if (plan && plan.progress.step && error instanceof WriteIssue && error.message !== "progress_changed") {
-        const progress = next ?? plan.progress;
-        if (error.status === 202 && progress.step && !progress.pending) store.save(plan, { ...progress, hold: error.message });
-        if (error.status === 409) store.save(plan, { ...progress, conflict: error.message });
+      if (plan && error instanceof WriteIssue && error.message !== "progress_changed") {
+        const p = plan.progress;
+        // Waiting for another quote's hold must not create a second hold.
+        if (error.status === 202 && error.message !== "reconcile_previous_payment" &&
+            (p.step || p.confirmed.length) && !p.pending && p.hold !== error.message) {
+          store.save(plan, { ...p, hold: error.message });
+        }
+        if (error.status === 409 && p.step && error.message !== "already_consumed") {
+          store.save(plan, { ...(next ?? p), conflict: error.message });
+        }
       }
       throw error;
     }
