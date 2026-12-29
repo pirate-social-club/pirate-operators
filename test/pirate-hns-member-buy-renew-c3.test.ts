@@ -12,7 +12,10 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import {
   bytesToHex,
+  createWalletClient,
+  decodeErrorResult,
   decodeFunctionData,
+  defineChain,
   encodeAbiParameters,
   encodeDeployData,
   encodeErrorResult,
@@ -21,13 +24,16 @@ import {
   getAddress,
   getContractAddress,
   hexToBytes,
+  http,
   keccak256,
   numberToHex,
   stringToHex,
   zeroAddress,
+  type Abi,
   type Address,
   type Hex,
 } from "viem";
+import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
 import {
   BUY_PUBLICATION_DISCLOSURE,
   ERC20_PAYMENT_ABI,
@@ -1770,4 +1776,574 @@ test("GET /api/pirate-names/member/reminders sorts grace, 7d, and 30d reminders 
 
   // Claims DB bytes MUST remain strictly unchanged.
   assert.equal(sha256File(fx.claimsDbPath), claimsHashBefore);
+});
+
+test("Live Anvil V5: paid buy, rollback replays in both orders, empty-DB restart ExpiryMismatch, free/grace/expired renew, export ordering, and reminders", { timeout: 180_000 }, async (t) => {
+  clearVerifiedV4DeploymentCache();
+  const stack = await startLocalV4Stack();
+  t.after(() => stack.dispose());
+
+  const dir = mkdtempSync(join(tmpdir(), "member-payment-c3-anvil-"));
+  const claimsDbPath = join(dir, "claims.sqlite");
+  let paymentDbPath = join(dir, "member-payments.sqlite");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const mockUsdc = JSON.parse(
+    readFileSync(new URL("../fixtures/hns-v4-mock-usdc.json", import.meta.url), "utf8"),
+  ) as { abi: Abi };
+
+  const chain = defineChain({
+    id: 31337,
+    name: "pirate-v5-local",
+    nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+    rpcUrls: { default: { http: [stack.rpcUrl] } },
+  });
+  const walletFor = (account: typeof stack.accounts.memberA) =>
+    createWalletClient({ chain, account, transport: http(stack.rpcUrl) });
+  const adminWallet = walletFor(stack.accounts.admin);
+  const memberAWallet = walletFor(stack.accounts.memberA);
+  const memberBWallet = walletFor(stack.accounts.memberB);
+  const memberA = getAddress(stack.accounts.memberA.address);
+  const memberB = getAddress(stack.accounts.memberB.address);
+  const payee = getAddress(stack.accounts.payeeB.address);
+  const treasury = getAddress(stack.accounts.treasury.address);
+
+  const { namespaceId: nsFleet } = await stack.admitTld({
+    tld: "fleet",
+    communityId: COMMUNITY_ID,
+    authTag: "c3-fleet",
+    scopeTag: "c3-fleet",
+    payeeAddress: payee,
+    royaltyBps: 500,
+    salesEnabled: true,
+    reservedLabels: ["club"],
+    premiumLabels: [
+      { label: "harbor", price: 25_000_000n, renewalPrice: 5_000_000n },
+      { label: "anchor", price: 10_000_000n, renewalPrice: 5_000_000n },
+      { label: "freegrace", price: 1_000_000n, renewalPrice: 0n },
+      { label: "expafter", price: 1_000_000n, renewalPrice: 2_000_000n },
+      { label: "expbefore", price: 1_000_000n, renewalPrice: 2_000_000n },
+      { label: "remgrace", price: 1_000_000n, renewalPrice: 2_000_000n },
+      { label: "rem7d", price: 1_000_000n, renewalPrice: 3_000_000n },
+      { label: "rem30d", price: 1_000_000n, renewalPrice: 4_000_000n },
+      { label: "remfar", price: 1_000_000n, renewalPrice: 5_000_000n },
+    ],
+  });
+
+  // Initialize local read-only claims SQLite DB bound to this Anvil deployment.
+  const initClaimsDb = new DatabaseSync(claimsDbPath);
+  initClaimsDb.exec(readFileSync(new URL("../schema/pirate-name-claims-v4.sql", import.meta.url), "utf8"));
+  initClaimsDb
+    .prepare("INSERT INTO pirate_v5_db_scope VALUES (1, ?, ?, ?, ?, 0)")
+    .run(COMMUNITY_ID, 31337, stack.registry.toLowerCase(), stack.source.deployment.blockNumber);
+  initClaimsDb
+    .prepare(
+      `INSERT INTO pirate_v4_tlds (tld, namespace_id, sort_order, claims_enabled, retired, enrollment_epoch, updated_at_ms)
+       VALUES ('fleet', ?, 0, 1, 0, 1, 0)`,
+    )
+    .run(nsFleet);
+  initClaimsDb.close();
+
+  // Mint $USDm to memberA and memberB.
+  for (const recipient of [memberA, memberB]) {
+    const h = await adminWallet.writeContract({
+      address: stack.paymentToken,
+      abi: mockUsdc.abi,
+      functionName: "mint",
+      args: [recipient, 500_000_000n],
+    });
+    const r = await stack.publicClient.waitForTransactionReceipt({ hash: h });
+    assert.equal(r.status, "success");
+  }
+  await stack.settle();
+
+  const readUsdmBalance = (acct: Address) =>
+    stack.publicClient.readContract({
+      address: stack.paymentToken,
+      abi: ERC20_PAYMENT_ABI,
+      functionName: "balanceOf",
+      args: [acct],
+    }) as Promise<bigint>;
+  const readOwed = (acct: Address) =>
+    stack.publicClient.readContract({
+      address: stack.registry,
+      abi: sharedRegistryV4Abi,
+      functionName: "owedBalance",
+      args: [acct],
+    }) as Promise<bigint>;
+  const totalRevenue = async () => (await readOwed(payee)) + (await readOwed(treasury));
+  const readExpiry = (tokenId: bigint) =>
+    stack.publicClient.readContract({
+      address: stack.registry,
+      abi: MEMBER_PAYMENT_V5_ABI,
+      functionName: "expiresAt",
+      args: [tokenId],
+    }) as Promise<bigint>;
+
+  async function callLiveApi(
+    path: string,
+    init: {
+      method?: string;
+      body?: unknown;
+      subject?: string;
+      linkedWallets?: readonly Address[];
+      storePath?: string;
+    } = {},
+  ) {
+    const method = init.method ?? "POST";
+    const req = new Request(`${ORIGIN}${path}`, {
+      method,
+      headers:
+        method === "POST"
+          ? {
+              "content-type": "application/json",
+              origin: ORIGIN,
+              "sec-fetch-site": "same-origin",
+              "x-csrf-token": "live-csrf",
+            }
+          : {},
+      body: method === "POST" && init.body !== undefined ? JSON.stringify(init.body) : undefined,
+    });
+    const res = await memberPaymentApi(req, {
+      claimsDbPath,
+      communityId: COMMUNITY_ID,
+      sourceOptions: { ...(await stack.sourceOptions()), cacheVerifiedDeployment: true },
+      store: sqliteMemberPaymentStore(init.storePath ?? paymentDbPath),
+      entranceLabel: (tld) => (tld === "fleet" ? "club" : null),
+      authenticate: async () => ({
+        status: "authenticated",
+        subject: init.subject ?? "live-member-1",
+        linkedWallets: init.linkedWallets ?? [memberA, memberB],
+        csrfVerified: true,
+      }),
+      verifyCsrf: async (r) => r.headers.get("x-csrf-token") === "live-csrf",
+      expectedOrigin: ORIGIN,
+    });
+    assert.ok(res);
+    return { status: res.status, data: JSON.parse(await res.text()) };
+  }
+
+  async function sendUnsignedCall(
+    signer: ReturnType<typeof walletFor>,
+    call: { to: Address; data: Hex },
+    expectSuccess = true,
+  ) {
+    const hash = await signer.sendTransaction({
+      to: call.to,
+      data: call.data,
+      value: 0n,
+      gas: 1_500_000n,
+    });
+    const receipt = await stack.publicClient.waitForTransactionReceipt({ hash });
+    if (expectSuccess) assert.equal(receipt.status, "success", `tx ${hash} reverted unexpectedly`);
+    return { hash, receipt };
+  }
+
+  // 1. Live Paid Buy (`register`): partial allowance -> reset -> approve -> register -> canonical safe settlement.
+  const claimsHashStart = sha256File(claimsDbPath);
+  const partialApproveHash = await memberAWallet.writeContract({
+    address: stack.paymentToken,
+    abi: ERC20_PAYMENT_ABI,
+    functionName: "approve",
+    args: [stack.registry, 1_000n],
+  });
+  await stack.publicClient.waitForTransactionReceipt({ hash: partialApproveHash });
+  await stack.settle();
+
+  const buyBalBefore = await readUsdmBalance(memberA);
+  const buyRevBefore = await totalRevenue();
+  const buyQuote = await callLiveApi("/api/pirate-names/member/payments/quote", {
+    body: {
+      action: "buy",
+      tld: "fleet",
+      label: "harbor",
+      years: 2,
+      signerWallet: memberA,
+      choice: { mode: "select_after_confirm", selectionRevision: 1 },
+    },
+  });
+  assert.equal(buyQuote.status, 200);
+  assert.equal(buyQuote.data.status, "ready");
+  assert.equal(buyQuote.data.call.kind, "reset");
+  assert.equal(buyQuote.data.totalCost, "30000000");
+  assert.equal(buyQuote.data.published, false);
+
+  const resetTx = await sendUnsignedCall(memberAWallet, buyQuote.data.call);
+  await stack.settle();
+  const buyStep2 = await callLiveApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: buyQuote.data.quoteId, transactionHash: resetTx.hash },
+  });
+  assert.equal(buyStep2.status, 200);
+  assert.equal(buyStep2.data.call.kind, "approve");
+  assert.equal(buyStep2.data.call.amount, "30000000");
+
+  const approveTx = await sendUnsignedCall(memberAWallet, buyStep2.data.call);
+  await stack.settle();
+  const buyStep3 = await callLiveApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: buyQuote.data.quoteId, transactionHash: approveTx.hash },
+  });
+  assert.equal(buyStep3.status, 200);
+  assert.equal(buyStep3.data.call.kind, "register");
+
+  const registerTx = await sendUnsignedCall(memberAWallet, buyStep3.data.call);
+  await stack.settle();
+  const buySettled = await callLiveApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: buyQuote.data.quoteId, transactionHash: registerTx.hash },
+  });
+  assert.equal(buySettled.status, 200);
+  assert.equal(buySettled.data.status, "settled");
+  assert.equal(buySettled.data.published, false);
+  assert.equal(buyBalBefore - (await readUsdmBalance(memberA)), 30_000_000n);
+  assert.equal((await totalRevenue()) - buyRevBefore, 30_000_000n);
+  assert.equal(sha256File(claimsDbPath), claimsHashStart);
+
+  // 2. Live 5-arg Renew rollback replays in BOTH mining orders + empty-SQLite-DB restart replay.
+  // Gift `anchor.fleet` (annualRenewalPrice = 5_000_000) to memberA.
+  await stack.writeReg(0, "gift", [nsFleet, "anchor", memberA]);
+  await stack.settle();
+  const anchorTokenId = sharedTokenIdFor(sharedNameKeyFor(nsFleet, "anchor"), 1n);
+  const anchorE0 = await readExpiry(anchorTokenId);
+
+  // Create two distinct 1-year quotes qA (deadlineSeconds=600) and qB (deadlineSeconds=900) from the exact same E0.
+  const qA = await callLiveApi("/api/pirate-names/member/payments/quote", {
+    body: { action: "renew", tld: "fleet", label: "anchor", years: 1, signerWallet: memberA, deadlineSeconds: 600 },
+  });
+  const qB = await callLiveApi("/api/pirate-names/member/payments/quote", {
+    body: { action: "renew", tld: "fleet", label: "anchor", years: 1, signerWallet: memberA, deadlineSeconds: 900 },
+  });
+  assert.equal(qA.status, 200);
+  assert.equal(qB.status, 200);
+  assert.equal(qA.data.call.kind, "approve");
+  assert.equal(qB.data.call.kind, "approve");
+  assert.equal(qA.data.expectedExpiry, anchorE0.toString());
+  assert.equal(qB.data.expectedExpiry, anchorE0.toString());
+
+  // Snapshot before any approval/renewal so we can replay both mining orders cleanly.
+  const snapBaseline = await stack.testClient.snapshot();
+
+  // Helper to obtain the renew calldata for a quote after approving.
+  const approveA = qA.data.call as { to: Address; data: Hex };
+  const approveB = qB.data.call as { to: Address; data: Hex };
+
+  // Extract renew calldata for both qA and qB on a temporary branch, then revert to snapBaseline.
+  const tempApprove = await sendUnsignedCall(memberAWallet, approveA);
+  await stack.settle();
+  const qAReady = await callLiveApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: qA.data.quoteId, transactionHash: tempApprove.hash },
+  });
+  const qBReady = await callLiveApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: qB.data.quoteId },
+  });
+  assert.equal(qAReady.data.call.kind, "renew");
+  assert.equal(qBReady.data.call.kind, "renew");
+  const renewCallA = qAReady.data.call as { to: Address; data: Hex };
+  const renewCallB = qBReady.data.call as { to: Address; data: Hex };
+
+  // Replay Order 1 (A then B) and Order 2 (B then A) with repeated approve+renew pairs.
+  for (const [firstName, firstApprove, firstRenew, secondApprove, secondRenew] of [
+    ["A-then-B", approveA, renewCallA, approveB, renewCallB],
+    ["B-then-A", approveB, renewCallB, approveA, renewCallA],
+  ] as const) {
+    await stack.testClient.revert({ id: snapBaseline });
+    const bal0 = await readUsdmBalance(memberA);
+    const rev0 = await totalRevenue();
+
+    await sendUnsignedCall(memberAWallet, firstApprove);
+    await sendUnsignedCall(memberAWallet, firstRenew);
+    assert.equal(await readExpiry(anchorTokenId), anchorE0 + YEAR_SEC, `${firstName}: first renew extends once`);
+
+    // Second approve succeeds, but second renew MUST revert on-chain with ExpiryMismatch(anchorE0 + YEAR, anchorE0)!
+    await sendUnsignedCall(memberAWallet, secondApprove);
+    const simErr = await stack.publicClient
+      .call({ account: memberA, to: secondRenew.to, data: secondRenew.data })
+      .then(() => null, (err: unknown) => err);
+    assert.ok(simErr, `${firstName}: second renew must revert`);
+    const secondAttempt = await sendUnsignedCall(memberAWallet, secondRenew, false);
+    assert.equal(secondAttempt.receipt.status, "reverted", `${firstName}: second renew tx must revert`);
+
+    assert.equal(await readExpiry(anchorTokenId), anchorE0 + YEAR_SEC, `${firstName}: strictly 1 extension`);
+    assert.equal(bal0 - (await readUsdmBalance(memberA)), 5_000_000n, `${firstName}: strictly 1 USDm debit`);
+    assert.equal((await totalRevenue()) - rev0, 5_000_000n, `${firstName}: strictly 1 revenue credit`);
+  }
+
+  // Case B: Sufficient existing allowance + empty-SQLite-DB restart replay + genuine second renewal.
+  await stack.testClient.revert({ id: snapBaseline });
+  const bigApproveHash = await memberAWallet.writeContract({
+    address: stack.paymentToken,
+    abi: ERC20_PAYMENT_ABI,
+    functionName: "approve",
+    args: [stack.registry, 100_000_000n],
+  });
+  await stack.publicClient.waitForTransactionReceipt({ hash: bigApproveHash });
+  await stack.settle();
+
+  const balBeforeEmptyDb = await readUsdmBalance(memberA);
+  const revBeforeEmptyDb = await totalRevenue();
+  const emptyDb1 = join(dir, "empty-restart-1.sqlite");
+  const qFirst = await callLiveApi("/api/pirate-names/member/payments/quote", {
+    body: { action: "renew", tld: "fleet", label: "anchor", years: 1, signerWallet: memberA },
+    storePath: emptyDb1,
+  });
+  assert.equal(qFirst.status, 200);
+  assert.equal(qFirst.data.call.kind, "renew");
+  await sendUnsignedCall(memberAWallet, qFirst.data.call);
+  await stack.settle();
+
+  // Simulate server restart with a brand-new empty SQLite payment DB; replaying qFirst's signed calldata
+  // STILL reverts on-chain with ExpiryMismatch!
+  const emptyDb2 = join(dir, "empty-restart-2.sqlite");
+  const replayAfterWipe = await sendUnsignedCall(memberAWallet, qFirst.data.call, false);
+  assert.equal(replayAfterWipe.receipt.status, "reverted");
+  assert.equal(await readExpiry(anchorTokenId), anchorE0 + YEAR_SEC);
+  assert.equal(balBeforeEmptyDb - (await readUsdmBalance(memberA)), 5_000_000n);
+  assert.equal((await totalRevenue()) - revBeforeEmptyDb, 5_000_000n);
+
+  // Verify the exact ExpiryMismatch custom error from real V5 via eth_call.
+  try {
+    await stack.publicClient.call({ account: memberA, to: qFirst.data.call.to, data: qFirst.data.call.data });
+    assert.fail("expected ExpiryMismatch revert");
+  } catch (err) {
+    const rawData =
+      (err as { data?: Hex; cause?: { data?: Hex } }).data ??
+      (err as { cause?: { data?: Hex } }).cause?.data;
+    assert.ok(rawData, "expected revert data for ExpiryMismatch");
+    const decoded = decodeErrorResult({ abi: MEMBER_PAYMENT_V5_ABI, data: rawData });
+    assert.equal(decoded.errorName, "ExpiryMismatch");
+    assert.deepEqual(decoded.args, [anchorE0 + YEAR_SEC, anchorE0]);
+  }
+
+  // Genuinely new reviewed renewal on the fresh empty DB succeeds (extends to E0 + 2 * YEAR).
+  const qGenuineSecond = await callLiveApi("/api/pirate-names/member/payments/quote", {
+    body: { action: "renew", tld: "fleet", label: "anchor", years: 1, signerWallet: memberA },
+    storePath: emptyDb2,
+  });
+  assert.equal(qGenuineSecond.status, 200);
+  assert.equal(qGenuineSecond.data.expectedExpiry, (anchorE0 + YEAR_SEC).toString());
+  const txSecond = await sendUnsignedCall(memberAWallet, qGenuineSecond.data.call);
+  await stack.settle();
+  const settledSecond = await callLiveApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: qGenuineSecond.data.quoteId, transactionHash: txSecond.hash },
+    storePath: emptyDb2,
+  });
+  assert.equal(settledSecond.status, 200);
+  assert.equal(settledSecond.data.status, "settled");
+  assert.equal(await readExpiry(anchorTokenId), anchorE0 + 2n * YEAR_SEC);
+
+  // 3. Export ordering (`renew` before `export` preserves extended date; `export` before `renew` leaves token ineligible).
+  await stack.writeReg(0, "gift", [nsFleet, "expafter", memberA]);
+  await stack.writeReg(0, "gift", [nsFleet, "expbefore", memberA]);
+  await stack.settle();
+  const expAfterTokenId = sharedTokenIdFor(sharedNameKeyFor(nsFleet, "expafter"), 1n);
+  const expBeforeTokenId = sharedTokenIdFor(sharedNameKeyFor(nsFleet, "expbefore"), 1n);
+  const expAfterE0 = await readExpiry(expAfterTokenId);
+
+  // Install minimal 19-byte EVM successor contract that stores onExported arg 5 (`expiry` at 0xa4) in slot 0
+  // and returns `onExported.selector`.
+  const mockSuccessorAddr: Address = getAddress("0x000000000000000000000000000000000000beef");
+  await stack.testClient.setCode({
+    address: mockSuccessorAddr,
+    bytecode: "0x60a4355f555f3560e01c60e01b5f5260205ff3",
+  });
+  await stack.writeReg(0, "proposeSuccessor", [nsFleet, mockSuccessorAddr]);
+  const timelockDelay = (await stack.publicClient.readContract({
+    address: stack.registry,
+    abi: sharedRegistryV4Abi,
+    functionName: "TIMELOCK_DELAY",
+  })) as bigint;
+  await stack.testClient.increaseTime({ seconds: Number(timelockDelay) + 10 });
+  await stack.settle();
+  await stack.writeReg(0, "activateSuccessor", [nsFleet]);
+  await stack.settle();
+
+  // Renew `expafter` FIRST, then export -> successor receives extended expiry (expAfterE0 + YEAR).
+  const qExpAfter = await callLiveApi("/api/pirate-names/member/payments/quote", {
+    body: { action: "renew", tld: "fleet", label: "expafter", years: 1, signerWallet: memberA },
+    storePath: emptyDb2,
+  });
+  assert.equal(qExpAfter.status, 200);
+  await sendUnsignedCall(memberAWallet, qExpAfter.data.call);
+  await stack.settle();
+  const exportAfterHash = await memberAWallet.writeContract({
+    address: stack.registry,
+    abi: sharedRegistryV4Abi,
+    functionName: "exportToken",
+    args: [expAfterTokenId],
+  });
+  await stack.publicClient.waitForTransactionReceipt({ hash: exportAfterHash });
+  await stack.settle();
+  const exportedExpirySlot = await stack.publicClient.getStorageAt({
+    address: mockSuccessorAddr,
+    slot: `0x${"00".repeat(32)}`,
+  });
+  assert.equal(BigInt(exportedExpirySlot ?? "0x0"), expAfterE0 + YEAR_SEC);
+
+  // Export `expbefore` FIRST -> C3 renew quote rejects with 409 not_renewable (Exported = 5).
+  const exportBeforeHash = await memberAWallet.writeContract({
+    address: stack.registry,
+    abi: sharedRegistryV4Abi,
+    functionName: "exportToken",
+    args: [expBeforeTokenId],
+  });
+  await stack.publicClient.waitForTransactionReceipt({ hash: exportBeforeHash });
+  await stack.settle();
+  const qExpBefore = await callLiveApi("/api/pirate-names/member/payments/quote", {
+    body: { action: "renew", tld: "fleet", label: "expbefore", years: 1, signerWallet: memberA },
+    storePath: emptyDb2,
+  });
+  assert.equal(qExpBefore.status, 409);
+  assert.equal(qExpBefore.data.error, "not_renewable");
+  assert.equal(qExpBefore.data.statusCode, NameStatusV5.Exported);
+
+  // 4. Free renewal in Grace period + expired unsigned quote non-blocking + live reminders (grace / 7d / 30d).
+  // Admit a fresh TLD `cove` (no active successor) to gift `freegrace` + reminder names with staggered expiries.
+  const { namespaceId: nsCove } = await stack.admitTld({
+    tld: "cove",
+    communityId: COMMUNITY_ID,
+    authTag: "c3-cove",
+    scopeTag: "c3-cove",
+    payeeAddress: payee,
+    salesEnabled: true,
+    authorityLifetimeSeconds: 30n * 86_400n,
+    reservedLabels: ["club"],
+    premiumLabels: [
+      { label: "freegrace", price: 1_000_000n, renewalPrice: 0n },
+      { label: "remgrace", price: 1_000_000n, renewalPrice: 2_000_000n },
+      { label: "rem7d", price: 1_000_000n, renewalPrice: 3_000_000n },
+      { label: "rem30d", price: 1_000_000n, renewalPrice: 4_000_000n },
+      { label: "remfar", price: 1_000_000n, renewalPrice: 0n },
+    ],
+  });
+
+  // Gift `freegrace`, `remgrace`, and `remfar` at T0 (renew `remfar` +1y so it stays >30d out).
+  await stack.writeReg(0, "gift", [nsCove, "freegrace", memberB]);
+  await stack.writeReg(0, "gift", [nsCove, "remgrace", memberA]);
+  await stack.writeReg(0, "gift", [nsCove, "remfar", memberA]);
+  await stack.settle();
+  const freeGraceTokenId = sharedTokenIdFor(sharedNameKeyFor(nsCove, "freegrace"), 1n);
+  const remFarTokenId = sharedTokenIdFor(sharedNameKeyFor(nsCove, "remfar"), 1n);
+  const remFarE0 = await readExpiry(remFarTokenId);
+  const remFarRenewHash = await memberAWallet.writeContract({
+    address: stack.registry,
+    abi: MEMBER_PAYMENT_V5_ABI,
+    functionName: "renew",
+    args: [remFarTokenId, 1, remFarE0, 0n, (await stack.currentNow()) + 600n],
+  });
+  await stack.publicClient.waitForTransactionReceipt({ hash: remFarRenewHash });
+  await stack.settle();
+
+  // Create an unsigned renewal quote for `freegrace` with deadlineSeconds=60 and let it expire.
+  const expiredUnsigned = await callLiveApi("/api/pirate-names/member/payments/quote", {
+    body: { action: "renew", tld: "cove", label: "freegrace", years: 1, signerWallet: memberB, deadlineSeconds: 60 },
+    storePath: emptyDb2,
+  });
+  // `cove` is not yet in claimsDb; insert `cove` first!
+  assert.equal(expiredUnsigned.status, 404);
+
+  const addCoveDb = new DatabaseSync(claimsDbPath);
+  addCoveDb
+    .prepare(
+      `INSERT INTO pirate_v4_tlds (tld, namespace_id, sort_order, claims_enabled, retired, enrollment_epoch, updated_at_ms)
+       VALUES ('cove', ?, 1, 1, 0, 1, 0)`,
+    )
+    .run(nsCove);
+  addCoveDb.close();
+
+  const expiredFreeQuote = await callLiveApi("/api/pirate-names/member/payments/quote", {
+    body: { action: "renew", tld: "cove", label: "freegrace", years: 1, signerWallet: memberB, deadlineSeconds: 60 },
+    storePath: emptyDb2,
+  });
+  assert.equal(expiredFreeQuote.status, 200);
+  assert.equal(expiredFreeQuote.data.totalCost, "0");
+  assert.equal(expiredFreeQuote.data.call.kind, "renew");
+
+  // Advance 10 days (within 30d authority) -> gift rem7d; advance 15 more days (25d < 30d) -> gift rem30d.
+  await stack.testClient.increaseTime({ seconds: 10 * 86_400 });
+  await stack.settle();
+  // Confirm expiredFreeQuote returns 409 deadline_expired now.
+  const expiredFreeResume = await callLiveApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: expiredFreeQuote.data.quoteId },
+    storePath: emptyDb2,
+  });
+  assert.equal(expiredFreeResume.status, 409);
+  assert.equal(expiredFreeResume.data.error, "deadline_expired");
+
+  await stack.writeReg(0, "gift", [nsCove, "rem7d", memberB]);
+  await stack.testClient.increaseTime({ seconds: 15 * 86_400 });
+  await stack.settle();
+  await stack.writeReg(0, "gift", [nsCove, "rem30d", memberA]);
+  await stack.settle();
+
+  // Warp forward 345 days (total ~370 days since T0):
+  // - `freegrace` & `remgrace` are ~5 days past expiry (Grace!)
+  // - `rem7d` has ~5 days remaining (`7d`)
+  // - `rem30d` has ~20 days remaining (`30d`)
+  // - `remfar` has ~360 days remaining (excluded!)
+  await stack.testClient.increaseTime({ seconds: 345 * 86_400 });
+  await stack.settle();
+
+  // Fresh free renewal in Grace period succeeds on-chain even though expiredFreeQuote expired earlier!
+  const graceRenewQuote = await callLiveApi("/api/pirate-names/member/payments/quote", {
+    body: { action: "renew", tld: "cove", label: "freegrace", years: 1, signerWallet: memberB },
+    storePath: emptyDb2,
+  });
+  assert.equal(graceRenewQuote.status, 200);
+  assert.equal(graceRenewQuote.data.totalCost, "0");
+  assert.equal(graceRenewQuote.data.call.kind, "renew");
+  const graceTx = await sendUnsignedCall(memberBWallet, graceRenewQuote.data.call);
+  await stack.settle();
+  const graceSettled = await callLiveApi("/api/pirate-names/member/payments/resume", {
+    body: { quoteId: graceRenewQuote.data.quoteId, transactionHash: graceTx.hash },
+    storePath: emptyDb2,
+  });
+  assert.equal(graceSettled.status, 200);
+  assert.equal(graceSettled.data.status, "settled");
+  const [, , freeGraceStatusAfter] = (await stack.publicClient.readContract({
+    address: stack.registry,
+    abi: MEMBER_PAYMENT_V5_ABI,
+    functionName: "currentToken",
+    args: [nsCove, "freegrace"],
+  })) as readonly [bigint, bigint, number];
+  assert.equal(Number(freeGraceStatusAfter), NameStatusV5.Active);
+  assert.ok((await readExpiry(freeGraceTokenId)) > (await stack.currentNow()));
+
+  // Populate pirate_v5_tokens for the 4 reminder names and verify live Anvil reminders + unchanged DB bytes.
+  const remDb = new DatabaseSync(claimsDbPath);
+  for (const [label, owner] of [
+    ["remgrace", memberA],
+    ["rem7d", memberB],
+    ["rem30d", memberA],
+    ["remfar", memberA],
+  ] as const) {
+    const nk = sharedNameKeyFor(nsCove, label);
+    const tid = sharedTokenIdFor(nk, 1n);
+    const exp = await readExpiry(tid);
+    remDb
+      .prepare(
+        `INSERT INTO pirate_v5_tokens (
+          namespace_id, token_id, tld, name_key, label, generation, owner,
+          expires_at, record_version, exported, superseded, minted_kind,
+          minted_recipient, minted_payer, minted_block, minted_at_ms, updated_block
+        ) VALUES (?, ?, 'cove', ?, ?, '1', ?, ?, '1', 0, 0, 'gift', ?, ?, 2, 0, 2)`,
+      )
+      .run(nsCove.toLowerCase(), tid.toString(), nk.toLowerCase(), label, owner.toLowerCase(), Number(exp), owner.toLowerCase(), owner.toLowerCase());
+  }
+  remDb.close();
+
+  const claimsHashBeforeRem = sha256File(claimsDbPath);
+  const liveReminders = await callLiveApi("/api/pirate-names/member/reminders", {
+    method: "GET",
+    storePath: emptyDb2,
+  });
+  assert.equal(liveReminders.status, 200);
+  assert.equal(liveReminders.data.reminders.length, 3);
+  assert.equal(liveReminders.data.reminders[0].bucket, "grace");
+  assert.equal(liveReminders.data.reminders[0].name, "remgrace.cove");
+  assert.equal(liveReminders.data.reminders[0].annualRenewalPrice, "2000000");
+  assert.equal(liveReminders.data.reminders[1].bucket, "7d");
+  assert.equal(liveReminders.data.reminders[1].name, "rem7d.cove");
+  assert.equal(liveReminders.data.reminders[1].annualRenewalPrice, "3000000");
+  assert.equal(liveReminders.data.reminders[2].bucket, "30d");
+  assert.equal(liveReminders.data.reminders[2].name, "rem30d.cove");
+  assert.equal(liveReminders.data.reminders[2].annualRenewalPrice, "4000000");
+  assert.equal(sha256File(claimsDbPath), claimsHashBeforeRem);
 });
