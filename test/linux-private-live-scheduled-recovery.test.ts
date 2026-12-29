@@ -1123,7 +1123,7 @@ test("outages neither fail nor stall scheduled and retry later; holds, reader-on
 
 async function seedPendingSegments(
   db: Awaited<ReturnType<Miniflare["getD1Database"]>>,
-  media: Awaited<ReturnType<Miniflare["getR2Bucket"]>>,
+  media: Awaited<ReturnType<typeof communityRuntime>>["media"],
   communityId: string,
   broadcastId: string,
   fromSegment: number,
@@ -1276,6 +1276,9 @@ test("living Live with slow storage and backlog is left alone by scheduled; uplo
   assert.equal(tick1.outcome, "ok");
 
   // Resume succeeds even while slow storage is active and scheduled runs concurrently.
+  await db.prepare(
+    "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
+  ).bind(Date.now() - 15_000, living.broadcast.id).run();
   const resumedCapture = crypto.randomUUID();
   tickAt += 60_000;
   const [resumeRes, tick2] = await Promise.all([
@@ -1404,9 +1407,12 @@ test("hanging storage ends the scheduled round well below the 30 s maintenance l
     learning,
     rewards: { profile: rewardsProfile, drawingKeyFile: "/fixture/drawing.key" },
   });
-  const practiceBindings = Object.fromEntries(practiceRelease.applicationBindings.map(b => [b.name, b.text]));
+  const practiceBindings = Object.fromEntries(
+    practiceRelease.applicationBindings.flatMap(b => typeof b.text === "string" ? [[b.name, b.text] as const] : []),
+  );
   const remoteOperator = Object.fromEntries(
-    practiceRelease.actors.find(actor => actor.service === learning.karaokeOperator.service)!.bindings.map(b => [b.name, b.text]),
+    practiceRelease.actors.find(actor => actor.service === learning.karaokeOperator.service)!.bindings
+      .flatMap(b => typeof b.text === "string" ? [[b.name, b.text] as const] : []),
   );
 
   const { bindings, identity } = site.renderBindings("private", "8".repeat(64));
@@ -1687,8 +1693,10 @@ test("abandoned Live with an hour of backlog ends its replay over several rounds
   const replayText = await replayRes.text();
   assert.equal(replayRes.status, 200, replayText);
   assert(replayText.includes("#EXT-X-ENDLIST"));
-  const segmentLines = replayText.split(/\r?\n/).filter(line => line.includes("/bzz/") && !line.startsWith("#"));
+  const segmentLines = replayText.split(/\r?\n/).map(line => line.trim()).filter(line => /^segment-\d+\.m4s$/.test(line));
   assert.equal(segmentLines.length, 121, "replay must preserve all 121 segments (1 hour of backlog + initial segment)");
+  assert.equal(segmentLines[0], "segment-1.m4s");
+  assert.equal(segmentLines.at(-1), "segment-121.m4s");
   assert.deepEqual(unexpected, []);
 });
 
