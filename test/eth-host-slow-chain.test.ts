@@ -13,7 +13,6 @@
 // - the community's own address changes its answers.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import test, { type TestContext } from "node:test";
 import { keccak256, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -88,10 +87,6 @@ async function setupFixture(t: TestContext) {
   };
   t.mock.method(console, "warn", () => {});
 
-  const orders = await readFile(
-    new URL("../apps/community-wizard/infra/migrations/0031_live_paid_orders.sql", import.meta.url), "utf8");
-  for (const part of orders.replace(/--.*$/gm, "").split(";")) if (part.trim()) await db.prepare(part).run();
-
   const { config, profile } = await web2DirectoryFixture(1, "", undefined, { chainId: 6343, controller: a("4") });
   const origin = config.app.origin;
   const deployment = {
@@ -142,7 +137,7 @@ async function setupFixture(t: TestContext) {
   } as unknown as CommunityEnv;
 
   const writer = createSwarmLiveTransport(db, media, publicationConfiguration(env)!, { recoverOnStart: false });
-  const ports: Partial<CommunityDependencies> = {
+  const ports: CommunityDependencies = {
     now: () => state.time,
     configuration: readConfig,
     freshConfiguration: readConfig,
