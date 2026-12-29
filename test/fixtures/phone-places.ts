@@ -56,7 +56,9 @@ export async function phonePlaces(f: Awaited<ReturnType<typeof ingressFixture>>,
       });
     });
     client.flushHeaders();
-    return { client, result, closed: once(client, "close") };
+    // A sender that is cut off closes with an error. That is a result too.
+    const closed = new Promise<void>(resolve => { client.once("close", () => resolve()); });
+    return { client, result, closed };
   }
   const song = (member: number, length = 2) =>
     open(member, "uploads/" + uuid(serial++) + "/audio", { "Content-Type": "audio/mpeg" }, [uuid(serial++), 0, length], length);
@@ -105,8 +107,11 @@ export async function phonePlaces(f: Awaited<ReturnType<typeof ingressFixture>>,
       result.crawlSeconds = Math.round(Math.max(...ends.map(end => end!.after)) * scale / 1000);
       assert.equal(await whole(song(4)), 200, "the ended uploads kept their places");
     });
+    // Uploads that kept their places lose them after an idle period. Each part
+    // below then shows its own fault, not that of the one before.
+    const settle = () => delay(actionTimes.idleMs / scale + 200);
     for (const { client } of crowd) client.destroy();
-    await delay(100);
+    await settle();
     await part("abandoned Live files", async () => {
       // The page has given these up, but their connections never said so.
       const old = [piece(host, mib), piece(host, mib)].map(crawl);
@@ -114,6 +119,7 @@ export async function phonePlaces(f: Awaited<ReturnType<typeof ingressFixture>>,
       assert.equal(await whole(piece(host)), 429);
       const ends = await Promise.all(old.map(sent => ended(sent, 1300)));
       for (const { client } of old) client.destroy();
+      if (ends.includes(null)) await settle();
       assert(ends.every(end => end?.status === 503), "an abandoned Live file kept its place: " + JSON.stringify(ends));
       assert.equal(await whole(piece(host)), 200);
     });
