@@ -66,11 +66,32 @@ class ComposeSteps(WriterSteps):
         require(stat.S_ISDIR(info.st_mode) and opened.resolve() == opened and not info.st_mode & 0o077, "return_folder_unsafe")
         return opened
 
+    def same_services(self, copy, **stopped):
+        """The lost site's rules and limits are in this file, and nothing else would notice another one.
+        False if the copy does not have it. Then there is nothing to compare."""
+        kept = copy / "setup/requests/services.json"
+        if kept.is_symlink() or not kept.is_file():
+            return False
+        old, new = kept.read_bytes(), self.services()
+        if old != new:
+            try:
+                old, new = json.loads(old), json.loads(new)  # Spaces and the order of fields change nothing.
+            except (ValueError, RecursionError):
+                old = new = None
+            both = type(old) is dict and type(new) is dict
+            differs = sorted(k for k in old.keys() | new.keys() if k not in old or k not in new
+                             or json.dumps(old[k], sort_keys=True) != json.dumps(new[k], sort_keys=True)) if both else []
+            require(both and not differs, "return_other_services", **({"differs": differs} if differs else {}), **stopped)
+        return True
+
     def returned(self):
         """Put an opened copy in place before setup makes any key of its own."""
         opened = self.opened_folder()
         require(opened is not None, "return_folder_unsafe")
         require(self.h.interactive(), "return_needs_a_terminal")  # A script must not be able to confirm this.
+        if "services" in self.c:
+            self.same_services(opened, next="The services file is not the one of the lost site. Nothing is in place yet, and the opened copy was "
+                                            "kept. Name the lost site's own services.json in the choices file and run setup again.")
         # It can take half an hour, so it is looked at before anybody answers and before the copy is in place.
         public = self.writer_ready() if "services" in self.c and self.writer_here(self.services()) else None
         writer = None
@@ -562,6 +583,11 @@ class ComposeSteps(WriterSteps):
         elif "memberSha256" in self.done.get("ens", {}):
             facts["memberSha256"] = self.done["ens"]["memberSha256"]
         services, text = self.root / "requests" / "services.json", self.services()
+        # The file can have been named, or changed, after the copy was put in place.
+        if "returning" in self.c and not self.same_services(self.state / "returned", next="The services file is not the one of the lost site. "
+                "Name the lost site's own services.json in the choices file and run setup again.") and "prepare" not in self.done:
+            print(json.dumps({"warning": "return_services_not_compared",
+                              "next": "The copy does not hold the services file of the lost site. Compare yours with the one that you kept."}), flush=True)
         if "primary" in facts and "live" in facts["features"]:
             # Never send the legacy --site request: it has no place for the playback right.
             require(self.writer_here(text), "hns_primary_live_refused",

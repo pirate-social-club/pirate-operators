@@ -309,6 +309,66 @@ print(json.dumps([error, calls]))`, program, base, JSON.stringify({ returning: {
   assert.deepEqual(await go({ ...here, swarmNodeUrl: "https://writer.example" }, "synchronizing"), [null, ["ask", "place"]]);
 });
 
+// Ways to fail: the site comes back with other rules or limits and nobody is told; the refusal comes only after the
+// copy is in place; a file that was named or changed later is not looked at; other spacing counts as another file;
+// an older copy without the file can never come back.
+test("a return takes only the services file of the lost site", async (t) => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), "setup-return-"))), opened = join(base, "opened");
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const lost = { publisherMinimumWei: "100", speech: { daily: 5, monthly: 50 } };
+  const keep = async (folder: string) => {
+    await mkdir(join(folder, "setup/requests"), { recursive: true, mode: 0o700 });
+    await writeFile(join(folder, "setup/requests/services.json"), JSON.stringify(lost), { mode: 0o600 });
+  };
+  await mkdir(opened, { mode: 0o700 });
+  const go = async (step: "returned" | "compose", services: string) => {
+    await writeFile(join(base, "services.json"), services);
+    const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, io, json, sys
+from contextlib import redirect_stdout
+from pathlib import Path
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+base, calls, said = Path(sys.argv[2]), [], io.StringIO()
+class Checked(m.Setup):
+    def node(self, script, *args, **options): calls.append("place"); return {}
+    def facts(self): return {"features": []}
+    def writer(self, text): raise m.Stop("goes_on")
+class Machine(m.Host):
+    setup = keys = library = base
+    def interactive(self): return True
+    def ask(self, prompt): calls.append("ask"); return "203.0.113.5"
+    def own(self, path): pass
+s = Checked(Machine(), {"hostname": "a.example", "serverIpv4": "203.0.113.10", "features": [], **json.loads(sys.argv[3])})
+(s.root / "requests").mkdir(parents=True, exist_ok=True)
+s.state, s.done["tools"] = base, "/tools"
+report = {}
+with redirect_stdout(said):
+    try: getattr(s, sys.argv[4])()
+    except m.Stop as stop: report = stop.report
+print(json.dumps([report.get("error"), report.get("differs"), report.get("next"), calls, [json.loads(line)["warning"] for line in said.getvalue().splitlines()]]))`,
+      program, base, JSON.stringify({ returning: { directory: opened, copySha256: "a".repeat(64) },
+        services: { file: join(base, "services.json"), sha256: createHash("sha256").update(services).digest("hex") } }), step]);
+    return JSON.parse(stdout) as [string | null, string[] | null, string | null, string[], string[]];
+  };
+  const same = JSON.stringify({ speech: { monthly: 50, daily: 5 }, publisherMinimumWei: "100" }, null, 2);
+  const other = JSON.stringify({ ...lost, speech: { daily: 6, monthly: 50 }, rewards: {} });
+  // A copy without the file is placed, and setup says before anybody signs that it could not compare.
+  assert.deepEqual(await go("returned", other), [null, null, null, ["ask", "place"], []]);
+  assert.deepEqual(await go("compose", other), ["goes_on", null, null, [], ["return_services_not_compared"]]);
+  await keep(opened);
+  await keep(join(base, "returned"));
+  for (const text of [JSON.stringify(lost), same]) {
+    assert.deepEqual(await go("returned", text), [null, null, null, ["ask", "place"], []]);
+    assert.deepEqual(await go("compose", text), ["goes_on", null, null, [], []]);
+  }
+  const early = await go("returned", other);
+  assert.deepEqual([early[0], early[1], early[3]], ["return_other_services", ["rewards", "speech"], []]);
+  assert.match(early[2]!, /Nothing is in place yet.*opened copy was kept/);
+  const late = await go("compose", other);
+  assert.deepEqual([late[0], late[1], late[4]], ["return_other_services", ["rewards", "speech"], []]);
+  assert.equal((await go("returned", "{"))[0], "return_other_services");
+});
+
 // Ways to fail: the copy is placed before the new writer reserved its rights, and then setup can
 // never make them; a power cut in between loses the pair; another pair is taken after it.
 test("a return with private Live saves the new writer's pair before anything is placed", async (t) => {
