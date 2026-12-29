@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { getAddress, keccak256, stringToHex, zeroAddress, type Hex, type TransactionSerializedEIP1559 } from "viem";
 import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
@@ -259,6 +260,11 @@ test("Operator claimsEnabled route (simplified): auth, CSRF, GET head agreement,
     const noCsrf = await callApi("POST", "fleet", body, { auth: "admin-no-csrf" });
     assert.equal(noCsrf.status, 403);
     assert.equal(noCsrf.data.error, "csrf_failed");
+    const csrfPrecedence = await callApi("POST", "fleet", body, {
+      auth: "admin", patch: { verifyCsrf: () => false },
+    });
+    assert.equal(csrfPrecedence.status, 403);
+    assert.equal(csrfPrecedence.data.error, "csrf_failed");
     assert.equal((await callApi("POST", "fleet", body, { auth: "admin", contentType: "text/plain" })).status, 400);
     assert.equal((await callApi("POST", "fleet", JSON.stringify({ claimsEnabled: false, reviewedVersion: ver, extra: "x" }), { auth: "admin" })).status, 400);
     assert.equal((await callApi("POST", "fleet", JSON.stringify({ claimsEnabled: false, reviewedVersion: ver, pad: "a".repeat(20_000) }), { auth: "admin" })).status, 400);
@@ -474,5 +480,161 @@ test("Operator claimsEnabled route (simplified): auth, CSRF, GET head agreement,
     assert.equal(finalGet.data.salesEnabled, false);
     assert.equal(finalGet.data.salesHeadAgreement, "agreed");
     assert.equal(finalGet.data.recentAudits.length, 2);
+  });
+
+  await t.test("Round 2 regressions: unchanged true during outage, locked audit DB, overlapping requestId, late lapse, and scope hash", async () => {
+    // 1. Unchanged claimsEnabled: true succeeds during an RPC outage with zero RPC/writer/audit calls
+    rpcOutage = true;
+    const callsBeforeNoop = writerCalls;
+    const auditsBeforeNoop = (await callApi("GET", "fleet", undefined, { auth: "admin" })).data.recentAudits.length;
+    const noopTrue = await callApi("POST", "fleet", {
+      claimsEnabled: true, reviewedVersion: readRow("fleet").updatedAtMs, requestId: reqHex("noop-true-outage"),
+    }, { auth: "admin" });
+    rpcOutage = false;
+    assert.equal(noopTrue.status, 200);
+    assert.equal(noopTrue.data.changed, false);
+    assert.equal(noopTrue.data.claimsEnabled, true);
+    assert.equal(writerCalls, callsBeforeNoop);
+    assert.equal((await callApi("GET", "fleet", undefined, { auth: "admin" })).data.recentAudits.length, auditsBeforeNoop);
+
+    // Move fleet to claimsEnabled=false so we can test Open regressions cleanly
+    const stopRes = await callApi("POST", "fleet", { claimsEnabled: false, reviewedVersion: readRow("fleet").updatedAtMs }, { auth: "admin" });
+    assert.equal(stopRes.status, 200);
+    const closedVer = stopRes.data.version as number;
+
+    // 2. Locked audit DB aborts Open with 503 BEFORE mutating claimsEnabled (both with and without requestId)
+    const lockConn = new DatabaseSync(auditDbPath);
+    lockConn.exec("BEGIN IMMEDIATE");
+    try {
+      const callsBeforeLock = writerCalls;
+      const lockedNoReq = await callApi("POST", "fleet", { claimsEnabled: true, reviewedVersion: closedVer }, { auth: "admin" });
+      assert.equal(lockedNoReq.status, 503);
+      assert.equal(lockedNoReq.data.error, "audit_store_unavailable");
+      const lockedWithReq = await callApi("POST", "fleet", {
+        claimsEnabled: true, reviewedVersion: closedVer, requestId: reqHex("locked-req-1"),
+      }, { auth: "admin" });
+      assert.equal(lockedWithReq.status, 503);
+      assert.equal(lockedWithReq.data.error, "audit_store_unavailable");
+      assert.equal(writerCalls, callsBeforeLock);
+      assert.equal(readRow("fleet").claimsEnabled, false);
+    } finally {
+      lockConn.exec("ROLLBACK");
+      lockConn.close();
+    }
+
+    // 3. Clock advancing to validUntil during verifySignerConfig OR recheckAuthorization aborts Open with 409 authority_lapsed
+    const snapLateLapse = await stack.testClient.snapshot();
+    try {
+      const authOnChain = (await stack.publicClient.readContract({
+        address: stack.registry, abi, functionName: "authority", args: [fleet.namespaceId],
+      })) as { validUntil: bigint };
+      await stack.testClient.setNextBlockTimestamp({ timestamp: authOnChain.validUntil - 20n });
+      await stack.settle();
+      const baseSrc = await stack.sourceOptions();
+      let testNow = baseSrc.now!();
+      const callsBeforeLapse = writerCalls;
+      const lapseInSigner = await callApi("POST", "fleet", {
+        claimsEnabled: true, reviewedVersion: closedVer, requestId: reqHex("lapse-signer"),
+      }, {
+        auth: "admin",
+        patch: {
+          sourceOptions: { ...baseSrc, rpcUrl: proxyUrl.href, rpcRetry: { maxRetries: 0 }, now: () => testNow },
+          verifySignerConfig: async () => { testNow = authOnChain.validUntil + 1n; return { ok: true }; },
+        },
+      });
+      assert.equal(lapseInSigner.status, 409);
+      assert.equal(lapseInSigner.data.error, "authority_lapsed");
+      assert.equal(writerCalls, callsBeforeLapse);
+
+      testNow = baseSrc.now!();
+      const lapseInRecheck = await callApi("POST", "fleet", {
+        claimsEnabled: true, reviewedVersion: closedVer, requestId: reqHex("lapse-recheck"),
+      }, {
+        auth: "admin",
+        patch: {
+          sourceOptions: { ...baseSrc, rpcUrl: proxyUrl.href, rpcRetry: { maxRetries: 0 }, now: () => testNow },
+          recheckAuthorization: async () => {
+            testNow = authOnChain.validUntil + 1n;
+            return { status: "authenticated", actorId: "admin-1", role: "community_admin", csrfVerified: true };
+          },
+        },
+      });
+      assert.equal(lapseInRecheck.status, 409);
+      assert.equal(lapseInRecheck.data.error, "authority_lapsed");
+      assert.equal(writerCalls, callsBeforeLapse);
+    } finally {
+      await stack.testClient.revert({ id: snapLateLapse });
+    }
+
+    // 4. Replacement installation scope.authorizationHash (split across safe/latest AND settled vs local authorizationJson)
+    const snapScope = await stack.testClient.snapshot();
+    try {
+      const preSafeScope = await stack.publicClient.getBlock({ blockTag: "safe" });
+      const replacementScope = {
+        ...fleet.scopeAuth,
+        installationId: keccak256(stringToHex("replacement-installation-2")),
+        evidenceHash: keccak256(stringToHex("replacement-evidence-2")),
+      };
+      lagSafeHex = `0x${preSafeScope.number.toString(16)}`;
+      await stack.writeReg(0, "authorizeScope", [
+        replacementScope, stack.accounts.submitter.address, stack.accounts.grantSigner.address, 50n, 1n,
+      ]);
+      const splitScope = await callApi("POST", "fleet", { claimsEnabled: true, reviewedVersion: closedVer }, { auth: "admin" });
+      assert.equal(splitScope.status, 409);
+      assert.equal(splitScope.data.error, "heads_unsettled");
+
+      lagSafeHex = undefined;
+      await stack.settle();
+      const mismatchScope = await callApi("POST", "fleet", { claimsEnabled: true, reviewedVersion: closedVer }, { auth: "admin" });
+      assert.equal(mismatchScope.status, 409);
+      assert.equal(mismatchScope.data.error, "scope_not_authorized");
+    } finally {
+      lagSafeHex = undefined;
+      await stack.testClient.revert({ id: snapScope });
+    }
+
+    // 5. Overlapping same-requestId requests serialize cleanly (conflict -> 409 request_id_conflict, duplicate -> 409 request_in_progress)
+    let releaseGate!: () => void;
+    let enteredGate!: () => void;
+    const gateEntered = new Promise<void>((r) => { enteredGate = r; });
+    const gate = new Promise<void>((r) => { releaseGate = r; });
+    const overlapId = reqHex("overlap-req-1");
+    const callsBeforeOverlap = writerCalls;
+    const inFlightOpen = callApi("POST", "fleet", {
+      claimsEnabled: true, reviewedVersion: closedVer, requestId: overlapId,
+    }, {
+      auth: "admin",
+      patch: {
+        verifySignerConfig: async () => { enteredGate(); await gate; return { ok: true }; },
+      },
+    });
+    await gateEntered;
+
+    const overlapConflict = await callApi("POST", "fleet", {
+      claimsEnabled: false, reviewedVersion: closedVer, requestId: overlapId,
+    }, { auth: "admin" });
+    assert.equal(overlapConflict.status, 409);
+    assert.equal(overlapConflict.data.error, "request_id_conflict");
+
+    const overlapDup = await callApi("POST", "fleet", {
+      claimsEnabled: true, reviewedVersion: closedVer, requestId: overlapId,
+    }, { auth: "admin" });
+    assert.equal(overlapDup.status, 409);
+    assert.equal(overlapDup.data.error, "request_in_progress");
+
+    releaseGate();
+    const doneOverlap = await inFlightOpen;
+    assert.equal(doneOverlap.status, 200);
+    assert.equal(doneOverlap.data.claimsEnabled, true);
+    assert.equal(doneOverlap.data.changed, true);
+    assert.equal(writerCalls, callsBeforeOverlap + 1);
+
+    // Post-completion replay returns stored response with zero extra write
+    const replayOverlap = await callApi("POST", "fleet", {
+      claimsEnabled: true, reviewedVersion: closedVer, requestId: overlapId,
+    }, { auth: "admin" });
+    assert.equal(replayOverlap.status, 200);
+    assert.deepEqual(replayOverlap.data, doneOverlap.data);
+    assert.equal(writerCalls, callsBeforeOverlap + 1);
   });
 });

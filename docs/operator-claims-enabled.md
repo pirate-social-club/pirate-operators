@@ -37,10 +37,12 @@ canonical TLD may call `GET` or `POST`. On-chain TLD controller or V5 operator
 status alone grants no local access.
 
 Every `POST` fails closed unless `Origin` strictly matches `trustedOrigin`,
-`Sec-Fetch-Site` (when present) is `same-origin`, and either
-`auth.csrfVerified === true` or `options.verifyCsrf(request) === true` (else
-`403 csrf_failed`). Immediately before calling `claimWriter`, the handler
-rechecks authorization via `options.recheckAuthorization ?? options.authenticate`.
+`Sec-Fetch-Site` (when present) is `same-origin`, `auth.csrfVerified !== false`,
+and when `options.verifyCsrf` is provided `(await options.verifyCsrf(request)) === true`
+(otherwise `auth.csrfVerified === true`, else `403 csrf_failed`). Immediately
+before calling `claimWriter`, the handler rechecks authorization via
+`options.recheckAuthorization ?? options.authenticate` and re-verifies
+authority `validUntil` freshness for Open requests.
 
 ## Combined Changes vs Independent Local Stop
 
@@ -68,13 +70,14 @@ from server options (`parseSharedRegistrySourceV4`), rejecting chain `4326`
 `expectedUpdatedAtMs` inside the same serialized write as the claim server's
 in-memory routing state.
 
-Unchanged requests (`row.claimsEnabled === desired`) skip `claimWriter` and
-audit insertion, returning `200` with `changed: false`. When `requestId` is
-provided, `packages/community-names/operator-claims-audit.ts` deduplicates by
-`(scopeKey, requestId)` in a dedicated SQLite database (refusing to install
-into a claims or policy DB): identical payloads replay the stored response
-without re-writing or re-auditing, and conflicting payloads return
-`409 request_id_conflict`.
+Unchanged requests (`row.claimsEnabled === desired`) short-circuit before Open
+RPC checks, skipping `claimWriter` and audit insertion and returning `200` with
+`changed: false`. Before mutating `claimWriter`, `packages/community-names/operator-claims-audit.ts`
+atomically reserves both scoped `(scopeKey, requestId)` idempotency and a
+pending audit row in SQLite `BEGIN IMMEDIATE` (refusing to install into a
+claims or policy DB) so a locked audit DB aborts with `503` without un-audited
+mutation, overlapping identical requests return `409 request_in_progress`, and
+conflicting payloads return `409 request_id_conflict`.
 
 ## Verification
 
