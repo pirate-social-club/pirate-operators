@@ -126,6 +126,22 @@ async function setupFixture(t: TestContext) {
   };
 
   const publicResults = createPublicResults(() => Date.now() + state.later);
+  let runningLiveWrites = 0;
+  const origPut = publicResults.put.bind(publicResults);
+  const origRead = publicResults.read.bind(publicResults);
+  const origRefresh = publicResults.refresh.bind(publicResults);
+  publicResults.put = (key, value, verifiedAt) => {
+    if (key.startsWith("runninglive:")) runningLiveWrites++;
+    return origPut(key, value, verifiedAt);
+  };
+  publicResults.read = (key, verify, bg) => {
+    if (key.startsWith("runninglive:")) runningLiveWrites++;
+    return origRead(key, verify, bg);
+  };
+  publicResults.refresh = (key, verify) => {
+    if (key.startsWith("runninglive:")) runningLiveWrites++;
+    return origRefresh(key, verify);
+  };
   const env = {
     DB: db,
     MEDIA: media,
@@ -325,6 +341,7 @@ async function setupFixture(t: TestContext) {
 
   return {
     db, state, origin, hostToken, otherToken, hostAccountId,
+    runningLiveWrites: () => runningLiveWrites,
     send, settled, insertBroadcast, ethPut, ethPost, ethGet, ownPost, ownPut,
   };
 }
@@ -558,6 +575,8 @@ test("5. Through the real phone-actions entrance during chain silence, host part
   const [cert, key] = await Promise.all([readFile(leaf.tlsCertFile), readFile(leaf.tlsKeyFile)]);
 
   let segment2Puts = 0;
+  let liveActiveBeforeSeed = 0;
+  let seeded = false;
   let loseNextAnswer: (() => void) | undefined;
   const upstreamServer = createHttpsServer({ cert, key }, async (req, res) => {
     const reqHeaders = new Headers();
@@ -574,6 +593,7 @@ test("5. Through the real phone-actions entrance during chain silence, host part
       }
       body = Buffer.concat(chunks);
     }
+    if (!seeded && req.url === actionPrefix + "live/active") liveActiveBeforeSeed++;
     if (req.method === "PUT" && req.url?.endsWith("/file/segment-2.m4s")) segment2Puts++;
     const reply = await f.send(req.url!, {
       method: req.method,
@@ -661,6 +681,18 @@ test("5. Through the real phone-actions entrance during chain silence, host part
     ...(name.startsWith("segment-") ? { "X-Live-Segment-Timing": `1,${new Date().toISOString()}` } : {}),
     [partHeader]: `${transferId} ${offset} ${total}`,
   });
+
+  // Before seeding: unknown or foreign Live PUT through the entrance must not ask live/active or fill runninglive:.
+  const unknownPut = await relay("PUT", `live/broadcast/${crypto.randomUUID()}/file/segment-1.m4s`,
+    livePutHeaders("segment-1.m4s", crypto.randomUUID(), 0, 7), "piece-1");
+  assert.equal(unknownPut.status, 404, unknownPut.body);
+  const foreignPut = await relay("PUT", `live/broadcast/${live.id}/file/segment-1.m4s`,
+    livePutHeaders("segment-1.m4s", crypto.randomUUID(), 0, 7, f.otherToken), "piece-1");
+  assert.equal(foreignPut.status, 404, foreignPut.body);
+  await f.settled();
+  assert.equal(liveActiveBeforeSeed, 0, "entrance must not ask live/active after broadcast lookup refused");
+  assert.equal(f.runningLiveWrites(), 0, "unknown/foreign entrance PUT must not fill runninglive:");
+  seeded = true;
 
   // Seed kept configuration while the chain is reachable via init.m4s through the entrance.
   const initId = crypto.randomUUID();
@@ -768,19 +800,58 @@ test("6. Preparing broadcast counts only while not expired; OPTIONS and unknown 
   assert.equal((await f.ethGet("live/active")).status, 200);
   assert.equal((await f.ethGet(`live/broadcast/${prep.id}`)).status, 200);
 
-  // An expired preparing broadcast does not count as running during silence.
-  await t.test("expired preparing broadcast is refused during silence", async (st) => {
-    const ef = await setupFixture(st);
-    const active = await ef.insertBroadcast({ state: "live", slug: "eth-seed" });
-    assert.equal((await ef.ethPost(`live/broadcast/${active.id}/heartbeat`, active.capture, { failed: false })).status, 200);
-    await ef.settled();
-    await ef.db.prepare("DELETE FROM live_broadcasts WHERE broadcast_id=?").bind(active.id).run();
-    const expiredPrep = await ef.insertBroadcast({
-      state: "preparing", slug: "eth-prep-expired", lastAtMs: Date.now() - 60_000,
-    });
-    ef.state.chainMode = "silent";
-    ef.state.later += 50_000;
-    assert.equal((await ef.ethGet(`live/broadcast/${expiredPrep.id}`)).status, 503);
-    assert.equal((await ef.ethGet("live/active")).status, 503);
+  // An expired preparing or expired live broadcast does not count as running and writes nothing to runninglive:.
+  await t.test("expired preparing and expired live broadcasts refuse during silence and never fill or renew runninglive:", async (st) => {
+    for (const kind of ["preparing", "live"] as const) {
+      const ef = await setupFixture(st);
+      const expired = await ef.insertBroadcast({
+        state: kind, slug: `eth-expired-${kind}`, lastAtMs: Date.now() - 60_000,
+      });
+      const unknownId = crypto.randomUUID();
+      assert.equal(ef.runningLiveWrites(), 0);
+
+      // With the chain answering: unknown, foreign, and expired rows write nothing to runninglive:.
+      ef.state.chainMode = "ok";
+      assert.equal((await ef.ethGet(`live/broadcast/${unknownId}`)).status, 404);
+      assert.equal((await ef.ethGet(`live/broadcast/${expired.id}`, ef.otherToken)).status, 404);
+      assert.equal((await ef.ethGet(`live/broadcast/${expired.id}`)).status, 200);
+      assert.equal((await ef.ethPost(`live/broadcast/${expired.id}/heartbeat`, expired.capture, { failed: false })).status, 409);
+      assert.equal((await ef.ethGet("live/active")).status, 200);
+      await ef.settled();
+      assert.equal(ef.runningLiveWrites(), 0, `${kind}: chain answering must not fill runninglive:`);
+
+      // Seed runninglive: via a non-expired live row, then replace with the expired row and check silence + renewal.
+      await ef.db.prepare("DELETE FROM live_broadcasts WHERE broadcast_id=?").bind(expired.id).run();
+      const active = await ef.insertBroadcast({ state: "live", slug: `eth-seed-${kind}` });
+      assert.equal((await ef.ethPost(`live/broadcast/${active.id}/heartbeat`, active.capture, { failed: false })).status, 200);
+      await ef.settled();
+      const writesAfterSeed = ef.runningLiveWrites();
+      assert.ok(writesAfterSeed > 0);
+      await ef.db.prepare("DELETE FROM live_broadcasts WHERE broadcast_id=?").bind(active.id).run();
+      const expired2 = await ef.insertBroadcast({
+        state: kind, slug: `eth-expired2-${kind}`, lastAtMs: Date.now() - 60_000,
+      });
+
+      // Past 15 s fresh window with chain answering: unknown, foreign, and expired rows must not renew runninglive:.
+      ef.state.later += 20_000;
+      ef.state.chainMode = "ok";
+      assert.equal((await ef.ethGet(`live/broadcast/${unknownId}`)).status, 404);
+      assert.equal((await ef.ethGet(`live/broadcast/${expired2.id}`, ef.otherToken)).status, 404);
+      assert.equal((await ef.ethGet(`live/broadcast/${expired2.id}`)).status, 200);
+      assert.equal((await ef.ethPost(`live/broadcast/${expired2.id}/heartbeat`, expired2.capture, { failed: false })).status, 409);
+      assert.equal((await ef.ethGet("live/active")).status, 200);
+      await ef.settled();
+      assert.equal(ef.runningLiveWrites(), writesAfterSeed, `${kind}: chain answering must not renew runninglive:`);
+
+      // With chain silent: expired row is refused with 503 and writes nothing to runninglive:.
+      ef.state.chainMode = "silent";
+      ef.state.later += 50_000;
+      assert.equal((await ef.ethGet(`live/broadcast/${expired2.id}`)).status, 503);
+      assert.equal((await ef.ethGet("live/active")).status, 503);
+      assert.equal((await ef.ethGet(`live/broadcast/${unknownId}`)).status, 503);
+      assert.equal((await ef.ethGet(`live/broadcast/${expired2.id}`, ef.otherToken)).status, 503);
+      await ef.settled();
+      assert.equal(ef.runningLiveWrites(), writesAfterSeed, `${kind}: chain silent must not renew runninglive:`);
+    }
   });
 });

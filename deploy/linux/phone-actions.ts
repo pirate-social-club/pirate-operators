@@ -295,8 +295,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       assert(account?.communityId === communityId && typeof account.accountId === "string" && account.accountId);
       return account.accountId;
     }
-    const [owner, host] = await Promise.all([checkOwner(),
-      live && ask("live/active").then(reply => reply.status === 200, () => false)]);
+    const owner = await checkOwner();
     if (signal.aborted) return;
     if (owner.status !== 200) {
       if ([401, 403, 409].includes(owner.status)) {
@@ -305,7 +304,8 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       }
       return refuse(owner.status);
     }
-    if (res.destroyed) return;
+    const host = live && await ask("live/active").then(reply => reply.status === 200, () => false);
+    if (signal.aborted || res.destroyed) return;
     const key = accountId(owner);
     let flow = part && transfers.get(identity);
     let free: (() => void) | undefined;

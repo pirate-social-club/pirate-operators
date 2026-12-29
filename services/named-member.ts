@@ -82,7 +82,6 @@ async function hasRunningLive(
           ).bind(communityId);
     const { results } = await query.all<{ admission_state: string; broadcast_json: string }>();
     return results.some(row => {
-      if (row.admission_state === "live") return true;
       const parsed = JSON.parse(row.broadcast_json) as { hostCapture?: HostCapture };
       return !!parsed.hostCapture && !captureExpired(parsed.hostCapture, now);
     });
@@ -106,7 +105,8 @@ async function hasOwnedBroadcast(db: D1Database, communityId: string, broadcastI
 
 export async function namedAction(
   request: Request, db: D1Database, planId: string, security: Headers,
-  settled: () => Promise<CommunityConfig>, now: () => number, dispatch: (request: Request) => Promise<Response>,
+  settled: () => Promise<CommunityConfig>, now: () => number,
+  dispatch: (request: Request, options?: { noRunningLiveCache?: boolean }) => Promise<Response>,
   readBoard?: (postId: string, origin: string, recheck: () => Promise<void>) => Promise<Response>,
   runningLive?: { peek: () => CommunityConfig | undefined; read: () => Promise<CommunityConfig> },
 ) {
@@ -142,6 +142,7 @@ export async function namedAction(
   }
   const payer = name.startsWith("payer/");
   let session: Awaited<ReturnType<typeof namedAccountSession>> | undefined;
+  let noRunningLiveCache = false;
   if (kept) {
     context = contextOf(kept);
     session = payer ? undefined : await namedAccountSession(request, db, context, now(), "action", route);
@@ -154,6 +155,7 @@ export async function namedAction(
         context = current;
       }
     } else {
+      noRunningLiveCache = true;
       const fresh = await settledContext();
       if (fresh.origin !== context.origin) {
         context = fresh;
@@ -173,8 +175,14 @@ export async function namedAction(
       });
     }
     session = payer ? undefined : await namedAccountSession(request, db, context, now(), "action", route);
-    if (target?.broadcastId && session)
-      insist(await hasOwnedBroadcast(db, context.communityId, target.broadcastId, session.account_id), "live_broadcast_not_found", 404);
+    if (target) {
+      const running = !!session && await hasRunningLive(db, context.communityId, target, now(), session.account_id);
+      if (!running) {
+        noRunningLiveCache = true;
+        if (target.broadcastId && session)
+          insist(await hasOwnedBroadcast(db, context.communityId, target.broadcastId, session.account_id), "live_broadcast_not_found", 404);
+      }
+    }
   }
   const headers = new Headers({ origin: context.service, accept: route.answer.type });
   for (const field of route.fields)
@@ -202,7 +210,7 @@ export async function namedAction(
   } else {
     bindNamedPayer(inner, page, context.origin, request.headers.get("authorization")?.slice(7));
   }
-  let response = await dispatch(inner);
+  let response = await dispatch(inner, noRunningLiveCache ? { noRunningLiveCache: true } : undefined);
   if (session && response.ok && (url.pathname === actionPrefix + "karaoke/tickets" || url.pathname === actionPrefix + "karaoke/attempt"))
     response = await namedTake(response, db, context, session, now);
   insist(response.status < 300 || response.status >= 400, "invalid_member_response", 502);
