@@ -948,7 +948,7 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
 
   // 3. Receipt with execTs > payload.deadline rejected with 409 transaction_mismatch (even though historical safe reads after deadline pass!).
   blockTimestampOverride = { blockNumberHex: `0x${buyTx.receipt.blockNumber.toString(16)}`, timestampHex: `0x${(buyDeadline + 1n).toString(16)}` };
-  const pastDeadlineRes = await post("/api/pirate-names/auctions/resume", { intentId: buyIntentId });
+  const pastDeadlineRes = await post("/api/pirate-names/auctions/resume", { intentId: orphanedPinId }, {}, { store: orphanStore });
   blockTimestampOverride = null;
   assert.equal(pastDeadlineRes.status, 409);
   assert.equal(pastDeadlineRes.body.error, "transaction_mismatch");
