@@ -30,6 +30,11 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
     res.setHeader("Content-Type", "application/json");
     res.setHeader("Set-Cookie", "private=never");
     if (req.url === prefix + "profile/owner") {
+      if (req.method === "PUT") {
+        req.resume();
+        req.on("end", () => res.end('{"saved":true}'));
+        return;
+      }
       assert.equal(req.method, "GET");
       const token = req.headers.authorization!;
       if (token === auth("0")) res.statusCode = 401;
@@ -288,8 +293,15 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
       Origin: page, Authorization: auth("a"), "Content-Type": "application/json",
       "X-Live-Capture": id, "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty",
     }, "POST", ip, "", "127.0.0.1", "{}");
-    const [uploadStatus, beatResult] = await Promise.all([inTime(hostUpload.result), inTime(hostBeat)]);
-    assert.deepEqual([uploadStatus, beatResult?.status], [200, 200], "host upload or heartbeat waited behind viewer reads");
+    const profilePut = start("b", prefix + "profile/owner", {
+      "Content-Type": "application/json", "X-Pirate-Upload": "b" + id.slice(1) + " 0 2", "Content-Length": 2,
+    }, "127.0.0.1");
+    profilePut.client.end("{}");
+    const [uploadStatus, beatResult, profileStatus] = await Promise.all([
+      inTime(hostUpload.result), inTime(hostBeat), inTime(profilePut.result),
+    ]);
+    assert.deepEqual([uploadStatus, beatResult?.status, profileStatus], [200, 200, 200],
+      "host upload, heartbeat, or profile save waited behind viewer reads");
   } finally {
     holdFeed = undefined;
     releaseFeeds.resolve();

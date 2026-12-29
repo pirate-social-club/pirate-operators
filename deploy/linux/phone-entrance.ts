@@ -213,6 +213,8 @@ function readLimits() {
     live: allowance(24, 64, 64),
     // Live host uploads and broadcast controls stay apart from viewers' reads.
     host: allowance(12, 24, 24),
+    // Profile saves stay apart from viewer short reads, at most half per address.
+    profile: allowance(3, 6, 12),
     // Every page asks for one before anything else, and it takes no chain.
     proof: allowance(4, 10, 40),
   };
@@ -631,7 +633,8 @@ export async function openPhoneEntrance(p: PublicIngress, fd: number, lease: Ope
     }
     const peer = req.headers["x-phone-peer"], generation = pools.generation;
     if (typeof peer !== "string" || !peer) return refuse(res, 403);
-    const acquire = req.url?.startsWith(actionPrefix + "live/broadcast/") ? limits.host : limits.short;
+    const acquire = req.url?.startsWith(actionPrefix + "live/broadcast/") ? limits.host :
+      req.url === actionPrefix + "profile/owner" && (upload || req.method === "OPTIONS") ? limits.profile : limits.short;
     if (!await acquire(peer, res) || res.destroyed) return;
     if (generation !== pools.generation) return refuse(res, 503);
     await actions.serve(req, res, upload);

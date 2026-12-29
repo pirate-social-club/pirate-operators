@@ -102,7 +102,8 @@ interface Transfer {
 export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof applicationPools>>, communityId: string,
   times: ActionTimes = actionTimes) {
   const accounts = new Map<string, number>(), clipAccounts = new Map<string, number>(),
-    profileAccounts = new Map<string, number>(), transfers = new Map<string, Transfer>();
+    profileAccounts = new Map<string, number>(), profilePeers = new Map<string, number>(),
+    transfers = new Map<string, Transfer>();
   // A failed stream leaves only a restart instruction. Never retain
   // temporary responses, file bytes, the upstream request or the bearer.
   const outcomes = new Map<string, Outcome & { expiry: NodeJS.Timeout }>();
@@ -130,23 +131,36 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
   // per-account bucket (2 per account, bounded globally by limits.short) so
   // clips never compete with the 6 ordinary media slots or an account's 2.
   // Profile saves (PUT profile/owner, up to 7 MiB; name saves < 1 KiB) get
-  // 6 places of their own (1 per account) so videos never block new members.
-  const ordinaryLimit = 6, hostLimit = 6, profileLimit = 6, hostPlace = "live";
+  // 6 places of their own (1 per account, at most half = 3 per address) so
+  // videos never block new members and one address cannot take all places.
+  const ordinaryLimit = 6, hostLimit = 6, profileLimit = 6, profilePerPeer = 3, hostPlace = "live";
   let ordinary = 0, profile = 0;
-  function takePlace(place: string, kind: "ordinary" | "host" | "clip" | "profile" = "ordinary") {
+  function takePlace(place: string, kind: "ordinary" | "host" | "clip" | "profile" = "ordinary", peer?: string) {
     const map = kind === "clip" ? clipAccounts : kind === "profile" ? profileAccounts : accounts;
     const count = map.get(place) ?? 0;
+    const peerCount = kind === "profile" && peer ? (profilePeers.get(peer) ?? 0) : 0;
     if (kind === "host" ? count >= hostLimit : kind === "clip" ? count >= 2 :
-      kind === "profile" ? count >= 1 || profile >= profileLimit : count >= 2 || ordinary >= ordinaryLimit) return;
+      kind === "profile" ? count >= 1 || profile >= profileLimit || peerCount >= profilePerPeer :
+      count >= 2 || ordinary >= ordinaryLimit) return;
     map.set(place, count + 1);
     if (kind === "ordinary") ordinary++;
-    else if (kind === "profile") profile++;
+    else if (kind === "profile") {
+      profile++;
+      if (peer) profilePeers.set(peer, peerCount + 1);
+    }
     let held = true;
     return () => {
       if (!held) return;
       held = false;
       if (kind === "ordinary") ordinary--;
-      else if (kind === "profile") profile--;
+      else if (kind === "profile") {
+        profile--;
+        if (peer) {
+          const left = profilePeers.get(peer)! - 1;
+          if (left) profilePeers.set(peer, left);
+          else profilePeers.delete(peer);
+        }
+      }
       const remaining = map.get(place)! - 1;
       if (remaining) map.set(place, remaining);
       else map.delete(place);
@@ -297,7 +311,8 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     // The application answers this only for the wallet that may go live. Any
     // other sender of a Live file competes for the ordinary places.
     const live = headers.has("x-live-capture"), clip = headers.has("x-study-duration-ms"),
-      profileSave = path === actionPrefix + "profile/owner";
+      profileSave = path === actionPrefix + "profile/owner",
+      peer = headers.get("x-phone-peer") ?? req.socket.remoteAddress ?? "peer";
     const [owner, host] = await Promise.all([checkOwner(),
       live && ask("live/active").then(reply => reply.status === 200, () => false)]);
     if (signal.aborted) return;
@@ -369,7 +384,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
         }
       }
       const leave = takePlace(host ? hostPlace : key,
-        host ? "host" : clip ? "clip" : profileSave ? "profile" : "ordinary");
+        host ? "host" : clip ? "clip" : profileSave ? "profile" : "ordinary", peer);
       if (!leave) return busy();
       const { upstream, done } = connect(path, method, route.fields);
       // Live checks the whole file size before accepting its media stream.
@@ -478,7 +493,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       // A piece of a finished upload is read into memory as well. It counts
       // as an ordinary upload, except for the host of a Live.
       newest();
-      free = host ? undefined : takePlace(key, clip ? "clip" : profileSave ? "profile" : "ordinary");
+      free = host ? undefined : takePlace(key, clip ? "clip" : profileSave ? "profile" : "ordinary", peer);
       if (!host && !free) return busy();
     }
     // Any piece must keep the pace, whether or not its transfer goes on.
