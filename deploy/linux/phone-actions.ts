@@ -305,8 +305,8 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     const end = (status: number) => {
       free?.();
       if (!res.headersSent && !res.destroyed) {
+        res.once("finish", () => setImmediate(() => { if (!res.destroyed) res.destroy(); }));
         refuse(status);
-        res.once("finish", () => res.destroy());
       } else if (!res.destroyed) {
         res.destroy();
       }

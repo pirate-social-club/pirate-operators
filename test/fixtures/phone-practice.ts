@@ -185,7 +185,8 @@ export async function phonePractice(f: Awaited<ReturnType<typeof ingressFixture>
     sendStudy("33333333-3333-4333-8333-333333333333", false, stallSignal).catch(() => ({ status: 0, body: "" })),
   ]);
   const stallMs = performance.now() - stallStart;
-  assert.equal(stallSignal.aborted, false, "client timeout fired before the relay closed the stalled clip");
+  assert.equal(stallSignal.aborted, false,
+    "client timeout fired before the relay closed the stalled clip: " + JSON.stringify({ stallMs: Math.round(stallMs), stalled }));
   assert.ok(stallMs < 3000, "relay took too long to cut stalled clip: " + Math.round(stallMs) + " ms");
   for (const cut of stalled) assert.ok([0, 409, 502, 503].includes(cut.status), "expected stall cut, got " + cut.status);
   const afterStall = await Promise.all([
