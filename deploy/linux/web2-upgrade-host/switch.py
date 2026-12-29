@@ -269,7 +269,7 @@ class Switch:
                 raise Stop("live_work_unfinished",
                            next="The site was down and answers again, so its Live must be checked on the running site. The site was not stopped. Repeat the command.")
         elif (web_active or self.h.done.get("priorDown") or self.h.done.get("privateBoot") == []) and self.h.site_up():
-            clear_live_exception(self.h, clear_prior_down=True, clear_stopped_while_down=(self.h.done.get("privateBoot") != []))
+            clear_live_exception(self.h, clear_prior_down=True)
             if self.h.done.get("privateBoot") == []:
                 self.reopen()
                 raise Stop("private_live_playback_unavailable",
