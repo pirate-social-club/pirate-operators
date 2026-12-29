@@ -341,6 +341,9 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     if (flow?.partPending) return refuse(503);
     if (!flow && !receipt) {
       if (live && (!part || !total)) return refuse(400);
+      // A Study voice clip is at most 512 KiB (< partBytes) and always fits in
+      // one request; never leave a partial clip open after its HTTP request ends.
+      if (clip && part && (offset !== 0 || (length && length !== total))) return refuse(400);
       // A new attempt for the same Live file by the same owner supersedes any
       // earlier lingering transfer of that path and frees its place at once.
       const liveKey = live ? JSON.stringify([origin, path, key]) : undefined;
@@ -463,7 +466,13 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     const onLiveAbort = () => {
       if (live && flow && !flow.hashes.size && flow.received < flow.total) flow.release();
     };
+    // An interrupted Study clip must not outlive its HTTP request, so the
+    // entrance's per-address and site limits keep bounding active clips.
+    const onClipAbort = () => {
+      if (clip && flow && !res.writableEnded) flow.release();
+    };
     if (live && flow) res.once("close", onLiveAbort);
+    if (clip && flow) res.once("close", onClipAbort);
     try {
       const buffer = Buffer.allocUnsafe(length || Math.min(partBytes, total - offset));
       let size = 0;
@@ -484,7 +493,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       if (signal.aborted || res.headersSent) return;
       keep();
       if (flow) flow.stop = undefined;
-      if (!size || (length && size !== length)) return refuse(400);
+      if (!size || (length && size !== length) || (clip && size !== total)) return refuse(400);
       const bytes = buffer.subarray(0, size);
       const hash = createHash("sha256").update(bytes).digest("hex");
       if (flow && duplicate) {
@@ -533,6 +542,8 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     } finally {
       clearTimeout(pace);
       res.off("close", onLiveAbort);
+      res.off("close", onClipAbort);
+      if (clip && flow) flow.release();
       if (flow) {
         flow.partPending = false;
         flow.stop = undefined;

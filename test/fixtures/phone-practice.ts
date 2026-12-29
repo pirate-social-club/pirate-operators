@@ -146,35 +146,51 @@ export async function phonePractice(f: Awaited<ReturnType<typeof ingressFixture>
     studyBody = body;
     res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: true }));
   });
-  const sendStudy = (uploadId: string, finish: boolean) => new Promise<{ status: number; body: string }>((resolve, reject) => {
-    const ip = "192.0.2.1";
-    const req = request({
-      hostname: "127.0.0.1", port: 443, ca, servername: "", agent: false, path: studyPath, method: "PUT",
-      signal: AbortSignal.timeout(4000),
-      checkServerIdentity: (_, peer) => checkServerIdentity(ip, peer),
-      headers: {
-        Host: ip, Origin: page, Authorization: headers.Authorization,
-        "Content-Type": "audio/webm", "X-Study-Account": "0x" + "a".repeat(40),
-        "X-Study-Duration-Ms": "1500", "X-Pirate-Upload": uploadId + " 0 12", "Content-Length": "12",
-      },
-    }, res => {
-      let body = "";
-      res.on("data", chunk => { body += chunk; });
-      res.once("error", reject);
-      res.once("end", () => {
-        req.destroy();
-        resolve({ status: res.statusCode!, body });
+  const sendStudy = (uploadId: string, finish: boolean, signal = AbortSignal.timeout(4000)) =>
+    new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const ip = "192.0.2.1";
+      const req = request({
+        hostname: "127.0.0.1", port: 443, ca, servername: "", agent: false, path: studyPath, method: "PUT",
+        signal,
+        checkServerIdentity: (_, peer) => checkServerIdentity(ip, peer),
+        headers: {
+          Host: ip, Origin: page, Authorization: headers.Authorization,
+          "Content-Type": "audio/webm", "X-Study-Account": "0x" + "a".repeat(40),
+          "X-Study-Duration-Ms": "1500", "X-Pirate-Upload": uploadId + " 0 12", "Content-Length": "12",
+        },
+      }, res => {
+        let body = "";
+        res.on("data", chunk => { body += chunk; });
+        res.once("error", reject);
+        res.once("end", () => {
+          req.destroy();
+          resolve({ status: res.statusCode!, body });
+        });
       });
+      req.once("error", reject);
+      req.write("aaaa");
+      if (!finish) return;
+      setTimeout(() => req.write("bbbb"), 180);
+      setTimeout(() => req.end("cccc"), 360);
     });
-    req.once("error", reject);
-    req.write("aaaa");
-    if (!finish) return;
-    setTimeout(() => req.write("bbbb"), 180);
-    setTimeout(() => req.end("cccc"), 360);
-  });
   const uploaded = await sendStudy("11111111-1111-4111-8111-111111111111", true);
   assert.equal(uploaded.status, 200);
   assert.equal(studyBody, "aaaabbbbcccc");
-  const stalled = await sendStudy("22222222-2222-4222-8222-222222222222", false).catch(() => ({ status: 0, body: "" }));
-  assert.ok(stalled.status === 0 || stalled.status === 503, "expected stall cut, got " + stalled.status);
+  // Stall both clip places for this account; the relay must close before the
+  // client timeout, and both places must be free again immediately afterwards.
+  const stallSignal = AbortSignal.timeout(4000);
+  const stallStart = performance.now();
+  const stalled = await Promise.all([
+    sendStudy("22222222-2222-4222-8222-222222222222", false, stallSignal).catch(() => ({ status: 0, body: "" })),
+    sendStudy("33333333-3333-4333-8333-333333333333", false, stallSignal).catch(() => ({ status: 0, body: "" })),
+  ]);
+  const stallMs = performance.now() - stallStart;
+  assert.equal(stallSignal.aborted, false, "client timeout fired before the relay closed the stalled clip");
+  assert.ok(stallMs < 3000, "relay took too long to cut stalled clip: " + Math.round(stallMs) + " ms");
+  for (const cut of stalled) assert.ok(cut.status === 0 || cut.status === 503, "expected stall cut, got " + cut.status);
+  const afterStall = await Promise.all([
+    sendStudy("44444444-4444-4444-8444-444444444444", true),
+    sendStudy("55555555-5555-4555-8555-555555555555", true),
+  ]);
+  assert.deepEqual(afterStall.map(r => r.status), [200, 200], "clip places stayed occupied after stall cut");
 }

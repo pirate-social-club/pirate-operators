@@ -16,6 +16,7 @@ const host = 1, live = uuid(999), mib = 1024 * 1024;
 
 export async function phonePlaces(f: Awaited<ReturnType<typeof ingressFixture>>, p: PublicIngress, communityId: string) {
   const stored = new Map<string, number>(), early = new Set<string>(), late = new Set<string>();
+  const aborted = new Set<string>();
   const barriers = new Map<string, { promise: Promise<void>; release: () => void }>();
   const waitOn = new Map<string, string>();
   let puts = 0;
@@ -28,6 +29,7 @@ export async function phonePlaces(f: Awaited<ReturnType<typeof ingressFixture>>,
     if (req.url === actionPrefix + "live/active")
       return void res.writeHead(member === host ? 200 : 403).end('{"active":null}');
     puts++;
+    res.once("close", () => { if (!res.writableEnded) aborted.add(req.url!); });
     if (early.has(req.url!)) {
       await once(req, "data");
       await delay(200);
@@ -235,6 +237,42 @@ export async function phonePlaces(f: Awaited<ReturnType<typeof ingressFixture>>,
       for (const { client } of clips) client.end("b");
       for (const { result } of clips) assert.equal((await result).status, 200);
       assert.equal(await whole(clip(2)), 200, "clip still refused after earlier clips finished");
+
+      // 4. Interrupted clips (mid-body or waiting on upstream) release their
+      //    places and upstream connections at once beside new arrivals.
+      const clipAt = (member: number, attempt: string, length = 2, total = length) => open(
+        member,
+        "study/lessons/lesson-1234567890ab/attempts/" + attempt + "/audio",
+        { "Content-Type": "audio/webm", "X-Study-Account": "0x" + "a".repeat(40), "X-Study-Duration-Ms": "1500" },
+        [uuid(serial++), 0, total],
+        length,
+      );
+      const partial = clipAt(2, "attempt-partial-0001", 1, 2);
+      partial.client.end("a");
+      assert.equal((await partial.result).status, 400, "partial clip was not refused");
+
+      const midAttempt = "attempt-interrupted-mid1";
+      const waitAttempt = "attempt-interrupted-wait";
+      const waitUrl = actionPrefix + "study/lessons/lesson-1234567890ab/attempts/" + waitAttempt + "/audio";
+      let releaseWait!: () => void;
+      barriers.set(waitUrl, { promise: new Promise<void>(resolve => { releaseWait = resolve; }), release: () => {} });
+      waitOn.set(waitUrl, waitUrl);
+      const mid = clipAt(2, midAttempt, 2);
+      mid.client.write("a");
+      const waiting = clipAt(2, waitAttempt, 2);
+      waiting.client.end("ab");
+      await delay(100);
+      assert.equal(await whole(clip(2)), 429, "third clip passed while two interrupted candidates were active");
+      mid.client.destroy();
+      waiting.client.destroy();
+      for (let i = 0; i < 40 && !aborted.has(waitUrl); i++) await delay(10);
+      assert(aborted.has(waitUrl), "waiting interrupted clip kept its upstream open");
+      releaseWait();
+      const fresh = [clip(2), clip(2)];
+      for (const { client } of fresh) client.write("a");
+      await delay(50);
+      for (const { client } of fresh) client.end("b");
+      for (const { result } of fresh) assert.equal((await result).status, 200, "interrupted clip kept its place");
     });
     // From here on every upload has its answer, or gets it while pieces arrive.
     const period = actionTimes.idleMs / scale, block = 64 * 1024;
