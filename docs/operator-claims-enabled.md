@@ -85,6 +85,16 @@ Unchanged requests (`row.claimsEnabled === desired`) short-circuit before Open
 RPC checks, skipping `claimWriter` and audit insertion and returning `200` with
 `changed: false`.
 
+## Known Limits
+
+- If an operator's final async authorization recheck (`recheckAuthorization` /
+  `authenticate`) stalls after `beforeCommit` completes its fresh chain read and
+  the namespace pauses on-chain during that callback wait, the local
+  `claims_enabled` flag can flip to `true` before the operator sees the pause.
+  `SharedNameRegistryV5` itself refuses all issuance while paused on-chain, so
+  no name can be issued; the route remains unmounted until the full pre-launch
+  audit.
+
 ## Verification
 
 Run `node --test test/pirate-hns-operator-claims-enabled.test.ts` (or GitHub
