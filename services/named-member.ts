@@ -118,19 +118,23 @@ export async function namedAction(
   if (board) insist(readBoard && request.url === url.origin + url.pathname, "not_found", 404);
   const target = runningLive ? runningLiveTarget(route.method, name) : undefined;
   const { page, authority, scope } = namedAuthority(request, planId, settled);
-  const contextOf = (config: CommunityConfig) => ({
-    communityId: config.communityId, origin: scope(config), config, service: config.app.origin,
-    generation: config.configurationRevision,
-  });
+  const contextOf = (config: CommunityConfig) => {
+    const ctx = {
+      communityId: config.communityId, origin: scope(config), config, service: config.app.origin,
+      generation: config.configurationRevision,
+    };
+    security.set("access-control-allow-origin", page);
+    security.set("cache-control", "no-store");
+    security.set("vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
+    return ctx;
+  };
+  const settledContext = async () => contextOf(await settled());
   const kept = target ? runningLive!.peek() : undefined;
   let context: ReturnType<typeof contextOf>;
   if (request.method === "OPTIONS") {
     context = kept && await hasRunningLive(db, kept.communityId, target!, now())
       ? contextOf(kept)
-      : await authority();
-    security.set("access-control-allow-origin", page);
-    security.set("cache-control", "no-store");
-    security.set("vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
+      : await settledContext();
     if (board) await emptyBody(request);
     security.set("access-control-allow-methods", route.method);
     security.set("access-control-allow-headers", route.fields.join(", "));
@@ -150,7 +154,7 @@ export async function namedAction(
         context = current;
       }
     } else {
-      const fresh = await authority();
+      const fresh = await settledContext();
       if (fresh.origin !== context.origin) {
         context = fresh;
         session = payer ? undefined : await namedAccountSession(request, db, context, now(), "action", route);
@@ -161,12 +165,9 @@ export async function namedAction(
         insist(await hasOwnedBroadcast(db, context.communityId, target.broadcastId, session.account_id), "live_broadcast_not_found", 404);
     }
   } else {
-    context = await authority();
+    context = await settledContext();
     if (board) await emptyBody(request);
     if (board && readBoard) {
-      security.set("access-control-allow-origin", page);
-      security.set("cache-control", "no-store");
-      security.set("vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
       return readBoard(board[1], context.origin, async () => {
         insist((await authority()).origin === context.origin, "community_authority_changed", 409);
       });
@@ -175,9 +176,6 @@ export async function namedAction(
     if (target?.broadcastId && session)
       insist(await hasOwnedBroadcast(db, context.communityId, target.broadcastId, session.account_id), "live_broadcast_not_found", 404);
   }
-  security.set("access-control-allow-origin", page);
-  security.set("cache-control", "no-store");
-  security.set("vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
   const headers = new Headers({ origin: context.service, accept: route.answer.type });
   for (const field of route.fields)
     if (field !== "authorization") headers.set(field, request.headers.get(field)!);

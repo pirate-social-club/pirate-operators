@@ -578,7 +578,7 @@ test("5. Through the real phone-actions entrance during chain silence, host part
     const reply = await f.send(req.url!, {
       method: req.method,
       headers: reqHeaders,
-      ...(body !== undefined ? { body } : {}),
+      ...(body !== undefined ? { body: new Uint8Array(body) } : {}),
     });
     const outBytes = Buffer.from(await reply.arrayBuffer());
     if (loseNextAnswer && req.method === "PUT" && req.url?.endsWith("/file/segment-2.m4s")) {
