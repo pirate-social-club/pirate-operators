@@ -4622,9 +4622,14 @@ async function maintainWeb2Community(
           ...await cleanOwnRecords(env, deployment, ports, run, { posting: async () => {
             const runtime = () => ports.releaseRuntime?.(config) ??
               firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment);
+            const release = () => {
+              if (ports.releaseRuntime) return ports.releaseRuntime(config).release;
+              if (!env.COMMUNITY_PIN_SERVICE || !owned) return undefined;
+              return firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).release;
+            };
             const [files, withdrawnFiles, cancels] = await Promise.allSettled([
-              removeEarlyPins(env.DB, () => firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).release, ports.now?.()),
-              removeWithdrawnSongPins(env.DB, config.communityId, () => firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).release),
+              removeEarlyPins(env.DB, release, ports.now?.()),
+              removeWithdrawnSongPins(env.DB, config.communityId, release),
               cancelEndedSongs(env.DB, runtime, config, ports.now?.()),
             ]);
             if (cancels.status === "rejected") throw cancels.reason;

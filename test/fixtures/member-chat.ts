@@ -81,6 +81,8 @@ try {
       const body = Buffer.concat(chunks);
       if (path === "/api/named/actions/profile/owner")
         return send({ communityId, accountId: hosting ? setup.accountId : "member" });
+      if (path === "/api/named/actions/live/broadcast/" + broadcast.id + "/owner")
+        return send({ communityId, accountId: hosting ? setup.accountId : "member", running: hosting && broadcast.state === "live" });
       if (path === "/api/named/session") return send({ authenticated: true, csrf: "", communityId, generation: 2,
         expiresAt: Date.now() + 43200000, expiresInMs: 43200000, liveRemainingMs: 2592000000,
         mossAddress: "0x" + (hosting ? "9" : "8").repeat(40), authorId, publisher: false, liveHost: hosting,

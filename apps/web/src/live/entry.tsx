@@ -1457,14 +1457,14 @@ function CommunityPage(props: {
       setHistoryGeneration((value) => value + 1);
     }
     if (before && (before.mossAddress !== next?.mossAddress || before.csrf !== next?.csrf)) joinIntent++;
-    let normalized = next;
     if (next && publicService) {
-      const { operator: _ignored, ...rest } = next;
-      normalized = Array.isArray(next.sessionActions) && next.sessionActions.includes("owner-moderation")
-        ? { ...rest, operator: true as const }
-        : rest;
+      if (Array.isArray(next.sessionActions) && next.sessionActions.includes("owner-moderation")) {
+        next.operator = true;
+      } else {
+        delete next.operator;
+      }
     }
-    setSession(normalized);
+    setSession(next);
     if (!next) forgetEarlyReads();
     if (next) {
       if (!settling()) rememberSession(next.mossAddress);
