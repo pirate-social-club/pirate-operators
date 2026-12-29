@@ -60,7 +60,7 @@ async function exercise() {
   await placeCommunityReturn({ state: f.root, keys, setup, opened, copySha256: "f".repeat(64) });
   assert.deepEqual(await readFile(file), bytes);
   const p = ingress.publicIngressFrom({ ...primary, phone });
-  if (process.argv[2] === "replays" || process.argv[2] === "restart") {
+  if (process.argv[2] === "replays" || process.argv[2] === "restart" || process.argv[2] === "server-restart") {
     process.stdout.write(JSON.stringify(await phoneParts(f, p, post, process.argv[2])));
     return;
   }

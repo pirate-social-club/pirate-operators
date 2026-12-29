@@ -2,6 +2,16 @@
 
 One command brings a server to a downloaded release. The owner approves once. The site is offline for some minutes, and then the new version is there, or the old version is back with all its data.
 
+## Before you start
+
+Do not begin an update while a Live runs or is about to begin.
+
+An update waits or refuses while any of these are active: a running or preparing Live (until it ends), an unsettled paid-Live replay or upload (until it finishes or its replay expires, up to 72 hours), an open paid-Live quote (a few minutes, until it expires), an unused paid Live (until the host broadcasts it or opens Live again from about 4 days after payment to release it), an in-flight prize payment from an earlier version (until settled on the running site), a prize drawing closing within 60 minutes or being opened, sealed, or drawn (until drawn or 60 minutes past its deadline), a running backup copy (briefly), or automatic system updates (waits up to 30 minutes).
+
+During the switch the site is usually away for 1–2 minutes (up to 10 minutes more if the network is slow to confirm a block after the stop). Member sessions survive and open pages reconnect by themselves.
+
+Before the new version opens, a failed check automatically returns the old version with all its data. Once the new version opens, there is no way back in place on a site with paid Live or comments and votes—only forward to a repaired release, keeping all data. Returning on a fresh server from an older encrypted copy pulled before the upgrade can lose what was created since that copy, and the old server must be destroyed first; read [What is lost](community-return.md#what-is-lost) before you decide.
+
 Right before each upgrade, [pull a copy](community-copy.md#every-day-pull-a-copy) of the community to your own computer, and keep the release that belongs to it outside the server until a copy of the upgraded site has been pulled and opened ([what to keep outside the server](../BARE-SERVER-GUIDE.md#what-to-keep-outside-the-server)). While an upgrade is open, no copy can be made.
 
 If the main address of the site is a Handshake name, do not update its storage writer: the site keeps the writer that it was set up with, see [Private Live](../../deploy/linux/README-private-live.md#upgrade-of-a-prepared-primary).
@@ -30,7 +40,7 @@ sudo community-upgrade /srv/release-folder RELEASE_DIGEST
 
 Leave the folder where it is until the command has ended with 0 or 4. A repeat needs it. After that you can delete it. A folder that the command downloaded itself goes by itself, see [below](#what-is-deleted-afterwards).
 
-Add `--names` to add a Handshake name or an ENS name, see [below](#add-a-name). Add `--speech-units N`, `--member-speech-units N` or `--guest-speech-units N` to [raise the speech units](#raise-the-speech-units). Add `--check` to prepare and show the upgrade without stopping anything. Add `--site NAME` if the server has more than one community.
+Add `--update-ens-page` on a site with an ENS (`.eth`) name to update its `.eth` page with this release before the release is used up, then open the setup page again (`sudo community-open`) and choose Publish update in Settings, see [below](#change-the-page-at-an-installed-ens-name). Add `--names` to add a Handshake name or an ENS name, see [below](#add-a-name). Add `--speech-units N`, `--member-speech-units N` or `--guest-speech-units N` to [raise the speech units](#raise-the-speech-units). Add `--check` to prepare and show the upgrade without stopping anything. Add `--site NAME` if the server has more than one community.
 
 ## Download a release
 
@@ -111,7 +121,7 @@ If the command answers `usage` to `--member-speech-units` or `--guest-speech-uni
 
 ## The first time
 
-A server has the command after its first upgrade. For that one, [download the release](#download-a-release) (or copy a private release folder and give it to root as above), and if a site with an ordinary domain has paid Live update its storage writer first as in [What it does not do](#what-it-does-not-do). The two checks are for a folder that came another way, and `sudo` lets them read a private root-owned folder:
+A server has the command after its first upgrade. For that one, [download the release](#download-a-release) (or copy a private release folder and give it to root as above), and if a site with an ordinary domain has paid Live update its storage writer first as in [What it does not do](#what-it-does-not-do). If the site has an ENS (`.eth`) name and you want its `.eth` page updated to this release, add `--update-ens-page` to the last line BEFORE running the upgrade: an ordinary upgrade without it uses up this release and leaves the `.eth` page on the earlier build until another release exists. The two checks are for a folder that came another way, and `sudo` lets them read a private root-owned folder:
 
 ```sh
 RELEASE=/srv/pirate-downloads/COMMIT  # or /srv/release-folder
@@ -119,10 +129,10 @@ echo "RELEASE_DIGEST  $RELEASE/shipment.json" | sudo sha256sum --check - &&
 sudo python3 -I -c 'import json, sys; d = sys.argv[1]; print(json.load(open(d + "/shipment.json"))["files"]["release-primary.tar"]["sha256"], "", d + "/release-primary.tar")' "$RELEASE" |
   sudo sha256sum --check - &&
 sudo tar -xOf "$RELEASE/release-primary.tar" release/source/deploy/linux/web2-upgrade-host-cli.py | sudo tee /root/community-upgrade.py >/dev/null
-sudo /usr/bin/python3 -I -B /root/community-upgrade.py "$RELEASE" RELEASE_DIGEST
+sudo /usr/bin/python3 -I -B /root/community-upgrade.py "$RELEASE" RELEASE_DIGEST  # add --update-ens-page if the site has a .eth name
 ```
 
-Whatever copy starts, it takes the program for this upgrade from the release with that digest.
+After an upgrade with `--update-ens-page`, the restart ends the owner's Wizard session, so the owner runs `sudo community-open` to open the setup page again and chooses Publish update in Settings. Whatever copy starts, it takes the program for this upgrade from the release with that digest.
 
 ## What happens
 

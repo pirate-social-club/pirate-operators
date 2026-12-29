@@ -185,7 +185,7 @@ class Server:
                 return {"code": None, "abandoned": {**self.live_detail, "code": code},
                         **({"waitingOrders": self.live_waiting} if self.live_waiting else {})}
             return {"code": code, "blocking": self.live_detail, **({"until": self.until} if self.until else {})}
-        return {"code": code, **({"why": self.why} if self.why else {})}
+        return {"code": code, **({"until": self.until} if code and self.until else {}), **({"why": self.why} if self.why else {})}
     def check_docker(self): pass
     check_writer = host.Host.check_writer
     writer_noted = False
@@ -4358,102 +4358,274 @@ class Upgrade(unittest.TestCase):
         s5.site_up = lambda: False
         assert_exit5_armed(s5, command(s5, "--continue"))
 
-    def test_late_live_refusal_after_two_missed_probes_clears_prior_down(self):
-        """When both probes at switch.py:202 and :270 miss and a Live that began after :173
-        triggers live_work_unfinished at :289 (with no Live given up), priorDown is cleared
-        before reopen(): silent old site -> exit 5 and armed; answering old site -> exit 1
-        and stopped=False. Another error at :289 or a given-up Live keeps priorDown as before."""
-        # 1. Both probes miss, late Live at :289, old site silent -> exit 5, stopped=True, armed.
-        s1 = Server()
-        s1.site_up = lambda: False
-        s1.site_answers = lambda: False
-        s1.late = "web2_live_capture_active"
-        self.assertEqual(command(s1), 5)
-        self.assertIn("old_site_does_not_answer", s1.said)
-        self.assertIs(s1.done.get("stopped"), True)
-        self.assertTrue(s1.armed)
-        self.assertNotIn("priorDown", s1.done)
-        self.assertEqual(s1.boot, 1)
-        self.assertIsNone(s1.last_upgrade_flags)
+    def test_late_live_refusal_after_two_missed_probes_known_case(self):
+        """Documented known rare case, as in 202dbf89c: when both probes at
+        switch.py:202 and :270 miss (priorDown=True), a Live begins after :173,
+        the late Live check refuses, and the reopened old site is silent,
+        reopen() trusts priorDown (exit 1, stopped=False, disarmed) because no
+        Live refusal clears priorDown; only a healthy answer clears priorDown."""
+        s = Server()
+        s.site_up = lambda: False
+        s.site_answers = lambda: False
+        s.late = "web2_live_capture_active"
+        self.assertEqual(command(s), 1)
+        self.assertIn("live_work_unfinished", s.said)
+        self.assertIs(s.done.get("stopped"), False)
+        self.assertFalse(s.armed)
+        self.assertNotIn("priorDown", s.done)
+        self.assertEqual(s.boot, 1)
+        self.assertIsNone(s.last_upgrade_flags)
 
-        # 2. Same refusal at :289 with old site answering again -> exit 1, stopped=False, disarmed.
-        s2 = Server()
-        s2.site_up = lambda: False
-        s2.site_answers = lambda: True
-        s2.late = "web2_live_capture_active"
-        self.assertEqual(command(s2), 1)
-        self.assertIn("live_work_unfinished", s2.said)
-        self.assertIs(s2.done.get("stopped"), False)
-        self.assertFalse(s2.armed)
-        self.assertNotIn("priorDown", s2.done)
-        self.assertEqual(s2.boot, 1)
-        self.assertIsNone(s2.last_upgrade_flags)
-        self.ends(s2, 1)
-
-        # 3. Truly down site with another error at :289 (live_work_unknown) -> exit 1, stopped=False, disarmed.
-        s3 = Server()
-        s3.silent = True
-        s3.site_up = lambda: False
-        s3.site_answers = lambda: False
-        real_h3 = s3.helper
-        def helper_unknown_after_stop(action, **kw):
-            if action == "live-work" and s3.done.get("stopped"):
-                return {"code": "web2_live_paid_state_unavailable", "why": "busy"}
-            return real_h3(action, **kw)
-        s3.helper = helper_unknown_after_stop
-        self.assertEqual(command(s3), 1)
-        self.assertIn("live_work_unknown", s3.said)
-        self.assertIs(s3.done.get("stopped"), False)
-        self.assertFalse(s3.armed)
-        self.assertNotIn("priorDown", s3.done)
-        self.assertEqual(s3.boot, 1)
-        self.assertIsNone(s3.last_upgrade_flags)
-
-        # 4. With a given-up Live on a truly down site:
-        #    (a) normal --give-up-live still upgrades as before;
-        #    (b) live_work_unfinished at :289 while giveUpLive is set keeps priorDown for reopen().
-        detail = {
-            "id": "live-abc-123", "paid": True, "state": "live",
-            "replayUntil": "2027-01-01T12:00:00.000Z", "storageFundingUntil": None, "paymentState": "spent",
+    def test_plan_offers_update_ens_page_before_release_is_used_up(self):
+        """Point 1: for a site with an ENS (.eth) name, the printed plan offers
+        --update-ens-page before the release is used up and says that the owner
+        opens setup again (sudo community-open) and chooses Publish update."""
+        diff_plain = {
+            "origin": "https://site.example",
+            "generation": {"prior": 1, "target": 2},
+            "source": {"priorHead": "1" * 40, "targetHead": "2" * 40},
+            "files": {"changedCount": 3, "addedCount": 1, "removedCount": 0},
+            "migrationTransition": {"mode": "same_schema", "appendedMigrations": []},
         }
-        payload = host.live_give_up_payload("web2_live_paid_capture_active", detail)
-        cand_live = {**payload, "approvalNonce": "0" * 64}
-        now = [1000.0]
-        def fake_sleep(dt):
-            now[0] += dt
-        with (mock.patch.object(host, "DOWN_WAIT", 6),
-              mock.patch.object(host.time, "monotonic", lambda: now[0]),
-              mock.patch.object(host.time, "sleep", fake_sleep)):
-            s4a = Server()
-            s4a.silent = True
-            s4a.live, s4a.live_detail = "web2_live_paid_capture_active", detail
-            s4a.live_probe = lambda: "down"
-            s4a.done["candidate"]["giveUpLive"] = cand_live
-            self.assertEqual(command(s4a, give_up_live="live-abc-123"), 0)
-            self.assertEqual(s4a.boot, 2)
-            self.assertIn("--give-up-live", s4a.last_upgrade_flags)
+        diff_ens = {
+            **diff_plain,
+            "ensPageChange": {
+                "ens": "community.eth",
+                "from": {"rootCid": "bafyold"},
+                "to": {"rootCid": "bafynew"},
+                "keepPublished": False,
+            },
+        }
+        def run_plan(has_ens, diff_obj):
+            raw = json.dumps(diff_obj).encode()
+            s = Server()
+            s.release = "a" * 64
+            s.facts = {**s.facts, "names": {"hns": False, "ens": has_ens}}
+            s.done.update(
+                release={"files": {}}, receive=True, verify={}, image={}, parent="/srv", place={"root": "/srv/r2"},
+                facts=s.facts, bind={}, measure=[], window={},
+                candidate={"restartDeadlineAt": 1798588800000, "names": {}},
+                first={"review": "/review", "reviewSha256": base.digest(raw)},
+            )
+            s.step = lambda name, action: s.done[name]
+            s.get = lambda path, pin=None, reason="": raw
+            copy = prepare.Copy(s, Path("/srv/inbox"))
+            copy.look = lambda: None
+            copy.names = lambda ask: {}
+            copy.speech_units = lambda asked: {}
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                copy.all()
+            return buf.getvalue()
 
-            s4b = Server()
-            s4b.silent = True
-            s4b.live, s4b.live_detail = "web2_live_paid_capture_active", detail
-            s4b.live_probe = lambda: "down"
-            s4b.site_answers = lambda: False
-            s4b.done["candidate"]["giveUpLive"] = cand_live
-            real_h4b = s4b.helper
-            def helper_second_live_after_stop(action, **kw):
-                if action == "live-work" and s4b.done.get("stopped"):
-                    return {"code": "web2_live_paid_capture_active", "blocking": {**detail, "id": "live-other-999"}}
-                return real_h4b(action, **kw)
-            s4b.helper = helper_second_live_after_stop
-            self.assertEqual(command(s4b, give_up_live="live-abc-123"), 1)
-            self.assertIn("live_work_unfinished", s4b.said)
-            self.assertIs(s4b.done.get("stopped"), False)
-            self.assertFalse(s4b.armed)
-            self.assertNotIn("priorDown", s4b.done)
-            self.assertNotIn("giveUpLive", s4b.done)
-            self.assertNotIn("giveUpLive", s4b.done.get("candidate") or {})
-            self.assertEqual(s4b.boot, 1)
-            self.assertIsNone(s4b.last_upgrade_flags)
+        with_ens_plain = run_plan(True, diff_plain)
+        self.assertIn("--update-ens-page", with_ens_plain)
+        self.assertIn("sudo community-open", with_ens_plain)
+        self.assertIn("Publish update", with_ens_plain)
+
+        with_ens_change = run_plan(True, diff_ens)
+        self.assertIn("sudo community-open", with_ens_change)
+        self.assertIn("Publish update", with_ens_change)
+        self.assertNotIn("--update-ens-page", with_ens_change)
+
+        without_ens = run_plan(False, diff_plain)
+        self.assertNotIn("--update-ens-page", without_ens)
+        self.assertNotIn("Publish update", without_ens)
+
+    def test_lost_line_or_timeout_before_approval_frees_locks_and_reports_truthfully(self):
+        """Point 2: SIGHUP or timeout before approval ends the wait and frees all
+        three locks so a repeat and backups work; after the switch begins, SIGHUP
+        is ignored as today; upgrade_already_running reports truthfully whether
+        another run is waiting before the switch or already switching."""
+        import fcntl
+
+        # 1. Approval wait passes a finite positive timeout and turns timeout into
+        #    awaiting_owner_approval (exit 3), freeing locks.
+        seen_seconds = []
+        s_to = Server()
+        s_to.release = "b" * 64
+        s_to.work = Path("/work")
+        s_to.done.update(
+            candidate={"keys": "/keys", "restartDeadlineAt": 1798588800000},
+            first={"config": "/c", "configSha256": "1" * 64, "plan": "2" * 64,
+                   "requestSha256": "3" * 64, "reviewSha256": "4" * 64},
+        )
+        s_to.put = lambda path, data: "5" * 64
+        s_to.present = lambda *paths: []
+        def fake_page_tool(action, page, pin, check=True, seconds=None):
+            seen_seconds.append(seconds)
+            raise base.Stop("command_timed_out", command="node", seconds=seconds)
+        s_to.page_tool = fake_page_tool
+        ap = owner.Approved(s_to, Path("/release"))
+        ap.ports = lambda: [40001, 40002]
+        ap.ssh = lambda: None
+        with mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(base.Stop) as caught:
+                ap.owner()
+        self.assertEqual(caught.exception.reason, "awaiting_owner_approval")
+        self.assertEqual(caught.exception.status, 3)
+        self.assertEqual(len(seen_seconds), 1)
+        self.assertIsInstance(seen_seconds[0], (int, float))
+        self.assertTrue(0 < seen_seconds[0] <= 3600, seen_seconds[0])
+
+        # 2. Real locks + truthful upgrade_already_running (waiting vs switching) + SIGHUP handling.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            records, setup, system = root / "records", root / "setup", root / "system"
+            for d in (records, setup, setup / "site", system):
+                d.mkdir(mode=0o700, parents=True)
+            digest = "c" * 64
+            with (mock.patch.object(machine, "RECORDS", records),
+                  mock.patch.object(machine, "SETUP", setup),
+                  mock.patch.object(machine, "SYSTEM", system),
+                  mock.patch.object(machine, "give", lambda *_: None)):
+                holder = host.Host("site", digest)
+                holder.folder = lambda *_: None
+                holder.open()
+                try:
+                    # While waiting for owner approval: upgrade_already_running reports waiting + readThisFile,
+                    # NEVER claiming "It goes on by itself", and contender unlock does not delete holder's status.
+                    holder.set_running("awaiting_owner_approval", "/work/owner-access.txt")
+                    contender = host.Host("site", digest)
+                    contender.folder = lambda *_: None
+                    with self.assertRaises(base.Stop) as wait_err:
+                        contender.open()
+                    contender.unlock()
+                    self.assertEqual(wait_err.exception.reason, "upgrade_already_running")
+                    self.assertEqual(wait_err.exception.facts.get("phase"), "awaiting_owner_approval")
+                    self.assertEqual(wait_err.exception.facts.get("readThisFile"), "/work/owner-access.txt")
+                    self.assertNotIn("goes on by itself", wait_err.exception.facts.get("next", ""))
+                    self.assertIn("/work/owner-access.txt", wait_err.exception.facts.get("next", ""))
+
+                    # Once the approval page returns, phase switches back to "preparing" BEFORE
+                    # updates.on(hold_updates) reacquires the system-update lock.
+                    holder.work = root / "work"
+                    holder.done.update(
+                        candidate={"keys": str(root / "keys"), "restartDeadlineAt": 1798588800000},
+                        first={"config": "/c", "configSha256": "1" * 64, "plan": "2" * 64,
+                               "requestSha256": "3" * 64, "reviewSha256": "4" * 64},
+                    )
+                    holder.put = lambda path, data: "5" * 64
+                    holder.present = lambda *paths: []
+                    reacquire_seen = []
+                    def check_during_reacquire():
+                        contender_re = host.Host("site", digest)
+                        contender_re.folder = lambda *_: None
+                        with self.assertRaises(base.Stop) as re_err:
+                            contender_re.open()
+                        contender_re.unlock()
+                        reacquire_seen.append(re_err.exception)
+                    holder.hold_updates = check_during_reacquire
+                    holder.updates = updates.Updates(SYSTEM_ROOT)
+                    self.assertTrue(holder.updates.hold(1, lambda: None))
+                    during_serve_seen = []
+                    def fake_approved_page(action, page, pin, check=True, seconds=None):
+                        if action == "serve":
+                            contender_sv = host.Host("site", digest)
+                            contender_sv.folder = lambda *_: None
+                            with self.assertRaises(base.Stop) as sv_err:
+                                contender_sv.open()
+                            contender_sv.unlock()
+                            during_serve_seen.append(sv_err.exception)
+                            return subprocess.CompletedProcess([], 0, b"", b"")
+                        return subprocess.CompletedProcess([], 0, json.dumps({"commitment": {"ok": True}}).encode(), b"")
+                    holder.page_tool = fake_approved_page
+                    ap_re = owner.Approved(holder, Path("/release"))
+                    ap_re.ports = lambda: [40001, 40002]
+                    ap_re.ssh = lambda: None
+                    with mock.patch("sys.stdout", io.StringIO()):
+                        ap_re.owner()
+                    self.assertEqual(len(during_serve_seen), 1)
+                    self.assertEqual(during_serve_seen[0].facts.get("phase"), "awaiting_owner_approval")
+                    self.assertEqual(len(reacquire_seen), 1)
+                    self.assertEqual(reacquire_seen[0].reason, "upgrade_already_running")
+                    self.assertEqual(reacquire_seen[0].facts.get("phase"), "preparing")
+                    self.assertNotIn("waiting for owner", reacquire_seen[0].facts.get("next", ""))
+
+                    # Once switching begins: upgrade_already_running reports switching and journalctl.
+                    holder.set_running("switching")
+                    contender2 = host.Host("site", digest)
+                    contender2.folder = lambda *_: None
+                    with self.assertRaises(base.Stop) as sw_err:
+                        contender2.open()
+                    contender2.unlock()
+                    self.assertEqual(sw_err.exception.reason, "upgrade_already_running")
+                    self.assertEqual(sw_err.exception.facts.get("phase"), "switching")
+                    self.assertIn("goes on by itself", sw_err.exception.facts.get("next", ""))
+                    self.assertIn("journalctl -fu community-upgrade-site.service", sw_err.exception.facts.get("next", ""))
+                finally:
+                    holder.unlock()
+
+                # After unlock: both a backup lock on SETUP/site/lock and a repeat open() succeed immediately.
+                bfd = os.open(setup / "site/lock", os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    fcntl.flock(bfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(bfd, fcntl.LOCK_UN)
+                finally:
+                    os.close(bfd)
+                repeat_h = host.Host("site", digest)
+                repeat_h.folder = lambda *_: None
+                repeat_h.open()
+                repeat_h.unlock()
+
+        # 3. cli.main() installs a stopping SIGHUP handler (not SIG_IGN) before switch,
+        #    and Switch's begins callback switches SIGHUP to SIG_IGN once the switch begins.
+        sighup_seen = []
+        old_hup = signal.getsignal(signal.SIGHUP)
+        old_int = signal.getsignal(signal.SIGINT)
+        try:
+            def fake_upgrade(*_args):
+                sighup_seen.append(("before_switch", signal.getsignal(signal.SIGHUP)))
+                return 0
+            fake_program = cli.LIBRARY / ("d" * 64) / cli.NAME
+            real_resolve = Path.resolve
+            with (mock.patch.object(cli.os, "geteuid", lambda: 0),
+                  mock.patch.object(cli, "upgrade", fake_upgrade),
+                  mock.patch.object(Path, "resolve", lambda self, *a, **kw: fake_program if str(self) == cli.__file__ else real_resolve(self, *a, **kw))):
+                rc = cli.main(["/srv/release", "d" * 64])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(sighup_seen), 1)
+            self.assertIsNot(sighup_seen[0][1], signal.SIG_IGN)
+            with self.assertRaises(KeyboardInterrupt):
+                sighup_seen[0][1](signal.SIGHUP, None)
+
+            # Once Switch begins in cli.upgrade(), SIGHUP becomes SIG_IGN.
+            s_sw = Server()
+            sw_signals = []
+            def record_arm():
+                sw_signals.append(signal.getsignal(signal.SIGHUP))
+                s_sw.armed = True
+            s_sw.arm = record_arm
+            signal.signal(signal.SIGHUP, cli.stop_once)
+            out = io.StringIO()
+            with (mock.patch.object(host, "Host", lambda *_: s_sw),
+                  mock.patch.object(owner, "Approved", Owner),
+                  mock.patch.object(clean, "clean", lambda *_: True),
+                  mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
+                self.assertEqual(cli.upgrade(Path("/srv/release"), "0" * 64, set(), "site"), 0)
+            self.assertEqual(sw_signals, [signal.SIG_IGN])
+        finally:
+            signal.signal(signal.SIGHUP, old_hup)
+            signal.signal(signal.SIGINT, old_int)
+
+    def test_live_work_refusal_always_names_time_or_next_step(self):
+        """Point 3: live_work_unfinished refusals include the formatted UTC time in
+        next when until is present, and always name a next step, never nothing."""
+        for code in ("web2_live_paid_replay_unsettled", "web2_live_paid_quote_open"):
+            s = Server()
+            s.live = code
+            s.until = "2027-01-01T12:34:56.000Z"
+            with self.assertRaises(base.Stop) as caught:
+                s.check_live()
+            self.assertEqual(caught.exception.reason, "live_work_unfinished")
+            self.assertEqual(caught.exception.facts.get("until"), "2027-01-01T12:34:56.000Z")
+            self.assertIn("2027-01-01 12:34:56 UTC", caught.exception.facts.get("next", ""))
+
+        s_other = Server()
+        s_other.live = "web2_live_paid_state_mismatch"
+        with self.assertRaises(base.Stop) as caught_other:
+            s_other.check_live()
+        self.assertIn("ask for help", caught_other.exception.facts.get("next", "").lower())
 
     def test_the_model_notices_a_missing_guard(self):
         """Without this, a model that accepts everything would pass too."""

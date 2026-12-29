@@ -104,6 +104,12 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
   const accounts = new Map<string, number>(), clipAccounts = new Map<string, number>(),
     profileAccounts = new Map<string, number>(), profilePeers = new Map<string, number>(),
     transfers = new Map<string, Transfer>();
+  const startedAt = Date.now(), seen = new Set<string>();
+  function markSeen(id: string) {
+    seen.delete(id);
+    if (seen.size >= 512) seen.delete(seen.keys().next().value!);
+    seen.add(id);
+  }
   // A failed stream leaves only a restart instruction. Never retain
   // temporary responses, file bytes, the upstream request or the bearer.
   const outcomes = new Map<string, Outcome & { expiry: NodeJS.Timeout }>();
@@ -378,7 +384,15 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       res.setHeader(restartHeader, "1");
       return refuse(503);
     }
-    if (!receipt && !flow && offset) return refuse(409);
+    if (!receipt && !flow && offset) {
+      if (!seen.has(identity) && Date.now() - startedAt < times.idleMs) {
+        // The server restarted during a multi-part upload. Tell old and new pages
+        // to restart this PUT from byte 0 into the same reservation.
+        res.setHeader(restartHeader, "1");
+        return refuse(503);
+      }
+      return refuse(409);
+    }
     if (flow?.partPending) return refuse(503);
     if (!flow && !receipt) {
       if (live && (!part || !total)) return refuse(400);
@@ -420,6 +434,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       flow = { upstream, done, received: 0, lastOffset: 0, owner: key, liveKey, total, hashes: new Map(), partPending: false, idle, fresh: 0, release };
       if (part) {
         forget(identity);
+        markSeen(identity);
         transfers.set(identity, flow);
       }
       // Between parts no incoming request owns this transfer. Release
@@ -602,5 +617,6 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
   return { serve, close() {
     for (const flow of transfers.values()) flow.release();
     for (const id of outcomes.keys()) forget(id);
+    seen.clear();
   } };
 }

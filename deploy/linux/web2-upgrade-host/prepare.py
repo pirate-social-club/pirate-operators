@@ -304,7 +304,8 @@ class Copy:
         h.check_space()  # Before anyone signs for an upgrade that cannot start.
         first = h.done["first"]
         diff = json.loads(h.get(Path(first["review"]) / "review-diff.json", first["reviewSha256"], "approval_input_changed"))
-        shown = plain_diff(diff, h.release, h.done["candidate"]["restartDeadlineAt"])
+        shown = plain_diff(diff, h.release, h.done["candidate"]["restartDeadlineAt"],
+                           has_ens=bool((h.facts or {}).get("names", {}).get("ens")))
         print("".join(c if c == "\n" or c.isprintable() else "?" for c in shown), flush=True)
 
 
@@ -317,7 +318,7 @@ def installed(h, unit, program):
     return (text, *found[0])
 
 
-def plain_diff(d, release, deadline):
+def plain_diff(d, release, deadline, has_ens=False):
     files, moves, names = d["files"], d["migrationTransition"], d.get("addedNames", {})
     return "\n".join([
         f"Upgrade {d['origin']} from generation {d['generation']['prior']} to {d['generation']['target']}.",
@@ -328,7 +329,10 @@ def plain_diff(d, release, deadline):
         *(f"New name:  {names[kind]}" for kind in ("hns", "ens") if kind in names),
         *([f"ENS page for {d['ensPageChange']['ens']}: {d['ensPageChange']['from']['rootCid']} -> {d['ensPageChange']['to']['rootCid']}",
            "Keep the published page and cancel the waiting update." if d["ensPageChange"].get("keepPublished")
-           else "The published page stays live until the owner chooses Publish."] if "ensPageChange" in d else []),
+           else "The published page stays live until the owner opens the setup page again (sudo community-open) and chooses Publish update in Settings."]
+          if "ensPageChange" in d else
+          ["ENS page:  this plan keeps the current .eth page and uses up this release. To update the .eth page too, stop before approving and repeat with --update-ens-page; after the upgrade, the owner opens the setup page again (sudo community-open) and chooses Publish update in Settings."]
+          if has_ens else []),
         *(f"Speech:    {d[key]} units a day for {whom}" for key, whom in (
             ("speechDailyUnits", "all members together"), ("speechMemberDailyUnits", "one member"),
             ("speechGuestDailyUnits", "all Telegram guests together")) if key in d),

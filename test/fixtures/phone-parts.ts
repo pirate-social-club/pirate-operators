@@ -11,7 +11,7 @@ import type { ingressFixture } from "./linux-web2-installation.ts";
 
 // In the isolated namespace, drive the same HTTP entrance directly to hold
 // latency constant. The real Caddy checks run separately in the same fixture.
-export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, p: PublicIngress, communityId: string, mode?: "replays" | "restart") {
+export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, p: PublicIngress, communityId: string, mode?: "replays" | "restart" | "server-restart") {
   const origin = "https://page.example", base = "/api/named/actions/uploads/" + randomUUID();
   const bearer = "Bearer " + "a".repeat(64);
   const total = 25 * 1024 * 1024;
@@ -62,8 +62,8 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
     });
   });
   const pools = await applicationPools(p, () => {});
-  const entrance = phoneActions(p, pools, communityId,
-    { idleMs: 1600, idleBytes: 1, liveMs: 3000, totalMs: mode ? 3000 : 60000, controlMs: 1000 });
+  const times = { idleMs: 1600, idleBytes: 1, liveMs: 3000, totalMs: mode ? 3000 : 60000, controlMs: 1000 };
+  let entrance = phoneActions(p, pools, communityId, times);
   const closing = phoneSite(p.phone!).includes(">Connection close");
   const server = createServer((req, res) => {
     if (closing && req.method === "PUT") res.setHeader("Connection", "close");
@@ -259,7 +259,55 @@ export async function phoneParts(f: Awaited<ReturnType<typeof ingressFixture>>, 
     await repeat("close");
     return { reservations, stored, seals: posts };
   }
+  async function serverRestart() {
+    size = 6;
+    const reservation = await send(Buffer.from("{}"), "POST", { "Idempotency-Key": randomUUID() });
+    assert.equal(reservation.status, 200);
+    transfer = randomUUID();
+    offset = 0;
+    assert.equal(await piece("abc"), 204);
+
+    // Server restarts during the upload: new phoneActions has empty memory.
+    entrance.close();
+    entrance = phoneActions(p, pools, communityId, times);
+
+    // An old or new .eth page sends the next part (offset > 0) after restart:
+    // server answers 503 with x-pirate-upload-restart: 1 so the page restarts from byte 0.
+    offset = 3;
+    const afterBoot = await send(Buffer.from("def"));
+    assert.deepEqual([afterBoot.status, afterBoot.restart], [503, "1"]);
+    const secondRetry = await send(Buffer.from("def"));
+    assert.deepEqual([secondRetry.status, secondRetry.restart], [503, "1"]);
+
+    // Page resets offset = 0 and uploads cleanly into the same reservation.
+    offset = 0;
+    assert.equal(await piece("abc"), 204);
+    offset = 3;
+    assert.equal(await piece("def"), 200);
+    assert.equal(last.toString(), "abcdef");
+    assert.equal((await send(Buffer.from("{}"), "POST")).status, 200);
+
+    // A transfer this server already knew and dropped on 401 still refuses 409 without restart.
+    transfer = randomUUID();
+    offset = 0;
+    assert.equal(await piece("ab"), 204);
+    offset = 2;
+    auth = 401;
+    assert.equal(await piece("cd"), 401);
+    auth = 200;
+    const dropped = await send(Buffer.from("cd"));
+    assert.deepEqual([dropped.status, dropped.restart], [409, "undefined"]);
+
+    // Past the post-restart window (idleMs), an unknown offset > 0 refuses 409 without restart.
+    await delay(times.idleMs + 100);
+    transfer = randomUUID();
+    offset = 3;
+    const stale = await send(Buffer.from("def"));
+    assert.deepEqual([stale.status, stale.restart], [409, "undefined"]);
+    return { reservations, stored, seals: posts };
+  }
   try {
+    if (mode === "server-restart") return await serverRestart();
     if (mode === "restart") return await restart();
     if (mode === "replays") return await limits();
     let preflights = 0, until = 0;

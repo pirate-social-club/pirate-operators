@@ -62,9 +62,10 @@ def refuse(code, **detail):
 
 
 def interrupted():
-    """The end after Ctrl-C. The boot unit is there from just before the stop until
+    """The end after Ctrl-C or a lost terminal. The boot unit is there from just before the stop until
     the end, so it also tells what an earlier or another run has begun."""
-    signal.signal(signal.SIGINT, signal.SIG_IGN)  # A second one must not cut the answer.
+    for sig in (signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)  # A second one must not cut the answer.
     site = sys.argv[sys.argv.index("--site") + 1] if "--site" in sys.argv[:-1] else "*"
     begun = any(SYSTEM.glob(f"community-upgrade-{site}.service"))
     print(json.dumps({"error": "interrupted", "next": "This run changed nothing, but an earlier one began the upgrade and the site may be down. "
@@ -74,8 +75,9 @@ def interrupted():
 
 
 def stop_once(*_):
-    """Ctrl-C ends the wait or the clean-up. A second one must not cut the answer."""
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    """Ctrl-C or a lost line ends the wait or the clean-up. A second one must not cut the answer."""
+    for sig in (signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
     raise KeyboardInterrupt
 
 
@@ -425,7 +427,12 @@ def upgrade(folder, digest, flags, site, units=None, give_up_live=None):
         for unit in (web, h.done["plan"]["agent"]):
             h.drop_stop_rule(unit)
         switching = True
-        return finish(Switch(h, h.done["plan"], lambda: signal.signal(signal.SIGINT, goes_on)).run())
+        def begins():
+            signal.signal(signal.SIGINT, goes_on)
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            if hasattr(h, "set_running"):
+                h.set_running("switching")
+        return finish(Switch(h, h.done["plan"], begins).run())
     except Stop as stop:
         if stop.reason == "upgrade_already_running":
             stop.facts.setdefault("next", f"It goes on by itself. After a reboot, watch it with: journalctl -fu {h.boot_unit()}")
@@ -471,8 +478,8 @@ def main(argv):
     if not (sys.flags.isolated and sys.dont_write_bytecode) or os.geteuid() != 0:
         refuse("run_as_root_with_python3_-I_-B")
     os.umask(0o022)
-    for lost in (signal.SIGHUP, signal.SIGPIPE):
-        signal.signal(lost, signal.SIG_IGN)
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN if "--continue" in flags else stop_once)
     if isinstance(folder, str):
         folder = download(folder, digest, site)
         # Everything after this knows only the folder, also after a restart.

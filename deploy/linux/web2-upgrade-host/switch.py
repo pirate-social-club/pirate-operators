@@ -285,15 +285,9 @@ class Switch:
             # The old service reclaims its own stale lock. The upgrade does not.
             self.reopen(found=left)
             raise Stop("old_service_did_not_release", found=left)
-        had_give_up = bool(self.h.done.get("giveUpLive") or getattr(self.h, "give_up_live", None))
         try:
             self.check_switch_live()  # Nobody can begin one any more. One that just did can still go on.
-        except Stop as error:
-            if error.reason == "live_work_unfinished" and not had_give_up and self.was_active(self.web):
-                clear_live_exception(self.h, clear_prior_down=True)
-            self.reopen()
-            raise
-        except (OSError, ValueError, KeyError):  # No answer is a refusal too.
+        except (Stop, OSError, ValueError, KeyError):  # No answer is a refusal too.
             self.reopen()
             raise
         self.disable()

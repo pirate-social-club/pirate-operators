@@ -63,6 +63,14 @@ test("a lost PUT during repeat authorization restarts only its own upload",
     assert.deepEqual(result, { reservations: 1, stored: 1, seals: 1 });
   });
 
+test("an unknown upload part after a server restart tells old and new pages to restart from byte zero",
+  { timeout: 30000 }, async t => {
+    const run = await lowPortNamespace(t, 25000);
+    if (!run) return t.skip("this host does not allow a private network namespace");
+    const result = await run(80, join(import.meta.dirname, "fixtures/phone-entrance.ts"), "server-restart");
+    assert.deepEqual(result, { reservations: 1, stored: 1, seals: 1 });
+  });
+
 test("the Live host finds a place among crawling uploads, which end, while a slow phone gets through",
   { timeout: 60000 }, async t => {
     const run = await lowPortNamespace(t, 55000);

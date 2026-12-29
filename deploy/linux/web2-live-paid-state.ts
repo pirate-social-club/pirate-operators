@@ -172,7 +172,7 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
   const any = (sql: string, ...values: (string | number)[]) =>
     db.prepare(`SELECT EXISTS (${sql}) AS found`).get(...values)!.found === 1;
   const refuse = (refusal: string, blocking?: LiveWorkDetail, until?: string) =>
-    ({ refusal, blocking, until, abandoned: undefined as (LiveWorkDetail & { code: string }) | undefined, purchases: [] as PaidOrder[], quoteOpen: false });
+    ({ refusal, blocking, until, abandoned: undefined as (LiveWorkDetail & { code: string }) | undefined, purchases: [] as PaidOrder[], quoteOpen: false, quoteUntilMs: null as number | null });
   if (any("SELECT 1 FROM live_broadcasts WHERE NOT json_valid(broadcast_json)")) return refuse(UNAVAILABLE);
   // Never change the writer under an order that is still open. After a return with
   // a new writer the old orders keep their owner. Those that ended or expired need
@@ -225,11 +225,13 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
       AND COALESCE(b.admission_state,'')<>'unpublished'
     GROUP BY e.community_id, e.broadcast_id
     ORDER BY e.broadcast_id ASC`).all();
-  const blockingUploads: LiveWorkDetail[] = [];
+  const blockingUploads: { detail: LiveWorkDetail; untilMs: number | null }[] = [];
   for (const row of uploadRows) {
     const id = safeLiveId(row.id);
     const state = safeState(row.state);
     const untilMs = validUntilMs(row.until);
+    // An event left behind on an ended broadcast stops blocking once its replay expires.
+    if (state === "ended" && untilMs !== null && untilMs <= now) continue;
     const paymentState: LivePaymentState = state === "ended" || state === "live" ? "spent" : "unknown";
     const detail: LiveWorkDetail = {
       id, paid: true, state, replayUntil: untilMs ? new Date(untilMs).toISOString() : null,
@@ -238,9 +240,15 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
     // Refuse the Live exception if no matching live_broadcasts row establishes the broadcast state.
     if (abandonId && id === abandonId && state !== null) {
       if (!abandoned) abandoned = { ...detail, code: UNSETTLED };
-    } else blockingUploads.push(detail);
+    } else blockingUploads.push({ detail, untilMs });
   }
-  if (blockingUploads.length) return refuse(UNSETTLED, blockingUploads[0]);
+  if (blockingUploads.length) {
+    const invalid = blockingUploads.find(r => r.untilMs === null);
+    if (invalid) return refuse(UNSETTLED, invalid.detail);
+    const latest = blockingUploads.reduce((best, next) => (next.untilMs! > best.untilMs! ? next : best));
+    const iso = new Date(latest.untilMs!).toISOString();
+    return refuse(`${UNSETTLED}: replay pending until ${iso} (replayUntilMs ${latest.untilMs})`, latest.detail, iso);
+  }
   // Older releases leave expired replays pending. A stopped service cannot
   // run recovery between upgrade checks. Leave the database unchanged here.
   // A replay that nothing has begun to close waits for no running work: all of it is stored, and the
@@ -291,8 +299,10 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
     AND NOT EXISTS (SELECT 1 FROM live_broadcasts b WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id AND b.admission_state<>'unpublished')`;
   const purchases = db.prepare(`SELECT o.community_id AS communityId, o.setup_id AS setupId, o.nonce AS "order", o.tx
     ${unused} AND o.tx IS NOT NULL`).all(...identity).map(row => ({ ...row }) as unknown as PaidOrder);
+  const quoteRow = db.prepare(`SELECT MAX(o.expires_ms) AS until ${unused} AND o.tx IS NULL AND o.expires_ms>?`).get(...identity, now) as { until?: unknown } | undefined;
+  const quoteUntilMs = validUntilMs(quoteRow?.until);
   return { refusal: undefined, blocking: undefined, until: undefined, abandoned, purchases,
-    quoteOpen: any(`SELECT 1 ${unused} AND o.tx IS NULL AND o.expires_ms>?`, ...identity, now) };
+    quoteOpen: quoteRow?.until !== null && quoteRow?.until !== undefined, quoteUntilMs };
 }
 
 export async function inspectPaidLiveState(
@@ -335,7 +345,7 @@ export async function inspectPaidLiveState(
     !(objects && await allPaidOrdersReleased(objects, policy.graph.durableScope, state.purchases, now, policy.target.maintenanceDirectory)));
   if (!options?.allowWaitingOrders) {
     if (outstanding) return { code: "web2_live_paid_purchase_outstanding" };
-    if (state.quoteOpen) return { code: "web2_live_paid_quote_open" };
+    if (state.quoteOpen) return { code: "web2_live_paid_quote_open", ...(state.quoteUntilMs ? { until: new Date(state.quoteUntilMs).toISOString() } : {}) };
     return { code: null, ...(state.abandoned ? { abandoned: state.abandoned } : {}) };
   }
   const waitingOrders = (outstanding || state.quoteOpen)
