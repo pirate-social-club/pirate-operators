@@ -8,6 +8,7 @@ import {
   Input,
   Mp4OutputFormat,
   Output,
+  type EncodedPacket,
 } from "mediabunny";
 import type { DanceSession } from "./dance-preparation-api.ts";
 import {
@@ -106,36 +107,10 @@ export async function boundDanceRecording(input: {
       const track = kind === "video" ? video : audio;
       const sink = new EncodedPacketSink(track);
       let first = true,
-        previous = -Infinity,
+        held: EncodedPacket | null = null,
         coveredUntil = 0;
-      for await (const packet of sink.packets()) {
-        current();
-        // The app's realtime baseline capture has no reordered frames. Do not
-        // cut a dependency out of another encoder's reordered stream.
-        if (packet.timestamp < previous || packet.duration <= 0)
-          throw refused();
-        // Non-presented AAC pre-roll may seed decoder history. This path
-        // cannot preserve negative timestamps, so refuse instead of silently
-        // dropping a packet or shifting either track to make it fit.
-        if (packet.timestamp < 0) throw refused();
-        if (first) {
-          starts[kind] = packet.timestamp;
-          if (
-            kind === "video"
-              ? packet.type !== "key" || !fitsCue(packet.timestamp)
-              : Math.round(packet.timestamp * 1e6) > audioStartLimitMs * 1000
-          )
-            throw refused();
-          coveredUntil = packet.timestamp;
-        }
-        if (packet.timestamp >= end) break;
-        if (packet.timestamp - coveredUntil > 0.000001) throw refused();
-        previous = packet.timestamp;
-        coveredUntil = Math.max(
-          coveredUntil,
-          packet.timestamp + packet.duration,
-        );
-        const duration = Math.min(packet.duration, end - packet.timestamp);
+      const write = async (packet: EncodedPacket, lasts: number) => {
+        const duration = Math.min(lasts, end - packet.timestamp);
         const bounded =
           duration === packet.duration ? packet : packet.clone({ duration });
         if (kind === "video")
@@ -149,8 +124,54 @@ export async function boundDanceRecording(input: {
             first ? { decoderConfig: audioConfig } : undefined,
           );
         first = false;
+      };
+      for await (const packet of sink.packets()) {
+        current();
+        // The app's realtime baseline capture has no reordered frames. Do not
+        // cut a dependency out of another encoder's reordered stream.
+        if (
+          packet.timestamp < (held?.timestamp ?? -Infinity) ||
+          packet.duration <= 0
+        )
+          throw refused();
+        // Non-presented AAC pre-roll may seed decoder history. This path
+        // cannot preserve negative timestamps, so refuse instead of silently
+        // dropping a packet or shifting either track to make it fit.
+        if (packet.timestamp < 0) throw refused();
+        if (!held) {
+          starts[kind] = packet.timestamp;
+          if (
+            kind === "video"
+              ? packet.type !== "key" || !fitsCue(packet.timestamp)
+              : Math.round(packet.timestamp * 1e6) > audioStartLimitMs * 1000
+          )
+            throw refused();
+          coveredUntil = packet.timestamp;
+        } else {
+          let lasts = held.duration;
+          // The recorder skips pictures while the encoder is behind. Inside a
+          // file fragment it already writes the picture before them as lasting
+          // until the next one; the last picture of a fragment it does not.
+          // Give both the same meaning. A person grades the take, and the
+          // server only asks that each picture lasts until the next one
+          // (video-timing.ts), so the length of a hold is no reason to refuse.
+          // Sound has no such stand-in, so a hole in it always ends the take.
+          if (coveredUntil < end && packet.timestamp - coveredUntil > 0.000001) {
+            if (kind === "audio") throw refused();
+            lasts = packet.timestamp - held.timestamp;
+            coveredUntil = packet.timestamp;
+          }
+          await write(held, lasts);
+        }
+        held = packet;
+        if (packet.timestamp >= end) break;
+        coveredUntil = Math.max(
+          coveredUntil,
+          packet.timestamp + packet.duration,
+        );
       }
       current();
+      if (held && held.timestamp < end) await write(held, held.duration);
       if (first || coveredUntil + 0.000001 < end) throw refused();
       if (kind === "video") videoOutput.close();
       else audioOutput.close();

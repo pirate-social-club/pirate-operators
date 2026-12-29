@@ -291,6 +291,22 @@ export function DanceRecorderPanel(props: {
       // The recorder keeps the take, and the button saves that same take again
       // (dance-recorder.ts recover).
       return { tone: "recoverable", title: "Phone is out of space", line: "Free some space, then save again.", action: "Save again" };
+    // The take broke off or could not be used, for example because the
+    // microphone started too late. Nothing was saved, so there is nothing to
+    // resume.
+    if (
+      error instanceof Error &&
+      (error.message === "dance_capture_incomplete" ||
+        error.message === "dance_guide_start_missed")
+    ) {
+      const ar = liveStatusLocale() === "ar";
+      return {
+        tone: "recoverable",
+        title: ar ? "تعذّر استخدام التسجيل" : "Couldn’t use the recording",
+        line: ar ? "سجّل مرة أخرى." : "Record again.",
+        action: ar ? "سجّل مرة أخرى" : "Record again",
+      };
+    }
     if (!(error instanceof VideoCaptureError)) return;
     const retake = (title: string, line: string): DanceFailure =>
       ({ tone: "recoverable", title, line, action: "Record again" });

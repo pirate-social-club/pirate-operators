@@ -125,3 +125,33 @@ test.each([
   },
   20000,
 );
+
+test.each([
+  ["en", "Couldn’t use the recording", "Record again.", "Record again"],
+  ["ar", "تعذّر استخدام التسجيل", "سجّل مرة أخرى.", "سجّل مرة أخرى"],
+])(
+  "a take whose microphone started too late offers a new one, not a saved one (%s)",
+  async (lang, title, line, action) => {
+    const address = location.href;
+    history.replaceState(null, "", "?lang=" + lang);
+    try {
+      const host = document.createElement("div");
+      document.body.append(host);
+      disposers.push(render(() => <DanceStory mode="take_late" />, host));
+      await pressed(host, "Open Dance 1 · 8.013 s");
+      await pressed(host, "Do this dance");
+      await pressed(host, "Record");
+      await vi.waitFor(
+        () => expect(host.querySelector('[role="alert"]')?.textContent).toBe(title + line),
+        { timeout: 5000 },
+      );
+      const words = [...host.querySelectorAll("button")].map((node) => node.textContent?.trim());
+      expect(words).toContain(action);
+      expect(words).not.toContain("Resume recording");
+      expect(host.textContent).not.toContain("saved recording");
+    } finally {
+      history.replaceState(null, "", address);
+    }
+  },
+  20000,
+);

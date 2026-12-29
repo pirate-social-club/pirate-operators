@@ -51,6 +51,7 @@ export type TakeFailureMode =
   | "take_turned"
   | "take_left"
   | "take_unusable"
+  | "take_late"
   | "take_refused"
   | "take_daily_limit"
   | "storage_full";
@@ -74,6 +75,9 @@ const takeFailure = (mode: TakeFailureMode): Error =>
               "invalid_media",
               "This video’s format isn’t supported. Record it here or choose another.",
             )
+          : mode === "take_late"
+            ? // What the take ends with when the microphone started too late.
+              new Error("dance_capture_incomplete")
           : mode === "take_refused"
             ? new MediaHttpError(429, "media_capacity_full_unfinished")
             : mode === "take_daily_limit"
