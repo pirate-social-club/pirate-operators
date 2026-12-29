@@ -34,6 +34,8 @@ type Terms = Omit<Extract<DrawingAction, { action: "open" }>, "action">;
 const refusals: Record<string, string> = {
   drawing_balance_low: "Add money for fees to the drawing account, then try again.",
   drawing_fee_ceiling: "Fees are high. Try again later.",
+  reward_seal_found_on_chain:
+    "The chain already has a seal for this drawing, so it was not ended. Check the drawing on chain before opening a new one.",
   reward_drawing_lead: "Choose an opening time at least 30 minutes from now.",
   reward_drawing_too_far: "Entries must close within 14 days. Check the closing date.",
   reward_anchor_busy: "Another drawing is still in progress. Finish it first.",
@@ -114,7 +116,7 @@ export function RewardGroupPanel(props: {
     }
   }
   function same(a: DrawingStatus, b: DrawingStatus) {
-    return a.phase === b.phase && a.next === b.next && a.offerId === b.offerId;
+    return a.phase === b.phase && a.next === b.next && a.offerId === b.offerId && a.reason === b.reason;
   }
   /** Another account must not keep seeing this drawing. */
   function denied(cause: unknown) {
@@ -280,7 +282,10 @@ export function RewardGroupPanel(props: {
         : "Entries are closed. Waiting for the result.";
     if (phase === "missed")
       return "The seal deadline passed. This drawing pays nobody.";
-    if (phase === "blocked") return "The drawing can’t continue yet.";
+    if (phase === "blocked")
+      return value.reason === "seal_on_chain"
+        ? "The chain already has a seal for this drawing, so the round is waiting and was not ended. Check the drawing on chain before opening a new one."
+        : "The drawing can’t continue yet.";
     const record = props.offers.find((o) => o.offerId === value.offerId);
     return record?.state === "no_prize"
       ? "The drawing is settled with no prize."

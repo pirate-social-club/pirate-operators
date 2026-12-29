@@ -144,8 +144,8 @@ export class ScheduledJobs {
       if (job === "backup_copy" && overdueSince !== undefined) return [{ job, since: overdueSince }];
       // Only here does the notice say why: the words that stay are a member's,
       // the live writer's disk is full, upload room is low before posting stops,
-      // or the drawing account has too little ETH.
-      return [{ job, since, ...((job === "practice_cleanup" || (job === "live_storage" && code === "live_disk_full") || (job === "media_space" && code === "post_room_low") || (job === "drawing" && code === "drawing_balance_low")) && { code }) }];
+      // or the drawing account has too little ETH or found an on-chain seal.
+      return [{ job, since, ...((job === "practice_cleanup" || (job === "live_storage" && code === "live_disk_full") || (job === "media_space" && code === "post_room_low") || (job === "drawing" && (code === "drawing_balance_low" || code === "reward_seal_found_on_chain"))) && { code }) }];
     });
   }
 }

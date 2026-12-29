@@ -582,6 +582,15 @@ test("blocked before the first drawing is visible and rereads without sending", 
   expect(s.writes).toEqual([]);
 });
 
+test("blocked by an on-chain seal tells the operator not to open a new round", async () => {
+  const s = server({ ...drawing, phase: "blocked", next: "wait", reason: "seal_on_chain", retryAfterMs: 5000 });
+  const p = await page();
+  expect(p.text()).toContain("already has a seal");
+  expect(p.text()).toContain("not ended");
+  expect(p.buttons()).toEqual([]);
+  expect(s.writes).toEqual([]);
+});
+
 test("a stale opening form rereads before accepting the click", async () => {
   const s = server({ phase: "idle", next: "open" });
   const p = await page();

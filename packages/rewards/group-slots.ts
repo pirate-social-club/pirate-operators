@@ -108,12 +108,12 @@ export async function bindSeal(store: RewardStore, id: string, openingHash: stri
     bytes32(seal.transactionHash), sender(store));
 }
 
-// A closed roster has exactly one valid seal. Nothing attaches or closes after
-// the deadline, so any other offer can never have one from then on.
+// A closed roster has exactly one valid seal. Without a local closed roster,
+// return undefined so a timely on-chain seal from before a copy return is kept.
 async function onlySeal(
-  store: RewardStore, input: RewardOfferInput, row: OfferRow | null, beforeMs: number, at: number,
+  store: RewardStore, input: RewardOfferInput, row: OfferRow | null,
 ) {
-  if (row?.state !== "closed") return at >= beforeMs ? null : undefined;
+  if (row?.state !== "closed") return undefined;
   const snapshot = await store.statement(
     "SELECT snapshot_hash FROM reward_closure_snapshots WHERE program_id=? AND offer_id=?",
     store.program, input.offerId,
@@ -163,7 +163,7 @@ export async function resolveMissed(
     insist(managed ? verifyReleased : source.verifyMissed, "reward_sources_not_qualified", 503);
     const proof = managed
       ? await verifyReleased!(input.purchaseHash, nextHash, {
-        cutoffAt: input.cutoffAt, beforeMs, seal: await onlySeal(store, input, row, beforeMs, now()) })
+        cutoffAt: input.cutoffAt, beforeMs, seal: await onlySeal(store, input, row) })
       : await source.verifyMissed!(input.purchaseHash, nextHash, beforeMs);
     insist(proof.first.transactionHash === input.purchaseHash && proof.second.transactionHash === nextHash &&
       proof.first.nonce === slot.opening_nonce && proof.second.nonce === slot.seal_nonce &&

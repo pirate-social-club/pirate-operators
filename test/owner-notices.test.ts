@@ -1631,6 +1631,30 @@ test("bell notices cover claimed prizes, low drawing ETH, full storage plan, son
   await jobs.run("drawing", async () => {});
   assert.deepEqual(await read(owner.cookie), []);
 
+  // 3b. On-chain seal found after a copy return preserves reward_seal_found_on_chain into the bell.
+  clock += MINUTE;
+  const sealStart = clock;
+  await jobs.run("drawing", async () => {
+    throw new CommunityError("reward_seal_found_on_chain", 409);
+  });
+  clock += MINUTE;
+  await jobs.run("drawing", async () => {
+    throw new CommunityError("reward_seal_found_on_chain", 409);
+  });
+  assert.deepEqual(await read(owner.cookie), [
+    {
+      kind: "site_job_failing",
+      id: `drawing:${sealStart}:reward_seal_found_on_chain`,
+      at: sealStart,
+      job: "drawing",
+      reason: "reward_seal_found_on_chain",
+    },
+  ]);
+  assert.deepEqual(await read(member.cookie), []);
+  clock += MINUTE;
+  await jobs.run("drawing", async () => {});
+  assert.deepEqual(await read(owner.cookie), []);
+
   // 4. Full storage plan (HTTP 402) reaches the owner's bell via storagePlanFull and mounted /api/notifications.
   storageFullAt = clock - 2 * MINUTE;
   assert.deepEqual(await read(owner.cookie), [

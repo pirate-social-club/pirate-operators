@@ -577,6 +577,52 @@ for (const carries of ["another roster", "the frozen commitment"]) {
   });
 }
 
+suite("a timely on-chain seal after a copy return holds the round instead of marking it missed", async (f) => {
+  await f.attached();
+  // Live server closed and sealed in time; restored copy still sees state='open' with no seal intent.
+  f.at(f.terms.cutoffAt + MINUTE);
+  f.foreign(8, rewardHash(99) as Hex);
+  f.at(f.beforeMs + 5 * MINUTE);
+
+  const seen = await f.call("GET", "/drawings");
+  assert.deepEqual([seen.phase, seen.next, seen.reason], ["blocked", "wait", "seal_on_chain"]);
+  await assert.rejects(f.tick(), /reward_seal_found_on_chain/);
+  assert.equal((await f.act("recover", "drawing_01", 409)).error, "reward_seal_found_on_chain");
+
+  const [opening] = await f.intents();
+  const { terms_json } = (await f.db.prepare(
+    "SELECT terms_json FROM reward_drawing_intents WHERE kind='open'",
+  ).first<{ terms_json: string }>())!;
+  await assert.rejects(
+    new RewardOffers(f.store, f.sources(), f.now).resolveMissed(
+      { ...JSON.parse(terms_json), purchaseHash: opening.hash },
+      rewardHash(666),
+    ),
+    /reward_anchor_disposition/,
+  );
+  assert.equal((await f.store.offer("drawing_01")).state, "open");
+  assert.equal(await f.held(), "500");
+
+  // Silent or pruned chain also waits and never marks the round missed.
+  f.chain.pruned = true;
+  await assert.rejects(f.tick());
+  assert.equal((await f.store.offer("drawing_01")).state, "open");
+  assert.equal(await f.held(), "500");
+});
+
+suite("a timely on-chain seal before the deadline stops a restored copy from re-closing", async (f) => {
+  await f.attached();
+  f.at(f.terms.cutoffAt + MINUTE);
+  f.foreign(8, rewardHash(99) as Hex);
+  f.at(f.terms.cutoffAt + 2 * MINUTE);
+
+  const seen = await f.call("GET", "/drawings");
+  assert.deepEqual([seen.phase, seen.next, seen.reason], ["blocked", "wait", "seal_on_chain"]);
+  await assert.rejects(f.tick(), /reward_seal_found_on_chain/);
+  assert.equal((await f.store.offer("drawing_01")).state, "open");
+  assert.equal(await f.held(), "500");
+});
+
 suite("a foreign opening nonce waits for the deadline, then frees the pair", async (f) => {
   f.chain.drop = true;
   await f.open();

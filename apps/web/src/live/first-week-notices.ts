@@ -10,6 +10,8 @@ const copy = {
       `A ${amount} test USDm prize was claimed and is waiting for payment.`,
     drawing_balance_low:
       "The drawing account has too little ETH for the prize drawing; ask your server operator to add funds.",
+    reward_seal_found_on_chain:
+      "The chain already has a seal for this prize drawing, so the round is waiting and was not ended. Check the drawing on chain before opening a new one.",
     storage_plan_full:
       "Your Filebase storage plan is full, so new posts are waiting. Raise the plan in the same Filebase account.",
     storage_waiting:
@@ -24,6 +26,8 @@ const copy = {
       `طولب بجائزة بقيمة ${amount} test USDm وهي بانتظار الدفع.`,
     drawing_balance_low:
       "حساب السحب لا يملك ما يكفي من ETH لسحب الجوائز؛ اطلب من مشغّل الخادم إضافة رصيد.",
+    reward_seal_found_on_chain:
+      "تحمل السلسلة ختماً لهذا السحب بالفعل، لذا تنتظر الجولة ولم تُنهَ. راجع السحب على السلسلة قبل فتح سحب جديد.",
     storage_plan_full:
       "خطة التخزين في Filebase ممتلئة، لذا تنتظر المنشورات الجديدة. ارفع الخطة في نفس حساب Filebase.",
     storage_waiting:
@@ -47,6 +51,8 @@ export function firstWeekNoticeRow(
   }
   if (item.kind === "site_job_failing" && item.job === "drawing" && item.reason === "drawing_balance_low")
     return { ...shared, tone: "problem", text: text.drawing_balance_low };
+  if (item.kind === "site_job_failing" && item.job === "drawing" && item.reason === "reward_seal_found_on_chain")
+    return { ...shared, tone: "problem", text: text.reward_seal_found_on_chain };
   if (item.kind === "storage_plan_full")
     return { ...shared, tone: "problem", text: text.storage_plan_full };
   if (item.kind === "storage_waiting")

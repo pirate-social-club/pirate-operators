@@ -4,7 +4,7 @@ import type { RewardOfferInput, RewardSources } from "./contracts.ts";
 import {
   DRAWING_GAS, DRAWING_MAX_FEE_PER_GAS, DRAWING_REPLACEMENT_MAX_FEE_PER_GAS, type DrawingIntent, type DrawingSender,
 } from "./drawing-sender.ts";
-import { anchorWallet, missedMarker, type AnchorSight, type ManagedAnchorReader } from "./group-anchors.ts";
+import { anchorWallet, isSealWord, missedMarker, type AnchorSight, type ManagedAnchorReader } from "./group-anchors.ts";
 import { backing, reserveChange } from "./group-reserve.ts";
 import { current, type Slot } from "./group-slots.ts";
 import { offerInput, offerView, RewardOffers } from "./offers.ts";
@@ -37,6 +37,7 @@ interface Stored {
 export interface DrawingStatus {
   gas?: { address: string; remaining: number | null };
   phase: "idle" | "opening" | "open" | "sealing" | "sealed" | "settled" | "missed" | "blocked";
+  reason?: "seal_on_chain";
   offerId?: string;
   songKey?: string;
   opensAt?: number;
@@ -44,6 +45,16 @@ export interface DrawingStatus {
   sealBeforeMs?: number;
   next: "open" | "close" | "recover" | "settle" | "wait";
   retryAfterMs?: number;
+}
+
+function isTimelySealOnChain(
+  seen: AnchorSight,
+  cutoffAt: number,
+  beforeMs: number,
+) {
+  return !!seen.proof && seen.proof.status === "0x1" &&
+    seen.proof.timestampMs >= cutoffAt && seen.proof.timestampMs < beforeMs &&
+    isSealWord(seen.anchor);
 }
 export type DrawingRequest = Pick<RewardOfferInput, "offerId" | "songKey" | "opensAt" | "cutoffAt">;
 
@@ -204,8 +215,14 @@ export class ManagedDrawings {
       if (this.now() < beforeMs) return;
       purchaseHash = first.proof.transactionHash;
     } else if (row.state === "open" && this.now() >= terms.cutoffAt && this.now() < beforeMs) {
-      await this.offers.close(id);
-      row = await this.store.offer(id);
+      const ahead = await this.outcome(slot.seal_nonce);
+      if (isTimelySealOnChain(ahead, terms.cutoffAt, beforeMs))
+        throw new CommunityError("reward_seal_found_on_chain", 409);
+      if (ahead.state === "unsafe") return;
+      if (!ahead.proof) {
+        await this.offers.close(id);
+        row = await this.store.offer(id);
+      }
     }
     const second = await this.outcome(slot.seal_nonce);
     if (!second.proof) {
@@ -219,6 +236,8 @@ export class ManagedDrawings {
     if (row?.state === "closed" && status === "0x1" && timestampMs >= terms.cutoffAt &&
       timestampMs < beforeMs && second.anchor === (await this.offers.sealPlan(id)).commitment)
       await this.offers.confirmSeal(id, transactionHash);
+    else if (row?.state !== "closed" && isTimelySealOnChain(second, terms.cutoffAt, beforeMs))
+      throw new CommunityError("reward_seal_found_on_chain", 409);
     else await this.offers.resolveMissed({ ...terms, purchaseHash: purchaseHash! }, transactionHash);
   }
 
@@ -366,6 +385,18 @@ export class ManagedDrawings {
       // An attached opening is known by its own hash, which may be one we outbid.
       const seen = [await this.source.sight(slot.opening_nonce, row?.purchase_hash ?? first?.hash),
         await this.source.sight(slot.seal_nonce, second?.hash)];
+      if (seen[1].state === "foreign" && row?.state !== "closed") {
+        try {
+          const hash = await this.source.spender(slot.seal_nonce);
+          if (hash) {
+            const spent = await this.source.sight(slot.seal_nonce, hash);
+            if (isTimelySealOnChain(spent, terms.cutoffAt, beforeMs))
+              return { ...base, ...blocked, reason: "seal_on_chain" };
+          }
+        } catch {
+          // Pruned history or silent chain: stay blocked without claiming a seal.
+        }
+      }
       // Ticks try to dispose of it too, but the operator should know at once.
       if (seen.some((x) => x.state === "foreign")) return { ...base, ...blocked,
         next: !row && at < beforeMs ? "wait" : "recover" };

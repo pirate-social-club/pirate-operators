@@ -33,6 +33,9 @@ export function missedMarker(profileHash: string, offerId: string, commitment: s
   return hashJson(["pirate.group-missed-marker/1", profileHash, offerId, commitment]);
 }
 
+export const isSealWord = (value?: string): value is string =>
+  typeof value === "string" && /^0x[0-9a-f]{64}$/.test(value);
+
 export interface AnchorSight {
   /** foreign: the nonce is consumed on the safe chain, but not by this hash. */
   state: "absent" | "unsafe" | "safe" | "foreign";
@@ -45,8 +48,8 @@ export interface AnchorSight {
 export interface SealWindow {
   cutoffAt: number;
   beforeMs: number;
-  /** The one valid seal. Null when the caller proved none can ever exist;
-   * undefined while a roster could still be frozen. */
+  /** The one valid seal when the local roster is closed; undefined otherwise so
+   * a timely 32-byte self-call on chain is never discarded after a copy return. */
   seal?: string | null;
 }
 
@@ -166,7 +169,8 @@ export function groupAnchors(
     verifyReleased: (first, second, { cutoffAt, beforeMs, seal }) =>
       consumedPair(first, second, (b, anchor) => b.status === "0x0" ||
         b.timestampMs >= beforeMs || b.timestampMs < cutoffAt ||
-        seal === null || (seal !== undefined && anchor !== bytes32(seal))),
+        !isSealWord(anchor) ||
+        (seal !== undefined && seal !== null && anchor !== bytes32(seal))),
     async spender(nonce) {
       const n = BigInt(nonce), safe = await safeHead();
       const spentBy = async (block: bigint) => BigInt(await client.request({
