@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { decodeEventLog, getAddress, numberToHex, toEventSelector, type AbiEvent, type Address, type Hex } from "viem";
+import * as Bloom from "ox/Bloom";
+import { decodeEventLog, getAddress, numberToHex, toEventSelector, type AbiEvent, type Address, type Block, type Hex, type RpcLog } from "viem";
 import { parseNameLabel } from "./name-label.ts";
 import {
   enrollment, localPolicy, policyScope, readAuthority, readOverride, stillEnrolled,
@@ -70,25 +71,69 @@ function sellersFor(db: DatabaseSync, ns: Hex) {
     .map(row => getAddress(String(row.seller)));
 }
 
+function logIdentity(log: RpcLog) {
+  return JSON.stringify([log.blockHash, log.blockNumber, log.transactionHash, log.transactionIndex,
+    log.logIndex, log.address.toLowerCase(), log.topics, log.data]);
+}
+
+// A successful range query may silently omit a sibling log. Check every
+// possible matching block independently before committing even a partial range.
+async function receiptEvents(v: Verified, ns: Hex, block: Block<bigint, false, "safe">,
+                             topics: Hex[], expected: Set<string>) {
+  const { client } = v.reader;
+  requireV4(Bloom.validate(block.logsBloom), "incomplete_history");
+  if (!Bloom.contains(block.logsBloom, v.source.registry) || !Bloom.contains(block.logsBloom, ns)) return;
+  const number = numberToHex(block.number);
+  try {
+    const batch = await client.request({ method: "eth_getBlockReceipts", params: [number] }).catch(() => null);
+    const transactions = block.transactions;
+    requireV4(transactions.length > 0 && (!batch || batch.length === transactions.length), "incomplete_history");
+    let position = 0;
+    let combinedBloom = 0n;
+    for (const [i, hash] of transactions.entries()) {
+      const receipt = batch ? batch[i] : await client.request({ method: "eth_getTransactionReceipt", params: [hash] });
+      const index = numberToHex(i);
+      requireV4(receipt && receipt.transactionHash === hash && receipt.transactionIndex === index &&
+        receipt.blockHash === block.hash && receipt.blockNumber === number && Bloom.validate(receipt.logsBloom),
+        "incomplete_history");
+      combinedBloom |= BigInt(receipt.logsBloom);
+      for (const log of receipt.logs) {
+        requireV4(!log.removed && log.blockHash === block.hash && log.blockNumber === number &&
+          log.transactionHash === hash && log.transactionIndex === index && log.logIndex === numberToHex(position++),
+          "incomplete_history");
+        if (getAddress(log.address) === v.source.registry && log.topics[1] === ns && topics.includes(log.topics[0]!)) {
+          expected.add(logIdentity(log));
+        }
+      }
+    }
+    requireV4(combinedBloom === BigInt(block.logsBloom), "incomplete_history");
+  } catch {
+    throw new V4RegistryError("incomplete_history", "unverified block receipts");
+  }
+}
+
 // Scalar events do not carry a complete policy. Read those fields directly at
 // the safe pin. Only labels and sellers require durable discovery across ranges.
 async function discover(v: Verified, row: StoredTldRecord, from: bigint, to: bigint, prior: Tip | undefined,
                         labels: Set<string>, sellers: Set<Address>) {
   const { client } = v.reader;
+  const events = v.abi.filter((item): item is AbiEvent => item.type === "event" && tracked.has(item.name));
+  const topics = events.map(event => toEventSelector(event));
+  const expected = new Set<string>();
   const hashes = new Map<bigint, Hex>();
   let parent = prior?.block_hash;
   for (let n = from; n <= to; n++) {
     const block = await client.getBlock({ blockNumber: n });
     requireV4(block.number === n && (parent ? block.parentHash === parent : block.hash === v.source.deployment.blockHash),
       "reorg_detected");
+    await receiptEvents(v, row.namespaceId, block, topics, expected);
     hashes.set(n, block.hash);
     parent = block.hash;
   }
   if (from > to && prior) return { hash: prior.block_hash, epoch: BigInt(prior.override_epoch), opened: !!prior.opened };
-  const events = v.abi.filter((item): item is AbiEvent => item.type === "event" && tracked.has(item.name));
   const logs = await client.request({ method: "eth_getLogs", params: [{
     address: v.source.registry, fromBlock: numberToHex(from), toBlock: numberToHex(to),
-    topics: [events.map(event => toEventSelector(event)), row.namespaceId],
+    topics: [topics, row.namespaceId],
   }] });
   logs.sort((a, b) => Number(BigInt(a.blockNumber!) - BigInt(b.blockNumber!)) ||
     Number(a.transactionIndex) - Number(b.transactionIndex) || Number(a.logIndex) - Number(b.logIndex));
@@ -100,11 +145,12 @@ async function discover(v: Verified, row: StoredTldRecord, from: bigint, to: big
       log.blockHash && hashes.get(BigInt(log.blockNumber)) === log.blockHash &&
       getAddress(log.address) === v.source.registry, "reorg_detected");
     const key = log.blockHash + ":" + log.logIndex;
-    const identity = JSON.stringify([log.transactionHash, log.transactionIndex, log.topics, log.data]);
+    const identity = logIdentity(log);
     if (seen.has(key)) {
       requireV4(seen.get(key) === identity, "conflicting_log");
       continue;
     }
+    requireV4(expected.delete(identity), "incomplete_history");
     seen.set(key, identity);
     const { eventName, args } = decodeEventLog({ abi: events, topics: log.topics, data: log.data, strict: true });
     const fields = args as unknown as { namespaceId: Hex; label: string; nameKey: Hex; seller: Address;
@@ -126,6 +172,7 @@ async function discover(v: Verified, row: StoredTldRecord, from: bigint, to: big
       labels.add(fields.label);
     }
   }
+  requireV4(expected.size === 0, "incomplete_history");
   const end = await client.getBlock({ blockNumber: to });
   requireV4(end.number === to && end.hash === parent && (to !== v.reader.block.number || parent === v.reader.block.hash),
     "reorg_detected");

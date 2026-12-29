@@ -1,5 +1,5 @@
 import { getAddress, isAddress, zeroAddress, type Address } from "viem";
-import { observeLiveNameSafeAndLatestV5, resolveWinningSelectedHandleV5 } from "../packages/community-names/holdings-indexer.ts";
+import { observeLiveNameSafeAndLatestV5, resolveWinningSelectedHandleV5, type LiveTokenAgreementV5 } from "../packages/community-names/holdings-indexer.ts";
 import { parseNameLabel, parseTldLabel } from "../packages/community-names/name-label.ts";
 import { readOperatorOverrides } from "../packages/community-names/operator-policy-index.ts";
 import {
@@ -50,31 +50,39 @@ async function giftQuery(request: Request) {
 
 function selections(options: OperatorPolicyOptions, wallet: Address) {
   return withClaims(options, db => db.listTlds().flatMap(row => {
-    const candidates = db.listSelectedHandlesForTld(row.tld, options.communityId)
-      .filter(h => getAddress(h.chosenWallet) === wallet);
-    return [...new Set(candidates.map(h => h.label))].map(label => ({
-      tld: row.tld, namespaceId: row.namespaceId, enrollmentEpoch: row.enrollmentEpoch, label,
-      choices: candidates.filter(h => h.label === label),
-    }));
+    const handles = db.listSelectedHandlesForTld(row.tld, options.communityId);
+    // Scope discovery to the pasted wallet. The resolver needs the entire
+    // ordered list of competing choices for each candidate name.
+    const groups = Map.groupBy(handles, handle => handle.label);
+    return [...groups].filter(([, choices]) => choices.some(h => getAddress(h.chosenWallet) === wallet))
+      .map(([label, choices]) => ({
+        tld: row.tld, namespaceId: row.namespaceId, enrollmentEpoch: row.enrollmentEpoch, label, choices,
+      }));
   }));
 }
 
 async function caption(options: OperatorPolicyOptions, wallet: Address) {
   const names = selections(options, wallet);
-  let displayName: string | null = null;
+  if (typeof options.isWalletLinked !== "function") return null;
+  let candidate: { tld: string; label: string; displayName: string; live: LiveTokenAgreementV5 } | undefined;
   for (const { tld, namespaceId, label, choices } of names) {
     const parsed = parseNameLabel(label);
     if (parsed?.ascii !== label || namespaceId !== sharedNamespaceIdFor(tld)) return null;
     const live = await observeLiveNameSafeAndLatestV5(options.sourceOptions, tld, label);
     if (live.disagreement) return null;
+    if (!live.active || !live.holder || getAddress(live.holder) !== wallet) continue;
     const winner = await resolveWinningSelectedHandleV5(choices, live, options.isWalletLinked);
     if (!winner) continue;
-    if (displayName || winner.tld !== tld || winner.generation !== String(live.generation)) return null;
-    displayName = parsed.display + "." + (parseNameLabel(tld)?.display ?? tld);
+    if (candidate || winner.tld !== tld || winner.generation !== String(live.generation)) return null;
+    candidate = { tld, label, live, displayName: parsed.display + "." + (parseNameLabel(tld)?.display ?? tld) };
   }
-  // Selection and enrollment can change while checking a wallet link or ownership.
-  if (displayName && JSON.stringify(names) !== JSON.stringify(selections(options, wallet))) return null;
-  return displayName;
+  if (!candidate) return null;
+  const { tld, label, live } = candidate;
+  const current = await observeLiveNameSafeAndLatestV5(options.sourceOptions, tld, label);
+  if (current.disagreement || !current.active || !current.holder || getAddress(current.holder) !== wallet ||
+      current.tokenId !== live.tokenId || current.generation !== live.generation || current.recordVersion !== live.recordVersion) return null;
+  // The final local read includes active enrollment, epoch and competing choices.
+  return JSON.stringify(names) === JSON.stringify(selections(options, wallet)) ? candidate.displayName : null;
 }
 
 async function giftRecipient(options: OperatorPolicyOptions, query: string) {

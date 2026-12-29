@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { zeroAddress, type Hex } from "viem";
+import { getAddress, zeroAddress, type Hex } from "viem";
 import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
 import { syncOperatorPolicyIndex } from "../packages/community-names/operator-policy-index.ts";
 import { planTldOpenV5 } from "../packages/community-names/tld-admission.ts";
@@ -64,6 +64,11 @@ test("operator policy, snapshot pagination and single gift destination", { timeo
   let frozen: string | undefined;
   let outage = false;
   let gap = false;
+  let orphanLog = false;
+  let truncate = false;
+  let receipts: "normal" | "fallback" | "mismatch" = "normal";
+  let receiptScans = 0;
+  let singles = 0;
   let scans = 0;
   const server = createServer(async (req, res) => {
     const chunks = [];
@@ -71,7 +76,10 @@ test("operator policy, snapshot pagination and single gift destination", { timeo
     const body = JSON.parse(Buffer.concat(chunks).toString());
     const { method, params } = body;
     if (method === "eth_getBlockByNumber" && params[0] === "safe" && frozen) params[0] = frozen;
-    if (outage && method === "eth_call" && params[0].data.includes(ns.slice(2)) ||
+    if (method === "eth_getBlockReceipts") receiptScans++;
+    if (method === "eth_getTransactionReceipt" && params[0] !== stack.source.deployment.transactionHash) singles++;
+    if (receipts === "fallback" && method === "eth_getBlockReceipts" ||
+        outage && method === "eth_call" && params[0].data.includes(ns.slice(2)) ||
         gap && method === "eth_getLogs") {
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
         jsonrpc: "2.0", id: body.id, error: { code: -32602, message: "private provider detail" },
@@ -81,10 +89,17 @@ test("operator policy, snapshot pagination and single gift destination", { timeo
     const upstream = await fetch(stack.rpcUrl, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
     });
-    const result = await upstream.json();
+    const result = await upstream.json() as { result?: unknown[] };
+    if (method === "eth_getBlockReceipts" && receipts === "mismatch" && result.result?.length) {
+      Object.assign(result.result[0] as object, { transactionIndex: "0x9" });
+    }
     if (method === "eth_getLogs") {
       scans++;
-      if (result.result?.length) result.result = [...result.result.reverse(), result.result[0]];
+      if (result.result?.length) {
+        if (truncate) result.result = result.result.slice(0, 1);
+        if (orphanLog) Object.assign(result.result[0] as object, { blockHash: communityId });
+        result.result = [...result.result.reverse(), result.result[0]];
+      }
     }
     res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(result));
   });
@@ -164,7 +179,7 @@ test("operator policy, snapshot pagination and single gift destination", { timeo
     const book = await read(policy);
     assert.deepEqual([book.issuanceEnabled, book.salesEnabled, book.scopeEnabled, book.paymentToken,
       book.lengthPrices.length, book.lengthPrices[7].repeats, book.hasExtraTiers, book.totalClaims],
-      [true, true, true, stack.paymentToken, 8, true, false, "0"]);
+      [true, true, true, getAddress(stack.paymentToken), 8, true, false, "0"]);
     assert.equal((await read("tlds/reef/policy")).authorityStatus, "unopened");
     await syncOperatorPolicyIndex(options, wave);
     assert.equal((await read("tlds/" + wave + "/overrides")).overrides[0].isCommunityEntrance, true);
@@ -180,8 +195,14 @@ test("operator policy, snapshot pagination and single gift destination", { timeo
     await assert.rejects(sync());
     unknown(await read(overrides));
     gap = false;
+    orphanLog = true;
+    await assert.rejects(sync(), /reorg_detected/);
+    unknown(await read(overrides));
+    orphanLog = false;
     await sync();
     const before = scans;
+    await sync();
+    const snapshot = readFileSync(policyDbPath);
     const first = await read(overrides + "?limit=1");
     assert.deepEqual([first.totalOverrides, first.blockedCount, first.pricedCount, first.claimantReservedCount,
       first.reservedCount, first.sellers], [3, 1, 1, 2, 2, [memberB.address]]);
@@ -194,6 +215,7 @@ test("operator policy, snapshot pagination and single gift destination", { timeo
     assert.equal(second.overrides[1].primaryPrice, "0");
     assert.equal(second.overrides[1].visibleLength, 1);
     assert.equal(scans, before);
+    assert.deepEqual(readFileSync(policyDbPath), snapshot);
     for (const bad of ["limit=0", "limit=101", "limit=-1", "cursor=bad", "cursor="]) await read(overrides + "?" + bad, 400);
     outage = true;
     unknown(await read(overrides));
@@ -246,6 +268,40 @@ test("operator policy, snapshot pagination and single gift destination", { timeo
     assert.equal((await read(overrides)).totalOverrides, 3);
   });
 
+  await t.test("a successful but truncated batch cannot advance even a partial checkpoint", async () => {
+    const original = await read(overrides);
+    const labels = ["dock", "deck"];
+    const tx = await stack.writeReg(0, "setPremiumPrices", [ns, labels.map(label =>
+      ({ label, primaryPrice: 15n, annualRenewalPrice: 7n }))]);
+    await stack.testClient.mine({ blocks: 4 });
+    const throughBatch = Number(tx.blockNumber - BigInt(original.indexedBlockNumber));
+    const prior = readFileSync(policyDbPath);
+    truncate = true;
+    await assert.rejects(sync(throughBatch), /incomplete_history/);
+    await assert.rejects(sync(), /incomplete_history/);
+    truncate = false;
+    receipts = "mismatch";
+    await assert.rejects(sync(), /incomplete_history/);
+    assert.deepEqual(readFileSync(policyDbPath), prior);
+    const behind = await read(overrides);
+    unknown(behind);
+    assert.equal(behind.indexedBlockNumber, original.indexedBlockNumber);
+    receipts = "fallback";
+    const previous = singles;
+    await sync();
+    assert.ok(singles > previous);
+    receipts = "normal";
+    const before = [receiptScans, singles, scans];
+    const page = await read(overrides);
+    assert.equal(page.totalOverrides, original.totalOverrides + 2);
+    assert.deepEqual(page.overrides.slice(0, 2).map((o: { label: string }) => o.label), ["deck", "dock"]);
+    assert.deepEqual([receiptScans, singles, scans], before);
+    await stack.writeReg(0, "clearPremiumPrices", [ns, labels]);
+    await stack.settle();
+    await sync();
+    assert.deepEqual((await read(overrides)).overrides, original.overrides);
+  });
+
   await t.test("only settled active names resolve and only unique linked winners caption wallets", async () => {
     for (const body of ["{", "[]", '{"query":"port.fleet","rpcUrl":"bad"}', JSON.stringify({ query: "x".repeat(1500) })]) {
       await read(gift, 400, {}, "POST", "operator", body);
@@ -254,11 +310,14 @@ test("operator policy, snapshot pagination and single gift destination", { timeo
     for (const query of ["", "absent.fleet", "label.absent"]) assert.equal((await lookup(query)).status, "not_found");
     const literal = { status: "found", wallet, displayName: null };
     assert.deepEqual(await lookup(wallet.toLowerCase()), literal);
-    for (const label of ["flagship", "secondship"]) await stack.writeReg(0, "gift", [ns, label, wallet]);
+    for (const label of ["flagship", "secondship", wave]) await stack.writeReg(0, "gift", [ns, label, wallet]);
     await stack.settle();
     assert.deepEqual(await lookup("flagship.fleet"), { ...literal, displayName: "flagship.fleet" });
+    for (const query of ["🌊.fleet", wave + ".fleet"]) {
+      assert.deepEqual(await lookup(query), { ...literal, displayName: "🌊\ufe0f.fleet" });
+    }
     assert.deepEqual(await lookup(wallet), literal);
-    async function select(label: string, subject: string) {
+    async function select(label: string, subject: string, chosen = wallet) {
       const call = (functionName: string, args: unknown[]) => stack.publicClient.readContract({
         address: stack.registry, abi: sharedRegistryV4Abi, functionName, args,
       });
@@ -266,7 +325,7 @@ test("operator policy, snapshot pagination and single gift destination", { timeo
       const version = await call("recordVersion", [id]) as bigint;
       db.prepare(`INSERT INTO pirate_v5_selected_handles
         VALUES (?, ?, NULL, 'selected', 'fleet', ?, ?, ?, ?, ?, ?, 1, 0, 0, NULL)`)
-        .run(communityId, subject, ns, label, String(id), String(generation), String(version), wallet.toLowerCase());
+        .run(communityId, subject, ns, label, String(id), String(generation), String(version), chosen.toLowerCase());
       return id;
     }
     const id = await select("flagship", "member");
@@ -274,6 +333,9 @@ test("operator policy, snapshot pagination and single gift destination", { timeo
     assert.deepEqual(await lookup(wallet), literal);
     linked = true;
     assert.deepEqual(await lookup(wallet), { ...literal, displayName: "flagship.fleet" });
+    const duringLink = (change: () => Promise<void>) => read(gift, 200, {
+      isWalletLinked: async () => { await change(); return true; },
+    }, "POST", "operator", JSON.stringify({ query: wallet }));
     await select("secondship", "operator");
     assert.deepEqual(await lookup(wallet), literal);
     db.exec("UPDATE pirate_v5_selected_handles SET status='cleared' WHERE subject_id='operator'");
@@ -289,6 +351,24 @@ test("operator policy, snapshot pagination and single gift destination", { timeo
     await stack.settle();
     assert.deepEqual(await lookup(wallet), literal);
     assert.equal((await lookup("flagship.fleet")).status, "found");
+    for (const returnDuringLink of [false, true]) {
+      db.exec("UPDATE pirate_v5_selected_handles SET status='cleared'");
+      await select("flagship", returnDuringLink ? "returning" : "transfer");
+      assert.equal((await lookup(wallet)).displayName, "flagship.fleet");
+      assert.deepEqual(await duringLink(async () => {
+        await stack.writeReg(5, "transferFrom", [wallet, memberB.address, id]);
+        if (returnDuringLink) await stack.writeReg(6, "transferFrom", [memberB.address, wallet, id]);
+        await stack.settle();
+      }), literal);
+      if (!returnDuringLink) {
+        assert.equal((await lookup("flagship.fleet")).wallet, memberB.address);
+        await select("flagship", "new_holder", memberB.address);
+        assert.deepEqual(await lookup(memberB.address), { status: "found", wallet: memberB.address, displayName: "flagship.fleet" });
+        assert.deepEqual(await lookup(wallet), literal);
+        await stack.writeReg(6, "transferFrom", [memberB.address, wallet, id]);
+        await stack.settle();
+      }
+    }
     db.exec("UPDATE pirate_v4_tlds SET retired=1 WHERE tld='fleet'");
     assert.equal((await lookup("flagship.fleet")).status, "not_found");
     db.exec("UPDATE pirate_v4_tlds SET retired=0 WHERE tld='fleet'");
@@ -305,6 +385,7 @@ test("operator policy, snapshot pagination and single gift destination", { timeo
       newAnnualRenewalPrice: 0n, retireOperatorPolicy: false });
     await sync();
     assert.deepEqual((await read(overrides)).overrides, preserved.overrides);
+    assert.equal((await read(overrides)).overrideEpoch, preserved.overrideEpoch);
     assert.deepEqual((await read(overrides)).sellers, [memberB.address]);
     await stack.setNamespaceOperator({ namespaceId: ns, newOperator: admin.address, newPayee: payer,
       newAnnualRenewalPrice: 200000n, retireOperatorPolicy: true });
