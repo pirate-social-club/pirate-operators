@@ -222,6 +222,7 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
           try { await recheck(); } finally { checked = true; }
         }
       }
+      let effectsChecked = false;
       try {
         latest = await latestReader(v, sourceOptions);
         pins = { checkedBlock: v.reader.block, latestBlock: latest.block };
@@ -291,6 +292,8 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
           await checkUnreported(v, latest, plan, next.step, allowance);
           if (historicalHold(next.hold)) next = { ...next, hold: undefined };
         }
+        // Price or eligibility can change without the issued call taking effect.
+        effectsChecked = true;
         if (next.conflict) throw new WriteIssue(409, next.conflict);
         check(latest.block.timestamp <= plan.deadline, "deadline_expired");
         const current = await terms(v, latest, row, order, true);
@@ -310,7 +313,7 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
       } catch (error) {
         // Preserve evidence before final verification or loss of access can
         // mask it. A conflict or another quote's hold is not new evidence.
-        if (plan && error instanceof WriteIssue && error.status === 202 &&
+        if (!effectsChecked && plan && error instanceof WriteIssue && error.status === 202 &&
             error.message !== "reconcile_previous_payment" && error.message !== "progress_changed" &&
             (plan.progress.step || plan.progress.confirmed.length) && !plan.progress.pending) {
           store.hold(plan, error.message);

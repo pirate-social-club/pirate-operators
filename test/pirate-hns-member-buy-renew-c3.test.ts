@@ -286,6 +286,64 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     assert.equal(payment.call.args[6], 100);
   });
 
+  async function checkTermsLag(q: { quoteId: Hex, deadline: string }, action: string, fresh: () => Promise<void>) {
+    const before = paymentState(q);
+    const waiting = await resume(q, undefined, 200, action);
+    assert.deepEqual([waiting.status, waiting.reason], ["waiting", "heads_unsettled"]);
+    assert.deepEqual(paymentState(q), before);
+    lag = undefined;
+    assert.equal((await resume(q, undefined, 409, action)).error, "terms_changed");
+    const saved = paymentState(q);
+    assert.deepEqual([saved.held, saved.hold], [0, null]);
+    await fresh();
+    await at(BigInt(q.deadline) + 1n);
+    await fresh();
+    db.exec("UPDATE pirate_v4_tlds SET enrollment_epoch=enrollment_epoch+1");
+    await fresh();
+  }
+
+  for (const step of ["approve", "reset", "paid", "free"]) {
+    await scenario(step + " renewal across the expiry boundary stays unheld", async () => {
+      const label = step === "free" ? "ship" : "reef";
+      await write("gift", label, signer);
+      if (step === "paid") await approve(100n * unit);
+      if (step === "reset") await approve(1n);
+      const expiry = await read("expiresAt", id(label)) as bigint;
+      await at(expiry - 10n);
+      const q = await renew(1, label);
+      const { call } = await preview(q, 200, "renew");
+      assert.equal(call.method, step === "paid" || step === "free" ? "renew" : "approve");
+      if (call.method === "approve") assert.equal(call.args[1], step === "reset" ? "0" : q.terms.totalCost);
+      lag = numberToHex((await publicClient.getBlock()).number);
+      await at(expiry);
+      await checkTermsLag(q, "renew", async () => {
+        const current = await renew(1, label);
+        assert.equal(current.terms.status, 2);
+        assert.equal((await preview(current, 200, "renew")).status, "ready");
+      });
+    });
+  }
+
+  for (const step of ["approve", "reset", "register", "register after approval"]) {
+    await scenario(step + " across an annual price change stays unheld", async () => {
+      if (step === "reset") await approve(1n);
+      if (step === "register") await approve(25n * unit);
+      const q = await buy();
+      const { call } = await preview(q);
+      assert.equal(call.method, step === "register" ? "register" : "approve");
+      if (call.method === "approve") assert.equal(call.args[1], step === "reset" ? "0" : q.terms.totalCost);
+      if (step === "register after approval") assert.equal((await resume(q, await execute(call))).call.method, "register");
+      lag = numberToHex((await publicClient.getBlock()).number);
+      await write("setPremiumPrices", [{ label: "dock", primaryPrice: 25n * unit, annualRenewalPrice: 6n * unit }]);
+      await checkTermsLag(q, "buy", async () => {
+        const current = await buy();
+        assert.equal(current.terms.annualRenewalPrice, "6000000");
+        assert.equal(current.terms.totalCost, q.terms.totalCost);
+        assert.equal((await preview(current)).status, "ready");
+      });
+    });
+  }
+
   await scenario("approval exposure survives deadline and a reverted payment", async () => {
     const q = await buy();
     corrupt = "false";
