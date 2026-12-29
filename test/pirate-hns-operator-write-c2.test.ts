@@ -192,6 +192,7 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
       { reservations: [{ label: "club", claimant: wallet }] }, { reservations: [{ label: "hold", claimant: null }] }]) {
       await preview(changes, 409);
     }
+    await preview({ premiums: [{ label: "port", price: null }] }, 403, { surface: "setup" });
     const initial = await preview({ ...royalty, premiums: [block("club")] });
     const hash = await execute(initial.call, "setPremiumPrices");
     const next = await resume(initial.planId, hash);
@@ -269,7 +270,9 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
     await apply({ premiums: [block("port")] }, "setPremiumPrices");
     const released = await apply(restrict(null), "setReservations");
     assert.equal(released.effects[0].after[0].primary, "not_for_sale");
-    await preview(gift("port"), 409);
+    const blocked = await preview(gift("port"), 409);
+    assert.equal(blocked.blockedPrice.primary, "not_for_sale");
+    assert.equal(blocked.blockedPrice.renewal, "100000");
     await apply({ premiums: [{ label: "port", price: pair("5", "0") }] }, "setPremiumPrices");
     await apply({ salesEnabled: true }, "setSalesEnabled");
     await apply({ salesEnabled: false }, "setSalesEnabled");
@@ -277,6 +280,8 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
 
   await t.test("pending, replacement, unrelated and reverted receipts never unlock a retry", async () => {
     const plan = await preview({ royaltyBps: 123 });
+    assert.equal((await post({ planId: plan.planId }, 503, "resume", "fleet",
+      { communityId: ns })).error, "indexer_scope_mismatch");
     assert.equal((await resume(plan.planId, communityId)).status, "waiting");
     assert.equal((await resume(plan.planId)).status, "waiting");
     const unrelated = await stack.writeReg(0, "setSeller", [ns, wallet, true]);
@@ -339,6 +344,20 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
     await snapshot();
     await resume(before.planId, undefined, 409);
     await stack.testClient.revert({ id: fork });
+    const lostFork = await stack.testClient.snapshot();
+    const lost = await preview(sellerEdit(false));
+    await execute(lost.call, "setSeller");
+    assert.equal((await resume(lost.planId)).status, "waiting");
+    await stack.testClient.revert({ id: lostFork });
+    await stack.testClient.mine({ blocks: 4 });
+    await snapshot();
+    assert.equal((await resume(lost.planId)).status, "waiting");
+    const roundTrip = await preview({ royaltyBps: 654 });
+    await stack.writeReg(0, "setSeller", [ns, seller, false]);
+    await stack.writeReg(0, "setSeller", [ns, seller, true]);
+    await stack.settle();
+    await snapshot();
+    await resume(roundTrip.planId, undefined, 409);
     const rollback = await stack.testClient.snapshot();
     const plan = await preview({ ...sellerEdit(false), royaltyBps: 555 });
     const hash = await execute(plan.call, "setSeller");
@@ -361,6 +380,14 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
     await stack.settle();
     await preview(gift("anchor"), 409);
     assert.equal((await preview(gift("other"))).status, "ready");
+    await stack.testClient.increaseTime({ seconds: 31 * 86400 });
+    await stack.settle();
+    const renewedAt = await stack.currentNow();
+    const refreshed = { ...refresh, observedAt: renewedAt, submitBy: renewedAt + 3600n,
+      validUntil: renewedAt + 30n * 86400n };
+    await stack.writeReg(1, "refreshNamespace", [refreshed, await stack.signAttestation(refreshed)]);
+    await stack.settle();
+    assert.equal((await apply(gift("anchor"), "gift")).effects[0].after.generation, "2");
     await stack.writeReg(0, "proposeSuccessor", [ns, stack.paymentToken]);
     const successor = await stack.publicClient.readContract({ address: stack.registry, abi,
       functionName: "successor", args: [ns] }) as { activateAfter: bigint };

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
-import { encodeFunctionData, zeroAddress, type Address } from "viem";
-import { check, valid, type Intent, type Pair } from "./operator-write-intent.ts";
+import { encodeFunctionData, zeroAddress } from "viem";
+import { check, valid, WriteIssue, type Intent, type Pair } from "./operator-write-intent.ts";
 import type { Binding, State } from "./operator-write-state.ts";
 import { buildSafeLengthTiers, NOT_FOR_SALE } from "./tld-admission.ts";
 import { sharedNameKeyFor, sharedTokenIdFor } from "./v4-codec.ts";
@@ -16,7 +16,7 @@ export type Step = {
   effect: { method: Method; before: unknown; after: unknown; policyRevision: bigint };
 };
 
-export const primary = (price: bigint) => price === NOT_FOR_SALE ? "not_for_sale" : String(price);
+const primary = (price: bigint) => price === NOT_FOR_SALE ? "not_for_sale" : String(price);
 const display = (p: Pair) => ({ primary: primary(p.primaryPrice), renewal: String(p.annualRenewalPrice) });
 
 function describe(state: State, label: string) {
@@ -40,7 +40,11 @@ function giftTerms(state: State, scope: Binding, label: string) {
   check((target.status === 0 || target.status === 3) && target.generation < (1n << 64n) - 1n, "name_unavailable");
   check(!target.claimant || (target.claimant === recipient.wallet && !state.sellers.includes(target.claimant)),
     "reserved_name");
-  check(target.primary !== "not_for_sale", "blocked_name");
+  if (target.primary === "not_for_sale") {
+    const issue = new WriteIssue(409, "blocked_name");
+    issue.blockedPrice = { primary: target.primary, renewal: target.renewal };
+    throw issue;
+  }
   const generation = target.generation + 1n;
   const tokenId = sharedTokenIdFor(sharedNameKeyFor(scope.namespaceId, label), generation);
   return { label, displayLabel: target.displayLabel, generation, tokenId, recipient, wallet: recipient.wallet,
@@ -79,7 +83,7 @@ export function planSteps(scope: Binding, baseline: State, intent: Intent) {
 
   function editable(label: string) {
     const { claimant } = labels[label];
-    check(!claimant || (claimant === sale.operator && !state.sellers.includes(claimant)), "protected_hold");
+    check(!claimant || (claimant === sale.operator && !baseline.sellers.includes(claimant)), "protected_hold");
   }
 
   function reservations(release: boolean) {
@@ -167,6 +171,6 @@ export function planSteps(scope: Binding, baseline: State, intent: Intent) {
 export function unsignedCall(scope: Binding, step: Step) {
   const data = encodeFunctionData({ abi: sharedRegistryV4Abi, functionName: step.method, args: step.args });
   valid(data.length <= 2 + 8192 * 2);
-  return { chainId: scope.chainId, from: scope.operator as Address, to: scope.registry, value: "0",
+  return { chainId: scope.chainId, from: scope.operator, to: scope.registry, value: "0",
     method: step.method, args: step.args, data };
 }

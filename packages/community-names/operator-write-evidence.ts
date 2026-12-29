@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { decodeEventLog, getAddress, type Hex, type TransactionReceipt } from "viem";
+import { decodeEventLog, getAddress, toEventSelector, type Hex, type TransactionReceipt } from "viem";
 import { canonicalReceiptTransaction } from "../community/canonical-transaction.ts";
 import type { Verified } from "./operator-policy-read.ts";
 import { check, evidence } from "./operator-write-intent.ts";
@@ -13,6 +13,27 @@ export async function canonicalPins(v: Verified, plan: StoredPlan) {
     const block = await v.reader.client.getBlock({ blockNumber: pin.number });
     evidence(block.number === pin.number && block.hash === pin.hash, "checkpoint_orphaned");
   }
+}
+
+// The getters alone cannot detect a handover or seller change that was
+// subsequently reversed. Only the plan's own verified seller events may occur.
+export async function checkInterveningChanges(v: Verified, plan: StoredPlan, steps: Step[],
+                                             confirmed: StoredPlan["confirmed"]) {
+  if (plan.pin.number === v.reader.block.number) return;
+  const tracked = ["SellerSet", "NamespaceOperatorReplaced", "NamespaceOperatorHandoverAccepted",
+    "NamespaceOperatorSet", "NamespacePayeeSet", "PirateFeeBpsChanged", "SuccessorActivated"];
+  const topics = v.abi.flatMap(item => item.type === "event" && tracked.includes(item.name)
+    ? [toEventSelector(item)] : []);
+  const logs = await v.reader.client.request({ method: "eth_getLogs", params: [{
+    address: v.source.registry, topics: [topics, plan.scope.namespaceId],
+    fromBlock: `0x${(plan.pin.number + 1n).toString(16)}`, toBlock: `0x${v.reader.block.number.toString(16)}`,
+  }] });
+  const sellers = new Set(confirmed.filter((_, i) => steps[i].method === "setSeller").map(pin => pin.hashTx));
+  for (const log of logs) {
+    evidence(!log.removed && log.transactionHash);
+    check(sellers.delete(log.transactionHash), "intervening_change");
+  }
+  evidence(!sellers.size, "incomplete_logs");
 }
 
 function verifyLogs(v: Verified, plan: StoredPlan, step: Step, receipt: TransactionReceipt, timestamp: bigint, year: bigint) {

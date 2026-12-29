@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { decodeFunctionResult, zeroAddress, type Hex } from "viem";
 import { parseTldLabel } from "../packages/community-names/name-label.ts";
 import { enrollment, policyScope, stillEnrolled, type PolicyOptions } from "../packages/community-names/operator-policy-read.ts";
-import { canonicalPins, confirm } from "../packages/community-names/operator-write-evidence.ts";
+import { canonicalPins, checkInterveningChanges, confirm } from "../packages/community-names/operator-write-evidence.ts";
 import { check, checkSurface, evidence, previewIntent, readBody, resumeHint, valid, WriteIssue,
   type Intent } from "../packages/community-names/operator-write-intent.ts";
 import { planSteps, unsignedCall } from "../packages/community-names/operator-write-plan.ts";
@@ -42,7 +42,7 @@ function problem(error: unknown, plan?: StoredPlan) {
   }
   const reason = error instanceof WriteIssue ? error.message : "source_unavailable";
   const code = error instanceof WriteIssue ? error.status : 503;
-  if (plan && completed(plan)) {
+  if (plan && code !== 403 && completed(plan)) {
     return json({ status: "complete", planId: plan.planId, scope: plan.scope,
       completed: plan.confirmed.length, confirmed: plan.confirmed, drift: code === 409 ? true : null,
       reason }, code === 503 ? 503 : 200);
@@ -51,7 +51,8 @@ function problem(error: unknown, plan?: StoredPlan) {
     return json({ status: "waiting", planId: plan?.planId, reason, error: code === 503 ? reason : undefined },
       code === 202 ? 200 : code);
   }
-  return json({ status: code === 409 ? "conflict" : "error", error: reason, planId: plan?.planId }, code);
+  return json({ status: code === 409 ? "conflict" : "error", error: reason, planId: plan?.planId,
+    blockedPrice: error instanceof WriteIssue ? error.blockedPrice : undefined }, code);
 }
 
 /** Unmounted. Only the host selects the authenticated surface, source and stores. */
@@ -79,7 +80,9 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
     if (match[2] === "resume") {
       const { planId, transactionHash } = resumeHint(body);
       plan = store.get(planId);
-      if (!plan || plan.scope.tld !== tld) return json({ error: "plan_not_found" }, 404);
+      if (!plan || plan.scope.tld !== tld || planId !== identity(options, row.namespaceId, plan.intent)) {
+        return json({ error: "plan_not_found" }, 404);
+      }
       intent = plan.intent;
       hint = transactionHash;
     } else {
@@ -111,6 +114,10 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
         const { latest, state, validUntil } = await observe(options, v, row, scope, intent);
         const baseline = plan?.baseline ?? state;
         check(baseline.sale.operator === scope.operator);
+        if (options.surface === "setup" && intent.premiums.some(({ label, price }) => {
+          const old = baseline.labels[label].primary;
+          return !price && old !== null && old !== "not_for_sale" && old !== "0";
+        })) throw new WriteIssue(403, "forbidden");
         const steps = planSteps(scope, baseline, intent);
         const split = !!intent.gift && baseline.authority.controller !== scope.operator;
         const planId = identity(options, row.namespaceId, intent);
@@ -121,16 +128,21 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
           const next = steps[confirmed.length];
           if (plan?.pending) {
             check(!split, "owner_approval_required");
+            check(isDeepStrictEqual(state, expected()) || isDeepStrictEqual(state, next.state));
             try {
               confirmed.push(await confirm(v, plan, next, plan.pending));
             } catch (error) {
               if (error instanceof WriteIssue) throw error;
               throw new WriteIssue(202, "receipt_unconfirmed");
             }
-          } else if (isDeepStrictEqual(state, next.state)) {
+          } else if (plan && (plan.missingHash || isDeepStrictEqual(state, next.state))) {
+            if (!plan.missingHash) {
+              evidence(store.advance(plan, { pending: null, confirmed, missingHash: true }), "progress_changed");
+            }
             throw new WriteIssue(202, "missing_transaction_hash");
           }
           check(isDeepStrictEqual(expected(), state));
+          if (plan) await checkInterveningChanges(v, plan, steps, confirmed);
         }
         const remaining = steps.slice(confirmed.length);
         const requiresFresh = remaining.some(step => !step.reduction);
@@ -186,7 +198,11 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
     }
   } catch (error) {
     if (plan && error instanceof WriteIssue && error.status === 409 && !plan.conflict && !completed(plan)) {
-      options.plans.advance(plan, { confirmed: plan.confirmed, pending: plan.pending, conflict: error.message });
+      try {
+        options.plans.advance(plan, { confirmed: plan.confirmed, pending: plan.pending, conflict: error.message });
+      } catch {
+        return json({ error: "plan_store_unavailable" }, 503);
+      }
     }
     return problem(error, plan);
   }

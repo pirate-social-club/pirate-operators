@@ -14,6 +14,7 @@ export type Progress = {
   pending: Hex | null;
   confirmed: (Pin & { hashTx: Hex; transactionIndex: number })[];
   conflict?: string;
+  missingHash?: boolean;
 };
 export type StoredPlan = WritePlan & Progress & { version: number };
 
@@ -63,8 +64,8 @@ export function sqliteWritePlans(path: string): WritePlans {
         .run(plan.planId, encode(plan), encode({ pending: null, confirmed: [] }));
       return find(db, plan.planId)!;
     }),
-    advance: (current, { pending, confirmed, conflict }) => use(db =>
+    advance: (current, { pending, confirmed, conflict, missingHash }) => use(db =>
       db.prepare("UPDATE operator_write_plan SET progress=?, version=version+1 WHERE id=? AND version=?")
-        .run(encode({ pending, confirmed, conflict }), current.planId, current.version).changes === 1),
+        .run(encode({ pending, confirmed, conflict, missingHash }), current.planId, current.version).changes === 1),
   };
 }

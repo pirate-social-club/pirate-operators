@@ -4,6 +4,7 @@ import { NOT_FOR_SALE } from "./tld-admission.ts";
 
 export class WriteIssue extends Error {
   readonly status: number;
+  blockedPrice?: { primary: string; renewal: string | null };
   constructor(status: number, reason: string) {
     super(reason);
     this.status = status;
