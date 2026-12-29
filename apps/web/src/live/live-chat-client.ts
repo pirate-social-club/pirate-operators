@@ -29,6 +29,7 @@ interface NamedChat {
 
 export function createLiveChat(auth: ChatAuth, watching?: () => string | undefined, named?: NamedChat) {
   const [available, setAvailable] = createSignal(false, { ownedWrite: true });
+  const [paused, setPaused] = createSignal(false, { ownedWrite: true });
   const [messages, setMessages] = createSignal<LiveChatMessage[]>([], { ownedWrite: true });
   const [rejected, setRejected] = createSignal("");
   let post = "", cursor = "start", revision = 0;
@@ -51,6 +52,7 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
     sending?.abort();
     sending = undefined;
     setAvailable(false);
+    setPaused(false);
     forgetRetry();
     cursor = "start";
     setMessages([]);
@@ -92,6 +94,7 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
         post = broadcast.postId;
       }
       setAvailable(true);
+      setPaused(broadcast.chatPaused === true);
       if (!sending) apply(update);
     } };
   }
@@ -146,7 +149,7 @@ export function createLiveChat(auth: ChatAuth, watching?: () => string | undefin
       if (sending === attempt) sending = undefined;
     }
   }
-  return { messages, access, signIn: () => auth.signIn(), send, read, clear, available };
+  return { messages, access, signIn: () => auth.signIn(), send, read, clear, available, paused };
 }
 
 export function hostChat(auth: ChatAuth, named?: NamedChat) {

@@ -26,6 +26,8 @@ export interface LiveChat {
   readonly send: (text: string) => Promise<"sent" | "too-fast" | "failed">;
   /** Opens sign-in over the live, which keeps playing. */
   readonly signIn: () => void;
+  /** True while the owner has paused chat on this running Live. */
+  readonly paused?: () => boolean;
 }
 
 export const LIVE_CHAT_TEXT_LIMIT = 200;
