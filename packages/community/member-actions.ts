@@ -157,8 +157,9 @@ const routes = [
   rule("DELETE", media, { danceRequest: dance, query: "(?:\\?unless=held)?", request: account }),
 ];
 
-// Socket selection only. Admission still needs the complete rule below.
 export const memberActionRoutes = routes;
+
+// Socket selection only. Admission still needs the complete rule below.
 export const uploadPaths = () => [...new Set(routes.flatMap(({ connection }) =>
   connection === "http" ? [] : [actionPrefix + connection.upload]))];
 

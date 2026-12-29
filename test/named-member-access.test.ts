@@ -11,7 +11,7 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { parseSiweMessage } from "viem/siwe";
 import { phoneActions } from "../deploy/linux/phone-actions.ts";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
-import { CommunityError } from "../packages/community/common.ts";
+import { CommunityError, emptyBody } from "../packages/community/common.ts";
 import { actionPrefix, memberActionRoutes } from "../packages/community/member-actions.ts";
 import { parseWeb2Configuration } from "../packages/community/web2-config-manifest.ts";
 import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
@@ -754,10 +754,11 @@ test("named chat checks the host, member, origin and session before admitting ea
 
 // Ways to fail: a bodyless POST/DELETE arrives with Content-Length: 0 and a non-null empty
 // stream and is refused; namedAction forwards a consumed/non-null body to inner handlers;
-// a body with bytes (with true, untrue, or missing length) is accepted; a stalled stream
-// waits forever; or OPTIONS on leaderboard with Content-Length: 0 is rejected at the board gate.
+// a body with bytes (with true, untrue, or missing length) is accepted or refused without
+// access-control-allow-origin; a stalled stream waits forever; or OPTIONS on leaderboard
+// with Content-Length: 0 is rejected or refuses a body without access-control-allow-origin.
 test("every bodyless non-GET member action accepts an empty stream with Content-Length: 0 and refuses bytes or stalls", async t => {
-  const { db, current, origin, deployment, login, state } = await fixture(t, [page]);
+  const { db, current, origin, deployment, login, state, send } = await fixture(t, [page]);
   const { token } = await login();
   const uuid = "11111111-1111-4111-8111-111111111111";
   const handle = "a".repeat(64);
@@ -803,6 +804,7 @@ test("every bodyless non-GET member action accepts an empty stream with Content-
 
     for (const lengthHeader of [{ "content-length": "1" }, { "content-length": "0" }, {}] as Record<string, string>[]) {
       let called = false;
+      const badHeaders = new Headers();
       const bad = new Request(origin + sample.path, {
         method: sample.method,
         headers: { ...baseHeaders, ...lengthHeader },
@@ -810,7 +812,7 @@ test("every bodyless non-GET member action accepts an empty stream with Content-
         duplex: "half",
       } as RequestInit);
       await assert.rejects(
-        () => namedAction(bad, db, deployment.planId, new Headers(), async () => current, () => state.time, async () => {
+        () => namedAction(bad, db, deployment.planId, badHeaders, async () => current, () => state.time, async () => {
           called = true;
           return Response.json({ ok: true });
         }),
@@ -818,29 +820,40 @@ test("every bodyless non-GET member action accepts an empty stream with Content-
         sample.path,
       );
       assert.equal(called, false, sample.path);
+      assert.equal(badHeaders.get("access-control-allow-origin"), page, sample.path);
+      assert.equal(badHeaders.get("cache-control"), "no-store", sample.path);
+      assert.equal(badHeaders.get("vary"), "Origin, Access-Control-Request-Method, Access-Control-Request-Headers", sample.path);
     }
   }
 
+  const refusedThroughFetch = await send(actionPrefix + "payer/live/setup/reserve/" + handle, {
+    method: "POST",
+    headers: { origin: page, authorization: "Bearer " + handle, "content-length": "0" },
+    body: byteStream(),
+    duplex: "half",
+  } as RequestInit);
+  assert.equal(refusedThroughFetch.status, 400);
+  assert.equal(refusedThroughFetch.headers.get("access-control-allow-origin"), page);
+  assert.equal(refusedThroughFetch.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await refusedThroughFetch.json(), { error: "invalid_request" });
+
   let cancelled = false;
-  let called = false;
   const stalled = new ReadableStream<Uint8Array>({ cancel() { cancelled = true; } });
   const started = performance.now();
   await assert.rejects(
-    () => namedAction(
+    () => emptyBody(
       new Request(origin + actionPrefix + "payer/live/setup/reserve/" + handle, {
         method: "POST",
         headers: { origin: page, authorization: "Bearer " + handle },
         body: stalled,
         duplex: "half",
       } as RequestInit),
-      db, deployment.planId, new Headers(), async () => current, () => state.time,
-      async () => { called = true; return Response.json({ ok: true }); },
+      50,
     ),
     (error: unknown) => error instanceof CommunityError && error.status === 400 && error.code === "invalid_request",
   );
-  assert.equal(called, false);
   assert.equal(cancelled, true);
-  assert.ok(performance.now() - started < 5000, "stalled empty-body stream waited too long");
+  assert.ok(performance.now() - started < 1000, "stalled empty-body stream waited too long");
 
   const boardPath = actionPrefix + "posts/" + h("a") + "/leaderboard";
   const boardPreflight = (body: ReadableStream<Uint8Array>, contentLength?: string) => new Request(origin + boardPath, {
@@ -858,12 +871,16 @@ test("every bodyless non-GET member action accepts an empty stream with Content-
     async () => current, () => state.time, async () => assert.fail("preflight must not dispatch"),
     async () => Response.json({ ok: true }));
   assert.equal(boardOk.status, 204);
+  const boardRefusalHeaders = new Headers();
   await assert.rejects(
-    () => namedAction(boardPreflight(byteStream(), "0"), db, deployment.planId, new Headers(),
+    () => namedAction(boardPreflight(byteStream(), "0"), db, deployment.planId, boardRefusalHeaders,
       async () => current, () => state.time, async () => assert.fail("preflight must not dispatch"),
       async () => Response.json({ ok: true })),
     (error: unknown) => error instanceof CommunityError && error.status === 400 && error.code === "invalid_request",
   );
+  assert.equal(boardRefusalHeaders.get("access-control-allow-origin"), page);
+  assert.equal(boardRefusalHeaders.get("cache-control"), "no-store");
+  assert.equal(boardRefusalHeaders.get("vary"), "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
 });
 
 test("reserve, payment link, Go live and deleting a video pass through the real phone-actions relay without a body", async t => {
@@ -886,8 +903,9 @@ test("reserve, payment link, Go live and deleting a video pass through the real 
       headers: reqHeaders,
       ...(hasBody ? { body: Readable.toWeb(req) as unknown as BodyInit, duplex: "half" } : {}),
     } as RequestInit);
+    const security = new Headers();
     try {
-      const reply = await namedAction(webRequest, db, deployment.planId, new Headers(), async () => current, () => state.time, async inner => {
+      const reply = await namedAction(webRequest, db, deployment.planId, security, async () => current, () => state.time, async inner => {
         seen.push({
           method: req.method!,
           url: req.url!,
@@ -902,7 +920,7 @@ test("reserve, payment link, Go live and deleting a video pass through the real 
     } catch (error) {
       const status = error instanceof CommunityError ? error.status : 500;
       const code = error instanceof CommunityError ? error.code : "internal_error";
-      res.writeHead(status, { "content-type": "application/json", "access-control-allow-origin": page });
+      res.writeHead(status, { ...Object.fromEntries(security), "content-type": "application/json" });
       res.end(JSON.stringify({ error: code }));
     }
   });

@@ -55,10 +55,10 @@ export async function namedAction(
   if (board) insist(readBoard && request.url === url.origin + url.pathname, "not_found", 404);
   const { page, authority, scope } = namedAuthority(request, planId, settled);
   const context = await authority();
-  if (board) await emptyBody(request);
   security.set("access-control-allow-origin", page);
   security.set("cache-control", "no-store");
   security.set("vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
+  if (board) await emptyBody(request);
   if (request.method === "OPTIONS") {
     security.set("access-control-allow-methods", route.method);
     security.set("access-control-allow-headers", route.fields.join(", "));

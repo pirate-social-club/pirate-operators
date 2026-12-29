@@ -110,9 +110,10 @@ export const hashText = (value: string): Hex => {
 };
 export const hashJson = (value: unknown): Hex => hashText(canonical(value));
 export const now = () => Date.now();
+// 10 s covers three TCP retransmissions (1 + 2 + 4 s) while staying below the relay's 25 s controlMs limit.
 export async function emptyBody(
   request: Pick<Request, "headers" | "body"> & { signal?: AbortSignal },
-  timeoutMs = 1000,
+  timeoutMs = 10_000,
 ) {
   const length = request.headers.get("content-length");
   if (length !== null && length !== "0") {
