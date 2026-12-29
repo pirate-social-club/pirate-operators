@@ -146,8 +146,8 @@ export async function phonePractice(f: Awaited<ReturnType<typeof ingressFixture>
     studyBody = body;
     res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: true }));
   });
-  const sendStudy = (uploadId: string, finish: boolean, signal = AbortSignal.timeout(4000)) =>
-    new Promise<{ status: number; body: string }>((resolve, reject) => {
+  const sendStudy = (uploadId: string | null, finish: boolean, signal = AbortSignal.timeout(4000)) =>
+    new Promise<{ status: number; body: string; contentType: string | undefined }>((resolve, reject) => {
       const ip = "192.0.2.1";
       const req = request({
         hostname: "127.0.0.1", port: 443, ca, servername: "", agent: false, path: studyPath, method: "PUT",
@@ -156,7 +156,8 @@ export async function phonePractice(f: Awaited<ReturnType<typeof ingressFixture>
         headers: {
           Host: ip, Origin: page, Authorization: headers.Authorization,
           "Content-Type": "audio/webm", "X-Study-Account": "0x" + "a".repeat(40),
-          "X-Study-Duration-Ms": "1500", "X-Pirate-Upload": uploadId + " 0 12", "Content-Length": "12",
+          "X-Study-Duration-Ms": "1500", "Content-Length": "12",
+          ...(uploadId ? { "X-Pirate-Upload": uploadId + " 0 12" } : {}),
         },
       }, res => {
         let body = "";
@@ -164,7 +165,7 @@ export async function phonePractice(f: Awaited<ReturnType<typeof ingressFixture>
         res.once("error", reject);
         res.once("end", () => {
           req.destroy();
-          resolve({ status: res.statusCode!, body });
+          resolve({ status: res.statusCode!, body, contentType: res.headers["content-type"] });
         });
       });
       req.once("error", reject);
@@ -181,8 +182,8 @@ export async function phonePractice(f: Awaited<ReturnType<typeof ingressFixture>
   const stallSignal = AbortSignal.timeout(4000);
   const stallStart = performance.now();
   const stalled = await Promise.all([
-    sendStudy("22222222-2222-4222-8222-222222222222", false, stallSignal).catch(() => ({ status: 0, body: "" })),
-    sendStudy("33333333-3333-4333-8333-333333333333", false, stallSignal).catch(() => ({ status: 0, body: "" })),
+    sendStudy("22222222-2222-4222-8222-222222222222", false, stallSignal).catch(() => ({ status: 0, body: "", contentType: undefined })),
+    sendStudy("33333333-3333-4333-8333-333333333333", false, stallSignal).catch(() => ({ status: 0, body: "", contentType: undefined })),
   ]);
   const stallMs = performance.now() - stallStart;
   assert.equal(stallSignal.aborted, false,
@@ -194,4 +195,27 @@ export async function phonePractice(f: Awaited<ReturnType<typeof ingressFixture>
     sendStudy("55555555-5555-4555-8555-555555555555", true),
   ]);
   assert.deepEqual(afterStall.map(r => r.status), [200, 200], "clip places stayed occupied after stall cut");
+
+  // Older .eth pages send Study clips without the part header: a stalled clip
+  // must get 409 JSON at idleMs (not 502 plain text at idleMs * 2), freeing
+  // both the clip place and the entrance slot immediately.
+  const plainSignal = AbortSignal.timeout(4000);
+  const plainStart = performance.now();
+  const plainStalled = await Promise.all([
+    sendStudy(null, false, plainSignal),
+    sendStudy(null, false, plainSignal),
+  ]);
+  const plainMs = performance.now() - plainStart;
+  assert.equal(plainSignal.aborted, false, "client timeout fired on non-part stalled clip");
+  assert.ok(plainMs < 1500, "non-part stalled clip waited past idleMs: " + Math.round(plainMs) + " ms");
+  for (const cut of plainStalled) {
+    assert.equal(cut.status, 409);
+    assert.equal(cut.contentType, "application/json");
+    assert.equal(JSON.parse(cut.body).error, "member_request_refused");
+  }
+  const afterPlain = await Promise.all([
+    sendStudy(null, true),
+    sendStudy(null, true),
+  ]);
+  assert.deepEqual(afterPlain.map(r => r.status), [200, 200], "clip or entrance places stayed occupied after non-part stall");
 }

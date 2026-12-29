@@ -396,6 +396,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       // consuming the whole PUT. Save that answer even between parts.
       const current = flow;
       function finish(reply?: Reply) {
+        if (reply) current.stop = undefined;
         if (part && !closed && current.received) {
           const { lastOffset, received } = current;
           const receipt = reply && !temporaryUploadStatus(reply.status)
@@ -410,6 +411,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     // Older callers send a single stream, without the part protocol.
     if (!part) {
       const transfer = flow!;
+      transfer.stop = end;
       res.once("close", () => transfer.release());
       const stream = async () => {
         for await (const chunk of req) {
@@ -422,8 +424,12 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
         transfer.upstream.end();
         return transfer.done;
       };
-      const reply = await Promise.race([stream(), transfer.done]);
-      if (reply) send(reply);
+      try {
+        const reply = await Promise.race([stream(), transfer.done]);
+        if (reply) send(reply);
+      } finally {
+        transfer.stop = undefined;
+      }
       return;
     }
     // A dropped request discards just its unfinished part. The upstream PUT
