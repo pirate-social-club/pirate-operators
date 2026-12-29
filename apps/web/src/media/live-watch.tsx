@@ -5,7 +5,8 @@ import { publicReport } from "../../../../packages/community/public-report.ts";
 import Hls from "hls.js";
 import { createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch } from "solid-js";
 import {
-  Avatar, Button, cn, createMediaQuery, IconArrowLeft, IconBroadcast, IconMicrophone, IconShareNetwork, Spinner,
+  Avatar, Button, cn, createMediaQuery, IconArrowLeft, IconBroadcast, IconMicrophone, IconShareNetwork,
+  Modal, ModalContent, ModalDescription, ModalFooter, ModalHeader, ModalTitle, Spinner,
   toast, Toaster, Type,
 } from "../design-system.ts";
 import {
@@ -89,6 +90,8 @@ export function LiveWatchPage(props: {
       : props.song === "reading" ? "loading" : "unavailable";
   const [measurements, setMeasurements] = createSignal<WatchMeasurements>({ stalls: 0 });
   const [muted, setMuted] = createSignal(true);
+  const [confirmHide, setConfirmHide] = createSignal<PublicLiveBroadcastView | null>(null);
+  const [hidingReplay, setHidingReplay] = createSignal(false);
   // The viewer's own connection: reads that failed in a row, and a player whose
   // requests failed after it had shown a picture. One late read is no loss, and
   // a live the host dropped says so itself.
@@ -778,15 +781,7 @@ export function LiveWatchPage(props: {
       }] : []),
       ...(current && owner && current.state === "ended" ? [{
         label: t("hideReplay"),
-        run: () => {
-          void owner.hideReplay(current.postId).then(
-            () => {
-              toast.success(t("replayHidden"));
-              props.onBack?.();
-            },
-            () => toast.error(t("actionFailed")),
-          );
-        },
+        run: () => setConfirmHide(current),
       }] : []),
       // The page for reports knows nothing of this one, so the address goes along.
       ...(current && href ? [{
@@ -1249,6 +1244,49 @@ export function LiveWatchPage(props: {
       </Show>
       {/* Inside the app its own frame shows what was copied. */}
       <Show when={!props.besideSidebar}><Toaster /></Show>
+      <Modal
+        open={Boolean(confirmHide())}
+        onOpenChange={(open) => {
+          if (!open && !hidingReplay()) setConfirmHide(null);
+        }}
+      >
+        <ModalContent closeButtonDisabled={hidingReplay()} {...statusAttrs}>
+          <ModalHeader>
+            <ModalTitle>{t("hideReplayTitle")}</ModalTitle>
+            <ModalDescription>{t("hideReplayBody")}</ModalDescription>
+          </ModalHeader>
+          <ModalFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={hidingReplay()}
+              onClick={() => setConfirmHide(null)}
+            >
+              {t("cancel")}
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={hidingReplay()}
+              onClick={() => {
+                const target = confirmHide(), owner = props.ownerControls;
+                if (!target || !owner || hidingReplay()) return;
+                setHidingReplay(true);
+                void owner.hideReplay(target.postId).then(
+                  () => {
+                    setConfirmHide(null);
+                    toast.success(t("replayHidden"));
+                    props.onBack?.();
+                  },
+                  () => toast.error(t("actionFailed")),
+                ).finally(() => setHidingReplay(false));
+              }}
+            >
+              {hidingReplay() ? t("hidingReplay") : t("hideReplay")}
+            </Button>
+          </ModalFooter>
+        </ModalContent>
+      </Modal>
     </main>
   );
 }
