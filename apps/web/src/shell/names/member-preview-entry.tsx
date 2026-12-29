@@ -460,7 +460,7 @@ function MemberPreviewApp() {
             <button
               type="button"
               class="member-preview-pill"
-              aria-pressed={tab() === "claim"}
+              aria-pressed={tab() === "claim" ? "true" : "false"}
               onClick={() => {
                 setNotice(null);
                 setTab("claim");
@@ -471,7 +471,7 @@ function MemberPreviewApp() {
             <button
               type="button"
               class="member-preview-pill"
-              aria-pressed={tab() === "handles"}
+              aria-pressed={tab() === "handles" ? "true" : "false"}
               onClick={() => {
                 setNotice(null);
                 setTab("handles");
@@ -482,7 +482,7 @@ function MemberPreviewApp() {
             <button
               type="button"
               class="member-preview-pill"
-              aria-pressed={tab() === "site"}
+              aria-pressed={tab() === "site" ? "true" : "false"}
               onClick={() => {
                 setNotice(null);
                 setTab("site");
@@ -496,7 +496,7 @@ function MemberPreviewApp() {
             <button
               type="button"
               class="member-preview-pill"
-              aria-pressed={viewport() === "desktop"}
+              aria-pressed={viewport() === "desktop" ? "true" : "false"}
               onClick={() => setViewport("desktop")}
             >
               Desktop
@@ -504,7 +504,7 @@ function MemberPreviewApp() {
             <button
               type="button"
               class="member-preview-pill"
-              aria-pressed={viewport() === "mobile"}
+              aria-pressed={viewport() === "mobile" ? "true" : "false"}
               onClick={() => setViewport("mobile")}
             >
               Mobile
@@ -515,7 +515,7 @@ function MemberPreviewApp() {
             <button
               type="button"
               class="member-preview-pill"
-              aria-pressed={memberId() === "new-member"}
+              aria-pressed={memberId() === "new-member" ? "true" : "false"}
               onClick={() => void handleSwitchMember("new-member")}
             >
               New member
@@ -523,7 +523,7 @@ function MemberPreviewApp() {
             <button
               type="button"
               class="member-preview-pill"
-              aria-pressed={memberId() === "existing-member"}
+              aria-pressed={memberId() === "existing-member" ? "true" : "false"}
               onClick={() => void handleSwitchMember("existing-member")}
             >
               Existing member
