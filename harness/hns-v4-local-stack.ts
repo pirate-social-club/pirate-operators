@@ -1,4 +1,4 @@
-// Shared local Anvil + SharedNameRegistryV5 (pirate-registry src/ approved at 0fda099b, finalized at 617c63a)
+// Shared local Anvil + SharedNameRegistryV5 (pirate-registry PR #6, commit 75109e9d2, tree 7892db23)
 // + Miniflare D1 bootstrap for the HNS V5 integration tests and harnesses.
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -48,16 +48,16 @@ import {
 const TEST_MNEMONIC = "test test test test test test test test test test test junk";
 
 export const PINNED_V4_FINGERPRINTS = Object.freeze({
-  commit: "617c63a12b7d20cb345aae0497c8a9a101868547",
-  mergeCommit: "0fda099b731dda51c98dba9dbf46e4e52a7b737c",
-  tree: "8834420c5cc3d516e769457cac94847bb1f33c59",
-  sourceSha256: "21c2ba924833c9c38d64efb27effa810daed570cf6ce549f712f318a0cd2b665",
-  abiSha256: "331c664763dbb64d1fac79facf167151c283de9c8ab80997528a027d97e31308",
-  initCodeSha256: "d22b94e8c7f2b8c21415c228edc68512f99586cc5c4bc836132146c300631083",
-  runtimeTemplateSha256: "c55c9e6b4a9a40c4bbbd06113f53ab08a2c226c16fca0d89d56e607d94ed430f",
-  initCodeBytes: 62485,
-  completeInitCodeBytes: 62773,
-  runtimeBytes: 60313,
+  commit: "75109e9d2c8e2ad820c1dcaa511ab84992bf9659",
+  mergeCommit: "75109e9d2c8e2ad820c1dcaa511ab84992bf9659",
+  tree: "7892db23c51ea4f3ac24d81dae6ca15bf329b403",
+  sourceSha256: "5a4b4074589b12a5632018c8face56a98d56f34f40df57485ef2d8257e197790",
+  abiSha256: "45f812f2ebd9e2c1071fe56ce4cf41560c9e8521567829d0adff8a2656b7ed9f",
+  initCodeSha256: "462b9b48a3bb22f4ada07e6f90e16d172d84abfe4505f8b3dfb1b8d684b59381",
+  runtimeTemplateSha256: "7ad808ad8a336b5f11a5d1f67a0c4b99efe7684a74a1fd8af93e23600867a0a2",
+  initCodeBytes: 62607,
+  completeInitCodeBytes: 62895,
+  runtimeBytes: 60435,
 });
 
 export function assertPinnedV4ArtifactFingerprints(): void {
