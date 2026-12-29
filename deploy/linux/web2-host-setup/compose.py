@@ -25,6 +25,16 @@ CONFIRM = """This community comes back from a copy. Go on only if all of this is
 Nothing on this server can check the first two for you.
 The old address is serverIpv4 in the choices file of the first setup, as it was before you entered the new one. The provider of the old server may still show it too.
 Type the IPv4 address of the old server: """
+SAME_ADDRESS = """The old server had the same address as this one, so setup cannot ask the old server whether it still runs.
+Go on only if the old server is erased or gone, and will not come back. If it runs on under another address, or somebody starts a snapshot of it, it can pay, post and stream beside this one.
+To confirm this, type It is gone: """
+# Why a server cannot take the community, found before anything is placed.
+WRONG_SERVER = {
+    "community_return_other_machine": "This is the machine that the community was lost from, or a snapshot of it. Have the server rebuilt with an "
+                                      "empty disk, or take another one, and send the copy again. It may keep its address.",
+    "community_return_site_invalid": "This server also has an address of the old server beside its own serverIpv4. "
+                                     "Remove that address from it and run setup again.",
+}
 
 
 def checked_primary(reply, choices):
@@ -71,6 +81,10 @@ class ComposeSteps(WriterSteps):
                          "is put in place. Nothing is in place yet.")
             writer = {"serviceHash": self.playback_pair()["serviceHash"], "paidOwner": public["paidOwner"]}
         typed = self.h.ask(CONFIRM)
+        # Nobody answers for the old server at an address that leads here.
+        if "hostnameMode" in self.c and typed == self.c["serverIpv4"]:
+            require(self.h.ask(SAME_ADDRESS).rstrip(".").lower() == "it is gone", "return_not_confirmed",
+                    next="Nothing is in place yet, and the opened copy was kept. Run setup again when the old server is erased or gone.")
         self.h.own(opened)
         original = opened.lstat()
         size = 0
@@ -86,13 +100,16 @@ class ComposeSteps(WriterSteps):
                 "setup": str(self.root), "hostname": self.c["hostname"], "serverIpv4": self.c["serverIpv4"], "oldServer": typed,
                 "migrationPlan": str(Path(self.done["tools"]) / "migration-plan.json"),
                 **({"sourceHead": this_release} if this_release else {}),
-                **({"hostnameMode": self.c["hostnameMode"]} if "hostnameMode" in self.c else {}),
+                **({"hostnameMode": self.c["hostnameMode"], "machine": {"daemonId": self.done["engine"]["daemonId"], "installationId": self.id}}
+                   if "hostnameMode" in self.c else {}),
                 **({"writer": writer} if writer else {}),
                 **({"hnsHostname": self.c["hnsHostname"]} if "hnsHostname" in self.c else {})}), seconds=900 + size // SLOWEST_DISK)
         except Stop as stop:
             if stop.report.get("reason") == "community_return_chain_unreadable":
                 raise Stop("return_chain_unreadable",
                            next="The site's chain provider did not answer for network 6343; nothing was placed and the opened copy was kept.")
+            if stop.report.get("reason") in WRONG_SERVER:
+                raise Stop(stop.report["reason"], next="Nothing was placed, and the opened copy was kept. " + WRONG_SERVER[stop.report["reason"]])
             raise
         require(isinstance(done, dict), "return_placement_unconfirmed")
         if "otherRelease" in done:
@@ -178,7 +195,8 @@ class ComposeSteps(WriterSteps):
                 said.append(again + "The owner publishes it once in the Wizard only if the same key still points to the old page, "
                             "both pages are verified and listed, and no earlier write is awaiting confirmation. "
                             "Otherwise check the copy and Filebase first." +
-                            (" Until then, phones that open this name try the old server." if ens.get("member") else ""))
+                            (" Until then, phones that open this name try the old server."
+                             if ens.get("member") and ens["member"]["phone"]["ipv4"] != self.c["serverIpv4"] else ""))
         print(json.dumps({"status": "names_returned", **now, **warning, **({"hnsRecords": self.redirect()["records"]} if self.redirect() else {}),
                           **({"speechUnits": self.done["returned"]["speechUnits"]} if self.done["returned"].get("speechUnits") else {}),
                           "next": " ".join(said) or "The community had no Handshake or .eth name."}), flush=True)

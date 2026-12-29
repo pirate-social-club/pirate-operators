@@ -682,13 +682,16 @@ test("primary Handshake return preserves only the checked identity at a new addr
 // A checked identity could be saved as placement, dropped on a repeat or
 // silently replaced by an ordinary site when the chosen mode no longer fits.
 test("primary Handshake preparation keeps the opened copy and distinguishes a checked pair from placement", async t => {
-  const { copy, folder, name, entrance, backend, sign, page } = await primarySite(t);
+  const { copy, folder, name, entrance, backend, sign, page, policy } = await primarySite(t);
   const { opened } = await copy();
   const copySha256 = "a".repeat(64), serverIpv4 = "203.0.113.10", oldServer = JSON.parse(PROVISION).dns.serverIpv4;
-  await put(opened, { "copy-sha256": copySha256 });
+  // What the lost site signed names its machine.
+  const hostFingerprint = "9".repeat(64), placement = { ipv4: oldServer, ipv6: null, hostFingerprint };
+  await put(opened, { "copy-sha256": copySha256,
+    [backend]: sign({ ...policy, hostFingerprint, ingress: { ...policy.ingress, tls: { ...policy.ingress.tls, placement } } }) });
   const target = join(folder, "new"), request = { opened, copySha256, hostname: name, hostnameMode: "hns-primary" as const,
     serverIpv4, oldServer, state: join(target, "state"), keys: join(target, "keys"), setup: join(target, "setup"),
-    migrationPlan: join(folder, "plan.json") };
+    migrationPlan: join(folder, "plan.json"), machine: { daemonId: "ENGINE", installationId: SITE } };
   const check = (change = {}) => placeHostReturn({ ...request, ...change }, { addresses: async () => assert.fail("no DNS fallback") });
   await assert.rejects(check({ oldServer: serverIpv4 }), /community_return_old_server_not_confirmed/);
   await assert.rejects(check({ copySha256: "b".repeat(64) }), /community_return_other_copy/);
@@ -733,7 +736,7 @@ s = Setup(Machine(), {"hostname": r["hostname"], "hostnameMode": r["hostnameMode
     "features": [], "serviceUser": "u", "returning": {"directory": r["opened"], "copySha256": r["copySha256"]}})
 s.state, s.fixed, s.sent = Path(r["state"]), {}, {}
 sys.modules["web2_host_setup_record"].settle = lambda path: None  # This machine makes no folder to sync.
-s.done = {"verify": {}, "clear": True, "tools": str(Path(r["migrationPlan"]).parent)}
+s.done = {"verify": {}, "clear": True, "tools": str(Path(r["migrationPlan"]).parent), "engine": {"daemonId": "ENGINE"}}
 if resume: s.done["returned"] = answer
 try:
     with redirect_stdout(io.StringIO()): s.steps()

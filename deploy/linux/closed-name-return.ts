@@ -14,7 +14,7 @@ import { readReturnedPlan } from "./community-return-plan.ts";
 import { sqliteD1 } from "./d1-sqlite.ts";
 import { readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import { RETURN_GUARD } from "./maintenance-guard.ts";
-import { primaryAdmission, primaryPlacement } from "./primary-admission.ts";
+import { primaryAdmission, requireOtherMachine, requireReturnAddresses } from "./primary-admission.ts";
 import type { PublicIngress } from "./public-ingress.ts";
 import { policyPrimary, verifiedPrimaryIdentity } from "./shared-ingress.ts";
 import { requireHostIdentities, type HostIdentities } from "./web2-host-keys.ts";
@@ -94,9 +94,7 @@ export async function assertClosedNameReturn(input: {
     primaryFolder(leaf) === primaryFolder(tls.entrance, keys) &&
     isDeepStrictEqual(await verifiedPrimaryIdentity(tls.entrance),
       { tlsCertSha256: leaf.tlsCertSha256, allowedSpkiSha256: leaf.allowedSpkiSha256 }), "community_return_primary_changed");
-  const prior = primaryPlacement(policy.ingress.tls.placement);
-  assert(prior.hostFingerprint === policy.hostFingerprint && prior.hostFingerprint !== tls.placement.hostFingerprint &&
-    prior.ipv4 !== tls.placement.ipv4 && prior.ipv6 === tls.placement.ipv6, "community_return_other_machine");
+  const prior = requireOtherMachine(policy, tls.placement);
   if (input.liveSelected === true) {
     assert(selectsPaidLive(policy.live) &&
       requirePrivateWriter(policy.live.privateWriter, prior.ipv4).feedOwner === identities.addresses["live-feed"],
@@ -112,13 +110,13 @@ export async function assertClosedNameReturn(input: {
   const accounts = { ...identities.addresses, ...(input.drawingWallet && { drawing: input.drawingWallet }) };
   assert(site.schema === "pirate.community-return-site/1" && site.hostname === identities.hostname &&
     Number.isSafeInteger(site.readAt) && site.readAt > 0 && Array.isArray(site.own) && Array.isArray(site.old) &&
-    site.own.includes(tls.placement.ipv4) && site.old.includes(prior.ipv4) &&
-    site.own.every(ip => isIP(ip)) && site.old.every(ip => isIP(ip) && !site.own.includes(ip)) &&
+    [...site.own, ...site.old].every(ip => isIP(ip)) &&
     site.accounts.operator && site.accounts.publisher && site.accounts["live-feed"] &&
     Object.keys(site.accounts).length === Object.keys(accounts).length && Object.entries(accounts).every(([role, address]) => {
       const count = site.accounts[role];
       return count?.address === address && Number.isSafeInteger(count.transactions) && count.transactions >= 0;
     }), "community_return_site_invalid");
+  requireReturnAddresses(site, prior, tls.placement);
 
   const ids = await priorEnrollment(state, trust, policy, identities, input.controller);
   // A mismatch on the new host returns before checking the commit digest.

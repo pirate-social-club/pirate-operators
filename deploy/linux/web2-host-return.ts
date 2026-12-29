@@ -13,11 +13,12 @@ import { otherSites, type OtherSite } from "./community-return-other-site.ts";
 import { checkReturnRelease, readReturnedPlan, type CommunityReturn, type ReturnMigrationPlan, type ReturnReleaseCheck } from "./community-return-plan.ts";
 import { openSqliteD1, sqliteD1 } from "./d1-sqlite.ts";
 import { canonicalDigest, readPrivateJSON, readPrivateText, signRecord, verifyRecord, type SignedRecord } from "./installed-records.ts";
-import { requireRegistrarPins } from "./primary-admission.ts";
+import { requireOtherMachine, requireRegistrarPins, requireReturnAddresses } from "./primary-admission.ts";
 import { verifiedPrimaryIdentity } from "./shared-ingress.ts";
 import { RETURN_GUARD } from "./maintenance-guard.ts";
 import { selectsPaidLive } from "./web2-live-release.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import { measuredHostFingerprint } from "./web2-host-compose.ts";
 import type { Web2HostProvisionConfig } from "./web2-host-provision.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
 import { readWeb2HostIssuerPublic, withIssuerKey } from "./web2-host-issuer.ts";
@@ -34,6 +35,8 @@ export interface PlaceReturn {
   sourceHead?: string;
   /** Explicit primary intent can never be satisfied by a plain site or a redirect. */
   hostnameMode?: "hns-primary";
+  /** This machine, which must not be the lost one. Only for a Handshake main address. */
+  machine?: { daemonId: string; installationId: string };
   /** The Handshake name in the choices file. */
   hnsHostname?: string;
   /** For private Live: what setup reserved at the storage writer of this server. */
@@ -148,6 +151,14 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
   const own = [...new Set([input.serverIpv4, ...Object.values(networkInterfaces()).flatMap((rows) => rows ?? [])
     .filter((row) => !row.internal).map((row) => row.address)])];
   const old = [...new Set(hosts.map((row) => row.dns.serverIpv4))];
+  // Setup asks this again when it composes. By then the opened copy is gone.
+  if (names.hns?.primary) {
+    const policy = await signedPolicy(join(input.opened, "state"), join(input.opened, "keys/issuer"));
+    assert(policy && input.machine, "hns_primary_placement_invalid");
+    const next = { ipv4: input.serverIpv4, ipv6: null,
+      hostFingerprint: await measuredHostFingerprint({ ...input.machine, paths: { state: input.state } }) };
+    requireReturnAddresses({ own, old }, requireOtherMachine(policy, next), next);
+  }
   assert(!(await otherSites({ ...look, hostname: input.hostname, own, old, primaryPins: names.hns?.primary?.allowedSpkiSha256 })).length, "community_return_old_site_answers");
 
   const returned = join(input.state, "returned"), file = join(returned, "site.json");
