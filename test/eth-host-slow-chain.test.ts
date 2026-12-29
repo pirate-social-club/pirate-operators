@@ -354,22 +354,10 @@ test("1. Live on air through .eth survives silence past 40s up to 75 min bound, 
   assert.equal(((await activeRes.json()) as { active: { id: string } | null }).active?.id, live.id);
   await f.settled();
 
-  // Resume through .eth also succeeds during silence.
-  assert.equal((await f.ethPost(`live/broadcast/${live.id}/heartbeat`, live.capture, { failed: true })).status, 200);
-  const activeAfterFail = await f.ethGet("live/active");
-  assert.equal(activeAfterFail.status, 200);
-  const { active } = await activeAfterFail.json() as { active: { id: string; revision: number; interrupted: boolean } | null };
-  assert.ok(active && active.id === live.id && active.interrupted);
-  const resumedCapture = crypto.randomUUID();
-  const resumeRes = await f.ethPost(`live/broadcast/${live.id}/resume`, resumedCapture, { revision: active.revision });
-  assert.equal(resumeRes.status, 200, await resumeRes.clone().text());
-  live.capture = resumedCapture;
-  await f.settled();
-
   // Still inside the 75-minute bound (at 74 minutes).
   f.state.later += 73 * 60_000;
   assert.equal((await f.ethPut(live.id, live.capture, "segment-2.m4s", "piece-2")).status, 201);
-  assert.equal((await f.ethPut(live.id, live.capture, "live.m3u8", playlist(2))).status, 201);
+  assert.equal((await f.ethPut(live.id, live.capture, "live.m3u8", playlist(2, true))).status, 201);
   assert.equal((await f.ethPost(`live/broadcast/${live.id}/heartbeat`, live.capture, { failed: false })).status, 200);
   await f.settled();
 
@@ -388,6 +376,26 @@ test("1. Live on air through .eth survives silence past 40s up to 75 min bound, 
   const endRes = await f.ethPost(`live/broadcast/${live.id}/end`, live.capture, {});
   assert.equal(endRes.status, 200, await endRes.clone().text());
   assert.equal(((await endRes.json()) as { broadcast: { state: string } }).broadcast.state, "ended");
+
+  await t.test("resume through .eth succeeds during silence", async (st) => {
+    const rf = await setupFixture(st);
+    const rLive = await rf.insertBroadcast({ state: "live", slug: "eth-resume" });
+    assert.equal((await rf.ethPut(rLive.id, rLive.capture, "init.m4s", "init")).status, 201);
+    assert.equal((await rf.ethPut(rLive.id, rLive.capture, "segment-1.m4s", "piece-1")).status, 201);
+    assert.equal((await rf.ethPut(rLive.id, rLive.capture, "live.m3u8", playlist(1))).status, 201);
+    await rf.settled();
+
+    rf.state.chainMode = "silent";
+    rf.state.later += 50_000;
+    assert.equal((await rf.ethPost(`live/broadcast/${rLive.id}/heartbeat`, rLive.capture, { failed: true })).status, 200);
+    const activeAfterFail = await rf.ethGet("live/active");
+    assert.equal(activeAfterFail.status, 200);
+    const { active } = await activeAfterFail.json() as { active: { id: string; revision: number; interrupted: boolean } | null };
+    assert.ok(active && active.id === rLive.id && active.interrupted);
+    const resumedCapture = crypto.randomUUID();
+    const resumeRes = await rf.ethPost(`live/broadcast/${rLive.id}/resume`, resumedCapture, { revision: active.revision });
+    assert.equal(resumeRes.status, 200, await resumeRes.clone().text());
+  });
 });
 
 test("2. During silence another member, another Live, a new Live, wrong auth or blocked host are refused", async (t) => {
@@ -512,7 +520,7 @@ test("4. The community own address behaves byte for byte as before", async (t) =
   const segRes = await f.ownPut(live.id, live.capture, "segment-1.m4s", "piece-1");
   assert.equal(segRes.status, 201);
   assert.equal(await segRes.text(), '{"stored":true}');
-  const listRes = await f.ownPut(live.id, live.capture, "live.m3u8", playlist(1));
+  const listRes = await f.ownPut(live.id, live.capture, "live.m3u8", playlist(1, true));
   assert.equal(listRes.status, 201);
   assert.equal(await listRes.text(), '{"stored":true}');
   const pulseRes = await f.ownPost(`/api/live/broadcast/${live.id}/heartbeat`, live.capture, { failed: false });
