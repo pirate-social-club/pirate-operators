@@ -5,7 +5,7 @@ import { getAddress, isAddress } from "viem";
 import {
   bindMemberAction, ensureCommunityIdentity, namedSignInEnd, namedAccountSession, namedLoginVerify, type VerifyLogin,
 } from "../packages/community/accounts.ts";
-import { exact, hashJson, insist, jsonBody, text, token } from "../packages/community/common.ts";
+import { emptyBody, exact, hashJson, insist, jsonBody, text, token } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { ordinarySignInMessage } from "../packages/community/ordinary-sign-in.ts";
 
@@ -52,9 +52,10 @@ export async function namedAction(
   insist(route && path.startsWith(actionPrefix), "not_found", 404);
   const name = path.slice(actionPrefix.length);
   const board = /^posts\/(0x[0-9a-f]{64})\/leaderboard$/.exec(name);
-  if (board) insist(readBoard && !request.body && request.url === url.origin + url.pathname, "not_found", 404);
+  if (board) insist(readBoard && request.url === url.origin + url.pathname, "not_found", 404);
   const { page, authority, scope } = namedAuthority(request, planId, settled);
   const context = await authority();
+  if (board) await emptyBody(request);
   security.set("access-control-allow-origin", page);
   security.set("cache-control", "no-store");
   security.set("vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
@@ -77,13 +78,14 @@ export async function namedAction(
     insist(Number.isSafeInteger(length) && length > 0 && length <= route.limit, "invalid_live_media");
     headers.set("content-length", String(length));
   }
-  insist(route.limit || !request.body, "invalid_request");
+  if (!route.limit) await emptyBody(request);
   // A private credits page requires both the captured account and the
   // verified session. The browser can supply only the account, never CSRF.
   if (session && name.startsWith("rewards/credits?") && headers.has("x-pirate-reward-owner"))
     headers.set("x-csrf-token", session.csrf_token);
   const inner = new Request(context.service + "/api/" + (payer ? name.slice(6) : name), {
-    method: request.method, headers, body: request.body, signal: request.signal, duplex: "half",
+    method: request.method, headers, signal: request.signal,
+    ...(route.limit ? { body: request.body, duplex: "half" } : {}),
   } as RequestInit);
   if (session) {
     // The profile write rechecks this same session row inside its DB batch.

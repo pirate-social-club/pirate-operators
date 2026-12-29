@@ -158,6 +158,7 @@ const routes = [
 ];
 
 // Socket selection only. Admission still needs the complete rule below.
+export const memberActionRoutes = routes;
 export const uploadPaths = () => [...new Set(routes.flatMap(({ connection }) =>
   connection === "http" ? [] : [actionPrefix + connection.upload]))];
 
