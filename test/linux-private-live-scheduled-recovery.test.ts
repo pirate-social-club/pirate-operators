@@ -323,9 +323,24 @@ async function createSiteBundle() {
         import { createPublicResults } from "./services/public-song-feed.ts";
         let clock = Date.now();
         const store = createPublicResults(() => clock);
+        const pendingFetchWork = new Set();
         export default {
           fetch(request, env, ctx) {
-            return linux.fetch(request, env, ctx);
+            if (new URL(request.url).pathname === "/__test_wait_until_idle") {
+              return (async () => {
+                while (pendingFetchWork.size) await Promise.allSettled([...pendingFetchWork]);
+                return new Response("ok");
+              })();
+            }
+            const trackedCtx = {
+              waitUntil(promise) {
+                const tracked = Promise.resolve(promise).finally(() => pendingFetchWork.delete(tracked));
+                pendingFetchWork.add(tracked);
+                return ctx.waitUntil(tracked);
+              },
+              passThroughOnException: () => ctx.passThroughOnException(),
+            };
+            return linux.fetch(request, env, trackedCtx);
           },
           queue(batch, env, ctx) {
             return linux.queue(batch, env, ctx);
@@ -587,6 +602,9 @@ async function startAndAdmit(
       .bind(broadcast.id).first<{ lease_owner: string | null }>();
     return row?.admission_state === "live" && pub?.lease_owner === null;
   }, 10_000, "broadcast admission and lease release");
+  const settled = await mf.dispatchFetch(origin + "/__test_wait_until_idle");
+  assert.equal(settled.status, 200);
+  await settled.text();
   return { broadcast, captureId };
 }
 
