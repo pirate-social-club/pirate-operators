@@ -95,7 +95,8 @@ function Manage(props: {
         : <TldPage tld={tld()!} price={priceRange(prices())} premium={premium().length}
             reserved={reserved().length + 1} auctions={props.auctions}
             onClaims={(on) => setTlds((list) => list.map((item) =>
-              item.name === open() ? { ...item, claims: on } : item))}
+              item.name === open() ? { ...item, claims: on, sales: on } : item))}
+            onSales={(on) => setTlds((list) => list.map((item) => item.name === open() ? { ...item, sales: on } : item))}
             onPrice={() => setPage("price")} onPremium={() => setPage("premium")} onReserved={() => setPage("reserved")} onGift={() => setPage("gift")}
             onRecords={() => setPage("records")} />}
     </ManagementShell>
@@ -105,6 +106,16 @@ function Manage(props: {
 /** Press through it: every line opens, and Save keeps the change until reload. */
 export const TryIt: Story = { name: "Try it", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage /> };
 export const OneTld: Story = { name: "A TLD’s own page", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="tld" /> };
+export const PaidNamesOff: Story = {
+  name: "Only the free names are on",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <Manage page="tld" tlds={[{ name: "harbor", state: "working", claims: true, sales: false, claimed: 128 }]} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    await expect(await page.findByRole("button", { name: "Turn on" })).toBeVisible();
+  },
+};
+export const PaidNamesOn: Story = { name: "Only the paid names are on", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="tld" tlds={[{ name: "harbor", state: "working", claims: false, sales: true, claimed: 128 }]} /> };
 export const Price: Story = { name: "A price for every length", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" /> };
 /** One price for every year, which is how it starts. */
 export const PriceOfOneLength: Story = { name: "The price of one length", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" editing={3} /> };
