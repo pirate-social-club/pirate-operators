@@ -96,6 +96,48 @@ export async function phonePractice(f: Awaited<ReturnType<typeof ingressFixture>
   assert.equal(await connect(route, "https://different.eth"), 403);
   assert.equal(await connect(route), 101);
 
+  // One shared address (Wi-Fi / mobile CGNAT) gets up to 24 concurrent
+  // Karaoke sockets while the site-wide cap remains 50.
+  const onKaraokeUpgrade = (_req: import("node:http").IncomingMessage, socket: import("node:stream").Duplex) => {
+    socket.on("error", () => {});
+    socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n");
+  };
+  f.upstream.on("upgrade", onKaraokeUpgrade);
+  const openKaraoke = (localAddress: string) => new Promise<{ status: number; socket?: import("node:stream").Duplex }>((resolve, reject) => {
+    const ip = "192.0.2.1";
+    const client = request({ hostname: "127.0.0.1", localAddress, ca, servername: "", agent: false, path: route,
+      signal: AbortSignal.timeout(6000), checkServerIdentity: (_, peer) => checkServerIdentity(ip, peer),
+      headers: { Host: ip, Origin: page, Connection: "Upgrade", Upgrade: "websocket",
+        "Sec-WebSocket-Key": key, "Sec-WebSocket-Version": "13" } });
+    client.on("error", reject);
+    client.on("response", res => { res.resume(); resolve({ status: res.statusCode! }); });
+    client.on("upgrade", (res, socket) => {
+      assert.equal(res.headers["sec-websocket-accept"], accept);
+      socket.on("error", () => {});
+      resolve({ status: 101, socket });
+    });
+    client.end();
+  });
+  const heldKaraoke: import("node:stream").Duplex[] = [];
+  try {
+    const peerA = await Promise.all(Array.from({ length: 24 }, () => openKaraoke("127.0.0.2")));
+    for (const item of peerA) if (item.socket) heldKaraoke.push(item.socket);
+    assert.ok(peerA.every(item => item.status === 101),
+      "expected 24 Karaoke sockets for one address, got " + JSON.stringify(peerA.map(item => item.status)));
+    assert.equal((await openKaraoke("127.0.0.2")).status, 429, "25th Karaoke socket for one address was not refused");
+    const peerBC = await Promise.all([
+      ...Array.from({ length: 24 }, () => openKaraoke("127.0.0.3")),
+      ...Array.from({ length: 2 }, () => openKaraoke("127.0.0.4")),
+    ]);
+    for (const item of peerBC) if (item.socket) heldKaraoke.push(item.socket);
+    assert.ok(peerBC.every(item => item.status === 101), "expected 50 total Karaoke sockets across peers");
+    assert.equal((await openKaraoke("127.0.0.5")).status, 429, "51st Karaoke socket site-wide was not refused");
+  } finally {
+    for (const socket of heldKaraoke) socket.destroy();
+    await delay(100);
+    f.upstream.off("upgrade", onKaraokeUpgrade);
+  }
+
   // Slow progressing media downloads survive past @ordinary's 150 ms write
   // deadline while stalled downloads are still cut.
   const mediaId = "01234567-89ab-cdef-0123-456789abcdef";
