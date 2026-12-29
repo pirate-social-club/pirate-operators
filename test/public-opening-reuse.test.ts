@@ -20,6 +20,7 @@ import { postsAbi } from "../packages/community/post-chain.ts";
 import type { PublicReadPorts } from "../services/community-public.ts";
 import { ChainUnreachable } from "../services/public-chain-watch.ts";
 import { saveCheckedState } from "../services/public-checked-state.ts";
+import { PUBLIC_RESULT_OUTAGE_MAX_MS } from "../services/public-result-store.ts";
 import { createPublicResults, publicConfiguration, publicSongFeed } from "../services/public-song-feed.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
 
@@ -122,7 +123,7 @@ test("Home opens on kept answers, and none of them shows what was removed", { ti
       }
     });
 
-  await t.test("an outage is bridged up to 90 s after the last proof, not longer", async () => {
+  await t.test("an outage is bridged up to 24 h after the last proof, not longer", async () => {
     store.drop(`songs:${communityId}`);
     await ask(COMMUNITY);
     await refreshed();
@@ -131,10 +132,14 @@ test("Home opens on kept answers, and none of them shows what was removed", { ti
     const held = [await ask(CLIENT), await ask(COMMUNITY)];
     await refreshed();
     now += 2_000;
+    const stale = [await ask(CLIENT), await ask(COMMUNITY)];
+    await refreshed();
+    now += PUBLIC_RESULT_OUTAGE_MAX_MS;
     const over = [await ask(CLIENT), await ask(COMMUNITY)];
     f.chain.unavailable(false);
     await refreshed();
     assert.deepEqual(held.map((answer) => answer.status), [200, 200]);
+    assert.deepEqual(stale.map((answer) => answer.status), [200, 200]);
     for (const answer of over) assert.notEqual(answer.status, 200);
     assert.deepEqual([(await ask(CLIENT)).status, (await ask(COMMUNITY)).status], [200, 200]);
     await refreshed();

@@ -5032,7 +5032,7 @@ export const keptPublicAnswers = createPublicResults();
 
 /** After a restart: opens the public page on what the last process had checked,
  * if the chain confirms it. Only for what `communityTick` saves. Never throws. */
-export async function openPublicPage(env: CommunityEnv, now?: () => number) {
+export async function openPublicPage(env: CommunityEnv, now?: () => number, allowOutage = true) {
   const deployment = deploymentProfile(env);
   if (!isWeb2Deployment(deployment) || env.DANCE_PRODUCTION_INPUTS) return "nothing" as const;
   return openCheckedState({
@@ -5045,6 +5045,7 @@ export async function openPublicPage(env: CommunityEnv, now?: () => number) {
     origin: deployment.origin,
     maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds),
     now,
+    allowOutage,
   });
 }
 const scheduledJobs = new ScheduledJobs(() => Date.now());
@@ -5144,7 +5145,7 @@ function wakePublicPage(
     now < state.reopenNotBefore
   )
     return;
-  const opening = openPublicPage(env)
+  const opening = openPublicPage(env, undefined, false)
     .then((result) => {
       if (result !== "opened" || !store.peek(neededKey))
         state.reopenNotBefore = store.now() + REOPEN_RETRY_MS;

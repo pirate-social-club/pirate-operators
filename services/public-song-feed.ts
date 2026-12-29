@@ -235,7 +235,7 @@ export async function publicSongFeed(
   // Beside the song rows. Without a kept answer the check may bring a new song,
   // so they are read after it.
   const early = held && reads.artwork?.posts().catch(() => undefined);
-  const local = await localSongs(db, communityId);
+  const local = held !== undefined ? await localSongs(db, communityId) : undefined;
   const current = held !== undefined && held.songs === local;
   if (held && !current && !store.isOutage()) store.drop(key);
   let stale = false;
@@ -309,7 +309,7 @@ export async function publicSongFeed(
   // During an outage, if the local database changed (withdrawal, quarantine,
   // edit), filter out any song whose local rows no longer match or are inactive.
   let posts = feed.posts;
-  if (feed.songs !== latestLocal) {
+  if (latestLocal !== undefined && feed.songs !== latestLocal) {
     const keptState = localSongState(feed.songs),
       nowState = localSongState(latestLocal);
     posts = posts.filter((post) => {

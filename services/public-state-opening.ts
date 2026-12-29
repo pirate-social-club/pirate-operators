@@ -48,6 +48,8 @@ interface OpeningInput {
   maxSafeBlockAgeSeconds: bigint;
   /** For the age of blocks. */
   now?: () => number;
+  /** Whether an unreachable chain may open the saved state for outage reading. */
+  allowOutage?: boolean;
 }
 
 /** Fills an empty store after a restart from the last saved state, if the chain
@@ -120,6 +122,7 @@ async function open(input: OpeningInput, at: number, expired: () => boolean) {
       // Only open without live confirmation when the chain could not be reached
       // at all, never on a refusal, reorg, or stale-block answer.
       if (
+        input.allowOutage === false ||
         error instanceof CommunityError ||
         !chainUnreachable(error) ||
         expired() ||

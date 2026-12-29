@@ -14,7 +14,7 @@ import { PUBLIC_RETENTION_MS } from "../packages/community-media/validation.ts";
 import { videoManifest } from "../packages/community-media/video-post.ts";
 import { CommunityMedia, type CommunityMediaPorts } from "../services/community-media.ts";
 import { chainUnreachable } from "../services/public-chain-watch.ts";
-import { PublicResultStore } from "../services/public-result-store.ts";
+import { PUBLIC_RESULT_OUTAGE_MAX_MS, PublicResultStore } from "../services/public-result-store.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
 import { web2Publisher } from "./fixtures/web2-first-song-chain.ts";
 
@@ -110,7 +110,7 @@ test("public clips are reused, refreshed and withdrawn as agreed", { timeout: 24
     assert.match((await feed()).headers.get("cache-control")!, /no-store/);
   });
 
-  await t.test("an outage is bridged up to 90 s after the last proof, not longer", async () => {
+  await t.test("an outage is bridged up to 24 h after the last proof, not longer", async () => {
     await feed();
     await refreshed();
     f.chain.unavailable(true);
@@ -119,6 +119,10 @@ test("public clips are reused, refreshed and withdrawn as agreed", { timeout: 24
     assert.equal((await play(first)).status, 200);
     await refreshed();
     now += 2_000;
+    assert.equal((await feed()).text, plainFeed.text);
+    assert.equal((await play(first)).status, 200);
+    await refreshed();
+    now += PUBLIC_RESULT_OUTAGE_MAX_MS;
     const page = await feed(),
       clip = await play(first);
     f.chain.unavailable(false);
