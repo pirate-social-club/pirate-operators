@@ -217,10 +217,11 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     const cancel = () => res.destroy();
     signal.addEventListener("abort", cancel, { once: true });
     res.once("close", () => signal.removeEventListener("abort", cancel));
+    const hostRoute = path.startsWith(actionPrefix + "live/broadcast/");
     const connect = (target: string, verb: string, fields: string[], expected = answer) => {
       pool.signal.throwIfAborted();
       const upstream = request(p.upstream, {
-        path: target, method: verb, agent: pool.agent, signal: pool.signal,
+        path: target, method: verb, agent: hostRoute ? pool.hostAgent : pool.agent, signal: pool.signal,
         headers: {
           Host: new URL(p.origin).host, "X-Pirate-Setup-Peer": "external", "Accept-Encoding": "identity",
           Origin: origin, ...Object.fromEntries(fields.map(key => [key, headers.get(key)!])),

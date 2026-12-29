@@ -7,7 +7,7 @@ import { lstat } from "node:fs/promises";
 import { createPrivateKey, createPublicKey, sign, X509Certificate, type KeyObject } from "node:crypto";
 import { isIPv4 } from "node:net";
 import { basename, dirname, join } from "node:path";
-import { connect, checkServerIdentity, type TLSSocket } from "node:tls";
+import { connect, checkServerIdentity, type PeerCertificate, type TLSSocket } from "node:tls";
 import { once } from "node:events";
 import { requireServerCertificate } from "./web2-host-keys.ts";
 import { openRegularNoSymlinkFile } from "./hns-redirect-entrance.ts";
@@ -267,7 +267,7 @@ async function trustFile(path: string) {
   return file.readFile().finally(() => file.close());
 }
 
-type Pool = { agent: Agent; signal: AbortSignal; invalidate(): void; observe?: Observe };
+type Pool = { agent: Agent; hostAgent: Agent; signal: AbortSignal; invalidate(): void; observe?: Observe };
 
 // The launch pins the application identity. A pool and its watcher live only
 // until the next doubt about that identity, or until admission closes.
@@ -341,22 +341,28 @@ export async function applicationPools(p: PublicIngress, report: (reason?: strin
         signal.throwIfAborted();
         assert(probe.authorized && probe.getPeerX509Certificate()?.fingerprint256 === leaf.fingerprint256 && valid());
       } finally { probe.destroy(); }
-      const agent = new Agent({
-        keepAlive: true, maxTotalSockets: 210, maxSockets: 210, maxFreeSockets: 96,
-        timeout: 4000, maxCachedSessions: 0, ca, servername: p.upstreamServerName,
-        checkServerIdentity(host, cert) {
+      // Shared agent covers all non-host groups full at once: 50 short + 64 playback
+      // + 64 live + 12 profile (6 incoming + 6 open PUTs) + 6 ordinary open PUTs
+      // + 50 Karaoke handshakes = 246 <= 256. The Live host gets its own 48-socket
+      // agent (24 host + 6 open host PUTs + 12 owner/live pre-checks = 42 <= 48)
+      // so host requests never wait behind viewers or other members.
+      const agentOptions = {
+        keepAlive: true, timeout: 4000, maxCachedSessions: 0, ca, servername: p.upstreamServerName,
+        checkServerIdentity(host: string, cert: PeerCertificate) {
           const error = checkServerIdentity(host, cert);
           if (error || cert.fingerprint256 !== leaf.fingerprint256 || !valid()) {
             invalidate();
             return error ?? Error("phone_certificate_changed");
           }
         },
-      });
-      signal.addEventListener("abort", () => agent.destroy(), { once: true });
+      };
+      const agent = new Agent({ ...agentOptions, maxTotalSockets: 256, maxSockets: 256, maxFreeSockets: 96 });
+      const hostAgent = new Agent({ ...agentOptions, maxTotalSockets: 48, maxSockets: 48, maxFreeSockets: 16 });
+      signal.addEventListener("abort", () => { agent.destroy(); hostAgent.destroy(); }, { once: true });
       backoff = 1000;
       report();
       expire();
-      return { agent, signal, invalidate, observe };
+      return { agent, hostAgent, signal, invalidate, observe };
     } catch {
       invalidate();
       return undefined;
