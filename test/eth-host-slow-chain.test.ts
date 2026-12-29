@@ -624,7 +624,7 @@ test("5. Through the real phone-actions entrance during chain silence, host part
   t.after(() => { ac.abort(); agent.destroy(); });
   const entrance = phoneActions(
     { origin: f.origin, upstream: "https://127.0.0.1:" + upstreamAddr.port, phone: { origins: [PAGE] } } as unknown as Parameters<typeof phoneActions>[0],
-    { get: async () => ({ agent, signal: ac.signal, invalidate: () => {} }) } as unknown as Parameters<typeof phoneActions>[1],
+    { get: async () => ({ agent, hostAgent: agent, signal: ac.signal, invalidate: () => {} }) } as unknown as Parameters<typeof phoneActions>[1],
     f.state.config.communityId,
   );
   t.after(() => entrance.close());

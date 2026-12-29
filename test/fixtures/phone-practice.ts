@@ -96,6 +96,48 @@ export async function phonePractice(f: Awaited<ReturnType<typeof ingressFixture>
   assert.equal(await connect(route, "https://different.eth"), 403);
   assert.equal(await connect(route), 101);
 
+  // One shared address (Wi-Fi / mobile CGNAT) gets up to 24 concurrent
+  // Karaoke sockets while the site-wide cap remains 50.
+  const onKaraokeUpgrade = (_req: import("node:http").IncomingMessage, socket: import("node:stream").Duplex) => {
+    socket.on("error", () => {});
+    socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n");
+  };
+  f.upstream.on("upgrade", onKaraokeUpgrade);
+  const openKaraoke = (localAddress: string) => new Promise<{ status: number; socket?: import("node:stream").Duplex }>((resolve, reject) => {
+    const ip = "192.0.2.1";
+    const client = request({ hostname: "127.0.0.1", localAddress, ca, servername: "", agent: false, path: route,
+      signal: AbortSignal.timeout(6000), checkServerIdentity: (_, peer) => checkServerIdentity(ip, peer),
+      headers: { Host: ip, Origin: page, Connection: "Upgrade", Upgrade: "websocket",
+        "Sec-WebSocket-Key": key, "Sec-WebSocket-Version": "13" } });
+    client.on("error", reject);
+    client.on("response", res => { res.resume(); resolve({ status: res.statusCode! }); });
+    client.on("upgrade", (res, socket) => {
+      assert.equal(res.headers["sec-websocket-accept"], accept);
+      socket.on("error", () => {});
+      resolve({ status: 101, socket });
+    });
+    client.end();
+  });
+  const heldKaraoke: import("node:stream").Duplex[] = [];
+  try {
+    const peerA = await Promise.all(Array.from({ length: 24 }, () => openKaraoke("127.0.0.2")));
+    for (const item of peerA) if (item.socket) heldKaraoke.push(item.socket);
+    assert.ok(peerA.every(item => item.status === 101),
+      "expected 24 Karaoke sockets for one address, got " + JSON.stringify(peerA.map(item => item.status)));
+    assert.equal((await openKaraoke("127.0.0.2")).status, 429, "25th Karaoke socket for one address was not refused");
+    const peerBC = await Promise.all([
+      ...Array.from({ length: 24 }, () => openKaraoke("127.0.0.3")),
+      ...Array.from({ length: 2 }, () => openKaraoke("127.0.0.4")),
+    ]);
+    for (const item of peerBC) if (item.socket) heldKaraoke.push(item.socket);
+    assert.ok(peerBC.every(item => item.status === 101), "expected 50 total Karaoke sockets across peers");
+    assert.equal((await openKaraoke("127.0.0.5")).status, 429, "51st Karaoke socket site-wide was not refused");
+  } finally {
+    for (const socket of heldKaraoke) socket.destroy();
+    await delay(100);
+    f.upstream.off("upgrade", onKaraokeUpgrade);
+  }
+
   // Slow progressing media downloads survive past @ordinary's 150 ms write
   // deadline while stalled downloads are still cut.
   const mediaId = "01234567-89ab-cdef-0123-456789abcdef";
@@ -131,8 +173,19 @@ export async function phonePractice(f: Awaited<ReturnType<typeof ingressFixture>
   // while stalled senders are still cut by idleMs.
   const studyPath = prefix + "study/lessons/lesson-1234567890ab/attempts/attempt-1234567890/audio";
   const communityId = "0x" + "ab".repeat(32);
-  let studyBody = "";
+  let studyBody = "", heldFeeds = 0;
+  const releaseFeeds = Promise.withResolvers<void>();
   f.setApplicationHandler(async (req, res) => {
+    if (req.url === "/api/feed") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.write(" ");
+      heldFeeds++;
+      const tick = setInterval(() => { if (!res.destroyed) res.write(" "); }, 80);
+      await releaseFeeds.promise;
+      clearInterval(tick);
+      if (!res.destroyed) res.end("{}");
+      return;
+    }
     res.setHeader("Access-Control-Allow-Origin", page);
     if (req.url === prefix + "profile/owner") {
       return void res.writeHead(200, { "Content-Type": "application/json" })
@@ -142,12 +195,12 @@ export async function phonePractice(f: Awaited<ReturnType<typeof ingressFixture>
     assert.equal(req.method, "PUT");
     assert.equal(req.headers["x-pirate-upload"], undefined);
     let body = "";
-    for await (const chunk of req) body += chunk;
+    try { for await (const chunk of req) body += chunk; } catch { return; }
     studyBody = body;
     res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: true }));
   });
-  const sendStudy = (uploadId: string, finish: boolean, signal = AbortSignal.timeout(4000)) =>
-    new Promise<{ status: number; body: string }>((resolve, reject) => {
+  const sendStudy = (uploadId: string | null, finish: boolean, signal = AbortSignal.timeout(4000)) =>
+    new Promise<{ status: number; body: string; contentType: string | undefined }>((resolve, reject) => {
       const ip = "192.0.2.1";
       const req = request({
         hostname: "127.0.0.1", port: 443, ca, servername: "", agent: false, path: studyPath, method: "PUT",
@@ -156,7 +209,8 @@ export async function phonePractice(f: Awaited<ReturnType<typeof ingressFixture>
         headers: {
           Host: ip, Origin: page, Authorization: headers.Authorization,
           "Content-Type": "audio/webm", "X-Study-Account": "0x" + "a".repeat(40),
-          "X-Study-Duration-Ms": "1500", "X-Pirate-Upload": uploadId + " 0 12", "Content-Length": "12",
+          "X-Study-Duration-Ms": "1500", "Content-Length": "12",
+          ...(uploadId ? { "X-Pirate-Upload": uploadId + " 0 12" } : {}),
         },
       }, res => {
         let body = "";
@@ -164,7 +218,7 @@ export async function phonePractice(f: Awaited<ReturnType<typeof ingressFixture>
         res.once("error", reject);
         res.once("end", () => {
           req.destroy();
-          resolve({ status: res.statusCode!, body });
+          resolve({ status: res.statusCode!, body, contentType: res.headers["content-type"] });
         });
       });
       req.once("error", reject);
@@ -181,8 +235,8 @@ export async function phonePractice(f: Awaited<ReturnType<typeof ingressFixture>
   const stallSignal = AbortSignal.timeout(4000);
   const stallStart = performance.now();
   const stalled = await Promise.all([
-    sendStudy("22222222-2222-4222-8222-222222222222", false, stallSignal).catch(() => ({ status: 0, body: "" })),
-    sendStudy("33333333-3333-4333-8333-333333333333", false, stallSignal).catch(() => ({ status: 0, body: "" })),
+    sendStudy("22222222-2222-4222-8222-222222222222", false, stallSignal).catch(() => ({ status: 0, body: "", contentType: undefined })),
+    sendStudy("33333333-3333-4333-8333-333333333333", false, stallSignal).catch(() => ({ status: 0, body: "", contentType: undefined })),
   ]);
   const stallMs = performance.now() - stallStart;
   assert.equal(stallSignal.aborted, false,
@@ -194,4 +248,37 @@ export async function phonePractice(f: Awaited<ReturnType<typeof ingressFixture>
     sendStudy("55555555-5555-4555-8555-555555555555", true),
   ]);
   assert.deepEqual(afterStall.map(r => r.status), [200, 200], "clip places stayed occupied after stall cut");
+
+  // Older .eth pages send Study clips without the part header: fill the other
+  // 22 of 24 per-address entrance places so a stalled clip must free both its
+  // clip place and its entrance place at idleMs (900 ms, before idleMs * 2).
+  const feeds = Array.from({ length: 22 }, () => read("/api/feed", { Origin: page }));
+  for (let i = 0; i < 100 && heldFeeds < 22; i++) await delay(10);
+  assert.equal(heldFeeds, 22, "expected 22 held feed requests to occupy entrance places");
+  try {
+    const plainSignal = AbortSignal.timeout(4000);
+    const plainStart = performance.now();
+    const plainStalled = await Promise.all([
+      sendStudy(null, false, plainSignal),
+      sendStudy(null, false, plainSignal),
+    ]);
+    const plainMs = performance.now() - plainStart;
+    assert.equal(plainSignal.aborted, false, "client timeout fired on non-part stalled clip");
+    assert.ok(plainMs < 1500, "non-part stalled clip waited past idleMs: " + Math.round(plainMs) + " ms");
+    for (const cut of plainStalled) {
+      assert.equal(cut.status, 409);
+      assert.equal(cut.contentType, "application/json");
+      assert.equal(JSON.parse(cut.body).error, "member_request_refused");
+    }
+    const afterPlain = await Promise.all([
+      sendStudy(null, true),
+      sendStudy(null, true),
+    ]);
+    const totalMs = performance.now() - plainStart;
+    assert.deepEqual(afterPlain.map(r => r.status), [200, 200], "clip or entrance places stayed occupied after non-part stall");
+    assert.ok(totalMs < 1750, "entrance places waited until idleMs * 2: " + Math.round(totalMs) + " ms");
+  } finally {
+    releaseFeeds.resolve();
+  }
+  for (const feed of await Promise.all(feeds)) assert.equal(feed.status, 200);
 }
