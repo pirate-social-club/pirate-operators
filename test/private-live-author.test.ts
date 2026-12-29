@@ -372,21 +372,29 @@ test("proxy refuses a listener that never accepts after the short wait without r
   const selfUid = listenerUid();
   const stuck = await startListener(t, "never");
   const waitMs = 400;
-  let rightCalls = 0, reads = 0;
-  const began = performance.now();
-  await assert.rejects(proxy(read("/health"), AbortSignal.timeout(5000), proxySite, async () => {
-    rightCalls++;
-    return proxySecret;
-  }, {
-    port: stuck.port,
-    uid: async () => selfUid,
-    tcp: async () => { reads++; return readFile("/proc/self/net/tcp", "utf8"); },
-    waitMs,
-    pollMs: 10,
-  }));
-  const elapsed = performance.now() - began;
-  assert(reads >= 2, "must poll during the short wait");
-  assert(elapsed >= waitMs - 50 && elapsed < 2500, `unexpected wait duration: ${elapsed}ms`);
+  let clock = 10_000, rightCalls = 0, reads = 0;
+  const nowMock = t.mock.method(performance, "now", () => clock);
+  try {
+    await assert.rejects(proxy(read("/health"), AbortSignal.timeout(5000), proxySite, async () => {
+      rightCalls++;
+      return proxySecret;
+    }, {
+      port: stuck.port,
+      uid: async () => selfUid,
+      tcp: async () => {
+        const table = await readFile("/proc/self/net/tcp", "utf8");
+        reads++;
+        // Just before waitMs on read 1 must still poll; just after waitMs on read 2 must refuse.
+        clock = reads === 1 ? 10_000 + waitMs - 1 : reads === 2 ? 10_000 + waitMs + 1 : clock + 1000;
+        return table;
+      },
+      waitMs,
+      pollMs: 10,
+    }), error => error instanceof assert.AssertionError);
+  } finally {
+    nowMock.mock.restore();
+  }
+  assert.equal(reads, 2, "must poll once just before waitMs and refuse just after");
   assert.equal(rightCalls, 0);
 });
 
@@ -398,7 +406,6 @@ test("proxy stops waiting at once when aborted while the listener has not accept
   let rightCalls = 0, reads = 0, abortedAt = 0;
   let timer: NodeJS.Timeout | undefined;
   t.after(() => clearTimeout(timer));
-  const began = performance.now();
   await assert.rejects(proxy(read("/health"), controller.signal, proxySite, async () => {
     rightCalls++;
     return proxySecret;
@@ -408,17 +415,15 @@ test("proxy stops waiting at once when aborted while the listener has not accept
     tcp: async () => {
       const table = await readFile("/proc/self/net/tcp", "utf8");
       reads++;
-      if (reads === 2) timer = setTimeout(() => { abortedAt = performance.now(); controller.abort(abortReason); }, 5);
+      if (reads === 1) timer = setTimeout(() => { abortedAt = performance.now(); controller.abort(abortReason); }, 50);
       return table;
     },
-    waitMs: 5000,
-    pollMs: 50,
+    waitMs: 10_000,
+    pollMs: 4000,
   }), error => error === abortReason || (error instanceof Error && error.name === "AbortError" && error.cause === abortReason));
-  const now = performance.now();
-  const elapsed = now - began;
-  assert(reads >= 2, "must have polled before aborting");
-  assert(abortedAt > 0 && now - abortedAt < 1000, `abort took too long: ${now - abortedAt}ms`);
-  assert(elapsed < 2000, `total wait before abort took too long: ${elapsed}ms`);
+  const afterAbort = performance.now() - abortedAt;
+  assert.equal(reads, 1, "must stop during the long poll wait without polling again");
+  assert(abortedAt > 0 && afterAbort < 500, `abort took too long: ${afterAbort}ms`);
   assert.equal(rightCalls, 0);
 
   // An abort during the read that would have returned the proven row must not call right().
