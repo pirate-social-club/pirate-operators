@@ -183,11 +183,21 @@ class Server:
 
     def save_stage(self, stage):
         def change():
-            self.done["stage"] = stage
-            if stage == "rolled_back":
+            previous = self.stage()
+            if stage == "undo":
+                self.done["touched"] = True
+                self.done.pop("untouched", None)
+            elif stage == "back":
+                if previous == "held" and not self.done.get("touched"):
+                    self.done["untouched"] = True
+                else:
+                    self.done.pop("untouched", None)
+            elif stage == "rolled_back":
                 self.done.pop("owner", None)
                 self.done.pop("plan", None)
-                self.done.pop("stopped", None)
+                for key in ("stopped", "touched", "untouched"):
+                    self.done.pop(key, None)
+            self.done["stage"] = stage
         self.effect("save " + stage, change)
 
     def systemctl(self, action, unit=None):
@@ -792,6 +802,38 @@ class Upgrade(unittest.TestCase):
         self.ends(s, 1)
         self.assertIn('"reason": "web2_live_paid_capture_active"', s.said)
         self.assertIn("Repeat the command when it has ended", s.said)
+
+    def test_a_failing_way_back_prints_the_first_refusal(self):
+        s = Server(fail_at="created", always=True)
+        s.refuse.add("rollback")
+        s.done["refused"] = "web2_upgrade_activation_receipt_unsettled"
+        self.assertEqual(command(s), 5)
+        self.assertIn('"refused": "web2_upgrade_activation_receipt_unsettled"', s.said)
+        # Host.tool keeps the first refusal reason across failed retries and clears it on success.
+        h = host.Host("site", "a" * 64)
+        h.done["operation"] = {"file": "/op.json", "sha256": "0" * 64}
+        saved = []
+        def fake_save(name, value):
+            h.done[name] = value
+            saved.append((name, value))
+            return value
+        h.save = fake_save
+        replies = iter([
+            subprocess.CompletedProcess([], 1, b"", b"Error: web2_upgrade_activation_receipt_unsettled\n"),
+            subprocess.CompletedProcess([], 1, b"", b"plain crash without code\n"),
+            subprocess.CompletedProcess([], 1, b"", b"Error: web2_upgrade_in_progress\n"),
+            subprocess.CompletedProcess([], 0, b"", b""),
+        ])
+        h.release_tool = lambda *args, **kwargs: next(replies)
+        self.assertFalse(h.tool("upgrade"))
+        self.assertEqual(h.done["refused"], "web2_upgrade_activation_receipt_unsettled")
+        self.assertFalse(h.tool("upgrade"))
+        self.assertEqual(h.done["refused"], "web2_upgrade_activation_receipt_unsettled")
+        self.assertFalse(h.tool("upgrade"))
+        self.assertEqual(h.done["refused"], "web2_upgrade_activation_receipt_unsettled")
+        self.assertTrue(h.tool("upgrade"))
+        self.assertIsNone(h.done["refused"])
+        self.assertEqual(saved, [("refused", "web2_upgrade_activation_receipt_unsettled"), ("refused", None)])
 
     def test_a_look_at_the_database_that_is_interrupted_leaves_no_copy(self):
         """A real program that Ctrl-C does not reach, because it has its own session."""

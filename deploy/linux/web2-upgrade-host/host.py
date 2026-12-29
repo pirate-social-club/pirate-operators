@@ -284,7 +284,9 @@ def check_private_boot(h, stage):
     if facts.get("hostnameMode") == "hns-primary" and facts.get("writer") == "here":
         generation = facts["nextGeneration" if stage == "done" else "generation"]
         fresh = private_proofs(h, generation)
-        require(h.done.get("privateBoot") and not set(fresh).intersection(h.done["privateBoot"]),
+        before = h.done.get("privateBoot")
+        unchanged = stage == "rolled_back" and bool(h.done.get("untouched")) and not h.done.get("touched") and fresh == before
+        require(before and (unchanged or not set(fresh).intersection(before)),
                 "private_live_playback_unavailable", 5)
 
 
@@ -443,11 +445,21 @@ class Host(Machine):
     def save_stage(self, stage):
         """Going back uses up the owner's approval, in the same write. The page
         takes an approval in its folder for done, so each attempt has its own."""
+        previous = self.stage()
         if stage in ("done", "rolled_back"):
             check_private_boot(self, stage)
-        if stage == "rolled_back":
+        if stage == "undo":
+            self.done["touched"] = True
+            self.done.pop("untouched", None)
+        elif stage == "back":
+            if previous == "held" and not self.done.get("touched"):
+                self.done["untouched"] = True
+            else:
+                self.done.pop("untouched", None)
+        elif stage == "rolled_back":
             self.drop("candidate")
-            self.done.pop("stopped", None)
+            for key in ("stopped", "touched", "untouched"):
+                self.done.pop(key, None)
         self.save("stage", stage)
 
     def drop(self, first):
@@ -709,7 +721,9 @@ class Host(Machine):
         done = self.release_tool("web2-upgrade-cli.ts", "--config", operation["file"], "--action", action,
                                  "--operation-sha256", operation["sha256"], *flags, docker_group=True, check=False, log=action, share_locks=True)
         if action == "upgrade":
-            self.save("refused", refusal(done.stderr) if done.returncode else None)
+            why = refusal(done.stderr) if done.returncode else None
+            if not done.returncode or (why and not self.done.get("refused")):
+                self.save("refused", why)
         return done.returncode == 0
 
     def status(self):

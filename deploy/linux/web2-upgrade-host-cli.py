@@ -389,7 +389,7 @@ def upgrade(folder, digest, flags, site, units=None):
         if not begun and "--continue" not in flags:
             if stage == "rolled_back":
                 say(status="last_attempt_went_back", next="This run prepares a new attempt and asks the owner again.")
-                for key in ("refused", "stopped", "priorDown", "priorActive", "priorContainerRunning"):
+                for key in ("refused", "stopped", "priorDown", "priorActive", "priorContainerRunning", "touched", "untouched"):
                     h.done.pop(key, None)
                 h.save("stage", "ready")
             prepare = Approved(h, folder)

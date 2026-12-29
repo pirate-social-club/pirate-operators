@@ -126,6 +126,8 @@ class Installed(model["Server"]):
 
     piece = "whole piece"
     fault = (None, None)
+    republish = True
+    half_republish = False
 
     def completed_generation(self, binding=None):
         generation = self.facts["generation"] + self.boot - 1
@@ -134,7 +136,15 @@ class Installed(model["Server"]):
     def save_stage(self, stage):
         if stage in ("done", "rolled_back"):
             facts = self.answers[self.boot - 1]
-            self.lifetime = publish(facts)
+            if self.half_republish:
+                current = json.loads((reader / "reader.json").read_text())
+                app = {**current, "bootId": os.urandom(32).hex()}
+                release = json.loads(Path(facts["service"]).read_text())["release"]["body"]
+                private(boot_dir / "serve-readback.json", dict(installationId=facts["installationId"], generation=facts["generation"],
+                        originalDigest=current["originalDigest"], artifactDigest=release["artifactDigest"], reply=dict(bootId=app["bootId"], initialized=True)))
+                listener.proof = "0x" + base.canonical_digest({**app, "role": "author"})
+            elif self.republish:
+                self.lifetime = publish(facts)
             host.check_private_boot(self, stage)
         super().save_stage(stage)
 
@@ -200,6 +210,80 @@ for rollback in (False, True):
     s = server(rollback)
     s.answers[boot - 1] = dict(s.answers[boot - 1], primaryPlacement=changed["primaryPlacement"])
     assert command(s) == 5 and "installed_site_changed" in s.said and model["WEB"] not in s.running, s.said
+
+# Refusal before the journal on a Handshake site with private Live leaves the old
+# container untouched, so unchanged start marks return rolled_back (exit 4) with
+# the true reason. Once the journal is created, or on the way forward, new marks
+# stay demanded and a failing way back still prints the first refusal reason.
+s = server(current=prior)
+s.refuse.add("upgrade")
+s.done["refused"] = "web2_upgrade_activation_receipt_unsettled"
+s.republish = False
+assert command(s) == 4 and s.stage() == "rolled_back" and s.boot == 1 and s.site_answers(), s.said
+assert '"reason": "web2_upgrade_activation_receipt_unsettled"' in s.said, s.said
+cut_at = s.trace.index("save back") + 1
+
+# A kill right after saving stage=back preserves untouched across a repeat.
+s = server(current=prior)
+s.refuse.add("upgrade")
+s.done["refused"] = "web2_upgrade_activation_receipt_unsettled"
+s.republish = False
+s.cut, s.after = cut_at, True
+try:
+    command(s)
+    raise AssertionError("expected cut after save back")
+except model["Cut"]:
+    pass
+assert s.stage() == "back" and s.done.get("untouched") is True, s.done
+s.cut = None
+assert command(s, "--continue") == 4 and s.stage() == "rolled_back" and s.boot == 1 and s.site_answers(), s.said
+assert '"reason": "web2_upgrade_activation_receipt_unsettled"' in s.said, s.said
+
+# An approval that runs out in upgrade() before any journal also goes back cleanly.
+s = server(current=prior)
+s.republish = False
+expiring = iter([False, True])
+s.approval_expired = lambda: next(expiring, True)
+assert command(s) == 4 and s.stage() == "rolled_back" and s.boot == 1 and s.site_answers(), s.said
+
+# Half-restarted marks (new application, old reader) are refused even when untouched,
+# and print the first refusal reason.
+s = server(current=prior)
+s.refuse.add("upgrade")
+s.done["refused"] = "web2_upgrade_activation_receipt_unsettled"
+s.republish = False
+s.half_republish = True
+assert command(s) == 5 and "private_live_playback_unavailable" in s.said, s.said
+assert '"refused": "web2_upgrade_activation_receipt_unsettled"' in s.said, s.said
+
+# Once the journal existed (container touched), unchanged marks stay refused on
+# rollback and on repeat, printing the first refusal reason, until new marks exist.
+s = server(rollback=True, current=prior)
+s.done["refused"] = "web2_upgrade_activation_receipt_unsettled"
+s.republish = False
+assert command(s) == 5 and "private_live_playback_unavailable" in s.said, s.said
+assert '"refused": "web2_upgrade_activation_receipt_unsettled"' in s.said, s.said
+assert command(s, "--continue") == 5 and "private_live_playback_unavailable" in s.said, s.said
+assert '"refused": "web2_upgrade_activation_receipt_unsettled"' in s.said, s.said
+s.republish = True
+assert command(s, "--continue") == 4 and s.stage() == "rolled_back" and s.boot == 1 and s.site_answers(), s.said
+assert '"reason": "web2_upgrade_activation_receipt_unsettled"' in s.said, s.said
+
+# A failed restore that returns stage to held keeps touched sticky, so a later
+# idle refusal cannot accept unchanged marks.
+s = server(rollback=True, current=prior)
+s.refuse.add("restore-backup")
+s.done["refused"] = "web2_upgrade_activation_receipt_unsettled"
+s.republish = False
+assert command(s) == 5 and s.stage() == "held" and s.done.get("touched") is True, (s.stage(), s.done, s.said)
+s.journal = s.moving = None
+s.refuse.add("upgrade")
+assert command(s, "--continue") == 5 and "private_live_playback_unavailable" in s.said and not s.done.get("untouched"), s.said
+
+# The way forward ("done") still demands new marks.
+s = server(rollback=False, current=prior)
+s.republish = False
+assert command(s) == 5 and "private_live_playback_unavailable" in s.said, s.said
 # Repeat the last check from either running generation. Collect both
 # regressions even when the unguarded switch succeeds on the first one.
 raw = config.read_text()
