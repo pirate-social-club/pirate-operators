@@ -344,6 +344,158 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     });
   }
 
+  async function changingTerms(mode: string, approveFirst = true) {
+    const action = mode === "registration" ? "buy" : "renew";
+    const label = mode === "free" ? "ship" : "reef";
+    if (mode !== "free" && approveFirst) await approve(100n * unit);
+    if (action === "renew") {
+      await write("gift", label, signer);
+      await at((await read("expiresAt", id(label)) as bigint) - 60n);
+    }
+    const quote = () => action === "buy" ? buy(1, label) : renew(1, label);
+    const q = await quote();
+    let { call } = await preview(q, 200, action);
+    if (call.method === "approve") call = (await resume(q, await execute(call))).call;
+    assert.equal(call.method, action === "buy" ? "register" : "renew");
+    const safe = numberToHex((await publicClient.getBlock()).number);
+    async function change() {
+      lag = safe;
+      if (action === "renew") await at(BigInt(q.terms.expiry));
+      else await write("setPremiumPrices", [{ label, primaryPrice: 25n * unit, annualRenewalPrice: 6n * unit }]);
+    }
+    const poll = (status = 200) => resume(q, undefined, status, action);
+    return { action, label, quote, q, call, safe, change, poll };
+  }
+
+  for (const mode of ["paid", "free", "registration"]) {
+    await scenario("polling a retired " + mode + " quote cannot claim its replacement", async () => {
+      const { action, label, quote, q, call, change, poll } = await changingTerms(mode);
+      const issued = paymentState(q).step;
+      assert.ok(issued);
+      await change();
+      assert.equal((await poll()).reason, "heads_unsettled");
+      lag = undefined;
+      assert.equal((await poll(409)).error, "terms_changed");
+      const retired = paymentState(q);
+      assert.deepEqual([retired.step, retired.issued_step, retired.held, retired.hold], [null, issued, 0, null]);
+      await at(BigInt(q.deadline) + 1n);
+      const current = await quote();
+      const replacement = await preview(current, 200, action);
+      assert.notEqual(replacement.call.data, call.data);
+      lag = numberToHex((await publicClient.getBlock()).number);
+      const hash = await execute(replacement.call);
+      if (mode === "free") {
+        // Expiry alone cannot delay the conflict. Introduce balance lag separately.
+        assert.equal((await poll(409)).error, "terms_changed");
+        await fund(unit);
+      }
+      assert.equal((await poll()).reason, "heads_unsettled");
+      assert.deepEqual(paymentState(q), retired);
+      lag = undefined;
+      const done = await resume(current, hash, 200, action);
+      assert.equal(done.status, "complete");
+      assert.equal(paymentState(current).proofs, 1);
+      assert.equal((await poll(409)).error, "terms_changed");
+      assert.deepEqual(paymentState(q), retired);
+      async function retry() {
+        const fresh = await renew(1, label);
+        assert.equal(fresh.terms.expiry, done.confirmed[0].expiry);
+        assert.equal((await preview(fresh, 200, "renew")).status, "ready");
+      }
+      await retry();
+      await at(BigInt(current.deadline) + 1n);
+      await retry();
+      db.exec("UPDATE pirate_v4_tlds SET enrollment_epoch=enrollment_epoch+1");
+      await retry();
+    });
+  }
+
+  for (const mode of ["registration", "paid"]) {
+    for (const reason of ["checkpoint_unconfirmed", "heads_unsettled", "missing_transaction_hash"]) {
+      await scenario(mode + " terms lag preserves " + reason, async () => {
+        const { q, call, action, quote, change, poll, safe } = await changingTerms(mode, mode === "paid");
+        if (reason !== "checkpoint_unconfirmed") {
+          const fork = await testClient.snapshot();
+          await execute(call);
+          if (reason === "heads_unsettled") lag = safe;
+          assert.equal((await poll()).reason, reason);
+          assert.equal(paymentState(q).hold, reason);
+          await testClient.revert({ id: fork });
+        }
+        const before = paymentState(q);
+        const restore = await testClient.snapshot();
+        await change();
+        assert.equal((await poll()).reason, "heads_unsettled");
+        assert.deepEqual(paymentState(q), before);
+        if (reason === "checkpoint_unconfirmed") {
+          rollbackAtFinish = restore;
+          provisionalHeight = numberToHex((await publicClient.getBlock()).number);
+          assert.equal((await poll(503)).error, "source_unavailable");
+          assert.equal(rollbackAtFinish, undefined);
+          assert.equal(paymentState(q).hold, reason);
+          await change();
+          assert.equal((await poll()).reason, "heads_unsettled");
+        }
+        lag = undefined;
+        assert.equal((await poll(409)).error, "terms_changed");
+        const held = paymentState(q);
+        assert.deepEqual([held.step, held.held, held.hold, held.proofs], [before.step, 1, reason, before.proofs]);
+        const retry = async () => assert.equal((await preview(await quote(), 200, action)).reason, "reconcile_previous_payment");
+        await retry();
+        await at(BigInt(q.deadline) + 1n);
+        db.exec("UPDATE pirate_v4_tlds SET enrollment_epoch=enrollment_epoch+1");
+        await retry();
+        assert.deepEqual(paymentState(q), held);
+      });
+    }
+  }
+
+  await scenario("a delayed observation restores a retired step and preserves its deadline conflict", async () => {
+    const { q, call, poll } = await changingTerms("paid");
+    const store = paymentStore(join(dir, "plans-" + sequence + ".sqlite"));
+    const observed = store.get(q.quoteId)!;
+    const fork = await testClient.snapshot();
+    await at(BigInt(q.deadline) + 1n);
+    assert.equal((await poll(409)).error, "deadline_expired");
+    assert.equal(paymentState(q).step, null);
+    await testClient.revert({ id: fork });
+    const hash = await execute(call);
+    store.hold(observed, "heads_unsettled");
+    const held = paymentState(q);
+    assert.deepEqual([held.conflict, held.hold, held.held, held.step],
+      ["deadline_expired", "heads_unsettled", 1, held.issued_step]);
+    assert.equal((await resume(q, hash, 200, "renew")).status, "complete");
+    assert.equal(paymentState(q).issued_step, null);
+    assert.equal(paymentState(q).held, 0);
+  });
+
+  await scenario("only an explicit hash can settle a renewal retired after expiry changed its terms", async () => {
+    const { q, call, poll, change } = await changingTerms("paid");
+    await change();
+    lag = undefined;
+    assert.equal((await poll(409)).error, "terms_changed");
+    const retired = paymentState(q);
+    const hash = await execute(call);
+    assert.equal((await poll(409)).error, "terms_changed");
+    assert.deepEqual(paymentState(q), retired);
+    assert.equal((await resume(q, hash, 200, "renew")).status, "complete");
+    assert.equal(paymentState(q).proofs, 1);
+    assert.equal(paymentState(q).issued_step, null);
+  });
+
+  await scenario("an allowance conflict after a confirmed approval cannot reuse that step", async () => {
+    const q = await buy();
+    const hash = await execute((await preview(q)).call);
+    await approve(1n);
+    assert.equal((await resume(q, hash, 409)).error, "allowance_changed");
+    const retired = paymentState(q);
+    assert.deepEqual([retired.step, retired.issued_step, retired.proofs, retired.held], [null, null, 1, 0]);
+    const reset = await execute((await preview(await buy())).call);
+    assert.equal((await resume(q, reset, 409)).error, "replacement_requires_review");
+    assert.equal((await resume(q, undefined, 409)).error, "allowance_changed");
+    assert.deepEqual(paymentState(q), retired);
+  });
+
   await scenario("approval exposure survives deadline and a reverted payment", async () => {
     const q = await buy();
     corrupt = "false";
@@ -981,6 +1133,7 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
       if (path === "claimed") {
         await at(BigInt(second.deadline) + 1n);
         assert.equal((await resume(first, hash, 409)).error, "deadline_expired");
+        assert.equal(paymentState(first).issued_step, null);
         winner = await buy();
       }
       const next = path === "claimed" ? await preview(winner) : await resume(first, hash);

@@ -98,8 +98,9 @@ function attachHint(plan: Plan, hint: Hex, store: ReturnType<typeof paymentStore
   const p = plan.progress;
   if (p.confirmed.some(proof => proof.hashTx === hint)) return plan;
   check(p.conflict !== "already_consumed", "already_consumed");
-  check(p.step && (!p.pending || p.pending === hint), "replacement_requires_review");
-  return p.pending ? plan : store.save(plan, { ...p, pending: hint });
+  const step = p.step ?? (p.conflict ? store.retiredStep(plan) : undefined);
+  check(step && (!p.pending || p.pending === hint), "replacement_requires_review");
+  return p.pending ? plan : store.save(plan, { ...p, step, pending: hint });
 }
 
 async function priorPayments(v: Awaited<ReturnType<typeof verifySharedSourceV4>>, store: ReturnType<typeof paymentStore>,
@@ -327,7 +328,10 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
       if (plan && error instanceof WriteIssue && error.status === 409 &&
           error.message !== "already_consumed" && error.message !== "progress_changed" &&
           (plan.progress.step || (next && next !== plan.progress))) {
-        store.save(plan, { ...(next ?? plan.progress), conflict: error.message });
+        const base = next ?? plan.progress;
+        // A later poll must not attribute a replacement's effects to a retired call.
+        const retired = !base.hold && !base.pending ? { ...base, step: undefined } : base;
+        store.save(plan, { ...retired, conflict: error.message });
       }
       throw error;
     }

@@ -36,18 +36,20 @@ function heldProgress(observed: Progress, current: Progress, reason: string, iss
     if (!last || (last.expiry === undefined && !last.reverted) || reason === "heads_unsettled" ||
         current.step || current.pending || current.conflict === "already_consumed") return;
   } else if (!isDeepStrictEqual(current.step, observed.step)) {
-    // A duplicate can be rejected while the observer is reading the chain.
+    // A conflict can retire the step while the observer is reading the chain.
     // Restore only its exact handoff, never a different or settled step.
-    if (current.step || current.conflict !== "already_consumed" || typeof issued !== "string") return;
+    if (current.step || !current.conflict || typeof issued !== "string") return;
     const step: Step = decode(issued);
     if (!isDeepStrictEqual(step, observed.step)) return;
-    return { ...current, step, conflict: undefined, hold: reason };
+    return { ...current, step, hold: reason,
+      conflict: current.conflict === "already_consumed" ? undefined : current.conflict };
   }
   return { ...current, hold: reason };
 }
 
 function issuedStep(previous: Progress, next: Progress) {
-  const step = next.step ?? (next.conflict === "already_consumed" ? previous.step : undefined);
+  const step = next.step ?? (next.conflict && next.confirmed.length === previous.confirmed.length
+    ? previous.step : undefined);
   return step ? encode(step) : null;
 }
 
@@ -129,6 +131,14 @@ export function paymentStore(path: string) {
       const row = getRow(db, quoteId);
       return row && readPlan(row);
     }),
+    // Only an explicit transaction hint can reopen a retired call for confirmation.
+    retiredStep(plan: Plan): Step | undefined {
+      return use(db => {
+        const row = getRow(db, plan.quoteId);
+        evidence(row && row.version === plan.version, "progress_changed");
+        return typeof row.issued_step === "string" ? decode(row.issued_step) : undefined;
+      });
+    },
     // A poll can change the version or attach a hash without resolving the
     // observed step. Merge uncertainty into that step under the write lock.
     hold(plan: Plan, reason: string) {
