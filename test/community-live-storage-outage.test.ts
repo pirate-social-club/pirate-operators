@@ -1175,3 +1175,266 @@ test("ordinary paid finishExpired with triedMedia and an unresolved feed intent 
   const live2Replay = await tr.readPlaylist(broadcast2);
   assert.ok(live2Replay && new TextDecoder().decode(live2Replay).includes("#EXT-X-ENDLIST"));
 });
+
+test("slow R2 reads past the slice cutoff do not consume media upload attempts", async (t) => {
+  const f = await setupBroadcast(t);
+  const tr0 = f.makeTransport();
+  await f.accept(tr0, "init.m4s", "init");
+  await f.accept(tr0, "segment-1.m4s", "piece-1");
+  await f.accept(tr0, "live.m3u8", manifest(1));
+  await tr0.drain(f.broadcast);
+  assert.equal(f.bee.feedPayloads.length, 1);
+
+  f.bee.setOffline(true);
+  await f.accept(tr0, "segment-2.m4s", "piece-2");
+  await f.accept(tr0, "live.m3u8", manifest(2));
+  await tr0.drain(f.broadcast);
+  await f.db
+    .prepare(
+      `UPDATE live_broadcasts
+       SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?)
+       WHERE community_id=? AND broadcast_id=?`,
+    )
+    .bind(Date.now() - 120_000, f.broadcast.communityId, f.broadcast.id)
+    .run();
+  await tr0.recover!();
+  tr0.close();
+
+  // Seed segment-2 at 479 attempts (1 attempt left before MEDIA_ATTEMPT_LIMIT = 480).
+  await f.db
+    .prepare(
+      `UPDATE live_swarm_publication_events SET status='failed', attempts=479, error='retry [retry_after=1]'
+       WHERE community_id=? AND broadcast_id=? AND path='segment-2.m4s'`,
+    )
+    .bind(f.broadcast.communityId, f.broadcast.id)
+    .run();
+  f.bee.setOffline(false);
+
+  let slowGet = true;
+  const slowMedia = new Proxy(f.media, {
+    get(target, prop, receiver) {
+      if (prop === "get") {
+        return async (key: string) => {
+          if (slowGet && key.endsWith("/segment-2.m4s")) {
+            // Delay past INTAKE_MS (6 s) so requestIO cancels before uploadFile starts.
+            await new Promise((r) => setTimeout(r, 7_000));
+          }
+          return target.get(key);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  const tr = f.makeTransport({ media: slowMedia });
+  await tr.recover!();
+
+  const afterSlow = await f.db
+    .prepare("SELECT status, attempts FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? AND path='segment-2.m4s'")
+    .bind(f.broadcast.communityId, f.broadcast.id)
+    .first<{ status: string; attempts: number }>();
+  assert.equal(afterSlow?.attempts, 479, "slow R2 read cut off before uploadFile must not increment attempts");
+  assert.equal(f.bee.feedPayloads.length, 1, "must not close at the gap while segment-2 still has its final attempt");
+
+  // Once R2 reads are fast again, segment-2 succeeds on attempt 480 and closes the complete 2-segment replay.
+  slowGet = false;
+  await tr.recover!();
+  const afterFast = await f.db
+    .prepare("SELECT status, attempts FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? AND path='segment-2.m4s'")
+    .bind(f.broadcast.communityId, f.broadcast.id)
+    .first<{ status: string; attempts: number }>();
+  assert.deepEqual(afterFast, { status: "confirmed", attempts: 480 });
+  const replay = f.bee.resolvePlaylist(f.bee.feedPayloads.at(-1)!);
+  assert.ok(replay.includes("#EXT-X-ENDLIST"));
+  assert.equal([...replay.matchAll(/#EXTINF:/g)].length, 2);
+});
+
+test("ordinary paid recovery never closes at the gap while attempt 480 is uploading under an active lease", async (t) => {
+  const f = await setupBroadcast(t);
+  const tr = f.makeTransport();
+  await f.accept(tr, "init.m4s", "init");
+  await f.accept(tr, "segment-1.m4s", "piece-1");
+  await f.accept(tr, "live.m3u8", manifest(1));
+  await tr.drain(f.broadcast);
+  assert.equal(f.bee.feedPayloads.length, 1);
+
+  f.bee.setOffline(true);
+  await f.accept(tr, "segment-2.m4s", "piece-2");
+  await f.accept(tr, "live.m3u8", manifest(2));
+  await tr.drain(f.broadcast);
+  await f.db
+    .prepare(
+      `UPDATE live_broadcasts
+       SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?)
+       WHERE community_id=? AND broadcast_id=?`,
+    )
+    .bind(Date.now() - 120_000, f.broadcast.communityId, f.broadcast.id)
+    .run();
+  await tr.recover!();
+  f.bee.setOffline(false);
+
+  // Another worker currently holds the lease and is running attempt 480.
+  await f.db
+    .prepare(
+      `UPDATE live_swarm_publication_events SET status='uploading', attempts=480, reference=NULL, error=NULL
+       WHERE community_id=? AND broadcast_id=? AND path='segment-2.m4s'`,
+    )
+    .bind(f.broadcast.communityId, f.broadcast.id)
+    .run();
+  await f.db
+    .prepare("UPDATE live_swarm_publications SET lease_owner='other-worker', lease_expires_at_ms=? WHERE community_id=? AND broadcast_id=?")
+    .bind(Date.now() + 60_000, f.broadcast.communityId, f.broadcast.id)
+    .run();
+
+  await tr.recover!();
+  const duringLease = await f.db
+    .prepare("SELECT status, attempts FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? AND path='segment-2.m4s'")
+    .bind(f.broadcast.communityId, f.broadcast.id)
+    .first<{ status: string; attempts: number }>();
+  assert.deepEqual(duringLease, { status: "uploading", attempts: 480 }, "active lease must never be settled to failed");
+  assert.equal(f.bee.feedPayloads.length, 1, "competing recovery must not close at the gap while attempt 480 is running");
+
+  // Once the other worker's lease expires without confirming, recovery settles it to failed and closes at the gap.
+  await f.db
+    .prepare("UPDATE live_swarm_publications SET lease_owner=NULL, lease_expires_at_ms=0 WHERE community_id=? AND broadcast_id=?")
+    .bind(f.broadcast.communityId, f.broadcast.id)
+    .run();
+  await tr.recover!();
+  const afterLease = await f.db
+    .prepare("SELECT status, attempts FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? AND path='segment-2.m4s'")
+    .bind(f.broadcast.communityId, f.broadcast.id)
+    .first<{ status: string; attempts: number }>();
+  assert.deepEqual(afterLease, { status: "failed", attempts: 480 });
+  assert.equal(f.bee.feedPayloads.length, 2);
+  const replay = f.bee.resolvePlaylist(f.bee.feedPayloads.at(-1)!);
+  assert.ok(replay.includes("#EXT-X-ENDLIST"));
+  assert.equal([...replay.matchAll(/#EXTINF:/g)].length, 1);
+});
+
+test("End renews a media segment left uploading at 480 attempts once storage returns", async (t) => {
+  const f = await setupBroadcast(t);
+  const tr = f.makeTransport();
+  await f.accept(tr, "init.m4s", "init");
+  await f.accept(tr, "segment-1.m4s", "piece-1");
+  await f.accept(tr, "live.m3u8", manifest(1));
+  await tr.drain(f.broadcast);
+
+  f.bee.setOffline(true);
+  await f.accept(tr, "segment-2.m4s", "piece-2");
+  await f.accept(tr, "live.m3u8", manifest(2, true));
+  await tr.drain(f.broadcast);
+
+  // Simulate 480 prior hangs leaving segment-2 uploading with an expired lease, then storage recovers.
+  await f.db
+    .prepare(
+      `UPDATE live_swarm_publication_events SET status='uploading', attempts=480, reference=NULL, error=NULL
+       WHERE community_id=? AND broadcast_id=? AND path='segment-2.m4s'`,
+    )
+    .bind(f.broadcast.communityId, f.broadcast.id)
+    .run();
+  await f.db
+    .prepare("UPDATE live_swarm_publications SET lease_owner=NULL, lease_expires_at_ms=0 WHERE community_id=? AND broadcast_id=?")
+    .bind(f.broadcast.communityId, f.broadcast.id)
+    .run();
+  f.bee.setOffline(false);
+
+  await tr.finalize(f.broadcast, f.captureId);
+  const status = await tr.status(f.broadcast);
+  assert.ok(status.finalSequence !== undefined, "End must seal the replay after renewing the 480-attempt segment");
+  const replayBytes = await tr.readPlaylist(f.broadcast);
+  assert.ok(replayBytes);
+  const replayText = new TextDecoder().decode(replayBytes);
+  assert.ok(replayText.includes("#EXT-X-ENDLIST"));
+  assert.equal([...replayText.matchAll(/#EXTINF:/g)].length, 2, "every accepted piece must be in the replay");
+});
+
+test("ordinary paid recovery completes an unresolved feed resend under 2 s absence checks (7.5 s total) in one turn", async (t) => {
+  const f = await setupBroadcast(t);
+  const tr = f.makeTransport();
+  await f.accept(tr, "init.m4s", "init");
+  await f.accept(tr, "segment-1.m4s", "piece-1");
+  await f.accept(tr, "live.m3u8", manifest(1));
+  await f.accept(tr, "segment-2.m4s", "piece-2");
+  await tr.drain(f.broadcast);
+  assert.equal(f.bee.feedPayloads.length, 1);
+
+  // Compute the exact rewritten payload for manifest(2) and journal an unresolved feed upload at slot 1 past SOC_QUIET_MS.
+  const refs = new Map(
+    (await f.db
+      .prepare("SELECT path, reference FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? AND kind='media'")
+      .bind(f.broadcast.communityId, f.broadcast.id)
+      .all<{ path: string; reference: string }>()).results.map((r) => [r.path, r.reference]),
+  );
+  const rawPl2 = manifest(2);
+  const rewrittenPl2 = rawPl2
+    .replace('URI="init.m4s"', `URI="${GATEWAY}/bzz/${refs.get("init.m4s")}/"`)
+    .replace("segment-1.m4s", `${GATEWAY}/bzz/${refs.get("segment-1.m4s")}/`)
+    .replace("segment-2.m4s", `${GATEWAY}/bzz/${refs.get("segment-2.m4s")}/`);
+  const pl2Bytes = bytes(rawPl2);
+  const pl2Seq = 5;
+  const now = Date.now();
+  await f.media.put(
+    `live/${f.broadcast.communityId}/broadcast/${f.broadcast.id}/swarm-version/${String(pl2Seq).padStart(8, "0")}/live.m3u8`,
+    pl2Bytes,
+    { customMetadata: { ingestsha256: sha(pl2Bytes) } },
+  );
+  await f.db
+    .prepare(
+      `INSERT INTO live_swarm_publication_events
+       (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts,ingest_sha256,capture_completed_at_ms,feed_index,payload_sha256,error)
+       VALUES(?,?,?,?,?,'uploading',?,?,1,?,?,?,?,?)`,
+    )
+    .bind(
+      f.broadcast.communityId, f.broadcast.id, pl2Seq, "live.m3u8", "playlist",
+      pl2Bytes.byteLength, now, sha(pl2Bytes), now, slotHex(1), sha(bytes(rewrittenPl2)),
+      `swarm_paid_soc_outstanding@${now - 35_000}`,
+    )
+    .run();
+  await f.db
+    .prepare("UPDATE live_swarm_publications SET next_sequence=?, lease_owner=NULL, lease_expires_at_ms=0 WHERE community_id=? AND broadcast_id=?")
+    .bind(pl2Seq + 1, f.broadcast.communityId, f.broadcast.id)
+    .run();
+  await f.db
+    .prepare(
+      `UPDATE live_broadcasts
+       SET admission_state='ended',
+           broadcast_json=json_set(broadcast_json,'$.state','ended','$.endReason','grace_expired','$.endedAtMs',?,'$.replayPending',json('true'),'$.recovery',json(?))
+       WHERE community_id=? AND broadcast_id=?`,
+    )
+    .bind(now, JSON.stringify({ source: 3, closing: pl2Seq + 1 }), f.broadcast.communityId, f.broadcast.id)
+    .run();
+
+  // Delay each exact-slot absence check by 2 s (3 checks + 0.5 s + 1.0 s = 7.5 s) and SOC upload by 2 s.
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const req = new Request(input, init);
+    const url = new URL(req.url);
+    if (url.origin === NODE && (url.pathname.startsWith("/chunks/") || url.pathname.startsWith("/soc/"))) {
+      await new Promise<void>((resolve, reject) => {
+        if (req.signal.aborted) { reject(req.signal.reason); return; }
+        const timer = setTimeout(resolve, 2_000);
+        req.signal.addEventListener("abort", () => { clearTimeout(timer); reject(req.signal.reason); }, { once: true });
+      });
+    }
+    return origFetch(req);
+  };
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  await tr.recover!();
+
+  const pl2Row = await f.db
+    .prepare("SELECT status, feed_index FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? AND sequence=?")
+    .bind(f.broadcast.communityId, f.broadcast.id, pl2Seq)
+    .first<{ status: string; feed_index: string | null }>();
+  assert.deepEqual(pl2Row, { status: "confirmed", feed_index: slotHex(1) },
+    "unresolved feed intent must complete resend within one ordinary recovery turn under 7.5 s absence checks");
+  const finalRow = await f.db
+    .prepare("SELECT broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?")
+    .bind(f.broadcast.communityId, f.broadcast.id)
+    .first<{ broadcast_json: string }>();
+  assert.equal((JSON.parse(finalRow!.broadcast_json) as { replayPending?: boolean }).replayPending, undefined);
+  const replay = f.bee.resolvePlaylist(f.bee.feedPayloads.at(-1)!);
+  assert.ok(replay.includes("#EXT-X-ENDLIST"));
+  assert.equal([...replay.matchAll(/#EXTINF:/g)].length, 2);
+});

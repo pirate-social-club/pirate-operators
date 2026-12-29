@@ -1055,6 +1055,30 @@ export function createSwarmLiveTransport(
   async function payloadMatches(writer: LiveFeedWriter, indexHex: string | undefined, expectedSha256: string | undefined) {
     return (await payloadState(writer, indexHex, expectedSha256)) === "match";
   }
+  // A media row left "uploading" after its lease expired is an interrupted
+  // attempt, equivalent to "failed" (retryable below MEDIA_ATTEMPT_LIMIT,
+  // exhausted at or above it). Never touch a row whose lease is still active.
+  async function settleAbandonedMediaUploads(broadcast: Pick<LiveBroadcastView, "communityId" | "id">) {
+    const now = Date.now();
+    await db.prepare(
+      `UPDATE live_swarm_publication_events
+       SET status='failed',
+           error=CASE WHEN attempts<${MEDIA_ATTEMPT_LIMIT}
+             THEN COALESCE(error,'swarm_media_upload_timeout') || ' [retry_after=' || ? || ']'
+             ELSE COALESCE(error,'swarm_media_upload_timeout') END
+       WHERE community_id=? AND broadcast_id=? AND kind='media' AND status='uploading'
+         AND EXISTS (SELECT 1 FROM live_swarm_publications p
+           WHERE p.community_id=live_swarm_publication_events.community_id
+             AND p.broadcast_id=live_swarm_publication_events.broadcast_id
+             AND p.final_sequence IS NULL AND p.lease_expires_at_ms<=?)`,
+    ).bind(now, broadcast.communityId, broadcast.id, now).run();
+  }
+  const mediaRecoverable = (row: EventRow) =>
+    row.kind === "media" && (
+      row.status === "pending" ||
+      row.status === "uploading" ||
+      (row.status === "failed" && row.attempts < MEDIA_ATTEMPT_LIMIT && RETRY_AFTER.test(row.error ?? ""))
+    );
   async function publishMedia(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow) {
     for (;;) {
       if (runtime.slice?.signal.aborted || !(await hasLease(broadcast, runtime))) return;
@@ -1064,12 +1088,17 @@ export function createSwarmLiveTransport(
         await finishEvent(broadcast, runtime, current.sequence, { status: "failed", error: current.error ?? "swarm_media_upload_timeout" });
         return;
       }
-      await markUploading(broadcast, runtime, current);
+      let dispatched = false;
       try {
         const object = await bucket.get(versionKey(broadcast.communityId, broadcast.id, current));
         if (!object) throw new Error("swarm_versioned_media_missing");
         const bytes = new Uint8Array(await object.arrayBuffer());
-        const uploaded = await uploadFile(MEDIA_UPLOAD_MS, await postageFor(broadcast), bytes, current.path,
+        const batch = await postageFor(broadcast);
+        requestIO(runtime);
+        if (closed || runtime.slice?.signal.aborted || scheduledExhausted()) return;
+        await markUploading(broadcast, runtime, current);
+        dispatched = true;
+        const uploaded = await uploadFile(MEDIA_UPLOAD_MS, batch, bytes, current.path,
           current.path.endsWith(".m4s") || current.path.endsWith(".mp4") ? "video/mp4" : "application/octet-stream", runtime);
         if (closed) return;
         try {
@@ -1087,6 +1116,9 @@ export function createSwarmLiveTransport(
         const message = errorMessage(error);
         if (message === LEASE_LOST || runtime.slice?.signal.aborted || scheduledExhausted() ||
             (scheduled && error instanceof CommunityError && error.code === "live_paid_writer_invalid")) return;
+        if (!dispatched) {
+          await markUploading(broadcast, runtime, current).catch(() => undefined);
+        }
         const latest = await event(broadcast, row.sequence);
         if (latest?.status === "confirmed") {
           runtime.mediaConfirmedVersion++;
@@ -1094,7 +1126,7 @@ export function createSwarmLiveTransport(
           return;
         }
         const attempts = latest?.attempts ?? RETRIES;
-        const failed = attempts % RETRIES === 0;
+        const failed = attempts >= MEDIA_ATTEMPT_LIMIT || attempts % RETRIES === 0;
         await finishEvent(broadcast, runtime, current.sequence, failed
           ? { status: "failed", error: withRetryAfter(message, attempts) }
           : { status: "pending", error: message });
@@ -1152,13 +1184,19 @@ export function createSwarmLiveTransport(
       if (options?.waitUntil) await reconcileAdmission(broadcast).catch(() => undefined);
       else queueAdmissionRecovery(broadcast, runtime);
     };
+    // An ordinary bounded slice needs room for three 2 s absence checks + 1.5 s
+    // waits (7.5 s) plus the resend call and settle window (10 s), or it leaves
+    // the entire resend step to the next turn instead of missing it every round.
+    const RESEND_CHECK_MS = 8_000, RESEND_CALL_MS = 10_000;
+    if (!scheduled && runtime.slice && runtime.slice.expires - Date.now() < RESEND_CHECK_MS + RESEND_CALL_MS) return;
     let absent = false;
     for (let attempt = 0; attempt < RETRIES; attempt++) {
       if (attempt) {
         if (scheduled && Date.now() + 500 * attempt >= scheduled.deadlineMs - SETTLE_MS) return;
         await sleep(500 * attempt);
       }
-      if (closed || scheduledExhausted() || intakeClosed(runtime) || !(await hasLease(broadcast, runtime))) return;
+      if (closed || scheduledExhausted() || runtime.slice?.signal.aborted ||
+          (scheduled && intakeClosed(runtime)) || !(await hasLease(broadcast, runtime))) return;
       // A node can search the network for several seconds before it reports a
       // missing chunk. Scheduled recovery has no request limit and can wait.
       const result = scheduled
@@ -1187,7 +1225,9 @@ export function createSwarmLiveTransport(
       const payload = await journaledPayload(broadcast, row, state);
       if (payload === undefined) return;
       const batch = await postageFor(broadcast);
-      requestIO(runtime);
+      if (scheduled) requestIO(runtime);
+      else if (runtime.slice && (closed || runtime.slice.signal.aborted || Date.now() >= runtime.slice.expires - RESEND_CALL_MS))
+        throw new Error(LEASE_LOST);
       await dispatchMarker(broadcast, runtime, row.sequence, feedIndex, payloadSha256, row.error!, outstandingMarker());
       const writer = writerFor(state, runtime);
       if (closed) return;
@@ -1592,9 +1632,10 @@ export function createSwarmLiveTransport(
     let backoff = 125;
     const minTurn = scheduled ? SCHEDULED_RESERVE_MS : MIN_TURN_MS;
     const pendingFilter = (scheduled || "paidOwner" in config)
-      ? `(e.status='pending' OR (e.status='uploading' AND (e.kind<>'media' OR e.attempts<${MEDIA_ATTEMPT_LIMIT})) OR (e.kind='media' AND e.status='failed' AND e.attempts<${MEDIA_ATTEMPT_LIMIT} AND e.error LIKE '% [retry_after=%]'))`
+      ? `(e.status IN ('pending','uploading') OR (e.kind='media' AND e.status='failed' AND e.attempts<${MEDIA_ATTEMPT_LIMIT} AND e.error LIKE '% [retry_after=%]'))`
       : "e.status IN ('pending','uploading')";
     while (!closed && !scheduledSignal?.aborted && Date.now() + minTurn < deadline) {
+      await settleAbandonedMediaUploads(broadcast);
       const state = await db.prepare(
         `SELECT p.lease_expires_at_ms AS expires FROM live_swarm_publications p
          WHERE p.community_id=? AND p.broadcast_id=? AND p.final_sequence IS NULL
@@ -2128,6 +2169,7 @@ export function createSwarmLiveTransport(
   // them once more, within one request's time. Playlists without a slot are settled
   // as the close does it: the closing playlist names every piece that is stored.
   async function storeLastMedia(broadcast: Recoverable, capture: HostCapture) {
+    await settleAbandonedMediaUploads(broadcast);
     const now = Date.now();
     await db.prepare(
       `UPDATE live_swarm_publication_events SET attempts=0,
@@ -2150,6 +2192,7 @@ export function createSwarmLiveTransport(
   async function expireCapture(broadcast: Recoverable, revision: number, admitted: boolean) {
     const capture = broadcast.hostCapture;
     if (!capture || !captureExpired(capture, Date.now())) return false;
+    await settleAbandonedMediaUploads(broadcast);
     let state = await publication(broadcast);
     let rows = await events(broadcast);
     let triedMedia = false;
@@ -2346,6 +2389,7 @@ export function createSwarmLiveTransport(
       const held = `EXISTS (SELECT 1 FROM live_broadcasts b WHERE b.community_id=? AND b.broadcast_id=?
         AND b.admission_state='live' AND json_extract(b.broadcast_json,'$.hostCapture.id')=?)`;
       const args = [broadcast.communityId, broadcast.id, capture.id];
+      await settleAbandonedMediaUploads(broadcast);
       await reopenFeedIntent(broadcast, held, args);
       // A playlist without a slot was never written to the feed. Only the newest one
       // is sent again. An older one is settled here, in the same step: a recovery turn
@@ -2573,15 +2617,10 @@ export function createSwarmLiveTransport(
       if (current === undefined) return;
       revision = current;
     }
+    await settleAbandonedMediaUploads(broadcast);
     let rows = await events(broadcast);
     const retainPaidMedia = scheduled || "paidOwner" in config;
-    const hasPendingMedia = (list: readonly EventRow[]) =>
-      list.some(row => row.kind === "media" && (
-        row.status === "pending" ||
-        (row.status === "uploading" && row.attempts < MEDIA_ATTEMPT_LIMIT) ||
-        (row.status === "failed" && row.attempts < MEDIA_ATTEMPT_LIMIT && RETRY_AFTER.test(row.error ?? ""))
-      ));
-    const pumpPaidMedia = retainPaidMedia && !opts?.triedMedia && hasPendingMedia(rows);
+    const pumpPaidMedia = retainPaidMedia && !opts?.triedMedia && rows.some(mediaRecoverable);
     if (!boundary.intent && (unresolvedFeedIntent(rows) || pumpPaidMedia)) {
       // The usual feed rules apply: read the exact slot first, and repeat only
       // the same bytes after the quiet period. Nothing else is left to publish.
@@ -2594,9 +2633,10 @@ export function createSwarmLiveTransport(
       const runtime = runtimeFor(broadcast);
       await pump(broadcast, runtime, undefined, scheduled ? scheduled.deadlineMs : "paidOwner" in config ? Date.now() + DISPATCH_MS : undefined);
       await waitForRuntime(runtime);
-      rows = await events(broadcast);
     }
-    if (!boundary.intent && (unresolvedFeedIntent(rows) || (retainPaidMedia && hasPendingMedia(rows)) || expired() || scheduledExhausted())) return;
+    await settleAbandonedMediaUploads(broadcast);
+    rows = await events(broadcast);
+    if (!boundary.intent && (unresolvedFeedIntent(rows) || (retainPaidMedia && rows.some(mediaRecoverable)) || expired() || scheduledExhausted())) return;
     if (scheduledExhausted()) return;
     // A write settled after expiry is the newest recording. It is settled before
     // the closing intent is saved, so later turns select the same source.
@@ -3006,7 +3046,11 @@ export function createSwarmLiveTransport(
       const duplicate = async (existing: Record<string, unknown>) => {
         await requireOpen();
         if (playlist) await reopenFeedIntent(input.broadcast, open, openArgs()).catch(() => undefined);
-        const prior = eventRow(existing);
+        let prior = eventRow(existing);
+        if (prior.kind === "media" && prior.status === "uploading") {
+          await settleAbandonedMediaUploads(input.broadcast);
+          prior = (await event(input.broadcast, prior.sequence)) ?? prior;
+        }
         if (prior.status === "failed") {
           const reset = await db.prepare(
             `UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
@@ -3239,6 +3283,7 @@ export function createSwarmLiveTransport(
           WHERE b.community_id=p.community_id AND b.broadcast_id=p.broadcast_id
           AND b.admission_state IN ('ended','unpublished'))` : ""})`;
       // Every End gives failed media a fresh set of attempts, without a delay.
+      await settleAbandonedMediaUploads(broadcast);
       await db.prepare(
         `UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
          WHERE community_id=? AND broadcast_id=? AND kind='media' AND status='failed' ${fence} AND ${unsealed}`,
