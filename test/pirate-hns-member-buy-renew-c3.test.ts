@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { createWalletClient, decodeEventLog, decodeFunctionData, encodeFunctionResult, erc20Abi, getAddress, http, numberToHex,
-  parseAbi, zeroAddress, type Address, type Hex } from "viem";
+  maxUint256, parseAbi, zeroAddress, type Address, type Hex } from "viem";
 import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
 import { sharedRegistryV4Abi as abi } from "../packages/community-names/v4-source.ts";
 import { sharedNameKeyFor, sharedNamespaceIdFor, sharedTokenIdFor } from "../packages/community-names/v4-codec.ts";
@@ -397,6 +397,12 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
       assert.equal(paymentState(current).proofs, 1);
       assert.equal((await poll(409)).error, "terms_changed");
       assert.deepEqual(paymentState(q), retired);
+      assert.equal((await resume(q, hash, 409, action)).error, "transaction_mismatch");
+      const rejected = paymentState(q);
+      assert.deepEqual([rejected.pending, rejected.conflict, rejected.step, rejected.issued_step, rejected.held, rejected.proofs],
+        [null, "terms_changed", null, issued, 0, 0]);
+      assert.equal((await poll(409)).error, "terms_changed");
+      assert.equal(paymentState(current).proofs, 1);
       async function retry() {
         const fresh = await renew(1, label);
         assert.equal(fresh.terms.expiry, done.confirmed[0].expiry);
@@ -409,6 +415,118 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
       await retry();
     });
   }
+
+  for (const state of ["active", "retired", "held", "held after conflict"]) {
+    await scenario("a mined mismatch permits the real hash when the renewal is " + state, async () => {
+      const { q, call, poll, change, label } = await changingTerms("paid");
+      const issued = paymentState(q).step;
+      const held = state.startsWith("held");
+      const conflict = state === "retired" || state === "held after conflict";
+      if (held) {
+        const fork = await testClient.snapshot();
+        await execute(call);
+        assert.equal((await poll()).reason, "missing_transaction_hash");
+        await testClient.revert({ id: fork });
+      }
+      if (conflict) {
+        await change();
+        lag = undefined;
+        assert.equal((await poll(409)).error, "terms_changed");
+      }
+      const wrong = await write("setSalesEnabled", false);
+      const real = await execute(call);
+      assert.equal((await resume(q, wrong, 409, "renew")).error, "transaction_mismatch");
+      const row = paymentState(q);
+      assert.deepEqual([row.pending, row.step, row.issued_step, row.held, row.hold, row.proofs],
+        [null, held ? issued : null, issued, Number(held), held ? "missing_transaction_hash" : null, 0]);
+      assert.equal(row.conflict, conflict ? "terms_changed" : held ? null : "transaction_mismatch");
+      if (!held) assert.equal((await poll(409)).error, row.conflict);
+      assert.equal((await resume(q, real, 200, "renew")).status, "complete");
+      const done = paymentState(q);
+      assert.deepEqual([done.proofs, done.held, done.pending, done.issued_step], [1, 0, null, null]);
+      const retry = async () => assert.equal((await preview(await renew(1, label), 200, "renew")).status, "ready");
+      await retry();
+      await at(BigInt(q.deadline) + 1n);
+      await retry();
+      db.exec("UPDATE pirate_v4_tlds SET enrollment_epoch=enrollment_epoch+1");
+      await retry();
+    });
+  }
+
+  await scenario("a receipt above safe stays pending until it can be checked for mismatch", async () => {
+    const { q, call, safe, poll } = await changingTerms("paid");
+    lag = safe;
+    const hash = await execute(call);
+    assert.equal((await resume(q, hash, 200, "renew")).reason, "receipt_unconfirmed");
+    const pending = paymentState(q);
+    assert.deepEqual([pending.pending, pending.held], [hash, 1]);
+    lag = undefined;
+    assert.equal((await poll()).status, "complete");
+  });
+
+  for (const mode of ["registration", "paid", "free"]) {
+    for (const source of ["incoming transfer", "signer top-up"]) {
+      await scenario(mode + " stays unheld during " + source, async () => {
+        const other = createWalletClient({ account: memberB, chain: testClient.chain, transport: http(stack.rpcUrl) });
+        if (source === "incoming transfer") {
+          await other.writeContract({ address: paymentToken, abi: parseAbi(["function mint(address,uint256)"]),
+            functionName: "mint", args: [memberB.address, unit] });
+          await stack.settle();
+        }
+        const { q, action, quote, call, safe, poll } = await changingTerms(mode);
+        const before = paymentState(q);
+        lag = safe;
+        if (source === "incoming transfer") {
+          await other.writeContract({ address: paymentToken, abi: erc20Abi, functionName: "transfer", args: [signer, unit] });
+          await stack.settle();
+        } else await fund(unit);
+        const wait = await poll();
+        assert.deepEqual([wait.status, wait.reason], ["waiting", "heads_unsettled"]);
+        assert.deepEqual(paymentState(q), before);
+        lag = undefined;
+        const retry = await poll();
+        assert.deepEqual(retry.call, call);
+        assert.equal(BigInt(retry.balance), BigInt(q.balance) + unit);
+        const fresh = async () => assert.equal((await preview(await quote(), 200, action)).status, "ready");
+        await fresh();
+        await at(BigInt(q.deadline) + 1n);
+        assert.equal((await poll(409)).error, "deadline_expired");
+        assert.equal(paymentState(q).held, 0);
+        await fresh();
+        db.exec("UPDATE pirate_v4_tlds SET enrollment_epoch=enrollment_epoch+1");
+        await fresh();
+      });
+    }
+
+    await scenario(mode + " execution with unchanged allowance still holds during balance lag", async () => {
+      if (mode !== "free") await approve(maxUint256);
+      const { q, action, call, safe, poll } = await changingTerms(mode, false);
+      lag = safe;
+      const hash = await execute(call);
+      await fund(unit);
+      const allowance = await publicClient.readContract({ address: paymentToken, abi: erc20Abi,
+        functionName: "allowance", args: [signer, registry] });
+      assert.equal(allowance, mode === "free" ? 0n : maxUint256);
+      assert.equal((await poll()).reason, "heads_unsettled");
+      const row = paymentState(q);
+      assert.deepEqual([row.held, row.hold], [1, "heads_unsettled"]);
+      lag = undefined;
+      assert.equal((await resume(q, hash, 200, action)).status, "complete");
+      assert.equal(paymentState(q).held, 0);
+    });
+  }
+
+  await scenario("a failed final pin during balance lag still holds the unsigned payment", async () => {
+    const { q, safe, poll } = await changingTerms("registration");
+    lag = safe;
+    rollbackAtFinish = await testClient.snapshot();
+    await fund(unit);
+    provisionalHeight = numberToHex((await publicClient.getBlock()).number);
+    assert.equal((await poll(503)).error, "source_unavailable");
+    assert.equal(rollbackAtFinish, undefined);
+    const row = paymentState(q);
+    assert.deepEqual([row.held, row.hold], [1, "checkpoint_unconfirmed"]);
+  });
 
   for (const mode of ["registration", "paid"]) {
     for (const reason of ["checkpoint_unconfirmed", "heads_unsettled", "missing_transaction_hash"]) {

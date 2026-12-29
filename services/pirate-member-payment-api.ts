@@ -259,18 +259,18 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
           funds(v, v.reader, asset, order.signer), funds(v, latest, asset, order.signer),
         ]);
         evidence(money.allowance === tip.allowance, "heads_unsettled");
-        const outstanding = next?.step;
-        // An approval cannot move funds. Wait for an unrelated balance change
-        // without requiring a hash for a step that has not taken effect.
-        const unsignedApproval = outstanding?.allowance === money.allowance &&
-          (outstanding.method === "approve" || outstanding.method === "reset");
-        if (money.balance !== tip.balance && (!outstanding || unsignedApproval)) {
+        allowance = money.allowance;
+        // A deposit can change the balance, and a payment can leave allowance
+        // unchanged. Check the issued call's effects before waiting on balance.
+        if (plan && next?.step && !next.pending) {
+          await checkUnreported(v, latest, plan, next.step, allowance);
+          if (historicalHold(next.hold)) next = { ...next, hold: undefined };
+        }
+        if (money.balance !== tip.balance) {
           await finish();
           if (plan && next && !plan.progress.pending && next !== plan.progress) store.save(plan, next);
           return json({ status: "waiting", reason: "heads_unsettled", ...pins, approvalWarning });
         }
-        evidence(money.balance === tip.balance, "heads_unsettled");
-        allowance = money.allowance;
         if (!plan) {
           const current = await terms(v, latest, row, order);
           const end = (current.action === "buy" ? current.authorityValidUntil : current.graceEnd) - 1n;
@@ -289,10 +289,6 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
         requireV4(next, "missing_progress");
         const last = next.confirmed.at(-1);
         if (last?.reverted) throw new WriteIssue(409, "reverted");
-        if (next.step && !next.pending) {
-          await checkUnreported(v, latest, plan, next.step, allowance);
-          if (historicalHold(next.hold)) next = { ...next, hold: undefined };
-        }
         // Price or eligibility can change without the issued call taking effect.
         effectsChecked = true;
         if (next.conflict) throw new WriteIssue(409, next.conflict);
@@ -329,9 +325,13 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
           error.message !== "already_consumed" && error.message !== "progress_changed" &&
           (plan.progress.step || (next && next !== plan.progress))) {
         const base = next ?? plan.progress;
-        // A later poll must not attribute a replacement's effects to a retired call.
-        const retired = !base.hold && !base.pending ? { ...base, step: undefined } : base;
-        store.save(plan, { ...retired, conflict: error.message });
+        // A proven mismatch disqualifies only the hint. Keep independent
+        // evidence and the original conflict so the real hash can still settle.
+        const mismatch = error.message === "transaction_mismatch";
+        const pending = mismatch ? undefined : base.pending;
+        const conflict = mismatch && (base.hold || base.conflict) ? base.conflict : error.message;
+        const step = base.hold || pending ? base.step : undefined;
+        store.save(plan, { ...base, pending, step, conflict });
       }
       throw error;
     }
