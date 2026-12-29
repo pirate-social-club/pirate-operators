@@ -1,7 +1,7 @@
 // Isolated local preview entrypoint connecting ManageNames (#821) and UsernamesSetup (#880)
 // to real C1a, C1b, and C2 HTTP handlers on a local disposable Anvil V5 stack.
 import { render } from "@solidjs/web";
-import { For, Show, createMemo, createSignal, onMount } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import {
   buildC2EntranceProbeChanges,
   buildC2GiftChanges,
@@ -201,9 +201,12 @@ function PreviewApp() {
     }
   }
 
-  onMount(() => {
-    void refreshAll();
-  });
+  createEffect(
+    () => true,
+    () => {
+      void refreshAll();
+    },
+  );
 
   const findRecipient: FindRecipient = (typed: string) => {
     const query = typed.trim();
