@@ -707,23 +707,22 @@ export function createSwarmLiveTransport(
   })();
   const bucket: R2Bucket = !scheduled ? rawBucket : new Proxy(rawBucket, {
     get(target, prop) {
-      if (prop === "get") return async (key: string, opts?: R2GetOptions) => {
-        const object = await boundLocal(() => target.get(key, opts));
+      if (prop === "get") return async (...args: Parameters<R2Bucket["get"]>) => {
+        const object = await boundLocal(() => target.get(...args));
         if (!object) return null;
         return new Proxy(object, {
           get(obj, p) {
-            if (p === "arrayBuffer") return () => boundLocal(() => obj.arrayBuffer());
-            if (p === "text") return () => boundLocal(() => obj.text());
+            if (p === "arrayBuffer" && "arrayBuffer" in obj) return () => boundLocal(() => obj.arrayBuffer());
+            if (p === "text" && "text" in obj) return () => boundLocal(() => obj.text());
             const v = Reflect.get(obj, p, obj);
             return typeof v === "function" ? v.bind(obj) : v;
           },
         });
       };
       if (prop === "head") return (key: string) => boundLocal(() => target.head(key));
-      if (prop === "put") return (key: string, value: Parameters<R2Bucket["put"]>[1], opts?: R2PutOptions) =>
-        boundLocal(() => target.put(key, value, opts));
+      if (prop === "put") return (...args: Parameters<R2Bucket["put"]>) => boundLocal(() => target.put(...args));
       if (prop === "delete") return (keys: string | string[]) => boundLocal(() => target.delete(keys));
-      if (prop === "list") return (opts?: R2ListOptions) => boundLocal(() => target.list(opts));
+      if (prop === "list") return (...args: Parameters<R2Bucket["list"]>) => boundLocal(() => target.list(...args));
       const value = Reflect.get(target, prop, target);
       return typeof value === "function" ? value.bind(target) : value;
     },
