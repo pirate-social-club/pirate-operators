@@ -7,7 +7,7 @@ import { parseSharedRegistrySourceV4, verifySharedSourceV4, type SharedV4SourceO
   from "../packages/community-names/v4-source.ts";
 import { agreed, funds, latestReader, terms, verifyAsset, YEAR, type Asset, type Order }
   from "../packages/community-names/member-payment-terms.ts";
-import { paymentStore, type CheckedPayment, type Consent, type Plan, type Progress, type Scope }
+import { historicalHold, paymentStore, type CheckedPayment, type Consent, type Plan, type Progress, type Scope }
   from "../packages/community-names/member-payment-store.ts";
 import { checkUnreported, confirm, drift, nextStep, simulate, verifyHistory } from "../packages/community-names/member-payment-evidence.ts";
 import { claimsSnapshot, reminders, selection } from "../packages/community-names/member-payment-reminders.ts";
@@ -102,10 +102,6 @@ function attachHint(plan: Plan, hint: Hex, store: ReturnType<typeof paymentStore
   return p.pending ? plan : store.save(plan, { ...p, pending: hint });
 }
 
-function historicalHold(reason?: string) {
-  return reason === "receipt_unconfirmed" || reason === "checkpoint_orphaned";
-}
-
 async function priorPayments(v: Awaited<ReturnType<typeof verifySharedSourceV4>>, store: ReturnType<typeof paymentStore>,
                              plan: Plan) {
   const verified: CheckedPayment[] = [];
@@ -130,7 +126,7 @@ async function priorPayments(v: Awaited<ReturnType<typeof verifySharedSourceV4>>
       }
     } catch (error) {
       if (!(error instanceof WriteIssue)) throw error;
-      if (!pending && !hold) store.save(prior, { ...prior.progress, hold: error.message });
+      if (!pending) store.hold(prior, error.message);
       throw new WriteIssue(202, "reconcile_previous_payment");
     }
   }
@@ -218,13 +214,12 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
           // A provisional effect may disappear even between reading latest
           // and verifying its pin. Persist uncertainty before surfacing 503.
           if (plan && (plan.progress.step || plan.progress.confirmed.length) && !plan.progress.pending) {
-            store.save(plan, { ...plan.progress, hold: "checkpoint_unconfirmed" });
+            store.hold(plan, "checkpoint_unconfirmed");
           }
           throw error;
         } finally {
           finished = true;
-          await recheck();
-          checked = true;
+          try { await recheck(); } finally { checked = true; }
         }
       }
       try {
@@ -312,22 +307,24 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
         }
         plan = store.save(plan, call ? { ...next, step } : next, accepted.consent, verified);
         return json({ status: call ? "ready" : "insufficient_funds", ...review(plan), ...pins, ...money, call });
+      } catch (error) {
+        // Preserve evidence before final verification or loss of access can
+        // mask it. A conflict or another quote's hold is not new evidence.
+        if (plan && error instanceof WriteIssue && error.status === 202 &&
+            error.message !== "reconcile_previous_payment" && error.message !== "progress_changed" &&
+            (plan.progress.step || plan.progress.confirmed.length) && !plan.progress.pending) {
+          store.hold(plan, error.message);
+        }
+        throw error;
       } finally {
         if (!finished) await finish();
       }
     } catch (error) {
       if (!checked) await recheck();
-      if (plan && error instanceof WriteIssue && error.message !== "progress_changed") {
-        const p = plan.progress;
-        // Waiting for another quote's hold must not create a second hold.
-        if (error.status === 202 && error.message !== "reconcile_previous_payment" &&
-            (p.step || p.confirmed.length) && !p.pending && p.hold !== error.message &&
-            (!p.hold || historicalHold(p.hold))) {
-          store.save(plan, { ...p, hold: error.message });
-        }
-        if (error.status === 409 && (p.step || (next && next !== p)) && error.message !== "already_consumed") {
-          store.save(plan, { ...(next ?? p), conflict: error.message });
-        }
+      if (plan && error instanceof WriteIssue && error.status === 409 &&
+          error.message !== "already_consumed" && error.message !== "progress_changed" &&
+          (plan.progress.step || (next && next !== plan.progress))) {
+        store.save(plan, { ...(next ?? plan.progress), conflict: error.message });
       }
       throw error;
     }

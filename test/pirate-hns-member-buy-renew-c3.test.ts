@@ -13,6 +13,7 @@ import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
 import { sharedRegistryV4Abi as abi } from "../packages/community-names/v4-source.ts";
 import { sharedNameKeyFor, sharedNamespaceIdFor, sharedTokenIdFor } from "../packages/community-names/v4-codec.ts";
 import { claimTypedDataV4, type SharedV4QuoteSnapshot } from "../packages/community-names/v4-claims.ts";
+import { paymentStore } from "../packages/community-names/member-payment-store.ts";
 import { memberPaymentApi, type MemberPaymentOptions } from "../services/pirate-member-payment-api.ts";
 
 const communityId: Hex = `0x${"ab".repeat(32)}`;
@@ -77,6 +78,7 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
   let lag: Hex | undefined, corrupt: "false" | "orphan" | "transfer" | "outage" | "generation" | undefined;
   let submitted: Hex | undefined, rollbackAtFinish: Hex | undefined;
   let provisionalHeight: Hex | undefined;
+  let beforeSafeRead: (() => Promise<void>) | undefined;
   const relay = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -87,7 +89,12 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
       return void res.writeHead(403).end();
     }
     // Deterministic finality, including the exact second of a boundary.
-    if (method === "eth_getBlockByNumber" && params[0] === "safe") params[0] = lag ?? "latest";
+    if (method === "eth_getBlockByNumber" && params[0] === "safe") {
+      const hook = beforeSafeRead;
+      beforeSafeRead = undefined;
+      await hook?.();
+      params[0] = lag ?? "latest";
+    }
     if (corrupt === "outage") return void res.writeHead(503).end("private detail");
     if (rollbackAtFinish && method === "eth_getBlockByNumber" && params[0] === provisionalHeight) {
       await testClient.revert({ id: rollbackAtFinish });
@@ -179,7 +186,7 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     sequence++;
     try { await run(); } finally {
       lag = corrupt = submitted = rollbackAtFinish = undefined;
-      provisionalHeight = undefined;
+      provisionalHeight = beforeSafeRead = undefined;
       db.exec("DELETE FROM pirate_v5_indexed_blocks; DELETE FROM pirate_v5_tokens; UPDATE pirate_v4_tlds SET backfilled_block=NULL");
       await testClient.revert({ id: snapshot });
     }
@@ -312,6 +319,99 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
       assert.equal((await preview(q, 200, action)).status, "waiting");
     });
   }
+
+  for (const mode of ["poll saves first", "hold saves first", "session expires", "wallet unlinks"]) {
+    await scenario("provisional renewal survives final authentication when " + mode, async () => {
+      await write("gift", "dock", signer);
+      await approve(100n * unit);
+      const q = await renew(1, "dock");
+      const { call } = await preview(q, 200, "renew");
+      const poll = (authenticate: MemberPaymentOptions["authenticate"], status = 200) =>
+        request("renew-resume", { quoteId: q.quoteId }, status, { authenticate });
+      const reached = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let reads = 0;
+      const early = mode.endsWith("saves first") ? poll(async () => {
+        if (++reads === 2) {
+          reached.resolve();
+          await release.promise;
+        }
+        return session;
+      }) : undefined;
+      if (early) await reached.promise;
+      const fork = await testClient.snapshot();
+      lag = numberToHex((await publicClient.getBlock()).number);
+      await execute(call);
+      // The later request has loaded the plan by its first safe read. Let the
+      // older poll write either here or during the later request's final check.
+      const finishEarly = async () => { release.resolve(); await early; };
+      if (mode === "poll saves first") beforeSafeRead = finishEarly;
+      const status = mode === "session expires" ? 401 : mode === "wallet unlinks" ? 403 : 200;
+      let checks = 0;
+      const result = await poll(async () => {
+        if (++checks === 1) return session;
+        if (mode === "hold saves first") await finishEarly();
+        if (status === 401) return null;
+        return status === 403 ? { ...session, linkedWallets: [] } : session;
+      }, status);
+      assert.equal(checks, 2);
+      if (early) {
+        assert.equal(reads, 2);
+        if (mode === "poll saves first") assert.deepEqual((await early).call, call);
+        else assert.equal((await early).reason, "progress_changed");
+        assert.equal(result.reason, "heads_unsettled");
+      } else {
+        assert.deepEqual(result, { status: "error", error: status === 401 ? "unauthenticated" : "forbidden" });
+      }
+      assert.equal(paymentState(q).hold, "heads_unsettled");
+      assert.equal(paymentState(q).held, 1);
+      await testClient.revert({ id: fork });
+      lag = undefined;
+      await at(BigInt(q.latestBlock.timestamp) + 30n);
+      const fresh = await renew(1, "dock");
+      assert.notEqual(fresh.quoteId, q.quoteId);
+      assert.equal(fresh.terms.proposedExpiry, q.terms.proposedExpiry);
+      assert.equal((await preview(fresh, 200, "renew")).reason, "reconcile_previous_payment");
+    });
+  }
+
+  await scenario("a delayed hold cannot replace a newer step or a settled payment", async () => {
+    const store = paymentStore(join(dir, "plans-" + sequence + ".sqlite"));
+    const q = await buy();
+    const approval = await preview(q);
+    const first = store.get(q.quoteId)!;
+    const registration = await resume(q, await execute(approval.call));
+    const second = store.get(q.quoteId)!;
+    store.hold(first, "heads_unsettled");
+    assert.deepEqual(store.get(q.quoteId), second);
+    assert.equal((await resume(q, await execute(registration.call))).status, "complete");
+    const done = store.get(q.quoteId)!;
+    store.hold(second, "missing_transaction_hash");
+    assert.deepEqual(store.get(q.quoteId), done);
+    assert.equal(paymentState(q).held, 0);
+  });
+
+  await scenario("a delayed hold retains a concurrent duplicate hint and survives its rejection", async () => {
+    const store = paymentStore(join(dir, "plans-" + sequence + ".sqlite"));
+    const { first, second, call } = await matchingCalls("buy");
+    const stale = store.get(second.quoteId)!;
+    const owned = await execute(call);
+    assert.equal((await resume(first, owned)).call.method, "register");
+    corrupt = "outage";
+    await resume(second, owned, 503);
+    corrupt = undefined;
+    store.hold(stale, "missing_transaction_hash");
+    const held = paymentState(second);
+    assert.equal(held.pending, owned);
+    assert.equal(held.hold, "missing_transaction_hash");
+    store.hold(stale, "receipt_unconfirmed");
+    store.hold(stale, "heads_unsettled");
+    assert.deepEqual(paymentState(second), held);
+    assert.equal((await resume(second, undefined, 409)).error, "already_consumed");
+    assert.equal(paymentState(second).pending, null);
+    assert.equal(paymentState(second).hold, "missing_transaction_hash");
+    assert.equal((await preview(await buy())).reason, "reconcile_previous_payment");
+  });
 
   await scenario("a reorg during final verification cannot erase a provisional hold", async () => {
     const q = await buy();

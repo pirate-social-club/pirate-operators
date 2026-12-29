@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import type { Address, Hex } from "viem";
 import { check, evidence, WriteIssue } from "./operator-write-intent.ts";
 import type { Asset, Enrollment, Order, Terms } from "./member-payment-terms.ts";
@@ -20,6 +21,17 @@ export type Progress = {
 };
 export type Plan = Quote & { quoteId: Hex; consent?: Consent; progress: Progress; version: number };
 export type CheckedPayment = { plan: Plan; progress: Progress };
+
+export function historicalHold(reason?: string) {
+  return reason === "receipt_unconfirmed" || reason === "checkpoint_orphaned";
+}
+
+function shouldHold(observed: Progress, current: Progress, reason: string) {
+  if (current.hold === reason || (current.hold && !historicalHold(current.hold))) return false;
+  if (current.confirmed.length !== observed.confirmed.length) return false;
+  if (observed.step) return isDeepStrictEqual(current.step, observed.step);
+  return observed.confirmed.length > 0 && !current.step && !current.pending;
+}
 
 function encode(value: unknown) {
   return JSON.stringify(value, (_, v) => typeof v === "bigint" ? { $integer: String(v) } : v);
@@ -83,14 +95,30 @@ export function paymentStore(path: string) {
       db.close();
     }
   }
-  function get(quoteId: Hex): Plan | undefined {
-    return use(db => {
-      const row = db.prepare("SELECT * FROM member_payment WHERE id=?").get(quoteId);
-      return row && readPlan(row);
-    });
+  function get(db: DatabaseSync, quoteId: Hex): Plan | undefined {
+    const row = db.prepare("SELECT * FROM member_payment WHERE id=?").get(quoteId);
+    return row && readPlan(row);
   }
   return {
-    get,
+    get: (quoteId: Hex) => use(db => get(db, quoteId)),
+    // A poll can change the version or attach a hash without resolving the
+    // observed step. Merge uncertainty into that step under the write lock.
+    hold(plan: Plan, reason: string) {
+      use(db => {
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          const current = get(db, plan.quoteId);
+          if (current && shouldHold(plan.progress, current.progress, reason)) {
+            db.prepare("UPDATE member_payment SET progress=?, held_payment=?, version=version+1 WHERE id=?")
+              .run(encode({ ...current.progress, hold: reason }), paymentKey(current), plan.quoteId);
+          }
+          db.exec("COMMIT");
+        } catch (error) {
+          db.exec("ROLLBACK");
+          throw error;
+        }
+      });
+    },
     priors: (plan: Plan) => use(db => priors(db, plan)),
     quote(quote: Quote) {
       const id = digest(quote);
