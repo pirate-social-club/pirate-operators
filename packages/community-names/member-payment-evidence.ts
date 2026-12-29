@@ -7,7 +7,7 @@ import { check, evidence, WriteIssue } from "./operator-write-intent.ts";
 import { sharedRegistryV4Abi as abi, type PinnedV4Reader } from "./v4-source.ts";
 import { requireV4 } from "./v4-codec.ts";
 import type { Pin, Plan, Proof, Step } from "./member-payment-store.ts";
-import { tokenState, YEAR } from "./member-payment-terms.ts";
+import { agreed, tokenState, YEAR } from "./member-payment-terms.ts";
 
 export function nextStep(plan: Plan, allowance: bigint, latest: PinnedV4Reader): Step {
   const { number, hash } = latest.block;
@@ -93,6 +93,28 @@ async function verifyEffects(v: Verified, plan: Plan, step: Step, receipt: Trans
 export async function canonical(v: Verified, pin: Pin) {
   const block = await v.reader.client.getBlock({ blockNumber: pin.number });
   evidence(block.hash === pin.hash && block.number === pin.number, "checkpoint_orphaned");
+}
+
+// Check for an already executed handoff before evaluating fresh eligibility.
+// A matching effect only justifies a hold. It can never substitute for proof.
+export async function checkUnreported(v: Verified, latest: PinnedV4Reader, plan: Plan, step: Step, allowance: bigint) {
+  await canonical(v, step.baseline);
+  const { terms, scope, order } = plan;
+  if (step.method === "approve" || step.method === "reset" || terms.totalCost > 0n) {
+    evidence(allowance === step.allowance, "missing_transaction_hash");
+  }
+  if (step.method === "approve" || step.method === "reset") return;
+  const observed = await agreed(v, latest, async reader => {
+    const read = <T>(name: string, ...args: unknown[]) =>
+      reader.read(scope.registry, v.abi, name, args) as Promise<T>;
+    if (terms.action === "renew") {
+      const expiry = await read<bigint>("expiresAt", terms.tokenId);
+      return expiry >= terms.proposedExpiry;
+    }
+    const [, generation] = await read<[bigint, bigint, number]>("currentToken", scope.namespaceId, terms.label);
+    return generation >= terms.generation && await read<Hex>("registrant", terms.tokenId) === order.signer;
+  });
+  evidence(!observed, "missing_transaction_hash");
 }
 
 export async function confirm(v: Verified, plan: Plan, step: Step, hash: Hex, last?: Proof): Promise<Proof> {

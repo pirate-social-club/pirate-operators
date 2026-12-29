@@ -1,10 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
-import { erc20Abi, getAddress, zeroAddress, type Address, type Hex } from "viem";
+import { erc20Abi, getAddress, toFunctionSelector, zeroAddress, type Address, type Hex } from "viem";
 import { check, evidence, WriteIssue } from "./operator-write-intent.ts";
 import type { Verified } from "./operator-policy-read.ts";
 import { NOT_FOR_SALE } from "./tld-admission.ts";
 import type { AuthorityStateV4 } from "./v4-claims.ts";
-import { NameStatusV5, requireV4, sharedNameKeyFor, sharedTokenIdFor } from "./v4-codec.ts";
+import { NameStatusV5, requireV4, sharedNameKeyFor, sharedTokenIdFor, V4RegistryError } from "./v4-codec.ts";
 import { PinnedV4Reader, type SharedV4SourceOptions } from "./v4-source.ts";
 
 export const YEAR = 31_536_000n;
@@ -82,11 +82,19 @@ export async function tokenState(v: Verified, reader: PinnedV4Reader, tokenId: b
 async function facts(v: Verified, reader: PinnedV4Reader, row: Enrollment, order: Order) {
   const { namespaceId: ns } = row;
   const read = registryRead(v, reader);
-  const authority = await read<AuthorityStateV4>("authority", ns);
+  const authority = await read<AuthorityStateV4>("authority", ns).catch(error => {
+    if (error instanceof V4RegistryError && error.code === "rpc_error" &&
+        error.message.includes(toFunctionSelector("NamespaceUnknown()"))) return null;
+    throw error;
+  });
+  if (!authority?.tld || authority.revision === 0n) return null;
   requireV4(authority.tld === row.tld, "identity_mismatch");
   if (order.action === "renew") {
-    const token = await tokenState(v, reader, order.tokenId);
-    return { action: "renew", opened: authority.opened, token } as const;
+    const state = await tokenState(v, reader, order.tokenId);
+    if (!state) return { action: "renew", token: null } as const;
+    // Other durations may become available as chain time advances.
+    const { availableYears, ...token } = state;
+    return { action: "renew", token, eligible: authority.opened && availableYears.includes(order.years) } as const;
   }
   const { label, years } = order;
   const [paid, sale, policy, successor, current, reserved, prices] = await Promise.all([
@@ -101,14 +109,18 @@ async function facts(v: Verified, reader: PinnedV4Reader, row: Enrollment, order
     paid, sale, policyRevision: policy.revision, successor: successor.active, current, reserved, prices, label } as const;
 }
 
-export async function terms(v: Verified, latest: PinnedV4Reader, row: Enrollment, order: Order) {
+export async function terms(v: Verified, latest: PinnedV4Reader, row: Enrollment, order: Order, reviewed = false) {
   const f = await agreed(v, latest, reader => facts(v, reader, row, order));
   const { signer, years } = order;
+  check(f, order.action === "buy" ? "not_purchasable" : "not_renewable");
   if (f.action === "renew") {
     const { token } = f;
     if (!token || token.namespaceId !== row.namespaceId) throw new WriteIssue(404, "token_not_found");
-    check(f.opened && token.availableYears.includes(years), "not_renewable");
-    if (token.registrant !== signer) throw new WriteIssue(403, "not_registrant");
+    check(f.eligible, "not_renewable");
+    if (token.registrant !== signer) {
+      if (reviewed) throw new WriteIssue(409, "terms_changed");
+      throw new WriteIssue(403, "not_registrant");
+    }
     return { action: f.action, ...token, proposedExpiry: token.expiry + BigInt(years) * YEAR,
       totalCost: BigInt(years) * token.annualRenewalPrice };
   }

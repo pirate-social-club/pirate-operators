@@ -7,11 +7,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { createWalletClient, decodeFunctionData, encodeFunctionResult, erc20Abi, getAddress, http, numberToHex,
+import { createWalletClient, decodeEventLog, decodeFunctionData, encodeFunctionResult, erc20Abi, getAddress, http, numberToHex,
   parseAbi, zeroAddress, type Address, type Hex } from "viem";
 import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
 import { sharedRegistryV4Abi as abi } from "../packages/community-names/v4-source.ts";
-import { sharedNameKeyFor, sharedTokenIdFor } from "../packages/community-names/v4-codec.ts";
+import { sharedNameKeyFor, sharedNamespaceIdFor, sharedTokenIdFor } from "../packages/community-names/v4-codec.ts";
 import { claimTypedDataV4, type SharedV4QuoteSnapshot } from "../packages/community-names/v4-claims.ts";
 import { memberPaymentApi, type MemberPaymentOptions } from "../services/pirate-member-payment-api.ts";
 
@@ -120,14 +120,14 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
   const session = { subjectId: "member", sessionWallet: memberB.address, linkedWallets: [signer, signer],
     csrfValid: true };
   async function request(route: string, body?: unknown, code = 200, patch: Partial<MemberPaymentOptions> = {},
-                         method = body === undefined ? "GET" : "POST") {
+                         method = body === undefined ? "GET" : "POST", tld = "fleet") {
     const options: MemberPaymentOptions = {
       claimsDbPath, paymentsDbPath: join(dir, "plans-" + sequence + ".sqlite"), communityId,
       sourceOptions: { ...await stack.sourceOptions(), rpcUrl: endpoint.href, rpcRetry: { maxRetries: 0 } },
       usdm: { chainId: 31337, address: paymentToken, decimals: 6 },
       entranceLabel: () => "club", authenticate: async () => session, ...patch,
     };
-    const path = route === "reminders" ? route : "tlds/fleet/" + route;
+    const path = route === "reminders" ? route : "tlds/" + tld + "/" + route;
     const req = new Request(origin + "/api/pirate-names/member/" + path, { method,
       headers: { origin, cookie: "session=fixture", "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body) });
@@ -314,6 +314,162 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     await stack.settle();
     assert.equal((await resume(q)).status, "waiting");
     assert.equal((await preview(await buy())).status, "waiting");
+  });
+
+  for (const action of ["buy", "renew"]) {
+    await scenario("settled " + action + " with a lost hash blocks a second payment until reconciliation", async () => {
+      if (action === "renew") await write("gift", "dock", signer);
+      const q = action === "buy" ? await buy() : await renew(1, "dock");
+      const approval = await preview(q, 200, action);
+      assert.equal(approval.call.method, "approve");
+      const payment = await resume(q, await execute(approval.call), 200, action);
+      assert.equal(payment.call.method, action === "buy" ? "register" : "renew");
+      const hash = await execute(payment.call);
+      const waiting = await resume(q, undefined, 200, action);
+      assert.equal(waiting.status, "waiting");
+      assert.equal(waiting.reason, "missing_transaction_hash");
+      const fresh = await renew(1, "dock");
+      assert.equal((await preview(fresh, 200, "renew")).reason, "reconcile_previous_payment");
+      assert.equal((await resume(q, hash, 200, action)).status, "complete");
+      assert.equal((await preview(fresh, 200, "renew")).status, "ready");
+    });
+  }
+
+  await scenario("lost hashes are recognized even without an allowance change", async () => {
+    await approve(25n * unit);
+    const q = await buy();
+    const hash = await execute((await preview(q)).call);
+    await approve(25n * unit);
+    assert.equal((await resume(q)).reason, "missing_transaction_hash");
+    assert.equal((await resume(q, hash)).status, "complete");
+    await write("gift", "ship", signer);
+    const free = await renew();
+    const extension = await execute((await preview(free, 200, "renew")).call);
+    assert.equal((await resume(free, undefined, 200, "renew")).reason, "missing_transaction_hash");
+    assert.equal((await resume(free, extension, 200, "renew")).status, "complete");
+  });
+
+  await scenario("settled reset and approval need their hashes before the next handoff", async () => {
+    await approve(1n);
+    const q = await buy();
+    let next = await preview(q);
+    for (const value of ["0", "25000000"]) {
+      assert.equal(next.call.method, "approve");
+      assert.equal(next.call.args[1], value);
+      const hash = await execute(next.call);
+      assert.equal((await resume(q)).reason, "missing_transaction_hash");
+      next = await resume(q, hash);
+    }
+    assert.equal(next.call.method, "register");
+  });
+
+  await scenario("a transfer after handoff remains a conflict without a matching renewal", async () => {
+    await write("gift", "ship", signer);
+    const q = await renew();
+    assert.equal((await preview(q, 200, "renew")).call.method, "renew");
+    await stack.writeReg(5, "transferFrom", [signer, memberB.address, id("ship")]);
+    await stack.settle();
+    assert.equal((await resume(q, undefined, 409, "renew")).error, "terms_changed");
+  });
+
+  await scenario("a shorter intervening renewal remains a conflict", async () => {
+    await write("gift", "ship", signer);
+    const q = await renew(2);
+    assert.equal((await preview(q, 200, "renew")).call.method, "renew");
+    await stack.writeReg(6, "renew", [id("ship"), 1, 0n, BigInt(q.deadline)]);
+    await stack.settle();
+    assert.equal((await resume(q, undefined, 409, "renew")).error, "terms_changed");
+  });
+
+  await scenario("opening a fifth year between pins preserves a one-year review and approval", async () => {
+    await write("gift", "dock", signer);
+    await approve(25n * unit);
+    await stack.writeReg(5, "renew", [id("dock"), 5, 25n * unit, (await stack.currentNow()) + 600n]);
+    const boundary = (await read("expiresAt", id("dock")) as bigint) - 5n * year;
+    await at(boundary - 100n);
+    await renew(5, "dock", 409);
+    const q = await renew(1, "dock");
+    const approval = await preview(q, 200, "renew");
+    assert.equal(approval.call.method, "approve");
+    const approved = await execute(approval.call);
+    lag = numberToHex((await publicClient.getBlock()).number);
+    await at(boundary);
+    assert.equal((await renew(5, "dock")).reason, "heads_unsettled");
+    const pay = await resume(q, approved, 200, "renew");
+    assert.equal(pay.call.method, "renew");
+    lag = undefined;
+    assert.equal((await renew(5, "dock")).status, "quote");
+    assert.deepEqual((await resume(q, undefined, 200, "renew")).call, pay.call);
+    assert.equal((await resume(q, await execute(pay.call), 200, "renew")).status, "complete");
+  });
+
+  await scenario("safe settlement survives later balance changes and concurrent read-only replays", async () => {
+    await approve(25n * unit);
+    const q = await buy();
+    const hash = await execute((await preview(q)).call);
+    lag = numberToHex((await publicClient.getBlock()).number);
+    await fund(3n * unit);
+    await approve(1n);
+    const done = await resume(q, hash);
+    assert.equal(done.status, "complete");
+    assert.equal(done.balance, String(478n * unit));
+    assert.equal(done.allowance, "1");
+    const plans = new DatabaseSync(join(dir, "plans-" + sequence + ".sqlite"), { readOnly: true });
+    try {
+      const version = () => plans.prepare("SELECT version FROM member_payment WHERE id=?").get(q.quoteId)!.version;
+      const before = version();
+      const reads = await Promise.all([resume(q), resume(q, hash)]);
+      for (const replay of reads) assert.deepEqual(replay, done);
+      assert.equal(version(), before);
+    } finally { plans.close(); }
+    assert.equal((await buy(1, "reef")).reason, "heads_unsettled");
+  });
+
+  await scenario("an enrolled but unopened namespace has no paid actions", async () => {
+    db.prepare(`INSERT INTO pirate_v4_tlds (tld,namespace_id,sort_order,claims_enabled,retired,updated_at_ms)
+      VALUES ('staged',?,1,0,0,0)`).run(sharedNamespaceIdFor("staged"));
+    try {
+      const buyBody = { signer, label: "dock", years: 1 };
+      const renewBody = { signer, tokenId: String(id("dock")), years: 1 };
+      assert.equal((await request("buy-quote", buyBody, 409, {}, "POST", "staged")).error, "not_purchasable");
+      assert.equal((await request("renew-quote", renewBody, 409, {}, "POST", "staged")).error, "not_renewable");
+    } finally { db.exec("DELETE FROM pirate_v4_tlds WHERE tld='staged'"); }
+  });
+
+  await scenario("reminders reject a checkpoint committed during the enrollment read", async () => {
+    const b = await publicClient.getBlock();
+    db.exec("PRAGMA journal_mode=WAL");
+    try {
+      db.prepare("UPDATE pirate_v4_tlds SET backfilled_block=?").run(String(b.number));
+      let advance = true;
+      const result = await request("reminders", undefined, 409, { entranceLabel: () => {
+        if (advance) {
+          advance = false;
+          db.prepare("INSERT INTO pirate_v5_indexed_blocks VALUES (?,31337,?,?,?,?,?,?,0)")
+            .run(communityId, registry.toLowerCase(), stack.source.deployment.blockNumber,
+              b.number, b.hash, b.parentHash, b.timestamp);
+        }
+        return "club";
+      } });
+      assert.equal(result.error, "index_changed");
+      assert.equal((await request("reminders")).indexUpToDate, true);
+    } finally { db.exec("PRAGMA journal_mode=DELETE"); }
+  });
+
+  await scenario("a sale with matching registration fields cannot settle a register call", async () => {
+    await write("setSeller", signer, true);
+    await approve(25n * unit);
+    const q = await buy();
+    assert.equal((await preview(q)).call.method, "register");
+    const sale = await stack.writeReg(5, "sell", [ns, "dock", 1, signer, 25n * unit]);
+    await stack.settle();
+    const registered = sale.logs.filter(log => getAddress(log.address) === getAddress(registry))
+      .map(log => decodeEventLog({ abi, data: log.data, topics: log.topics }))
+      .find(event => event.eventName === "NameRegistered")?.args as unknown as Record<string, unknown>;
+    assert.ok(registered);
+    assert.deepEqual([registered.label, registered.recipient, registered.payer, registered.primaryPrice, registered.cost],
+      ["dock", signer, signer, 25n * unit, 25n * unit]);
+    assert.equal((await resume(q, sale.transactionHash, 409)).error, "transaction_mismatch");
   });
 
   await scenario("an unrelated registration event cannot settle the payment", async () => {

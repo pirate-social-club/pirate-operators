@@ -9,8 +9,8 @@ import { agreed, funds, latestReader, terms, verifyAsset, YEAR, type Asset, type
   from "../packages/community-names/member-payment-terms.ts";
 import { paymentStore, type Consent, type Plan, type Progress, type Scope }
   from "../packages/community-names/member-payment-store.ts";
-import { canonical, confirm, drift, nextStep, simulate, verifyHistory } from "../packages/community-names/member-payment-evidence.ts";
-import { enrollments, holdings, reminders, selection } from "../packages/community-names/member-payment-reminders.ts";
+import { checkUnreported, confirm, drift, nextStep, simulate, verifyHistory } from "../packages/community-names/member-payment-evidence.ts";
+import { claimsSnapshot, reminders, selection } from "../packages/community-names/member-payment-reminders.ts";
 
 export interface MemberPaymentOptions {
   claimsDbPath: string;
@@ -131,8 +131,8 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
     const deployment = { chainId: source.chainId, registry: getAddress(source.registry),
       deploymentBlock: source.deployment.blockNumber, communityId: options.communityId.toLowerCase() as Hex };
     const asset = { ...options.usdm, address: getAddress(options.usdm.address) };
-    const rows = enrollments(path, deployment, entranceLabel);
-    const index = tld ? undefined : holdings(path, deployment, wallets);
+    const snapshot = () => claimsSnapshot(path, deployment, entranceLabel, tld ? undefined : wallets);
+    const { rows, index } = snapshot();
     const row = rows.find(r => r.tld === tld);
     let scope: Scope | undefined, order: Order | undefined, consent: Consent | undefined;
     if (tld) {
@@ -162,10 +162,10 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
 
     async function recheck() {
       if (!equal(account, await member(options, request))) throw new WriteIssue(403, "forbidden");
-      const current = enrollments(path, deployment, entranceLabel);
-      if (index) check(equal(rows, current) && equal(index, holdings(path, deployment, wallets)), "index_changed");
+      const current = snapshot();
+      if (index) check(equal({ rows, index }, current), "index_changed");
       else {
-        const active = current.find(r => r.tld === tld);
+        const active = current.rows.find(r => r.tld === tld);
         check(active && active.enrollmentEpoch === row?.enrollmentEpoch && active.entrance === row.entrance);
       }
     }
@@ -200,6 +200,24 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
           return json({ ...result, ...pins, asset });
         }
         requireV4(row && order && scope, "invalid_config");
+        if (plan) {
+          await verifyHistory(v, plan);
+          const p = plan.progress;
+          next = p;
+          if (p.pending && p.step) {
+            const proof = await confirm(v, plan, p.step, p.pending, p.confirmed.at(-1));
+            next = { confirmed: [...p.confirmed, proof] };
+          }
+          const last = next.confirmed.at(-1);
+          if (last?.expiry !== undefined) {
+            // The canonical receipt settles payment. Later funds are display only.
+            const money = await funds(v, latest, asset, order.signer);
+            const changed = await drift(v, latest, plan, last.expiry);
+            await finish();
+            if (next !== p) plan = store.save(plan, next);
+            return json({ status: "complete", ...review(plan), ...pins, ...money, drift: changed });
+          }
+        }
         const money = await agreed(v, latest, reader => funds(v, reader, asset, order.signer));
         allowance = money.allowance;
         if (!plan) {
@@ -217,31 +235,16 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
           return json({ status: "quote", ...pins, ...money, ...review({ ...quote, quoteId, progress: { confirmed: [] }, version: 0 }) });
         }
 
-        await verifyHistory(v, plan);
-        const p = plan.progress;
-        next = p;
-        if (p.pending && p.step) {
-          const proof = await confirm(v, plan, p.step, p.pending, p.confirmed.at(-1));
-          next = { confirmed: [...p.confirmed, proof] };
-        }
+        requireV4(next, "missing_progress");
         const last = next.confirmed.at(-1);
         if (last?.reverted) throw new WriteIssue(409, "reverted");
-        if (last?.expiry !== undefined) {
-          const changed = await drift(v, latest, plan, last.expiry);
-          await finish();
-          plan = store.save(plan, next);
-          return json({ status: "complete", ...review(plan), ...pins, ...money, drift: changed });
-        }
+        if (next.step && !next.pending) await checkUnreported(v, latest, plan, next.step, allowance);
         if (next.conflict) throw new WriteIssue(409, next.conflict);
         check(latest.block.timestamp <= plan.deadline, "deadline_expired");
-        const current = await terms(v, latest, row, order);
+        const current = await terms(v, latest, row, order, true);
         check(equal(plan.terms, current), "terms_changed");
         if (last) check(allowance === (last.method === "reset" ? 0n : current.totalCost), "allowance_changed");
         evidence(!next.hold, next.hold);
-        if (next.step) {
-          await canonical(v, next.step.baseline);
-          evidence(next.step.allowance === allowance, "missing_transaction_hash");
-        }
         const accepted = { ...plan, consent: plan.consent ?? consent };
         const step = next.step ?? nextStep(accepted, allowance, latest);
         const call = money.balance >= current.totalCost ? await simulate(latest, accepted, step) : undefined;
@@ -258,7 +261,7 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
       if (!checked) await recheck();
       if (plan && plan.progress.step && error instanceof WriteIssue && error.message !== "progress_changed") {
         const progress = next ?? plan.progress;
-        if (error.status === 202 && !progress.pending) store.save(plan, { ...progress, hold: error.message });
+        if (error.status === 202 && progress.step && !progress.pending) store.save(plan, { ...progress, hold: error.message });
         if (error.status === 409) store.save(plan, { ...progress, conflict: error.message });
       }
       throw error;
