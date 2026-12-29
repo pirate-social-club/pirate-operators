@@ -609,6 +609,141 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
     assert.deepEqual([row.held, row.hold, row.observed, row.pending], [1, "checkpoint_unconfirmed", null, null]);
   });
 
+  for (const mode of ["above safe", "hashless", "free", "registration", "funded pending", "funded hashless"]) {
+    for (const max of mode === "registration" || mode === "free" ? [false] : [false, true]) {
+      for (const reenroll of mode.startsWith("funded") ? [false] : [false, true]) {
+        const title = mode + (max ? " with maximum allowance" : "") + (reenroll ? " after re-enrollment" : "");
+        await scenario("alternate preview protects " + title, async () => {
+          const action = mode === "registration" ? "buy" : "renew";
+          const label = mode === "free" ? "ship" : "reef";
+          if (action === "renew") await write("gift", label, signer);
+          if (mode !== "free") await approve(max ? maxUint256 : 100n * unit);
+          const quote = () => action === "buy" ? buy(1, label) : renew(1, label);
+          const offer = (q: { quoteId: Hex }) => preview(q, 200, action);
+          let other;
+          if (mode.startsWith("funded")) {
+            await wallet.writeContract({ address: paymentToken, abi: erc20Abi, functionName: "transfer",
+              args: [memberB.address, 500n * unit] });
+            await stack.settle();
+            other = await quote();
+            assert.equal((await offer(other)).status, "insufficient_funds");
+            assert.equal(paymentState(other).step, null);
+            assert.ok(paymentStore(join(dir, "plans-" + sequence + ".sqlite")).get(other.quoteId)?.consent);
+            await fund(500n * unit);
+          }
+          lag = numberToHex((await publicClient.getBlock()).number);
+          const above = mode === "above safe";
+          if (above) await testClient.mine({ blocks: 1 });
+          const q = await quote();
+          assert.equal(BigInt(q.latestBlock.number), BigInt(lag) + BigInt(above));
+          const { call } = await offer(q);
+          assert.equal(call.method, action === "buy" ? "register" : "renew");
+          const pending = above || mode === "funded pending";
+          if (pending) {
+            const wait = await resume(q, await unrelatedHash(), 200, action);
+            assert.equal(wait.reason, above ? "checkpoint_orphaned" : "receipt_unconfirmed");
+            assert.equal(paymentState(q).observed, null);
+          } else await testClient.mine({ blocks: 1 });
+          if (reenroll) db.exec("UPDATE pirate_v4_tlds SET enrollment_epoch=enrollment_epoch+1");
+          other ??= await quote();
+          assert.notEqual(other.quoteId, q.quoteId);
+          const fork = await testClient.snapshot();
+          const tx = await fixedTransaction(call);
+          const real = await wallet.sendTransaction(tx);
+          await stack.settle();
+          assert.equal((await publicClient.getTransactionReceipt({ hash: real })).status, "success");
+          assert.equal((await offer(other)).reason, "reconcile_previous_payment");
+          const seen = paymentState(q);
+          assert.deepEqual([seen.observed, seen.hold, seen.held],
+            pending ? ["heads_unsettled", null, 1] : [null, "heads_unsettled", 1]);
+          assert.equal((await offer(other)).reason, "reconcile_previous_payment");
+          assert.deepEqual(paymentState(q), seen);
+
+          await testClient.revert({ id: fork });
+          lag = undefined;
+          await at(BigInt(q.latestBlock.timestamp) + 30n);
+          assert.equal((await offer(await quote())).reason, "reconcile_previous_payment");
+          const held = paymentState(q);
+          assert.deepEqual([held.observed, held.hold, held.held], [null, "heads_unsettled", 1]);
+          assert.equal(await wallet.sendTransaction(tx), real);
+          await stack.settle();
+          assert.equal((await publicClient.getTransactionReceipt({ hash: real })).status, "success");
+          const balance = await publicClient.readContract({ address: paymentToken, abi: erc20Abi,
+            functionName: "balanceOf", args: [signer] });
+          assert.equal(BigInt(q.balance) - balance, BigInt(q.terms.totalCost));
+        });
+      }
+    }
+  }
+
+  for (const action of ["buy", "renew"]) {
+    await scenario("an unrelated name cannot strand a cancelled " + action + " preview", async () => {
+      if (action === "renew") {
+        await write("gift", "reef", signer);
+        await approve(100n * unit);
+      }
+      const quote = () => action === "buy" ? buy() : renew(1, "reef");
+      const first = await quote();
+      assert.equal((await preview(first, 200, action)).call.method, action === "buy" ? "approve" : "renew");
+      const before = paymentState(first);
+      if (action === "renew") await approve(0n);
+      const other = await buy(1, "ship");
+      const approval = await preview(other);
+      assert.equal(approval.call.method, "approve");
+      const payment = await resume(other, await execute(approval.call));
+      if (action === "renew") assert.equal((await resume(other, await execute(payment.call))).status, "complete");
+      assert.equal((await preview(await quote(), 200, action)).status, "ready");
+      assert.deepEqual(paymentState(first), before);
+    });
+  }
+
+  await scenario("a hashless prior can settle during the final account check", async () => {
+    const { q, call, quote } = await changingTerms("paid");
+    const real = await execute(call);
+    const fresh = await quote();
+    let reads = 0;
+    const retry = await request("renew-preview", { quoteId: fresh.quoteId }, 200, {
+      authenticate: async () => {
+        if (++reads === 2) {
+          assert.equal(paymentState(q).hold, "missing_transaction_hash");
+          assert.equal((await resume(q, real, 200, "renew")).status, "complete");
+        }
+        return session;
+      },
+    });
+    assert.equal(retry.reason, "progress_changed");
+    assert.equal(paymentState(fresh).version, 0);
+    assert.equal(paymentState(q).held, 0);
+    assert.equal((await preview(fresh, 200, "renew")).status, "ready");
+  });
+
+  await scenario("a later settlement supersedes a cancelled renewal but protects a newer handoff", async () => {
+    await write("gift", "reef", signer);
+    await approve(100n * unit);
+    const quote = () => renew(1, "reef");
+    const offer = (q: { quoteId: Hex }) => preview(q, 200, "renew");
+    const first = await quote();
+    await offer(first);
+    const cancelled = paymentState(first);
+    await stack.settle();
+    const second = await quote();
+    const paid = await execute((await offer(second)).call);
+    assert.equal((await resume(second, paid, 200, "renew")).status, "complete");
+    const third = await quote();
+    const { call } = await offer(third);
+    await stack.settle();
+    const fourth = await quote();
+    lag = numberToHex((await publicClient.getBlock()).number);
+    const real = await execute(call);
+    assert.equal((await offer(fourth)).reason, "reconcile_previous_payment");
+    assert.equal(paymentState(third).hold, "heads_unsettled");
+    assert.deepEqual(paymentState(first), cancelled);
+    lag = undefined;
+    assert.equal((await resume(third, real, 200, "renew")).status, "complete");
+    assert.equal((await offer(await quote())).status, "ready");
+    assert.deepEqual(paymentState(first), cancelled);
+  });
+
   await scenario("a wrong hint retires an active unsigned renewal without a hold", async () => {
     const { q, quote, poll } = await changingTerms("paid");
     const issued = paymentState(q).step;
@@ -719,7 +854,15 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
       assert.equal(paymentState(q).pending, wrong);
       lag = undefined;
       if (mode === "executed") await execute(call);
-      if (replacement) await execute(replacement.call);
+      if (replacement) {
+        const real = await execute(replacement.call);
+        // The replacement is an active handoff until its own receipt settles.
+        assert.equal((await preview(await quote(), 200, action)).reason, "reconcile_previous_payment");
+        assert.equal(paymentState(replacement).hold, "missing_transaction_hash");
+        assert.equal(paymentState(q).hold, null);
+        assert.equal((await resume(replacement, real, 200, action)).status, "complete");
+        assert.equal(paymentState(replacement).proofs, 1);
+      }
       db.exec("UPDATE pirate_v4_tlds SET enrollment_epoch=enrollment_epoch+1");
       assert.equal((await poll(404)).error, "quote_not_found");
       const fresh = async () => preview(await quote(), 200, action);

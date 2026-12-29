@@ -127,25 +127,51 @@ async function checkActiveStep(v: Verified, latest: PinnedV4Reader, plan: Plan, 
   }
 }
 
-async function priorPayments(v: Verified, latest: PinnedV4Reader, store: ReturnType<typeof paymentStore>, plan: Plan) {
-  const verified: CheckedPayment[] = [];
-  for (const prior of store.priors(plan)) {
+class PriorHold extends WriteIssue {
+  readonly quoteId: Hex;
+  constructor(prior: Plan) {
+    super(202, "reconcile_previous_payment");
+    this.quoteId = prior.quoteId;
+  }
+}
+
+async function checkPriorStep(v: Verified, latest: PinnedV4Reader, plan: Plan, step: Step) {
+  if (step.method === "approve" || step.method === "reset") {
+    const { asset } = plan.scope;
+    const { signer } = plan.order;
+    const [money, tip] = await Promise.all([funds(v, v.reader, asset, signer), funds(v, latest, asset, signer)]);
+    evidence(money.allowance === tip.allowance, "heads_unsettled");
+  }
+  // An unrelated name can change the same allowance. For a hashless call,
+  // look for a change to this name's generation or expiry instead.
+  await checkUnreported(v, latest, plan, step, step.allowance);
+}
+
+async function priorPayments(v: Verified, latest: PinnedV4Reader, store: ReturnType<typeof paymentStore>,
+                             plan: Plan, current: Progress) {
+  let settled = 0n;
+  function noteSettlement(proofs: Progress["confirmed"]) {
+    for (const proof of proofs) if (!proof.reverted && proof.number > settled) settled = proof.number;
+  }
+  noteSettlement(current.confirmed);
+  // Verify receipts before attributing effects, preserving ID order for save().
+  const verified: CheckedPayment[] = store.priors(plan).map(prior => ({ plan: prior, progress: prior.progress }));
+  for (const entry of verified) {
+    const prior = entry.plan;
     const { pending, step, hold, conflict } = prior.progress;
     // A free extension cannot cause a payment or execute again after its
     // deadline. Keep it in the version check without rewriting its evidence.
     if (prior.terms.totalCost === 0n && plan.terms.totalCost === 0n &&
-        prior.deadline < v.reader.block.timestamp && !pending && !hold) {
-      verified.push({ plan: prior, progress: prior.progress });
-      continue;
-    }
+        prior.deadline < v.reader.block.timestamp && !step && !pending && !hold) continue;
+    if (step && !pending && !prior.progress.confirmed.length) continue;
     try {
-      const confirmed = await verifyHistory(v, prior);
+      const confirmed = await verifyHistory(v, prior, latest);
       if (pending && step) {
         // Only the original review can prove what the submitted hash authorized.
         try {
           const proof = await confirm(v, prior, step, pending, confirmed.at(-1));
           confirmed.push(proof);
-          verified.push({ plan: prior, progress: proof.reverted ? { confirmed, conflict: "reverted" } : { confirmed } });
+          entry.progress = proof.reverted ? { confirmed, conflict: "reverted" } : { confirmed };
         } catch (error) {
           if (hold && !historicalHold(hold)) throw error;
           if (error instanceof WriteIssue && error.status === 202 && !conflict) {
@@ -160,15 +186,34 @@ async function priorPayments(v: Verified, latest: PinnedV4Reader, store: ReturnT
             throw error;
           }
           // Release only after final pin, session and prior version checks.
-          verified.push({ plan: prior, progress: { confirmed, conflict: conflict ?? error.message } });
+          entry.progress = { confirmed, conflict: conflict ?? error.message };
         }
-      } else {
-        verified.push({ plan: prior, progress: { ...prior.progress, confirmed, hold: undefined } });
+      } else if (!equal(confirmed, prior.progress.confirmed) || (!step && hold)) {
+        entry.progress = { ...prior.progress, confirmed, hold: step ? hold : undefined };
       }
+      noteSettlement(confirmed);
     } catch (error) {
       if (!(error instanceof WriteIssue)) throw error;
       if (!pending) store.hold(prior, error.message);
       throw new WriteIssue(202, "reconcile_previous_payment");
+    }
+  }
+  for (const entry of verified) {
+    const { plan: prior, progress } = entry;
+    const { pending, step, hold, conflict } = progress;
+    if (!step || pending) continue;
+    // A later safe settlement accounts for the old preview's apparent effect.
+    // It cannot resolve independent evidence or a newer handoff.
+    if (!hold && step.baseline.number < settled) continue;
+    if (hold && !historicalHold(hold)) throw new PriorHold(prior);
+    try {
+      if (!progress.confirmed.length) await verifyHistory(v, prior, latest);
+      if (!conflict) await checkPriorStep(v, latest, prior, step);
+      if (hold) entry.progress = { ...progress, hold: undefined };
+    } catch (error) {
+      if (!(error instanceof WriteIssue)) throw error;
+      store.hold(prior, error.message);
+      throw new PriorHold(prior);
     }
   }
   return verified;
@@ -335,9 +380,11 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
         }
         // A prior payment can itself cause the lag. Observe it before a fresh
         // preview waits on funds or terms, but only commit releases after finish.
-        const initialPriors = plan && !plan.consent && money.balance >= plan.terms.totalCost
-          ? await priorPayments(v, latest, store, plan) : undefined;
-        if (!allowanceAgreed || money.balance !== tip.balance) {
+        const fundsLag = !allowanceAgreed || money.balance !== tip.balance;
+        const initialPriors = plan && next && !next.step && !next.pending && !next.conflict &&
+          !next.confirmed.at(-1)?.reverted && (fundsLag || money.balance >= plan.terms.totalCost)
+          ? await priorPayments(v, latest, store, plan, next) : undefined;
+        if (fundsLag) {
           await finish();
           if (plan && next && !plan.progress.pending && next !== plan.progress) store.save(plan, next);
           return json({ status: "waiting", reason: "heads_unsettled", ...pins, approvalWarning });
@@ -371,7 +418,7 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
         const accepted = { ...plan, consent: plan.consent ?? consent };
         const step = next.step ?? nextStep(accepted, money.allowance, latest);
         const verified = money.balance >= current.totalCost
-          ? initialPriors ?? await priorPayments(v, latest, store, plan) : undefined;
+          ? initialPriors ?? await priorPayments(v, latest, store, plan, next) : undefined;
         const call = verified ? await simulate(latest, accepted, step) : undefined;
         await finish();
         if (!plan.consent && consent?.choice?.makePrimary) {
@@ -393,6 +440,8 @@ export async function memberPaymentApi(request: Request, options: MemberPaymentO
       }
     } catch (error) {
       if (!checked) await recheck();
+      // A concurrent resume may have settled the earlier call during recheck.
+      if (error instanceof PriorHold) evidence(store.get(error.quoteId)?.progress.hold, "progress_changed");
       if (plan && error instanceof WriteIssue && error.status === 409 &&
           error.message !== "already_consumed" && error.message !== "progress_changed" &&
           (plan.progress.step || (next && next !== plan.progress))) {

@@ -93,11 +93,11 @@ function readPlan(row: Record<string, unknown>): Plan {
     progress: decode(String(row.progress)), version: Number(row.version) };
 }
 
-// Reverts can disappear or succeed on a replacement branch. Pending hashes
-// still need verification even when the original quote is no longer accessible.
+// Check every issued call, including those with no submitted hash. Settled
+// receipts and reverts still need verification after a chain reorganization.
 const priorEvidence = `(json_type(progress,'$.confirmed[#-1].expiry') IS NOT NULL
   OR json_extract(progress,'$.confirmed[#-1].reverted') = 1
-  OR (json_extract(progress,'$.pending') IS NOT NULL AND json_type(progress,'$.step') IS NOT NULL))`;
+  OR json_type(progress,'$.step') IS NOT NULL)`;
 
 function priors(db: DatabaseSync, plan: Plan) {
   const key = paymentKey(plan);
