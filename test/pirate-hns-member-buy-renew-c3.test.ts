@@ -175,7 +175,7 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
   function paymentState(q: { quoteId: Hex }) {
     const db = new DatabaseSync(join(dir, "plans-" + sequence + ".sqlite"), { readOnly: true });
     try {
-      return db.prepare(`SELECT version, held_payment IS NOT NULL AS held, json_extract(progress,'$.conflict') AS conflict,
+      return db.prepare(`SELECT version, issued_step, held_payment IS NOT NULL AS held, json_extract(progress,'$.conflict') AS conflict,
         json_extract(progress,'$.hold') AS hold, json_extract(progress,'$.step') AS step,
         json_extract(progress,'$.pending') AS pending, (SELECT count(*) FROM member_settlement WHERE id=p.id) AS proofs
         FROM member_payment p WHERE id=?`).get(q.quoteId)!;
@@ -374,6 +374,92 @@ test("C3 private member payments and reminders", { timeout: 180_000 }, async t =
       assert.equal((await preview(fresh, 200, "renew")).reason, "reconcile_previous_payment");
     });
   }
+
+  for (const path of ["direct rejection", "competing settlement", "prior reconciliation"]) {
+    await scenario("late renewal observation restores the outstanding step after " + path, async () => {
+      const { quote, first, second, call } = await matchingCalls("renew");
+      const store = paymentStore(join(dir, "plans-" + sequence + ".sqlite"));
+      const issued = store.get(second.quoteId)!;
+      const step = paymentState(second).step;
+      assert.ok(step);
+      const original = await testClient.snapshot();
+      const owned = await execute(call);
+      const settle = () => resume(first, owned, 200, "renew");
+      if (path !== "competing settlement") assert.equal((await settle()).status, "complete");
+      const fork = await testClient.snapshot();
+      const safe = numberToHex((await publicClient.getBlock()).number);
+      const tx = await fixedTransaction(call);
+      const real = await wallet.sendTransaction(tx);
+      await stack.settle();
+      assert.notEqual(real, owned);
+      assert.equal((await publicClient.getTransactionReceipt({ hash: real })).status, "success");
+
+      // Pause the poll after it loads the issued step. Resolve the duplicate
+      // before returning the safe block that precedes the provisional debit.
+      const loaded = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      beforeSafeRead = async () => { loaded.resolve(); await release.promise; };
+      const observer = resume(second, undefined, 200, "renew");
+      await loaded.promise;
+      try {
+        if (path === "direct rejection") {
+          assert.equal((await resume(second, owned, 409, "renew")).error, "already_consumed");
+        } else {
+          corrupt = "outage";
+          await resume(second, owned, 503, "renew");
+          corrupt = undefined;
+          assert.equal(paymentState(second).pending, owned);
+          if (path === "competing settlement") assert.equal((await settle()).status, "complete");
+          else assert.equal((await preview(await quote(), 200, "renew")).status, "ready");
+        }
+        assert.deepEqual(store.get(second.quoteId)!.progress, { confirmed: [], conflict: "already_consumed" });
+        assert.equal(paymentState(second).issued_step, step);
+        assert.equal(paymentState(second).held, 0);
+        assert.equal(paymentState(first).proofs, 1);
+      } finally {
+        lag = safe;
+        release.resolve();
+      }
+      assert.equal((await observer).reason, "heads_unsettled");
+      assert.deepEqual(store.get(second.quoteId)!.progress, { ...issued.progress, hold: "heads_unsettled" });
+      assert.equal(paymentState(second).held, 1);
+      await testClient.revert({ id: fork });
+      lag = undefined;
+      await at(BigInt(second.latestBlock.timestamp) + 30n);
+      assert.equal((await preview(await quote(), 200, "renew")).reason, "reconcile_previous_payment");
+
+      // Re-include only the genuine renewal so its expiry matches the review.
+      await testClient.revert({ id: original });
+      await approve(100n * unit);
+      assert.equal(await wallet.sendTransaction(tx), real);
+      await stack.settle();
+      const done = await resume(second, real, 200, "renew");
+      assert.equal(done.status, "complete");
+      assert.equal(done.confirmed[0].hashTx, real);
+      assert.equal(done.confirmed[0].expiry, second.terms.proposedExpiry);
+      assert.equal(paymentState(second).held, 0);
+      assert.equal(paymentState(second).proofs, 1);
+      assert.equal(paymentState(second).issued_step, null);
+      const saved = store.get(second.quoteId);
+      store.hold(issued, "heads_unsettled");
+      assert.deepEqual(store.get(second.quoteId), saved);
+    });
+  }
+
+  await scenario("a payment store created before issued steps can still open and settle a quote", async () => {
+    const previous = new DatabaseSync(join(dir, "plans-" + sequence + ".sqlite"));
+    try {
+      previous.exec(`CREATE TABLE member_payment (id TEXT PRIMARY KEY, quote TEXT NOT NULL, consent TEXT,
+        progress TEXT NOT NULL, version INTEGER NOT NULL, held_payment TEXT) STRICT`);
+    } finally { previous.close(); }
+    await approve(25n * unit);
+    const q = await buy();
+    assert.equal(paymentState(q).issued_step, null);
+    const { call } = await preview(q);
+    assert.equal(paymentState(q).issued_step, paymentState(q).step);
+    assert.equal((await resume(q, await execute(call))).status, "complete");
+    assert.equal(paymentState(q).issued_step, null);
+  });
 
   await scenario("a delayed hold cannot replace a newer step or a settled payment", async () => {
     const store = paymentStore(join(dir, "plans-" + sequence + ".sqlite"));

@@ -26,11 +26,25 @@ export function historicalHold(reason?: string) {
   return reason === "receipt_unconfirmed" || reason === "checkpoint_orphaned";
 }
 
-function shouldHold(observed: Progress, current: Progress, reason: string) {
-  if (current.hold === reason || (current.hold && !historicalHold(current.hold))) return false;
-  if (current.confirmed.length !== observed.confirmed.length) return false;
-  if (observed.step) return isDeepStrictEqual(current.step, observed.step);
-  return observed.confirmed.length > 0 && !current.step && !current.pending;
+function heldProgress(observed: Progress, current: Progress, reason: string, issued: unknown): Progress | undefined {
+  if (current.hold === reason || (current.hold && !historicalHold(current.hold))) return;
+  if (current.confirmed.length !== observed.confirmed.length) return;
+  if (!observed.step) {
+    if (!observed.confirmed.length || current.step || current.pending) return;
+  } else if (!isDeepStrictEqual(current.step, observed.step)) {
+    // A duplicate can be rejected while the observer is reading the chain.
+    // Restore only its exact handoff, never a different or settled step.
+    if (current.step || current.conflict !== "already_consumed" || typeof issued !== "string") return;
+    const step: Step = decode(issued);
+    if (!isDeepStrictEqual(step, observed.step)) return;
+    return { ...current, step, conflict: undefined, hold: reason };
+  }
+  return { ...current, hold: reason };
+}
+
+function issuedStep(previous: Progress, next: Progress) {
+  const step = next.step ?? (next.conflict === "already_consumed" ? previous.step : undefined);
+  return step ? encode(step) : null;
 }
 
 function encode(value: unknown) {
@@ -81,7 +95,7 @@ export function paymentStore(path: string) {
         AND name NOT IN ('member_payment','member_settlement')`).get()) throw new Error("dedicated_store_required");
       db.exec(`CREATE TABLE IF NOT EXISTS member_payment (
         id TEXT PRIMARY KEY, quote TEXT NOT NULL, consent TEXT, progress TEXT NOT NULL, version INTEGER NOT NULL,
-        held_payment TEXT
+        held_payment TEXT, issued_step TEXT
       ) STRICT;
       CREATE INDEX IF NOT EXISTS payment_holds ON member_payment(held_payment) WHERE held_payment IS NOT NULL;
       CREATE INDEX IF NOT EXISTS payment_history ON member_payment(
@@ -90,27 +104,39 @@ export function paymentStore(path: string) {
       CREATE TABLE IF NOT EXISTS member_settlement (
         chain INTEGER NOT NULL, hash TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(chain,hash)
       ) STRICT`);
+      // Reopened stores can retain steps that are still present in progress.
+      const hasStep = () => db.prepare("SELECT 1 FROM pragma_table_info('member_payment') WHERE name='issued_step'").get();
+      if (!hasStep()) {
+        db.exec("BEGIN IMMEDIATE");
+        if (!hasStep()) db.exec(`ALTER TABLE member_payment ADD COLUMN issued_step TEXT;
+          UPDATE member_payment SET issued_step=json_extract(progress,'$.step') WHERE json_type(progress,'$.step') IS NOT NULL`);
+        db.exec("COMMIT");
+      }
       return run(db);
     } finally {
       db.close();
     }
   }
-  function get(db: DatabaseSync, quoteId: Hex): Plan | undefined {
-    const row = db.prepare("SELECT * FROM member_payment WHERE id=?").get(quoteId);
-    return row && readPlan(row);
+  function getRow(db: DatabaseSync, quoteId: Hex) {
+    return db.prepare("SELECT * FROM member_payment WHERE id=?").get(quoteId);
   }
   return {
-    get: (quoteId: Hex) => use(db => get(db, quoteId)),
+    get: (quoteId: Hex) => use(db => {
+      const row = getRow(db, quoteId);
+      return row && readPlan(row);
+    }),
     // A poll can change the version or attach a hash without resolving the
     // observed step. Merge uncertainty into that step under the write lock.
     hold(plan: Plan, reason: string) {
       use(db => {
         db.exec("BEGIN IMMEDIATE");
         try {
-          const current = get(db, plan.quoteId);
-          if (current && shouldHold(plan.progress, current.progress, reason)) {
-            db.prepare("UPDATE member_payment SET progress=?, held_payment=?, version=version+1 WHERE id=?")
-              .run(encode({ ...current.progress, hold: reason }), paymentKey(current), plan.quoteId);
+          const row = getRow(db, plan.quoteId);
+          if (row) {
+            const current = readPlan(row);
+            const held = heldProgress(plan.progress, current.progress, reason, row.issued_step);
+            if (held) db.prepare("UPDATE member_payment SET progress=?, held_payment=?, version=version+1 WHERE id=?")
+              .run(encode(held), paymentKey(current), plan.quoteId);
           }
           db.exec("COMMIT");
         } catch (error) {
@@ -122,7 +148,7 @@ export function paymentStore(path: string) {
     priors: (plan: Plan) => use(db => priors(db, plan)),
     quote(quote: Quote) {
       const id = digest(quote);
-      use(db => db.prepare("INSERT INTO member_payment VALUES (?,?,NULL,?,0,NULL) ON CONFLICT(id) DO NOTHING")
+      use(db => db.prepare("INSERT INTO member_payment(id,quote,progress,version) VALUES (?,?,?,0) ON CONFLICT(id) DO NOTHING")
         .run(id, encode(quote), encode({ confirmed: [] })));
       return id;
     },
@@ -131,8 +157,9 @@ export function paymentStore(path: string) {
     save(plan: Plan, progress: Progress, consent = plan.consent, verified?: CheckedPayment[]): Plan {
       return use(db => {
         function update(state: Progress, held: Hex | null) {
-          const result = db.prepare(`UPDATE member_payment SET consent=coalesce(consent,?),progress=?,held_payment=?,version=version+1
-            WHERE id=? AND version=?`).run(consent ? encode(consent) : null, encode(state), held, plan.quoteId, plan.version);
+          const result = db.prepare(`UPDATE member_payment SET consent=coalesce(consent,?), progress=?, held_payment=?,
+            issued_step=?, version=version+1 WHERE id=? AND version=?`).run(consent ? encode(consent) : null,
+              encode(state), held, issuedStep(plan.progress, state), plan.quoteId, plan.version);
           evidence(result.changes === 1, "progress_changed");
         }
         // A different block or duration creates a different quote. It must
@@ -172,13 +199,14 @@ export function paymentStore(path: string) {
               evidence(!prior.progress.hold, "reconcile_previous_payment");
               resolved = { confirmed: prior.progress.confirmed, conflict: "already_consumed" };
             }
-            db.prepare(`UPDATE member_payment SET progress=?, held_payment=NULL, version=version+1 WHERE id=?`)
-              .run(encode(resolved), prior.quoteId);
+            db.prepare(`UPDATE member_payment SET progress=?, held_payment=NULL, issued_step=?, version=version+1 WHERE id=?`)
+              .run(encode(resolved), issuedStep(prior.progress, resolved), prior.quoteId);
           }
           for (const hash of claimed) {
             // A second quote waiting solely on this receipt has lost the claim.
             // Preserve prior proofs and never release an independent hold.
             db.prepare(`UPDATE member_payment SET held_payment=NULL, version=version+1,
+                issued_step=coalesce(issued_step, json_extract(progress,'$.step')),
                 progress=json_object('confirmed', json_extract(progress,'$.confirmed'), 'conflict','already_consumed')
               WHERE held_payment=? AND json_extract(progress,'$.pending')=?
                 AND json_extract(progress,'$.hold') IS NULL`).run(key, hash);
