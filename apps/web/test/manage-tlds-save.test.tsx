@@ -56,6 +56,7 @@ const REGISTRY_ADDR = "0x2222222222222222222222222222222222222222";
 const BLOCK_HASH = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PLAN_ID = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const TX_HASH_1 = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+const TX_HASH_2 = "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 const E18 = (whole: string) => `${whole}${"0".repeat(18)}`;
 
 let disposers: Array<() => void> = [];
