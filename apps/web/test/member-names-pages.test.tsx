@@ -550,6 +550,13 @@ describe("ClaimHandleFlow", () => {
     let statusState: "pending" | "expired-unconsumed" = "pending";
     const { fetchMock } = createTransport((req) => {
       const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: makeClaim({ state: statusState, label: "resumed1", shownName: "resumed1.harbor" }),
+        });
+      }
       if (parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(REQUEST_ID)}`) {
         return jsonResponse(makeClaim({ state: statusState, label: "resumed1", shownName: "resumed1.harbor" }));
       }
