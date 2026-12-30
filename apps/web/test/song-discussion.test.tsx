@@ -2128,3 +2128,146 @@ test("stalled persisted pageshow replacement read after cancelled scan frees at 
     vi.useRealTimers();
   }
 });
+
+test("multi-page refresh completes across four 10s pages with draft and one write, and stalls on page 3 after 35s without progress", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    const pages = [1, 2, 3, 4].map(n => ({
+      id: String(n).repeat(64),
+      parentId: null,
+      authorId,
+      handle: `crew${n}`,
+      body: `Page ${n} row`,
+      createdAt: 1800000000000 + n * 1000,
+      score: n,
+      viewerVote: null,
+      voteVersion: 0,
+      moderation: null,
+    }));
+    const cursors = [null, "a".repeat(64), "b".repeat(64), "c".repeat(64)];
+    let slowRefresh = false;
+    let stallPage3 = false;
+    let verifiedMode = false;
+    let resolveStalledPage3: (() => void) | undefined;
+    const writes: Record<string, unknown>[] = [];
+    const transport: typeof fetch = async (path, options) => {
+      const url = new URL(String(path), "https://member.invalid");
+      if (options?.method === "POST") {
+        const body = JSON.parse(String(options.body));
+        if (body.verification === "open") {
+          return Response.json(verifiedMode ? { state: "complete" } : { state: "pending", launchUrl: "veros://verify?action=verify" });
+        }
+        if (body.verification === "poll") return Response.json({ state: "pending" });
+        if (body.verification === "cancel") return Response.json({ state: "cancelled" });
+        writes.push(body);
+        return Response.json({ requestId: body.requestId, targetId: "d".repeat(64) });
+      }
+      const cursor = url.searchParams.get("cursor");
+      const index = cursors.indexOf(cursor);
+      expect(index).toBeGreaterThanOrEqual(0);
+      if (stallPage3 && index === 2) {
+        await new Promise<void>(resolve => { resolveStalledPage3 = resolve; });
+        return Response.json({
+          communityId, postId, viewer: { authorId, access: "verified" },
+          score: 999, viewerVote: null, voteVersion: 0,
+          comments: [{ ...pages[2]!, body: "Late page 3" }], commentCount: 4, nextCursor: cursors[3],
+        });
+      }
+      if (slowRefresh) {
+        await new Promise<void>(resolve => setTimeout(resolve, 10_000));
+      }
+      return Response.json({
+        communityId, postId, viewer: { authorId, access: verifiedMode ? "verified" : "verify" },
+        score: 10, viewerVote: null, voteVersion: 0,
+        comments: [pages[index]!], commentCount: 4, nextCursor: cursors[index + 1] ?? null,
+      });
+    };
+    vi.stubGlobal("fetch", transport);
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => {
+      const verification = createSongVerification({ device: "android", transport, simulateOpenApp: () => {} });
+      return <>
+        <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+          feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+          study karaoke publisher={false} canSignIn rewards={false} offers={null}
+          session={{ authorId, csrf: "csrf-1" } as CommunitySessionView}
+          integrations={{ version: 1, verifySongEngagement: verification.verify }}
+          context={() => { throw new Error("unexpected feature"); }}
+          onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+        <verification.Sheet />
+      </>;
+    }, host);
+    const button = (label: string) => [...host.querySelectorAll<HTMLButtonElement>("button")]
+      .find(b => (b.getAttribute("aria-label") ?? b.textContent?.trim()) === label);
+    const replyInput = () => host.querySelector<HTMLInputElement>('input[aria-label="Add a reply"]');
+
+    // Load all 4 pages, start a reply to Page 4 row, and type a draft.
+    await vi.waitFor(() => expect(host.textContent).toContain("Page 1 row"));
+    for (const expected of ["Page 2 row", "Page 3 row", "Page 4 row"]) {
+      button("More comments")!.click();
+      await vi.waitFor(() => expect(host.textContent).toContain(expected));
+    }
+    const replyButtons = [...host.querySelectorAll<HTMLButtonElement>("button")]
+      .filter(b => b.textContent?.trim() === "Reply");
+    replyButtons[3]!.click();
+    await vi.waitFor(() => expect(replyInput()?.readOnly).toBe(false));
+    replyInput()!.value = "Deep reply draft";
+    replyInput()!.dispatchEvent(new Event("input", { bubbles: true }));
+    await vi.waitFor(() => expect(button("Send reply")?.disabled).toBe(false));
+
+    // Part 1: cancel scan -> four 10 s pages (40 s total > 35 s) must finish whole with draft & parent intact.
+    slowRefresh = true;
+    replyInput()!.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).not.toBeNull());
+    const back1 = [...document.querySelector('[role="dialog"]')!.querySelectorAll<HTMLButtonElement>("button")]
+      .find(b => b.textContent?.trim() === "Back");
+    back1!.click();
+    for (let step = 0; step < 4; step++) {
+      await vi.advanceTimersByTimeAsync(10_000);
+      flush();
+    }
+    await vi.waitFor(() => expect(host.textContent).toContain("Page 4 row"));
+    expect(host.textContent).toContain("Page 1 row");
+    expect(host.textContent).toContain("Page 2 row");
+    expect(host.textContent).toContain("Page 3 row");
+    expect(host.textContent).toContain("Replying to crew4");
+    expect(replyInput()?.value).toBe("Deep reply draft");
+
+    // Part 2: page 1 (10 s) and page 2 (10 s) arrive, then page 3 stalls -> Retry comments after 35 s without progress.
+    stallPage3 = true;
+    replyInput()!.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).not.toBeNull());
+    const back2 = [...document.querySelector('[role="dialog"]')!.querySelectorAll<HTMLButtonElement>("button")]
+      .find(b => b.textContent?.trim() === "Back");
+    back2!.click();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(34_000);
+    flush();
+    expect(button("Retry comments")).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1_000);
+    flush();
+    expect(button("Retry comments")?.disabled).toBe(false);
+    expect(host.textContent).toContain("Couldn’t load comments.");
+
+    // Late page 3 changes nothing; Retry comments restores all 4 pages + draft, then one write succeeds.
+    resolveStalledPage3?.();
+    await Promise.resolve();
+    await Promise.resolve();
+    flush();
+    expect(host.textContent).not.toContain("Late page 3");
+    slowRefresh = false;
+    stallPage3 = false;
+    verifiedMode = true;
+    button("Retry comments")!.click();
+    await vi.waitFor(() => expect(host.textContent).toContain("Page 4 row"));
+    await vi.waitFor(() => expect(replyInput()?.readOnly).toBe(false));
+    expect(replyInput()!.value).toBe("Deep reply draft");
+    expect(host.textContent).toContain("Replying to crew4");
+    replyInput()!.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toMatchObject({ kind: "comment", parentId: pages[3]!.id, body: "Deep reply draft" });
+  } finally {
+    vi.useRealTimers();
+  }
+});
