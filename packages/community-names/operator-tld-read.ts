@@ -59,12 +59,16 @@ function glueValue(type: "GLUE4" | "GLUE6", ns: string, address: string) {
 }
 
 function observedRecords(obs: HnsNameBindingObservation) {
-  // A Handshake GLUE record also delegates to its nameserver, even without a standalone NS.
-  const servers = [...obs.nsTargets, ...obs.glue4.map(g => g.ns), ...obs.glue6.map(g => g.ns)];
+  // GLUE implies an ordinary nameserver. Issuance counts every standalone _evm NS,
+  // so keep even identical delegations for the operator to correct.
+  const standalone = obs.nsTargets.map(normalizeFqdn);
+  const isEvm = (ns: string) => ns === "_evm." || ns.endsWith("._evm.");
+  const glue = [...obs.glue4, ...obs.glue6].map(g => normalizeFqdn(g.ns));
+  const servers = new Set([...standalone, ...glue].filter(ns => !isEvm(ns)));
   return {
     confirmations: obs.confirmations,
     txtRecords: obs.txtRecords,
-    NS: [...new Set(servers.map(normalizeFqdn))],
+    NS: [...servers, ...standalone.filter(isEvm)],
     GLUE4: obs.glue4.map(g => glueValue("GLUE4", g.ns, g.address)),
     GLUE6: obs.glue6.map(g => glueValue("GLUE6", g.ns, g.address)),
     DS: obs.dsRecords.map(formatDsString),
@@ -119,7 +123,8 @@ async function inspectRecords(options: OperatorTldReadOptions, tld: string, chai
       : parsed.status === "valid" && parsed.record.raw === binding ? "ok" : "wrong";
     txt.found = observed.txtRecords.map(rr => rr.join("")).filter(value => /names-v5=/i.test(value));
   }
-  const records = [txt, ...matchRecords("NS", servers, observed?.NS)];
+  const nameservers = matchRecords("NS", servers, observed?.NS);
+  const records = [txt, ...nameservers];
   for (const type of ["GLUE4", "GLUE6"] as const) {
     const expected = plan.glue.filter(g => g.type === (type === "GLUE4" ? "A" : "AAAA"))
       .map(g => glueValue(type, g.name, g.address));
@@ -131,7 +136,7 @@ async function inspectRecords(options: OperatorTldReadOptions, tld: string, chai
     .find(status => records.some(row => row.status === status))!;
   return {
     records, recordsStatus, confirmations: observed?.confirmations ?? null,
-    needsSwitch: observed ? observed.NS.some(ns => !servers.includes(ns)) : null,
+    needsSwitch: observed ? nameservers.some(row => row.status === "wrong") : null,
   };
 }
 
