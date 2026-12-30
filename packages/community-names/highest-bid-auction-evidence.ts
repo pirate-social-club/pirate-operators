@@ -2,7 +2,7 @@
 // 3-state safe pin checks, and canonical safe receipt & USDm balance-delta verification.
 import { readFileSync } from "node:fs";
 import {
-  decodeErrorResult, decodeEventLog, encodeFunctionData, getAddress, hexToBytes, keccak256, numberToHex, pad, parseAbi,
+  decodeErrorResult, decodeEventLog, decodeFunctionResult, encodeFunctionData, getAddress, hexToBytes, keccak256, numberToHex, pad, parseAbi,
   stringToHex, toEventSelector, type Abi, type Address, type Hex, type Log,
 } from "viem";
 import { CanonicalTransactionError, canonicalReceiptTransaction, isEarlyReceipt } from "../community/canonical-transaction.ts";
@@ -66,6 +66,8 @@ export type ListedHighestBidLot = {
 
 const COMBINED_ERROR_ABI: Abi = [...sharedHighestBidAuctionV5Abi, ...sharedRegistryV4Abi, ...ERC20_MIN_ABI];
 const LOT_SETTLED_SELECTOR = toEventSelector(sharedHighestBidAuctionV5Abi.find((i) => i.type === "event" && i.name === "LotSettled") as never);
+const BID_PLACED_SELECTOR = toEventSelector(sharedHighestBidAuctionV5Abi.find((i) => i.type === "event" && i.name === "BidPlaced") as never);
+export const decodeUint256Result = (abi: Abi, functionName: string, data: Hex): bigint => BigInt(decodeFunctionResult({ abi, functionName, data }) as bigint);
 const ERROR_NAME_MAP: Record<string, string> = {
   InvalidRegistry: "invalid_registry", InvalidPaymentToken: "invalid_payment_token", Unauthorized: "unauthorized",
   InvalidParams: "invalid_params", LotAlreadyActive: "lot_already_active", LotNotActive: "lot_not_active",
@@ -160,6 +162,25 @@ export async function findHighestBidLotSettledAtSafe(reader: PinnedV4Reader, auc
   return out;
 }
 
+export async function hasBidderPlacedMatchingBidAtSafe(reader: PinnedV4Reader, auction: Address, fromBlock: bigint, lotId: bigint, bidder: Address, amount: bigint): Promise<boolean> {
+  if (fromBlock > reader.block.number) return false;
+  const target = getAddress(bidder);
+  const topics = [BID_PLACED_SELECTOR, pad(numberToHex(lotId), { size: 32 }), pad(target, { size: 32 })];
+  for (let start = fromBlock; start <= reader.block.number; start += 10_000n) {
+    const end = start + 9_999n < reader.block.number ? start + 9_999n : reader.block.number;
+    const rawLogs = (await reader.client.request({ method: "eth_getLogs", params: [{ address: auction, topics, fromBlock: numberToHex(start), toBlock: numberToHex(end) }] } as never)) as Array<{ removed?: boolean; topics: Hex[]; data: Hex }>;
+    for (const log of rawLogs) {
+      if (log.removed) continue;
+      const d = decodeEventLog({ abi: sharedHighestBidAuctionV5Abi, data: log.data, topics: log.topics as [Hex, ...Hex[]], strict: true });
+      if (d.eventName === "BidPlaced") {
+        const a = d.args as unknown as { lotId: bigint; bidder: Address; amount: bigint };
+        if (BigInt(a.lotId) === lotId && getAddress(a.bidder) === target && BigInt(a.amount) === amount) return true;
+      }
+    }
+  }
+  return false;
+}
+
 export async function listHighestBidLotsAtSafe(reader: PinnedV4Reader, auction: Address, fromBlock: bigint, minBidIncrement: bigint, tldsByNamespace: ReadonlyMap<Hex, string>): Promise<ListedHighestBidLot[]> {
   if (tldsByNamespace.size === 0) return [];
   const nextLotId = BigInt((await reader.read(auction, sharedHighestBidAuctionV5Abi, "nextLotId")) as bigint);
@@ -246,11 +267,11 @@ export async function verifyCanonicalHighestBidTx(
   try { ({ block, transaction: tx } = await canonicalReceiptTransaction(reader.client, { hash: input.hash, receipt, head: reader.block.number })); } catch (error) {
     return { status: "waiting", reason: error instanceof CanonicalTransactionError ? error.code : "receipt_unconfirmed" };
   }
-  if (receipt.blockNumber < input.intent.pin.number) {
+  if (receipt.blockNumber <= input.intent.pin.number) {
     if (reader.block.number < input.intent.pin.number) return { status: "waiting", reason: "receipt_unconfirmed" };
     const pinBlock = await reader.client.getBlock({ blockNumber: input.intent.pin.number }).catch(() => null);
     if (!pinBlock?.hash) return { status: "waiting", reason: "receipt_unconfirmed" };
-    if (pinBlock.hash.toLowerCase() === input.intent.pin.hash.toLowerCase()) return { status: "mismatch", reason: "receipt_before_pin" };
+    if (pinBlock.hash.toLowerCase() === input.intent.pin.hash.toLowerCase()) return { status: "mismatch", reason: "receipt_at_or_before_pin" };
   }
   const matched = input.candidates.find(
     (c) => (tx.chainId === undefined || Number(tx.chainId) === c.call.chainId) && getAddress(tx.from) === c.call.from &&
@@ -389,7 +410,9 @@ export async function verifyCanonicalHighestBidTx(
     }
     if (matched.step === "refundExpiredTo") {
       const amt = claimedEv ? BigInt(claimedEv.amount) : 0n;
-      if (!claimedEv || getAddress(claimedEv.bidder) !== scope.signerWallet || getAddress(claimedEv.to) !== payload.to || amt < payload.expectedBid ||
+      const minExpected = payload.expectedBid + payload.expectedPending;
+      if (!claimedEv || getAddress(claimedEv.bidder) !== scope.signerWallet || getAddress(claimedEv.to) !== payload.to || amt < minExpected ||
+        (payload.to !== scope.signerWallet && !payload.confirmSweepAllPending) ||
         netDelta(scope.auction) !== -amt || netDelta(payload.to!) !== amt) return { status: "mismatch", reason: "refund_expired_verification_failed" };
       return { status: "confirmed", confirmed, executedTerms: { kind: "refundExpired", lotId: payload.lotId, bidder: payload.expectedBidder, bidAmount: payload.expectedBid, claimedTo: payload.to, claimedAmount: amt, refundMode: "claimed" } };
     }
@@ -405,7 +428,8 @@ export async function verifyCanonicalHighestBidTx(
       if (d?.eventName !== "RefundClaimed") continue;
       const a = d.args as unknown as ClaimEv;
       const amt = BigInt(a.amount);
-      if (getAddress(a.bidder) === scope.signerWallet && getAddress(a.to) === payload.to && amt > 0n && netDelta(scope.auction) === -amt && netDelta(payload.to) === amt) {
+      if (getAddress(a.bidder) === scope.signerWallet && getAddress(a.to) === payload.to && amt >= payload.expectedAmount && amt > 0n &&
+        (payload.to === scope.signerWallet || payload.confirmSweepAllPending) && netDelta(scope.auction) === -amt && netDelta(payload.to) === amt) {
         return { status: "confirmed", confirmed, executedTerms: { kind: "claimRefund", bidder: scope.signerWallet, to: payload.to, amount: amt } };
       }
     }

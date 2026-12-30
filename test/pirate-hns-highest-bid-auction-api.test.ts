@@ -241,6 +241,15 @@ test("Highest-bid auction V5 API: full lifecycle, anti-sniping, settleTo, refund
   assert.equal((await callApi("POST", "/api/pirate-names/operator/tlds/harbor/highest-bid-auctions/create", {
     enrollmentEpoch: 1, label: "lobby", years: 1, startPrice: "10000000", startTime: "1", endTime: "9999999999", maxRenewalPrice: "200000", maxRoyaltyBps: 500,
   })).body.error, "entrance_label_forbidden");
+  // Input-limit hygiene: 2^256 rejected with 400 (not 503), multi-byte UTF-8 > 32 KiB rejected with 413.
+  const u256Overflow = await callApi("POST", "/api/pirate-names/operator/tlds/harbor/highest-bid-auctions/create", {
+    enrollmentEpoch: 1, label: "alpha", years: 1, startPrice: String(1n << 256n), startTime: "1", endTime: "9999999999", maxRenewalPrice: "200000", maxRoyaltyBps: 500,
+  });
+  assert.equal(u256Overflow.status, 400);
+  assert.equal(u256Overflow.body.error, "invalid_start_price");
+  const bigUtf8 = await callApi("POST", "/api/pirate-names/operator/tlds/harbor/highest-bid-auctions/create", JSON.stringify({ pad: "€".repeat(12_000) }));
+  assert.equal(bigUtf8.status, 413);
+  assert.equal(bigUtf8.body.error, "payload_too_large");
 
   // 3. Create & Cancel lot 1 ("alpha") before any bids.
   const nowBlock = await stack.publicClient.getBlock();
@@ -429,30 +438,57 @@ test("Highest-bid auction V5 API: full lifecycle, anti-sniping, settleTo, refund
   await stack.settle();
   const lot4Hash = ((await callApi("POST", "/api/pirate-names/highest-bid-auctions/resume", { intentId: create4.body.intentId, transactionHash: create4Tx })).body.executedTerms as { lotHash: Hex }).lotHash;
 
-  // MemberB creates a bid intent, submits a reverted bid BEFORE deadline -> must return waiting (NO paidNothing!).
+  // MemberA creates a bid intent that NEVER lands on-chain (simulating reverted tx before deadline -> waiting, after deadline -> failed + paidNothing: true).
+  currentAuth = { subject: "mem-a", role: "member", wallet: memberA.address, csrfVerified: true };
+  await stack.publicClient.waitForTransactionReceipt({ hash: await walletClient(memberA).writeContract({ address: stack.paymentToken, abi: ERC20_MIN_ABI, functionName: "approve", args: [auction, 10_000_000n] }) });
+  await stack.settle();
+  const deadline4 = (await stack.publicClient.getBlock()).timestamp + 120n;
+  const bid4aUnlanded = await callApi("POST", "/api/pirate-names/member/highest-bid-auctions/4/bid", {
+    enrollmentEpoch: 1, expectedLotHash: lot4Hash, amount: "10000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String(deadline4),
+  });
+
+  // MemberB creates a bid intent and lands it on-chain, but WITHHOLDS the tx hash!
   currentAuth = { subject: "mem-b", role: "member", wallet: memberB.address, csrfVerified: true };
   await stack.publicClient.waitForTransactionReceipt({ hash: await walletClient(memberB).writeContract({ address: stack.paymentToken, abi: ERC20_MIN_ABI, functionName: "approve", args: [auction, 10_000_000n] }) });
   await stack.settle();
-  const deadline4 = (await stack.publicClient.getBlock()).timestamp + 120n;
   const bid4b = await callApi("POST", "/api/pirate-names/member/highest-bid-auctions/4/bid", {
     enrollmentEpoch: 1, expectedLotHash: lot4Hash, amount: "10000000", maxRenewalPrice: "200000", maxRoyaltyBps: 500, deadline: String(deadline4),
   });
   const bid4bTx = await sendPrepared(memberB, bid4b.body.call as { to: Address; data: Hex });
   await stack.settle();
-  // Simulate reverted receipt BEFORE deadline via proxy -> must return waiting, deadline_not_elapsed, NO paidNothing!
-  receiptTamper = { txHash: bid4bTx, mode: "reverted" };
-  const waitBeforeDeadline = await callApi("POST", "/api/pirate-names/highest-bid-auctions/resume", { intentId: bid4b.body.intentId, transactionHash: bid4bTx });
+
+  // MemberA sends bid4aUnlanded.call which REVERTS on-chain (bid too low now that memberB bid 10_000_000)!
+  const bid4aRevertHash = await walletClient(memberA).sendTransaction({
+    to: (bid4aUnlanded.body.call as { to: Address }).to, data: (bid4aUnlanded.body.call as { data: Hex }).data, value: 0n, gas: 300_000n,
+  });
+  const bid4aRevertRec = await stack.publicClient.waitForTransactionReceipt({ hash: bid4aRevertHash });
+  assert.equal(bid4aRevertRec.status, "reverted");
+  await stack.settle();
+
+  // Before deadline: reverted unlanded bid returns waiting (deadline_not_elapsed), NO paidNothing!
+  currentAuth = { subject: "mem-a", role: "member", wallet: memberA.address, csrfVerified: true };
+  const waitBeforeDeadline = await callApi("POST", "/api/pirate-names/highest-bid-auctions/resume", { intentId: bid4aUnlanded.body.intentId, transactionHash: bid4aRevertHash });
   assert.equal(waitBeforeDeadline.body.status, "waiting");
   assert.equal(waitBeforeDeadline.body.reason, "deadline_not_elapsed");
   assert.equal(waitBeforeDeadline.body.paidNothing, undefined);
 
-  // Advance past deadline4 -> now safe proves bid can never execute -> failed + paidNothing: true!
+  // Advance past deadline4:
+  // (a) Unlanded reverted bid4a now proves paidNothing: true!
   await stack.testClient.setNextBlockTimestamp({ timestamp: deadline4 + 10n });
   await stack.settle();
-  const failAfterDeadline = await callApi("POST", "/api/pirate-names/highest-bid-auctions/resume", { intentId: bid4b.body.intentId, transactionHash: bid4bTx });
+  const failAfterDeadline = await callApi("POST", "/api/pirate-names/highest-bid-auctions/resume", { intentId: bid4aUnlanded.body.intentId, transactionHash: bid4aRevertHash });
   assert.equal(failAfterDeadline.body.status, "failed");
   assert.equal(failAfterDeadline.body.paidNothing, true);
-  receiptTamper = null;
+
+  // (b) Landed bid4b with WITHHELD hash after deadline MUST return waiting (transaction_hash_required), NEVER paidNothing: true!
+  currentAuth = { subject: "mem-b", role: "member", wallet: memberB.address, csrfVerified: true };
+  const withheldWhileWinner = await callApi("POST", "/api/pirate-names/highest-bid-auctions/resume", { intentId: bid4b.body.intentId });
+  assert.equal(withheldWhileWinner.body.status, "waiting");
+  assert.equal(withheldWhileWinner.body.reason, "transaction_hash_required");
+  assert.equal(withheldWhileWinner.body.paidNothing, undefined);
+  // Supplying bid4bTx settles cleanly!
+  const bid4bSettled = await callApi("POST", "/api/pirate-names/highest-bid-auctions/resume", { intentId: bid4b.body.intentId, transactionHash: bid4bTx });
+  assert.equal(bid4bSettled.body.status, "settled");
 
   // 7. Reorg / orphaned pin re-inclusion below intent.pin.number on lot 5 ("epsilon") before 7-day warp.
   const snapId = await stack.testClient.snapshot();
@@ -478,11 +514,23 @@ test("Highest-bid auction V5 API: full lifecycle, anti-sniping, settleTo, refund
   await stack.testClient.setNextBlockTimestamp({ timestamp: lot4OnChain.endTime + SETTLE_WINDOW + 10n });
   await stack.settle();
   currentAuth = { subject: "mem-b", role: "member", wallet: memberB.address, csrfVerified: true };
-  const refExp = await callApi("POST", "/api/pirate-names/member/highest-bid-auctions/4/refund-expired", {
+  // Without confirmSweepAllPending: true, third-party redirect returns 409 sweep_confirmation_required!
+  const refExpUnconfirmed = await callApi("POST", "/api/pirate-names/member/highest-bid-auctions/4/refund-expired", {
     expectedLotHash: lot4Hash, to: holderC.address,
+  });
+  assert.equal(refExpUnconfirmed.status, 409);
+  assert.equal(refExpUnconfirmed.body.error, "sweep_confirmation_required");
+  assert.equal(refExpUnconfirmed.body.totalSweepAmount, "10000000");
+
+  const refExp = await callApi("POST", "/api/pirate-names/member/highest-bid-auctions/4/refund-expired", {
+    expectedLotHash: lot4Hash, to: holderC.address, confirmSweepAllPending: true,
   });
   assert.equal(refExp.body.status, "ready");
   assert.equal(refExp.body.step, "refundExpiredTo");
+  assert.equal(refExp.body.bidAmount, "10000000");
+  assert.equal(refExp.body.pendingRefund, "0");
+  assert.equal(refExp.body.amount, "10000000");
+  assert.equal(refExp.body.sweepsAllPendingRefunds, true);
   const refExpTx = await sendPrepared(memberB, refExp.body.call as { to: Address; data: Hex });
   await stack.settle();
   const refExpRes = await callApi("POST", "/api/pirate-names/highest-bid-auctions/resume", { intentId: refExp.body.intentId, transactionHash: refExpTx });
@@ -535,8 +583,14 @@ test("Highest-bid auction V5 API: full lifecycle, anti-sniping, settleTo, refund
       operator: admin.address, payee: treasury.address, maxPirateFeeBps: 10_000, royaltyBps: 500,
       totalClaimLimit: 100n, minFreeLabelLength: 8,
       lengthPrices: buildSafeLengthTiers({ minFreeLabelLength: 8, defaultAnnualRenewalPrice: E18 }),
-      premiumPrices: [{ label: "whale", primaryPrice: stack.NOT_FOR_SALE, annualRenewalPrice: E18 }],
-      reservations: [{ label: "whale", claimant: auc18 }],
+      premiumPrices: [
+        { label: "whale", primaryPrice: stack.NOT_FOR_SALE, annualRenewalPrice: E18 },
+        { label: "coral", primaryPrice: stack.NOT_FOR_SALE, annualRenewalPrice: E18 },
+      ],
+      reservations: [
+        { label: "whale", claimant: auc18 },
+        { label: "coral", claimant: auc18 },
+      ],
       enableScope: false,
       initialScope: {
         authorization: { namespaceId: ns18, communityId: zeroBytes32, installationId: zeroBytes32, controller: zeroAddr, namespaceAuthorizationHash: zeroBytes32, namespaceAuthorizationRevision: 0n, evidenceHash: zeroBytes32 },
@@ -578,15 +632,15 @@ test("Highest-bid auction V5 API: full lifecycle, anti-sniping, settleTo, refund
   await stack.settle();
   const lot18Hash = ((await callApi("POST", "/api/pirate-names/highest-bid-auctions/resume", { intentId: c18.body.intentId, transactionHash: c18Tx }, {}, await makeOpts18())).body.executedTerms as { lotHash: Hex }).lotHash;
 
-  // MemberA bids 100e18, then we block transfers to memberA so MemberB's outbid at 105e18 emits RefundCredited!
+  // MemberA bids 100e18 with WITHHELD hash, then we block transfers to memberA and MemberB outbids at 105e18 (emitting RefundCredited!).
   currentAuth = { subject: "mem-a", role: "member", wallet: memberA.address, csrfVerified: true };
+  const deadline18a = (await stack.publicClient.getBlock()).timestamp + 120n;
   const bid18a = await callApi("POST", "/api/pirate-names/member/highest-bid-auctions/1/bid", {
     enrollmentEpoch: 1, expectedLotHash: lot18Hash, amount: String(100n * E18),
-    maxRenewalPrice: String(2n * E18), maxRoyaltyBps: 500, deadline: String((await stack.publicClient.getBlock()).timestamp + 600n),
+    maxRenewalPrice: String(2n * E18), maxRoyaltyBps: 500, deadline: String(deadline18a),
   }, {}, await makeOpts18());
   const bid18aTx = await sendPrepared(memberA, bid18a.body.call as { to: Address; data: Hex });
   await stack.settle();
-  assert.equal((await callApi("POST", "/api/pirate-names/highest-bid-auctions/resume", { intentId: bid18a.body.intentId, transactionHash: bid18aTx }, {}, await makeOpts18())).body.status, "settled");
 
   await stack.publicClient.waitForTransactionReceipt({ hash: await walletClient(admin).writeContract({ address: token18, abi: token18Art.abi, functionName: "setBlockRecipient", args: [memberA.address, true] }) });
   await stack.settle();
@@ -603,24 +657,111 @@ test("Highest-bid auction V5 API: full lifecycle, anti-sniping, settleTo, refund
   assert.equal((bid18bRes.body.executedTerms as { refundMode: string; refundedAmount: string }).refundMode, "credited");
   assert.equal((bid18bRes.body.executedTerms as { refundedAmount: string }).refundedAmount, String(100n * E18));
 
-  // MemberA checks GET listing -> paymentTokenDecimals === 18, minBidIncrement === 5e18, pendingRefund === 100e18.
+  // Regression 1 (outbid withheld hash): advance past deadline18a while memberA is NO LONGER highestBidder -> safe BidPlaced scan MUST return waiting (NEVER paidNothing!), and supplying bid18aTx settles!
+  await stack.testClient.setNextBlockTimestamp({ timestamp: deadline18a + 10n });
+  await stack.settle();
   currentAuth = { subject: "mem-a", role: "member", wallet: memberA.address, csrfVerified: true };
+  const withheldOutbid = await callApi("POST", "/api/pirate-names/highest-bid-auctions/resume", { intentId: bid18a.body.intentId }, {}, await makeOpts18());
+  assert.equal(withheldOutbid.body.status, "waiting");
+  assert.equal(withheldOutbid.body.reason, "transaction_hash_required");
+  assert.equal(withheldOutbid.body.paidNothing, undefined);
+  assert.equal((await callApi("POST", "/api/pirate-names/highest-bid-auctions/resume", { intentId: bid18a.body.intentId, transactionHash: bid18aTx }, {}, await makeOpts18())).body.status, "settled");
+
+  // MemberA checks GET listing -> paymentTokenDecimals === 18, minBidIncrement === 5e18, pendingRefund === 100e18.
   const list18 = await callApi("GET", "/api/pirate-names/highest-bid-auctions", undefined, {}, await makeOpts18());
   assert.equal(list18.body.paymentTokenDecimals, 18);
   assert.equal(list18.body.minBidIncrement, String(5n * E18));
   assert.equal(list18.body.pendingRefund, String(100n * E18));
 
-  // MemberA claims refund to holderC (unblocked address) via POST claim-refund!
-  const claim = await callApi("POST", "/api/pirate-names/member/highest-bid-auctions/claim-refund", { to: holderC.address }, {}, await makeOpts18());
+  // Regression 2 & 3: claim-refund without confirmSweepAllPending returns 409; with confirmSweepAllPending succeeds;
+  // then a new 110e18 credit + claimRefund intent MUST reject the earlier 100e18 claimTx (receipt_at_or_before_pin + amount < expected)!
+  const claimUnconfirmed = await callApi("POST", "/api/pirate-names/member/highest-bid-auctions/claim-refund", { to: holderC.address }, {}, await makeOpts18());
+  assert.equal(claimUnconfirmed.status, 409);
+  assert.equal(claimUnconfirmed.body.error, "sweep_confirmation_required");
+
+  const claim = await callApi("POST", "/api/pirate-names/member/highest-bid-auctions/claim-refund", { to: holderC.address, confirmSweepAllPending: true }, {}, await makeOpts18());
   assert.equal(claim.body.status, "ready");
   assert.equal(claim.body.step, "claimRefund");
   assert.equal(claim.body.amount, String(100n * E18));
+  assert.equal(claim.body.sweepsAllPendingRefunds, true);
   const claimTx = await sendPrepared(memberA, claim.body.call as { to: Address; data: Hex });
   await stack.settle();
   const claimRes = await callApi("POST", "/api/pirate-names/highest-bid-auctions/resume", { intentId: claim.body.intentId, transactionHash: claimTx }, {}, await makeOpts18());
   assert.equal(claimRes.body.status, "settled");
   assert.equal((claimRes.body.executedTerms as { to: Address; amount: string }).to, holderC.address);
   assert.equal((claimRes.body.executedTerms as { amount: string }).amount, String(100n * E18));
+
+  // Create 18-decimal lot 2 ("coral") to test (a) new 110e18 credit rejecting earlier 100e18 claimTx, and (b) refundExpiredTo sweeping prior pendingRefund + bidAmount!
+  currentAuth = { subject: "op-1", role: "operator", wallet: admin.address, csrfVerified: true };
+  const b18_2 = await stack.publicClient.getBlock();
+  const c18_2 = await callApi("POST", "/api/pirate-names/operator/tlds/reef/highest-bid-auctions/create", {
+    enrollmentEpoch: 1, label: "coral", years: 1, startPrice: String(110n * E18),
+    startTime: String(b18_2.timestamp), endTime: String(b18_2.timestamp + 3600n), maxRenewalPrice: String(2n * E18), maxRoyaltyBps: 500,
+  }, {}, await makeOpts18());
+  const c18_2Tx = await sendPrepared(admin, c18_2.body.call as { to: Address; data: Hex });
+  await stack.settle();
+  const lot18_2Hash = ((await callApi("POST", "/api/pirate-names/highest-bid-auctions/resume", { intentId: c18_2.body.intentId, transactionHash: c18_2Tx }, {}, await makeOpts18())).body.executedTerms as { lotHash: Hex }).lotHash;
+
+  // MemberA bids 110e18 on lot 2, MemberB outbids at 115e18 -> memberA gets 110e18 pendingRefund (since memberA is blocked).
+  currentAuth = { subject: "mem-a", role: "member", wallet: memberA.address, csrfVerified: true };
+  const b2a = await callApi("POST", "/api/pirate-names/member/highest-bid-auctions/2/bid", {
+    enrollmentEpoch: 1, expectedLotHash: lot18_2Hash, amount: String(110n * E18),
+    maxRenewalPrice: String(2n * E18), maxRoyaltyBps: 500, deadline: String((await stack.publicClient.getBlock()).timestamp + 600n),
+  }, {}, await makeOpts18());
+  await sendPrepared(memberA, b2a.body.call as { to: Address; data: Hex });
+  await stack.settle();
+  currentAuth = { subject: "mem-b", role: "member", wallet: memberB.address, csrfVerified: true };
+  const b2b = await callApi("POST", "/api/pirate-names/member/highest-bid-auctions/2/bid", {
+    enrollmentEpoch: 1, expectedLotHash: lot18_2Hash, amount: String(115n * E18),
+    maxRenewalPrice: String(2n * E18), maxRoyaltyBps: 500, deadline: String((await stack.publicClient.getBlock()).timestamp + 600n),
+  }, {}, await makeOpts18());
+  await sendPrepared(memberB, b2b.body.call as { to: Address; data: Hex });
+  await stack.settle();
+
+  // MemberA previews a new 110e18 claimRefund(holderC); submitting the earlier 100e18 claimTx MUST return 409 transaction_mismatch!
+  currentAuth = { subject: "mem-a", role: "member", wallet: memberA.address, csrfVerified: true };
+  const claim2 = await callApi("POST", "/api/pirate-names/member/highest-bid-auctions/claim-refund", { to: holderC.address, confirmSweepAllPending: true }, {}, await makeOpts18());
+  assert.equal(claim2.body.status, "ready");
+  assert.equal(claim2.body.amount, String(110n * E18));
+  await stack.settle();
+  const replayEarlierClaim = await callApi("POST", "/api/pirate-names/highest-bid-auctions/resume", { intentId: claim2.body.intentId, transactionHash: claimTx }, {}, await makeOpts18());
+  assert.equal(replayEarlierClaim.status, 409);
+  assert.equal(replayEarlierClaim.body.error, "transaction_mismatch");
+
+  // Now MemberA also wins lot 2 at 120e18 (while still holding 110e18 pendingRefund!), warps 7 days, and calls refundExpiredTo -> sweeps 120e18 + 110e18 = 230e18!
+  const b2aWin = await callApi("POST", "/api/pirate-names/member/highest-bid-auctions/2/bid", {
+    enrollmentEpoch: 1, expectedLotHash: lot18_2Hash, amount: String(120n * E18),
+    maxRenewalPrice: String(2n * E18), maxRoyaltyBps: 500, deadline: String((await stack.publicClient.getBlock()).timestamp + 600n),
+  }, {}, await makeOpts18());
+  await sendPrepared(memberA, b2aWin.body.call as { to: Address; data: Hex });
+  await stack.settle();
+  const lot18_2End = ((await stack.publicClient.readContract({ address: auc18, abi: sharedHighestBidAuctionV5Abi, functionName: "getLot", args: [2n] })) as { endTime: bigint }).endTime;
+  await stack.testClient.setNextBlockTimestamp({ timestamp: lot18_2End + SETTLE_WINDOW + 10n });
+  await stack.settle();
+
+  const refSweepUnconfirmed = await callApi("POST", "/api/pirate-names/member/highest-bid-auctions/2/refund-expired", {
+    expectedLotHash: lot18_2Hash, to: holderC.address,
+  }, {}, await makeOpts18());
+  assert.equal(refSweepUnconfirmed.status, 409);
+  assert.equal(refSweepUnconfirmed.body.error, "sweep_confirmation_required");
+  assert.equal(refSweepUnconfirmed.body.bidAmount, String(120n * E18));
+  assert.equal(refSweepUnconfirmed.body.pendingRefund, String(110n * E18));
+  assert.equal(refSweepUnconfirmed.body.totalSweepAmount, String(230n * E18));
+
+  const refSweep = await callApi("POST", "/api/pirate-names/member/highest-bid-auctions/2/refund-expired", {
+    expectedLotHash: lot18_2Hash, to: holderC.address, confirmSweepAllPending: true,
+  }, {}, await makeOpts18());
+  assert.equal(refSweep.body.status, "ready");
+  assert.equal(refSweep.body.bidAmount, String(120n * E18));
+  assert.equal(refSweep.body.pendingRefund, String(110n * E18));
+  assert.equal(refSweep.body.amount, String(230n * E18));
+  assert.equal(refSweep.body.sweepsAllPendingRefunds, true);
+  const refSweepTx = await sendPrepared(memberA, refSweep.body.call as { to: Address; data: Hex });
+  await stack.settle();
+  const refSweepRes = await callApi("POST", "/api/pirate-names/highest-bid-auctions/resume", { intentId: refSweep.body.intentId, transactionHash: refSweepTx }, {}, await makeOpts18());
+  assert.equal(refSweepRes.body.status, "settled");
+  assert.equal((refSweepRes.body.executedTerms as { claimedAmount: string; claimedTo: Address }).claimedAmount, String(230n * E18));
+  assert.equal((refSweepRes.body.executedTerms as { claimedTo: Address }).claimedTo, holderC.address);
 
   // Verify claims DB was NEVER mutated and handler NEVER sent a write RPC.
   assert.equal(sha256File(claimsDbPath), initialClaimsDigest);
