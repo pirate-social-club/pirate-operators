@@ -1585,6 +1585,71 @@ for (const fault of ["complete", "audio", "lyrics", "post_manifest", "no generat
       pinOperationId(postedKey, fault === "audio" || fault === "post_manifest" ? fault : "lyrics")));
   });
 
+test("withdrawn song removal permits complete copies and return while shared audio still needs its active purchase", { timeout: 240_000 }, async t => {
+  const { web2FirstSongFixture } = await import("./fixtures/web2-first-song.ts");
+  const { removeWithdrawnSongPins } = await import("../services/early-pin-removal.ts");
+  const { firstSongRuntime } = await import("../services/first-song-runtime.ts");
+  const { communityId, communityKey, installationId, app } = INSTALLATION.config;
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true,
+    member: { communityKey, installationId, hostInstallationId: SITE, label: app.label }, origin: app.origin });
+  t.after(f.close);
+  const owner = await f.login(), controller = await f.login("controller");
+  const first = await f.publish(owner), second = await f.publish(owner);
+  assert.equal((await f.application.fetch("/api/feed")).status, 200);
+  const { db, grant, env, configuration, deployment } = f.application;
+  const post = await db.prepare("SELECT post_id FROM media_submissions WHERE submission_id=?").bind(first.submissionId).first<string>("post_id");
+  const withdrawn = await controller.write(`/api/operator/songs/${post}/withdraw`, "POST", "{}", { "content-type": "application/json" });
+  assert.equal(withdrawn.status, 200, await withdrawn.clone().text());
+  await removeWithdrawnSongPins(db, communityId, () => firstSongRuntime(env, configuration(), async () => configuration(), deployment).release);
+  const manifest = JSON.parse(first.job.progress_json).pin_manifest.pin.uri;
+  const audio = JSON.parse(first.job.progress_json).pin_audio.pin.uri;
+  assert.equal(f.chain.contents.has(manifest.slice(7)), false);
+  assert.equal(f.chain.contents.has(audio.slice(7)), true);
+
+  // Use the two real jobs and their storage journal in the copy fixture.
+  const { folder } = await smallSite(t), journal = join(folder, videoJournal);
+  await mkdir(join(journal, ".."), { recursive: true, mode: 0o700 });
+  f.pinJournal(pins => pins.prepare("VACUUM INTO ?").run(journal));
+  for (const [table, columns] of Object.entries({
+    publication_jobs: "job_id,submission_id,phase,authority_json,progress_json",
+    external_operations: "job_id,step,status,request_json,result_json",
+    media_submissions: "submission_id,post_id,object_key,upload_state,audio_bytes,object_etag,audio_sha256",
+    karaoke_state: "key,value",
+  })) {
+    const { results } = await db.prepare(`SELECT ${columns} FROM ${table}`).all<Record<string, string | number | null>>();
+    changeDb(join(folder, mediaDb), copy => {
+      copy.exec(`CREATE TABLE ${table}(${columns})`);
+      const fields = columns.split(","), insert = copy.prepare(`INSERT INTO ${table} VALUES(${fields.map(() => "?")})`);
+      for (const row of results) insert.run(...fields.map(field => row[field]!));
+    });
+  }
+  changeDb(join(folder, mediaDb), copy => copy.exec(recordSchema));
+  await withStore(folder, async media => {
+    for (const song of [first, second]) {
+      const key = await db.prepare("SELECT object_key FROM media_submissions WHERE submission_id=?").bind(song.submissionId).first<string>("object_key");
+      await media.put(key!, song.audio);
+    }
+  });
+  const { opened, done } = await savedStorageCopy(folder);
+  assert.deepEqual(done.notComplete, []);
+  assert.deepEqual((await savedStorageCopy(folder)).done.notComplete, []);
+  const restored = await returnedVideo(t, opened);
+  assert.equal(restored.placed.storageWarning, undefined);
+  changeDb(restored.file, pins => {
+    assert.deepEqual(pins.prepare("SELECT source,withdrawn,lost,count(*) FROM pin_returned_files WHERE uri<>'' GROUP BY source,withdrawn,lost ORDER BY withdrawn")
+      .all().map(row => Object.values(row)), [[second.jobId, 0, 0, 3], [first.jobId, 1, 0, 3]]);
+    assert.equal(pins.prepare("SELECT count(*) AS n FROM pin_returned_doubt").get()?.n, 0);
+  });
+  const active = pinOperationId(ownerReleaseKey(grant, second.jobId), "audio");
+  changeDb(journal, pins => pins.prepare("DELETE FROM pin_credentials WHERE operation_id=?").run(active));
+  const loss = (await savedStorageCopy(folder)).done.notComplete;
+  assert.equal(loss.length, 1);
+  assert.match(loss[0]!.reason, new RegExp("new losses: 1.*song audio purchase " + active));
+  changeDb(join(folder, mediaDb), copy => copy.prepare("UPDATE karaoke_state SET key=? WHERE key=?")
+    .run(`publicSong:${h("a")}:${post}`, `publicSong:${communityId}:${post}`));
+  assert.match((await savedStorageCopy(folder)).done.notComplete[0]!.reason, /new losses: 4/);
+});
+
 for (const missing of [false, true])
   test(`posted song protects shared lyrics after return with ${missing ? "no journal" : "one purchase missing"}`, async t => {
     const { folder } = await smallSite(t);
