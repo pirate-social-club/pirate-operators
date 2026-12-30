@@ -4107,7 +4107,7 @@ describe("HandlesPage", () => {
     // Catch-up refresh runs while initial POST /claims is still in flight and observes signed claim
     await vi.advanceTimersByTimeAsync(1000);
     flush();
-    expect(currentClaim?.transactionHash).toBe(TX_HASH);
+    expect((currentClaim as MemberNameClaimView | null)?.transactionHash).toBe(TX_HASH);
 
     // Delayed initial POST /claims now resolves with an older unsigned view for the same requestId
     resolveInitialPost(jsonResponse(makeClaim({ state: "pending", transactionHash: null }), 202));

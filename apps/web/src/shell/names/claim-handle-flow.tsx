@@ -299,8 +299,9 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
   let slowTimer: ReturnType<typeof setTimeout> | undefined;
   let controller: AbortController | undefined;
   const observedExpiredByTld = new Map<string, Set<string>>();
-  const observedSignedRequestIds = new Set<string>();
-  const observedConsumedByRequestId = new Map<string, MemberNameClaimView>();
+  const observedSignedClaimKeys = new Set<string>();
+  const observedConsumedByKey = new Map<string, MemberNameClaimView>();
+  const claimKey = (tld: string, requestId: string) => `${tld}\0${requestId}`;
 
   const pollIntervalMs = () => options.pollIntervalMs ?? 1500;
   const resumeDelayMs = (attempt: number) => {
@@ -324,11 +325,12 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
 
   const recordObservedClaim = (claim: MemberNameClaimView | null | undefined) => {
     if (!claim) return;
+    const key = claimKey(claim.tld, claim.requestId);
     if (claim.state === "consumed") {
-      observedSignedRequestIds.add(claim.requestId);
-      observedConsumedByRequestId.set(claim.requestId, claim);
+      observedSignedClaimKeys.add(key);
+      observedConsumedByKey.set(key, claim);
     } else if (claim.state === "pending" && claim.transactionHash !== null) {
-      observedSignedRequestIds.add(claim.requestId);
+      observedSignedClaimKeys.add(key);
     }
   };
 
@@ -828,12 +830,13 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
       handleObservedExpired(claim, runId);
       return;
     }
-    const alreadyConsumed = observedConsumedByRequestId.get(claim.requestId);
+    const key = claimKey(claim.tld, claim.requestId);
+    const alreadyConsumed = observedConsumedByKey.get(key);
     if (alreadyConsumed) {
       waitForIndexedHoldings(alreadyConsumed);
       return;
     }
-    if (isUnsignedPending(claim) && !observedSignedRequestIds.has(claim.requestId)) {
+    if (isUnsignedPending(claim) && !observedSignedClaimKeys.has(key)) {
       startUnsignedResume(claim, runId);
       return;
     }
