@@ -1,3 +1,5 @@
+import { createSignal } from "solid-js";
+import { render } from "@solidjs/web";
 import { afterEach, expect, test, vi } from "vitest";
 
 const service = "https://service.invalid";
@@ -385,3 +387,194 @@ test.each(["logout", "address loss", "replacement", "removed grant", "expired gr
         html.removeAttribute(field);
     }
   });
+
+test(".eth failed refreshSession after persisted pageshow recovers via bounded recheck without reload", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const page = "https://site.eth.limo", canonicalOrigin = "https://community.example";
+  const authorId = "0x" + "3".repeat(64);
+  const html = document.documentElement;
+  vi.stubGlobal("location", new URL(page));
+  html.setAttribute("data-community-id", postId);
+  html.setAttribute("data-member-generation", "2");
+  html.setAttribute("data-community-origin", canonicalOrigin);
+  html.setAttribute("data-community-service", "https://192.0.2.1");
+  window.pirateAddressGuard = (transport, url, init) => transport(url, init);
+  let dispose = () => {};
+  try {
+    const memberService = await import("../src/live/member-service.ts");
+    const sessionRecheck = await import("../src/live/session-recheck.ts");
+    const { CommunityPages } = await import("../src/shell/community-pages.tsx");
+    const { createSongVerification } = await import("../src/shell/song-verification.tsx");
+    expect(memberService.configureNamedMember(namedBoot(page, canonicalOrigin), () => import("../src/live/member-actions.ts"))).toBe(true);
+    let sessionMode: "ok" | "502" = "ok";
+    let sessionCalls = 0, pollComplete = false, access: "verify" | "verified" = "verify", voted = false;
+    const writes: unknown[] = [];
+    const key = "A".repeat(43) + "=";
+    const launchUrl = "veros://verify?" + new URLSearchParams({ sessionId: "eth-recheck", key, action: "verify" });
+    vi.stubGlobal("fetch", async (url: RequestInfo | URL, init?: RequestInit) => {
+      const target = String(url);
+      if (target.endsWith("/api/named/session")) {
+        sessionCalls++;
+        if (sessionMode === "502") return new Response(null, { status: 502 });
+        return Response.json({ communityId: postId, generation: 2, expiresInMs: 600_000 });
+      }
+      if (init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        if (body.verification === "open") return Response.json({ state: "pending", launchUrl });
+        if (body.verification === "poll") return Response.json(pollComplete ? { state: "complete" } : { state: "pending" });
+        if (body.verification === "cancel") return Response.json({ state: "cancelled" });
+        writes.push(body);
+        voted = true;
+        return Response.json({ requestId: body.requestId, targetId: postId });
+      }
+      return Response.json({
+        communityId: postId, postId, viewer: { authorId, access },
+        score: voted ? 21 : 20, viewerVote: voted ? "up" : null, voteVersion: voted ? 1 : 0,
+        comments: [], commentCount: 0, nextCursor: null,
+      });
+    });
+    const readSession = async () => {
+      const reply = await memberService.memberFetch("/api/session");
+      if (!reply.ok) return null;
+      return (await reply.json()) as { csrf: string };
+    };
+    const initial = await readSession();
+    expect(initial?.csrf).toBeTruthy();
+    const [viewer, setViewer] = createSignal<import("../src/api-contract.ts").CommunitySessionView | null>({
+      authorId, communityId: postId, csrf: initial!.csrf,
+    } as import("../src/api-contract.ts").CommunitySessionView);
+    let rechecks = 0;
+    sessionRecheck.setSessionRecheck(async () => {
+      rechecks++;
+      const next = await readSession();
+      if (next?.csrf) setViewer({ authorId, communityId: postId, csrf: next.csrf } as import("../src/api-contract.ts").CommunitySessionView);
+    });
+    const song = {
+      manifest: { schema: "pirate.community-post/3", postId, authorId, title: "Fixture song", language: "en", rating: "general", media: [] },
+      audioUrl: "/fixture.wav", postUrl: "/#song-" + postId,
+    };
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => {
+      const verification = createSongVerification("member");
+      return <>
+        <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={postId}
+          feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+          study karaoke publisher={false} canSignIn rewards={false} offers={null}
+          session={viewer()} integrations={{ version: 1, verifySongEngagement: verification.verify }}
+          context={() => { throw new Error("unexpected feature"); }}
+          onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+        <verification.Sheet />
+      </>;
+    }, host);
+    const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    up()!.click();
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).not.toBeNull());
+    // While the marker matches the lease, normal polls never trigger session recheck.
+    await vi.advanceTimersByTimeAsync(4500);
+    expect(rechecks).toBe(0);
+    // Persisted pageshow rotates session.marker while refreshSession fails (502), leaving props.session.csrf stale.
+    sessionMode = "502";
+    window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+    memberService.resumeNamedSession();
+    window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(rechecks).toBeGreaterThanOrEqual(1);
+    expect(viewer()!.csrf).toBe(initial!.csrf);
+    // Recovery: /api/named/session succeeds -> marker updates under same lease -> poll and vote finish without reload.
+    sessionMode = "ok";
+    access = "verified";
+    pollComplete = true;
+    await vi.advanceTimersByTimeAsync(12_000);
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    expect(viewer()!.csrf).not.toBe(initial!.csrf);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    expect(host.textContent).toContain("21");
+    expect(sessionCalls).toBeGreaterThanOrEqual(3);
+  } finally {
+    dispose();
+    document.body.replaceChildren();
+    vi.useRealTimers();
+    delete window.pirateAddressGuard;
+    sessionStorage.clear();
+    vi.unstubAllGlobals();
+    for (const field of ["data-community-id", "data-member-generation", "data-community-origin"])
+      html.removeAttribute(field);
+  }
+});
+
+test("second scan started while .eth marker is rotated still attaches retained lease and aborts on logout", async () => {
+  const page = "https://site.eth.limo", canonicalOrigin = "https://community.example";
+  const authorId = "0x" + "3".repeat(64);
+  const html = document.documentElement;
+  vi.stubGlobal("location", new URL(page));
+  html.setAttribute("data-community-id", postId);
+  html.setAttribute("data-member-generation", "2");
+  html.setAttribute("data-community-origin", canonicalOrigin);
+  html.setAttribute("data-community-service", "https://192.0.2.1");
+  window.pirateAddressGuard = (transport, url, init) => transport(url, init);
+  let dispose = () => {};
+  try {
+    const memberService = await import("../src/live/member-service.ts");
+    const sessionRecheck = await import("../src/live/session-recheck.ts");
+    const { CommunityPages } = await import("../src/shell/community-pages.tsx");
+    expect(memberService.configureNamedMember(namedBoot(page, canonicalOrigin), () => import("../src/live/member-actions.ts"))).toBe(true);
+    vi.stubGlobal("fetch", async (url: RequestInfo | URL) => {
+      if (String(url).endsWith("/api/named/session"))
+        return Response.json({ communityId: postId, generation: 2, expiresInMs: 600_000 });
+      return Response.json({
+        communityId: postId, postId, viewer: { authorId, access: "verify" },
+        score: 3, viewerVote: null, voteVersion: 0, comments: [], commentCount: 0, nextCursor: null,
+      });
+    });
+    const firstReply = await memberService.memberFetch("/api/session");
+    const { csrf: firstCsrf } = (await firstReply.json()) as { csrf: string };
+    const [viewer, setViewer] = createSignal<import("../src/api-contract.ts").CommunitySessionView | null>({
+      authorId, communityId: postId, csrf: firstCsrf,
+    } as import("../src/api-contract.ts").CommunitySessionView);
+    sessionRecheck.setSessionRecheck(async () => {
+      const reply = await memberService.memberFetch("/api/session");
+      if (reply.ok) {
+        const next = (await reply.json()) as { csrf: string };
+        setViewer({ authorId, communityId: postId, csrf: next.csrf } as import("../src/api-contract.ts").CommunitySessionView);
+      }
+    });
+    const signals: AbortSignal[] = [];
+    const verify = vi.fn((scope: { signal: AbortSignal }) => {
+      signals.push(scope.signal);
+      return new Promise<boolean>(() => {});
+    });
+    const song = {
+      manifest: { schema: "pirate.community-post/3", postId, authorId, title: "Fixture song", language: "en", rating: "general", media: [] },
+      audioUrl: "/fixture.wav", postUrl: "/#song-" + postId,
+    };
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => (
+      <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={postId}
+        feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+        study karaoke publisher={false} canSignIn rewards={false} offers={null}
+        session={viewer()} integrations={{ version: 1, verifySongEngagement: verify }}
+        context={() => { throw new Error("unexpected feature"); }}
+        onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+    ), host);
+    const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    memberService.resumeNamedSession();
+    expect(memberService.namedChatLease(firstCsrf)).toBeUndefined();
+    up()!.click();
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+    expect(signals[0]!.aborted).toBe(false);
+    memberService.forgetNamedSession();
+    expect(signals[0]!.aborted).toBe(true);
+  } finally {
+    dispose();
+    document.body.replaceChildren();
+    delete window.pirateAddressGuard;
+    sessionStorage.clear();
+    vi.unstubAllGlobals();
+    for (const field of ["data-community-id", "data-member-generation", "data-community-origin"])
+      html.removeAttribute(field);
+  }
+});
