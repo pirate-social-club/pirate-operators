@@ -233,6 +233,10 @@ export function HandlesPage(props: HandlesPageProps) {
           const fresh = await props.client.holdings(controller.signal);
           if (disposed || switchController !== controller) return;
           applyHoldings(fresh, readbackEpoch);
+          if (chosenNameOf(fresh) === targetShownName) {
+            setNotKept(false);
+            return;
+          }
         } catch {
           if (disposed || switchController !== controller) return;
           if (switchEpoch >= latestAppliedEpoch) {

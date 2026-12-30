@@ -1776,4 +1776,61 @@ describe("HandlesPage", () => {
     flush();
     expect(host.textContent).toContain("newclaim1.lights");
   });
+
+  test("lost PUT /primary answer where reloaded /holdings shows picked name as chosen clears notKept with zero alert", async () => {
+    let putCalled = false;
+    const h1 = makeHolding({ tld: "harbor", label: "firstone", shownName: "firstone.harbor", tokenId: "1", isChosen: true });
+    const h2 = makeHolding({ tld: "lights", label: "secondone", shownName: "secondone.lights", tokenId: "2", isChosen: false });
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return jsonResponse(
+          makeHoldings(
+            putCalled
+              ? [{ ...h1, isChosen: false }, { ...h2, isChosen: true }]
+              : [h1, h2],
+            { selectionRevision: putCalled ? 4 : 3 },
+          ),
+        );
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [
+            { tld: "harbor", claimsEnabled: true, order: 0 },
+            { tld: "lights", claimsEnabled: true, order: 1 },
+          ],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/primary" && req.method === "PUT") {
+        putCalled = true;
+        throw new TypeError("lost primary response");
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-lost-put", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(() => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} />, host),
+    );
+
+    await vi.waitFor(() => expect(host.textContent).toContain("secondone.lights"));
+    const radios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    radios[1]!.click();
+
+    await vi.waitFor(() => {
+      expect(putCalled).toBe(true);
+      const updated = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+      expect(updated[1]!.checked).toBe(true);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    flush();
+    expect(host.querySelector("[role='alert']")).toBeNull();
+  });
 });
