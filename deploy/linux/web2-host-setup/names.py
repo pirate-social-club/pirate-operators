@@ -75,6 +75,10 @@ class NamesSteps(Record):
         if held is not None and "approved" in held:
             selection["digest"] = pinned(held["approved"])
             return
+        if held is not None and "proposal" not in held:
+            raise Stop("host_setup_ens_phone_interrupted",
+                       next="Setup was interrupted while creating the phone identity, before its proposal was saved. "
+                            "Setup cannot create a second identity on this installation. Begin again on a new or emptied server.")
         if not self.asking:
             require(held is None, "host_setup_ens_member_required",
                     next="Run setup with --names to resume the same review. A lost identity cannot be replaced.")
@@ -84,7 +88,6 @@ class NamesSteps(Record):
             require(not os.path.lexists(self.state / "phone"), "host_setup_ens_phone_changed")
             self.save("member_input", {})  # Reserve exactly one creation, even if the reply is lost.
         else:
-            require("proposal" in held, "host_setup_ens_phone_changed")
             selection["proposal"] = pinned(held["proposal"])
         try:
             proposal = self.node("web2-host-compose-cli.ts", "--action", "member-proposal",
