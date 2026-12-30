@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -115,7 +116,16 @@ test("Manage starts from saved configuration and checks live access with DNS off
     operatorNamesRead: { ...operatorNamesRead, expected: { fleet: { ...plan, ...patch } } },
   });
   const dns = (patch: object) => change({ records: { ...records, ...patch } });
+  const delegation = stack.registry.toLowerCase() + ".31337._evm.";
+  const wrongChain = stack.registry.toLowerCase() + ".6343._evm.";
+  const wrongRegistry = controller.address.toLowerCase() + ".31337._evm.";
+  const required = { ...config.hsd, requireEvmDelegation: true };
   for (const invalid of [
+    { auth: undefined }, { grantSignerPrivateKey: undefined }, { submitterPrivateKey: undefined },
+    { auth: { ...config.auth, issuers: [{ ...config.auth.issuers[0], communityId: scopeAuth.installationId }] } },
+    { hsd: required }, { hsd: required, ...change({ records: undefined }) },
+    ...[[wrongChain], [wrongRegistry], [delegation, wrongChain], ["bad._evm."]].map(targets =>
+      ({ hsd: required, ...dns({ nameservers: [ns, ...targets] }) })),
     dns({ nonce: "34".repeat(16) }), dns({ controller: stack.accounts.operatorB.address }),
     dns({ network: "main" }), dns({ holder: encodeHnsBech32Address("rs", 0, new Uint8Array(20).fill(8)) }),
     dns({ nameservers: ["other.fleet."] }), dns({ glue: [] }),
@@ -181,6 +191,76 @@ test("Manage starts from saved configuration and checks live access with DNS off
   assert.deepEqual((await get("/fleet/records")).records, []);
   assert.equal((await get("/fleet/policy")).entranceLabel, null);
   await server.close();
+
+  await t.test("required delegation and IPv6 match the live issuance proof across restart", async sub => {
+    // Simulate only HSD's public RPC and coin response. Quotes run both real proof checks.
+    const tip = "aa".repeat(32);
+    const owner = { hash: "bb".repeat(32), index: 0 };
+    const expanded = "2001:0db8:0000:0000:0000:0000:0000:0001";
+    let observedIp = "2001:db8::1";
+    let targets = [delegation];
+    const node = createHttpServer(async (req, res) => {
+      res.setHeader("content-type", "application/json");
+      if (req.url === `/coin/${owner.hash}/0`) {
+        res.end(JSON.stringify({ ...owner, height: 99, address: holder, covenant: { type: 7, action: "UPDATE" } }));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const { method } = JSON.parse(Buffer.concat(chunks).toString());
+      const responses: Record<string, unknown> = {
+        getblockchaininfo: { chain: "regtest", blocks: 100, bestblockhash: tip },
+        getblockheader: { hash: tip, height: 100, time: Math.floor(Date.now() / 1000) },
+        getnameinfo: { info: { state: "CLOSED", transfer: 0, owner } },
+        gettxout: { bestblock: tip, confirmations: 2, address: holder },
+        getnameresource: { records: [
+          { type: "TXT", txt: [binding] }, { type: "GLUE6", ns, address: observedIp },
+          ...targets.map(target => ({ type: "NS", ns: target })),
+        ] },
+      };
+      res.end(JSON.stringify({ result: responses[method] }));
+    });
+    await new Promise<void>(resolve => node.listen(0, "127.0.0.1", () => resolve()));
+    sub.after(() => new Promise<void>(resolve => {
+      node.closeAllConnections();
+      node.close(() => resolve());
+    }));
+    const local = node.address();
+    assert.ok(local && typeof local !== "string");
+    const delegated = {
+      sqlitePath: join(dir, "delegated.sqlite"),
+      hsd: { ...required, nodeUrl: `http://127.0.0.1:${local.port}`, expectedGlueAddresses: [expanded] },
+      ...dns({ nameservers: [ns, delegation], glue: [{ name: ns, type: "AAAA", address: "2001:db8::1" }] }),
+    };
+    const quote = () => server.service.quoteLabel("longlabel");
+    for (const spelling of ["2001:db8::1", expanded]) {
+      observedIp = spelling;
+      server = await start(delegated);
+      const result = await get("/fleet/records");
+      assert.equal(result.needsSwitch, false);
+      assert.deepEqual(result.records.slice(1, 4), [
+        { type: "NS", expected: ns, found: [ns], status: "ok" },
+        { type: "NS", expected: delegation, found: [delegation], status: "ok" },
+        { type: "GLUE6", expected: ns + " 2001:db8::1", found: [ns + " 2001:db8::1"], status: "ok" },
+      ]);
+      assert.equal((await quote()).eligible, true);
+      targets = [];
+      assert.equal((await get("/fleet/records")).records[2].status, "missing");
+      await assert.rejects(quote(), { code: "delegation_missing" });
+      targets = [wrongChain];
+      assert.equal((await get("/fleet/records")).needsSwitch, true);
+      await assert.rejects(quote(), { code: "authority_stale" });
+      targets = [delegation];
+      observedIp = "2001:db8::2";
+      assert.equal((await get("/fleet/records")).records[3].status, "wrong");
+      await assert.rejects(quote(), { code: "authority_stale" });
+      await server.close();
+      const saved = readFileSync(delegated.sqlitePath);
+      await assert.rejects(start({ ...delegated, ...dns({ nameservers: [ns],
+        glue: [{ name: ns, type: "AAAA", address: "2001:db8::1" }] }) }), /invalid_config/);
+      assert.deepEqual(readFileSync(delegated.sqlitePath), saved);
+    }
+  });
 
   const mutate = (sql: string) => {
     const db = new DatabaseSync(sqlitePath);

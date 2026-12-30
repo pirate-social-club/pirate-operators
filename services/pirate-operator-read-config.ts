@@ -10,7 +10,7 @@ import { normalizeFqdn } from "../packages/community-names/pirate-zone-publisher
 import { openReadOnlyClaimsDb } from "../packages/community-names/tld-store.ts";
 import { scopeAuthorizationTypedDataV4, type ScopeAuthorizationV4 } from "../packages/community-names/v4-claims.ts";
 import {
-  decodeAAAA, encodeAAAA, isCanonicalTldLabel, requireNonzeroAddress, requireV4, sharedNamespaceIdFor,
+  decodeAAAA, encodeAAAA, isCanonicalTldLabel, parseEvmDelegation, requireNonzeroAddress, requireV4, sharedNamespaceIdFor,
 } from "../packages/community-names/v4-codec.ts";
 import { sharedRegistryV4Abi } from "../packages/community-names/v4-source.ts";
 import type { HsdProofConfig, PirateClaimServerConfig } from "./pirate-name-claim-server.ts";
@@ -49,11 +49,12 @@ function scopeHash(config: PirateClaimServerConfig, auth: ScopeAuthorizationV4) 
 function nameserver(value: unknown) {
   check(typeof value === "string" && value === value.trim() && value.length > 0, "invalid nameserver");
   const name = normalizeFqdn(value);
+  if (name.endsWith("._evm.")) return parseEvmDelegation([name]).record;
   check(name.length <= 254 && name.slice(0, -1).split(".").every(isCanonicalTldLabel), "invalid nameserver");
   return name;
 }
 
-function ip(value: unknown, family?: number) {
+export function canonicalGlueAddress(value: unknown, family?: number) {
   check(typeof value === "string" && !value.includes("%") && isIP(value) === (family ?? (value.includes(":") ? 6 : 4)),
     "invalid glue address");
   return value.includes(":") ? decodeAAAA(encodeAAAA(value)) : value;
@@ -63,7 +64,7 @@ function glueEntry(value: unknown) {
   const item = object(value, ["name", "type", "address", "ttl"]);
   const type = item.type;
   check(type === "A" || type === "AAAA", "invalid glue type");
-  return { name: nameserver(item.name), type, address: ip(item.address, type === "A" ? 4 : 6) } as const;
+  return { name: nameserver(item.name), type, address: canonicalGlueAddress(item.address, type === "A" ? 4 : 6) } as const;
 }
 
 function sameValues(a: string[], b: string[]) {
@@ -81,11 +82,15 @@ function parseRecords(raw: unknown, tld: string, auth: ScopeAuthorizationV4, hsd
     (!hsd.expectedHolderAddress || hsd.expectedHolderAddress === holder), "holder or nonce mismatch");
   const binding = { network: hsd.expectedNetwork, holder, controller, nonce };
   const { chainId, registry } = config.source;
-  formatHnsBindingRecordV5({ ...binding, chainId, registry, expectedNetwork: network });
+  formatHnsBindingRecordV5({ ...binding, chainId, registry, expectedNetwork: hsd.expectedNetwork });
   check(computeHnsAuthorizationHashV5({ tld, ...binding }) === auth.namespaceAuthorizationHash.toLowerCase(),
     "binding does not match enrollment");
   check(Array.isArray(data.nameservers) && data.nameservers.length && Array.isArray(data.glue), "incomplete DNS plan");
   const nameservers = data.nameservers.map(nameserver);
+  if (hsd.requireEvmDelegation || nameservers.some(name => name.endsWith("._evm."))) {
+    const delegation = parseEvmDelegation(nameservers);
+    check(delegation.registry === registry && delegation.chainId === BigInt(chainId), "delegation mismatch");
+  }
   const glue = data.glue.map(glueEntry);
   const local = (name: string) => name === tld + "." || name.endsWith("." + tld + ".");
   check(new Set(nameservers).size === nameservers.length &&
@@ -93,7 +98,7 @@ function parseRecords(raw: unknown, tld: string, auth: ScopeAuthorizationV4, hsd
     glue.every(g => local(g.name) && nameservers.includes(g.name)) &&
     nameservers.every(ns => !local(ns) || glue.some(g => g.name === ns)), "inconsistent nameservers and glue");
   if (hsd.expectedGlueAddresses) {
-    check(sameValues([...new Set(glue.map(g => g.address))], hsd.expectedGlueAddresses.map(address => ip(address))),
+    check(sameValues([...new Set(glue.map(g => g.address))], hsd.expectedGlueAddresses),
       "glue differs from enrollment");
   }
   return { ...binding, nameservers, glue };
@@ -118,6 +123,7 @@ export function parseOperatorReadConfig(raw: unknown, config: PirateClaimServerC
     check(entranceLabel === null || (typeof entranceLabel === "string" && parseNameLabel(entranceLabel)?.ascii === entranceLabel),
       "requires an explicit canonical entrance label or null");
     const setup: Setup = { enrollmentEpoch, scopeAuthorizationHash, entranceLabel };
+    check(!hsd.requireEvmDelegation || plan.records !== undefined, "missing required delegation plan");
     if (plan.records !== undefined) {
       try {
         setup.records = parseRecords(plan.records, tld, authorization, hsd, config);
@@ -179,11 +185,24 @@ export function checkOperatorReadEnrollment(config: PirateClaimServerConfig, par
   }
 }
 
+// Issuance compares glue as text. Canonicalize only after HSD has verified the tip and coin,
+// so equivalent IPv6 spellings have the same meaning for the proof and the records view.
+export class ManagedHsdRpcClient extends HsdRpcClient {
+  override async observeNameBinding(tld: string) {
+    const observation = await super.observeNameBinding(tld);
+    return {
+      ...observation,
+      glue4: observation.glue4.map(g => ({ ...g, address: canonicalGlueAddress(g.address, 4) })),
+      glue6: observation.glue6.map(g => ({ ...g, address: canonicalGlueAddress(g.address, 6) })),
+    };
+  }
+}
+
 export function configuredOperatorReads(config: PirateClaimServerConfig, sqlite: () => DatabaseSync) {
   const { expected } = config.operatorNamesRead!;
   const clients = new Map((config.tlds ?? [config]).map(({ tld, hsd = config.hsd }) => {
     const { nodeUrl, expectedNetwork, apiKey } = hsd!;
-    return [tld, new HsdRpcClient({ nodeUrl, expectedNetwork, apiKey })] as const;
+    return [tld, new ManagedHsdRpcClient({ nodeUrl, expectedNetwork, apiKey })] as const;
   }));
   function current(tld: string) {
     const plan = expected[tld];

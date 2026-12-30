@@ -93,8 +93,10 @@ import {
 } from "./pirate-operator-claims-api.ts";
 import { operatorNamesReadApi } from "./pirate-operator-names-read-api.ts";
 import {
+  canonicalGlueAddress,
   checkOperatorReadEnrollment,
   configuredOperatorReads,
+  ManagedHsdRpcClient,
   parseOperatorReadConfig,
   type OperatorReadConfig,
 } from "./pirate-operator-read-config.ts";
@@ -539,12 +541,13 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
   const parseHsd = (rawHsdVal: unknown, label: string): HsdProofConfig => {
     const rawHsd = assertObject(rawHsdVal, label);
     if (obj.operatorNamesRead !== undefined && (
+      (rawHsd.requireEvmDelegation !== undefined && typeof rawHsd.requireEvmDelegation !== "boolean") ||
       (rawHsd.expectedHolderAddress !== undefined &&
         (typeof rawHsd.expectedHolderAddress !== "string" || !rawHsd.expectedHolderAddress.trim())) ||
       (rawHsd.expectedGlueAddresses !== undefined && (!Array.isArray(rawHsd.expectedGlueAddresses) ||
         rawHsd.expectedGlueAddresses.some(ip => typeof ip !== "string" || !ip.trim())))
     )) {
-      throw new Error(`invalid_config: invalid holder or glue in ${label}`);
+      throw new Error(`invalid_config: invalid delegation, holder or glue in ${label}`);
     }
     const expectedNetwork = rawHsd.expectedNetwork;
     if (expectedNetwork !== "main" && expectedNetwork !== "regtest") {
@@ -562,7 +565,8 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
         ? { expectedHolderAddress: rawHsd.expectedHolderAddress.trim().toLowerCase() }
         : {}),
       ...(Array.isArray(rawHsd.expectedGlueAddresses)
-        ? { expectedGlueAddresses: rawHsd.expectedGlueAddresses.map((ip) => String(ip).trim()).filter(Boolean) }
+        ? { expectedGlueAddresses: rawHsd.expectedGlueAddresses.map(ip => obj.operatorNamesRead === undefined
+            ? String(ip).trim() : canonicalGlueAddress(String(ip).trim())).filter(Boolean) }
         : {}),
       ...(rawHsd.requireEvmDelegation !== undefined ? { requireEvmDelegation: Boolean(rawHsd.requireEvmDelegation) } : {}),
       proofValiditySeconds,
@@ -968,8 +972,10 @@ export function createHsdScopeProofPort(
   hsdConfig: HsdProofConfig & { expectedHolderAddress?: string },
   authorization: ScopeAuthorizationV4,
   nowSec: () => bigint = () => BigInt(Math.floor(Date.now() / 1000)),
+  canonicalizeGlue = false,
 ): V4ScopeProofPort {
-  const client = new HsdRpcClient({
+  const Client = canonicalizeGlue ? ManagedHsdRpcClient : HsdRpcClient;
+  const client = new Client({
     nodeUrl: hsdConfig.nodeUrl,
     ...(hsdConfig.apiKey ? { apiKey: hsdConfig.apiKey } : {}),
     expectedNetwork: hsdConfig.expectedNetwork,
@@ -1446,7 +1452,19 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         sharedSourceSha256V4(readSource.source) !== config.expectedSourceSha256) {
       throw new Error("invalid_config: operator read source must match the claims registry scope");
     }
-    if (managed) checkOperatorReadEnrollment(config, parseStoredAuth);
+    if (managed) {
+      const servesCommunity = (issuer: ClaimTokenIssuerConfig) => issuer.communityId === config.authorization.communityId;
+      const operatorAuth = resolvedOperatorAuthOpts?.auth ?? config.operatorAuth ?? config.auth;
+      if ((!options.authenticate && !config.auth?.issuers.some(servesCommunity)) ||
+          (!resolvedOperatorAuthOpts?.authenticate && !operatorAuth?.issuers.some(servesCommunity))) {
+        throw new Error("invalid_config: Manage requires member and operator authorization for this community");
+      }
+      if ((!config.grantSignerPrivateKey && !options.signGrant) ||
+          (!config.submitterPrivateKey && !(options.submitterAddress && options.signSubmitterTx))) {
+        throw new Error("invalid_config: Manage requires configured grant and submitter signing");
+      }
+      checkOperatorReadEnrollment(config, parseStoredAuth);
+    }
   }
 
   const ownedSqlite = options.db ? null : openClaimsSqliteD1(config.sqlitePath ?? "");
@@ -1571,7 +1589,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       const proofs =
         overrides?.proofs ??
         lookupInjectedProofs(normalizedTld) ??
-        (hsdForTld ? createHsdScopeProofPort(hsdForTld, entryCfg.authorization) : undefined);
+        (hsdForTld ? createHsdScopeProofPort(hsdForTld, entryCfg.authorization, undefined, !!managed) : undefined);
       if (!proofs) {
         throw new Error(`invalid_config: either hsd config or injected proofs port is required for .${normalizedTld}`);
       }
