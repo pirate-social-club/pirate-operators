@@ -69,7 +69,9 @@ export async function removeWithdrawnSongPins(
      JOIN publication_jobs j ON j.job_id=o.job_id
      JOIN media_submissions s ON s.submission_id=j.submission_id
      JOIN karaoke_state k ON k.key=?||s.post_id
-     WHERE json_extract(k.value,'$.withdrawnAt') IS NOT NULL
+     -- A withdrawn post can still need its manifest for catalog confirmation.
+     WHERE j.phase IN ('published','failed')
+       AND json_extract(k.value,'$.withdrawnAt') IS NOT NULL
        AND o.step IN ('pin_audio','pin_lyrics','pin_manifest')
        AND o.status IN ('prepared','running','uncertain','confirmed')
        AND json_extract(k.value,'$.unpinned_'||o.step) IS NULL

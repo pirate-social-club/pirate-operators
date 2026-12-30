@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { loadJob } from "../packages/community/publication-store.ts";
 import { communityScheduled } from "../services/community-application.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
@@ -89,4 +90,55 @@ test("withdrawing a song unpins its files once via the pin queue, retries failur
   await communityScheduled(envWithFlakyPin).catch(() => {});
   assert.equal(f.chain.contents.has(secondManifestUri.slice(7)), false, "second song manifest must be unpinned");
   assert.equal(f.chain.contents.has(audioUri.slice(7)), false, "shared audio CID must be unpinned once no post uses it");
+});
+
+test("withdrawal hides a posted song immediately but keeps its files through catalog confirmation and retry", { timeout: 240_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
+  t.after(f.close);
+  const owner = await f.login(), controller = await f.login("controller");
+  const { db, env } = f.application;
+  const listed = async () => {
+    const response = await f.application.fetch("/api/feed");
+    assert.equal(response.status, 200, await response.clone().text());
+    return (await response.json() as { posts: { manifest: { postId: string } }[] }).posts.map(post => post.manifest.postId);
+  };
+  const stored = () => f.sentPins().filter(pin => f.chain.contents.has(pin.uri.slice(7))).length;
+  const removals = () => f.pinJournal(pins => pins.prepare("SELECT count(*) AS n FROM video_pin_removals").get()!.n);
+  let withdrawn = false;
+  const song = await f.publish(owner, {
+    async deliver(jobId, run) {
+      if (withdrawn || (await loadJob(db, jobId)).phase !== "catalog_confirm") return run();
+      const posts = await listed();
+      assert.equal(posts.length, 1);
+      assert.equal(stored(), 3);
+      const pending: Promise<unknown>[] = [];
+      env.LIVE_WAIT_UNTIL = work => { pending.push(work); };
+      const response = await controller.write(`/api/operator/songs/${posts[0]}/withdraw`, "POST", "{}", {
+        "content-type": "application/json",
+      });
+      delete env.LIVE_WAIT_UNTIL;
+      assert.equal(response.status, 200, await response.clone().text());
+      withdrawn = true;
+      assert.ok(pending.length, "withdrawal scheduled immediate cleanup");
+      await Promise.all(pending);
+      assert.deepEqual(await listed(), []);
+      assert.equal(removals(), 0, "even a pending removal would invalidate the active purchase in a copy");
+      assert.equal(stored(), 3);
+
+      // The next scheduled cleanup can run while confirmation awaits a retry.
+      const transport = env.CATALOG_TRANSPORT;
+      env.CATALOG_TRANSPORT = async () => { throw new Error("connection lost"); };
+      await run().finally(() => { env.CATALOG_TRANSPORT = transport; });
+      assert.equal((await loadJob(db, jobId)).phase, "uncertain");
+      await communityScheduled(env).catch(error => t.diagnostic(String(error)));
+      assert.equal(removals(), 0);
+      assert.equal(stored(), 3);
+    },
+  });
+  assert.ok(withdrawn);
+  assert.equal(song.job.phase, "published");
+  await communityScheduled(env).catch(error => t.diagnostic(String(error)));
+  assert.equal(removals(), 3);
+  assert.equal(stored(), 0);
+  assert.deepEqual(await listed(), []);
 });
