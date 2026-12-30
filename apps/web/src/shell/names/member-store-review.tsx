@@ -4,9 +4,11 @@ import { liveStatusLocale } from "../../live-status-locale.ts";
 import { storeText as t, storeValue } from "./name-store-locale.ts";
 import { nameDay, nameText, yearsText } from "./names-locale.ts";
 import { Lines, NamesPage } from "./names-parts.tsx";
-import { amount, terms, type Selection } from "./member-store-reads.ts";
+import { amount, terms, type Pin, type Price, type Selection } from "./member-store-reads.ts";
 
-type Review = Awaited<ReturnType<typeof terms>> | { status: "loading" | "expired" | "failed" };
+type Review = Awaited<ReturnType<typeof terms>>
+  | { status: "changed"; shownName: string }
+  | { status: "loading" | "expired" | "failed" };
 
 function message(status: Review["status"], tld: string) {
   switch (status) {
@@ -28,14 +30,16 @@ export function MemberStoreReview(props: { target: Selection; wallet: string; ba
   let active: AbortController | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let heading: HTMLHeadingElement | undefined;
-  let refreshed = false;
+  // Price acknowledgement must never reset the newest evidence for this selection.
+  let latest: Pin | undefined;
+  let reviewed: Price | undefined;
 
   function expire() {
     const current = review();
     if (current.status === "for_sale" && current.deadline <= Date.now()) setReview({ status: "expired" });
   }
 
-  async function read(duration: number) {
+  async function read(duration: number, refresh = false) {
     active?.abort();
     clearTimeout(timer);
     active = new AbortController();
@@ -43,13 +47,19 @@ export function MemberStoreReview(props: { target: Selection; wallet: string; ba
     setYears(duration);
     setReview({ status: "loading" });
     try {
-      const target = refreshed ? { ...props.target, listed: undefined } : props.target;
-      const result = await terms(target, props.wallet, duration, signal);
+      const result = await terms(props.target, props.wallet, duration, signal, latest);
       if (signal.aborted) return;
-      setReview(result);
+      latest = result.pin;
       if (result.status === "for_sale") {
+        const previous = reviewed ?? props.target.listed;
+        if (!refresh && previous && (previous.firstYearPrice !== result.firstYearPrice || previous.decimals !== result.decimals)) {
+          setReview({ status: "changed", shownName: result.shownName });
+          return;
+        }
+        reviewed = { firstYearPrice: result.firstYearPrice, decimals: result.decimals };
         timer = setTimeout(() => setReview({ status: "expired" }), result.deadline - Date.now());
       }
+      setReview(result);
     } catch {
       if (!signal.aborted) setReview({ status: "failed" });
     }
@@ -116,7 +126,7 @@ export function MemberStoreReview(props: { target: Selection; wallet: string; ba
           }}
         </Show>
       </div>
-      <Button variant="outline" onClick={() => { refreshed = true; void read(years()); }}>{t("refreshTerms")}</Button>
+      <Button variant="outline" onClick={() => void read(years(), true)}>{t("refreshTerms")}</Button>
     </NamesPage>
   );
 }
