@@ -65,6 +65,8 @@ const TITLES: Partial<Record<Page, string>> = {
 function Manage(props: {
   page?: Page; tld?: string; tlds?: readonly UsernameTld[]; prices?: LengthPrices;
   adding?: PremiumName; editing?: number; coin?: false; gift?: { label: string; to: string }; auctions?: number; records?: readonly TldRecord[]; find?: FindRecipient;
+  /** Before anything can be saved: the same pages, only to look at. */
+  look?: boolean; names?: readonly PremiumName[];
 }) {
   const start = untrack(() => ({ page: props.page ?? "list", tld: props.tld ?? "harbor",
     tlds: props.tlds ?? TLDS, prices: props.prices ?? PRICES }));
@@ -73,7 +75,7 @@ function Manage(props: {
   const [tlds, setTlds] = createSignal(start.tlds);
   const [prices, setPrices] = createSignal(start.prices);
   const [percents, setPercents] = createSignal({ discount: "10", royalty: "5" });
-  const [premium, setPremium] = createSignal(PREMIUM);
+  const [premium, setPremium] = createSignal(untrack(() => props.names ?? PREMIUM));
   const [reserved, setReserved] = createSignal<readonly string[]>(["support", "admin"]);
   const tld = () => tlds().find((item) => item.name === open());
   const back = () => setPage((now) => (now === "tld" || now === "list" ? "list" : "tld"));
@@ -85,19 +87,20 @@ function Manage(props: {
         : page() === "list" ? <TldList tlds={tlds()} onAdd={() => {}} onOpen={(name) => { setOpen(name); setPage("tld"); }} />
         : page() === "price" ? <PricePage prices={prices()} editing={props.editing}
             coin={props.coin === false ? undefined : "$HARBOR"} percents={percents()}
-            onSave={(next, fees) => { setPrices(next); setPercents(fees); setPage("tld"); }} />
+            onSave={props.look ? undefined : (next, fees) => { setPrices(next); setPercents(fees); setPage("tld"); }} />
         : page() === "gift" ? <GiftNamePage find={props.find ?? findPerson} tld={open()} label={props.gift?.label} to={props.gift?.to} onGift={() => setPage("tld")}
             after={(label) => { const price = premium().find((one) => one.label === label)?.price ?? prices()[Math.max(0, 8 - [...label].length)]; return label && price ? price.after ?? price.first : undefined; }} />
         : page() === "premium" ? <PremiumNamesPage tld={open()} names={premium()} adding={props.adding}
-            onSave={(names) => { setPremium(names); setPage("tld"); }} />
-        : page() === "reserved" ? <ReservedNamesPage tld={open()} own="club" names={reserved()} onChange={setReserved} />
+            onSave={props.look ? undefined : (names) => { setPremium(names); setPage("tld"); }} />
+        : page() === "reserved" ? <ReservedNamesPage tld={open()} own="club" names={reserved()} onChange={props.look ? undefined : setReserved}
+            held={props.look ? [{ label: "vault", by: "For an auction" }, { label: "nightowl", by: "0x7099…79C8" }] : undefined} />
         : page() === "records" ? <RecordsPage records={props.records ?? records(tld()?.state)} onCheck={() => {}} />
         : <TldPage tld={tld()!} price={priceRange(prices())} premium={premium().length}
             reserved={reserved().length + 1} auctions={props.auctions}
             onClaims={(on) => setTlds((list) => list.map((item) =>
               item.name === open() ? { ...item, claims: on, sales: on } : item))}
-            onSales={(on) => setTlds((list) => list.map((item) => item.name === open() ? { ...item, sales: on } : item))}
-            onPrice={() => setPage("price")} onPremium={() => setPage("premium")} onReserved={() => setPage("reserved")} onGift={() => setPage("gift")}
+            onSales={props.look ? undefined : (on) => setTlds((list) => list.map((item) => item.name === open() ? { ...item, sales: on } : item))}
+            onPrice={() => setPage("price")} onPremium={() => setPage("premium")} onReserved={() => setPage("reserved")} onGift={props.look ? undefined : () => setPage("gift")}
             onRecords={() => setPage("records")} />}
     </ManagementShell>
   );
@@ -168,6 +171,47 @@ export const Reserved: Story = {
     await userEvent.click(page.getByRole("button", { name: "Remove help.harbor" }));
     await expect(page.queryByText("help.harbor")).toBeNull();
     await expect(page.queryByRole("button", { name: "Remove club.harbor" })).toBeNull();
+  },
+};
+/** Before prices can be saved here: no fields, nothing to press. */
+const nothingToPress: Story["play"] = async ({ canvasElement }) => {
+  const main = within(within(canvasElement).getByRole("main"));
+  for (const name of ["Save", "Add name", "Add reserved name"]) await expect(main.queryByRole("button", { name })).toBeNull();
+  await expect(main.queryByRole("textbox")).toBeNull();
+  await expect(main.queryByRole("button", { name: /characters|\.harbor/u })).toBeNull();
+};
+export const LookTld: Story = {
+  name: "Only to look at, a TLD",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <Manage look page="tld" tlds={[{ name: "harbor", state: "working", claims: true, sales: false, claimed: 128 }]} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(page.getByText("Paid names are off")).toBeVisible();
+    await expect(page.queryByRole("button", { name: "Turn on" })).toBeNull();
+    await expect(page.queryByText("Gift a name")).toBeNull();
+  },
+};
+export const LookPrice: Story = {
+  name: "Only to look at, prices",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <Manage look coin={false} page="price" prices={[{ first: "0", after: "1" }, { first: "5" }, { first: "5" }, { first: "25" }, { first: "25" }, { first: "50", after: "100" }, { first: "100", after: "200" }, { first: "0", off: true }]} />,
+  play: nothingToPress,
+};
+export const LookPremium: Story = { name: "Only to look at, premium names", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage look page="premium" />, play: nothingToPress };
+export const LookNoPremium: Story = { name: "Only to look at, no premium names", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage look page="premium" names={[]} />, play: nothingToPress };
+export const LookReserved: Story = { name: "Only to look at, reserved names", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage look page="reserved" />, play: nothingToPress };
+/** Its prices and names could not be read. The switch still works. */
+export const PricesNotRead: Story = {
+  name: "A TLD whose prices couldn’t be checked",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <ManagementShell communityId="harbor-collective" communityName="Harbor Collective" groups={GROUPS} active={USERNAMES} title=".harbor"
+    onSection={() => {}} onBack={() => {}} onExit={() => {}}>
+    <TldPage tld={{ name: "harbor", state: "working", claims: true, claimed: 128 }} onClaims={() => {}} onRecords={() => {}} />
+  </ManagementShell>,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(page.getAllByText("Couldn’t check")).toHaveLength(3);
+    await expect(page.getByRole("switch", { name: "Members can claim" })).toBeEnabled();
   },
 };
 export const NotWorking: Story = {

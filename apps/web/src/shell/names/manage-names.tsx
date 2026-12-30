@@ -94,19 +94,25 @@ export function NoTld(props: { onAdd: () => void }) {
   );
 }
 
+const counted = (count: number | undefined) => count === undefined ? "Couldn’t check" : String(count);
+
 export function TldPage(props: {
   tld: UsernameTld;
-  price: string;
-  premium: number;
-  reserved: number;
+  /** A price or number that is missing could not be read, which is not "Off" or 0. */
+  price?: string;
+  premium?: number;
+  reserved?: number;
   /** Later, once names can be auctioned. */
   auctions?: number;
   onClaims: (on: boolean) => void;
+  /** While a change is being saved. */
+  claimsBusy?: boolean;
+  /** A page that can't be opened yet has no arrow; one that can't be changed has no button. */
   onSales?: (on: boolean) => void;
-  onPrice: () => void;
-  onPremium: () => void;
-  onReserved: () => void;
-  onGift: () => void;
+  onPrice?: () => void;
+  onPremium?: () => void;
+  onReserved?: () => void;
+  onGift?: () => void;
   onAuctions?: () => void;
   onRecords: () => void;
 }) {
@@ -117,28 +123,28 @@ export function TldPage(props: {
         <Row
           label="Members can claim"
           right={
-            <Switch aria-label="Members can claim" checked={props.tld.claims}
+            <Switch aria-label="Members can claim" checked={props.tld.claims} disabled={props.claimsBusy}
               onChange={(on: boolean) => props.onClaims(on)} />
           }
         />
         {/* The switch does both. Either half can end up alone, on purpose or because the page closed in between. */}
         <Show when={props.tld.sales !== undefined && props.tld.sales !== props.tld.claims}>
           <Row label={props.tld.sales ? "Paid names are on" : "Paid names are off"}
-            right={<Button size="sm" variant="secondary" onClick={() => props.onSales?.(!props.tld.sales)}>{props.tld.sales ? "Turn off" : "Turn on"}</Button>} />
+            right={<Show when={props.onSales}>{(change) => <Button size="sm" variant="secondary" onClick={() => change()(!props.tld.sales)}>{props.tld.sales ? "Turn off" : "Turn on"}</Button>}</Show>} />
         </Show>
-        <Row label="Claimed" value={props.tld.claimed === undefined ? "Couldn’t check" : String(props.tld.claimed)} />
+        <Row label="Claimed" value={counted(props.tld.claimed)} />
       </Rows>
       <Rows>
-        <Row label="Price" value={props.price} onOpen={() => props.onPrice()} />
-        <Row label="Premium names" value={String(props.premium)} onOpen={() => props.onPremium()} />
-        <Row label="Reserved names" value={String(props.reserved)} onOpen={() => props.onReserved()} />
+        <Row label="Price" value={props.price ?? "Couldn’t check"} onOpen={props.onPrice} />
+        <Row label="Premium names" value={counted(props.premium)} onOpen={props.onPremium} />
+        <Row label="Reserved names" value={counted(props.reserved)} onOpen={props.onReserved} />
         <Show when={props.auctions !== undefined}>
           <Row label="Auctions" value={String(props.auctions)} onOpen={() => props.onAuctions?.()} />
         </Show>
       </Rows>
-      <Rows>
-        <Row label="Gift a name" onOpen={() => props.onGift()} />
-      </Rows>
+      <Show when={props.onGift}>
+        {(gift) => <Rows><Row label="Gift a name" onOpen={() => gift()()} /></Rows>}
+      </Show>
       <Rows>
         <Row
           label="Handshake records"
@@ -234,7 +240,8 @@ function LengthList(props: {
   forceMobile?: boolean;
   /** Stories only: open one length. */
   editing?: number;
-  onPrice: (index: number, price: NamePrice) => void;
+  /** Without it the prices are only shown. */
+  onPrice?: (index: number, price: NamePrice) => void;
 }) {
   const [at, setAt] = createSignal<number | null>(untrack(() => props.editing ?? null));
   const [draft, setDraft] = createSignal<NamePrice>(untrack(() => props.prices[props.editing ?? 0] ?? { first: "" }));
@@ -249,11 +256,11 @@ function LengthList(props: {
             return (
               <Row
                 label={length}
-                value={price().off ? "Off" : dollars(price().first)}
-                valueTone={price().off ? undefined : "price"}
-                valueDetail={thenPrice(price())}
-                note={problem()?.index === index() ? problem()!.line : undefined}
-                onOpen={() => { setDraft(price()); setAt(index()); }}
+                value={price().varies ? "Varies" : price().off ? "Off" : dollars(price().first)}
+                valueTone={price().varies || price().off ? undefined : "price"}
+                valueDetail={price().varies ? undefined : thenPrice(price())}
+                note={props.onPrice && problem()?.index === index() ? problem()!.line : undefined}
+                onOpen={props.onPrice ? () => { setDraft(price()); setAt(index()); } : undefined}
               />
             );
           }}
@@ -261,7 +268,7 @@ function LengthList(props: {
       </Rows>
       <PriceSheet open={at() !== null} title={LENGTHS[at() ?? 0]!} button="Done" forceMobile={props.forceMobile}
         ready={complete(draft(), free())} onClose={() => setAt(null)}
-        onDone={() => { const index = at(); if (index !== null) props.onPrice(index, draft()); setAt(null); }}>
+        onDone={() => { const index = at(); if (index !== null) props.onPrice?.(index, draft()); setAt(null); }}>
         <PriceLines canBeOff={!free()} firstFree={free()} value={draft()} onChange={setDraft} />
       </PriceSheet>
     </>
@@ -283,7 +290,8 @@ export function PricePage(props: {
   /** Stories only: open one length, and on a phone. */
   editing?: number;
   forceMobile?: boolean;
-  onSave: (prices: LengthPrices, percents: NamePercents) => void;
+  /** Without it the page only shows what is set, and follows it. */
+  onSave?: (prices: LengthPrices, percents: NamePercents) => void;
 }) {
   const start = untrack(() => ({ prices: props.prices, percents: props.percents }));
   const [prices, setPrices] = createSignal<LengthPrices>(start.prices);
@@ -293,24 +301,28 @@ export function PricePage(props: {
   return (
     <>
       <Group label="Per year, in $USDm">
-        <LengthList prices={prices()} editing={props.editing} forceMobile={props.forceMobile}
-          onPrice={(index, price) => setPrices((now) => now.map((one, at) => (at === index ? price : one)))} />
+        <LengthList prices={props.onSave ? prices() : props.prices} editing={props.editing} forceMobile={props.forceMobile}
+          onPrice={props.onSave ? (index, price) => setPrices((now) => now.map((one, at) => (at === index ? price : one))) : undefined} />
       </Group>
       <Rows>
         <Show when={props.coin}>
           {(coin) => (
-            <Row label={`Discount with ${coin()}`} right={
+            <Row label={`Discount with ${coin()}`} value={props.onSave ? undefined : `${props.percents.discount}%`} right={props.onSave &&
               <AmountInput percent label={`Discount with ${coin()}, percent`} placeholder="0" value={percents().discount}
                 invalid={wrong(percents().discount)} onInput={(discount) => setPercents((now) => ({ ...now, discount }))} />} />
           )}
         </Show>
-        <Row label="Royalty" detail="When a name is resold" right={
+        <Row label="Royalty" detail="When a name is resold" value={props.onSave ? undefined : `${props.percents.royalty}%`} right={props.onSave &&
           <AmountInput percent label="Royalty, percent" placeholder="0" value={percents().royalty}
             invalid={wrong(percents().royalty)} onInput={(royalty) => setPercents((now) => ({ ...now, royalty }))} />} />
       </Rows>
-      <PageActions>
-        <Button size="lg" class="w-full md:w-auto md:px-7" disabled={blocked()} onClick={() => props.onSave(prices(), percents())}>Save</Button>
-      </PageActions>
+      <Show when={props.onSave}>
+        {(save) => (
+          <PageActions>
+            <Button size="lg" class="w-full md:w-auto md:px-7" disabled={blocked()} onClick={() => save()(prices(), percents())}>Save</Button>
+          </PageActions>
+        )}
+      </Show>
     </>
   );
 }
@@ -350,7 +362,8 @@ export function PremiumNamesPage(props: {
   /** Stories only: open the sheet, and on a phone. */
   adding?: PremiumName;
   forceMobile?: boolean;
-  onSave: (names: readonly PremiumName[]) => void;
+  /** Without it the page only shows the names, and follows them. */
+  onSave?: (names: readonly PremiumName[]) => void;
 }) {
   const start = untrack(() => ({ names: props.names, adding: props.adding }));
   const [names, setNames] = createSignal(start.names);
@@ -375,20 +388,26 @@ export function PremiumNamesPage(props: {
     <>
       <Group label="Per year, in $USDm">
         <Rows label="Premium names">
-          <For each={names()} keyed={(item) => item.label}>
+          <For each={props.onSave ? names() : props.names} keyed={(item) => item.label}>
             {(item) => (
               <Row label={`${item().label}.${props.tld}`} value={dollars(item().price.first)} valueTone="price"
                 valueDetail={thenPrice(item().price)}
-                onOpen={() => { setOpen(item().label); setDraft(item()); }} />
+                onOpen={props.onSave ? () => { setOpen(item().label); setDraft(item()); } : undefined} />
             )}
           </For>
-          <Row label="Add name" left={<IconPlus class="size-5 shrink-0" />} noArrow
-            onOpen={() => { setOpen(null); setDraft({ label: "", price: { first: "" } }); }} />
+          <Show when={props.onSave} fallback={<Show when={!props.names.length}><Row label="No premium names" /></Show>}>
+            <Row label="Add name" left={<IconPlus class="size-5 shrink-0" />} noArrow
+              onOpen={() => { setOpen(null); setDraft({ label: "", price: { first: "" } }); }} />
+          </Show>
         </Rows>
       </Group>
-      <PageActions>
-        <Button size="lg" class="w-full md:w-auto md:px-7" onClick={() => props.onSave(names())}>Save</Button>
-      </PageActions>
+      <Show when={props.onSave}>
+        {(save) => (
+          <PageActions>
+            <Button size="lg" class="w-full md:w-auto md:px-7" onClick={() => save()(names())}>Save</Button>
+          </PageActions>
+        )}
+      </Show>
       <PriceSheet open={draft() !== null} title={open() === null ? "Add name" : `${open()}.${props.tld}`}
         button={open() === null ? "Add" : "Done"} ready={ready()} forceMobile={props.forceMobile} onDone={done} onClose={close}
         onRemove={open() === null ? undefined : () => { setNames((list) => list.filter((one) => one.label !== open())); close(); }}>
@@ -411,37 +430,49 @@ export function ReservedNamesPage(props: {
   tld: string;
   own: string;
   names: readonly string[];
-  onChange: (names: readonly string[]) => void;
+  /** Kept for one wallet or an auction. `by` says which, such as "For an auction". */
+  held?: readonly { readonly label: string; readonly by: string }[];
+  /** Without it the names are only shown. */
+  onChange?: (names: readonly string[]) => void;
 }) {
   const [draft, setDraft] = createSignal("");
   const add = () => {
     const name = draft().trim().toLowerCase();
     if (!name || name === props.own || props.names.includes(name)) return;
-    props.onChange([...props.names, name]);
+    props.onChange?.([...props.names, name]);
     setDraft("");
   };
   return (
     <>
-      <form class="flex flex-col gap-1.5" onSubmit={(event) => { event.preventDefault(); add(); }}>
-        <span aria-hidden="true" class="font-medium">Username</span>
-        <div class="flex items-center gap-3">
-          <div class="min-w-0 flex-1">
-            <NameField label="Username" placeholder="name" value={draft()} tld={props.tld} onInput={setDraft} />
+      <Show when={props.onChange}>
+        <form class="flex flex-col gap-1.5" onSubmit={(event) => { event.preventDefault(); add(); }}>
+          <span aria-hidden="true" class="font-medium">Username</span>
+          <div class="flex items-center gap-3">
+            <div class="min-w-0 flex-1">
+              <NameField label="Username" placeholder="name" value={draft()} tld={props.tld} onInput={setDraft} />
+            </div>
+            <IconButton aria-label="Add reserved name" type="submit" variant="outline"><IconPlus class="size-5" /></IconButton>
           </div>
-          <IconButton aria-label="Add reserved name" type="submit" variant="outline"><IconPlus class="size-5" /></IconButton>
-        </div>
-      </form>
+        </form>
+      </Show>
       <Rows label="Reserved names">
         <Row label={`${props.own}.${props.tld}`} value="Your address" />
         <For each={props.names}>
           {(name) => (
             <Row label={`${name}.${props.tld}`} right={
-              <IconButton aria-label={`Remove ${name}.${props.tld}`} class="-me-2" variant="ghost"
-                onClick={() => props.onChange(props.names.filter((one) => one !== name))}>
-                <IconX class="size-5 text-muted-foreground" />
-              </IconButton>
+              <Show when={props.onChange}>
+                {(change) => (
+                  <IconButton aria-label={`Remove ${name}.${props.tld}`} class="-me-2" variant="ghost"
+                    onClick={() => change()(props.names.filter((one) => one !== name))}>
+                    <IconX class="size-5 text-muted-foreground" />
+                  </IconButton>
+                )}
+              </Show>
             } />
           )}
+        </For>
+        <For each={props.held}>
+          {(one) => <Row label={`${one.label}.${props.tld}`} value={one.by} />}
         </For>
       </Rows>
     </>
