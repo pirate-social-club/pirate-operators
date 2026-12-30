@@ -1,4 +1,5 @@
 import { render } from "@solidjs/web";
+import userEvent from "@testing-library/user-event";
 import { flush } from "solid-js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { ClaimHandleFlow, createMemberClaimSession } from "../src/shell/names/claim-handle-flow.tsx";
@@ -502,6 +503,9 @@ describe("ClaimHandleFlow", () => {
 
     const submitBtn = buttonByText(document.body, nameText("claim", {}, "en"))!;
     expect(submitBtn.disabled).toBe(false);
+
+    expect(document.getElementById(submitBtn.getAttribute("aria-describedby")!)?.textContent)
+      .toContain("public profile");
 
     // Synchronous double-click lock: only ONE POST /claims may fire.
     submitBtn.click();
@@ -1840,6 +1844,144 @@ describe("HandlesPage", () => {
     },
   );
 
+  describe("clear public handle", () => {
+    const first = makeHolding({ isChosen: true });
+    const second = makeHolding({ label: "wavecrest", tokenId: "2" });
+    const owned = [{ ...first, isChosen: false }, second];
+    const cleared = makeHoldings(owned, { selectionRevision: 4 });
+    const changed = makeHoldings([owned[0]!, { ...second, isChosen: true }], { selectionRevision: 4 });
+
+    function page(pending = false) {
+      let holdings = makeHoldings([first, second]);
+      let unavailable = false;
+      let claim: MemberNameClaimView | null = pending ? makeClaim({ tld: "lights" }) : null;
+      let answer!: (res: Response) => void;
+      let lose!: () => void;
+      const { fetchMock, requests } = createTransport(({ url, method }) => {
+        if (url.endsWith("/tlds")) return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }, { tld: "lights", claimsEnabled: true, order: 1 }],
+        });
+        if (url.endsWith("/mine")) return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "lights", claim });
+        if (url.endsWith("/holdings")) return unavailable ? jsonResponse({}, 503) : jsonResponse(holdings);
+        if (url.endsWith(REQUEST_ID)) return jsonResponse(claim);
+        if (method === "DELETE") return new Promise<Response>((resolve, reject) => {
+          answer = resolve;
+          lose = () => reject(new TypeError("lost reply"));
+        });
+        return jsonResponse({}, 404);
+      });
+      const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-clear", nowMs: () => NOW_MS });
+      const host = document.createElement("div");
+      document.body.append(host);
+      const mount = () => disposers.push(render(() =>
+        <HandlesPage client={client} market="#market" onBack={() => {}} pollIntervalMs={20} lostPutBackoffMs={[30]} />, host));
+      mount();
+      return {
+        host,
+        reload() { disposers.pop()!(); mount(); },
+        choice: () => [...host.querySelectorAll<HTMLInputElement>("input[type=radio]")].map((input) => input.checked),
+        clear: () => buttonByText(host, "Clear public handle"),
+        writes: () => requests.filter((req) => req.method !== "GET"),
+        reads: () => requests.filter((req) => req.url.endsWith("/holdings")).length,
+        show(view: MemberHoldingsViewV5) { holdings = view; unavailable = false; },
+        failReads() { unavailable = true; },
+        settleClaim() { claim = makeClaim({ tld: "lights", state: "consumed" }); },
+        success() { answer(jsonResponse({ schema: "pirate.v5-primary-handle/1", primary: null, selectionRevision: 4 })); },
+        conflict() { answer(jsonResponse({ error: "selection_conflict" }, 409)); },
+        lose() { lose(); },
+      };
+    }
+
+    test("Enter clears only the displayed revision, preserves ownership and survives reload", async () => {
+      const user = userEvent.setup();
+      const ui = page();
+      await vi.waitFor(() => expect(ui.choice()).toEqual([true, false]));
+      expect(ui.host.textContent).toContain("public profile");
+      const clear = ui.clear()!;
+      expect(clear).toBeTruthy();
+      expect(document.getElementById(clear.getAttribute("aria-describedby")!)?.textContent).toContain("keep");
+      clear.focus();
+      await user.keyboard("{Enter}");
+      clear.click();
+      expect(ui.writes()).toEqual([expect.objectContaining({
+        method: "DELETE", url: "/api/pirate-names/primary", credentials: "same-origin",
+        headers: expect.objectContaining({ "x-csrf-token": "csrf-clear" }),
+        body: { expectedSelectionRevision: 3 },
+      })]);
+      ui.failReads();
+      ui.success();
+      await vi.waitFor(() => expect(ui.reads()).toBeGreaterThan(1));
+      expect(ui.choice()).toEqual([true, false]);
+      expect(ui.host.textContent).toContain("Checking");
+      ui.show(cleared);
+      await vi.waitFor(() => expect(ui.choice()).toEqual([false, false]));
+      expect(ui.host.textContent).toContain("Public handle cleared");
+      ui.reload();
+      await vi.waitFor(() => expect(ui.choice()).toEqual([false, false]));
+      expect(ui.host.textContent).toContain(first.shownName);
+      expect(ui.host.textContent).toContain(second.shownName);
+      expect(ui.clear()).toBeUndefined();
+      expect(ui.writes()).toHaveLength(1);
+    });
+
+    test.each(["conflict", "lost", "unchanged"] as const)("reads back after %s without reissuing DELETE", async (outcome) => {
+      vi.useFakeTimers();
+      const ui = page();
+      const tick = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); flush(); };
+      await tick(1);
+      expect(ui.clear()).toBeTruthy();
+      ui.clear()!.click();
+      if (outcome === "conflict") {
+        ui.show(changed);
+        ui.conflict();
+      } else {
+        if (outcome === "lost") ui.show(makeHoldings(owned, { selectionRevision: 3 }));
+        ui.lose();
+      }
+      await tick(40);
+      expect(ui.host.querySelector("[role=alert]")).toBeTruthy();
+      expect(ui.host.textContent).not.toContain("Public handle cleared");
+      if (outcome === "lost") {
+        ui.show({ ...cleared, indexUpToDate: false });
+        await tick(25);
+        expect(ui.host.textContent).not.toContain("Public handle cleared");
+        ui.show(cleared);
+        await tick(25);
+        expect(ui.host.querySelector("[role=alert]")).toBeNull();
+        expect(ui.host.textContent).toContain("Public handle cleared");
+        expect(ui.choice()).toEqual([false, false]);
+      } else {
+        expect(ui.choice()).toEqual(outcome === "conflict" ? [false, true] : [true, false]);
+      }
+      await tick(300);
+      const reads = ui.reads();
+      await tick(300);
+      expect(ui.reads()).toBe(reads);
+      expect(ui.writes().map((req) => req.method)).toEqual(["DELETE"]);
+    });
+
+    test("a delayed claim and newer selection survive an older clear reply", async () => {
+      vi.useFakeTimers();
+      const ui = page(true);
+      await vi.advanceTimersByTimeAsync(5);
+      flush();
+      expect(ui.clear()).toBeTruthy();
+      ui.clear()!.click();
+      ui.settleClaim();
+      ui.show(makeHoldings([...owned, makeHolding({ tld: "lights", tokenId: "42", isChosen: true })], { selectionRevision: 5 }));
+      await vi.advanceTimersByTimeAsync(60);
+      flush();
+      expect(ui.host.textContent).toContain("nightowl.lights");
+      ui.success();
+      await vi.advanceTimersByTimeAsync(80);
+      flush();
+      expect(ui.choice()).toEqual([false, false, true]);
+      expect(ui.host.textContent).not.toContain("Public handle cleared");
+      expect(ui.writes().map((req) => req.method)).toEqual(["DELETE"]);
+    });
+  });
+
   test("handles loading, failure/reload, primary switch, 409 conflict with notKept, grace rows, omitted Renew, and hidden onAdd", async () => {
     let failInitial = true;
     let conflictPrimary = false;
@@ -2066,6 +2208,9 @@ describe("HandlesPage", () => {
     expect(host.textContent).not.toContain("Handles");
     expect(host.textContent).not.toContain("Add handle");
 
+    expect(host.textContent).toContain("ملفك الشخصي العام");
+    expect(buttonByText(host, "إلغاء اختيار الاسم العام")).toBeTruthy();
+
     // Open claim sheet in Arabic
     const addBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((btn) =>
       btn.textContent?.includes(nameText("add", {}, "ar")),
@@ -2078,6 +2223,7 @@ describe("HandlesPage", () => {
     });
     expect(document.body.textContent).toContain(nameText("hint", {}, "ar"));
     expect(document.body.textContent).not.toContain("Choose your handle");
+    expect(document.querySelector("form")?.textContent).toContain("ملفك الشخصي العام");
   });
 
   test("closing sheet in slow keeps polling, reopening shows waiting for that name, and settlement updates Handles without reload", async () => {
