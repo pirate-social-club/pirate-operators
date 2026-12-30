@@ -2283,7 +2283,7 @@ export class PirateNameClaimService {
       if (beforeSendNow >= prepared.submitBy || beforeSendNow >= prepared.claim.deadline) {
         return { outcome: "expired", transactionHash: validatedTx.hash };
       }
-      if (prepared.source.chainId === 4326 || (options?.canSend && !(await options.canSend()))) {
+      if (options?.canSend && !(await options.canSend())) {
         return { outcome: "skipped", transactionHash: validatedTx.hash };
       }
 
