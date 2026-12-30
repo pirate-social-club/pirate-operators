@@ -114,6 +114,7 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
 
   // Read-only RPC proxy to test safe head lag, placeholder/reverted/mutated receipts, and confirm handler never sends write RPCs.
   let safeLagBlockHex: string | null = null;
+  let forkEvent: { height: string; tx: Hex; shiftTime: boolean; served: boolean } | null = null;
   let blockTimestampOverride: { blockNumberHex: string; timestampHex: string } | null = null;
   let receiptOverride: { txHash: string; mode: "placeholder" | "reverted" | "partialLeg2" | "splitLeg1" | "reversedLegs" | "wrongYears" | "wrongLabelHash" | "wrongPrice" | "wrongLotRenewal" | "wrongLotRoyalty" | "refundTransfer" } | null = null;
   let onRpcHook: ((method: string) => void) | null = null;
@@ -131,11 +132,31 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
       return;
     }
     onRpcHook?.(rpc.method);
+    const numericHeader = rpc.method === "eth_getBlockByNumber" && rpc.params[0] !== "safe";
     if (rpc.method === "eth_getBlockByNumber" && rpc.params?.[0] === "safe" && safeLagBlockHex) {
       rpc.params[0] = safeLagBlockHex;
     }
     const upstream = await fetch(stack.rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(rpc) });
     const text = await upstream.text();
+    // Make the log, receipt and event header agree on a fork, leaving the
+    // original safe pin and the final canonicality check untouched.
+    if (forkEvent) {
+      const forkHash = "0x" + "11".repeat(32);
+      const parsed = JSON.parse(text);
+      const { result } = parsed;
+      if (numericHeader && rpc.params[0] === forkEvent.height && !forkEvent.served) {
+        forkEvent.served = true;
+        result.hash = forkHash;
+        if (forkEvent.shiftTime) result.timestamp = "0x" + (BigInt(result.timestamp) - 1n).toString(16);
+      } else if (rpc.method === "eth_getLogs") {
+        for (const log of result) if (log.transactionHash === forkEvent.tx) log.blockHash = forkHash;
+      } else if (rpc.method === "eth_getTransactionReceipt" && rpc.params[0] === forkEvent.tx) {
+        result.blockHash = forkHash;
+        for (const log of result.logs) log.blockHash = forkHash;
+      }
+      res.writeHead(upstream.status, { "content-type": "application/json" }).end(JSON.stringify(parsed));
+      return;
+    }
     if (rpc.method === "eth_getBlockByNumber" && blockTimestampOverride && String(rpc.params?.[0] ?? "").toLowerCase() === blockTimestampOverride.blockNumberHex.toLowerCase()) {
       const parsed = JSON.parse(text);
       if (parsed.result) parsed.result.timestamp = blockTimestampOverride.timestampHex;
@@ -733,6 +754,51 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   assert.equal(sale?.lotState, "sold");
   assert.equal(sale?.actualBuyer, null);
   assert.equal(sale?.completedAt, null);
+
+  const listingAt = async (height: bigint) => {
+    safeLagBlockHex = "0x" + height.toString(16);
+    try {
+      const response = await get("/api/pirate-names/auctions?tld=harbor");
+      assert.equal(response.status, 200);
+      assert.equal((response.body.checkedBlock as { number: string }).number, String(height));
+      const rows = response.body.lots as Array<Record<string, unknown>>;
+      return new Map(rows.map(row => [String(row.lotId), row]));
+    } finally {
+      safeLagBlockHex = null;
+      blockTimestampOverride = null;
+      forkEvent = null;
+    }
+  };
+  const cancelHeight = cancelTx.receipt.blockNumber;
+  const cancelHeader = await stack.publicClient.getBlock({ blockNumber: cancelHeight });
+  const canonical = await listingAt(cancelHeight + 1n);
+  assert.equal(canonical.get("2")?.completedAt, String(cancelHeader.timestamp));
+  assert.ok(canonical.get("2")?.createdBlockNumber);
+  await t.test("a cancellation before verified creation cannot supply a date", async () => {
+    blockTimestampOverride = { blockNumberHex: "0x" + cancelHeight.toString(16), timestampHex: "0x1" };
+    const rows = await listingAt(cancelHeight + 1n);
+    assert.deepEqual(rows.get("1"), canonical.get("1"));
+    assert.deepEqual(rows.get("2"), { ...canonical.get("2"), completedAt: null });
+  });
+  await t.test("a cancellation on a conflicting parent cannot supply a date", async () => {
+    forkEvent = { height: "0x" + cancelHeight.toString(16), tx: cancelTx.hash, shiftTime: true, served: false };
+    const rows = await listingAt(cancelHeight + 1n);
+    assert.deepEqual(rows.get("1"), canonical.get("1"));
+    assert.deepEqual(rows.get("2"), { ...canonical.get("2"), completedAt: null });
+  });
+  const saleHeight = memberBDeltaTx.receipt.blockNumber;
+  for (const pin of [saleHeight, saleHeight + 1n]) {
+    await t.test(`a fork at the ${pin === saleHeight ? "pin" : "parent"} cannot identify a buyer or change an active lot`, async () => {
+      const sound = await listingAt(pin);
+      assert.equal(sound.get("2")?.lotState, "active");
+      assert.equal(sound.get("3")?.actualBuyer, memberB.address);
+      assert.equal(sound.get("3")?.completedAt, String((await stack.publicClient.getBlock({ blockNumber: saleHeight })).timestamp));
+      forkEvent = { height: "0x" + saleHeight.toString(16), tx: memberBDeltaTx.hash, shiftTime: false, served: false };
+      const rows = await listingAt(pin);
+      assert.deepEqual(rows.get("2"), sound.get("2"));
+      assert.deepEqual(rows.get("3"), { ...sound.get("3"), actualBuyer: null, completedAt: null });
+    });
+  }
 
   // 6. Round 1 & Round 2 review regression checks:
   // (a) Invalid runtime auth.role rejected with 403 forbidden on BOTH POST and GET /auctions.
