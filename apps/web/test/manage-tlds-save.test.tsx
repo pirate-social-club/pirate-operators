@@ -6282,5 +6282,126 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
         expect(wallet.sendSpy).not.toHaveBeenCalled();
       }
     });
+
+    test("a restored price increase cannot be undone by editing a different tier", async () => {
+      const { state, mount, previews } = editor();
+      let finish!: (response: Response) => void;
+      state.resume = () => new Promise((resolve) => { finish = resolve; });
+      const edit = async (host: HTMLElement, length: number, value: string) => {
+        findButtonByText(host, new RegExp(length + " characters", "u")).click();
+        await settle();
+        setInputValue(document.body.querySelector<HTMLInputElement>('input[aria-label="First year, USDm"]')!, value);
+        await settle();
+        findButtonByText(document.body, /^Done$/u).click();
+        await settle();
+      };
+      const first = await mount(makeWallet(), "prices");
+      await edit(first, 2, "125");
+      findButtonByText(first, /^Save$/u).click();
+      await settle();
+      expect(previews[0]?.changes.tiers?.[1]?.primary).toBe(E18("125"));
+      disposers.pop()!();
+      const wallet = makeWallet({ sendCall: unresolved });
+      const host = await mount(wallet, "prices");
+      await edit(host, 3, "60");
+      state.policy = makePolicy({ ...newer, lengthPrices: makeDefaultLengthPrices().map((p) =>
+        p.length === 2 ? { ...p, primaryPrice: E18("125") } : p) });
+      finish(jsonResponse({ status: "complete", planId: PLAN_ID, completed: 1, effects: [], confirmed: [] }));
+      await settle(60);
+      findButtonByText(host, /^Save$/u).click();
+      await settle();
+      expect(previews.map((p) => p.changes.tiers?.[1]?.primary)).toEqual([E18("125")]);
+      expect(host.textContent).toContain("Something changed");
+      expect(findButtonByText(host, /3 characters/u).textContent).toContain("60");
+      expect(wallet.sendSpy).not.toHaveBeenCalled();
+    });
+
+    test("a refused replacement preview preserves an unanswered wallet through reload", async () => {
+      vi.useFakeTimers();
+      const { state, mount, writeStorage, previews } = editor();
+      let first!: (value: OperatorWalletSendResult) => void;
+      const wallet = makeWallet({ sendCall: () => new Promise((resolve) => { first = resolve; }) });
+      await saveRoyalty(await mount(wallet, "prices"));
+      const original = readSave(writeStorage).active;
+      expect(original).toMatchObject({ state: "pending_send", planId: PLAN_ID, baseline: { royaltyBps: 250 } });
+      state.policy = makePolicy(newer);
+      state.preview = () => jsonResponse({ status: "conflict", error: "authority_lapsed" }, 409);
+      await vi.advanceTimersByTimeAsync(120_000);
+      await settle();
+      findButtonByText(document.body, /^Save again$/u).click();
+      await settle();
+      expect(document.body.textContent).toContain("Something changed");
+      expect(previews).toHaveLength(2);
+      disposers.pop()!();
+      const host = await mount(wallet);
+      expect(readSave(writeStorage).active).toEqual(original);
+      expect(host.textContent).toContain("Saving…");
+      const resumes: OperatorWriteResumeRequest[] = [];
+      state.resume = async (body) => {
+        resumes.push(body);
+        return jsonResponse({ status: "complete", planId: PLAN_ID, completed: 1, effects: [], confirmed: [] });
+      };
+      first({ status: "sent", transactionHash: TX_HASH_1 });
+      await settle(60);
+      expect(resumes).toEqual([{ planId: PLAN_ID, transactionHash: TX_HASH_1 }]);
+      expect(writeStorage.getItem(key)).toBeNull();
+      expect(wallet.sendSpy).toHaveBeenCalledTimes(1);
+    });
+
+    test.each(["earlier", "current"])("two submitted wallets retain both receipts across reload, %s settles first", async (order) => {
+      vi.useFakeTimers();
+      const { state, mount, writeStorage, previews } = editor();
+      const prompts: Array<(value: OperatorWalletSendResult) => void> = [];
+      const wallet = makeWallet({ sendCall: () => new Promise((resolve) => { prompts.push(resolve); }) });
+      const settled = new Set<string>();
+      const reads: OperatorWriteResumeRequest[] = [];
+      state.resume = async (body) => {
+        reads.push(body);
+        if (!settled.has(body.planId)) {
+          return jsonResponse({ status: "waiting", planId: body.planId, reason: "receipt_unconfirmed" });
+        }
+        return body.planId === PLAN_ID ? conflict(PLAN_ID)
+          : jsonResponse({ status: "complete", planId: thirdPlan, completed: 1, effects: [], confirmed: [] });
+      };
+      await saveRoyalty(await mount(wallet, "prices"));
+      state.policy = makePolicy(newer);
+      state.preview = () => jsonResponse(makeReady({ planId: thirdPlan }));
+      await vi.advanceTimersByTimeAsync(120_000);
+      await settle();
+      findButtonByText(document.body, /^Save again$/u).click();
+      await settle();
+      prompts[0]!({ status: "sent", transactionHash: TX_HASH_1 });
+      await settle();
+      prompts[1]!({ status: "sent", transactionHash: TX_HASH_2 });
+      await settle();
+      expect(readSave(writeStorage).active).toMatchObject({ state: "confirming", planId: thirdPlan, transactionHash: TX_HASH_2 });
+      expect(readSave(writeStorage).unacked).toEqual([]);
+      disposers.pop()!();
+      reads.length = 0;
+      settled.add(order === "earlier" ? PLAN_ID : thirdPlan);
+      const host = await mount(wallet);
+      await settle(60);
+      expect(reads).toContainEqual({ planId: PLAN_ID });
+      expect(reads.some((body) => body.planId === thirdPlan)).toBe(true);
+      if (order === "earlier") {
+        expect(readSave(writeStorage).active).toMatchObject({ state: "confirming", planId: thirdPlan, transactionHash: TX_HASH_2 });
+        expect(host.textContent).toContain("Saving…");
+      } else {
+        expect(readSave(writeStorage).active).toBeNull();
+        expect(writeStorage.getItem(key)).toContain(TX_HASH_1);
+        expect(host.textContent).not.toContain("Saving…");
+      }
+      disposers.pop()!();
+      reads.length = 0;
+      const last = order === "earlier" ? thirdPlan : PLAN_ID;
+      settled.add(last);
+      const restored = await mount(wallet);
+      await settle(60);
+      expect(reads.map((body) => body.planId)).toEqual([last]);
+      expect(writeStorage.getItem(key)).toBeNull();
+      expect(restored.textContent).not.toContain("Saving…");
+      expect(wallet.sendSpy).toHaveBeenCalledTimes(2);
+      expect(previews).toHaveLength(2);
+    });
   });
 });
