@@ -960,6 +960,7 @@ test.each(scanProofTable)("scan lifecycle rule table: %s after %d pagehide/pages
       expect(writes).toEqual([]);
     } else if (end === "deadline") {
       await vi.advanceTimersByTimeAsync(330_000);
+      flush();
       expect(signals[0]!.aborted).toBe(true);
       await vi.waitFor(() => expect(up()?.disabled).toBe(false));
       if (hops > 0) await vi.waitFor(() => expect(host.textContent).toContain(String(score)));
@@ -989,6 +990,7 @@ test.each(scanProofTable)("scan lifecycle rule table: %s after %d pagehide/pages
         expect(signals[1]!.aborted).toBe(false);
       }
       await vi.advanceTimersByTimeAsync(330_000);
+      flush();
       expect(signals[1]!.aborted).toBe(true);
       await vi.waitFor(() => expect(up()?.disabled).toBe(false));
     }
