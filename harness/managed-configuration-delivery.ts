@@ -1,12 +1,17 @@
 import { canonical, hashJson, hashText, insist } from '../packages/community/common.ts';
 
-export function preparedDeliveryModule(original: string, kind: 'publishing' | 'recognition', publishing: unknown, recognition: unknown) {
-  const identity = kind === 'publishing'
-    ? { digest: '0xec22987029356267fd661c5b5514e16d83db9d4ef9fe1ebc06f739f12b582372', name: 'Jst' }
-    : { digest: '0xd628f3c2e9e5951f2d1b928a857e4f0a77b1ecf166a74d7f18d8ddc937a78627', name: 'tme' };
+const reviewedApplications = {
+  publishing: { digest: '0xd0cf9ac4e4088154f13d2216912f207cd8cd76d87ebab0184227bfcdd8e61e16', name: 'Lat' },
+  recognition: { digest: '0xaef0bdb10ebf1b72d43ac416f54576631e94389ad62bca893a42322a992a74c8', name: 'xme' },
+  'selected-recognition': { digest: '0x5dc3827d87516ca5196953ddd40bfec85176d2e80f464d88883ce5472b37cf36', name: 'kme' },
+} as const;
+
+export function preparedDeliveryModule(original: string, kind: keyof typeof reviewedApplications, publishing: unknown, recognition: unknown) {
+  insist(typeof kind === 'string' && Object.hasOwn(reviewedApplications, kind), 'reviewed_application_bundle_changed');
+  const identity = reviewedApplications[kind];
   insist(hashText(original) === identity.digest, 'reviewed_application_bundle_changed');
   const configuration: Record<string,string> = { MANAGED_PUBLISHING_CONFIGURATION_JSON: canonical(publishing) };
-  if (kind === 'recognition') configuration.RECOGNITION_CONFIGURATION_JSON = canonical(recognition);
+  if (kind === 'recognition' || kind === 'selected-recognition') configuration.RECOGNITION_CONFIGURATION_JSON = canonical(recognition);
   const digest = hashJson(configuration);
   // The original ES module remains intact, including all named exports.
   const suffix = `

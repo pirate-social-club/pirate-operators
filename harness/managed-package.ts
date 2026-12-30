@@ -385,8 +385,9 @@ export const MANAGED_WEB2_WORKER_ENTRIES = [
 export type ManagedWeb2WorkerKind =
   (typeof MANAGED_WEB2_WORKER_ENTRIES)[number]["kind"];
 
-// Only the two ordinary applications have reviewed delivery pins. Fail closed for any other entry.
+// The two recognition applications share a service role but have distinct reviewed bytes.
 export function reviewedWorkerKind(entry: string) {
+  if (entry === collectorEntry) return "selected-recognition" as const;
   const application = MANAGED_WEB2_WORKER_ENTRIES.find(worker => worker.entry === entry);
   insist(application, "collector_bundle_review_required", 409);
   return application.kind;
@@ -395,7 +396,7 @@ export function reviewedWorkerKind(entry: string) {
 function workerEntries(collector: boolean) {
   return MANAGED_WEB2_WORKER_ENTRIES.map(({ kind, entry }) => ({
     kind, entry: collector && kind === "recognition" ? collectorEntry : entry,
-  }));
+  } as const));
 }
 
 export async function buildManagedWeb2WorkerBundle(
