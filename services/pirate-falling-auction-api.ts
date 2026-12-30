@@ -122,7 +122,10 @@ function createStoredIntent(
   };
   const pin = { number: safe.number, hash: safe.hash };
   const latestPin = { number: latest.number, hash: latest.hash };
-  return options.store.create({ intentId: makeIntentId(scope, payload, pin, latestPin), scope, payload, pin, latestPin, createdAtMs: Date.now() });
+  return options.store.create({
+    intentId: makeIntentId(scope, payload, pin, latestPin), scope, payload, pin,
+    latestPin: { ...latestPin, parentHash: latest.parentHash }, createdAtMs: Date.now(),
+  });
 }
 
 function finalCandidateForIntent(intent: StoredAuctionIntent): { step: AuctionStepKind; call: UnsignedAuctionCall }[] {

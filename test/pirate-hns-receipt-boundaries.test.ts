@@ -27,7 +27,7 @@ test("Anvil rejects old approvals, resets and cancelled lot creations at both he
     account, transport: http(stack.rpcUrl), chain: testClient.chain,
   });
   const mined = async (hash: Hex) => {
-    const receipt = await publicClient.getTransactionReceipt({ hash });
+    const receipt = await publicClient.waitForTransactionReceipt({ hash, pollingInterval: 100, timeout: 10_000 });
     assert.equal(receipt.status, "success");
     return receipt;
   };
@@ -132,6 +132,21 @@ test("Anvil rejects old approvals, resets and cancelled lot creations at both he
   assert.equal(create.step, "createLot");
   assert.equal(buy.call.kind, "approve");
   assert.equal(renew.call.kind, "reset");
+  // Also keep an intent that saw this same empty block as the parent of latest.
+  const empty = await publicClient.getBlock();
+  await testClient.mine({ blocks: 1 });
+  safe = empty.number;
+  const replacedSafe = stores("replaced-safe");
+  const safeLot = (await replacedSafe.create()).body;
+  const safeBuy = (await replacedSafe.buy()).body;
+  assert.equal(safeLot.checkedBlock.hash, empty.hash);
+  safe = empty.number - 1n;
+  const replaced = stores("replaced");
+  const replacedLot = (await replaced.create()).body;
+  const replacedBuy = (await replaced.buy()).body;
+  assert.equal(BigInt(replacedLot.latestBlock.number), empty.number + 1n);
+  assert.equal(BigInt(replacedLot.checkedBlock.number), empty.number - 1n);
+  safe = undefined;
   await mined(await send(admin, create.call));
   const lotHash = await publicClient.readContract({ address: auctionAddress, abi: sharedFallingAuctionV5Abi, functionName: "lotHash", args: [1n] }) as Hex;
   await testClient.revert({ id: snapshot });
@@ -152,6 +167,7 @@ test("Anvil rejects old approvals, resets and cancelled lot creations at both he
   // These original intents saw an empty block that the batch replaced at the same height.
   assert.equal(BigInt(create.latestBlock.number), block);
   assert.notEqual(create.latestBlock.hash, (await mined(created)).blockHash);
+  const afterBatch = await testClient.snapshot();
   const results = [];
   for (const position of ["latest", "between", "safe"]) {
     if (position !== "latest") await testClient.mine({ blocks: 1 });
@@ -170,37 +186,77 @@ test("Anvil rejects old approvals, resets and cancelled lot creations at both he
     assert.equal(c.call.data, create.call.data);
     results.push({ position, api, b, r, c });
   }
+  // At this distance neither pin nor the latest parent identifies the receipt block.
+  safe = block - 1n;
+  const gap = stores("gap");
+  const gapLot = (await gap.create()).body;
+  const gapBuy = (await gap.buy()).body;
+  assert.equal(BigInt(gapLot.latestBlock.number), block + 2n);
+  assert.equal(BigInt(gapLot.checkedBlock.number), block - 1n);
   safe = undefined;
   await stack.settle();
   assert.equal((await initial.auction(create.intentId, created)).body.status, "settled");
   assert.equal((await initial.payment(buy.quoteId, approved)).body.status, "ready");
-  const outcomes = [];
-  for (const { position, api, b, r, c } of results) {
-    assert.equal(api.auctions.hasTxClaim(31337, created), false);
-    for (const response of [await api.payment(b.quoteId, approved), await api.payment(r.quoteId, reset), await api.auction(c.intentId, created)]) {
-      outcomes.push([position, response.status, response.body.error, response.body.call?.kind, response.body.executedTerms?.lotId]);
+  const stale = results.slice(1);
+  const rejectOldReceipts = async (phase: string, candidates: typeof stale) => {
+    const outcomes = [];
+    for (const { position, api, b, r, c } of candidates) {
+      assert.equal(api.auctions.hasTxClaim(31337, created), false);
+      for (const response of [await api.payment(b.quoteId, approved), await api.payment(r.quoteId, reset), await api.auction(c.intentId, created)]) {
+        outcomes.push([position, response.status, response.body.error, response.body.call?.kind, response.body.executedTerms?.lotId]);
+      }
     }
-  }
-  t.diagnostic(JSON.stringify({ receiptBlock: String(block), outcomes }));
-  for (const [position, status, error, nextCall, lotId] of outcomes) {
-    assert.equal(status, 409, String(position));
-    assert.equal(error, "transaction_mismatch");
-    assert.equal(nextCall, undefined);
-    assert.equal(lotId, undefined);
-  }
+    t.diagnostic(JSON.stringify({ receiptBlock: String(block), phase, outcomes }));
+    for (const [position, status, error, nextCall, lotId] of outcomes) {
+      assert.equal(status, 409, String(position));
+      assert.equal(error, "transaction_mismatch");
+      assert.equal(nextCall, undefined);
+      assert.equal(lotId, undefined);
+    }
+    for (const { api } of candidates) assert.equal(api.auctions.hasTxClaim(31337, created), false);
+  };
+  await rejectOldReceipts("original", results);
 
   // An unavailable creation head must keep the decision open until it can be checked.
-  const { api, b, r, c } = results[1]!;
-  assert.notEqual(c.intentId, results[0]!.c.intentId, "advancing latest alone creates a distinct intent");
+  const { api: between, b: quote, c: lot } = results[1]!;
+  assert.notEqual(lot.intentId, results[0]!.c.intentId, "advancing latest alone creates a distinct intent");
   missingBlock = block + 1n;
-  for (const waiting of [await api.payment(b.quoteId, approved), await api.auction(c.intentId, created)]) {
+  for (const waiting of [await between.payment(quote.quoteId, approved), await between.auction(lot.intentId, created)]) {
     assert.equal(waiting.body.status, "waiting");
     assert.equal(waiting.body.call, undefined);
   }
   missingBlock = undefined;
-  assert.equal((await api.payment(b.quoteId, approved)).status, 409);
-  assert.equal((await api.auction(c.intentId, created)).status, 409);
-  assert.equal(api.auctions.hasTxClaim(31337, created), false);
+  assert.equal((await between.payment(quote.quoteId, approved)).status, 409);
+  assert.equal((await between.auction(lot.intentId, created)).status, 409);
+  assert.equal(between.auctions.hasTxClaim(31337, created), false);
+
+  // Replace only descendants of the batch. Its transactions are still old, even
+  // though the latest headers at quote creation are no longer canonical.
+  await testClient.revert({ id: afterBatch });
+  await testClient.increaseTime({ seconds: 12 });
+  await testClient.mine({ blocks: 2 });
+  await stack.settle();
+  const unchanged = (await publicClient.getBlock({ blockNumber: block })).hash;
+  assert.equal(unchanged, (await mined(created)).blockHash);
+  assert.equal(unchanged, results[2]!.c.checkedBlock.hash);
+  assert.notEqual(unchanged, empty.hash);
+  for (const { c } of stale) {
+    const current = await publicClient.getBlock({ blockNumber: BigInt(c.latestBlock.number) });
+    assert.notEqual(current.hash, c.latestBlock.hash);
+  }
+  await rejectOldReceipts("replaced latest", stale);
+  for (const response of [await gap.payment(gapBuy.quoteId, approved), await gap.auction(gapLot.intentId, created)]) {
+    assert.equal(response.body.status, "waiting");
+    assert.equal(response.body.call, undefined);
+  }
+  assert.equal(gap.auctions.hasTxClaim(31337, created), false);
+
+  // On the original fork the saved parent really was replaced by the batch.
+  assert.equal((await replacedSafe.auction(safeLot.intentId, created)).body.status, "settled");
+  assert.equal((await replacedSafe.payment(safeBuy.quoteId, approved)).body.status, "ready");
+  assert.equal((await replaced.auction(replacedLot.intentId, created)).body.status, "settled");
+  assert.equal((await replaced.payment(replacedBuy.quoteId, approved)).body.status, "ready");
+  const { api, b, r, c } = results[2]!;
 
   // A later receipt for each single eligible intent in this store still works.
   const newLot = await send(admin, c.call);

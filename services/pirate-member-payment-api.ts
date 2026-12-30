@@ -394,7 +394,8 @@ async function handleQuote(
     if (!headsOrdered(v.reader.block, latest.block)) { await finalize(); return json({ status: "waiting", reason: "heads_unsettled" }); }
     const paymentTokenDecimals = await readVerifiedPaymentTokenDecimals(v.reader, v.source.constructor.paymentToken);
     const now = latest.block.timestamp;
-    const latestPin = { number: latest.block.number, hash: latest.block.hash };
+    const latestBlock = { number: latest.block.number, hash: latest.block.hash };
+    const latestPin = { ...latestBlock, parentHash: latest.block.parentHash };
     const quoteId = `0x${randomBytes(32).toString("hex")}` as Hex;
     let intent: MemberPaymentIntentRecord;
     let allowance: bigint;
@@ -465,7 +466,7 @@ async function handleQuote(
     return json(formatQuoteSummary(record, allowance, paymentTokenDecimals, {
       status: "ready", call: step,
       checkedBlock: { number: v.reader.block.number, hash: v.reader.block.hash },
-      latestBlock: latestPin,
+      latestBlock,
     }));
   });
 }

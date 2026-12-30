@@ -251,7 +251,7 @@ export async function verifyCanonicalAuctionTx(
     if (result === "mismatch") return { status: "mismatch", reason: "receipt_before_pin" };
   }
   if (latestPin) {
-    const result = await checkReceiptPin(reader.client, reader.block.number, receipt, latestPin);
+    const result = await checkReceiptPin(reader.client, reader.block.number, receipt, latestPin, pin);
     if (result === "waiting") return { status: "waiting", reason: "receipt_unconfirmed" };
     if (result === "mismatch") return { status: "mismatch", reason: "receipt_at_or_before_pin" };
   }

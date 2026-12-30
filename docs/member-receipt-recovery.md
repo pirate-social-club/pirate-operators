@@ -13,6 +13,16 @@ on a legacy row cannot be reconstructed from the safe pin, a timestamp or
 the current tip. Leave missing, replaced or unverifiable evidence unresolved
 in recovery, even when ordinary resume can verify a re-included transaction.
 
+During ordinary resume, replacing the latest block alone cannot establish
+that an earlier receipt was re-included. Compare the receipt block with the
+saved safe or latest hash at the same height. New intents also retain the
+latest header's parent hash when supplied, so the preceding block can be
+checked directly. A changed ancestor proves its descendants changed too.
+If the fork could have started on either side of the receipt, leave it
+pending without assigning a claim or offering a new call. Never backfill
+a missing parent from the replacement chain. Rows with only a safe pin
+retain their existing ordinary resume behavior.
+
 For each chain and transaction hash, compare all potentially matching intents
 without changing their progress or claiming the hash. Require complete local
 scope, account and signer bindings, the original call and terms, and canonical

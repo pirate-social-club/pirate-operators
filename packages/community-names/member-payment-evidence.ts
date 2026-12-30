@@ -294,7 +294,9 @@ export async function verifyCanonicalStepReceipt(
   }
 
   if (intent.latestPin) {
-    const result = await checkReceiptPin(safeClient, safeHeadNumber, receipt, intent.latestPin);
+    const result = await checkReceiptPin(safeClient, safeHeadNumber, receipt, intent.latestPin, {
+      number: intent.pinnedBlockNumber, hash: intent.pinnedBlockHash,
+    });
     if (result === "waiting") return { state: "waiting", reason: "receipt_unconfirmed" };
     if (result === "mismatch") return { state: "mismatch", reason: "transaction_mismatch" };
   }
