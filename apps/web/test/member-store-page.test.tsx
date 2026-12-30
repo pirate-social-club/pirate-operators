@@ -248,3 +248,86 @@ test("a damaged listing does not hide a different suffix or send the member key"
   expect(text()).not.toContain("free.fleet");
   expect(requests.join(" ")).not.toContain("member-1");
 });
+
+const nextPin = { ...pin, safeBlockNumber: "24", safeBlockHash: "0x" + "b".repeat(64), safeBlockTimestamp: String(now + 10) };
+const updated = { ...offer, ...nextPin, firstYearPrice: "2000000", totalCost: "2000000", paymentTokenDecimals: 6,
+  balance: "3000000", annualRenewalPrice: "0", deadline: String(now + 610), proposedExpiry: String(now + 10 + 31536000) };
+
+test("refresh after a price change rejects an older offer, then accepts the latest block", async () => {
+  const item = { label: "x", shownName: "x.fleet", firstYearPrice: "1000000" };
+  const original = { ...offer, ...item, totalCost: "1000000", paymentTokenDecimals: 6, annualRenewalPrice: "0", balance: "3000000" };
+  mount(url => {
+    if (url.pathname.endsWith("listings")) return json({ ...page, paymentTokenDecimals: 6, items: [item] });
+    return json(requests.length === 3 ? original : { ...updated, label: "x", shownName: "x.fleet" });
+  });
+  await wait("x.fleet");
+  vi.setSystemTime((now + 10) * 1000);
+  click("x.fleet");
+  await wait("Price changed");
+  vi.setSystemTime((now + 11) * 1000);
+  click("Refresh terms");
+  await wait("Couldn’t check");
+  expect(text()).not.toContain("$1");
+  click("Refresh terms");
+  await wait("$2");
+});
+
+test("changing duration rejects a conflicting block after an exact lookup", async () => {
+  mount(url => {
+    if (url.pathname.endsWith("listings")) return json(page);
+    return json(url.searchParams.get("years") === "1" ? updated : {
+      ...updated, safeBlockHash: pin.safeBlockHash, years: 2, proposedExpiry: String(now + 10 + 2 * 31536000),
+    });
+  });
+  vi.setSystemTime((now + 10) * 1000);
+  search("🌊");
+  await wait("$2");
+  const field = document.querySelector("select")!;
+  field.value = "2";
+  field.dispatchEvent(new Event("change", { bubbles: true }));
+  flush();
+  await wait("Couldn’t check");
+  expect(text()).not.toContain("$2");
+});
+
+test("a newer non-sale answer also prevents older terms returning", async () => {
+  mount(url => {
+    if (url.pathname.endsWith("listings")) return json(page);
+    return json(requests.length === 2 ? { ...nextPin, label: wave.label, shownName: wave.shownName,
+      paymentTokenDecimals: 18, status: "taken" } : offer);
+  });
+  vi.setSystemTime((now + 10) * 1000);
+  search("🌊");
+  await wait("Taken");
+  click("Refresh terms");
+  await wait("Couldn’t check");
+  expect(text()).not.toContain("9007199");
+});
+
+test("a non-sale answer cannot override a newer listing", async () => {
+  mount(url => json(url.pathname.endsWith("listings") ? { ...page, ...nextPin, items: [wave] }
+    : { ...pin, label: wave.label, shownName: wave.shownName, status: "disabled" }));
+  vi.setSystemTime((now + 10) * 1000);
+  await wait("🌊️.fleet");
+  click("🌊");
+  await wait("Couldn’t check");
+  expect(text()).not.toContain("Sales are disabled");
+});
+
+test("an invalid symbol cannot silently check a different ASCII label", async () => {
+  mount(url => json(url.pathname.endsWith("listings") ? page : { ...offer, label: "tm", shownName: "tm.fleet" }));
+  search("™.fleet");
+  expect(requests.some(url => url.searchParams.get("label") === "tm")).toBe(false);
+  await wait("Use letters");
+  expect(text()).not.toContain("tm.fleet");
+});
+
+test("a typed international suffix selects the enrolled DNS spelling independently of member label rules", async () => {
+  const international = { tld: "xn--fiqs8s", enrollmentEpoch: 12 };
+  mount(url => json(url.pathname.endsWith("listings") ? { ...page, ...international }
+    : { ...offer, ...international, label: "x", shownName: "x.xn--fiqs8s" }), [international]);
+  search("x.中国");
+  expect(requests.at(-1)!.searchParams.get("label")).toBe("x");
+  expect(requests.at(-1)!.searchParams.get("tld")).toBe("xn--fiqs8s");
+  await wait("9007199254740993.000000000000000001");
+});
