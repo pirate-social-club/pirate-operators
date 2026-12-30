@@ -10,6 +10,7 @@ import {
   type BuyChoiceMetadata, type ConfirmedPaymentStepProof, type DecodedSimulationFailure,
   type MemberPaymentIntentRecord, type UnsignedPaymentStep,
 } from "../packages/community-names/member-payment-evidence.ts";
+import { isBlockHash } from "../packages/community/canonical-transaction.ts";
 import { MAX_PENDING_TX_HASHES, type MemberPaymentStore, type StoredMemberPaymentIntent } from "../packages/community-names/member-payment-store.ts";
 import { formatShownName, parseNameLabel, parseTldLabel } from "../packages/community-names/name-label.ts";
 import { openReadOnlyClaimsDb, type StoredTldRecord } from "../packages/community-names/tld-store.ts";
@@ -137,10 +138,13 @@ async function checkPostOriginAndCsrf(
 function expectedClaimsScope(options: MemberPaymentApiOptions) {
   const source = parseSharedRegistrySourceV4(options.sourceOptions.source);
   if (!/^0x[0-9a-f]{64}$/i.test(options.communityId) || source.chainId === 4326) throw new PaymentApiError(503, "invalid_config");
-  return { communityId: options.communityId.toLowerCase() as Hex, chainId: source.chainId, registry: getAddress(source.registry), deploymentBlock: source.deployment.blockNumber };
+  return {
+    communityId: options.communityId.toLowerCase() as Hex, chainId: source.chainId, registry: getAddress(source.registry),
+    paymentToken: source.constructor.paymentToken, deploymentBlock: source.deployment.blockNumber,
+  };
 }
 
-function readEnrolledTld(options: MemberPaymentApiOptions, tld: string): StoredTldRecord {
+function readScopedTld(options: MemberPaymentApiOptions, tld: string): StoredTldRecord {
   const scope = expectedClaimsScope(options);
   const claims = openReadOnlyClaimsDb(options.claimsDbPath);
   try {
@@ -148,7 +152,6 @@ function readEnrolledTld(options: MemberPaymentApiOptions, tld: string): StoredT
     const row = claims.listTlds({ includeRetired: true }).find((item) => item.tld === tld);
     if (!row) throw new PaymentApiError(404, "tld_not_found");
     if (row.namespaceId.toLowerCase() !== sharedNamespaceIdFor(tld).toLowerCase()) throw new V4RegistryError("indexer_scope_mismatch", "namespace id mismatch");
-    if (row.retired) throw new PaymentApiError(409, "tld_retired");
     return row;
   } finally {
     claims.close();
@@ -270,7 +273,7 @@ function simulationFailureToError(
   const base = { quoteId: intent.quoteId, paymentTokenDecimals, ...approvalExposure(intent, allowance) };
   if (f.kind === "expiry_mismatch") return new PaymentApiError(409, "terms_changed", { ...base, expectedExpiry: f.expectedExpiry, currentExpiry: f.currentExpiry });
   if (f.kind === "unavailable") return new PaymentApiError(409, "name_unavailable", base);
-  if (f.kind === "reserved") return new PaymentApiError(409, "name_reserved", { ...base, reservedFor: f.reservedFor });
+  if (f.kind === "reserved") return new PaymentApiError(409, "name_reserved", base);
   if (f.kind === "deadline_expired") return new PaymentApiError(409, "deadline_expired", { ...base, deadline: intent.deadline });
   if (f.kind === "terms_changed") return new PaymentApiError(409, "terms_changed", { ...base, reason: f.errorName });
   if (f.kind === "not_renewable") return new PaymentApiError(409, "not_renewable", { ...base, statusCode: f.status });
@@ -279,8 +282,9 @@ function simulationFailureToError(
   return new PaymentApiError(409, "simulation_reverted", { ...base, reason: f.errorName });
 }
 
-const appendConfirmedStep = (existing: readonly ConfirmedPaymentStepProof[], proof: ConfirmedPaymentStepProof) =>
-  existing.some((i) => i.txHash.toLowerCase() === proof.txHash.toLowerCase()) ? [...existing] : [...existing, proof];
+// The same transaction can revert on one fork and succeed on its replacement.
+const recordStepProof = (existing: readonly ConfirmedPaymentStepProof[], proof: ConfirmedPaymentStepProof) =>
+  [...existing.filter(i => i.txHash.toLowerCase() !== proof.txHash.toLowerCase()), proof];
 
 const headsOrdered = (s: { number: bigint; hash: Hex; timestamp: bigint }, l: { number: bigint; hash: Hex; timestamp: bigint }) =>
   l.number >= s.number && l.timestamp >= s.timestamp && (l.number !== s.number || l.hash.toLowerCase() === s.hash.toLowerCase());
@@ -347,10 +351,11 @@ async function readPostCheckState(intent: MemberPaymentIntentRecord, v: Verified
 
 function formatSettledJson(
   record: StoredMemberPaymentIntent, freshProof: ConfirmedPaymentStepProof, allowance: bigint, paymentTokenDecimals: number, currentState: RenewSnapshot | null,
+  history?: { historical: true; enrollmentEpoch: number },
 ): Response {
   const executedTerms = buildExecutedTerms(record.intent, freshProof);
   return json(formatQuoteSummary(record, allowance, paymentTokenDecimals, {
-    status: "settled", confirmedSteps: [freshProof], executedExpiry: executedTerms.expiry, executedTokenId: executedTerms.tokenId, executedTerms,
+    ...history, status: "settled", confirmedSteps: [freshProof], executedExpiry: executedTerms.expiry, executedTokenId: executedTerms.tokenId, executedTerms,
     currentOnChainState: currentState
       ? { status: currentState.status, holder: currentState.holder, currentExpiry: currentState.currentExpiry, recordVersion: currentState.recordVersion }
       : undefined,
@@ -359,9 +364,10 @@ function formatSettledJson(
 
 function formatRevertedJson(
   intent: MemberPaymentIntentRecord, proof: ConfirmedPaymentStepProof, allowance: bigint, paymentTokenDecimals: number, currentRenew: RenewSnapshot | null,
+  history?: { historical: true; enrollmentEpoch: number },
 ): Response {
   return json({
-    status: "reverted", error: "transaction_reverted", quoteId: intent.quoteId, paymentTokenDecimals, proof,
+    ...history, status: "reverted", error: "transaction_reverted", quoteId: intent.quoteId, paymentTokenDecimals, proof,
     ...(currentRenew ? { expectedExpiry: intent.expectedExpiry, currentExpiry: currentRenew.currentExpiry } : {}),
     ...approvalExposure(intent, allowance),
   }, 409);
@@ -384,7 +390,8 @@ async function handleQuote(
   const signerWallet = parseWallet(body.signerWallet);
   assertLinkedWallet(auth.linkedWallets, signerWallet);
 
-  const row = readEnrolledTld(options, tld);
+  const row = readScopedTld(options, tld);
+  if (row.retired) throw new PaymentApiError(409, "tld_retired");
   const entrance = normalizedEntranceLabel(options, tld);
   if (entrance !== null && label === entrance) throw new PaymentApiError(403, "entrance_label_forbidden");
   const deadlineSec = parseDeadlineSeconds(body.deadlineSeconds, options.defaultDeadlineSeconds ?? DEFAULT_DEADLINE_SECONDS);
@@ -407,7 +414,7 @@ async function handleQuote(
       ]);
       if (!buySnapshotsAgree(s, l)) { await finalize(); return json({ status: "waiting", reason: "heads_unsettled", paymentTokenDecimals, residualAllowance: l.allowance }); }
       if (!s.authorityOpened || s.authorityPaused || s.authorityValidUntil <= now || s.successorActive !== zeroAddress || !s.salesEnabled) throw new PaymentApiError(409, "sales_unavailable");
-      if (s.reservedFor !== zeroAddress && s.reservedFor !== signerWallet) throw new PaymentApiError(409, "name_reserved", { reservedFor: s.reservedFor });
+      if (s.reservedFor !== zeroAddress && s.reservedFor !== signerWallet) throw new PaymentApiError(409, "name_reserved");
       if (!s.quote.purchasable || (s.status !== NameStatusV5.Unknown && s.status !== NameStatusV5.Released)) throw new PaymentApiError(409, "name_unavailable");
       if (s.quote.paymentToken !== s.usdmAsset) throw new PaymentApiError(409, "terms_changed");
       if (s.balance < s.quote.totalCost) throw new PaymentApiError(409, "insufficient_funds", { paymentTokenDecimals, required: s.quote.totalCost, balance: s.balance, residualAllowance: s.allowance });
@@ -460,6 +467,10 @@ async function handleQuote(
     await finalize();
     if (!sim.ok) throw simulationFailureToError(sim.failure, intent, allowance, paymentTokenDecimals);
 
+    // The entrance lookup and chain checks may outlive the original enrollment.
+    const current = readScopedTld(options, tld);
+    if (current.retired) throw new PaymentApiError(409, "tld_retired");
+    if (current.enrollmentEpoch !== intent.enrollmentEpoch) throw new PaymentApiError(409, "enrollment_changed");
     const record = options.store.create(intent, {
       handedOutStep: step, claimedPaymentTxHash: null, pendingTxHashes: [], confirmedSteps: [], status: "open", conflictReason: null,
     });
@@ -469,6 +480,49 @@ async function handleQuote(
       latestBlock,
     }));
   });
+}
+
+function unresolvedPayment(intent: MemberPaymentIntentRecord, error: string): PaymentApiError {
+  return new PaymentApiError(409, error, {
+    historical: true, enrollmentEpoch: intent.enrollmentEpoch, quoteId: intent.quoteId,
+    outcome: "unresolved", confirmedSteps: [],
+  });
+}
+
+// A pending hash can appear on several identical quotes. Only the permanent
+// settlement claim made during the original enrollment identifies its owner.
+async function readHistoricalPayment(
+  options: MemberPaymentApiOptions, record: StoredMemberPaymentIntent, submitted: Hex | null, row: StoredTldRecord,
+): Promise<Response> {
+  const { intent, progress } = record;
+  const history = { historical: true, enrollmentEpoch: intent.enrollmentEpoch } as const;
+  const hash = progress.claimedPaymentTxHash;
+  const kind = intent.action === "buy" ? "register" : "renew";
+  if (row.enrollmentEpoch <= intent.enrollmentEpoch || !intent.latestPin ||
+      !isBlockHash(intent.latestPin.hash) || !isBlockHash(intent.pinnedBlockHash) ||
+      intent.latestPin.number < intent.pinnedBlockNumber || !hash || progress.status !== "settled" ||
+      !progress.confirmedSteps.some(proof =>
+        proof.stepKind === kind && !proof.reverted && proof.txHash.toLowerCase() === hash && proof.tokenId === intent.tokenId)) {
+    throw unresolvedPayment(intent, row.retired ? "tld_retired" : "enrollment_changed");
+  }
+  if (submitted && submitted !== hash) throw unresolvedPayment(intent, "transaction_mismatch");
+
+  const step = intent.action === "buy" ? encodeRegisterStep(intent) : encodeRenewStep(intent);
+  const v = await verifySharedSourceV4(options.sourceOptions);
+  try {
+    const outcome = await verifyCanonicalStepReceipt(v.reader.client, v.reader.block.number, intent, step, hash);
+    if (outcome.state === "mismatch") throw unresolvedPayment(intent, outcome.reason);
+    if (outcome.state === "waiting") return json({ ...history, quoteId: intent.quoteId, status: "waiting", reason: outcome.reason, confirmedSteps: [] });
+
+    const [paymentTokenDecimals, allowance] = await Promise.all([
+      readVerifiedPaymentTokenDecimals(v.reader, intent.usdmAsset),
+      v.reader.read(intent.usdmAsset, ERC20_PAYMENT_ABI, "allowance", [intent.signerWallet, intent.registry]) as Promise<bigint>,
+    ]);
+    if (outcome.state === "reverted") return formatRevertedJson(intent, outcome.proof, allowance, paymentTokenDecimals, null, history);
+    return formatSettledJson(record, outcome.proof, allowance, paymentTokenDecimals, null, history);
+  } finally {
+    await v.finish();
+  }
 }
 
 async function handleResume(
@@ -482,20 +536,38 @@ async function handleResume(
 
   let record = options.store.get(quoteId);
   const scope = expectedClaimsScope(options);
-  if (!record || record.intent.subject !== auth.subject ||
+  if (!record || record.intent.quoteId !== quoteId || record.intent.subject !== auth.subject ||
       record.intent.communityId !== scope.communityId || record.intent.chainId !== scope.chainId ||
       getAddress(record.intent.registry) !== scope.registry) {
     throw new PaymentApiError(404, "quote_not_found");
   }
   assertLinkedWallet(auth.linkedWallets, record.intent.signerWallet);
 
-  const row = readEnrolledTld(options, record.intent.tld);
-  if (row.enrollmentEpoch !== record.intent.enrollmentEpoch) throw new PaymentApiError(409, "enrollment_changed");
-  const entrance = normalizedEntranceLabel(options, record.intent.tld);
-  if (entrance !== null && record.intent.label === entrance) throw new PaymentApiError(403, "entrance_label_forbidden");
+  const { intent } = record;
+  const row = readScopedTld(options, intent.tld);
+  if (!Number.isSafeInteger(intent.enrollmentEpoch) || intent.enrollmentEpoch < 1 ||
+      !Number.isSafeInteger(row.enrollmentEpoch) || row.enrollmentEpoch < intent.enrollmentEpoch ||
+      row.namespaceId.toLowerCase() !== intent.namespaceId.toLowerCase() ||
+      getAddress(intent.usdmAsset) !== scope.paymentToken || intent.generation <= 0n ||
+      sharedTokenIdFor(sharedNameKeyFor(intent.namespaceId, intent.label), intent.generation) !== intent.tokenId ||
+      (intent.action === "renew" && intent.holder !== intent.signerWallet)) {
+    throw new PaymentApiError(409, "payment_scope_mismatch");
+  }
+  if (row.retired || row.enrollmentEpoch !== intent.enrollmentEpoch) {
+    return readHistoricalPayment(options, record, submittedTxHash, row);
+  }
+  const entrance = normalizedEntranceLabel(options, intent.tld);
+  if (entrance !== null && intent.label === entrance) throw new PaymentApiError(403, "entrance_label_forbidden");
 
-  return withPinnedHeads(options.sourceOptions, async ({ v, latest, finalize }) => {
-    const { intent } = record!;
+  return withPinnedHeads(options.sourceOptions, async ({ v, latest, finalize: finish }) => {
+    const finalize = async () => {
+      await finish();
+      // Retirement can race the RPC reads. Do not claim a hash or issue a step across epochs.
+      const current = readScopedTld(options, intent.tld);
+      if (current.retired || current.enrollmentEpoch !== intent.enrollmentEpoch) {
+        throw unresolvedPayment(intent, current.retired ? "tld_retired" : "enrollment_changed");
+      }
+    };
     const paymentTokenDecimals = await readVerifiedPaymentTokenDecimals(v.reader, intent.usdmAsset);
     const finalStep = intent.action === "buy" ? encodeRegisterStep(intent) : encodeRenewStep(intent);
     const readAllowance = () =>
@@ -613,7 +685,7 @@ async function handleResume(
           const advanced = options.store.advance(record!, {
             handedOutStep: null, claimedPaymentTxHash: entry.hash,
             pendingTxHashes: scan.keptWaiting.filter((h) => h !== entry.hash),
-            confirmedSteps: appendConfirmedStep(record!.progress.confirmedSteps, entry.proof), status: "settled", conflictReason: null,
+            confirmedSteps: recordStepProof(record!.progress.confirmedSteps, entry.proof), status: "settled", conflictReason: null,
           }, { claimTx: { chainId: intent.chainId, txHash: entry.hash, stepKind: finalStep.kind as "register" | "renew" } });
           if (advanced.ok) return formatSettledJson(advanced.record, entry.proof, allowance, paymentTokenDecimals, currentState);
           if (advanced.reason === "settlement_tx_already_claimed") sawClaimConflict = true;
@@ -633,7 +705,7 @@ async function handleResume(
         if (scan.reverted) {
           const saved = options.store.advance(record!, {
             handedOutStep: finalStep, claimedPaymentTxHash: null, pendingTxHashes: [],
-            confirmedSteps: appendConfirmedStep(record!.progress.confirmedSteps, scan.reverted),
+            confirmedSteps: recordStepProof(record!.progress.confirmedSteps, scan.reverted),
             status: "reverted", conflictReason: "transaction_reverted",
           });
           if (!saved.ok) throw new PaymentApiError(409, "progress_changed");
@@ -666,7 +738,7 @@ async function handleResume(
       ]);
       if (!buySnapshotsAgree(s, l)) { await finalize(); return json(formatQuoteSummary(record!, l.allowance, paymentTokenDecimals, { status: "waiting", reason: "heads_unsettled" })); }
       const exp = { quoteId: intent.quoteId, paymentTokenDecimals, ...approvalExposure(intent, s.allowance) };
-      if (s.reservedFor !== zeroAddress && s.reservedFor !== intent.signerWallet) throw new PaymentApiError(409, "name_reserved", { ...exp, reservedFor: s.reservedFor });
+      if (s.reservedFor !== zeroAddress && s.reservedFor !== intent.signerWallet) throw new PaymentApiError(409, "name_reserved", exp);
       if (!s.quote.purchasable || (s.status !== NameStatusV5.Unknown && s.status !== NameStatusV5.Released) || s.generation + 1n !== intent.generation) throw new PaymentApiError(409, "name_unavailable", exp);
       if (s.quote.paymentToken !== s.usdmAsset || s.quote.totalCost !== intent.totalCost || s.quote.annualRenewalPrice !== intent.annualRenewalPrice || s.quote.royaltyBps !== intent.royaltyBps) throw new PaymentApiError(409, "terms_changed", exp);
       if (s.balance < intent.totalCost) throw new PaymentApiError(409, "insufficient_funds", { ...exp, required: intent.totalCost, balance: s.balance });
