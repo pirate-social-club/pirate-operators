@@ -18,6 +18,7 @@ import type { D1Database, D1PreparedStatement } from "@cloudflare/workers-types"
 import {
   getAddress,
   parseEventLogs,
+  stringToHex,
   type Address,
   type Hex,
   type Log,
@@ -1365,6 +1366,11 @@ async function readSubjectSelectionRow(
   };
 }
 
+/** Hex keeps subject IDs literal in the unlink writer's GLOB prefix. */
+export function primaryQuoteGuardPrefix(communityId: Hex, subjectId: string): string {
+  return `primary-quote:${communityId.toLowerCase()}:${stringToHex(subjectId)}:`;
+}
+
 /**
  * Accept only a complete current snapshot from the ordered unlink writer. Request
  * wallets can prove membership, never removal. Return whether anything changed.
@@ -1399,6 +1405,12 @@ export async function reconcileMemberUnlinkedWalletsV5(
     const guard = `unlink:${now}:${Math.random().toString(16).slice(2)}`;
     try {
       const results = await db.batch([
+        // Before reservation, the request has only a unique quote guard.
+        // Its final 42 characters are the canonical lowercase recipient.
+        db.prepare(
+          `DELETE FROM pirate_v4_transaction_guards
+           WHERE guard_id GLOB ? AND substr(guard_id, -42) NOT IN (SELECT value FROM json_each(?))`,
+        ).bind(primaryQuoteGuardPrefix(input.communityId, input.subjectId) + "*", linked),
         // Test the wallet at write time. A confirmation that won the race is
         // cleared here. A later confirmation loses its immutable decision insert.
         db.prepare(
@@ -2332,11 +2344,12 @@ export async function readClaimPrimaryChoiceDecision(
   return "skipped";
 }
 
-function skipClaimChoiceStatement(
+export function skipClaimChoiceStatement(
   db: D1Database,
   requestId: Hex,
   reason: string,
   now: number,
+  unlessGuardExists: string | null = null,
 ): D1PreparedStatement {
   const digest = primaryChoiceDecisionDigest(requestId);
   const payload = JSON.stringify({
@@ -2349,9 +2362,10 @@ function skipClaimChoiceStatement(
   return db
     .prepare(
       `INSERT OR IGNORE INTO pirate_v4_claim_observations(request_id, observation_digest, state, observation_json, created_at_ms)
-       VALUES(?, ?, 'pending', ?, ?)`,
+       SELECT ?, ?, 'pending', ?, ?
+       WHERE NOT EXISTS (SELECT 1 FROM pirate_v4_transaction_guards WHERE guard_id = ?)`,
     )
-    .bind(requestId.toLowerCase(), digest, payload, now);
+    .bind(requestId.toLowerCase(), digest, payload, now, unlessGuardExists);
 }
 
 async function recordClaimChoiceSkipped(db: D1Database, requestId: Hex, reason: string, now: number): Promise<void> {
@@ -2414,6 +2428,22 @@ export async function applyClaimAttachedPrimaryChoiceV5(options: {
     return { outcome: "skipped", reason: "already_applied" };
   }
 
+  // The live checker takes precedence over any proxy evidence. Absence from
+  // a request's wallet list is not an authoritative unlink.
+  if (options.isWalletLinked) {
+    let linked: boolean;
+    try {
+      linked = await options.isWalletLinked(options.subjectId, options.recipient);
+    } catch {
+      return { outcome: "uncertain", reason: "wallet_link_unreadable" };
+    }
+    if (linked === false) {
+      await recordClaimChoiceSkipped(options.db, reqLower, "recipient_wallet_unlinked", now);
+      return { outcome: "skipped", reason: "recipient_wallet_unlinked" };
+    }
+    if (linked !== true) return { outcome: "uncertain", reason: "wallet_link_unreadable" };
+  }
+
   // If the member has an existing selected handle on an active TLD, verify it on chain WITHOUT
   // treating an unreadable/failing chain check as absence!
   if (
@@ -2425,7 +2455,8 @@ export async function applyClaimAttachedPrimaryChoiceV5(options: {
     activeTlds.some((t) => t.tld === existing.tld)
   ) {
     let existingWalletStillLinked = true;
-    if (options.isWalletLinked) {
+    // The recipient already passed the checker. Reuse that decision for the same wallet.
+    if (options.isWalletLinked && getAddress(existing.chosenWallet) !== getAddress(options.recipient)) {
       try {
         existingWalletStillLinked = await options.isWalletLinked(options.subjectId, existing.chosenWallet);
       } catch {
@@ -2460,23 +2491,10 @@ export async function applyClaimAttachedPrimaryChoiceV5(options: {
     }
   }
 
-  // The live checker takes precedence over any proxy evidence. Absence from
-  // a request's wallet list is not an authoritative unlink.
-  if (options.isWalletLinked) {
-    let linked: boolean;
-    try {
-      linked = await options.isWalletLinked(options.subjectId, options.recipient);
-    } catch {
-      return { outcome: "uncertain", reason: "wallet_link_unreadable" };
-    }
-    if (linked === false) {
-      await recordClaimChoiceSkipped(options.db, reqLower, "recipient_wallet_unlinked", now);
-      return { outcome: "skipped", reason: "recipient_wallet_unlinked" };
-    }
-    if (linked !== true) return { outcome: "uncertain", reason: "wallet_link_unreadable" };
-  } else if (
-    options.requestSubject?.subjectId !== options.subjectId ||
-    !options.requestSubject.wallets?.some(wallet => wallet.toLowerCase() === options.recipient.toLowerCase())
+  if (
+    !options.isWalletLinked &&
+    (options.requestSubject?.subjectId !== options.subjectId ||
+      !options.requestSubject.wallets?.some(wallet => wallet.toLowerCase() === options.recipient.toLowerCase()))
   ) {
     return { outcome: "uncertain", reason: "recipient_wallet_unproven" };
   }

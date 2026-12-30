@@ -28,6 +28,8 @@ import { hashJson, jsonBody } from "../packages/community/common.ts";
 import {
   applyClaimAttachedPrimaryChoiceV5,
   PrimaryHandleError,
+  primaryQuoteGuardPrefix,
+  skipClaimChoiceStatement,
   readCurrentSelectionRevisionV5,
   type MemberHoldingsViewV5,
   type MemberPrimarySelectionViewV5,
@@ -1142,7 +1144,7 @@ export class PirateNameClaimService {
       acceptedMaxRoyaltyBps: number;
       explicitMaxAnnualRenewalPrice?: bigint;
       explicitRenewalToken?: Address;
-      selectAsPrimary?: boolean;
+      primaryQuoteGuard?: string;
       claimTimeSelectionRevision?: number;
       claimTimeTldEpoch?: number;
     },
@@ -1154,7 +1156,7 @@ export class PirateNameClaimService {
     const maxGasWei = this.config.gas.gasLimit * this.config.gas.maxFeePerGas;
     const bucket = this.config.gas.budgetBucket;
     const acceptedMaxRoyaltyBps = acceptedTerms?.acceptedMaxRoyaltyBps ?? 0;
-    const selectAsPrimary = acceptedTerms?.selectAsPrimary === true;
+    const selectAsPrimary = acceptedTerms?.primaryQuoteGuard !== undefined;
     const envelope: StoredPreparedEnvelope = {
       selectionSha256,
       prepared,
@@ -1376,6 +1378,14 @@ export class PirateNameClaimService {
       ),
     );
     const guardIdsToDelete: string[] = [gSlot, gSubject, gRecipient, gBudget, gTld];
+    // Hand off from the in-flight quote to the persisted wish in the same
+    // transaction. A removed guard cancels only publication, never the claim.
+    if (acceptedTerms?.primaryQuoteGuard) {
+      stmts.push(skipClaimChoiceStatement(
+        this.config.db, requestId, "recipient_wallet_unlinked", nowMs, acceptedTerms.primaryQuoteGuard,
+      ));
+      guardIdsToDelete.push(acceptedTerms.primaryQuoteGuard);
+    }
     stmts.push(
       this.config.db
         .prepare(
@@ -2703,7 +2713,16 @@ export class PirateNameClaimService {
         }
       }
     };
+    // Register before the first awaited read. An unlink can remove this
+    // request's guard even while the quote has no claim or selection row.
+    let primaryQuoteGuard: string | undefined;
     try {
+      if (requestedSelectAsPrimary) {
+        primaryQuoteGuard = primaryQuoteGuardPrefix(this.config.authorization.communityId, subject.subjectId)
+          + guardId() + ":" + recipient.toLowerCase();
+        await this.config.db.prepare("INSERT INTO pirate_v4_transaction_guards(guard_id, valid) VALUES(?, 1)")
+          .bind(primaryQuoteGuard).run();
+      }
       const existing = await this.#findByIdempotency(subject.subjectId, input.idempotencyKey);
       if (existing) {
         assertSameKeyCompatible(existing);
@@ -2853,7 +2872,7 @@ export class PirateNameClaimService {
         quoted.observedAt,
         this.config.timing,
       );
-      const { row } = await this.#persistOriginal(
+      const { row, created } = await this.#persistOriginal(
         { subjectId: subject.subjectId, ...(subject.authorId ? { authorId: subject.authorId } : {}), recipient },
         input.idempotencyKey,
         quoted.selectionSha256,
@@ -2872,19 +2891,23 @@ export class PirateNameClaimService {
             ? { explicitRenewalToken: requestedTerms.renewalToken }
             : {}),
           ...(claimTimeTldEpoch !== undefined ? { claimTimeTldEpoch } : {}),
-          ...(requestedSelectAsPrimary
-            ? {
-                selectAsPrimary: true,
-                claimTimeSelectionRevision,
-              }
-            : {}),
+          primaryQuoteGuard,
+          claimTimeSelectionRevision,
         },
       );
+      if (created) primaryQuoteGuard = undefined;
       // Always drive from the persisted winning row (never localPrepared) so concurrent
       // same-key callers converge on one exact requestId, claim, grant, and transaction.
       return await this.#drivePersistedClaim(row, subject, { canSend: options?.canSend });
     } catch (error) {
       throw mapError(error);
+    } finally {
+      // Retries and aborted quotes have no new reservation to consume their
+      // guard. A leftover after a crash cannot authorize another request.
+      if (primaryQuoteGuard) {
+        await this.config.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id=?")
+          .bind(primaryQuoteGuard).run().catch(() => {});
+      }
     }
   }
 
