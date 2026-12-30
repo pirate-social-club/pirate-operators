@@ -4,7 +4,7 @@ const hex = (s: unknown): s is string => typeof s === "string" && /^[0-9a-f]{64}
 const encoder = new TextEncoder();
 function json(text: unknown) {
   if (typeof text === "string" && text.length <= 2 ** 20 && encoder.encode(text).length <= 2 ** 20 &&
-      text.isWellFormed()) {
+      !/[\uD800-\uDFFF]/u.test(text)) {
     const value = JSON.parse(text);
     if (value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length) return text;
   }

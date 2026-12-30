@@ -513,7 +513,6 @@ function isExplicitIpnsUnresolvedResponse(res: FilebaseRpcResponse): boolean {
   const message = parsed.Message.trim().toLowerCase();
   return (
     message === "could not resolve name" ||
-    message.startsWith("could not resolve name:") ||
     message === "ipns record expired" ||
     message === "ipns record not found" ||
     message === "record expired"

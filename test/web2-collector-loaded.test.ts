@@ -134,6 +134,11 @@ test("only the initialized private service reports the application bindings and 
       const answer = (change: Record<string, string | undefined> = {}, request = new Request(url)) =>
         collectorLoaded.fetch(request, { ...env, COMMUNITY_DEPLOYMENT_PROFILE_JSON: deployment, ...loaded, ...change });
       assert.equal(await (await answer()).text(), expected);
+      const paired = '{"field": "\uD834\uDD1E"}\n';
+      const pairedDigest = sha(JSON.stringify(["pirate.linux-collector-loaded/1", bootId, generation, original, upgrade,
+        deployment, activation, paired, practiceProfile, danceExpiry, practiceActivationDigest]));
+      assert.equal(await (await answer({ RECOGNITION_PROFILE_JSON: paired })).text(),
+        JSON.stringify({ bootId, digest: pairedDigest }));
       assert.equal((await answer({ NATIVE_APPLICATION_UPGRADE_JSON: upgrade ? undefined : successor })).status, 503);
       if (practice) {
         assert.equal((await answer({ COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: undefined })).status, 503);
@@ -150,6 +155,7 @@ test("only the initialized private service reports the application bindings and 
       if (practice) assert.notEqual(await (await answer({ NATIVE_COLLECTOR_JSON: JSON.stringify({
         bootId, practiceActivationDigest: bootId }) })).text(), expected);
       for (const change of [{ NATIVE_COLLECTOR_JSON: undefined }, { RECOGNITION_PROFILE_JSON: "" },
+        { RECOGNITION_PROFILE_JSON: '{"field": "\uD834"}\n' }, { RECOGNITION_PROFILE_JSON: '{"field": "\uDD1E"}\n' },
         { WEB2_PUBLISHING_ACTIVATION_JSON: undefined }, { RECOGNITION_PROFILE_JSON: JSON.stringify({ field: "π".repeat(600000) }) },
         { NATIVE_COLLECTOR_JSON: JSON.stringify({ bootId, practiceActivationDigest, extra: 1 }) }]) {
         const refused = await answer(change);
