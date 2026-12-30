@@ -25,8 +25,8 @@ import {
   hasPendingReceipt,
   hasDetachedEvidence,
   writeStorageKey,
-  verifiedField,
-  type WriteField,
+  unsignedCall,
+  type StoredCall,
   type ActiveSave,
   type HashDelivery,
 } from "./operator-write-storage.ts";
@@ -129,7 +129,7 @@ export function buildWriteBaseline(
 }
 
 export interface OperatorCurrentAttemptRecord {
-  readonly field?: WriteField;
+  readonly call?: StoredCall;
   readonly attemptId: string;
   readonly tld: string;
   readonly planId: string;
@@ -1008,9 +1008,9 @@ export class OperatorWriteController {
       // Confirm and Save again apply only to the exact attempt shown before the lock.
       const record = this.store.inspect(tld);
       const stored = record.active;
-      const fields = Object.keys(replacement?.changes ?? s.initialRequest?.changes ?? {});
-      // Confirm must re-read the plan to identify the precise remaining call.
-      if (action.kind !== "confirm" && hasDetachedEvidence(record, fields)) {
+      // Save again repeats the reviewed attempt. A new edit or next part
+      // needs the fresh unsigned call before we can compare it with a delivery.
+      if (action.kind === "again" && hasDetachedEvidence(record, reviewedAttempt?.call)) {
         this.checkDetachedReceipts(tld, true);
         this.showChanged(s);
         return;
@@ -1018,7 +1018,7 @@ export class OperatorWriteController {
       run.prior = stored;
       const reviewedReplacement = action.kind === "again" && reviewedAttempt &&
         reviewedAttempt.attemptId === expectedAttemptId && reviewedAttempt.planId === uncertainPlanId &&
-        reviewedAttempt.stepIndex === confirmedStep && this.store.canPrompt(record, reviewedAttempt, fields);
+        reviewedAttempt.stepIndex === confirmedStep && this.store.canPrompt(record, reviewedAttempt, reviewedAttempt.call);
       if (stored) {
         const sameStep = stored.attemptId === expectedAttemptId && stored.planId === uncertainPlanId &&
           stored.stepIndex === confirmedStep;
@@ -1124,8 +1124,10 @@ export class OperatorWriteController {
 
   private stopForDelivery(s: TldSaveSession): void {
     this.checkDetachedReceipts(s.tld, true);
-    const current = this.store.inspect(s.tld).active;
-    if (current && (current.state === "pending_send" || current.state === "conflict")) {
+    const record = this.store.inspect(s.tld);
+    const current = record.active;
+    if (current && (current.state === "pending_send" || current.state === "conflict") &&
+        hasDetachedEvidence(record, current.call)) {
       this.adoptCurrentAttempt(current, { openSheet: s.sheetOpen, keepReleaseLock: s.releaseLock });
     } else this.showChanged(s);
   }
@@ -1503,8 +1505,7 @@ export class OperatorWriteController {
     const record = this.store.inspect(s.tld);
     if (record.receipts.length) this.checkDetachedReceipts(s.tld, true);
     const { active } = record;
-    const fields = Object.keys(check.status === "eligible" ? check.remainingChanges : request.changes);
-    s.waitingForDelivery = hasDetachedEvidence(record, fields);
+    s.waitingForDelivery = hasDetachedEvidence(record, s.run.prior?.call);
     const awaitingReceipt = s.waitingForDelivery ||
       (active && active.attemptId === s.activeAttemptId && hasPendingReceipt(active));
     const applied = check.status === "applied" && !awaitingReceipt && (manual || Boolean(s.baseline));
@@ -2102,9 +2103,8 @@ export class OperatorWriteController {
       return;
     }
 
-    const field = verifiedField(ready, s.initialRequest);
-    const fields = field && [field];
-    if (hasDetachedEvidence(this.store.inspect(s.tld), fields)) {
+    const call = unsignedCall(ready, s.initialRequest);
+    if (hasDetachedEvidence(this.store.inspect(s.tld), call)) {
       this.stopForDelivery(s);
       return;
     }
@@ -2186,8 +2186,8 @@ export class OperatorWriteController {
       }
       try {
         const record = this.store.inspect(s.tld);
-        if (!this.store.canPrompt(record, run.prior, fields)) {
-          if (hasDetachedEvidence(record, fields)) return this.stopForDelivery(s);
+        if (!this.store.canPrompt(record, run.prior, call)) {
+          if (hasDetachedEvidence(record, call)) return this.stopForDelivery(s);
           const current = record.active;
           if (current) this.adoptCurrentAttempt(current, { openSheet: s.sheetOpen, keepReleaseLock: s.releaseLock });
           else this.showChanged(s);
@@ -2274,7 +2274,7 @@ export class OperatorWriteController {
     const checkedBlockNumber = ready.checkedBlock?.number ?? s.stepCheckedBlock ?? undefined;
     if (checkedBlockNumber) s.stepCheckedBlock = maxBlockNumber(s.stepCheckedBlock, checkedBlockNumber);
     const attemptBase: OperatorCurrentAttemptRecord = {
-      attemptId, field,
+      attemptId, call,
       tld: s.tld,
       planId: ready.planId,
       stepIndex: ready.completed,
@@ -2289,7 +2289,7 @@ export class OperatorWriteController {
     const prior = run.prior;
     if (!this.store.apply(s.tld, { kind: "reserve", expected: prior, attempt: attemptBase }, run)) {
       const record = this.store.inspect(s.tld);
-      if (hasDetachedEvidence(record, fields)) return this.stopForDelivery(s);
+      if (hasDetachedEvidence(record, call)) return this.stopForDelivery(s);
       const current = record.active;
       if (current) {
         this.adoptCurrentAttempt(current, { openSheet: s.sheetOpen, keepReleaseLock: s.releaseLock });
@@ -2323,7 +2323,7 @@ export class OperatorWriteController {
         canStillPrompt: () => {
           if (!isPromptAllowed()) return false;
           const record = this.store.inspect(s.tld);
-          if (record.active?.attemptId !== attemptId || !this.store.canPrompt(record, run.prior, fields)) return false;
+          if (record.active?.attemptId !== attemptId || !this.store.canPrompt(record, run.prior, call)) return false;
           if (s.phase === "unsure") return false;
           if (s.walletDeadlineMonoMs !== null && this.monotonicNowMs() >= s.walletDeadlineMonoMs) {
             return false;
@@ -2347,7 +2347,7 @@ export class OperatorWriteController {
 
     if (sendResult.status === "sent") {
       const item: HashDelivery = {
-        attemptId, field, tld: s.tld, planId: ready.planId, stepIndex: ready.completed,
+        attemptId, call, tld: s.tld, planId: ready.planId, stepIndex: ready.completed,
         transactionHash: sendResult.transactionHash,
       };
       this.store.apply(s.tld, { kind: "hash", item });
@@ -2394,7 +2394,7 @@ export class OperatorWriteController {
     if (declined) {
       run.prior = prior;
       const record = this.store.inspect(s.tld);
-      if (sendResult.status === "cancelled" && isPromptAllowed() && hasDetachedEvidence(record, fields)) {
+      if (sendResult.status === "cancelled" && isPromptAllowed() && hasDetachedEvidence(record, call)) {
         return this.stopForDelivery(s);
       }
       const previous = record.active;

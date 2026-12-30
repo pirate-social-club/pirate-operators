@@ -6789,12 +6789,13 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       },
     );
 
-    test.each(["policy", "acknowledged", "preview", "account"])(
+    test.each(["policy", "acknowledged", "preview", "switch", "reservation", "account"])(
       "a detached hash blocks another send through delivery and settlement (%s)", async (stage) => {
         vi.useFakeTimers();
         const { state, mount, writeStorage, previews } = editor();
         const prompts: Array<(hash: string) => void> = [];
         let accounts = 0;
+        let switches = 0;
         let release!: () => void;
         const held = new Promise<void>((resolve) => { release = resolve; });
         const wallet = createEip1193OperatorWallet({
@@ -6803,7 +6804,14 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
               if (++accounts === 6 && stage === "account") await held;
               return [OPERATOR_ADDR];
             }
-            if (method === "eth_chainId") return "0x18c7";
+            if (method === "wallet_switchEthereumChain") { switches++; return null; }
+            if (method === "eth_chainId") {
+              if (accounts === 5 && (stage === "switch" || stage === "reservation")) {
+                await held;
+                if (stage === "switch") return "0x1";
+              }
+              return "0x18c7";
+            }
             if (method === "eth_sendTransaction") return new Promise<string>((resolve) => { prompts.push(resolve); });
             throw new Error(method);
           },
@@ -6844,7 +6852,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
           again().click();
           await settle(60);
           expect(previews).toHaveLength(3);
-          expect(accounts).toBe(stage === "account" ? 6 : 4);
+          expect(accounts).toBe(stage === "account" ? 6 : stage === "preview" ? 4 : 5);
         }
         prompts[0]!(TX_HASH_1);
         await settle(60);
@@ -6858,6 +6866,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
         if (duringRead) again().click();
         await settle(60);
         expect(prompts).toHaveLength(2);
+        expect(switches).toBe(0);
         expect(previews).toHaveLength(duringRead ? 2 : 3);
         if (!duringRead) expect(document.body.textContent).toContain("An earlier transaction is still pending");
         expect(again().disabled).toBe(true);
@@ -6986,7 +6995,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       state.policy = makePolicy({ safeBlockNumber: "102", safeBlockHash: TX_HASH_2,
         ...(action === "changed epoch" ? { enrollmentEpoch: 2 } : {}),
         ...(next ? { lengthPrices: makeDefaultLengthPrices().map((p) =>
-          p.length === 2 ? { ...p, primaryPrice: E18("125") } : p) } : { royaltyBps: 500 }),
+          p.length === 2 ? { ...p, primaryPrice: E18("125") } : p) } : { royaltyBps: action === "repeat" ? 250 : 500 }),
       });
       if (!next) {
         expect(document.body.textContent).toContain("Saved");
@@ -7008,7 +7017,6 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
         if (action === "unknown prior") {
           const legacy = JSON.parse(writeStorage.getItem(key)!);
           delete legacy.unacked[0].call;
-          delete legacy.unacked[0].field;
           writeStorage.setItem(key, JSON.stringify(legacy));
         }
         const restored = await mount({ wallet }, next ? "tld" : "prices");
@@ -7020,7 +7028,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
           if (action !== "repeat" && action !== "new royalty") {
             await editPrice(restored);
             findButtonByText(restored, /^Save$/u).click();
-          } else await saveRoyalty(restored, "7");
+          } else await saveRoyalty(restored, action === "repeat" ? "5" : "7");
         }
         await settle(60);
       }

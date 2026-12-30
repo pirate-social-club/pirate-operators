@@ -1,4 +1,4 @@
-import type { OperatorWritePreviewRequest, OperatorWriteResponse } from "./operator-names-client.ts";
+import type { OperatorWriteCall, OperatorWritePreviewRequest, OperatorWriteResponse } from "./operator-names-client.ts";
 import type { OperatorCurrentAttemptRecord, OperatorPendingHashDelivery, OperatorWriteStorage } from "./operator-write-flow.ts";
 
 export function writeStorageKey(tld: string): string {
@@ -10,24 +10,34 @@ export function writeDeliveryQueueKey(tld: string): string {
   return "pirate:names:operator-write-delivery:v1:" + tld.toLowerCase();
 }
 
-export type WriteField = keyof OperatorWritePreviewRequest["changes"];
+export type StoredCall = Pick<OperatorWriteCall, "chainId" | "from" | "to" | "value" | "data"> &
+  { readonly enrollmentEpoch: number };
 export type HashDelivery = Pick<OperatorPendingHashDelivery, "attemptId" | "tld" | "planId" | "stepIndex" | "transactionHash"> &
-  { readonly field?: WriteField };
+  { readonly call?: StoredCall };
 
-const methods = new Map<string, WriteField>([
-  ["setLengthPrices", "tiers"], ["setRoyaltyBps", "royaltyBps"], ["setSalesEnabled", "salesEnabled"],
-  ["setPremiumPrices", "premiums"], ["clearPremiumPrices", "premiums"], ["setReservations", "reservations"],
-]);
+// Only complete, zero-value settings calls can establish independence. Labels,
+// method names and plan IDs are not part of what the wallet signs.
+function complete(call: StoredCall | undefined): call is StoredCall {
+  return Boolean(call && Number.isSafeInteger(call.chainId) && call.chainId > 0 &&
+    Number.isSafeInteger(call.enrollmentEpoch) && call.enrollmentEpoch >= 0 && call.value === "0" &&
+    typeof call.from === "string" && typeof call.to === "string" && typeof call.data === "string" &&
+    /^0x[0-9a-f]{40}$/u.test(call.from) && /^0x[0-9a-f]{40}$/u.test(call.to) &&
+    /^0x(?:[0-9a-f]{2}){4,8192}$/u.test(call.data));
+}
 
-// A multi-step request is not proof that the wallet was asked to change every
-// setting. Keep only the field named by both the actual call and its plan step.
-export function verifiedField(ready: Extract<OperatorWriteResponse, { status: "ready" }>,
-  request: OperatorWritePreviewRequest | null): WriteField | undefined {
-  const effect = ready.effects[ready.completed];
-  const method = ready.call.method;
-  if (!method || !effect || typeof effect !== "object" || !("method" in effect) || effect.method !== method) return;
-  const field = methods.get(method);
-  return field && request?.changes[field] !== undefined ? field : undefined;
+export function unsignedCall(ready: Extract<OperatorWriteResponse, { status: "ready" }>,
+  request: OperatorWritePreviewRequest | null): StoredCall | undefined {
+  const { chainId, from, to, value, data } = ready.call;
+  if (!request || from.toLowerCase() !== request.review.operator.toLowerCase() ||
+      from.toLowerCase() !== ready.expectedSigner.toLowerCase()) return;
+  const call = { chainId, from: from.toLowerCase(), to: to.toLowerCase(), value,
+    data: data.toLowerCase(), enrollmentEpoch: request.review.enrollmentEpoch };
+  return complete(call) ? call : undefined;
+}
+
+function distinct(a: StoredCall | undefined, b: StoredCall | undefined): boolean {
+  return complete(a) && complete(b) && a.enrollmentEpoch === b.enrollmentEpoch &&
+    a.chainId === b.chainId && a.from === b.from && a.to === b.to && a.data !== b.data;
 }
 
 export interface ActiveSave extends Omit<OperatorCurrentAttemptRecord, "awaitingNextPart" | "request" | "binding"> {
@@ -53,8 +63,8 @@ type Event =
   | { kind: "ack"; item: HashDelivery; outcome: "complete" | "noop" | "receipt_unconfirmed" | "conflict" }
   | { kind: "advance"; id: string; planId: string; step: number; total: number; block?: string; item?: HashDelivery };
 
-function delivery({ attemptId, tld, planId, stepIndex, transactionHash, field }: HashDelivery): HashDelivery {
-  return { attemptId, tld, planId, stepIndex, transactionHash, field };
+function delivery({ attemptId, tld, planId, stepIndex, transactionHash, call }: HashDelivery): HashDelivery {
+  return { attemptId, tld, planId, stepIndex, transactionHash, call };
 }
 
 export function sameDelivery(a: HashDelivery, b: HashDelivery): boolean {
@@ -167,22 +177,22 @@ function sameAttempt(active: ActiveSave | null | undefined, expected: ActiveSave
   return !active || !expected ? !active && !expected :
     active.attemptId === expected.attemptId && active.planId === expected.planId &&
     active.stepIndex === expected.stepIndex && active.state === expected.state &&
-    active.field === expected.field && active.createdAtMs === expected.createdAtMs && active.transactionHash === expected.transactionHash &&
+    active.createdAtMs === expected.createdAtMs && active.transactionHash === expected.transactionHash &&
+    JSON.stringify(active.call) === JSON.stringify(expected.call) &&
     sameAttempt(active.fallback, expected.fallback ?? null);
 }
 
-export function hasDetachedEvidence(record: SaveRecord, fields?: readonly string[]): boolean {
+export function hasDetachedEvidence(record: SaveRecord, call?: StoredCall): boolean {
   const { active } = record;
   // Missing evidence (including older records) never proves independence.
-  const overlaps = (item: HashDelivery) => !fields?.length || !item.field ||
-    ![...methods.values()].includes(item.field) || fields.includes(item.field);
+  const overlaps = (item: HashDelivery) => !distinct(item.call, call);
   return record.receipts.some(overlaps) || record.unacked.some((item) => item.unrelatedLegacy !== true &&
     overlaps(item) && !(active?.state === "delivering" && active.transactionHash &&
       sameDelivery({ ...active, transactionHash: active.transactionHash }, item)));
 }
 
-function canPrompt(record: SaveRecord, expected: ActiveSave | null, fields?: readonly string[]): boolean {
-  return !hasDetachedEvidence(record, fields) && !(record.active && hasPendingReceipt(record.active)) &&
+function canPrompt(record: SaveRecord, expected: ActiveSave | null, call?: StoredCall): boolean {
+  return !hasDetachedEvidence(record, call) && !(record.active && hasPendingReceipt(record.active)) &&
     sameAttempt(record.active, expected);
 }
 
@@ -199,7 +209,7 @@ function confirmations(active: ActiveSave | null): HashDelivery[] {
 function reduce(record: SaveRecord, event: Event): SaveRecord | null {
   let { active, unacked } = record;
   if (event.kind === "reserve") {
-    if (!canPrompt(record, event.expected, event.attempt.field && [event.attempt.field])) return null;
+    if (!canPrompt(record, event.expected, event.attempt.call)) return null;
     return { ...record, active: { ...event.attempt, state: "pending_send", fallback: active ?? undefined } };
   }
 
@@ -275,8 +285,8 @@ export class OperatorSaveStore {
     this.watching.delete(review);
   }
 
-  canPrompt(record: SaveRecord, seen: ActiveSave | null, fields?: readonly string[]): boolean {
-    return canPrompt(record, this.afterDeclines(seen), fields);
+  canPrompt(record: SaveRecord, seen: ActiveSave | null, call?: StoredCall): boolean {
+    return canPrompt(record, this.afterDeclines(seen), call);
   }
 
   private read(tld: string): { raw: string | null; record: SaveRecord; legacy: boolean } {
