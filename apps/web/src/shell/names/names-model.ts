@@ -9,6 +9,8 @@ export interface NamePrice {
   readonly after?: string;
   /** Nobody can get a name of this length. */
   readonly off?: boolean;
+  /** Set outside this app in a way one price can't say. Only ever shown. */
+  readonly varies?: boolean;
 }
 
 /** Prices by length: index 0 is 8 or more characters, index 7 is one character. */
@@ -70,6 +72,7 @@ export function priceProblem(prices: LengthPrices): { index: number; line: strin
 
 /** Such as "Free–$500". */
 export function priceRange(prices: LengthPrices): string {
+  if (prices.some((price) => price.varies)) return "Varies";
   const known = prices.filter((price) => !price.off);
   if (!known.length) return "Off";
   const [first, last] = [dollars(known[0]!.first), dollars(known.at(-1)!.first)];
