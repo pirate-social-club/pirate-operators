@@ -166,7 +166,7 @@ export const Lost: Story = { name: "Auction ended: somebody else won", globals: 
 export const NotSold: Story = { name: "Auction ended: not sold", globals: { viewport: phone }, render: () => (
   <Ended amount="$20" caption={t("unsold")} facts={[endDate()]} />) };
 export const Stopped: Story = { name: "Auction ended: cancelled", globals: { viewport: phone }, render: () => (
-  <Ended amount="$140" caption={t("cancelled")} result={{ label: t("bidReturned"), detail: t("returnedToWallet", { amount: "$140" }) }} facts={[[t("bids"), "11"], endDate()]} />) };
+  <Ended amount={t("cancelled")} caption={t("unsold")} facts={[[t("bids"), "0"], endDate()]} />) };
 export const DropNotEnough: Story = { name: "Auction: not enough money", globals: { viewport: phone }, render: () => (
   <NamesPage title="echo.harbor" onBack={() => {}}>
     <NameAuction amount="$340" caption={t("priceNow")} action="Buy" disabled facts={dropFacts()} result={insufficient()} />
