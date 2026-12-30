@@ -199,6 +199,7 @@ export type OperatorWriteResponse =
       readonly call: OperatorWriteCall;
       readonly drift?: boolean | null;
       readonly reason?: string;
+      readonly checkedBlock?: { readonly number: string; readonly hash: string };
       readonly expiresAt?: string | number;
       readonly expiresInSeconds?: number;
     }
@@ -659,6 +660,18 @@ function parseBlockedPrice(value: unknown): OperatorWriteBlockedPrice | null {
   return { primary: value.primary, renewal: value.renewal };
 }
 
+function parseCheckedBlock(value: unknown): { readonly number: string; readonly hash: string } | undefined {
+  if (!isRecord(value)) return undefined;
+  const rawNumber = value.number;
+  const rawHash = value.hash;
+  if ((typeof rawNumber !== "string" && typeof rawNumber !== "number") || typeof rawHash !== "string") {
+    return undefined;
+  }
+  const number = String(rawNumber);
+  if (!/^\d+$/u.test(number)) return undefined;
+  return { number, hash: rawHash };
+}
+
 function parseWriteResponse(value: unknown, httpStatus: number): OperatorWriteResponse | null {
   if (!isRecord(value) || typeof value.status !== "string") return null;
 
@@ -677,6 +690,7 @@ function parseWriteResponse(value: unknown, httpStatus: number): OperatorWriteRe
     ) {
       return null;
     }
+    const checkedBlock = parseCheckedBlock(value.checkedBlock);
     return {
       status: "ready",
       planId: value.planId,
@@ -691,6 +705,7 @@ function parseWriteResponse(value: unknown, httpStatus: number): OperatorWriteRe
       call,
       ...(isBooleanOrNull(value.drift) ? { drift: value.drift } : {}),
       ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
+      ...(checkedBlock ? { checkedBlock } : {}),
       ...(typeof value.expiresAt === "string" || typeof value.expiresAt === "number"
         ? { expiresAt: value.expiresAt }
         : {}),

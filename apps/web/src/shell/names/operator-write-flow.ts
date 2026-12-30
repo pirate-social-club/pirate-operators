@@ -27,6 +27,7 @@ export interface OperatorCurrentAttemptRecord {
   readonly totalSteps: number;
   readonly binding: { readonly operator: string; readonly enrollmentEpoch: number };
   readonly request: OperatorWritePreviewRequest;
+  readonly checkedBlockNumber?: string;
   readonly createdAtMs: number;
   readonly transactionHash: string | null;
 }
@@ -290,6 +291,9 @@ function parseCurrentAttempt(raw: string | null): OperatorCurrentAttemptRecord |
       totalSteps: p.totalSteps,
       binding: { operator: binding.operator, enrollmentEpoch: binding.enrollmentEpoch },
       request,
+      ...(typeof p.checkedBlockNumber === "string" && /^\d+$/u.test(p.checkedBlockNumber)
+        ? { checkedBlockNumber: p.checkedBlockNumber }
+        : {}),
       createdAtMs: p.createdAtMs,
       transactionHash: tx,
     };
@@ -356,6 +360,15 @@ function isStrictlyNewerBlock(freshBlock: string, oldBlock: string): boolean {
   }
 }
 
+function maxBlockNumber(a: string | null | undefined, b: string): string {
+  if (!a) return b;
+  try {
+    return BigInt(a) > BigInt(b) ? a : b;
+  } catch {
+    return b;
+  }
+}
+
 function sameBinding(a: OperatorWriteReview, b: OperatorWriteReview): boolean {
   return a.operator.toLowerCase() === b.operator.toLowerCase() && a.enrollmentEpoch === b.enrollmentEpoch;
 }
@@ -377,12 +390,14 @@ type ReplacementSnapshotCheck =
 function validateReplacementSnapshot(
   request: OperatorWritePreviewRequest,
   fresh: FreshTldSnapshot,
+  stepCheckedBlock: string | null,
 ): ReplacementSnapshotCheck {
   if (!fresh.policy || fresh.policy.retired) return { status: "incomplete" };
   const freshReview = buildWriteReview(fresh.policy);
   if (!freshReview) return { status: "incomplete" };
   if (!sameBinding(freshReview, request.review)) return { status: "binding_changed" };
-  if (!isStrictlyNewerBlock(freshReview.safeBlockNumber, request.review.safeBlockNumber)) {
+  const floorBlock = maxBlockNumber(stepCheckedBlock, request.review.safeBlockNumber);
+  if (!isStrictlyNewerBlock(freshReview.safeBlockNumber, floorBlock)) {
     return { status: "not_newer" };
   }
   if (requestNeedsOverridesPin(request)) {
@@ -428,6 +443,8 @@ interface TldSaveSession {
   supersededPlanId: string | null;
   /** Fresh review on a strictly newer safe block of the same binding, enabling Save again (Clarification A). */
   newerReviewForAgain: OperatorWriteReview | null;
+  /** Actual server checkedBlock.number for the current/uncertain step (floor for Save again). */
+  stepCheckedBlock: string | null;
   snapshotReadFailed: boolean;
   steps: number;
   saved: number;
@@ -749,7 +766,8 @@ export class OperatorWriteController {
             this.callbacks.onSaveConflict(tld);
             return;
           }
-          if (!isStrictlyNewerBlock(againReview.safeBlockNumber, stored.request.review.safeBlockNumber)) {
+          const storedFloor = maxBlockNumber(stored.checkedBlockNumber, stored.request.review.safeBlockNumber);
+          if (!isStrictlyNewerBlock(againReview.safeBlockNumber, storedFloor)) {
             this.adoptCurrentAttempt(stored, { openSheet: true, phase: "unsure", keepReleaseLock: s.releaseLock });
             return;
           }
@@ -764,7 +782,7 @@ export class OperatorWriteController {
           return;
         }
         s.initialRequest = { review: againReview, changes: uncertainReq.changes };
-        s.supersededPlanId = uncertainPlanId;
+        s.supersededPlanId = uncertainPlanId ?? s.supersededPlanId;
         s.planId = null;
         await this.runPreview(s, run);
       } else if (action.kind === "confirm") {
@@ -869,6 +887,7 @@ export class OperatorWriteController {
       conflictDeliveryId: null,
       supersededPlanId: null,
       newerReviewForAgain: null,
+      stepCheckedBlock: null,
       snapshotReadFailed: false,
       steps: 1,
       saved: 0,
@@ -1059,13 +1078,17 @@ export class OperatorWriteController {
         }
         return "conflict";
       }
+      const isAcknowledgedWaiting =
+        res.status === "waiting" &&
+        res.httpStatus !== 503 &&
+        res.reason === "receipt_unconfirmed";
       if (
         res.status === "complete" ||
         res.status === "noop" ||
-        (res.status === "waiting" && res.reason !== "source_unavailable") ||
+        isAcknowledgedWaiting ||
         (res.status === "ready" && res.completed > stillPending.stepIndex)
       ) {
-        if (res.status === "waiting") {
+        if (isAcknowledgedWaiting) {
           // Ensure a matching null-hash current record keeps the acknowledged hash before retiring delivery!
           this.reconcileCurrentAttemptHash(item.tld, item.attemptId, stillPending.transactionHash);
         } else if (res.status === "complete" || res.status === "noop") {
@@ -1178,6 +1201,7 @@ export class OperatorWriteController {
       conflictDeliveryId: null,
       supersededPlanId: null,
       newerReviewForAgain: null,
+      stepCheckedBlock: record.checkedBlockNumber ?? record.request.review.safeBlockNumber,
       snapshotReadFailed: false,
       steps: Math.max(record.totalSteps, 1),
       saved: record.stepIndex,
@@ -1282,7 +1306,7 @@ export class OperatorWriteController {
     }
     if (!isSameUnsureOwner()) return;
 
-    const check = validateReplacementSnapshot(req, fresh);
+    const check = validateReplacementSnapshot(req, fresh, s.stepCheckedBlock);
     if (check.status === "binding_changed") {
       this.newRun(s);
       this.clearTimers(s);
@@ -1398,7 +1422,7 @@ export class OperatorWriteController {
           this.callbacks.onSaveCompleted(s.tld);
           return;
         }
-        const check = validateReplacementSnapshot(s.initialRequest, fresh);
+        const check = validateReplacementSnapshot(s.initialRequest, fresh, s.stepCheckedBlock);
         if (check.status === "eligible") {
           s.newerReviewForAgain = check.review;
           s.snapshotReadFailed = false;
@@ -1649,6 +1673,32 @@ export class OperatorWriteController {
         );
         this.removeCurrentAttempt(s.tld, s.activeAttemptId);
       }
+      const isStaleSnapshot =
+        !hadSubmittedHash &&
+        !response.blockedPrice &&
+        (response.error === "snapshot_stale" || response.error === "review_snapshot_stale");
+      if (isStaleSnapshot) {
+        s.pendingHash = null;
+        s.pendingStepIndex = null;
+        s.walletDeadlineMonoMs = null;
+        s.hasInvokedSendTransaction = false;
+        s.preSendWaiting = false;
+        this.enterUnsure(s, run);
+        return;
+      }
+      if (!hadSubmittedHash && !response.blockedPrice) {
+        // Permanent replacement refusal: clear only our own matching stuck null-hash record under ownership
+        // so a later unrelated save is permitted without losing any returned hash.
+        const current = this.readCurrentAttempt(s.tld);
+        if (
+          current &&
+          current.transactionHash === null &&
+          (current.attemptId === s.activeAttemptId ||
+            (s.supersededPlanId !== null && current.planId === s.supersededPlanId))
+        ) {
+          this.removeCurrentAttempt(s.tld, current.attemptId);
+        }
+      }
       this.releaseSaveLock(s);
       s.pendingHash = null;
       s.pendingStepIndex = null;
@@ -1680,7 +1730,12 @@ export class OperatorWriteController {
 
     if (response.status === "waiting") {
       if (response.planId) s.planId = response.planId;
-      if (s.activeAttemptId && s.pendingHash !== null && response.reason !== "source_unavailable") {
+      if (
+        s.activeAttemptId &&
+        s.pendingHash !== null &&
+        response.httpStatus !== 503 &&
+        response.reason === "receipt_unconfirmed"
+      ) {
         this.removeDelivery(s.tld, s.activeAttemptId);
       }
       const isMissingHash = response.reason === "missing_transaction_hash" || response.httpStatus === 202;
@@ -1713,6 +1768,9 @@ export class OperatorWriteController {
 
     s.planId = response.planId;
     s.expectedSigner = response.expectedSigner;
+    if (response.checkedBlock) {
+      s.stepCheckedBlock = maxBlockNumber(s.stepCheckedBlock, response.checkedBlock.number);
+    }
     s.steps = Math.max(response.effects.length, response.completed + 1, 1);
     s.saved = response.completed;
     s.pollAttempt = 0;
@@ -1957,6 +2015,8 @@ export class OperatorWriteController {
       review: { operator: ready.expectedSigner, enrollmentEpoch: 0, safeBlockNumber: "0", safeBlockHash: `0x${"0".repeat(64)}` },
       changes: {},
     };
+    const checkedBlockNumber = ready.checkedBlock?.number ?? s.stepCheckedBlock ?? undefined;
+    if (checkedBlockNumber) s.stepCheckedBlock = maxBlockNumber(s.stepCheckedBlock, checkedBlockNumber);
     const attemptBase: OperatorCurrentAttemptRecord = {
       attemptId,
       tld: s.tld,
@@ -1965,6 +2025,7 @@ export class OperatorWriteController {
       totalSteps: s.steps,
       binding: { operator: request.review.operator, enrollmentEpoch: request.review.enrollmentEpoch },
       request,
+      ...(checkedBlockNumber ? { checkedBlockNumber } : {}),
       createdAtMs: this.client.nowMs(),
       transactionHash: null,
     };

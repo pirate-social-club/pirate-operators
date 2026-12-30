@@ -4021,4 +4021,151 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     expect(resumeCountC).toBe(2);
     vi.useRealTimers();
   });
+
+  test("34. Retry decisions: step checkedBlock floor, stale snapshot reread + permanent refusal cleanup, and delivery kept on progress_changed / missing_hash / 503", async () => {
+    vi.useFakeTimers();
+
+    // A. Step-2 checkedBlock ("105") overrides initial review block ("100") as the retry floor!
+    const storageA = createMemoryWriteStorage();
+    let policyBlock = "105";
+    let previewMode: "stale" | "permanent" | "ready" = "stale";
+    let previewCalls = 0;
+    const fetchA = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        return jsonResponse(makePolicy({ safeBlockNumber: policyBlock, safeBlockHash: TX_HASH_1 }));
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        return jsonResponse(makeOverrides({ safeBlockNumber: policyBlock, safeBlockHash: TX_HASH_1 }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        previewCalls += 1;
+        if (previewMode === "stale") {
+          return jsonResponse({ status: "conflict", error: "snapshot_stale" }, 409);
+        }
+        if (previewMode === "permanent") {
+          return jsonResponse({ status: "conflict", error: "snapshot_changed" }, 409);
+        }
+        return jsonResponse(makeReady({ planId: "0x2222222222222222222222222222222222222222222222222222222222222222" }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    // Seed an uncertain step-2 attempt whose initial review was block 100, but step 2's checkedBlockNumber was 105!
+    storageA.setItem(
+      writeStorageKey("harbor"),
+      JSON.stringify(
+        makeStoredAttempt({
+          attemptId: "att-step2-105",
+          stepIndex: 1,
+          totalSteps: 2,
+          checkedBlockNumber: "105",
+          transactionHash: null,
+        }),
+      ),
+    );
+    const hostA = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchA }),
+      wallet: makeWallet().wallet,
+      writeStorage: storageA,
+      writePollBaseMs: 100,
+      initialView: { page: "tld", tld: "harbor" },
+    });
+    findButtonByText(hostA, /Saving…/u).click();
+    await settle(40);
+    // At block 105 (newer than initial 100, but NOT newer than step 2's checkedBlock 105!) -> Save again MUST stay disabled!
+    expect(findButtonByText(document.body, /^Save again$/u).disabled).toBe(true);
+
+    // Advance to block 106 -> Save again enables!
+    policyBlock = "106";
+    await vi.advanceTimersByTimeAsync(100);
+    await settle(40);
+    expect(findButtonByText(document.body, /^Save again$/u).disabled).toBe(false);
+
+    // B1. Stale snapshot 409 on Save again -> re-enters unsure cleanly without queueing the old press!
+    findButtonByText(document.body, /^Save again$/u).click();
+    await settle(40);
+    expect(previewCalls).toBe(1);
+    expect(document.body.textContent).toContain("Not confirmed yet");
+    // Advance timers -> NEVER auto-replays the old press!
+    await vi.advanceTimersByTimeAsync(500);
+    await settle(40);
+    expect(previewCalls).toBe(1);
+
+    // B2. Permanent refusal (409 snapshot_changed) clears the stuck null-hash record so a later unrelated save can proceed!
+    previewMode = "permanent";
+    policyBlock = "107";
+    await vi.advanceTimersByTimeAsync(200);
+    await settle(40);
+    findButtonByText(document.body, /^Save again$/u).click();
+    await settle(40);
+    expect(document.body.textContent).toContain("Something changed");
+    expect(storageA.getItem(writeStorageKey("harbor"))).toBeNull();
+
+    // C. Delivery MUST NOT drop entry on progress_changed, missing_transaction_hash, or 503; retires ONLY on genuine 200 receipt_unconfirmed!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const storageDel = createMemoryWriteStorage();
+    storageDel.setItem(
+      writeDeliveryQueueKey("harbor"),
+      JSON.stringify([
+        {
+          attemptId: "att-del-retry",
+          tld: "harbor",
+          planId: PLAN_ID,
+          stepIndex: 0,
+          transactionHash: TX_HASH_1,
+          conflict: false,
+        },
+      ] satisfies OperatorPendingHashDelivery[]),
+    );
+    let delCalls = 0;
+    const fetchDel = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        delCalls += 1;
+        if (delCalls === 1) return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "progress_changed" }, 200);
+        if (delCalls === 2) return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "missing_transaction_hash" }, 202);
+        if (delCalls === 3) return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "receipt_unconfirmed" }, 503);
+        return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "receipt_unconfirmed" }, 200);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchDel }),
+      wallet: makeWallet().wallet,
+      writeStorage: storageDel,
+      writePollBaseMs: 100,
+      initialView: { page: "tld", tld: "harbor" },
+    });
+    // Call 1: progress_changed -> STILL in delivery queue!
+    expect(delCalls).toBe(1);
+    expect(storageDel.getItem(writeDeliveryQueueKey("harbor"))).toContain(TX_HASH_1);
+
+    // Call 2: missing_transaction_hash -> STILL in delivery queue!
+    await vi.advanceTimersByTimeAsync(100);
+    await settle(40);
+    expect(delCalls).toBe(2);
+    expect(storageDel.getItem(writeDeliveryQueueKey("harbor"))).toContain(TX_HASH_1);
+
+    // Call 3: HTTP 503 -> STILL in delivery queue!
+    await vi.advanceTimersByTimeAsync(200);
+    await settle(40);
+    expect(delCalls).toBe(3);
+    expect(storageDel.getItem(writeDeliveryQueueKey("harbor"))).toContain(TX_HASH_1);
+
+    // Call 4: genuine HTTP 200 receipt_unconfirmed -> NOW retired!
+    await vi.advanceTimersByTimeAsync(400);
+    await settle(40);
+    expect(delCalls).toBe(4);
+    expect(storageDel.getItem(writeDeliveryQueueKey("harbor"))).toBeNull();
+    vi.useRealTimers();
+  });
 });
