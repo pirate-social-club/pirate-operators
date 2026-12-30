@@ -7,7 +7,7 @@ import {
   decodeUint256Result, encodeAllowanceCall, encodeBidCall, encodeCancelLotCall, encodeClaimRefundCall, encodeCreateLotCall,
   encodeRefundExpiredCall, encodeSettleCall, ERC20_MIN_ABI, findHighestBidLotSettledAtSafe, findMatchingBidTxAtSafe,
   LOT_STATUS, MAX_EXTENSION, MAX_SELL_PRICE, MAX_UINT64, readHighestBidLot, SETTLE_WINDOW,
-  sharedHighestBidAuctionV5Abi, simulateHighestBidCall, validCreationHeads, verifyCanonicalHighestBidTx, verifyHighestBidAuctionContract,
+  sharedHighestBidAuctionV5Abi, simulateHighestBidCall, validCreationHeads, verifiedCreationParent, verifyCanonicalHighestBidTx, verifyHighestBidAuctionContract,
   type OnChainHighestBidLot, type UnsignedAuctionCall,
 } from "../packages/community-names/highest-bid-auction-evidence.ts";
 import {
@@ -104,14 +104,14 @@ async function requireMutatingGuards(request: Request, options: HighestBidAuctio
 
 function createStoredIntent(
   options: HighestBidAuctionApiOptions, scope: Omit<HighestBidIntentScope, "communityId">, payload: HighestBidIntentPayload,
-  latest: HighestBidPin, safe?: HighestBidPin,
+  latest: HighestBidPin, safe?: HighestBidPin, creationParent?: HighestBidPin,
 ) {
   const fullScope: HighestBidIntentScope = { ...scope, communityId: options.communityId.toLowerCase() as Hex, namespaceId: scope.namespaceId ? (scope.namespaceId.toLowerCase() as Hex) : null };
   const pin = { number: latest.number, hash: latest.hash, parentHash: latest.parentHash };
   const creationSafe = safe && { number: safe.number, hash: safe.hash };
-  const identity = [fullScope, payload, pin.number, pin.hash, ...(creationSafe ? [creationSafe] : [])];
+  const identity = [fullScope, payload, pin.number, pin.hash, ...(creationSafe ? [creationSafe, creationParent] : [])];
   const intentId: Hex = `0x${createHash("sha256").update(stringify(identity)).digest("hex")}`;
-  return options.store.create({ intentId, scope: fullScope, payload, pin, creationSafe, createdAtMs: Date.now() });
+  return options.store.create({ intentId, scope: fullScope, payload, pin, creationSafe, creationParent, createdAtMs: Date.now() });
 }
 
 function finalCandidateForIntent(intent: StoredHighestBidIntent): { step: HighestBidStepKind; call: UnsignedAuctionCall }[] {
@@ -299,9 +299,11 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
       const payload: HighestBidIntentPayload = { kind: "create", label: parsedLabel.ascii, years, startPrice, startTime, endTime, maxRenewalPrice, maxRoyaltyBps };
       const call = encodeCreateLotCall(auction, source.chainId, wallet, { ...payload, namespaceId: row.namespaceId });
       const sim = await simulateHighestBidCall(latest, call); if (!sim.ok) { await v.finish(); throw new ApiError(409, sim.code, sim.detail); }
+      const parent = await verifiedCreationParent(latest);
+      if (!parent) { await v.finish(); return json({ status: "waiting", reason: "heads_unsettled" }); }
       await Promise.all([latest.verifyCanonical(), v.finish()]);
       requireActiveTld(options, tld, epoch);
-      const intent = createStoredIntent(options, { subject: auth.subject, chainId: source.chainId, registry: v.source.registry, auction, paymentToken, tld, namespaceId: row.namespaceId, enrollmentEpoch: epoch, signerWallet: wallet }, payload, latest.block, v.reader.block);
+      const intent = createStoredIntent(options, { subject: auth.subject, chainId: source.chainId, registry: v.source.registry, auction, paymentToken, tld, namespaceId: row.namespaceId, enrollmentEpoch: epoch, signerWallet: wallet }, payload, latest.block, safe, parent);
       return json({ status: "ready", intentId: intent.intentId, step: "createLot", paymentTokenDecimals, call, checkedBlock: v.reader.block, latestBlock: latest.block });
     }
 
@@ -354,6 +356,7 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
 
       const payload: Extract<HighestBidIntentPayload, { kind: "bid" }> = {
         kind: "bid", lotId, expectedLotHash, label: lot.label, years: lot.years, recipient, amount, maxRenewalPrice, maxRoyaltyBps,
+        observed: { bidCount: lot.bidCount, highestBid: lot.highestBid, highestBidder: lot.highestBidder, highestRecipient: lot.highestRecipient, endTime: lot.endTime },
         deadline, lotMaxRenewalPrice: lot.maxRenewalPrice, lotMaxRoyaltyBps: lot.maxRoyaltyBps, lotHardEndTime: lot.hardEndTime,
       };
       const { step, call } = nextBidStep(paymentToken, source.chainId, wallet, auction, latestB.allowance, payload);
@@ -550,15 +553,14 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
     if (stringify(safeB) !== stringify(latestB)) { await v.finish(); return json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "heads_unsettled", confirmedSteps: [] }); }
     if (safeB.lot.status !== LOT_STATUS.None && safeB.lot.lotHash === intent.payload.expectedLotHash) {
       const found = await findMatchingBidTxAtSafe(
-        v.reader, intent.scope.auction, intent.scope.paymentToken, BigInt(v.source.deployment.blockNumber),
-        safeB.lot, intent.scope.signerWallet, intent.payload.amount,
+        v.reader, BigInt(v.source.deployment.blockNumber), safeB.lot, intent, finalCandidateForIntent(intent),
       ).catch(() => ({ ok: false as const }));
       if (!found.ok) { await v.finish(); return waitHash(); }
-      if (found.txHash) {
-        const disc = await verifyCanonicalHighestBidTx(v.reader, { hash: found.txHash, intent, candidates: finalCandidateForIntent(intent) });
+      if (found.match) {
+        const disc = found.match;
         await v.finish();
         if (disc.status === "confirmed" && disc.executedTerms) {
-          const adv = options.store.advance(intent, { pendingTxHashes: [], claimedFinalTxHash: found.txHash }, { chainId: intent.scope.chainId, txHash: found.txHash, kind: disc.confirmed.step });
+          const adv = options.store.advance(intent, { pendingTxHashes: [], claimedFinalTxHash: disc.confirmed.txHash }, { chainId: intent.scope.chainId, txHash: disc.confirmed.txHash, kind: disc.confirmed.step });
           if (adv.ok) return json({ status: "settled", outcome: "done", intentId: intent.intentId, kind: "bid", paymentTokenDecimals, executedTerms: disc.executedTerms, confirmedSteps: [disc.confirmed] });
         }
         return waitHash();
