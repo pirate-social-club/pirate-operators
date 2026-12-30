@@ -3136,16 +3136,28 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       },
     });
     const lock = createMemoryWriteLock();
-    const host = await mountPage({
-      client: createOperatorNamesClient({ fetch: fetchR4_3 }),
-      wallet: wallet.wallet,
-      writeStorage: storage,
-      writeLock: lock,
-      writePollBaseMs: 100,
-      retryBaseMs: 100,
-      maxRetryMs: 400,
-      initialView: { page: "prices", tld: "harbor" },
-    });
+    const [view25, setView25] = createSignal<ManageTldsView>({ page: "prices", tld: "harbor" });
+    const host = document.body.appendChild(document.createElement("div"));
+    const client25 = createOperatorNamesClient({ fetch: fetchR4_3 });
+    disposers.push(
+      render(
+        () => (
+          <ManageTldsPage
+            client={client25}
+            wallet={wallet.wallet}
+            writeStorage={storage}
+            writeLock={lock}
+            writePollBaseMs={100}
+            retryBaseMs={100}
+            maxRetryMs={400}
+            view={view25()}
+            onViewChange={(next) => setView25(next)}
+          />
+        ),
+        host,
+      ),
+    );
+    await settle();
 
     setInputValue(host.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
     await settle();
@@ -3175,8 +3187,10 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     expect(previewCalls).toBe(1);
     expect(wallet.sendSpy).toHaveBeenCalledTimes(1);
 
-    // Reopen sheet -> calm poll reads block 101 -> Save again is now enabled -> old wallet 4001 is a complete NO-OP!
-    findButtonByText(host, /^Save$/u).click();
+    // Navigate to TLD page & reopen sheet -> calm poll reads block 101 -> Save again is now enabled -> old wallet 4001 is a complete NO-OP!
+    setView25({ page: "tld", tld: "harbor" });
+    await settle(40);
+    findButtonByText(host, /Saving…/u).click();
     await settle(40);
     expect(findButtonByText(document.body, /^Save again$/u).disabled).toBe(false);
     findButtonByText(document.body, /^Save again$/u).click();
@@ -3490,7 +3504,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     vi.useFakeTimers();
     const storage = createMemoryWriteStorage();
     const secondPlanId = "0x2222222222222222222222222222222222222222222222222222222222222222";
-    let failPolicyNext = true;
+    let failPolicyNext = false;
     let previewCalls = 0;
 
     const fetchR4_8 = vi.fn(async (input: RequestInfo | URL) => {
@@ -3537,6 +3551,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     });
 
     // Open unsure sheet -> first calm policy read hits 503 -> Save again stays disabled, uncertain record intact!
+    failPolicyNext = true;
     findButtonByText(host, /Saving…/u).click();
     await settle(40);
     expect(findButtonByText(document.body, /^Save again$/u).disabled).toBe(true);
