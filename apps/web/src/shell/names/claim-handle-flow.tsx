@@ -378,40 +378,99 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     checkHoldings();
   };
 
+  const handleObservedExpired = (expired: MemberNameClaimView, runId: number) => {
+    recordExpired(expired);
+    const readMine = (): Promise<MemberNameMineView> => {
+      if (options.refresh) {
+        return options.refresh({ invalidate: true }).then((snap) => snap.mine);
+      }
+      controller?.abort();
+      const current = new AbortController();
+      controller = current;
+      return options.client.mine(current.signal);
+    };
+
+    void readMine()
+      .then((mine) => {
+        if (disposed || !active || runId !== sessionRunId) return;
+        if (!options.refresh) {
+          options.onMineObserved?.(mine);
+        }
+        const replacement = claimForTld(mine, expired.tld);
+        if (
+          replacement &&
+          replacement.requestId !== expired.requestId &&
+          replacement.label === expired.label &&
+          (replacement.state === "pending" || replacement.state === "consumed")
+        ) {
+          followClaim(replacement);
+          return;
+        }
+        fail(false);
+      })
+      .catch((error: unknown) => {
+        if (disposed || !active || runId !== sessionRunId) return;
+        if (error instanceof MemberNamesError && error.code === "aborted") return;
+        fail(true);
+      });
+  };
+
   const followClaim = (claim: MemberNameClaimView) => {
+    const runId = sessionRunId;
     if (claim.state === "consumed") {
       waitForIndexedHoldings(claim);
       return;
     }
     if (claim.state === "expired-unconsumed") {
-      recordExpired(claim);
-      fail(true);
+      handleObservedExpired(claim, runId);
       return;
     }
     activeRequestId = claim.requestId;
     const pollOnce = () => {
-      if (disposed || !active || activeRequestId !== claim.requestId) return;
+      if (disposed || !active || runId !== sessionRunId || activeRequestId !== claim.requestId) return;
       controller?.abort();
       const current = new AbortController();
       controller = current;
       void options.client
         .claimStatus(claim.requestId, current.signal)
         .then((latest) => {
-          if (disposed || !active || activeRequestId !== claim.requestId || controller !== current) return;
+          if (disposed || !active || runId !== sessionRunId || activeRequestId !== claim.requestId || controller !== current) return;
           if (latest.state === "consumed") {
             waitForIndexedHoldings(latest);
             return;
           }
           if (latest.state === "expired-unconsumed") {
-            recordExpired(latest);
-            fail(true);
+            handleObservedExpired(latest, runId);
             return;
           }
           pollTimer = setTimeout(pollOnce, pollIntervalMs());
         })
         .catch((error: unknown) => {
-          if (disposed || !active || activeRequestId !== claim.requestId || controller !== current) return;
+          if (disposed || !active || runId !== sessionRunId || activeRequestId !== claim.requestId || controller !== current) return;
           if (error instanceof MemberNamesError && error.code === "aborted") return;
+          if (error instanceof MemberNamesError && error.status === 404) {
+            const checkTlds = (): Promise<readonly MemberNameTld[]> =>
+              options.refresh
+                ? options.refresh({ invalidate: true }).then((snap) => snap.tlds)
+                : options.client.tlds().then((view) => view.tlds);
+            void checkTlds()
+              .then((tldsList) => {
+                if (disposed || !active || runId !== sessionRunId) return;
+                if (!tldsList.some((entry) => entry.tld === claim.tld)) {
+                  stopWork();
+                  setPhase(undefined);
+                  setActiveDisplay(null);
+                  options.onTransferredAway?.();
+                  return;
+                }
+                pollTimer = setTimeout(pollOnce, pollIntervalMs());
+              })
+              .catch(() => {
+                if (disposed || !active || runId !== sessionRunId) return;
+                pollTimer = setTimeout(pollOnce, pollIntervalMs());
+              });
+            return;
+          }
           pollTimer = setTimeout(pollOnce, pollIntervalMs());
         });
     };
@@ -463,7 +522,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
         }
         // No new claim recorded yet on /mine: retry the exact same request & idempotencyKey after a pause.
         pollTimer = setTimeout(() => {
-          sendSubmit(input, priorExpiredRequestId);
+          sendSubmit(input, priorExpiredRequestId, true);
         }, pollIntervalMs());
       })
       .catch((error: unknown) => {
@@ -475,7 +534,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
       });
   };
 
-  const sendSubmit = (input: SubmitFreeClaimInput, priorExpiredRequestId: string | null) => {
+  const sendSubmit = (input: SubmitFreeClaimInput, priorExpiredRequestId: string | null, isReplay = false) => {
     if (disposed || !active) return;
     const runId = sessionRunId;
     controller?.abort();
@@ -492,7 +551,12 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
         if (disposed || !active || runId !== sessionRunId || controller !== current) return;
         if (error instanceof MemberNamesError && error.code === "aborted") return;
         if (isClearClaimRefusal(error)) {
-          fail(false);
+          if (!isReplay) {
+            fail(false);
+            return;
+          }
+          // Replay refusal after a prior lost POST: check /mine once so a succeeded first POST is never reported failed.
+          recoverAfterAmbiguousSubmit(input, false, priorExpiredRequestId, true);
           return;
         }
         const fromAlreadyClaimed =
