@@ -160,6 +160,28 @@ export const DropNotEnough: Story = { name: "Auction: not enough money", globals
   <NamesPage title="echo.harbor" onBack={() => {}}>
     <NameAuction amount="$340" caption="Price now" action="Buy" disabled facts={DROP_FACTS} result={{ label: "Not enough $USDm", detail: "You have $60" }} />
   </NamesPage>) };
+export const LastMinutes: Story = { name: "Auction: last minutes", globals: phone, render: () => (
+  <NamesPage title="echo.harbor" onBack={() => {}}>
+    <NameAuction amount="$140" caption="Highest bid" action="Bid"
+      facts={[["Bids", "11"], ["Ends in", "8 minutes"], ["After a new bid", "10 minutes left"], ["If you’re outbid", "Money back right away"], RENEWAL, PAID_IN]} />
+  </NamesPage>) };
+export const GetName: Story = { name: "Auction ended: get your name", globals: phone, render: () => (
+  <NamesPage title="echo.harbor" onBack={() => {}}>
+    <NameAuction amount="$140" caption="You won" action="Get name" facts={[["Get it by", "7 Jan 2027"], ["After that", "Money back"], RENEWAL, PAID_IN]} />
+  </NamesPage>) };
+export const NotCollected: Story = { name: "Auction ended: winner gets a refund", globals: phone, render: () => (
+  <NamesPage title="echo.harbor" onBack={() => {}}>
+    <NameAuction amount="$140" caption="Not sold" action="Get refund" facts={[PAID_IN, ["Ended", "31 Dec 2026"]]} />
+  </NamesPage>) };
+export const RefundWaiting: Story = { name: "Auction: outbid, refund to collect", globals: phone, render: () => (
+  <NamesPage title="echo.harbor" onBack={() => {}}>
+    <NameAuction amount="$140" caption="Highest bid" refund="$130" action="Bid"
+      facts={[["Bids", "11"], ["Ends in", "1 day"], RENEWAL, PAID_IN]} />
+  </NamesPage>),
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    await expect(await page.findByRole("button", { name: "Collect" })).toBeEnabled();
+  } };
 export const Sealed: Story = {
   name: "Auction: sealed bids",
   globals: { viewport: { value: "phone", isRotated: false } },
