@@ -3286,4 +3286,58 @@ describe("HandlesPage", () => {
     expect(document.body.textContent).not.toContain(nameText("claimFailed", {}, "en"));
     expect(mineReads).toBe(2);
   });
+
+  test("rechecks automatically when holdings indexUpToDate is false with empty /mine and clears stale transferred-away mark", async () => {
+    let holdingsReads = 0;
+    const staleHolding = makeHolding({
+      tld: "harbor",
+      label: "movedaway",
+      shownName: "movedaway.harbor",
+      tokenId: "99",
+      isChosen: true,
+    });
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        holdingsReads += 1;
+        if (holdingsReads === 1) {
+          // Indexer behind: stale chosen holding with indexUpToDate: false
+          return jsonResponse(makeHoldings([staleHolding], { indexUpToDate: false, indexedBlockNumber: "1000" }));
+        }
+        // Indexer caught up: token is gone and indexUpToDate: true
+        return jsonResponse(makeHoldings([], { indexUpToDate: true, indexedBlockNumber: "1001" }));
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-stale-idx", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} pollIntervalMs={15} />,
+        host,
+      ),
+    );
+
+    // Automatically rechecks without user action and clears the stale transferred-away holding
+    await vi.waitFor(() => {
+      expect(holdingsReads).toBe(2);
+      expect(host.textContent).not.toContain("movedaway.harbor");
+    });
+    expect(host.querySelectorAll("input[type='radio']")).toHaveLength(0);
+    // Stops polling once indexUpToDate becomes true
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(holdingsReads).toBe(2);
+  });
 });

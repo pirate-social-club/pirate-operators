@@ -136,9 +136,10 @@ export function HandlesPage(props: HandlesPageProps) {
     if (disposed) return;
     const trailing =
       lastAppliedSnapshot !== null &&
-      consumedClaimsFromMine(lastAppliedSnapshot.mine).some((claim) =>
-        needsIndexCatchUp(lastAppliedSnapshot!.holdings, claim),
-      );
+      (!lastAppliedSnapshot.holdings.indexUpToDate ||
+        consumedClaimsFromMine(lastAppliedSnapshot.mine).some((claim) =>
+          needsIndexCatchUp(lastAppliedSnapshot!.holdings, claim),
+        ));
     if (!readOwed && !trailing) return;
     const baseMs = props.pollIntervalMs ?? (lastRunFailed ? 1000 : 1500);
     const delayMs = lastRunFailed
