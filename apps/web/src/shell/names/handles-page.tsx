@@ -147,7 +147,6 @@ export function HandlesPage(props: HandlesPageProps) {
         ));
     const late = lateReads > 0;
     if (!readOwed && !trailing && !late) return;
-    if (late && !readOwed && !trailing) lateReads -= 1;
     const baseMs = props.pollIntervalMs ?? (lastRunFailed ? 1000 : trailing ? 1500 : 8_000);
     const delayMs = lastRunFailed
       ? Math.min(baseMs * 2 ** Math.min(retryAttempt, 3), 8_000)
@@ -210,6 +209,13 @@ export function HandlesPage(props: HandlesPageProps) {
             ) {
               lateReads = 0;
               lateReadPrePutRevision = null;
+            } else if (
+              lateReads > 0 &&
+              holdings.indexUpToDate &&
+              !consumedClaimsFromMine(mine).some((claim) => needsIndexCatchUp(holdings, claim))
+            ) {
+              lateReads -= 1;
+              if (lateReads === 0) lateReadPrePutRevision = null;
             }
           }
           const pending = pendingClaimFromMine(mine);

@@ -3472,4 +3472,72 @@ describe("HandlesPage", () => {
       expect(host.querySelector("[role='alert']")?.textContent?.trim()).toBe(nameText("showFailed", {}, "en"));
     }
   });
+
+  test("503 failure on the 8th late read does not burn lateReads and recovers to B once service returns", async () => {
+    let holdingsReads = 0;
+    const hA = makeHolding({ tld: "harbor", label: "choicea1", shownName: "choicea1.harbor", tokenId: "1", isChosen: true });
+    const hB = makeHolding({ tld: "lights", label: "choiceb2", shownName: "choiceb2.lights", tokenId: "2", isChosen: false });
+
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        holdingsReads += 1;
+        // 1 (initial) + 1 (immediate) + 1 (backoff) + 7 (unchanged late reads) = reads 1..10 at rev 3 (choice A)
+        if (holdingsReads <= 10) {
+          return jsonResponse(makeHoldings([hA, hB], { selectionRevision: 3 }));
+        }
+        // Read 11 (8th late read) fails with transient 503
+        if (holdingsReads === 11) {
+          return jsonResponse({ error: "unavailable" }, 503);
+        }
+        // Read 12 (retried 8th late read) returns rev 4 with choice B saved!
+        return jsonResponse(
+          makeHoldings([{ ...hA, isChosen: false }, { ...hB, isChosen: true }], { selectionRevision: 4 }),
+        );
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/primary" && req.method === "PUT") {
+        throw new TypeError("lost PUT response");
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-late-503", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <HandlesPage
+            client={client}
+            market="https://opensea.io"
+            onBack={() => {}}
+            pollIntervalMs={5}
+            lostPutBackoffMs={[5]}
+          />
+        ),
+        host,
+      ),
+    );
+
+    await vi.waitFor(() => expect(host.textContent).toContain("choiceb2.lights"));
+    const radios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    radios[1]!.click();
+
+    await vi.waitFor(() => {
+      expect(holdingsReads).toBe(12);
+      expect(host.querySelector("[role='alert']")).toBeNull();
+      const updated = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+      expect(updated[1]!.checked).toBe(true);
+    });
+    expect(requests.filter((r) => r.method === "PUT")).toHaveLength(1);
+  });
 });
