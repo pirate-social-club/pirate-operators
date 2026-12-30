@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { decodeFunctionResult, zeroAddress, type Hex } from "viem";
 import { parseTldLabel } from "../packages/community-names/name-label.ts";
+import type { OperatorAuctions } from "../packages/community-names/operator-auction-guard.ts";
 import { enrollment, policyScope, stillEnrolled, type PolicyOptions } from "../packages/community-names/operator-policy-read.ts";
 import { canonicalPins, checkInterveningChanges, confirm, SettingsObservation } from "../packages/community-names/operator-write-evidence.ts";
 import { check, checkSurface, evidence, previewIntent, readBody, resumeHint, valid, WriteIssue,
@@ -17,6 +18,7 @@ export interface OperatorWriteOptions extends PolicyOptions {
   authenticate: OperatorNamesReadApiOptions["authenticate"];
   surface: "setup" | "manage";
   plans: WritePlans;
+  auctions?: OperatorAuctions;
 }
 
 const stringify = (value: unknown) => JSON.stringify(value, (_, item) => typeof item === "bigint" ? String(item) : item);
@@ -199,7 +201,11 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
         }
         checkAuthority();
         const step = remaining[0];
-        const call = !split && step ? unsignedCall(scope, step) : undefined;
+        const blocked = !split && step && options.auctions !== undefined
+          ? await (await import("../packages/community-names/operator-auction-guard.ts"))
+            .auctionGuard(options.auctions, v, latest, scope.namespaceId, state, remaining)
+          : undefined;
+        const call = !blocked && !split && step ? unsignedCall(scope, step) : undefined;
         if (call) {
           const result = await latest.client.request({ method: "eth_call", params: [
             { from: call.from, to: call.to, data: call.data, value: "0x0" },
@@ -217,12 +223,19 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
         finished = true;
         checkAuthority();
         check(stillEnrolled(options, row) && isDeepStrictEqual(localBinding(options, row, intent), scope));
-        if (!plan) {
+        if (plan) {
+          if (confirmed.length !== plan.confirmed.length || !isDeepStrictEqual(confirmedHistory, plan.confirmedHistory)) {
+            evidence(store.advance(plan, { pending: null, confirmed, confirmedHistory }), "progress_changed");
+          } else evidence(store.get(planId)?.version === plan.version, "progress_changed");
+        } else if (!blocked) {
           plan = store.create({ planId, scope, intent, baseline, pin: { number, hash } });
           evidence(plan.version === 0 && isDeepStrictEqual(plan.baseline, baseline), "progress_changed");
-        } else if (confirmed.length !== plan.confirmed.length || !isDeepStrictEqual(confirmedHistory, plan.confirmedHistory)) {
-          evidence(store.advance(plan, { pending: null, confirmed, confirmedHistory }), "progress_changed");
-        } else evidence(store.get(planId)?.version === plan.version, "progress_changed");
+        }
+        // A live auction can close. Do not store a permanent Settings conflict.
+        if (blocked) {
+          if (!blocked.auction) return problem(blocked.issue, plan);
+          return json({ status: "conflict", error: blocked.issue.message, planId: plan?.planId, auction: blocked.auction }, 409);
+        }
         const expires = v.checkTime() + 60n;
         return json({
           status: !steps.length ? "noop" : !step ? "complete" : split ? "blocked" : "ready",
