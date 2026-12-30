@@ -61,7 +61,14 @@ test("bundled recognition asks the admitted site through its SQLite mailbox", { 
         [receiptHeader]: reply.headers.get(receiptHeader)! },
     });
   }
-  const [result, answer] = await Promise.all([selected(await enroll()), answerLookup()]);
+  const enrollment = selected(await enroll()).then(async result => {
+    const body = await result.clone().json() as { error?: string };
+    t.diagnostic(JSON.stringify({ selectedEnrollment: result.status,
+      unavailable: body.error === "recognition_service_unavailable",
+      unverified: body.error === "recognition_publication_unverified" }));
+    return result;
+  });
+  const [result, answer] = await Promise.all([enrollment, answerLookup()]);
   assert.equal(answer.status, 204);
   assert.equal(result.status, 403);
   assert.deepEqual(await result.json(), { error: "recognition_publication_unverified" });
