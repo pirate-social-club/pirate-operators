@@ -6789,6 +6789,99 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       },
     );
 
+    test.each(["policy", "acknowledged", "preview", "account"])(
+      "a detached hash blocks another send through delivery and settlement (%s)", async (stage) => {
+        vi.useFakeTimers();
+        const { state, mount, writeStorage, previews } = editor();
+        const prompts: Array<(hash: string) => void> = [];
+        let accounts = 0;
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => { release = resolve; });
+        const wallet = createEip1193OperatorWallet({
+          request: async ({ method }) => {
+            if (method === "eth_accounts") {
+              if (++accounts === 6 && stage === "account") await held;
+              return [OPERATOR_ADDR];
+            }
+            if (method === "eth_chainId") return "0x18c7";
+            if (method === "eth_sendTransaction") return new Promise<string>((resolve) => { prompts.push(resolve); });
+            throw new Error(method);
+          },
+        });
+        const again = () => findButtonByText(document.body, /^Save again$/u);
+        let acknowledge!: () => void;
+        let settled = false;
+        const reads: OperatorWriteResumeRequest[] = [];
+        state.resume = async (body) => {
+          reads.push(body);
+          if (body.planId !== PLAN_ID || settled) return conflict(body.planId);
+          if (body.transactionHash) await new Promise<void>((resolve) => { acknowledge = resolve; });
+          return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "receipt_unconfirmed" });
+        };
+        await saveRoyalty(await mount({ wallet }, "prices"));
+        state.policy = makePolicy(newer);
+        state.preview = () => jsonResponse(makeReady({ planId: TX_HASH_2 }));
+        await vi.advanceTimersByTimeAsync(120_000);
+        await settle();
+        again().click();
+        await settle(60);
+        prompts[1]!(TX_HASH_2);
+        await settle(60);
+        expect(readSave(writeStorage).active).toMatchObject({ state: "conflict", planId: TX_HASH_2 });
+        disposers.pop()!();
+        await settle();
+        state.policy = makePolicy({ safeBlockNumber: "102", safeBlockHash: TX_HASH_2 });
+        const host = await mount({ wallet });
+        const duringRead = stage === "policy" || stage === "acknowledged";
+        if (duringRead) state.readPolicy = async () => { await held; return jsonResponse(state.policy); };
+        state.preview = async () => {
+          if (stage === "preview") await held;
+          return jsonResponse(makeReady({ planId: thirdPlan }));
+        };
+        findButtonByText(host, /Saving…/u).click();
+        await settle(60);
+        if (!duringRead) {
+          again().click();
+          await settle(60);
+          expect(previews).toHaveLength(3);
+          expect(accounts).toBe(stage === "account" ? 6 : 4);
+        }
+        prompts[0]!(TX_HASH_1);
+        await settle(60);
+        expect(readSave(writeStorage)).toMatchObject({ unacked: [{ planId: PLAN_ID, transactionHash: TX_HASH_1 }], receipts: [] });
+        if (stage === "acknowledged") {
+          acknowledge();
+          await settle(60);
+        }
+        release();
+        await settle(80);
+        if (duringRead) again().click();
+        await settle(60);
+        expect(prompts).toHaveLength(2);
+        expect(previews).toHaveLength(duringRead ? 2 : 3);
+        expect(again().disabled).toBe(true);
+        if (stage !== "acknowledged") acknowledge();
+        await settle(60);
+        await vi.advanceTimersByTimeAsync(500);
+        await settle(60);
+        expect(readSave(writeStorage)).toMatchObject({ unacked: [], receipts: [{ planId: PLAN_ID, transactionHash: TX_HASH_1 }] });
+        expect(again().disabled).toBe(true);
+        expect(reads).toContainEqual({ planId: PLAN_ID });
+        settled = true;
+        await vi.advanceTimersByTimeAsync(3000);
+        await settle(60);
+        expect(reads.filter((body) => body.transactionHash === TX_HASH_1)).toHaveLength(1);
+        expect(readSave(writeStorage)).toMatchObject({ active: { state: "conflict", planId: TX_HASH_2 }, receipts: [] });
+        expect(prompts).toHaveLength(2);
+        expect(again().disabled).toBe(false);
+        again().click();
+        await settle(60);
+        expect(prompts).toHaveLength(3);
+        expect(previews.at(-1)?.review.safeBlockNumber).toBe("102");
+        expect(readSave(writeStorage).active?.planId).toBe(thirdPlan);
+      },
+    );
+
     test.each(["earlier", "current"])("two definitive wallet declines leave no pending save, %s first", async (order) => {
       vi.useFakeTimers();
       const { state, mount, writeStorage, previews } = editor();
