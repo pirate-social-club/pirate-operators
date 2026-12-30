@@ -1,6 +1,7 @@
 import { render, type JSX } from "@solidjs/web";
 import { flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
+import { PriceOfOneLength } from "../src/shell/names/manage-names.stories.tsx";
 import { PricePage } from "../src/shell/names/manage-names.tsx";
 import { BidSheet, NewAuction } from "../src/shell/names/name-store.tsx";
 import { inArabic } from "./story-language.ts";
@@ -198,6 +199,50 @@ test("Settings restores an ambiguous edit and its question when prices are reope
   flush();
   [...host.querySelectorAll("button")].find((button) => button.textContent === "Save")!.click();
   expect(save.mock.calls[0]?.[0][1]).toMatchObject({ first: "1234.50", after: "1234.50" });
+});
+
+test("committing an unavailable length retains both previous prices and discards rejected edits", async () => {
+  const save = vi.fn();
+  const host = mount(() => <PricePage prices={[{ first: "0" }, { first: "25", after: "50" }]} editing={1}
+    percents={{ discount: "0", royalty: "0" }} onSave={save} />);
+  const sheet = await dialog();
+  paste(sheet.querySelector<HTMLInputElement>('[aria-label="First year, USDm"]')!, "1,234");
+  paste(sheet.querySelector<HTMLInputElement>('[aria-label="Every year after, USDm"]')!, "60$");
+  const done = sheet.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+  expect(done.disabled).toBe(true);
+  sheet.querySelector<HTMLInputElement>('input[aria-label="Available"]')!.click();
+  flush();
+  done.click();
+  flush();
+  [...host.querySelectorAll("button")].find((button) => button.textContent === "Save")!.click();
+  expect(save.mock.calls[0]?.[0][1]).toEqual({ first: "25", after: "50", off: true });
+});
+
+test.each(["1,234", "60$"])("turning off a length after entering %s cannot quote a renewal or enable Gift", async (text) => {
+  const host = mount(PriceOfOneLength.render as () => JSX.Element);
+  const button = (name: string) => [...host.querySelectorAll("button")].find((item) => item.textContent === name)!;
+  const sheet = await dialog();
+  const done = sheet.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+  paste(sheet.querySelector<HTMLInputElement>('[aria-label="First year, USDm"]')!, text);
+  expect(done.disabled).toBe(true);
+  sheet.querySelector<HTMLInputElement>('input[aria-label="Available"]')!.click();
+  flush();
+  expect(done.disabled).toBe(false);
+  done.click();
+  flush();
+  button("Save").click();
+  flush();
+  button("Gift a name").click();
+  flush();
+  const username = host.querySelector<HTMLInputElement>('[aria-label="Username"]')!;
+  paste(username, "waves");
+  paste(host.querySelector<HTMLInputElement>('[aria-label="To, username or wallet address"]')!, "tidal.harbor");
+  const form = username.closest("form")!;
+  expect.soft(form.textContent).not.toContain("per year");
+  expect.soft(button("Gift").disabled).toBe(true);
+  paste(username, "waves1");
+  expect(form.textContent).toContain("Free, then $5 per year.");
+  expect(button("Gift").disabled).toBe(false);
 });
 
 test("Settings saves the displayed price and enforces royalty precision", async () => {
