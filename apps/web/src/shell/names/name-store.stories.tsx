@@ -56,7 +56,7 @@ function Highest(props: { bidding?: boolean; outbid?: boolean }) {
     <NamesPage title="echo.harbor" onBack={() => {}}>
       <NameAuction amount={"$" + top()} caption="Highest bid" outbid={outbid()} action="Bid" onAction={() => setOpen(true)}
         facts={[["Bids", String(bids())], ["Ends in", start.outbid ? "1 day" : "2 days"], ["If you’re outbid", "Money back right away"], RENEWAL, PAID_IN]} />
-      <BidSheet open={open()} name="echo.harbor" least={top() + 5} available="$412.40" onClose={() => setOpen(false)}
+      <BidSheet open={open()} name="echo.harbor" least={top() + 5} most={412.4} available="$412.40" onClose={() => setOpen(false)}
         onBid={(amount) => { setTop(Number(amount)); setBids((count) => count + 1); setOutbid(undefined); setOpen(false); }} />
     </NamesPage>
   );
@@ -106,6 +106,9 @@ export const Bidding: Story = {
     const field = await page.findByRole("textbox", { name: "Amount, USDm" });
     const sheet = within(page.getByRole("dialog"));
     await userEvent.type(field, "124");
+    await expect(sheet.getByRole("button", { name: "Bid" })).toBeDisabled();
+    await userEvent.clear(field);
+    await userEvent.type(field, "413");
     await expect(sheet.getByRole("button", { name: "Bid" })).toBeDisabled();
     await userEvent.clear(field);
     await userEvent.type(field, "130");
@@ -172,6 +175,13 @@ export const GetName: Story = { name: "Auction ended: get your name", globals: p
 export const NotCollected: Story = { name: "Auction ended: winner gets a refund", globals: phone, render: () => (
   <NamesPage title="echo.harbor" onBack={() => {}}>
     <NameAuction amount="$140" caption="Not sold" action="Get refund" facts={[PAID_IN, ["Ended", "31 Dec 2026"]]} />
+  </NamesPage>) };
+export const RefundInList: Story = { name: "Names for sale: refund to collect", globals: phone, render: () => (
+  <NamesPage title="Names" onBack={() => {}}><NamesForSale names={NAMES} refund="$130" onOpen={() => {}} /></NamesPage>) };
+export const BidTooHigh: Story = { name: "Auction: not enough for a bid", globals: phone, render: () => (
+  <NamesPage title="echo.harbor" onBack={() => {}}>
+    <NameAuction amount="$140" caption="Highest bid" action="Bid" disabled result={{ label: "Not enough $USDm", detail: "You have $60" }}
+      facts={[["Bids", "11"], ["Ends in", "1 day"], ["If you’re outbid", "Money back right away"], RENEWAL, PAID_IN]} />
   </NamesPage>) };
 export const RefundWaiting: Story = { name: "Auction: outbid, refund to collect", globals: phone, render: () => (
   <NamesPage title="echo.harbor" onBack={() => {}}>
