@@ -2866,6 +2866,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
   });
 
   test("22. Done closes the Saved dialog and unlocks the page so Save is usable again", async () => {
+    const secondPlanId = "0x2222222222222222222222222222222222222222222222222222222222222222";
     let royaltyBps = 250;
     let previewCalls = 0;
     const fetchDone = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -2878,12 +2879,12 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
         previewCalls += 1;
         const body = JSON.parse(String(init?.body ?? "{}")) as { changes?: { royaltyBps?: number } };
         if (typeof body.changes?.royaltyBps === "number") royaltyBps = body.changes.royaltyBps;
-        return jsonResponse(makeReady({ planId: previewCalls === 1 ? PLAN_ID : PLAN_ID_2 }));
+        return jsonResponse(makeReady({ planId: previewCalls === 1 ? PLAN_ID : secondPlanId }));
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
         return jsonResponse({
           status: "complete",
-          planId: previewCalls === 1 ? PLAN_ID : PLAN_ID_2,
+          planId: previewCalls === 1 ? PLAN_ID : secondPlanId,
           completed: 1,
           effects: [{ method: "setRoyaltyBps" }],
           confirmed: [{ hashTx: previewCalls === 1 ? TX_HASH_1 : TX_HASH_2 }],
