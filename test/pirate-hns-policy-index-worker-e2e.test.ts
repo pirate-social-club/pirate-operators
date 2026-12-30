@@ -133,18 +133,46 @@ test("the claim server maintains the operator policy index at the safe pin", { t
       });
     };
 
-    await t.test("refuse different policy files or registry scopes before listening", async () => {
+    await t.test("rejected policy configuration leaves no claims scope or enrollment on restart", async () => {
+      const sqlitePath = join(dir, "restart.sqlite");
+      const rejectedCommunity: Hex = `0x${"cd".repeat(32)}`;
+      const config = {
+        ...options.config, sqlitePath, indexerIntervalSeconds: 0,
+        authorization: { ...reef.scopeAuth, communityId: rejectedCommunity },
+        tlds: options.config.tlds!.map(entry => ({
+          ...entry, authorization: { ...entry.authorization, communityId: rejectedCommunity },
+        })),
+      };
       const start = async (changes: Partial<StartClaimServerOptions>) => {
-        const unexpected = await startPirateNameClaimServer({ ...options, ...changes });
+        const unexpected = await startPirateNameClaimServer({ ...options, config, ...changes });
         await unexpected.close();
       };
       await assert.rejects(start({
         operatorWrite: { ...operatorWrite, policyDbPath: join(dir, "other.sqlite") },
       }), /invalid_config/);
+      const wrongSource = async () => ({
+        ...await stack.sourceOptions(), source: { ...stack.source, registry: recipient },
+      });
+      const wrongWrite = { ...operatorWrite, sourceOptions: wrongSource };
+      await assert.rejects(start({ operatorWrite: wrongWrite }), /invalid_config/);
+      // Rebinding to another community would fail if a rejected start had persisted its scope.
+      const corrected = await startPirateNameClaimServer({
+        ...options,
+        config: {
+          ...options.config, sqlitePath, indexerIntervalSeconds: 0, tld: "fleet", authorization: fleet.scopeAuth,
+          tlds: [{ tld: "fleet", authorization: fleet.scopeAuth, claimsEnabled: false }],
+        },
+      });
+      try {
+        assert.deepEqual(corrected.listTlds().map(({ tld, claimsEnabled }) => [tld, claimsEnabled]), [["fleet", false]]);
+      } finally {
+        await corrected.close();
+      }
+
+      // Each single mount must also reject its source before consulting the now-bound claims DB.
+      await assert.rejects(start({ operatorPolicy: undefined, operatorWrite: wrongWrite }), /invalid_config/);
       await assert.rejects(start({
-        operatorWrite: { ...operatorWrite, sourceOptions: async () => ({
-          ...await stack.sourceOptions(), source: { ...stack.source, registry: recipient },
-        }) },
+        operatorPolicy: { ...operatorPolicy, sourceOptions: wrongSource }, operatorWrite: undefined,
       }), /invalid_config/);
     });
 

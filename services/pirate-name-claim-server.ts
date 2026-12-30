@@ -1363,6 +1363,42 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     );
   }
 
+  const dbScope = {
+    chainId: config.source.chainId,
+    registry: config.source.registry,
+    deploymentBlock: config.source.deployment.blockNumber,
+  } as const;
+  const defaultSourceOptions =
+    options.sourceOptions ??
+    (async (): Promise<SharedV4SourceOptions> => ({
+      source: config.source,
+      expectedSourceSha256: config.expectedSourceSha256,
+      rpcUrl: config.rpcUrl,
+      maxAgeSeconds: config.maxSourceAgeSeconds,
+      cacheVerifiedDeployment: true,
+    }));
+  const fileBackedClaimsDbPath =
+    !options.db && config.sqlitePath && config.sqlitePath !== ":memory:" ? config.sqlitePath : null;
+  const policyOptions = async (
+    opts: PirateOperatorPolicyServerOptions | PirateOperatorWriteServerOptions,
+  ): Promise<PolicyOptions> => ({
+    claimsDbPath: fileBackedClaimsDbPath!,
+    policyDbPath: policyDbPath!,
+    communityId: config.authorization.communityId,
+    sourceOptions: await (opts.sourceOptions ?? resolvedOperatorAuthOpts?.sourceOptions ?? defaultSourceOptions)(),
+    entranceLabel: opts.entranceLabel ?? (() => null),
+  });
+  // Validate every mounted source before opening the claims file. Scope binding and
+  // enrollment seeding are durable even if a later startup check rejects the config.
+  for (const opts of [resolvedOperatorPolicyOpts, resolvedOperatorWriteOpts]) {
+    if (!opts) continue;
+    const scope = policyScope(await policyOptions(opts));
+    if (scope.chainId !== dbScope.chainId || scope.registry.toLowerCase() !== dbScope.registry.toLowerCase() ||
+        scope.deploymentBlock !== dbScope.deploymentBlock) {
+      throw new Error("invalid_config: operator policy source must match the claims registry scope");
+    }
+  }
+
   const ownedSqlite = options.db ? null : openClaimsSqliteD1(config.sqlitePath ?? "");
   const db = options.db ?? ownedSqlite!.db;
   try {
@@ -1371,12 +1407,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     // at process startup, refusing to start immediately on any mismatch.
     await ensureClaimsDbScopeBound(
       db,
-      {
-        communityId: config.authorization.communityId,
-        chainId: config.source.chainId,
-        registry: config.source.registry,
-        deploymentBlock: config.source.deployment.blockNumber,
-      },
+      { communityId: config.authorization.communityId, ...dbScope },
       options.nowMs?.() ?? Date.now(),
     );
     const authenticate =
@@ -1403,16 +1434,6 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     if (!signGrant || !submitterAddress || !signSubmitterTx) {
       throw new Error("invalid_config: grant signer and submitter signing credentials or callbacks are required");
     }
-
-    const defaultSourceOptions =
-      options.sourceOptions ??
-      (async (): Promise<SharedV4SourceOptions> => ({
-        source: config.source,
-        expectedSourceSha256: config.expectedSourceSha256,
-        rpcUrl: config.rpcUrl,
-        maxAgeSeconds: config.maxSourceAgeSeconds,
-        cacheVerifiedDeployment: true,
-      }));
 
     const lookupInjectedProofs = (targetTld: string): V4ScopeProofPort | undefined => {
       if (options.proofsByTld instanceof Map) return options.proofsByTld.get(targetTld);
@@ -1571,12 +1592,6 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     const resolvedIndexFreshnessMaxAgeMs =
       options.indexFreshnessMaxAgeMs ??
       (resolvedIndexerIntervalSec > 0 ? Math.max(5_000, resolvedIndexerIntervalSec * 4 * 1000) : 60_000);
-    const dbScope = {
-      chainId: config.source.chainId,
-      registry: config.source.registry,
-      deploymentBlock: config.source.deployment.blockNumber,
-    } as const;
-
     // Remember the worker's last clean holdings sync so `/holdings`, `/received`, and `GET /primary`
     // answer strictly from ONE atomic DB batch with ZERO chain requests.
     const workerState: {
@@ -2155,8 +2170,6 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       return run;
     };
 
-    const fileBackedClaimsDbPath =
-      !options.db && config.sqlitePath && config.sqlitePath !== ":memory:" ? config.sqlitePath : null;
     const claimWriter: SerializedClaimsWriterPort = {
       async setClaimsEnabled(input) {
         if (!fileBackedClaimsDbPath) {
@@ -2325,26 +2338,6 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     }
 
     const policyWorker = resolvedOperatorPolicyOpts ?? resolvedOperatorWriteOpts;
-    const policyOptions = async (
-      opts: PirateOperatorPolicyServerOptions | PirateOperatorWriteServerOptions,
-    ): Promise<PolicyOptions> => ({
-      claimsDbPath: fileBackedClaimsDbPath!,
-      policyDbPath: policyDbPath!,
-      communityId: config.authorization.communityId,
-      sourceOptions: await (opts.sourceOptions ?? resolvedOperatorAuthOpts?.sourceOptions ?? defaultSourceOptions)(),
-      entranceLabel: opts.entranceLabel ?? (() => null),
-    });
-    // Both mounts inherit the community from the bound claims DB, but can override the source independently.
-    if (resolvedOperatorPolicyOpts && resolvedOperatorWriteOpts) {
-      for (const opts of [resolvedOperatorPolicyOpts, resolvedOperatorWriteOpts]) {
-        const scope = policyScope(await policyOptions(opts));
-        if (scope.chainId !== dbScope.chainId || scope.registry.toLowerCase() !== dbScope.registry.toLowerCase() ||
-            scope.deploymentBlock !== dbScope.deploymentBlock) {
-          throw new Error("invalid_config: operatorPolicy and operatorWrite must match the claims registry scope");
-        }
-      }
-    }
-
     // One chunk per turn. Coalesce wakes and put lagging namespaces at the back of the queue.
     const policyQueue = new Set<PirateTldRouteEntry>();
     let activePolicySyncPromise: Promise<void> | null = null;
