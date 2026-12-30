@@ -2090,3 +2090,417 @@ test(
     }
   },
 );
+
+test(
+  "Claim recovery R6 regression: ordinary now===submitBy, ordinary same-key local reservation, SQLite batch rollback on mid-sign close, closed-TLD restart recovery, and retire+re-add epoch block",
+  { timeout: 90_000 },
+  async () => {
+    const tmpBase = process.env.TMPDIR ?? "/media/t42/codedrive/Code/pirate-scratch/tmp";
+    mkdirSync(tmpBase, { recursive: true });
+    const tmpDir = mkdtempSync(join(tmpBase, "pirate-claim-recovery-r6-"));
+    const sqlitePath = join(tmpDir, "claims.sqlite");
+    const stack = await startLocalV4Stack();
+    const rpcProxy = await startRpcProxy(stack.rpcUrl);
+    const communityId = keccak256(stringToHex("recovery-e2e-r6-community"));
+    const { authConfig, tokenFor } = makeTestAuthHelper(communityId, "pirate-claim-recovery:r6");
+    const memberA = privateKeyToAccount(`0x${"a6".repeat(32)}`);
+    const memberB = privateKeyToAccount(`0x${"b6".repeat(32)}`);
+    const memberC = privateKeyToAccount(`0x${"c6".repeat(32)}`);
+    const memberD = privateKeyToAccount(`0x${"d6".repeat(32)}`);
+    const memberE = privateKeyToAccount(`0x${"e6".repeat(32)}`);
+    const memberF = privateKeyToAccount(`0x${"f6".repeat(32)}`);
+
+    try {
+      const tld1 = await stack.admitTld({ tld: "testtld", authTag: "r6-tld1", scopeTag: "r6-scope1", communityId });
+      const tld2 = await stack.admitTld({ tld: "secondtld", authTag: "r6-tld2", scopeTag: "r6-scope2", communityId });
+      const makeProofs = (authHash: Hex, evidenceHash: Hex): V4ScopeProofPort => ({
+        async verifyNamespace() {
+          return { namespaceAuthorizationHash: authHash, validUntil: (await stack.currentNow()) + 7200n, finish: async () => {} };
+        },
+        async verifyScope() {
+          return { evidenceHash, validUntil: (await stack.currentNow()) + 7200n, finish: async () => {} };
+        },
+      });
+      const proofsByTld = {
+        testtld: makeProofs(tld1.scopeAuth.namespaceAuthorizationHash, tld1.scopeAuth.evidenceHash),
+        secondtld: makeProofs(tld2.scopeAuth.namespaceAuthorizationHash, tld2.scopeAuth.evidenceHash),
+      };
+      const sourceOptions = async () => {
+        const base = await stack.sourceOptions();
+        return { ...base, rpcUrl: rpcProxy.url, maxAgeSeconds: 5400 };
+      };
+      const makeConfig = (specialRulesTld1?: Array<{ label: string; kind: string }>) => ({
+        host: "127.0.0.1",
+        port: 0,
+        tld: "testtld",
+        tlds: [
+          {
+            tld: "testtld",
+            authorization: tld1.scopeAuth,
+            claimsEnabled: true,
+            ...(specialRulesTld1 ? { specialNameRules: specialRulesTld1 } : {}),
+            gas: {
+              gasLimit: 800_000n,
+              maxFeePerGas: 2_000_000_000n,
+              maxPriorityFeePerGas: 1_000_000_000n,
+              budgetBucket: keccak256(stringToHex("r6-budget-tld1")),
+              budgetLimitWei: 50_000_000_000_000_000n,
+            },
+          },
+          {
+            tld: "secondtld",
+            authorization: tld2.scopeAuth,
+            claimsEnabled: true,
+            gas: {
+              gasLimit: 800_000n,
+              maxFeePerGas: 2_000_000_000n,
+              maxPriorityFeePerGas: 1_000_000_000n,
+              budgetBucket: keccak256(stringToHex("r6-budget-tld2")),
+              budgetLimitWei: 50_000_000_000_000_000n,
+            },
+          },
+        ],
+        sqlitePath,
+        rpcUrl: rpcProxy.url,
+        source: stack.source,
+        expectedSourceSha256: stack.expectedSourceSha256,
+        maxSourceAgeSeconds: 900,
+        authorization: tld1.scopeAuth,
+        timing: { signingMarginSeconds: 30, inclusionMarginSeconds: 30 },
+        gas: {
+          gasLimit: 800_000n,
+          maxFeePerGas: 2_000_000_000n,
+          maxPriorityFeePerGas: 1_000_000_000n,
+          budgetBucket: keccak256(stringToHex("r6-budget-tld1")),
+          budgetLimitWei: 50_000_000_000_000_000n,
+        },
+        auth: authConfig,
+        suggestMaxAttempts: 8,
+      });
+
+      let failNextGrant = false;
+      let onSignSubmitterTx: (() => Promise<void>) | undefined;
+      const startServer = (opts: {
+        startRecoveryOnLaunch: boolean;
+        specialRulesTld1?: Array<{ label: string; kind: string }>;
+      }) =>
+        startPirateNameClaimServer({
+          config: makeConfig(opts.specialRulesTld1),
+          proofsByTld,
+          sourceOptions,
+          signGrant: async (typedData) => {
+            if (failNextGrant) {
+              failNextGrant = false;
+              throw new Error("simulated grant outage");
+            }
+            return stack.accounts.grantSigner.signTypedData(typedData as never);
+          },
+          submitterAddress: stack.accounts.submitter.address,
+          signSubmitterTx: async (tx) => {
+            const signed = (await stack.accounts.submitter.signTransaction(tx)) as `0x02${string}`;
+            if (onSignSubmitterTx) await onSignSubmitterTx();
+            return signed;
+          },
+          afterBroadcast: async () => {
+            await stack.settle();
+          },
+          startIndexerOnLaunch: false,
+          ...(opts.startRecoveryOnLaunch ? {} : { startRecoveryOnLaunch: false }),
+          indexerIntervalSeconds: 0,
+        });
+
+      // --- Part 1: SQLite batch rollback when close wins during signSubmitterTx ---
+      const server1 = await startServer({ startRecoveryOnLaunch: false });
+      try {
+        // Close testtld right inside signSubmitterTx (after pre-sign check, before SQLite batch commit!)
+        rpcProxy.resetLog();
+        onSignSubmitterTx = async () => {
+          onSignSubmitterTx = undefined;
+          // Close directly in SQLite (simulating concurrent writeClaimsEnabledWithAudit winning BEGIN IMMEDIATE)
+          const rw = new DatabaseSync(sqlitePath);
+          try {
+            rw.prepare("UPDATE pirate_v4_tlds SET claims_enabled = 0 WHERE tld = 'testtld'").run();
+          } finally {
+            rw.close();
+          }
+        };
+        const rollbackRes = await fetch(`${server1.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("member-r6a", memberA.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r6-rollback-member-a-001",
+            tld: "testtld",
+            label: "anchor901",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(rollbackRes.status, 409, "atomic SQLite TLD guard must roll back batch with 409 claims_closed");
+        assert.equal(rpcProxy.sentRawTxs.length, 0, "rolled-back batch must never broadcast");
+        const rolledBackArtifacts = (() => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            const txN = (
+              ro.prepare("SELECT COUNT(*) AS n FROM pirate_v4_claim_artifacts WHERE kind='transaction'").get() as { n: number }
+            ).n;
+            const nonceN = (ro.prepare("SELECT COUNT(*) AS n FROM pirate_v4_active_nonces").get() as { n: number }).n;
+            return { txN, nonceN };
+          } finally {
+            ro.close();
+          }
+        })();
+        assert.equal(rolledBackArtifacts.txN, 0, "zero durable signed tx artifact after SQLite batch rollback");
+        assert.equal(rolledBackArtifacts.nonceN, 0, "zero active nonce custody row after SQLite batch rollback");
+
+        // Re-open testtld for the next checks.
+        await server1.setClaimsEnabled("testtld", true);
+
+        // --- Part 2: Seed two unsigned ordinary claims (B for local reservation retry, C for exact now===submitBy) ---
+        failNextGrant = true;
+        const initB = await fetch(`${server1.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("member-r6b", memberB.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r6-reserved-member-b-002",
+            tld: "testtld",
+            label: "harbor902",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(initB.status, 503);
+
+        failNextGrant = true;
+        const initC = await fetch(`${server1.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("member-r6c", memberC.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r6-cutoff-member-c-003",
+            tld: "secondtld",
+            label: "beacon903",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(initC.status, 503);
+
+        // --- Part 3: Drop a committed tx on testtld, close testtld (claimsEnabled=0), and close server1 ---
+        await stack.testClient.setAutomine(false);
+        const abortD = new AbortController();
+        const claimDPromise = fetch(`${server1.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("member-r6d", memberD.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r6-closed-restart-d-004",
+            tld: "testtld",
+            label: "voyage904",
+            selectAsPrimary: false,
+          }),
+          signal: abortD.signal,
+        }).catch(() => null);
+        const storedD = await waitFor(async () => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            const row = ro
+              .prepare(
+                `SELECT n.transaction_hash FROM pirate_v4_active_nonces n
+                 JOIN pirate_v4_claims c ON c.request_id = n.request_id
+                 WHERE c.label = 'voyage904' LIMIT 1`,
+              )
+              .get() as { transaction_hash: Hex } | undefined;
+            if (!row) return null;
+            const memTx = await stack.publicClient.request({
+              method: "eth_getTransactionByHash",
+              params: [row.transaction_hash],
+            });
+            return memTx ? row : null;
+          } finally {
+            ro.close();
+          }
+        });
+        await stack.testClient.dropTransaction({ hash: storedD.transaction_hash });
+        abortD.abort();
+        await server1.setClaimsEnabled("testtld", false);
+        await server1.close();
+        await claimDPromise;
+
+        // --- Part 4: Restart NEW server2 (default startup recovery ON, indexerIntervalSeconds=0) ---
+        // Verify dropped tx on closed testtld settles automatically across restart while open secondtld succeeds!
+        await stack.testClient.setAutomine(true);
+        rpcProxy.resetLog();
+        const server2 = await startServer({
+          startRecoveryOnLaunch: true,
+          specialRulesTld1: [{ label: "harbor902", kind: "reserved" }],
+        });
+        try {
+          await waitFor(async () => {
+            const res = await fetch(`${server2.url}/api/pirate-names/mine?tld=testtld`, {
+              headers: { authorization: `Bearer ${await tokenFor("member-r6d", memberD.address)}` },
+            });
+            if (res.status !== 200) return false;
+            const body = (await res.json()) as PirateNameMineView;
+            return body.claim?.state === "consumed";
+          });
+          assert.equal(
+            rpcProxy.sentRawTxs.some((raw) => keccak256(raw).toLowerCase() === storedD.transaction_hash.toLowerCase()),
+            true,
+            "restarted server must recover closed non-retired TLD's committed dropped tx automatically",
+          );
+
+          // Open secondtld on the same submitter claims cleanly!
+          const resE = await fetch(`${server2.url}/api/pirate-names/claims`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${await tokenFor("member-r6e", memberE.address)}`,
+            },
+            body: JSON.stringify({
+              idempotencyKey: "r6-open-secondtld-e-005",
+              tld: "secondtld",
+              label: "clipper95",
+              selectAsPrimary: false,
+            }),
+          });
+          assert.equal(resE.status, 200);
+          assert.equal(((await resE.json()) as PirateClaimView).state, "consumed");
+
+          // Ordinary same-key retry for B ("harbor902") on re-opened testtld MUST be blocked by local reservation!
+          await server2.setClaimsEnabled("testtld", true);
+          rpcProxy.resetLog();
+          const retryReservedB = await fetch(`${server2.url}/api/pirate-names/claims`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${await tokenFor("member-r6b", memberB.address)}`,
+            },
+            body: JSON.stringify({
+              idempotencyKey: "r6-reserved-member-b-002",
+              tld: "testtld",
+              label: "harbor902",
+              selectAsPrimary: false,
+            }),
+          });
+          assert.equal(retryReservedB.status, 409, "ordinary same-key retry must be blocked when label becomes locally reserved");
+          assert.equal(rpcProxy.sentRawTxs.length, 0);
+
+          // --- Part 5: Retire + re-add non-primary TLD claim with dropped signed tx -> worker refuses resend ---
+          await stack.testClient.setAutomine(false);
+          const abortF = new AbortController();
+          const claimFPromise = fetch(`${server2.url}/api/pirate-names/claims`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${await tokenFor("member-r6f", memberF.address)}`,
+            },
+            body: JSON.stringify({
+              idempotencyKey: "r6-retire-readd-f-006",
+              tld: "testtld",
+              label: "galleon96",
+              selectAsPrimary: false,
+            }),
+            signal: abortF.signal,
+          }).catch(() => null);
+          const storedF = await waitFor(async () => {
+            const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+            try {
+              const row = ro
+                .prepare(
+                  `SELECT n.transaction_hash FROM pirate_v4_active_nonces n
+                   JOIN pirate_v4_claims c ON c.request_id = n.request_id
+                   WHERE c.label = 'galleon96' LIMIT 1`,
+                )
+                .get() as { transaction_hash: Hex } | undefined;
+              if (!row) return null;
+              const memTx = await stack.publicClient.request({
+                method: "eth_getTransactionByHash",
+                params: [row.transaction_hash],
+              });
+              return memTx ? row : null;
+            } finally {
+              ro.close();
+            }
+          });
+          await stack.testClient.dropTransaction({ hash: storedF.transaction_hash });
+          abortF.abort();
+          await claimFPromise;
+          await stack.testClient.setAutomine(true);
+
+          // Retire testtld (increments enrollment_epoch) and re-add testtld with same namespace!
+          await server2.retireTld("testtld");
+          await server2.addTld(
+            {
+              tld: "testtld",
+              authorization: tld1.scopeAuth,
+              claimsEnabled: true,
+              gas: {
+                gasLimit: 800_000n,
+                maxFeePerGas: 2_000_000_000n,
+                maxPriorityFeePerGas: 1_000_000_000n,
+                budgetBucket: keccak256(stringToHex("r6-budget-tld1")),
+                budgetLimitWei: 50_000_000_000_000_000n,
+              },
+            },
+            { proofs: proofsByTld.testtld, sourceOptions },
+          );
+          rpcProxy.resetLog();
+          const readdRecovery = await server2.recoverPendingClaims();
+          assert.equal(readdRecovery.rebroadcastCount, 0, "worker must refuse resending old enrollment bytes after retire + re-add");
+          assert.equal(rpcProxy.sentRawTxs.length, 0);
+
+          // --- Part 6: Ordinary claim exact now === submitBy rejection ---
+          const submitByC = (() => {
+            const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+            try {
+              const row = ro
+                .prepare("SELECT prepared_json FROM pirate_v4_claims WHERE label='beacon903'")
+                .get() as { prepared_json: string };
+              const parsed = JSON.parse(row.prepared_json) as { prepared: { submitBy: { __bigint: string } } };
+              return BigInt(parsed.prepared.submitBy.__bigint);
+            } finally {
+              ro.close();
+            }
+          })();
+          await stack.testClient.setNextBlockTimestamp({ timestamp: submitByC });
+          await stack.testClient.mine({ blocks: 1 });
+          assert.equal(await stack.currentNow(), submitByC);
+          rpcProxy.resetLog();
+          const retryAtExactCutoffC = await fetch(`${server2.url}/api/pirate-names/claims`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${await tokenFor("member-r6c", memberC.address)}`,
+            },
+            body: JSON.stringify({
+              idempotencyKey: "r6-cutoff-member-c-003",
+              tld: "secondtld",
+              label: "beacon903",
+              selectAsPrimary: false,
+            }),
+          });
+          assert.equal(retryAtExactCutoffC.status, 200);
+          const viewC = (await retryAtExactCutoffC.json()) as PirateClaimView;
+          assert.equal(viewC.state, "pending");
+          assert.equal(viewC.transactionHash, undefined, "ordinary claim at exact now === submitBy must not sign or send");
+          assert.equal(rpcProxy.sentRawTxs.length, 0);
+        } finally {
+          await server2.close();
+        }
+      } finally {
+        await server1.close().catch(() => {});
+      }
+    } finally {
+      await rpcProxy.close();
+      await stack.dispose();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  },
+);

@@ -1783,16 +1783,21 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
 
     // Already-committed signed transactions MAY be rebroadcast even after local `claims_enabled = 0`
     // closure so a dropped tx on a closed TLD never jams other open TLDs sharing the submitter;
-    // retired TLDs (`retired = 1`) and chain 4326 remain strictly blocked.
-    const isTldEligibleForSignedRebroadcast = async (tld: string): Promise<boolean> => {
+    // retired TLDs (`retired = 1`), changed enrollment epochs, and chain 4326 remain strictly blocked.
+    const isTldEligibleForSignedRebroadcast = async (
+      tld: string,
+      expectedEnrollmentEpoch?: number,
+    ): Promise<boolean> => {
       if (config.source.chainId === 4326) return false;
       const liveEntry = tldEntries.find((e) => e.tld === tld);
       if (!liveEntry) return false;
       const stored = await db
-        .prepare("SELECT retired FROM pirate_v4_tlds WHERE tld = ? LIMIT 1")
+        .prepare("SELECT retired, enrollment_epoch FROM pirate_v4_tlds WHERE tld = ? LIMIT 1")
         .bind(tld)
-        .first<{ retired: number }>();
-      return stored !== null && stored.retired === 0;
+        .first<{ retired: number; enrollment_epoch: number }>();
+      if (!stored || stored.retired !== 0) return false;
+      if (expectedEnrollmentEpoch === undefined) return false;
+      return Number(stored.enrollment_epoch) === expectedEnrollmentEpoch;
     };
 
     const listEligibleSignedRecoveryEntries = async (): Promise<PirateTldRouteEntry[]> => {
@@ -1941,7 +1946,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
                 row.request_id,
                 nonceNum,
                 row.transaction_hash,
-                { canSend: () => isTldEligibleForSignedRebroadcast(entry.tld) },
+                { canSend: (expectedEpoch) => isTldEligibleForSignedRebroadcast(entry.tld, expectedEpoch) },
               );
               if (step.outcome === "rebroadcast") {
                 summary.rebroadcastCount += 1;
