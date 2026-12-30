@@ -62,14 +62,19 @@ function fields(data: Data, names: string) {
 
 function notice(data: Data, scope: Scope, at: bigint) {
   fields(data, "bucket tld label name shownName tokenId owner currentExpiry graceEndsAt secondsRemaining annualRenewalPrice availableYears");
-  const { tld, label, name, shownName, owner, tokenId, currentExpiry, bucket } = data;
+  const { tld, label, name, shownName, owner, tokenId, currentExpiry } = data;
   check(typeof tld === "string" && typeof label === "string" && typeof shownName === "string");
   const enrollmentEpoch = scope.active.get(tld);
   check(enrollmentEpoch && name === label + "." + tld);
   const [part, suffix, extra] = shownName.split(".");
+  const enrolled = [{ tld, enrollmentEpoch }];
   check(part && suffix && extra === undefined && shownName === shownName.trim().toLowerCase() &&
     !/\s/.test(shownName) && !part.startsWith("xn--") && part.slice(2, 4) !== "--" &&
-    lookup(shownName, [{ tld, enrollmentEpoch }], tld)?.label === label);
+    lookup(shownName, enrolled, tld)?.label === label);
+  // URL mapping alone can silently remove invisible characters. Only emoji
+  // spellings may differ from the canonical ASCII parts on the wire.
+  check(label.startsWith("xn--") || part === label);
+  check(suffix === tld || (tld.startsWith("xn--") && lookup(suffix, enrolled, tld)?.label === tld));
   check(typeof owner === "string" && isAddress(owner) && scope.wallets.has(owner.toLowerCase()));
   check(typeof tokenId === "string" && uint(tokenId) > 0n && typeof currentExpiry === "string");
   const expiry = uint(currentExpiry);
@@ -79,7 +84,8 @@ function notice(data: Data, scope: Scope, at: bigint) {
   // SharedNameRegistryV5 has a 30-day grace and ten years of headroom.
   // Inside these windows the five-year per-renewal cap always binds.
   check(graceEnd === expiry + 30n * day && data.availableYears === 5);
-  check(bucket === (remaining <= 0n ? "grace" : remaining <= week ? "7d" : "30d"));
+  const bucket: "grace" | "7d" | "30d" = remaining <= 0n ? "grace" : remaining <= week ? "7d" : "30d";
+  check(data.bucket === bucket);
   const boundary = bucket === "grace" ? graceEnd : bucket === "7d" ? expiry : expiry - week;
   const selection: RenewalSelection = { label, tld, enrollmentEpoch, owner, tokenId, currentExpiry };
   return { selection, shownName, name, bucket, expiry, graceEnd, boundary, price: uint(data.annualRenewalPrice) };
