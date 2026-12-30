@@ -12,15 +12,16 @@ export type SettleHoldingsVerdict = "settled" | "not_settled" | "unknown";
 export interface KeyValueStore { setItem(key: string, value: string): void; removeItem(key: string): void; }
 export type PendingHighestBidOp = {
   instanceId: string; kind: HighestBidOpKind; intentId: string; txHash: string | null;
-  lotId?: string; tld?: string; label?: string; name: string; signState: "signing" | "unknown" | "sent";
+  lotId?: string; tld?: string; label?: string; expectedPending?: string; name: string; signState: "signing" | "unknown" | "sent";
 };
 export type HighestBidPreviewSession = { readonly instanceId: string; readonly activeRoleId: PreviewRoleId; readonly communityName: string; readonly marketHref: string; readonly tlds: readonly string[] };
 export type HighestBidLotView = {
   readonly lotId: string; readonly lotHash: string; readonly tld: string; readonly label: string; readonly name: string; readonly status: HighestBidStatus;
   readonly startPrice: string; readonly minBidIncrement: string; readonly minNextBid: string; readonly highestBid: string; readonly highestBidder: string;
   readonly highestRecipient: string; readonly bidCount: number; readonly startTime: number; readonly originalEndTime: number; readonly endTime: number;
-  readonly hardEndTime: number; readonly settleDeadline: number; readonly years: number; readonly maxRenewalPrice: string; readonly maxRoyaltyBps: number;
-  readonly annualRenewalPrice: string; readonly settledPrice?: string; readonly enrollmentEpoch: number; readonly wasOutbidByUser: boolean;
+  readonly hardEndTime: number; readonly settleDeadline: number; readonly completedAtSec?: number; readonly years: number; readonly maxRenewalPrice: string;
+  readonly maxRoyaltyBps: number; readonly annualRenewalPrice: string; readonly settledPrice?: string; readonly enrollmentEpoch: number;
+  readonly outbidPaidAmount?: string; readonly hasCreditedRefundForUser: boolean;
 };
 export type HighestBidPreviewState = {
   readonly chainNowSec: number; readonly role: PreviewRoleId; readonly wallet: string; readonly balanceAtomic: string;
@@ -42,6 +43,11 @@ export function formatUsdm(atomic: bigint | string, decimals: number): string {
   return rem === 0n ? `$${whole}` : `$${whole}.${rem.toString().padStart(2, "0")}`;
 }
 export const atomicToBidFloor = (atomic: bigint | string, decimals: number): number => Number(toCentsCeil(atomic, decimals)) / 100;
+export function atomicToBalanceFloor(atomic: bigint | string, decimals: number): number {
+  const v = typeof atomic === "bigint" ? atomic : BigInt(atomic);
+  if (v <= 0n) return 0;
+  return decimals >= 2 ? Number(v / (10n ** BigInt(decimals - 2))) / 100 : Number(v * (10n ** BigInt(2 - decimals))) / 100;
+}
 export function parseUsdToAtomic(input: string, decimals: number): bigint | null {
   const clean = input.trim().replaceAll(",", "");
   if (!/^\d+(\.\d{1,2})?$/.test(clean)) return null;
@@ -49,20 +55,17 @@ export function parseUsdToAtomic(input: string, decimals: number): bigint | null
   if (decimals >= 2) return BigInt(w!) * (10n ** BigInt(decimals)) + BigInt(f.padEnd(2, "0")) * (10n ** BigInt(decimals - 2));
   return f.length > decimals ? null : BigInt(w!) * (10n ** BigInt(decimals)) + BigInt(f.padEnd(decimals, "0"));
 }
-export function formatAuctionTimeLeft(endTimeSec: number, nowSec: number): string {
+export function formatEndsIn(endTimeSec: number, nowSec: number): string {
   const rem = Math.max(0, endTimeSec - nowSec);
-  if (rem >= 36 * 3600) return `Auction, ${Math.round(rem / 86_400)} days left`;
-  if (rem < 60) return "Auction, under 1 min left";
-  if (rem < 3600) return `Auction, ${Math.max(1, Math.ceil(rem / 60))} min left`;
-  const hours = Math.max(1, Math.round(rem / 3600));
-  return hours === 1 ? "Auction, 1 hour left" : `Auction, ${hours} hours left`;
+  if (rem >= 36 * 3600) return `${Math.round(rem / 86_400)} days`;
+  if (rem < 60) return "under 1 minute";
+  if (rem < 3600) { const m = Math.max(1, Math.ceil(rem / 60)); return m === 1 ? "1 minute" : `${m} minutes`; }
+  const h = Math.max(1, Math.round(rem / 3600));
+  return h === 1 ? "1 hour" : `${h} hours`;
 }
-export function formatUtcDateTime(unixSec: number): string {
-  const d = new Date(unixSec * 1000), mon = d.toLocaleString("en-US", { month: "short", timeZone: "UTC" });
-  return `${mon} ${d.getUTCDate()}, ${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")} UTC`;
-}
+export const formatAuctionTimeLeft = (endTimeSec: number, nowSec: number): string => `Auction, ${formatEndsIn(endTimeSec, nowSec)} left`;
 export const highestBidStatusLabel = (s: HighestBidStatus): string =>
-  s === "sold" ? "Sold" : s === "cancelled" ? "Cancelled" : s === "refunded" ? "Refunded" : s === "ended_unsettled" ? "Ended" : s === "ended_refundable" ? "Expired" : "Not sold";
+  s === "sold" ? "Sold" : s === "cancelled" ? "Cancelled" : s === "refunded" ? "Refunded" : s === "ended_unsettled" ? "Ended" : "Not sold";
 export const classifySettleHoldings = (holdingsRes: { readonly indexUpToDate: boolean; readonly holdings: readonly HoldingItemDto[] } | null, name: string): SettleHoldingsVerdict =>
   !holdingsRes || holdingsRes.indexUpToDate !== true ? "unknown" : findHoldingByShownName(holdingsRes.holdings, name) ? "settled" : "not_settled";
 export function persistPendingOp(storage: KeyValueStore, key: string, value: PendingHighestBidOp | null): boolean {

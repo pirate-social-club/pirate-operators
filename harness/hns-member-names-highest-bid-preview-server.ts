@@ -27,7 +27,7 @@ const MOCK_TOKEN_ABI = parseAbi(["function mint(address to, uint256 amount)", "f
 const ROOT_DIR = fileURLToPath(new URL("..", import.meta.url)), WEB_DIR = join(ROOT_DIR, "apps", "web"), DIST_DIR = join(WEB_DIR, "dist", "highest-bid-preview");
 const REFUSABLE_USDM = JSON.parse(readFileSync(join(ROOT_DIR, "fixtures", "hns-v5-mock-refusable-usdm.json"), "utf8")) as { abi: Abi; deployedBytecode: Hex };
 const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml" };
-const BID_PLACED_SEL = toEventSelector(sharedHighestBidAuctionV5Abi.find((i) => i.type === "event" && i.name === "BidPlaced") as never);
+const EV_SELS = ["LotSettled", "LotCancelled", "LotRefunded", "RefundPaid", "RefundCredited"].map((n) => toEventSelector(sharedHighestBidAuctionV5Abi.find((i) => i.type === "event" && i.name === n) as never));
 type RoleAcct = { id: PreviewRoleId; role: "member" | "operator"; subjectId: string; authorId: Hex; wallet: Address };
 const makeProof = (authHash: Hex, evidenceHash: Hex, nowSec: () => Promise<bigint>): V4ScopeProofPort => ({
   async verifyNamespace() { return { namespaceAuthorizationHash: authHash, validUntil: (await nowSec()) + 3600n, finish: async () => {} }; },
@@ -152,20 +152,25 @@ export async function startHighestBidPreviewServer(options: StartHighestBidPrevi
       const v = await verifySharedSourceV4(await stack.sourceOptions());
       try {
         const fromBlock = BigInt(v.source.deployment.blockNumber);
-        const [balance, bidLogs] = await Promise.all([
+        const [balance, logs] = await Promise.all([
           v.reader.read(stack.paymentToken, ERC20_MIN_ABI, "balanceOf", [acct.wallet]) as Promise<bigint>,
-          v.reader.client.request({ method: "eth_getLogs", params: [{ address: auctionAddress, topics: [BID_PLACED_SEL], fromBlock: numberToHex(fromBlock), toBlock: numberToHex(v.reader.block.number) }] } as never) as Promise<Array<{ removed?: boolean; topics: Hex[]; data: Hex }>>,
+          v.reader.client.request({ method: "eth_getLogs", params: [{ address: auctionAddress, topics: [EV_SELS], fromBlock: numberToHex(fromBlock), toBlock: numberToHex(v.reader.block.number) }] } as never) as Promise<Array<{ removed?: boolean; topics: Hex[]; data: Hex; blockNumber: Hex }>>,
         ]);
-        const userBidLots = new Set<string>();
-        for (const log of bidLogs) {
+        const paidByLot = new Map<string, string>(), creditedLots = new Set<string>(), completedBlk = new Map<string, bigint>(), blkTs = new Map<bigint, number>();
+        for (const log of logs) {
           if (log.removed) continue;
-          const d = decodeEventLog({ abi: sharedHighestBidAuctionV5Abi, data: log.data, topics: log.topics as [Hex, ...Hex[]], strict: true });
-          if (d.eventName === "BidPlaced" && getAddress((d.args as unknown as { bidder: Address }).bidder).toLowerCase() === acct.wallet.toLowerCase()) userBidLots.add(BigInt((d.args as unknown as { lotId: bigint }).lotId).toString());
+          const d = decodeEventLog({ abi: sharedHighestBidAuctionV5Abi, data: log.data, topics: log.topics as [Hex, ...Hex[]], strict: true }), a = d.args as unknown as { lotId: bigint; bidder?: Address; amount?: bigint };
+          const id = BigInt(a.lotId).toString();
+          if (d.eventName === "LotSettled" || d.eventName === "LotCancelled" || d.eventName === "LotRefunded") completedBlk.set(id, BigInt(log.blockNumber));
+          else if (d.eventName === "RefundPaid" && a.bidder && getAddress(a.bidder).toLowerCase() === acct.wallet.toLowerCase()) paidByLot.set(id, BigInt(a.amount ?? 0n).toString());
+          else if (d.eventName === "RefundCredited" && a.bidder && getAddress(a.bidder).toLowerCase() === acct.wallet.toLowerCase()) creditedLots.add(id);
         }
+        await Promise.all([...new Set(completedBlk.values())].map(async (b) => { blkTs.set(b, Number((await v.reader.client.getBlock({ blockNumber: b })).timestamp)); }));
+        const hasPending = BigInt(list.pendingRefund) > 0n;
         const lots: HighestBidLotView[] = await Promise.all(list.lots.map(async (l) => {
           const p = (await v.reader.read(v.source.registry, v.abi, "priceOf", [l.namespaceId as Hex, String(l.label)])) as [bigint, bigint];
-          const lotId = String(l.lotId), hb = String(l.highestBidder);
-          return { lotId, lotHash: String(l.lotHash), tld: String(l.tld), label: String(l.label), name: formatShownName(String(l.label), String(l.tld)), status: l.status as HighestBidLotView["status"], startPrice: String(l.startPrice), minBidIncrement: String(l.minBidIncrement), minNextBid: String(l.minNextBid), highestBid: String(l.highestBid), highestBidder: hb, highestRecipient: String(l.highestRecipient), bidCount: Number(l.bidCount), startTime: Number(l.startTime), originalEndTime: Number(l.originalEndTime), endTime: Number(l.endTime), hardEndTime: Number(l.hardEndTime), settleDeadline: Number(l.settleDeadline), years: Number(l.years), maxRenewalPrice: String(l.maxRenewalPrice), maxRoyaltyBps: Number(l.maxRoyaltyBps), annualRenewalPrice: BigInt(p[1]).toString(), ...(l.settledPrice ? { settledPrice: String(l.settledPrice) } : {}), enrollmentEpoch: 1, wasOutbidByUser: userBidLots.has(lotId) && hb.toLowerCase() !== acct.wallet.toLowerCase() };
+          const lotId = String(l.lotId), hb = String(l.highestBidder), cb = completedBlk.get(lotId), paidAmt = paidByLot.get(lotId);
+          return { lotId, lotHash: String(l.lotHash), tld: String(l.tld), label: String(l.label), name: formatShownName(String(l.label), String(l.tld)), status: l.status as HighestBidLotView["status"], startPrice: String(l.startPrice), minBidIncrement: String(l.minBidIncrement), minNextBid: String(l.minNextBid), highestBid: String(l.highestBid), highestBidder: hb, highestRecipient: String(l.highestRecipient), bidCount: Number(l.bidCount), startTime: Number(l.startTime), originalEndTime: Number(l.originalEndTime), endTime: Number(l.endTime), hardEndTime: Number(l.hardEndTime), settleDeadline: Number(l.settleDeadline), ...(cb !== undefined && blkTs.has(cb) ? { completedAtSec: blkTs.get(cb) } : {}), years: Number(l.years), maxRenewalPrice: String(l.maxRenewalPrice), maxRoyaltyBps: Number(l.maxRoyaltyBps), annualRenewalPrice: BigInt(p[1]).toString(), ...(l.settledPrice ? { settledPrice: String(l.settledPrice) } : {}), enrollmentEpoch: 1, ...(paidAmt ? { outbidPaidAmount: paidAmt } : {}), hasCreditedRefundForUser: hasPending && creditedLots.has(lotId) };
         }));
         return { chainNowSec: Number(list.checkedBlock.timestamp), role: acct.id, wallet: acct.wallet, balanceAtomic: balance.toString(), paymentTokenDecimals: list.paymentTokenDecimals, minBidIncrement: list.minBidIncrement, pendingRefund: list.pendingRefund, tlds: [{ tld: "harbor", enrollmentEpoch: 1, royaltyBps: 500 }, { tld: "lights", enrollmentEpoch: 1, royaltyBps: 500 }], lots };
       } finally { await v.finish(); }

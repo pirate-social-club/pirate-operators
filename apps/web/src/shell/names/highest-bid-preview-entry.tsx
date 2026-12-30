@@ -1,8 +1,8 @@
 import { For, Show, createEffect, createMemo, createSignal, flush, onCleanup } from "solid-js";
 import { render } from "@solidjs/web";
 import {
-  atomicToBidFloor, classifySettleHoldings, findHoldingByShownName, formatAuctionTimeLeft, formatUsdm,
-  formatUtcDateTime, formatUtcDay, highestBidStatusLabel, mapHoldingToOwnedName, parseUsdToAtomic, persistPendingOp,
+  atomicToBalanceFloor, atomicToBidFloor, classifySettleHoldings, findHoldingByShownName, formatAuctionTimeLeft, formatEndsIn,
+  formatUsdm, formatUtcDay, highestBidStatusLabel, mapHoldingToOwnedName, parseUsdToAtomic, persistPendingOp,
   type CheckLabelResponse, type HighestBidLotView, type HighestBidOpKind, type HighestBidPreviewSession,
   type HighestBidPreviewState, type HoldingItemDto, type HoldingsResponseDto, type PendingHighestBidOp,
   type PreviewRoleId, type PrimaryHandleResponseDto,
@@ -24,18 +24,20 @@ const loadPending = (r: PreviewRoleId): PendingHighestBidOp | null => { try { co
 const savePending = (r: PreviewRoleId, v: PendingHighestBidOp | null) => persistPendingOp(window.localStorage, pKey(r), v);
 const isExplicitNotSent = (err: unknown): boolean => err instanceof PreviewApiError && (err.notSent === true || err.status === 400 || err.status === 403 || err.code === "not_sent" || err.code === "user_rejected");
 
-function EmbeddedHighestBidPreview(props: { initialTab: PreviewTab; initialRole: PreviewRoleId | null }) {
+function EmbeddedHighestBidPreview(props: { initialTab: PreviewTab; initialRole: PreviewRoleId | null; checkMs: number }) {
   const [tab, setTab] = createSignal<PreviewTab>(props.initialTab), [role, setRole] = createSignal<PreviewRoleId>(props.initialRole ?? "member"), [session, setSession] = createSignal<HighestBidPreviewSession | null>(null), [state, setState] = createSignal<HighestBidPreviewState | null>(null);
   const [holdings, setHoldings] = createSignal<readonly HoldingItemDto[]>([]), [primary, setPrimary] = createSignal<PrimaryHandleResponseDto["primary"]>(null), [rev, setRev] = createSignal(0), [openedId, setOpenedId] = createSignal<string | null>(null), [creating, setCreating] = createSignal(false);
   const [newTld, setNewTld] = createSignal("harbor"), [newLabel, setNewLabel] = createSignal(""), [problem, setProblem] = createSignal<string | undefined>(undefined), [checkedKey, setCheckedKey] = createSignal<string | null>(null), [bidOpen, setBidOpen] = createSignal(false);
-  const [buyingPhase, setBuyingPhase] = createSignal<BuyPhase | null>(null), [buyingName, setBuyingName] = createSignal(""), [opBusy, setOpBusy] = createSignal(false), [notice, setNotice] = createSignal<string | null>(null), [retryOp, setRetryOp] = createSignal<PendingHighestBidOp | null>(null);
+  const [buyingPhase, setBuyingPhase] = createSignal<BuyPhase | null>(null), [buyingName, setBuyingName] = createSignal(""), [opBusy, setOpBusy] = createSignal(false), [notice, setNotice] = createSignal<string | null>(null), [pendingOp, setPendingOp] = createSignal<PendingHighestBidOp | null>(null), [checkTimedOut, setCheckTimedOut] = createSignal(false);
   let actionLock = false, loopToken = 0, checkSeq = 0, disposed = false, resumeTimer: ReturnType<typeof setTimeout> | undefined, checkTimer: ReturnType<typeof setTimeout> | undefined;
+  const hasPending = () => pendingOp() !== null, busy = () => opBusy() || hasPending();
   const lock = () => { actionLock = true; setOpBusy(true); flush(); };
   const unlock = () => { actionLock = false; setOpBusy(false); };
-  const navigateTab = (next: PreviewTab) => { setTab(next); setOpenedId(null); setCreating(false); setBidOpen(false); setNotice(null); if (window.parent && window.parent !== window) window.parent.postMessage({ type: "hb-preview:tab", tab: next }, window.location.origin); };
-  const onMsg = (e: MessageEvent) => { const d = e.data as { type?: string; tab?: PreviewTab } | null; if (e.origin === window.location.origin && d?.type === "hb-preview:set-tab" && d.tab) { setTab(d.tab); setOpenedId(null); setCreating(false); setBidOpen(false); setNotice(null); } };
+  const clearPending = (a: PreviewRoleId) => { savePending(a, null); setPendingOp(null); setCheckTimedOut(false); };
+  const navigateTab = (next: PreviewTab) => { setTab(next); setOpenedId(null); setCreating(false); setBidOpen(false); if (!hasPending()) setNotice(null); if (window.parent && window.parent !== window) window.parent.postMessage({ type: "hb-preview:tab", tab: next }, window.location.origin); };
+  const onMsg = (e: MessageEvent) => { const d = e.data as { type?: string; tab?: PreviewTab } | null; if (e.origin === window.location.origin && d?.type === "hb-preview:set-tab" && d.tab) { setTab(d.tab); setOpenedId(null); setCreating(false); setBidOpen(false); if (!hasPending()) setNotice(null); } };
   window.addEventListener("message", onMsg);
-  const pollTimer = setInterval(() => { if (!disposed && !buyingPhase() && !opBusy() && !creating() && !bidOpen() && !retryOp()) void refresh(); }, 10_000);
+  const pollTimer = setInterval(() => { if (!disposed && !buyingPhase() && !busy() && !creating() && !bidOpen()) void refresh(); }, 10_000);
   onCleanup(() => { window.removeEventListener("message", onMsg); clearInterval(pollTimer); if (resumeTimer) clearTimeout(resumeTimer); if (checkTimer) clearTimeout(checkTimer); loopToken++; disposed = true; });
 
   const api = async <T,>(path: string, init?: RequestInit, asRole?: PreviewRoleId): Promise<T> => {
@@ -50,73 +52,76 @@ function EmbeddedHighestBidPreview(props: { initialTab: PreviewTab; initialRole:
       setState(st); setHoldings(hRes.holdings); setPrimary(pRes.primary); setRev(pRes.selectionRevision); return { ok: true as const, holdingsRes: hRes, state: st };
     } catch { return { ok: false as const, holdingsRes: null, state: null }; }
   };
-  const finishOp = (p: PendingHighestBidOp, a: PreviewRoleId) => { savePending(a, null); setRetryOp(null); unlock(); if (p.kind === "settle") { setBuyingName(p.name); setBuyingPhase("done"); } else if (p.kind === "create") { setCreating(false); setNewLabel(""); setNotice(null); } else setNotice(null); };
-  const checkChainSettled = async (p: PendingHighestBidOp, a: PreviewRoleId): Promise<"done" | "waiting" | "not_done"> => {
+  const finishOp = (p: PendingHighestBidOp, a: PreviewRoleId) => { clearPending(a); unlock(); if (p.kind === "settle") { setBuyingName(p.name); setBuyingPhase("done"); setNotice(null); } else if (p.kind === "create") { setCreating(false); setNewLabel(""); setNotice(null); } else setNotice(null); };
+  const checkLiveDone = async (p: PendingHighestBidOp, a: PreviewRoleId): Promise<"done" | "waiting" | "not_done"> => {
     const r = await refresh(a); if (!r.ok || !r.state) return "waiting";
     const ls = r.state.lots;
     if (p.kind === "create") return ls.some((l) => l.tld === p.tld && l.label === p.label && l.status === "active") ? "done" : "not_done";
     if (p.kind === "cancel") return ls.find((l) => l.lotId === p.lotId)?.status === "cancelled" ? "done" : "not_done";
     if (p.kind === "refundExpired") return ls.find((l) => l.lotId === p.lotId)?.status === "refunded" ? "done" : "not_done";
-    if (p.kind === "claimRefund") return BigInt(r.state.pendingRefund) === 0n ? "done" : "not_done";
+    if (p.kind === "claimRefund") { const cur = BigInt(r.state.pendingRefund); return cur === 0n || (p.expectedPending ? cur < BigInt(p.expectedPending) : false) ? "done" : "not_done"; }
     return p.kind === "settle" ? (ls.find((l) => l.lotId === p.lotId)?.status !== "sold" ? "not_done" : classifySettleHoldings(r.holdingsRes, p.name) === "settled" ? "done" : "waiting") : "not_done";
   };
 
-  const signStep = async (p: PendingHighestBidOp, call: { to: string; data: string; value?: string }, a: PreviewRoleId, showSheet?: boolean): Promise<PendingHighestBidOp | null> => {
+  const signStep = async (p: PendingHighestBidOp, call: { to: string; data: string; value?: string }, a: PreviewRoleId, showSheet?: boolean): Promise<{ ok: true; op: PendingHighestBidOp } | { ok: false; unknownOp?: PendingHighestBidOp }> => {
     const next: PendingHighestBidOp = { ...p, txHash: null, signState: "signing" };
-    if (!savePending(a, next)) { if (showSheet) setBuyingPhase(null); unlock(); setNotice("Could not save your progress. Try again."); return null; }
+    if (!savePending(a, next)) { if (showSheet) setBuyingPhase(null); unlock(); setNotice("Could not save your progress. Try again."); return { ok: false }; }
+    setPendingOp(next); setCheckTimedOut(false);
     try {
       const s = await api<{ transactionHash: string }>("/api/preview/sign", { method: "POST", body: JSON.stringify({ ...call, intentId: next.intentId }) }, a);
-      const sent: PendingHighestBidOp = { ...next, txHash: s.transactionHash, signState: "sent" };
-      savePending(a, sent); return sent;
+      const sent: PendingHighestBidOp = { ...next, txHash: s.transactionHash, signState: "sent" }; savePending(a, sent); setPendingOp(sent); return { ok: true, op: sent };
     } catch (err) {
-      if (isExplicitNotSent(err)) { savePending(a, null); setRetryOp(null); if (showSheet) setBuyingPhase(null); unlock(); setNotice("Cancelled before sending. You can try again."); return null; }
-      const unk: PendingHighestBidOp = { ...next, signState: "unknown" };
-      savePending(a, unk); setRetryOp(unk); if (showSheet) setBuyingPhase(null); unlock(); setNotice("We could not confirm whether that was sent."); return null;
+      if (isExplicitNotSent(err)) { clearPending(a); if (showSheet) setBuyingPhase(null); unlock(); setNotice("Not sent."); return { ok: false }; }
+      const unk: PendingHighestBidOp = { ...next, signState: "unknown" }; savePending(a, unk); setPendingOp(unk); setCheckTimedOut(false); if (showSheet) setBuyingPhase(null); setNotice("Checking…"); return { ok: false, unknownOp: unk };
     }
   };
-
-  const runResume = async (initial: PendingHighestBidOp, active: PreviewRoleId, token: number) => {
+  const runResume = async (initial: PendingHighestBidOp, active: PreviewRoleId, token: number, deadlineMs: number | null, manualCheck: boolean) => {
     let p = initial;
+    const scheduleOrTimeout = (nextP: PendingHighestBidOp) => {
+      if (deadlineMs !== null && Date.now() >= deadlineMs) { setCheckTimedOut(true); unlock(); setNotice("Couldn’t check yet."); return; }
+      resumeTimer = setTimeout(() => void runResume(nextP, active, token, deadlineMs, false), 400);
+    };
     for (let i = 0; i < 8; i++) {
       if (disposed || token !== loopToken) return;
       try {
+        if (p.signState === "unknown" && p.kind !== "bid") { const chk = await checkLiveDone(p, active); if (disposed || token !== loopToken) return; if (chk === "done") { finishOp(p, active); return; } }
         const res = await api<ApiPayload>("/api/pirate-names/highest-bid-auctions/resume", { method: "POST", body: JSON.stringify({ intentId: p.intentId, ...(p.txHash ? { transactionHash: p.txHash } : {}) }) }, active);
         if (disposed || token !== loopToken) return;
         if (res.status === "settled") {
           const r = await refresh(active);
-          if (p.kind === "settle") { if (!r.ok || classifySettleHoldings(r.holdingsRes, p.name) !== "settled") { setBuyingName(p.name); setBuyingPhase("waiting"); resumeTimer = setTimeout(() => void runResume(p, active, token), 400); return; } }
-          else if (!r.ok) { resumeTimer = setTimeout(() => void runResume(p, active, token), 400); return; }
+          if (p.kind === "settle") { if (!r.ok || classifySettleHoldings(r.holdingsRes, p.name) !== "settled") { setBuyingName(p.name); setBuyingPhase("waiting"); resumeTimer = setTimeout(() => void runResume(p, active, token, null, false), 400); return; } }
+          else if (!r.ok) { scheduleOrTimeout(p); return; }
           finishOp(p, active); return;
         }
-        if (res.status === "ready" && res.call) { const signed = await signStep(p, res.call, active, p.kind === "settle"); if (!signed) return; p = signed; continue; }
+        if (res.status === "ready" && res.call) {
+          if (p.signState === "unknown") {
+            if (manualCheck) { clearPending(active); setBuyingPhase(null); unlock(); await refresh(active); setNotice("Not sent."); return; }
+            scheduleOrTimeout(p); return;
+          }
+          const signed = await signStep(p, res.call, active, p.kind === "settle");
+          if (!signed.ok) { if (signed.unknownOp) { p = signed.unknownOp; deadlineMs = Date.now() + props.checkMs; scheduleOrTimeout(p); } return; }
+          p = signed.op; continue;
+        }
         if (res.status === "failed") {
-          if (p.kind === "settle") { const chk = await checkChainSettled(p, active); if (chk === "done") { finishOp(p, active); return; } if (chk === "waiting") { resumeTimer = setTimeout(() => void runResume(p, active, token), 400); return; } }
-          savePending(active, null); setRetryOp(null); setBuyingPhase(null); unlock(); await refresh(active);
-          setNotice(res.paidNothing ? "That did not go through. You paid nothing." : "Could not finish that change."); return;
+          if (p.kind === "settle") { const chk = await checkLiveDone(p, active); if (chk === "done") { finishOp(p, active); return; } if (chk === "waiting") { resumeTimer = setTimeout(() => void runResume(p, active, token, null, false), 400); return; } }
+          clearPending(active); setBuyingPhase(null); unlock(); await refresh(active);
+          setNotice(res.paidNothing === true ? "That did not go through. You paid nothing." : res.reason === "preview_replaced" ? null : "Could not finish that change."); return;
         }
         if (res.reason === "transaction_hash_required" && p.signState === "unknown") {
-          const chk = await checkChainSettled(p, active);
+          const chk = await checkLiveDone(p, active); if (disposed || token !== loopToken) return;
           if (chk === "done") { finishOp(p, active); return; }
-          if (chk === "not_done" && (p.kind === "create" || p.kind === "cancel")) { savePending(active, null); setRetryOp(null); unlock(); setNotice("Nothing was sent. You can try again."); return; }
+          if (manualCheck && chk === "not_done") { clearPending(active); setBuyingPhase(null); unlock(); setNotice("Not sent."); return; }
         }
-        resumeTimer = setTimeout(() => void runResume(p, active, token), 400); return;
+        scheduleOrTimeout(p); return;
       } catch (err) {
         if (disposed || token !== loopToken) return;
-        if (err instanceof PreviewApiError && err.status === 404 && err.code === "intent_not_found") { savePending(active, null); setRetryOp(null); setBuyingPhase(null); unlock(); await refresh(active); return; }
-        if (err instanceof PreviewApiError && err.status === 409 && err.code === "transaction_mismatch" && p.txHash !== null) { p = { ...p, txHash: null }; savePending(active, p); continue; }
-        resumeTimer = setTimeout(() => void runResume(p, active, token), 400); return;
+        if (err instanceof PreviewApiError && err.status === 404 && err.code === "intent_not_found") { clearPending(active); setBuyingPhase(null); unlock(); await refresh(active); return; }
+        if (err instanceof PreviewApiError && err.status === 409 && err.code === "transaction_mismatch" && p.txHash !== null) { p = { ...p, txHash: null }; savePending(active, p); setPendingOp(p); continue; }
+        scheduleOrTimeout(p); return;
       }
     }
   };
-
-  const retryPending = async () => {
-    const p = retryOp(); if (!p || actionLock) return;
-    actionLock = true; setOpBusy(true); setNotice("Checking chain state…");
-    const a = role(), token = ++loopToken, chk = await checkChainSettled(p, a);
-    if (disposed || token !== loopToken) return;
-    if (chk === "done") { finishOp(p, a); return; }
-    await runResume(p, a, token);
-  };
+  const checkAgain = () => { const p = pendingOp(); if (!p || actionLock) return; if (resumeTimer) clearTimeout(resumeTimer); lock(); setCheckTimedOut(false); setNotice("Checking…"); void runResume(p, role(), ++loopToken, Date.now() + props.checkMs, true); };
 
   void (async () => {
     try {
@@ -127,8 +132,14 @@ function EmbeddedHighestBidPreview(props: { initialTab: PreviewTab; initialRole:
       const p = loadPending(a);
       if (p) {
         if (p.instanceId !== s.instanceId) savePending(a, null);
-        else if (p.signState === "unknown" || (p.signState === "signing" && !p.txHash)) { setRetryOp({ ...p, signState: "unknown" }); setNotice("Previous step had an unknown result. Check chain state to continue."); }
-        else { if (p.kind === "settle") { setBuyingName(p.name); setBuyingPhase("waiting"); } else { actionLock = true; setOpBusy(true); } void runResume(p, a, ++loopToken); }
+        else if (p.signState === "unknown" || (p.signState === "signing" && !p.txHash)) {
+          const unk: PendingHighestBidOp = { ...p, signState: "unknown" };
+          savePending(a, unk); setPendingOp(unk); setCheckTimedOut(false); lock(); setNotice("Checking…");
+          void runResume(unk, a, ++loopToken, Date.now() + props.checkMs, false);
+        } else {
+          setPendingOp(p); if (p.kind === "settle") { setBuyingName(p.name); setBuyingPhase("waiting"); } else lock();
+          void runResume(p, a, ++loopToken, null, false);
+        }
       }
     } catch { await refresh(role()); }
   })();
@@ -146,45 +157,58 @@ function EmbeddedHighestBidPreview(props: { initialTab: PreviewTab; initialRole:
       if (disposed || token !== loopToken) return null;
       const res = await api<ApiPayload>(path, { method: "POST", body: JSON.stringify(body) }, a);
       if (disposed || token !== loopToken) return null;
-      if (res.status === "waiting" && !res.intentId) { setNotice("Waiting for chain state…"); await new Promise((r) => setTimeout(r, Math.min(1000, 150 + i * 100))); continue; }
+      if (res.status === "waiting" && !res.intentId) { setNotice("Checking…"); await new Promise((r) => setTimeout(r, Math.min(1000, 150 + i * 100))); continue; }
       return res;
     }
-    setNotice("Still waiting for chain state. Try again."); return null;
+    setNotice("Couldn’t check yet."); return null;
   };
 
-  const executeAction = async (opts: { kind: HighestBidOpKind; name: string; path: string; body: unknown; lotId?: string; tld?: string; label?: string; showSheet?: boolean }) => {
+  const executeAction = async (opts: { kind: HighestBidOpKind; name: string; path: string; body: unknown; lotId?: string; tld?: string; label?: string; expectedPending?: string; showSheet?: boolean }) => {
     const a = role(), token = ++loopToken;
     if (resumeTimer) clearTimeout(resumeTimer);
-    setRetryOp(null); if (opts.showSheet) { setBuyingName(opts.name); setBuyingPhase("waiting"); }
+    setCheckTimedOut(false); if (opts.showSheet) { setBuyingName(opts.name); setBuyingPhase("waiting"); }
     try {
       const res = await postActionWithWaitingRetry(opts.path, opts.body, a, token);
       if (disposed || token !== loopToken) return;
       if (!res?.intentId || !res.call) { if (opts.showSheet) setBuyingPhase(null); unlock(); return; }
-      const base: PendingHighestBidOp = { instanceId: session()?.instanceId ?? "", kind: opts.kind, intentId: res.intentId, txHash: null, lotId: opts.lotId, tld: opts.tld, label: opts.label, name: opts.name, signState: "signing" };
+      const base: PendingHighestBidOp = { instanceId: session()?.instanceId ?? "", kind: opts.kind, intentId: res.intentId, txHash: null, lotId: opts.lotId, tld: opts.tld, label: opts.label, expectedPending: opts.expectedPending, name: opts.name, signState: "signing" };
       const signed = await signStep(base, res.call, a, opts.showSheet);
-      if (signed) await runResume(signed, a, token);
+      if (signed.ok) await runResume(signed.op, a, token, null, false);
+      else if (signed.unknownOp) await runResume(signed.unknownOp, a, token, Date.now() + props.checkMs, false);
     } catch { if (!disposed && token === loopToken) { if (opts.showSheet) setBuyingPhase(null); unlock(); setNotice("Could not finish that action. Try again."); } }
   };
 
   const startNewAuction = async (terms: NewAuctionTerms) => {
-    if (actionLock || opBusy()) return;
+    if (actionLock || busy()) return;
     const tld = newTld(), raw = terms.label.trim().toLowerCase(), st = state();
-    if (!st || checkedKey() !== `${tld}:${raw}`) return;
+    if (!st || !raw) return;
     const startPrice = parseUsdToAtomic(terms.start, st.paymentTokenDecimals), days = Number(terms.days);
     if (!startPrice || !Number.isFinite(days) || days <= 0) return;
     lock(); setNotice(null);
     try {
+      if (checkedKey() !== `${tld}:${raw}`) {
+        const chk = await api<CheckLabelResponse>(`/api/preview/check-label?tld=${encodeURIComponent(tld)}&label=${encodeURIComponent(raw)}`);
+        if (chk.problem || !chk.normalizedLabel) { setProblem(chk.problem ?? "Use letters, numbers, hyphens and emoji."); unlock(); return; }
+        setProblem(undefined); setCheckedKey(`${tld}:${raw}`);
+      }
       const prep = await api<{ tld: string; label: string; annualRenewalPrice: string; royaltyBps: number; enrollmentEpoch: number }>("/api/preview/prepare-auction-label", { method: "POST", body: JSON.stringify({ tld, label: raw }) });
       await executeAction({ kind: "create", name: `${prep.label}.${prep.tld}`, tld: prep.tld, label: prep.label, path: `/api/pirate-names/operator/tlds/${encodeURIComponent(prep.tld)}/highest-bid-auctions/create`, body: { enrollmentEpoch: prep.enrollmentEpoch, label: prep.label, years: 1, startPrice: startPrice.toString(), startTime: st.chainNowSec, endTime: st.chainNowSec + Math.round(days * 86_400), maxRenewalPrice: prep.annualRenewalPrice, maxRoyaltyBps: prep.royaltyBps } });
     } catch { unlock(); setNotice("Could not start auction. Check the name and price."); }
   };
 
   const submitBid = (lot: HighestBidLotView, amountText: string) => {
-    if (actionLock || opBusy()) return;
+    if (actionLock || busy()) return;
     const st = state(); if (!st) return;
     const amount = parseUsdToAtomic(amountText, st.paymentTokenDecimals); if (!amount) return;
     lock(); setBidOpen(false); setNotice("Placing bid…");
     void executeAction({ kind: "bid", name: lot.name, lotId: lot.lotId, path: `/api/pirate-names/member/highest-bid-auctions/${lot.lotId}/bid`, body: { enrollmentEpoch: lot.enrollmentEpoch, expectedLotHash: lot.lotHash, amount: amount.toString(), maxRenewalPrice: lot.maxRenewalPrice, maxRoyaltyBps: lot.maxRoyaltyBps, deadline: st.chainNowSec + 600 } });
+  };
+
+  const startClaimRefund = (label: string) => {
+    if (actionLock || busy()) return;
+    const st = state(); if (!st || BigInt(st.pendingRefund) === 0n) return;
+    lock(); setNotice("Collecting…");
+    void executeAction({ kind: "claimRefund", name: label, expectedPending: st.pendingRefund, path: "/api/pirate-names/member/highest-bid-auctions/claim-refund", body: {} });
   };
 
   const lots = () => state()?.lots ?? [], dec = () => state()?.paymentTokenDecimals ?? 6, walletLow = () => state()?.wallet.toLowerCase() ?? "";
@@ -195,35 +219,38 @@ function EmbeddedHighestBidPreview(props: { initialTab: PreviewTab; initialRole:
   const listRow = (l: HighestBidLotView) => {
     const mine = l.highestBidder.toLowerCase() === walletLow();
     const price = l.status === "active" ? formatUsdm(l.bidCount > 0 ? l.highestBid : l.startPrice, dec()) : l.status === "ended_unsettled" && mine ? "Get name" : l.status === "ended_refundable" && mine ? "Get refund" : highestBidStatusLabel(l.status);
-    return { name: l.name, price, detail: l.status === "active" ? formatAuctionTimeLeft(l.endTime, state()?.chainNowSec ?? l.startTime) : formatUtcDay(l.endTime) };
+    return { name: l.name, price, detail: l.status === "active" ? formatAuctionTimeLeft(l.endTime, state()?.chainNowSec ?? l.startTime) : formatUtcDay(l.completedAtSec ?? l.endTime) };
   };
-  const openByName = (list: readonly HighestBidLotView[], name: string) => { const m = list.find((l) => l.name === name); if (m) { setNotice(null); setOpenedId(m.lotId); } };
+  const openByName = (list: readonly HighestBidLotView[], name: string) => { const m = [...list].reverse().find((l) => l.name === name); if (m) { if (!hasPending()) setNotice(null); setOpenedId(m.lotId); } };
+  const pendingRefAmount = () => { const st = state(); return role() !== "moderator" && st && BigInt(st.pendingRefund) > 0n ? formatUsdm(st.pendingRefund, dec()) : undefined; };
 
   const auctionView = (l: HighestBidLotView) => {
     const st = state(), d = dec(), isMod = role() === "moderator", isHighest = l.bidCount > 0 && l.highestBidder.toLowerCase() === walletLow();
-    const pendingRef = !isMod && st && BigInt(st.pendingRefund) > 0n ? formatUsdm(st.pendingRefund, d) : undefined;
-    const refundHandler = () => { if (actionLock || opBusy()) return; lock(); setNotice("Collecting refund…"); void executeAction({ kind: "claimRefund", name: l.name, path: "/api/pirate-names/member/highest-bid-auctions/claim-refund", body: {} }); };
+    const lotRefund = l.hasCreditedRefundForUser ? pendingRefAmount() : undefined;
+    const refundHandler = () => startClaimRefund(l.name);
     if (l.status === "active") {
-      const facts: [string, string][] = [["Minimum next bid", formatUsdm(l.minNextBid, d)], ["Ends", formatUtcDateTime(l.endTime)], ["Settle by", formatUtcDateTime(l.settleDeadline)], ...(isMod ? [] : ([["If outbid", "Refunded right away"]] as [string, string][])), ["Renewal", renewLine(l)], ["Paid in", "$USDm"]];
+      const rem = l.endTime - (st?.chainNowSec ?? l.startTime), enough = !st || BigInt(st.balanceAtomic) >= BigInt(l.minNextBid);
+      const facts: [string, string][] = [["Bids", String(l.bidCount)], ["Ends in", formatEndsIn(l.endTime, st?.chainNowSec ?? l.startTime)], ...(rem > 0 && rem <= 600 ? ([["After a new bid", "10 minutes left"]] as [string, string][]) : []), ...(isMod ? [] : ([["If you’re outbid", "Money back right away"]] as [string, string][])), ["Renewal", renewLine(l)], ["Paid in", "$USDm"]];
       const action = isMod ? ("Cancel auction" as const) : ("Bid" as const);
-      return <NameAuction amount={formatUsdm(l.bidCount > 0 ? l.highestBid : l.startPrice, d)} caption={l.bidCount === 0 ? "Starting bid" : isHighest ? "Your bid is highest" : "Highest bid"} outbid={!isMod && !isHighest && l.wasOutbidByUser ? (pendingRef ? "Collect your refund below." : "Your previous bid was returned.") : undefined} refund={pendingRef} onRefund={refundHandler} facts={facts} action={action} disabled={opBusy() || (isMod ? l.bidCount > 0 : isHighest)} onAction={() => { if (actionLock || opBusy()) return; if (action === "Bid") { setBidOpen(true); return; } lock(); setNotice(null); void executeAction({ kind: "cancel", name: l.name, lotId: l.lotId, path: `/api/pirate-names/operator/tlds/${encodeURIComponent(l.tld)}/highest-bid-auctions/${l.lotId}/cancel`, body: { enrollmentEpoch: l.enrollmentEpoch, expectedLotHash: l.lotHash } }); }} />;
+      return <NameAuction amount={formatUsdm(l.bidCount > 0 ? l.highestBid : l.startPrice, d)} caption={l.bidCount === 0 ? "Starting bid" : isHighest ? "Your bid is highest" : "Highest bid"} outbid={!isMod && !isHighest && !l.hasCreditedRefundForUser && l.outbidPaidAmount ? `${formatUsdm(l.outbidPaidAmount, d)} is back in your wallet` : undefined} result={!isMod && !isHighest && !enough ? { label: "Not enough $USDm", detail: `You have ${formatUsdm(st!.balanceAtomic, d)}` } : undefined} refund={lotRefund} refundDisabled={busy()} onRefund={refundHandler} facts={facts} action={action} disabled={busy() || (isMod ? l.bidCount > 0 : isHighest || !enough)} onAction={() => { if (actionLock || busy()) return; if (action === "Bid") { setBidOpen(true); return; } lock(); setNotice(null); void executeAction({ kind: "cancel", name: l.name, lotId: l.lotId, path: `/api/pirate-names/operator/tlds/${encodeURIComponent(l.tld)}/highest-bid-auctions/${l.lotId}/cancel`, body: { enrollmentEpoch: l.enrollmentEpoch, expectedLotHash: l.lotHash } }); }} />;
     }
-    if (l.status === "ended_unsettled") return <NameAuction amount={formatUsdm(l.highestBid, d)} caption={isHighest ? "You won" : "Ended"} result={isHighest ? { label: "Get your name", detail: `Settle by ${formatUtcDay(l.settleDeadline)}.` } : undefined} refund={pendingRef} onRefund={refundHandler} facts={[["Settle by", formatUtcDay(l.settleDeadline)], ["Renewal", renewLine(l)], ["Paid in", "$USDm"], ["Ended", formatUtcDay(l.endTime)]]} action={isHighest && !isMod ? "Get name" : undefined} disabled={opBusy()} onAction={() => { if (actionLock || opBusy()) return; lock(); setNotice(null); void executeAction({ kind: "settle", name: l.name, lotId: l.lotId, showSheet: true, path: `/api/pirate-names/member/highest-bid-auctions/${l.lotId}/settle`, body: { enrollmentEpoch: l.enrollmentEpoch, expectedLotHash: l.lotHash } }); }} />;
-    if (l.status === "ended_refundable") return <NameAuction amount={formatUsdm(l.highestBid, d)} caption={isHighest ? "Settlement expired" : "Expired"} result={isHighest ? { label: "Refund ready", detail: "The 7-day window passed." } : undefined} refund={pendingRef} onRefund={refundHandler} facts={[["Renewal", renewLine(l)], ["Paid in", "$USDm"], ["Ended", formatUtcDay(l.endTime)]]} action={isHighest && !isMod ? "Get refund" : undefined} disabled={opBusy()} onAction={() => { if (actionLock || opBusy()) return; lock(); setNotice("Getting refund…"); void executeAction({ kind: "refundExpired", name: l.name, lotId: l.lotId, path: `/api/pirate-names/member/highest-bid-auctions/${l.lotId}/refund-expired`, body: { expectedLotHash: l.lotHash } }); }} />;
+    if (l.status === "ended_unsettled") return <NameAuction amount={formatUsdm(l.highestBid, d)} caption={isHighest ? "You won" : "Ended"} refund={lotRefund} refundDisabled={busy()} onRefund={refundHandler} facts={[["Get it by", formatUtcDay(l.settleDeadline)], ["After that", "Money back"], ["Renewal", renewLine(l)], ["Paid in", "$USDm"]]} action={isHighest && !isMod ? "Get name" : undefined} disabled={busy()} onAction={() => { if (actionLock || busy()) return; lock(); setNotice(null); void executeAction({ kind: "settle", name: l.name, lotId: l.lotId, showSheet: true, path: `/api/pirate-names/member/highest-bid-auctions/${l.lotId}/settle`, body: { enrollmentEpoch: l.enrollmentEpoch, expectedLotHash: l.lotHash } }); }} />;
+    if (l.status === "ended_refundable") return <NameAuction amount={formatUsdm(l.highestBid, d)} caption="Not sold" refund={lotRefund} refundDisabled={busy()} onRefund={refundHandler} facts={[["Paid in", "$USDm"], ["Ended", formatUtcDay(l.endTime)]]} action={isHighest && !isMod ? "Get refund" : undefined} disabled={busy()} onAction={() => { if (actionLock || busy()) return; lock(); setNotice("Collecting…"); void executeAction({ kind: "refundExpired", name: l.name, lotId: l.lotId, path: `/api/pirate-names/member/highest-bid-auctions/${l.lotId}/refund-expired`, body: { expectedLotHash: l.lotHash } }); }} />;
     const isWinner = l.status === "sold" && (isHighest || Boolean(findHoldingByShownName(holdings(), l.name)));
-    return <NameAuction amount={formatUsdm(l.settledPrice ?? (l.bidCount > 0 ? l.highestBid : l.startPrice), d)} caption={isWinner ? "You won" : highestBidStatusLabel(l.status)} refund={pendingRef} onRefund={refundHandler} facts={[["Renewal", renewLine(l)], ["Paid in", "$USDm"], ["Ended", formatUtcDay(l.endTime)]]} action={isWinner && !isMod ? "Handles" : undefined} onAction={() => navigateTab("handles")} />;
+    const endFacts: [string, string][] = l.status === "refunded" ? [["Paid in", "$USDm"], ["Ended", formatUtcDay(l.completedAtSec ?? l.endTime)]] : [["Renewal", renewLine(l)], ["Paid in", "$USDm"], ["Ended", formatUtcDay(l.completedAtSec ?? l.endTime)]];
+    return <NameAuction amount={formatUsdm(l.settledPrice ?? (l.bidCount > 0 ? l.highestBid : l.startPrice), d)} caption={isWinner ? "You won" : highestBidStatusLabel(l.status)} refund={lotRefund} refundDisabled={busy()} onRefund={refundHandler} facts={endFacts} action={isWinner && !isMod ? "Handles" : undefined} onAction={() => navigateTab("handles")} />;
   };
 
-  const NoticeBar = () => <Show when={notice() || retryOp()}><div class="member-preview-notice-box" role="status"><span>{notice() ?? "Previous step needs a check."}</span><Show when={retryOp()}><button type="button" class="member-preview-pill ml-2" disabled={opBusy()} onClick={() => void retryPending()}>Try again</button></Show></div></Show>;
+  const NoticeBar = () => <Show when={notice() || checkTimedOut()}><div class="member-preview-notice-box" role="status"><span>{notice() ?? "Couldn’t check yet."}</span><Show when={checkTimedOut()}><button type="button" class="member-preview-pill ml-2" disabled={opBusy()} onClick={() => checkAgain()}>Check again</button></Show></div></Show>;
   return (
     <div class="min-h-dvh bg-background text-foreground">
       <Show when={opened()}>{(l) => <NamesPage title={l().name} onBack={() => setOpenedId(null)}><NoticeBar />{auctionView(l())}</NamesPage>}</Show>
-      <Show when={!opened() && tab() === "sale"}><NamesPage title="Names for sale" onBack={() => navigateTab("handles")}><NoticeBar /><NamesForSale names={saleLots().map(listRow)} onOpen={(n) => openByName(saleLots(), n)} /></NamesPage></Show>
+      <Show when={!opened() && tab() === "sale"}><NamesPage title="Names for sale" onBack={() => navigateTab("handles")}><NoticeBar /><NamesForSale names={saleLots().map(listRow)} refund={pendingRefAmount()} refundDisabled={busy()} onRefund={() => startClaimRefund("Names for sale")} onOpen={(n) => openByName(saleLots(), n)} /></NamesPage></Show>
       <Show when={!opened() && tab() === "handles"}><NamesPage title="Handles" onBack={() => navigateTab("sale")}><NoticeBar /><Show when={owned().length === 0}><p class="text-sm text-muted-foreground">No handles yet.</p></Show><HandlesList names={owned()} shown={primary()?.shownName ?? ""} market={session()?.marketHref ?? "https://opensea.io"} onRenew={() => setNotice("Not in this preview yet.")} onShow={async (shown) => { const m = findHoldingByShownName(holdings(), shown); if (!m) return; try { const r = await api<PrimaryHandleResponseDto>("/api/pirate-names/primary", { method: "PUT", body: JSON.stringify({ tld: m.tld, label: m.label, expectedSelectionRevision: rev() }) }); setRev(r.selectionRevision); setPrimary(r.primary); } catch {} await refresh(); }} /></NamesPage></Show>
-      <Show when={!opened() && tab() === "auctions" && !creating()}><NamesPage title="Auctions" onBack={() => navigateTab("sale")}><NoticeBar /><AuctionList auctions={lots().map(listRow)} onOpen={(n) => openByName(lots(), n)} onAdd={() => { setNotice(null); setNewLabel(""); setProblem(undefined); setCheckedKey(null); setCreating(true); }} /></NamesPage></Show>
-      <Show when={!opened() && tab() === "auctions" && creating()}><NamesPage title="New auction" onBack={() => setCreating(false)}><NoticeBar /><div class="member-preview-group" role="group" aria-label="TLD"><For each={session()?.tlds ?? ["harbor", "lights"]}>{(tld) => <button type="button" class="member-preview-pill" aria-pressed={newTld() === tld ? "true" : "false"} onClick={() => setNewTld(tld)}>.{tld}</button>}</For></div><NewAuction tld={newTld()} label={newLabel()} kind="highest" kinds={["highest"]} problem={opBusy() ? "Starting…" : problem()} onLabel={setNewLabel} onStart={(a) => void startNewAuction(a)} /></NamesPage></Show>
-      <Show when={bidOpen() && opened()}>{(l) => <BidSheet open={true} name={l().name} least={atomicToBidFloor(l().minNextBid, dec())} available={formatUsdm(state()?.balanceAtomic ?? "0", dec())} onBid={(amt) => submitBid(l(), amt)} onClose={() => setBidOpen(false)} />}</Show>
-      <Show when={buyingPhase()}>{(phase) => <BuyingSheet open={true} name={buyingName()} phase={phase()} onRetry={() => void retryPending()} onClose={() => { const done = phase() === "done"; setBuyingPhase(null); if (done) navigateTab("handles"); }} />}</Show>
+      <Show when={!opened() && tab() === "auctions" && !creating()}><NamesPage title="Auctions" onBack={() => navigateTab("sale")}><NoticeBar /><AuctionList auctions={lots().map(listRow)} onOpen={(n) => openByName(lots(), n)} onAdd={() => { if (!hasPending()) setNotice(null); setNewLabel(""); setProblem(undefined); setCheckedKey(null); setCreating(true); }} /></NamesPage></Show>
+      <Show when={!opened() && tab() === "auctions" && creating()}><NamesPage title="New auction" onBack={() => setCreating(false)}><NoticeBar /><div class="member-preview-group" role="group" aria-label="TLD"><For each={session()?.tlds ?? ["harbor", "lights"]}>{(tld) => <button type="button" class="member-preview-pill" aria-pressed={newTld() === tld ? "true" : "false"} onClick={() => setNewTld(tld)}>.{tld}</button>}</For></div><NewAuction tld={newTld()} label={newLabel()} kind="highest" kinds={["highest"]} problem={busy() ? (opBusy() ? "Starting…" : "Checking…") : problem()} onLabel={setNewLabel} onStart={(a) => void startNewAuction(a)} /></NamesPage></Show>
+      <Show when={bidOpen() && opened()}>{(l) => <BidSheet open={true} name={l().name} least={atomicToBidFloor(l().minNextBid, dec())} most={atomicToBalanceFloor(state()?.balanceAtomic ?? "0", dec())} available={formatUsdm(state()?.balanceAtomic ?? "0", dec())} onBid={(amt) => submitBid(l(), amt)} onClose={() => setBidOpen(false)} />}</Show>
+      <Show when={buyingPhase()}>{(phase) => <BuyingSheet open={true} name={buyingName()} phase={phase()} onRetry={() => checkAgain()} onClose={() => { const done = phase() === "done"; setBuyingPhase(null); if (done) navigateTab("handles"); }} />}</Show>
     </div>
   );
 }
@@ -258,5 +285,6 @@ function PreviewShell(props: { initialTab: PreviewTab; initialRole: PreviewRoleI
 const p = new URLSearchParams(window.location.search);
 const initTab: PreviewTab = p.get("tab") === "handles" || p.get("tab") === "auctions" ? (p.get("tab") as PreviewTab) : "sale";
 const initRole: PreviewRoleId | null = p.get("role") === "member" || p.get("role") === "second-member" || p.get("role") === "moderator" ? (p.get("role") as PreviewRoleId) : null;
+const checkMs = Math.max(200, Number(p.get("checkMs")) || 30_000);
 const root = document.getElementById("root");
-if (root) render(() => <Show when={p.get("embed") === "1"} fallback={<PreviewShell initialTab={initTab} initialRole={initRole} />}><EmbeddedHighestBidPreview initialTab={initTab} initialRole={initRole} /></Show>, root);
+if (root) render(() => <Show when={p.get("embed") === "1"} fallback={<PreviewShell initialTab={initTab} initialRole={initRole} />}><EmbeddedHighestBidPreview initialTab={initTab} initialRole={initRole} checkMs={checkMs} /></Show>, root);

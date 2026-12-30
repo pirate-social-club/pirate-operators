@@ -7,8 +7,9 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import {
-  atomicToBidFloor, classifySettleHoldings, formatAuctionTimeLeft, formatUsdm, parseUsdToAtomic, persistPendingOp,
-  type CheckLabelResponse, type HighestBidPreviewState, type HoldingsResponseDto, type PreviewRoleId,
+  atomicToBalanceFloor, atomicToBidFloor, classifySettleHoldings, formatAuctionTimeLeft, formatEndsIn, formatUsdm,
+  formatUtcDay, parseUsdToAtomic, persistPendingOp, type CheckLabelResponse, type HighestBidPreviewState,
+  type HoldingsResponseDto, type PreviewRoleId,
 } from "../apps/web/src/shell/names/highest-bid-preview-adapter.ts";
 import { startHighestBidPreviewServer } from "../harness/hns-member-names-highest-bid-preview-server.ts";
 
@@ -67,17 +68,19 @@ test("Highest-bid auction preview: rejects reserved ports 4177-4182 before start
   }
 });
 
-test("Highest-bid auction preview: decimal-agnostic USDm helpers, settle holdings classifier, QuotaExceededError guard", () => {
+test("Highest-bid auction preview: decimal-agnostic USDm helpers, balance floor, settle holdings classifier, QuotaExceededError guard", () => {
   assert.equal(formatUsdm(20_000_000n, 6), "$20");
   assert.equal(formatUsdm(25_500_000n, 6), "$25.50");
   assert.equal(formatUsdm(20_000_000_000_000_000_000n, 18), "$20");
   assert.equal(formatUsdm(25_500_000_000_000_000_000n, 18), "$25.50");
   assert.equal(parseUsdToAtomic("25.50", 6), 25_500_000n);
   assert.equal(parseUsdToAtomic("25.50", 18), 25_500_000_000_000_000_000n);
-  assert.equal(atomicToBidFloor(25_500_000n, 6), 25.5);
-  assert.equal(atomicToBidFloor(25_500_000_000_000_000_000n, 18), 25.5);
+  assert.equal(atomicToBidFloor(25_500_001n, 6), 25.51);
+  assert.equal(atomicToBalanceFloor(25_509_999n, 6), 25.5);
+  assert.equal(atomicToBalanceFloor(25_509_999_999_999_999_999n, 18), 25.5);
+  assert.equal(formatEndsIn(48 * 3600, 0), "2 days");
+  assert.equal(formatEndsIn(300, 0), "5 minutes");
   assert.equal(formatAuctionTimeLeft(48 * 3600, 0), "Auction, 2 days left");
-  assert.equal(formatAuctionTimeLeft(300, 0), "Auction, 5 min left");
   assert.equal(classifySettleHoldings(null, "reef.harbor"), "unknown");
   assert.equal(classifySettleHoldings({ indexUpToDate: false, holdings: [] }, "reef.harbor"), "unknown");
   assert.equal(classifySettleHoldings({ indexUpToDate: true, holdings: [] }, "reef.harbor"), "not_settled");
@@ -92,7 +95,7 @@ test("Highest-bid auction preview: decimal-agnostic USDm helpers, settle holding
   );
 });
 
-test("Highest-bid auction preview: all 6 flows on Anvil V5 + moderator Start/Cancel", { timeout: 180_000 }, async (t) => {
+test("Highest-bid auction preview: all 6 flows on Anvil V5 + moderator Start/Cancel + completion day", { timeout: 180_000 }, async (t) => {
   const preview = await startHighestBidPreviewServer({ port: 0, autoBuild: false });
   t.after(() => preview.stop());
 
@@ -106,23 +109,23 @@ test("Highest-bid auction preview: all 6 flows on Anvil V5 + moderator Start/Can
   const star = init.lots.find((l) => l.name === "star.lights")!;
   const reef = init.lots.find((l) => l.name === "reef.harbor")!;
   const mist = init.lots.find((l) => l.name === "mist.lights")!;
-  assert.ok(cove && cove.status === "active" && cove.bidCount === 0);
-  assert.ok(tide && tide.status === "active" && tide.wasOutbidByUser === true);
-  assert.ok(star && star.status === "active" && star.bidCount === 0);
+  assert.ok(cove && cove.status === "active" && cove.bidCount === 0 && !cove.hasCreditedRefundForUser);
+  assert.ok(tide && tide.status === "active" && tide.hasCreditedRefundForUser === true);
+  assert.ok(star && star.status === "active" && star.bidCount === 0 && !star.hasCreditedRefundForUser);
   assert.ok(reef && reef.status === "ended_unsettled");
   assert.ok(mist && mist.status === "ended_unsettled");
 
   // Flow 1: Bidding (2-step approve + bid on cove.harbor).
   const m1BalBeforeBid = await preview.testHooks.readUsdmBalance("member");
-  const bid1 = await reqJson<{ status: string; intentId: string; call: { to: string; data: string } }>(
+  const bid1 = await reqJson<StepResp>(
     `${preview.url}/api/pirate-names/member/highest-bid-auctions/${cove.lotId}/bid`,
     { method: "POST", role: "member", body: JSON.stringify({ enrollmentEpoch: 1, expectedLotHash: cove.lotHash, amount: "20000000", maxRenewalPrice: cove.maxRenewalPrice, maxRoyaltyBps: cove.maxRoyaltyBps, deadline: init.chainNowSec + 600 }) },
   );
   await runSignAndResume(preview.url, "member", bid1.body);
   assert.equal(await preview.testHooks.readUsdmBalance("member"), m1BalBeforeBid - 20_000_000n);
 
-  // Flow 2: Outbid by second member -> immediate refund to Member + wasOutbidByUser.
-  const bid2 = await reqJson<{ status: string; intentId: string; call: { to: string; data: string } }>(
+  // Flow 2: Outbid by second member -> immediate refund to Member + exact outbidPaidAmount (not credited).
+  const bid2 = await reqJson<StepResp>(
     `${preview.url}/api/pirate-names/member/highest-bid-auctions/${cove.lotId}/bid`,
     { method: "POST", role: "second-member", body: JSON.stringify({ enrollmentEpoch: 1, expectedLotHash: cove.lotHash, amount: "25000000", maxRenewalPrice: cove.maxRenewalPrice, maxRoyaltyBps: cove.maxRoyaltyBps, deadline: init.chainNowSec + 600 }) },
   );
@@ -130,7 +133,8 @@ test("Highest-bid auction preview: all 6 flows on Anvil V5 + moderator Start/Can
   assert.equal(await preview.testHooks.readUsdmBalance("member"), m1BalBeforeBid, "Member refunded immediately on outbid");
   const afterOutbid = (await reqJson<HighestBidPreviewState>(`${preview.url}/api/preview/state`, { role: "member" })).body;
   const coveOutbid = afterOutbid.lots.find((l) => l.lotId === cove.lotId)!;
-  assert.equal(coveOutbid.wasOutbidByUser, true);
+  assert.equal(coveOutbid.outbidPaidAmount, "20000000");
+  assert.equal(coveOutbid.hasCreditedRefundForUser, false);
   assert.equal(coveOutbid.minNextBid, "30000000");
 
   // Flow 3: Last-10-min anti-sniping extension extends endTime & settleDeadline.
@@ -139,7 +143,7 @@ test("Highest-bid auction preview: all 6 flows on Anvil V5 + moderator Start/Can
     method: "POST", role: "member", body: JSON.stringify({ mode: "near-end", lotId: cove.lotId }),
   });
   assert.equal(nearRes.status, 200);
-  const bid3 = await reqJson<{ status: string; intentId: string; call: { to: string; data: string } }>(
+  const bid3 = await reqJson<StepResp>(
     `${preview.url}/api/pirate-names/member/highest-bid-auctions/${cove.lotId}/bid`,
     { method: "POST", role: "member", body: JSON.stringify({ enrollmentEpoch: 1, expectedLotHash: cove.lotHash, amount: "30000000", maxRenewalPrice: cove.maxRenewalPrice, maxRoyaltyBps: cove.maxRoyaltyBps, deadline: nearRes.body.chainNowSec + 600 }) },
   );
@@ -148,8 +152,8 @@ test("Highest-bid auction preview: all 6 flows on Anvil V5 + moderator Start/Can
   assert.ok(coveExt.endTime > prevEnd, "endTime extended in last 10 minutes");
   assert.ok(coveExt.settleDeadline > prevSettle, "settleDeadline updated with extended endTime");
 
-  // Flow 4: Get name on reef.harbor -> verified in Handles with indexUpToDate === true.
-  const settleInit = await reqJson<{ status: string; intentId: string; call: { to: string; data: string } }>(
+  // Flow 4: Get name on reef.harbor -> verified in Handles with indexUpToDate === true + completedAtSec recorded.
+  const settleInit = await reqJson<StepResp>(
     `${preview.url}/api/pirate-names/member/highest-bid-auctions/${reef.lotId}/settle`,
     { method: "POST", role: "member", body: JSON.stringify({ enrollmentEpoch: 1, expectedLotHash: reef.lotHash }) },
   );
@@ -159,7 +163,7 @@ test("Highest-bid auction preview: all 6 flows on Anvil V5 + moderator Start/Can
 
   // Flow 6: Collect failed-payout refund ($20 pendingRefund from tide.harbor).
   const balBeforeCollect = await preview.testHooks.readUsdmBalance("member");
-  const claimInit = await reqJson<{ status: string; intentId: string; call: { to: string; data: string } }>(
+  const claimInit = await reqJson<StepResp>(
     `${preview.url}/api/pirate-names/member/highest-bid-auctions/claim-refund`,
     { method: "POST", role: "member", body: JSON.stringify({}) },
   );
@@ -168,7 +172,7 @@ test("Highest-bid auction preview: all 6 flows on Anvil V5 + moderator Start/Can
   const afterCollect = (await reqJson<HighestBidPreviewState>(`${preview.url}/api/preview/state`, { role: "member" })).body;
   assert.equal(afterCollect.pendingRefund, "0");
 
-  // Moderator label checks + Cancel at 0 bids (star.lights) + Cancel rejected after bid (cove.harbor).
+  // Moderator label checks + Cancel at 0 bids (star.lights) records real cancel completedAtSec + Cancel rejected after bid.
   assert.equal((await reqJson<CheckLabelResponse>(`${preview.url}/api/preview/check-label?tld=harbor&label=beacon`)).body.problem, "Taken");
   assert.equal((await reqJson<CheckLabelResponse>(`${preview.url}/api/preview/check-label?tld=harbor&label=admin`)).body.problem, "Reserved");
   assert.equal((await reqJson<CheckLabelResponse>(`${preview.url}/api/preview/check-label?tld=lights&label=star`)).body.problem, "In another auction");
@@ -177,30 +181,34 @@ test("Highest-bid auction preview: all 6 flows on Anvil V5 + moderator Start/Can
   });
   assert.equal(cancelBidLot.status, 409);
   assert.equal(cancelBidLot.body.error, "bids_already_placed");
-  const cancelStar = await reqJson<{ status: string; intentId: string; call: { to: string; data: string } }>(
+  const cancelStar = await reqJson<StepResp>(
     `${preview.url}/api/pirate-names/operator/tlds/lights/highest-bid-auctions/${star.lotId}/cancel`,
     { method: "POST", role: "moderator", body: JSON.stringify({ enrollmentEpoch: 1, expectedLotHash: star.lotHash }) },
   );
   await runSignAndResume(preview.url, "moderator", cancelStar.body);
   const starAfter = (await reqJson<HighestBidPreviewState>(`${preview.url}/api/preview/state`, { role: "moderator" })).body.lots.find((l) => l.lotId === star.lotId)!;
   assert.equal(starAfter.status, "cancelled");
+  assert.ok(starAfter.completedAtSec && starAfter.completedAtSec < starAfter.endTime - 3600, "cancelled completedAtSec is actual cancel timestamp, not future endTime");
 
-  // Flow 5: +7 days -> mist.lights becomes ended_refundable -> Get refund returns 100% $USDm.
+  // Flow 5: +7 days -> mist.lights becomes ended_refundable -> Get refund returns 100% $USDm + completedAtSec recorded.
   await reqJson<{ chainNowSec: number }>(`${preview.url}/api/preview/advance-time`, {
     method: "POST", role: "member", body: JSON.stringify({ seconds: 7 * 86_400 + 60 }),
   });
   const mistBefore = (await reqJson<HighestBidPreviewState>(`${preview.url}/api/preview/state`, { role: "member" })).body.lots.find((l) => l.lotId === mist.lotId)!;
   assert.equal(mistBefore.status, "ended_refundable");
   const balBeforeRef = await preview.testHooks.readUsdmBalance("member");
-  const refInit = await reqJson<{ status: string; intentId: string; call: { to: string; data: string } }>(
+  const refInit = await reqJson<StepResp>(
     `${preview.url}/api/pirate-names/member/highest-bid-auctions/${mist.lotId}/refund-expired`,
     { method: "POST", role: "member", body: JSON.stringify({ expectedLotHash: mist.lotHash }) },
   );
   await runSignAndResume(preview.url, "member", refInit.body);
   assert.equal(await preview.testHooks.readUsdmBalance("member"), balBeforeRef + 20_000_000n);
+  const mistAfter = (await reqJson<HighestBidPreviewState>(`${preview.url}/api/preview/state`, { role: "member" })).body.lots.find((l) => l.lotId === mist.lotId)!;
+  assert.equal(mistAfter.status, "refunded");
+  assert.ok(mistAfter.completedAtSec && mistAfter.completedAtSec > mistAfter.endTime + 7 * 86_400);
 });
 
-test("Highest-bid auction preview: 4 browser tests for LANE-I-CLOSE-t9f3 requirements", { timeout: 180_000 }, async (t) => {
+test("Highest-bid auction preview: Chromium browser tests for LANE-I-CLOSE-t9f3 + Round 1 polish", { timeout: 180_000 }, async (t) => {
   const chromium = loadPlaywrightChromium();
   if (!chromium) {
     t.skip("Playwright Chromium binary not installed in this environment");
@@ -211,111 +219,114 @@ test("Highest-bid auction preview: 4 browser tests for LANE-I-CLOSE-t9f3 require
   const browser = await chromium.launch({ headless: true });
   t.after(() => browser.close());
 
-  // Browser Test 1 (Req 1): Never-sent Start/Cancel clears on explicit refusal and recovers via chain check + "Try again" across reload on unknown result.
-  await t.test("Req 1: Never-sent Start and Cancel retryable (explicit refusal clears; unknown keeps pending across reload and checks chain on Try again)", async () => {
+  // Browser Test 1: Req 1 + t9f3 #1 + t1145 #1 (explicit refusal, auto Checking… with disabled buttons, timeout -> Check again, lost Collect broadcast & never-sent).
+  await t.test("Req 1 + t9f3 #1: Auto Checking… with disabled controls, timeout -> Check again, and lost Collect answer", async () => {
     const context = await browser.newContext();
     const page = await context.newPage();
     try {
-      let signMode: "refuse" | "unknown" | "pass" = "refuse";
-      let stateCallsAfterRetry = 0;
-      let trackingRetry = false;
+      let signMode: "refuse" | "unknown" | "broadcast_lost" | "pass" = "refuse";
       await page.route("**/api/preview/sign", async (route: any) => {
         if (signMode === "refuse") return route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ error: "user_rejected", notSent: true }) });
         if (signMode === "unknown") return route.fulfill({ status: 502, contentType: "application/json", body: JSON.stringify({ error: "gateway_lost" }) });
-        return route.continue();
-      });
-      await page.route("**/api/preview/state", async (route: any) => {
-        if (trackingRetry) stateCallsAfterRetry++;
+        if (signMode === "broadcast_lost") {
+          await route.fetch();
+          return route.fulfill({ status: 502, contentType: "application/json", body: JSON.stringify({ error: "response_lost_after_send" }) });
+        }
         return route.continue();
       });
 
-      // Start flow: explicit refusal clears immediately; unknown keeps pending across reload -> Try again checks chain first.
-      await page.goto(`${preview.url}/?embed=1&tab=auctions&role=moderator`);
+      // Moderator Start: explicit refusal clears immediately -> "Not sent."; lost answer auto-checks "Checking…" -> timeout -> "Check again" clears never-sent.
+      await page.goto(`${preview.url}/?embed=1&tab=auctions&role=moderator&checkMs=700`);
       await page.getByText("New auction").click();
       await page.getByPlaceholder("name").fill("drift");
       const startBtn = page.getByRole("button", { name: "Start", exact: true });
       await startBtn.waitFor({ state: "visible" });
-      await page.waitForFunction(() => !(document.querySelector("button:has-text('Start')") as HTMLButtonElement | null)?.disabled).catch(() => {});
-      await page.waitForTimeout(200);
+      await page.waitForTimeout(150);
       await startBtn.click();
-      await page.getByText("Cancelled before sending. You can try again.").waitFor({ timeout: 10_000 });
-      assert.equal(await page.evaluate(() => window.localStorage.getItem("pirate-hb-preview-pending:moderator")), null, "explicit refusal clears pending step");
-      assert.equal(await startBtn.isDisabled(), false, "Start immediately retryable without reload");
+      await page.getByText("Not sent.").waitFor({ timeout: 10_000 });
+      assert.equal(await page.evaluate(() => window.localStorage.getItem("pirate-hb-preview-pending:moderator")), null);
+      assert.equal(await startBtn.isDisabled(), false);
 
       signMode = "unknown";
       await startBtn.click();
-      await page.getByText("We could not confirm whether that was sent.").waitFor({ timeout: 10_000 });
-      assert.ok(await page.evaluate(() => window.localStorage.getItem("pirate-hb-preview-pending:moderator")), "unknown result keeps pending step");
+      await page.getByText("Checking…").first().waitFor({ timeout: 10_000 });
+      assert.equal(await startBtn.isDisabled(), true, "Start stays disabled while auto-checking");
+      await page.getByText("Couldn’t check yet.").waitFor({ timeout: 10_000 });
+      assert.equal(await startBtn.isDisabled(), true, "Start stays disabled after timeout until resolved");
       await page.reload();
-      await page.getByRole("button", { name: "Try again" }).waitFor({ timeout: 10_000 });
+      await page.getByText("Couldn’t check yet.").waitFor({ timeout: 10_000 });
       signMode = "pass";
-      trackingRetry = true;
-      await page.getByRole("button", { name: "Try again" }).click();
-      await page.getByText("Nothing was sent. You can try again.").waitFor({ timeout: 10_000 });
-      assert.ok(stateCallsAfterRetry >= 1, "Try again queried chain/API state first");
+      await page.getByRole("button", { name: "Check again" }).click();
+      await page.getByText("Not sent.").waitFor({ timeout: 10_000 });
       assert.equal(await page.evaluate(() => window.localStorage.getItem("pirate-hb-preview-pending:moderator")), null);
 
-      // Cancel flow on star.lights: explicit refusal clears immediately; unknown keeps pending across reload -> Try again checks chain first.
-      await page.goto(`${preview.url}/?embed=1&tab=auctions&role=moderator`);
-      await page.getByText("star.lights").click();
-      const cancelBtn = page.getByRole("button", { name: "Cancel auction" });
-      await cancelBtn.waitFor({ state: "visible" });
-      signMode = "refuse";
-      await cancelBtn.click();
-      await page.getByText("Cancelled before sending. You can try again.").waitFor({ timeout: 10_000 });
-      assert.equal(await cancelBtn.isDisabled(), false);
-
+      // Member Collect: lost never-sent recovers via Check again (never stuck!); lost AFTER broadcast auto-settles via chain pendingRefund check!
+      await page.goto(`${preview.url}/?embed=1&tab=sale&role=member&checkMs=700`);
+      const collectBtn = page.getByRole("button", { name: "Collect" });
+      await collectBtn.waitFor({ state: "visible" });
       signMode = "unknown";
-      await cancelBtn.click();
-      await page.getByText("We could not confirm whether that was sent.").waitFor({ timeout: 10_000 });
-      await page.reload();
-      await page.getByRole("button", { name: "Try again" }).waitFor({ timeout: 10_000 });
-      signMode = "pass";
-      stateCallsAfterRetry = 0;
-      await page.getByRole("button", { name: "Try again" }).click();
-      await page.getByText("Nothing was sent. You can try again.").waitFor({ timeout: 10_000 });
-      assert.ok(stateCallsAfterRetry >= 1);
+      await collectBtn.click();
+      await page.getByText("Checking…").first().waitFor({ timeout: 10_000 });
+      assert.equal(await collectBtn.isDisabled(), true, "Collect disabled while auto-checking");
+      await page.getByText("Couldn’t check yet.").waitFor({ timeout: 10_000 });
+      assert.equal(await collectBtn.isDisabled(), true, "Collect stays disabled on timeout so nothing overwrites pending op");
+      await page.getByRole("button", { name: "Check again" }).click();
+      await page.getByText("Not sent.").waitFor({ timeout: 10_000 });
+      assert.equal(await collectBtn.isDisabled(), false, "Collect re-enabled after never-sent cleared");
+
+      signMode = "broadcast_lost";
+      await collectBtn.click();
+      await page.getByText("Refund available").waitFor({ state: "detached", timeout: 15_000 });
+      assert.equal(await page.evaluate(() => window.localStorage.getItem("pirate-hb-preview-pending:member")), null, "Lost Collect response after broadcast auto-settled cleanly");
     } finally { await context.close(); }
   });
 
-  // Browser Test 2 (Req 2): Initial status "waiting" without intentId retries automatically and completes without dropping.
-  await t.test("Req 2: Initial waiting without intentId retries automatically and completes Start", async () => {
+  // Browser Test 2: Req 2 (initial status "waiting" without intentId retries automatically on BOTH Start and Cancel).
+  await t.test("Req 2: Initial waiting without intentId retries automatically for both Start and Cancel", async () => {
     const context = await browser.newContext();
     const page = await context.newPage();
     try {
-      let createCalls = 0;
+      let createCalls = 0, cancelCalls = 0;
       await page.route("**/highest-bid-auctions/create", async (route: any) => {
         createCalls++;
-        if (createCalls <= 2) {
-          return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ status: "waiting", reason: "heads_unsettled" }) });
-        }
+        if (createCalls <= 2) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ status: "waiting", reason: "heads_unsettled" }) });
+        return route.continue();
+      });
+      await page.route("**/highest-bid-auctions/*/cancel", async (route: any) => {
+        cancelCalls++;
+        if (cancelCalls <= 2) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ status: "waiting", reason: "heads_unsettled" }) });
         return route.continue();
       });
       await page.goto(`${preview.url}/?embed=1&tab=auctions&role=moderator`);
       await page.getByText("New auction").click();
       await page.getByPlaceholder("name").fill("kelp");
-      await page.waitForTimeout(200);
+      await page.waitForTimeout(150);
       await page.getByRole("button", { name: "Start", exact: true }).click();
       await page.getByText("kelp.harbor").waitFor({ timeout: 20_000 });
-      assert.equal(createCalls, 3, "retried automatically after two waiting-without-intentId responses");
+      assert.equal(createCalls, 3);
+
+      await page.getByText("kelp.harbor").click();
+      await page.getByRole("button", { name: "Cancel auction" }).click();
+      await page.getByText("Cancelled").waitFor({ timeout: 20_000 });
+      assert.equal(cancelCalls, 3);
     } finally { await context.close(); }
   });
 
-  // Browser Test 3 (Req 3): Action button disabled synchronously on first press before preparation begins.
-  await t.test("Req 3: Start disables synchronously on first click before label preparation and sends at most 1 request", async () => {
+  // Browser Test 3: Req 3 + t1145 #3 (Start clicked BEFORE 80ms debounce locks synchronously and sends at most 1 prepare).
+  await t.test("Req 3 + t1145 #3: Immediate Start double-click before debounce locks synchronously and creates cleanly", async () => {
     const context = await browser.newContext();
     const page = await context.newPage();
     try {
       let prepareCalls = 0;
       await page.route("**/api/preview/prepare-auction-label", async (route: any) => {
         prepareCalls++;
-        await new Promise((r) => setTimeout(r, 350));
+        await new Promise((r) => setTimeout(r, 250));
         return route.continue();
       });
       await page.goto(`${preview.url}/?embed=1&tab=auctions&role=moderator`);
       await page.getByText("New auction").click();
       await page.getByPlaceholder("name").fill("coral");
-      await page.waitForTimeout(200);
+      // Click immediately WITHOUT waiting for the 80ms check-label debounce!
       const disabledImmediately = await page.evaluate(() => {
         const btn = Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.trim() === "Start") as HTMLButtonElement | undefined;
         if (!btn) return false;
@@ -324,18 +335,18 @@ test("Highest-bid auction preview: 4 browser tests for LANE-I-CLOSE-t9f3 require
         btn.click();
         return afterFirst;
       });
-      assert.equal(disabledImmediately, true, "Start button disabled synchronously on press #1");
+      assert.equal(disabledImmediately, true, "Start button disabled synchronously on press #1 even before debounce");
       await page.getByText("coral.harbor").waitFor({ timeout: 20_000 });
       assert.equal(prepareCalls, 1, "double-click launched at most 1 prepare-auction-label request");
     } finally { await context.close(); }
   });
 
-  // Browser Test 4 (Req 4): "It's yours." shows ONLY when verified holdings (indexUpToDate: true) includes the name.
+  // Browser Test 4: Req 4 ("It's yours." ONLY when verified indexUpToDate: true holdings includes the name).
   await t.test("Req 4: Get name stays on waiting for failed/stale holdings and shows It's yours only after verified indexUpToDate: true", async () => {
     const context = await browser.newContext();
     const page = await context.newPage();
     try {
-      let settled = false, holdingsAfterSettle = 0;
+      let settled = false, holdingsAfterSettle = 0, pendingKeptAfterFail = false, pendingKeptAfterStale = false;
       await page.route("**/highest-bid-auctions/resume", async (route: any) => {
         const res = await route.fetch();
         const text = await res.text();
@@ -345,8 +356,14 @@ test("Highest-bid auction preview: 4 browser tests for LANE-I-CLOSE-t9f3 require
       await page.route("**/api/pirate-names/holdings", async (route: any) => {
         if (!settled) return route.continue();
         holdingsAfterSettle++;
-        if (holdingsAfterSettle === 1) return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "index_down" }) });
-        if (holdingsAfterSettle === 2) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ indexUpToDate: false, holdings: [] }) });
+        if (holdingsAfterSettle === 1) {
+          pendingKeptAfterFail = Boolean(await page.evaluate(() => window.localStorage.getItem("pirate-hb-preview-pending:member")));
+          return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "index_down" }) });
+        }
+        if (holdingsAfterSettle === 2) {
+          pendingKeptAfterStale = Boolean(await page.evaluate(() => window.localStorage.getItem("pirate-hb-preview-pending:member")));
+          return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ indexUpToDate: false, holdings: [] }) });
+        }
         return route.continue();
       });
 
@@ -355,9 +372,56 @@ test("Highest-bid auction preview: 4 browser tests for LANE-I-CLOSE-t9f3 require
       await page.getByRole("button", { name: "Get name" }).click();
       await page.getByText("Buying…").waitFor({ timeout: 10_000 });
       await page.getByText("It’s yours.").waitFor({ timeout: 20_000 });
-      assert.ok(holdingsAfterSettle >= 3, `expected >= 3 post-settle holdings checks (failed, stale, verified), got ${holdingsAfterSettle}`);
+      assert.ok(holdingsAfterSettle >= 3);
+      assert.equal(pendingKeptAfterFail, true);
+      assert.equal(pendingKeptAfterStale, true);
       assert.equal(await page.evaluate(() => document.body.innerText.includes("You paid nothing")), false);
       assert.equal(await page.evaluate(() => window.localStorage.getItem("pirate-hb-preview-pending:member")), null);
+    } finally { await context.close(); }
+  });
+
+  // Browser Test 5: t9f3 #2/#3/#4/#5 + t1145 #2 (balance guard + BidSheet most + Refund placement + relisted star.lights + real cancel day).
+  await t.test("t9f3 #2/#3/#4 + t1145 #2: Not enough USDm + BidSheet most, Refund placement, and relisted star.lights with real cancel day", async () => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      // Member opens star.lights ($250 start vs $170 balance after Collect) -> Bid disabled + "Not enough $USDm", no Refund row.
+      await page.goto(`${preview.url}/?embed=1&tab=sale&role=member`);
+      await page.getByText("star.lights").click();
+      await page.getByText("Not enough $USDm").waitFor({ timeout: 10_000 });
+      assert.equal(await page.getByRole("button", { name: "Bid" }).isDisabled(), true);
+      assert.equal(await page.getByText("Refund available").count(), 0);
+
+      // Member opens cove.harbor -> BidSheet refuses bid above balance (most) and enables valid bid.
+      await page.goto(`${preview.url}/?embed=1&tab=sale&role=member`);
+      await page.getByText("cove.harbor").click();
+      await page.getByRole("button", { name: "Bid" }).click();
+      const input = page.getByLabel("Amount, USDm");
+      await input.fill("500");
+      assert.equal(await page.locator("form button[type='submit']").isDisabled(), true, "BidSheet refuses amount > most");
+      await input.fill("20");
+      assert.equal(await page.locator("form button[type='submit']").isDisabled(), false);
+
+      // Moderator cancels star.lights -> shows today's UTC day -> relists star.lights -> clicking opens newest active lot!
+      const stNow = (await reqJson<HighestBidPreviewState>(`${preview.url}/api/preview/state`, { role: "moderator" })).body;
+      const todayLabel = formatUtcDay(stNow.chainNowSec);
+      await page.goto(`${preview.url}/?embed=1&tab=auctions&role=moderator`);
+      await page.getByText("star.lights").click();
+      await page.getByRole("button", { name: "Cancel auction" }).click();
+      await page.getByText("Cancelled").waitFor({ timeout: 15_000 });
+      await page.getByText(todayLabel).waitFor({ timeout: 10_000 });
+
+      await page.goto(`${preview.url}/?embed=1&tab=auctions&role=moderator`);
+      await page.getByText("New auction").click();
+      await page.getByRole("button", { name: ".lights" }).click();
+      await page.getByPlaceholder("name").fill("star");
+      await page.waitForTimeout(150);
+      await page.getByRole("button", { name: "Start", exact: true }).click();
+      await page.getByRole("heading", { name: "Auctions" }).waitFor({ timeout: 15_000 });
+      await page.getByText("star.lights").first().click();
+      const relistedCancel = page.getByRole("button", { name: "Cancel auction" });
+      await relistedCancel.waitFor({ state: "visible", timeout: 10_000 });
+      assert.equal(await relistedCancel.isDisabled(), false, "Relisted star.lights opens the newest active auction");
     } finally { await context.close(); }
   });
 });
