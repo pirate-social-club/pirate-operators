@@ -5776,8 +5776,9 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
         return jsonResponse({ error: "not_found" }, 404);
       } });
       const writeLock = createMemoryWriteLock();
-      const mount = (signer: { wallet: OperatorWalletSigner }, page: "tld" | "prices" | "reserved" = "tld") =>
-        mountPage({ client, writeStorage, writeLock, wallet: signer.wallet, writePollBaseMs: 100,
+      const mount = (signer: { wallet: OperatorWalletSigner }, page: "tld" | "prices" | "reserved" = "tld",
+        storage: OperatorWriteStorage = writeStorage) =>
+        mountPage({ client, writeStorage: storage, writeLock, wallet: signer.wallet, writePollBaseMs: 100,
           initialView: { page, tld: "harbor" } });
       return { state, writeStorage, writeLock, previews, mount };
     }
@@ -6496,6 +6497,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
         expect(await writeLock.isHeld(key)).toBe(true);
       } else {
         expect(transactions).toHaveLength(1);
+        if (result === "missing") expect(document.body.textContent).toMatch(/Couldn.t save|Something changed/u);
         if (result === "hash" || result === "changed receipt") {
           expect(readSave(writeStorage).active?.transactionHash).toBe(TX_HASH_1);
         }
@@ -6564,6 +6566,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
         again().click();
         await settle(80);
         if (outcome.startsWith("missing")) {
+          expect(document.body.textContent).toContain("Something changed");
           expect(previews).toHaveLength(2);
           expect(transactions).toHaveLength(1);
           return;
@@ -6577,6 +6580,94 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
         expect(await writeLock.isHeld(key)).toBe(true);
       },
     );
+
+    test.each([
+      ["preview", "oldest"], ["preview", "newest"], ["account", "oldest"], ["account", "newest"],
+      ["stale", "oldest"], ["stale", "newest"], ["reopen", "only"], ["another tab", "only"],
+    ])("Save again compares declined prompts during %s, %s first", async (stage, order) => {
+      vi.useFakeTimers();
+      const { state, mount, writeStorage, writeLock, previews } = editor();
+      const declines: Array<(reason: unknown) => void> = [];
+      const calls: unknown[] = [];
+      const count = order === "only" ? 1 : 2;
+      let accounts = 0;
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const wallet = createEip1193OperatorWallet({
+        request: async ({ method, params }) => {
+          if (method === "eth_accounts") {
+            if (++accounts === 6 && stage === "account") await held;
+            return [OPERATOR_ADDR];
+          }
+          if (method === "eth_chainId") return "0x18c7";
+          if (method === "eth_sendTransaction") {
+            calls.push(params?.[0]);
+            if (calls.length <= count) return new Promise<string>((_, reject) => { declines.push(reject); });
+            return TX_HASH_2;
+          }
+          throw new Error(method);
+        },
+      });
+      const again = () => findButtonByText(document.body, /^Save again$/u);
+      await saveRoyalty(await mount({ wallet }, "prices"));
+      state.policy = makePolicy(newer);
+      if (count === 1) {
+        disposers.pop()!();
+        const storage = stage === "another tab" ? { ...writeStorage } : writeStorage;
+        const host = await mount({ wallet }, "tld", storage);
+        findButtonByText(host, /Saving…/u).click();
+      } else {
+        state.preview = () => jsonResponse(makeReady({ planId: TX_HASH_1 }));
+        await vi.advanceTimersByTimeAsync(120_000);
+        await settle();
+        again().click();
+        await settle(60);
+        state.policy = makePolicy({ safeBlockNumber: "102", safeBlockHash: TX_HASH_2 });
+        await vi.advanceTimersByTimeAsync(120_000);
+      }
+      await settle(60);
+      expect(declines).toHaveLength(count);
+      const ready = () => jsonResponse(makeReady({ planId: thirdPlan, call: makeCall({ data: "0x33333333" }) }));
+      state.preview = async () => {
+        if (stage !== "account") await held;
+        return stage === "stale" ? jsonResponse({ status: "conflict", error: "snapshot_changed" }, 409) : ready();
+      };
+      state.resume = async (body) => jsonResponse({ status: "waiting", planId: body.planId, reason: "receipt_unconfirmed" });
+      again().click();
+      await settle(60);
+      expect(previews).toHaveLength(count + 1);
+      expect(accounts).toBe(stage === "account" ? 6 : count * 2);
+      if (order === "newest") declines.reverse();
+      for (const decline of declines) {
+        decline({ code: 4001 });
+        await settle();
+      }
+      expect(calls).toHaveLength(count);
+      expect(await writeLock.isHeld(key)).toBe(true);
+      if (stage === "stale") {
+        state.policy = makePolicy({ safeBlockNumber: "103", safeBlockHash: thirdPlan });
+        state.preview = ready;
+      }
+      release();
+      await settle(80);
+      if (stage === "another tab") {
+        expect(calls).toHaveLength(1);
+        expect(document.body.textContent).toMatch(/Couldn.t save|Something changed/u);
+        expect(await writeLock.isHeld(key)).toBe(false);
+        return;
+      }
+      if (stage === "stale") {
+        expect(calls).toHaveLength(count);
+        expect(again().disabled).toBe(false);
+        again().click();
+        await settle(80);
+        expect(previews.map((p) => p.review.safeBlockNumber)).toEqual(["100", "101", "102", "103"]);
+      }
+      expect(calls).toHaveLength(count + 1);
+      expect(calls.at(-1)).toMatchObject({ data: "0x33333333" });
+      expect(readSave(writeStorage).active).toMatchObject({ state: "confirming", planId: thirdPlan, transactionHash: TX_HASH_2 });
+      expect(await writeLock.isHeld(key)).toBe(true);
+    });
 
     test.each(["earlier", "current"])("two definitive wallet declines leave no pending save, %s first", async (order) => {
       vi.useFakeTimers();
