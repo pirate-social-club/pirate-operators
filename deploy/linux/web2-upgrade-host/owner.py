@@ -13,6 +13,8 @@ from names import Names
 from prepare import Copy, installed
 from units import agent_unit, web_unit
 
+APPROVAL_WAIT = 1800  # Seconds to wait for the owner before releasing locks.
+
 
 def ssh_login():
     """How the operator reached this server, for a line that the owner can copy.
@@ -46,7 +48,14 @@ class Approved(Names, Copy):
         """The one human approval on this machine. It comes from the page and from
         nowhere else. The command waits here while the page is open."""
         first, attempt = self.h.done["first"], self.h.attempt()
-        folder = self.w / f"owner-{first['requestSha256'][:16]}-{attempt}"
+        give_up = (self.h.done.get("candidate") or {}).get("giveUpLive")
+        if getattr(self.h, "give_up_live", None):
+            require(isinstance(give_up, dict) and give_up.get("id") == self.h.give_up_live
+                    and isinstance(give_up.get("approvalNonce"), str), "owner_approval_needed_again")
+            folder = self.w / f"owner-{first['requestSha256'][:16]}-{attempt}-{give_up['approvalNonce'][:16]}"
+        else:
+            require(give_up is None, "owner_approval_needed_again")
+            folder = self.w / f"owner-{first['requestSha256'][:16]}-{attempt}"
         page, access = folder / "page.json", str(folder / "owner-access.txt")
         front, inner = self.ports()
         ssh = self.ssh()
@@ -54,26 +63,38 @@ class Approved(Names, Copy):
             "schema": "pirate.web2-upgrade-approval-page/1", "prepareFile": first["config"], "planDigest": first["plan"],
             "requestSha256": first["requestSha256"], "reviewSha256": first["reviewSha256"], "directory": str(folder),
             "prepareSha256": first["configSha256"], "shipmentSha256": self.h.release,
-            "frontPort": front, "innerPort": inner, **({"ssh": ssh} if ssh else {})})
+            "frontPort": front, "innerPort": inner,
+            **({"ssh": ssh} if ssh else {})})
         pin = self.h.put(page, text)
-        if not self.h.present(folder / "owner-approval.json"):
+        if give_up is not None or not self.h.present(folder / "owner-approval.json"):
             say(status="owner_page_opening", readThisFile=access, attempt=attempt, next="The page is being prepared until this file exists. It holds the SSH command and the link for the owner.")
             waiting = Stop("awaiting_owner_approval", 3, readThisFile=access, attempt=attempt)
             try:
                 with self.h.updates.on(self.h.hold_updates):
-                    done = self.h.page_tool("serve", str(page), pin, check=False)
+                    if hasattr(self.h, "set_running"):
+                        self.h.set_running("awaiting_owner_approval", access)
+                    try:
+                        done = self.h.page_tool("serve", str(page), pin, check=False, seconds=APPROVAL_WAIT)
+                    finally:
+                        if hasattr(self.h, "set_running"):
+                            self.h.set_running("preparing")
             except KeyboardInterrupt:
                 raise waiting from None
+            except Stop as error:
+                if error.reason == "command_timed_out":
+                    raise Stop("awaiting_owner_approval", 3, readThisFile=access, attempt=attempt,
+                               next="The approval page closed after waiting for the owner so backups and another run are not blocked. Repeat the command to open a fresh link.") from None
+                raise
             if done.returncode == 2:  # Closed before the owner approved.
                 raise waiting
             code = re.search(rb'"error":"([a-z][a-z0-9_]{2,96})"', done.stderr)
             require(done.returncode == 0, "owner_page_refused", code=code[1].decode() if code else None)
         # Check it now. A bad signature must not cost any downtime.
-        record = json.loads(self.h.page_tool("verify", str(page), pin).stdout)["commitment"]
+        verified = json.loads(self.h.page_tool("verify", str(page), pin).stdout)
+        record = verified["commitment"]
         file = Path(self.h.done["candidate"]["keys"]) / "owner-approval.json"
         self.h.put(file, json.dumps(record))
-        return {"file": str(file), "page": str(page), "pageSha256": pin,
-                "commitmentSha256": canonical_digest(record)}
+        return {"file": str(file), "page": str(page), "pageSha256": pin, "commitmentSha256": canonical_digest(record)}
 
     def issue(self):
         """The issuer keeps a complete record that matches this exact plan, signs a
@@ -159,6 +180,11 @@ class Approved(Names, Copy):
                 **{side: {web: self.h.done["web"][side], agent: self.h.done["agent"][side]} for side in ("old", "new")}}
 
     def rest(self):
+        candidate = self.h.done.get("candidate")
+        if getattr(self.h, "give_up_live", None) or (isinstance(candidate, dict) and "giveUpLive" in candidate):
+            if "owner" in self.h.done:
+                self.h.drop("owner")
+                self.h.save("attempt", self.h.attempt())
         for name in ("owner", "issue", "second", "operation", "agent", "web", "plan"):
             self.h.step(name, getattr(self, name))
         return self.h.done["plan"]

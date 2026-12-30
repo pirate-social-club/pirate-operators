@@ -2,28 +2,31 @@ import { karaokeUpgrades } from "./phone-karaoke.ts";
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Agent, request } from "node:https";
-import { watch } from "node:fs";
-import { X509Certificate } from "node:crypto";
+import { watch, type BigIntStats } from "node:fs";
+import { lstat } from "node:fs/promises";
+import { createPrivateKey, createPublicKey, sign, X509Certificate, type KeyObject } from "node:crypto";
+import { isIPv4 } from "node:net";
 import { basename, dirname, join } from "node:path";
-import { connect, checkServerIdentity, type TLSSocket } from "node:tls";
+import { connect, checkServerIdentity, type PeerCertificate, type TLSSocket } from "node:tls";
 import { once } from "node:events";
 import { requireServerCertificate } from "./web2-host-keys.ts";
 import { openRegularNoSymlinkFile } from "./hns-redirect-entrance.ts";
 import { pipeline } from "node:stream/promises";
 import { createInterface } from "node:readline";
 import { phoneActions, type ActionTimes } from "./phone-actions.ts";
-import { chatCursor, liveEndPattern, liveResumePattern, uploadPaths } from "../../packages/community/member-actions.ts";
+import { actionPrefix, chatCursor, liveEndPattern, liveResumePattern, songEngagementPattern, uploadPaths } from "../../packages/community/member-actions.ts";
 import { singleSong } from "../../packages/community/member-reads.ts";
 import { liveMetadata, phoneRead } from "../../packages/community/phone-reads.ts";
-import { hash, type OperationLease } from "./backend-state.ts";
-import { addressAnswer, type PhoneAddress } from "./phone-address.ts";
+import { hash, privateDirectory, privateFile, type OperationLease } from "./backend-state.ts";
+import { phoneKeyFile, type PhoneAddress } from "./phone-address.ts";
+import { addressBytes, addressSchema } from "../../packages/community/phone-address.ts";
 import type { PublicIngress } from "./public-ingress.ts";
 
 // The IP and the name share one socket. TLS clients omit SNI for an IP.
 // Each HTTP route checks its own pair before any request can leave Caddy.
 export function phoneSite({ ipv4 }: PhoneAddress) {
   const post = (pattern: string) => "method('POST') && {http.request.orig_uri}.matches('" + pattern + "')";
-  const end = post(liveEndPattern), resume = post(liveResumePattern);
+  const end = post(liveEndPattern), resume = post(liveResumePattern), engagement = post(songEngagementPattern);
   return `https://${ipv4} {
   tls {
     renewal_window_ratio 0.5
@@ -41,7 +44,8 @@ export function phoneSite({ ipv4 }: PhoneAddress) {
   }
   @liveEnd expression \`${end}\`
   @liveResume expression \`${resume}\`
-  @ordinary expression \`!(${end}) && !(${resume})\`
+  @songEngagement expression \`${engagement}\`
+  @ordinary expression \`!(${end}) && !(${resume}) && !(${engagement})\`
   @proxyAuth header Proxy-Authorization *
   @upgrade {
     header Upgrade *
@@ -71,6 +75,12 @@ export function phoneSite({ ipv4 }: PhoneAddress) {
     }
     # The outer clock also covers admission and handoff before the 30s wait.
     timeouts @liveResume {
+      read_timeout 5s
+      write_timeout 40s
+    }
+    # Palm verification can wait 15s for the bridge and 15s for the verifier;
+    # the outer clock covers admission and handoff before the 35s wait.
+    timeouts @songEngagement {
       read_timeout 5s
       write_timeout 40s
     }
@@ -196,9 +206,15 @@ function readLimits() {
     // Mobile networks and Wi-Fi put many phones behind one address. Twenty can open
     // the feed at once, and more than half of the places stay for everybody else.
     short: allowance(24, 50, 320),
-    // One in-flight piece for each of 50 viewers, with 14 spare slots. A video keeps
-    // its slot while it plays. There is room for one more wave to wait.
+    // Songs and videos hold a place while they load. Keep them apart from Live.
     playback: allowance(24, 64, 32),
+    // Live pieces and playlists get their own 64 places (24 per address, 64 queued
+    // per address) so long-held songs/videos and feed bursts cannot push out a Live.
+    live: allowance(24, 64, 64),
+    // Live host uploads and broadcast controls stay apart from viewers' reads.
+    host: allowance(12, 24, 24),
+    // Profile saves stay apart from viewer short reads, at most half per address.
+    profile: allowance(3, 6, 12),
     // Every page asks for one before anything else, and it takes no chain.
     proof: allowance(4, 10, 40),
   };
@@ -251,7 +267,7 @@ async function trustFile(path: string) {
   return file.readFile().finally(() => file.close());
 }
 
-type Pool = { agent: Agent; signal: AbortSignal; invalidate(): void; observe?: Observe };
+type Pool = { agent: Agent; hostAgent: Agent; signal: AbortSignal; invalidate(): void; observe?: Observe };
 
 // The launch pins the application identity. A pool and its watcher live only
 // until the next doubt about that identity, or until admission closes.
@@ -325,22 +341,30 @@ export async function applicationPools(p: PublicIngress, report: (reason?: strin
         signal.throwIfAborted();
         assert(probe.authorized && probe.getPeerX509Certificate()?.fingerprint256 === leaf.fingerprint256 && valid());
       } finally { probe.destroy(); }
-      const agent = new Agent({
-        keepAlive: true, maxTotalSockets: 114, maxSockets: 114, maxFreeSockets: 64,
-        timeout: 4000, maxCachedSessions: 0, ca, servername: p.upstreamServerName,
-        checkServerIdentity(host, cert) {
+      // Shared agent covers all non-host groups full at once: 50 short + 64 playback
+      // + 64 live + 6 profile incoming + 6 profile open PUTs + 6 ordinary open PUTs
+      // + 50 Karaoke handshakes = 246 <= 256. The Live host gets its own 64-socket
+      // agent: 24 limits.host * 1 pre-check (live/broadcast/<id>/owner) = 24
+      // + 6 open host PUTs between parts + up to 6 Live PUTs in ordinary places
+      // = 36 <= 64, so host requests never wait behind viewers, members, or each
+      // other's checks.
+      const agentOptions = {
+        keepAlive: true, timeout: 4000, maxCachedSessions: 0, ca, servername: p.upstreamServerName,
+        checkServerIdentity(host: string, cert: PeerCertificate) {
           const error = checkServerIdentity(host, cert);
           if (error || cert.fingerprint256 !== leaf.fingerprint256 || !valid()) {
             invalidate();
             return error ?? Error("phone_certificate_changed");
           }
         },
-      });
-      signal.addEventListener("abort", () => agent.destroy(), { once: true });
+      };
+      const agent = new Agent({ ...agentOptions, maxTotalSockets: 256, maxSockets: 256, maxFreeSockets: 96 });
+      const hostAgent = new Agent({ ...agentOptions, maxTotalSockets: 64, maxSockets: 64, maxFreeSockets: 24 });
+      signal.addEventListener("abort", () => { agent.destroy(); hostAgent.destroy(); }, { once: true });
       backoff = 1000;
       report();
       expire();
-      return { agent, signal, invalidate, observe };
+      return { agent, hostAgent, signal, invalidate, observe };
     } catch {
       invalidate();
       return undefined;
@@ -427,6 +451,7 @@ async function forward(p: PublicIngress, pool: Pool, req: IncomingMessage, res: 
   try {
     const status = reply.statusCode!, h = reply.headers;
     const type = h["content-type"]?.split(";")[0].trim().toLowerCase();
+    if (h.date) res.setHeader("Date", h.date);
     if (binary && (status === 200 || status === 206 || status === 304)) {
       if (h["cache-control"]) res.setHeader("Cache-Control", h["cache-control"]);
       if (h.etag) res.setHeader("ETag", h.etag);
@@ -487,7 +512,64 @@ async function forward(p: PublicIngress, pool: Pool, req: IncomingMessage, res: 
   } finally { reply.destroy(); }
 }
 
-async function serve(p: PublicIngress, pools: Awaited<ReturnType<typeof applicationPools>>, communityId: string, limits: ReturnType<typeof readLimits>,
+export function phoneSigner(dataDirectory: string, phone: PhoneAddress, communityId: string,
+  afterRead?: () => Promise<void>) {
+  const file = phoneKeyFile(dataDirectory), dir = dirname(file);
+  const uid = BigInt(process.getuid!());
+  let cached: { key: KeyObject; dirStamp: string; fileStamp: string } | undefined;
+  const clear = () => { cached = undefined; };
+  const validDir = (s: BigIntStats) => s.isDirectory() && !s.isSymbolicLink() && s.uid === uid && (s.mode & 0o077n) === 0n;
+  const validFile = (s: BigIntStats) =>
+    s.isFile() && !s.isSymbolicLink() && s.nlink === 1n && s.uid === uid && (s.mode & 0o077n) === 0n;
+  const stamp = (s: BigIntStats, isFile: boolean) =>
+    `${s.dev}:${s.ino}:${s.mode}:${s.uid}:${s.gid}:${s.nlink}` + (isFile ? `:${s.size}:${s.mtimeNs}:${s.ctimeNs}` : "");
+  async function load(): Promise<KeyObject> {
+    const [dirStat, fileStat] = await Promise.all([lstat(dir, { bigint: true }), lstat(file, { bigint: true })]);
+    assert(validDir(dirStat) && validFile(fileStat));
+    const dirStamp = stamp(dirStat, false), fileStamp = stamp(fileStat, true);
+    if (cached && cached.dirStamp === dirStamp && cached.fileStamp === fileStamp) return cached.key;
+    clear();
+    await privateDirectory(dir);
+    const fd = await privateFile(file, 128);
+    let key: KeyObject, publicKey: string, openedStamp: string;
+    try {
+      const opened = await fd.stat({ bigint: true });
+      assert(validFile(opened));
+      openedStamp = stamp(opened, true);
+      const bytes = await fd.readFile();
+      try {
+        key = createPrivateKey({ key: bytes, type: "pkcs8", format: "der" });
+        assert(key.asymmetricKeyType === "ed25519");
+        publicKey = createPublicKey(key).export({ format: "jwk" }).x!;
+      } finally { bytes.fill(0); }
+    } finally { await fd.close(); }
+    assert(publicKey === phone.publicKey);
+    await afterRead?.();
+    const [afterDir, afterFile] = await Promise.all([lstat(dir, { bigint: true }), lstat(file, { bigint: true })]);
+    assert(validDir(afterDir) && validFile(afterFile) &&
+      stamp(afterDir, false) === dirStamp && stamp(afterFile, true) === openedStamp);
+    cached = { key, dirStamp, fileStamp: openedStamp };
+    return key;
+  }
+  return {
+    async answer(nonce: string) {
+      assert(/^0x[0-9a-f]{64}$/.test(communityId) && /^[0-9a-f]{64}$/.test(nonce));
+      const { revision, ipv4 } = phone;
+      assert(Number.isSafeInteger(revision) && revision > 0 && isIPv4(ipv4));
+      let key: KeyObject;
+      try { key = await load(); } catch (error) { clear(); throw error; }
+      const schema = addressSchema, origin = "https://" + ipv4;
+      const text = addressBytes(communityId, revision, origin, nonce);
+      return { schema, communityId, revision, origin, nonce, signature: sign(null, text, key).toString("base64url") };
+    },
+    close() {
+      clear();
+    },
+  };
+}
+
+async function serve(p: PublicIngress, pools: Awaited<ReturnType<typeof applicationPools>>,
+  signer: ReturnType<typeof phoneSigner>, limits: ReturnType<typeof readLimits>,
   req: IncomingMessage, res: ServerResponse) {
   const phone = p.phone!, path = req.url!, kind = phoneRead(path), h = req.headers;
   const proof = kind === "proof";
@@ -514,11 +596,12 @@ async function serve(p: PublicIngress, pools: Awaited<ReturnType<typeof applicat
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
   res.setHeader("X-Content-Type-Options", "nosniff");
-  res.setHeader("Access-Control-Expose-Headers", "Accept-Ranges, Content-Length, Content-Range, ETag, Retry-After");
+  res.setHeader("Access-Control-Expose-Headers", "Accept-Ranges, Content-Length, Content-Range, Date, ETag, Retry-After");
   const peer = h["x-phone-peer"];
   if (typeof peer !== "string" || !peer) return refuse(res, 403);
   const acquire = proof ? limits.proof :
-    kind === "audio" || kind === "video" || kind === "segment" ? limits.playback : limits.short;
+    kind === "audio" || kind === "video" ? limits.playback :
+    kind === "segment" || kind === "playlist" ? limits.live : limits.short;
   const queued = pools.observe ? performance.now() : 0, generation = pools.generation;
   if (!await acquire(peer, res) || res.destroyed) return;
   if (generation !== pools.generation) return refuse(res, 503);
@@ -528,7 +611,7 @@ async function serve(p: PublicIngress, pools: Awaited<ReturnType<typeof applicat
   if (proof) {
     const nonce = /^\?nonce=([0-9a-f]{64})$/.exec(path.slice(path.indexOf("?")))?.[1];
     if (!nonce || req.method !== "GET") return refuse(res, 400);
-    const answer = await addressAnswer(p.dataDirectory, phone, communityId, nonce).catch(() => null);
+    const answer = await signer.answer(nonce).catch(() => null);
     if (!answer || pool.signal.aborted) return refuse(res, 503);
     res.writeHead(200, { "Content-Type": "application/json" });
     return void res.end(JSON.stringify(answer));
@@ -548,17 +631,20 @@ export async function openPhoneEntrance(p: PublicIngress, fd: number, lease: Ope
   assert(p.tls.kind === "hns-primary" && p.phone);
   const status = certificateWatch(p.phone.ipv4, lease);
   const limits = readLimits();
+  const signer = phoneSigner(p.dataDirectory, p.phone, communityId);
   const pools = await applicationPools(p, status.reads, observe);
   const actions = phoneActions(p, pools, communityId, times);
   async function handle(req: IncomingMessage, res: ServerResponse, upload: boolean) {
     status.served();
     if (!upload && !req.url?.startsWith("/api/named/")) {
       res.setTimeout(25000, () => res.destroy());
-      return serve(p, pools, communityId, limits, req, res);
+      return serve(p, pools, signer, limits, req, res);
     }
     const peer = req.headers["x-phone-peer"], generation = pools.generation;
     if (typeof peer !== "string" || !peer) return refuse(res, 403);
-    if (!await limits.short(peer, res) || res.destroyed) return;
+    const acquire = req.url?.startsWith(actionPrefix + "live/broadcast/") ? limits.host :
+      req.url === actionPrefix + "profile/owner" && (upload || req.method === "OPTIONS") ? limits.profile : limits.short;
+    if (!await acquire(peer, res) || res.destroyed) return;
     if (generation !== pools.generation) return refuse(res, 503);
     await actions.serve(req, res, upload);
   }
@@ -572,6 +658,7 @@ export async function openPhoneEntrance(p: PublicIngress, fd: number, lease: Ope
   }));
   karaokeUpgrades(servers[0], p, pools);
   async function close() {
+    signer.close();
     pools.close();
     actions.close();
     await Promise.all(servers.map(async server => {

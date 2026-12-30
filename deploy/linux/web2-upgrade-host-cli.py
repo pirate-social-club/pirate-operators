@@ -49,8 +49,9 @@ SOURCE = "source/deploy/linux/"
 NAME = "web2-upgrade-host-cli.py"
 RUN = Path("/run")  # Empty after each start of the server, and never full with the disk.
 ROUNDS, PAUSE = 6, 540  # After so many failures since that start, the boot unit waits longer.
-USAGE = "community-upgrade COMMIT_OR_FOLDER RELEASE_DIGEST [--names | --update-ens-page | --previous-ens-page] [--speech-units N] [--member-speech-units N] [--guest-speech-units N] [--check] [--site NAME]"
+USAGE = "community-upgrade COMMIT_OR_FOLDER RELEASE_DIGEST [--names | --update-ens-page | --previous-ens-page] [--speech-units N] [--member-speech-units N] [--guest-speech-units N] [--give-up-live LIVE_ID] [--check] [--site NAME]"
 SPEECH = {"--speech-units": "speechDailyUnits", "--member-speech-units": "speechMemberDailyUnits", "--guest-speech-units": "speechGuestDailyUnits"}
+LIVE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 FILES = {"release-primary.tar", "image.tar", "release-build-manifest.json", "bootstrap-body.json", "web2-release-shipment-cli.py"}
 UNSAFE = re.compile(r"""[\s"'`$%;&|<>\\*?\[\]{}()\x00-\x1f\x7f]""")  # The boot unit names the folder.
 
@@ -61,9 +62,10 @@ def refuse(code, **detail):
 
 
 def interrupted():
-    """The end after Ctrl-C. The boot unit is there from just before the stop until
+    """The end after Ctrl-C or a lost terminal. The boot unit is there from just before the stop until
     the end, so it also tells what an earlier or another run has begun."""
-    signal.signal(signal.SIGINT, signal.SIG_IGN)  # A second one must not cut the answer.
+    for sig in (signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)  # A second one must not cut the answer.
     site = sys.argv[sys.argv.index("--site") + 1] if "--site" in sys.argv[:-1] else "*"
     begun = any(SYSTEM.glob(f"community-upgrade-{site}.service"))
     print(json.dumps({"error": "interrupted", "next": "This run changed nothing, but an earlier one began the upgrade and the site may be down. "
@@ -73,8 +75,9 @@ def interrupted():
 
 
 def stop_once(*_):
-    """Ctrl-C ends the wait or the clean-up. A second one must not cut the answer."""
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    """Ctrl-C or a lost line ends the wait or the clean-up. A second one must not cut the answer."""
+    for sig in (signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
     raise KeyboardInterrupt
 
 
@@ -95,6 +98,8 @@ def arguments(argv):
             flags.add(word)
         elif word == "--site" and argv:
             site = argv.pop(0)
+        elif word == "--give-up-live" and argv and "giveUpLive" not in units and LIVE_ID.fullmatch(argv[0]):
+            units["giveUpLive"] = argv.pop(0)
         elif word in SPEECH and argv and re.fullmatch("[1-9][0-9]{0,8}", argv[0]):
             units[SPEECH[word]] = int(argv.pop(0))
         else:
@@ -308,19 +313,27 @@ def after_switch_silent(site, finished=True):
             'See the upgrade guide under "If the site does not answer after the upgrade".')
 
 
-def upgrade(folder, digest, flags, site, units=None):
+def upgrade(folder, digest, flags, site, units=None, give_up_live=None):
+    units = dict(units) if units else {}
+    if give_up_live is None:
+        give_up_live = units.pop("giveUpLive", None)
+    else:
+        units.pop("giveUpLive", None)
+    units = units or None
     sys.path.insert(0, str(Path(__file__).resolve().parent / "web2-upgrade-host"))
     from base import PYTHON, Stop, say
     from clean import clean
-    from host import UNFINISHED, Host
+    from host import UNFINISHED, Host, clear_live_exception
     from owner import Approved
     from switch import Switch, check_primary
     site = site or only_site(SYSTEM)
     command = [PYTHON, "-I", "-B", str(Path(__file__).resolve()), str(folder), digest, "--site", site]
     asked = [*command, *sorted(flags - {"--continue"}),
-             *(part for word, key in SPEECH.items() if units and key in units for part in (word, str(units[key])))]
+             *(part for word, key in SPEECH.items() if units and key in units for part in (word, str(units[key]))),
+             *(["--give-up-live", give_up_live] if give_up_live else [])]
     h, switching = Host(site, digest, command, asked), False
     h.continuing = "--continue" in flags
+    h.give_up_live = give_up_live
 
     def finish(stage):
         prior_down = stage == "rolled_back" and bool(h.done.get("priorDown"))
@@ -380,18 +393,30 @@ def upgrade(folder, digest, flags, site, units=None):
             return finish(stage)
         web = f"pirate-web2-{site}.service"
         begun = "plan" in h.done and (stage != "ready" or bool(h.done.get("stopped")))
+        if "--continue" in flags and not begun:
+            if give_up_live or (isinstance(h.done.get("candidate"), dict) and "giveUpLive" in h.done["candidate"]):
+                clear_live_exception(h, clear_prior_down=True, remove_stopped=True, remove_prior=True, drop_candidate=True)
+                h.disarm()
+                raise Stop("give_up_live_needs_fresh_attempt",
+                           next="No upgrade has begun. Start a fresh attempt without --continue so the owner approves this Live again.")
+            clear_live_exception(h, clear_prior_down=True, remove_prior=True)
         if "--continue" in flags and "plan" not in h.done:
             h.disarm()
             return 0
-        if (flags & {"--check", "--names", "--update-ens-page", "--previous-ens-page"} or units) and begun:
+        if (flags & {"--check", "--names", "--update-ens-page", "--previous-ens-page"} or units or give_up_live) and begun:
             raise Stop("upgrade_has_begun", 5, stage=stage, next=f"Repeat it plainly: {shlex.join(['sudo', *command])}")
         h.hold_updates(begun)
         if not begun and "--continue" not in flags:
             if stage == "rolled_back":
                 say(status="last_attempt_went_back", next="This run prepares a new attempt and asks the owner again.")
-                for key in ("refused", "stopped", "priorDown", "priorActive", "priorContainerRunning"):
-                    h.done.pop(key, None)
-                h.save("stage", "ready")
+            clear_live_exception(
+                h,
+                clear_prior_down=True,
+                remove_stopped=True,
+                remove_prior=True,
+                drop_refused=(stage == "rolled_back"),
+                stage=("ready" if stage == "rolled_back" else None),
+            )
             prepare = Approved(h, folder)
             page = flags & {"--update-ens-page", "--previous-ens-page"}
             prepare.all(next(iter(page), "--names" in flags), units)
@@ -402,7 +427,12 @@ def upgrade(folder, digest, flags, site, units=None):
         for unit in (web, h.done["plan"]["agent"]):
             h.drop_stop_rule(unit)
         switching = True
-        return finish(Switch(h, h.done["plan"], lambda: signal.signal(signal.SIGINT, goes_on)).run())
+        def begins():
+            signal.signal(signal.SIGINT, goes_on)
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            if hasattr(h, "set_running"):
+                h.set_running("switching")
+        return finish(Switch(h, h.done["plan"], begins).run())
     except Stop as stop:
         if stop.reason == "upgrade_already_running":
             stop.facts.setdefault("next", f"It goes on by itself. After a reboot, watch it with: journalctl -fu {h.boot_unit()}")
@@ -421,27 +451,39 @@ def upgrade(folder, digest, flags, site, units=None):
             repeat = shlex.join(["sudo", *(part for part in asked if part not in changes)])
         elif stop.reason == "names_already_installed" or "names" in h.done:
             repeat = shlex.join(["sudo", *(part for part in asked if part != "--names")])
+        elif stop.reason in ("give_up_live_requires_down_site", "give_up_live_not_needed") and give_up_live:
+            trimmed = []
+            skip = False
+            for part in asked:
+                if skip:
+                    skip = False
+                elif part == "--give-up-live":
+                    skip = True
+                else:
+                    trimmed.append(part)
+            repeat = shlex.join(["sudo", *trimmed])
         else:
             repeat = h.repeat()
         print(json.dumps({"status" if stop.status == 3 else "error": stop.reason, **stop.facts, "repeat": repeat}), file=sys.stderr, flush=True)
         # A 1 ends the boot unit for good. Only the switch knows that the old site
         # runs. Anything before it, such as a lock that is taken, can pass.
-        return 5 if stop.status == 1 and not switching and "--continue" in flags else stop.status
+        return 5 if stop.status == 1 and not switching and "--continue" in flags and stop.reason != "give_up_live_needs_fresh_attempt" else stop.status
     finally:
         h.unlock()
 
 
 def main(argv):
     folder, digest, flags, site, units = arguments(argv)
+    give_up_live = units.get("giveUpLive")
     if not (sys.flags.isolated and sys.dont_write_bytecode) or os.geteuid() != 0:
         refuse("run_as_root_with_python3_-I_-B")
     os.umask(0o022)
-    for lost in (signal.SIGHUP, signal.SIGPIPE):
-        signal.signal(lost, signal.SIG_IGN)
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN if "--continue" in flags else stop_once)
     if isinstance(folder, str):
         folder = download(folder, digest, site)
         # Everything after this knows only the folder, also after a restart.
-        argv = [str(folder), digest, *sorted(flags), *(part for word, key in SPEECH.items() if key in units for part in (word, str(units[key]))), *(["--site", site] if site else [])]
+        argv = [str(folder), digest, *sorted(flags), *(part for word, key in SPEECH.items() if key in units for part in (word, str(units[key]))), *(["--give-up-live", give_up_live] if give_up_live else []), *(["--site", site] if site else [])]
     if Path(__file__).resolve() != LIBRARY / digest / NAME:
         try:
             program = install(folder, digest)
@@ -451,7 +493,7 @@ def main(argv):
                    next="Nothing was changed. Look at the free space of that disk, then repeat the command.")
         os.execv("/usr/bin/python3", ["/usr/bin/python3", "-I", "-B", str(program), *argv])
     try:
-        status = upgrade(folder, digest, flags, site, units)
+        status = upgrade(folder, digest, flags, site, units, give_up_live)
     except Exception as error:
         # The type is enough to report. The boot unit tries again after a 5.
         print(json.dumps({"error": "upgrade_failed", "type": type(error).__name__, "next": "Repeat the command."}), file=sys.stderr, flush=True)

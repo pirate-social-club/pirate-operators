@@ -2009,7 +2009,7 @@ Use a separate Telegram bot for each site so that two sites never compete for th
 
 ### Clean up after the site is open
 
-Two things remain. Neither holds up the site.
+Two things remain. Neither holds up the site. Then [put away what must lie outside the server](#what-to-keep-outside-the-server).
 
 The machine approvals have done their work once `health` has passed. The Infisical administrator deletes any of these five values present in the automation folder and checks that all five names are absent. An unused recovery approval can already be absent. Check `MANAGED_ACCESS_APPROVAL_RECOVER`, `MANAGED_ACCESS_APPROVAL_INIT`, `MANAGED_ACCESS_APPROVAL_SEAL`, `MANAGED_ACCESS_APPROVAL_ATTACH` and `MANAGED_ACCESS_APPROVAL_HEALTH`. A later action needs a new approval. Then unset the machine login.
 
@@ -2024,6 +2024,41 @@ node harness/enrollment-origin-cli.ts observe "$REQUEST" "$REVIEW"
 ```
 
 It must report `closed`. Until then no other community can be registered with this registrar. If it does not say so after 20 minutes, call the reviewer. This is also what shows that the network kept the registration. Nothing sends a lost registration again by itself.
+
+## What to keep outside the server
+
+If the server is lost, [the daily copy](self-hosting/community-copy.md) alone does not bring the community back. A return also needs the files below. The copy holds only one of them, `services.json`, and setup uses that one just to compare. The operator puts them away on the day the site opens, in two places that are not the server, for example the operator machine and a USB stick that the owner keeps.
+
+| What | Why | Where it comes from |
+| --- | --- | --- |
+| The six release files of the version that runs, with `shipmentSha256`, `receiverSha256`, `setupSha256` and the commit | A copy comes back only with the release that it was made with | The `release_builder`. A release built on GitHub is deleted there after seven days, so do not rely on fetching it later |
+| `operator-tools.tar.gz` and `operator-tools.json` of the same commit, with the archive’s SHA-256 | They pull and open the copies and send one to a new server | As above, and just as briefly on GitHub |
+| `choices.json` | Setup on the new server starts from it | The folder where you ran setup |
+| `services.json`, unchanged | Setup refuses another one. If the signing site was deployed again since, take the new `signing.closureSha256` from its operator by the separate route | Step 5 |
+| `recognition-binding.json` | Setup asks for it and for the provider’s key | Step 4 |
+| For a Handshake main address: the zone file and the settings of the name server | The copy has neither, and setup installs no name server | The name server, see [more ports](#more-ports-for-a-handshake-main-address-or-live) |
+| For a Handshake main address: the zone key | Without it the owner has to change the name’s `DS` record | The name server. Secret |
+| The private key that opens the copies | Without it every copy is worthless | [Once: make the key](self-hosting/community-copy.md#once-make-the-key). Secret |
+| For Live: the copy of the writer’s keys, and its password | What was paid for storage belongs to them | [The storage writer](#for-live-only-install-the-storage-writer). Secret |
+
+Keep the secret ones apart from the rest: whoever has the key of the copies and a copy has the community’s keys, and whoever has the zone key can answer for its name. Never send them, and never put the key of the copies on the server or on the machine that pulls the copies.
+
+The Workers at Cloudflare, their databases, the Infisical projects and the accounts at the providers are not on the server either. Leave them as they are. The operator of the registrar keeps its key, its deployment folder and a backup of its database: a community with a Handshake main address cannot open on a new server without them.
+
+Check the release files with the digest that came by the separate route, not with one that you read from the same folder. `KEEP` is the folder with the six files on the operator machine:
+
+```sh
+chmod 700 "$KEEP" && chmod 600 "$KEEP"/*
+/usr/bin/python3 -I -B "$KEEP/web2-release-shipment-cli.py" verify "$KEEP" "$SHIPMENT_SHA256"
+```
+
+After you copied everything to the stick, eject it, plug it in again and compare. Only that shows that the files are really on it. `STICK` is the same folder there. It must print nothing:
+
+```sh
+diff -r "$KEEP" "$STICK"
+```
+
+Renew all of it after every upgrade, as soon as the new version runs and before the seven days of its build are over. Then the release files and the tools are new, and the other files usually stay. Keep the old release until a copy of the upgraded site has been pulled and opened, because the older copies still need it. Renew the zone file and the settings after every change to them, and the writer’s keys after every paid Live.
 
 ## Use the permanent site
 
@@ -2059,6 +2094,18 @@ It must report `closed`. Until then no other community can be registered with th
 If a song says “Waiting for funds to post.”, the operator sends the publisher another 0.01 test ETH. The saved song is tried again by itself. The time was not measured. If it has not moved 15 minutes after the balance shows at the safe block, call the operator.
 
 All communities on one recognition service share a queue. A song that waits for its next check lets the others pass, but a song that needs the operator holds up new songs for all of them. Songs that are already public keep playing. The operator clears it as described in [Clear a stalled song check](BARE-SERVER-REFERENCE.md#clear-a-stalled-song-check). Its last action, `recognition-adopt`, can cost one paid recognition check each time it is run by hand.
+
+### If a phone is lost
+
+Sign in on another device (at the community's own address or its `.eth` address), open Settings, and choose “Sign out everywhere”. Every session of that account ends at once, including any open Live uploads and chat; the device in hand signs in again. If the owner cannot reach the site, the operator can clear all sessions on the server directly in the site's SQLite database with `DELETE FROM community_sessions;`.
+
+### Withdrawing a song
+
+Withdrawing a song immediately hides it from the site, the `.eth` page and practice. The site also hides linked member videos. It keeps the published audio, lyrics and manifest pinned in your Filebase account, so you continue to pay for storage. Anyone with the content addresses (CIDs) may still fetch the files directly.
+
+The on-chain post and its content addresses remain public. Withdrawal cannot recall copies that others downloaded, cached or pinned, or remove content from third-party sites.
+
+Save a new backup after withdrawal. Restoring an earlier backup can make the song and linked videos visible again. Check the restored site and withdraw the song again if needed.
 
 ### System updates on the permanent site
 
@@ -2118,7 +2165,7 @@ An order buys eight days of storage, and the site needs at least 96 hours left a
 7. The host’s own page finds the payment by itself. The host chooses “Open camera”, checks picture and sound and chooses “Go live”. Look at the post from another device.
 8. The host presses “End live”, confirms with “End live” and waits for “Live ended”. The remaining files are sent first. The time was not measured. Keep the page open, and after 5 minutes choose “End live” again. Then open the post every minute until the replay plays. After 30 minutes call the operator. The replay stays for 72 hours from the start.
 
-While a live is open, the browser asks before the tab closes or reloads. If the camera page closes, open Live again at once and choose “Resume live” within 30 seconds. To end it instead, resume it and press “End live”, or leave it. Viewers see a lost broadcast end after about 100 seconds, or after about two minutes when storage is slow. Other messages are in [Live messages and limits](BARE-SERVER-REFERENCE.md#live-messages-and-limits).
+While a live is open, the browser asks before the tab closes or reloads. If the camera page closes, open Live again at once and choose “Resume live” within 30 seconds. To end it instead, resume it and press “End live”, or leave it. Viewers see a lost broadcast end after about 100 seconds, or after about two minutes when storage is slow. Other messages are in [Live messages and limits](BARE-SERVER-REFERENCE.md#live-messages-and-limits). If a site rolls back to an earlier release that predates Live moderation controls, a hidden replay appears again until its 72-hour replay window ends, and a paused Live chat reopens until the newer release is restored.
 
 ## Run Rewards
 

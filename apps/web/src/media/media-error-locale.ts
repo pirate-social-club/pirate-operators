@@ -91,6 +91,10 @@ export const mediaErrorsAr: Translations = {
     "Too many videos are being posted here. Try later.",
     "يُنشر هنا الكثير من الفيديوهات الآن. حاول لاحقًا.",
   ],
+  media_capacity_full_members_stopped: [
+    "Only the owner can post videos here right now. Try later.",
+    "يمكن للمالك وحده نشر الفيديوهات هنا الآن. حاول لاحقًا.",
+  ],
   media_capacity_full_today: [
     "You’ve posted the most videos for one day. Try tomorrow.",
     "بلغت الحد الأقصى من الفيديوهات لليوم. حاول غدًا.",

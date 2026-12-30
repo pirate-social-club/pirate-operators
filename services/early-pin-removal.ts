@@ -15,7 +15,11 @@ const REMOVED_AT_ONCE = 6;
  * that ended without a signed post. Such a song can never be posted, so its
  * files are taken back. A song that sent its files only after its catalog step
  * keeps them as before, and so does every song that can still go on. */
-export async function removeEarlyPins(db: D1Database, release: () => FirstSongDriverPorts["release"], now = Date.now()) {
+export async function removeEarlyPins(
+  db: D1Database,
+  release: () => FirstSongDriverPorts["release"] | undefined,
+  now = Date.now(),
+) {
   const { results } = await db.withSession("first-primary").prepare(
     `SELECT o.operation_id,o.job_id,o.step FROM external_operations o JOIN publication_jobs j ON j.job_id=o.job_id
      WHERE j.phase='failed' AND j.lease_until<=?
@@ -30,7 +34,7 @@ export async function removeEarlyPins(db: D1Database, release: () => FirstSongDr
     .all<{ operation_id: string; job_id: string; step: string }>();
   if (!results.length) return;
   const ports = release();
-  if (!ports.communityStorage) return;
+  if (!ports?.communityStorage) return;
   const errors: unknown[] = [];
   for (const row of results)
     try {

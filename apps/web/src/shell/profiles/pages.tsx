@@ -61,6 +61,7 @@ export interface CommunityAccountProps {
   navigate: (href: string) => void;
   signIn: () => Promise<void>;
   logout: () => Promise<void>;
+  logoutAll?: () => Promise<void>;
   canSignIn: boolean;
   /** Drawn under the person's name. */
   communityName?: string;

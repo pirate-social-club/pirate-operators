@@ -32,6 +32,16 @@ import { signRecord } from "../deploy/linux/installed-records.ts";
 import { profileDigest } from "../deploy/linux/profile-canonical.ts";
 import { hashJson } from "../packages/community/common.ts";
 import { applyWeb2LiveToGraph, requireLiveContinuity, verifyLiveSigningPolicy } from "../deploy/linux/web2-live-release.ts";
+import {
+  giveUpLiveConsequenceDigest,
+  inspectFreeLiveState,
+  inspectPaidLiveState,
+  matchesGiveUpLiveDetail,
+  parseWeb2GiveUpLiveTransition,
+  requireNoFreeLive,
+  requireSettledPaidLive,
+  type Web2GiveUpLiveTransition,
+} from "../deploy/linux/web2-live-paid-state.ts";
 import { closedPaidOrders } from "../deploy/linux/web2-live-paid-release.ts";
 import { validateWeb2PolicyFeatures, type Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { privateDirectories } from "./fixtures/private-directories.ts";
@@ -406,7 +416,50 @@ test("an upgrade accepts expired pending rows from older releases without changi
     f.db.exec("DELETE FROM live_broadcasts WHERE setup_id LIKE 'invalid-%'");
   }
   f.event(String(now), "uploading");
-  await assert.rejects(f.check(), /web2_live_paid_replay_unsettled/);
+  await f.check();
+  f.broadcast("still-open", "ended", { replayPending: true, replayUntilMs: now + 1 }, null);
+  f.event("still-open", "uploading");
+  await assert.rejects(f.check(), /web2_live_paid_replay_unsettled: replay pending until/);
+});
+
+test("a left-behind upload event stops blocking when its replay expires while active lives and open payments still block", async t => {
+  const f = await database(t);
+  const future = now + 3_600_000;
+  const futureIso = new Date(future).toISOString();
+
+  // 1. Ended broadcast whose replay has expired: left-behind pending/uploading events stop blocking.
+  f.broadcast("expired-pending", "ended", { replayUntilMs: now - 1 }, null);
+  f.event("expired-pending", "pending");
+  f.broadcast("expired-uploading", "ended", { replayUntilMs: now }, null);
+  f.event("expired-uploading", "uploading");
+  assert.deepEqual(await inspectPaidLiveState(f.policy, now), { code: null });
+
+  // 2. Ended broadcast whose replay has NOT expired: left-behind event blocks and names until time.
+  f.broadcast("active-replay-upload", "ended", { replayUntilMs: future }, null);
+  f.event("active-replay-upload", "uploading");
+  const blockedUpload = await inspectPaidLiveState(f.policy, now);
+  assert.equal(blockedUpload.code, `web2_live_paid_replay_unsettled: replay pending until ${futureIso} (replayUntilMs ${future})`);
+  assert.equal(blockedUpload.until, futureIso);
+  f.db.exec("DELETE FROM live_swarm_publication_events WHERE broadcast_id='b-active-replay-upload'");
+  f.db.exec("DELETE FROM live_broadcasts WHERE broadcast_id='b-active-replay-upload'");
+
+  // 3. Running Live still blocks even if its replayUntilMs is in the past.
+  f.broadcast("running-live", "live", { replayUntilMs: now - 1 }, null);
+  f.event("running-live", "uploading");
+  const blockedLive = await inspectPaidLiveState(f.policy, now);
+  assert.equal(blockedLive.code, "web2_live_paid_capture_active");
+  f.db.exec("DELETE FROM live_swarm_publication_events WHERE broadcast_id='b-running-live'");
+  f.db.exec("DELETE FROM live_broadcasts WHERE broadcast_id='b-running-live'");
+
+  // 4. Open quote blocks and names its expiry time; open paid purchase still blocks.
+  const quoteEnd = now + 60_000;
+  f.order("open-quote", { expires: quoteEnd });
+  const blockedQuote = await inspectPaidLiveState(f.policy, now);
+  assert.equal(blockedQuote.code, "web2_live_paid_quote_open");
+  assert.equal(blockedQuote.until, new Date(quoteEnd).toISOString());
+  f.order("open-paid", { tx: "0x" + "01".repeat(32) });
+  const blockedPaid = await inspectPaidLiveState(f.policy, now);
+  assert.equal(blockedPaid.code, "web2_live_paid_purchase_outstanding");
 });
 
 test("an upgrade refused for a replay says until when", async t => {
@@ -614,4 +667,221 @@ test("the check reads a private copy, including the write-ahead log", async t =>
   // A rollback journal means the main file alone is not a consistent state.
   await writeFile(join(directory, "application.sqlite-journal"), "hot", { mode: 0o600 });
   await assert.rejects(f.check(now, killed), /web2_live_paid_state_unavailable/);
+});
+
+test("on a down site, waiting orders stay intact and only the named blocking Live can be given up", async t => {
+  const f = await database(t);
+  const replayUntilMs = now + 3_600_000;
+  const iso = new Date(replayUntilMs).toISOString();
+
+  // Paid unused order and open quote: up site refuses both; down site keeps both untouched.
+  f.order("waiting-paid", { tx });
+  f.order("waiting-quote", { expires: now + 60_000 });
+  await assert.rejects(f.check(now), /web2_live_paid_purchase_outstanding/);
+  const downWaiting = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true });
+  assert.equal(downWaiting.code, null);
+  assert.deepEqual(downWaiting.waitingOrders, { paid: 1, quote: true });
+  assert.equal(downWaiting.abandoned, undefined);
+
+  // Active paid capture with a pending upload for the same broadcast_id.
+  f.broadcast("live-1", "live", { replayUntilMs, hostCapture: { id: "c1", lastAtMs: now } }, null);
+  f.event("live-1", "uploading");
+  const blocked = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true });
+  assert.equal(blocked.code, "web2_live_paid_capture_active");
+  assert.deepEqual(blocked.blocking, {
+    id: "b-live-1", paid: true, state: "live", replayUntil: iso, storageFundingUntil: null, paymentState: "spent",
+  });
+
+  // Wrong id does not bypass.
+  const wrong = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true, abandonLiveId: "other-live" });
+  assert.equal(wrong.code, "web2_live_paid_capture_active");
+  assert.equal(wrong.blocking?.id, "b-live-1");
+
+  // Exact id bypasses both capture and its pending upload without modifying the database.
+  const givenUp = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true, abandonLiveId: "b-live-1" });
+  assert.equal(givenUp.code, null);
+  assert.equal(givenUp.abandoned?.id, "b-live-1");
+  assert.equal(givenUp.abandoned?.code, "web2_live_paid_capture_active");
+  assert.equal(givenUp.abandoned?.replayUntil, iso);
+  assert.equal(givenUp.abandoned?.storageFundingUntil, null);
+  assert.equal(givenUp.abandoned?.paymentState, "spent");
+  assert.deepEqual(givenUp.waitingOrders, { paid: 1, quote: true });
+
+  // A second blocking Live (unsettled replay) still refuses when only b-live-1 is named.
+  f.broadcast("live-2", "ended", { replayPending: true, replayUntilMs, endReason: "grace_expired", recovery: { source: 1, closing: 2, intent: { index: "00", hash: "ab" } } }, null);
+  const secondBlocked = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true, abandonLiveId: "b-live-1" });
+  assert.match(secondBlocked.code ?? "", /^web2_live_paid_replay_unsettled/);
+  assert.equal(secondBlocked.blocking?.id, "b-live-2");
+  assert.equal(secondBlocked.blocking?.replayUntil, iso);
+  assert.equal(secondBlocked.blocking?.storageFundingUntil, null);
+  assert.equal(secondBlocked.blocking?.paymentState, "spent");
+
+  // Free live active capture: only exact id passes.
+  const freePolicy = { ...f.policy, live: fixed };
+  const freeBlocked = await inspectFreeLiveState(freePolicy, now);
+  assert.equal(freeBlocked.code, "web2_live_capture_active");
+  assert.equal(freeBlocked.blocking?.id, "b-live-1");
+  assert.equal(freeBlocked.blocking?.paid, false);
+  assert.equal(freeBlocked.blocking?.paymentState, "none");
+  const freeGivenUp = await inspectFreeLiveState(freePolicy, now, { abandonLiveId: "b-live-1" });
+  assert.equal(freeGivenUp.code, null);
+  assert.equal(freeGivenUp.abandoned?.id, "b-live-1");
+  assert.equal(freeGivenUp.abandoned?.paid, false);
+
+  // State mismatch is never bypassed by abandonLiveId.
+  f.db.prepare("UPDATE live_swarm_publications SET feed_owner=?").run("00".repeat(20));
+  const mismatch = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true, abandonLiveId: "b-live-1" });
+  assert.equal(mismatch.code, "web2_live_paid_state_mismatch");
+});
+
+test("down-site live inspection separates replay expiry, unknown funding expiry, and preparing payment state", async t => {
+  const f = await database(t);
+  const replayUntilMs = now + 3_600_000;
+  const iso = new Date(replayUntilMs).toISOString();
+
+  // 1. Paid preparing broadcast without confirmed playlist: replayUntil is replay expiry,
+  //    paid storage funding expiry is unknown (null), and payment is releasable on failed start.
+  f.broadcast("prep-free", "preparing", { replayUntilMs, hostCapture: { id: "c1", lastAtMs: now } }, null);
+  const prepUnconfirmed = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true });
+  assert.equal(prepUnconfirmed.code, "web2_live_paid_capture_active");
+  assert.deepEqual(prepUnconfirmed.blocking as unknown, {
+    id: "b-prep-free", paid: true, state: "preparing", replayUntil: iso, storageFundingUntil: null, paymentState: "releasable",
+  });
+  assert.equal("storageUntil" in (prepUnconfirmed.blocking as unknown as Record<string, unknown>), false);
+
+  // 2. Paid preparing broadcast WITH a confirmed playlist event: start cannot be retired, payment is spent.
+  f.db.prepare(`INSERT INTO live_swarm_publication_events
+    (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,feed_index)
+    VALUES (?,?,1,'live.m3u8','playlist','confirmed',1,1,'0000000000000000')`).run(community, "b-prep-free");
+  const prepConfirmed = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true });
+  assert.deepEqual(prepConfirmed.blocking as unknown, {
+    id: "b-prep-free", paid: true, state: "preparing", replayUntil: iso, storageFundingUntil: null, paymentState: "spent",
+  });
+
+  // 3. Paid live broadcast: payment is spent, funding expiry is unknown (null).
+  f.db.prepare("DELETE FROM live_swarm_publication_events").run();
+  f.db.prepare("UPDATE live_broadcasts SET admission_state='live' WHERE broadcast_id='b-prep-free'").run();
+  const activeLive = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true });
+  assert.deepEqual(activeLive.blocking as unknown, {
+    id: "b-prep-free", paid: true, state: "live", replayUntil: iso, storageFundingUntil: null, paymentState: "spent",
+  });
+
+  // 4. Paid ended broadcast with unsettled replay: replayUntil is replay expiry, funding expiry is null, payment is spent.
+  f.db.prepare("UPDATE live_broadcasts SET admission_state='ended', broadcast_json=? WHERE broadcast_id='b-prep-free'")
+    .run(JSON.stringify({ replayPending: true, replayUntilMs, endReason: "grace_expired", recovery: { source: 1, closing: 2, intent: { index: "00", hash: "ab" } } }));
+  const unsettled = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true });
+  assert.match(unsettled.code ?? "", /^web2_live_paid_replay_unsettled/);
+  assert.deepEqual(unsettled.blocking as unknown, {
+    id: "b-prep-free", paid: true, state: "ended", replayUntil: iso, storageFundingUntil: null, paymentState: "spent",
+  });
+
+  // 5. Free live: paymentState is none, replayUntil is read when present, storageFundingUntil is null.
+  f.db.prepare("UPDATE live_broadcasts SET admission_state='preparing', broadcast_json=? WHERE broadcast_id='b-prep-free'")
+    .run(JSON.stringify({ replayUntilMs, hostCapture: { id: "c1", lastAtMs: now } }));
+  const freePolicy = { ...f.policy, live: fixed };
+  const freeBlocked = await inspectFreeLiveState(freePolicy, now);
+  assert.equal(freeBlocked.code, "web2_live_capture_active");
+  assert.deepEqual(freeBlocked.blocking as unknown, {
+    id: "b-prep-free", paid: false, state: "preparing", replayUntil: iso, storageFundingUntil: null, paymentState: "none",
+  });
+});
+
+test("orphan upload events without a matching live_broadcasts row refuse and cannot be bypassed by abandonLiveId", async t => {
+  const f = await database(t);
+  f.db.prepare(`INSERT INTO live_swarm_publications
+    (community_id,broadcast_id,feed_owner,feed_topic,gateway_url,next_sequence,final_sequence,created_at_ms,updated_at_ms)
+    VALUES (?,?,?,'topic',?,2,NULL,1,1)`)
+    .run(community, "orphan-live-1", feedOwner, paid.swarmGatewayUrl);
+  f.db.prepare(`INSERT INTO live_swarm_publication_events
+    (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,feed_index)
+    VALUES (?,?,1,'seg0.ts','media','uploading',128,?,NULL)`)
+    .run(community, "orphan-live-1", now);
+
+  const blocked = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true });
+  assert.equal(blocked.code, "web2_live_paid_replay_unsettled");
+  assert.equal(blocked.blocking?.id, "orphan-live-1");
+  assert.equal(blocked.blocking?.state, null);
+  assert.equal(blocked.blocking?.activeUpload, true);
+  assert.equal(blocked.abandoned, undefined);
+
+  // Even naming the exact broadcast_id in abandonLiveId MUST refuse when state is unknown/null.
+  const bypassed = await inspectPaidLiveState(f.policy, now, { allowWaitingOrders: true, abandonLiveId: "orphan-live-1" });
+  assert.equal(bypassed.code, "web2_live_paid_replay_unsettled");
+  assert.equal(bypassed.blocking?.id, "orphan-live-1");
+  assert.equal(bypassed.blocking?.state, null);
+  assert.equal(bypassed.abandoned, undefined);
+});
+
+test("a kept target.giveUpLive record parses strictly and authorizes nothing in paid or free Live checks", async t => {
+  const f = await database(t);
+  const replayUntilMs = now + 3_600_000;
+  const iso = new Date(replayUntilMs).toISOString();
+  const basePayload = {
+    id: "b-kept-1",
+    code: "web2_live_paid_capture_active" as const,
+    paid: true,
+    state: "live" as const,
+    replayUntil: iso,
+    storageFundingUntil: null,
+    paymentState: "spent" as const,
+    consequences: [
+      "Paid Live b-kept-1 is recorded as running. Giving it up ends that broadcast for good.",
+      "Payment: its payment was already used and cannot be reused.",
+    ],
+  };
+  const validGiveUp: Web2GiveUpLiveTransition = {
+    schema: "pirate.web2-live-give-up/1",
+    ...basePayload,
+    consequenceSha256: giveUpLiveConsequenceDigest(basePayload),
+    approvalNonce: "a".repeat(64),
+  };
+  assert.deepEqual(parseWeb2GiveUpLiveTransition(validGiveUp), validGiveUp);
+  assert.equal(matchesGiveUpLiveDetail(validGiveUp, {
+    id: "b-kept-1", code: "web2_live_paid_capture_active", paid: true, state: "live",
+    replayUntil: iso, storageFundingUntil: null, paymentState: "spent",
+  }), true);
+  assert.equal(matchesGiveUpLiveDetail(validGiveUp, {
+    id: "b-kept-1", code: "web2_live_paid_capture_active", paid: true, state: "preparing",
+    replayUntil: iso, storageFundingUntil: null, paymentState: "releasable",
+  }), false);
+
+  for (const bad of [
+    { ...validGiveUp, consequenceSha256: "b".repeat(64) },
+    { ...validGiveUp, state: null },
+    { ...validGiveUp, paid: false },
+    { ...validGiveUp, approvalNonce: "not-hex" },
+    { ...validGiveUp, consequences: ["mentions no id"] },
+  ]) {
+    assert.throws(() => parseWeb2GiveUpLiveTransition(bad), /web2_live_give_up_invalid/);
+  }
+
+  // Attach target.giveUpLive as kept history on an installed policy: neither paid nor free checks read it as permission.
+  f.broadcast("kept-1", "live", { replayUntilMs, hostCapture: { id: "c1", lastAtMs: now } }, null);
+  const paidWithHistory = { ...f.policy, target: { ...f.policy.target, giveUpLive: validGiveUp } };
+  await assert.rejects(requireSettledPaidLive(paidWithHistory, now), /web2_live_paid_capture_active/);
+  const downNoFlag = await inspectPaidLiveState(paidWithHistory, now, { allowWaitingOrders: true });
+  assert.equal(downNoFlag.code, "web2_live_paid_capture_active");
+  assert.equal(downNoFlag.abandoned, undefined);
+
+  const freePayload = {
+    id: "b-kept-1",
+    code: "web2_live_capture_active" as const,
+    paid: false,
+    state: "live" as const,
+    replayUntil: iso,
+    storageFundingUntil: null,
+    paymentState: "none" as const,
+    consequences: ["Free Live b-kept-1 is recorded as running. Giving it up ends that broadcast for good."],
+  };
+  const freeGiveUp: Web2GiveUpLiveTransition = {
+    schema: "pirate.web2-live-give-up/1",
+    ...freePayload,
+    consequenceSha256: giveUpLiveConsequenceDigest(freePayload),
+    approvalNonce: "c".repeat(64),
+  };
+  const freeWithHistory = { ...f.policy, live: fixed, target: { ...f.policy.target, giveUpLive: freeGiveUp } };
+  await assert.rejects(requireNoFreeLive(freeWithHistory, now), /web2_live_capture_active/);
+  const freeNoFlag = await inspectFreeLiveState(freeWithHistory, now);
+  assert.equal(freeNoFlag.code, "web2_live_capture_active");
+  assert.equal(freeNoFlag.abandoned, undefined);
 });

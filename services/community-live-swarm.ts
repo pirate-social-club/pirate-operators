@@ -323,6 +323,37 @@ function coverPieces(text: string, added = text) {
 }
 
 const cannotClose = new Set<string>();
+const recoveryFailures = new Set<string>();
+function recoveryFailureCause(error: unknown): string {
+  if (error instanceof CommunityError && /^[a-z][a-z0-9_]{0,63}$/.test(error.code)) return error.code;
+  const status = (error as { status?: unknown } | null)?.status;
+  if (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599) return `http_${status}`;
+  const message = error instanceof Error ? error.message : "";
+  const cause = error instanceof Error && "cause" in error ? (error as { cause?: unknown }).cause : undefined;
+  const causeMessage = cause instanceof Error ? cause.message : "";
+  const text = `${message}\n${causeMessage}`;
+  if (message.startsWith("swarm_reference_missing:")) return "swarm_reference_missing";
+  if (/^(?:swarm|live|invalid_swarm)_[a-z0-9_]{1,60}$/.test(message)) return message;
+  if (/UNIQUE constraint failed|SQLITE_CONSTRAINT_UNIQUE|SQLITE_CONSTRAINT_PRIMARYKEY/i.test(text)) return "db_unique_constraint";
+  if (/SQLITE_CONSTRAINT|constraint failed/i.test(text)) return "db_constraint";
+  if (/SQLITE_BUSY|database is locked/i.test(text)) return "db_busy";
+  if (/SQLITE_FULL|database or disk is full/i.test(text)) return "db_full";
+  if (/D1_ERROR|SQLITE_/i.test(text)) return "db_error";
+  const name = error instanceof Error ? error.name : "";
+  if (name === "AbortError" || name === "TimeoutError" || /timed? ?out/i.test(text)) return "timeout";
+  const code = (error as { code?: unknown } | null)?.code;
+  if (name === "TypeError" || (typeof code === "string" && /^E(?:CONNREFUSED|CONNRESET|TIMEDOUT|NOTFOUND|PIPE|AI_AGAIN|HOSTUNREACH|NETUNREACH)$/.test(code)))
+    return "network_error";
+  return "unexpected_error";
+}
+function logRecoveryFailure(broadcastId: string, error: unknown) {
+  const cause = recoveryFailureCause(error);
+  const key = `${broadcastId}:${cause}`;
+  if (recoveryFailures.has(key)) return;
+  if (recoveryFailures.size >= 1024) recoveryFailures.clear();
+  recoveryFailures.add(key);
+  console.error(JSON.stringify({ level: "error", event: "live_recovery_round_failed", broadcastId, cause }));
+}
 
 function rewritePlaylist(text: string, referenceFor: (path: string) => string | undefined, gatewayUrl: string) {
   const gateway = gatewayUrl.replace(/\/+$/, "");
@@ -2546,15 +2577,26 @@ export function createSwarmLiveTransport(
     // those after it cannot follow a gap.
     const lost = snapshot.rows.filter(row => row.kind === "media" &&
       Number(/^segment-(\d+)\.m4s$/.exec(row.path)?.[1]) > offset).length;
+    // A skipped or failed host close with identical bytes holds the ingest unique
+    // index; remove only that unindexed row inside the same fenced batch so the
+    // confirmed closing row stays at boundary.closing above all media sequences.
+    const replaceDuplicate = db.prepare(
+      `DELETE FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND path='live.m3u8' AND kind='playlist'
+         AND status IN ('skipped','failed') AND feed_index IS NULL AND ingest_sha256=?
+         AND EXISTS (SELECT 1 FROM live_broadcasts WHERE community_id=? AND broadcast_id=? AND revision=?)
+         AND EXISTS (SELECT 1 FROM live_swarm_publications WHERE community_id=? AND broadcast_id=? AND final_sequence IS NULL)`,
+    ).bind(...args, digest, ...args, revision, ...args);
     const journal = db.prepare(
       `INSERT INTO live_swarm_publication_events
        (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,confirmed_at_ms,attempts,
         ingest_sha256,feed_index,payload_sha256)
        SELECT ?,?,?,'live.m3u8','playlist','confirmed',?,?,?,1,?,?,?
-       WHERE EXISTS (SELECT 1 FROM live_broadcasts WHERE community_id=? AND broadcast_id=? AND revision=?)`,
-    ).bind(...args, sequence, body.byteLength, broadcast.endedAtMs!, now, digest, intent.index, intent.hash, ...args, revision);
+       WHERE EXISTS (SELECT 1 FROM live_broadcasts WHERE community_id=? AND broadcast_id=? AND revision=?)
+         AND EXISTS (SELECT 1 FROM live_swarm_publications WHERE community_id=? AND broadcast_id=? AND final_sequence IS NULL)`,
+    ).bind(...args, sequence, body.byteLength, broadcast.endedAtMs!, now, digest, intent.index, intent.hash, ...args, revision, ...args);
     const settled = await db.batch([
-      ...(alreadyClosed ? [] : [journal]),
+      ...(alreadyClosed ? [] : [replaceDuplicate, journal]),
       db.prepare(
         `UPDATE live_swarm_publications SET final_sequence=?, final_feed_index=?, final_payload_sha256=?,
            final_confirmed_at_ms=?, next_sequence=MAX(next_sequence,?), final_error=NULL, updated_at_ms=?
@@ -2636,10 +2678,14 @@ export function createSwarmLiveTransport(
     if (scheduled) {
       if (scheduledExhausted()) return;
       if (broadcast.replayPending) {
-        await finishExpired(broadcast, Number(row.revision)).catch(() => undefined);
+        await finishExpired(broadcast, Number(row.revision)).catch((error) => {
+          logRecoveryFailure(broadcast.id, error);
+        });
       } else if (broadcast.hostCapture && captureExpired(broadcast.hostCapture, Date.now())) {
         await ensurePublication(broadcast);
-        await expireCapture(broadcast, Number(row.revision), row.admission_state === "live").catch(() => undefined);
+        await expireCapture(broadcast, Number(row.revision), row.admission_state === "live").catch((error) => {
+          logRecoveryFailure(broadcast.id, error);
+        });
       }
       // Move any still-pending replay behind older ones so no replay starves
       // behind a multi-round backlog, hanging storage, or closing backoff.
@@ -2651,12 +2697,17 @@ export function createSwarmLiveTransport(
       return;
     }
     if (broadcast.replayPending) {
-      await finishExpired(broadcast, Number(row.revision)).catch(() => undefined);
+      await finishExpired(broadcast, Number(row.revision)).catch((error) => {
+        logRecoveryFailure(broadcast.id, error);
+      });
       return;
     }
     const state = await ensurePublication(broadcast);
     if (broadcast.hostCapture && captureExpired(broadcast.hostCapture, Date.now())) {
-      if (await expireCapture(broadcast, Number(row.revision), row.admission_state === "live").catch(() => true)) return;
+      if (await expireCapture(broadcast, Number(row.revision), row.admission_state === "live").catch((error) => {
+        logRecoveryFailure(broadcast.id, error);
+        return true;
+      })) return;
     }
     const unfinished = await db.prepare(
       `SELECT MIN(received_at_ms) AS received_at_ms, COUNT(*) AS count FROM live_swarm_publication_events

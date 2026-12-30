@@ -7,11 +7,12 @@ import type { TLSSocket } from "node:tls";
 import type { applicationPools } from "./phone-entrance.ts";
 import { request } from "node:https";
 import {
-  actionPrefix, liveEndPattern, liveResumePattern, memberAction, partHeader, partBytes, restartHeader, temporaryUploadStatus,
+  actionPrefix, liveEndPattern, liveResumePattern, memberAction, partHeader, partBytes, restartHeader, songEngagementPattern, temporaryUploadStatus,
 } from "../../packages/community/member-actions.ts";
 import type { PublicIngress } from "./public-ingress.ts";
 
-const liveEnd = new RegExp(liveEndPattern), liveResume = new RegExp(liveResumePattern);
+const liveEnd = new RegExp(liveEndPattern), liveResume = new RegExp(liveResumePattern),
+  songEngagement = new RegExp(songEngagementPattern);
 
 // Match the service's Resume body for timing only. The service still owns
 // validation and the decision whether this capture can take over.
@@ -19,6 +20,15 @@ function resumeBody(chunks: Buffer[]) {
   try {
     const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
     return Number.isSafeInteger(value?.revision) && Object.hasOwn(value, "revision") && Object.keys(value).length === 1;
+  } catch { return false; }
+}
+
+// Match the palm-check body for timing only. The service still owns
+// validation and verification decisions.
+function songVerificationBody(chunks: Buffer[]) {
+  try {
+    const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
+    return value !== null && typeof value === "object" && (value.verification === "open" || value.verification === "poll");
   } catch { return false; }
 }
 
@@ -91,7 +101,15 @@ interface Transfer {
 
 export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof applicationPools>>, communityId: string,
   times: ActionTimes = actionTimes) {
-  const accounts = new Map<string, number>(), transfers = new Map<string, Transfer>();
+  const accounts = new Map<string, number>(), clipAccounts = new Map<string, number>(),
+    profileAccounts = new Map<string, number>(), profilePeers = new Map<string, number>(),
+    transfers = new Map<string, Transfer>();
+  const startedAt = Date.now(), seen = new Set<string>();
+  function markSeen(id: string) {
+    seen.delete(id);
+    if (seen.size >= 512) seen.delete(seen.keys().next().value!);
+    seen.add(id);
+  }
   // A failed stream leaves only a restart instruction. Never retain
   // temporary responses, file bytes, the upstream request or the bearer.
   const outcomes = new Map<string, Outcome & { expiry: NodeJS.Timeout }>();
@@ -115,21 +133,43 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
   // live.m3u8 and master.m3u8, or four waiting followers plus a playlist and the
   // missing piece) at ~288 MiB worst-case, keeping total upload RSS under 2 GiB
   // of the site's 8 GiB.
-  const ordinaryLimit = 6, hostLimit = 6, hostPlace = "live";
-  let active = 0;
-  function takePlace(place: string) {
-    const count = accounts.get(place) ?? 0, ordinary = active - (accounts.get(hostPlace) ?? 0);
-    if (place === hostPlace ? count >= hostLimit : count >= 2 || ordinary >= ordinaryLimit) return;
-    accounts.set(place, count + 1);
-    active++;
+  // Study voice clips are at most 512 KiB in memory; they take their own
+  // per-account bucket (2 per account, bounded globally by limits.short) so
+  // clips never compete with the 6 ordinary media slots or an account's 2.
+  // Profile saves (PUT profile/owner, up to 7 MiB; name saves < 1 KiB) get
+  // 6 places of their own (1 per account, at most half = 3 per address) so
+  // videos never block new members and one address cannot take all places.
+  const ordinaryLimit = 6, hostLimit = 6, profileLimit = 6, profilePerPeer = 3, hostPlace = "live";
+  let ordinary = 0, profile = 0;
+  function takePlace(place: string, kind: "ordinary" | "host" | "clip" | "profile" = "ordinary", peer?: string) {
+    const map = kind === "clip" ? clipAccounts : kind === "profile" ? profileAccounts : accounts;
+    const count = map.get(place) ?? 0;
+    const peerCount = kind === "profile" && peer ? (profilePeers.get(peer) ?? 0) : 0;
+    if (kind === "host" ? count >= hostLimit : kind === "clip" ? count >= 2 :
+      kind === "profile" ? count >= 1 || profile >= profileLimit || peerCount >= profilePerPeer :
+      count >= 2 || ordinary >= ordinaryLimit) return;
+    map.set(place, count + 1);
+    if (kind === "ordinary") ordinary++;
+    else if (kind === "profile") {
+      profile++;
+      if (peer) profilePeers.set(peer, peerCount + 1);
+    }
     let held = true;
     return () => {
       if (!held) return;
       held = false;
-      active--;
-      const remaining = accounts.get(place)! - 1;
-      if (remaining) accounts.set(place, remaining);
-      else accounts.delete(place);
+      if (kind === "ordinary") ordinary--;
+      else if (kind === "profile") {
+        profile--;
+        if (peer) {
+          const left = profilePeers.get(peer)! - 1;
+          if (left) profilePeers.set(peer, left);
+          else profilePeers.delete(peer);
+        }
+      }
+      const remaining = map.get(place)! - 1;
+      if (remaining) map.set(place, remaining);
+      else map.delete(place);
     };
   }
   // The one request of each finished upload that waits for its answer or
@@ -164,7 +204,10 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     if (upload !== fileSocket) return refuse(403);
     const limit = preflight ? 0 : route.limit;
     if ((!limit && headers.has("transfer-encoding")) || Number(headers.get("content-length")) > limit) return refuse(413);
-    res.setTimeout(upload ? times.idleMs : times.controlMs, () => res.destroy());
+    // Let idle/pace send a 409/503 refusal at idleMs before the raw socket
+    // timeout destroys upload.sock without a response (which leaves Caddy's
+    // reverse_proxy waiting on the stalled client body).
+    res.setTimeout(upload ? times.idleMs * 2 : times.controlMs, () => res.destroy());
     res.setHeader("Access-Control-Allow-Origin", origin);
     const { answer } = route;
     res.setHeader("Access-Control-Expose-Headers", [...answer.fields, ...(upload ? [restartHeader] : [])].join(", "));
@@ -180,10 +223,11 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     const cancel = () => res.destroy();
     signal.addEventListener("abort", cancel, { once: true });
     res.once("close", () => signal.removeEventListener("abort", cancel));
+    const hostRoute = path.startsWith(actionPrefix + "live/broadcast/");
     const connect = (target: string, verb: string, fields: string[], expected = answer) => {
       pool.signal.throwIfAborted();
       const upstream = request(p.upstream, {
-        path: target, method: verb, agent: pool.agent, signal: pool.signal,
+        path: target, method: verb, agent: hostRoute ? pool.hostAgent : pool.agent, signal: pool.signal,
         headers: {
           Host: new URL(p.origin).host, "X-Pirate-Setup-Peer": "external", "Accept-Encoding": "identity",
           Origin: origin, ...Object.fromEntries(fields.map(key => [key, headers.get(key)!])),
@@ -213,12 +257,14 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       const { upstream, done } = connect(path, method, preflight ? check : route.fields);
       res.once("close", () => upstream.destroy());
       const resume: Buffer[] | undefined = method === "POST" && liveResume.test(path) ? [] : undefined;
+      const palmCheck: Buffer[] | undefined = method === "POST" && songEngagement.test(path) ? [] : undefined;
       if (limit) {
         let size = 0;
         for await (const chunk of req) {
           size += chunk.length;
           if (size > limit) return refuse(413);
           resume?.push(chunk);
+          palmCheck?.push(chunk);
           if (!upstream.write(chunk)) await once(upstream, "drain");
         }
       }
@@ -226,6 +272,11 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       // timer in place until the bounded request has gone upstream.
       if (resume && resumeBody(resume)) upstream.once("finish", () => {
         if (!res.destroyed && !res.writableEnded) res.setTimeout(30_000);
+      });
+      // A palm check may wait up to 15 s for the bridge and 15 s for the
+      // verifier (30 s total), matching the page's 35 s answerLimit.
+      if (palmCheck && songVerificationBody(palmCheck)) upstream.once("finish", () => {
+        if (!res.destroyed && !res.writableEnded) res.setTimeout(35_000);
       });
       upstream.end();
       // Finalizing a progressing playlist can take 60 s. Only the accepted
@@ -258,17 +309,28 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       check.upstream.end();
       return check.done;
     };
-    const checkOwner = () => ask("profile/owner");
-    function accountId(reply: Reply): string {
-      const account = JSON.parse(reply.bytes.toString());
-      assert(account.communityId === communityId && typeof account.accountId === "string" && account.accountId);
-      return account.accountId;
-    }
+    const askLiveOwner = (broadcast: string) => {
+      const check = connect(actionPrefix + broadcast + "/owner", "GET", ["authorization"],
+        { type: "application/json", fields: ["date", "retry-after"], limit: 1024 * 1024 });
+      res.once("close", () => check.upstream.destroy());
+      check.upstream.end();
+      return check.done;
+    };
     // The application answers this only for the wallet that may go live. Any
     // other sender of a Live file competes for the ordinary places.
-    const live = headers.has("x-live-capture");
-    const [owner, host] = await Promise.all([checkOwner(),
-      live && ask("live/active").then(reply => reply.status === 200, () => false)]);
+    const live = headers.has("x-live-capture"), clip = headers.has("x-study-duration-ms"),
+      profileSave = path === actionPrefix + "profile/owner",
+      peer = headers.get("x-phone-peer") ?? req.socket.remoteAddress ?? "peer";
+    const liveBroadcast = live && path.startsWith(actionPrefix)
+      ? /^(live\/broadcast\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/file\/[^/]+$/.exec(path.slice(actionPrefix.length))?.[1]
+      : undefined;
+    const checkOwner = () => liveBroadcast ? askLiveOwner(liveBroadcast) : ask("profile/owner");
+    function ownerInfo(reply: Reply): { accountId: string; running: boolean } {
+      const account = JSON.parse(reply.bytes.toString());
+      assert(account?.communityId === communityId && typeof account.accountId === "string" && account.accountId);
+      return { accountId: account.accountId, running: account.running === true };
+    }
+    const owner = await checkOwner();
     if (signal.aborted) return;
     if (owner.status !== 200) {
       if ([401, 403, 409].includes(owner.status)) {
@@ -278,12 +340,18 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       return refuse(owner.status);
     }
     if (res.destroyed) return;
-    const key = accountId(owner);
+    const { accountId: key, running: host } = ownerInfo(owner);
     let flow = part && transfers.get(identity);
     let free: (() => void) | undefined;
     const end = (status: number) => {
       free?.();
-      if (!res.headersSent && !res.destroyed) refuse(status);
+      const socket = req.socket;
+      if (!res.headersSent && !res.destroyed) {
+        res.once("finish", () => setImmediate(() => socket?.destroy()));
+        refuse(status);
+      } else {
+        socket?.destroy();
+      }
     };
     res.once("close", () => {
       free?.();
@@ -316,10 +384,21 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       res.setHeader(restartHeader, "1");
       return refuse(503);
     }
-    if (!receipt && !flow && offset) return refuse(409);
+    if (!receipt && !flow && offset) {
+      if (!seen.has(identity) && Date.now() - startedAt < times.idleMs) {
+        // The server restarted during a multi-part upload. Tell old and new pages
+        // to restart this PUT from byte 0 into the same reservation.
+        res.setHeader(restartHeader, "1");
+        return refuse(503);
+      }
+      return refuse(409);
+    }
     if (flow?.partPending) return refuse(503);
     if (!flow && !receipt) {
       if (live && (!part || !total)) return refuse(400);
+      // A Study voice clip is at most 512 KiB (< partBytes) and always fits in
+      // one request; never leave a partial clip open after its HTTP request ends.
+      if (clip && part && (offset !== 0 || (length && length !== total))) return refuse(400);
       // A new attempt for the same Live file by the same owner supersedes any
       // earlier lingering transfer of that path and frees its place at once.
       const liveKey = live ? JSON.stringify([origin, path, key]) : undefined;
@@ -328,7 +407,8 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
           if (earlier.liveKey === liveKey) earlier.release(503);
         }
       }
-      const leave = takePlace(host ? hostPlace : key);
+      const leave = takePlace(host ? hostPlace : key,
+        host ? "host" : clip ? "clip" : profileSave ? "profile" : "ordinary", peer);
       if (!leave) return busy();
       const { upstream, done } = connect(path, method, route.fields);
       // Live checks the whole file size before accepting its media stream.
@@ -354,6 +434,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       flow = { upstream, done, received: 0, lastOffset: 0, owner: key, liveKey, total, hashes: new Map(), partPending: false, idle, fresh: 0, release };
       if (part) {
         forget(identity);
+        markSeen(identity);
         transfers.set(identity, flow);
       }
       // Between parts no incoming request owns this transfer. Release
@@ -363,6 +444,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       // consuming the whole PUT. Save that answer even between parts.
       const current = flow;
       function finish(reply?: Reply) {
+        if (!part && reply) current.stop = undefined;
         if (part && !closed && current.received) {
           const { lastOffset, received } = current;
           const receipt = reply && !temporaryUploadStatus(reply.status)
@@ -377,6 +459,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     // Older callers send a single stream, without the part protocol.
     if (!part) {
       const transfer = flow!;
+      transfer.stop = end;
       res.once("close", () => transfer.release());
       const stream = async () => {
         for await (const chunk of req) {
@@ -385,12 +468,17 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
           progress(transfer, chunk.length);
           if (!transfer.upstream.write(chunk)) await once(transfer.upstream, "drain");
         }
+        transfer.stop = undefined;
         transfer.idle.refresh();
         transfer.upstream.end();
         return transfer.done;
       };
-      const reply = await Promise.race([stream(), transfer.done]);
-      if (reply) send(reply);
+      try {
+        const reply = await Promise.race([stream(), transfer.done]);
+        if (reply) send(reply);
+      } finally {
+        transfer.stop = undefined;
+      }
       return;
     }
     // A dropped request discards just its unfinished part. The upstream PUT
@@ -414,7 +502,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
         refuse(409);
         return false;
       }
-      const status = current.status === 200 && accountId(current) !== key ? 409 : current.status;
+      const status = current.status === 200 && ownerInfo(current).accountId !== key ? 409 : current.status;
       if (status === 200) return true;
       if ([401, 403, 409].includes(status)) {
         if (live) selected.release();
@@ -430,7 +518,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       // A piece of a finished upload is read into memory as well. It counts
       // as an ordinary upload, except for the host of a Live.
       newest();
-      free = host ? undefined : takePlace(key);
+      free = host ? undefined : takePlace(key, clip ? "clip" : profileSave ? "profile" : "ordinary", peer);
       if (!host && !free) return busy();
     }
     // Any piece must keep the pace, whether or not its transfer goes on.
@@ -442,7 +530,13 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     const onLiveAbort = () => {
       if (live && flow && !flow.hashes.size && flow.received < flow.total) flow.release();
     };
+    // An interrupted Study clip must not outlive its HTTP request, so the
+    // entrance's per-address and site limits keep bounding active clips.
+    const onClipAbort = () => {
+      if (clip && flow && !res.writableEnded) flow.release();
+    };
     if (live && flow) res.once("close", onLiveAbort);
+    if (clip && flow) res.once("close", onClipAbort);
     try {
       const buffer = Buffer.allocUnsafe(length || Math.min(partBytes, total - offset));
       let size = 0;
@@ -463,7 +557,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       if (signal.aborted || res.headersSent) return;
       keep();
       if (flow) flow.stop = undefined;
-      if (!size || (length && size !== length)) return refuse(400);
+      if (!size || (length && size !== length) || (clip && size !== total)) return refuse(400);
       const bytes = buffer.subarray(0, size);
       const hash = createHash("sha256").update(bytes).digest("hex");
       if (flow && duplicate) {
@@ -512,6 +606,8 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     } finally {
       clearTimeout(pace);
       res.off("close", onLiveAbort);
+      res.off("close", onClipAbort);
+      if (clip && flow) flow.release();
       if (flow) {
         flow.partPending = false;
         flow.stop = undefined;
@@ -521,5 +617,6 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
   return { serve, close() {
     for (const flow of transfers.values()) flow.release();
     for (const id of outcomes.keys()) forget(id);
+    seen.clear();
   } };
 }

@@ -32,7 +32,13 @@ async function installation(overrides: Partial<RewardsProfile> = { ...group, dra
 
   const profile = f.store.profile, sender = anchorWallet(profile);
   const blocks = [{ ms: f.now() - MINUTE, txs: [] as Mined[] }];
-  const chain = { drop: false, lost: false, revert: false, pruned: false, safeLag: 0, count: 7, baseFee: 1_000_000 };
+  const chain: {
+    drop: boolean; lost: boolean; revert: boolean; pruned: boolean; safeLag: number; count: number; baseFee: number;
+    hideTxByHash?: { hash: Hex; after: number };
+    earlyTx?: "null" | "ff";
+    corruptTx?: (tx: Record<string, unknown>) => void;
+    corruptReceipt?: (receipt: Record<string, unknown>) => void;
+  } = { drop: false, lost: false, revert: false, pruned: false, safeLag: 0, count: 7, baseFee: 1_000_000 };
   let pool: Mined[] = [];
   const sends: string[] = [];
   const mine = (extra: Mined[] = []) => {
@@ -73,14 +79,27 @@ async function installation(overrides: Partial<RewardsProfile> = { ...group, dra
       }
       case "eth_getTransactionByHash": {
         const tx = find();
-        if (tx) result = { ...place(tx), hash: tx.hash, chainId: "0x18c7", value: "0x0",
-          nonce: numberToHex(tx.nonce), input: tx.data };
+        const hidden = tx && chain.hideTxByHash?.hash === tx.hash && chain.hideTxByHash.after-- <= 0;
+        if (tx && !hidden) {
+          const reply: Record<string, unknown> = { ...place(tx), hash: tx.hash, chainId: "0x18c7", value: "0x0",
+            nonce: numberToHex(tx.nonce), input: tx.data };
+          if (chain.earlyTx) {
+            reply.blockHash = chain.earlyTx === "ff" ? `0x${"f".repeat(64)}` : null;
+            reply.blockNumber = null;
+            reply.transactionIndex = null;
+          }
+          if (tx.nonce === 8) chain.corruptTx?.(reply);
+          result = reply;
+        }
         break;
       }
       case "eth_getTransactionReceipt": {
         const tx = find();
-        if (tx?.block !== undefined)
-          result = { ...place(tx), transactionHash: tx.hash, status: tx.reverted ? "0x0" : "0x1" };
+        if (tx?.block !== undefined) {
+          const reply: Record<string, unknown> = { ...place(tx), transactionHash: tx.hash, status: tx.reverted ? "0x0" : "0x1" };
+          if (tx.nonce === 8) chain.corruptReceipt?.(reply);
+          result = reply;
+        }
         break;
       }
       case "eth_sendRawTransaction": {
@@ -570,12 +589,272 @@ for (const carries of ["another roster", "the frozen commitment"]) {
     const valid = carries === "the frozen commitment";
     f.foreign(8, (valid ? seal : rewardHash(5)) as Hex);
     f.at(f.beforeMs + 5 * MINUTE);
-    assert.equal((await f.tick()).phase, valid ? "settled" : "missed");
-    if (valid) assert.equal(JSON.parse((await f.store.offer("drawing_01")).settlement_evidence!)
-      .seal.transactionHash, rewardHash(666));
-    else assert.equal(await f.held(), "0");
+    if (valid) {
+      assert.equal((await f.tick()).phase, "settled");
+      assert.equal(JSON.parse((await f.store.offer("drawing_01")).settlement_evidence!)
+        .seal.transactionHash, rewardHash(666));
+    } else {
+      // Any timely 32-byte self-call that is not our seal always holds, even with an own seal intent.
+      await assert.rejects(f.tick(), /reward_seal_found_on_chain/);
+      assert.deepEqual(
+        await f.call("GET", "/drawings").then((s) => [s.phase, s.next, s.reason]),
+        ["blocked", "wait", "seal_on_chain"],
+      );
+      assert.equal(await f.held(), "500");
+    }
   });
 }
+
+suite("a timely on-chain seal after a copy return holds the round instead of marking it missed", async (f) => {
+  await f.attached();
+  // Live server closed and sealed in time; restored copy still sees state='open' with no seal intent.
+  f.at(f.terms.cutoffAt + MINUTE);
+  f.foreign(8, rewardHash(99) as Hex);
+  f.at(f.beforeMs + 5 * MINUTE);
+
+  const seen = await f.call("GET", "/drawings");
+  assert.deepEqual([seen.phase, seen.next, seen.reason], ["blocked", "wait", "seal_on_chain"]);
+  await assert.rejects(f.tick(), /reward_seal_found_on_chain/);
+  assert.equal((await f.act("recover", "drawing_01", 409)).error, "reward_seal_found_on_chain");
+
+  const [opening] = await f.intents();
+  const { terms_json } = (await f.db.prepare(
+    "SELECT terms_json FROM reward_drawing_intents WHERE kind='open'",
+  ).first<{ terms_json: string }>())!;
+  await assert.rejects(
+    new RewardOffers(f.store, f.sources(), f.now).resolveMissed(
+      { ...JSON.parse(terms_json), purchaseHash: opening.hash },
+      rewardHash(666),
+    ),
+    /reward_anchor_disposition/,
+  );
+  assert.equal((await f.store.offer("drawing_01")).state, "open");
+  assert.equal(await f.held(), "500");
+
+  // Silent or pruned chain also waits and never marks the round missed.
+  f.chain.pruned = true;
+  await assert.rejects(f.tick());
+  assert.equal((await f.store.offer("drawing_01")).state, "open");
+  assert.equal(await f.held(), "500");
+});
+
+suite("a timely on-chain seal before the deadline stops a restored copy from re-closing", async (f) => {
+  await f.attached();
+  f.at(f.terms.cutoffAt + MINUTE);
+  f.foreign(8, rewardHash(99) as Hex);
+  f.at(f.terms.cutoffAt + 2 * MINUTE);
+
+  const seen = await f.call("GET", "/drawings");
+  assert.deepEqual([seen.phase, seen.next, seen.reason], ["blocked", "wait", "seal_on_chain"]);
+  await assert.rejects(f.tick(), /reward_seal_found_on_chain/);
+  assert.equal((await f.store.offer("drawing_01")).state, "open");
+  assert.equal(await f.held(), "500");
+});
+
+suite("a restored open copy holds when the original seal is mined but unsafe, then safe", async (f) => {
+  await f.attached();
+  f.at(f.terms.cutoffAt + MINUTE);
+  f.chain.safeLag = 1;
+  f.foreign(8, rewardHash(99) as Hex);
+  f.setNow(f.terms.cutoffAt + 2 * MINUTE);
+
+  // Nonce 8 is used on latest but not yet safe: must not close or sign.
+  const waiting = await f.call("GET", "/drawings");
+  assert.deepEqual([waiting.phase, waiting.next], ["blocked", "wait"]);
+  assert.equal((await f.tick()).phase, "blocked");
+  assert.equal((await f.store.offer("drawing_01")).state, "open");
+  assert.deepEqual((await f.intents()).map((i) => i.kind), ["open"]);
+  assert.equal(await f.held(), "500");
+
+  // Once the block becomes safe, the timely seal holds the round with seal_on_chain.
+  f.chain.safeLag = 0;
+  const held = await f.call("GET", "/drawings");
+  assert.deepEqual([held.phase, held.next, held.reason], ["blocked", "wait", "seal_on_chain"]);
+  await assert.rejects(f.tick(), /reward_seal_found_on_chain/);
+  assert.equal((await f.store.offer("drawing_01")).state, "open");
+  assert.equal(await f.held(), "500");
+});
+
+for (const [label, badInput] of [
+  ["odd-length hex", "0x123"],
+  ["missing input", null],
+] as const) {
+  suite("malformed seal transaction input (" + label + ") waits and never marks missed", async (f) => {
+    await f.attached();
+    f.at(f.terms.cutoffAt + MINUTE);
+    f.foreign(8, badInput as unknown as Hex);
+    f.at(f.beforeMs + 5 * MINUTE);
+    await assert.rejects(f.tick(), /reward_anchor_receipt/);
+    assert.equal((await f.store.offer("drawing_01")).state, "open");
+    assert.equal(await f.held(), "500");
+  });
+}
+
+suite("an ordinary round on a quiet chain still closes and seals on the first cutoff tick", async (f) => {
+  await f.attached();
+  f.at(f.terms.cutoffAt);
+  const sealing = await f.tick();
+  assert.equal(sealing.phase, "sealing");
+  assert.equal((await f.store.offer("drawing_01")).state, "closed");
+  assert.deepEqual((await f.intents()).map((i) => i.kind), ["open", "seal"]);
+  f.mine();
+  assert.equal((await f.tick()).phase, "sealed");
+});
+
+suite("every missing or malformed transaction or receipt field waits and never marks no_prize", async (f) => {
+  await f.attached();
+  f.at(f.terms.cutoffAt + MINUTE);
+  f.foreign(8, rewardHash(99) as Hex);
+  f.at(f.beforeMs + 5 * MINUTE);
+  const txMutations: [string, (tx: Record<string, unknown>) => void][] = [
+    ["tx.chainId missing", (tx) => { delete tx.chainId; }],
+    ["tx.chainId malformed", (tx) => { tx.chainId = "0x1"; }],
+    ["tx.hash missing", (tx) => { delete tx.hash; }],
+    ["tx.from missing", (tx) => { delete tx.from; }],
+    ["tx.from malformed", (tx) => { tx.from = "0x1234"; }],
+    ["tx.to missing", (tx) => { delete tx.to; }],
+    ["tx.to null without contractAddress", (tx) => { tx.to = null; }],
+    ["tx.to malformed", (tx) => { tx.to = "0x1234"; }],
+    ["tx.value missing", (tx) => { delete tx.value; }],
+    ["tx.value malformed", (tx) => { tx.value = "0x00"; }],
+    ["tx.value > 256 bits", (tx) => { tx.value = "0x1" + "0".repeat(64); }],
+    ["tx.input missing", (tx) => { delete tx.input; }],
+    ["tx.input malformed", (tx) => { tx.input = "0x123"; }],
+    ["tx.nonce missing", (tx) => { delete tx.nonce; }],
+    ["tx.nonce malformed", (tx) => { tx.nonce = "0x08"; }],
+    ["tx.nonce > 256 bits", (tx) => { tx.nonce = "0x1" + "0".repeat(64); }],
+    ["tx.blockNumber missing", (tx) => { delete tx.blockNumber; }],
+    ["tx.blockNumber malformed", (tx) => { tx.blockNumber = "not-hex"; }],
+    ["tx.blockHash missing", (tx) => { delete tx.blockHash; }],
+    ["tx.blockHash malformed", (tx) => { tx.blockHash = "0x1234"; }],
+    ["tx.transactionIndex missing", (tx) => { delete tx.transactionIndex; }],
+    ["tx.transactionIndex malformed", (tx) => { tx.transactionIndex = "0x99"; }],
+  ];
+  for (const [label, mutate] of txMutations) {
+    f.chain.corruptTx = mutate;
+    f.chain.corruptReceipt = label === "tx.to missing"
+      ? (r) => { delete r.to; }
+      : label === "tx.to null without contractAddress"
+        ? (r) => { r.to = null; }
+        : undefined;
+    await assert.rejects(f.tick(), /reward_anchor_/, label);
+    assert.equal((await f.store.offer("drawing_01")).state, "open", label);
+    assert.equal(await f.held(), "500", label);
+  }
+  f.chain.corruptTx = undefined;
+  const receiptMutations: [string, (r: Record<string, unknown>) => void][] = [
+    ["receipt.transactionHash missing", (r) => { delete r.transactionHash; }],
+    ["receipt.status missing", (r) => { delete r.status; }],
+    ["receipt.status malformed", (r) => { r.status = "0x2"; }],
+    ["receipt.from missing", (r) => { delete r.from; }],
+    ["receipt.to missing", (r) => { delete r.to; }],
+    ["receipt.to malformed", (r) => { r.to = "0x1234"; }],
+    ["receipt.blockNumber missing", (r) => { delete r.blockNumber; }],
+    ["receipt.blockNumber > 256 bits", (r) => { r.blockNumber = "0x1" + "0".repeat(64); }],
+    ["receipt.blockHash missing", (r) => { delete r.blockHash; }],
+    ["receipt.transactionIndex missing", (r) => { delete r.transactionIndex; }],
+    ["receipt.transactionIndex > 256 bits", (r) => { r.transactionIndex = "0x1" + "0".repeat(64); }],
+  ];
+  for (const [label, mutate] of receiptMutations) {
+    f.chain.corruptReceipt = mutate;
+    await assert.rejects(f.tick(), /reward_anchor_/, label);
+    assert.equal((await f.store.offer("drawing_01")).state, "open", label);
+    assert.equal(await f.held(), "500", label);
+  }
+  f.chain.corruptReceipt = undefined;
+});
+
+suite("a spent nonce returning foreign without proof holds and never closes, and a post-spend close holds", async (f) => {
+  await f.attached();
+  f.at(f.terms.cutoffAt + MINUTE);
+  f.foreign(8, rewardHash(99) as Hex);
+  f.at(f.terms.cutoffAt + 2 * MINUTE);
+
+  // Spender finds hash (1st lookup succeeds), then sight(nonce, hash) gets null -> foreign without proof.
+  f.chain.hideTxByHash = { hash: rewardHash(666) as Hex, after: 1 };
+  assert.equal((await f.tick()).phase, "blocked");
+  assert.equal((await f.store.offer("drawing_01")).state, "open");
+  assert.equal(await f.held(), "500");
+
+  // Even if the row was closed locally after the nonce was spent (with no own seal intent),
+  // a differing timely seal on chain still holds and never marks no_prize.
+  f.chain.hideTxByHash = undefined;
+  await new RewardOffers(f.store, f.sources(), f.now).close("drawing_01");
+  assert.equal((await f.store.offer("drawing_01")).state, "closed");
+  await assert.rejects(f.tick(), /reward_seal_found_on_chain/);
+  assert.equal((await f.store.offer("drawing_01")).state, "closed");
+  assert.equal(await f.held(), "500");
+});
+
+for (const mode of ["null", "ff"] as const) {
+  suite("an ordinary round from opening to seal passes with MegaETH early tx place (" + mode + ")", async (f) => {
+    f.chain.earlyTx = mode;
+    await f.open();
+    f.mine();
+    assert.equal((await f.tick()).phase, "open");
+    f.at(f.terms.cutoffAt);
+    assert.equal((await f.tick()).phase, "sealing");
+    f.mine();
+    assert.equal((await f.tick()).phase, "sealed");
+    assert.equal(await f.held(), "500");
+  });
+}
+
+suite("a reverted contract creation releases with contractAddress null, and waits when undefined", async (f) => {
+  await f.attached();
+  f.at(f.terms.cutoffAt + MINUTE);
+  f.mine([{ hash: rewardHash(666) as Hex, nonce: 8, data: rewardHash(99) as Hex, reverted: true }]);
+  f.at(f.beforeMs + 5 * MINUTE);
+  f.chain.corruptTx = (tx) => { tx.to = null; };
+  f.chain.corruptReceipt = (r) => { r.to = null; delete r.contractAddress; };
+  await assert.rejects(f.tick(), /reward_anchor_receipt/);
+  assert.equal((await f.store.offer("drawing_01")).state, "open");
+  assert.equal(await f.held(), "500");
+
+  f.chain.corruptReceipt = (r) => { r.to = null; r.contractAddress = null; };
+  assert.equal((await f.tick()).phase, "missed");
+  assert.equal(await f.held(), "0");
+});
+
+suite("our own missed marker mined after beforeMs stays released", async (f) => {
+  await f.attached();
+  f.at(f.beforeMs);
+  await f.tick();
+  assert.deepEqual((await f.intents()).map((i) => i.kind), ["open", "miss"]);
+  f.mine();
+  assert.equal((await f.tick()).phase, "missed");
+  assert.equal(await f.held(), "0");
+});
+
+suite("a fresh seal pays up to 0.3 gwei when base fee is above 0.03 gwei", async (f) => {
+  await f.attached();
+  f.chain.baseFee = 30_000_001;
+  f.at(f.terms.cutoffAt);
+  await f.tick();
+  const [, seal] = await f.intents();
+  assert.deepEqual([seal.kind, seal.nonce], ["seal", "8"]);
+  assert.equal(parseTransaction(f.sends.at(-1) as Hex).maxFeePerGas, 300_000_000n);
+  f.mine();
+  assert.equal((await f.tick()).phase, "sealed");
+});
+
+suite("a fresh miss marker waits above 0.3 gwei and pays up to 0.3 gwei below it", async (f) => {
+  await f.attached();
+  f.chain.baseFee = 300_000_001;
+  f.at(f.beforeMs);
+  assert.equal((await f.act("recover", "drawing_01", 503)).error, "drawing_fee_ceiling");
+  assert.deepEqual((await f.intents()).map((i) => i.kind), ["open"]);
+  assert.equal(await f.held(), "500");
+  f.chain.baseFee = 30_000_001;
+  f.mine();
+  await f.tick();
+  const [, miss] = await f.intents();
+  assert.deepEqual([miss.kind, miss.nonce], ["miss", "8"]);
+  assert.equal(parseTransaction(f.sends.at(-1) as Hex).maxFeePerGas, 300_000_000n);
+  f.mine();
+  assert.equal((await f.tick()).phase, "missed");
+  assert.equal(await f.held(), "0");
+});
 
 suite("a foreign opening nonce waits for the deadline, then frees the pair", async (f) => {
   f.chain.drop = true;

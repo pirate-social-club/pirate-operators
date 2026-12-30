@@ -18,7 +18,10 @@ import {
   type KaraokeRelaySnapshot,
 } from "../packages/karaoke/audio-relay.ts";
 import { check, type Signed, type Ticket } from "../packages/protocol/index.ts";
-import type { SpeechAdmissionEnv } from "./study-speech-reservation.ts";
+import {
+  forgiveFailedKaraokeTake,
+  type SpeechAdmissionEnv,
+} from "./study-speech-reservation.ts";
 import { isSpeechDayLimit } from "./study-speech-admission.ts";
 import {
   RECONNECT_WINDOW_S,
@@ -274,6 +277,16 @@ export class KaraokeAudioState extends ServiceState {
               })
           : null,
       restore: this.store.get<KaraokeRelaySnapshot>(key),
+      onTerminal:
+        live &&
+        (isLearningProfile(this.env) ||
+          !!(this.env as SpeechAdmissionEnv).SPEECH_ADMISSION_CONFIG)
+          ? () =>
+              forgiveFailedKaraokeTake(
+                this.env as SpeechAdmissionEnv,
+                ticketId,
+              ).then(() => undefined)
+          : undefined,
       persist: (snapshot) => {
         this.store.set(key, snapshot);
         if (!live || queued) return;

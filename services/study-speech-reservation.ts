@@ -14,7 +14,8 @@ export interface SpeechAdmissionEnv {
 /** Only trusted server adapters choose a channel. Identity and generation come
  * from managed deployment configuration, never from the caller's request.
  * `member` is the wallet of the authenticated learner, or null for the
- * community's own work; a learner's request can never supply it. */
+ * community's own work; a learner's request can never supply it. Nor `proven`,
+ * see `CommunitySpeechAdmission.reserve`. */
 export async function reserveCommunitySpeech(
   env: SpeechAdmissionEnv,
   channel: SpeechChannel,
@@ -22,6 +23,7 @@ export async function reserveCommunitySpeech(
   payloadDigest: string,
   units = 1,
   member?: string | null,
+  proven?: boolean,
 ) {
   check(env.SPEECH_BUDGET, "speech_budget_unconfigured");
   if (!env.SPEECH_ADMISSION_CONFIG) {
@@ -58,7 +60,7 @@ export async function reserveCommunitySpeech(
               ? null
               : speechMemberDigest(policy.communityId, member),
         }),
-  });
+  }, proven);
   const result = await budget.dispatch(requestId);
   check(result.dispatch, "speech_dispatch_already_claimed");
   return {
@@ -121,4 +123,19 @@ export async function reconcileCommunitySpeechDigest(
     state,
     evidenceDigest,
   );
+}
+
+/** Forgive extra uncertain starts on a failed Karaoke take for the member's
+ * day (up to the fixed per-day cap) while keeping every start charged to the site. */
+export async function forgiveFailedKaraokeTake(
+  env: SpeechAdmissionEnv,
+  ticketId: string,
+) {
+  if (!env.SPEECH_ADMISSION_CONFIG || !env.SPEECH_BUDGET) return { forgiven: 0 };
+  const policy = JSON.parse(
+    env.SPEECH_ADMISSION_CONFIG,
+  ) as SpeechAdmissionPolicy;
+  return env.SPEECH_BUDGET.getByName(
+    speechAdmissionObjectName(policy),
+  ).forgiveFailedKaraokeTake(ticketId);
 }

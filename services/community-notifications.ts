@@ -1,5 +1,6 @@
 import { accountSession, isMemberAction, type AuthContext } from "../packages/community/accounts.ts";
 import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../apps/web/src/api-contract.ts";
+import { isBlocked } from "../packages/community/blocks.ts";
 import { insist } from "../packages/community/common.ts";
 import { failedFileUntil, mayRetry } from "../packages/community-media/validation.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
@@ -7,6 +8,8 @@ import { dancesToReview, reviewedDances } from "../packages/dance/store.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import { RewardStore } from "../packages/rewards/store.ts";
 import type { StoredMedia } from "./community-media.ts";
+import { songChangeKey } from "./song-changes.ts";
+import { discussionHoldKey } from "./song-thread.ts";
 
 const LIMIT = 50;
 const CLAIMED_UNPAID_LIMIT = 500;
@@ -22,6 +25,13 @@ export const SONG_CHECK_LATE_MS = 60 * 60_000;
 export const STORAGE_WAIT_LATE_MS = 30 * 60_000;
 /** The operator is told a second time when a dance has less than this left. */
 const DANCE_ENDS_SOON_MS = 2 * 86_400_000;
+
+/** Rows that need an action stand above newer rows that only tell something. */
+const WARNINGS: ReadonlySet<CommunityNotification["kind"]> = new Set([
+  "claim_ready", "video_failed",
+  "prize_claimed", "site_job_failing", "dances_waiting", "posting_funds_low", "speech_refused",
+  "storage_plan_full", "storage_waiting", "song_check_waiting", "phone_certificate_late",
+]);
 
 const earliest = (...values: (number | null)[]) => {
   const times = values.filter((value): value is number => value !== null);
@@ -69,6 +79,50 @@ async function songsWaitingForCheck(
   return typeof row?.at === "number" ? row.at : null;
 }
 
+/** Replies and comments are looked for among this many of the newest comments. */
+const RECENT_COMMENTS = 1000;
+
+/** Replies to the member's comments and comments on their songs, one row for each
+ * comment or song. No index leads from a member to replies. So this reads the newest
+ * comments by row order, which the plus sign keeps, and finds what each one answers
+ * by its id: a long history costs nothing, and an old reply leaves the list. */
+async function commentNotices(
+  db: D1Database,
+  communityId: string,
+  member: { account_id: string; author_id: string },
+): Promise<CommunityNotification[]> {
+  // An older community can still be without the comment tables.
+  if (!await db.prepare("SELECT 1 AS yes FROM sqlite_master WHERE type='table' AND name='song_comments'").first())
+    return [];
+  const { results } = await db.prepare(`SELECT n.* FROM (
+      SELECT c.community_id AS community, c.post_id AS postId, c.parent_id AS parentId,
+        count(*) AS count, max(c.created_at) AS at
+      FROM (SELECT * FROM song_comments WHERE +community_id=? ORDER BY seq DESC LIMIT ${RECENT_COMMENTS}) c
+      LEFT JOIN song_comments mine ON mine.id=c.parent_id
+      WHERE c.body IS NOT NULL AND c.account_id<>? AND NOT ${isBlocked("c.account_id")}
+        AND CASE WHEN c.parent_id IS NULL
+          THEN EXISTS(SELECT 1 FROM public_post_revisions r
+            WHERE r.community_id=c.community_id AND r.post_id=c.post_id AND r.author_id=?)
+          ELSE mine.account_id=? AND mine.body IS NOT NULL END
+      GROUP BY c.post_id, c.parent_id) n
+    WHERE (SELECT r.quarantined FROM public_post_revisions r
+        WHERE r.community_id=n.community AND r.post_id=n.postId ORDER BY r.revision DESC LIMIT 1)=0
+      AND NOT EXISTS(SELECT 1 FROM karaoke_state s WHERE s.key=${songChangeKey("n.community", "n.postId")}
+        AND json_extract(s.value,'$.withdrawnAt') IS NOT NULL)
+      AND NOT EXISTS(SELECT 1 FROM karaoke_state s WHERE s.key=${discussionHoldKey("n.community", "n.postId")})
+    ORDER BY n.at DESC LIMIT ${LIMIT}`)
+    .bind(communityId, member.account_id, member.author_id, member.account_id)
+    .all<{ postId: string; parentId: string | null; count: number; at: number }>();
+  return results.map(({ postId, parentId, count, at }) => ({
+    kind: parentId === null ? "song_comment" : "comment_reply",
+    // A later reply is new again.
+    id: `${parentId ?? postId}:${at}`,
+    at,
+    count,
+    postId,
+  }));
+}
+
 /** What a member has to look at, read from the records that already hold it, so
  * a restart or an upgrade loses nothing and a claimed prize leaves by itself.
  * A feature the community does not run lists nothing: its page would not open. */
@@ -80,6 +134,8 @@ export async function communityNotificationsApi(
     rewards: RewardsProfile | null;
     /** Also the host of the community's videos. */
     dance: boolean;
+    /** Whether members can read comments now. Absent when the site has none. */
+    comments?: () => Promise<boolean>;
     /** Work in the background that keeps failing. Only the controller sees it. */
     failing?: () => { job: MaintenanceJob; since: number; code?: string }[];
     /** When the speech service began being refused, if no later call succeeded. */
@@ -108,7 +164,7 @@ export async function communityNotificationsApi(
     rewardStore = ports.rewards ? new RewardStore(db, ports.rewards) : null,
     ordinary = !isMemberAction(request),
     rewardsOperator = ordinary && ports.rewards !== null && wallet === ports.rewards.operatorWallet.toLowerCase();
-  const [prizes, claimedPrizes, dances, videos, removals, waiting, songFunds, videoFunds, speechAt, storageFullAt, rawStorageWaitAt, songCheckAt, phoneLateAt] =
+  const [prizes, claimedPrizes, dances, videos, removals, waiting, songFunds, videoFunds, speechAt, storageFullAt, rawStorageWaitAt, songCheckAt, phoneLateAt, comments] =
     await Promise.all([
       rewardStore ? rewardStore.claimable(session.account_id, wallet, now, LIMIT) : [],
       rewardStore && rewardsOperator ? rewardStore.claimedUnpaid(CLAIMED_UNPAID_LIMIT) : [],
@@ -125,6 +181,10 @@ export async function communityNotificationsApi(
       ports.storageWaiting ? ports.storageWaiting().catch(() => null) : null,
       songsWaitingForCheck(db, context.communityId, checkLate),
       ports.phoneCertificateLate ? ports.phoneCertificateLate().catch(() => null) : null,
+      // A blocked member's own comments are not shown to anyone.
+      !session.blocked && ports.comments
+        ? ports.comments().then((open) => open ? commentNotices(db, context.communityId, session) : [])
+        : [],
     ]);
   const storageWaitAt =
     rawStorageWaitAt !== null && rawStorageWaitAt < storageLate
@@ -158,6 +218,7 @@ export async function communityNotificationsApi(
       at: dance.reviewed_at,
       verdict: dance.verdict,
     })),
+    ...comments,
     // A second try keeps the id, so it is told once.
     ...videos.map((video: StoredMedia) => ({
       kind: "video_failed" as const,
@@ -221,7 +282,7 @@ export async function communityNotificationsApi(
       id: String(phoneLateAt),
       at: phoneLateAt,
     }] : []),
-  ].sort((a, b) => b.at - a.at);
+  ].sort((a, b) => Number(WARNINGS.has(b.kind)) - Number(WARNINGS.has(a.kind)) || b.at - a.at);
   const value: CommunityNotifications = {
     schema: "pirate.community-notifications/1",
     communityId: context.communityId,

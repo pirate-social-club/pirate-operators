@@ -14,6 +14,7 @@ export const RECONNECT_BACKOFF_BASE_MS = 250;
 export const RECONNECT_BACKOFF_CAP_MS = 2_000;
 export const MAX_RECONNECT_BUFFER_FRAMES = 600;
 export const COMMIT_ACK_TIMEOUT_MS = 2_000;
+export const TERMINAL_CALLBACK_TIMEOUT_MS = 2_000;
 /** A seek drops recognized words ending after this much before the seek point. */
 export const SEEK_WORD_TOLERANCE_MS = 300;
 export const MAX_RETAINED_WORDS = 2_000;
@@ -69,6 +70,8 @@ export interface KaraokeAudioRelayOptions {
   maxAudioMs?: number;
   /** Real-time pacing envelope relative to the take's start clock. */
   rateLimit?: KaraokeAudioRateLimit;
+  /** Called once when the relay terminates with an error code. */
+  onTerminal?: (code: string) => Promise<void> | void;
 }
 export class KaraokeAudioError extends Error {
   readonly code: string;
@@ -100,6 +103,7 @@ export class KaraokeAudioRelay {
   private coveredMs = 0;
   private submittedMs = 0;
   private closed = false;
+  private terminalTask: Promise<void> | null = null;
   private state: KaraokeRelaySnapshot;
   private readonly delay: (ms: number) => Promise<void>;
   private cancelDelay: (() => void) | null = null;
@@ -326,6 +330,16 @@ export class KaraokeAudioRelay {
     const adapter = this.adapter;
     this.adapter = null;
     await adapter?.close().catch(() => undefined);
+    if (this.terminalTask !== null) {
+      let timer: unknown;
+      await Promise.race([
+        this.terminalTask,
+        new Promise<void>((resolve) => {
+          timer = this.setTimer(resolve, TERMINAL_CALLBACK_TIMEOUT_MS);
+        }),
+      ]);
+      if (timer !== undefined) this.clearTimer(timer);
+    }
     this.save();
   }
 
@@ -518,6 +532,11 @@ export class KaraokeAudioRelay {
     this.adapter = null;
     void adapter?.close().catch(() => undefined);
     this.save();
+    if (this.options.onTerminal) {
+      this.terminalTask = Promise.resolve()
+        .then(() => this.options.onTerminal!(code))
+        .catch(() => undefined);
+    }
   }
 
   private save(): void {

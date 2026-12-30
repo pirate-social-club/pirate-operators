@@ -699,8 +699,9 @@ const COPIES: readonly Row[] = (() => {
     ["reserve, answer lost, song withdrawn since", lost, { reserve: "410 media_unavailable" }, "kept", "waits", "refused", "gone"],
     ["reserve, answer lost, song changed since", lost, { reserve: "409 media_song_publication_required" }, "kept", "waits", "refused", "gone"],
     ["reserve, answer lost, not allowed", lost, { reserve: "403 derivative_video_blocked" }, "kept", "waits", "-", "gone"],
-    // Each limit of the host: no room, unfinished videos, the community's, today's.
-    ...["", "_unfinished", "_community", "_today"].flatMap((limit): Row[] => {
+    // Each limit of the host: no room, unfinished videos, the community's, the
+    // owner's stop, today's.
+    ...["", "_unfinished", "_community", "_members_stopped", "_today"].flatMap((limit): Row[] => {
       const code = `media_capacity_full${limit}`;
       return [
         [`reserve, answer lost, ${code}`, lost, { reserve: `429 ${code}` }, "kept", "waits", "refused", "gone"],
@@ -719,7 +720,7 @@ const COPIES: readonly Row[] = (() => {
     ["uploading, stopped, upload answer lost", { ...at("uploading"), pending: "upload", stopped: true }, {}, "kept", "waits", "sent", "gone"],
     ["uploading, file was refused", { ...at("uploading"), rejection: "media_recording_mismatch" }, { upload: "422 media_recording_mismatch" }, "kept", "waits", "refused", "-"],
     // The places or the room were taken while the file was on its way.
-    ...["", "_community"].flatMap((limit): Row[] => [
+    ...["", "_community", "_members_stopped"].flatMap((limit): Row[] => [
       [`uploading, media_capacity_full${limit}`, at("uploading"), { upload: `429 media_capacity_full${limit}` }, "kept", "waits", "refused", "-"],
       [`uploading, was media_capacity_full${limit}`, { ...at("uploading"), rejection: `media_capacity_full${limit}` }, {}, "kept", "waits", "sent", "-"],
       [`retry, media_capacity_full${limit}`, again, { retry: `429 media_capacity_full${limit}` }, "kept", "waits", "refused", "gone"],

@@ -6,6 +6,7 @@ import {
 } from "solid-js";
 import type { MediaFeedItem } from "../../../../packages/community-media/contracts.ts";
 import { toast } from "../design-system.ts";
+import { memberFetch, publicService } from "../live/member-service.ts";
 import { mediaClient, MediaHttpError } from "./client.ts";
 import { liveStatusLocale, type LocaleCode } from "../live-status-locale.ts";
 
@@ -78,16 +79,23 @@ export interface VideoModerationSession {
 /** Display only. POST /api/media/:id/revoke checks fresh controller authority
  * and user ownership boundaries independently on the server. */
 async function isStillOperator(wallet: string, signal: AbortSignal, transport: typeof fetch) {
-  const response = await transport("/api/session", {
+  const response = await memberFetch("/api/session", {
     cache: "no-store",
     credentials: "same-origin",
     redirect: "error",
     signal,
-  });
+  }, transport);
   if (!response.ok) return false;
-  const session = (await response.json()) as { mossAddress?: unknown; operator?: unknown };
+  const session = (await response.json()) as {
+    mossAddress?: unknown;
+    operator?: unknown;
+    sessionActions?: unknown;
+  };
+  const isOp = publicService
+    ? Array.isArray(session.sessionActions) && session.sessionActions.includes("owner-moderation")
+    : session.operator === true;
   return (
-    session.operator === true &&
+    isOp &&
     typeof session.mossAddress === "string" &&
     session.mossAddress.toLowerCase() === wallet.toLowerCase()
   );

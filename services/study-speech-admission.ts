@@ -1,7 +1,13 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import { check, digest } from "../packages/protocol/index.ts";
+import { forUnproven } from "../packages/community/proven.ts";
 
 export const SPEECH_ADMISSION_SCHEMA = "pirate.speech-admission/1" as const;
+/** Fixed maximum extra failed-take Karaoke starts forgiven per member per UTC day.
+ * Every start is charged to the member first; at most this many extra uncertain
+ * starts from failed takes may be returned to the member's day while staying
+ * charged to the site. */
+export const FORGIVEN_MEMBER_KARAOKE_UNITS = 5;
 /** Default key generation used by standalone Telegram-only installs that do not
  * bind the shared per-community SPEECH_BUDGET Durable Object. */
 export const TELEGRAM_LOCAL_SPEECH_KEY_GENERATION = "telegram-signup-free-v1" as const;
@@ -53,6 +59,9 @@ export interface SpeechReservation extends SpeechReservationInput {
     | "unknown"
     | "cancelled";
   evidenceDigest: string | null;
+  /** Original memberDigest moved here when an extra failed-take start is
+   * forgiven for the member's day while remaining charged to the site. */
+  forgivenMemberDigest?: string;
 }
 type AdmissionStorage = Pick<DurableObjectStorage, "sql" | "transactionSync">;
 const charged = "('reserved','dispatched','succeeded','unknown')";
@@ -315,6 +324,10 @@ export class CommunitySpeechAdmission {
       storage.sql.exec(
         "CREATE TABLE IF NOT EXISTS speech_member_day_exhausted (day INTEGER NOT NULL, member_digest TEXT NOT NULL, PRIMARY KEY (day, member_digest))",
       );
+      // One row from the first request for a proven member on, for good.
+      storage.sql.exec(
+        "CREATE TABLE IF NOT EXISTS speech_proven_member (id INTEGER PRIMARY KEY CHECK(id=1))",
+      );
       const old = storage.sql
         .exec<{
           policy: string;
@@ -391,7 +404,12 @@ export class CommunitySpeechAdmission {
     );
     return input.memberDigest;
   }
-  reserve(request: SpeechReservationInput): SpeechReservation {
+  /** `proven`: whether this is for a member who has proven to be a person. If
+   * not, the day's last quarter is closed to it, on every channel, from the first
+   * request for a proven member on. Left out for the community's own work and where
+   * nobody can prove it. It is no part of the request and not saved with it, so a
+   * repeat after the proof is still the same request. */
+  reserve(request: SpeechReservationInput, proven?: boolean): SpeechReservation {
     const { memberDigest: _memberDigest, ...unattributed } = request,
       member = this.member(request),
       input: SpeechReservationInput = {
@@ -412,11 +430,25 @@ export class CommunitySpeechAdmission {
         input.units <= this.limits.dailyUnits,
       "speech_admission_request_invalid",
     );
+    // Before the transaction, because a refusal below undoes what is in it.
+    if (proven === true)
+      this.storage.sql.exec("INSERT OR IGNORE INTO speech_proven_member VALUES(1)");
     return this.storage.transactionSync(() => {
       const old = this.read(input.requestId);
       if (old) {
-        const { schema, day, expiresAt, state, evidenceDigest, ...previous } =
-          old;
+        const {
+          schema,
+          day,
+          expiresAt,
+          state,
+          evidenceDigest,
+          forgivenMemberDigest,
+          ...rest
+        } = old;
+        const previous =
+          forgivenMemberDigest !== undefined
+            ? { ...rest, memberDigest: forgivenMemberDigest }
+            : rest;
         check(
           digest(previous) === digest(input),
           "speech_admission_request_changed",
@@ -458,6 +490,14 @@ export class CommunitySpeechAdmission {
             .toArray().length === 0 &&
             usage.member + input.units <= this.limits.perAccountDailyUnits!,
           SPEECH_MEMBER_LIMIT,
+        );
+      if (
+        proven === false &&
+        this.storage.sql.exec("SELECT 1 FROM speech_proven_member").toArray().length
+      )
+        check(
+          usage.total + input.units <= forUnproven(this.limits.dailyUnits),
+          SPEECH_COMMUNITY_LIMIT,
         );
       if (input.channel !== "website-study")
         check(
@@ -551,6 +591,71 @@ export class CommunitySpeechAdmission {
       const saved = this.save({ ...row, state, evidenceDigest });
       exhaust(saved);
       return saved;
+    });
+  }
+  /** After a Karaoke take has failed with no succeeded start and no in-flight
+   * start, forgive its extra uncertain starts beyond the first one for the
+   * member's day, up to FORGIVEN_MEMBER_KARAOKE_UNITS per member per UTC day.
+   * Every start remains state='unknown' and counted against the site's day. */
+  forgiveFailedKaraokeTake(ticketId: string): { forgiven: number } {
+    check(
+      /^[a-zA-Z0-9_-]{1,120}$/.test(ticketId),
+      "speech_admission_request_invalid",
+    );
+    const prefix = `karaoke:${ticketId}:stream:`;
+    const upper = `karaoke:${ticketId}:stream;`;
+    return this.storage.transactionSync(() => {
+      const rows = this.storage.sql
+        .exec<{ value: string }>(
+          "SELECT value FROM speech_reservations WHERE request_id>=? AND request_id<? ORDER BY request_id",
+          prefix,
+          upper,
+        )
+        .toArray()
+        .map((row) => JSON.parse(row.value) as SpeechReservation)
+        .filter((row) => row.channel === "website-karaoke");
+      if (rows.length <= 1) return { forgiven: 0 };
+      if (
+        rows.some(
+          (row) =>
+            row.state === "succeeded" ||
+            row.state === "reserved" ||
+            row.state === "dispatched",
+        )
+      )
+        return { forgiven: 0 };
+      const unknowns = rows
+        .filter(
+          (row) =>
+            row.state === "unknown" &&
+            (typeof row.memberDigest === "string" ||
+              typeof row.forgivenMemberDigest === "string"),
+        )
+        .sort(
+          (a, b) =>
+            Number(a.requestId.slice(prefix.length)) -
+            Number(b.requestId.slice(prefix.length)),
+        );
+      if (unknowns.length <= 1) return { forgiven: 0 };
+      let forgiven = 0;
+      // Keep the first uncertain start charged to the member; only later extras
+      // on the same failed take may be forgiven, once, within the daily cap.
+      for (const row of unknowns.slice(1)) {
+        if (typeof row.memberDigest !== "string") continue;
+        const member = row.memberDigest;
+        const used = this.storage.sql
+          .exec<{ forgiven: number }>(
+            "SELECT COALESCE(SUM(units),0) forgiven FROM speech_reservations WHERE day=? AND state='unknown' AND json_extract(value,'$.forgivenMemberDigest')=?",
+            row.day,
+            member,
+          )
+          .one().forgiven;
+        if (used + row.units > FORGIVEN_MEMBER_KARAOKE_UNITS) continue;
+        const { memberDigest: _removed, ...rest } = row;
+        this.save({ ...rest, forgivenMemberDigest: member });
+        forgiven += row.units;
+      }
+      return { forgiven };
     });
   }
 }

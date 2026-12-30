@@ -116,6 +116,8 @@ export function speechRepairFixture(
             });
             return admission.resolve(...input);
           },
+          forgiveFailedKaraokeTake: async (ticketId: string) =>
+            admission.forgiveFailedKaraokeTake(ticketId),
         };
       },
     } as unknown as SpeechAdmissionEnv["SPEECH_BUDGET"],

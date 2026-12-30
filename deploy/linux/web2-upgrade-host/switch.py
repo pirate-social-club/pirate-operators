@@ -1,7 +1,8 @@
 """The part of an upgrade with downtime."""
 from base import Stop, require, same, say
+from host import LIVE_EXCEPTION_FIELDS, OUTAGE_FIELDS, STOP_RECORD_FIELDS, clear_live_exception, has_live_exception, write_stop_record
 
-PRIOR = ("priorActive", "priorAgentActive", "priorEnabled", "priorContainerRunning", "priorDown")
+PRIOR = STOP_RECORD_FIELDS
 
 
 def check_primary(h, forward):
@@ -59,11 +60,14 @@ class Switch:
             elif not self.units_as_before():
                 if self.prior_saved is not None and stage == "ready":
                     try:
-                        self.h.done.update(self.prior_saved)
-                        self.h.save("stopped", True)
+                        restored = {k: v for k, v in self.prior_saved.items() if k not in LIVE_EXCEPTION_FIELDS}
+                        write_stop_record(self.h, {**restored, "stopped": True}, remove=LIVE_EXCEPTION_FIELDS)
                     except (Stop, OSError, ValueError, KeyError):
                         pass
                 failure.status = 5
+        has_give_up = isinstance(self.h.done.get("candidate"), dict) and "giveUpLive" in self.h.done["candidate"]
+        if failure.status == 1 and (has_give_up or any(k in self.h.done for k in OUTAGE_FIELDS)):
+            clear_live_exception(self.h, clear_prior_down=True, drop_candidate=has_give_up)
         if failure.status == 1 and (self.armed or stage != "ready" or self.h.done.get("stopped") or getattr(self.h, "continuing", False)):
             self.h.disarm()  # Only our own boot unit, never a prior forward release's.
         failure.facts.setdefault("stage", stage)
@@ -117,10 +121,47 @@ class Switch:
         self.h.disarm()
         return stage
 
+    def recheck_active_on_resume(self):
+        """On continuation after stopped=True was saved, recheck every active
+        service before trusting saved down-site flags or terminating anything."""
+        if not self.h.done.get("stopped"):
+            return
+        if self.h.done.get("priorContainerRunning") is False and self.h.drawing_container_running():
+            self.h.save("priorContainerRunning", True)
+        if self.h.done.get("priorAgentActive") is False and self.h.active(self.agent):
+            self.h.save("priorAgentActive", True)
+        web_active = self.h.active(self.web)
+        if web_active and self.h.done.get("priorActive") is False:
+            self.h.save("priorActive", True)
+        live_exception = has_live_exception(self.h)
+        if live_exception:
+            probe = self.h.live_probe()
+            if probe == "up":
+                clear_live_exception(self.h, clear_prior_down=True)
+            elif probe == "unclear":
+                clear_live_exception(self.h, clear_prior_down=False)
+            elif web_active:
+                status = self.h.site_down_live(ignore_stopped=True)
+                if status == "up":
+                    clear_live_exception(self.h, clear_prior_down=True)
+                elif status != "down":
+                    clear_live_exception(self.h, clear_prior_down=False)
+        elif web_active or self.h.done.get("priorDown"):
+            if self.h.site_up():
+                clear_live_exception(self.h, clear_prior_down=True)
+
+    def check_switch_live(self):
+        self.h.live_approval_required = True
+        try:
+            self.h.check_live()
+        finally:
+            self.h.live_approval_required = False
+
     def check_approval(self):
         """A long time can pass between the preparation and this moment, and the
         upgrade tool never reads the last moment to begin."""
         try:
+            self.recheck_active_on_resume()
             require(self.h.owner_approved(), "owner_approval_needed_again")
             require(not self.h.approval_expired(), "last_moment_to_begin_passed")
             self.h.check_takeover_current()
@@ -129,7 +170,7 @@ class Switch:
             self.h.check_space()  # First, because the next ones copy the database.
             self.h.check_rewards()
             self.h.check_space()
-            self.h.check_live()  # Last, because a live can begin at any moment.
+            self.check_switch_live()  # Last, because a live can begin at any moment.
         except Stop:
             if self.h.done.get("stopped"):
                 self.reopen()  # An earlier run was cut while it stopped the site.
@@ -147,28 +188,96 @@ class Switch:
             agent_active = self.h.active(self.agent)
             enabled = {unit: self.h.enabled(unit) for unit in (self.agent, self.web)}
             container_running = self.h.drawing_container_running()
-            down = not active or not self.h.site_up()
-            if not active or down or "priorActive" in self.h.done:
-                self.h.save("priorActive", active)
-            if not agent_active or "priorAgentActive" in self.h.done:
-                self.h.save("priorAgentActive", agent_active)
-            if not all(enabled.values()) or "priorEnabled" in self.h.done:
-                self.h.save("priorEnabled", enabled)
-            if not container_running or not active or down or "priorContainerRunning" in self.h.done:
-                self.h.save("priorContainerRunning", container_running)
-            if down or self.h.done.get("priorDown"):
-                self.h.save("priorDown", down)
-            self.h.save("stopped", True)
+            live_needed = bool(getattr(self.h, "live_needed_down", False) or getattr(self.h, "give_up_live", None) or has_live_exception(self.h))
+            if live_needed:
+                probe = self.h.live_probe()
+                if probe == "unclear":
+                    clear_live_exception(self.h, clear_prior_down=False)
+                    raise Stop("live_work_site_state_unclear",
+                               **({"liveId": self.h.give_up_live} if getattr(self.h, "give_up_live", None) else {}),
+                               next="The site's state could not be confirmed as down (it answered with an error, a certificate problem, or timed out). Nothing was stopped or changed.")
+                down = not active or probe != "up"
+                live_down = bool(getattr(self.h, "live_down_confirmed", False)) and probe == "down"
+            else:
+                down = not active or not self.h.site_up()
+                live_down = False
+            require(down or self.h.done.get("privateBoot") != [], "private_live_playback_unavailable",
+                    next="The site was down and answers again, so its private Live must be checked too. The site was not stopped. Repeat the command.")
+            if live_needed and not live_down:
+                clear_live_exception(self.h, clear_prior_down=(probe == "up"))
+                if getattr(self.h, "give_up_live", None):
+                    raise Stop("give_up_live_requires_down_site", liveId=self.h.give_up_live,
+                               next="The site was down and answers again, so --give-up-live cannot be used. End the Live on the running site and repeat without --give-up-live.")
+                raise Stop("live_work_unfinished",
+                           next="The site was down and answers again, so its Live must be checked on the running site. The site was not stopped. Repeat the command.")
+            record = {"stopped": True}
+            if not active or down:
+                record["priorActive"] = active
+            if not agent_active:
+                record["priorAgentActive"] = agent_active
+            if not all(enabled.values()):
+                record["priorEnabled"] = enabled
+            if not container_running or not active or down:
+                record["priorContainerRunning"] = container_running
+            if down:
+                record["priorDown"] = True
+            if live_down:
+                record["priorLiveDown"] = True
+                if getattr(self.h, "give_up_live", None):
+                    candidate_live = (self.h.done.get("candidate") or {}).get("giveUpLive")
+                    require(isinstance(candidate_live, dict) and candidate_live.get("id") == self.h.give_up_live
+                            and isinstance(candidate_live.get("approvalNonce"), str), "owner_approval_needed_again")
+                    record["giveUpLive"] = self.h.give_up_live
+                    record["giveUpLiveNonce"] = candidate_live["approvalNonce"]
+            remove = tuple(key for key in STOP_RECORD_FIELDS if key not in record)
+            write_stop_record(self.h, record, remove=remove)
         self.down = True
-        if self.h.done.get("priorContainerRunning") is False and self.h.drawing_container_running():
+        container_returned = self.h.done.get("priorContainerRunning") is False and self.h.drawing_container_running()
+        if container_returned:
             self.h.save("priorContainerRunning", True)
+            try:
+                self.h.check_rewards()
+            except (Stop, OSError, ValueError, KeyError):
+                if self.h.done.get("priorAgentActive") is False and self.h.active(self.agent):
+                    self.h.save("priorAgentActive", True)
+                if self.h.done.get("priorActive") is False and self.h.active(self.web):
+                    self.h.save("priorActive", True)
+                self.reopen()
+                raise
         if self.h.done.get("priorAgentActive") is False and self.h.active(self.agent):
             self.h.save("priorAgentActive", True)
-        if self.h.active(self.web):
-            if self.h.done.get("priorActive") is False:
-                self.h.save("priorActive", True)
-                if self.h.done.get("priorDown") and self.h.site_up():
-                    self.h.save("priorDown", False)
+        web_active = self.h.active(self.web)
+        if web_active and self.h.done.get("priorActive") is False:
+            self.h.save("priorActive", True)
+        live_exception = bool(has_live_exception(self.h) or getattr(self.h, "live_needed_down", False))
+        if live_exception:
+            probe = self.h.live_probe()
+            if probe != "down":
+                give_up = self.h.done.get("giveUpLive") or getattr(self.h, "give_up_live", None)
+                clear_live_exception(self.h, clear_prior_down=(probe == "up"))
+                self.reopen()
+                if probe == "unclear":
+                    raise Stop("live_work_site_state_unclear", **({"liveId": give_up} if give_up else {}),
+                               next="The site's state could not be confirmed as down (it answered with an error, a certificate problem, or timed out). Nothing was stopped or changed.")
+                if self.h.done.get("privateBoot") == []:
+                    raise Stop("private_live_playback_unavailable",
+                               next="The site was down and answers again, so its private Live must be checked too. The site was not stopped. Repeat the command.")
+                if give_up:
+                    raise Stop("give_up_live_requires_down_site", liveId=give_up,
+                               next="The site was down and answers again, so --give-up-live cannot be used. End the Live on the running site and repeat without --give-up-live.")
+                raise Stop("live_work_unfinished",
+                           next="The site was down and answers again, so its Live must be checked on the running site. The site was not stopped. Repeat the command.")
+        elif (web_active or self.h.done.get("priorDown") or self.h.done.get("privateBoot") == []) and self.h.site_up():
+            clear_live_exception(self.h, clear_prior_down=True)
+            if self.h.done.get("privateBoot") == []:
+                self.reopen()
+                raise Stop("private_live_playback_unavailable",
+                           next="The site was down and answers again, so its private Live must be checked too. The site was not stopped. Repeat the command.")
+        if self.h.approval_expired():
+            self.reopen()
+            raise Stop("last_moment_to_begin_passed",
+                       next="The approval expired before the site was stopped. Nothing was changed. Repeat the command to ask the owner again.")
+        if web_active:
             self.h.terminate(self.web)
         self.prior = self.expected_units()
         left = self.h.leftovers()
@@ -177,7 +286,7 @@ class Switch:
             self.reopen(found=left)
             raise Stop("old_service_did_not_release", found=left)
         try:
-            self.h.check_live()  # Nobody can begin one any more. One that just did can still go on.
+            self.check_switch_live()  # Nobody can begin one any more. One that just did can still go on.
         except (Stop, OSError, ValueError, KeyError):  # No answer is a refusal too.
             self.reopen()
             raise
@@ -234,19 +343,13 @@ class Switch:
         require(self.units_as_before(), "units_not_restored", 5, **facts)
         if not self.h.done.get("priorDown"):
             require(self.h.site_answers(), "old_site_does_not_answer", 5,
-                    next="The old version is started but does not answer yet. Repeat the command. Nothing is lost.", **facts)
+                    next=(f"The old version is back, but the site does not answer yet. "
+                          f"Start it if stopped with: sudo systemctl start {self.web}, then repeat this command. "
+                          "If it stays silent, ask for help — nothing is lost by waiting, and the server keeps trying after each start."),
+                    **facts)
             require(self.units_as_before(), "units_not_restored", 5, **facts)
-        saved = {key: self.h.done[key] for key in PRIOR if key in self.h.done}
-        was_stopped = self.h.done.get("stopped")
-        for key in PRIOR:
-            self.h.done.pop(key, None)
-        try:
-            self.h.save("stopped", False)
-        except (Stop, OSError, ValueError, KeyError):
-            self.h.done.update(saved)
-            if was_stopped is not None:
-                self.h.done["stopped"] = was_stopped
-            raise
+        saved = {key: self.h.done[key] for key in STOP_RECORD_FIELDS if key in self.h.done}
+        clear_live_exception(self.h, clear_prior_down=True, set_stopped=False, remove_prior=True)
         self.prior_saved = saved
         self.down = False
 
@@ -293,8 +396,15 @@ class Switch:
         """`forward`, `back` or `undo`. A new version that fails twice goes back.
         Nobody has reached it, because the site opens only in `settle`."""
         # The tool asks for a recent safe block once more, and may wait for it.
+        live_down = bool(self.h.done.get("priorLiveDown"))
+        give_up = self.h.done.get("giveUpLive") if live_down else None
+        give_up_nonce = self.h.done.get("giveUpLiveNonce") if give_up else None
+        if give_up:
+            require(isinstance(give_up_nonce, str) and bool(give_up_nonce), "owner_approval_needed_again")
         wait = ("--wait-for-chain-until", str(self.h.done["candidate"]["restartDeadlineAt"]), "--start-stopped-predecessor",
-                *(("--allow-drawing-interruption",) if self.h.done.get("priorContainerRunning") is False else ()))
+                *(("--allow-drawing-interruption",) if self.h.done.get("priorContainerRunning") is False else ()),
+                *(("--site-down-live",) if live_down else ()),
+                *(("--give-up-live", give_up, "--give-up-live-nonce", give_up_nonce) if give_up else ()))
         for _attempt in (1, 2):
             state = self.h.status()
             if state["state"] in ("rolling_back", "restoring"):

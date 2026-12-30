@@ -11,7 +11,10 @@
 //   unable to close it;
 // - the program ends between the file, the upload and the record;
 // - the answer to the upload is lost, or a repetition writes without looking;
-// - the site gets its next approval before a lost answer is repeated.
+// - the site gets its next approval before a lost answer is repeated;
+// - the route has no `practice` pin although the site has Study, Karaoke or
+//   Dance. The first approval passes without it. Once they are on, every later
+//   one is refused, so the site could never come back on another server.
 import { open, readdir, rename } from "node:fs/promises";
 import { isIPv4 } from "node:net";
 import { join } from "node:path";
@@ -53,7 +56,7 @@ function withSites(pkg: StockPackage, installations: Site[] | null): StockPackag
 
 // The route is already in the package, so its digest is not asked for.
 function intended(pkg: StockPackage, input: unknown): Site {
-  const site = object(input), primary = pkg.configuration.primary;
+  const { features: _, ...site } = object(input), primary = pkg.configuration.primary;
   exact(site, ["origin", "communityId", "installationId", "enrollmentId", "previousSequence", "hostFingerprint", "ipv4", "spkiSha256"]);
   insist(primary, "site_registrar_without_primary");
   // Reading it as a URL would fail without a code, as if something had been sent.
@@ -63,6 +66,17 @@ function intended(pkg: StockPackage, input: unknown): Site {
   const { origin, endpoint, binding, serviceId } = route;
   const entry = { ...site, ipv6: null, routeHash: hashJson({ origin, endpoint, binding, serviceId }) };
   return withSites(pkg, [entry as Site]).configuration.primary!.installations![0]!;
+}
+
+// No record of the registrar says which activities a site has, so the request does.
+// With the pin there is nothing to ask. Only a plan asks: a change that was
+// already reviewed must be able to finish.
+function requirePractice(pkg: StockPackage, site: Site, input: unknown) {
+  if (pkg.configuration.primary!.routes.find(route => route.origin === site.origin)!.practice) return;
+  const { features } = object(input);
+  insist(Array.isArray(features), "site_features_missing");
+  // A name that is not known here counts as one that needs the pin.
+  insist(features.every(name => ["live", "rewards", "telegram"].includes(name as string)), "site_practice_pin_missing");
 }
 
 // The registrar's own record decides which identity and sequence can be approved.
@@ -104,6 +118,7 @@ export async function runSite(directory: string, journal: string, target: Record
   if (reviewed === undefined) {
     insist(digest === target.packageDigest, "stock_package_changed");
     const pkg = await verifyStockPackage(directory, digest, false), site = intended(pkg, input);
+    requirePractice(pkg, site, input);
     const previous = pkg.configuration.primary!.installations as Site[] | undefined ?? null;
     insist((previous ?? []).every(row => row.origin === site.origin), "site_other_already_approved");
     const io = await connect(target, true), state = closed(await io.look([pkg]));

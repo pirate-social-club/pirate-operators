@@ -4,6 +4,7 @@ import {
   KaraokeAudioRelay,
   MAX_RECONNECT_ATTEMPTS,
   reconnectBackoffMs,
+  TERMINAL_CALLBACK_TIMEOUT_MS,
   type KaraokeRelaySnapshot,
 } from "../packages/karaoke/audio-relay.ts";
 import {
@@ -20,6 +21,8 @@ import {
 } from "../services/karaoke-speech-adapter.ts";
 import { digest } from "../packages/protocol/index.ts";
 import { SPEECH_UNSENT_HEADER } from "../packages/alignment/speech-proxy.ts";
+import { FORGIVEN_MEMBER_KARAOKE_UNITS } from "../services/study-speech-admission.ts";
+import { forgiveFailedKaraokeTake } from "../services/study-speech-reservation.ts";
 import { speechRepairFixture } from "./karaoke-admission-repair1-fixture.ts";
 
 class SimulatedSocket implements KaraokeSttSocket {
@@ -790,5 +793,355 @@ test("refused upgrades reach communitySpeechService status and good tokens do no
     assert.deepEqual(await status(), {});
   } finally {
     f.close();
+  }
+});
+
+// Failure modes for bounded failed-take forgiveness (perAccountDailyUnits + FORGIVEN_MEMBER_KARAOKE_UNITS):
+// 1. 30 failing takes in a row cause more than perAccountDailyUnits + 5 paid starts.
+// 2. 10 concurrent failing takes race past the per-day cap + forgiven cap.
+// 3. Restarting the relay mid-take resets the retry counter and allows unbounded starts.
+// 4. A lost resolve (start stuck in 'dispatched') is forgiven instead of staying charged.
+// 5. Calling forgiveness twice, or on a take with a succeeded start, forgives extra units.
+test("bounded failed-take forgiveness caps paid starts at daily units plus forgiven limit across sequential, concurrent, restart and lost-answer failures", async () => {
+  const member = "0x" + "1".repeat(40);
+  const dailyMember = 10;
+  const maxPaid = dailyMember + FORGIVEN_MEMBER_KARAOKE_UNITS;
+  const countPaidStarts = (db: ReturnType<typeof speechRepairFixture>["db"]) =>
+    Number(
+      (
+        db
+          .prepare(
+            "SELECT COUNT(*) AS n FROM speech_reservations WHERE state IN ('reserved','dispatched','succeeded','unknown')",
+          )
+          .get() as { n: number }
+      ).n,
+    );
+
+  // 1. 30 failing takes one after another.
+  {
+    const f = speechRepairFixture({
+      dailyUnits: 200,
+      websiteStudyReservedUnits: 1,
+      telegramTrialUnits: 0,
+      perAccountDailyUnits: dailyMember,
+    });
+    let calls = 0;
+    const connect = makeElevenLabsKaraokeSocketConnect(async (_req, init) => {
+      if (init?.method === "POST") return Response.json({ token: "tok" });
+      calls++;
+      return new Response(null, { status: 503 });
+    });
+    try {
+      for (let t = 1; t <= 30; t++) {
+        const ticketId = `seq-${t}`;
+        const relay = new KaraokeAudioRelay({
+          sessionId: ticketId,
+          attemptId: `attempt-${ticketId}`,
+          lines: [],
+          delay: async () => {},
+          onTerminal: () =>
+            forgiveFailedKaraokeTake(f.env, ticketId).then(() => undefined),
+          createAdapter: () =>
+            admittedKaraokeAdapter({
+              env: f.env,
+              store: f.store,
+              ticketId,
+              member,
+              learnerGeneration: 1,
+              apiKey: "fixture-key",
+              admissionRequired: true,
+              connect,
+            }),
+        });
+        await relay.audio(audio(1));
+        await ready(() => relay.terminal !== null);
+        await relay.close();
+        // Calling forgiveness a second time is idempotent.
+        assert.deepEqual(await forgiveFailedKaraokeTake(f.env, ticketId), {
+          forgiven: 0,
+        });
+        if (t === 1) {
+          // Take 1 made 5 uncertain starts: 1 stays charged to member, 4 forgiven, 5 to site.
+          assert.equal(calls, MAX_RECONNECT_ATTEMPTS);
+          assert.equal(Boolean(f.admission.get("karaoke:seq-1:stream:1")?.memberDigest), true);
+          for (let s = 2; s <= MAX_RECONNECT_ATTEMPTS; s++) {
+            const row = f.admission.get(`karaoke:seq-1:stream:${s}`);
+            assert.equal(row?.state, "unknown");
+            assert.equal(row?.memberDigest, undefined);
+            assert.equal(Boolean(row?.forgivenMemberDigest), true);
+          }
+        }
+      }
+      assert.equal(calls, maxPaid, "30 sequential failing takes must never exceed daily + forgiven");
+      assert.equal(countPaidStarts(f.db), maxPaid);
+      assert.equal(f.admission.hasCapacity("website-karaoke", 199 - maxPaid), true);
+      assert.equal(f.admission.hasCapacity("website-karaoke", 200 - maxPaid), false);
+    } finally {
+      f.close();
+    }
+  }
+
+  // 2. 10 failing takes at once (concurrent).
+  {
+    const f = speechRepairFixture({
+      dailyUnits: 200,
+      websiteStudyReservedUnits: 1,
+      telegramTrialUnits: 0,
+      perAccountDailyUnits: dailyMember,
+    });
+    let calls = 0;
+    const connect = makeElevenLabsKaraokeSocketConnect(async (_req, init) => {
+      if (init?.method === "POST") return Response.json({ token: "tok" });
+      calls++;
+      return new Response(null, { status: 503 });
+    });
+    try {
+      const relays = Array.from({ length: 10 }, (_, idx) => {
+        const ticketId = `conc-${idx + 1}`;
+        return new KaraokeAudioRelay({
+          sessionId: ticketId,
+          attemptId: `attempt-${ticketId}`,
+          lines: [],
+          delay: async () => {},
+          onTerminal: () =>
+            forgiveFailedKaraokeTake(f.env, ticketId).then(() => undefined),
+          createAdapter: () =>
+            admittedKaraokeAdapter({
+              env: f.env,
+              store: f.store,
+              ticketId,
+              member,
+              learnerGeneration: 1,
+              apiKey: "fixture-key",
+              admissionRequired: true,
+              connect,
+            }),
+        });
+      });
+      await Promise.all(
+        relays.map(async (relay) => {
+          await relay.audio(audio(1));
+          await ready(() => relay.terminal !== null);
+          await relay.close();
+        }),
+      );
+      assert.ok(calls <= maxPaid, `concurrent paid starts ${calls} must be <= ${maxPaid}`);
+      assert.equal(countPaidStarts(f.db), calls);
+    } finally {
+      f.close();
+    }
+  }
+
+  // 3. Restart at every step on a single ticket (relay snapshot restored each time).
+  {
+    const f = speechRepairFixture({
+      dailyUnits: 200,
+      websiteStudyReservedUnits: 1,
+      telegramTrialUnits: 0,
+      perAccountDailyUnits: dailyMember,
+    });
+    let calls = 0;
+    const connect = makeElevenLabsKaraokeSocketConnect(async (_req, init) => {
+      if (init?.method === "POST") return Response.json({ token: "tok" });
+      calls++;
+      return new Response(null, { status: 503 });
+    });
+    try {
+      let saved: KaraokeRelaySnapshot | undefined;
+      for (let step = 1; step <= 25; step++) {
+        const relay = new KaraokeAudioRelay({
+          sessionId: "restart-ticket",
+          attemptId: "attempt-restart",
+          lines: [],
+          restore: saved,
+          persist: (snapshot) => {
+            saved = structuredClone(snapshot);
+          },
+          // Never complete reconnect inside one instance: simulate DO eviction after stream 1.
+          delay: () => new Promise<void>(() => {}),
+          onTerminal: () =>
+            forgiveFailedKaraokeTake(f.env, "restart-ticket").then(() => undefined),
+          createAdapter: () =>
+            admittedKaraokeAdapter({
+              env: f.env,
+              store: f.store,
+              ticketId: "restart-ticket",
+              member,
+              learnerGeneration: 1,
+              apiKey: "fixture-key",
+              admissionRequired: true,
+              connect,
+            }),
+        });
+        await relay.audio(audio(step));
+        await relay.close();
+      }
+      // Every restart charged the member before sending; no forgiveness ran before terminal,
+      // and once terminal hit the member limit, at most FORGIVEN_MEMBER_KARAOKE_UNITS extras
+      // were forgiven. Total paid starts stay <= daily + forgiven.
+      assert.ok(calls <= maxPaid, `restart paid starts ${calls} must be <= ${maxPaid}`);
+      assert.equal(countPaidStarts(f.db), calls);
+    } finally {
+      f.close();
+    }
+  }
+
+  // 4. Lost answer (resolve fails / start remains 'dispatched') and succeeded take:
+  //    neither may be forgiven.
+  {
+    const f = speechRepairFixture({
+      dailyUnits: 50,
+      websiteStudyReservedUnits: 1,
+      telegramTrialUnits: 0,
+      perAccountDailyUnits: dailyMember,
+    });
+    const baseBudget = f.env.SPEECH_BUDGET!;
+    let dropResolve = false;
+    const lossyEnv: typeof f.env = {
+      ...f.env,
+      SPEECH_BUDGET: {
+        getByName(name: string) {
+          const inner = baseBudget.getByName(name);
+          return {
+            ...inner,
+            resolve: async (...args: Parameters<typeof inner.resolve>) => {
+              if (dropResolve) throw new Error("simulated lost budget resolve");
+              return inner.resolve(...args);
+            },
+          };
+        },
+      } as unknown as typeof f.env.SPEECH_BUDGET,
+    };
+    let attempt = 0;
+    const connect = makeElevenLabsKaraokeSocketConnect(async (_req, init) => {
+      if (init?.method === "POST") return Response.json({ token: "tok" });
+      attempt++;
+      if (attempt === 2) dropResolve = true;
+      return new Response(null, { status: 503 });
+    });
+    try {
+      const relay = new KaraokeAudioRelay({
+        sessionId: "lost-answer",
+        attemptId: "attempt-lost",
+        lines: [],
+        delay: async () => {},
+        onTerminal: () =>
+          forgiveFailedKaraokeTake(lossyEnv, "lost-answer").then(() => undefined),
+        createAdapter: () =>
+          admittedKaraokeAdapter({
+            env: lossyEnv,
+            store: f.store,
+            ticketId: "lost-answer",
+            member,
+            learnerGeneration: 1,
+            apiKey: "fixture-key",
+            admissionRequired: true,
+            connect,
+          }),
+      });
+      await relay.audio(audio(1));
+      await ready(() => relay.terminal !== null);
+      await relay.close();
+      // Stream 2 remained 'dispatched' because its resolve was lost -> 0 forgiven, member stays charged.
+      assert.equal(f.admission.get("karaoke:lost-answer:stream:2")?.state, "dispatched");
+      for (let i = 1; i <= MAX_RECONNECT_ATTEMPTS; i++) {
+        assert.equal(
+          Boolean(f.admission.get(`karaoke:lost-answer:stream:${i}`)?.memberDigest),
+          true,
+        );
+      }
+
+      // A take where stream 1 is uncertain and stream 2 succeeds is never forgiven.
+      let okAttempt = 0;
+      const okConnect = makeElevenLabsKaraokeSocketConnect(async (_req, init) => {
+        if (init?.method === "POST") return Response.json({ token: "tok" });
+        okAttempt++;
+        if (okAttempt === 1) return new Response(null, { status: 503 });
+        return Object.assign(new Response(null), { webSocket: new SimulatedSocket() });
+      });
+      const okRelay = new KaraokeAudioRelay({
+        sessionId: "retry-succeeded",
+        attemptId: "attempt-ok",
+        lines: [],
+        delay: async () => {},
+        createAdapter: () =>
+          admittedKaraokeAdapter({
+            env: f.env,
+            store: f.store,
+            ticketId: "retry-succeeded",
+            member,
+            learnerGeneration: 1,
+            apiKey: "fixture-key",
+            admissionRequired: true,
+            connect: okConnect,
+          }),
+      });
+      await okRelay.audio(audio(1));
+      await ready(() => okAttempt === 2);
+      assert.deepEqual(await forgiveFailedKaraokeTake(f.env, "retry-succeeded"), {
+        forgiven: 0,
+      });
+      await okRelay.close();
+    } finally {
+      f.close();
+    }
+  }
+
+  // 5. If forgiveness stalls, close() waits at most TERMINAL_CALLBACK_TIMEOUT_MS (2s)
+  //    and leaves the starts charged.
+  {
+    const f = speechRepairFixture({
+      dailyUnits: 50,
+      websiteStudyReservedUnits: 1,
+      telegramTrialUnits: 0,
+      perAccountDailyUnits: dailyMember,
+    });
+    const connect = makeElevenLabsKaraokeSocketConnect(async (_req, init) => {
+      if (init?.method === "POST") return Response.json({ token: "tok" });
+      return new Response(null, { status: 503 });
+    });
+    let timeoutMs = -1;
+    let triggerTimeout: (() => void) | null = null;
+    try {
+      const relay = new KaraokeAudioRelay({
+        sessionId: "stalled-forgive",
+        attemptId: "attempt-stalled",
+        lines: [],
+        delay: async () => {},
+        setTimer: (cb, ms) => {
+          timeoutMs = ms;
+          triggerTimeout = cb;
+          return 1;
+        },
+        clearTimer: () => {},
+        onTerminal: () => new Promise<void>(() => {}),
+        createAdapter: () =>
+          admittedKaraokeAdapter({
+            env: f.env,
+            store: f.store,
+            ticketId: "stalled-forgive",
+            member,
+            learnerGeneration: 1,
+            apiKey: "fixture-key",
+            admissionRequired: true,
+            connect,
+          }),
+      });
+      await relay.audio(audio(1));
+      await ready(() => relay.terminal !== null);
+      const closing = relay.close();
+      await ready(() => triggerTimeout !== null);
+      assert.equal(timeoutMs, TERMINAL_CALLBACK_TIMEOUT_MS);
+      triggerTimeout!();
+      await closing;
+      for (let i = 1; i <= MAX_RECONNECT_ATTEMPTS; i++) {
+        assert.equal(
+          Boolean(f.admission.get(`karaoke:stalled-forgive:stream:${i}`)?.memberDigest),
+          true,
+        );
+      }
+    } finally {
+      f.close();
+    }
   }
 });

@@ -1589,7 +1589,7 @@ In `selection`, `trust` is the host issuer’s `keyId` and `spki`, and `hostPoli
 
 Only for a site whose own address is a Handshake name. Its registrar must name this one site before registration opens, and again before each later recheck. Do this after approval 1 and before `plan` of the opening. It uses none of the 15 minutes.
 
-`SITE_REQUEST` is a private JSON file, mode `0600`, with `deployment` and `target` as in the registration request, `journal` as a new empty directory with mode `0700`, and `site` with exactly these fields.
+`SITE_REQUEST` is a private JSON file, mode `0600`, with `deployment` and `target` as in the registration request, `journal` as a new empty directory with mode `0700`, and `site` with these fields.
 
 | Field in `site` | Where it comes from |
 | --- | --- |
@@ -1597,6 +1597,7 @@ Only for a site whose own address is a Handshake name. Its registrar must name t
 | `enrollmentId` | `.prepared.enrollmentId` in the same file |
 | `ipv4`, `hostFingerprint` | `.body.ingress.tls.placement` in `$KEYS/signed/binding-policy.json` |
 | `spkiSha256` | The digest printed by the command below |
+| `features` | The list `features` from the site’s `choices.json`, for example `["study", "karaoke", "dance"]`, or `[]` for songs only. Needed only if the registrar’s route for this site has no [`practice` pin](../deploy/linux/README-hns-verifier.md). Name it as it is: the registrar cannot check it |
 | `previousSequence` | The number `0` for the first approval. For a recheck or a new server, the newest approval in the registrar’s database. It must not be lower than `.body.sequence` in `$STATE/wizard/primary-approval.json` of the site. If it is, the registrar’s operator first [puts the missing approvals back](self-hosting/community-return.md#a-community-with-a-handshake-address) |
 
 `hostFingerprint` and `spkiSha256` are 64 lowercase hex characters without `0x`. The administrator prints the second from the certificate that the signed policy names. It is the digest of the public key, not of the certificate.
@@ -1616,6 +1617,8 @@ The reviewer compares `site`, `change` and `previous` in the first answer and ap
 | Stop | What to do |
 | --- | --- |
 | `site_sequence_outdated` | Plan again with the printed `newestSequence` and a new `journal` |
+| `site_practice_pin_missing` | The site has Study, Karaoke or Dance, and the registrar’s route for it has no `practice` pin. Nothing was changed. The site could open, but once these are on, the registrar would refuse it every later approval, so it could never come back on another server. The registrar’s operator first adds the [reviewed pin](../deploy/linux/README-hns-verifier.md) to the route |
+| `site_features_missing` | The registrar’s route has no `practice` pin, and `site` does not say which activities the site has. Nothing was changed. Add `features` and plan again |
 | `site_registrar_open` | The registrar is open. Nothing was changed. Close it and follow [the order for opening again](#open-registration-again-for-a-primary-handshake-site) |
 | `approved_site_mismatch` from `plan` or `arm-service` | The address, host or key in the list is not the one in the signed policy. Nothing was opened. Correct `site` and run both commands again with a new `journal` |
 

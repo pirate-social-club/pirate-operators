@@ -8,7 +8,12 @@ export const matchesNotificationViewer = (list: CommunityNotifications, communit
 
 export const notificationMark = (item: CommunityNotification) => `${item.kind}:${item.id}`;
 
-const DANCES = "dances_waiting:";
+/** One row for several things. Its mark ends in the time of the newest. */
+const GROUPS: readonly CommunityNotification["kind"][] = ["dances_waiting", "comment_reply", "song_comment"];
+const groupOf = (mark: string) => {
+  const end = mark.lastIndexOf(":");
+  return { group: mark.slice(0, end), newest: Number(mark.slice(end + 1)) };
+};
 
 const keyOf = (communityId: string, authorId: string) =>
   "pirate.notifications-seen/1:" + JSON.stringify([communityId, authorId]);
@@ -21,10 +26,14 @@ export function unseenNotifications(
 ): ReadonlySet<string> {
   try {
     const seen = new Set((localStorage.getItem(keyOf(communityId, authorId)) ?? "").split(" "));
-    // Once the newest dance is judged, the older ones that still wait are not new.
-    const dances = Math.max(0, ...[...seen].filter((entry) => entry.startsWith(DANCES)).map((entry) => Number(entry.slice(DANCES.length))));
-    return new Set(items.filter((item) => item.kind === "dances_waiting" ? Number(item.id) > dances : !seen.has(notificationMark(item)))
-      .map(notificationMark));
+    // Once the newest dance is judged or the newest reply deleted, the older ones are not new.
+    const shown = new Map([...seen].map(groupOf).map(({ group, newest }) => [group, newest]));
+    return new Set(items.filter((item) => {
+      const mark = notificationMark(item);
+      if (!GROUPS.includes(item.kind)) return !seen.has(mark);
+      const { group, newest } = groupOf(mark);
+      return newest > (shown.get(group) ?? 0);
+    }).map(notificationMark));
   } catch {
     return new Set(); // Without storage nothing could ever stop being new.
   }

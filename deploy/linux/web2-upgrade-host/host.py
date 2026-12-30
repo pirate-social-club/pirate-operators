@@ -25,6 +25,7 @@ from names import hns_name
 GIB = 1024 ** 3
 UPDATE_WAIT = {False: 1800, True: 300}  # Seconds for an update of the server, less if the site is down.
 SITE_WAIT = 300  # Seconds until a started site must answer.
+DOWN_WAIT = 60  # Seconds without any answer until a site counts as down.
 STOP_WAIT = 310  # Seconds until a stopping unit must settle, past terminate's TimeoutStopSec=300.
 SHOW_WAIT = 15  # Seconds for one systemd state query; settled_active caps it by what is left of STOP_WAIT.
 PAGE = "web2-upgrade-approval-cli.ts"  # The release's own page, and the only way in for the owner.
@@ -33,6 +34,66 @@ WRITER_LIB, WRITER_ETC, WRITER_STATE = Path("/opt/pirate-writer"), Path("/etc/pi
 WRITER_UNIT, WRITER_PORT = "pirate-writer-proxy.service", 17633
 # In order. All of them rest on the installed site, and from `candidate` on they rest on one attempt.
 AFTER_COPY = ("facts", "bind", "measure", "window", "candidate", "first", "owner", "issue", "second", "operation", "agent", "web", "plan")
+# One record for everything that can open the Live exception or describe the stopped site.
+# Written in one atomic save and cleared in one atomic save.
+LIVE_EXCEPTION_FIELDS = ("priorLiveDown", "giveUpLive", "giveUpLiveNonce")
+OUTAGE_FIELDS = ("priorDown", *LIVE_EXCEPTION_FIELDS)
+STOP_RECORD_FIELDS = ("priorActive", "priorAgentActive", "priorEnabled", "priorContainerRunning", *OUTAGE_FIELDS)
+
+
+def has_live_exception(h):
+    """Whether a saved Live-exception record exists in h.done."""
+    return any(h.done.get(key) for key in LIVE_EXCEPTION_FIELDS)
+
+
+def write_stop_record(h, updates=None, remove=()):
+    """Persist or clear the stop / Live-exception record in one atomic save."""
+    if hasattr(h, "write_stop_record"):
+        return h.write_stop_record(updates, remove=remove)
+    updates = dict(updates or {})
+    remove = tuple(k for k in remove if k not in updates)
+    if not any(k in h.done for k in remove) and not any(k not in h.done or h.done[k] != v for k, v in updates.items()):
+        return False
+    before = dict(h.done)
+    for k in remove:
+        h.done.pop(k, None)
+    try:
+        if updates:
+            items = list(updates.items())
+            for k, v in items[:-1]:
+                h.done[k] = v
+            h.save(items[-1][0], items[-1][1])
+        elif hasattr(h, "save"):
+            h.save("stage", h.done.get("stage", "ready"))
+    except BaseException:
+        h.done.clear()
+        h.done.update(before)
+        raise
+    return True
+
+
+def clear_live_exception(h, *, clear_prior_down=True, set_stopped=None, remove_stopped=False,
+                         remove_prior=False, drop_candidate=False, drop_refused=False, stage=None):
+    """Clear the Live-exception / outage record in one atomic save.
+    Always removes priorLiveDown, giveUpLive, and giveUpLiveNonce, plus priorDown
+    when clear_prior_down is True, and optionally clears the full stop record,
+    stopped, candidate..plan, refused, or updates stage in the same write."""
+    remove = list(STOP_RECORD_FIELDS if remove_prior else (OUTAGE_FIELDS if clear_prior_down else LIVE_EXCEPTION_FIELDS))
+    updates = {}
+    if remove_stopped:
+        remove.append("stopped")
+    elif set_stopped is not None:
+        updates["stopped"] = set_stopped
+    if drop_candidate:
+        cand_keys = AFTER_COPY[AFTER_COPY.index("candidate"):]
+        if any(k in h.done for k in cand_keys):
+            remove.extend(cand_keys)
+            updates["attempt"] = h.attempt() + 1 if hasattr(h, "attempt") else h.done.get("attempt", 1) + 1
+    if drop_refused:
+        remove.append("refused")
+    if stage is not None:
+        updates["stage"] = stage
+    return write_stop_record(h, updates, remove=tuple(dict.fromkeys(remove)))
 
 # Work that only the running version finishes, web2-live-paid-state.ts and web2-reward-payment-state.ts.
 UNFINISHED = {
@@ -55,6 +116,96 @@ UNFINISHED = {
 }
 # The upgrade tool would refuse this too, but only after the stop.
 UNREADABLE = "The database of the site could not be read, so it is not known if work is unfinished. Nothing was stopped or changed. "
+DOWN_GIVABLE = frozenset(("web2_live_paid_capture_active", "web2_live_paid_replay_unsettled", "web2_live_capture_active"))
+
+
+def utc_words(iso):
+    return re.sub(r"\.\d+Z$|Z$", " UTC", iso.replace("T", " "))
+
+
+SAFE_LIVE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+
+def live_give_up_payload(code, detail):
+    if code not in DOWN_GIVABLE or not isinstance(detail, dict):
+        return None
+    live_id = detail.get("id")
+    if not isinstance(live_id, str) or not SAFE_LIVE_ID.fullmatch(live_id):
+        return None
+    paid = code != "web2_live_capture_active"
+    state = detail.get("state")
+    if state not in ("preparing", "live", "ended"):
+        return None
+    replay_until = detail.get("replayUntil") if isinstance(detail.get("replayUntil"), str) else None
+    payment_state = detail.get("paymentState")
+    if payment_state not in ("none", "releasable", "spent", "unknown"):
+        payment_state = "none" if not paid else "unknown"
+    if not paid:
+        payment_state = "none"
+    active_upload = bool(detail.get("activeUpload"))
+    if code == "web2_live_paid_capture_active":
+        if state == "preparing":
+            loss = f"Paid Live {live_id} is recorded as being prepared. Giving it up ends that broadcast start before it goes on air."
+        else:
+            loss = f"Paid Live {live_id} is recorded as running. Giving it up ends that broadcast for good and may lose unconfirmed pieces and its replay."
+    elif code == "web2_live_paid_replay_unsettled":
+        if active_upload:
+            loss = f"Ended paid Live {live_id} still has unfinished media uploads for its replay. Giving it up may lose those unconfirmed pieces and that replay."
+        else:
+            loss = f"The replay of ended paid Live {live_id} is unfinished. Giving it up may lose that replay; the broadcast already ended."
+    else:
+        if state == "preparing":
+            loss = f"Free Live {live_id} is recorded as being prepared. Giving it up ends that broadcast start for good."
+        else:
+            loss = f"Free Live {live_id} is recorded as running. Giving it up ends that broadcast for good."
+    if payment_state == "none":
+        payment = "Payment: no payment was made for this Live."
+    elif payment_state == "releasable":
+        payment = "Payment: no playlist was confirmed for this preparing start, so retiring the failed start may still release its payment for reuse if enough paid storage remains."
+    elif payment_state == "spent":
+        payment = "Payment: its payment was already used and cannot be reused."
+    else:
+        payment = "Payment: whether its payment can be reused could not be determined from the local database."
+    if paid:
+        if replay_until:
+            replay_part = (f"Its planned replay window ends at {utc_words(replay_until)}." if state == "preparing"
+                           else f"Its replay expires at {utc_words(replay_until)}.")
+        else:
+            replay_part = "When its replay expires could not be read from the local database."
+        storage = f"Replay and storage: {replay_part} When its paid storage funding expires is not stored in the local database (unknown offline)."
+        kept = "Not lost: already stored and confirmed pieces, any separate waiting paid Live or open quote, and the rest of the community's data stay untouched. The database is not changed, so a way back to the old version still works."
+    else:
+        if replay_until:
+            storage = f"Replay: its replay window ends at {utc_words(replay_until)}; no paid storage was purchased."
+        else:
+            storage = "Replay: when its replay window ends could not be read; no paid storage was purchased."
+        kept = "Not lost: already stored pieces and the rest of the community's data stay untouched. The database is not changed, so a way back to the old version still works."
+    payload = {
+        "id": live_id,
+        "code": code,
+        "paid": paid,
+        "state": state,
+        "replayUntil": replay_until,
+        "storageFundingUntil": None,
+        "paymentState": payment_state,
+        **({"activeUpload": True} if active_upload else {}),
+        "consequences": [loss, payment, storage, kept],
+    }
+    return {
+        "schema": "pirate.web2-live-give-up/1",
+        **payload,
+        "consequenceSha256": canonical_digest(payload),
+    }
+
+
+def down_live_words(code, detail, giving_up):
+    payload = live_give_up_payload(code, detail)
+    if payload is None:
+        return "The site is down and has an unfinished Live whose state or id could not be read safely from the local database. Nothing was stopped or changed."
+    summary = " ".join(payload["consequences"])
+    if giving_up:
+        return f"The site is down and --give-up-live was given. {summary}"
+    return f"The site is down, so it cannot finish this Live. {summary} Repeat with --give-up-live {payload['id']} to install this repair anyway."
 WHY = {
     "full": "It is copied beside the backups to look at it, and there is no room. Free or add space on that disk, then repeat the command.",
     "busy": "The site wrote to it during every try. Repeat the command, best when few people use the site.",
@@ -127,9 +278,13 @@ def healthy(facts):
     return healthy_at(origin, "127.0.0.1") or healthy_at(origin)
 
 
-def healthy_at(origin, address=None, primary=None):
-    """The community itself must answer, not only its public listener. With an
-    address, ask there, under the site's own name and certificate."""
+NO_CONNECTION_ERRNOS = frozenset((errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EADDRNOTAVAIL))
+
+
+def live_probe_at(origin, address=None, primary=None):
+    """Distinguish a healthy site (`up`), no TCP listener/connection at all
+    (`no_connection`), and any ambiguous outcome (`unclear`: accepted TCP with
+    TLS/cert error, timeout, non-200 HTTP, malformed JSON, or unhealthy /health)."""
     site = urlsplit(origin)
     port = site.port or 443
     if primary is not None:
@@ -137,35 +292,49 @@ def healthy_at(origin, address=None, primary=None):
         identity = primary["names"]["primary"]
         if (address != "127.0.0.1" or site.hostname != identity["name"] or not isinstance(certificate, str)
                 or hashlib.sha256(certificate.encode()).hexdigest() != identity["tlsCertSha256"]):
-            return False
-        # Use only the verified leaf of this release, including on rollback.
+            return "unclear"
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         try:
             context.load_verify_locations(cadata=certificate)
             leaf = ssl.PEM_cert_to_DER_cert(certificate)
         except (OSError, ValueError):
-            return False
+            return "unclear"
     else:
         context = None
     asked = http.client.HTTPSConnection(site.hostname, port, timeout=15, context=context)
     try:
-        plain = socket.create_connection((address or site.hostname, port), timeout=15)
+        try:
+            plain = socket.create_connection((address or site.hostname, port), timeout=15)
+        except ConnectionRefusedError:
+            return "no_connection"
+        except (TimeoutError, socket.timeout):
+            return "unclear"
+        except OSError as error:
+            return "no_connection" if error.errno in NO_CONNECTION_ERRNOS else "unclear"
         try:
             asked.sock = (context or ssl.create_default_context()).wrap_socket(plain, server_hostname=site.hostname)
             if primary is not None and asked.sock.getpeercert(binary_form=True) != leaf:
-                return False
+                return "unclear"
         except BaseException:
             plain.close()
             raise
         asked.request("GET", "/health")
         reply = asked.getresponse()
         body = json.loads(reply.read(65536)) if reply.status == 200 else None
-        return (isinstance(body, dict) and body.get("schema") == "pirate.community-application/1"
-                and body.get("infrastructure") == "provisioned" and body.get("signIn") == "available")
+        if (isinstance(body, dict) and body.get("schema") == "pirate.community-application/1"
+                and body.get("infrastructure") == "provisioned" and body.get("signIn") == "available"):
+            return "up"
+        return "unclear"
     except (OSError, ValueError, http.client.HTTPException):
-        return False
+        return "unclear"
     finally:
         asked.close()
+
+
+def healthy_at(origin, address=None, primary=None):
+    """The community itself must answer, not only its public listener. With an
+    address, ask there, under the site's own name and certificate."""
+    return live_probe_at(origin, address, primary) == "up"
 
 
 def writer_digest(path):
@@ -193,7 +362,7 @@ sys.exit(0 if os.access(os.path.join(root, "toolchain/node"), os.X_OK) else 1)
 """
 
 
-def private_units(h, stage, pins):
+def private_units(h, stage, pins, running=True):
     reason = "private_live_playback_unavailable"
     for name, pin in pins.items():
         h.get(stage / name, pin, reason)
@@ -244,9 +413,13 @@ def private_units(h, stage, pins):
         pair = json.loads(h.get(stage / name, pins[name], reason))
         sock = stem + ".socket"
         require(h.show(sock, "ActiveState") == "active" and h.show(sock, "SubState") == "listening", reason)
-        instances = h.run(["/usr/bin/systemctl", "list-units", "--plain", "--no-legend", "--state=running",
-                           stem + "@*.service"]).stdout.decode().splitlines()
-        instance, = (line.split()[0] for line in instances if line.strip())
+        instance = stem + "@setup.service"  # As in setup: systemd shows a template only with some instance.
+        if running:
+            instances = h.run(["/usr/bin/systemctl", "list-units", "--plain", "--no-legend", "--state=running",
+                               stem + "@*.service"]).stdout.decode().splitlines()
+            found = [line.split()[0] for line in instances if line.strip()]
+            require(len(found) == 1, reason, program=stem)
+            instance = found[0]
         require(instance.startswith(stem + "@") and instance.endswith(".service"), reason)
         for unit, fragment, key in ((sock, sock, "socket"), (instance, stem + "@.service", "service")):
             path = SYSTEM / fragment
@@ -255,7 +428,66 @@ def private_units(h, stage, pins):
                     and h.show(unit, "NeedDaemonReload") == "no" and not h.show(unit, "DropInPaths"), reason)
 
 
-def private_proofs(h, generation):
+def live_down_status(h, ignore_stopped=False):
+    """For the Live exception, require DOWN_WAIT of continuous confirmed outage
+    (`down`). Any healthy answer (`up`) or ambiguous probe (`unclear`: accepted
+    TCP with non-200, TLS error, timeout, bad JSON, unhealthy /health) ends the
+    wait immediately so nothing is treated as down."""
+    if not ignore_stopped and h.done.get("stopped") and not h.done.get("priorLiveDown"):
+        return "up"
+    deadline = time.monotonic() + DOWN_WAIT
+    probes = 0
+    while True:
+        state = h.live_probe()
+        if state != "down":
+            return state
+        probes += 1
+        if time.monotonic() >= deadline and (probes >= 2 or DOWN_WAIT <= 0):
+            return "down"
+        time.sleep(3)
+
+
+def site_down(h, ignore_stopped=False):
+    """No answer for a minute, so that one lost answer never counts. A site that
+    this upgrade has stopped itself was down only if the switch saw that. While
+    a Live-exception record exists, only the three-state probe may be used, and
+    an `up` or `unclear` answer clears the record at once and refuses."""
+    if has_live_exception(h):
+        give_up = h.done.get("giveUpLive")
+        state = live_down_status(h, ignore_stopped=ignore_stopped)
+        if state == "down":
+            return True
+        clear_live_exception(h, clear_prior_down=(state == "up"))
+        if state == "unclear":
+            raise Stop("live_work_site_state_unclear", **({"liveId": give_up} if give_up else {}),
+                       next="The site's state could not be confirmed as down (it answered with an error, a certificate problem, or timed out). Nothing was stopped or changed.")
+        return False
+    if not ignore_stopped and h.done.get("stopped") and not h.done.get("priorDown"):
+        return False
+    deadline = time.monotonic() + DOWN_WAIT
+    probes = 0
+    while not h.site_up():
+        probes += 1
+        if time.monotonic() >= deadline and (probes >= 2 or DOWN_WAIT <= 0):
+            return True
+        time.sleep(3)
+    clear_live_exception(h, clear_prior_down=True)
+    return False
+
+
+def private_proofs(h, generation, repair=False):
+    """The site's own connection starts both programs, so a site that is down has
+    none. With `repair` such a site needs only what the next start uses, and the
+    answer is empty. check_private_boot looks at both once the new version is open."""
+    try:
+        return private_answers(h, generation, True)
+    except Stop as stop:
+        if not repair or stop.reason != "private_live_playback_unavailable" or not site_down(h):
+            raise
+    return private_answers(h, generation, False)
+
+
+def private_answers(h, generation, running):
     incompatible, unavailable = "private_live_writer_incompatible", "private_live_playback_unavailable"
     expected = h.done.get("release", {}).get("writerFiles") or {}
     require(set(expected) == set(WRITER_FILES), incompatible)
@@ -265,14 +497,18 @@ def private_proofs(h, generation):
         require(stage == journal["playback"]["host"] and set(pins) == {
             "private-live.json", "private-live-units.json", "private-author.json", "private-author-units.json"
         } and all(HEX.fullmatch(pin) for pin in pins.values()), unavailable)
-        private_units(h, Path(stage), pins)
-        answer = h.helper("private-playback", current=h.facts["service"], stage=stage, pins=pins,
+        private_units(h, Path(stage), pins, running)
+        answer = h.helper("private-playback", current=h.facts["service"], stage=stage, pins=pins, running=running,
                           originalBootstrap=str(KEYS / h.id / "signed/bootstrap.json"), generation=generation,
                           liveSha256=h.facts["primaryPlacement"]["liveSha256"], writerFiles=expected)
-    except (Stop, OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
-        raise Stop(unavailable) from None
+    except (Stop, OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+        program = error.facts.get("program") if isinstance(error, Stop) else None
+        raise Stop(unavailable, **({"program": program} if program else {})) from None
     require(answer != {"code": incompatible}, incompatible,
             next="Keep the current writer. This release cannot use the same writer on upgrade and return.")
+    if not running:
+        require(answer == {"code": None, "application": None, "reader": None}, unavailable)
+        return []
     require(isinstance(answer, dict) and set(answer) == {"code", "application", "reader"} and answer["code"] is None
             and all(isinstance(answer[k], str) and HEX.fullmatch(answer[k]) for k in ("application", "reader"))
             and answer["application"] != answer["reader"], unavailable)
@@ -283,10 +519,10 @@ def check_private_boot(h, stage):
     facts = h.facts or {}
     if facts.get("hostnameMode") == "hns-primary" and facts.get("writer") == "here":
         generation = facts["nextGeneration" if stage == "done" else "generation"]
-        fresh = private_proofs(h, generation)
-        before = h.done.get("privateBoot")
+        fresh = private_proofs(h, generation, repair=stage == "rolled_back")
+        before = h.done.get("privateBoot")  # Empty if the site was down.
         unchanged = stage == "rolled_back" and fresh == before
-        require(before and (unchanged or not set(fresh).intersection(before)),
+        require(before is not None and (unchanged or not set(fresh).intersection(before)),
                 "private_live_playback_unavailable", 5)
 
 
@@ -329,6 +565,45 @@ class Host(Machine):
     low_ports_restricted = staticmethod(low_ports_restricted)
     warned = False
     writer_noted = False
+    give_up_live = None
+    live_down_confirmed = False
+    live_needed_down = False
+    live_give_up = None
+    live_approval_required = False
+    live_noted = False
+
+    def live_probe(self):
+        """Return `up`, `down`, or `unclear` for the Live exception. Only a
+        stopped/failed/missing unit with no listener, or no TCP connection at
+        all, counts as `down`. Any accepted TCP connection that fails TLS,
+        times out, or returns an unhealthy /health answer counts as `unclear`."""
+        facts = self.facts
+        origin = facts["origin"]
+        port = urlsplit(origin).port or 443
+        if facts.get("hostnameMode") == "hns-primary":
+            state = live_probe_at(origin, facts.get("primaryAddress", "127.0.0.1"), facts)
+            if state == "no_connection":
+                return "down" if port_free(port) else "unclear"
+            return state
+        local = live_probe_at(origin, "127.0.0.1")
+        if local != "no_connection":
+            return local
+        unit = f"pirate-web2-{self.id}.service"
+        try:
+            active_state = self.show(unit, "ActiveState", seconds=5)
+            load_state = self.show(unit, "LoadState", seconds=5)
+        except (Stop, OSError):
+            active_state, load_state = "", ""
+        unit_stopped = active_state in ("inactive", "failed") or load_state == "not-found"
+        if unit_stopped and port_free(port):
+            return "down"
+        remote = live_probe_at(origin)
+        if remote == "no_connection":
+            return "down" if port_free(port) else "unclear"
+        return remote
+
+    def site_down_live(self, ignore_stopped=False):
+        return live_down_status(self, ignore_stopped=ignore_stopped)
 
     def hold_updates(self, down=False):
         """To the end, except while the owner is awaited. An update can restart the key agent."""
@@ -389,13 +664,128 @@ class Host(Machine):
 
     def check_live(self):
         """While the site runs, so that it can finish the work and nobody has to
-        approve again."""
-        row = self.helper("live-work", service=self.facts["service"])
+        approve again. On a site proven down by sustained outage confirmation,
+        waiting paid orders and open quotes are kept for the repaired release,
+        and one named blocking Live can be given up after fresh owner approval
+        of that exact Live and its consequences."""
+        stopped = bool(self.done.get("stopped"))
+        candidate_row = self.done.get("candidate")
+        candidate_give_up = candidate_row.get("giveUpLive") if isinstance(candidate_row, dict) else None
+        give_up = self.done.get("giveUpLive") if stopped else self.give_up_live
+        if not stopped and not give_up:
+            row = self.helper("live-work", service=self.facts["service"])
+            code = row.get("code")
+            if code is None:
+                self.live_down_confirmed = False
+                self.live_needed_down = False
+                self.live_give_up = None
+                clear_live_exception(self, clear_prior_down=True)
+                return
+            require(code not in ("web2_live_paid_state_unavailable", "web2_live_state_unavailable"), "live_work_unknown", code=code,
+                    next=UNREADABLE + WHY[row.get("why")])
+        else:
+            row, code = None, None
+        if stopped:
+            # Separate confirmed outage evidence is required for the Live exception, never single-probe priorDown.
+            if self.done.get("priorLiveDown"):
+                probe = self.live_probe()
+                down, unclear = probe == "down", probe == "unclear"
+            else:
+                probe = self.live_probe() if give_up else None
+                down, unclear = False, probe == "unclear"
+        else:
+            probe = live_down_status(self)
+            down, unclear = probe == "down", probe == "unclear"
+            self.live_down_confirmed = down
+        if unclear:
+            self.live_down_confirmed = False
+            clear_live_exception(self, clear_prior_down=False)
+            raise Stop("live_work_site_state_unclear", **({"liveId": give_up} if give_up else {}),
+                       next="The site's state could not be confirmed as down (it answered with an error, a certificate problem, or timed out). Nothing was stopped or changed.")
+        if not down:
+            self.live_down_confirmed = False
+            clear_live_exception(self, clear_prior_down=(probe == "up"))
+            if give_up or (stopped and isinstance(candidate_give_up, dict)):
+                live_id = give_up or (candidate_give_up.get("id") if isinstance(candidate_give_up, dict) else None)
+                raise Stop("give_up_live_requires_down_site", **({"liveId": live_id} if live_id else {}),
+                           next="The site is running, so --give-up-live cannot be used. End the Live on the running site and repeat without --give-up-live.")
+            if row is None:
+                row = self.helper("live-work", service=self.facts["service"])
+                code = row.get("code")
+                require(code not in ("web2_live_paid_state_unavailable", "web2_live_state_unavailable"), "live_work_unknown", code=code,
+                        next=UNREADABLE + WHY[row.get("why")])
+            until = row.get("until")
+            note = UNFINISHED.get(code, "The state of the lives does not fit this site. Repeating does not help; ask for help before upgrading.")
+            if until:
+                note = f"{note} Look again after {utc_words(until)}."
+            require(code is None, "live_work_unfinished", code=code, **({"until": until} if until else {}), next=note)
+            return
+        row = self.helper("live-work", service=self.facts["service"], siteDown=True,
+                          **({"giveUpLive": give_up} if give_up else {}))
         code, until = row.get("code"), row.get("until")
         require(code not in ("web2_live_paid_state_unavailable", "web2_live_state_unavailable"), "live_work_unknown", code=code,
                 next=UNREADABLE + WHY[row.get("why")])
-        require(code is None, "live_work_unfinished", code=code, **({"until": until} if until else {}),
-                next=UNFINISHED.get(code, "The state of the lives does not fit this site. Repeating does not help."))
+        if code is not None:
+            blocking = row.get("blocking") if isinstance(row.get("blocking"), dict) else None
+            live_id = blocking.get("id") if blocking else None
+            replay_until = blocking.get("replayUntil") if blocking else None
+            payment_state = blocking.get("paymentState") if blocking else None
+            note = (down_live_words(code, blocking, False) if code in DOWN_GIVABLE and blocking
+                    else UNFINISHED.get(code, "The state of the lives does not fit this site. Repeating does not help; ask for help before upgrading."))
+            if until and not (code in DOWN_GIVABLE and blocking):
+                note = f"{note} Look again after {utc_words(until)}."
+            raise Stop("live_work_unfinished", code=code,
+                       **({"until": until} if until else {}),
+                       **({"liveId": live_id} if live_id else {}),
+                       **({"replayUntil": replay_until} if replay_until else {}),
+                       **({"paymentState": payment_state} if payment_state else {}),
+                       next=note)
+        abandoned = row.get("abandoned") if isinstance(row.get("abandoned"), dict) else None
+        waiting = row.get("waitingOrders") if isinstance(row.get("waitingOrders"), dict) else None
+        if give_up and not abandoned and not stopped:
+            raise Stop("give_up_live_not_needed", liveId=give_up,
+                       next="No blocking Live with that id was found. Waiting payments stay untouched and do not need --give-up-live. Repeat without --give-up-live.")
+        payload = live_give_up_payload(abandoned.get("code"), abandoned) if abandoned else None
+        if abandoned:
+            require(payload is not None, "live_work_unfinished", code=abandoned.get("code"),
+                    next="The site is down and has an unfinished Live whose state or id could not be read safely from the local database. Nothing was stopped or changed.")
+            self.live_give_up = payload
+            if getattr(self, "live_approval_required", False):
+                candidate_row = self.done.get("candidate")
+                approved = candidate_row.get("giveUpLive") if isinstance(candidate_row, dict) else None
+                if not (isinstance(approved, dict)
+                        and self.owner_approved()
+                        and approved.get("id") == payload["id"]
+                        and approved.get("code") == payload["code"]
+                        and approved.get("consequenceSha256") == payload["consequenceSha256"]
+                        and isinstance(approved.get("approvalNonce"), str)
+                        and HEX.fullmatch(approved["approvalNonce"])):
+                    if not stopped:
+                        clear_live_exception(self, clear_prior_down=True, drop_candidate=True)
+                    raise Stop("owner_approval_needed_again", liveId=payload["id"],
+                               next="The owner must freshly approve giving up this exact Live and its current consequences on the approval page before anything is stopped.")
+        else:
+            self.live_give_up = None
+        if abandoned or waiting:
+            self.live_needed_down = True
+        if not self.live_noted:
+            if abandoned:
+                say(warning="live_given_up", code=abandoned.get("code"), liveId=abandoned.get("id"),
+                    **({"replayUntil": abandoned["replayUntil"]} if abandoned.get("replayUntil") else {}),
+                    storageFundingUntil=None,
+                    **({"paymentState": abandoned["paymentState"]} if abandoned.get("paymentState") else {}),
+                    next=down_live_words(abandoned.get("code"), abandoned, True))
+            if waiting:
+                parts = []
+                if waiting.get("paid"):
+                    parts.append("a paid but unused Live" if waiting["paid"] == 1 else f"{waiting['paid']} paid but unused Lives")
+                if waiting.get("quote"):
+                    parts.append("an open Live quote")
+                if parts:
+                    say(warning="live_waiting_order_kept", waitingOrders=waiting,
+                        next=f"The site is down with {' and '.join(parts)}. Nothing is given up: the database is unchanged and the repaired release goes on with it.")
+            if abandoned or waiting:
+                self.live_noted = True
 
     def drawing_container_running(self):
         """Whether the installed container that runs scheduled drawings is running.
@@ -439,6 +829,35 @@ class Host(Machine):
             note = f"{note} Look again at {when}."
         require(code is None, "reward_payment_unfinished", code=code, **({"until": until} if until else {}), next=note)
 
+    def write_stop_record(self, updates=None, remove=()):
+        """Persist or clear the stop / Live-exception record in one atomic save."""
+        updates = dict(updates or {})
+        remove = tuple(k for k in remove if k not in updates)
+        if not any(k in self.done for k in remove) and not any(k not in self.done or self.done[k] != v for k, v in updates.items()):
+            return False
+        before = dict(self.done)
+        if self.command and "command" not in self.done:
+            self.done["command"] = list(self.command)
+        for k in remove:
+            self.done.pop(k, None)
+        try:
+            if "save" in self.__dict__:
+                if updates:
+                    items = list(updates.items())
+                    for k, v in items[:-1]:
+                        self.done[k] = v
+                    self.save(items[-1][0], items[-1][1])
+                else:
+                    self.save("stage", self.stage())
+            else:
+                self.done.update(updates)
+                write(self.state / "steps.json", json.dumps(self.done))
+        except BaseException:
+            self.done.clear()
+            self.done.update(before)
+            raise
+        return True
+
     def stage(self):
         return self.done.get("stage", "ready")
 
@@ -448,9 +867,11 @@ class Host(Machine):
         if stage in ("done", "rolled_back"):
             check_private_boot(self, stage)
         if stage == "rolled_back":
-            self.drop("candidate")
-            self.done.pop("stopped", None)
-        self.save("stage", stage)
+            clear_live_exception(self, clear_prior_down=False, remove_stopped=True, drop_candidate=True, stage=stage)
+        elif stage == "done":
+            clear_live_exception(self, clear_prior_down=True, remove_stopped=True, stage=stage)
+        else:
+            self.save("stage", stage)
 
     def drop(self, first):
         """Forget this step and all after it. The caller saves."""
@@ -530,8 +951,19 @@ class Host(Machine):
                 raise Stop(reason, checkedPrimary={**self.facts["names"]["primary"], "origin": self.facts["origin"]})
         self.operation_file()
         row = self.done["owner"]
-        record = json.loads(self.page_tool("verify", row["page"], row["pageSha256"]).stdout)["commitment"]
+        verified = json.loads(self.page_tool("verify", row["page"], row["pageSha256"]).stdout)
+        record = verified["commitment"]
         require(canonical_digest(record) == row["commitmentSha256"], "owner_approval_changed")
+        give_up = self.done.get("giveUpLive") if self.done.get("stopped") else self.give_up_live
+        candidate_live = (self.done.get("candidate") or {}).get("giveUpLive")
+        if give_up:
+            require(isinstance(candidate_live, dict) and candidate_live.get("id") == give_up
+                    and isinstance(candidate_live.get("approvalNonce"), str)
+                    and HEX.fullmatch(candidate_live["approvalNonce"]), "owner_approval_needed_again")
+            if self.done.get("stopped"):
+                require(self.done.get("giveUpLiveNonce") == candidate_live["approvalNonce"], "owner_approval_needed_again")
+        else:
+            require(candidate_live is None, "owner_approval_needed_again")
 
     def systemctl(self, *args):
         self.run(["/usr/bin/systemctl", *args])
@@ -670,7 +1102,10 @@ class Host(Machine):
                   "sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json .")
         expected = self.done.get("release", {}).get("writerFiles") or {}
         if self.facts.get("hostnameMode") == "hns-primary":
-            self.done["privateBoot"] = private_proofs(self, self.facts["generation"])
+            self.done["privateBoot"] = private_proofs(self, self.facts["generation"], repair=True)
+            if not self.done["privateBoot"]:
+                say(warning="private_live_not_running", next="The site is down, so its two programs for private Live cannot both run. "
+                    "Their files, units and sockets are right. The upgrade ends only when both run with the new version.")
         if set(expected) != set(WRITER_FILES) or any(writer_digest(WRITER_LIB / name) != expected[name] for name in WRITER_FILES):
             raise Stop("live_writer_outdated", cause="files_differ", command=update,
                        next="Update the storage writer on this server first, when no Live is running and no replay is still being prepared: "

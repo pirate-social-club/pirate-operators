@@ -12,6 +12,7 @@ const en = {
   signIn: "Sign in to chat",
   failed: "Couldn’t send. Try again.",
   tooFast: "Wait a few seconds.",
+  paused: "Chat paused",
 } as const;
 
 const ar: MessageCatalog<keyof typeof en> = {
@@ -24,6 +25,7 @@ const ar: MessageCatalog<keyof typeof en> = {
   signIn: "سجّل الدخول للدردشة",
   failed: "تعذّر الإرسال. حاول مرة أخرى.",
   tooFast: "انتظر بضع ثوانٍ.",
+  paused: "الدردشة متوقفة مؤقتاً",
 };
 
 export type LiveChatWords = MessageCatalog<keyof typeof en>;

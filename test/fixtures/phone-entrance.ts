@@ -1,9 +1,9 @@
 import { phonePractice } from "./phone-practice.ts";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
-import { createPublicKey, verify } from "node:crypto";
+import { createPublicKey, generateKeyPairSync, verify } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, readFile, readdir, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { get, type IncomingHttpHeaders } from "node:http";
 import { request } from "node:https";
 import { join } from "node:path";
@@ -26,6 +26,7 @@ import { phoneActions } from "./phone-actions.ts";
 import { phoneResume } from "./phone-resume.ts";
 import { phoneIssuer } from "./phone-issuer.ts";
 import { phoneCertificateLateAt } from "../../deploy/linux/phone-certificate.ts";
+import { phoneSigner } from "../../deploy/linux/phone-entrance.ts";
 
 const ip = "192.0.2.1", page = "https://page.example", name = "upstream.test";
 const api = "/api/feed", post = "0x" + "ab".repeat(32);
@@ -59,7 +60,7 @@ async function exercise() {
   await placeCommunityReturn({ state: f.root, keys, setup, opened, copySha256: "f".repeat(64) });
   assert.deepEqual(await readFile(file), bytes);
   const p = ingress.publicIngressFrom({ ...primary, phone });
-  if (process.argv[2] === "replays" || process.argv[2] === "restart") {
+  if (process.argv[2] === "replays" || process.argv[2] === "restart" || process.argv[2] === "server-restart") {
     process.stdout.write(JSON.stringify(await phoneParts(f, p, post, process.argv[2])));
     return;
   }
@@ -302,7 +303,39 @@ async function exercise() {
       assert.equal((await read(proof + answer.nonce, { ...headers, Origin: "https://foreign.example" })).status, 403);
       await rename(file, file + ".held");
       assert.equal((await read(proof + answer.nonce)).status, 503);
+      const otherKey = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "der" });
+      await writeFile(file, otherKey, { mode: 0o600 });
+      assert.equal((await read(proof + answer.nonce)).status, 503);
       await rename(file + ".held", file);
+      assert.equal((await read(proof + answer.nonce)).status, 200);
+      await link(file, file + ".link");
+      try { assert.equal((await read(proof + answer.nonce)).status, 503); }
+      finally { await unlink(file + ".link"); }
+      assert.equal((await read(proof + answer.nonce)).status, 200);
+      await chmod(file, 0o644);
+      try { assert.equal((await read(proof + answer.nonce)).status, 503); }
+      finally { await chmod(file, 0o600); }
+      assert.equal((await read(proof + answer.nonce)).status, 200);
+      await chmod(join(f.root, "phone"), 0o755);
+      try { assert.equal((await read(proof + answer.nonce)).status, 503); }
+      finally { await chmod(join(f.root, "phone"), 0o700); }
+      assert.equal((await read(proof + answer.nonce)).status, 200);
+      // A key change while loading refuses the current proof too and keeps nothing.
+      let mutate = true;
+      const raceSigner = phoneSigner(p.dataDirectory, phone, post, async () => {
+        if (!mutate) return;
+        mutate = false;
+        await rename(file, file + ".held");
+        await writeFile(file, otherKey, { mode: 0o600 });
+      });
+      try {
+        await assert.rejects(() => raceSigner.answer(answer.nonce));
+        await assert.rejects(() => raceSigner.answer(answer.nonce));
+      } finally {
+        await rename(file + ".held", file).catch(() => {});
+        raceSigner.close();
+      }
+      assert.equal((await read(proof + answer.nonce)).status, 200);
       for (const extra of [{ Origin: "https://foreign.example" }, { Origin: [page, page] }, { Cookie: "a=b" },
         { Authorization: "Bearer fixture" }, { "Proxy-Authorization": "fixture" }, { "Sec-Fetch-Mode": "navigate" },
         { "Sec-Fetch-Dest": "document" }]) {
