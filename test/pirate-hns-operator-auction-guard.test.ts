@@ -154,7 +154,8 @@ test("Settings protects both auction contracts across signatures", { timeout: 12
 
   await mined(await wallet(admin).writeContract({ address: highestBid, abi: highestAbi, functionName: "createLot",
     args: [ns, "sail", 1, 10_000_000n, start, end, 200n, 450] }));
-  const lotHash = await publicClient.readContract({ address: highestBid, abi: highestAbi, functionName: "lotHash", args: [1n] });
+  const { lotHash } = await publicClient.readContract({ address: highestBid, abi: highestAbi,
+    functionName: "getLot", args: [1n] }) as { lotHash: Hex };
   const token = { address: stack.paymentToken, abi: parseAbi(["function mint(address,uint256)", "function approve(address,uint256) returns (bool)"]) };
   await mined(await wallet(admin).writeContract({ ...token, functionName: "mint", args: [memberA.address, 10_000_000n] }));
   await mined(await wallet(memberA).writeContract({ ...token, functionName: "approve", args: [highestBid, 10_000_000n] }));
