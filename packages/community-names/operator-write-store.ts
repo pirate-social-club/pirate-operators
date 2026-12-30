@@ -10,10 +10,26 @@ export type WritePlan = {
   baseline: State;
   pin: Pin;
 };
+export type SettingsProof = {
+  attempt: {
+    planId: Hex;
+    stepIndex: number;
+    transactionHash: Hex;
+    transactionIndex: number;
+    blockNumber: bigint;
+    blockHash: Hex;
+    status: "success" | "reverted";
+  };
+  target: Pin & { parentHash: Hex };
+  cursor: Pin & { parentHash?: Hex };
+  // Through this block, both the receipts and range logs have been checked.
+  history?: Pin & { remainingSellers: Hex[]; unexpected: boolean };
+};
 export type Progress = {
   pending: Hex | null;
   // Only valid for pending at confirmed.length. Cleared with that step.
   pendingNonce?: bigint;
+  pendingProof?: SettingsProof;
   confirmed: (Pin & { hashTx: Hex; transactionIndex: number })[];
   conflict?: string;
   missingHash?: boolean;
@@ -66,8 +82,9 @@ export function sqliteWritePlans(path: string): WritePlans {
         .run(plan.planId, encode(plan), encode({ pending: null, confirmed: [] }));
       return find(db, plan.planId)!;
     }),
-    advance: (current, { pending, pendingNonce, confirmed, conflict, missingHash }) => use(db =>
+    advance: (current, { pending, pendingNonce, pendingProof, confirmed, conflict, missingHash }) => use(db =>
       db.prepare("UPDATE operator_write_plan SET progress=?, version=version+1 WHERE id=? AND version=?")
-        .run(encode({ pending, pendingNonce, confirmed, conflict, missingHash }), current.planId, current.version).changes === 1),
+        .run(encode({ pending, pendingNonce, pendingProof, confirmed, conflict, missingHash }),
+          current.planId, current.version).changes === 1),
   };
 }

@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { numberToHex, type Hex } from "viem";
 import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
 import { syncOperatorPolicyIndex } from "../packages/community-names/operator-policy-index.ts";
@@ -39,6 +40,8 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
   let alter: Record<string, unknown> | undefined;
   let fork: { hash: Hex; number: Hex; numbered?: boolean } | undefined;
   let omit: { hash: Hex; field: string } | undefined;
+  let history: { from: bigint; reads: Set<bigint>; ms: number; replace?: bigint; pauseAt?: bigint;
+    failLogsThrough?: bigint } | undefined;
   let pause: (() => Promise<void>) | undefined;
   const server = createServer(async (req, res) => {
     const chunks = [];
@@ -50,12 +53,27 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
     const receipt = method === "eth_getTransactionReceipt" && params[0] !== stack.source.deployment.transactionHash;
     const lookup = method === "eth_getTransactionByHash";
     if ((receipt && fault === "receipt") || (lookup && fault === "lookup")) return void res.writeHead(503).end();
+    if (method === "eth_getLogs" && history?.failLogsThrough && BigInt(params[0].toBlock) <= history.failLogsThrough) {
+      return void res.writeHead(503).end();
+    }
     const upstream = await fetch(stack.rpcUrl, { method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify(rpc) });
     const reply = JSON.parse(await upstream.text());
     // The receipt and its full block agree with each other. Safe and ordinary
     // numbered reads keep the actual Anvil chain.
-    if (receipt && fork && params[0] === fork.hash) reply.result.blockHash = communityId;
+    if (receipt && fork && params[0] === fork.hash) {
+      reply.result.blockHash = communityId;
+      for (const log of reply.result.logs) log.blockHash = communityId;
+    }
+    if (history && method === "eth_getBlockByNumber" && params[0].startsWith("0x")) {
+      const height = BigInt(params[0]);
+      if (height >= history.from) {
+        history.reads.add(height);
+        if (height === history.replace) reply.result.hash = communityId;
+        if (history.ms) await delay(history.ms);
+        if (height === history?.pauseAt && pause) await pause();
+      }
+    }
     if (method === "eth_getBlockByNumber" && fork?.numbered && params[0] === fork.number && !params[1]) {
       reply.result.hash = communityId;
     }
@@ -84,7 +102,7 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
   assert.ok(address && typeof address !== "string");
   endpoint.port = String(address.port);
   const entranceLabel = () => null;
-  async function post(route: string, body: unknown, status = 200) {
+  async function post(route: string, body: unknown, status: number | null = 200) {
     const request = new Request(`https://operator.example/api/pirate-names/operator/tlds/${tld}/write-${route}`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
     });
@@ -93,7 +111,8 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
       sourceOptions: { ...await stack.sourceOptions(), rpcUrl: endpoint.href, rpcRetry: { maxRetries: 0, attemptTimeoutMs: 15_000, maxTotalMs: 15_000 } } });
     assert.ok(response);
     const value = JSON.parse(await response.text());
-    assert.equal(response.status, status, JSON.stringify(value));
+    if (status === null) assert.ok(response.status === 200 || response.status === 409, JSON.stringify(value));
+    else assert.equal(response.status, status, JSON.stringify(value));
     if (value.status !== "ready") assert.equal(value.call, undefined);
     if (value.evidence) assert.ok(["waiting", "conflict"].includes(value.status));
     return value;
@@ -261,6 +280,167 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
       }
     });
   }
+
+  await t.test("a delayed old revert makes bounded progress across restarts and a growing safe head", async context => {
+    const { planId, call } = await preview({ royaltyBps: 341 });
+    const snapshot = await testClient.snapshot();
+    context.after(async () => { history = undefined; await testClient.revert({ id: snapshot }); });
+    const hash = await send(call.data, "0x6000");
+    await stack.settle();
+    const receipt = await publicClient.getTransactionReceipt({ hash });
+    assert.equal(receipt.status, "reverted");
+    await testClient.mine({ blocks: 602 });
+    const target = await publicClient.getBlock({ blockTag: "safe" });
+    assert.ok(target.number > receipt.blockNumber + 600n);
+    const reads = new Set<bigint>();
+    history = { from: receipt.blockNumber, reads, ms: 0 };
+    async function visit() {
+      reads.clear();
+      const start = performance.now();
+      const result = await post("resume", { planId, transactionHash: hash }, null);
+      const elapsed = Math.round(performance.now() - start);
+      assert.ok(reads.size <= 70, `${reads.size} heights in ${elapsed} ms`);
+      assert.ok(elapsed < 10_000, `poll took ${elapsed} ms`);
+      assert.equal(plans().get(planId)?.pending, hash);
+      return result;
+    }
+    const first = await visit();
+    assert.equal(first.status, "waiting");
+    const cursor = [...reads].filter(n => n < target.number).reduce((a, b) => a > b ? a : b);
+    assert.ok(cursor > receipt.blockNumber);
+    await stack.settle();
+    // Interrupt the next visit after two more links. A later handle
+    // must revalidate that new checkpoint, not restart the entire proof.
+    history.pauseAt = cursor + 3n;
+    const { paused, release } = delayLookup();
+    const interrupted = visit();
+    try {
+      await Promise.race([paused, interrupted.then(() => assert.fail("did not reach the next link"))]);
+      assert.equal((await interrupted).evidence.state, "unknown");
+    } finally { release(); }
+    history.replace = cursor + 2n;
+    assert.equal((await visit()).evidence.state, "unknown");
+    assert.ok(reads.has(history.replace));
+    assert.equal(plans().get(planId)?.conflict, undefined);
+    history.replace = undefined;
+    history.ms = 20;
+    let done;
+    let anchor = target.number;
+    for (let i = 0; i < 16; i++) {
+      await stack.settle();
+      if (i === 0) anchor = (await publicClient.getBlock({ blockTag: "safe" })).number;
+      done = await visit();
+      if (done.status === "conflict") break;
+      assert.equal(done.status, "waiting");
+    }
+    assert.equal(done.evidence.state, "reverted");
+    const version = plans().get(planId)?.version;
+    await stack.settle();
+    assert.equal((await visit()).evidence.state, "reverted");
+    assert.equal(plans().get(planId)?.version, version);
+    assert.ok(reads.size < 10);
+    history.replace = anchor;
+    assert.equal((await visit()).evidence, undefined);
+  });
+
+  await t.test("a forked successful receipt with matching logs cannot complete the plan", async context => {
+    context.after(() => { fork = undefined; });
+    const { planId, call } = await preview({ royaltyBps: 342 });
+    const hash = await send(call.data);
+    await stack.settle();
+    const receipt = await publicClient.getTransactionReceipt({ hash });
+    assert.equal(receipt.status, "success");
+    await review();
+    fork = { hash, number: numberToHex(receipt.blockNumber) };
+    const result = await resume(planId, hash);
+    assert.equal(result.status, "waiting");
+    assert.equal(result.evidence.state, "unknown");
+    assert.equal(plans().get(planId)?.pending, hash);
+    fork = undefined;
+    assert.equal((await resume(planId)).status, "complete");
+  });
+
+  await t.test("a long first step stays held until the intervening event scan succeeds", async context => {
+    context.after(() => { history = undefined; });
+    const first = await preview({ royaltyBps: 343, sellers: [{ address: stack.accounts.memberB.address, allowed: true }] });
+    assert.equal(first.call.method, "setRoyaltyBps");
+    const hash = await send(first.call.data);
+    await stack.settle();
+    const receipt = await publicClient.getTransactionReceipt({ hash });
+    assert.equal(receipt.status, "success");
+    await testClient.mine({ blocks: 80 });
+    const safe = await review();
+    const reads = new Set<bigint>();
+    history = { from: receipt.blockNumber, reads, ms: 0, pauseAt: receipt.blockNumber + 1n };
+    const { paused, release } = delayLookup();
+    const late = resume(first.planId, hash);
+    try {
+      await Promise.race([paused, late.then(() => assert.fail("did not start the parent walk"))]);
+      const next = await resume(first.planId);
+      assert.equal(next.status, "waiting");
+      assert.equal(next.evidence.state, "included");
+    } finally { release(); }
+    assert.equal((await late).reason, "progress_changed");
+    history.failLogsThrough = BigInt(safe.safeBlockNumber);
+    const held = await resume(first.planId);
+    assert.equal(held.reason, "incomplete_logs");
+    assert.equal(held.call, undefined);
+    assert.equal(plans().get(first.planId)?.pending, hash);
+    history.failLogsThrough = undefined;
+    reads.clear();
+    const partial = await resume(first.planId);
+    assert.equal(partial.status, "waiting");
+    assert.equal(plans().get(first.planId)?.pending, hash);
+    assert.ok(reads.size <= 70);
+    assert.ok(reads.has(receipt.blockNumber + 1n));
+    reads.clear();
+    const next = await resume(first.planId);
+    assert.equal(next.completed, 1);
+    assert.equal(next.confirmed[0].hashTx, hash);
+    assert.equal(next.call.method, "setSeller");
+    assert.equal(plans().get(first.planId)?.pending, null);
+    assert.ok(!reads.has(receipt.blockNumber + 1n));
+    assert.ok(reads.size < 70);
+
+    // A different step must start with its own proof, even on the same plan.
+    history = undefined;
+    const last = await send(next.call.data);
+    await stack.settle();
+    await testClient.mine({ blocks: 150 });
+    await review();
+    const height = (await publicClient.getTransactionReceipt({ hash: last })).blockNumber;
+    history = { from: height, reads, ms: 0 };
+    let result;
+    for (let i = 0; i < 5; i++) {
+      reads.clear();
+      result = await resume(first.planId, last);
+      assert.ok(reads.size <= 70);
+      if (result.status === "complete") break;
+      assert.equal(result.status, "waiting");
+      assert.equal(plans().get(first.planId)?.pending, last);
+    }
+    assert.equal(result.status, "complete");
+    assert.deepEqual(result.confirmed.map((pin: { hashTx: Hex }) => pin.hashTx), [hash, last]);
+  });
+
+  await t.test("a reversed seller change in an earlier chunk still blocks the next call", async context => {
+    const seller = stack.accounts.memberB.address;
+    const plan = await preview({ sellers: [{ address: seller, allowed: false }], royaltyBps: 344 });
+    assert.equal(plan.call.method, "setSeller");
+    const hash = await send(plan.call.data);
+    await stack.settle();
+    await testClient.setAutomine(true);
+    context.after(() => testClient.setAutomine(false));
+    await stack.writeReg(0, "setSeller", [namespaceId, seller, true]);
+    await stack.writeReg(0, "setSeller", [namespaceId, seller, false]);
+    await testClient.mine({ blocks: 90 });
+    await review();
+    assert.equal((await resume(plan.planId, hash)).status, "waiting");
+    assert.equal((await resume(plan.planId)).status, "waiting");
+    const blocked = await resume(plan.planId, undefined, 409);
+    assert.equal(blocked.error, "intervening_change");
+    assert.equal(plans().get(plan.planId)?.pending, hash);
+  });
 
   await t.test("gifts have no settings evidence and an enrollment change discards an in-flight observation", async () => {
     const gift = await preview({ gift: { label: "cargo", recipient: stack.accounts.memberA.address } });
