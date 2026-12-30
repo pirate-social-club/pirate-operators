@@ -59,6 +59,8 @@ async function fixture(t: TestContext) {
   }
   const reef = await admit("reef");
   const dock = await admit("dock");
+  let authHook: (() => Promise<void>) | undefined;
+  const duringAuth = (hook: () => Promise<void>) => { authHook = hook; };
   let quoteHook: (() => Promise<void>) | undefined;
   const duringQuote = (hook: () => Promise<void>) => { quoteHook = hook; };
   const proofsByTld = Object.fromEntries([reef, dock].map(({ tld, authorization }) => [tld, {
@@ -90,7 +92,13 @@ async function fixture(t: TestContext) {
           budgetBucket: digest("primary-budget"), budgetLimitWei: 20_000_000_000_000_000n },
       },
       proofsByTld, indexerIntervalSeconds: 0, startRecoveryOnLaunch: false, isWalletLinked,
-      authenticate: async req => sessions.get(req.headers.get("authorization") ?? "") ?? null,
+      authenticate: async req => {
+        const subject = sessions.get(req.headers.get("authorization") ?? "") ?? null;
+        const hook = authHook;
+        authHook = undefined;
+        await hook?.();
+        return subject;
+      },
       sourceOptions: async () => ({ ...await stack.sourceOptions(), rpcUrl }),
       signGrant: data => stack.accounts.grantSigner.signTypedData(data as never),
       submitterAddress: stack.accounts.submitter.address,
@@ -100,14 +108,14 @@ async function fixture(t: TestContext) {
     return server;
   }
   type Primary = { primary: { name: string } | null; selectionRevision: number };
-  async function request<T = Primary>(subject: PirateClaimSubject, path: string, method = "GET", body?: object) {
+  async function request<T = Primary>(subject: PirateClaimSubject, path: string, method = "GET", body?: object, expected = 200) {
     const authorization = String(sessions.size);
     sessions.set(authorization, subject);
     const response = await fetch(server!.url + "/api/pirate-names/" + path, {
       method, headers: { authorization, "content-type": "application/json" }, body: JSON.stringify(body),
     });
     const data = await response.json() as T;
-    assert.equal(response.status, 200, JSON.stringify(data));
+    assert.equal(response.status, expected, JSON.stringify(data));
     return data;
   }
   const mine = (subject: PirateClaimSubject) => request<{ claim: PirateClaimView }>(subject, "mine?tld=reef");
@@ -130,7 +138,7 @@ async function fixture(t: TestContext) {
   const consumed = async (id: Hex) => Boolean(await server!.service.config.db.prepare(
     "SELECT 1 FROM pirate_v4_claim_observations WHERE request_id=? AND state='consumed'",
   ).bind(id).first());
-  return { start, member, first, second, claim, delayed, mine, request, decision, consumed, duringQuote,
+  return { start, member, first, second, claim, delayed, mine, request, decision, consumed, duringQuote, duringAuth,
     stack, sqlitePath, dir, communityId, proofsByTld };
 }
 
@@ -178,6 +186,7 @@ test("checker denial is final, failure retries, and unlink wins during a positiv
   await server.reconcilePendingPrimaryChoices();
   assert.ok(raced);
   mode = "linked";
+  await server.reconcileWalletUnlink("other", [second]);
   await mine(other);
   assert.equal(await decision(deferred.requestId), "skipped");
   const restarted = await start(async (subject, wallet) =>
@@ -349,6 +358,7 @@ test("unlink during the quote fences only the removed wallet before reservation"
   duringQuote(async () => {
     await server.reconcileWalletUnlink("member", [second]);
   });
+  await server.reconcileWalletUnlink("other", [first]);
   const unrelated = await claim(member(first, "other"), "anchor10", "dock");
   assert.equal(await decision(unrelated.requestId), "applied");
   await server.syncHoldingsIndex();
@@ -387,4 +397,68 @@ test("one wallet denial retires the delayed wish even if the next check would al
   const retained = await request(subject, "primary");
   assert.equal(retained.primary?.name, "anchor11.reef");
   assert.equal(retained.selectionRevision, 1);
+});
+
+test("a same-key retry cannot publish a withdrawn wish while the first quote is paused", async t => {
+  const { start, member, first, second, claim, decision, duringQuote, request } = await fixture(t);
+  const server = await start();
+  const stale = member(first);
+  let retry: PirateClaimView | undefined;
+  let retryDecision: string | null = null;
+  let retryPrimary: unknown;
+  duringQuote(async () => {
+    assert.equal(await server.reconcileWalletUnlink("member", [second]), true);
+    retry = await claim(stale, "anchor14");
+    retryDecision = await decision(retry.requestId);
+    await server.syncHoldingsIndex();
+    retryPrimary = (await request(stale, "primary")).primary;
+  });
+  const original = await claim(stale, "anchor14");
+  assert.equal(original.state, "consumed");
+  assert.equal(retry?.state, "consumed");
+  assert.equal(retry?.requestId, original.requestId);
+  assert.equal(retryDecision, "skipped");
+  assert.equal(retryPrimary, null);
+  assert.equal(await decision(original.requestId), "skipped");
+});
+
+test("a real relink during a quote permits a new choice but never revives that key", async t => {
+  const { start, member, first, second, claim, decision, duringQuote, request } = await fixture(t);
+  const server = await start();
+  const subject = member(first);
+  duringQuote(async () => {
+    await server.reconcileWalletUnlink("member", [second]);
+    await server.reconcileWalletUnlink("member", [first, second]);
+    await claim(subject, "anchor15");
+  });
+  const result = await claim(subject, "anchor15");
+  assert.equal(result.state, "consumed");
+  assert.equal(await decision(result.requestId), "skipped");
+  const fresh = await claim(subject, "anchor16", "dock");
+  assert.equal(await decision(fresh.requestId), "applied");
+  await server.syncHoldingsIndex();
+  assert.equal((await request(subject, "primary")).primary?.name, "anchor16.dock");
+});
+
+test("withdrawal survives late authentication and restart until authoritative relink and a new choice", async t => {
+  const { start, member, first, second, claim, decision, request, duringAuth, mine } = await fixture(t);
+  const server = await start();
+  const stale = member(first, "member", [first, second]);
+  duringAuth(async () => { await server.reconcileWalletUnlink("member", [second]); });
+  const late = await claim(stale, "anchor17");
+  assert.equal(late.state, "consumed");
+  assert.equal(await decision(late.requestId), "skipped");
+
+  const restarted = await start();
+  const next = await claim(stale, "anchor18", "dock");
+  assert.equal(next.state, "consumed");
+  assert.equal(await decision(next.requestId), "skipped");
+  const choice = { tld: "reef", label: "anchor17" };
+  await request(stale, "primary", "PUT", choice, 403);
+  await restarted.reconcileWalletUnlink("member", [first, second]);
+  assert.equal((await mine(stale)).claim.requestId, late.requestId);
+  assert.equal((await claim(stale, "anchor18", "dock")).requestId, next.requestId);
+  await restarted.syncHoldingsIndex();
+  assert.equal((await request(stale, "primary")).primary, null);
+  assert.equal((await request(stale, "primary", "PUT", choice)).primary?.name, "anchor17.reef");
 });

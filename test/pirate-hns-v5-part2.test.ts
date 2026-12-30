@@ -2545,7 +2545,8 @@ test("Part 2.6 (REVIEW-13 points 5, 6, 7, 9, 10, 11 + mutation gaps): DNS index 
         headers: { authorization: `Bearer ${tokA}` },
       })).json()) as { primary: unknown };
       assert.equal(priAfterDirectUnlink.primary, null, "cleared choice must not return even when original wallet is still in token");
-      // Re-select sailor01.testtld so retirement clearing test below verifies atomic clear on retireTld!
+      // Deliver the complete relink before the explicit re-selection used to test retirement.
+      await server.reconcileWalletUnlink("club.local:acct-a", [stack.accounts.memberA.address, stack.accounts.memberB.address]);
       const reSelBeforeRetire = await fetch(`${server.url}/api/pirate-names/primary`, {
         method: "PUT",
         headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
