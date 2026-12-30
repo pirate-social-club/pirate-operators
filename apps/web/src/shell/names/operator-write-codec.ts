@@ -22,9 +22,114 @@ export const MAX_WRITE_ITEMS_PER_SAVE = 16;
 const MAX_TOKEN_DECIMALS = 18;
 const MAX_UINT128 = (1n << 128n) - 1n;
 const MAX_TIERS = 10;
+const ASCII_LABEL_RE = /^[a-z0-9-]{1,63}$/;
+const STRICT_DECIMAL_RE = /^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.(\d+))?$/u;
+const graphemeSegmenter = new Intl.Segmenter("en", { granularity: "grapheme" });
+
+/** Browser-safe RFC 3492 punycode decoder (without `node:url`) for computing canonical visual length
+ * of `xn--` emoji labels in the browser. */
+function decodePunycode(input: string): string | null {
+  const base = 36;
+  const tMin = 1;
+  const tMax = 26;
+  const skew = 38;
+  const damp = 700;
+  let n = 128;
+  let bias = 72;
+  let i = 0;
+
+  const output: number[] = [];
+  const delim = input.lastIndexOf("-");
+  const basicEnd = delim > 0 ? delim : 0;
+  for (let j = 0; j < basicEnd; j += 1) {
+    const cp = input.charCodeAt(j);
+    if (cp >= 0x80) return null;
+    output.push(cp);
+  }
+
+  let index = delim > 0 ? delim + 1 : 0;
+  while (index < input.length) {
+    const oldI = i;
+    let w = 1;
+    for (let k = base; ; k += base) {
+      if (index >= input.length) return null;
+      const code = input.charCodeAt(index);
+      index += 1;
+      const digit =
+        code >= 48 && code <= 57
+          ? code - 22
+          : code >= 65 && code <= 90
+            ? code - 65
+            : code >= 97 && code <= 122
+              ? code - 97
+              : base;
+      if (digit >= base) return null;
+      i += digit * w;
+      const t = k <= bias ? tMin : k >= bias + tMax ? tMax : k - bias;
+      if (digit < t) break;
+      w *= base - t;
+      if (!Number.isSafeInteger(w) || !Number.isSafeInteger(i)) return null;
+    }
+
+    const outLen = output.length + 1;
+    let delta = oldI === 0 ? Math.floor((i - oldI) / damp) : (i - oldI) >> 1;
+    delta += Math.floor(delta / outLen);
+    let k = 0;
+    while (delta > ((base - tMin) * tMax) >> 1) {
+      delta = Math.floor(delta / (base - tMin));
+      k += base;
+    }
+    bias = Math.floor(k + ((base - tMin + 1) * delta) / (delta + skew));
+    n += Math.floor(i / outLen);
+    i %= outLen;
+    if (n > 0x10ffff) return null;
+    output.splice(i, 0, n);
+    i += 1;
+  }
+
+  try {
+    return String.fromCodePoint(...output);
+  } catch {
+    return null;
+  }
+}
+
+/** Canonicalize a user-supplied or wire label (ASCII, uppercase, Unicode emoji, or `xn--` punycode)
+ * to its lowercase DNS ASCII wire label using WHATWG URL / IDNA parsing. */
+export function canonicalLabelAscii(rawInput: string): string | null {
+  const trimmed = rawInput.trim();
+  if (!trimmed || /[\s./\\@:?#%\x00-\x1f\x7f]/.test(trimmed)) return null;
+  let host: string;
+  try {
+    const parsed = new URL(`https://${trimmed}.harbor`);
+    if (parsed.pathname !== "/" || parsed.search || parsed.hash) return null;
+    host = parsed.hostname;
+  } catch {
+    return null;
+  }
+  if (!host.endsWith(".harbor")) return null;
+  const ascii = host.slice(0, -".harbor".length);
+  if (!ASCII_LABEL_RE.test(ascii) || ascii.startsWith("-") || ascii.endsWith("-")) return null;
+  if (ascii.slice(2, 4) === "--" && (!ascii.startsWith("xn--") || ascii.length <= 4)) return null;
+  return ascii;
+}
+
+/** Compute canonical visual grapheme length for any label (ASCII, Unicode emoji, or `xn--` punycode).
+ * Never uses raw ASCII byte length for punycode emoji labels. */
+export function canonicalLabelVisualLength(rawInput: string): number | null {
+  const ascii = canonicalLabelAscii(rawInput);
+  if (!ascii) return null;
+  if (!ascii.startsWith("xn--")) {
+    return ascii.length;
+  }
+  const decoded = decodePunycode(ascii.slice(4));
+  if (!decoded) return null;
+  const graphemes = Array.from(graphemeSegmenter.segment(decoded), (seg) => seg.segment);
+  return graphemes.length > 0 ? graphemes.length : null;
+}
 
 /** Convert a decimal token amount string (e.g. "25.5", "1,000", "Free") to an atomic integer string
- * using BigInt only. Returns null if decimals, format, precision, or uint128 bounds fail. */
+ * using BigInt only. Rejects malformed comma grouping such as "1,5" (never turns it into 15). */
 export function parseTokenAmountToAtomic(decimal: string, decimals: number | null): string | null {
   if (
     decimals === null ||
@@ -35,16 +140,16 @@ export function parseTokenAmountToAtomic(decimal: string, decimals: number | nul
   ) {
     return null;
   }
-  const text = decimal.trim().replaceAll(",", "");
+  const text = decimal.trim();
   if (!text || /^free$/iu.test(text)) {
     return "0";
   }
-  const match = /^(\d+)(?:\.(\d+))?$/u.exec(text);
-  if (!match) {
+  if (!STRICT_DECIMAL_RE.test(text)) {
     return null;
   }
-  const whole = match[1]!;
-  const rawFrac = match[2] ?? "";
+  const normalized = text.replaceAll(",", "");
+  const [whole, rawFrac = ""] = normalized.split(".");
+  if (!whole) return null;
   const trimmedFrac = rawFrac.replace(/0+$/u, "");
   if (trimmedFrac.length > decimals) {
     return null;
@@ -117,8 +222,8 @@ function tierForLength(
 }
 
 /** Build C2 `changes` for PricePage (`tiers` and/or `royaltyBps`), omitting unchanged fields.
- * Retains all existing tiers in wire order (including distinct renewals beyond 8 characters).
- * Returns `{ changes: null }` when nothing changed, or `{ error }` when inputs cannot be encoded. */
+ * Retains all existing tiers in wire order (including distinct renewals beyond 8 characters),
+ * and preserves shorter repeating `lengthPrices` arrays untouched when no length price changed. */
 export function buildPriceChanges(
   nextPrices: LengthPrices,
   nextPercents: NamePercents,
@@ -138,6 +243,7 @@ export function buildPriceChanges(
   const minFree = policy.minFreeLabelLength;
   const tierCount = Math.min(Math.max(8, existing.length), MAX_TIERS);
   const nextTiers: OperatorWritePricePair[] = [];
+  let effectivePriceChanged = false;
 
   for (let len = 1; len <= tierCount; len += 1) {
     const prev = tierForLength(existing, len);
@@ -149,47 +255,36 @@ export function buildPriceChanges(
 
     const screenIndex = 8 - len;
     const screenPrice = nextPrices[screenIndex];
+    let pair: OperatorWritePricePair;
     if (!screenPrice || screenPrice.varies) {
       if (!prev) return { changes: null, error: "missing_existing_tier" };
-      nextTiers.push({ primary: prev.primaryPrice, renewal: prev.annualRenewalPrice });
-      continue;
-    }
-
-    if (len >= minFree) {
+      pair = { primary: prev.primaryPrice, renewal: prev.annualRenewalPrice };
+    } else if (len >= minFree) {
       const renewal = parseTokenAmountToAtomic(screenPrice.after ?? "0", decimals);
       if (renewal === null) return { changes: null, error: "invalid_renewal_price" };
       const primary =
         prev && prev.primaryPrice !== "0" ? prev.primaryPrice : "not_for_sale";
-      nextTiers.push({ primary, renewal });
-      continue;
-    }
-
-    if (screenPrice.off) {
-      nextTiers.push({
+      pair = { primary, renewal };
+    } else if (screenPrice.off) {
+      pair = {
         primary: "not_for_sale",
         renewal: prev?.annualRenewalPrice ?? "0",
-      });
-      continue;
+      };
+    } else {
+      const primary = parseTokenAmountToAtomic(screenPrice.first, decimals);
+      if (primary === null || BigInt(primary) <= 0n) {
+        return { changes: null, error: "invalid_primary_price" };
+      }
+      const renewal = parseTokenAmountToAtomic(screenPrice.after ?? screenPrice.first, decimals);
+      if (renewal === null) return { changes: null, error: "invalid_renewal_price" };
+      pair = { primary, renewal };
     }
 
-    const primary = parseTokenAmountToAtomic(screenPrice.first, decimals);
-    if (primary === null || BigInt(primary) <= 0n) {
-      return { changes: null, error: "invalid_primary_price" };
+    nextTiers.push(pair);
+    if (!prev || pair.primary !== prev.primaryPrice || pair.renewal !== prev.annualRenewalPrice) {
+      effectivePriceChanged = true;
     }
-    const renewal = parseTokenAmountToAtomic(screenPrice.after ?? screenPrice.first, decimals);
-    if (renewal === null) {
-      return { changes: null, error: "invalid_renewal_price" };
-    }
-    nextTiers.push({ primary, renewal });
   }
-
-  const tiersChanged =
-    nextTiers.length !== existing.length ||
-    nextTiers.some(
-      (tier, idx) =>
-        tier.primary !== existing[idx]?.primaryPrice ||
-        tier.renewal !== existing[idx]?.annualRenewalPrice,
-    );
 
   const nextRoyaltyBps = parseRoyaltyPercentToBps(nextPercents.royalty);
   if (nextRoyaltyBps === null) {
@@ -197,13 +292,13 @@ export function buildPriceChanges(
   }
   const royaltyChanged = policy.royaltyBps === null || nextRoyaltyBps !== policy.royaltyBps;
 
-  if (!tiersChanged && !royaltyChanged) {
+  if (!effectivePriceChanged && !royaltyChanged) {
     return { changes: null };
   }
 
   return {
     changes: {
-      ...(tiersChanged ? { tiers: nextTiers } : {}),
+      ...(effectivePriceChanged ? { tiers: nextTiers } : {}),
       ...(royaltyChanged ? { royaltyBps: nextRoyaltyBps } : {}),
     },
   };
@@ -221,7 +316,22 @@ function isProtectedHold(
   return claimant !== operator.toLowerCase();
 }
 
-/** Build C2 `changes.premiums` diff for PremiumNamesPage (up to 16 changed names per save). */
+function isOwnOperatorReservation(
+  item: OperatorOverrideItem,
+  operator: string | null | undefined,
+  sellerSet: ReadonlySet<string>,
+): boolean {
+  if (item.reservedFor === null || !operator) return false;
+  const claimant = item.reservedFor.toLowerCase();
+  return claimant === operator.toLowerCase() && !sellerSet.has(claimant);
+}
+
+function canonicalItemKey(item: OperatorOverrideItem): string {
+  return canonicalLabelAscii(item.label) ?? item.label.toLowerCase();
+}
+
+/** Build C2 `changes.premiums` diff for PremiumNamesPage (up to 16 changed names per save).
+ * Matches existing overrides and protected holds by canonical ASCII wire label. */
 export function buildPremiumChanges(
   nextNames: readonly PremiumName[],
   baseline: OperatorOverridesResponse,
@@ -233,17 +343,21 @@ export function buildPremiumChanges(
   }
 
   const sellerSet = new Set((baseline.sellers ?? []).map((addr) => addr.toLowerCase()));
-  const byDisplay = new Map<string, OperatorOverrideItem>();
-  const baselinePriced = new Map<string, { readonly wireLabel: string; readonly primary: string; readonly renewal: string }>();
+  const byWire = new Map<string, OperatorOverrideItem>();
+  const baselinePriced = new Map<
+    string,
+    { readonly wireLabel: string; readonly primary: string; readonly renewal: string }
+  >();
 
   for (const item of baseline.overrides) {
-    byDisplay.set(item.displayLabel, item);
+    const wire = canonicalItemKey(item);
+    byWire.set(wire, item);
     if (
       item.primaryPrice !== null &&
       item.primaryPrice !== "not_for_sale" &&
       item.primaryPrice !== "0"
     ) {
-      baselinePriced.set(item.displayLabel, {
+      baselinePriced.set(wire, {
         wireLabel: item.label,
         primary: item.primaryPrice,
         renewal: item.annualRenewalPrice ?? item.primaryPrice,
@@ -251,21 +365,26 @@ export function buildPremiumChanges(
     }
   }
 
-  const nextByDisplay = new Map<string, PremiumName>();
+  const entranceWire = (() => {
+    const raw = policy.entranceLabel ?? baseline.entranceLabel;
+    return raw ? canonicalLabelAscii(raw) ?? raw.toLowerCase() : null;
+  })();
+
+  const nextByWire = new Map<string, { readonly rawLabel: string; readonly price: PremiumName["price"] }>();
   for (const item of nextNames) {
-    const label = item.label.trim();
-    if (!label) continue;
-    nextByDisplay.set(label, { label, price: item.price });
+    const trimmed = item.label.trim();
+    if (!trimmed) continue;
+    const wire = canonicalLabelAscii(trimmed);
+    if (!wire) {
+      return { changes: null, error: "invalid_label" };
+    }
+    nextByWire.set(wire, { rawLabel: trimmed, price: item.price });
   }
 
   const changes: OperatorWritePremiumChange[] = [];
 
-  for (const [displayLabel, entry] of nextByDisplay) {
-    const existingItem = byDisplay.get(displayLabel);
-    if (existingItem && isProtectedHold(existingItem, policy.operator, sellerSet)) {
-      // Never modify a label held for another wallet or an auction.
-      continue;
-    }
+  for (const [wire, entry] of nextByWire) {
+    const existingItem = byWire.get(wire);
     const primary = parseTokenAmountToAtomic(entry.price.first, decimals);
     if (primary === null || BigInt(primary) <= 0n) {
       return { changes: null, error: "invalid_primary_price" };
@@ -274,20 +393,30 @@ export function buildPremiumChanges(
     if (renewal === null) {
       return { changes: null, error: "invalid_renewal_price" };
     }
-    const prev = baselinePriced.get(displayLabel);
-    if (!prev || prev.primary !== primary || prev.renewal !== renewal) {
-      changes.push({
-        label: existingItem?.label ?? displayLabel,
-        price: { primary, renewal },
-      });
+    const prev = baselinePriced.get(wire);
+    const changed = !prev || prev.primary !== primary || prev.renewal !== renewal;
+    if (!changed) continue;
+
+    if (existingItem?.isCommunityEntrance || (entranceWire && wire === entranceWire)) {
+      return { changes: null, error: "protected_entrance" };
     }
+    if (existingItem && isProtectedHold(existingItem, policy.operator, sellerSet)) {
+      return { changes: null, error: "protected_hold" };
+    }
+    changes.push({
+      label: existingItem?.label ?? wire,
+      price: { primary, renewal },
+    });
   }
 
-  for (const [displayLabel, prev] of baselinePriced) {
-    if (nextByDisplay.has(displayLabel)) continue;
-    const existingItem = byDisplay.get(displayLabel);
+  for (const [wire, prev] of baselinePriced) {
+    if (nextByWire.has(wire)) continue;
+    const existingItem = byWire.get(wire);
+    if (existingItem?.isCommunityEntrance || (entranceWire && wire === entranceWire)) {
+      return { changes: null, error: "protected_entrance" };
+    }
     if (existingItem && isProtectedHold(existingItem, policy.operator, sellerSet)) {
-      continue;
+      return { changes: null, error: "protected_hold" };
     }
     changes.push({ label: prev.wireLabel, price: null });
   }
@@ -302,17 +431,12 @@ export function buildPremiumChanges(
   return { changes: { premiums: changes } };
 }
 
-function defaultRenewalForLabel(
-  label: string,
+function tierRenewalForVisualLength(
+  visualLength: number | null,
   policy: OperatorPolicyResponse,
-  existing?: OperatorOverrideItem,
 ): string {
-  if (existing?.annualRenewalPrice !== null && existing?.annualRenewalPrice !== undefined) {
-    return existing.annualRenewalPrice;
-  }
-  const visibleLen = existing?.visibleLength ?? [...label].length;
-  if (policy.lengthPrices && visibleLen >= 1) {
-    const tier = tierForLength(policy.lengthPrices, visibleLen);
+  if (policy.lengthPrices && visualLength !== null && visualLength >= 1) {
+    const tier = tierForLength(policy.lengthPrices, visualLength);
     if (tier) return tier.annualRenewalPrice;
   }
   return "0";
@@ -320,76 +444,87 @@ function defaultRenewalForLabel(
 
 /** Build C2 `changes` for ReservedNamesPage (up to 16 changed names per save).
  * Blocks added names via `premiums: { primary: "not_for_sale", renewal }`, clears removed
- * operator blocks via `premiums: null`, and releases ONLY operator-held reservations.
- * NEVER sends the community entrance label or names held for other wallets/auctions. */
+ * operator blocks via `premiums: null`, and releases ONLY operator-held non-seller reservations
+ * via `reservations: { label, claimant: null }` without wiping unrelated paid prices.
+ * Matches all labels by canonical ASCII wire label and fails closed on protected holds/entrance. */
 export function buildReservedChanges(
   nextNames: readonly string[],
   baseline: OperatorOverridesResponse,
   policy: OperatorPolicyResponse,
 ): { readonly changes: OperatorWriteChanges | null; readonly error?: string } {
   const sellerSet = new Set((baseline.sellers ?? []).map((addr) => addr.toLowerCase()));
-  const operatorLower = policy.operator?.toLowerCase() ?? null;
-  const entranceWire = policy.entranceLabel ?? baseline.entranceLabel;
+  const entranceWire = (() => {
+    const raw = policy.entranceLabel ?? baseline.entranceLabel;
+    return raw ? canonicalLabelAscii(raw) ?? raw.toLowerCase() : null;
+  })();
 
-  const byDisplay = new Map<string, OperatorOverrideItem>();
+  const byWire = new Map<string, OperatorOverrideItem>();
   const baselineReserved = new Map<string, OperatorOverrideItem>();
 
   for (const item of baseline.overrides) {
-    byDisplay.set(item.displayLabel, item);
-    if (item.isCommunityEntrance || (entranceWire && item.label === entranceWire)) {
+    const wire = canonicalItemKey(item);
+    byWire.set(wire, item);
+    if (item.isCommunityEntrance || (entranceWire && wire === entranceWire)) {
       continue;
     }
-    if (item.reservedFor !== null) {
-      continue;
-    }
-    if (item.isBlocked) {
-      baselineReserved.set(item.displayLabel, item);
+    if (isOwnOperatorReservation(item, policy.operator, sellerSet)) {
+      baselineReserved.set(wire, item);
+    } else if (item.reservedFor === null && item.isBlocked) {
+      baselineReserved.set(wire, item);
     }
   }
 
-  const nextSet = new Set<string>();
+  const nextWires = new Set<string>();
   for (const raw of nextNames) {
     const trimmed = raw.trim();
     if (!trimmed) continue;
-    nextSet.add(trimmed);
+    const wire = canonicalLabelAscii(trimmed);
+    if (!wire) {
+      return { changes: null, error: "invalid_label" };
+    }
+    nextWires.add(wire);
   }
 
   const premiums: OperatorWritePremiumChange[] = [];
   const reservations: OperatorWriteReservationChange[] = [];
 
-  for (const displayLabel of nextSet) {
-    if (baselineReserved.has(displayLabel)) continue;
-    const existing = byDisplay.get(displayLabel);
-    if (existing?.isCommunityEntrance || (entranceWire && (existing?.label === entranceWire || displayLabel === entranceWire))) {
-      continue;
+  for (const wire of nextWires) {
+    if (baselineReserved.has(wire)) continue;
+    const existing = byWire.get(wire);
+    if (existing?.isCommunityEntrance || (entranceWire && wire === entranceWire)) {
+      return { changes: null, error: "protected_entrance" };
     }
     if (existing && isProtectedHold(existing, policy.operator, sellerSet)) {
-      continue;
+      return { changes: null, error: "protected_hold" };
     }
-    const wireLabel = existing?.label ?? displayLabel;
-    const renewal = defaultRenewalForLabel(displayLabel, policy, existing);
+    const visualLen = existing?.visibleLength ?? canonicalLabelVisualLength(wire);
+    const renewal =
+      existing?.annualRenewalPrice !== null && existing?.annualRenewalPrice !== undefined
+        ? existing.annualRenewalPrice
+        : tierRenewalForVisualLength(visualLen, policy);
     premiums.push({
-      label: wireLabel,
+      label: existing?.label ?? wire,
       price: { primary: "not_for_sale", renewal },
     });
   }
 
-  for (const [displayLabel, item] of baselineReserved) {
-    if (nextSet.has(displayLabel)) continue;
-    if (item.isCommunityEntrance || (entranceWire && item.label === entranceWire)) {
-      continue;
+  for (const [wire, item] of baselineReserved) {
+    if (nextWires.has(wire)) continue;
+    if (item.isCommunityEntrance || (entranceWire && wire === entranceWire)) {
+      return { changes: null, error: "protected_entrance" };
     }
     if (isProtectedHold(item, policy.operator, sellerSet)) {
-      continue;
+      return { changes: null, error: "protected_hold" };
     }
-    premiums.push({ label: item.label, price: null });
-    if (
-      item.reservedFor !== null &&
-      operatorLower !== null &&
-      item.reservedFor.toLowerCase() === operatorLower &&
-      !sellerSet.has(operatorLower)
-    ) {
+    const ownHold = isOwnOperatorReservation(item, policy.operator, sellerSet);
+    if (ownHold) {
       reservations.push({ label: item.label, claimant: null });
+      // Only clear the premium price if it was a block (`not_for_sale`); preserve unrelated paid prices!
+      if (item.isBlocked) {
+        premiums.push({ label: item.label, price: null });
+      }
+    } else if (item.isBlocked) {
+      premiums.push({ label: item.label, price: null });
     }
   }
 
@@ -409,22 +544,24 @@ export function buildReservedChanges(
 }
 
 /** Build C2 `changes` to repair an unprotected community address (`entranceProtectionDrift === true`).
- * Sends the entrance label as a premium with `primary: "not_for_sale"` and its current length's
- * renewal price — NEVER as a reservation (which C2 rejects with `protected_entrance`). */
+ * Sends the entrance label as a premium with `primary: "not_for_sale"` and the renewal of its
+ * canonical visual length's current tier (never raw wire byte length or a stale paid override renewal). */
 export function buildEntranceRepairChanges(
   policy: OperatorPolicyResponse,
   overrides?: OperatorOverridesResponse | null,
 ): OperatorWriteChanges | null {
   const entranceLabel = policy.entranceLabel ?? overrides?.entranceLabel;
   if (!entranceLabel) return null;
+  const entranceWire = canonicalLabelAscii(entranceLabel) ?? entranceLabel.toLowerCase();
   const existing = overrides?.overrides.find(
-    (item) => item.isCommunityEntrance || item.label === entranceLabel,
+    (item) => item.isCommunityEntrance || canonicalItemKey(item) === entranceWire,
   );
-  const renewal = defaultRenewalForLabel(entranceLabel, policy, existing);
+  const visualLen = canonicalLabelVisualLength(entranceWire) ?? existing?.visibleLength ?? null;
+  const renewal = tierRenewalForVisualLength(visualLen, policy);
   return {
     premiums: [
       {
-        label: entranceLabel,
+        label: existing?.label ?? entranceWire,
         price: { primary: "not_for_sale", renewal },
       },
     ],

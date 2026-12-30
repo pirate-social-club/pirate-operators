@@ -11,7 +11,7 @@ export type OperatorWalletSendResult =
 
 export interface OperatorWalletSigner {
   getAccount(signal?: AbortSignal): Promise<string | null>;
-  getChainId?(signal?: AbortSignal): Promise<number | null>;
+  getChainId(signal?: AbortSignal): Promise<number | null>;
   switchChain?(chainId: number, signal?: AbortSignal): Promise<void>;
   sendCall(call: OperatorWriteCall, signal?: AbortSignal): Promise<OperatorWalletSendResult>;
 }
@@ -84,6 +84,29 @@ export function createEip1193OperatorWallet(provider: Eip1193ProviderLike): Oper
       });
     },
     async sendCall(call) {
+      // Verify active account and chain immediately before invoking eth_sendTransaction
+      // so a provider can never receive a transaction on an unverified network or account.
+      let accounts: unknown;
+      let chainRaw: unknown;
+      try {
+        [accounts, chainRaw] = await Promise.all([
+          provider.request({ method: "eth_accounts" }),
+          provider.request({ method: "eth_chainId" }),
+        ]);
+      } catch {
+        return { status: "failed", reason: "wallet_state_unverified" };
+      }
+      const connected =
+        Array.isArray(accounts) && typeof accounts[0] === "string" && ADDRESS_RE.test(accounts[0])
+          ? accounts[0]
+          : null;
+      if (!connected || connected.toLowerCase() !== call.from.toLowerCase()) {
+        return { status: "wrong-wallet", connectedAccount: connected };
+      }
+      const activeChain = parseHexChainId(chainRaw);
+      if (activeChain === null || activeChain !== call.chainId) {
+        return { status: "failed", reason: "chain_mismatch" };
+      }
       try {
         const result = await provider.request({
           method: "eth_sendTransaction",

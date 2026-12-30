@@ -12,6 +12,7 @@ import {
 } from "../src/shell/names/manage-tlds-page.tsx";
 import {
   createOperatorNamesClient,
+  mapOperatorOverridesToScreen,
   type OperatorClaimsEnabledResponse,
   type OperatorLengthPrice,
   type OperatorOverridesResponse,
@@ -31,6 +32,8 @@ import {
   buildPremiumChanges,
   buildPriceChanges,
   buildReservedChanges,
+  canonicalLabelAscii,
+  canonicalLabelVisualLength,
   mapBlockedPriceToLengthRow,
   parseRoyaltyPercentToBps,
   parseTokenAmountToAtomic,
@@ -38,6 +41,7 @@ import {
 import {
   createMemoryWriteStorage,
   writeStorageKey,
+  type OperatorWriteStorage,
   type PendingOperatorWriteRecord,
 } from "../src/shell/names/operator-write-flow.ts";
 
@@ -362,8 +366,11 @@ describe("Track Q2c-1 pure BigInt codec, cap, hold isolation, and wallet wrapper
     const seventeenReserved = Array.from({ length: 17 }, (_, i) => `res${i + 1}`);
     expect(buildReservedChanges(seventeenReserved, overrides, policy).error).toBe("too_many_changes");
 
-    // Reserved diff: removes `admin`, adds `support`, ignores held `nightowl` & auction `vault` & entrance `club`
-    const resBuilt = buildReservedChanges(["support", "nightowl", "vault", "club"], overrides, policy);
+    // Reserved diff: removes `admin`, adds `support`; attempting to touch held `nightowl` / `vault` / `club` fails closed!
+    expect(buildReservedChanges(["support", "nightowl"], overrides, policy).error).toBe("protected_hold");
+    expect(buildReservedChanges(["support", "vault"], overrides, policy).error).toBe("protected_hold");
+    expect(buildReservedChanges(["support", "club"], overrides, policy).error).toBe("protected_entrance");
+    const resBuilt = buildReservedChanges(["support"], overrides, policy);
     expect(resBuilt.error).toBeUndefined();
     expect(resBuilt.changes?.reservations).toBeUndefined();
     expect(resBuilt.changes?.premiums).toEqual([
@@ -371,10 +378,11 @@ describe("Track Q2c-1 pure BigInt codec, cap, hold isolation, and wallet wrapper
       { label: "admin", price: null },
     ]);
 
-    // Entrance repair sends `premiums: [{ label: "club", price: { primary: "not_for_sale", renewal } }]` — NEVER `reservations`!
+    // Entrance repair sends `premiums: [{ label: "club", price: { primary: "not_for_sale", renewal } }]`
+    // using the current length-4 tier renewal ($25), NEVER `reservations`!
     const repair = buildEntranceRepairChanges(policy, overrides);
     expect(repair).toEqual({
-      premiums: [{ label: "club", price: { primary: "not_for_sale", renewal: "0" } }],
+      premiums: [{ label: "club", price: { primary: "not_for_sale", renewal: E18("25") } }],
     });
     expect(repair?.reservations).toBeUndefined();
 
@@ -1118,5 +1126,566 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle();
     expect(onNotFound).toHaveBeenCalledTimes(1);
     expect(host403.textContent).toContain("Page not found");
+  });
+
+  test("9. R1 #1: unverified/failed chainId blocks signing; post-switch recheck verifies chain/account and fetches fresh ready", async () => {
+    const storage = createMemoryWriteStorage();
+    const initialCall = makeCall({ data: "0xaaaaaaaa", method: "setRoyaltyBps" });
+    const freshPostSwitchCall = makeCall({ data: "0xbbbbbbbb", method: "setRoyaltyBps" });
+    let resumeCalls = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        return jsonResponse(makeReady({ call: initialCall }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        resumeCalls += 1;
+        if (resumeCalls === 1) {
+          return jsonResponse(makeReady({ call: freshPostSwitchCall }));
+        }
+        return jsonResponse({
+          status: "complete",
+          planId: PLAN_ID,
+          completed: 1,
+          effects: [{ method: "setRoyaltyBps" }],
+          confirmed: [{ hashTx: TX_HASH_1 }],
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    // A. Thrown/null chainId lookup -> fails closed, ZERO sendCall!
+    const sendSpyNull = vi.fn(async () => ({ status: "sent", transactionHash: TX_HASH_1 }) as const);
+    const nullChainWallet: OperatorWalletSigner = {
+      getAccount: vi.fn(async () => OPERATOR_ADDR),
+      getChainId: vi.fn(async () => {
+        throw new Error("rpc_down");
+      }),
+      sendCall: sendSpyNull,
+    };
+    const client = createOperatorNamesClient({ fetch: fetchMock });
+    const hostA = await mountPage({
+      client,
+      wallet: nullChainWallet,
+      writeStorage: storage,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostA.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostA, /^Save$/u).click();
+    await settle();
+    expect(sendSpyNull).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain("Couldn’t save");
+
+    // B. Wrong chain -> switchChain succeeds -> re-reads chain & account -> fetches FRESH ready -> signs freshPostSwitchCall!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    let currentChain = 1;
+    const sendSpySwitch = vi.fn(async () => ({ status: "sent", transactionHash: TX_HASH_1 }) as const);
+    const switchWallet: OperatorWalletSigner = {
+      getAccount: vi.fn(async () => OPERATOR_ADDR),
+      getChainId: vi.fn(async () => currentChain),
+      switchChain: vi.fn(async (target) => {
+        currentChain = target;
+      }),
+      sendCall: sendSpySwitch,
+    };
+    const hostB = await mountPage({
+      client,
+      wallet: switchWallet,
+      writeStorage: storage,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostB.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostB, /^Save$/u).click();
+    await settle();
+    expect(switchWallet.switchChain).toHaveBeenCalledWith(6343);
+    expect(sendSpySwitch).toHaveBeenCalledTimes(1);
+    expect(sendSpySwitch.mock.calls[0]?.[0]).toEqual(freshPostSwitchCall);
+    expect(document.body.textContent).toContain("Saved");
+  });
+
+  test("10. R1 #2: 404 plan_not_found and unreadable 200 resume after send preserve stored hash and stay in saving", async () => {
+    vi.useFakeTimers();
+    const storage = createMemoryWriteStorage();
+    let resumeCalls = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") return jsonResponse(makeReady());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        resumeCalls += 1;
+        if (resumeCalls === 1) return jsonResponse({ error: "plan_not_found" }, 404);
+        if (resumeCalls === 2) return new Response("not-json{{{", { status: 200 });
+        return jsonResponse({
+          status: "complete",
+          planId: PLAN_ID,
+          completed: 1,
+          effects: [{ method: "setRoyaltyBps" }],
+          confirmed: [{ hashTx: TX_HASH_1 }],
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const { wallet, sendSpy } = makeWallet();
+    const client = createOperatorNamesClient({ fetch: fetchMock });
+    const host = await mountPage({
+      client,
+      wallet,
+      writeStorage: storage,
+      writePollBaseMs: 100,
+      writeMaxPollMs: 400,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+
+    setInputValue(host.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(host, /^Save$/u).click();
+    await settle();
+
+    // After 404 plan_not_found: record is STILL persisted, sheet stays Saving… (never "Nothing was changed.")
+    expect(storage.getItem(writeStorageKey("harbor"))).toContain(TX_HASH_1);
+    expect(document.body.textContent).toContain("Saving…");
+    expect(document.body.textContent).not.toContain("Nothing was changed.");
+
+    // After unreadable HTTP 200 body: STILL persisted and Saving…
+    await vi.advanceTimersByTimeAsync(100);
+    await settle();
+    expect(resumeCalls).toBe(2);
+    expect(storage.getItem(writeStorageKey("harbor"))).toContain(TX_HASH_1);
+    expect(document.body.textContent).toContain("Saving…");
+    expect(document.body.textContent).not.toContain("Nothing was changed.");
+
+    // Eventually recovers cleanly without ever re-opening wallet!
+    await vi.advanceTimersByTimeAsync(200);
+    await settle();
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(document.body.textContent).toContain("Saved");
+  });
+
+  test("11. R1 #3/#4/#5: failing storage blocks signing, concurrent two-tab prompts open wallet once, missing-hash does not loop, and follower recovers after refusal", async () => {
+    // A. Disabled/throwing storage -> fails closed BEFORE signing!
+    const brokenStorage: OperatorWriteStorage = {
+      getItem: () => null,
+      setItem: () => {
+        throw new Error("QuotaExceededError");
+      },
+      removeItem: () => {},
+    };
+    const fetchBasic = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") return jsonResponse(makeReady());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "missing_transaction_hash" }, 200);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const brokenWallet = makeWallet();
+    const clientA = createOperatorNamesClient({ fetch: fetchBasic });
+    const hostBroken = await mountPage({
+      client: clientA,
+      wallet: brokenWallet.wallet,
+      writeStorage: brokenStorage,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostBroken.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostBroken, /^Save$/u).click();
+    await settle();
+    expect(brokenWallet.sendSpy).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain("Couldn’t save");
+
+    // B. Simultaneous two-tab prompt attempt -> wallet opens AT MOST ONCE; then Tab 1 refuses -> Tab 2 exits saving cleanly!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const sharedStorage = createMemoryWriteStorage();
+    let resolveTab1Wallet!: (res: OperatorWalletSendResult) => void;
+    const fetchConcurrent = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") return jsonResponse(makeReady());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") return jsonResponse(makeReady({ completed: 0 }));
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const clientB = createOperatorNamesClient({ fetch: fetchConcurrent });
+    const w1 = makeWallet({
+      sendCall: () => new Promise<OperatorWalletSendResult>((resolve) => { resolveTab1Wallet = resolve; }),
+    });
+    const w2 = makeWallet();
+
+    const h1 = await mountPage({
+      client: clientB,
+      wallet: w1.wallet,
+      writeStorage: sharedStorage,
+      writeTabId: "concurrent-1",
+      writePollBaseMs: 60_000,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    const h2 = await mountPage({
+      client: clientB,
+      wallet: w2.wallet,
+      writeStorage: sharedStorage,
+      writeTabId: "concurrent-2",
+      writePollBaseMs: 60_000,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+
+    setInputValue(h1.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    setInputValue(h2.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    // Click Save in BOTH tabs simultaneously before awaiting!
+    findButtonByText(h1, /^Save$/u).click();
+    findButtonByText(h2, /^Save$/u).click();
+    await settle();
+
+    // Exactly ONE wallet prompt opened!
+    expect(w1.sendSpy.mock.calls.length + w2.sendSpy.mock.calls.length).toBe(1);
+
+    // Tab 1 clearly refuses (4001) -> removes wallet lock -> Tab 2 resumes and cleanly exits `saving`!
+    resolveTab1Wallet({ status: "rejected" });
+    await settle();
+    expect(sharedStorage.getItem(writeStorageKey("harbor"))).toBeNull();
+
+    // C. Missing-hash does NOT rewrite identical ambiguous record or loop across two tabs!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    let resumeCount = 0;
+    const storageLoop = createMemoryWriteStorage();
+    const setSpy = vi.spyOn(storageLoop, "setItem");
+    storageLoop.setItem(
+      writeStorageKey("harbor"),
+      JSON.stringify({
+        tld: "harbor",
+        planId: PLAN_ID,
+        transactionHash: null,
+        stepIndex: 0,
+        totalSteps: 1,
+        state: "ambiguous",
+        tabId: "other-tab",
+        updatedAt: Date.now(),
+      } satisfies PendingOperatorWriteRecord),
+    );
+    setSpy.mockClear();
+
+    const fetchMissing = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        resumeCount += 1;
+        return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "missing_transaction_hash" }, 200);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const clientC = createOperatorNamesClient({ fetch: fetchMissing });
+    await mountPage({
+      client: clientC,
+      wallet: makeWallet().wallet,
+      writeStorage: storageLoop,
+      writeTabId: "observer-1",
+      writePollBaseMs: 60_000,
+      initialView: { page: "tld", tld: "harbor" },
+    });
+    await mountPage({
+      client: clientC,
+      wallet: makeWallet().wallet,
+      writeStorage: storageLoop,
+      writeTabId: "observer-2",
+      writePollBaseMs: 60_000,
+      initialView: { page: "tld", tld: "harbor" },
+    });
+    // Each tab polled once and did NOT rewrite the identical ambiguous record (zero storage ping-pong!)
+    expect(setSpy).not.toHaveBeenCalled();
+    expect(resumeCount).toBe(2);
+  });
+
+  test("12. R1 #6/#7: late ready after leaving TLD does NOT open wallet, and reload into default list replays persisted pending hash", async () => {
+    const storage = createMemoryWriteStorage();
+    let resolveDelayedPreview!: (res: Response) => void;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({
+          tlds: [makeSummary({ tld: "harbor" }), makeSummary({ tld: "lights", displayTld: "lights" })],
+        });
+      }
+      if (url.includes("/claims-enabled")) return jsonResponse(makeClaims());
+      if (url.includes("/policy")) return jsonResponse(makePolicy());
+      if (url.includes("/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        return new Promise<Response>((resolve) => {
+          resolveDelayedPreview = resolve;
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const { wallet, sendSpy } = makeWallet();
+    const client = createOperatorNamesClient({ fetch: fetchMock });
+    const [view, setView] = createSignal<ManageTldsView>({ page: "prices", tld: "harbor" });
+    const host = document.body.appendChild(document.createElement("div"));
+    disposers.push(
+      render(
+        () => (
+          <ManageTldsPage
+            client={client}
+            wallet={wallet}
+            writeStorage={storage}
+            view={view()}
+            onViewChange={setView}
+          />
+        ),
+        host,
+      ),
+    );
+    await settle();
+
+    setInputValue(host.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(host, /^Save$/u).click();
+    await settle();
+
+    // Navigate away to another TLD BEFORE preview resolves -> late `ready` MUST NOT open wallet!
+    setView({ page: "tld", tld: "lights" });
+    await settle();
+    resolveDelayedPreview(jsonResponse(makeReady()));
+    await settle();
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    // Reload into default "list" view with a persisted pending hash -> immediately replays write-resume!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const listStorage = createMemoryWriteStorage();
+    listStorage.setItem(
+      writeStorageKey("harbor"),
+      JSON.stringify({
+        tld: "harbor",
+        planId: PLAN_ID,
+        transactionHash: TX_HASH_1,
+        stepIndex: 0,
+        totalSteps: 1,
+        state: "pending",
+        tabId: "prior-tab",
+        updatedAt: Date.now(),
+      } satisfies PendingOperatorWriteRecord),
+    );
+    const replayed: OperatorWriteResumeRequest[] = [];
+    const fetchListReload = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        replayed.push(JSON.parse(String(init?.body)) as OperatorWriteResumeRequest);
+        return jsonResponse({
+          status: "complete",
+          planId: PLAN_ID,
+          completed: 1,
+          effects: [{ method: "setRoyaltyBps" }],
+          confirmed: [{ hashTx: TX_HASH_1 }],
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const listWallet = makeWallet();
+    await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchListReload }),
+      wallet: listWallet.wallet,
+      writeStorage: listStorage,
+      // Default view is `{ page: "list" }`!
+    });
+    expect(listWallet.sendSpy).not.toHaveBeenCalled();
+    expect(replayed).toEqual([{ planId: PLAN_ID, transactionHash: TX_HASH_1 }]);
+    expect(listStorage.getItem(writeStorageKey("harbor"))).toBeNull();
+  });
+
+  test("13. R1 #8-#12: stale overrides pin blocks edits, own reservation release preserves paid price, canonical punycode protection & emoji entrance length 1, 7-tier royalty-only edit, malformed comma rejected, and validation errors surfaced", async () => {
+    // A. Own operator reservation (non-seller) is editable & releasing it sends claimant: null WITHOUT wiping paid price!
+    const ownHoldOverrides = makeOverrides({
+      overrides: [
+        ...makeOverrides().overrides,
+        {
+          label: "ownpaid",
+          displayLabel: "ownpaid",
+          visibleLength: 7,
+          hasPremiumPrice: true,
+          primaryPrice: E18("75"),
+          annualRenewalPrice: E18("75"),
+          isBlocked: false,
+          reservedFor: OPERATOR_ADDR,
+          isCommunityEntrance: false,
+        },
+        {
+          label: "xn--k38h",
+          displayLabel: "🌊",
+          visibleLength: 1,
+          hasPremiumPrice: false,
+          primaryPrice: null,
+          annualRenewalPrice: null,
+          isBlocked: false,
+          reservedFor: OTHER_WALLET,
+          isCommunityEntrance: false,
+        },
+      ],
+    });
+    const policy = makePolicy();
+    const mapped = mapOperatorOverridesToScreen(ownHoldOverrides, { operator: OPERATOR_ADDR });
+    expect(mapped.reserved).toContain("ownpaid");
+    expect(mapped.held.some((h) => h.label === "ownpaid")).toBe(false);
+    expect(mapped.held.some((h) => h.label === "🌊")).toBe(true);
+
+    // Releasing `ownpaid` sends ONLY reservations: [{ label: "ownpaid", claimant: null }] (paid price untouched!)
+    const releaseOwn = buildReservedChanges(["admin"], ownHoldOverrides, policy);
+    expect(releaseOwn.error).toBeUndefined();
+    expect(releaseOwn.changes).toEqual({
+      reservations: [{ label: "ownpaid", claimant: null }],
+    });
+
+    // B. Canonical punycode alias `xn--k38h` of emoji hold `🌊` is recognized as protected!
+    expect(canonicalLabelAscii("🌊")).toBe("xn--k38h");
+    expect(canonicalLabelVisualLength("xn--k38h")).toBe(1);
+    expect(buildReservedChanges(["admin", "ownpaid", "xn--k38h"], ownHoldOverrides, policy).error).toBe(
+      "protected_hold",
+    );
+    expect(
+      buildPremiumChanges(
+        [
+          { label: "dj", price: { first: "250" } },
+          { label: "vault", price: { first: "90", after: "180" } },
+          { label: "ownpaid", price: { first: "75" } },
+          { label: "xn--k38h", price: { first: "100" } },
+        ],
+        ownHoldOverrides,
+        policy,
+      ).error,
+    ).toBe("protected_hold");
+
+    // C. Punycode emoji entrance repair (`xn--k38h`) uses visual length 1 tier renewal (NOT tier 8 or stale paid override renewal)!
+    const emojiPolicy = makePolicy({
+      entranceLabel: "xn--k38h",
+      entranceProtectionDrift: true,
+      lengthPrices: [
+        { length: 1, repeats: false, primaryPrice: E18("500"), annualRenewalPrice: E18("42") },
+        ...makeDefaultLengthPrices().slice(1),
+      ],
+    });
+    const emojiOverrides = makeOverrides({
+      entranceLabel: "xn--k38h",
+      overrides: [
+        {
+          label: "xn--k38h",
+          displayLabel: "🌊",
+          visibleLength: 1,
+          hasPremiumPrice: true,
+          primaryPrice: E18("999"),
+          annualRenewalPrice: E18("999"), // stale paid override renewal MUST NOT be copied!
+          isBlocked: false,
+          reservedFor: null,
+          isCommunityEntrance: true,
+        },
+      ],
+    });
+    expect(buildEntranceRepairChanges(emojiPolicy, emojiOverrides)).toEqual({
+      premiums: [{ label: "xn--k38h", price: { primary: "not_for_sale", renewal: E18("42") } }],
+    });
+
+    // D. Royalty-only edit on 7-tier repeating schedule sends ONLY royaltyBps (NO extra tiers tx)!
+    const repeating7Policy = makePolicy({
+      minFreeLabelLength: 7,
+      royaltyBps: 250,
+      lengthPrices: [
+        ...makeDefaultLengthPrices().slice(0, 6),
+        { length: 7, repeats: true, primaryPrice: "not_for_sale", annualRenewalPrice: E18("3") },
+      ],
+    });
+    const royaltyOnly = buildPriceChanges(
+      [
+        { first: "0", after: "3" }, // 8+
+        { first: "0", after: "3" }, // 7
+        { first: "5" },
+        { first: "25" },
+        { first: "25" },
+        { first: "50", after: "100" },
+        { first: "100", after: "200" },
+        { first: "0", off: true },
+      ],
+      { discount: "0", royalty: "4" },
+      repeating7Policy,
+    );
+    expect(royaltyOnly.error).toBeUndefined();
+    expect(royaltyOnly.changes).toEqual({ royaltyBps: 400 });
+
+    // E. Ambiguous comma "1,5" rejected (never parsed as 15)!
+    expect(parseTokenAmountToAtomic("1,5", 18)).toBeNull();
+    expect(parseTokenAmountToAtomic("10,00", 18)).toBeNull();
+    expect(parseTokenAmountToAtomic("1,000.5", 18)).toBe("1000500000000000000000");
+
+    // F. Stale overrides pin (`overrides.safeBlockHash !== policy.safeBlockHash`) keeps Premium/Reserved read-only!
+    const fetchStaleOverrides = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        return jsonResponse(makePolicy({ safeBlockNumber: "101", safeBlockHash: TX_HASH_1 }));
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        return jsonResponse(makeOverrides({ safeBlockNumber: "100", safeBlockHash: BLOCK_HASH }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const hostStale = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchStaleOverrides }),
+      wallet: makeWallet().wallet,
+      writeStorage: createMemoryWriteStorage(),
+      initialView: { page: "premium", tld: "harbor" },
+    });
+    expect([...hostStale.querySelectorAll("button")].some((b) => /^Save$/u.test(b.textContent ?? ""))).toBe(false);
+
+    // G. Invalid royalty decimal (1.234) surfaces an alert instead of silently doing nothing!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const fetchPrice = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const hostAlert = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchPrice }),
+      wallet: makeWallet().wallet,
+      writeStorage: createMemoryWriteStorage(),
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostAlert.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "1.234");
+    await settle();
+    findButtonByText(hostAlert, /^Save$/u).click();
+    await settle();
+    expect(hostAlert.querySelector('[role="alert"]')?.textContent).toContain("two decimal places");
   });
 });

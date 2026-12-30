@@ -259,6 +259,7 @@ export interface OperatorOverridesResponse {
   readonly tld: string;
   readonly displayTld: string;
   readonly retired: boolean;
+  readonly enrollmentEpoch?: number;
   readonly entranceLabel: string | null;
   readonly safeBlockNumber: string | null;
   readonly safeBlockHash: string | null;
@@ -849,10 +850,17 @@ function parseOverridesResponse(value: unknown): OperatorOverridesResponse | nul
     if (!parsed) return null;
     overrides.push(parsed);
   }
+  if (
+    value.enrollmentEpoch !== undefined &&
+    (typeof value.enrollmentEpoch !== "number" || !Number.isSafeInteger(value.enrollmentEpoch))
+  ) {
+    return null;
+  }
   return {
     tld: value.tld,
     displayTld: value.displayTld,
     retired: value.retired,
+    ...(value.enrollmentEpoch !== undefined ? { enrollmentEpoch: value.enrollmentEpoch } : {}),
     entranceLabel: value.entranceLabel,
     safeBlockNumber: value.safeBlockNumber,
     safeBlockHash: value.safeBlockHash,
@@ -1450,9 +1458,16 @@ export function mapOperatorPolicyToScreen(policy: OperatorPolicyResponse): Mappe
 }
 
 /** Map server overrides response to PremiumNamesPage, ReservedNamesPage, and TldPage counts.
- * Returns `premium: null` when priced overrides exist but `paymentTokenDecimals` is null/invalid. */
-export function mapOperatorOverridesToScreen(response: OperatorOverridesResponse): MappedOperatorOverrides {
+ * Returns `premium: null` when priced overrides exist but `paymentTokenDecimals` is null/invalid.
+ * When `options.operator` is provided, non-seller reservations held by that operator appear in
+ * `reserved` so the operator can release their own holds, while other wallets and sellers stay read-only in `held`. */
+export function mapOperatorOverridesToScreen(
+  response: OperatorOverridesResponse,
+  options: { readonly operator?: string | null } = {},
+): MappedOperatorOverrides {
   const sellerSet = new Set((response.sellers ?? []).map((address) => address.toLowerCase()));
+  const operatorLower =
+    typeof options.operator === "string" && options.operator ? options.operator.toLowerCase() : null;
   const premiumList: PremiumName[] = [];
   const reserved: string[] = [];
   const held: MappedHeldName[] = [];
@@ -1485,10 +1500,14 @@ export function mapOperatorOverridesToScreen(response: OperatorOverridesResponse
 
     if (!item.isCommunityEntrance) {
       if (item.reservedFor !== null) {
-        const by = sellerSet.has(item.reservedFor.toLowerCase())
-          ? "For an auction"
-          : formatShortAddress(item.reservedFor);
-        held.push({ label: item.displayLabel, by });
+        const claimantLower = item.reservedFor.toLowerCase();
+        const isSeller = sellerSet.has(claimantLower);
+        if (operatorLower !== null && claimantLower === operatorLower && !isSeller) {
+          reserved.push(item.displayLabel);
+        } else {
+          const by = isSeller ? "For an auction" : formatShortAddress(item.reservedFor);
+          held.push({ label: item.displayLabel, by });
+        }
       } else if (item.isBlocked) {
         reserved.push(item.displayLabel);
       }

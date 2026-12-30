@@ -174,6 +174,51 @@ function viewsEqual(a: ManageTldsView, b: ManageTldsView): boolean {
   return a.tld === b.tld;
 }
 
+function overridesMatchPolicySnapshot(
+  policy: OperatorPolicyResponse | null | undefined,
+  overrides: OperatorOverridesResponse | null | undefined,
+): boolean {
+  if (!policy || !overrides) return false;
+  if (policy.tld !== overrides.tld || policy.retired || overrides.retired) return false;
+  if (!overrides.snapshotReady) return false;
+  if (
+    policy.safeBlockHash === null ||
+    policy.safeBlockNumber === null ||
+    overrides.safeBlockHash !== policy.safeBlockHash ||
+    overrides.safeBlockNumber !== policy.safeBlockNumber
+  ) {
+    return false;
+  }
+  if (
+    policy.enrollmentEpoch !== undefined &&
+    overrides.enrollmentEpoch !== undefined &&
+    overrides.enrollmentEpoch !== policy.enrollmentEpoch
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function formatWriteCodecError(error: string): string {
+  switch (error) {
+    case "too_many_changes":
+      return "Save at most 16 changes at a time.";
+    case "invalid_royalty":
+      return "Enter a royalty up to 100% with at most two decimal places.";
+    case "invalid_primary_price":
+    case "invalid_renewal_price":
+      return "Enter a valid price.";
+    case "protected_hold":
+      return "Names held for another wallet or an auction can’t be changed here.";
+    case "protected_entrance":
+      return "The community’s address can’t be changed here.";
+    case "invalid_label":
+      return "Enter a valid username.";
+    default:
+      return "Check your changes and try again.";
+  }
+}
+
 export function ManageTldsPage(props: ManageTldsPageProps) {
   const startView: ManageTldsView = untrack(
     () =>
@@ -210,6 +255,11 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
   const [writeTick, setWriteTick] = createSignal(0);
   const [blockedPriceAlert, setBlockedPriceAlert] = createSignal<{
     readonly tld: string;
+    readonly message: string;
+  } | null>(null);
+  const [saveFormError, setSaveFormError] = createSignal<{
+    readonly tld: string;
+    readonly page: ManageTldsView["page"];
     readonly message: string;
   } | null>(null);
   const [policyRevisionTick, setPolicyRevisionTick] = createSignal(0);
@@ -278,6 +328,13 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
   };
 
   const applySnapshot = (snapshot: OperatorNamesSnapshot) => {
+    const prevTlds = applied?.tlds ?? [];
+    const activeSet = new Set(snapshot.tlds.map((item) => item.tld));
+    for (const prev of prevTlds) {
+      if (!activeSet.has(prev.tld)) {
+        writeController?.withdrawPreSendPrompt(prev.tld);
+      }
+    }
     applied = snapshot;
     readOwed = false;
     retryAttempt = 0;
@@ -289,6 +346,10 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     }
     if (activeToggle === null) {
       setOptimisticClaims(null);
+    }
+    // Replay persisted pending hashes for any enrolled TLD even when loaded into the default "list" view.
+    for (const item of snapshot.tlds) {
+      writeController?.restorePendingForTld(item.tld);
     }
   };
 
@@ -316,6 +377,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     setOptimisticClaims(null);
     setClaimsError(null);
     setBlockedPriceAlert(null);
+    setSaveFormError(null);
     setRecordsChecking(false);
     setTldsSignal([]);
     setDetailSignal(null);
@@ -342,6 +404,9 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     }
     if (blockedPriceAlert()?.tld === wireTld) {
       setBlockedPriceAlert(null);
+    }
+    if (saveFormError()?.tld === wireTld) {
+      setSaveFormError(null);
     }
     if (applied) {
       const remaining = applied.tlds.filter((item) => item.tld !== wireTld);
@@ -817,10 +882,16 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
   const setView = (next: ManageTldsView, options: { readonly notifyHost?: boolean } = {}) => {
     if (disposed || forbidden) return;
     if (viewsEqual(next, currentView)) return;
+    const prevView = currentView;
+    if (prevView.page !== "list" && (next.page === "list" || next.tld !== prevView.tld)) {
+      // Withdraw pre-send wallet-prompt permission when leaving the initiating TLD (preserves post-send recovery).
+      writeController?.withdrawPreSendPrompt(prevView.tld);
+    }
     actionGen += 1;
     currentView = next;
     // Do NOT abort an in-flight claim-switch POST when changing views; let the save finish and refresh.
     setClaimsError(null);
+    setSaveFormError(null);
     setViewSignal(next);
     if (options.notifyHost !== false) {
       props.onViewChange?.(next);
@@ -1050,8 +1121,14 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     const policy = appliedPolicy?.tld === wireTld ? appliedPolicy.data : null;
     if (!policy) return;
     setBlockedPriceAlert(null);
+    setSaveFormError(null);
     const built = buildPriceChanges(nextPrices, nextPercents, policy);
-    if (!built.changes) return;
+    if (!built.changes) {
+      if (built.error) {
+        setSaveFormError({ tld: wireTld, page: "prices", message: formatWriteCodecError(built.error) });
+      }
+      return;
+    }
     startWriteForCurrentTld(built.changes);
   };
 
@@ -1060,9 +1137,18 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     const wireTld = currentView.tld;
     const policy = appliedPolicy?.tld === wireTld ? appliedPolicy.data : null;
     const overrides = appliedOverrides?.tld === wireTld ? appliedOverrides.data : null;
-    if (!policy || !overrides) return;
-    const built = buildPremiumChanges(nextNames, overrides, policy);
-    if (!built.changes) return;
+    if (!overridesMatchPolicySnapshot(policy, overrides)) {
+      reloadTldAfterWrite(wireTld);
+      return;
+    }
+    setSaveFormError(null);
+    const built = buildPremiumChanges(nextNames, overrides!, policy!);
+    if (!built.changes) {
+      if (built.error) {
+        setSaveFormError({ tld: wireTld, page: "premium", message: formatWriteCodecError(built.error) });
+      }
+      return;
+    }
     startWriteForCurrentTld(built.changes);
   };
 
@@ -1071,9 +1157,18 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     const wireTld = currentView.tld;
     const policy = appliedPolicy?.tld === wireTld ? appliedPolicy.data : null;
     const overrides = appliedOverrides?.tld === wireTld ? appliedOverrides.data : null;
-    if (!policy || !overrides) return;
-    const built = buildReservedChanges(nextNames, overrides, policy);
-    if (!built.changes) return;
+    if (!overridesMatchPolicySnapshot(policy, overrides)) {
+      reloadTldAfterWrite(wireTld);
+      return;
+    }
+    setSaveFormError(null);
+    const built = buildReservedChanges(nextNames, overrides!, policy!);
+    if (!built.changes) {
+      if (built.error) {
+        setSaveFormError({ tld: wireTld, page: "reserved", message: formatWriteCodecError(built.error) });
+      }
+      return;
+    }
     startWriteForCurrentTld(built.changes);
   };
 
@@ -1082,8 +1177,12 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     const wireTld = currentView.tld;
     const policy = appliedPolicy?.tld === wireTld ? appliedPolicy.data : null;
     const overrides = appliedOverrides?.tld === wireTld ? appliedOverrides.data : null;
-    if (!policy) return;
-    const changes = buildEntranceRepairChanges(policy, overrides);
+    if (!overridesMatchPolicySnapshot(policy, overrides)) {
+      reloadTldAfterWrite(wireTld);
+      return;
+    }
+    setSaveFormError(null);
+    const changes = buildEntranceRepairChanges(policy!, overrides);
     if (!changes) return;
     startWriteForCurrentTld(changes);
   };
@@ -1105,10 +1204,18 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
             tabId: props.writeTabId,
             pollBaseMs: props.writePollBaseMs,
             maxPollMs: props.writeMaxPollMs,
+            canPromptWallet: (wireTld) =>
+              !disposed &&
+              !forbidden &&
+              currentView.page !== "list" &&
+              currentView.tld === wireTld,
             onStateChange: () => setWriteTick((n) => n + 1),
             onSaveCompleted: (wireTld) => {
               if (blockedPriceAlert()?.tld === wireTld) {
                 setBlockedPriceAlert(null);
+              }
+              if (saveFormError()?.tld === wireTld) {
+                setSaveFormError(null);
               }
               reloadTldAfterWrite(wireTld);
             },
@@ -1207,7 +1314,9 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
   const mappedOverrides = createMemo<MappedOperatorOverrides | null>(() => {
     const overrides = matchedOverrides();
     if (!overrides) return null;
-    return mapOperatorOverridesToScreen(overrides);
+    return mapOperatorOverridesToScreen(overrides, {
+      operator: matchedPolicy()?.operator ?? null,
+    });
   });
 
   const currentTldModel = createMemo<UsernameTld | null>(() => {
@@ -1256,6 +1365,11 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     return buildWriteReview(policy, detail?.summary) !== null;
   });
 
+  const canSaveOverridesCurrentTld = createMemo<boolean>(() => {
+    if (!canSaveCurrentTld()) return false;
+    return overridesMatchPolicySnapshot(matchedPolicy(), matchedOverrides());
+  });
+
   const entranceOpen = createMemo<boolean>(() => {
     const policy = matchedPolicy();
     return Boolean(policy && policy.entranceProtectionDrift === true && policy.entranceLabel);
@@ -1281,12 +1395,12 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
   const premiumFormKey = createMemo<string | null>(() => {
     const overrides = mappedOverrides();
     if (!overrides || overrides.premium === null) return null;
-    return `${activeTld() ?? ""}:${overridesRevisionTick()}:${canSaveCurrentTld() ? "w" : "r"}`;
+    return `${activeTld() ?? ""}:${overridesRevisionTick()}:${canSaveOverridesCurrentTld() ? "w" : "r"}`;
   });
 
   const reservedFormKey = createMemo<string | null>(() => {
     if (!mappedOverrides()) return null;
-    return `${activeTld() ?? ""}:${overridesRevisionTick()}:${canSaveCurrentTld() ? "w" : "r"}:${entranceOpen() ? "open" : "ok"}`;
+    return `${activeTld() ?? ""}:${overridesRevisionTick()}:${canSaveOverridesCurrentTld() ? "w" : "r"}:${entranceOpen() ? "open" : "ok"}`;
   });
 
   return (
@@ -1369,6 +1483,9 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
               <Show when={blockedPriceAlert()?.tld === activeTld()}>
                 <p role="alert" class="text-destructive-text">{blockedPriceAlert()!.message}</p>
               </Show>
+              <Show when={saveFormError()?.tld === activeTld() && saveFormError()?.page === "prices"}>
+                <p role="alert" class="text-destructive-text">{saveFormError()!.message}</p>
+              </Show>
               <Show when={priceFormKey()} keyed>
                 {(_key) => (
                   <PricePage
@@ -1404,15 +1521,20 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
       <Match when={viewSignal().page === "premium"}>
         <SolidSwitch>
           <Match when={premiumFormKey()}>
-            <Show when={premiumFormKey()} keyed>
-              {(_key) => (
-                <PremiumNamesPage
-                  tld={currentDisplayTld()}
-                  names={mappedOverrides()!.premium!}
-                  onSave={canSaveCurrentTld() ? handleSavePremium : undefined}
-                />
-              )}
-            </Show>
+            <>
+              <Show when={saveFormError()?.tld === activeTld() && saveFormError()?.page === "premium"}>
+                <p role="alert" class="text-destructive-text">{saveFormError()!.message}</p>
+              </Show>
+              <Show when={premiumFormKey()} keyed>
+                {(_key) => (
+                  <PremiumNamesPage
+                    tld={currentDisplayTld()}
+                    names={mappedOverrides()!.premium!}
+                    onSave={canSaveOverridesCurrentTld() ? handleSavePremium : undefined}
+                  />
+                )}
+              </Show>
+            </>
           </Match>
           <Match when={overridesPhase() === "loading" || overridesPhase() === "idle" || overridesPhase() === "checking"}>
             <ErrorState page tone="waiting" title="Checking…" />
@@ -1438,19 +1560,24 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
       <Match when={viewSignal().page === "reserved"}>
         <SolidSwitch>
           <Match when={reservedFormKey()}>
-            <Show when={reservedFormKey()} keyed>
-              {(_key) => (
-                <ReservedNamesPage
-                  tld={currentDisplayTld()}
-                  own={mappedOverrides()!.own ?? (entranceOpen() ? entranceDisplayLabel() : undefined)}
-                  ownOpen={entranceOpen() ? true : undefined}
-                  onReserveOwn={canSaveCurrentTld() && entranceOpen() ? handleReserveOwn : undefined}
-                  names={mappedOverrides()!.reserved}
-                  held={mappedOverrides()!.held}
-                  onSave={canSaveCurrentTld() ? handleSaveReserved : undefined}
-                />
-              )}
-            </Show>
+            <>
+              <Show when={saveFormError()?.tld === activeTld() && saveFormError()?.page === "reserved"}>
+                <p role="alert" class="text-destructive-text">{saveFormError()!.message}</p>
+              </Show>
+              <Show when={reservedFormKey()} keyed>
+                {(_key) => (
+                  <ReservedNamesPage
+                    tld={currentDisplayTld()}
+                    own={mappedOverrides()!.own ?? (entranceOpen() ? entranceDisplayLabel() : undefined)}
+                    ownOpen={entranceOpen() ? true : undefined}
+                    onReserveOwn={canSaveOverridesCurrentTld() && entranceOpen() ? handleReserveOwn : undefined}
+                    names={mappedOverrides()!.reserved}
+                    held={mappedOverrides()!.held}
+                    onSave={canSaveOverridesCurrentTld() ? handleSaveReserved : undefined}
+                  />
+                )}
+              </Show>
+            </>
           </Match>
           <Match when={overridesPhase() === "loading" || overridesPhase() === "idle" || overridesPhase() === "checking"}>
             <ErrorState page tone="waiting" title="Checking…" />
