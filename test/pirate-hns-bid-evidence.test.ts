@@ -191,25 +191,7 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
   });
 
   const expectedLotHash = (await lot(2n)).lotHash, deadline = start + 600n;
-  await t.test("a confirmed approval advances on a zero-bid listing older than the discovery window", async () => {
-    const id = await testClient.snapshot();
-    try {
-      await write(memberA, paymentToken, token, "approve", [auction, 0n]);
-      await testClient.mine({ blocks: 10_010, interval: 1 });
-      const preview = await api("member/highest-bid-auctions/2/bid", {
-        ...caps, enrollmentEpoch: 1, expectedLotHash, amount: String(price), deadline: String(await stack.currentNow() + 600n),
-      });
-      assert.equal(preview.step, "approveAllowance", JSON.stringify(preview));
-      const approval = await mined(await wallet(memberA).sendTransaction({ to: paymentToken, data: preview.call.data }));
-      await stack.settle();
-      queries = 0;
-      const result = await api(resume, { intentId: preview.intentId, transactionHash: approval.transactionHash });
-      assert.ok(queries <= 2 && widest <= 10_000n);
-      assert.equal(result.step, "bid", JSON.stringify(result));
-      assert.equal(result.call.to, auction);
-      assert.equal(result.paidNothing, undefined);
-    } finally { await testClient.revert({ id }); }
-  });
+  const beforeBids = await testClient.snapshot();
   const bid = await api("member/highest-bid-auctions/2/bid", { ...caps, enrollmentEpoch: 1, expectedLotHash, amount: String(price), deadline: String(deadline) });
   assert.equal(bid.step, "bid", JSON.stringify(bid));
   const originalStore = store;
@@ -253,4 +235,22 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
   assert.equal(recovered.status, "settled");
   assert.equal(recovered.confirmedSteps[0].txHash, deposit.transactionHash);
   assert.equal((await api("highest-bid-auctions")).pendingRefund, String(price));
+
+  await t.test("a confirmed approval advances on a zero-bid listing older than the discovery window", async () => {
+    await testClient.revert({ id: beforeBids });
+    await write(memberA, paymentToken, token, "approve", [auction, 0n]);
+    await testClient.mine({ blocks: 10_010, interval: 1 });
+    const preview = await api("member/highest-bid-auctions/2/bid", {
+      ...caps, enrollmentEpoch: 1, expectedLotHash, amount: String(price), deadline: String(await stack.currentNow() + 600n),
+    });
+    assert.equal(preview.step, "approveAllowance", JSON.stringify(preview));
+    const approval = await mined(await wallet(memberA).sendTransaction({ to: paymentToken, data: preview.call.data }));
+    await stack.settle();
+    queries = 0;
+    const result = await api(resume, { intentId: preview.intentId, transactionHash: approval.transactionHash });
+    assert.ok(queries <= 2 && widest <= 10_000n);
+    assert.equal(result.step, "bid", JSON.stringify(result));
+    assert.equal(result.call.to, auction);
+    assert.equal(result.paidNothing, undefined);
+  });
 });
