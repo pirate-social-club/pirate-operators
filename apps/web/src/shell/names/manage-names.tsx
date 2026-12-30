@@ -563,7 +563,7 @@ export function SaveSheet(props: {
   onNext: () => void;
   /** The wallet gave no answer: look once more whether the change arrived. */
   onCheck?: () => void;
-  /** The moderator saw that the wallet sent nothing: start over with a new preview. */
+  /** The moderator saw that the wallet sent nothing: start over with a new preview. Leave it out until a newer block has been read. */
   onAgain?: () => void;
   onRetry: () => void;
   onClose: () => void;
@@ -591,7 +591,7 @@ export function SaveSheet(props: {
               <ModalTitle class="text-center text-xl font-semibold leading-7">Not confirmed yet</ModalTitle>
               <p role="status" class="mt-2 text-muted-foreground">Look in your wallet. If nothing was sent or is waiting there, save again.</p>
               <Button size="lg" class="mt-6 w-full" onClick={() => props.onCheck?.()}>Check again</Button>
-              <Button size="lg" variant="secondary" class="mt-3 w-full" onClick={() => props.onAgain?.()}>Save again</Button>
+              <Button size="lg" variant="secondary" class="mt-3 w-full" disabled={!props.onAgain} onClick={() => props.onAgain?.()}>Save again</Button>
             </div>
           </Match>
         </Choose>
