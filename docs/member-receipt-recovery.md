@@ -2,10 +2,11 @@
 
 ## Ordinary Buy and Renew resume
 
-When a member submits a hash for an issued reset or approval, resume records
-it on that quote before contacting the chain. Keep the same quote ID after a
-lost response. A resume without a hash rechecks the recorded attempts. While
-an allowance transaction is waiting, `pendingTxHash` identifies it. The
+Once a quote has issued a reset or approval, resume records new hashes
+on that open quote before contacting the chain. This includes hashes
+received after the debit instruction. Keep the same quote ID after a lost
+response. A resume without a hash rechecks the recorded attempts.
+While evidence is missing, `pendingTxHash` identifies a waiting hash. The
 `pendingTxHashes` list, settlement claims and `confirmedSteps` are reserved
 for registration and renewal.
 
@@ -28,11 +29,16 @@ receipt can therefore leave a residual allowance on an expired quote. A
 retired or superseded enrollment only permits the existing historical lookup
 of a previously claimed final payment.
 
-The two SQLite tables are unchanged. The progress JSON holds up to eight
-allowance handouts and eight candidate hashes per quote. Neither limit evicts
-earlier entries.
-Older rows start with no recorded submissions and use the original quote
-pins for an outstanding call. Missing pins cannot prove approval progress.
+The two SQLite tables are unchanged. The progress JSON keeps up to eight
+allowance handouts. Only a verified receipt binds a hash to a handout.
+The next instruction has room for eight unclassified hashes independently
+of those proofs. A duplicate takes no extra space. At capacity, another
+unknown hash is refused without eviction. A verified debit can still settle.
+
+On reopening an older quote with allowance history, resume checks pending
+hashes against both token calls and the debit. Rows without that history
+use the original quote pins for an outstanding allowance call. Missing pins
+cannot prove approval progress.
 An older writer can discard this added state. Do not mix writer versions.
 Hashes never submitted to the service, submissions lost before the local
 write and attempts on other quotes are outside this check.

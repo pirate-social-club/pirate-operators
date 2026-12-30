@@ -14,8 +14,9 @@ import type {
 export type MemberPaymentStatus = "open" | "settled" | "reverted" | "expired" | "conflict";
 export const MAX_PENDING_TX_HASHES = 8;
 
-// Keep even handouts with no submissions. A hash received during a
-// handout can belong to any previously issued call on this quote.
+// Keep even handouts with no submissions. New writes bind hashes only
+// after receipt verification. Older rows can also contain unclassified
+// submissions in the group current at arrival.
 export interface ApprovalAttempt {
   readonly step: UnsignedPaymentStep;
   readonly hashes: readonly Hex[];
@@ -24,6 +25,7 @@ export interface ApprovalAttempt {
 
 export interface MemberPaymentProgress {
   readonly approvalAttempts?: readonly ApprovalAttempt[];
+  readonly unclassifiedTxHashes?: readonly Hex[];
   readonly handedOutStep: UnsignedPaymentStep | null;
   readonly claimedPaymentTxHash: Hex | null;
   readonly pendingTxHashes: readonly Hex[];
@@ -81,11 +83,16 @@ function normalizeProgress(raw: MemberPaymentProgress & { pendingTxHash?: Hex | 
       deduped.push(key as Hex);
     }
   }
+  // Before there was an unclassified queue, a late token hash could be
+  // saved as a pending debit. Recheck both kinds on the next resume.
+  const pending = deduped.slice(0, MAX_PENDING_TX_HASHES);
+  const reclassify = raw.unclassifiedTxHashes === undefined && raw.approvalAttempts?.length && !raw.claimedPaymentTxHash;
   return {
     handedOutStep: raw.handedOutStep,
     approvalAttempts: raw.approvalAttempts ?? [],
+    unclassifiedTxHashes: reclassify ? pending : raw.unclassifiedTxHashes ?? [],
     claimedPaymentTxHash: raw.claimedPaymentTxHash ? (raw.claimedPaymentTxHash.toLowerCase() as Hex) : null,
-    pendingTxHashes: deduped.slice(0, MAX_PENDING_TX_HASHES),
+    pendingTxHashes: reclassify ? [] : pending,
     confirmedSteps: raw.confirmedSteps ?? [],
     status: raw.status,
     conflictReason: raw.conflictReason ?? null,

@@ -540,19 +540,18 @@ function issuedAllowances({ intent, progress }: StoredMemberPaymentIntent): read
   return [{ step, hashes: [], pins: { pinnedBlockNumber, pinnedBlockHash, latestPin } }];
 }
 
-// The group marks which handouts existed at submission. The receipt
-// identifies the call. Save before chain reads to invalidate stale responses.
-function rememberApproval(store: MemberPaymentStore, record: StoredMemberPaymentIntent, hash: Hex) {
+// Even after handing out the debit, an incoming hash may be a delayed
+// token transaction. Save it before any RPC without choosing a step. No
+// further handout can be issued until all these hashes have been checked.
+function rememberSubmission(store: MemberPaymentStore, record: StoredMemberPaymentIntent, hash: Hex) {
   const attempts = issuedAllowances(record);
-  const current = attempts.at(-1);
-  if (!current || record.progress.claimedPaymentTxHash || attempts.some(a => a.hashes.includes(hash))) return record;
-  const step = record.progress.handedOutStep;
-  if (isAllowanceCall(step) && !isDeepStrictEqual(current.step, step)) throw new PaymentApiError(409, "progress_changed");
-  if (attempts.reduce((count, a) => count + a.hashes.length, 0) >= MAX_PENDING_TX_HASHES) {
-    throw new PaymentApiError(409, "too_many_pending_transactions");
-  }
+  const { progress } = record;
+  const candidates = progress.unclassifiedTxHashes ?? [];
+  if (progress.pendingTxHashes.includes(hash) || candidates.includes(hash) ||
+      attempts.some(a => a.hashes.includes(hash))) return record;
+  if (candidates.length >= MAX_PENDING_TX_HASHES) return record;
   const saved = store.advance(record, {
-    ...record.progress, approvalAttempts: [...attempts.slice(0, -1), { ...current, hashes: [...current.hashes, hash] }],
+    ...progress, approvalAttempts: attempts, unclassifiedTxHashes: [...candidates, hash],
   });
   if (!saved.ok) throw new PaymentApiError(409, "progress_changed");
   return saved.record;
@@ -592,17 +591,17 @@ async function handleResume(
   const entrance = normalizedEntranceLabel(options, intent.tld);
   if (entrance !== null && intent.label === entrance) throw new PaymentApiError(403, "entrance_label_forbidden");
 
-  const { handedOutStep, approvalAttempts, claimedPaymentTxHash, pendingTxHashes } = record.progress;
-  if (submittedTxHash && !claimedPaymentTxHash && !pendingTxHashes.includes(submittedTxHash) &&
-      (isAllowanceCall(handedOutStep) || approvalAttempts?.some(a => !a.hashes.length))) {
+  const attempts = issuedAllowances(record);
+  if (submittedTxHash && attempts.length && !record.progress.claimedPaymentTxHash) {
     const current = readScopedTld(options, intent.tld);
     if (current.retired || current.enrollmentEpoch !== intent.enrollmentEpoch) {
       throw unresolvedPayment(intent, current.retired ? "tld_retired" : "enrollment_changed");
     }
-    record = rememberApproval(options.store, record, submittedTxHash);
+    record = rememberSubmission(options.store, record, submittedTxHash);
   }
-  const attempts = issuedAllowances(record);
-  const submittedFinalHash = submittedTxHash && !attempts.some(a => a.hashes.includes(submittedTxHash)) ? submittedTxHash : null;
+  const candidates = record.progress.unclassifiedTxHashes ?? [];
+  const ambiguous = [...attempts.flatMap(a => a.hashes), ...candidates];
+  const submittedFinalHash = submittedTxHash && !ambiguous.includes(submittedTxHash) ? submittedTxHash : null;
 
   return withPinnedHeads(options.sourceOptions, async ({ v, latest, finalize: finish }) => {
     const finalize = async () => {
@@ -658,7 +657,7 @@ async function handleResume(
       }
       // A same-nonce replacement may still be among the unclassified
       // submissions from an earlier allowance handout.
-      const repl = await scanCandidates(record!.progress.pendingTxHashes, submittedFinalHash, claimedA, attempts.flatMap(a => a.hashes));
+      const repl = await scanCandidates(record!.progress.pendingTxHashes, submittedFinalHash, claimedA, ambiguous);
       if (repl.confirmed.length > 0) {
         const [allowance, currentState] = await readPostCheckState(intent, v);
         await finalize();
@@ -704,7 +703,7 @@ async function handleResume(
     let rejected = false;
     let reverted: ConfirmedPaymentStepProof | undefined;
     const proofs = new Map<number, ConfirmedPaymentStepProof>();
-    const unmatched = new Set<number>();
+    const debits: ConfirmedPaymentStepProof[] = [];
     const issued = attempts.map(({ step, pins }) => {
       if (!isAllowanceCall(step) || step.expectedAllowance === undefined ||
           !isDeepStrictEqual(step, selectNextStep(intent, step.expectedAllowance))) {
@@ -713,26 +712,35 @@ async function handleResume(
       const { pinnedBlockNumber, pinnedBlockHash, latestPin } = pins;
       return { step, intent: { ...intent, pinnedBlockNumber, pinnedBlockHash, latestPin } };
     });
-    for (const [index, { hashes }] of attempts.entries()) {
-      const eligible = issued.slice(0, index + 1);
-      for (const hash of hashes) {
-        const outcome = await verifyIssuedStepReceipt(v.reader.client, v.reader.block.number, eligible, hash);
-        if (outcome.state === "waiting") unresolved ??= hash;
-        else if (outcome.state === "mismatch") {
-          mismatches.push(hash);
-          unmatched.add(index);
-        } else if (outcome.state === "reverted") reverted = outcome.proof;
-        else if (outcome.issuedIndex === undefined || proofs.has(outcome.issuedIndex)) rejected = true;
-        else proofs.set(outcome.issuedIndex, outcome.proof);
-      }
+
+    // Recheck saved proofs within their original issuance boundaries.
+    // Unclassified submissions can match any handout already on the quote.
+    const eligibleCounts = new Map<Hex, number>();
+    for (const [index, attempt] of attempts.entries()) {
+      for (const hash of attempt.hashes) eligibleCounts.set(hash, index + 1);
     }
+    for (const hash of candidates) {
+      if (!eligibleCounts.has(hash)) eligibleCounts.set(hash, issued.length);
+    }
+    for (const [hash, count] of eligibleCounts) {
+      const eligible = [...issued.slice(0, count), { step: finalStep, intent }];
+      const outcome = await verifyIssuedStepReceipt(v.reader.client, v.reader.block.number, eligible, hash);
+      if (outcome.state === "waiting") unresolved ??= hash;
+      else if (outcome.state === "mismatch") {
+        mismatches.push(hash);
+        // An exact debit with inconsistent events cannot be discarded as
+        // an unrelated submission, even after all token calls succeeded.
+        if (outcome.issuedIndex !== undefined) rejected = true;
+      } else if (outcome.proof.stepKind === finalStep.kind) debits.push(outcome.proof);
+      else if (outcome.state === "reverted") reverted = outcome.proof;
+      else if (outcome.issuedIndex === undefined || proofs.has(outcome.issuedIndex)) rejected = true;
+      else proofs.set(outcome.issuedIndex, outcome.proof);
+    }
+    if (mismatches.length && proofs.size !== attempts.length) rejected = true;
     let previousProof: ConfirmedPaymentStepProof | undefined;
     for (const index of attempts.keys()) {
       const proof = proofs.get(index);
-      if (!proof) {
-        if (unmatched.has(index)) rejected = true;
-        continue;
-      }
+      if (!proof) continue;
       if (previousProof && (proof.blockNumber < previousProof.blockNumber ||
           (proof.blockNumber === previousProof.blockNumber && proof.transactionIndex <= previousProof.transactionIndex))) {
         rejected = true;
@@ -742,8 +750,22 @@ async function handleResume(
 
     // Check final receipts before expiry, including a real debit submitted
     // while an allowance call was outstanding.
-    if (record!.progress.pendingTxHashes.length > 0 || submittedFinalHash || mismatches.length) {
-      const scan = await scanCandidates(record!.progress.pendingTxHashes, submittedFinalHash, undefined, mismatches);
+    const finalQueue = record!.progress.pendingTxHashes;
+    if (finalQueue.length || submittedFinalHash || debits.length) {
+      // At capacity the extra hash is read only. A verified debit may
+      // settle, but an unknown hash cannot displace a candidate or spill
+      // into the separate final queue.
+      const extra = attempts.length && submittedFinalHash && !finalQueue.includes(submittedFinalHash) ? submittedFinalHash : null;
+      const scan = await scanCandidates(finalQueue, extra ? null : submittedFinalHash, undefined, extra ? [extra] : []);
+      if (extra && !scan.confirmed.length && !debits.some(proof => !proof.reverted)) {
+        const allowance = await readAllowance();
+        await finalize();
+        return conflictJson("too_many_pending_transactions", allowance);
+      }
+      for (const proof of debits) {
+        if (proof.reverted) scan.reverted ??= proof;
+        else scan.confirmed.push({ hash: proof.txHash, proof });
+      }
       const persistPending = (nextPending: readonly Hex[]) => {
         if (nextPending.length === record!.progress.pendingTxHashes.length && nextPending.every((h, i) => h === record!.progress.pendingTxHashes[i])) return;
         const saved = options.store.advance(record!, { ...record!.progress, handedOutStep: finalStep, pendingTxHashes: nextPending });
@@ -852,12 +874,16 @@ async function handleResume(
     await finalize();
     if (!sim.ok) throw simulationFailureToError(sim.failure, intent, allowance, paymentTokenDecimals);
 
-    const approvalAttempts = [...attempts];
+    // Only verified token hashes consume allowance history. The next
+    // instruction gets all eight candidate slots regardless of delivery order.
+    const approvalAttempts: ApprovalAttempt[] = attempts.map((attempt, index) => {
+      const proof = proofs.get(index);
+      return { ...attempt, hashes: proof ? [proof.txHash] : [] };
+    });
     if (isAllowanceCall(nextStep)) {
       const previous = attempts.at(-1);
       const replay = previous && !proofs.has(attempts.length - 1) && isDeepStrictEqual(previous.step, nextStep);
-      if (attempts.reduce((count, a) => count + a.hashes.length, 0) >= MAX_PENDING_TX_HASHES ||
-          (!replay && attempts.length >= MAX_PENDING_TX_HASHES)) {
+      if (!replay && attempts.length >= MAX_PENDING_TX_HASHES) {
         return conflictJson("too_many_pending_transactions", allowance);
       }
       if (!replay) {
@@ -870,7 +896,7 @@ async function handleResume(
       }
     }
     const saved = options.store.advance(record!, {
-      ...record!.progress, handedOutStep: nextStep, approvalAttempts, pendingTxHashes: [], status: "open", conflictReason: null,
+      ...record!.progress, handedOutStep: nextStep, approvalAttempts, unclassifiedTxHashes: [], pendingTxHashes: [], status: "open", conflictReason: null,
     });
     if (!saved.ok) throw new PaymentApiError(409, "progress_changed");
     return json(formatQuoteSummary(saved.record, allowance, paymentTokenDecimals, {

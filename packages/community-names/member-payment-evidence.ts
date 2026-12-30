@@ -349,7 +349,7 @@ export async function verifyIssuedStepReceipt(
     return sawApproval ? { state: "confirmed", issuedIndex, proof: { ...baseProof, reverted: false } } : waiting;
   }
 
-  if (!verifyOrderedLogs(receipt)) return { state: "mismatch", reason: "transaction_mismatch" };
+  if (!verifyOrderedLogs(receipt)) return { state: "mismatch", issuedIndex, reason: "transaction_mismatch" };
   if (expectedStep.kind === "register") {
     const expectedNameKey = sharedNameKeyFor(intent.namespaceId, intent.label);
     const expectedTokenId = sharedTokenIdFor(expectedNameKey, intent.generation);
@@ -371,12 +371,12 @@ export async function verifyIssuedStepReceipt(
           getAddress(a.recipient) === signer && getAddress(a.payer) === signer && a.cost <= intent.maxCost &&
           (intent.maxRenewalPrice === null || a.annualRenewalPrice <= intent.maxRenewalPrice) &&
           (intent.maxRoyaltyBps === null || royalty <= intent.maxRoyaltyBps);
-        if (!ok || reg !== null) return { state: "mismatch", reason: "transaction_mismatch" };
+        if (!ok || reg !== null) return { state: "mismatch", issuedIndex, reason: "transaction_mismatch" };
         reg = { expiry: a.expiry, tokenId: a.tokenId, cost: a.cost, primaryPrice: a.primaryPrice, annualRenewalPrice: a.annualRenewalPrice, royaltyBps: royalty };
       } catch { /* Ignore other registry events such as ERC-721 Transfer. */ }
     }
     if (!reg || sumUsdmDebits(receipt, intent.usdmAsset, signer, registry) !== reg.cost) {
-      return { state: "mismatch", reason: "transaction_mismatch" };
+      return { state: "mismatch", issuedIndex, reason: "transaction_mismatch" };
     }
     return {
       state: "confirmed",
@@ -398,12 +398,12 @@ export async function verifyIssuedStepReceipt(
       const a = d.args as unknown as { tokenId: bigint; expiry: bigint; payer: Address; cost: bigint };
       const ok = a.tokenId === intent.tokenId && getAddress(a.payer) === signer &&
         a.cost === intent.totalCost && a.cost <= intent.maxCost && a.expiry === expectedNewExpiry;
-      if (!ok || ren !== null) return { state: "mismatch", reason: "transaction_mismatch" };
+      if (!ok || ren !== null) return { state: "mismatch", issuedIndex, reason: "transaction_mismatch" };
       ren = { expiry: a.expiry, cost: a.cost };
     } catch { /* Ignore unrelated registry events. */ }
   }
   if (!ren || sumUsdmDebits(receipt, intent.usdmAsset, signer, registry) !== ren.cost) {
-    return { state: "mismatch", reason: "transaction_mismatch" };
+    return { state: "mismatch", issuedIndex, reason: "transaction_mismatch" };
   }
   return {
     state: "confirmed",
