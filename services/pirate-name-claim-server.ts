@@ -1484,14 +1484,16 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           SELECT 1 FROM pirate_v4_nonce_releases nr
           WHERE nr.request_id = n.request_id
         )`;
-    const legacyPending = new Set<string>();
+    const legacyPending = new Map<string, PirateTldRouteEntry>();
     const hasUnresolvedNonce = async (namespaceId: string) => Boolean(await db
       .prepare(`SELECT 1 ${unresolvedSignedClaims} AND lower(c.namespace_id) = ? LIMIT 1`)
       .bind(config.source.chainId, getAddress(submitterAddress).toLowerCase(), namespaceId.toLowerCase())
       .first());
     const checkLegacyRecovery = async () => {
-      for (const namespaceId of legacyPending) {
+      for (const namespaceId of legacyPending.keys()) {
         if (await hasUnresolvedNonce(namespaceId)) {
+          // The guard runs before ordinary nonce contention can wake the worker.
+          triggerPendingClaimRecovery();
           throw new PirateClaimServiceError("service_unavailable", 503, "legacy signed claim awaiting recovery");
         }
         legacyPending.delete(namespaceId);
@@ -1618,28 +1620,22 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       });
     }
 
-    const storedTlds = await listStoredTlds(db, { includeRetired: false });
+    const storedTlds = await listStoredTlds(db, { includeRetired: true });
     for (const row of storedTlds) {
       const cfgMatch = configByTld.get(row.tld);
       const gas = storedGas(row.authorizationJson);
-      if (gas === null && await hasUnresolvedNonce(row.namespaceId)) {
-        if (!cfgMatch?.gas) {
-          throw new Error(
-            `invalid_config: pending signed claim for .${row.tld} requires static tlds[].gas with the original caps and bucket`,
-          );
-        }
-        // Even with explicit caps, recovery may be delayed or validation may fail.
-        // Do not debit any TLD on this submitter until the worker resolves custody.
-        legacyPending.add(row.namespaceId);
+      const legacy = gas === null && await hasUnresolvedNonce(row.namespaceId);
+      if (row.retired && !legacy) continue;
+      if (legacy && !cfgMatch?.gas) {
+        throw new Error(
+          `invalid_config: pending signed claim for .${row.tld} requires static tlds[].gas with the original caps and bucket`,
+        );
       }
       if (cfgMatch) {
-        registerTldEntry(
-          {
-            ...cfgMatch,
-            claimsEnabled: row.claimsEnabled,
-          },
-          { sortOrder: row.sortOrder },
-        );
+        const built = buildTldEntry({ ...cfgMatch, claimsEnabled: row.claimsEnabled }, { sortOrder: row.sortOrder });
+        // Keep the original service for reconciliation even if retirement removes its route.
+        if (legacy) legacyPending.set(row.namespaceId.toLowerCase(), built.entry);
+        if (!row.retired) publishTldEntry(built);
       } else if (row.authorizationJson) {
         const authorization = parseStoredAuth(row.authorizationJson);
         const storedRules = row.specialRulesJson
@@ -1927,20 +1923,17 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
             return summary;
           }
 
-          const eligibleEntries = await listEligibleSignedRecoveryEntries();
-          if (eligibleEntries.length === 0) {
-            return summary;
+          // Retired legacy entries can still reconcile confirmation or expiry. Only
+          // a live route with the same enrollment epoch can authorize rebroadcast.
+          const entriesByNamespace = new Map(legacyPending);
+          for (const entry of await listEligibleSignedRecoveryEntries()) {
+            entriesByNamespace.set(entry.service.namespaceId.toLowerCase(), entry);
           }
-          const entriesByNamespace = new Map<string, PirateTldRouteEntry>();
-          const eligibleNsIds: string[] = [];
-          for (const entry of eligibleEntries) {
-            const nsLower = entry.service.namespaceId.toLowerCase();
-            entriesByNamespace.set(nsLower, entry);
-            eligibleNsIds.push(nsLower);
-          }
+          if (!entriesByNamespace.size) return summary;
+          const eligibleNsIds = [...entriesByNamespace.keys()];
           const nsPlaceholders = eligibleNsIds.map(() => "?").join(",");
 
-          // Bounded SQL page of signed active nonces strictly on eligible open namespaces,
+          // Bounded SQL page of signed active nonces,
           // rotating via signedCursor so a stuck mempool tx never starves later dropped txs.
           type ActiveNonceCandidate = {
             chain_id: number;

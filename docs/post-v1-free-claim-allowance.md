@@ -52,7 +52,11 @@ the original settings. If the records are unavailable, leave sponsorship stopped
 Restart and check the original claim status. The worker validates the stored
 bytes before rebroadcast. While the legacy nonce remains unresolved, new
 reservations on every TLD sharing the submitter return HTTP 503 without a
-debit. If recovery stalls, verify the original caps and chain connectivity.
+debit. A blocked request starts one recovery pass if none is running, even
+with the timer disabled. Retry after confirmation or verified expiry.
+Keep the static settings until then, even if you retire the TLD. Recovery
+can still check retired claims but cannot rebroadcast them or reopen the TLD.
+If recovery stalls, verify the original caps and chain connectivity.
 Do not raise caps to force a retry or delete the reservation. A confirmed
 claim needs no new reservation. An unsigned request with unknown settings
 stays on hold until configured and can then resume within its original window.

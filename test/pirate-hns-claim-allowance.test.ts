@@ -49,7 +49,7 @@ async function fixture(t: TestContext) {
   const events: { event: string; bucket: Hex; remainingWei: string; wholeClaimsByTld: Record<string, string> }[] = [];
   const faults = { grant: false, log: false };
   const members = [stack.accounts.memberA, stack.accounts.memberB, stack.accounts.holderC];
-  async function start(global: ReturnType<typeof gas>, tlds: PirateClaimServerTldConfig[] = [reef]) {
+  async function start(global: ReturnType<typeof gas>, tlds: PirateClaimServerTldConfig[] = [reef], startRecoveryOnLaunch = false) {
     await server?.close();
     server = undefined;
     events.length = 0;
@@ -59,7 +59,7 @@ async function fixture(t: TestContext) {
         rpcUrl: stack.rpcUrl, source: stack.source, expectedSourceSha256: stack.expectedSourceSha256,
         maxSourceAgeSeconds: 900, timing: { signingMarginSeconds: 30, inclusionMarginSeconds: 30 }, suggestMaxAttempts: 4,
       },
-      proofsByTld, sourceOptions: stack.sourceOptions, indexerIntervalSeconds: 0, startRecoveryOnLaunch: false,
+      proofsByTld, sourceOptions: stack.sourceOptions, indexerIntervalSeconds: 0, startRecoveryOnLaunch,
       authenticate: async req => {
         const index = Number(req.headers.get("authorization"));
         return { subjectId: "member-" + index, recipient: members[index]!.address };
@@ -234,10 +234,14 @@ test("legacy signed claims need trusted gas settings before another TLD can spen
   assert.equal((await claim("reef", 1, "anchor301", 503)).error, "service_unavailable");
   assert.equal(budget(global.budgetBucket), undefined);
 
+  await stack.testClient.setAutomine(false);
   const corrected = await start(global, [reef, { ...dock, gas: local }]);
+  const recovery = corrected.recoverPendingClaims();
   await claim("reef", 1, "anchor301", 503);
   assert.equal(budget(global.budgetBucket), undefined);
-  assert.equal((await corrected.recoverPendingClaims()).rebroadcastCount, 1);
+  assert.equal((await recovery).rebroadcastCount, 1);
+  await stack.settle();
+  await stack.testClient.setAutomine(true);
   const recovered = await claim("dock", 0, "anchor300");
   assert.equal(recovered.transactionHash, hash);
   assert.equal(recovered.state, "consumed");
@@ -271,3 +275,62 @@ test("an unsigned legacy reservation stays on hold without preventing other TLDs
   assert.equal(budget(local.budgetBucket)?.revision, 1);
   assert.equal(budget(global.budgetBucket)?.revision, 1);
 });
+
+for (const scenario of ["late confirmation", "retired confirmation", "retired expiry"]) {
+  test("legacy nonce recovery without a timer after " + scenario, { timeout: 90_000 }, async t => {
+    const { start, reef, dock, sql, budget, claim, stack, dropClaim } = await fixture(t);
+    const global = gas("shared", 10n * cost);
+    const local = { ...gas("original", 2n * cost), maxFeePerGas: 4_000_000_000n };
+    const first = await start(global);
+    await first.addTld({ ...dock, gas: local });
+    const hash = await dropClaim("dock", "anchor500");
+    sql(db => db.exec("UPDATE pirate_v4_tlds SET authorization_json=json_remove(authorization_json, '$.claimGas') WHERE tld='dock'"));
+    // A new block makes the startup pass's pending observation distinct from the original.
+    await stack.settle();
+    const pendingCount = () => sql(db => db.prepare(
+      "SELECT count(*) AS n FROM pirate_v4_claim_observations WHERE state='pending' AND json_extract(observation_json, '$.expectedTransactionHash')=?",
+    ).get(hash)!.n);
+    const before = pendingCount();
+    const restarted = await start(global, [reef, { ...dock, gas: local }], true);
+    const transaction = () => stack.publicClient.request({ method: "eth_getTransactionByHash", params: [hash] });
+    const deadline = Date.now() + 10_000;
+    while (!await transaction()) {
+      assert.ok(Date.now() < deadline, "startup must rebroadcast the original transaction");
+      await sleep(50);
+    }
+    if (scenario.startsWith("retired")) {
+      await restarted.retireTld("dock");
+      assert.equal(restarted.services.has("dock"), false);
+    }
+    while (pendingCount() === before) {
+      assert.ok(Date.now() < deadline, "startup must finish its receipt wait with the transaction still pending");
+      await sleep(50);
+    }
+    if (scenario === "retired expiry") {
+      await stack.testClient.dropTransaction({ hash });
+      await claim("reef", 1, "anchor501", 503);
+      assert.equal(budget(global.budgetBucket), undefined);
+      await sleep(500);
+      assert.equal(await transaction(), null);
+      await stack.testClient.increaseTime({ seconds: 1200 });
+    }
+    await stack.settle();
+    await stack.testClient.setAutomine(true);
+    const terminal = scenario === "retired expiry" ? "expired-unconsumed" : "consumed";
+    const observed = () => sql(db => db.prepare(
+      "SELECT 1 FROM pirate_v4_claim_observations WHERE state=?",
+    ).get(terminal));
+    assert.equal(observed(), undefined);
+    await claim("reef", 1, "anchor501", 503);
+    assert.equal(budget(global.budgetBucket), undefined);
+    const until = Date.now() + 5_000;
+    while (!observed()) {
+      assert.ok(Date.now() < until, "the blocked TLD must trigger reconciliation through " + terminal);
+      await sleep(50);
+    }
+    assert.equal((await claim("reef", 1, "anchor501")).state, "consumed");
+    assert.equal(budget(global.budgetBucket)?.revision, 1);
+    assert.equal(budget(local.budgetBucket)?.revision, 1);
+    if (scenario === "retired expiry") assert.equal(await transaction(), null);
+  });
+}
