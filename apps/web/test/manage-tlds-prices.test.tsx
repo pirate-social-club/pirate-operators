@@ -538,6 +538,7 @@ describe("ManageTldsPage (Track Q2b read-only prices, premium, and reserved name
 
     const client = createOperatorNamesClient({ fetch: fetchMock });
     const host = await mountPage({ client, initialView: { page: "premium", tld: "harbor" } });
+    await settle(60);
 
     expect(host.textContent).toContain("alpha.harbor");
     expect(host.textContent).toContain("beta.harbor");
@@ -868,18 +869,20 @@ describe("ManageTldsPage (Track Q2b read-only prices, premium, and reserved name
     dispose?.();
     document.body.replaceChildren();
     const onViewChange = vi.fn();
+    let harborRetired = false;
     const fetchRetired = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === "/api/pirate-names/operator/tlds") {
         return jsonResponse({
           tlds: [
-            makeSummary({ tld: "harbor", displayTld: "harbor" }),
+            makeSummary({ tld: "harbor", displayTld: "harbor", retired: harborRetired }),
             makeSummary({ tld: "lights", displayTld: "lights", activeCount: 5 }),
           ],
         });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
       if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        harborRetired = true;
         return jsonResponse(makeOverrides({ retired: true }));
       }
       return jsonResponse({ error: "not_found" }, 404);

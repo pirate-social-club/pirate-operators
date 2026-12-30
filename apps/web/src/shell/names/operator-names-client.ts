@@ -770,8 +770,11 @@ export function createOperatorNamesClient(options: OperatorNamesClientOptions = 
             seenCursors.add(cursor);
             pages += 1;
 
-            const params = new URLSearchParams({ limit: String(OVERRIDES_PAGE_LIMIT), cursor });
-            const page = await requestJson(
+            const params: URLSearchParams = new URLSearchParams({
+              limit: String(OVERRIDES_PAGE_LIMIT),
+              cursor,
+            });
+            const page: OperatorOverridesResponse = await requestJson(
               `/api/pirate-names/operator/tlds/${encodeURIComponent(tld)}/overrides?${params.toString()}`,
               { method: "GET", signal },
               parseOverridesResponse,
