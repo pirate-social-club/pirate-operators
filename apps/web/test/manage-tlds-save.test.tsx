@@ -6401,6 +6401,39 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       expect(wallet.sendSpy).toHaveBeenCalledTimes(1);
     });
 
+    test.each(["earlier", "current"])("two definitive wallet declines leave no pending save, %s first", async (order) => {
+      vi.useFakeTimers();
+      const { state, mount, writeStorage, previews } = editor();
+      const prompts: Array<(value: OperatorWalletSendResult) => void> = [];
+      const wallet = makeWallet({ sendCall: () => new Promise((resolve) => { prompts.push(resolve); }) });
+      await saveRoyalty(await mount(wallet, "prices"));
+      state.policy = makePolicy(newer);
+      state.preview = () => jsonResponse(makeReady({ planId: thirdPlan }));
+      await vi.advanceTimersByTimeAsync(120_000);
+      await settle();
+      findButtonByText(document.body, /^Save again$/u).click();
+      await settle();
+      expect(prompts).toHaveLength(2);
+      const first = order === "earlier" ? 0 : 1;
+      prompts[first]!({ status: "rejected" });
+      await settle();
+      expect(readSave(writeStorage).active).toMatchObject({
+        state: "pending_send", planId: first === 0 ? thirdPlan : PLAN_ID,
+      });
+      if (first === 0) expect(document.body.textContent).toContain("Confirm in your wallet");
+      prompts[1 - first]!({ status: "rejected" });
+      await settle();
+      expect(writeStorage.getItem(key)).toBeNull();
+      expect(document.body.textContent).not.toContain("Not confirmed yet");
+      expect(wallet.sendSpy).toHaveBeenCalledTimes(2);
+      disposers.pop()!();
+      const host = await mount(wallet, "prices");
+      expect(host.textContent).not.toContain("Saving…");
+      await saveRoyalty(host, "7");
+      expect(previews.map((p) => p.changes.royaltyBps)).toEqual([500, 500, 700]);
+      expect(wallet.sendSpy).toHaveBeenCalledTimes(3);
+    });
+
     test.each([
       ["earlier", "earlier"], ["earlier", "current"], ["current", "earlier"], ["current", "current"],
     ])("two submitted wallets across reload, %s hash first and %s settles first", async (arrival, order) => {
