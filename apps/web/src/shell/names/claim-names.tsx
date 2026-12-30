@@ -163,6 +163,8 @@ export function HandlesList(props: {
   shown: string;
   onShow: (name: string) => void;
   onClear?: () => void;
+  onRefresh?: () => void;
+  refreshing?: boolean;
   switching?: boolean;
   clearNotice?: ClearNotice;
   /** Missing where names can’t be renewed. */
@@ -217,9 +219,13 @@ export function HandlesList(props: {
           {(add) => <Row label={nameText("add")} left={<IconPlus class="size-5 shrink-0" />} noArrow onOpen={() => add()()} />}
         </Show>
       </Rows>
+      <Show when={props.onRefresh}>
+        <Button variant="ghost" type="button" class="self-start text-primary-text"
+          disabled={props.switching || props.refreshing} onClick={() => props.onRefresh?.()}>{nameText("refreshHandles")}</Button>
+      </Show>
       <Show when={props.onClear && props.shown}>
         <Button variant="ghost" type="button" class="self-start text-primary-text" aria-describedby={publication}
-          disabled={props.switching} onClick={() => props.onClear?.()}>{nameText("clearPublic")}</Button>
+          disabled={props.switching || props.refreshing} onClick={() => props.onClear?.()}>{nameText("clearPublic")}</Button>
       </Show>
       <Show when={props.names.length}>
       <a href={props.market} target="_blank" rel="noopener noreferrer"
