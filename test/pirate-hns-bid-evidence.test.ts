@@ -55,20 +55,35 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
   }
   await stack.settle();
 
-  // Only delay the safe tag or alter log discovery. Receipts and headers come from Anvil.
+  // Simulate conflicting preview headers and provider errors in discovery and receipts.
   const bidTopic = toEventSelector("BidPlaced(uint256,address,uint256,uint64)");
-  let safe: bigint | undefined, fault = "", queries = 0, widest = 0n;
+  const creditTopic = toEventSelector("RefundCredited(uint256,address,uint256)");
+  const transferTopic = toEventSelector("Transfer(address,address,uint256)");
+  const substitute = numberToHex(BigInt(admin.address), { size: 32 });
+  let latest: bigint | undefined, safe: bigint | undefined, fault = "", queries = 0, widest = 0n;
   const proxy = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const rpc = JSON.parse(Buffer.concat(chunks).toString());
     if (rpc.method === "eth_getBlockByNumber" && rpc.params[0] === "safe" && safe !== undefined) rpc.params[0] = numberToHex(safe);
+    const latestTag = rpc.method === "eth_getBlockByNumber" && rpc.params[0] === "latest";
+    if (latestTag && latest !== undefined) rpc.params[0] = numberToHex(latest);
     // A duplicate winner can conceal an omitted deposit while preserving the count.
     if (fault === "duplicate" && rpc.method === "eth_getLogs" && rpc.params[0].topics[0] === bidTopic) {
       rpc.params[0].topics.length = 2;
     }
     const upstream = await fetch(stack.rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(rpc) });
     const reply = JSON.parse(await upstream.text());
+    if (latestTag && fault === "wrong parent") reply.result.parentHash = numberToHex(1n, { size: 32 });
+    if (rpc.method === "eth_getTransactionReceipt" && reply.result) {
+      const logs: RpcLog[] = reply.result.logs;
+      const first = logs.find((log) => log.topics[0] === bidTopic && BigInt(log.topics[2]!) === BigInt(memberA.address));
+      if (first && fault === "misreported in both views") first.topics[2] = substitute;
+      if (first && fault === "wrong sender") reply.result.from = admin.address;
+      if (first && fault === "wrong deposit") logs.find((log) => log.topics[0] === transferTopic)!.topics[1] = substitute;
+      const credit = logs.find((log) => log.topics[0] === creditTopic);
+      if (credit && fault === "wrong credit") credit.topics[2] = substitute;
+    }
     if (rpc.method === "eth_getLogs") {
       queries++;
       const width = BigInt(rpc.params[0].toBlock) - BigInt(rpc.params[0].fromBlock) + 1n;
@@ -80,7 +95,7 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
         const winner = logs.find((log) => log.topics[0] === bidTopic && BigInt(log.topics[2]!) === BigInt(memberB.address));
         if (winner) logs[i] = winner;
       }
-      if (i >= 0 && fault === "wrong bidder") logs[i].topics[2] = numberToHex(BigInt(admin.address), { size: 32 });
+      if (i >= 0 && (fault === "wrong bidder" || fault === "misreported in both views")) logs[i].topics[2] = substitute;
     }
     res.writeHead(upstream.status, { "content-type": "application/json" }).end(JSON.stringify(reply));
   });
@@ -104,7 +119,7 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
     return JSON.parse(await result.text());
   }
 
-  const start = await stack.currentNow() + 120n, end = start + 3600n;
+  const start = await stack.currentNow() + 120n, end = start + 20_000n;
   const caps = { maxRenewalPrice: "200000", maxRoyaltyBps: 500 };
   const terms = { ...caps, enrollmentEpoch: 1, label: "anchor", years: 1, startPrice: String(price), startTime: String(start), endTime: String(end) };
   const create = () => api("operator/tlds/fleet/highest-bid-auctions/create", terms, true);
@@ -117,6 +132,18 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
   const snapshot = await testClient.snapshot();
   await stack.settle();
   safe = cancelled.blockNumber;
+  for (const issue of ["latest below safe", "wrong parent"]) {
+    await t.test(issue + " cannot authorize a new creation", async () => {
+      latest = issue === "latest below safe" ? created.blockNumber - 1n : cancelled.blockNumber + 1n;
+      fault = issue;
+      const result = await create();
+      assert.equal(result.status, "waiting", result.status);
+      assert.equal(result.call, undefined);
+      assert.equal(result.intentId, undefined);
+    });
+  }
+  latest = undefined;
+  fault = "";
   const fresh = await create();
   assert.equal(fresh.call.data, old.call.data);
   assert.equal(fresh.checkedBlock.hash, cancelled.blockHash);
@@ -143,6 +170,18 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
     assert.equal(result.call, undefined);
     assert.equal(store.hasTxClaim(31337, created.transactionHash), false);
   });
+  await t.test("an already stored inverted preview cannot claim the surviving receipt", async () => {
+    const original = store;
+    try {
+      store = sqliteHighestBidAuctionStore(join(dir, "inverted.sqlite"));
+      const before = await publicClient.getBlock({ blockNumber: created.blockNumber - 1n });
+      const inverted = store.create({ ...original.get(fresh.intentId)!, pin: { number: before.number, hash: before.hash } });
+      const result = await api(resume, { intentId: inverted.intentId, transactionHash: created.transactionHash }, true);
+      assert.equal(result.status, "waiting", result.status);
+      assert.equal(result.call, undefined);
+      assert.equal(store.hasTxClaim(31337, created.transactionHash), false);
+    } finally { store = original; }
+  });
   const newLot = await mined(await wallet(admin).sendTransaction({ to: auction, data: fresh.call.data }));
   await testClient.setNextBlockTimestamp({ timestamp: start + 1n });
   await stack.settle();
@@ -152,17 +191,48 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
   });
 
   const expectedLotHash = (await lot(2n)).lotHash, deadline = start + 600n;
+  await t.test("a confirmed approval advances on a zero-bid listing older than the discovery window", async () => {
+    const id = await testClient.snapshot();
+    try {
+      await write(memberA, paymentToken, token, "approve", [auction, 0n]);
+      await testClient.mine({ blocks: 10_010, interval: 1 });
+      const preview = await api("member/highest-bid-auctions/2/bid", {
+        ...caps, enrollmentEpoch: 1, expectedLotHash, amount: String(price), deadline: String(await stack.currentNow() + 600n),
+      });
+      assert.equal(preview.step, "approveAllowance", JSON.stringify(preview));
+      const approval = await mined(await wallet(memberA).sendTransaction({ to: paymentToken, data: preview.call.data }));
+      await stack.settle();
+      queries = 0;
+      const result = await api(resume, { intentId: preview.intentId, transactionHash: approval.transactionHash });
+      assert.ok(queries <= 2 && widest <= 10_000n);
+      assert.equal(result.step, "bid", JSON.stringify(result));
+      assert.equal(result.call.to, auction);
+      assert.equal(result.paidNothing, undefined);
+    } finally { await testClient.revert({ id }); }
+  });
   const bid = await api("member/highest-bid-auctions/2/bid", { ...caps, enrollmentEpoch: 1, expectedLotHash, amount: String(price), deadline: String(deadline) });
   assert.equal(bid.step, "bid", JSON.stringify(bid));
   const originalStore = store;
   const saved = store.get(bid.intentId)!;
+  const larger = await api("member/highest-bid-auctions/2/bid", {
+    ...caps, enrollmentEpoch: 1, expectedLotHash, amount: String(price * 3n), deadline: String(deadline),
+  });
+  assert.equal(larger.step, "bid");
   const deposit = await mined(await wallet(memberA).sendTransaction({ to: auction, data: bid.call.data }));
   await write(admin, paymentToken, token, "setBlacklisted", [memberA.address, true]);
   await write(memberB, auction, abi, "bid", [2n, expectedLotHash, memberB.address, price * 2n, 200_000n, 500, deadline]);
   await write(admin, paymentToken, token, "setBlacklisted", [memberA.address, false]);
+  await stack.settle();
+  await t.test("an incomplete nonempty history cannot authorize a fresh send while bidding is open", async () => {
+    fault = "omitted";
+    const result = await api(resume, { intentId: larger.intentId });
+    assert.equal(result.status, "waiting");
+    assert.equal(result.call, undefined);
+    assert.equal(result.paidNothing, undefined);
+  });
   await testClient.setNextBlockTimestamp({ timestamp: end + 1n });
   await stack.settle();
-  for (const issue of ["omitted", "duplicate", "wrong bidder"]) {
+  for (const issue of ["omitted", "duplicate", "wrong bidder", "misreported in both views", "wrong sender", "wrong deposit", "wrong credit"]) {
     await t.test(issue + " bid evidence cannot disprove a deposit after closing", async () => {
       store = sqliteHighestBidAuctionStore(join(dir, issue + ".sqlite"));
       store.create(saved);
