@@ -48,6 +48,8 @@ export function publicOfferText(offers: TelegramOffers, now: number) {
     })
     .join("\n\n");
 }
+const VOICE_PRIVACY_NOTE =
+  "Voice messages go to ElevenLabs for speech recognition with provider logging enabled, and Telegram keeps its own copy.";
 export const nativeTelegramPresentation: TelegramPresentationPort = {
   home(view, buttons) {
     const yours = view.songs.filter(
@@ -76,11 +78,12 @@ export const nativeTelegramPresentation: TelegramPresentationPort = {
         ? (yours.length ? "\nMore songs\n" : "\n") + more.map(row).join("\n")
         : "",
     ];
+    const body = view.songs.length
+      ? sections.filter(Boolean).join("\n")
+      : "No songs are ready yet.";
     return {
       kind: "text",
-      text: view.songs.length
-        ? sections.filter(Boolean).join("\n")
-        : "No songs are ready yet.",
+      text: `${body}\n\n${VOICE_PRIVACY_NOTE}`,
       buttons,
       home: true,
     };

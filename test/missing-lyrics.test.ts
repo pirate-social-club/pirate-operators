@@ -313,14 +313,20 @@ test("one missing lyrics file stops nothing, and the bot still knows a song behi
         ["sendMessage", "This song is no longer available.", []],
       );
       assert.equal(list.method, "sendMessage");
-      assert.equal(list.text, "No songs are ready yet.");
+      assert.equal(
+        list.text,
+        "No songs are ready yet.\n\nVoice messages go to ElevenLabs for speech recognition with provider logging enabled, and Telegram keeps its own copy.",
+      );
       assert.deepEqual(list.buttons.map((button) => button.text), ["More songs"]);
       const more = list.buttons[0]!;
       assert.ok(more.callback_data);
       const rest = await bot.press(list, more);
       assert.equal(rest.method, "editMessageText");
       assert.equal(rest.message, list.message);
-      assert.equal(rest.text, "Songs\n\nActual Web2 first song");
+      assert.equal(
+        rest.text,
+        "Songs\n\nActual Web2 first song\n\nVoice messages go to ElevenLabs for speech recognition with provider logging enabled, and Telegram keeps its own copy.",
+      );
       assert.deepEqual(rest.buttons.map((button) => button.text), ["Actual Web2 first song", "Previous songs"]);
       for (const page of [list, rest]) {
         assert.equal(page.text.includes("Corrected title"), false, page.text);
