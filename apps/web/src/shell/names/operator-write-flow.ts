@@ -2456,9 +2456,6 @@ export class OperatorWriteController {
 
     s.planId = response.planId;
     s.expectedSigner = response.expectedSigner;
-    if (response.checkedBlock) {
-      s.stepCheckedBlock = maxBlockNumber(s.stepCheckedBlock, response.checkedBlock.number);
-    }
     s.steps = Math.max(response.effects.length, response.completed + 1, 1);
     s.saved = response.completed;
     s.pollAttempt = 0;
@@ -2496,6 +2493,12 @@ export class OperatorWriteController {
       this.callbacks.onStateChange();
       this.schedulePoll(s, run, "resume");
       return;
+    }
+
+    // Pin stepCheckedBlock to the issued request / newly advanced step; never let same-step
+    // polling above keep raising the Save again threshold on a moving safe head.
+    if (response.checkedBlock) {
+      s.stepCheckedBlock = maxBlockNumber(s.stepCheckedBlock, response.checkedBlock.number);
     }
 
     if (response.completed > 0 && !opts.userTriggeredNext) {

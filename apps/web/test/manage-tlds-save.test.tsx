@@ -5328,6 +5328,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       },
     }).wallet;
     const storageB = createMemoryWriteStorage();
+    const lockB = createMemoryWriteLock();
     disposers.push(
       render(
         () => (
@@ -5335,6 +5336,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
             client={clientB}
             wallet={walletB}
             writeStorage={storageB}
+            writeLock={lockB}
             writePollBaseMs={100}
             view={viewB()}
           />
@@ -5571,6 +5573,86 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle(40);
     expect(document.body.textContent).toContain("Saved");
     expect(legacyPreviews).toHaveLength(0);
+
+    // F. Ambiguous/closed wallet at block 15 -> same-step ready poll at block 17 MUST NOT raise stepCheckedBlock ->
+    // after 2m unsure + Check again at block 17, Save again IS enabled and succeeds (never chases a moving target)!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    let blockF = "15";
+    const planF2 = "0x4444444444444444444444444444444444444444444444444444444444444444";
+    const previewBodiesF: OperatorWritePreviewRequest[] = [];
+    let walletCallsF = 0;
+    const fetchF = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        return jsonResponse(
+          makePolicy({ safeBlockNumber: blockF, safeBlockHash: blockF === "17" ? TX_HASH_1 : BLOCK_HASH }),
+        );
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        return jsonResponse(
+          makeOverrides({ safeBlockNumber: blockF, safeBlockHash: blockF === "17" ? TX_HASH_1 : BLOCK_HASH }),
+        );
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        previewBodiesF.push(JSON.parse(String(init?.body)) as OperatorWritePreviewRequest);
+        return jsonResponse(
+          makeReady({
+            planId: blockF === "17" ? planF2 : PLAN_ID,
+            checkedBlock: { number: blockF, hash: blockF === "17" ? TX_HASH_1 : BLOCK_HASH },
+          }),
+        );
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { planId?: string; transactionHash?: string };
+        if (body.planId === planF2 && body.transactionHash) {
+          return jsonResponse({ status: "complete", planId: planF2, completed: 1, effects: [], confirmed: [] });
+        }
+        // Same-step ready reply at newer block 17 while polling after ambiguous wallet close!
+        return jsonResponse(
+          makeReady({
+            planId: PLAN_ID,
+            completed: 0,
+            checkedBlock: { number: "17", hash: TX_HASH_1 },
+          }),
+        );
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const hostF = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchF }),
+      wallet: makeWallet({
+        sendCall: () => {
+          walletCallsF += 1;
+          if (walletCallsF === 1) return Promise.resolve({ status: "ambiguous", reason: "closed" });
+          return Promise.resolve({ status: "sent", transactionHash: TX_HASH_2 });
+        },
+      }).wallet,
+      writeStorage: createMemoryWriteStorage(),
+      writePollBaseMs: 100,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostF.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostF, /^Save$/u).click();
+    await settle(30);
+    // Advance safe head to 17 while same-step ready polling runs, then hit 2m unsure!
+    blockF = "17";
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle(40);
+    findButtonByText(document.body, /^Check again$/u).click();
+    await settle(40);
+    const saveAgainF = findButtonByText(document.body, /^Save again$/u);
+    expect(saveAgainF.disabled).toBe(false);
+    saveAgainF.click();
+    await settle(60);
+    expect(previewBodiesF).toHaveLength(2);
+    expect(previewBodiesF[1]?.review.safeBlockNumber).toBe("17");
+    expect(walletCallsF).toBe(2);
+    expect(document.body.textContent).toContain("Saved");
     vi.useRealTimers();
   });
 });
