@@ -1267,13 +1267,31 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
                 client.getPolicy(wireTld),
                 client.getAllOverrides(wireTld),
               ]);
+              if (
+                (policyResult.status === "rejected" && isForbiddenError(policyResult.reason)) ||
+                (overridesResult.status === "rejected" && isForbiddenError(overridesResult.reason))
+              ) {
+                enterForbidden();
+                writeController?.enterForbidden();
+                throw new OperatorNamesError("forbidden", 403);
+              }
               const policy = policyResult.status === "fulfilled" ? policyResult.value : null;
               const overrides = overridesResult.status === "fulfilled" ? overridesResult.value : null;
+              const hasActiveSaveBanner = writeController?.getViewState(wireTld)?.banner !== undefined;
               if (policy && !policy.retired && currentView.page !== "list" && currentView.tld === wireTld) {
+                const policyChanged =
+                  !appliedPolicy ||
+                  appliedPolicy.tld !== wireTld ||
+                  appliedPolicy.data.safeBlockNumber !== policy.safeBlockNumber ||
+                  appliedPolicy.data.safeBlockHash !== policy.safeBlockHash ||
+                  appliedPolicy.data.enrollmentEpoch !== policy.enrollmentEpoch;
                 appliedPolicy = { tld: wireTld, data: policy };
                 setPolicySignal(appliedPolicy);
                 setPolicyPhase("ready");
-                setPolicyRevisionTick((n) => n + 1);
+                // Preserve unsaved form draft during active unsure polling (Finding 5).
+                if (policyChanged && !hasActiveSaveBanner) {
+                  setPolicyRevisionTick((n) => n + 1);
+                }
               }
               if (
                 overrides &&
@@ -1282,10 +1300,18 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
                 currentView.page !== "list" &&
                 currentView.tld === wireTld
               ) {
+                const overridesChanged =
+                  !appliedOverrides ||
+                  appliedOverrides.tld !== wireTld ||
+                  appliedOverrides.data.safeBlockNumber !== overrides.safeBlockNumber ||
+                  appliedOverrides.data.safeBlockHash !== overrides.safeBlockHash ||
+                  appliedOverrides.data.enrollmentEpoch !== overrides.enrollmentEpoch;
                 appliedOverrides = { tld: wireTld, data: overrides };
                 setOverridesSignal(appliedOverrides);
                 setOverridesPhase("ready");
-                setOverridesRevisionTick((n) => n + 1);
+                if (overridesChanged && !hasActiveSaveBanner) {
+                  setOverridesRevisionTick((n) => n + 1);
+                }
               }
               reconcilePolicyOverridesPins(wireTld);
               return { policy, overrides };
@@ -1747,6 +1773,9 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
         <ErrorState page tone="waiting" title="Loading…" />
       </Match>
     </SolidSwitch>
+    <Show when={activeWriteState()?.snapshotReadFailed}>
+      <p role="alert" class="text-destructive-text">Couldn’t check for updates. Retrying…</p>
+    </Show>
     <Show when={activeWriteState()}>
       {(state) => (
         <SaveSheet
