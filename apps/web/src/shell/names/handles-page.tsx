@@ -263,12 +263,11 @@ export function HandlesPage(props: HandlesPageProps) {
           const sheetOpen = untrack(claimOpen);
           // A read requested by erasing a draft must not take over a subsequent edit.
           const editing = sheetOpen && (claimSession.draftTld || claimSession.explicitTld);
-          if (!options.idleOnly || !editing || claimSession.isActive()) {
+          // Active claims already receive observeMine above. Even a signed row can lead
+          // to a resume POST after expiry, so handle reads must not start recovery.
+          if (!run.handlesOnly && (!options.idleOnly || !editing || claimSession.isActive())) {
             const pending = pendingForSession(claimSession, mine, sheetOpen);
-            // A handle read can observe an active claim but must never arm a new resume POST.
-            if (pending && (!run.handlesOnly || pending.transactionHash)) {
-              claimSession.resumePending(pending, tldsView.tlds);
-            }
+            if (pending) claimSession.resumePending(pending, tldsView.tlds);
           }
         }
       } catch (error: unknown) {
