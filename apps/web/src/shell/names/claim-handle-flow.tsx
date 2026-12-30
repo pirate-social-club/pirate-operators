@@ -27,6 +27,7 @@ export interface MemberClaimSession {
   readonly phase: () => ClaimPhase;
   readonly activeDisplay: () => ActiveClaimDisplay | null;
   readonly isActive: () => boolean;
+  readonly isObservedExpired: (tld: string, requestId: string) => boolean;
   submit(input: SubmitFreeClaimInput, displayLabel: string, priorExpiredRequestId?: string | null): void;
   resumePending(claim: MemberNameClaimView, tlds: readonly MemberNameTld[]): void;
   resetTerminal(): void;
@@ -37,6 +38,7 @@ export interface MemberClaimSessionOptions {
   readonly client: MemberNamesClient;
   readonly onClaimed?: (holdings: MemberHoldingsViewV5) => void;
   readonly onMineObserved?: (mine: MemberNameMineView) => void;
+  readonly onClaimExpired?: (claim: MemberNameClaimView) => void;
   readonly pollIntervalMs?: number;
   readonly slowAfterMs?: number;
 }
@@ -155,6 +157,64 @@ function mapQuoteResponse(label: string, quote: MemberNameQuoteView): TldQuoteSt
   }
 }
 
+/** Replace a pending/stale claim in a cached /mine snapshot with an observed expired-unconsumed claim. */
+export function markExpiredClaimInMine(
+  mine: MemberNameMineView | null,
+  expired: MemberNameClaimView,
+): MemberNameMineView | null {
+  if (!mine) return null;
+  const nextRootClaim =
+    mine.tld === expired.tld && mine.claim?.requestId === expired.requestId ? expired : mine.claim;
+  const nextTlds = mine.tlds?.map((entry) =>
+    entry.tld === expired.tld && entry.claim?.requestId === expired.requestId
+      ? { ...entry, claim: expired }
+      : entry,
+  );
+  return {
+    ...mine,
+    claim: nextRootClaim,
+    ...(nextTlds !== undefined ? { tlds: nextTlds } : {}),
+  };
+}
+
+/** Whether a holdings snapshot reflects a consumed claim's token or receipt block. */
+export function holdingsCaughtUpForClaim(
+  holdings: MemberHoldingsViewV5,
+  claim: MemberNameClaimView,
+): boolean {
+  if (!holdings.indexUpToDate) return false;
+  const tokenId = claim.receipt?.tokenId;
+  const holdingPresent = holdings.holdings.some(
+    (item) =>
+      (item.tld === claim.tld && item.label === claim.label) ||
+      (tokenId !== undefined && item.tld === claim.tld && item.tokenId === tokenId),
+  );
+  if (holdingPresent) return true;
+  const receiptBlock = claim.receipt?.blockNumber ? BigInt(claim.receipt.blockNumber) : null;
+  const indexedBlock = holdings.indexedBlockNumber !== null ? BigInt(holdings.indexedBlockNumber) : null;
+  return receiptBlock !== null && indexedBlock !== null && indexedBlock >= receiptBlock;
+}
+
+/** Return all consumed claims present in a /mine view. */
+export function consumedClaimsFromMine(
+  mine: MemberNameMineView | null | undefined,
+): readonly MemberNameClaimView[] {
+  if (!mine) return [];
+  const seen = new Set<string>();
+  const result: MemberNameClaimView[] = [];
+  const push = (claim: MemberNameClaimView | null) => {
+    if (claim?.state === "consumed" && !seen.has(claim.requestId)) {
+      seen.add(claim.requestId);
+      result.push(claim);
+    }
+  };
+  push(mine.claim);
+  if (mine.tlds) {
+    for (const entry of mine.tlds) push(entry.claim);
+  }
+  return result;
+}
+
 /** Owns the active claim submission, lost-response recovery, and polling independent of sheet open state. */
 export function createMemberClaimSession(options: MemberClaimSessionOptions): MemberClaimSession {
   const [phase, setPhase] = createSignal<ClaimPhase>(undefined);
@@ -166,6 +226,20 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
   let slowTimer: ReturnType<typeof setTimeout> | undefined;
   let controller: AbortController | undefined;
+  const observedExpiredByTld = new Map<string, Set<string>>();
+
+  const recordExpired = (claim: MemberNameClaimView) => {
+    let set = observedExpiredByTld.get(claim.tld);
+    if (!set) {
+      set = new Set<string>();
+      observedExpiredByTld.set(claim.tld, set);
+    }
+    set.add(claim.requestId);
+    options.onClaimExpired?.(claim);
+  };
+
+  const isObservedExpired = (tld: string, requestId: string): boolean =>
+    observedExpiredByTld.get(tld)?.has(requestId) ?? false;
 
   const pollIntervalMs = () => options.pollIntervalMs ?? 1500;
   const slowAfterMs = () => options.slowAfterMs ?? 20_000;
@@ -208,20 +282,6 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     }
   };
 
-  const holdingsCaughtUpForClaim = (holdings: MemberHoldingsViewV5, claim: MemberNameClaimView): boolean => {
-    if (!holdings.indexUpToDate) return false;
-    const tokenId = claim.receipt?.tokenId;
-    const holdingPresent = holdings.holdings.some(
-      (item) =>
-        (item.tld === claim.tld && item.label === claim.label) ||
-        (tokenId !== undefined && item.tld === claim.tld && item.tokenId === tokenId),
-    );
-    if (holdingPresent) return true;
-    const receiptBlock = claim.receipt?.blockNumber ? BigInt(claim.receipt.blockNumber) : null;
-    const indexedBlock = holdings.indexedBlockNumber !== null ? BigInt(holdings.indexedBlockNumber) : null;
-    return receiptBlock !== null && indexedBlock !== null && indexedBlock >= receiptBlock;
-  };
-
   const waitForIndexedHoldings = (claim: MemberNameClaimView) => {
     const pollHoldings = () => {
       if (disposed || !active) return;
@@ -255,6 +315,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
       return;
     }
     if (claim.state === "expired-unconsumed") {
+      recordExpired(claim);
       fail(true);
       return;
     }
@@ -273,6 +334,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
             return;
           }
           if (latest.state === "expired-unconsumed") {
+            recordExpired(latest);
             fail(true);
             return;
           }
@@ -305,8 +367,8 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
         const found = claimForTld(mine, input.tld);
         const isStalePriorExpired =
           found?.state === "expired-unconsumed" &&
-          priorExpiredRequestId !== null &&
-          found.requestId === priorExpiredRequestId;
+          ((priorExpiredRequestId !== null && found.requestId === priorExpiredRequestId) ||
+            isObservedExpired(input.tld, found.requestId));
         if (found && !isStalePriorExpired && found.label === input.label) {
           followClaim(found);
           return;
@@ -358,6 +420,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     phase,
     activeDisplay,
     isActive: () => active,
+    isObservedExpired,
     submit(input, displayLabel, priorExpiredRequestId = null) {
       if (active) return;
       stopWork();
@@ -397,6 +460,9 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
         onMineObserved: (mine) => {
           setMineView(mine);
           props.onMineUpdated?.(mine);
+        },
+        onClaimExpired: (expired) => {
+          setMineView((prev) => markExpiredClaimInMine(prev, expired));
         },
         pollIntervalMs: props.pollIntervalMs,
         slowAfterMs: props.slowAfterMs,
@@ -621,9 +687,9 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
         return;
       }
 
-      // If a known pending claim is already in props.mine, resume immediately without flashing a form.
+      // If a known pending claim is already in props.mine (and not already observed expired), resume immediately.
       const knownPending = pendingClaimFromMine(props.mine ?? untrack(mineView));
-      if (knownPending) {
+      if (knownPending && !session.isObservedExpired(knownPending.tld, knownPending.requestId)) {
         setMineOpenState("ready");
         session.resumePending(knownPending, props.tlds);
         return;

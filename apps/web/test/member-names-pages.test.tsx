@@ -722,22 +722,24 @@ describe("ClaimHandleFlow", () => {
     expect(key1).toBe(key2);
   });
 
-  test("409 already_claimed for the same name after a lost answer resolves to done", async () => {
-    let sawAlreadyClaimed = false;
-    const { fetchMock } = createTransport((req) => {
+  test("lost first POST -> empty /mine -> 409 already_claimed on same-key replay resolves to done", async () => {
+    let postCount = 0;
+    const { fetchMock, requests } = createTransport((req) => {
       const parsed = new URL(req.url, "https://community.example");
       if (parsed.pathname === "/api/pirate-names/mine") {
+        // First /mine on open and after lost first POST are empty; after 409 replay, /mine has the consumed claim.
         return jsonResponse({
           schema: "pirate.v4-name-mine/1",
           tld: "harbor",
-          claim: sawAlreadyClaimed ? makeClaim({ state: "consumed" }) : null,
+          claim: postCount >= 2 ? makeClaim({ state: "consumed" }) : null,
         });
       }
       if (parsed.pathname === "/api/pirate-names/quote") {
         return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
       }
       if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
-        sawAlreadyClaimed = true;
+        postCount += 1;
+        if (postCount === 1) throw new TypeError("network drop on first POST");
         return jsonResponse({ error: "already_claimed" }, 409);
       }
       if (parsed.pathname === "/api/pirate-names/holdings") {
@@ -776,6 +778,11 @@ describe("ClaimHandleFlow", () => {
 
     await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("ready", {}, "en")));
     expect(document.body.textContent).not.toContain(nameText("claimFailed", {}, "en"));
+    const posts = requests.filter((r) => r.method === "POST" && r.url === "/api/pirate-names/claims");
+    expect(posts).toHaveLength(2);
+    expect((posts[0]!.body as Record<string, unknown>).idempotencyKey).toBe(
+      (posts[1]!.body as Record<string, unknown>).idempotencyKey,
+    );
   });
 
   test("clear 4xx refusal (name_taken) shows failed and Try again returns to form", async () => {
@@ -1162,7 +1169,7 @@ describe("ClaimHandleFlow", () => {
     });
   });
 
-  test("reconciles 429 and unknown 4xx on POST /claims via /mine and same idempotencyKey without failing", async () => {
+  test("lost first POST -> empty /mine -> 429 and unknown 4xx on same-key replay reconcile to done", async () => {
     let postCount = 0;
     const { fetchMock, requests } = createTransport((req) => {
       const parsed = new URL(req.url, "https://community.example");
@@ -1170,7 +1177,7 @@ describe("ClaimHandleFlow", () => {
         return jsonResponse({
           schema: "pirate.v4-name-mine/1",
           tld: "harbor",
-          claim: postCount >= 2 ? makeClaim({ state: "consumed" }) : null,
+          claim: postCount >= 3 ? makeClaim({ state: "consumed" }) : null,
         });
       }
       if (parsed.pathname === "/api/pirate-names/quote") {
@@ -1178,7 +1185,8 @@ describe("ClaimHandleFlow", () => {
       }
       if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
         postCount += 1;
-        if (postCount === 1) return jsonResponse({ error: "rate_limited" }, 429);
+        if (postCount === 1) throw new TypeError("lost first POST");
+        if (postCount === 2) return jsonResponse({ error: "rate_limited" }, 429);
         return jsonResponse({ error: "transient_proxy_code" }, 418);
       }
       if (parsed.pathname === "/api/pirate-names/holdings") {
@@ -1217,10 +1225,99 @@ describe("ClaimHandleFlow", () => {
 
     await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("ready", {}, "en")));
     const posts = requests.filter((r) => r.method === "POST" && r.url === "/api/pirate-names/claims");
-    expect(posts).toHaveLength(2);
-    expect((posts[0]!.body as Record<string, unknown>).idempotencyKey).toBe(
-      (posts[1]!.body as Record<string, unknown>).idempotencyKey,
+    expect(posts).toHaveLength(3);
+    const key0 = (posts[0]!.body as Record<string, unknown>).idempotencyKey;
+    expect((posts[1]!.body as Record<string, unknown>).idempotencyKey).toBe(key0);
+    expect((posts[2]!.body as Record<string, unknown>).idempotencyKey).toBe(key0);
+  });
+
+  test("records expired-unconsumed requestId synchronously even when expiry /mine refresh fails 503, then replays same key on fresh lost POST", async () => {
+    const expiredId = "0x" + "aa".repeat(32);
+    const freshId = "0x" + "bb".repeat(32);
+    let phaseStage: "initial" | "expired_503" | "fresh_lost" = "initial";
+    let freshPostCount = 0;
+
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        if (phaseStage === "initial") {
+          return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+        }
+        if (phaseStage === "expired_503") {
+          return jsonResponse({ error: "unavailable" }, 503);
+        }
+        // During fresh_lost, /mine still returns the earlier expired requestId
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: makeClaim({ requestId: expiredId, label: "nightowl", state: "expired-unconsumed" }),
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        if (phaseStage === "initial") {
+          return jsonResponse(makeClaim({ requestId: expiredId, label: "nightowl", state: "pending" }), 202);
+        }
+        freshPostCount += 1;
+        phaseStage = "fresh_lost";
+        if (freshPostCount === 1) throw new TypeError("lost fresh POST");
+        return jsonResponse(makeClaim({ requestId: freshId, label: "nightowl", state: "consumed" }), 200);
+      }
+      if (parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(expiredId)}`) {
+        phaseStage = "expired_503";
+        return jsonResponse(makeClaim({ requestId: expiredId, label: "nightowl", state: "expired-unconsumed" }));
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return jsonResponse(makeHoldings([makeHolding({ isChosen: true })]));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-sync-exp", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            quoteDebounceMs={0}
+            pollIntervalMs={10}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
     );
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    setInputValue(input, "nightowl");
+    await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+
+    // First claim expires while expiry /mine refresh returns 503
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("claimFailed", {}, "en")));
+    buttonByText(document.body, nameText("tryAgain", {}, "en"))!.click();
+
+    // Re-quote and submit fresh claim for the exact same label; first fresh POST loses answer
+    await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+
+    // Client MUST ignore the earlier expiredId on /mine, replay the SAME fresh idempotencyKey, and reach done
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("ready", {}, "en")));
+    const posts = requests.filter((r) => r.method === "POST" && r.url === "/api/pirate-names/claims");
+    expect(posts).toHaveLength(3);
+    const freshKey1 = (posts[1]!.body as Record<string, unknown>).idempotencyKey;
+    const freshKey2 = (posts[2]!.body as Record<string, unknown>).idempotencyKey;
+    expect(freshKey1).toBe(freshKey2);
   });
 
   test("resumes pending emoji-TLD claim from /mine showing readable emoji label and TLD", async () => {
@@ -1779,12 +1876,14 @@ describe("HandlesPage", () => {
 
   test("lost PUT /primary answer where reloaded /holdings shows picked name as chosen clears notKept with zero alert", async () => {
     let putCalled = false;
+    let holdingsReads = 0;
     const h1 = makeHolding({ tld: "harbor", label: "firstone", shownName: "firstone.harbor", tokenId: "1", isChosen: true });
     const h2 = makeHolding({ tld: "lights", label: "secondone", shownName: "secondone.lights", tokenId: "2", isChosen: false });
 
     const { fetchMock } = createTransport((req) => {
       const parsed = new URL(req.url, "https://community.example");
       if (parsed.pathname === "/api/pirate-names/holdings") {
+        holdingsReads += 1;
         return jsonResponse(
           makeHoldings(
             putCalled
@@ -1826,11 +1925,198 @@ describe("HandlesPage", () => {
 
     await vi.waitFor(() => {
       expect(putCalled).toBe(true);
+      expect(holdingsReads).toBe(2);
       const updated = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
       expect(updated[1]!.checked).toBe(true);
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
     flush();
     expect(host.querySelector("[role='alert']")).toBeNull();
+  });
+
+  test.each(["succeed", "lost"] as const)(
+    "delayed claim-poll holdings at lower selectionRevision never rolls back a %s PUT /primary switch",
+    async (mode) => {
+    let resolveDelayedClaimHoldings!: (res: Response) => void;
+    let holdingsReqCount = 0;
+    const putMode = mode;
+
+    const hA = makeHolding({ tld: "harbor", label: "existinga", shownName: "existinga.harbor", tokenId: "1", isChosen: true });
+    const hB = makeHolding({ tld: "harbor", label: "existingb", shownName: "existingb.harbor", tokenId: "2", isChosen: false });
+    const hNew = makeHolding({ tld: "lights", label: "newclaim1", shownName: "newclaim1.lights", tokenId: "42", isChosen: false });
+
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        holdingsReqCount += 1;
+        if (holdingsReqCount === 1) {
+          // Initial load: block 1000, rev 2, hA chosen
+          return jsonResponse(makeHoldings([hA, hB], { indexedBlockNumber: "1000", selectionRevision: 2 }));
+        }
+        if (holdingsReqCount === 2) {
+          // Claim-poll holdings (delayed): will resolve at block 1001, rev 2 (older rev!) with hNew
+          return new Promise<Response>((resolve) => {
+            resolveDelayedClaimHoldings = resolve;
+          });
+        }
+        if (holdingsReqCount === 3 && putMode === "lost") {
+          // Lost-PUT readback: block 1000, rev 3, hB chosen (BEFORE delayed claim poll at block 1001, rev 2!)
+          return jsonResponse(
+            makeHoldings(
+              [{ ...hA, isChosen: false }, { ...hB, isChosen: true }],
+              { indexedBlockNumber: "1000", selectionRevision: 3 },
+            ),
+          );
+        }
+        // Reconcile readback: authoritative block 1001, rev 3, hB chosen
+        return jsonResponse(
+          makeHoldings(
+            [{ ...hA, isChosen: false }, { ...hB, isChosen: true }, hNew],
+            { indexedBlockNumber: "1001", selectionRevision: 3 },
+          ),
+        );
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [
+            { tld: "harbor", claimsEnabled: true, order: 0 },
+            { tld: "lights", claimsEnabled: true, order: 1 },
+          ],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "lights",
+          claim: makeClaim({ tld: "lights", label: "newclaim1", shownName: "newclaim1.lights", state: "pending" }),
+        });
+      }
+      if (parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(REQUEST_ID)}`) {
+        return jsonResponse(
+          makeClaim({ tld: "lights", label: "newclaim1", shownName: "newclaim1.lights", state: "consumed" }),
+        );
+      }
+      if (parsed.pathname === "/api/pirate-names/primary" && req.method === "PUT") {
+        const body = req.body as { tld: string; label: string; expectedSelectionRevision: number };
+        if (putMode === "lost") {
+          throw new TypeError("lost put");
+        }
+        return jsonResponse({
+          schema: "pirate.v5-primary-handle/1",
+          selectionRevision: body.expectedSelectionRevision + 1,
+          primary: {
+            tld: body.tld,
+            label: body.label,
+            name: `${body.label}.${body.tld}`,
+            shownName: `${body.label}.${body.tld}`,
+            tokenId: body.label === "existingb" ? "2" : "1",
+            generation: "1",
+            expectedRecordVersion: "1",
+            chosenWallet: RECIPIENT,
+            selectionRevision: body.expectedSelectionRevision + 1,
+            chosenAtMs: NOW_MS,
+          },
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-merge", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} pollIntervalMs={10} />,
+        host,
+      ),
+    );
+
+    // Wait for initial load + delayed claim-poll holdings request to be in flight
+    await vi.waitFor(() => expect(resolveDelayedClaimHoldings).toBeTypeOf("function"));
+
+    // Member switches primary to existingb.harbor (rev 2 -> rev 3) BEFORE delayed claim poll resolves
+    const radios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    radios[1]!.click();
+    await vi.waitFor(() => {
+      const puts = requests.filter((r) => r.method === "PUT" && r.url === "/api/pirate-names/primary");
+      expect(puts).toHaveLength(1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    flush();
+
+    // Now delayed claim-poll holdings resolves at block 1001, rev 2 (older rev, newer block!)
+    resolveDelayedClaimHoldings(
+      jsonResponse(
+        makeHoldings([hA, hB, hNew], { indexedBlockNumber: "1001", selectionRevision: 2 }),
+      ),
+    );
+
+    // Must show newclaim1.lights, keep existingb.harbor checked, show zero alert, AND next switch sends rev 3!
+    await vi.waitFor(() => expect(host.textContent).toContain("newclaim1.lights"));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    flush();
+    const afterMergeRadios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    expect(afterMergeRadios[1]!.checked).toBe(true);
+    expect(host.querySelector("[role='alert']")).toBeNull();
+
+    // Next switch sends expectedSelectionRevision: 3 (not rolled back to 2!)
+    afterMergeRadios[0]!.click();
+    await vi.waitFor(() => {
+      const puts = requests.filter((r) => r.method === "PUT" && r.url === "/api/pirate-names/primary");
+      expect(puts).toHaveLength(2);
+      expect((puts[1]!.body as Record<string, unknown>).expectedSelectionRevision).toBe(3);
+    });
+  });
+
+  test("resumes holdings catch-up on initial mount when /mine has a consumed claim trailing the indexed block", async () => {
+    let holdingsReads = 0;
+    const claimed = makeHolding({
+      tld: "harbor",
+      label: "nightowl",
+      shownName: "nightowl.harbor",
+      tokenId: "42",
+      isChosen: true,
+    });
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        holdingsReads += 1;
+        if (holdingsReads === 1) {
+          // Initial holdings: indexUpToDate: true at block 1000, BEFORE consumed receipt block 1001
+          return jsonResponse(makeHoldings([], { indexUpToDate: true, indexedBlockNumber: "1000" }));
+        }
+        return jsonResponse(makeHoldings([claimed], { indexUpToDate: true, indexedBlockNumber: "1001" }));
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: makeClaim({ tld: "harbor", label: "nightowl", state: "consumed" }),
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-catchup", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} pollIntervalMs={15} />,
+        host,
+      ),
+    );
+
+    // Automatically catches up and shows nightowl.harbor without reloading
+    await vi.waitFor(() => expect(host.textContent).toContain("nightowl.harbor"));
+    expect(holdingsReads).toBe(2);
   });
 });
