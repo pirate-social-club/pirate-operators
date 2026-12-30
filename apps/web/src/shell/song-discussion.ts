@@ -360,7 +360,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
               setVotesUnavailable(false);
             }
             if (options.freeBusy && !scope.attempting) setBusy(scope, false);
-            if (more || (!songVote() && !votesHeld())) setNotice(more ? unavailable : readFailure());
+            setNotice(more ? unavailable : readFailure());
           }
         }, options.boundMs);
       }
