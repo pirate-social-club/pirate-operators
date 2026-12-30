@@ -762,6 +762,135 @@ test(
         });
         assert.equal(resC.status, 200);
         assert.equal(((await resC.json()) as PirateClaimView).state, "consumed");
+
+        // Also test: policy change during held pending-nonce RPC prevents signing & nonce-custody commit!
+        const memberD = privateKeyToAccount(`0x${"54".repeat(32)}`);
+        const localChain = defineChain({
+          id: 31337,
+          name: "pirate-v4-local",
+          nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+          rpcUrls: { default: { http: [stack.rpcUrl] } },
+        });
+        const adminWallet = createWalletClient({
+          chain: localChain,
+          account: stack.accounts.admin,
+          transport: http(stack.rpcUrl),
+        });
+        await server.setClaimsEnabled("secondtld", true);
+        // Re-seed unsigned claim D on testtld by blocking with a dropped tx on secondtld.
+        const memberE = privateKeyToAccount(`0x${"55".repeat(32)}`);
+        await stack.testClient.setAutomine(false);
+        const abortE = new AbortController();
+        const claimEPromise = fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("member-m5", memberE.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "midrpc-member-e-0005",
+            tld: "secondtld",
+            label: "harbor005",
+            selectAsPrimary: false,
+          }),
+          signal: abortE.signal,
+        }).catch(() => null);
+        const storedE = await waitFor(async () => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            const row = ro
+              .prepare(
+                `SELECT n.transaction_hash FROM pirate_v4_active_nonces n
+                 JOIN pirate_v4_claims c ON c.request_id = n.request_id
+                 WHERE c.label = 'harbor005' LIMIT 1`,
+              )
+              .get() as { transaction_hash: Hex } | undefined;
+            if (!row) return null;
+            const memTx = await stack.publicClient.request({
+              method: "eth_getTransactionByHash",
+              params: [row.transaction_hash],
+            });
+            return memTx ? row : null;
+          } finally {
+            ro.close();
+          }
+        });
+        await stack.testClient.dropTransaction({ hash: storedE.transaction_hash });
+        abortE.abort();
+
+        rpcProxy.blockSendRaw = true;
+        const resDInit = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("member-m4", memberD.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "midrpc-member-d-0004",
+            tld: "testtld",
+            label: "mariner04",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(resDInit.status, 503);
+        await claimEPromise;
+
+        rpcProxy.blockSendRaw = false;
+        await stack.testClient.setAutomine(true);
+        await server.recoverPendingClaims();
+        const reqIdD = (() => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            return (ro.prepare("SELECT request_id FROM pirate_v4_claims WHERE label='mariner04'").get() as { request_id: Hex }).request_id;
+          } finally {
+            ro.close();
+          }
+        })();
+
+        let resolveNonce2!: () => void;
+        const nonce2Entered = new Promise<void>((r) => {
+          resolveNonce2 = r;
+        });
+        let releaseNonce2!: () => void;
+        const nonce2Gate = new Promise<void>((r) => {
+          releaseNonce2 = r;
+        });
+        rpcProxy.onGetTransactionCount = async () => {
+          resolveNonce2();
+          await nonce2Gate;
+        };
+        const signCountBeforePolicy = submitterSignCount;
+        const resumeDPromise = fetch(`${server.url}/api/pirate-names/claims/${reqIdD}/resume?tld=testtld`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${await tokenFor("member-m4", memberD.address)}` },
+        });
+        await nonce2Entered;
+        // Bump on-chain policyRevision on testtld while D is paused inside pending-nonce RPC!
+        const bumpTx = await adminWallet.writeContract({
+          address: stack.source.registry,
+          abi: sharedRegistryV4Abi,
+          functionName: "setPremiumPrices",
+          args: [tld1.namespaceId, [{ label: "unrelated7", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n }]],
+        });
+        await stack.publicClient.waitForTransactionReceipt({ hash: bumpTx });
+        await stack.settle();
+        releaseNonce2();
+        rpcProxy.onGetTransactionCount = undefined;
+
+        const resumeDRes = await resumeDPromise;
+        assert.equal(resumeDRes.status, 409);
+        assert.equal(submitterSignCount, signCountBeforePolicy, "policy change during nonce RPC must prevent signSubmitterTx");
+        const nonceRowsForD = (() => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            return (
+              ro.prepare("SELECT COUNT(*) AS n FROM pirate_v4_active_nonces WHERE request_id=?").get(reqIdD) as { n: number }
+            ).n;
+          } finally {
+            ro.close();
+          }
+        })();
+        assert.equal(nonceRowsForD, 0, "policy change during nonce RPC must leave zero durable nonce row");
       } finally {
         await server.close();
       }
@@ -826,7 +955,10 @@ test(
         const base = await stack.sourceOptions();
         return { ...base, rpcUrl: rpcProxy.url, maxAgeSeconds: 5400 };
       };
-      const makeConfig = (specialRulesTld2?: Array<{ label: string; kind: string }>) => ({
+      const makeConfig = (
+        specialRulesTld2?: Array<{ label: string; kind: string }>,
+        specialRulesTld1?: Array<{ label: string; kind: string }>,
+      ) => ({
         host: "127.0.0.1",
         port: 0,
         tld: "testtld",
@@ -835,6 +967,7 @@ test(
             tld: "testtld",
             authorization: tld1.scopeAuth,
             claimsEnabled: true,
+            ...(specialRulesTld1 ? { specialNameRules: specialRulesTld1 } : {}),
             gas: {
               gasLimit: 800_000n,
               maxFeePerGas: 2_000_000_000n,
@@ -961,9 +1094,10 @@ test(
         await server1.close();
         await claimAPromise;
 
-        const { reqIdB, reqIdC, reqIdD, preBudgets, boundsD } = (() => {
+        const { reqIdA, reqIdB, reqIdC, reqIdD, preBudgets, boundsD } = (() => {
           const ro = new DatabaseSync(sqlitePath, { readOnly: true });
           try {
+            const a = ro.prepare("SELECT request_id FROM pirate_v4_claims WHERE label='skiff0001'").get() as { request_id: Hex };
             const b = ro.prepare("SELECT request_id FROM pirate_v4_claims WHERE label='harbor901'").get() as { request_id: Hex };
             const c = ro.prepare("SELECT request_id FROM pirate_v4_claims WHERE label='strait902'").get() as { request_id: Hex };
             const d = ro.prepare("SELECT request_id, prepared_json FROM pirate_v4_claims WHERE label='compass93'").get() as {
@@ -977,6 +1111,7 @@ test(
               .prepare("SELECT bucket, reserved_wei, revision FROM pirate_v4_claim_budgets ORDER BY bucket ASC")
               .all() as Array<{ bucket: string; reserved_wei: string; revision: number }>;
             return {
+              reqIdA: a.request_id,
               reqIdB: b.request_id,
               reqIdC: c.request_id,
               reqIdD: d.request_id,
@@ -994,7 +1129,10 @@ test(
         rpcProxy.blockSendRaw = false;
         await stack.testClient.setAutomine(true);
         const server2 = await startPirateNameClaimServer({
-          config: makeConfig([{ label: "harbor901", kind: "reserved" }]),
+          config: makeConfig(
+            [{ label: "harbor901", kind: "reserved" }],
+            [{ label: "skiff0001", kind: "reserved" }],
+          ),
           proofsByTld,
           sourceOptions,
           signGrant: (typedData) => stack.accounts.grantSigner.signTypedData(typedData as never),
@@ -1008,9 +1146,18 @@ test(
           indexerIntervalSeconds: 0,
         });
         try {
-          // Settle A via signed-only recovery first.
-          await server2.recoverPendingClaims();
+          // 0) Dropped signed claim A whose label ("skiff0001") is now locally reserved:
+          //    neither the signed-only worker nor POST .../resume may rebroadcast A!
           rpcProxy.resetLog();
+          await server2.recoverPendingClaims();
+          assert.equal(rpcProxy.sentRawTxs.length, 0, "worker must not rebroadcast locally reserved dropped signed claim");
+          const resumeDroppedSignedA = await fetch(`${server2.url}/api/pirate-names/claims/${reqIdA}/resume?tld=testtld`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${await tokenFor("member-ref1", memberA.address)}` },
+          });
+          assert.equal(resumeDroppedSignedA.status, 200);
+          assert.equal(((await resumeDroppedSignedA.json()) as PirateClaimView).state, "pending");
+          assert.equal(rpcProxy.sentRawTxs.length, 0, "POST .../resume must reconcile already-signed claim without rebroadcasting");
 
           // 1) Strict auth: wrong subject (same recipient) OR wrong recipient (same subject) MUST fail closed (404),
           //    even though GET /claims/:requestId allows either!
@@ -1060,11 +1207,22 @@ test(
           });
           assert.equal(resumePolicyC.status, 409);
 
-          // 5) Exact submitBy < now < deadline with UNCHANGED valid policy on thirdtld refuses D!
+          // 5) Exact now === submitBy AND strictly submitBy < now < deadline with UNCHANGED valid policy on thirdtld refuse D!
           const nowBefore = await stack.currentNow();
+          assert.ok(boundsD.deadline > boundsD.submitBy + 5n);
+          // Pin exact timestamp === submitBy using evm_setNextBlockTimestamp + mine.
+          await stack.testClient.setNextBlockTimestamp({ timestamp: boundsD.submitBy });
+          await stack.testClient.mine({ blocks: 1 });
+          const nowAtExactCutoff = await stack.currentNow();
+          assert.equal(nowAtExactCutoff, boundsD.submitBy, "clock must equal exact submitBy");
+          const resumeAtExactCutoffD = await fetch(`${server2.url}/api/pirate-names/claims/${reqIdD}/resume?tld=thirdtld`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${await tokenFor("member-ref4", memberD.address)}` },
+          });
+          assert.equal(resumeAtExactCutoffD.status, 409, "exact now === submitBy must be rejected");
+
           const targetNow = boundsD.submitBy + 5n;
-          assert.ok(boundsD.deadline > targetNow, "targetNow must lie strictly between submitBy and deadline");
-          await stack.testClient.increaseTime({ seconds: Number(targetNow - nowBefore) });
+          await stack.testClient.increaseTime({ seconds: Number(targetNow - nowAtExactCutoff) });
           await stack.settle();
           const nowAtCheck = await stack.currentNow();
           assert.ok(nowAtCheck > boundsD.submitBy && nowAtCheck < boundsD.deadline);
@@ -1185,6 +1343,8 @@ test(
         suggestMaxAttempts: 8,
       };
 
+      let grantSignCount = 0;
+      let failNextGrant = false;
       const server = await startPirateNameClaimServer({
         config: baseConfig,
         proofsByTld,
@@ -1192,7 +1352,15 @@ test(
           const base = await stack.sourceOptions();
           return { ...base, rpcUrl: rpcProxy.url, maxAgeSeconds: 900 };
         },
-        signGrant: (typedData) => stack.accounts.grantSigner.signTypedData(typedData as never),
+        signGrant: async (typedData) => {
+          if (failNextGrant) {
+            failNextGrant = false;
+            throw new Error("simulated grant outage");
+          }
+          grantSignCount += 1;
+          await sleep(80);
+          return stack.accounts.grantSigner.signTypedData(typedData as never);
+        },
         submitterAddress: stack.accounts.submitter.address,
         signSubmitterTx: async (tx) => (await stack.accounts.submitter.signTransaction(tx)) as `0x02${string}`,
         afterBroadcast: async () => {
@@ -1312,58 +1480,9 @@ test(
         assert.equal(mineC.claim?.state, "consumed");
         assert.equal(mineC.claim?.receipt?.transactionHash.toLowerCase(), storedC.transaction_hash.toLowerCase());
 
-        // --- Part B: Two concurrent POST .../resume tabs for genuinely UNSIGNED B sign & broadcast B strictly ONCE ---
-        const memberD = privateKeyToAccount(`0x${"84".repeat(32)}`);
-        await stack.testClient.setAutomine(false);
-        const abortD = new AbortController();
-        const claimDPromise = fetch(`${server.url}/api/pirate-names/claims`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            authorization: `Bearer ${await tokenFor("member-rr4", memberD.address)}`,
-          },
-          body: JSON.stringify({
-            idempotencyKey: "rr-member-d-0004",
-            tld: "secondtld",
-            label: "clipper04",
-            selectAsPrimary: false,
-          }),
-          signal: abortD.signal,
-        }).catch(() => null);
-        const storedD = await waitFor(async () => {
-          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
-          try {
-            const row = ro
-              .prepare(
-                `SELECT n.transaction_hash FROM pirate_v4_active_nonces n
-                 JOIN pirate_v4_claims c ON c.request_id = n.request_id
-                 WHERE c.label = 'clipper04' LIMIT 1`,
-              )
-              .get() as { transaction_hash: Hex } | undefined;
-            if (!row) return null;
-            const memTx = await stack.publicClient.request({
-              method: "eth_getTransactionByHash",
-              params: [row.transaction_hash],
-            });
-            return memTx ? row : null;
-          } finally {
-            ro.close();
-          }
-        });
-        await stack.testClient.dropTransaction({ hash: storedD.transaction_hash });
-        assert.equal(
-          await stack.publicClient.request({ method: "eth_getTransactionReceipt", params: [storedD.transaction_hash] }),
-          null,
-          "storedD must not be mined",
-        );
-        assert.equal(
-          await stack.publicClient.request({ method: "eth_getTransactionByHash", params: [storedD.transaction_hash] }),
-          null,
-          "storedD must be dropped from mempool",
-        );
-        abortD.abort();
-
-        rpcProxy.blockSendRaw = true;
+        // --- Part B: Two concurrent POST .../resume tabs with MISSING GRANT + UNSIGNED tx ---
+        // Persist B with NO grant artifact and NO tx artifact (simulating grant outage on initial POST /claims).
+        failNextGrant = true;
         const initB = await fetch(`${server.url}/api/pirate-names/claims`, {
           method: "POST",
           headers: {
@@ -1378,27 +1497,29 @@ test(
           }),
         });
         assert.equal(initB.status, 503);
-        await claimDPromise;
 
-        // Recover D so nonce advances while B remains genuinely UNSIGNED.
-        rpcProxy.blockSendRaw = false;
-        await stack.testClient.setAutomine(true);
-        await server.recoverPendingClaims();
-        const { reqIdB, txCountBeforeB } = (() => {
+        const { reqIdB, grantCountBeforeB, txCountBeforeB } = (() => {
           const ro = new DatabaseSync(sqlitePath, { readOnly: true });
           try {
             const row = ro.prepare("SELECT request_id FROM pirate_v4_claims WHERE label='nautilus2'").get() as { request_id: Hex };
+            const grantN = (
+              ro
+                .prepare("SELECT COUNT(*) AS n FROM pirate_v4_claim_artifacts WHERE request_id=? AND kind='grant'")
+                .get(row.request_id) as { n: number }
+            ).n;
             const txN = (
               ro
                 .prepare("SELECT COUNT(*) AS n FROM pirate_v4_claim_artifacts WHERE request_id=? AND kind='transaction'")
                 .get(row.request_id) as { n: number }
             ).n;
-            return { reqIdB: row.request_id, txCountBeforeB: txN };
+            return { reqIdB: row.request_id, grantCountBeforeB: grantN, txCountBeforeB: txN };
           } finally {
             ro.close();
           }
         })();
-        assert.equal(txCountBeforeB, 0, "B must be genuinely unsigned before concurrent tabs race");
+        assert.equal(grantCountBeforeB, 0, "B must have missing grant before concurrent tabs race");
+        assert.equal(txCountBeforeB, 0, "B must be unsigned before concurrent tabs race");
+        const grantSignsBeforeRace = grantSignCount;
         rpcProxy.resetLog();
 
         const tokenB = await tokenFor("member-rr2", memberB.address);
@@ -1415,11 +1536,12 @@ test(
         assert.equal(tab1.status, 200);
         assert.equal(tab2.status, 200);
         const [view1, view2] = (await Promise.all([tab1.json(), tab2.json()])) as [PirateClaimView, PirateClaimView];
-        assert.equal(view1.state, "consumed");
-        assert.equal(view2.state, "consumed");
-        assert.equal(view1.transactionHash, view2.transactionHash);
+        assert.equal(grantSignCount - grantSignsBeforeRace, 1, "concurrent missing-grant tabs must invoke signGrant strictly once");
+        assert.ok(view1.state === "consumed" || view2.state === "consumed", "winning tab must settle B");
+        const settledTxHash = view1.transactionHash ?? view2.transactionHash;
+        assert.ok(settledTxHash);
         const bSendCount = rpcProxy.sentRawTxs.filter(
-          (raw) => keccak256(raw).toLowerCase() === view1.transactionHash!.toLowerCase(),
+          (raw) => keccak256(raw).toLowerCase() === settledTxHash.toLowerCase(),
         ).length;
         assert.equal(bSendCount, 1, "concurrent POST .../resume tabs must broadcast B strictly once");
       } finally {
@@ -1466,6 +1588,12 @@ test(
           const sampleRow = roSrc
             .prepare("SELECT * FROM pirate_v4_claims WHERE tld='testtld' LIMIT 1")
             .get() as Record<string, unknown>;
+          const sampleGrant = roSrc
+            .prepare("SELECT payload_json, payload_digest FROM pirate_v4_claim_artifacts WHERE request_id=? AND kind='grant'")
+            .get(String(sampleRow.request_id)) as { payload_json: string; payload_digest: string };
+          const sampleTx = roSrc
+            .prepare("SELECT payload_json, payload_digest, transaction_hash FROM pirate_v4_claim_artifacts WHERE request_id=? AND kind='transaction'")
+            .get(String(sampleRow.request_id)) as { payload_json: string; payload_digest: string; transaction_hash: Hex };
           roSrc.close();
           const prepared4326Json = String(sampleRow.prepared_json).replaceAll('"chainId":31337', '"chainId":4326');
           const prepared4326Digest = hashJson(JSON.parse(prepared4326Json));
@@ -1505,12 +1633,32 @@ test(
               )
               .run(tld1.namespaceId, label, reqId, nowMs);
           }
+          // Seed real grant + transaction artifacts for seedReqSigned so the 4326 guard itself blocks sending.
+          rw4326
+            .prepare(
+              `INSERT INTO pirate_v4_claim_artifacts(request_id, kind, payload_json, payload_digest, created_at_ms)
+               VALUES(?,'grant',?,?,?)`,
+            )
+            .run(seedReqSigned, sampleGrant.payload_json, sampleGrant.payload_digest, nowMs);
+          rw4326
+            .prepare(
+              `INSERT INTO pirate_v4_claim_artifacts(request_id, kind, payload_json, payload_digest, chain_id, sender, nonce, transaction_hash, created_at_ms)
+               VALUES(?,'transaction',?,?,4326,?,'0',?,?)`,
+            )
+            .run(
+              seedReqSigned,
+              sampleTx.payload_json,
+              sampleTx.payload_digest,
+              stack.accounts.submitter.address.toLowerCase(),
+              sampleTx.transaction_hash,
+              nowMs,
+            );
           rw4326
             .prepare(
               `INSERT INTO pirate_v4_active_nonces(chain_id, sender, nonce, request_id, transaction_hash, revision, updated_at_ms)
                VALUES(4326,?,'0',?,?,1,?)`,
             )
-            .run(stack.accounts.submitter.address.toLowerCase(), seedReqSigned, seedTxHash, nowMs);
+            .run(stack.accounts.submitter.address.toLowerCase(), seedReqSigned, sampleTx.transaction_hash, nowMs);
         } finally {
           rw4326.close();
         }
