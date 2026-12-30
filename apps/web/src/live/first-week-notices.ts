@@ -1,4 +1,5 @@
 // First-week owner bell notices kept in their own module beside notifications.tsx.
+import type { JSX } from "@solidjs/web";
 import { formatUnits } from "viem";
 import type { CommunityNotification } from "../api-contract.ts";
 import type { LocaleCode } from "../live-status-locale.ts";
@@ -6,10 +7,14 @@ import type { NotificationResult } from "../shell/notifications-content.tsx";
 
 const copy = {
   en: {
-    prize_claimed: (amount: string) =>
-      `A ${amount} test USDm prize was claimed and is waiting for payment.`,
-    drawing_balance_low:
-      "The drawing account has too little ETH for the prize drawing; ask your server operator to add funds.",
+    prize_claimed: (amount: string, namedPage: boolean) =>
+      namedPage
+        ? `A ${amount} test USDm prize was claimed and is waiting for payment. Open the site at your computer.`
+        : `A ${amount} test USDm prize was claimed and is waiting for payment.`,
+    drawing_balance_low: (account?: string) =>
+      account
+        ? `The drawing account is low on ETH. Add ETH to ${account}. Waiting drawings go on by themselves.`
+        : "The drawing account is low on ETH. Add ETH to it. Waiting drawings go on by themselves.",
     reward_seal_found_on_chain:
       "The chain already has a seal for this prize drawing, so the round is waiting and was not ended. New drawings wait until your server operator resolves it.",
     drawing_fee_ceiling:
@@ -24,10 +29,14 @@ const copy = {
       "The certificate for your .eth page on phones wasn’t renewed in time. When it runs out, the page stops working on phones; ask your server operator to check port 80.",
   },
   ar: {
-    prize_claimed: (amount: string) =>
-      `طولب بجائزة بقيمة ${amount} test USDm وهي بانتظار الدفع.`,
-    drawing_balance_low:
-      "حساب السحب لا يملك ما يكفي من ETH لسحب الجوائز؛ اطلب من مشغّل الخادم إضافة رصيد.",
+    prize_claimed: (amount: string, namedPage: boolean) =>
+      namedPage
+        ? `طولب بجائزة بقيمة ${amount} test USDm وهي بانتظار الدفع. افتح الموقع على جهاز الكمبيوتر.`
+        : `طولب بجائزة بقيمة ${amount} test USDm وهي بانتظار الدفع.`,
+    drawing_balance_low: (account?: string) =>
+      account
+        ? `رصيد ETH في حساب السحب منخفض. أضف ETH إلى ${account}. تُستكمل السحوبات المنتظرة تلقائيًا.`
+        : "رصيد ETH في حساب السحب منخفض. أضف ETH إليه. تُستكمل السحوبات المنتظرة تلقائيًا.",
     reward_seal_found_on_chain:
       "تحمل السلسلة ختماً لهذا السحب بالفعل، لذا تنتظر الجولة ولم تُنهَ. تنتظر السحوبات الجديدة حتى يعالج مشغّل الخادم الأمر.",
     drawing_fee_ceiling:
@@ -47,14 +56,29 @@ export function firstWeekNoticeRow(
   item: CommunityNotification,
   shared: Pick<NotificationResult, "id" | "age" | "unread">,
   locale: LocaleCode,
+  options?: {
+    namedPage?: boolean;
+    copyAction?: (address: string, describedBy: string) => () => JSX.Element;
+  },
 ): NotificationResult | null {
   const text = copy[locale];
+  const namedPage = options?.namedPage === true;
   if (item.kind === "prize_claimed") {
     const amount = formatUnits(BigInt(item.amountAtomic), item.tokenDecimals);
-    return { ...shared, tone: "neutral", text: text.prize_claimed(amount), href: "/operator/rewards" };
+    return {
+      ...shared,
+      tone: "neutral",
+      text: text.prize_claimed(amount, namedPage),
+      ...(namedPage ? {} : { href: "/operator/rewards" }),
+    };
   }
   if (item.kind === "site_job_failing" && item.job === "drawing" && item.reason === "drawing_balance_low")
-    return { ...shared, tone: "problem", text: text.drawing_balance_low };
+    return {
+      ...shared,
+      tone: "problem",
+      text: text.drawing_balance_low(item.account),
+      ...(item.account && options?.copyAction ? { action: options.copyAction(item.account, shared.id) } : {}),
+    };
   if (item.kind === "site_job_failing" && item.job === "drawing" && item.reason === "reward_seal_found_on_chain")
     return { ...shared, tone: "problem", text: text.reward_seal_found_on_chain };
   if (item.kind === "site_job_failing" && item.job === "drawing" && item.reason === "drawing_fee_ceiling")

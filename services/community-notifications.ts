@@ -1,3 +1,4 @@
+import { getAddress } from "viem";
 import { accountSession, isMemberAction, type AuthContext } from "../packages/community/accounts.ts";
 import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../apps/web/src/api-contract.ts";
 import { isBlocked } from "../packages/community/blocks.ts";
@@ -32,6 +33,52 @@ const WARNINGS: ReadonlySet<CommunityNotification["kind"]> = new Set([
   "prize_claimed", "site_job_failing", "dances_waiting", "posting_funds_low", "speech_refused",
   "storage_plan_full", "storage_waiting", "song_check_waiting", "phone_certificate_late",
 ]);
+
+const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
+const SAFE_CODE = /^[a-z0-9_]+$/;
+
+function validAddress(value: unknown): string | undefined {
+  if (typeof value !== "string" || !ADDRESS.test(value)) return undefined;
+  try {
+    return getAddress(value.toLowerCase());
+  } catch {
+    return undefined;
+  }
+}
+
+const safeCode = (value: string | undefined) =>
+  value && SAFE_CODE.test(value) ? value : undefined;
+
+async function postingAccountAddress(
+  db: D1Database,
+  communityId: string,
+  port?: () => Promise<string | undefined>,
+): Promise<string | undefined> {
+  const fromPort = validAddress(await port?.().catch(() => undefined));
+  if (fromPort) return fromPort;
+  const waiting = await db
+    .prepare(
+      `SELECT json_extract(authority_json,'$.publisher') AS publisher FROM publication_jobs
+       WHERE phase='publication'
+         AND error_code='publication_publisher_balance_low'
+         AND lower(json_extract(authority_json,'$.communityId'))=?
+       ORDER BY created_at DESC LIMIT 1`,
+    )
+    .bind(communityId.toLowerCase())
+    .first<{ publisher: string | null }>();
+  const fromWaiting = validAddress(waiting?.publisher);
+  if (fromWaiting) return fromWaiting;
+  const latest = await db
+    .prepare(
+      `SELECT json_extract(authority_json,'$.publisher') AS publisher FROM publication_jobs
+       WHERE lower(json_extract(authority_json,'$.communityId'))=?
+         AND json_extract(authority_json,'$.publisher') IS NOT NULL
+       ORDER BY created_at DESC LIMIT 1`,
+    )
+    .bind(communityId.toLowerCase())
+    .first<{ publisher: string | null }>();
+  return validAddress(latest?.publisher);
+}
 
 const earliest = (...values: (number | null)[]) => {
   const times = values.filter((value): value is number => value !== null);
@@ -147,6 +194,7 @@ export async function communityNotificationsApi(
     /** Since when the host's certificate for phones should have been renewed. */
     phoneCertificateLate?: () => Promise<number | null>;
     controller?: () => Promise<string>;
+    publisher?: () => Promise<string | undefined>;
     now?: () => number;
   },
 ): Promise<Response> {
@@ -162,8 +210,18 @@ export async function communityNotificationsApi(
     storageLate = now - STORAGE_WAIT_LATE_MS,
     media = ports.dance ? new MediaRepository(db, context.communityId) : null,
     rewardStore = ports.rewards ? new RewardStore(db, ports.rewards) : null,
-    ordinary = !isMemberAction(request),
-    rewardsOperator = ordinary && ports.rewards !== null && wallet === ports.rewards.operatorWallet.toLowerCase();
+    named = isMemberAction(request);
+  let controllerPromise: Promise<string | undefined> | undefined;
+  const isOwner = () => {
+    if (session.blocked || !ports.controller) return Promise.resolve(false);
+    controllerPromise ??= ports.controller().catch(() => undefined);
+    return controllerPromise.then((value) => value?.toLowerCase() === wallet);
+  };
+  const rewardsOperator =
+    !session.blocked &&
+    ports.rewards !== null &&
+    wallet === ports.rewards.operatorWallet.toLowerCase() &&
+    (!named || await isOwner());
   const [prizes, claimedPrizes, dances, videos, removals, waiting, songFunds, videoFunds, speechAt, storageFullAt, rawStorageWaitAt, songCheckAt, phoneLateAt, comments] =
     await Promise.all([
       rewardStore ? rewardStore.claimable(session.account_id, wallet, now, LIMIT) : [],
@@ -192,10 +250,14 @@ export async function communityNotificationsApi(
       : null;
   const fundsAt = earliest(songFunds, videoFunds),
     failing = ports.failing?.() ?? [],
-    operator = ordinary && (failing.length + removals.length > 0 || waiting !== null ||
+    operator = (failing.length + removals.length > 0 || waiting !== null ||
       fundsAt !== null || speechAt !== null || storageFullAt !== null ||
       storageWaitAt !== null || songCheckAt !== null || phoneLateAt !== null) &&
-      (await ports.controller?.().catch(() => undefined))?.toLowerCase() === wallet;
+      await isOwner(),
+    postingAccount = operator && fundsAt !== null
+      ? await postingAccountAddress(db, context.communityId, ports.publisher)
+      : undefined,
+    drawingAccount = validAddress(ports.rewards?.drawingWallet);
   // The first two kinds are the ones Telegram notices already use.
   const items: CommunityNotification[] = [
     ...prizes.map((prize) => ({
@@ -233,13 +295,19 @@ export async function communityNotificationsApi(
           } : {}),
       reason: video.returnError ?? video.error,
     })),
-    ...(operator ? failing : []).map(({ job, since, code }) => ({
-      kind: "site_job_failing" as const,
-      id: code ? `${job}:${since}:${code}` : `${job}:${since}`,
-      at: since,
-      job,
-      ...(code ? { reason: code } : {}),
-    })),
+    ...(operator ? failing : []).map(({ job, since, code }) => {
+      const reason = safeCode(code);
+      return {
+        kind: "site_job_failing" as const,
+        id: reason ? `${job}:${since}:${reason}` : `${job}:${since}`,
+        at: since,
+        job,
+        ...(reason ? { reason } : {}),
+        ...(job === "drawing" && reason === "drawing_balance_low" && drawingAccount
+          ? { account: drawingAccount }
+          : {}),
+      };
+    }),
     ...(operator ? removals : []).map(({ id, at }) => ({
       kind: "removal_unfinished" as const,
       id,
@@ -256,6 +324,7 @@ export async function communityNotificationsApi(
       kind: "posting_funds_low" as const,
       id: String(fundsAt),
       at: fundsAt,
+      ...(postingAccount ? { account: postingAccount } : {}),
     }] : []),
     ...(operator && speechAt !== null ? [{
       kind: "speech_refused" as const,

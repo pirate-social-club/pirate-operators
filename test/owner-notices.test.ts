@@ -24,7 +24,7 @@ import { CID } from "multiformats/cid";
 import { base36 } from "multiformats/bases/base36";
 import { identity } from "multiformats/hashes/identity";
 import { sha256 as multiformatsSha256 } from "multiformats/hashes/sha2";
-import { keccak256, stringToHex, type Address, type Hex } from "viem";
+import { getAddress, keccak256, stringToHex, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   createOriginMirrorAdmissionVerifier,
@@ -47,8 +47,10 @@ import {
 } from "../deploy/linux/community-speech-socket.ts";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
 import {
+  bindMemberAction,
   loginChallenge,
   loginVerify,
+  type AccountSession,
   type AuthContext,
 } from "../packages/community/accounts.ts";
 import { CommunityError, hashJson, publicId } from "../packages/community/common.ts";
@@ -1959,5 +1961,261 @@ test("bell notices cover claimed prizes, low drawing ETH, full storage plan, son
     await db.prepare("UPDATE reward_credits SET claim_state='accepted' WHERE credit_id='late-500'").run();
     assert.deepEqual(await marks(), newer);
     assert.deepEqual(await read(member.cookie), []);
+  });
+});
+
+test("owner and prize notices reach the owner at the .eth page by the owner-moderation check, carry fee account addresses, and leak nothing", async (t) => {
+  const runtime = await communityRuntime({ installed: true });
+  t.after(() => runtime.dispose());
+  const { db } = runtime;
+  const context: AuthContext = { communityId: COMMUNITY_ID, origin: ORIGIN };
+  const baseNow = Date.now();
+  const owner = await signIn(db, context, controllerAccount, baseNow);
+  const member = await signIn(db, context, memberAccount, baseNow);
+  const drawingAccount = privateKeyToAccount(h("owner-notices-drawing"));
+  const otherRewardsOp = privateKeyToAccount(h("owner-notices-other-rewards"));
+  const otherOp = await signIn(db, context, otherRewardsOp, baseNow);
+
+  const rewardsProfile: RewardsProfile = {
+    schema: "pirate.manual-rewards/1",
+    programId: "prog-eth",
+    mode: "quicknet-6343",
+    chainId: 6343,
+    token: "0x0000000000000000000000000000000000000020",
+    decimals: 6,
+    operatorWallet: owner.wallet,
+    payoutWallet: owner.wallet,
+    ticketWallet: owner.wallet,
+    drawingWallet: drawingAccount.address.toLowerCase(),
+    veryAppId: "fixture-very",
+    rpcUrl: "http://127.0.0.1:8545",
+    resultSourceHash: h("result-source-eth"),
+  };
+  await db
+    .prepare("INSERT INTO reward_programs(program_id,profile_hash,revision) VALUES(?,?,0)")
+    .bind(rewardsProfile.programId, h("profile-eth"))
+    .run();
+  const settledAt = baseNow - 5 * MINUTE;
+  await db
+    .prepare(
+      `INSERT INTO reward_offers(
+        program_id,offer_id,drawing_id,song_key,cutoff_at,opens_at,purchase_hash,
+        ticket_ids_json,input_hash,purchase_evidence,state,settled_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,'settled',?)`,
+    )
+    .bind(
+      rewardsProfile.programId,
+      "offer-eth",
+      "draw-eth",
+      h("song-eth"),
+      settledAt,
+      settledAt - 3_600_000,
+      h("purchase-eth"),
+      "[]",
+      h("input-eth"),
+      "{}",
+      settledAt,
+    )
+    .run();
+  await db
+    .prepare(
+      `INSERT INTO reward_credits(
+        credit_id,program_id,offer_id,account_id,wallet,amount_atomic,paid_atomic,claim_state,payment_id
+      ) VALUES(?,?,?,?,?,?,'0','accepted',NULL)`,
+    )
+    .bind("credit-eth", rewardsProfile.programId, "offer-eth", member.accountId, member.wallet, "7000000")
+    .run();
+
+  const songFundsAt = baseNow - 15 * MINUTE;
+  await db
+    .prepare(
+      `INSERT INTO media_submissions(
+        submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
+        metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
+        object_key,upload_state,created_at,sealed_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    )
+    .bind(
+      "sub-eth-funds",
+      member.accountId,
+      publicId(),
+      h("post-eth-funds"),
+      "idem-eth-funds",
+      h("req-eth-funds"),
+      "{}",
+      member.wallet,
+      "{}",
+      h("audio-eth-funds"),
+      1024,
+      "uploads/eth-funds.mp3",
+      "sealed",
+      songFundsAt,
+      songFundsAt,
+    )
+    .run();
+  await db
+    .prepare(
+      `INSERT INTO publication_jobs(
+        job_id,submission_id,input_hash,authority_json,phase,progress_json,
+        due_at,error_code,created_at,updated_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+    )
+    .bind(
+      "job-eth-funds",
+      "sub-eth-funds",
+      h("in-eth-funds"),
+      JSON.stringify({
+        communityId: COMMUNITY_ID,
+        publisher: publisherAccount.address.toLowerCase(),
+      }),
+      "publication",
+      "{}",
+      songFundsAt,
+      "publication_publisher_balance_low",
+      songFundsAt,
+      songFundsAt,
+    )
+    .run();
+
+  const namedRequest = (
+    who: { accountId: string; wallet: Address },
+    blocked = false,
+  ) => {
+    const req = new Request(`${ORIGIN}/api/notifications`);
+    const session: AccountSession = {
+      session_hash: h(`sess-${who.accountId}-${blocked}`),
+      account_id: who.accountId,
+      author_id: publicId(),
+      binding_id: h(`bind-${who.accountId}`),
+      wallet: who.wallet,
+      csrf_token: "",
+      expires_at: baseNow + 3_600_000,
+      ...(blocked ? { blocked: true as const } : {}),
+    };
+    bindMemberAction(req, context, session);
+    return req;
+  };
+
+  const drawingSince = baseNow - 20 * MINUTE;
+  const storageFullAt = baseNow - 8 * MINUTE;
+  const readNamed = async (
+    who: { accountId: string; wallet: Address },
+    options: { blocked?: boolean; rewards?: RewardsProfile; extraFailing?: { job: "drawing" | "posts"; since: number; code?: string }[] } = {},
+  ) => {
+    const response = await communityNotificationsApi(namedRequest(who, options.blocked), {
+      db,
+      context,
+      rewards: options.rewards ?? rewardsProfile,
+      dance: true,
+      failing: () => [
+        { job: "drawing", since: drawingSince, code: "drawing_balance_low" },
+        ...(options.extraFailing ?? []),
+      ],
+      storagePlanFull: async () => storageFullAt,
+      controller: async () => owner.wallet,
+      now: () => baseNow,
+    });
+    assert.equal(response.status, 200);
+    const raw = await response.text();
+    return { raw, items: (JSON.parse(raw) as CommunityNotifications).items };
+  };
+
+  // Owner at .eth page receives owner notices + prize_claimed, with checksummed fee accounts,
+  // and unsafe failure codes (paths/secrets) are stripped.
+  const ownerNamed = await readNamed(owner, {
+    extraFailing: [{ job: "posts", since: baseNow - 25 * MINUTE, code: "/etc/secrets/key.pem sk-secret" }],
+  });
+  assert.equal(ownerNamed.raw.includes("/etc/secrets"), false);
+  assert.equal(ownerNamed.raw.includes("sk-secret"), false);
+  assert.equal(ownerNamed.raw.toLowerCase().includes(member.wallet), false);
+  assert.equal(ownerNamed.raw.includes(member.accountId), false);
+  assert.deepEqual(ownerNamed.items, [
+    { kind: "prize_claimed", id: "credit-eth", at: settledAt, amountAtomic: "7000000", tokenDecimals: 6 },
+    { kind: "storage_plan_full", id: String(storageFullAt), at: storageFullAt },
+    {
+      kind: "posting_funds_low",
+      id: String(songFundsAt),
+      at: songFundsAt,
+      account: getAddress(publisherAccount.address),
+    },
+    {
+      kind: "site_job_failing",
+      id: `drawing:${drawingSince}:drawing_balance_low`,
+      at: drawingSince,
+      job: "drawing",
+      reason: "drawing_balance_low",
+      account: getAddress(drawingAccount.address),
+    },
+    {
+      kind: "site_job_failing",
+      id: `posts:${baseNow - 25 * MINUTE}`,
+      at: baseNow - 25 * MINUTE,
+      job: "posts",
+    },
+  ]);
+
+  // Non-owner member at .eth page receives none of the owner or prize_claimed notices.
+  assert.deepEqual((await readNamed(member)).items, []);
+
+  // Blocked owner fails the owner-moderation check and receives none of the owner or prize_claimed notices.
+  assert.deepEqual((await readNamed(owner, { blocked: true })).items, []);
+
+  // A separate rewards operator who is NOT the controller does not receive prize_claimed at .eth,
+  // while still receiving it on the canonical site.
+  const separateRewards: RewardsProfile = { ...rewardsProfile, operatorWallet: otherOp.wallet };
+  assert.deepEqual((await readNamed(otherOp, { rewards: separateRewards })).items, []);
+  const canonicalOther = await communityNotificationsApi(
+    new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: otherOp.cookie } }),
+    {
+      db,
+      context,
+      rewards: separateRewards,
+      dance: true,
+      controller: async () => owner.wallet,
+      now: () => baseNow,
+    },
+  );
+  assert.deepEqual(((await canonicalOther.json()) as CommunityNotifications).items, [
+    { kind: "prize_claimed", id: "credit-eth", at: settledAt, amountAtomic: "7000000", tokenDecimals: 6 },
+  ]);
+
+  // When only a video waits on publisher ETH (song already published), posting_funds_low
+  // still resolves the posting account address from the community's publication job.
+  await db
+    .prepare("UPDATE publication_jobs SET phase='published',error_code=NULL WHERE job_id='job-eth-funds'")
+    .run();
+  const videoFundsAt = baseNow - 12 * MINUTE;
+  await db
+    .prepare(
+      `INSERT INTO community_media(
+        id,community_id,account_id,request_id,revision,state,purpose,expires_at,ready_at,body
+      ) VALUES(?,?,?,?,1,'publishing','public-feed',?,?,?)`,
+    )
+    .bind(
+      "video-eth-funds",
+      COMMUNITY_ID,
+      member.accountId,
+      "req-video-eth-funds",
+      baseNow + 86_400_000,
+      videoFundsAt,
+      JSON.stringify({
+        id: "video-eth-funds",
+        communityId: COMMUNITY_ID,
+        accountId: member.accountId,
+        state: "publishing",
+        purpose: "public-feed",
+        createdAt: videoFundsAt,
+        readyAt: videoFundsAt,
+        error: "publication_publisher_balance_low",
+      }),
+    )
+    .run();
+  const videoOwner = await readNamed(owner);
+  const postingNotice = videoOwner.items.find((item) => item.kind === "posting_funds_low");
+  assert.deepEqual(postingNotice, {
+    kind: "posting_funds_low",
+    id: String(videoFundsAt),
+    at: videoFundsAt,
+    account: getAddress(publisherAccount.address),
   });
 });
