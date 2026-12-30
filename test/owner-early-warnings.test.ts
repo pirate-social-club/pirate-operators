@@ -466,16 +466,15 @@ test("communityNotificationsApi exposes fee_balance_low and program_restarting o
       mode: "quicknet-6343",
       programId: PROGRAM_ID,
       chainId: 6343,
-      rpcUrl: "https://rewards-rpc.test",
       token: "0x0000000000000000000000000000000000000001",
-      symbol: "test USDm",
       decimals: 6,
       operatorWallet: controllerAccount.address,
       payoutWallet: controllerAccount.address,
       drawingWallet: drawingAccount.address,
-      ticketPriceAtomic: "1000000",
-      minReserveAtomic: "1000000",
-      claimExpiryMs: 30 * DAY,
+      ticketWallet: controllerAccount.address,
+      veryAppId: "app-test",
+      rpcUrl: "https://rewards-rpc.test",
+      resultSourceHash: h("result-source"),
     };
 
     // Ordinary member sees neither notice and triggers 0 owner port calls.
