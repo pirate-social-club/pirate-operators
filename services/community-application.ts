@@ -66,9 +66,13 @@ import { runningDeliveryConfiguration } from "./running-deliveries.ts";
 import { canonicalPath, communityPinSourcePath } from "../packages/recognition/canonical-protocol.ts";
 import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
 import { communityInstallFile } from "./community-install-files.ts";
+import {
+  checkOwnerFeeBalances,
+  FEE_CHECK_INTERVAL_MS,
+} from "./owner-fee-watch.ts";
 import { communityNotificationsApi } from "./community-notifications.ts";
 import { lastPrizeWallets, prizeWallets, rememberPrizeWallets } from "./community-account-block.ts";
-import { removeEarlyPins } from "./early-pin-removal.ts";
+import { removeEarlyPins, removeWithdrawnSongPins } from "./early-pin-removal.ts";
 import { cancelEndedSongs } from "./ended-song-cancel.ts";
 import { failureCode, ScheduledJobs, urgent, usual } from "./scheduled-jobs.ts";
 import { call } from "./service-call.ts";
@@ -245,7 +249,7 @@ import { keptSongProofs, type KeptSongProofs } from "./kept-song-proof.ts";
 import { publicSongAudio, type ProvedSongAudio } from "./public-song-audio.ts";
 import { songAhead } from "./song-ahead.ts";
 import { openLessonHeader, openLessonReading } from "./open-lesson-first.ts";
-import { asksBeforePost, expectedAuthority, keepForRunningLive, keptAuthority, memberReading, reusedAuthority, runningLiveConfiguration, showsOnly, type KeptAuthority } from "./member-reading.ts";
+import { asksBeforePost, expectedAuthority, keepForRunningLive, keptAuthority, memberReading, peekRunningLiveConfiguration, reusedAuthority, runningLiveConfiguration, showsOnly, type KeptAuthority } from "./member-reading.ts";
 import { SameBlockReads } from "./same-block-reads.ts";
 import { ownerAuthorizationRecord } from "../packages/community/owner-authorization-typed-data.ts";
 import { validateOwnerGrant } from "../packages/release/owner-grant.ts";
@@ -1528,7 +1532,7 @@ export async function web2PublishingActivationEnvironment(
 export async function communityFetch(
   request: Request, env: CommunityEnv, provided?: CommunityDependencies,
   /** What the server's entry has already read for this very request. */
-  entry: { timing?: RequestTiming; original?: Web2InstalledOriginal; discussion?: SongDispatch } = {},
+  entry: { timing?: RequestTiming; original?: Web2InstalledOriginal; discussion?: SongDispatch; noRunningLiveCache?: boolean } = {},
 ): Promise<Response> {
   const timing = entry.timing ?? new RequestTiming();
   if ((env.PUBLIC_RESULTS || isMemberAction(request)) && request.method === "POST" && new URL(request.url).pathname === "/api/study/lessons") {
@@ -1536,7 +1540,7 @@ export async function communityFetch(
       reading = isWeb2Deployment(deployment) && await openLessonReading(request, env.DB,
         { communityId: deployment.directoryProfile.communityId, origin: deployment.origin });
     if (reading) {
-      const answer = await answerRequest(reading, env, provided, timing, entry.original, entry.discussion),
+      const answer = await answerRequest(reading, env, provided, timing, entry.original, entry.discussion, entry.noRunningLiveCache),
         lesson = answer.ok ? (await answer.clone().json()) as { status?: unknown } | null : null;
       if (lesson?.status === "active") {
         const headers = new Headers(answer.headers);
@@ -1546,11 +1550,12 @@ export async function communityFetch(
       }
     }
   }
-  return answerRequest(request, env, provided, timing, entry.original, entry.discussion);
+  return answerRequest(request, env, provided, timing, entry.original, entry.discussion, entry.noRunningLiveCache);
 }
 async function answerRequest(
   request: Request, env: CommunityEnv, provided: CommunityDependencies | undefined,
   timing: RequestTiming, installed: Web2InstalledOriginal | undefined, discussion?: SongDispatch,
+  noRunningLiveCache?: boolean,
 ): Promise<Response> {
   try {
     const deployment = provided?.deployment ?? deploymentProfile(env);
@@ -1593,7 +1598,7 @@ async function answerRequest(
     return timed(await nativeBusinessResponse({request,env:businessEnv,
       configuration:freshAuthority(actual, deployment),
       privateDance:actual.privateDance,
-      business:()=>communityFetchBusiness(request,businessEnv,actual,Boolean(provided?.privateDance),timing,images,provided,discussion)}), pathname, timing);
+      business:()=>communityFetchBusiness(request,businessEnv,actual,Boolean(provided?.privateDance),timing,images,provided,discussion,noRunningLiveCache)}), pathname, timing);
   } catch(error) {
     if(error instanceof CommunityError)return timed(Response.json({...(error.details??{}),error:error.code},{status:error.status,headers:{"cache-control":"no-store"}}),new URL(request.url).pathname,timing);
     throw error;
@@ -1703,6 +1708,7 @@ async function communityFetchBusiness(
   images?: CommunityImages,
   providedPorts?: CommunityDependencies,
   discussion?: SongDispatch,
+  noRunningLiveCache?: boolean,
 ): Promise<Response> {
   const deployment=ports?.deployment??deploymentProfile(env);
   const web2 = isWeb2Deployment(deployment);
@@ -1852,13 +1858,24 @@ async function communityFetchBusiness(
       insist(!ports.onlySlow?.(), "community_authority_unavailable", 503);
       return current;
     };
+    const runningLiveMember = env.PUBLIC_RESULTS && env.LIVE_WAIT_UNTIL
+      ? {
+          peek: () => {
+            const kept = peekRunningLiveConfiguration(env.PUBLIC_RESULTS!, context.communityId);
+            return kept ? checkedConfiguration(kept) : undefined;
+          },
+          read: async () => checkedConfiguration(await runningLiveConfiguration(
+            env.PUBLIC_RESULTS!, context.communityId, settledMember, env.LIVE_WAIT_UNTIL!)),
+        }
+      : undefined;
     if (web2 && url.pathname.startsWith(actionPrefix)) {
       const named = /^posts\/(0x[0-9a-f]{64})\/leaderboard$/.exec(url.pathname.slice(actionPrefix.length));
       const host = named ? await boardAuthority(named[1]) : undefined, now = ports.now ?? Date.now;
       return await namedAction(request, env.DB, deployment.planId, security, settledMember, now,
-        inner => communityFetch(inner, env, providedPorts, { timing, discussion }),
+        (inner, options) => communityFetch(inner, env, providedPorts, { timing, discussion, ...options }),
         host && (async (postId, origin, recheck) => reply(await launchSongBoard(
-          request, env.DB, deployment, bytes32(postId), host, now, { origin, recheck }))));
+          request, env.DB, deployment, bytes32(postId), host, now, { origin, recheck }))),
+        runningLiveMember);
     }
     // Only the installed server passes a dispatch. A profile that is damaged,
     // uncertain or not admitted still counts as selected.
@@ -2696,6 +2713,7 @@ async function communityFetchBusiness(
         context,
         rewards: rewards(),
         dance: web2 ? !!ports.privateDance : !!env.DANCE_PRODUCTION_INPUTS,
+        comments: web2 && !withoutComments() ? async () => !await heldAfterReturn(env, "comments") : undefined,
         failing: () => runtimeState(env.PUBLIC_RESULTS ?? keptPublicAnswers).jobs.failing(),
         speechRefused: env.COMMUNITY_SPEECH_SERVICE
           ? async () => {
@@ -2719,12 +2737,14 @@ async function communityFetchBusiness(
         phoneCertificateLate: pinDisk
           ? async () => (await pinDisk())?.phoneCertificateLateAt ?? null
           : undefined,
+        knownController: () => lastController.get(context.communityId),
         // While the chain cannot be read, its last known owner is still told so.
         controller: async () => (await configuration().catch((error: unknown) => {
           const controller = lastController.get(context.communityId);
           if (controller) return { controller };
           throw error;
         })).controller,
+        publisher: async () => (await configuration()).publisher,
         now: ports.now,
       });
       for (const [name, value] of security) listed.headers.set(name, value);
@@ -2816,6 +2836,12 @@ async function communityFetchBusiness(
         ...(sessionConfig?.controller.toLowerCase() === session.wallet.toLowerCase()
           ? { operator: true }
           : {}),
+        sessionActions: [
+          "logout-all",
+          ...(!session.blocked && sessionConfig?.controller.toLowerCase() === session.wallet.toLowerCase()
+            ? ["owner-moderation"]
+            : []),
+        ],
         ...(rewards()?.operatorWallet === session.wallet.toLowerCase()
           ? { rewardsOperator: true }
           : {}),
@@ -2824,16 +2850,18 @@ async function communityFetchBusiness(
       };
       return reply(view);
     }
-    if (url.pathname === "/api/logout") {
+    if (url.pathname === "/api/logout" || url.pathname === "/api/logout-all") {
       insist(request.method === "POST", "method_not_allowed", 405);
+      const everywhere = url.pathname === "/api/logout-all";
       const session = await authenticatedWrite(request, env.DB, context, { evenBlocked: true });
-      await env.DB.prepare(
-        "DELETE FROM community_sessions WHERE session_hash=?",
-      )
-        .bind(session.session_hash)
-        .run();
+      await (everywhere
+        ? env.DB.prepare("DELETE FROM community_sessions WHERE account_id=? AND community_id=?")
+            .bind(session.account_id, context.communityId)
+        : env.DB.prepare("DELETE FROM community_sessions WHERE session_hash=?")
+            .bind(session.session_hash)
+      ).run();
       security.set("set-cookie", cookie("", 0));
-      return reply({ signedOut: true });
+      return reply(everywhere ? { signedOut: true, everywhere: true } : { signedOut: true });
     }
     if (
       request.method === "GET" &&
@@ -2856,7 +2884,28 @@ async function communityFetchBusiness(
         checkedConfiguration(await freshAuthority(ports, deployment)()),
       now: ports.now,
     });
-    if (songChanged) return reply(songChanged);
+    if (songChanged) {
+      if ("withdrawn" in songChanged && songChanged.withdrawn && env.COMMUNITY_PIN_SERVICE && env.LIVE_WAIT_UNTIL) {
+        env.LIVE_WAIT_UNTIL((async () => {
+          const c = await configuration();
+          await removeWithdrawnSongPins(
+            env.DB,
+            context.communityId,
+            () => firstSongRuntime(env, c, freshAuthority(ports, deployment), deployment).release,
+            ports.now?.(),
+          );
+        })().catch((error: unknown) => {
+          const code =
+            error instanceof CommunityError
+              ? error.code
+              : error instanceof Error && error.message
+                ? error.message
+                : "withdrawn_song_pin_removal_failed";
+          console.error(JSON.stringify({ level: "error", event: "withdrawn_song_pin_removal_failed", code }));
+        }));
+      }
+      return reply(songChanged);
+    }
     const returned = await returnReleaseApi(request, env, {
       context,
       freshController: async () =>
@@ -2969,7 +3018,7 @@ async function communityFetchBusiness(
     const running = web2 && runningBroadcast(request);
     const runningOrFresh = async () => {
       const store = web2 ? env.PUBLIC_RESULTS : undefined;
-      if (!store || (running && !env.LIVE_WAIT_UNTIL)) return configuration(true);
+      if (!store || noRunningLiveCache || (running && !env.LIVE_WAIT_UNTIL)) return configuration(true);
       if (running) return checkedConfiguration(await runningLiveConfiguration(
         store, context.communityId, () => configuration(true), env.LIVE_WAIT_UNTIL!));
       const startedAt = store.now(), config = await configuration(true);
@@ -2988,7 +3037,8 @@ async function communityFetchBusiness(
         firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment, timing.chainCall);
       writer = runtime.liveTransport;
       return { ports: runtime };
-    }, ports.now, paidStart, ports.liveOrderQuote).catch((error: unknown) => {
+    }, ports.now, paidStart, ports.liveOrderQuote, async () =>
+      checkedConfiguration(await freshAuthority(ports, deployment)()).controller).catch((error: unknown) => {
       logLiveRefusal(request, error);
       throw error;
     });
@@ -3298,7 +3348,7 @@ async function communityFetchBusiness(
     const keptOpening = kept && ["/.well-known/pirate-client.json", openingCapabilitiesPath].includes(url.pathname)
       ? await publicOpening(kept) : undefined;
     config = keptAudio?.config ?? songs?.config ?? keptOpening?.config ?? await configuration();
-    const named = web2 && !url.search && /^\/api\/named\/(challenge|verify|session|logout)$/.exec(url.pathname);
+    const named = web2 && !url.search && /^\/api\/named\/(challenge|verify|session|logout|logout-all)$/.exec(url.pathname);
     if (named && config.schema === "pirate.community-config/4" && config.app.memberOrigins?.length &&
         config.configurationRevision > 2) insist(false, "named_member_revision_unsupported", 409);
     if (named && memberAccess(config)) {
@@ -4526,6 +4576,8 @@ async function maintainWeb2Community(
   karaokeSyncIdle = true,
   onKaraokeIdleSynced?: () => void,
   recoverLive?: LiveRecoveryScope,
+  feeBalanceCheckDue = true,
+  onFeeBalanceChecked?: () => void,
 ) {
   // A seal has a deadline, so the drawing step starts now and waits for none
   // of the work below. None of that work waits for the drawing either. Only the
@@ -4560,15 +4612,18 @@ async function maintainWeb2Community(
             danceVerifier = env.DANCE_PRIVATE_V2_SOURCE_JSON
               ? parseCanonicalDanceSourceV2(env.DANCE_PRIVATE_V2_SOURCE_JSON).source.domain.verifier
               : undefined;
+          let feeBlocked = false;
+          const onFeeBlocked = () => { feeBlocked = true; };
           const errors: unknown[] = [];
           for (const work of [
-            () => restoreReplacedPosts(posting, { clock, history, danceVerifier, filesLost, transport: ports.publicReads?.transport }),
+            () => restoreReplacedPosts(posting, { clock, history, danceVerifier, filesLost, transport: ports.publicReads?.transport, onFeeBlocked }),
             () => endUnsentPosts(posting, clock, filesLost, ports.publicReads?.transport),
-            () => freeOutdatedNonce(posting, { clock, history, danceVerifier }),
+            () => freeOutdatedNonce(posting, { clock, history, danceVerifier, onFeeBlocked }),
           ])
             await work().catch((error: unknown) => errors.push(error));
           if (errors.length > 1) throw new AggregateError(errors, "lost_posts_failed");
           if (errors.length) throw errors[0];
+          if (feeBlocked) throw new CommunityError("publication_nonce_fee_too_low", 503);
         })
       : [];
   // Start media only after checking fresh community authority and reconciling
@@ -4587,12 +4642,19 @@ async function maintainWeb2Community(
           ...await cleanOwnRecords(env, deployment, ports, run, { posting: async () => {
             const runtime = () => ports.releaseRuntime?.(config) ??
               firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment);
-            const [files, cancels] = await Promise.allSettled([
-              removeEarlyPins(env.DB, () => firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).release, ports.now?.()),
+            const release = () => {
+              if (ports.releaseRuntime) return ports.releaseRuntime(config).release;
+              if (!env.COMMUNITY_PIN_SERVICE || !owned) return undefined;
+              return firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).release;
+            };
+            const [files, withdrawnFiles, cancels] = await Promise.allSettled([
+              removeEarlyPins(env.DB, release, ports.now?.()),
+              removeWithdrawnSongPins(env.DB, config.communityId, release, ports.now?.()),
               cancelEndedSongs(env.DB, runtime, config, ports.now?.()),
             ]);
             if (cancels.status === "rejected") throw cancels.reason;
             if (files.status === "rejected") throw files.reason;
+            if (withdrawnFiles.status === "rejected") throw withdrawnFiles.reason;
           }, then: async () => (await Promise.all([
             run("study", () => maintainWeb2Study(env, deployment, ports, config)),
             run("karaoke", async () => {
@@ -4604,7 +4666,10 @@ async function maintainWeb2Community(
       ])).flat(),
     ])(),
   ]);
-  report([
+  const feeCheck = feeBalanceCheckDue
+    ? (onFeeBalanceChecked?.(), maintainWeb2FeeBalances(env, config, deployment, ports).catch(() => {}))
+    : undefined;
+  const results = [
     ...parts.flat(),
     // Read-only payment reconciliation, claim expiry, and treasury audit run
     // last so a slow or failing reward RPC cannot hold media, job recovery,
@@ -4618,7 +4683,71 @@ async function maintainWeb2Community(
     ...await run("leaderboard", () => countWeb2LaunchDays(env, deployment, ports, config),
       () => ({ quick: 0, longestMs: 60_000 })),
     ...(live ? await live : []),
-  ]);
+  ];
+  await feeCheck;
+  report(results);
+}
+
+async function maintainWeb2FeeBalances(
+  env: CommunityEnv,
+  config: CommunityConfig,
+  deployment: CommunityDeploymentProfile,
+  ports: CommunityDependencies,
+) {
+  const client = ports.publicReads?.client;
+  const posting =
+    client &&
+    typeof client.getBalance === "function" &&
+    typeof client.getGasPrice === "function" &&
+    config.publisher
+      ? {
+          account: config.publisher,
+          async readBalanceAndGasPrice() {
+            const [balance, gasPrice] = await Promise.all([
+              client.getBalance({ address: config.publisher }),
+              client.getGasPrice(),
+            ]);
+            return { balance, gasPrice };
+          },
+        }
+      : undefined;
+  let drawing:
+    | {
+        programId: string;
+        account: string;
+        readBudget(): Promise<{ balance: bigint; unitCost: bigint }>;
+      }
+    | undefined;
+  try {
+    const privatePractice = communityPrivatePractice(env, deployment);
+    if (privatePractice?.activities.rewards) {
+      const profile = requirePrivateRewards(env, privatePractice);
+      if (profile.drawingWallet && !(await heldAfterReturn(env, "drawings"))) {
+        validateWeb2RewardsPolicy(env, profile);
+        if (await quicknetProgramStarted(env, profile)) {
+          const sources = await installedQuicknet(env, config, privatePractice, profile, ports);
+          const readBudget = sources.quicknet?.drawingSender?.drawingBudget;
+          if (readBudget) {
+            drawing = {
+              programId: profile.programId,
+              account: profile.drawingWallet,
+              readBudget: () => readBudget(),
+            };
+          }
+        }
+      }
+    }
+  } catch {
+    // Rewards or drawing signer unavailable: still check the publishing account.
+  }
+  if (!posting && !drawing) return;
+  await checkOwnerFeeBalances({
+    db: env.DB,
+    communityId: config.communityId,
+    now: ports.now,
+    posting,
+    drawing,
+  });
 }
 
 export async function communityScheduled(
@@ -4664,6 +4793,12 @@ export async function communityScheduled(
       lastKaraokeCheck === undefined ||
       now < lastKaraokeCheck ||
       now - lastKaraokeCheck >= IDLE_KARAOKE_REVISION_CHECK_MS;
+    const lastFeeCheck = jobs ? feeBalanceChecks.get(jobs) : undefined;
+    const feeBalanceCheckDue =
+      !jobs ||
+      lastFeeCheck === undefined ||
+      now < lastFeeCheck ||
+      now - lastFeeCheck >= FEE_CHECK_INTERVAL_MS;
     await maintainWeb2Community(
       env,
       deployment,
@@ -4675,6 +4810,8 @@ export async function communityScheduled(
       karaokeSyncIdle,
       jobs ? () => karaokeRevisionChecks.set(jobs, now) : undefined,
       recoverLive,
+      feeBalanceCheckDue,
+      jobs ? () => feeBalanceChecks.set(jobs, now) : undefined,
     );
     return;
   }
@@ -5003,6 +5140,7 @@ const scheduledJobs = new ScheduledJobs(() => Date.now());
  * external lyric revisions without a visitor. */
 const IDLE_KARAOKE_REVISION_CHECK_MS = 60 * 60_000;
 const karaokeRevisionChecks = new WeakMap<ScheduledJobs, number>();
+const feeBalanceChecks = new WeakMap<ScheduledJobs, number>();
 /** How long to pause after an opening found nothing before trying again. */
 const REOPEN_RETRY_MS = 10_000;
 const storeConfigurationHealth = new WeakMap<
@@ -5270,7 +5408,8 @@ export class TelegramSignupFreeStateImplementation {
       keyGeneration = policy.keyGeneration;
       sharedAdmission = true;
       admission = {
-        reserve: (reserveInput) => budget.reserve(reserveInput),
+        // Guests have no account, so none of them is a proven member.
+        reserve: (reserveInput) => budget.reserve(reserveInput, false),
         dispatch: (id) => budget.dispatch(id),
         get: (id) => budget.reservation(id),
         resolve: (id, state, evidenceDigest) =>

@@ -5,7 +5,8 @@ import { publicReport } from "../../../../packages/community/public-report.ts";
 import Hls from "hls.js";
 import { createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch } from "solid-js";
 import {
-  Avatar, Button, cn, createMediaQuery, IconArrowLeft, IconBroadcast, IconMicrophone, IconShareNetwork, Spinner,
+  Avatar, Button, cn, createMediaQuery, IconArrowLeft, IconBroadcast, IconMicrophone, IconShareNetwork,
+  Modal, ModalContent, ModalDescription, ModalFooter, ModalHeader, ModalTitle, Spinner,
   toast, Toaster, Type,
 } from "../design-system.ts";
 import {
@@ -71,6 +72,11 @@ export function LiveWatchPage(props: {
   readonly besideSidebar?: boolean;
   /** Shown while the live plays as it happens. A replay has none. */
   readonly chat?: LiveChat;
+  /** Owner-only Live controls: hide an ended replay, or pause/reopen chat. */
+  readonly ownerControls?: {
+    readonly hideReplay: (postId: string) => Promise<void>;
+    readonly setChatPaused: (postId: string, paused: boolean) => Promise<void>;
+  };
   readonly locale?: LocaleCode;
 }) {
   const locale = props.locale ?? liveStatusLocale();
@@ -84,6 +90,8 @@ export function LiveWatchPage(props: {
       : props.song === "reading" ? "loading" : "unavailable";
   const [measurements, setMeasurements] = createSignal<WatchMeasurements>({ stalls: 0 });
   const [muted, setMuted] = createSignal(true);
+  const [confirmHide, setConfirmHide] = createSignal<PublicLiveBroadcastView | null>(null);
+  const [hidingReplay, setHidingReplay] = createSignal(false);
   // The viewer's own connection: reads that failed in a row, and a player whose
   // requests failed after it had shown a picture. One late read is no loss, and
   // a live the host dropped says so itself.
@@ -753,8 +761,28 @@ export function LiveWatchPage(props: {
   const address = (current: PublicLiveBroadcastView) => new URL(current.postPath, location.origin).href;
   const menuRows = (): WatchMenuRow[] => {
     const current = broadcast(), href = publicReport(current?.reportUrl).reportUrl;
+    const owner = props.ownerControls;
     return [
       ...(state() === "ready" ? [{ label: t(muted() ? "unmute" : "mute"), run: () => setSound(!muted()) }] : []),
+      ...(current && owner && current.state === "live" ? [{
+        label: t(current.chatPaused ? "reopenChat" : "pauseChat"),
+        run: () => {
+          const next = !current.chatPaused;
+          void owner.setChatPaused(current.postId, next).then(
+            () => {
+              setBroadcast((prev) => prev && prev.postId === current.postId
+                ? (next ? { ...prev, chatPaused: true } : { ...prev, chatPaused: undefined })
+                : prev);
+              toast.success(t(next ? "chatPaused" : "chatReopened"));
+            },
+            () => toast.error(t("actionFailed")),
+          );
+        },
+      }] : []),
+      ...(current && owner && current.state === "ended" ? [{
+        label: t("hideReplay"),
+        run: () => setConfirmHide(current),
+      }] : []),
       // The page for reports knows nothing of this one, so the address goes along.
       ...(current && href ? [{
         label: t("report"), href, run: () => void navigator.clipboard?.writeText(address(current)).then(
@@ -1140,7 +1168,11 @@ export function LiveWatchPage(props: {
                       view={chatView}
                       words={chatWords}
                     />
-                    <LiveChatField chat={props.chat!} picture view={chatView} words={chatWords} />
+                    <Show when={!current().chatPaused && !props.chat?.paused?.()} fallback={
+                      <p class="rounded-full bg-black/60 px-3 py-1.5 text-sm font-medium text-white/90">{t("chatPaused")}</p>
+                    }>
+                      <LiveChatField chat={props.chat!} picture view={chatView} words={chatWords} />
+                    </Show>
                   </div>
                 </>
               )}
@@ -1202,6 +1234,8 @@ export function LiveWatchPage(props: {
                   chat={shownChat()}
                   class={cn("h-[83dvh]", ratio() > 1 ? "w-[300px]" : "w-[340px]")}
                   hostId={broadcast()?.authorId}
+                  paused={broadcast()?.chatPaused || shownChat().paused?.()}
+                  pausedLabel={t("chatPaused")}
                   view={chatView}
                   words={chatWords}
                 />
@@ -1212,6 +1246,49 @@ export function LiveWatchPage(props: {
       </Show>
       {/* Inside the app its own frame shows what was copied. */}
       <Show when={!props.besideSidebar}><Toaster /></Show>
+      <Modal
+        open={Boolean(confirmHide())}
+        onOpenChange={(open) => {
+          if (!open && !hidingReplay()) setConfirmHide(null);
+        }}
+      >
+        <ModalContent closeButtonDisabled={hidingReplay()} {...statusAttrs}>
+          <ModalHeader>
+            <ModalTitle>{t("hideReplayTitle")}</ModalTitle>
+            <ModalDescription>{t("hideReplayBody")}</ModalDescription>
+          </ModalHeader>
+          <ModalFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={hidingReplay()}
+              onClick={() => setConfirmHide(null)}
+            >
+              {t("cancel")}
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={hidingReplay()}
+              onClick={() => {
+                const target = confirmHide(), owner = props.ownerControls;
+                if (!target || !owner || hidingReplay()) return;
+                setHidingReplay(true);
+                void owner.hideReplay(target.postId).then(
+                  () => {
+                    setConfirmHide(null);
+                    toast.success(t("replayHidden"));
+                    props.onBack?.();
+                  },
+                  () => toast.error(t("actionFailed")),
+                ).finally(() => setHidingReplay(false));
+              }}
+            >
+              {hidingReplay() ? t("hidingReplay") : t("hideReplay")}
+            </Button>
+          </ModalFooter>
+        </ModalContent>
+      </Modal>
     </main>
   );
 }

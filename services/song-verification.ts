@@ -4,8 +4,9 @@ import { SCALAR_FIELD } from "../packages/rewards/very-proof.ts";
 import type { SongVerification } from "./song-engagement.ts";
 
 const purpose = "song-engagement";
-/** Time to get the app and scan. Shorter than the provider keeps a session open. */
-const lifetime = 300_000;
+/** Time to get the app, enroll and scan. Measured provider sessions stay open past 25 minutes. */
+const lifetime = 900_000;
+const maxOperations = 256;
 type Scope = Parameters<SongVerification>[0];
 
 export function songEngagementScope(communityId: string) {
@@ -26,12 +27,31 @@ interface Operation {
   accountId: string;
   command: string;
   expiresAt: number;
+  timer?: ReturnType<typeof setTimeout>;
   pending?: { id: string; launchUrl: string; challenge: string; key: Uint8Array };
+  inFlight?: number;
+  settled?: Promise<void>;
+  resolveSettled?: () => void;
   polling?: boolean;
   /** Proved by the provider, but no request has confirmed its authority since. */
   proved?: string;
   subject?: string;
   confirmed?: boolean;
+  /** Handed out for a write; retired on commit or evicted before idle pending scans. */
+  used?: boolean;
+  retiredByUse?: boolean;
+}
+
+function raceAbort(promise: Promise<void>, signal: AbortSignal) {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>(resolve => {
+    const done = () => {
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    signal.addEventListener("abort", done, { once: true });
+    void promise.finally(done);
+  });
 }
 
 /** Isolated, single-process adapter. No default provider or production binding.
@@ -49,28 +69,41 @@ export function songVerification(
   const operations = new Map<string, Operation>();
   const store = profile.membership;
   let retired = false;
+  const remove = (key: string, expected?: Operation) => {
+    const op = operations.get(key);
+    if (!op || (expected && op !== expected)) return;
+    clearTimeout(op.timer);
+    operations.delete(key);
+  };
+  const clearAll = () => {
+    for (const op of operations.values()) clearTimeout(op.timer);
+    operations.clear();
+  };
   const available = (community: string) => {
     if (!configured || community !== communityId) return false;
     try {
       if (store && (retired || store.current() !== true)) retired = true;
       if (!retired && profile.enabled() === true) return true;
     } catch { if (store) retired = true; }
-    operations.clear();
+    clearAll();
     return false;
   };
   const slot = (s: Scope) => hashJson([purpose, s.communityId, s.accountId, s.sessionHash, s.postId]);
   const active = (id: string) => {
     const op = operations.get(id);
     if (op && op.expiresAt > now()) return op;
-    operations.delete(id);
+    remove(id, op);
   };
   const check: SongVerification = async (s, signal) => {
     const id = slot(s), op = active(id);
     if (!op?.subject || s.purpose !== purpose || !available(s.communityId) || signal.aborted) return null;
     if (s.action !== "read" && (!op.confirmed || op.command !== s.command)) return null;
+    if (s.action !== "read") op.used = true;
     return { ...s, subject: op.subject, expiresAt: op.expiresAt,
-      current: () => !signal.aborted && available(s.communityId) && active(id) === op,
-      readBack: s.action === "read" ? () => { op.confirmed = true; } : undefined };
+      current: () => !signal.aborted && available(s.communityId) &&
+        (active(id) === op || (s.action !== "read" && !!op.retiredByUse && op.expiresAt > now())),
+      readBack: s.action === "read" ? () => { op.confirmed = true; } : undefined,
+      consumed: s.action !== "read" ? () => { op.retiredByUse = true; remove(id, op); } : undefined };
   };
   check.available = available;
   check.interact = async (s, step, signal, confirm) => {
@@ -79,32 +112,83 @@ export function songVerification(
     const id = slot(s);
     let op = active(id);
     if (step === "open" && op?.command !== s.command) {
-      // One open scan for each member, on whatever song or device.
+      // An opening or confirming unproved check of the same account is never discarded: wait for it to settle.
+      while (true) {
+        let busyOther: Operation | undefined;
+        const at = now();
+        for (const [key, other] of operations) {
+          if (other.expiresAt <= at) { remove(key, other); continue; }
+          if (other.accountId === s.accountId && !other.subject && (other.inFlight || other.polling) && other.settled) {
+            busyOther = other;
+            break;
+          }
+        }
+        if (!busyOther) break;
+        await raceAbort(busyOther.settled!, signal);
+        insist(!signal.aborted, "request_cancelled", 409);
+        insist(available(s.communityId), "verification_unavailable", 503);
+        op = active(id);
+        if (op?.command === s.command) break;
+      }
+    }
+    if (step === "open" && op?.command !== s.command) {
+      // Sweep expired entries and any idle unproved scan for this member.
+      const at = now();
       for (const [key, other] of operations)
-        if (other.accountId === s.accountId && !other.subject) operations.delete(key);
-      op = { accountId: s.accountId, command: s.command, expiresAt: now() + lifetime };
+        if (other.expiresAt <= at ||
+            (other.accountId === s.accountId && !other.subject && !other.proved && !other.inFlight && !other.polling))
+          remove(key, other);
+      // Bound idle/used checks to maxOperations: evict used first, then oldest idle pending.
+      // Never evict opening, confirming, polling, or proved-unused entries, and never refuse a member.
+      while (operations.size >= maxOperations) {
+        let victim: [string, Operation] | undefined;
+        for (const entry of operations) {
+          const [, other] = entry;
+          if (other.used && !other.inFlight && !other.polling) {
+            victim = entry;
+            break;
+          }
+        }
+        if (!victim) {
+          for (const entry of operations) {
+            const [, other] = entry;
+            if (!other.inFlight && !other.polling && !other.proved && !other.subject) {
+              victim = entry;
+              break;
+            }
+          }
+        }
+        if (!victim) break;
+        remove(victim[0], victim[1]);
+      }
+      // Always clear any prior entry's timer on this slot before overwriting.
+      remove(id);
+      op = { accountId: s.accountId, command: s.command, expiresAt: at + lifetime };
       operations.set(id, op);
-      // Bound retention even when the caller never comes back.
+      // Bound retention with a clearable timer even when the caller never comes back.
       const created = op;
-      AbortSignal.timeout(lifetime).addEventListener("abort", () => {
-        if (operations.get(id) === created) operations.delete(id);
-      }, { once: true });
+      created.timer = setTimeout(() => remove(id, created), lifetime);
+      created.timer.unref?.();
     } else {
       insist(op && op.command === s.command, "verification_changed", 409);
       if (step === "cancel") {
-        operations.delete(id);
+        remove(id, op);
         return { state: "cancelled" };
       }
       insist(op.subject || (op.pending && !op.polling), "verification_pending", 409);
     }
 
     const held = op;
-    const invalidate = () => { if (operations.get(id) === held) operations.delete(id); };
+    const invalidate = () => remove(id, held);
     // Nobody has seen the link of a first opening that fails, so the next one starts again.
     // After that a lost request or an outage ends nothing: the member may be scanning.
     const opening = step === "open" && !op.pending && !op.subject;
     const asking = step === "poll" && !op.subject;
     let ended = opening;
+    held.inFlight = (held.inFlight ?? 0) + 1;
+    if (held.inFlight === 1) {
+      held.settled = new Promise<void>(resolve => { held.resolveSettled = resolve; });
+    }
     if (opening) signal.addEventListener("abort", invalidate, { once: true });
     try {
       let opened: Operation["pending"];
@@ -125,6 +209,8 @@ export function songVerification(
           if (subject !== null) op.proved = subject;
         }
       } catch (error) {
+        if (!opening && error instanceof Error && error.message === "bridge_expired")
+          throw new CommunityError("verification_changed", 409);
         if (opening || (error instanceof Error && error.message === "provider_unavailable_or_invalid"))
           throw new CommunityError("verification_unavailable", 503);
         throw new CommunityError("verification_refused", 403);
@@ -145,7 +231,14 @@ export function songVerification(
       if (ended || (error instanceof CommunityError && error.status < 500 && error.code !== "request_cancelled")) invalidate();
       throw error;
     } finally {
+      held.inFlight = Math.max(0, (held.inFlight ?? 1) - 1);
       if (asking) op.polling = false;
+      if (held.inFlight === 0) {
+        const done = held.resolveSettled;
+        held.settled = undefined;
+        held.resolveSettled = undefined;
+        done?.();
+      }
       signal.removeEventListener("abort", invalidate);
     }
   };

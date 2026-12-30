@@ -4,7 +4,7 @@ import { sha256 } from "viem";
 import { communityRuntime } from "./community-runtime.ts";
 import { saveSongArtwork } from "../packages/community/song-artwork.ts";
 import { bindMemberAction, type AccountSession } from "../packages/community/accounts.ts";
-import { hashText, publicId } from "../packages/community/common.ts";
+import { CommunityError, hashText, publicId } from "../packages/community/common.ts";
 import {
   reserveSubmission,
   reserveOwnerSubmission,
@@ -588,4 +588,85 @@ test("a named retry of a committed cover returns the same stored version", async
   assert.equal(after.length, 1);
   assert.notEqual(after[0], before[0]);
   assert.deepEqual(new Uint8Array(await (await f.media.get(after[0]!))!.arrayBuffer()), Uint8Array.of(255, 216, 255, 224));
+});
+
+test("upload_in_progress reports remaining lease time as retryAfterMs and allows reclaim at expiry", async (t) => {
+  const f = await fixture();
+  t.after(() => f.dispose());
+  const row = await f.reserve("fixture-lease-retry-after");
+  await f.db
+    .prepare(
+      "UPDATE media_submissions SET upload_state='uploading',upload_lease='interrupted',upload_lease_until=?,object_key=? WHERE submission_id=?",
+    )
+    .bind(181_000, `staging/${row.submission_id}/interrupted`, row.submission_id)
+    .run();
+  await assert.rejects(
+    uploadAudio(f.db, f.media, f.session.account_id, row.submission_id, request(), 100_000),
+    (error: unknown) => {
+      assert.ok(error instanceof CommunityError);
+      assert.equal(error.status, 409);
+      assert.equal(error.code, "upload_in_progress");
+      assert.deepEqual(error.details, { retryAfterMs: 81_000 });
+      return true;
+    },
+  );
+  // Once the lease has expired, the next upload reclaims it and succeeds.
+  const result = await uploadAudio(
+    f.db,
+    f.media,
+    f.session.account_id,
+    row.submission_id,
+    request(),
+    181_000,
+  );
+  assert.deepEqual(result, { uploaded: true });
+});
+
+test("finishUpload succeeds when another call already reconciled the same stored object", async (t) => {
+  const f = await fixture();
+  t.after(() => f.dispose());
+  const row = await f.reserve("fixture-idempotent-finish");
+  let putDone!: () => void;
+  const putFinished = new Promise<void>((resolve) => {
+    putDone = resolve;
+  });
+  let releaseFirst!: () => void;
+  const waitBeforeFinish = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const pausedMedia = new Proxy(f.media, {
+    get(target, key) {
+      if (key === "put") {
+        return async (...args: Parameters<R2Bucket["put"]>) => {
+          const saved = await target.put(...args);
+          putDone();
+          await waitBeforeFinish;
+          return saved;
+        };
+      }
+      const value = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const first = uploadAudio(
+    f.db,
+    pausedMedia,
+    f.session.account_id,
+    row.submission_id,
+    request(),
+    1_000,
+  );
+  await putFinished;
+  // Second call reconciles the exact same R2 object via media.head before first enters finishUpload.
+  const second = await uploadAudio(
+    f.db,
+    f.media,
+    f.session.account_id,
+    row.submission_id,
+    request(),
+    2_000,
+  );
+  assert.deepEqual(second, { uploaded: true });
+  releaseFirst();
+  assert.deepEqual(await first, { uploaded: true });
 });

@@ -584,10 +584,14 @@ def witness(root, primary, live, mode, everything=False):
             if mode == "member-unconfirmed":
                 run("fixture_interrupted", ["member-proposal"], asking=True, interrupt="unconfirmed")
                 original = setup.sha256(key)
-                run("host_setup_ens_phone_changed", [], asking=True)
+                stopped = run("host_setup_ens_phone_interrupted", [], asking=True)
+                assert "interrupted" in stopped.report.get("next", "") and "new or emptied server" in stopped.report.get("next", "")
                 assert setup.sha256(key) == original and not selection.exists()
+                without_names = run("host_setup_ens_phone_interrupted", [], asking=False)
+                assert "interrupted" in without_names.report.get("next", "") and "new or emptied server" in without_names.report.get("next", "")
                 key.unlink()
-                run("host_setup_ens_phone_changed", [], asking=True)
+                gone = run("host_setup_ens_phone_interrupted", [], asking=True)
+                assert "interrupted" in gone.report.get("next", "")
                 assert not key.exists()
                 return
 

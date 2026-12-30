@@ -165,7 +165,7 @@ export function configureNamedMember(boot: CommunityClientConfig, load?: Actions
 }
 
 async function namedRequest(path: string, init: RequestInit, transport: typeof fetch) {
-  const read = path === "/api/session", logout = path === "/api/logout";
+  const read = path === "/api/session", logout = path === "/api/logout" || path === "/api/logout-all";
   const headers = new Headers(init.headers);
   if (logout && session && headers.get("x-csrf-token") === session.marker) headers.delete("x-csrf-token");
   if (init.credentials === "include" || (read
@@ -175,14 +175,15 @@ async function namedRequest(path: string, init: RequestInit, transport: typeof f
       [...headers.keys()].some(key => key !== "content-type")))
     throw new Error("Invalid named member request");
   const body = read ? {} : JSON.parse(init.body as string);
-  const action = read ? "session" : logout ? "logout" : path === "/api/auth/challenge" ? "challenge" : "verify";
+  const action = read ? "session" : path === "/api/logout-all" ? "logout-all" : path === "/api/logout" ? "logout"
+    : path === "/api/auth/challenge" ? "challenge" : "verify";
   const keys = action === "challenge" ? ["address"] : action === "verify" ? ["id", "signature"] : [];
   if (!body || Array.isArray(body) || typeof body !== "object" ||
       Object.keys(body).length !== keys.length || keys.some(key => typeof body[key] !== "string"))
     throw new Error("Invalid named member request");
   if (session && session.until <= Date.now()) forgetNamedSession();
   const current = session;
-  if (logout) forgetNamedSession();
+  if (path === "/api/logout") forgetNamedSession();
   const request = read ? attempt : ++attempt;
   if ((read || logout) && !current) return new Response(null, { status: 401 });
   const response = await transport(publicService + "/api/named/" + action, {
@@ -219,6 +220,15 @@ async function namedRequest(path: string, init: RequestInit, transport: typeof f
     save(current.token, view.expiresInMs);
     // This value fences stale UI commands locally. It never goes on the wire.
     if (globalThis.window?.pirateAddressGuard) return Response.json({ ...view, csrf: current.marker });
+  }
+  if (action === "logout-all") {
+    if (!response.ok) return response;
+    const confirmed = await response.clone().json().catch(() => null) as { signedOut?: unknown; everywhere?: unknown } | null;
+    if (confirmed?.signedOut === true && confirmed.everywhere === true) {
+      if (session === current) forgetNamedSession();
+      return response;
+    }
+    return Response.json({ error: "logout_all_unconfirmed" }, { status: 502 });
   }
   if (action !== "verify" || !response.ok) return response;
   const result = await response.json() as { token?: string; expiresInMs: number };
@@ -276,7 +286,7 @@ function sendMemberRequest(path: string, init: RequestInit, transport = fetch) {
   const guardedPublicRead = globalThis.window?.pirateAddressGuard &&
     (path === "/api/live/posts" || /^\/api\/public\/posts\/0x[a-f0-9]{64}\/audio$/.test(path) || (memberGeneration && publicAuthor(path)));
   if (scope && actions && tab && globalThis.window?.pirateAddressGuard && !guardedPublicRead && !publicRead(path) &&
-      !["/api/auth/challenge", "/api/auth/verify", "/api/session", "/api/logout"].includes(path))
+      !["/api/auth/challenge", "/api/auth/verify", "/api/session", "/api/logout", "/api/logout-all"].includes(path))
     return actions().then(({ postFromPage }) =>
       postFromPage(publicService, path, init, transport, tab, () => session));
 
@@ -303,7 +313,7 @@ function sendMemberRequest(path: string, init: RequestInit, transport = fetch) {
       }
     };
   }
-  if (scope && ["/api/auth/challenge", "/api/auth/verify", "/api/session", "/api/logout"].includes(path))
+  if (scope && ["/api/auth/challenge", "/api/auth/verify", "/api/session", "/api/logout", "/api/logout-all"].includes(path))
     return namedRequest(path, init, transport);
 
   // All public reads stay anonymous, including after a named sign-in.

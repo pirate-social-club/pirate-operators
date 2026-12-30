@@ -1,7 +1,7 @@
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import { buttonVariants } from "../design-system.ts";
 import type { LocaleCode } from "../locale.ts";
-import { mediaClient, MediaHttpError } from "../media/client.ts";
+import { mediaClient, mediaErrorText, MediaHttpError } from "../media/client.ts";
 import { createBrowserMediaStorage } from "../media/community-browser-storage.ts";
 import { isAccountRestricted } from "./account-restricted.ts";
 
@@ -32,6 +32,7 @@ export function FailedRecording(props: {
 }) {
   const text = words[props.locale];
   const [state, setState] = createSignal<keyof typeof text>("check", { ownedWrite: true });
+  const [notice, setNotice] = createSignal<string | undefined>(undefined, { ownedWrite: true });
   const stop = new AbortController();
   onCleanup(() => stop.abort());
   let checked: { account: string; expiresAt: number } | undefined;
@@ -42,10 +43,12 @@ export function FailedRecording(props: {
     if (!blocked) return;
     restrictions++;
     checked = undefined;
+    setNotice(undefined);
     setState(current => current === "retry" ? "check" : current);
   });
   const checkAccess = async () => {
     checked = undefined;
+    setNotice(undefined);
     setState("busy");
     await props.refreshAccount?.();
     if (!stop.signal.aborted) setState(Date.now() >= props.until ? "gone" : "check");
@@ -53,6 +56,7 @@ export function FailedRecording(props: {
   const act = async () => {
     const retry = state() === "retry";
     if (state() === "busy") return;
+    setNotice(undefined);
     const account = props.account?.(), csrf = props.csrf;
     if (Date.now() >= props.until) return setState("gone");
     if (isAccountRestricted()) return checkAccess();
@@ -109,6 +113,11 @@ export function FailedRecording(props: {
         // read and another press, even when the block has already ended.
         return checkAccess();
       }
+      if (error instanceof MediaHttpError && error.status === 429) {
+        checked = undefined;
+        setNotice(mediaErrorText(error.code));
+        return setState("check");
+      }
       setState(error instanceof MediaHttpError && [403, 404, 410].includes(error.status) ? "gone" : "unknown");
     }
   };
@@ -117,6 +126,9 @@ export function FailedRecording(props: {
       <div class="ms-13 pb-3" aria-live="polite">
         <Show when={!isAccountRestricted() && state() === "check" && props.account && !props.account()}>
           <p>{text.waiting}</p>
+        </Show>
+        <Show when={!isAccountRestricted() && notice()}>
+          <p>{notice()}</p>
         </Show>
         <Show when={state() === "check" || state() === "retry" || state() === "unknown"} fallback={text[state()]}>
           <button type="button" aria-describedby={`video_failed:${props.id}`} class={buttonVariants({ variant: "secondary" })} onClick={() => void act()}>

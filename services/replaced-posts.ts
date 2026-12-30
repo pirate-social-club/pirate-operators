@@ -339,13 +339,14 @@ export async function loseFiles(
  * posts are all settled asks the chain nothing. */
 export async function restoreReplacedPosts(
   ports: PostingPorts,
-  { clock = Date.now, history = async () => [], danceVerifier, transport, filesLost = async () => false }: {
+  { clock = Date.now, history = async () => [], danceVerifier, transport, filesLost = async () => false, onFeeBlocked }: {
     clock?: () => number;
     history?: () => Promise<readonly CommunityConfig[]>;
     danceVerifier?: Address;
     transport?: IpfsTransport;
     /** Whether a file of this song was in a bucket that is recorded as lost. */
     filesLost?: (jobId: string) => Promise<boolean>;
+    onFeeBlocked?: () => void;
   } = {},
 ) {
   const { client, db } = ports, address = ports.config.publisher,
@@ -472,7 +473,7 @@ export async function restoreReplacedPosts(
           // For another reason it has to be looked at from the beginning.
           return again.kind === "send" && again.reason !== decision.reason
             ? { kind: "wait", reason: "configuration_behind" } : again;
-        }, true);
+        }, true, onFeeBlocked);
     }
   } catch (error) {
     errors.push(error);

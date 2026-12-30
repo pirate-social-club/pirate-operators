@@ -15,9 +15,9 @@ class Installed(model["Server"]):
     installed_facts = Host.installed_facts
     verify_owner = Host.verify_owner
 
-    def release_tool(self, script, action, *, feed):
+    def release_tool(self, script, action, *, feed, seconds=None):
         return subprocess.run([node, preload, model["LINUX"] / script, action],
-                              input=feed, stdout=subprocess.PIPE, check=True)
+                              input=feed, stdout=subprocess.PIPE, check=True, timeout=seconds)
 
     def helper(self, action, **request):
         if action == "facts" and self.boot == 2:

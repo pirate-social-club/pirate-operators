@@ -76,6 +76,28 @@ test("a song goes on by itself after an outage of three hours", { timeout: 120_0
   } finally { await s.f.dispose(); }
 });
 
+// Failure modes for 10-minute repeats in the first two hours:
+// 1. After an hour-long outage ends inside the first two hours, the song waits up to an hour.
+// 2. More frequent repeats in the first two hours add a second quota charge.
+// 3. The day's schedule becomes unbounded or drifts far from 24 hours.
+test("a song recovers within ten minutes after an hour-long outage in the first two hours without a second charge", { timeout: 120_000 }, async () => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  try {
+    const over = outage(s), song = await s.song();
+    await s.f.runShared(song.id);
+    for (let m = 0; m < 70; m++) {
+      s.clock.offset += minutes(1);
+      await s.f.runShared(song.id);
+    }
+    over();
+    const charges = await s.read("quota_charges"), asked = s.sent.identifies;
+    await pass(s, song.id, 10);
+    assert.equal(s.sent.identifies, asked + 1);
+    assert.equal((await s.reservation(song.id)).state, "enrollment_pending");
+    assert.deepEqual(await s.read("quota_charges"), charges);
+  } finally { await s.f.dispose(); }
+});
+
 test("a song that gets no usable answer for a day ends, and nothing more is sent for it", { timeout: 120_000 }, async () => {
   const s = await stallFixture({ windowSeconds: DAYS });
   try {
@@ -89,7 +111,7 @@ test("a song that gets no usable answer for a day ends, and nothing more is sent
     assert.equal((await s.reservation(song.id)).state, "held");
     assert.equal(await s.gate(), null);
     const asked = s.sent.identifies;
-    assert.ok(asked > 20 && asked <= 32, `${asked} lookups in a day`);
+    assert.ok(asked > 20 && asked <= 40, `${asked} lookups in a day`);
     await pass(s, song.id, 3 * 60);
     assert.equal(s.sent.identifies, asked);
     assert.deepEqual(await s.read("quota_charges"), charges);

@@ -38,9 +38,10 @@ const refusal = (error: string, status: number) => () => Response.json({ error }
 const pending = () => Response.json({ state: "pending", launchUrl: "veros://verify?action=verify" });
 type Answer = (signal: AbortSignal) => Response | Promise<Response>;
 
-async function scan(device: "android" | "desktop" = "android") {
+async function scan(device: "android" | "desktop" = "android", options: { signal?: AbortSignal; pageSignal?: AbortSignal } = {}) {
   vi.spyOn(navigator, "userAgent", "get").mockReturnValue(device === "android" ? "Android" : "X11; Linux x86_64");
   const questions: AbortSignal[] = [], launches: string[] = [], result = vi.fn();
+  let opens = 0;
   let answer: Answer = pending;
   const host = document.body.appendChild(document.createElement("div"));
   let verify!: ReturnType<typeof createSongVerification>["verify"];
@@ -49,7 +50,10 @@ async function scan(device: "android" | "desktop" = "android") {
       transport: async (_url, init) => {
         const { verification } = JSON.parse(String(init!.body));
         if (verification === "cancel") return Response.json({ state: "cancelled" });
-        if (verification === "open") return pending();
+        if (verification === "open") {
+          opens++;
+          return pending();
+        }
         questions.push(init!.signal!);
         return answer(init!.signal!);
       } });
@@ -57,24 +61,25 @@ async function scan(device: "android" | "desktop" = "android") {
     return <steps.Sheet />;
   }, host);
   const id = "0x" + "1".repeat(64);
-  void verify({ communityId: id, postId: id, authorId: id, csrf: "fixture", signal: new AbortController().signal,
+  void verify({ communityId: id, postId: id, authorId: id, csrf: "fixture",
+    signal: options.signal ?? new AbortController().signal, pageSignal: options.pageSignal,
     current: () => true, command: { kind: "vote", vote: "up", commentId: null, version: 0, communityId: id,
       authorId: id, requestId: "fixture" } }).then(result, result);
   await vi.waitFor(() => { expect(dialog()).not.toBeNull(); expect(questions).toHaveLength(1); });
-  return { questions, launches, result, answers: (next: Answer) => { answer = next; } };
+  return { questions, launches, result, opens: () => opens, answers: (next: Answer) => { answer = next; } };
 }
 
-test("lost, failed and busy answers are asked again with a growing pause, for five minutes", async () => {
+test("lost, failed and busy answers are asked again with a growing pause, for fifteen minutes", async () => {
   const page = await scan();
   const faults: Answer[] = [refusal("verification_unavailable", 503), refusal("verification_pending", 409),
     () => new Response("<html>", { status: 502 }), async () => { throw new TypeError("Failed to fetch"); }];
   let turn = 0;
   page.answers(signal => faults[turn++ % faults.length]!(signal));
-  await vi.advanceTimersByTimeAsync(290_000);
+  await vi.advanceTimersByTimeAsync(890_000);
   expect(page.result).not.toHaveBeenCalled();
   expect(dialog()).not.toBeNull();
-  expect(page.questions.length).toBeGreaterThan(20);
-  expect(page.questions.length).toBeLessThan(35);
+  expect(page.questions.length).toBeGreaterThan(60);
+  expect(page.questions.length).toBeLessThan(90);
   page.answers(() => Response.json({ state: "complete" }));
   await vi.advanceTimersByTimeAsync(12_000);
   expect(page.result).toHaveBeenCalledExactlyOnceWith(true);
@@ -104,18 +109,42 @@ test("a phone back from the app asks at once and forgets the question it left", 
   expect(page.result).toHaveBeenCalledOnce();
 });
 
-test.each([["verification_refused", 403, true], ["verification_changed", 409, false]] as const)(
-  "%s ends the scan and says which end it was", async (error, status, refused) => {
+test.each([["verification_refused", 403, true, "Couldn’t check"], ["verification_changed", 409, false, "Scan timed out"]] as const)(
+  "%s keeps the sheet open with Try again and settles with ScanEnded", async (error, status, refused, heading) => {
     const page = await scan();
     page.answers(refusal(error, status));
     await vi.advanceTimersByTimeAsync(1500);
     await vi.waitFor(() => expect(page.result).toHaveBeenCalledOnce());
     expect(page.result.mock.calls[0]![0]).toBeInstanceOf(ScanEnded);
     expect(page.result.mock.calls[0]![0].refused).toBe(refused);
-    expect(dialog()).toBeNull();
+    expect(dialog()!.textContent).toContain(heading);
+    expect(action("Try again")).toBeTruthy();
     await vi.advanceTimersByTimeAsync(60_000);
     expect(page.questions).toHaveLength(2);
+    action("Back")!.click();
+    await vi.waitFor(() => expect(dialog()).toBeNull());
   });
+
+test("deadline abort from parent still keeps the sheet open with Try again until dismissed or retried", async () => {
+  const attemptStop = new AbortController();
+  const pageStop = new AbortController();
+  const page = await scan("android", { signal: attemptStop.signal, pageSignal: pageStop.signal });
+  attemptStop.abort("deadline");
+  await vi.waitFor(() => expect(dialog()!.textContent).toContain("Scan timed out"));
+  expect(action("Try again")).toBeTruthy();
+  // Leaving the song or account aborts pageSignal and closes the lingering sheet at once.
+  pageStop.abort();
+  await vi.waitFor(() => expect(dialog()).toBeNull());
+});
+
+test("a phone can show a QR code for a second phone and return without cancelling", async () => {
+  const page = await scan("android");
+  action("Scan with another phone")!.click();
+  await vi.waitFor(() => expect(dialog()!.querySelector("img")?.getAttribute("src")).toMatch(/^data:image\/png;base64,/));
+  action("Back")!.click();
+  await vi.waitFor(() => expect(action("Open Very.org app")).toBeTruthy());
+  expect(page.result).not.toHaveBeenCalled();
+});
 
 test("a phone without the app is led to its store, and the same scan stays open", async () => {
   const page = await scan();

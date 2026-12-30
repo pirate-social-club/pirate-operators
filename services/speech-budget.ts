@@ -39,8 +39,8 @@ export class SpeechBudget extends DurableObject<{
       },
     ));
   }
-  async reserve(input: SpeechReservationInput) {
-    return this.admission().reserve(input);
+  async reserve(input: SpeechReservationInput, proven?: boolean) {
+    return this.admission().reserve(input, proven);
   }
   async dispatch(requestId: string) {
     return this.admission().dispatch(requestId);
@@ -60,6 +60,9 @@ export class SpeechBudget extends DurableObject<{
     exhaustMemberDay = false,
   ) {
     return this.admission().resolve(requestId, state, evidenceDigest, exhaustMemberDay);
+  }
+  async forgiveFailedKaraokeTake(ticketId: string) {
+    return this.admission().forgiveFailedKaraokeTake(ticketId);
   }
   async claim() {
     check(!this.env.SPEECH_ADMISSION_CONFIG, "speech_admission_required");

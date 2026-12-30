@@ -91,6 +91,26 @@ test("Web2 /terms and /privacy serve plain editable pages in the community's nam
   assert.match(privacyText, /ElevenLabs/);
   assert.match(privacyText, /thirty days/i);
   assert.equal(/revoking enrollment/i.test(termsText), false);
+  // Telegram voice notes, public result lists, leaderboard, external sign-in,
+  // prize palm check, winners' names and withdrawn songs are disclosed in both languages.
+  assert.match(privacyText, /Voice messages sent to the Telegram bot also go to ElevenLabs with provider logging enabled, and Telegram keeps its own copy in the chat\./);
+  assert.match(privacyText, /clears the Telegram file handle after grading or after 24 hours, closes an open lesson after 30 days, and removes Telegram lesson history about 30 days after the lesson ends\./);
+  assert.match(privacyText, /تُرسل الرسائل الصوتية الموجهة إلى بوت Telegram أيضًا إلى ElevenLabs مع تفعيل السجلات لدى مقدّم الخدمة، ويحتفظ Telegram بنسخته الخاصة في المحادثة\./);
+  assert.match(privacyText, /يمسح مرجع الملف في Telegram بعد التقييم أو بعد 24 ساعة، ويغلق الدرس المفتوح بعد 30 يومًا، ويزيل سجل دروس Telegram بعد نحو 30 يومًا من انتهاء الدرس\./);
+  assert.match(termsText, /They and Dance verdicts are also readable as public lists without naming an address, and the song leaderboard shows signed-in members display names with streaks\./);
+  assert.match(termsText, /كما يمكن قراءتها وقراءة نتائج مراجعة الرقص كقوائم علنية من دون ذكر عنوان، وتعرض لوحة الصدارة للأغنية للأعضاء المسجّلين أسماء العرض مع سلاسل الأيام\./);
+  assert.match(privacyText, /These results are also readable as a public list without naming an address, and the song leaderboard shows signed-in members display names with streaks\./);
+  assert.match(privacyText, /and is also readable in a public list without naming an address\./);
+  assert.match(privacyText, /كما يمكن قراءة هذه النتائج كقائمة علنية من دون ذكر عنوان، وتعرض لوحة الصدارة للأغنية للأعضاء المسجّلين أسماء العرض مع سلاسل الأيام\./);
+  assert.match(privacyText, /ويمكن قراءتها أيضًا ضمن قائمة علنية من دون ذكر عنوان\./);
+  assert.match(privacyText, /Signing in loads an external account service \(account\.megaeth\.com\), which sees your visit\./);
+  assert.match(privacyText, /يحمّل تسجيل الدخول خدمة حسابات خارجية \(account\.megaeth\.com\)، فتطّلع على زيارتك\./);
+  assert.match(privacyText, /Claiming a prize also uses the Very\.org app and sends the check through Very\.org\./);
+  assert.match(privacyText, /وتستخدم المطالبة بجائزة تطبيق Very\.org أيضًا وترسل التحقق عبر Very\.org\./);
+  assert.match(privacyText, /Whoever runs the community sees prize winners' display names beside their wallet addresses\./);
+  assert.match(privacyText, /ويرى من يدير المجتمع أسماء العرض للفائزين بالجوائز إلى جانب عناوين محافظهم\./);
+  assert.match(privacyText, /Withdrawing a song hides it here and removes the site's stored files for it, but the public record and copies made elsewhere can remain\./);
+  assert.match(privacyText, /سحب أغنية يخفيها هنا ويزيل ملفاتها المحفوظة لدى الموقع، لكن سجلها العلني والنسخ التي أُخذت في أماكن أخرى قد تبقى\./);
 });
 
 test("communityFetch serves /terms and /privacy for Web2 deployments and rejects historical V4 policy routes", async () => {

@@ -81,9 +81,10 @@ export interface SupersededAnswer {
   music?:true;
 }
 const KEPT_BODY=16*1024, KEPT_BODIES=5;
-/** Waits before each repeat: quickly at first, then hourly, for a day in all.
- * Their number is the bound on repeats. */
-export const LOOKUP_REPEAT_DELAYS_MS:readonly number[]=[1,2,4,8,16,30,...Array<number>(23).fill(60)].map(m=>m*60_000);
+/** Waits before each repeat: quickly at first, every 10 minutes through the
+ * first two hours, then hourly, for a day in all. Their number is the bound
+ * on repeats. */
+export const LOOKUP_REPEAT_DELAYS_MS:readonly number[]=[1,2,4,8,...Array<number>(11).fill(10),...Array<number>(22).fill(60)].map(m=>m*60_000);
 export function supersededAnswers(saved:unknown):SupersededAnswer[] {
   const attempts=object(saved).attempts;
   if(attempts===undefined) return [];

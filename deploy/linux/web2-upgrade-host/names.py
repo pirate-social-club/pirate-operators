@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 from base import KEYS, Stop, digest, require, same, say
 
 LABEL = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-OPEN = 14 * 86400  # Seconds. The page renews an unused link by itself.
+OPEN = 1800  # Seconds to wait for the owner before releasing locks.
 
 
 def hns_name(name, hostname):
@@ -104,9 +104,20 @@ class Names:
         waiting = Stop("awaiting_names", 3, readThisFile=str(access))
         try:
             with h.updates.on(h.hold_updates):
-                done = h.release_tool("web2-host-names-cli.ts", "--action", "serve", "--request", config, check=False, seconds=OPEN)
+                if hasattr(h, "set_running"):
+                    h.set_running("awaiting_names", access)
+                try:
+                    done = h.release_tool("web2-host-names-cli.ts", "--action", "serve", "--request", config, check=False, seconds=OPEN)
+                finally:
+                    if hasattr(h, "set_running"):
+                        h.set_running("preparing")
         except KeyboardInterrupt:
             raise waiting from None
+        except Stop as error:
+            if error.reason == "command_timed_out":
+                raise Stop("awaiting_names", 3, readThisFile=str(access),
+                           next="The names page closed after waiting for the owner so backups and another run are not blocked. Repeat the command to open a fresh link.") from None
+            raise
         if done.returncode == 2:  # Closed before the owner finished.
             raise waiting
         code = re.search(rb'"error":"([a-z][a-z0-9_]{2,96})"', done.stderr)

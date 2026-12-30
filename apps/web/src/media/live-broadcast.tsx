@@ -1214,7 +1214,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
             <div class="flex min-h-0 min-w-0 flex-col justify-end gap-4" data-live-chat>
               <LiveChatMessages chat={client} picture view={view} words={chatWords}
                 class="me-16 max-h-[min(16.5rem,35dvh)] *:pt-6 [mask-image:linear-gradient(transparent,black_1.5rem)] [@media(max-height:500px)]:me-0" />
-              <LiveChatField chat={client} picture view={view} words={chatWords} />
+              <Show when={!client.paused?.()} fallback={
+                <p class="rounded-full bg-black/60 px-3 py-1.5 text-sm font-medium text-white/90">{chatWords.paused}</p>
+              }>
+                <LiveChatField chat={client} picture view={view} words={chatWords} />
+              </Show>
             </div>
           )}
         </Show>
@@ -1283,6 +1287,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
           {({ client, view }) => (
             <div class="contents" {...liveStatusLocaleAttrs(locale)}>
               <LiveChatPanel chat={client} view={view} words={chatWords}
+                paused={client.paused?.()} pausedLabel={chatWords.paused}
                 class="h-[420px] w-full max-w-[640px] @3xl:h-[calc(100dvh-4rem)] @3xl:w-[318px]" />
             </div>
           )}

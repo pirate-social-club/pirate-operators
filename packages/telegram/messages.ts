@@ -114,6 +114,8 @@ export interface TelegramOutbound {
   sessionId: string | null;
   notice: TelegramNoticeGuard | null;
   state: "pending" | "sending" | "unknown" | "sent" | "cancelled";
+  /** Explicit opt-in set at enqueue time for 10/30/60 min unconfirmed retries. */
+  longPauses?: true;
   tries: number;
   nextAt: number;
   messageId: number | null;

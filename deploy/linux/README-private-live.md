@@ -86,6 +86,13 @@ one test Live with a spending limit before anybody sells one.
    startup stamp and both lists of sites. A failed check leaves the
    application running. A separate writer on an ordinary site still
    receives only a reminder.
+
+   The site's own connection starts the reader and the author, so a site
+   that is down has neither. If it gives no answer for a minute, the
+   checks cover the files, the units and both sockets, and the command
+   says `private_live_not_running`. The upgrade is done only when both
+   programs run with the new version. A site that answers is refused
+   if one of them does not run, and `program` names it.
 4. Use the normal approved upgrade. Before admitting members, check the
    same community, name, certificate, address and private writer on the
    selected generation. The launcher requires a fresh peer lifetime and

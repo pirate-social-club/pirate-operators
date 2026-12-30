@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { packedLive } from "./fixtures/member-live.ts";
 import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
+import { web2Privacy, web2Terms } from "../../../services/web2-policy-pages.ts";
 import { catalogAuthorId, catalogPostId, catalogAudioPath, policy, wav } from "./community-fixture.ts";
 
 const { answer, publicKey } = JSON.parse(readFileSync("../../test/fixtures/phone-address.json", "utf8"));
@@ -118,13 +119,16 @@ async function phone(page: Page, host: string, missing?: RegExp, fallback = fals
     if (request.method() !== "GET" || headers.cookie || headers.authorization) return deny();
     if (request.isNavigationRequest()) {
       if (destination !== host || request.frame() !== page.mainFrame()) return deny();
-      if (path !== "/" && !rules.split("\n").some(line => {
-        const [pattern, to, status] = line.split(" ");
-        return to === "/index.html" && status === "200" && (pattern === path ||
-          (pattern.endsWith("*") && path.startsWith(pattern.slice(0, -1))));
-      })) return deny();
-      let body = await readFile(join(site, "index.html"), "utf8");
-      if (trial.withoutHints)
+      let target = path === "/" ? "/index.html" : "";
+      if (!target) {
+        const matched = rules.split("\n").map(line => line.split(" ")).find(([pattern, to, status]) =>
+          to && status === "200" && (pattern === path ||
+            (pattern.endsWith("*") && path.startsWith(pattern.slice(0, -1)))));
+        if (!matched) return deny();
+        target = matched[1]!;
+      }
+      let body = await readFile(join(site, target), "utf8");
+      if (trial.withoutHints && target === "/index.html")
         body = body.replace(/<link rel="(?:modulepreload|preload|preconnect)"[^>]*>/g, "");
       await transfer(body);
       return route.fulfill({ contentType: "text/html", body });
@@ -1733,3 +1737,401 @@ for (const activity of ["study", "sing", "missing", "dance"] as const)
     if (activity === "sing") await withWorklet(site, host, visit);
     else await visit(page);
   });
+
+test("public 429 and 503 skip forced proof while named calls verify address even without events", async ({ page }) => {
+  const visitor = await phone(page, host);
+  await page.goto(host + "/#/community");
+  await expect(page).toHaveTitle(name);
+  const proofs = () => visitor.reads.filter(path => path === proof).length;
+  const baseline = proofs();
+  const cors = { "access-control-allow-origin": host, "cache-control": "no-store" };
+  let publicMode: "ok" | "429" | "503" | "404" | "abort" = "ok";
+  let namedSent = 0;
+  await page.route(origin + "/api/public/community", route => {
+    if (publicMode === "abort") return route.abort("connectionreset");
+    if (publicMode !== "ok") return route.fulfill({ status: Number(publicMode), headers: cors, json: { error: "busy" } });
+    return route.fulfill({ status: 200, headers: cors, json: { communityId, name } });
+  });
+  await page.route(origin + "/api/named/**", route => {
+    namedSent++;
+    return route.fulfill({ status: 200, headers: cors, json: { ok: true } });
+  });
+  const call = (path: string, method = "GET") => page.evaluate(async ([url, verb]) => {
+    try { return (await window.pirateAddressGuard!(fetch, url, { method: verb, credentials: "omit" })).status; }
+    catch { return -1; }
+  }, [origin + path, method] as const);
+
+  // Public 429 and 503 do not force a new proof.
+  publicMode = "429";
+  expect(await call("/api/public/community")).toBe(429);
+  publicMode = "503";
+  expect(await call("/api/public/community")).toBe(503);
+  await pause(150);
+  expect(proofs()).toBe(baseline);
+  publicMode = "ok";
+
+  // Concurrent /api/named/ calls share one running proof check.
+  const beforeNamed = proofs();
+  const [a, b] = await page.evaluate(async base => {
+    const go = (p: string) => window.pirateAddressGuard!(fetch, base + p, { credentials: "omit" }).then(r => r.status);
+    return Promise.all([go("/api/named/actions/profile/owner"), go("/api/named/actions/uploads")]);
+  }, origin);
+  expect([a, b]).toEqual([200, 200]);
+  expect(proofs()).toBe(beforeNamed + 1);
+  namedSent = 0;
+
+  // Address reassigned without any event: login, action, and upload retry must
+  // never leave the page before proof fails and stops the tab.
+  for (const [label, path, method] of [
+    ["login", "/api/named/challenge", "POST"],
+    ["action", "/api/named/actions/profile/owner", "GET"],
+    ["upload retry", "/api/named/actions/uploads/11111111-1111-4111-8111-111111111111/audio", "PUT"],
+  ] as const) {
+    visitor.setReply({ ...answer, origin: "https://192.0.2.2" });
+    expect(await call(path, method), label).toBe(-1);
+    expect(namedSent, label + " left the page after address move").toBe(0);
+    await expect(page.getByText(failure, { exact: true })).toBeVisible();
+    visitor.setReply(answer);
+    await page.reload();
+    await expect(page).toHaveTitle(name);
+  }
+
+  // Public 404 when server moved still forces proof and stops at once.
+  const before404 = proofs();
+  visitor.setReply({ ...answer, origin: "https://192.0.2.2" });
+  publicMode = "404";
+  expect(await call("/api/public/community")).toBe(404);
+  await expect(page.getByText(failure, { exact: true })).toBeVisible();
+  expect(proofs()).toBeGreaterThan(before404);
+
+  // Public transport error when server moved still forces proof and stops at once.
+  visitor.setReply(answer);
+  publicMode = "ok";
+  await page.reload();
+  await expect(page).toHaveTitle(name);
+  const beforeAbort = proofs();
+  visitor.setReply({ ...answer, origin: "https://192.0.2.2" });
+  publicMode = "abort";
+  expect(await call("/api/public/community")).toBe(-1);
+  await expect(page.getByText(failure, { exact: true })).toBeVisible();
+  expect(proofs()).toBeGreaterThan(beforeAbort);
+
+  // Wrong communityId on /api/feed still stops at once.
+  visitor.setReply(answer);
+  publicMode = "ok";
+  await page.reload();
+  await expect(page).toHaveTitle(name);
+  await page.route(origin + "/api/feed", route => route.fulfill({
+    status: 200, headers: cors, json: { schema: "pirate.community-feed/1", communityId: "0x" + "0".repeat(64), posts: [] },
+  }));
+  expect(await call("/api/feed")).toBe(-1);
+  await expect(page.getByText(failure, { exact: true })).toBeVisible();
+});
+
+const packedScanCases = [
+  ["done", 0], ["done", 1], ["done", 2],
+  ["given-up", 0], ["given-up", 1], ["given-up", 2],
+  ["provider-over", 0], ["provider-over", 1],
+  ["provider-refused", 0], ["provider-refused", 1],
+  ["deadline", 0], ["return-after-deadline", 1], ["opening-hangs", 0],
+  ["signed-out", 1], ["blocked", 1], ["other-account", 1], ["song-left", 1],
+  ["failed-session-refresh", 1], ["late-post-end-read", 0],
+] as const;
+
+for (const [outcome, hops] of packedScanCases) {
+  test(`packed .eth palm scan table: ${outcome} (${hops} hops)`, async ({ page }) => {
+    const usesClock = outcome === "deadline" || outcome === "return-after-deadline" || outcome === "opening-hangs" || outcome === "late-post-end-read";
+    if (usesClock) await page.clock.install();
+    const authority = "0x" + "8".repeat(64);
+    const token = "a".repeat(64), otherToken = "b".repeat(64);
+    const authorId = "0x" + "3".repeat(64), otherAuthorId = "0x" + "4".repeat(64);
+    const secondPostId = "0x" + "7".repeat(64);
+    const cors = { "access-control-allow-origin": host, "cache-control": "no-store" };
+    await page.addInitScript(({ scope, value }) => {
+      Object.defineProperty(navigator, "userAgent", { configurable: true, get: () => "Mozilla/5.0 (Linux; Android 14)" });
+      sessionStorage.setItem("pirate.named-member.scope", JSON.stringify({ scope, until: Date.now() + 3_600_000 }));
+      sessionStorage.setItem("pirate.named-member.token", value);
+    }, { scope: JSON.stringify([host, communityId, canonicalOrigin, 2, authority]), value: token });
+    await practicePhone(page);
+    await page.route(origin + "/api/feed", route => route.fulfill({
+      headers: cors, json: {
+        schema: "pirate.community-feed/1", communityId,
+        posts: [packedSong(catalogPostId), { ...packedSong(secondPostId), manifest: { ...packedSong(secondPostId).manifest, title: "Second song" } }],
+      },
+    }));
+    const key = "A".repeat(43) + "=";
+    const launchUrl = "veros://verify?" + new URLSearchParams({ sessionId: "eth1", key, action: "verify" });
+    let sessionReads = 0, sessionFails = 0, blocked = false;
+    let verified = false, pollMode: "pending" | "complete" | "over" | "refused" = "pending";
+    let hangOpen = outcome === "opening-hangs", voted = false, score = 8;
+    let getCount = 0;
+    let releaseLateGet!: () => void;
+    const lateGet = new Promise<void>(resolve => { releaseLateGet = resolve; });
+    const steps: string[] = [];
+    await page.route(origin + "/api/named/session", route => {
+      sessionReads++;
+      if (sessionFails > 0) {
+        sessionFails--;
+        return route.fulfill({ status: 502, headers: cors, json: { error: "unavailable" } });
+      }
+      const auth = route.request().headers().authorization;
+      if (auth === "Bearer " + token)
+        return route.fulfill({ headers: cors, json: {
+          authenticated: true, communityId, generation: 2, authorId,
+          wallet: "0x" + "1".repeat(40), expiresInMs: 3_600_000, ...(blocked ? { blocked: true } : {}),
+        } });
+      if (auth === "Bearer " + otherToken)
+        return route.fulfill({ headers: cors, json: {
+          authenticated: true, communityId, generation: 2, authorId: otherAuthorId,
+          wallet: "0x" + "2".repeat(40), expiresInMs: 3_600_000,
+        } });
+      return route.fulfill({ status: 401, headers: cors, json: {} });
+    });
+    await page.route(origin + "/api/named/actions/posts/*/engagement*", async route => {
+      const request = route.request();
+      const postMatch = request.url().match(/\/posts\/(0x[0-9a-f]{64})\/engagement/);
+      const reqPost = postMatch?.[1] ?? catalogPostId;
+      const auth = request.headers().authorization;
+      const who = auth === "Bearer " + token ? authorId : auth === "Bearer " + otherToken ? otherAuthorId : "";
+      if (!who) return route.fulfill({ status: 401, headers: cors, json: {} });
+      if (request.method() === "GET") {
+        getCount++;
+        if (outcome === "late-post-end-read" && getCount === 2) {
+          await lateGet;
+          return route.fulfill({
+            headers: cors,
+            json: {
+              communityId, postId: reqPost, score: 11, viewerVote: null, voteVersion: 0,
+              commentCount: 0, comments: [], nextCursor: null,
+              viewer: { authorId: who, access: "verify" },
+            },
+          });
+        }
+        return route.fulfill({
+          headers: cors,
+          json: {
+            communityId, postId: reqPost, score: voted ? score + 1 : score,
+            viewerVote: voted ? "up" : null, voteVersion: voted ? 1 : 0,
+            commentCount: 0, comments: [], nextCursor: null,
+            viewer: { authorId: who, access: blocked ? "blocked" : verified && who === authorId ? "verified" : "verify" },
+          },
+        });
+      }
+      const body = request.postDataJSON();
+      if (body.verification) {
+        steps.push(body.verification);
+        if (body.verification === "open") {
+          if (hangOpen) return new Promise<void>(() => {});
+          return route.fulfill({ headers: cors, json: { state: "pending", launchUrl } });
+        }
+        if (body.verification === "poll") {
+          if (pollMode === "over") return route.fulfill({ status: 409, headers: cors, json: { error: "verification_changed" } });
+          if (pollMode === "refused") return route.fulfill({ status: 403, headers: cors, json: { error: "verification_refused" } });
+          if (pollMode !== "complete") return route.fulfill({ headers: cors, json: { state: "pending" } });
+          verified = true;
+          return route.fulfill({ headers: cors, json: { state: "complete" } });
+        }
+        return route.fulfill({ headers: cors, json: { state: "cancelled" } });
+      }
+      steps.push("vote:" + who);
+      voted = true;
+      return route.fulfill({ headers: cors, json: { requestId: body.requestId, targetId: reqPost } });
+    });
+
+    const bounce = async (mutate?: "clear" | "other", sleepPastMs?: number) => {
+      const before = sessionReads;
+      await page.evaluate(({ mutate, otherToken }) => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+        window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+        document.dispatchEvent(new Event("visibilitychange"));
+        if (mutate === "clear") sessionStorage.removeItem("pirate.named-member.token");
+        if (mutate === "other") sessionStorage.setItem("pirate.named-member.token", otherToken);
+      }, { mutate, otherToken });
+      if (sleepPastMs) await page.clock.setSystemTime(Date.now() + sleepPastMs);
+      await page.evaluate(() => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      if (mutate !== "clear" && !sleepPastMs) await expect.poll(() => sessionReads).toBeGreaterThan(before);
+    };
+
+    await page.goto(host + "/#song-" + catalogPostId);
+    const votesGroup = page.getByRole("group", { name: "Votes on Opening song", exact: true });
+    const up = votesGroup.getByRole("button", { name: "Upvote" });
+    await expect(up).toBeEnabled();
+    await up.click();
+
+    if (outcome === "opening-hangs") {
+      await expect.poll(() => steps).toContain("open");
+      await expect(page.getByRole("dialog", { name: "Waiting for Very.org" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Cancel" })).toBeVisible();
+      await expect(page.locator('button[aria-label="Upvote"]')).toBeDisabled();
+    } else {
+      await expect(page.getByRole("dialog", { name: "Scan your palm" })).toBeVisible();
+      if (outcome === "done" && hops === 0) {
+        await page.getByRole("button", { name: "Scan with another phone" }).click();
+        await expect(page.getByRole("img", { name: "QR code for the Very.org app" })).toBeVisible();
+        await page.getByRole("button", { name: "Back" }).click();
+        await expect(page.getByRole("button", { name: "Open Very.org app" })).toBeVisible();
+      }
+      await page.getByRole("button", { name: "Open Very.org app" }).click();
+      await expect(page.getByRole("dialog", { name: "Waiting for Very.org" })).toBeVisible();
+    }
+
+    score = 42;
+    if (outcome === "done") {
+      for (let i = 0; i < hops; i++) {
+        await bounce();
+        await expect(page.getByRole("dialog", { name: "Waiting for Very.org" })).toBeVisible();
+      }
+      pollMode = "complete";
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expect(up).toHaveAttribute("aria-pressed", "true");
+      await expect(votesGroup).toContainText("43");
+      expect(steps).not.toContain("cancel");
+      expect(steps).toContain("vote:" + authorId);
+    } else if (outcome === "given-up") {
+      for (let i = 0; i < hops; i++) await bounce();
+      await page.getByRole("button", { name: "Cancel" }).click();
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expect(up).toBeEnabled();
+      await expect(votesGroup).toContainText("42");
+      // Second scan after Cancel survives further hops and completes.
+      score = 60;
+      await up.click();
+      await expect(page.getByRole("dialog", { name: "Scan your palm" })).toBeVisible();
+      await page.getByRole("button", { name: "Open Very.org app" }).click();
+      for (let i = 0; i < Math.max(1, hops); i++) {
+        await bounce();
+        await expect(page.getByRole("dialog", { name: "Waiting for Very.org" })).toBeVisible();
+      }
+      pollMode = "complete";
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expect(up).toHaveAttribute("aria-pressed", "true");
+      await expect(votesGroup).toContainText("61");
+      expect(steps).toContain("vote:" + authorId);
+    } else if (outcome === "provider-over" || outcome === "provider-refused") {
+      for (let i = 0; i < hops; i++) await bounce();
+      pollMode = outcome === "provider-over" ? "over" : "refused";
+      await expect(page.getByRole("dialog", { name: outcome === "provider-over" ? "Scan timed out" : "Couldn’t check" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Try again" })).toBeVisible();
+      await page.getByRole("button", { name: "Back" }).click();
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expect(up).toBeEnabled();
+      await expect(votesGroup).toContainText("42");
+      expect(steps.some(s => s.startsWith("vote:"))).toBe(false);
+    } else if (outcome === "deadline" || outcome === "return-after-deadline") {
+      if (outcome === "return-after-deadline") await bounce(undefined, 901_000);
+      else await page.clock.fastForward(901_000);
+      await expect(page.getByRole("dialog", { name: "Scan timed out" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Try again" })).toBeVisible();
+      expect(steps.some(s => s.startsWith("vote:"))).toBe(false);
+      // Try again directly from the persistent expired sheet completes the original vote.
+      score = 65;
+      pollMode = "pending";
+      await page.getByRole("button", { name: "Try again" }).click();
+      await expect(page.getByRole("dialog", { name: "Scan your palm" })).toBeVisible();
+      pollMode = "complete";
+      await page.clock.fastForward(2000);
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expect(up).toHaveAttribute("aria-pressed", "true");
+      await expect(votesGroup).toContainText("66");
+    } else if (outcome === "opening-hangs") {
+      await page.clock.fastForward(36_000);
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expect(up).toBeEnabled();
+      await expect(votesGroup).toContainText("42");
+      expect(steps.some(s => s.startsWith("vote:"))).toBe(false);
+      hangOpen = false;
+      score = 65;
+      await up.click();
+      await expect(page.getByRole("dialog", { name: "Scan your palm" })).toBeVisible();
+      pollMode = "complete";
+      await page.clock.fastForward(2000);
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expect(up).toHaveAttribute("aria-pressed", "true");
+      await expect(votesGroup).toContainText("66");
+    } else if (outcome === "failed-session-refresh") {
+      // Fail the persisted pageshow refreshSession with 502 once; next poll recovers marker via recheck without reload.
+      sessionFails = 2;
+      await bounce();
+      await expect(page.getByRole("dialog", { name: "Waiting for Very.org" })).toBeVisible();
+      pollMode = "complete";
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expect(up).toHaveAttribute("aria-pressed", "true");
+      await expect(votesGroup).toContainText("43");
+      expect(steps).toContain("vote:" + authorId);
+    } else if (outcome === "late-post-end-read") {
+      await page.clock.fastForward(901_000);
+      await expect.poll(() => getCount).toBe(2);
+      await expect(page.getByRole("dialog", { name: "Scan timed out" })).toBeVisible();
+      await page.getByRole("button", { name: "Try again" }).click();
+      await expect(page.getByRole("dialog", { name: "Scan your palm" })).toBeVisible();
+      releaseLateGet();
+      await pause(150);
+      await expect(page.getByRole("dialog", { name: "Scan your palm" })).toBeVisible();
+      pollMode = "complete";
+      await page.clock.fastForward(2000);
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expect(votesGroup).toContainText("43");
+    } else if (outcome === "song-left") {
+      await page.evaluate(id => { location.hash = "song-" + id; }, secondPostId);
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      expect(steps.some(s => s.startsWith("vote:"))).toBe(false);
+    } else {
+      if (outcome === "blocked") blocked = true;
+      await bounce(outcome === "signed-out" ? "clear" : outcome === "other-account" ? "other" : undefined);
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      expect(steps.some(s => s.startsWith("vote:"))).toBe(false);
+    }
+  });
+}
+
+test("packed named site serves Terms, Privacy, web manifest and home-screen icons directly", async ({ page }) => {
+  const host = "https://community.eth.limo";
+  await phone(page, host);
+  await page.goto(host + "/");
+  await expect(page).toHaveTitle(name);
+
+  await expect(page.locator('link[rel="manifest"]')).toHaveAttribute("href", "/app/app.webmanifest");
+  await expect(page.locator('link[rel="apple-touch-icon"]')).toHaveAttribute("href", "/app/apple-touch-icon.png");
+  await expect(page.locator('link[rel="icon"]')).toHaveAttribute("href", "/app/icon-192.png");
+  const csp = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute("content");
+  expect(csp).toContain("manifest-src 'self'");
+
+  const manifest = await page.evaluate(async () => {
+    const response = await fetch("/app/app.webmanifest");
+    return { status: response.status, body: await response.json() };
+  });
+  expect(manifest.status).toBe(200);
+  expect(manifest.body).toMatchObject({
+    id: "/",
+    name: "community.hns1",
+    short_name: "community.hns1",
+    start_url: "/",
+    scope: "/",
+    display: "standalone",
+    background_color: "#0a0a0a",
+    theme_color: "#0a0a0a",
+  });
+  expect(manifest.body.icons).toHaveLength(3);
+  for (const iconPath of ["/app/icon-192.png", "/app/icon-512.png", "/app/icon-maskable-512.png", "/app/apple-touch-icon.png"]) {
+    const png = await readFile(join(site, iconPath));
+    expect(png.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")), iconPath).toBe(true);
+  }
+
+  for (const [path, heading, expected] of [
+    ["/terms", "Terms", web2Terms],
+    ["/privacy", "Privacy", web2Privacy],
+  ] as const) {
+    await page.goto(host + path);
+    await expect(page.getByRole("heading", { name: heading, exact: true })).toBeVisible();
+    await expect(page.locator("article")).toHaveText(expected);
+    const back = page.getByRole("link", { name: "Back", exact: true });
+    await expect(back).toHaveAttribute("href", "/");
+    await back.click();
+    await expect(page).toHaveURL(host + "/");
+    await expect(page).toHaveTitle(name);
+  }
+});

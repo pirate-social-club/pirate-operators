@@ -2,6 +2,7 @@ import { createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { IconCaretRight, Type } from "../../design-system.ts";
 import { liveStatusLocale, liveStatusLocaleAttrs } from "../../live-status-locale.ts";
 import { blockedAccountsFailedText, blockedAccountsHeading } from "../../live/account-restricted.ts";
+import { memberFetch } from "../../live/member-service.ts";
 import { recheckSessionOn401 } from "../../live/session-recheck.ts";
 import { fallbackUserName } from "../fallback-name.ts";
 import { fragmentNavigationHref } from "../routing.ts";
@@ -20,9 +21,9 @@ function BlockedList(props: { current: () => boolean; transport?: typeof fetch }
   onCleanup(() => controller.abort());
   const [accounts, setAccounts] = createSignal<BlockedAccount[]>([]), [failed, setFailed] = createSignal(false);
   onSettled(() => {
-    void (props.transport ?? fetch)("/api/profile/operator/blocked", {
+    void memberFetch("/api/profile/operator/blocked", {
       cache: "no-store", credentials: "same-origin", redirect: "error", signal, headers: { accept: "application/json" },
-    })
+    }, props.transport)
       .then((response) => {
         if (response.status === 401) return recheckSessionOn401().then(() => Promise.reject());
         return response.ok ? (response.json() as Promise<{ accounts?: unknown }>) : Promise.reject();

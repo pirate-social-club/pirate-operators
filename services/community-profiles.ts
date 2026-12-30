@@ -9,7 +9,7 @@ import {
   insist,
   jsonBody,
 } from "../packages/community/common.ts";
-import { accountBlock, blockedAccounts } from "./community-account-block.ts";
+import { accountBlock, blockedAccounts, memberVideosSwitch } from "./community-account-block.ts";
 import { removeProfileMedia } from "./community-profile-removal.ts";
 import type { MediaRoom } from "../packages/community-media/room.ts";
 import type { PublicSongView } from "../packages/community/application-api.ts";
@@ -104,6 +104,8 @@ export async function communityProfilesApi(
       }
       if (url.pathname === "/api/profile/operator/blocked")
         return reply(await blockedAccounts(request, ports));
+      if (url.pathname === "/api/profile/operator/member-videos")
+        return reply(await memberVideosSwitch(request, ports));
       const blockPath = /^\/api\/profile\/operator\/block\/(0x[0-9a-f]{64})$/.exec(
         url.pathname,
       );

@@ -1,11 +1,13 @@
 import { isBlocked } from "../community/blocks.ts";
 import { captureNativeBusiness } from "../community/native-business-binding.ts";
+import { forUnproven, isProven } from "../community/proven.ts";
 import {
   VIDEO_CONSENT,
   type MediaQuota,
   type MediaRecord,
   type MediaReviewWitness,
 } from "./contracts.ts";
+import { MEMBER_VIDEOS_STOPPED, memberVideosStopped } from "./member-videos.ts";
 import { PUBLIC_CLIP as publication, UNFINISHED_PUBLIC_REMOVAL } from "./public-removal.ts";
 import { MAX_MEDIA_BYTES, MediaError, PUBLIC_RETENTION_MS, requireMedia, UNSUBMITTED_TTL_MS } from "./validation.ts";
 
@@ -63,23 +65,35 @@ const waiting = "(state='publishing' AND json_extract(body,'$.waitingSince') IS 
 const turns = (now: number, communityId: string, quota?: Partial<MediaQuota>) => {
   const limit = quota?.perCommunityDaily ?? defaultQuota.perCommunityDaily;
   requireMedia(Number.isSafeInteger(limit) && limit > 0, "media_quota_unconfigured", 503);
-  const free = `max(0, ? - (SELECT count(*) FROM community_media
-    WHERE community_id=? AND json_extract(body,'$.storedAt') > ?))`;
   const due = `community_id=? AND ${waiting} AND json_extract(body,'$.waitingSince') <= ?`;
-  // The owner's own go in a row of their own, which reaches to the last place.
-  const row = (owners: boolean) => {
-    const mine = `${due} AND account_id IS ${owners ? "" : "NOT "}?`;
+  // Each group goes in a row of its own, which reaches to another last place:
+  // the owner's to the day's, and that of unproven members the least far.
+  const row = (owners: boolean, places: number, who = "") => {
+    const mine = `${due} AND account_id IS ${owners ? "" : "NOT "}?${who}`;
+    const free = `max(0, ${owners ? "?" : `CASE WHEN ${memberVideosStopped} THEN 0 ELSE ? END`}
+      - (SELECT count(*) FROM community_media
+        WHERE community_id=? AND json_extract(body,'$.storedAt') > ?))`;
     return {
       /** Every waiting one has a place, and there is one more. */
       spare: `(SELECT count(*) FROM community_media WHERE ${mine}) < ${free}`,
       sql: `SELECT id FROM (SELECT id FROM community_media WHERE ${mine}
         ORDER BY json_extract(body,'$.waitingSince'), id LIMIT ${free})`,
-      values: [communityId, now, quota?.owner ?? null, owners ? limit : forMembers(limit),
-        communityId, now - DAY_MS],
+      values: [communityId, now, quota?.owner ?? null, places, communityId, now - DAY_MS],
     };
   };
-  return { members: row(false), owner: row(true) };
+  const owner = row(true, limit), places = forMembers(limit);
+  if (!quota?.proofs) return { owner, members: [row(false, places)] };
+  const proven = isProven("community_media.community_id", "community_media.account_id");
+  return {
+    owner,
+    members: [row(false, places, ` AND ${proven}`), row(false, forUnproven(places), ` AND NOT ${proven}`)],
+  };
 };
+/** Whether the owner lets this video in at all. */
+const memberVideosOpen = (record: MediaRecord, quota?: AdmissionQuota) =>
+  record.purpose === "public-feed" && record.accountId !== quota?.owner
+    ? [{ code: MEMBER_VIDEOS_STOPPED, sql: `NOT ${memberVideosStopped}`, values: [] }]
+    : [];
 /** A claim survives withdrawal. Only the source precedes sealing. */
 const reservedSource = `(${erasing} AND json_extract(body,'$.claim') IS NOT NULL
   AND json_extract(body,'$.sealedAt') IS NULL AND json_extract(body,'$.sourceKey') IS NULL
@@ -135,7 +149,11 @@ function spaceLimit(
 /** Every reservation, arriving file, retry and Dance release meets these limits in
  * the statement that records it. Itself it does not count. Each names its own
  * refusal. None looks at a member's posted videos beyond today's, and a community that is over a limit keeps all it has. */
-export function mediaCapacity(record: MediaRecord, quota?: AdmissionQuota) {
+export function mediaCapacity(
+  record: MediaRecord,
+  quota?: AdmissionQuota,
+  first: { code: string; sql: string; values: (string | number)[] }[] = [],
+) {
   const { perAccount, perCommunity, perAccountDaily, perAccountDailyDances, bytesPerCommunity } = {
     ...defaultQuota,
     ...quota,
@@ -150,6 +168,7 @@ export function mediaCapacity(record: MediaRecord, quota?: AdmissionQuota) {
   const count = (where: string) =>
     `(SELECT count(*) FROM community_media WHERE community_id=? AND id<>? AND ${where}) < ?`;
   const limits = [
+    ...first,
     {
       code: "media_capacity_full_unfinished",
       sql: count(`account_id=? AND ${unfinished}`),
@@ -261,7 +280,7 @@ export class MediaRepository {
     quota?: AdmissionQuota,
     fence?: MediaReservationFence,
   ): Promise<MediaRecord> {
-    const capacity = mediaCapacity(record, quota);
+    const capacity = mediaCapacity(record, quota, memberVideosOpen(record, quota));
     // Without a file it takes only one of the member's own places. The others are
     // asked for here so that nobody sends a file in vain, and taken by takePlace.
     const guard = fence ? `AND (${fence.sql})` : "";
@@ -343,7 +362,8 @@ export class MediaRepository {
     quota?: AdmissionQuota,
   ): Promise<MediaRecord> {
     const sourceBytes = before.sourceKey ? 0 : before.sourceBytes;
-    const capacity = mediaCapacity({ ...before, sourceBytes, createdAt: now }, quota);
+    const capacity = mediaCapacity({ ...before, sourceBytes, createdAt: now }, quota,
+      memberVideosOpen(before, quota));
     try {
       return await this.save(before, changes, capacity);
     } catch (error) {
@@ -425,10 +445,20 @@ export class MediaRepository {
     quota?: Partial<MediaQuota>,
   ): MediaReservationFence {
     const { members, owner } = turns(now, this.communityId, quota);
-    const turn = record.accountId === quota?.owner ? owner : members;
-    return record.waitingSince !== undefined
-      ? { sql: `? IN (${turn.sql})`, values: [record.id, ...turn.values] }
-      : { sql: turn.spare, values: turn.values };
+    const rows = record.accountId === quota?.owner ? [owner] : members;
+    if (record.waitingSince !== undefined)
+      return {
+        sql: `(${rows.map((row) => `? IN (${row.sql})`).join(" OR ")})`,
+        values: rows.flatMap((row) => [record.id, ...row.values]),
+      };
+    const [turn, unproven] = rows;
+    // The proof is read when the place is taken, not before.
+    return unproven
+      ? {
+          sql: `CASE WHEN ${isProven("?", "?")} THEN ${turn!.spare} ELSE ${unproven.spare} END`,
+          values: [this.communityId, record.accountId, ...turn!.values, ...unproven.values],
+        }
+      : { sql: turn!.spare, values: turn!.values };
   }
   async allowed(fence: MediaReservationFence) {
     return !!(await this.db
@@ -439,9 +469,10 @@ export class MediaRepository {
   /** The first waiting videos whose turn it is. */
   async storageTurns(now: number, most: number, quota?: Partial<MediaQuota>) {
     const { members, owner } = turns(now, this.communityId, quota);
-    const rows = await this.db.prepare(`${owner.sql} UNION ALL ${members.sql} LIMIT ?`)
-      .bind(...owner.values, ...members.values, most).all<{ id: string }>();
-    return rows.results.map((row) => row.id);
+    const rows = [owner, ...members];
+    const { results } = await this.db.prepare(`${rows.map((row) => row.sql).join(" UNION ALL ")} LIMIT ?`)
+      .bind(...rows.flatMap((row) => row.values), most).all<{ id: string }>();
+    return results.map((row) => row.id);
   }
   /** Whether a member's upload of this size still fits, by the limit that refuses it. */
   hasSpace(sourceBytes: number, quota?: Partial<MediaQuota>) {

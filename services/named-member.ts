@@ -1,4 +1,5 @@
 import { bindNamedPayer } from "./live-payer.ts";
+import { captureExpired, type HostCapture } from "./community-live-health.ts";
 import { consumeOpening, namedTake } from "./named-karaoke.ts";
 import { actionPrefix, memberAction } from "../packages/community/member-actions.ts";
 import { getAddress, isAddress } from "viem";
@@ -42,34 +43,213 @@ export async function namedSocket(request: Request, db: D1Database, planId: stri
     { headers: { upgrade: "websocket" } });
 }
 
+function runningLiveTarget(method: string, name: string): { broadcastId?: string } | undefined {
+  if (method === "GET" && name === "live/active") return {};
+  const match = /^live\/broadcast\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(\/[^/]+|\/file\/[^/]+)?$/.exec(name);
+  if (!match) return undefined;
+  const suffix = match[2];
+  if (!suffix && method === "GET") return { broadcastId: match[1] };
+  if (method === "POST" && (suffix === "/resume" || suffix === "/heartbeat" || suffix === "/end"))
+    return { broadcastId: match[1] };
+  if (method === "PUT" && suffix?.startsWith("/file/")) return { broadcastId: match[1] };
+  return undefined;
+}
+
+async function hasRunningLive(
+  db: D1Database, communityId: string, target: { broadcastId?: string }, now: number, accountId?: string,
+): Promise<boolean> {
+  try {
+    const query = target.broadcastId
+      ? accountId
+        ? db.prepare(
+            `SELECT admission_state, broadcast_json FROM live_broadcasts
+             WHERE community_id=? AND broadcast_id=? AND account_id=? AND admission_state IN ('preparing','live')
+             LIMIT 1`,
+          ).bind(communityId, target.broadcastId, accountId)
+        : db.prepare(
+            `SELECT admission_state, broadcast_json FROM live_broadcasts
+             WHERE community_id=? AND broadcast_id=? AND admission_state IN ('preparing','live')
+             LIMIT 1`,
+          ).bind(communityId, target.broadcastId)
+      : accountId
+        ? db.prepare(
+            `SELECT admission_state, broadcast_json FROM live_broadcasts
+             WHERE community_id=? AND account_id=? AND admission_state IN ('preparing','live')`,
+          ).bind(communityId, accountId)
+        : db.prepare(
+            `SELECT admission_state, broadcast_json FROM live_broadcasts
+             WHERE community_id=? AND admission_state IN ('preparing','live')`,
+          ).bind(communityId);
+    const { results } = await query.all<{ admission_state: string; broadcast_json: string }>();
+    return results.some(row => {
+      const parsed = JSON.parse(row.broadcast_json) as { hostCapture?: HostCapture };
+      return !!parsed.hostCapture && !captureExpired(parsed.hostCapture, now);
+    });
+  } catch (error) {
+    if (error instanceof Error && /no such table:\s*live_broadcasts/i.test(error.message)) return false;
+    throw error;
+  }
+}
+
+async function readOwnedBroadcast(db: D1Database, communityId: string, broadcastId: string, accountId: string) {
+  try {
+    return await db.prepare(
+      `SELECT admission_state, broadcast_json FROM live_broadcasts
+       WHERE community_id=? AND broadcast_id=? AND account_id=?
+       LIMIT 1`,
+    ).bind(communityId, broadcastId, accountId).first<{ admission_state: string; broadcast_json: string }>();
+  } catch (error) {
+    if (error instanceof Error && /no such table:\s*live_broadcasts/i.test(error.message)) return null;
+    throw error;
+  }
+}
+
+function broadcastIsRunning(row: { admission_state: string; broadcast_json: string } | null, now: number) {
+  if (!row || (row.admission_state !== "live" && row.admission_state !== "preparing")) return false;
+  const parsed = JSON.parse(row.broadcast_json) as { hostCapture?: HostCapture };
+  return !!parsed.hostCapture && !captureExpired(parsed.hostCapture, now);
+}
+
 export async function namedAction(
   request: Request, db: D1Database, planId: string, security: Headers,
-  settled: () => Promise<CommunityConfig>, now: () => number, dispatch: (request: Request) => Promise<Response>,
+  settled: () => Promise<CommunityConfig>, now: () => number,
+  dispatch: (request: Request, options?: { noRunningLiveCache?: boolean }) => Promise<Response>,
   readBoard?: (postId: string, origin: string, recheck: () => Promise<void>) => Promise<Response>,
+  runningLive?: { peek: () => CommunityConfig | undefined; read: () => Promise<CommunityConfig> },
 ) {
   const url = new URL(request.url), path = url.pathname + url.search;
+  const liveOwner = request.method === "GET" && !url.search && path.startsWith(actionPrefix)
+    ? /^live\/broadcast\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/owner$/.exec(path.slice(actionPrefix.length))
+    : null;
+  if (liveOwner) {
+    insist(/^Bearer [a-f0-9]{64}$/.test(request.headers.get("authorization") ?? ""), "session_required", 401);
+    await emptyBody(request);
+    const { page, scope } = namedAuthority(request, planId, settled);
+    const contextOf = (config: CommunityConfig) => {
+      const ctx = {
+        communityId: config.communityId, origin: scope(config), config, service: config.app.origin,
+        generation: config.configurationRevision,
+      };
+      security.set("access-control-allow-origin", page);
+      security.set("cache-control", "no-store");
+      security.set("vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
+      security.set("content-type", "application/json");
+      return ctx;
+    };
+    const settledContext = async () => contextOf(await settled());
+    const broadcastId = liveOwner[1]!;
+    const kept = runningLive?.peek();
+    let context: ReturnType<typeof contextOf>;
+    let session: Awaited<ReturnType<typeof namedAccountSession>>;
+    let running = false;
+    if (kept) {
+      context = contextOf(kept);
+      session = await namedAccountSession(request, db, context, now(), "action", {});
+      const row = await readOwnedBroadcast(db, context.communityId, broadcastId, session.account_id);
+      running = broadcastIsRunning(row, now());
+      if (running) {
+        const current = contextOf(await runningLive!.read());
+        if (current.origin !== context.origin) {
+          context = current;
+          session = await namedAccountSession(request, db, context, now(), "action", {});
+        } else {
+          context = current;
+        }
+      } else {
+        const fresh = await settledContext();
+        if (fresh.origin !== context.origin) {
+          context = fresh;
+          session = await namedAccountSession(request, db, context, now(), "action", {});
+        } else {
+          context = fresh;
+        }
+        insist(row !== null, "live_broadcast_not_found", 404);
+      }
+    } else {
+      context = await settledContext();
+      session = await namedAccountSession(request, db, context, now(), "action", {});
+      const row = await readOwnedBroadcast(db, context.communityId, broadcastId, session.account_id);
+      insist(row !== null, "live_broadcast_not_found", 404);
+      running = broadcastIsRunning(row, now());
+    }
+    return new Response(
+      JSON.stringify({ communityId: context.communityId, accountId: session.account_id, running }),
+      { status: 200, headers: security },
+    );
+  }
   const route = memberAction(path, request.method, request.headers);
   insist(route && path.startsWith(actionPrefix), "not_found", 404);
   const name = path.slice(actionPrefix.length);
   const board = /^posts\/(0x[0-9a-f]{64})\/leaderboard$/.exec(name);
   if (board) insist(readBoard && request.url === url.origin + url.pathname, "not_found", 404);
+  const target = runningLive ? runningLiveTarget(route.method, name) : undefined;
   const { page, authority, scope } = namedAuthority(request, planId, settled);
-  const context = await authority();
-  security.set("access-control-allow-origin", page);
-  security.set("cache-control", "no-store");
-  security.set("vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
-  if (board) await emptyBody(request);
+  const contextOf = (config: CommunityConfig) => {
+    const ctx = {
+      communityId: config.communityId, origin: scope(config), config, service: config.app.origin,
+      generation: config.configurationRevision,
+    };
+    security.set("access-control-allow-origin", page);
+    security.set("cache-control", "no-store");
+    security.set("vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
+    return ctx;
+  };
+  const settledContext = async () => contextOf(await settled());
+  const kept = target ? runningLive!.peek() : undefined;
+  let context: ReturnType<typeof contextOf>;
   if (request.method === "OPTIONS") {
+    context = kept && await hasRunningLive(db, kept.communityId, target!, now())
+      ? contextOf(kept)
+      : await settledContext();
+    if (board) await emptyBody(request);
     security.set("access-control-allow-methods", route.method);
     security.set("access-control-allow-headers", route.fields.join(", "));
     return new Response(null, { status: 204, headers: security });
   }
-  // Keep the original bearer request. A forwarded action carries a cached principal.
-  if (board && readBoard) return readBoard(board[1], context.origin, async () => {
-    insist((await authority()).origin === context.origin, "community_authority_changed", 409);
-  });
   const payer = name.startsWith("payer/");
-  const session = payer ? undefined : await namedAccountSession(request, db, context, now(), "action", route);
+  let session: Awaited<ReturnType<typeof namedAccountSession>> | undefined;
+  let noRunningLiveCache = false;
+  if (kept) {
+    context = contextOf(kept);
+    session = payer ? undefined : await namedAccountSession(request, db, context, now(), "action", route);
+    if (session && await hasRunningLive(db, context.communityId, target!, now(), session.account_id)) {
+      const current = contextOf(await runningLive!.read());
+      if (current.origin !== context.origin) {
+        context = current;
+        session = await namedAccountSession(request, db, context, now(), "action", route);
+      } else {
+        context = current;
+      }
+    } else {
+      noRunningLiveCache = true;
+      const fresh = await settledContext();
+      if (fresh.origin !== context.origin) {
+        context = fresh;
+        session = payer ? undefined : await namedAccountSession(request, db, context, now(), "action", route);
+      } else {
+        context = fresh;
+      }
+      if (target?.broadcastId && session)
+        insist(await readOwnedBroadcast(db, context.communityId, target.broadcastId, session.account_id) !== null, "live_broadcast_not_found", 404);
+    }
+  } else {
+    context = await settledContext();
+    if (board) await emptyBody(request);
+    if (board && readBoard) {
+      return readBoard(board[1], context.origin, async () => {
+        insist((await authority()).origin === context.origin, "community_authority_changed", 409);
+      });
+    }
+    session = payer ? undefined : await namedAccountSession(request, db, context, now(), "action", route);
+    if (target) {
+      const running = !!session && await hasRunningLive(db, context.communityId, target, now(), session.account_id);
+      if (!running) {
+        noRunningLiveCache = true;
+        if (target.broadcastId && session)
+          insist(await readOwnedBroadcast(db, context.communityId, target.broadcastId, session.account_id) !== null, "live_broadcast_not_found", 404);
+      }
+    }
+  }
   const headers = new Headers({ origin: context.service, accept: route.answer.type });
   for (const field of route.fields)
     if (field !== "authorization") headers.set(field, request.headers.get(field)!);
@@ -96,7 +276,7 @@ export async function namedAction(
   } else {
     bindNamedPayer(inner, page, context.origin, request.headers.get("authorization")?.slice(7));
   }
-  let response = await dispatch(inner);
+  let response = await dispatch(inner, noRunningLiveCache ? { noRunningLiveCache: true } : undefined);
   if (session && response.ok && (url.pathname === actionPrefix + "karaoke/tickets" || url.pathname === actionPrefix + "karaoke/attempt"))
     response = await namedTake(response, db, context, session, now);
   insist(response.status < 300 || response.status >= 400, "invalid_member_response", 502);
@@ -115,7 +295,7 @@ export async function namedMember(
 ) {
   const { page, authority } = namedAuthority(request, planId, settled);
   const context = await authority();
-  const needsToken = action === "session" || action === "logout";
+  const needsToken = action === "session" || action === "logout" || action === "logout-all";
   if (request.method === "OPTIONS") {
     const requested = request.headers.get("access-control-request-headers")?.toLowerCase()
       .split(",").map(name => name.trim()).sort().join(",");
@@ -157,18 +337,26 @@ export async function namedMember(
   }
   exact(body, fields);
   insist(needsToken, "not_found", 404);
-  const session = await namedAccountSession(request, db, context, now(), action);
-  if (action === "logout") {
-    await db.prepare("DELETE FROM community_sessions WHERE session_hash=?").bind(session.session_hash).run();
-    return reply({ signedOut: true });
+  const session = await namedAccountSession(request, db, context, now(), action === "logout-all" ? "logout" : action);
+  if (action === "logout" || action === "logout-all") {
+    const everywhere = action === "logout-all";
+    await (everywhere
+      ? db.prepare("DELETE FROM community_sessions WHERE account_id=? AND community_id=?")
+          .bind(session.account_id, context.communityId)
+      : db.prepare("DELETE FROM community_sessions WHERE session_hash=?")
+          .bind(session.session_hash)
+    ).run();
+    return reply(everywhere ? { signedOut: true, everywhere: true } : { signedOut: true });
   }
   const live = host(session.wallet, context.config);
+  const ownerModeration = !session.blocked && context.config.controller.toLowerCase() === session.wallet.toLowerCase();
   return reply({
     ...(live.liveHost && { ...live, liveRemainingMs: namedSignInEnd(session) - now() }),
     authenticated: true, communityId: context.communityId, generation: context.generation,
     authorId: session.author_id,
     mossAddress: session.wallet, expiresAt: session.expires_at, expiresInMs: session.expires_at - now(),
     csrf: "", creator: null, pendingConnection: null, publicResults: "unavailable",
+    sessionActions: ["logout-all", ...(ownerModeration ? ["owner-moderation"] : [])],
     ...(session.blocked && { blocked: true }),
     publisher: !session.blocked && await publisher(session.account_id, session.wallet),
   });

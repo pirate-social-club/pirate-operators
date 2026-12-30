@@ -252,6 +252,15 @@ export function drawingSender(
   }
 
   return {
+    async drawingBudget() {
+      return chain(async () => {
+        await requireChain();
+        const latest = await client.getBlock({ blockTag: "latest" });
+        const sample = drawingTransaction(wallet, Number.MAX_SAFE_INTEGER - 1, `0x${"ff".repeat(32)}`);
+        const { balance, cost } = await budget(sample, latest.number);
+        return { balance, unitCost: 3n * cost };
+      });
+    },
     async remainingDrawings() {
       return chain(async () => {
         await requireChain();
@@ -280,8 +289,7 @@ export function drawingSender(
       rewardId(input.offerId);
       bytes32(input.programId);
       const replacing = input.replaces !== undefined;
-      const fees = replacing ? replacementFees : currentFees;
-      const tx = drawingTransaction(wallet, Number(nonce), bytes32(input.commitment), fees);
+      const mayRaise = replacing || input.kind === "seal" || input.kind === "miss";
       const seen = await chain(async () => {
         await requireChain();
         const safe = await client.getBlock({ blockTag: "safe" });
@@ -296,8 +304,11 @@ export function drawingSender(
         // Delegated or deployed code would run on a self-call.
         const code = await client.request({ method: "eth_getCode", params: [wallet, "latest"] });
         insist(code === "0x", "drawing_wallet_has_code", 503);
-        insist(typeof latest.baseFeePerGas === "bigint" && latest.baseFeePerGas <= fees.maxFeePerGas,
-          "drawing_fee_ceiling", 503);
+        insist(typeof latest.baseFeePerGas === "bigint", "drawing_fee_ceiling", 503);
+        const fees = replacing || (mayRaise && latest.baseFeePerGas > currentFees.maxFeePerGas)
+          ? replacementFees : currentFees;
+        insist(latest.baseFeePerGas <= fees.maxFeePerGas, "drawing_fee_ceiling", 503);
+        const tx = drawingTransaction(wallet, Number(nonce), bytes32(input.commitment), fees);
         const { balance, cost } = await budget(tx, latest.number);
         insist(balance >= (input.kind === "open" && !replacing ? 3n : 1n) * cost,
           "drawing_balance_low", 503);
@@ -306,7 +317,7 @@ export function drawingSender(
         insist(estimate > 0n && estimate <= DRAWING_GAS, "drawing_gas_ceiling", 503);
         const again = await client.getBlock({ blockNumber: safe.number });
         insist(again.hash === bytes32(safe.hash), "drawing_chain_reorganized", 503);
-        return { safeMs: Number(safe.timestamp) * 1000, latestMs: Number(latest.timestamp) * 1000 };
+        return { safeMs: Number(safe.timestamp) * 1000, latestMs: Number(latest.timestamp) * 1000, tx };
       });
       // Last, so the stored state is as close to the signature as possible.
       const bounds = await ports.authorize(input);
@@ -315,7 +326,7 @@ export function drawingSender(
       // Safe time only advances. Past the deadline with this nonce still unused,
       // no timely seal exists or can be mined, so a marker cannot void one.
       else insist(now() >= bounds.afterMs && seen.safeMs >= bounds.afterMs, "drawing_miss_early", 409);
-      const raw = await ports.sign(tx);
+      const raw = await ports.sign(seen.tx);
       const hash = keccak256(raw);
       await checkRaw(wallet, hash, raw);
       return { hash, raw };

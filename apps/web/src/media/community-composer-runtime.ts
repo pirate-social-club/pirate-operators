@@ -31,6 +31,7 @@ import {
   STILL_FINISHING,
   type CommunitySongDraft,
   type SongReleaseInput,
+  type UploadLeaseWait,
 } from "./community-song-controller.ts";
 import type { SongUploadProgress } from "./reference/src/features/posts/post-composer/types.ts";
 import { savedGeniusLink, withTriviaDraft } from "./trivia-draft.ts";
@@ -54,6 +55,7 @@ export interface CommunityRuntimeOptions {
   transport?: typeof fetch;
   observeIntervalMs?: number;
   requestTimeoutMs?: number;
+  uploadWait?: UploadLeaseWait;
 }
 export function communityAuthorityKey(context: CommunityHostContext | null) {
   try {
@@ -242,6 +244,7 @@ export function createCommunityComposerRuntime(
         onProgress: (percent) => {
           if (active()) setUploadProgress(percent);
         },
+        uploadWait: options.uploadWait,
       });
     } catch {
       setFault(

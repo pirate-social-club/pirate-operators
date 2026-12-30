@@ -16,7 +16,7 @@ import { ErrorState } from "../../ui/error-state.tsx";
 import { CouldNotLoad, SignedOut } from "../../ui/page-states.tsx";
 import { ListSkeleton } from "../../ui/list-skeleton.tsx";
 import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted } from "../../live/account-restricted.ts";
-import { wordsAttrs } from "../../live-status-locale.ts";
+import { liveStatusLocale, liveStatusLocaleAttrs, wordsAttrs } from "../../live-status-locale.ts";
 const publicHref = (id: string) => "/#profile-" + id;
 
 const settingsRowClass =
@@ -395,6 +395,32 @@ export function CommunityAccountSettings(
                   : "Sign out"}
               </span>
             </button>
+            <Show when={props.logoutAll}>
+              {(logoutAll) => {
+                const locale = liveStatusLocale();
+                return (
+                  <button
+                    type="button"
+                    class={settingsRowClass}
+                    {...liveStatusLocaleAttrs(locale)}
+                    disabled={pending()}
+                    onClick={() =>
+                      void run(
+                        logoutAll(),
+                        locale === "ar" ? "تعذر تسجيل الخروج. حاول مجدداً." : "That didn’t work. Try again.",
+                        "sign-out-all",
+                      )
+                    }
+                  >
+                    <span>
+                      {pending() && pendingAction() === "sign-out-all"
+                        ? (locale === "ar" ? "جارٍ تسجيل الخروج…" : "Signing out…")
+                        : (locale === "ar" ? "تسجيل الخروج من كل الأجهزة" : "Sign out everywhere")}
+                    </span>
+                  </button>
+                );
+              }}
+            </Show>
           </Show>
         </div>
 
