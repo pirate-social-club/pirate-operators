@@ -7,7 +7,7 @@ import {
 } from "./manage-names.tsx";
 import type { FindRecipient } from "./names-parts.tsx";
 import { findPerson } from "./names-story-people.ts";
-import { priceRange, type LengthPrices, type PremiumName, type UsernameTld } from "./names-model.ts";
+import { priceRange, tokenAmount, type LengthPrices, type PremiumName, type UsernameTld } from "./names-model.ts";
 
 const meta = {
   title: "Community/Flows/Usernames in Manage (planned)",
@@ -91,7 +91,16 @@ function Manage(props: {
             coin={props.coin === false ? undefined : "$HARBOR"} percents={percents()}
             onSave={props.look ? undefined : (next, fees) => { setPrices(next); setPercents(fees); setPage("tld"); }} />
         : page() === "gift" ? <GiftNamePage find={props.find ?? findPerson} tld={open()} label={props.gift?.label} to={props.gift?.to} onGift={() => setPage("tld")}
-            after={(label) => { const price = premium().find((one) => one.label === label)?.price ?? prices()[Math.max(0, 8 - [...label].length)]; return label && price ? price.after ?? price.first : undefined; }} />
+            after={(label) => {
+              const length = [...label].length;
+              const special = premium().find((one) => one.label === label);
+              const price = special?.price ?? prices()[Math.max(0, 8 - length)];
+              if (!label || !price || price.off || price.varies) return undefined;
+              const first = tokenAmount(price.first);
+              if (first === null || (first === 0n && (special || length < 8))) return undefined;
+              if (price.after === undefined) return price.first;
+              return tokenAmount(price.after) === null ? undefined : price.after;
+            }} />
         : page() === "premium" ? <PremiumNamesPage tld={open()} names={premium()} adding={props.adding}
             onSave={props.look ? undefined : (names) => { setPremium(names); setPage("tld"); }} />
         : page() === "reserved" ? <ReservedNamesPage tld={open()} own="club" names={reserved()} ownOpen={props.addressOpen} onReserveOwn={() => {}}
