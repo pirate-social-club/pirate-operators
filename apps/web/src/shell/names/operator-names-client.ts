@@ -115,7 +115,10 @@ export interface OperatorPolicyResponse {
   readonly tld: string;
   readonly displayTld: string;
   readonly retired: boolean;
+  readonly enrollmentEpoch?: number;
+  readonly operator?: string | null;
   readonly entranceLabel: string | null;
+  readonly entranceProtectionDrift?: boolean | null;
   readonly safeBlockNumber: string | null;
   readonly safeBlockHash: string | null;
   readonly authorityStatus: OperatorAuthorityStatus;
@@ -127,6 +130,120 @@ export interface OperatorPolicyResponse {
   readonly hasExtraTiers: boolean | null;
   readonly distinctLongRenewals: boolean | null;
 }
+
+export interface OperatorWriteReview {
+  readonly operator: string;
+  readonly enrollmentEpoch: number;
+  readonly safeBlockNumber: string;
+  readonly safeBlockHash: string;
+}
+
+export interface OperatorWritePricePair {
+  readonly primary: string;
+  readonly renewal: string;
+}
+
+export interface OperatorWritePremiumChange {
+  readonly label: string;
+  readonly price: OperatorWritePricePair | null;
+}
+
+export interface OperatorWriteReservationChange {
+  readonly label: string;
+  readonly claimant: string | null;
+}
+
+export interface OperatorWriteChanges {
+  readonly tiers?: readonly OperatorWritePricePair[];
+  readonly premiums?: readonly OperatorWritePremiumChange[];
+  readonly reservations?: readonly OperatorWriteReservationChange[];
+  readonly salesEnabled?: boolean;
+  readonly royaltyBps?: number;
+}
+
+export interface OperatorWritePreviewRequest {
+  readonly review: OperatorWriteReview;
+  readonly changes: OperatorWriteChanges;
+}
+
+export interface OperatorWriteResumeRequest {
+  readonly planId: string;
+  readonly transactionHash?: string;
+}
+
+export interface OperatorWriteCall {
+  readonly chainId: number;
+  readonly from: string;
+  readonly to: string;
+  readonly value: string;
+  readonly data: string;
+  readonly method?: string;
+  readonly args?: readonly unknown[];
+}
+
+export interface OperatorWriteBlockedPrice {
+  readonly primary: string;
+  readonly renewal: string | null;
+}
+
+export type OperatorWriteResponse =
+  | {
+      readonly status: "ready";
+      readonly planId: string;
+      readonly expectedSigner: string;
+      readonly ownerApprovalRequired: boolean;
+      readonly paymentTokenDecimals?: number;
+      readonly effects: readonly unknown[];
+      readonly completed: number;
+      readonly confirmed: readonly unknown[];
+      readonly call: OperatorWriteCall;
+      readonly drift?: boolean | null;
+      readonly reason?: string;
+      readonly checkedBlock?: { readonly number: string; readonly hash: string };
+      readonly expiresAt?: string | number;
+      readonly expiresInSeconds?: number;
+    }
+  | {
+      readonly status: "blocked";
+      readonly planId: string;
+      readonly expectedSigner?: string;
+      readonly ownerApprovalRequired: boolean;
+      readonly reason?: string;
+      readonly effects?: readonly unknown[];
+      readonly completed: number;
+      readonly confirmed?: readonly unknown[];
+    }
+  | {
+      readonly status: "waiting";
+      readonly planId?: string;
+      readonly reason?: string;
+      readonly error?: string;
+      readonly httpStatus: 200 | 202 | 503;
+    }
+  | {
+      readonly status: "complete";
+      readonly planId: string;
+      readonly completed: number;
+      readonly effects?: readonly unknown[];
+      readonly confirmed?: readonly unknown[];
+      readonly drift?: boolean | null;
+      readonly reason?: string;
+      readonly httpStatus: 200 | 503;
+    }
+  | {
+      readonly status: "noop";
+      readonly planId: string;
+      readonly completed: number;
+      readonly effects?: readonly unknown[];
+      readonly confirmed?: readonly unknown[];
+    }
+  | {
+      readonly status: "conflict";
+      readonly planId?: string;
+      readonly error: string;
+      readonly blockedPrice?: OperatorWriteBlockedPrice;
+      readonly paymentTokenDecimals?: number;
+    };
 
 export interface OperatorOverrideItem {
   readonly label: string;
@@ -144,6 +261,7 @@ export interface OperatorOverridesResponse {
   readonly tld: string;
   readonly displayTld: string;
   readonly retired: boolean;
+  readonly enrollmentEpoch?: number;
   readonly entranceLabel: string | null;
   readonly safeBlockNumber: string | null;
   readonly safeBlockHash: string | null;
@@ -219,6 +337,16 @@ export interface OperatorNamesClient {
     signal?: AbortSignal,
   ): Promise<OperatorOverridesResponse>;
   getAllOverrides(tld: string, signal?: AbortSignal): Promise<OperatorOverridesResponse>;
+  writePreview(
+    tld: string,
+    body: OperatorWritePreviewRequest,
+    signal?: AbortSignal,
+  ): Promise<OperatorWriteResponse>;
+  writeResume(
+    tld: string,
+    body: OperatorWriteResumeRequest,
+    signal?: AbortSignal,
+  ): Promise<OperatorWriteResponse>;
 }
 
 export const DEFAULT_OPERATOR_TIMEOUT_MS = 10_000;
@@ -467,11 +595,28 @@ function parsePolicyResponse(value: unknown): OperatorPolicyResponse | null {
       lengthPrices.push(parsed);
     }
   }
+  if (
+    value.enrollmentEpoch !== undefined &&
+    (typeof value.enrollmentEpoch !== "number" || !Number.isSafeInteger(value.enrollmentEpoch))
+  ) {
+    return null;
+  }
+  if (value.operator !== undefined && !isStringOrNull(value.operator)) {
+    return null;
+  }
+  if (value.entranceProtectionDrift !== undefined && !isBooleanOrNull(value.entranceProtectionDrift)) {
+    return null;
+  }
   return {
     tld: value.tld,
     displayTld: value.displayTld,
     retired: value.retired,
+    ...(value.enrollmentEpoch !== undefined ? { enrollmentEpoch: value.enrollmentEpoch } : {}),
+    ...(value.operator !== undefined ? { operator: value.operator } : {}),
     entranceLabel: value.entranceLabel,
+    ...(value.entranceProtectionDrift !== undefined
+      ? { entranceProtectionDrift: value.entranceProtectionDrift }
+      : {}),
     safeBlockNumber: value.safeBlockNumber,
     safeBlockHash: value.safeBlockHash,
     authorityStatus: value.authorityStatus as OperatorAuthorityStatus,
@@ -483,6 +628,183 @@ function parsePolicyResponse(value: unknown): OperatorPolicyResponse | null {
     hasExtraTiers: value.hasExtraTiers,
     distinctLongRenewals: value.distinctLongRenewals,
   };
+}
+
+function parseWriteCall(value: unknown): OperatorWriteCall | null {
+  if (!isRecord(value)) return null;
+  if (
+    typeof value.chainId !== "number" ||
+    !Number.isSafeInteger(value.chainId) ||
+    value.chainId <= 0 ||
+    typeof value.from !== "string" ||
+    typeof value.to !== "string" ||
+    typeof value.value !== "string" ||
+    typeof value.data !== "string"
+  ) {
+    return null;
+  }
+  return {
+    chainId: value.chainId,
+    from: value.from,
+    to: value.to,
+    value: value.value,
+    data: value.data,
+    ...(typeof value.method === "string" ? { method: value.method } : {}),
+    ...(Array.isArray(value.args) ? { args: value.args } : {}),
+  };
+}
+
+function parseBlockedPrice(value: unknown): OperatorWriteBlockedPrice | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.primary !== "string" || !isStringOrNull(value.renewal)) return null;
+  return { primary: value.primary, renewal: value.renewal };
+}
+
+function parseCheckedBlock(value: unknown): { readonly number: string; readonly hash: string } | undefined {
+  if (!isRecord(value)) return undefined;
+  const rawNumber = value.number;
+  const rawHash = value.hash;
+  if ((typeof rawNumber !== "string" && typeof rawNumber !== "number") || typeof rawHash !== "string") {
+    return undefined;
+  }
+  const number = String(rawNumber);
+  if (!/^\d+$/u.test(number)) return undefined;
+  return { number, hash: rawHash };
+}
+
+function parseWriteResponse(value: unknown, httpStatus: number): OperatorWriteResponse | null {
+  if (!isRecord(value) || typeof value.status !== "string") return null;
+
+  if (value.status === "ready") {
+    const call = parseWriteCall(value.call);
+    if (
+      typeof value.planId !== "string" ||
+      typeof value.expectedSigner !== "string" ||
+      typeof value.ownerApprovalRequired !== "boolean" ||
+      typeof value.completed !== "number" ||
+      !Number.isSafeInteger(value.completed) ||
+      value.completed < 0 ||
+      !Array.isArray(value.effects) ||
+      !Array.isArray(value.confirmed) ||
+      !call
+    ) {
+      return null;
+    }
+    const checkedBlock = parseCheckedBlock(value.checkedBlock);
+    return {
+      status: "ready",
+      planId: value.planId,
+      expectedSigner: value.expectedSigner,
+      ownerApprovalRequired: value.ownerApprovalRequired,
+      ...(typeof value.paymentTokenDecimals === "number"
+        ? { paymentTokenDecimals: value.paymentTokenDecimals }
+        : {}),
+      effects: value.effects,
+      completed: value.completed,
+      confirmed: value.confirmed,
+      call,
+      ...(isBooleanOrNull(value.drift) ? { drift: value.drift } : {}),
+      ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
+      ...(checkedBlock ? { checkedBlock } : {}),
+      ...(typeof value.expiresAt === "string" || typeof value.expiresAt === "number"
+        ? { expiresAt: value.expiresAt }
+        : {}),
+      ...(typeof value.expiresInSeconds === "number" && Number.isFinite(value.expiresInSeconds)
+        ? { expiresInSeconds: value.expiresInSeconds }
+        : {}),
+    };
+  }
+
+  if (value.status === "blocked") {
+    if (
+      typeof value.planId !== "string" ||
+      typeof value.ownerApprovalRequired !== "boolean" ||
+      typeof value.completed !== "number" ||
+      !Number.isSafeInteger(value.completed) ||
+      value.completed < 0
+    ) {
+      return null;
+    }
+    return {
+      status: "blocked",
+      planId: value.planId,
+      ...(typeof value.expectedSigner === "string" ? { expectedSigner: value.expectedSigner } : {}),
+      ownerApprovalRequired: value.ownerApprovalRequired,
+      ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
+      ...(Array.isArray(value.effects) ? { effects: value.effects } : {}),
+      completed: value.completed,
+      ...(Array.isArray(value.confirmed) ? { confirmed: value.confirmed } : {}),
+    };
+  }
+
+  if (value.status === "waiting") {
+    if (value.planId !== undefined && typeof value.planId !== "string") return null;
+    const status = httpStatus === 202 || httpStatus === 503 ? httpStatus : 200;
+    return {
+      status: "waiting",
+      ...(typeof value.planId === "string" ? { planId: value.planId } : {}),
+      ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
+      ...(typeof value.error === "string" ? { error: value.error } : {}),
+      httpStatus: status,
+    };
+  }
+
+  if (value.status === "complete") {
+    if (
+      typeof value.planId !== "string" ||
+      typeof value.completed !== "number" ||
+      !Number.isSafeInteger(value.completed) ||
+      value.completed < 0
+    ) {
+      return null;
+    }
+    return {
+      status: "complete",
+      planId: value.planId,
+      completed: value.completed,
+      ...(Array.isArray(value.effects) ? { effects: value.effects } : {}),
+      ...(Array.isArray(value.confirmed) ? { confirmed: value.confirmed } : {}),
+      ...(isBooleanOrNull(value.drift) ? { drift: value.drift } : {}),
+      ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
+      httpStatus: httpStatus === 503 ? 503 : 200,
+    };
+  }
+
+  if (value.status === "noop") {
+    if (
+      typeof value.planId !== "string" ||
+      typeof value.completed !== "number" ||
+      !Number.isSafeInteger(value.completed) ||
+      value.completed < 0
+    ) {
+      return null;
+    }
+    return {
+      status: "noop",
+      planId: value.planId,
+      completed: value.completed,
+      ...(Array.isArray(value.effects) ? { effects: value.effects } : {}),
+      ...(Array.isArray(value.confirmed) ? { confirmed: value.confirmed } : {}),
+    };
+  }
+
+  if (value.status === "conflict") {
+    if (typeof value.error !== "string") return null;
+    const blockedPrice =
+      value.blockedPrice !== undefined ? parseBlockedPrice(value.blockedPrice) : undefined;
+    if (value.blockedPrice !== undefined && blockedPrice === null) return null;
+    return {
+      status: "conflict",
+      ...(typeof value.planId === "string" ? { planId: value.planId } : {}),
+      error: value.error,
+      ...(blockedPrice ? { blockedPrice } : {}),
+      ...(typeof value.paymentTokenDecimals === "number"
+        ? { paymentTokenDecimals: value.paymentTokenDecimals }
+        : {}),
+    };
+  }
+
+  return null;
 }
 
 function parseOverrideItem(value: unknown): OperatorOverrideItem | null {
@@ -547,10 +869,17 @@ function parseOverridesResponse(value: unknown): OperatorOverridesResponse | nul
     if (!parsed) return null;
     overrides.push(parsed);
   }
+  if (
+    value.enrollmentEpoch !== undefined &&
+    (typeof value.enrollmentEpoch !== "number" || !Number.isSafeInteger(value.enrollmentEpoch))
+  ) {
+    return null;
+  }
   return {
     tld: value.tld,
     displayTld: value.displayTld,
     retired: value.retired,
+    ...(value.enrollmentEpoch !== undefined ? { enrollmentEpoch: value.enrollmentEpoch } : {}),
     entranceLabel: value.entranceLabel,
     safeBlockNumber: value.safeBlockNumber,
     safeBlockHash: value.safeBlockHash,
@@ -693,6 +1022,93 @@ export function createOperatorNamesClient(options: OperatorNamesClientOptions = 
     return parsed;
   }
 
+  async function requestWriteJson(
+    path: string,
+    body: unknown,
+    signal?: AbortSignal,
+  ): Promise<OperatorWriteResponse> {
+    if (signal?.aborted) {
+      throw new OperatorNamesError("aborted", 0);
+    }
+
+    const controller = new AbortController();
+    let timedOut = false;
+    const onAbort = () => controller.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    const headers: Record<string, string> = {
+      accept: "application/json",
+      "content-type": "application/json",
+    };
+    const token = resolveCsrfToken();
+    if (token) headers["x-csrf-token"] = token;
+
+    let response: Response;
+    let bodyText: string;
+    try {
+      response = await fetchFn(path, {
+        method: "POST",
+        credentials: "same-origin",
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (response.status === 403) {
+        throw new OperatorNamesError("forbidden", 403);
+      }
+      bodyText = await readTextWithAbort(response, controller.signal);
+    } catch (error: unknown) {
+      if (error instanceof OperatorNamesError) throw error;
+      if (timedOut) throw new OperatorNamesError("timeout", 0);
+      if (signal?.aborted) throw new OperatorNamesError("aborted", 0);
+      throw new OperatorNamesError("network_error", 0);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+
+    if (response.status === 401) {
+      const code = readErrorCodeFromText(bodyText, 401);
+      try {
+        await onUnauthorized();
+      } catch {
+        // Session recheck errors must not hide the 401 response.
+      }
+      throw new OperatorNamesError(code, 401);
+    }
+
+    if (
+      response.status === 200 ||
+      response.status === 202 ||
+      response.status === 409 ||
+      response.status === 503
+    ) {
+      let payload: unknown;
+      try {
+        payload = JSON.parse(bodyText);
+      } catch {
+        if (response.status === 503) {
+          throw new OperatorNamesError("http_503", 503);
+        }
+        throw new OperatorNamesError("invalid_response", response.status);
+      }
+      const parsed = parseWriteResponse(payload, response.status);
+      if (parsed) {
+        return parsed;
+      }
+      if (response.status === 409 || response.status === 503) {
+        throw new OperatorNamesError(readErrorCodeFromText(bodyText, response.status), response.status);
+      }
+      throw new OperatorNamesError("invalid_response", response.status);
+    }
+
+    throw new OperatorNamesError(readErrorCodeFromText(bodyText, response.status), response.status);
+  }
+
   return {
     nowMs,
     listTlds(signal) {
@@ -813,6 +1229,20 @@ export function createOperatorNamesClient(options: OperatorNamesClientOptions = 
         }
       }
       throw new OperatorNamesError("snapshot_changed", 409);
+    },
+    writePreview(tld, body, signal) {
+      return requestWriteJson(
+        `/api/pirate-names/operator/tlds/${encodeURIComponent(tld)}/write-preview`,
+        body,
+        signal,
+      );
+    },
+    writeResume(tld, body, signal) {
+      return requestWriteJson(
+        `/api/pirate-names/operator/tlds/${encodeURIComponent(tld)}/write-resume`,
+        body,
+        signal,
+      );
     },
   };
 }
@@ -1047,9 +1477,16 @@ export function mapOperatorPolicyToScreen(policy: OperatorPolicyResponse): Mappe
 }
 
 /** Map server overrides response to PremiumNamesPage, ReservedNamesPage, and TldPage counts.
- * Returns `premium: null` when priced overrides exist but `paymentTokenDecimals` is null/invalid. */
-export function mapOperatorOverridesToScreen(response: OperatorOverridesResponse): MappedOperatorOverrides {
+ * Returns `premium: null` when priced overrides exist but `paymentTokenDecimals` is null/invalid.
+ * When `options.operator` is provided, non-seller reservations held by that operator appear in
+ * `reserved` so the operator can release their own holds, while other wallets and sellers stay read-only in `held`. */
+export function mapOperatorOverridesToScreen(
+  response: OperatorOverridesResponse,
+  options: { readonly operator?: string | null } = {},
+): MappedOperatorOverrides {
   const sellerSet = new Set((response.sellers ?? []).map((address) => address.toLowerCase()));
+  const operatorLower =
+    typeof options.operator === "string" && options.operator ? options.operator.toLowerCase() : null;
   const premiumList: PremiumName[] = [];
   const reserved: string[] = [];
   const held: MappedHeldName[] = [];
@@ -1076,16 +1513,34 @@ export function mapOperatorOverridesToScreen(response: OperatorOverridesResponse
         premiumReadable = false;
       } else {
         const price: NamePrice = renewal !== null && renewal !== first ? { first, after: renewal } : { first };
-        premiumList.push({ label: item.displayLabel, price });
+        let by: string | undefined;
+        if (options.operator !== undefined && item.reservedFor !== null) {
+          const claimantLower = item.reservedFor.toLowerCase();
+          const isSeller = sellerSet.has(claimantLower);
+          const isOwnOperatorHold =
+            operatorLower !== null && claimantLower === operatorLower && !isSeller;
+          if (!isOwnOperatorHold) {
+            by = isSeller ? "For an auction" : formatShortAddress(item.reservedFor);
+          }
+        }
+        premiumList.push(
+          by !== undefined
+            ? { label: item.displayLabel, price, by }
+            : { label: item.displayLabel, price },
+        );
       }
     }
 
     if (!item.isCommunityEntrance) {
       if (item.reservedFor !== null) {
-        const by = sellerSet.has(item.reservedFor.toLowerCase())
-          ? "For an auction"
-          : formatShortAddress(item.reservedFor);
-        held.push({ label: item.displayLabel, by });
+        const claimantLower = item.reservedFor.toLowerCase();
+        const isSeller = sellerSet.has(claimantLower);
+        if (operatorLower !== null && claimantLower === operatorLower && !isSeller) {
+          reserved.push(item.displayLabel);
+        } else {
+          const by = isSeller ? "For an auction" : formatShortAddress(item.reservedFor);
+          held.push({ label: item.displayLabel, by });
+        }
       } else if (item.isBlocked) {
         reserved.push(item.displayLabel);
       }

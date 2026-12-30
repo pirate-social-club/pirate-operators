@@ -3,7 +3,7 @@ import { createSignal, untrack } from "solid-js";
 import { expect, userEvent, waitFor, within } from "storybook/test";
 import { ManagementShell, type ManagementSection } from "../management/management-shell.tsx";
 import {
-  GiftNamePage, NoTld, PremiumNamesPage, PricePage, RecordsPage, ReservedNamesPage, TldList, TldPage, type TldRecord,
+  GiftNamePage, NoTld, PremiumNamesPage, PricePage, RecordsPage, ReservedNamesPage, SaveSheet, TldList, TldPage, type SavePhase, type TldRecord,
 } from "./manage-names.tsx";
 import type { FindRecipient } from "./names-parts.tsx";
 import { findPerson } from "./names-story-people.ts";
@@ -67,6 +67,8 @@ function Manage(props: {
   adding?: PremiumName; editing?: number; coin?: false; gift?: { label: string; to: string }; auctions?: number; records?: readonly TldRecord[]; find?: FindRecipient;
   /** Before anything can be saved: the same pages, only to look at. */
   look?: boolean; names?: readonly PremiumName[];
+  /** The community's own address on this TLD isn't reserved. */
+  addressOpen?: boolean; saving?: "saving" | "next"; save?: SavePhase; reserved?: readonly string[];
 }) {
   const start = untrack(() => ({ page: props.page ?? "list", tld: props.tld ?? "harbor",
     tlds: props.tlds ?? TLDS, prices: props.prices ?? PRICES }));
@@ -76,7 +78,7 @@ function Manage(props: {
   const [prices, setPrices] = createSignal(start.prices);
   const [percents, setPercents] = createSignal({ discount: "10", royalty: "5" });
   const [premium, setPremium] = createSignal(untrack(() => props.names ?? PREMIUM));
-  const [reserved, setReserved] = createSignal<readonly string[]>(["support", "admin"]);
+  const [reserved, setReserved] = createSignal<readonly string[]>(untrack(() => props.reserved ?? ["support", "admin"]));
   const tld = () => tlds().find((item) => item.name === open());
   const back = () => setPage((now) => (now === "tld" || now === "list" ? "list" : "tld"));
   return (
@@ -92,16 +94,19 @@ function Manage(props: {
             after={(label) => { const price = premium().find((one) => one.label === label)?.price ?? prices()[Math.max(0, 8 - [...label].length)]; return label && price ? price.after ?? price.first : undefined; }} />
         : page() === "premium" ? <PremiumNamesPage tld={open()} names={premium()} adding={props.adding}
             onSave={props.look ? undefined : (names) => { setPremium(names); setPage("tld"); }} />
-        : page() === "reserved" ? <ReservedNamesPage tld={open()} own="club" names={reserved()} onChange={props.look ? undefined : setReserved}
+        : page() === "reserved" ? <ReservedNamesPage tld={open()} own="club" names={reserved()} ownOpen={props.addressOpen} onReserveOwn={() => {}}
+            onSave={props.look ? undefined : (names) => { setReserved(names); setPage("tld"); }}
             held={props.look ? [{ label: "vault", by: "For an auction" }, { label: "nightowl", by: "0x7099…79C8" }] : undefined} />
         : page() === "records" ? <RecordsPage records={props.records ?? records(tld()?.state)} onCheck={() => {}} />
-        : <TldPage tld={tld()!} price={priceRange(prices())} premium={premium().length}
-            reserved={reserved().length + 1} auctions={props.auctions}
+        : <TldPage tld={tld()!} openAddress={props.addressOpen ? "club" : undefined} saving={props.saving} onSaving={() => {}} price={priceRange(prices())} premium={premium().length}
+            reserved={reserved().length + (props.addressOpen ? 0 : 1)} auctions={props.auctions}
             onClaims={(on) => setTlds((list) => list.map((item) =>
               item.name === open() ? { ...item, claims: on, sales: on } : item))}
             onSales={props.look ? undefined : (on) => setTlds((list) => list.map((item) => item.name === open() ? { ...item, sales: on } : item))}
             onPrice={() => setPage("price")} onPremium={() => setPage("premium")} onReserved={() => setPage("reserved")} onGift={props.look ? undefined : () => setPage("gift")}
             onRecords={() => setPage("records")} />}
+      <SaveSheet open={props.save !== undefined} phase={props.save ?? "preparing"} steps={3} saved={1} wallet={props.save === "wrong-wallet" ? "0x7099…79C8" : undefined}
+        onNext={() => {}} onCheck={() => {}} onAgain={() => {}} onRetry={() => {}} onClose={() => {}} />
     </ManagementShell>
   );
 }
@@ -339,3 +344,100 @@ export const GiftName: Story = {
   },
 };
 export const WithAuctions: Story = { name: "Later: a TLD with auctions", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="tld" auctions={1} /> };
+
+/** Saving with the wallet. The sheet only follows what the server and the wallet say. */
+export const SaveWallet: Story = { name: "Saving: the wallet asks", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" save="wallet" /> };
+export const SaveWaiting: Story = { name: "Saving: on its way", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" save="saving" /> };
+export const SaveNext: Story = { name: "Saving: the next part", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" save="next" /> };
+export const SaveDone: Story = { name: "Saving: done", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="tld" save="done" /> };
+export const SaveRejected: Story = { name: "Saving: not confirmed", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" save="rejected" /> };
+export const SaveFailed: Story = { name: "Saving: it failed", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" save="failed" /> };
+export const SavePart: Story = { name: "Saving: only a part was saved", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" save="part" /> };
+export const SaveChanged: Story = { name: "Saving: something changed meanwhile", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" save="changed" /> };
+export const SaveWrongWallet: Story = { name: "Saving: another wallet", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" save="wrong-wallet" /> };
+export const SaveOwner: Story = { name: "Saving: only the owner can", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" save="owner" /> };
+export const StillSaving: Story = { name: "A TLD while a change is on its way", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="tld" saving="saving" /> };
+export const NextPartWaits: Story = { name: "A TLD with a part left to confirm", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="tld" saving="next" /> };
+export const AddressOpen: Story = { name: "The community’s address isn’t reserved", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="tld" addressOpen /> };
+export const ReserveAddress: Story = { name: "Reserving the community’s address", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="reserved" addressOpen /> };
+/** One save takes sixteen names, so the seventeenth waits. */
+export const SixteenAtOnce: Story = {
+  name: "Sixteen reserved names in one save",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <Manage page="reserved" reserved={[]} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    const field = await page.findByRole("textbox", { name: "Username" });
+    for (let i = 1; i <= 16; i++) await userEvent.type(field, `name${i}{Enter}`);
+    await waitFor(() => expect(page.getByText("Save before adding more.")).toBeVisible());
+    await expect(page.getByRole("button", { name: "Add reserved name" })).toBeDisabled();
+    await expect(page.getByText("name16.harbor")).toBeInTheDocument();
+  },
+};
+/** Many phones only offer a comma. 1,5 is one and a half, and a pasted 1,000 is a thousand. */
+export const CommaInAPrice: Story = {
+  name: "A price typed with a comma",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <Manage page="price" editing={3} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    const field = await page.findByRole("textbox", { name: "First year, USDm" });
+    await userEvent.clear(field);
+    await userEvent.type(field, "25,5");
+    await expect(field).toHaveValue("25.5");
+    await userEvent.clear(field);
+    await userEvent.click(field);
+    await userEvent.paste("1,000");
+    await expect(field).toHaveValue("1000");
+    await userEvent.clear(field);
+    await userEvent.type(field, "25,5");
+    await userEvent.click(page.getByRole("button", { name: "Done" }));
+    await expect(await page.findByText("$25.50")).toBeInTheDocument();
+  },
+};
+/** The contract keeps two decimals of a percentage. */
+export const RoyaltyDecimals: Story = {
+  name: "A royalty with too many decimals",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <Manage page="price" />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    const save = await page.findByRole("button", { name: "Save" });
+    await expect(save).toBeDisabled();
+    const field = page.getByRole("textbox", { name: "Royalty, percent" });
+    await userEvent.clear(field);
+    await userEvent.type(field, "1,25");
+    await waitFor(() => expect(save).toBeEnabled());
+    await userEvent.type(field, "4");
+    await waitFor(() => expect(save).toBeDisabled());
+  },
+};
+const MANY: readonly PremiumName[] = Array.from({ length: 18 }, (_, at) => ({ label: `name${at + 1}`, price: { first: "50" } }));
+/** Sixteen are removed; the other two can't be opened until those are saved. */
+export const SixteenRemoved: Story = {
+  name: "Sixteen premium names changed in one save",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <Manage page="premium" names={MANY} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    for (let at = 1; at <= 16; at++) {
+      await userEvent.click(await page.findByRole("button", { name: new RegExp(`^name${at}\\.harbor`) }));
+      await userEvent.click(await page.findByRole("button", { name: "Remove" }));
+    }
+    await waitFor(() => expect(page.getByText("Save before adding more.")).toBeVisible());
+    await expect(page.queryByRole("button", { name: /name17/ })).toBeNull();
+    await expect(page.getByRole("button", { name: "Save" })).toBeEnabled();
+  },
+};
+export const PremiumKept: Story = {
+  name: "A premium name kept for an auction",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <Manage page="premium" names={[...PREMIUM, { label: "vault", price: { first: "400" }, by: "For an auction" }]} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    await expect(await page.findByRole("button", { name: /^dj\.harbor/ })).toBeVisible();
+    await expect(page.queryByRole("button", { name: /vault/ })).toBeNull();
+  },
+};
+/** The wallet closed without an answer. Only the moderator can see there whether it sent anything. */
+export const SaveUnsure: Story = { name: "Saving: the wallet gave no answer", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" save="unsure" /> };

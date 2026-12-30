@@ -22,23 +22,35 @@ export const LENGTHS = [
   "1 character",
 ] as const;
 
-/** A percentage from 0 to 100. */
-export const isPercent = (text: string): boolean => /^\d{1,3}(\.\d+)?$/u.test(text.trim()) && Number(text) <= 100;
+/** A percentage from 0 to 100. The contract keeps two decimals. */
+export const isPercent = (text: string): boolean => /^\d{1,3}(\.\d{1,2})?$/u.test(text.trim()) && Number(text) <= 100;
+
+/** A comma only counts between thousands: 1,000 is a thousand, 1,5 is nothing. */
+const GROUPED = /^\d{1,3}(,\d{3})+(\.\d*)?$/u;
+const ungrouped = (text: string): string => (GROUPED.test(text) ? text.replaceAll(",", "") : text);
+
+/** What was typed or pasted into an amount, with a point before the decimals. Many phones only offer a comma. */
+export const typedAmount = (typed: string): string => ungrouped(typed.replace(/[^\d.,]/gu, "")).replaceAll(",", ".");
 
 /** A price as a whole number, exact to 36 decimals: $USDm has 18, too many for a JavaScript number. */
 const amount = (price: string): bigint | null => {
-  const text = price.trim().replaceAll(",", "");
+  const text = ungrouped(price.trim());
   if (/^free$/iu.test(text)) return 0n;
   const [, whole, part = ""] = /^(\d+)(?:\.(\d{1,36}))?$/u.exec(text) ?? [];
   return whole === undefined ? null : BigInt(whole + part.padEnd(36, "0"));
 };
 
+/** Whether two prices cost the same, however they are written. */
+export const samePrice = (a: NamePrice, b: NamePrice): boolean =>
+  Boolean(a.off) === Boolean(b.off) && Boolean(a.varies) === Boolean(b.varies)
+  && (Boolean(a.off) || (amount(a.first) === amount(b.first) && amount(a.after ?? a.first) === amount(b.after ?? b.first)));
+
 /** Costs nothing, written as 0 or as Free. */
 export const isFree = (price: string): boolean => amount(price) === 0n;
 
-/** A dollar sign goes before a number, 0 is Free, and 7.5 is $7.50. */
+/** A dollar sign goes before a number, 0 is Free, 7.5 is $7.50 and 1000 is $1,000. */
 export const dollars = (price: string): string =>
-  isFree(price) ? nameText("free") : amount(price) === null ? price.trim() : `$${price.trim().replace(/\.\d$/u, "$&0")}`;
+  isFree(price) ? nameText("free") : amount(price) === null ? price.trim() : `$${ungrouped(price.trim()).replace(/\.\d$/u, "$&0").replace(/^\d+/u, (whole) => whole.replace(/\B(?=(\d{3})+$)/gu, ","))}`;
 
 /** What a name costs, in one line. */
 export const yearly = (first: string, after: string): string => {
@@ -101,6 +113,8 @@ export interface UsernameTld {
 export interface PremiumName {
   readonly label: string;
   readonly price: NamePrice;
+  /** Kept for a wallet or an auction, such as "For an auction". Only shown. */
+  readonly by?: string;
 }
 
 /** A name in the member's wallet. */

@@ -202,13 +202,17 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
         } else if (confirmed.length !== plan.confirmed.length) {
           evidence(store.advance(plan, { pending: null, confirmed }), "progress_changed");
         } else evidence(store.get(planId)?.version === plan.version, "progress_changed");
-        const expires = v.checkTime() + 60n;
+        const now = v.checkTime();
+        const expires = now + 60n;
+        const expiresAt = requiresFresh && expires > validUntil ? validUntil : expires;
+        const expiresInSeconds = expiresAt > now ? Number(expiresAt - now) : 0;
         return json({
           status: !steps.length ? "noop" : !step ? "complete" : split ? "blocked" : "ready",
           planId, scope, checkedBlock: { number, hash }, latestBlock: latest.block,
           expectedSigner: scope.operator, ownerApprovalRequired: split, contractSigner: "operator",
           reason: split ? "product_owner_approval_required" : undefined,
-          expiresAt: requiresFresh && expires > validUntil ? validUntil : expires,
+          expiresAt,
+          expiresInSeconds,
           freshPreSignCheckRequired: true,
           warning: "V5 has no on-chain revision or deadline guard. Expiry is advisory. Recheck before signing.",
           paymentToken: state.paymentToken, paymentTokenDecimals, policyRevision: state.policy.revision,

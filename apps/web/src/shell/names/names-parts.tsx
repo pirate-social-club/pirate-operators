@@ -15,6 +15,7 @@ import {
 } from "../../design-system.ts";
 import { StatusGlyph } from "../../ui/error-state.tsx";
 import { nameText } from "./names-locale.ts";
+import { typedAmount } from "./names-model.ts";
 
 const focusRing =
   "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
@@ -194,11 +195,16 @@ export function AmountInput(props: {
           autocomplete="off"
           inputmode="decimal"
           placeholder={props.placeholder}
-          value={props.value}
+          value={typedAmount(props.value)}
           onInput={(event) => {
-            const typed = event.currentTarget.value;
-            const number = typed.replace(/[^\d.,]/gu, "");
-            if (number !== typed) event.currentTarget.value = number;
+            const field = event.currentTarget;
+            const at = field.selectionStart;
+            const number = typedAmount(field.value);
+            if (number !== field.value) {
+              const kept = number.length === field.value.length;
+              field.value = number;
+              if (kept && at !== null) field.setSelectionRange(at, at);
+            }
             props.onInput(number);
           }}
         />
@@ -337,7 +343,7 @@ export function SheetMessage(props: {
         aria-busy={props.kind === "waiting" ? "true" : undefined}>
         <StatusGlyph kind={props.kind} class={props.kind === "waiting" ? "text-primary" : undefined} />
         <ModalTitle class="mt-4 max-w-full break-words text-center text-xl font-semibold leading-7"><bdi>{props.title}</bdi></ModalTitle>
-        <p class="mt-2 max-w-full break-words text-muted-foreground"><bdi>{props.line}</bdi></p>
+        <Show when={props.line}><p class="mt-2 max-w-full break-words text-muted-foreground"><bdi>{props.line}</bdi></p></Show>
       </div>
       <Show when={props.kind !== "waiting" || props.leave}>
         <Button class="mt-6 w-full" size="lg" onClick={() => (retry() ? props.onRetry?.() : props.onClose())}>

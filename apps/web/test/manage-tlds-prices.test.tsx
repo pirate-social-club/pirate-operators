@@ -442,14 +442,14 @@ describe("ManageTldsPage (Track Q2b read-only prices, premium, and reserved name
     );
     await settle();
 
-    // TldPage shows salesEnabled mismatch WITHOUT button, price range with $1000000, counts, and no Gift row
+    // TldPage shows salesEnabled mismatch WITHOUT button, price range with $1,000,000, counts, and no Gift row
     expect(host.textContent).toContain("Paid names are off");
     expect(host.querySelector("button")?.textContent).not.toContain("Turn on");
     expect([...host.querySelectorAll("button")].some((b) => /Turn on|Turn off/u.test(b.textContent ?? ""))).toBe(false);
     expect(host.textContent).not.toContain("Gift a name");
-    expect(host.textContent).toContain("Free–$1000000");
+    expect(host.textContent).toContain("Free–$1,000,000");
 
-    // Open Price page -> read-only rows in reversed order, exact BigInt $1000000, 2.5% royalty, no coin discount, no inputs/Save
+    // Open Price page -> read-only rows in reversed order, exact BigInt $1,000,000, 2.5% royalty, no coin discount, no inputs/Save
     findButtonByText(host, /^Price/u).click();
     await settle();
     expect(view()).toEqual({ page: "prices", tld: "harbor" });
@@ -458,7 +458,7 @@ describe("ManageTldsPage (Track Q2b read-only prices, premium, and reserved name
     expect(priceItems[0]).toContain("Free");
     expect(priceItems[0]).toContain("then $1");
     expect(priceItems[7]).toContain("1 character");
-    expect(priceItems[7]).toContain("$1000000");
+    expect(priceItems[7]).toContain("$1,000,000");
     expect(priceItems[7]).not.toContain("then");
     expect(host.textContent).toContain("2.5%");
     expect(host.textContent).not.toContain("Discount with");
