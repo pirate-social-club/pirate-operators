@@ -67,7 +67,7 @@ interface Runtime {
   feedChain: Promise<void>;
   workerFailures: Map<number, { count: number; error: unknown }>;
   pumping: boolean;
-  slice?: { stop: number; expires: number; signal: AbortSignal };
+  slice?: { stop: number; expires: number; signal: AbortSignal; live?: boolean };
   leaseOwner?: string;
   playablePlaylists: Set<number>;
   captureCompletedAtMs: Map<number, number>;
@@ -800,7 +800,7 @@ export function createSwarmLiveTransport(
     ).bind(broadcast.communityId, broadcast.id).all<Record<string, unknown>>();
     return rows.results.map(eventRow);
   }
-  async function acquireLease(broadcast: LiveBroadcastView, runtime: Runtime, deadline?: number) {
+  async function acquireLease(broadcast: LiveBroadcastView, runtime: Runtime, deadline?: number, liveSlice = false) {
     if (closed || scheduledSignal?.aborted) return false;
     await checkPublication(broadcast);
     await ensurePublication(broadcast, deadline !== undefined);
@@ -815,6 +815,7 @@ export function createSwarmLiveTransport(
       runtime.slice = {
         expires, stop: expires - minTurn,
         signal: scheduledSignal ? AbortSignal.any([timeout, scheduledSignal]) : timeout,
+        ...(liveSlice ? { live: true } : {}),
       };
     }
     const scheduledGate = scheduled
@@ -962,17 +963,20 @@ export function createSwarmLiveTransport(
     if ((runtime.slice || "paidOwner" in config) && !marked.meta.changes) throw new Error(LEASE_LOST);
   }
   async function finishEvent(broadcast: LiveBroadcastView, runtime: Runtime, sequence: number, patch: {
-    status: EventRow["status"]; reference?: string; feedIndex?: string; payloadSha256?: string; error?: string;
+    status: EventRow["status"]; reference?: string; feedIndex?: string; payloadSha256?: string; error?: string; attempts?: number;
   }) {
     if (!(await hasLease(broadcast, runtime))) return false;
     const fence = workerFence(broadcast, runtime);
+    const attemptsSql = patch.attempts !== undefined ? ", attempts=?" : "";
+    const attemptsArgs = patch.attempts !== undefined ? [patch.attempts] : [];
     // A confirmation can commit and still lose its reply. The caller's error path must not undo it.
     const finished = await db.prepare(
       `UPDATE live_swarm_publication_events SET status=?, reference=COALESCE(?,reference), feed_index=COALESCE(?,feed_index),
-       payload_sha256=COALESCE(?,payload_sha256), confirmed_at_ms=?, error=?
+       payload_sha256=COALESCE(?,payload_sha256)${attemptsSql}, confirmed_at_ms=?, error=?
        WHERE community_id=? AND broadcast_id=? AND sequence=? AND status<>'confirmed'${fence.sql}`,
     ).bind(
       patch.status, patch.reference ?? null, patch.feedIndex ?? null, patch.payloadSha256 ?? null,
+      ...attemptsArgs,
       patch.status === "confirmed" || patch.status === "skipped" ? Date.now() : null, patch.error ?? null,
       broadcast.communityId, broadcast.id, sequence, ...fence.args,
     ).run();
@@ -1052,7 +1056,102 @@ export function createSwarmLiveTransport(
   async function payloadMatches(writer: LiveFeedWriter, indexHex: string | undefined, expectedSha256: string | undefined) {
     return (await payloadState(writer, indexHex, expectedSha256)) === "match";
   }
+  async function startLiveSliceMediaUpload(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow) {
+    const fence = workerFence(broadcast, runtime);
+    const marked = await db.prepare(
+      `UPDATE live_swarm_publication_events SET status='uploading',
+         attempts=CASE WHEN status='uploading' THEN MAX(attempts,1) ELSE attempts+1 END,
+         error=NULL
+       WHERE community_id=? AND broadcast_id=? AND sequence=? AND status IN ('pending','uploading')${fence.sql}
+       RETURNING attempts`,
+    ).bind(broadcast.communityId, broadcast.id, row.sequence, ...fence.args).first<{ attempts: number }>();
+    if (!marked) throw new Error(LEASE_LOST);
+    return Number(marked.attempts);
+  }
+  async function publishLiveSliceMedia(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow) {
+    let roundTries = 0;
+    const intakeStopped = () => closed ||
+      (runtime.slice !== undefined && (runtime.slice.signal.aborted || Date.now() >= runtime.slice.stop));
+    const aborting = (error: unknown) =>
+      errorMessage(error) === LEASE_LOST || closed || !!runtime.slice?.signal.aborted;
+    const deferError = (message: string, attempts: number) =>
+      attempts % RETRIES === 0 ? withRetryAfter(message, attempts) : `${message} [retry_after=${Date.now() + 2_000}]`;
+    const recordFailure = async (sequence: number, message: string, fallbackAttempts = RETRIES) => {
+      roundTries++;
+      const latest = await event(broadcast, sequence);
+      if (latest?.status === "confirmed") return true;
+      const attempts = latest?.attempts ?? fallbackAttempts;
+      const failed = attempts % RETRIES === 0 || roundTries >= RETRIES;
+      await finishEvent(broadcast, runtime, sequence, failed
+        ? { status: "failed", error: deferError(message, attempts) }
+        : { status: "pending", error: message });
+      if (failed || intakeStopped() || !(await hasLease(broadcast, runtime))) return true;
+      await sleep(250 * roundTries);
+      return false;
+    };
+    for (;;) {
+      if (intakeStopped() || !(await hasLease(broadcast, runtime))) return;
+      const current = await event(broadcast, row.sequence);
+      if (!current || current.status === "confirmed" || current.status === "failed") return;
+      let bytes: Uint8Array;
+      let batch: string;
+      try {
+        const object = await bucket.get(versionKey(broadcast.communityId, broadcast.id, current));
+        if (!object) throw new Error("swarm_versioned_media_missing");
+        bytes = new Uint8Array(await object.arrayBuffer());
+        batch = await postageFor(broadcast);
+        if (intakeStopped()) return;
+      } catch (error) {
+        if (aborting(error) || intakeStopped()) return;
+        let counted: number;
+        try {
+          counted = await startLiveSliceMediaUpload(broadcast, runtime, current);
+        } catch (markError) {
+          if (aborting(markError) || intakeStopped()) return;
+          throw markError;
+        }
+        if (await recordFailure(current.sequence, errorMessage(error), counted)) return;
+        continue;
+      }
+      let startedAttempts: number;
+      try {
+        startedAttempts = await startLiveSliceMediaUpload(broadcast, runtime, current);
+      } catch (error) {
+        if (aborting(error) || intakeStopped()) return;
+        throw error;
+      }
+      const priorAttempts = Math.max(0, startedAttempts - 1);
+      if (intakeStopped()) {
+        if (!closed && !runtime.slice?.signal.aborted) {
+          await finishEvent(broadcast, runtime, current.sequence, { status: "pending", attempts: priorAttempts }).catch(() => undefined);
+        }
+        return;
+      }
+      try {
+        const uploaded = await uploadFile(MEDIA_UPLOAD_MS, batch, bytes, current.path,
+          current.path.endsWith(".m4s") || current.path.endsWith(".mp4") ? "video/mp4" : "application/octet-stream", runtime);
+        if (closed) return;
+        await finishEvent(broadcast, runtime, current.sequence, { status: "confirmed", reference: referenceHex(uploaded.reference) });
+        return;
+      } catch (error) {
+        if (aborting(error)) return;
+        const message = errorMessage(error);
+        if ((error as { status?: number } | null)?.status === 429) {
+          roundTries++;
+          const defer = roundTries >= RETRIES;
+          await finishEvent(broadcast, runtime, current.sequence, defer
+            ? { status: "failed", attempts: priorAttempts, error: `${message} [retry_after=${Date.now() + 2_000}]` }
+            : { status: "pending", attempts: priorAttempts, error: message });
+          if (defer || intakeStopped() || !(await hasLease(broadcast, runtime))) return;
+          await sleep(250 * roundTries);
+          continue;
+        }
+        if (await recordFailure(current.sequence, message, startedAttempts)) return;
+      }
+    }
+  }
   async function publishMedia(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow) {
+    if (runtime.slice?.live) return publishLiveSliceMedia(broadcast, runtime, row);
     for (;;) {
       if (runtime.slice?.signal.aborted || !(await hasLease(broadcast, runtime))) return;
       const current = await event(broadcast, row.sequence);
@@ -1458,7 +1557,7 @@ export function createSwarmLiveTransport(
   }
   // Only watch committed rows. next_sequence can advance before R2 or the
   // INSERT, including out of order. Never delegate a wake to another isolate.
-  async function claimPartition(broadcast: LiveBroadcastView, runtime: Runtime, deadline: number) {
+  async function claimPartition(broadcast: LiveBroadcastView, runtime: Runtime, deadline: number, liveSlice = false) {
     let backoff = 125;
     const minTurn = scheduled ? SCHEDULED_RESERVE_MS : MIN_TURN_MS;
     const pendingFilter = scheduled
@@ -1480,14 +1579,14 @@ export function createSwarmLiveTransport(
         // A new owner token on every turn prevents a late release from
         // clearing the next partition, even within the same request.
         runtime.leaseOwner = crypto.randomUUID();
-        if (await acquireLease(broadcast, runtime, deadline)) return true;
+        if (await acquireLease(broadcast, runtime, deadline, liveSlice)) return true;
       }
       await sleep(Math.min(backoff, Math.max(0, deadline - Date.now() - minTurn)));
       backoff = Math.min(1_000, backoff * 2);
     }
     return false;
   }
-  async function pump(broadcast: LiveBroadcastView, runtime: Runtime, throughSequence?: number, deadline?: number) {
+  async function pump(broadcast: LiveBroadcastView, runtime: Runtime, throughSequence?: number, deadline?: number, liveSlice = false) {
     if (closed || runtime.pumping) return;
     runtime.pumping = true;
     try {
@@ -1499,7 +1598,7 @@ export function createSwarmLiveTransport(
       const minTurn = scheduled ? SCHEDULED_RESERVE_MS : MIN_TURN_MS;
       do {
         runtime.rewakeAfterPump = false;
-        const yielded = await pumpTurn(broadcast, runtime, undefined, deadline);
+        const yielded = await pumpTurn(broadcast, runtime, undefined, deadline, liveSlice);
         if (!yielded && !runtime.rewakeAfterPump) break;
       } while (!closed && !scheduledSignal?.aborted && !(scheduled && route && !route.current()) && Date.now() + minTurn < deadline);
     } finally {
@@ -1510,11 +1609,11 @@ export function createSwarmLiveTransport(
       }
     }
   }
-  async function pumpTurn(broadcast: LiveBroadcastView, runtime: Runtime, throughSequence?: number, deadline?: number) {
+  async function pumpTurn(broadcast: LiveBroadcastView, runtime: Runtime, throughSequence?: number, deadline?: number, liveSlice = false) {
     let acquired = false;
     try {
       if (deadline !== undefined) {
-        acquired = await claimPartition(broadcast, runtime, deadline);
+        acquired = await claimPartition(broadcast, runtime, deadline, liveSlice);
       } else for (let leaseAttempt = 0; leaseAttempt < 8 && !closed; leaseAttempt++) {
         if (await acquireLease(broadcast, runtime)) { acquired = true; break; }
         await sleep(Math.min(1_000, 100 * (leaseAttempt + 1)));
@@ -1676,7 +1775,7 @@ export function createSwarmLiveTransport(
         let done!: () => void;
         const held = new Promise<void>(resolve => { done = resolve; });
         options.waitUntil(held);
-        const running = pump(broadcast, runtime, undefined, deadline);
+        const running = pump(broadcast, runtime, undefined, deadline, !scheduled);
         runtime.pumpPromise = running;
         void running.then(done, done);
         return running;

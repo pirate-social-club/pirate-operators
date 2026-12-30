@@ -45,7 +45,7 @@ function beeFixture() {
   // Everything a feed POST puts on the wire: signer, slot, signature and body.
   const history: string[] = [], wire: string[] = [];
   const control = {
-    beforeFile: async (_digest: string, _signal: AbortSignal) => {},
+    beforeFile: async (_digest: string, _signal: AbortSignal): Promise<Response|void> => {},
     beforeFeedAck: async (_index: number) => {},
     soc: async (_signal: AbortSignal, commit:()=>Promise<Response>) => commit(),
     beforeChunk: async (): Promise<Response|void> => {},
@@ -71,7 +71,8 @@ function beeFixture() {
         control.active++;
         control.peak = Math.max(control.peak, control.active);
         try {
-          await control.beforeFile(reference, init?.signal ?? request.signal);
+          const override = await control.beforeFile(reference, init?.signal ?? request.signal);
+          if (override) return override;
           files.set(reference, body);
           ack.push(reference);
         } finally { control.active--; }
@@ -3103,4 +3104,509 @@ test("hiding a replay during replayPending lets recovery, expiry and upgrade che
   await forward(replayUntilMs-Date.now()+1_000);
   assert.equal((await clean()).broadcastsCleaned,1);
   await upgradeCheck(t,f);
+});
+
+test("paid media attempts: waiting place in a running live slice spends zero attempts and releases lease without backoff",async t=>{
+  const { createSwarmLiveTransport } = await import("../services/community-live-swarm.ts");
+  const f=await start(t);
+  const clock=leaseClock(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  f.bee.control.beforeFile=async key=>{if(key===digest(2)) throw new Error("fixture_seed_unconfirmed");};
+  await f.put(segment(2));
+  await f.drain();
+  await f.interrupt(0);
+  f.bee.control.beforeFile=async()=>{};
+  await f.db.prepare("UPDATE live_swarm_publication_events SET status='pending',attempts=23,reference=NULL,error=NULL "+
+    "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(2)).run();
+  const before=f.bee.started.filter(k=>k===digest(2)).length;
+  let slow=true, agedAt=0;
+  const slowMedia=new Proxy(f.media,{
+    get(target,prop){
+      if(prop==="get") return async (...args:Parameters<R2Bucket["get"]>)=>{
+        if(slow && String(args[0]).endsWith("/"+segment(2))){
+          clock.age(10_500);
+          agedAt=performance.now();
+        }
+        return target.get(...args);
+      };
+      const value=Reflect.get(target,prop);
+      return typeof value==="function" ? value.bind(target) : value;
+    },
+  });
+  const jobs:Promise<unknown>[]=[];
+  const sliced=createSwarmLiveTransport(f.db,slowMedia,f.config,{
+    recoverOnStart:false,waitUntil(p){jobs.push(p);},
+  });
+  t.after(()=>sliced.close());
+  await sliced.accept({
+    broadcast:(await f.state()).current,captureId:f.capture,orderedCapture:true,
+    path:segment(2),bytes:bytes(segment(2)),contentType:"video/mp4",
+    segmentTiming:"2,"+time(2),captureCompletedAtMs:Date.now(),
+  });
+  await Promise.all(jobs);
+  assert.ok(agedAt>0 && performance.now()-agedAt<220,"past-intake waiting place must return cleanly without settleWorker backoff");
+  assert.equal((await leaseState(f)).owner,null);
+  assert.equal(f.bee.started.filter(k=>k===digest(2)).length,before,"Bee must not be called past intake");
+  const afterSlice=(await f.journal()).find(r=>r.path===segment(2))!;
+  assert.deepEqual([afterSlice.status,afterSlice.attempts],["pending",23]);
+
+  // Once the waiting place clears, the next paid slice confirms at attempt 24.
+  slow=false;
+  const okTurn=f.installed();
+  await f.put(segment(2),segment(2),okTurn.writer);
+  await Promise.all(okTurn.jobs);
+  const done=(await f.journal()).find(r=>r.path===segment(2))!;
+  assert.equal(done.status,"confirmed");
+  assert.equal(done.attempts,24);
+});
+
+test("paid media attempts: scheduled recovery keeps 202dbf89c counting at tick edge (uploading 3) and on late R2 failure (attempt 24 closes)",async t=>{
+  const { createSwarmLiveTransport } = await import("../services/community-live-swarm.ts");
+  const f=await start(t);
+  const clock=leaseClock(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  f.bee.control.beforeFile=async key=>{if(key===digest(2)) throw new Error("fixture_seed_unconfirmed");};
+  await f.put(segment(2));
+  await f.drain();
+  f.bee.control.beforeFile=async()=>{};
+  await f.interrupt(41_000);
+  await f.db.prepare("UPDATE live_swarm_publication_events SET status='pending',attempts=2,reference=NULL,error=NULL "+
+    "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(2)).run();
+  const before=f.bee.started.filter(k=>k===digest(2)).length;
+  let mode:"edge"|"lateFail"|null="edge";
+  const slowMedia=new Proxy(f.media,{
+    get(target,prop){
+      if(prop==="get") return async (...args:Parameters<R2Bucket["get"]>)=>{
+        if(String(args[0]).endsWith("/"+segment(2))){
+          if(mode==="edge"){
+            clock.age(11_500);
+          } else if(mode==="lateFail"){
+            clock.age(11_500);
+            throw new Error("fixture_r2_late_failure");
+          }
+        }
+        return target.get(...args);
+      };
+      const value=Reflect.get(target,prop);
+      return typeof value==="function" ? value.bind(target) : value;
+    },
+  });
+  const tickEdge=createSwarmLiveTransport(f.db,slowMedia,f.config,{
+    recoverOnStart:false,releaseRecoveredLease:true,scheduledPrivate:{deadlineMs:Date.now()+15_000},
+  });
+  try { await tickEdge.recover(); } finally { tickEdge.close(); }
+  assert.equal(f.bee.started.filter(k=>k===digest(2)).length,before,"scheduled tick edge must not call Bee past slice.stop");
+  const atEdge=(await f.journal()).find(r=>r.path===segment(2))!;
+  assert.deepEqual([atEdge.status,atEdge.attempts],["uploading",3],"scheduled recovery must leave uploading 3 as in 202dbf89c");
+
+  // Pending 23 with storage failing after 11.5 s must spend attempt 24 and close the playable prefix.
+  await f.db.prepare("UPDATE live_swarm_publication_events SET status='pending',attempts=23,reference=NULL,error=NULL "+
+    "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(2)).run();
+  clock.age(60_000);
+  mode="lateFail";
+  const lateFail=createSwarmLiveTransport(f.db,slowMedia,f.config,{
+    recoverOnStart:false,releaseRecoveredLease:true,scheduledPrivate:{deadlineMs:Date.now()+15_000},
+  });
+  try { await lateFail.recover(); } finally { lateFail.close(); }
+  const afterLate=(await f.journal()).find(r=>r.path===segment(2))!;
+  assert.equal(afterLate.status,"failed");
+  assert.equal(afterLate.attempts,24,"late R2 failure at pending 23 must spend attempt 24 in scheduled recovery");
+  assert.equal((await f.state()).current.replayPending,undefined,"spending attempt 24 must close the playable prefix");
+  assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(1,true))));
+});
+
+test("paid media attempts: ordinary closing (storeLastMedia) keeps 202dbf89c three tries when restarting uploading 2",async t=>{
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  f.bee.control.beforeFile=async key=>{if(key===digest(2)) throw new Error("fixture_seed_unconfirmed");};
+  await f.put(segment(2));
+  await f.drain();
+  await f.db.prepare("UPDATE live_swarm_publication_events SET status='uploading',attempts=2,reference=NULL,error=NULL "+
+    "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(2)).run();
+  await f.interrupt(41_000);
+  let calls=0;
+  f.bee.control.beforeFile=async key=>{
+    if(key===digest(2) && ++calls<=2) return Response.json({message:"transient 503"},{status:503});
+  };
+  await f.recoverScheduled();
+  assert.equal(calls,3,"ordinary closing restarting uploading 2 must get all three tries as in 202dbf89c");
+  const done=(await f.journal()).find(r=>r.path===segment(2))!;
+  assert.equal(done.status,"confirmed");
+  assert.equal(done.attempts,3);
+  assert.equal((await f.state()).current.replayPending,undefined);
+  assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(2,true))));
+});
+
+for(const seeded of [2,3,24] as const){
+  test("paid media attempts: restart at attempts="+seeded+" keeps the exact interrupted attempt in a running live slice",async t=>{
+    const f=await start(t);
+    await f.put("init.m4s");
+    await f.put(segment(1));
+    await f.play(1);
+    await f.drain();
+    f.bee.control.beforeFile=async key=>{if(key===digest(2)) throw new Error("fixture_seed");};
+    await f.put(segment(2));
+    await f.drain();
+    await f.interrupt(0);
+    await f.db.prepare("UPDATE live_swarm_publication_events SET status='uploading',attempts=?,reference=NULL,error=NULL "+
+      "WHERE community_id=? AND broadcast_id=? AND path=?").bind(seeded,...f.scope,segment(2)).run();
+    let observedAttempt=0;
+    f.bee.control.beforeFile=async key=>{
+      if(key===digest(2)) observedAttempt=(await f.journal()).find(r=>r.path===segment(2))!.attempts;
+    };
+    const turn=f.installed();
+    await f.put(segment(2),segment(2),turn.writer);
+    await Promise.all(turn.jobs);
+    const done=(await f.journal()).find(r=>r.path===segment(2))!;
+    assert.equal(observedAttempt,seeded,"restart in a paid live slice must rerun attempt "+seeded+" without burning or rewinding earlier attempts");
+    assert.equal(done.status,"confirmed");
+    assert.equal(done.attempts,seeded);
+  });
+}
+
+test("paid media attempts: HTTP 429 busy node spends zero attempts in a running live slice",async t=>{
+  const now=Date.now, clock={elapsed:0};
+  t.mock.method(Date,"now",()=>now()+clock.elapsed);
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  await f.interrupt(0);
+  let busyCount=0;
+  f.bee.control.beforeFile=async key=>{
+    if(key===digest(2) && busyCount<30){
+      busyCount++;
+      return Response.json({message:"writer pool full"},{status:429});
+    }
+  };
+  const first=f.installed();
+  await f.put(segment(2),segment(2),first.writer);
+  await f.put("live.m3u8",manifest(2),first.writer);
+  await Promise.all(first.jobs);
+  for(let i=0;i<12 && busyCount<30;i++){
+    clock.elapsed+=3_000;
+    await f.interrupt(0);
+    const turn=f.installed();
+    await f.put("live.m3u8",manifest(2),turn.writer);
+    await Promise.all(turn.jobs);
+  }
+  assert.equal(busyCount,30,"expected 30 busy 429 replies (> MEDIA_ATTEMPT_LIMIT=24)");
+  const during=(await f.journal()).find(r=>r.path===segment(2))!;
+  assert.equal(during.attempts,0,"busy 429 replies must spend zero attempts in a running live slice");
+  clock.elapsed+=3_000;
+  await f.interrupt(0);
+  const finish=f.installed();
+  await f.put("live.m3u8",manifest(2),finish.writer);
+  await Promise.all(finish.jobs);
+  const done=(await f.journal()).find(r=>r.path===segment(2))!;
+  assert.equal(done.status,"confirmed");
+  assert.equal(done.attempts,1);
+  assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(2))));
+});
+
+test("paid media attempts: restart at attempts=24 followed by HTTP 429 restores attempts=23 in a running live slice",async t=>{
+  const now=Date.now, clock={elapsed:0};
+  t.mock.method(Date,"now",()=>now()+clock.elapsed);
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  f.bee.control.beforeFile=async key=>{if(key===digest(2)) throw new Error("fixture_seed");};
+  await f.put(segment(2));
+  await f.play(2);
+  await f.drain();
+  await f.interrupt(0);
+  await f.db.prepare("UPDATE live_swarm_publication_events SET status='uploading',attempts=24,reference=NULL,error=NULL "+
+    "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(2)).run();
+  let busy=true;
+  f.bee.control.beforeFile=async key=>{
+    if(key===digest(2) && busy) return Response.json({message:"writer pool full"},{status:429});
+  };
+  const busyTurn=f.installed();
+  await f.put("live.m3u8",manifest(2),busyTurn.writer);
+  await Promise.all(busyTurn.jobs);
+  const afterBusy=(await f.journal()).find(r=>r.path===segment(2))!;
+  assert.equal(afterBusy.status,"failed");
+  assert.equal(afterBusy.attempts,23,"429 after restart at 24 must restore attempts=23 so reopenMedia reopens it");
+  assert.match(afterBusy.error ?? "",/ \[retry_after=\d+\]$/);
+  busy=false;
+  clock.elapsed+=3_000;
+  const okTurn=f.installed();
+  await f.put("live.m3u8",manifest(2),okTurn.writer);
+  await Promise.all(okTurn.jobs);
+  const done=(await f.journal()).find(r=>r.path===segment(2))!;
+  assert.equal(done.status,"confirmed");
+  assert.equal(done.attempts,24);
+  assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(2))));
+});
+
+test("paid media attempts: mixed 429 and 503 in a running live slice stay within 3 tries and do not extend lease holding",async t=>{
+  const f=await start(t);
+  const clock=leaseClock(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  await f.interrupt(0);
+
+  // Mix 1: [429, 503, 429] must stop after 3 total tries, count only the 503, and release the lease.
+  const firstStatuses=[429,503,429,503,429];
+  let calls=0;
+  f.bee.control.beforeFile=async key=>{
+    if(key!==digest(2)) return;
+    const status=firstStatuses[calls++] ?? 503;
+    return Response.json({message:"status_"+status},{status});
+  };
+  const turn1=f.installed();
+  await f.put(segment(2),segment(2),turn1.writer);
+  await f.put("live.m3u8",manifest(2),turn1.writer);
+  await Promise.all(turn1.jobs);
+  assert.equal(calls,3,"mixed 429/503 must stop at 3 total tries in one turn");
+  assert.equal((await leaseState(f)).owner,null);
+  const afterMix1=(await f.journal()).find(r=>r.path===segment(2))!;
+  assert.equal(afterMix1.status,"failed");
+  assert.equal(afterMix1.attempts,1,"only the 503 in [429,503,429] should count");
+  assert.match(afterMix1.error ?? "",/ \[retry_after=\d+\]$/);
+
+  // Mix 2: [429, 503, 503] starting from attempts=1 counts 2 more (attempts=3) and stops at 3 total tries.
+  clock.age(3_000);
+  await f.db.prepare("UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) "+
+    "WHERE community_id=? AND broadcast_id=?").bind(Date.now(),...f.scope).run();
+  const secondStatuses=[429,503,503,503];
+  calls=0;
+  f.bee.control.beforeFile=async key=>{
+    if(key!==digest(2)) return;
+    const status=secondStatuses[calls++] ?? 503;
+    return Response.json({message:"status_"+status},{status});
+  };
+  const turn2=f.installed();
+  await f.put("live.m3u8",manifest(2),turn2.writer);
+  await Promise.all(turn2.jobs);
+  assert.equal(calls,3,"mixed [429,503,503] must stop at 3 total tries");
+  assert.equal((await leaseState(f)).owner,null);
+  const afterMix2=(await f.journal()).find(r=>r.path===segment(2))!;
+  assert.equal(afterMix2.status,"failed");
+  assert.equal(afterMix2.attempts,3);
+  assert.match(afterMix2.error ?? "",/ \[retry_after=\d+\]$/);
+
+  // Past slice.stop, a 429 reply returns immediately without backoff sleep or another R2/Bee cycle.
+  clock.age(3_000);
+  await f.db.prepare("UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) "+
+    "WHERE community_id=? AND broadcast_id=?").bind(Date.now(),...f.scope).run();
+  calls=0;
+  let agedAt=0;
+  const delaysAfterStop:number[]=[];
+  const realSetTimeout=globalThis.setTimeout;
+  const timerSpy=t.mock.method(globalThis,"setTimeout",((fn:(...args:unknown[])=>void,ms?:number,...rest:unknown[])=>{
+    if(agedAt>0 && typeof ms==="number") delaysAfterStop.push(ms);
+    return realSetTimeout(fn,ms,...rest);
+  }) as typeof setTimeout);
+  f.bee.control.beforeFile=async key=>{
+    if(key!==digest(2)) return;
+    calls++;
+    clock.age(10_500);
+    agedAt=performance.now();
+    return Response.json({message:"busy past intake"},{status:429});
+  };
+  const turn3=f.installed();
+  await f.put("live.m3u8",manifest(2),turn3.writer);
+  await Promise.all(turn3.jobs);
+  timerSpy.mock.restore();
+  assert.equal(calls,1,"429 past slice.stop must not sleep or retry again in the same slice");
+  assert.ok(agedAt>0 && !delaysAfterStop.some(ms=>ms>=200),"429 past slice.stop must release lease without backoff: "+delaysAfterStop.join(","));
+  assert.equal((await leaseState(f)).owner,null);
+  const afterPastStop=(await f.journal()).find(r=>r.path===segment(2))!;
+  assert.deepEqual([afterPastStop.status,afterPastStop.attempts],["pending",3]);
+
+  // Once healthy, the next paid slice confirms cleanly.
+  f.bee.control.beforeFile=async()=>{};
+  await f.db.prepare("UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) "+
+    "WHERE community_id=? AND broadcast_id=?").bind(Date.now(),...f.scope).run();
+  const okTurn=f.installed();
+  await f.put("live.m3u8",manifest(2),okTurn.writer);
+  await Promise.all(okTurn.jobs);
+  const done=(await f.journal()).find(r=>r.path===segment(2))!;
+  assert.equal(done.status,"confirmed");
+  assert.equal(done.attempts,4);
+});
+
+test("paid media attempts: scheduled recovery counts HTTP 429 so playable prefix closes in 24 attempts",async t=>{
+  const { createSwarmLiveTransport } = await import("../services/community-live-swarm.ts");
+  const now=Date.now, clock={elapsed:0};
+  t.mock.method(Date,"now",()=>now()+clock.elapsed);
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  let busyCalls=0;
+  f.bee.control.beforeFile=async key=>{
+    if(key===digest(2)){
+      busyCalls++;
+      return Response.json({message:"always busy"},{status:429});
+    }
+  };
+  await f.put(segment(2));
+  await f.drain();
+  await f.interrupt(41_000);
+  const tick=async()=>{
+    const sched=createSwarmLiveTransport(f.db,f.media,f.config,{
+      recoverOnStart:false,releaseRecoveredLease:true,scheduledPrivate:{deadlineMs:Date.now()+15_000},
+    });
+    try { await sched.recover(); } finally { sched.close(); }
+  };
+  busyCalls=0;
+  for(let i=0;i<10;i++){
+    await tick();
+    if((await f.state()).current.replayPending===undefined) break;
+    clock.elapsed+=60_000;
+  }
+  assert.equal((await f.state()).admission,"ended");
+  assert.equal((await f.state()).current.replayPending,undefined,"scheduled recovery must close playable prefix on persistent 429");
+  assert.equal(busyCalls,24,"scheduled recovery must spend the exact 24 attempts of 202dbf89c on 429");
+  assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(1,true))));
+});
+
+test("paid media attempts: scheduled tick-boundary abort on attempt 3k still closes playable prefix in 8 ticks",async t=>{
+  const { createSwarmLiveTransport } = await import("../services/community-live-swarm.ts");
+  const f=await start(t);
+  const clock=leaseClock(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  f.bee.control.beforeFile=async key=>{if(key===digest(2)) throw new Error("fixture_seed");};
+  await f.put(segment(2));
+  await f.drain();
+  await f.interrupt(41_000);
+  let roundCall=0, tickNum=0;
+  f.bee.control.beforeFile=async(key,signal)=>{
+    if(key!==digest(2)) return;
+    roundCall++;
+    if(roundCall<3 || tickNum>=8){
+      clock.age(roundCall<3 ? 5_000 : 1_000);
+      return Response.json({message:"stamp timeout"},{status:503});
+    }
+    const aborted=new Promise<never>((_,reject)=>{
+      signal.addEventListener("abort",()=>reject(signal.reason),{once:true});
+    });
+    clock.run(13_500);
+    return aborted;
+  };
+  for(let i=0;i<10;i++){
+    tickNum=i+1;
+    roundCall=0;
+    const sched=createSwarmLiveTransport(f.db,f.media,f.config,{
+      recoverOnStart:false,releaseRecoveredLease:true,scheduledPrivate:{deadlineMs:Date.now()+15_000},
+    });
+    try { await sched.recover(); } finally { sched.close(); }
+    if((await f.state()).current.replayPending===undefined) break;
+    clock.age(60_000);
+  }
+  assert.equal(tickNum,8,"scheduled tick-boundary aborts on attempt 3k must advance rounds and close on tick 8");
+  assert.equal((await f.state()).current.replayPending,undefined,"scheduled tick-boundary abort on attempt 3k must not loop forever");
+  assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(1,true))));
+});
+
+test("paid media attempts: unreadable R2 object stays isolated in a running live slice and closes scheduled prefix at 24 attempts",async t=>{
+  const { createSwarmLiveTransport } = await import("../services/community-live-swarm.ts");
+  const now=Date.now, clock={elapsed:0};
+  t.mock.method(Date,"now",()=>now()+clock.elapsed);
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  f.bee.control.beforeFile=async key=>{if(key===digest(2)||key===digest(3)) throw new Error("fixture_seed");};
+  await f.put(segment(2));
+  await f.put(segment(3));
+  await f.drain();
+  await f.interrupt(0);
+  f.bee.control.beforeFile=async()=>{};
+  await f.db.prepare("UPDATE live_swarm_publication_events SET status='pending',attempts=0,reference=NULL,error=NULL "+
+    "WHERE community_id=? AND broadcast_id=? AND path IN (?,?)").bind(...f.scope,segment(2),segment(3)).run();
+  let r2Fails=0;
+  const brokenMedia=new Proxy(f.media,{
+    get(target,prop){
+      if(prop==="get") return async (...args:Parameters<R2Bucket["get"]>)=>{
+        if(String(args[0]).endsWith("/"+segment(2))){
+          r2Fails++;
+          throw new Error("fixture_r2_unreadable");
+        }
+        return target.get(...args);
+      };
+      const value=Reflect.get(target,prop);
+      return typeof value==="function" ? value.bind(target) : value;
+    },
+  });
+  const jobs:Promise<unknown>[]=[];
+  const sliced=createSwarmLiveTransport(f.db,brokenMedia,f.config,{
+    recoverOnStart:false,waitUntil(p){jobs.push(p);},
+  });
+  t.after(()=>sliced.close());
+  await sliced.accept({
+    broadcast:(await f.state()).current,captureId:f.capture,orderedCapture:true,
+    path:segment(3),bytes:bytes(segment(3)),contentType:"video/mp4",
+    segmentTiming:"3,"+time(3),captureCompletedAtMs:Date.now(),
+  });
+  await Promise.all(jobs);
+  const seg3=(await f.journal()).find(r=>r.path===segment(3))!;
+  const seg2Live=(await f.journal()).find(r=>r.path===segment(2))!;
+  assert.equal(seg3.status,"confirmed","unreadable R2 on segment 2 must not abort healthy segment 3 in a live slice");
+  assert.deepEqual([seg2Live.status,seg2Live.attempts],["failed",3]);
+  await f.interrupt(41_000);
+  r2Fails=0;
+  for(let i=0;i<10;i++){
+    const sched=createSwarmLiveTransport(f.db,brokenMedia,f.config,{
+      recoverOnStart:false,releaseRecoveredLease:true,scheduledPrivate:{deadlineMs:Date.now()+15_000},
+    });
+    try { await sched.recover(); } finally { sched.close(); }
+    if((await f.state()).current.replayPending===undefined) break;
+    clock.elapsed+=60_000;
+  }
+  const seg2Closed=(await f.journal()).find(r=>r.path===segment(2))!;
+  assert.equal(seg2Closed.status,"failed");
+  assert.equal(seg2Closed.attempts,24,"scheduled recovery must exhaust the unreadable R2 object at 24 attempts");
+  assert.equal(r2Fails,24,"scheduled recovery must attempt the unreadable R2 object exactly 24 times");
+  assert.equal((await f.state()).current.replayPending,undefined,"scheduled recovery must close playable prefix");
+  assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(1,true))));
+});
+
+test("paid media attempts: lost D1 reply to startMediaUpload spends at most one attempt in a running live slice",async t=>{
+  let dropOnce=true;
+  const f=await start(t,undefined,db=>new Proxy(db,{
+    get(target,prop){
+      if(prop!=="prepare"){
+        const value=Reflect.get(target,prop);
+        return typeof value==="function" ? value.bind(target) : value;
+      }
+      return (sql:string)=>{
+        const stmt=target.prepare(sql);
+        if(!sql.includes("RETURNING attempts")) return stmt;
+        return {bind:(...args:unknown[])=>({first:async()=>{
+          const res=await stmt.bind(...args).first();
+          if(dropOnce){dropOnce=false;throw new Error("fixture_lost_d1_reply");}
+          return res;
+        }})};
+      };
+    },
+  }));
+  const turn=f.installed();
+  await f.put("init.m4s","init.m4s",turn.writer);
+  await Promise.all(turn.jobs);
+  assert.equal(dropOnce,false);
+  const init=(await f.journal()).find(r=>r.path==="init.m4s")!;
+  assert.equal(init.status,"confirmed");
+  assert.equal(init.attempts,1,"lost D1 reply must not double-count an attempt in a running live slice");
 });
