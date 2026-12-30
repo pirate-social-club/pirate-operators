@@ -217,10 +217,15 @@ test("a refusal by the provider ends the scan", async () => {
 });
 
 test("provider session expiry (404, 410, or expired status) ends the scan immediately as verification_changed", async () => {
+  // Stand-in based on observed bridge.very.org answers on 2026-12-30 (no identifiers):
+  // POST /sessions -> 200 application/json; charset=utf-8 {"sessionId":"<redacted>"} (no redirect)
+  // GET /session/<id> -> 200 application/json; charset=utf-8 {"status":"initialized"} for >25 min
   for (const gone of ["404", "410", "expired"] as const) {
     const { env, admission, state, answer } = fixture();
     const check = songEngagementVerifier(env, admission)!;
     answer((await check.interact!(command, "open", signal, confirm)).launchUrl!);
+    state.status = "initialized";
+    assert.deepEqual(await check.interact!(command, "poll", signal, confirm), { state: "pending" });
     if (gone === "expired") state.status = "expired";
     else state.fault = route => route === poll ? new Response("", { status: Number(gone) }) : undefined;
     await assert.rejects(check.interact!(command, "poll", signal, confirm), (error: unknown) =>
