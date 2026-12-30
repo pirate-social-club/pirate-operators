@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { sha256 } from "viem";
+import { CommunityError } from "../packages/community/common.ts";
 import { firstSongJobFixture } from "./fixtures/first-song-job.ts";
 import {
   reserveStem,
@@ -131,4 +132,63 @@ test("a lost stem put response reconciles the checksum-valid object and never re
   } finally {
     await f.dispose();
   }
+});
+
+test("stem_upload_in_progress reports remaining lease time as retryAfterMs while non-lease 409s omit it", async (t) => {
+  const f = await firstSongJobFixture();
+  t.after(() => f.dispose());
+  await f.community.db
+    .prepare(
+      "UPDATE media_stems SET state='uploading',object_etag=NULL,duration_ms=NULL,object_key=?,lease_token='interrupted',lease_until=? WHERE submission_id=? AND slot='vocals'",
+    )
+    .bind(`stems/${f.row.submission_id}/vocals/interrupted`, 250_000, f.row.submission_id)
+    .run();
+  await assert.rejects(
+    uploadStem(
+      f.community.db,
+      f.community.media,
+      f.session.account_id,
+      f.row.submission_id,
+      "vocals",
+      new Request("https://fixture.example", {
+        method: "PUT",
+        headers: { "content-type": "audio/mpeg" },
+        body: new Uint8Array([1, 2, 3]),
+      }),
+      195_000,
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof CommunityError);
+      assert.equal(error.status, 409);
+      assert.equal(error.code, "stem_upload_in_progress");
+      assert.deepEqual(error.details, { retryAfterMs: 55_000 });
+      return true;
+    },
+  );
+  // A digest mismatch after lease expiry is a non-lease 409 and must not carry retryAfterMs.
+  const [stem] = await submissionStems(f.community.db, f.row.submission_id).then((rows) =>
+    rows.filter((r) => r.slot === "vocals"),
+  );
+  await assert.rejects(
+    uploadStem(
+      f.community.db,
+      f.community.media,
+      f.session.account_id,
+      f.row.submission_id,
+      "vocals",
+      new Request("https://fixture.example", {
+        method: "PUT",
+        headers: { "content-type": "audio/mpeg" },
+        body: new Uint8Array(stem!.byte_length),
+      }),
+      250_000,
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof CommunityError);
+      assert.equal(error.status, 409);
+      assert.equal(error.code, "stem_digest_mismatch");
+      assert.equal(error.details, undefined);
+      return true;
+    },
+  );
 });
