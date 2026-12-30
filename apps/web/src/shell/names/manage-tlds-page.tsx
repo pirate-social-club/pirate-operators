@@ -570,7 +570,8 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
             setDetailSignal(null);
           }
         }
-        if (currentView.page !== "list" && currentView.tld === wireTld) {
+        const latestView = currentView as ManageTldsView;
+        if (latestView.page !== "list" && latestView.tld === wireTld) {
           actionGen += 1;
           setClaimsError(null);
           currentView = { page: "list" };
