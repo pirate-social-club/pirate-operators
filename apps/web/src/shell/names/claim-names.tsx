@@ -63,8 +63,11 @@ export function ChooseHandleOnTld(props: {
     }
   };
   const line = () => {
-    if (props.retiredTld) return nameText("retired", { tld: `.${props.retiredTld}` });
     const answer = chosen();
+    if (props.retiredTld) {
+      if (!props.tlds.includes(props.tld)) return nameText("retired", { tld: `.${props.retiredTld}` });
+      if (answer.kind === "available" || answer.kind === "priced") return nameText("where");
+    }
     switch (answer.kind) {
       case "available": return yearly("0", props.renewal(props.tld));
       case "priced": return yearly(answer.price, props.renewal(props.tld));

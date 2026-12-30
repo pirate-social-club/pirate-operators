@@ -51,11 +51,16 @@ export interface MemberClaimSession {
   dispose(): void;
 }
 
-// The page applies /mine before the sheet reacts to the new list. Keep a
-// disappearing default pinned too, so unrelated pending work cannot take over.
-function retainedTld(session: MemberClaimSession, tlds: readonly MemberNameTld[]) {
+function claimsOpen(tld: string, tlds: readonly MemberNameTld[], mine: MemberNameMineView | null | undefined) {
+  return tlds.some((entry) => entry.tld === tld && entry.claimsEnabled) &&
+    !mine?.tlds?.some((entry) => entry.tld === tld && !entry.claimsEnabled);
+}
+
+// The page applies /mine before the sheet reacts to a pause or removal.
+// Pin the default only for a draft so an idle sheet can still recover pending work.
+function retainedTld(session: MemberClaimSession, tlds: readonly MemberNameTld[], mine: MemberNameMineView | null | undefined) {
   const draft = session.draftTld;
-  return session.explicitTld ?? (draft && !tlds.some((entry) => entry.tld === draft.tld) ? draft.tld : undefined);
+  return session.explicitTld ?? (draft && !claimsOpen(draft.tld, tlds, mine) ? draft.tld : undefined);
 }
 
 /** The page and sheet must agree on which pending request can take over the form. */
@@ -66,7 +71,7 @@ export function pendingForSession(
   tlds: readonly MemberNameTld[],
 ) {
   const displayed = session.isActive() || sheetOpen ? untrack(session.activeDisplay) : null;
-  const tld = displayed?.tld ?? (sheetOpen ? retainedTld(session, tlds) : undefined);
+  const tld = displayed?.tld ?? (sheetOpen ? retainedTld(session, tlds, mine) : undefined);
   const claim = tld ? claimForTld(mine, tld) : pendingClaimFromMine(mine);
   if (claim?.state !== "pending" || session.isObservedExpired(claim.tld, claim.requestId)) return null;
   return session.isSupersededPending(claim) ? null : claim;
@@ -1131,11 +1136,15 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
       });
   const session = props.session ?? ownedSession!;
 
+  let currentTypedLabel = "";
   const [label, setLabel] = createSignal("");
   const [selectedTld, setWireTld] = createSignal("");
   const [retiredTld, setRetiredTld] = createSignal("");
+  const rememberDraft = (tld: string) => {
+    session.draftTld = currentTypedLabel ? props.tlds.find((entry) => entry.tld === tld) : undefined;
+  };
   const setSelectedTld = (tld: string) => {
-    session.draftTld = props.tlds.find((entry) => entry.tld === tld);
+    rememberDraft(tld);
     setWireTld(tld);
   };
   const [mineView, setMineView] = createSignal<MemberNameMineView | null>(untrack(() => props.mine ?? null));
@@ -1143,7 +1152,6 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   const [quoteStates, setQuoteStates] = createSignal<Record<string, TldQuoteState>>({});
 
   let disposed = false;
-  let currentTypedLabel = "";
   let openRefreshSeq = 0;
   let quoteDebounceTimer: ReturnType<typeof setTimeout> | undefined;
   let mineController: AbortController | undefined;
@@ -1153,13 +1161,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   const wireTldNames = () => props.tlds.map((entry) => entry.tld);
   const shownTldNames = () => props.tlds.map((entry) => entry.shownTld ?? entry.tld);
 
-  const isTldPaused = (wireTld: string): boolean => {
-    const tldInfo = props.tlds.find((entry) => entry.tld === wireTld);
-    if (tldInfo && !tldInfo.claimsEnabled) return true;
-    const mineEntry = mineView()?.tlds?.find((entry) => entry.tld === wireTld);
-    if (mineEntry && !mineEntry.claimsEnabled) return true;
-    return false;
-  };
+  const isTldPaused = (wireTld: string) => !claimsOpen(wireTld, props.tlds, mineView());
 
   const isTldUsed = (wireTld: string, freshMine?: MemberNameMineView): boolean => {
     if (!freshMine && session.needsRecheck(wireTld)) return true;
@@ -1218,7 +1220,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   };
 
   const maybeAutoSelectAvailableTld = (nextStates: Record<string, TldQuoteState>) => {
-    if (retainedTld(session, props.tlds)) return;
+    if (retainedTld(session, props.tlds, mineView())) return;
     const currentTld = untrack(selectedTld);
     // Stay until this TLD has answered: the fastest answer must not move the choice.
     const current = nextStates[currentTld]?.answer.kind;
@@ -1336,7 +1338,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
           session.resumePending(resumed, props.tlds);
           return;
         }
-        let choice = retainedTld(session, props.tlds);
+        let choice = retainedTld(session, props.tlds, fetched);
         if (!choice) {
           const candidates = currentTypedLabel ? [] : wireTldNames().filter(
             (tld) => !isTldPaused(tld) && claimForTld(fetched, tld)?.state === "superseded",
@@ -1347,6 +1349,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
         const previous = claimForTld(fetched, choice);
         if (!currentTypedLabel && previous?.state === "superseded") {
           currentTypedLabel = displayLabelFromClaim(previous, props.tlds);
+          rememberDraft(choice);
           setLabel(currentTypedLabel);
         }
         if (currentTypedLabel) {
@@ -1418,8 +1421,8 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   );
 
   createEffect(
-    () => [props.tlds, selectedTld(), session.phase(), props.open] as const,
-    ([tlds, selected, phase, open]) => {
+    () => [props.tlds, mineView(), selectedTld(), session.phase(), props.open] as const,
+    ([tlds, mine, selected, phase, open]) => {
       if (!open || phase || !selected) return;
       if (untrack(retiredTld)) {
         // Refresh changed alternatives without restarting quotes on every holdings poll.
@@ -1427,7 +1430,8 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
         const states = untrack(quoteStates);
         if (targets.length === Object.keys(states).length && targets.every((tld) => states[tld])) return;
       } else {
-        if (tlds.some((entry) => entry.tld === selected)) return;
+        if (claimsOpen(selected, tlds, mine)) return;
+        if (!currentTypedLabel && tlds.some((entry) => entry.tld === selected)) return;
         session.explicitTld = selected;
         setRetiredTld(session.draftTld?.shownTld ?? selected);
       }
@@ -1438,6 +1442,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   const handleLabelInput = (raw: string) => {
     const next = raw.toLowerCase();
     currentTypedLabel = next;
+    rememberDraft(selectedTld());
     setLabel(next);
     if (mineOpenState() === "ready") {
       runQuotesForLabel(next, false);
@@ -1463,7 +1468,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     if (session.isActive() || session.phase() !== undefined) return;
     if (mineOpenState() !== "ready") return;
     const wireTld = selectedTld();
-    if (retiredTld() || !wireTldNames().includes(wireTld) || isTldPaused(wireTld) || isTldUsed(wireTld)) return;
+    if (retiredTld() || isTldPaused(wireTld) || isTldUsed(wireTld)) return;
     const state = quoteStates()[wireTld];
     if (!state || state.answer.kind !== "available" || !state.quote) return;
     if (state.quote.tld !== wireTld || state.forLabel !== currentTypedLabel) return;

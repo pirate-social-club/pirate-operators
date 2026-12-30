@@ -1381,30 +1381,39 @@ describe("ClaimHandleFlow", () => {
 });
 
 describe("HandlesPage", () => {
-  test.each(["late", "selected", "empty", "pending", "sent"] as const)(
-    "an open handle survives TLD retirement during catch-up (%s)",
+  test.each([
+    "late", "selected", "empty", "pending", "sent",
+    "pause-pending", "pause-switch", "pause-reopen", "pause-idle",
+  ] as const)(
+    "an open handle survives TLD retirement or pause during catch-up (%s)",
     async (scenario) => {
       vi.useFakeTimers();
       const harbor = { tld: "harbor", claimsEnabled: true, order: scenario === "selected" ? 2 : 0 };
       const lights = { tld: "lights", claimsEnabled: true, order: 1 };
-      let retired = false;
+      const pause = scenario.startsWith("pause-");
+      const unrelated = scenario === "pending" || scenario === "pause-pending" || scenario === "pause-idle";
+      let changed = false;
+      let reopened = false;
       let release!: () => void;
       const { fetchMock, requests } = createTransport((req) => {
         const url = new URL(req.url, "https://community.example");
-        const tlds = retired ? (scenario === "empty" ? [] : [lights]) : [harbor, lights];
+        const tlds = pause ? [
+          { ...harbor, claimsEnabled: !changed || reopened },
+          { ...lights, claimsEnabled: scenario !== "pause-switch" || changed },
+        ] : changed ? (scenario === "empty" ? [] : [lights]) : [harbor, lights];
         if (url.pathname.endsWith("/tlds")) return jsonResponse({ schema: "pirate.v4-name-tlds/1", tlds });
         if (url.pathname.endsWith("/mine")) {
-          const claim = retired && scenario === "pending" ? makeClaim({ tld: "lights", label: "wavecrest", transactionHash: null }) : null;
+          const claim = changed && unrelated ? makeClaim({ tld: "lights", label: "wavecrest", transactionHash: null }) : null;
           return jsonResponse({
-            schema: "pirate.v4-name-mine/1", tld: tlds[0]?.tld ?? "", claim,
-            tlds: tlds.map((entry) => ({ ...entry, claim })),
+            schema: "pirate.v4-name-mine/1", tld: claim?.tld ?? tlds[0]?.tld ?? "", claim,
+            tlds: tlds.map((entry) => ({ ...entry, claim: entry.tld === "lights" ? claim : null })),
           });
         }
         if (url.pathname.endsWith("/holdings")) return jsonResponse(makeHoldings([], { indexUpToDate: false }));
         if (url.pathname.endsWith("/quote")) {
           const tld = url.searchParams.get("tld")!;
-          const quote = makeQuote({ tld, royaltyBps: retired ? 600 : 500 });
-          if (scenario === "late" && tld === "lights" && !retired) {
+          const quote = makeQuote({ tld, royaltyBps: reopened ? 700 : changed ? 600 : 500 });
+          if (scenario === "late" && tld === "lights" && !changed) {
             return new Promise<Response>((resolve) => { release = () => resolve(jsonResponse(quote)); });
           }
           return jsonResponse(quote);
@@ -1431,6 +1440,13 @@ describe("HandlesPage", () => {
       await advance();
       buttonByText(host, nameText("add", {}, "en"))!.click();
       await advance();
+      if (scenario === "pause-idle") {
+        changed = true;
+        await advance(2100);
+        expect(posts()).toHaveLength(1);
+        expect(posts()[0].url).toContain(REQUEST_ID + "/resume");
+        return;
+      }
       setInputValue(input()!, "nightowl");
       await advance();
       if (scenario === "selected") {
@@ -1442,7 +1458,7 @@ describe("HandlesPage", () => {
       expect(chosen.closest("label")?.textContent).toContain("nightowl.harbor");
       expect(submit()?.disabled).toBe(false);
       if (scenario === "sent") submit()!.click();
-      retired = true;
+      changed = true;
       await advance(2100);
       if (scenario === "sent") {
         expect(document.body.textContent).toContain("nightowl.harbor");
@@ -1451,28 +1467,46 @@ describe("HandlesPage", () => {
         return;
       }
       expect(input()?.value).toBe("nightowl");
-      expect(document.body.querySelector("form [role='status']")?.textContent).toContain(".harbor is no longer available");
+      expect(document.body.querySelector("form [role='status']")?.textContent).toContain(
+        pause ? nameText("paused", { tld: ".harbor" }, "en") : ".harbor is no longer available",
+      );
       expect(submit()?.disabled).toBe(true);
       expect(posts()).toHaveLength(0);
-      expect(radios()).toHaveLength(scenario === "empty" ? 0 : 1);
+      expect(radios()).toHaveLength(pause ? 2 : scenario === "empty" ? 0 : 1);
       if (scenario === "empty") return;
-      expect(radios()[0].checked).toBe(false);
-      if (scenario === "pending") {
-        expect(radios()[0].disabled).toBe(true);
+      const alternative = radios()[pause ? 1 : 0];
+      expect(alternative.checked).toBe(false);
+      if (unrelated) {
+        expect(alternative.disabled).toBe(true);
         expect(requests.some((req) => req.url.includes(REQUEST_ID))).toBe(false);
         return;
       }
       if (scenario === "late") release();
       await advance();
+      const quotes = (tld: string) => requests.filter((req) => req.url.includes("/quote?tld=" + tld + "&"));
+      if (scenario === "pause-switch") {
+        expect(quotes("harbor")).toHaveLength(1);
+        expect(quotes("lights")).toHaveLength(1);
+      }
+      if (scenario === "pause-reopen") {
+        expect(quotes("lights")).toHaveLength(2);
+        reopened = true;
+        await advance(2100);
+        expect(quotes("harbor")).toHaveLength(2);
+        expect(radios()[0].checked).toBe(false);
+        expect(input()?.value).toBe("nightowl");
+      }
       expect(submit()?.disabled).toBe(true);
-      radios()[0].click();
+      radios()[scenario === "pause-switch" ? 1 : 0].click();
       await advance();
       expect(posts()).toHaveLength(0);
       expect(submit()?.disabled).toBe(false);
       submit()!.click();
       await advance();
       expect(posts()).toHaveLength(1);
-      expect(posts()[0].body).toMatchObject({ tld: "lights", label: "nightowl", maxRoyaltyBps: 600 });
+      expect(posts()[0].body).toMatchObject({
+        tld: reopened ? "harbor" : "lights", label: "nightowl", maxRoyaltyBps: reopened ? 700 : 600,
+      });
     },
   );
 
