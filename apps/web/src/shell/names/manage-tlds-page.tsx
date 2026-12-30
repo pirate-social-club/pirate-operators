@@ -1283,6 +1283,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
                 setOverridesPhase("ready");
                 setOverridesRevisionTick((n) => n + 1);
               }
+              reconcilePolicyOverridesPins(wireTld);
               return { policy, overrides };
             },
             onStateChange: () => setWriteTick((n) => n + 1),

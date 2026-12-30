@@ -678,12 +678,11 @@ export function doesSafeSnapshotMatchRequest(
   ) {
     return false;
   }
-  // Must be a newer safe block (or different canonical hash at >= safeBlockNumber).
+  // Must be a strictly newer safe block (never accept a different hash at the same block height).
   try {
     const curBlock = BigInt(policy.safeBlockNumber);
     const reqBlock = BigInt(request.review.safeBlockNumber);
-    if (curBlock < reqBlock) return false;
-    if (curBlock === reqBlock && policy.safeBlockHash === request.review.safeBlockHash) return false;
+    if (curBlock <= reqBlock) return false;
   } catch {
     return false;
   }

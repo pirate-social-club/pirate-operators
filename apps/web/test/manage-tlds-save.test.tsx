@@ -622,12 +622,14 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     const storage = createMemoryWriteStorage();
     const persisted: OperatorWriteAttemptRecord[] = [
       {
+        attemptId: "att-reload-1",
         tld: "harbor",
         planId: PLAN_ID,
         transactionHash: TX_HASH_1,
         stepIndex: 0,
         totalSteps: 1,
         createdAtMs: Date.now(),
+        status: "active",
       },
     ];
     storage.setItem(writeStorageKey("harbor"), JSON.stringify(persisted));
@@ -1393,12 +1395,14 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       writeStorageKey("harbor"),
       JSON.stringify([
         {
+          attemptId: "att-loop-1",
           tld: "harbor",
           planId: PLAN_ID,
           transactionHash: null,
           stepIndex: 0,
           totalSteps: 1,
           createdAtMs: Date.now(),
+          status: "active",
         },
       ] satisfies OperatorWriteAttemptRecord[]),
     );
@@ -1494,12 +1498,14 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       writeStorageKey("harbor"),
       JSON.stringify([
         {
+          attemptId: "att-list-1",
           tld: "harbor",
           planId: PLAN_ID,
           transactionHash: TX_HASH_1,
           stepIndex: 0,
           totalSteps: 1,
           createdAtMs: Date.now(),
+          status: "active",
         },
       ] satisfies OperatorWriteAttemptRecord[]),
     );
@@ -2318,5 +2324,485 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       initialView: { page: "prices", tld: "harbor" },
     });
     expect([...hostMin7.querySelectorAll("button")].some((b) => /^Save$/u.test(b.textContent ?? ""))).toBe(false);
+  });
+
+  test("18. R3 #1/#2/#3/#4: slow preview reconciles under lock, refcounted Web Lock survives late refusal & switch, same-planId attempts have distinct attemptIds, and completion retires only its own attemptId", async () => {
+    // A. R3 #1: Tab B slow preview arrives AFTER Tab A submitted hash and freed lock -> Tab B reconciles under lock and NEVER prompts or overwrites!
+    const storage1 = createMemoryWriteStorage();
+    const lock1 = createMemoryWriteLock();
+    let previewNum = 0;
+    let resolveTabBPreview!: (res: Response) => void;
+    const fetchSlowPreview = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        previewNum += 1;
+        if (previewNum === 1) return jsonResponse(makeReady());
+        return new Promise<Response>((resolve) => {
+          resolveTabBPreview = resolve;
+        });
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "receipt_unconfirmed" }, 200);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const wA = makeWallet();
+    const wB = makeWallet();
+    const client1 = createOperatorNamesClient({ fetch: fetchSlowPreview });
+    const hostA = await mountPage({
+      client: client1,
+      wallet: wA.wallet,
+      writeStorage: storage1,
+      writeLock: lock1,
+      writePollBaseMs: 60_000,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    const hostB = await mountPage({
+      client: client1,
+      wallet: wB.wallet,
+      writeStorage: storage1,
+      writeLock: lock1,
+      writePollBaseMs: 60_000,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostA.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    setInputValue(hostB.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostA, /^Save$/u).click();
+    findButtonByText(hostB, /^Save$/u).click();
+    await settle();
+    // Tab A already finished signing, persisted TX_HASH_1, and released lock!
+    expect(wA.sendSpy).toHaveBeenCalledTimes(1);
+    expect(await lock1.isHeld(writeStorageKey("harbor"))).toBe(false);
+    // Now Tab B's slow preview resolves -> acquires freed lock -> reconciles storage -> adopts TX_HASH_1 WITHOUT prompting!
+    resolveTabBPreview(jsonResponse(makeReady()));
+    await settle();
+    expect(wB.sendSpy).not.toHaveBeenCalled();
+    expect(storage1.getItem(writeStorageKey("harbor"))).toContain(TX_HASH_1);
+
+    // B. R3 #2/#3/#4: Save again keeps live Web Lock across Attempt 1 late 4001 refusal (even with SAME planId!),
+    // Attempt 1 late refusal does NOT delete Attempt 2's hash, and completing Attempt 2 does NOT erase an unrelated stored hash!
+    vi.useFakeTimers();
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const storage2 = createMemoryWriteStorage();
+    const lock2 = createMemoryWriteLock();
+    const TX_HASH_2 = "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    const TX_HASH_UNRELATED = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    // Pre-seed an unrelated conflict hash that MUST NOT be wiped when Attempt 2 completes!
+    storage2.setItem(
+      writeStorageKey("harbor"),
+      JSON.stringify([
+        {
+          attemptId: "unrelated-attempt",
+          tld: "harbor",
+          planId: "0x9999999999999999999999999999999999999999999999999999999999999999",
+          stepIndex: 0,
+          totalSteps: 1,
+          createdAtMs: 1,
+          transactionHash: TX_HASH_UNRELATED,
+          status: "conflict",
+        },
+      ] satisfies OperatorWriteAttemptRecord[]),
+    );
+    let resolveAtt1!: (res: OperatorWalletSendResult) => void;
+    let resolveAtt2!: (res: OperatorWalletSendResult) => void;
+    let attCalls = 0;
+    let resumeComplete = false;
+    const fetchSamePlan = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      // BOTH attempts return the EXACT SAME PLAN_ID!
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") return jsonResponse(makeReady({ planId: PLAN_ID }));
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        if (resumeComplete) {
+          return jsonResponse({
+            status: "complete",
+            planId: PLAN_ID,
+            completed: 1,
+            effects: [{ method: "setRoyaltyBps" }],
+            confirmed: [{ hashTx: TX_HASH_2 }],
+          });
+        }
+        return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "receipt_unconfirmed" }, 200);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const wSame = makeWallet({
+      sendCall: () => {
+        attCalls += 1;
+        return new Promise<OperatorWalletSendResult>((resolve) => {
+          if (attCalls === 1) resolveAtt1 = resolve;
+          else resolveAtt2 = resolve;
+        });
+      },
+    });
+    const hostSame = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchSamePlan }),
+      wallet: wSame.wallet,
+      writeStorage: storage2,
+      writeLock: lock2,
+      writePollBaseMs: 60_000,
+      unsureAfterMs: 120_000,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostSame.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostSame, /^Save$/u).click();
+    await settle();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle();
+    expect(document.body.textContent).toContain("Not confirmed yet");
+
+    // Click Save again -> attaches Attempt 2 to live Web Lock!
+    findButtonByText(document.body, /^Save again$/u).click();
+    await settle();
+    expect(attCalls).toBe(2);
+    // Attempt 1 now returns late 4001 refusal -> lock MUST STAY HELD for Attempt 2!
+    resolveAtt1({ status: "rejected" });
+    await settle();
+    expect(await lock2.isHeld(writeStorageKey("harbor"))).toBe(true);
+
+    // Attempt 2 returns TX_HASH_2 -> stored under Attempt 2's unique attemptId, and on complete retires ONLY Attempt 2!
+    resumeComplete = true;
+    resolveAtt2({ status: "sent", transactionHash: TX_HASH_2 });
+    await settle();
+    expect(document.body.textContent).toContain("Saved");
+    // Unrelated stored hash is STILL intact in storage!
+    expect(storage2.getItem(writeStorageKey("harbor"))).toContain(TX_HASH_UNRELATED);
+    expect(storage2.getItem(writeStorageKey("harbor"))).not.toContain(TX_HASH_2);
+    vi.useRealTimers();
+  });
+
+  test("19. R3 #5/#6/#7/#8: 409 conflict has zero replay loop, expiry during wallet reads aborts before send, pre-send cancel persists, stalled switch hits unsure at 2m, and late 4001 enables Try again", async () => {
+    // A. R3 #5: 409 snapshot_changed marks status: "conflict" and causes ZERO auto-replay loop on list refresh!
+    const storage5 = createMemoryWriteStorage();
+    let resumeCalls5 = 0;
+    const fetchConflictLoop = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") return jsonResponse(makeReady());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        resumeCalls5 += 1;
+        return jsonResponse({ status: "conflict", error: "snapshot_changed", planId: PLAN_ID }, 409);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const host5 = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchConflictLoop }),
+      wallet: makeWallet().wallet,
+      writeStorage: storage5,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(host5.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(host5, /^Save$/u).click();
+    await settle(60);
+    // Bounded to EXACTLY 1 write-resume call (zero auto-replay loop after conflict refresh)!
+    expect(resumeCalls5).toBe(1);
+    const storedConflict = JSON.parse(storage5.getItem(writeStorageKey("harbor"))!) as OperatorWriteAttemptRecord[];
+    expect(storedConflict[0]?.status).toBe("conflict");
+    expect(storedConflict[0]?.transactionHash).toBe(TX_HASH_1);
+
+    // B. R3 #6: Expiry crossing during eth_accounts/eth_chainId aborts before eth_sendTransaction (and refreshes ready)!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    let clockMs = 1_000_000; // 1000s
+    let sendTxCount = 0;
+    let resumeExpCount = 0;
+    const eipWalletExp = createEip1193OperatorWallet({
+      request: async ({ method }) => {
+        if (method === "eth_accounts") {
+          clockMs = 1_100_000; // Crosses expiresAt = 1050 during wallet read!
+          return [OPERATOR_ADDR];
+        }
+        if (method === "eth_chainId") return "0x18c7";
+        if (method === "eth_sendTransaction") {
+          sendTxCount += 1;
+          return TX_HASH_1;
+        }
+        return null;
+      },
+    });
+    const fetchExpMid = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        return jsonResponse(makeReady({ expiresAt: 1_050 }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        resumeExpCount += 1;
+        if (resumeExpCount === 1) return jsonResponse(makeReady({ expiresAt: 9_999_999 }));
+        return jsonResponse({
+          status: "complete",
+          planId: PLAN_ID,
+          completed: 1,
+          effects: [{ method: "setRoyaltyBps" }],
+          confirmed: [{ hashTx: TX_HASH_1 }],
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const hostExp = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchExpMid, nowMs: () => clockMs }),
+      wallet: eipWalletExp,
+      writeStorage: createMemoryWriteStorage(),
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostExp.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostExp, /^Save$/u).click();
+    await settle(60);
+    // First attempt aborted before eth_sendTransaction due to expiry, refreshed ready, then signed once!
+    expect(resumeExpCount).toBe(2);
+    expect(sendTxCount).toBe(1);
+
+    // C. R3 #7/#8: Unanswered switchChain hits `unsure` after 2m; late 4001 refusal after 2m clears unsureStepIndex so Try again works!
+    vi.useFakeTimers();
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    let resolveSwitch!: () => void;
+    let switchMode = true;
+    let resolveLate4001!: (res: OperatorWalletSendResult) => void;
+    let walletTryCount = 0;
+    const wSwitchAndRetry: OperatorWalletSigner = {
+      getAccount: vi.fn(async () => OPERATOR_ADDR),
+      getChainId: vi.fn(async () => (switchMode ? 1 : 6343)),
+      switchChain: vi.fn(() => new Promise<void>((resolve) => { resolveSwitch = resolve; })),
+      sendCall: vi.fn(async () => {
+        walletTryCount += 1;
+        if (walletTryCount === 1) {
+          return new Promise<OperatorWalletSendResult>((resolve) => {
+            resolveLate4001 = resolve;
+          });
+        }
+        return { status: "sent", transactionHash: TX_HASH_1 } as const;
+      }),
+    };
+    const fetchRetry = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") return jsonResponse(makeReady());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        return jsonResponse(
+          walletTryCount >= 2
+            ? { status: "complete", planId: PLAN_ID, completed: 1, effects: [{ method: "setRoyaltyBps" }], confirmed: [{ hashTx: TX_HASH_1 }] }
+            : makeReady(),
+        );
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const hostStalled = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchRetry }),
+      wallet: wSwitchAndRetry,
+      writeStorage: createMemoryWriteStorage(),
+      unsureAfterMs: 120_000,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostStalled.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostStalled, /^Save$/u).click();
+    await settle();
+    // Stalled switchChain -> 2m timer transitions to `unsure`!
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle();
+    expect(document.body.textContent).toContain("Not confirmed yet");
+    // Now test late 4001 refusal on a fresh mount -> clears unsureStepIndex so Try again works!
+    switchMode = false;
+    resolveSwitch();
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const hostLate = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchRetry }),
+      wallet: wSwitchAndRetry,
+      writeStorage: createMemoryWriteStorage(),
+      unsureAfterMs: 120_000,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostLate.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostLate, /^Save$/u).click();
+    await settle();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle();
+    expect(document.body.textContent).toContain("Not confirmed yet");
+    resolveLate4001({ status: "rejected" });
+    await settle();
+    expect(document.body.textContent).toContain("Not confirmed");
+    // Clicking Try again MUST work (not no-op!) and complete!
+    findButtonByText(document.body, /^Try again$/u).click();
+    await settle(60);
+    expect(walletTryCount).toBe(2);
+    expect(document.body.textContent).toContain("Saved");
+    vi.useRealTimers();
+  });
+
+  test("20. R3 #9/#10: Save again refuses changed enrollmentEpoch, Check again rejects same-height different-hash snapshot, and Check again reconciles mismatched 101/100 pins", async () => {
+    vi.useFakeTimers();
+    const storage = createMemoryWriteStorage();
+    let policyEpoch = 1;
+    let policyBlock = "100";
+    let policyHash = BLOCK_HASH;
+    let overridesBlock = "100";
+    let overridesHash = BLOCK_HASH;
+    let previewCalls = 0;
+    let overridesCalls = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        return jsonResponse(
+          makePolicy({
+            enrollmentEpoch: policyEpoch,
+            safeBlockNumber: policyBlock,
+            safeBlockHash: policyHash,
+            royaltyBps: 500,
+          }),
+        );
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        overridesCalls += 1;
+        return jsonResponse(
+          makeOverrides({
+            enrollmentEpoch: policyEpoch,
+            safeBlockNumber: overridesBlock,
+            safeBlockHash: overridesHash,
+          }),
+        );
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        previewCalls += 1;
+        return jsonResponse(makeReady());
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "missing_transaction_hash" }, 200);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    // Seed an unsure attempt from epoch 1, block 100
+    storage.setItem(
+      writeStorageKey("harbor"),
+      JSON.stringify([
+        {
+          attemptId: "att-epoch1",
+          tld: "harbor",
+          planId: PLAN_ID,
+          stepIndex: 0,
+          totalSteps: 1,
+          createdAtMs: Date.now(),
+          transactionHash: null,
+          status: "active",
+          request: {
+            review: {
+              operator: OPERATOR_ADDR,
+              enrollmentEpoch: 1,
+              safeBlockNumber: "100",
+              safeBlockHash: BLOCK_HASH,
+            },
+            changes: { royaltyBps: 500 },
+          },
+        },
+      ] satisfies OperatorWriteAttemptRecord[]),
+    );
+
+    const host = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchMock }),
+      wallet: makeWallet().wallet,
+      writeStorage: storage,
+      retryBaseMs: 100,
+      maxRetryMs: 400,
+      initialView: { page: "tld", tld: "harbor" },
+    });
+    findButtonByText(host, /Saving…/u).click();
+    await settle();
+    expect(document.body.textContent).toContain("Not confirmed yet");
+
+    // A. R3 #9 (Check again): same height 100 with different hash MUST NOT mark done!
+    policyBlock = "100";
+    policyHash = TX_HASH_1;
+    findButtonByText(document.body, /^Check again$/u).click();
+    await settle();
+    expect(document.body.textContent).toContain("Not confirmed yet");
+    expect(document.body.textContent).not.toContain("Saved");
+
+    // B. R3 #10: Check again with policy block 101 and overrides block 100 schedules pin-convergence retry on lagging overrides!
+    policyBlock = "101";
+    policyHash = TX_HASH_1;
+    overridesBlock = "100";
+    overridesHash = BLOCK_HASH;
+    // Also test a premium mismatch so it doesn't complete yet, triggering pin convergence!
+    const beforeOv = overridesCalls;
+    findButtonByText(document.body, /^Check again$/u).click();
+    await settle();
+    // Advance backoff -> lagging overrides retries to converge with block 101!
+    await vi.advanceTimersByTimeAsync(100);
+    await settle();
+    expect(overridesCalls).toBeGreaterThan(beforeOv + 1);
+
+    // C. R3 #9 (Save again): changed enrollmentEpoch (1 -> 2) refuses and shows "Something changed" with ZERO preview!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    storage.setItem(
+      writeStorageKey("harbor"),
+      JSON.stringify([
+        {
+          attemptId: "att-epoch1-b",
+          tld: "harbor",
+          planId: PLAN_ID,
+          stepIndex: 0,
+          totalSteps: 1,
+          createdAtMs: Date.now(),
+          transactionHash: null,
+          status: "active",
+          request: {
+            review: {
+              operator: OPERATOR_ADDR,
+              enrollmentEpoch: 1,
+              safeBlockNumber: "100",
+              safeBlockHash: BLOCK_HASH,
+            },
+            changes: { royaltyBps: 500 },
+          },
+        },
+      ] satisfies OperatorWriteAttemptRecord[]),
+    );
+    policyEpoch = 2;
+    const hostEpoch = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchMock }),
+      wallet: makeWallet().wallet,
+      writeStorage: storage,
+      initialView: { page: "tld", tld: "harbor" },
+    });
+    findButtonByText(hostEpoch, /Saving…/u).click();
+    await settle();
+    findButtonByText(document.body, /^Save again$/u).click();
+    await settle();
+    expect(previewCalls).toBe(0);
+    expect(document.body.textContent).toContain("Something changed");
+    vi.useRealTimers();
   });
 });
