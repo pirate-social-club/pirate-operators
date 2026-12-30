@@ -646,7 +646,7 @@ test("Slice 1: multi-TLD zone publisher synthesizes default A/AAAA/TLSA, cleans 
   }
 });
 
-for (const mode of ["explicit", "indexed", "full-zone"] as const) {
+for (const mode of ["explicit", "indexed", "full-zone", "orphaned cursor"] as const) {
   test(`narrower ${mode} coverage after restart keeps custom DNS and withdraws only profile defaults`, async (t) => {
     const stack = await startLocalV4Stack();
     t.after(() => stack.dispose());
@@ -657,6 +657,14 @@ for (const mode of ["explicit", "indexed", "full-zone"] as const) {
       await stack.admitTld({ tld, authTag: "coverage", scopeTag: "coverage" });
     const { db, sourceOptions } = stack;
     await seedStoredTld(db, { tld, sortOrder: 0, claimsEnabled: true });
+    const sync = async () => syncHoldingsIndexV5({ db, communityId, sourceOptions: await sourceOptions() });
+    if (mode === "orphaned cursor") {
+      // Leave an empty index one block ahead of the replacement branch.
+      const snapshot = await stack.testClient.request({ method: "evm_snapshot" as never }) as Hex;
+      await stack.testClient.mine({ blocks: 6 });
+      await sync();
+      assert.equal(await stack.testClient.request({ method: "evm_revert" as never, params: [snapshot] as never }), true);
+    }
     const labels = ["harbortxt", "newroute"];
     const fullZone = mode === "full-zone";
     const recipient = stack.accounts.memberA.address;
@@ -672,20 +680,19 @@ for (const mode of ["explicit", "indexed", "full-zone"] as const) {
       token("harbortxt"), dnsKey("", RRTYPE.TXT), encodeRRset({ ttl: 120, rdatas: [encodeTXT(["keep"])] }),
     ]);
     await stack.settle();
-    const sync = async () => syncHoldingsIndexV5({ db, communityId, sourceOptions: await sourceOptions() });
-    await sync();
+    if (mode !== "orphaned cursor") await sync();
     for (const label of labels) {
       await selectPrimaryHandleV5({
         db, communityId, subjectId: label, authorId: keccak256(stringToHex(label)), recipient, tld, label, sourceOptions,
       });
     }
 
-    const restart = (explicit?: string[], finish = async () => {}) => new SignedZoneSyncRunner({
+    const restart = (explicit?: string[], finish = async () => {}, authoritative = fullZone) => new SignedZoneSyncRunner({
       config: parseZoneSyncConfig({
         tld, communityId, labels: explicit, rpcUrl: stack.rpcUrl, source: stack.source,
         expectedSourceSha256: stack.expectedSourceSha256,
         pdns: { apiBaseUrl: pdns.baseUrl, apiKey: "coverage-fixture" },
-        publishOptions: { deletionPolicy: fullZone ? "authoritative-full-zone" : "managed-only" },
+        publishOptions: { deletionPolicy: authoritative ? "authoritative-full-zone" : "managed-only" },
         zonePolicy: {
           nameservers: ["ns1.testtld."],
           glue: [{ name: "ns1.testtld.", type: "A", address: "198.51.100.10" }],
@@ -711,6 +718,26 @@ for (const mode of ["explicit", "indexed", "full-zone"] as const) {
       ["A", "198.51.100.10"], ["AAAA", "2001:db8::10"], ["TLSA", `3 1 1 ${"ab".repeat(32)}`], ["TXT", '"keep"'],
     ]);
     assert.deepEqual(await intents(), [{ label: "harbortxt" }, { label: "newroute" }]);
+
+    if (mode === "orphaned cursor") {
+      const index = await readIndexedLabelsForTld(db, tld);
+      assert.equal(index.ready, true);
+      assert.deepEqual(index.labels, []);
+      assert.ok(index.cursorBlock !== null && index.cursorBlockHash);
+      const initialRecords = records("harbortxt");
+      const initialIntents = await intents();
+      const results = [];
+      for (const offset of [-1n, 0n, 1n]) {
+        if (offset !== -1n) await stack.testClient.mine({ blocks: 1 });
+        const safe = await stack.publicClient.getBlock({ blockTag: "safe" });
+        assert.equal(safe.number, index.cursorBlock + offset);
+        if (offset === 0n) assert.notEqual(safe.hash, index.cursorBlockHash);
+        const cycle = await restart(undefined, undefined, true).runOnce();
+        results.push({ action: cycle.publish.action, records: records("harbortxt"), intents: await intents() });
+      }
+      assert.deepEqual(results, Array(3).fill({ action: "unchanged", records: initialRecords, intents: initialIntents }));
+      return;
+    }
 
     // Restore with less discovery data but the original primary choices and publication history.
     await stack.writeReg(5, "setRecord", [
