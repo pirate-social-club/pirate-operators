@@ -70,7 +70,10 @@ selects the nonauction path. The request cannot select contracts.
 Before offering each unsigned call, Settings checks the remaining steps
 against the same safe and latest pins as the policy. It verifies the contract
 bindings, reads every ID from 1 through each contract's `nextLotId` and
-checks the active ID for each open lot in this namespace. Scheduled lots
+recomputes each lot hash with the requested ID, contract, chain and creation
+terms. It verifies the active ID for each name against the complete set,
+including closed lots and relistings across batches. Every row must agree
+at both pins, even outside the edited namespace. Scheduled lots
 are protected through the inclusive end. A highest bid also protects the
 winner through the inclusive seven-day settlement deadline after the
 extended end. The lower of the bid and lot limits applies from the bid.
@@ -81,6 +84,10 @@ Royalty and renewal can decrease even from above a limit. Price and
 reservation edits must preserve the lock and hold. Existing
 `protected_hold` checks still apply after closure. This path cannot release
 an auction hold.
+
+These checks assume the RPC provides authentic pinned state. They detect
+contradictory responses but cannot establish completeness if the provider
+consistently misreports the counter or fabricates a coherent history.
 
 A disagreement returns `waiting` with `auction_heads_unsettled`. Missing
 or invalid evidence returns HTTP 503 with `auction_coverage_incomplete`.

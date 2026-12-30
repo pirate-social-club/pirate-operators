@@ -1,8 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
-import { keccak256, stringToHex, zeroAddress, zeroHash, type Address, type Hex } from "viem";
-import { readLotOnChain, sharedFallingAuctionV5Abi, verifyFallingAuctionContract } from "./falling-auction-evidence.ts";
-import { LOT_STATUS, readHighestBidLot, SETTLE_WINDOW, sharedHighestBidAuctionV5Abi,
-  verifyHighestBidAuctionContract } from "./highest-bid-auction-evidence.ts";
+import { concatHex, encodeAbiParameters, keccak256, parseAbiParameters, stringToHex,
+  zeroAddress, zeroHash, type Address, type Hex } from "viem";
+import { readLotOnChain, sharedFallingAuctionV5Abi, verifyFallingAuctionContract, type OnChainLot } from "./falling-auction-evidence.ts";
+import { EXTENSION_WINDOW, LOT_STATUS, MAX_EXTENSION, readHighestBidLot, SETTLE_WINDOW, sharedHighestBidAuctionV5Abi,
+  verifyHighestBidAuctionContract, type OnChainHighestBidLot } from "./highest-bid-auction-evidence.ts";
 import { visualLabelLength } from "./name-label.ts";
 import { readOverride, type Verified } from "./operator-policy-read.ts";
 import { WriteIssue } from "./operator-write-intent.ts";
@@ -23,6 +24,26 @@ function requireCoverage(ok: unknown): asserts ok {
   if (!ok) throw new WriteIssue(503, "auction_coverage_incomplete");
 }
 
+type Lot = OnChainLot | OnChainHighestBidLot;
+
+// V5 getLot returns no ID. Recreate the contract's immutable commitment
+// using the requested slot. Both Solidity abi.encode parts are static.
+function slotHash(auction: Address, chainId: number, id: bigint, lot: Lot, increment?: bigint) {
+  const bid = "originalEndTime" in lot;
+  const priceTerm = bid ? increment : lot.floorPrice;
+  requireCoverage(priceTerm !== undefined);
+  const terms = encodeAbiParameters(
+    parseAbiParameters("address, uint256, uint256, bytes32, bytes32, uint8, uint256, uint256, uint64, uint64"),
+    [auction, BigInt(chainId), id, lot.namespaceId, lot.labelHash, lot.years, lot.startPrice,
+      priceTerm, lot.startTime, bid ? lot.originalEndTime : lot.endTime],
+  );
+  const windows = bid ? encodeAbiParameters(parseAbiParameters("uint64, uint64, uint64"),
+    [EXTENSION_WINDOW, lot.hardEndTime, SETTLE_WINDOW]) : "0x";
+  const limits = encodeAbiParameters(parseAbiParameters("uint256, uint16, uint64, bytes32, uint64"),
+    [lot.maxRenewalPrice, lot.maxRoyaltyBps, lot.bindingRevision, lot.authorizationHash, lot.expectedGeneration]);
+  return keccak256(concatHex([terms, windows, limits]));
+}
+
 // Both V5 counters include the last issued ID. Read every slot, even for a
 // disabled seller or a broken hold. Neither the display list nor logs prove absence.
 async function snapshot(v: Verified, config: OperatorAuctions, ns: Hex, tiers: boolean, deadline: number) {
@@ -40,7 +61,11 @@ async function snapshot(v: Verified, config: OperatorAuctions, ns: Hex, tiers: b
     const abi = falling ? sharedFallingAuctionV5Abi : sharedHighestBidAuctionV5Abi;
     const count = await reader.read(auction, abi, "nextLotId") as bigint;
     if (count > maxLots) throw new WriteIssue(503, "auction_read_limit");
-    contracts.push({ contract, count });
+    const increment = "minBidIncrement" in contract && typeof contract.minBidIncrement === "bigint"
+      ? contract.minBidIncrement : undefined;
+    const hashes = new Set<Hex>();
+    const active = new Map<string, bigint>();
+    const slots = [];
     for (let start = 1n; start <= count; start += BigInt(batchSize)) {
       if (performance.now() > deadline) throw new WriteIssue(503, "auction_read_limit");
       const ids = Array.from({ length: Math.min(batchSize, Number(count - start + 1n)) }, (_, i) => start + BigInt(i));
@@ -49,19 +74,37 @@ async function snapshot(v: Verified, config: OperatorAuctions, ns: Hex, tiers: b
           : await readHighestBidLot(reader, auction, lotId);
         requireCoverage(lot.status >= LOT_STATUS.Active && lot.status <= (falling ? LOT_STATUS.Cancelled : LOT_STATUS.Refunded)
           && lot.lotHash !== zeroHash && lot.namespaceId !== zeroHash && lot.labelHash === keccak256(stringToHex(lot.label)));
-        if (lot.namespaceId !== ns || lot.status !== LOT_STATUS.Active) return;
-        const winner = "bidCount" in lot && lot.bidCount > 0n ? lot : undefined;
-        if ("bidCount" in lot) requireCoverage(!!winner === (lot.highestBidder !== zeroAddress));
-        if (reader.block.timestamp > lot.endTime + (winner ? SETTLE_WINDOW : 0n)) return;
-        const activeId = await reader.read(auction, abi, "activeLotId", [ns, lot.labelHash]);
-        requireCoverage(activeId === lotId);
-        const override = tiers ? await readOverride(v, ns, lot.label) : undefined;
-        const maxRoyaltyBps = winner ? Math.min(lot.maxRoyaltyBps, winner.winnerMaxRoyaltyBps) : lot.maxRoyaltyBps;
-        const maxRenewalPrice = winner && winner.winnerMaxRenewalPrice < lot.maxRenewalPrice
-          ? winner.winnerMaxRenewalPrice : lot.maxRenewalPrice;
-        return { auction, lot, override, limits: { kind, lotId, label: lot.label, maxRoyaltyBps, maxRenewalPrice } };
+        requireCoverage(!hashes.has(lot.lotHash) && lot.lotHash === slotHash(auction, v.source.chainId, lotId, lot, increment));
+        hashes.add(lot.lotHash);
+        if ("bidCount" in lot) {
+          requireCoverage((lot.bidCount > 0n) === (lot.highestBidder !== zeroAddress) &&
+            lot.hardEndTime === lot.originalEndTime + MAX_EXTENSION &&
+            lot.endTime >= lot.originalEndTime && lot.endTime <= lot.hardEndTime);
+        }
+        const key = `${lot.namespaceId}:${lot.labelHash}`;
+        if (lot.status === LOT_STATUS.Active) {
+          requireCoverage(!active.has(key));
+          active.set(key, lotId);
+        }
+        const activeId = await reader.read(auction, abi, "activeLotId", [lot.namespaceId, lot.labelHash]);
+        const override = tiers && lot.namespaceId === ns && lot.status === LOT_STATUS.Active
+          ? await readOverride(v, ns, lot.label) : undefined;
+        return { lot, key, activeId, override };
       }));
-      for (const entry of batch) if (entry) open.push(entry);
+      slots.push(...batch);
+    }
+    // A closed slot may point to a later relisting, including one in another
+    // batch. Check the entire mapping and retain all rows for pin agreement.
+    for (const { key, activeId } of slots) requireCoverage(activeId === (active.get(key) ?? 0n));
+    contracts.push({ contract, slots });
+    for (const { lot, override } of slots) {
+      if (lot.namespaceId !== ns || lot.status !== LOT_STATUS.Active) continue;
+      const winner = "bidCount" in lot && lot.bidCount > 0n ? lot : undefined;
+      if (reader.block.timestamp > lot.endTime + (winner ? SETTLE_WINDOW : 0n)) continue;
+      const maxRoyaltyBps = winner ? Math.min(lot.maxRoyaltyBps, winner.winnerMaxRoyaltyBps) : lot.maxRoyaltyBps;
+      const maxRenewalPrice = winner && winner.winnerMaxRenewalPrice < lot.maxRenewalPrice
+        ? winner.winnerMaxRenewalPrice : lot.maxRenewalPrice;
+      open.push({ auction, override, limits: { kind, lotId: lot.lotId, label: lot.label, maxRoyaltyBps, maxRenewalPrice } });
     }
   }
   requireCoverage(contracts.length);
