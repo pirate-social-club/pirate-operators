@@ -102,7 +102,12 @@ import {
 
 type FixtureSong = {title:string; audio:Uint8Array<ArrayBuffer>; instrumental:Uint8Array<ArrayBuffer>; vocals:Uint8Array<ArrayBuffer>};
 
-export async function web2FirstSongFixture(options: { member?: MemberInstallation; origin?: string; memberOrigins?: string[]; runtime?: Miniflare; localStorage?: boolean; song?: FixtureSong; matchAudio?: boolean; http?: boolean; authorizationVersion?: 1 | 2; contractController?: boolean; ownerWindowSeconds?:number; managedGate?:boolean; historyLimit?:number; evidenceDirectory?:string; lyrics?:string; nativeOriginal?: boolean; discussionUpgrade?: boolean; discussionRenewal?: boolean; allowsDerivatives?: boolean; limits?: OwnerBudgetGrant["limits"] } = {}) {
+interface OfflineCollector {
+  targetDigest: string;
+  transport(request: Request): Promise<Response>;
+}
+
+export async function web2FirstSongFixture(options: { offlineCollector?: OfflineCollector; member?: MemberInstallation; origin?: string; memberOrigins?: string[]; runtime?: Miniflare; localStorage?: boolean; song?: FixtureSong; matchAudio?: boolean; http?: boolean; authorizationVersion?: 1 | 2; contractController?: boolean; ownerWindowSeconds?:number; managedGate?:boolean; historyLimit?:number; evidenceDirectory?:string; lyrics?:string; nativeOriginal?: boolean; discussionUpgrade?: boolean; discussionRenewal?: boolean; allowsDerivatives?: boolean; limits?: OwnerBudgetGrant["limits"] } = {}) {
   const evidenceDirectory=options.evidenceDirectory ?? ".local/web2-owner-signing-implementation/completion";
   const community = await communityRuntime({ runtime: options.runtime, profiles: !!options.memberOrigins }),
     mf = new Miniflare({
@@ -563,7 +568,7 @@ export async function web2FirstSongFixture(options: { member?: MemberInstallatio
       ...(options.authorizationVersion === 2 && !options.discussionRenewal
         ? { publishingAttachmentDigest: attachment.digest }
         : {}),
-      targetDigest: "d".repeat(64),
+      targetDigest: options.offlineCollector?.targetDigest ?? "d".repeat(64),
       hostFingerprint: "web2-first-song-fixture-host",
       enrollment: renewalEnrollment
         ? {
@@ -608,7 +613,9 @@ export async function web2FirstSongFixture(options: { member?: MemberInstallatio
     nativeOriginalJson = nativeCanonical(nativeOriginal);
     if (options.discussionRenewal) {
       const { web2PublishingActivationBodyFor } = await import("../../packages/community/web2-publishing-activation.ts");
-      const renewedBody = { ...attachmentBody, custodyBindingDigest: hashText("explicit-public-test-publisher-binding-renewed") };
+      const renewedBody = { ...attachmentBody, custodyBindingDigest: options.offlineCollector
+        ? hashJson({ keyReference: "publisher", generation: 1, installationId: scope.hostInstallationId, publisher: scope.publisher })
+        : hashText("explicit-public-test-publisher-binding-renewed") };
       const renewedAttachment = { ...renewedBody, digest: hashJson(renewedBody) };
       installed = { grant, attachment: renewedAttachment };
       const previousBody = web2PublishingActivationBodyFor({
@@ -641,7 +648,7 @@ export async function web2FirstSongFixture(options: { member?: MemberInstallatio
         cutover: JSON.stringify({ schema: "pirate.web2-renewal-cutover/1", archiveDigest: pin }) + "\n",
         promotion: JSON.stringify(promotionRecord) + "\n",
         foreignPromotion: JSON.stringify({ ...promotionRecord, successor: foreignSuccessor }) + "\n",
-        applied: JSON.stringify({
+        applied: (options.offlineCollector ? canonical : JSON.stringify)({
           schema: "pirate.web2-publishing-activation-applied/1",
           planId: installPlan.planId,
           planDigest: canonicalDigest(installPlan),
@@ -710,12 +717,12 @@ export async function web2FirstSongFixture(options: { member?: MemberInstallatio
     >([
       [
         c.profile.communityId,
-        options.http
+        options.offlineCollector || options.http
           ? canonicalCommunityClient({
               chain: canonicalChain,
               signer,
               currentConfiguration: current,
-              transport: (request) => http!.transport(request),
+              transport: options.offlineCollector?.transport ?? (request => http!.transport(request)),
             })
           : canonicalPorts(),
       ],
@@ -1215,7 +1222,7 @@ export async function web2FirstSongFixture(options: { member?: MemberInstallatio
           Object.assign(env, { DB: db, MEDIA: media });
         },
         /** One complete Directory read through the counted gateway. */
-        liveConfiguration: current },
+        liveConfiguration: current, directorySnapshot: read },
       /** Hooks for what the installed community pinner is told. */
       pinner,
       operations,

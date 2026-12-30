@@ -8,10 +8,11 @@ import { DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
 import { web2NativeOriginal, type Web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
 import { createJSON, privateDirectory, syncDirectory } from "./backend-state.ts";
+import { validDigest } from "../../services/return-marker.ts";
 import { RETURN_HOLD, type ReturnHold } from "../../services/return-hold-file.ts";
 import { copiedReleaseNote } from "./community-return-files.ts";
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
-import { checkReturnRelease, committedReturnPlan, otherReleaseError, readReturnedPlan, replaceReturnedPlan, type CommunityReturn, type ReturnMigrationPlan, type ReturnReleaseWarning } from "./community-return-plan.ts";
+import { checkReturnCutover, checkReturnRelease, committedReturnPlan, otherReleaseError, readReturnedPlan, replaceReturnedPlan, type CommunityReturn, type ReturnMigrationPlan, type ReturnReleaseWarning } from "./community-return-plan.ts";
 import { closedPaidOrders } from "./web2-live-paid-release.ts";
 import { holdReturnedProfileText } from "./community-return-profile-text.ts";
 import { settleCommunity, settleOperator, settlePinJournal, settleTelegram, type PaidLiveNow } from "./community-return-settle.ts";
@@ -146,15 +147,15 @@ async function checkReturn(input: ReturnInput, guard: { copySha256: string } | n
   const placed = await optional(readPrivateJSON<{ copySha256: string; copiedAt?: string }>(join(returned, "placed.json"), 16 * 1024 ** 2));
   assert(placed && /^[a-f0-9]{64}$/.test(placed.copySha256) &&
     (!guard || placed.copySha256 === guard.copySha256), "community_return_not_placed");
-  const permit = await readPrivateJSON<SignedRecord<CommunityReturn>>(join(input.plans, "web2-return.json"));
+  const readPermit = () => readPrivateJSON<SignedRecord<CommunityReturn>>(join(input.plans, "web2-return.json"));
+  const permit = await readPermit();
   assert(permit.body.copySha256 === placed.copySha256, "community_return_other_copy");
   const checkHold = async () => {
     const hold = await readPrivateJSON<ReturnHold>(join(input.plans, RETURN_HOLD));
     assert(hold.schema === "pirate.community-return-hold/1" && hold.copySha256 === placed.copySha256 &&
-      /^[a-f0-9]{64}$/.test(hold.returnId), "community_return_hold_changed");
+      validDigest(hold.returnId), "community_return_hold_changed");
     return hold;
   };
-  if (!guard) await checkHold();
   const siteFile = join(returned, "site.json"), site = await readPrivateJSON<ReturnedSite>(siteFile, 65536);
   assert(site.schema === "pirate.community-return-site/1" && Number.isSafeInteger(site.readAt) &&
     Array.isArray(site.own) && site.own.length > 0 && Array.isArray(site.old) && site.old.length > 0 &&
@@ -179,8 +180,23 @@ async function checkReturn(input: ReturnInput, guard: { copySha256: string } | n
       thisRelease: input.sourceHead,
     });
     if (!release.ok) throw otherReleaseError(release);
-    if (guard && !await optional(readFile(keptFile))) await createJSON(returned, "plan", await readReturnedPlan(d1));
+    const stored = await readReturnedPlan(d1);
+    const replacing = guard && stored.digest === permit.body.originalDigest;
+    if (replacing && !await optional(readFile(keptFile))) await createJSON(returned, "plan", stored);
     const kept = JSON.parse(await readPrivateText(keptFile, 16 * 1024 ** 2)) as { digest: string; original: string };
+    const target = { db: d1, plan: input.plan, hostFingerprint: input.hostFingerprint, kept };
+    // A committed retry cannot mint a replacement hold, even with the guard still up.
+    const existing = replacing && !await optional(readFile(join(input.plans, RETURN_HOLD))) ? null : await checkHold();
+    const returnId = existing?.returnId ?? randomBytes(32).toString("hex");
+    const cutover = { ...target, permit, returnId };
+    const checkFiles = async () => {
+      assert((await checkHold()).returnId === returnId, "community_return_hold_changed");
+      assert.deepEqual(await readPermit(), permit, "community_return_permit_changed");
+    };
+    const recheck = async () => {
+      await checkFiles();
+      await committedReturnPlan(cutover);
+    };
     const checked = async () => {
       const others = await otherSites({ ...input.look, hostname: site.hostname, own: site.own, old: site.old });
       assert(!others.length, "community_return_old_site_answers");
@@ -197,24 +213,27 @@ async function checkReturn(input: ReturnInput, guard: { copySha256: string } | n
       }
     };
     if (!guard) {
-      const committed = await committedReturnPlan({ db: d1, permit, plan: input.plan, hostFingerprint: input.hostFingerprint, kept });
+      const committed = await committedReturnPlan(cutover);
       await input.assertApproved(committed);
       await checked();
       await input.assertStopped();
+      await recheck();
       await assertStartAllowed(maintenance);
       return null;
     }
+    await checkReturnCutover(cutover);
     await checked();
     await input.assertApproved(plan); // Before the first change.
-    const closed = input.live && input.stores.objects
-      ? await closedPaidOrders(own, input.stores.objects, permit.body.durableScope, now, maintenance) : [];
     // Keep the same return identity across interrupted settlement, even without Live.
-    if (!await optional(readFile(join(input.plans, RETURN_HOLD)))) {
+    if (!existing) {
       const hold: ReturnHold = { schema: "pirate.community-return-hold/1", copySha256: guard.copySha256,
-        returnId: randomBytes(32).toString("hex"), ...(placed.copiedAt && { copiedAt: placed.copiedAt }) };
+        returnId, ...(placed.copiedAt && { copiedAt: placed.copiedAt }) };
       await createJSON(input.plans, RETURN_HOLD.slice(0, -5), hold);
     }
-    const { returnId } = await checkHold();
+    await checkFiles();
+    if (!replacing) await committedReturnPlan(cutover);
+    const closed = input.live && input.stores.objects
+      ? await closedPaidOrders(own, input.stores.objects, permit.body.durableScope, now, maintenance) : [];
     const community = settleCommunity(own, now, input.live && { ...input.live, copySha256: guard.copySha256, closed }, returnId);
     holdReturnedProfileText(own);
     const telegram = (input.stores.telegram ? await databases(input.stores.telegram) : []).map((file) => settleTelegram(file, now));
@@ -222,16 +241,16 @@ async function checkReturn(input: ReturnInput, guard: { copySha256: string } | n
     const pinJournal = join(state, "wizard/community-pin-journal/pin-journal.sqlite");
     if (existsSync(pinJournal)) settlePinJournal(pinJournal);
     const botDisconnected = await disconnectBot(state, now);
-    const { replaced, releaseWarning } = await replaceReturnedPlan({ db: d1, permit, plan: input.plan, migrationPlan,
+    const { replaced, releaseWarning } = await replaceReturnedPlan({ ...cutover, migrationPlan,
       copyRelease: releaseNote.commit, copyReleaseState, thisRelease: input.sourceHead,
-      hostFingerprint: input.hostFingerprint, kept, assertStopped: input.assertStopped,
+      assertStopped: input.assertStopped,
       assertApproved: async (plan) => { await input.assertApproved(plan); await checked(); } });
     // A retry with the new plan already committed skips the precommit checks.
     // Recheck on both paths while the guard still blocks ordinary startup.
     await input.assertStopped();
     await input.assertApproved(await web2NativeOriginal(input.plan));
     await checked();
-    assert((await checkHold()).returnId === returnId, "community_return_hold_changed");
+    await recheck();
     await rm(guardFile);
     await syncDirectory(maintenance);
     const result: {

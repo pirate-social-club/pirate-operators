@@ -13,7 +13,7 @@ import { link, lstat, mkdir, open, readdir, readFile, realpath, rm, writeFile } 
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { copyFiles, databaseWhole, publicKeyArgument, readPublicKey, recipientOf, REPORT, SITE, wholeCopy, type CopyHeader } from "../deploy/linux/community-copy-format.ts";
+import { copyFiles, databaseWhole, publicKeyArgument, readPublicKey, recipientOf, REPORT, SITE, wholeCopy, type CopyHeader, type CopyReceipt } from "../deploy/linux/community-copy-format.ts";
 
 export class Refused extends Error {
   readonly detail: Record<string, unknown>;
@@ -168,22 +168,53 @@ export async function pull(input: { server: string; site: string; publicKeyFile:
   }
 }
 
-/** Decrypts a copy into a new folder and checks each database in it. The folder goes
- * if the copy was changed or cut. It stays if only a database in it is damaged,
- * because that can be all there is of the community. */
-export async function openCopy(input: { copy: string; privateKeyFile: string; folder: string }) {
-  // Resolve the parent once before creating the private destination. Use the
-  // same real path for extraction, cleanup and the canonical file readers.
+type OpenInput = { copy: string; privateKeyFile: string; folder: string };
+
+/** Keep even a damaged database after extraction. It can be all there is of the community. */
+export async function openCopy(input: OpenInput) {
+  return withOpenedCopy(input, "open", ({ opened }) => opened);
+}
+
+/** Only the caller that created the folder may remove it. A return keeps the
+ * same private folder through the report, transport and final cleanup. */
+export async function withOpenedCopy<T>(
+  input: OpenInput, mode: "open" | "return",
+  use: (copy: Awaited<ReturnType<typeof readOpenedCopy>>) => T | Promise<T>,
+) {
   const requested = resolve(input.folder);
-  const folder = join(await realpath(dirname(requested)), basename(requested)), key = await readFile(input.privateKeyFile);
-  await mkdir(folder, { mode: 0o700 });
-  const stopped = () => { rmSync(folder, { recursive: true, force: true }); process.exit(1); };
+  const folder = join(await realpath(dirname(requested)), basename(requested));
+  try {
+    await mkdir(folder, { mode: 0o700 });
+  } catch (error) {
+    if (mode === "return" && (error as NodeJS.ErrnoException).code === "EEXIST") throw new Refused("return_work_folder_exists");
+    throw error;
+  }
+  const remove = () => rmSync(folder, { recursive: true, force: true });
+  const stopped = () => { remove(); process.exit(1); };
   for (const signal of SIGNALS) process.once(signal, stopped);
+  let keep = false;
+  try {
+    const extracted = await extractCopy(input, folder);
+    keep = mode === "open";
+    if (keep) for (const signal of SIGNALS) process.off(signal, stopped);
+    return await use(await readOpenedCopy(extracted));
+  } finally {
+    if (!keep) {
+      for (const signal of SIGNALS) process.off(signal, stopped);
+      remove();
+    }
+  }
+}
+
+async function extractCopy(input: OpenInput, folder: string) {
+  const key = await readFile(input.privateKeyFile);
   const damaged: string[] = [], pageRecords: string[] = [];
   let pinnedPage = false;
   let files = 0, databases = 0, header: CopyHeader | undefined;
+  let receipt: CopyReceipt | undefined;
   try {
-    for await (const { path, content, size } of copyFiles(input.copy, key, value => { header = value; })) {
+    const entries = copyFiles(input.copy, key, value => { header = value; }, value => { receipt = value; });
+    for await (const { path, content, size } of entries) {
       check(path.split("/").every(part => part && part !== "." && part !== ".." && !part.includes("\0")), "copy_path_invalid");
       const target = join(folder, path);
       await mkdir(dirname(target), { recursive: true, mode: 0o700 });
@@ -205,14 +236,16 @@ export async function openCopy(input: { copy: string; privateKeyFile: string; fo
       if (!databaseWhole(target)) damaged.push(path);
       databases++;
     }
-  } catch (error) {
-    await rm(folder, { recursive: true, force: true });
-    throw error;
+    check(receipt, "copy_incomplete");
+    const about = { site: header!.site, createdAt: header!.createdAt, folder, files, databases };
+    return { about, damaged, pinnedPage, pageRecords, receipt };
   } finally {
     key.fill(0);
-    for (const signal of SIGNALS) process.off(signal, stopped);
   }
-  const about = { site: header!.site, createdAt: header!.createdAt, folder, files, databases };
+}
+
+async function readOpenedCopy({ about, damaged, pinnedPage, pageRecords, receipt }: Awaited<ReturnType<typeof extractCopy>>) {
+  const { folder } = about;
   const report = await readFile(join(folder, REPORT), "utf8").catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return "{}"; throw error; });
   const { notComplete, leftOut, carriedVideoHolds, carriedSongHolds, liveOrdersWithoutLinkEvidence } = JSON.parse(report) as {
     notComplete?: unknown; leftOut?: unknown; carriedVideoHolds?: number; carriedSongHolds?: number;
@@ -232,7 +265,7 @@ export async function openCopy(input: { copy: string; privateKeyFile: string; fo
     for (const row of await openedPageProblems(folder, pageRecords))
       if (!notComplete.some(other => other?.object === row.object)) notComplete.push(row);
   }
-  return { status: "opened", ...result };
+  return { opened: { status: "opened", ...result }, receipt };
 }
 
 /** The copy is usable and stays, but something was already missing on the server. */

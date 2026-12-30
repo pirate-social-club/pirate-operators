@@ -2,7 +2,7 @@
 // are fixtures. Setup creates the identity and checks the leaf. A disposable issuer signs the policy.
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -156,12 +156,14 @@ export async function closedCopy(t: TestContext, privateLive: boolean, phones = 
       graph: { installationId, durableScope, directoryRuntimeBinding: nativeCanonical(draft.deployment) } }),
   });
   const saved = native(policy.hostFingerprint), originalDigest = nativeDigest(saved);
-  const db = new DatabaseSync(join(opened, "state/data/db/community.sqlite"));
+  const dbPath = join(opened, "state/data/db/community.sqlite");
+  const db = new DatabaseSync(dbPath);
   try {
     db.exec("CREATE TABLE application_identity(id INTEGER); CREATE TABLE native_application_original(singleton INTEGER,original_digest TEXT,original_json TEXT)");
     db.prepare("INSERT INTO native_application_original VALUES(1,?,?)").run(originalDigest, nativeCanonical(saved));
     await recordRelease(db, plan);
   } finally { db.close(); }
+  await chmod(dbPath, 0o600);
 
   const reads: string[] = [], methods: string[] = [];
   const rpc = createServer(async (request, response) => {

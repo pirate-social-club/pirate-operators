@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { CURRENT_RETURN, currentReturn, permitDigest, validDigest } from "../../services/return-marker.ts";
 import type { D1Database } from "@cloudflare/workers-types";
 import { CommunityError } from "../../packages/community/common.ts";
 import { nativeCanonical, nativeDigest } from "../../packages/community/native-business-binding.ts";
 import { web2NativeOriginal, type Web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
 import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { canonicalPublicKeyIdentity, readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import { selectWeb2PrivateDance, validateWeb2SchemaPlan, type Web2SchemaPlan } from "./web2-initialization.ts";
 
@@ -77,6 +80,17 @@ const GUARD = "_pirate_web2_return_guard";
 /** As web2-initialization.ts records it, without this transaction's own guard. */
 const SCHEMA = `(SELECT json_group_array(json_array(type,name,tbl_name,sql)) FROM
   (SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name<>'${GUARD}' ORDER BY type,name,tbl_name))`;
+
+/** Copy and placement inspect the entire snapshot before the cutover guard exists. */
+export function returnSchemaIntact(db: DatabaseSync, digest: string) {
+  const trigger = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name=?");
+  return TRIGGERS.every(name => trigger.get(name)) &&
+    db.prepare(`SELECT 1 FROM _pirate_web2_schema WHERE singleton=1 AND schema_json=(
+      SELECT json_group_array(json_array(type,name,tbl_name,sql))
+      FROM (SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name,tbl_name))`).get() !== undefined &&
+    db.prepare("SELECT 1 FROM native_business_bindings WHERE original_digest IS NOT ?").get(digest) === undefined &&
+    db.prepare("PRAGMA foreign_key_check").get() === undefined;
+}
 
 /** What must stay the same for this to be the same community. The rest of a plan
  * describes the machine, the release or the moment. */
@@ -167,7 +181,7 @@ export async function checkReturnRelease(
 
 /** Check the issuer, both originals and this host without authorizing a replacement. */
 async function checkedReturnPlans(input: Pick<Parameters<typeof replaceReturnedPlan>[0],
-  "db" | "permit" | "plan" | "hostFingerprint" | "kept">) {
+  "db" | "permit" | "plan" | "hostFingerprint" | "kept" | "returnId">) {
   const { permit } = input;
   const plan = await web2NativeOriginal(input.plan);
   const old = await web2NativeOriginal(input.kept.original);
@@ -185,12 +199,33 @@ async function checkedReturnPlans(input: Pick<Parameters<typeof replaceReturnedP
   assert(identity(plan) === identity(old) && [null, registration(plan)].includes(registration(old)), "community_return_other_community");
 
   const stored = await readReturnedPlan(input.db);
-  return { plan, old, digest, json, stored };
+  const marker = await currentReturn(input.db);
+  const { returnId } = input, { copySha256 } = permit.body, permitSha256 = permitDigest(permit);
+  assert(validDigest(copySha256) && (returnId === undefined || validDigest(returnId)), "community_return_hold_changed");
+  if (stored.digest === digest) {
+    assert(stored.original === json && stored.upgrade === null, "community_return_plan_changed");
+    assert(marker && marker.copySha256 === copySha256 && marker.permitSha256 === permitSha256 &&
+      (returnId === undefined || marker.returnId === returnId), "community_return_hold_changed");
+  } else {
+    assert(stored.digest === permit.body.originalDigest && stored.original === nativeCanonical(old),
+      "community_return_plan_changed");
+    if (returnId !== undefined) {
+      assert(marker?.returnId !== returnId && !await input.db.prepare("SELECT 1 FROM karaoke_state WHERE key GLOB ? LIMIT 1")
+        .bind(`communityReturn:${returnId}:*`).first(), "community_return_hold_changed");
+    }
+  }
+  return { plan, digest, json, stored, marker, copySha256, permitSha256 };
 }
 
-export async function committedReturnPlan(input: Parameters<typeof checkedReturnPlans>[0]) {
-  const { plan, digest, json, stored } = await checkedReturnPlans(input);
-  assert(stored.digest === digest && stored.original === json && stored.upgrade === null, "community_return_plan_changed");
+/** Host retries must supply an independent ID before any settlement or start. */
+export async function checkReturnCutover(input: Parameters<typeof checkedReturnPlans>[0] & { returnId: string }) {
+  assert(validDigest(input.returnId), "community_return_hold_changed");
+  return checkedReturnPlans(input);
+}
+
+export async function committedReturnPlan(input: Parameters<typeof checkReturnCutover>[0]) {
+  const { plan, digest, stored } = await checkReturnCutover(input);
+  assert(stored.digest === digest, "community_return_plan_changed");
   return plan;
 }
 
@@ -200,6 +235,9 @@ export async function committedReturnPlan(input: Parameters<typeof checkedReturn
 export async function replaceReturnedPlan(input: {
   db: D1Database;
   permit: SignedRecord<CommunityReturn>;
+  /** The host always supplies the checked hold ID. A database-only replacement
+   * without a file gets a fresh ID on transition and cannot release work. */
+  returnId?: string;
   /** The original that this machine's setup wrote and signed. */
   plan: string;
   migrationPlan: ReturnMigrationPlan;
@@ -217,14 +255,11 @@ export async function replaceReturnedPlan(input: {
   /** Throws unless the owner signed exactly this new plan. */
   assertApproved(plan: Web2NativeOriginal): Promise<void>;
 }): Promise<{ digest: string; replaced: boolean; releaseWarning?: ReturnReleaseWarning }> {
-  const { db, permit, migrationPlan } = input;
-  const { plan, old, digest, json, stored } = await checkedReturnPlans(input);
-  if (stored.digest === digest) {
-    assert(stored.original === json && stored.upgrade === null, "community_return_plan_changed");
-    return { digest, replaced: false };
-  }
-  assert(stored.digest === permit.body.originalDigest && stored.original === nativeCanonical(old),
-    "community_return_plan_changed");
+  const { db, migrationPlan } = input;
+  const { plan, digest, json, stored, marker, copySha256, permitSha256 } = await checkedReturnPlans(input);
+  if (stored.digest === digest) return { digest, replaced: false };
+  const returnId = input.returnId ?? randomBytes(32).toString("hex");
+  assert(returnId !== marker?.returnId, "community_return_hold_changed");
 
   // Setup compared this before it placed the copy. The first start does too, but by then the old plan would be gone.
   const release = await checkReturnRelease(db, migrationPlan, {
@@ -248,6 +283,11 @@ export async function replaceReturnedPlan(input: {
       stored.digest, stored.original),
     require("NOT EXISTS(SELECT 1 FROM native_business_bindings WHERE original_digest<>?)", stored.digest),
     require(`(SELECT schema_json FROM _pirate_web2_schema WHERE singleton=1)=${SCHEMA}`),
+    require("(SELECT value FROM karaoke_state WHERE key=?) IS ?", CURRENT_RETURN, marker?.raw ?? null),
+    require("NOT EXISTS(SELECT 1 FROM karaoke_state WHERE key GLOB ?)", `communityReturn:${returnId}:*`),
+    db.prepare(`INSERT INTO karaoke_state(key,value) VALUES(?,?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
+      .bind(CURRENT_RETURN, JSON.stringify({ returnId, copySha256, permitSha256 })),
     ...triggers.map((row) => db.prepare(`DROP TRIGGER ${row.name}`)),
     ...(stored.upgrade === null ? [] : [db.prepare(`DROP TABLE ${ACTIVE}`)]),
     db.prepare("UPDATE native_application_original SET original_digest=?,original_json=? WHERE singleton=1").bind(digest, json),

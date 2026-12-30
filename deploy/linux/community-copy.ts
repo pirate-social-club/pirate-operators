@@ -20,7 +20,7 @@ import { PIN_JOURNAL, publishedPinReport } from "./community-copy-video.ts";
 import { isPrimaryApprovalFile, PRIMARY_APPROVAL_MAX_BYTES, primaryApprovalProblems } from "./community-copy-primary-approval.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { sqliteD1 } from "./d1-sqlite.ts";
-import { madeByRelease, readReturnedPlan, type ReturnMigrationPlan } from "./community-return-plan.ts";
+import { madeByRelease, readReturnedPlan, returnSchemaIntact, type ReturnMigrationPlan } from "./community-return-plan.ts";
 import { returnedJournal } from "./community-return-files.ts";
 import { hash, privateDirectory } from "./backend-state.ts";
 import { web2HostIssuerPublic } from "./web2-host-issuer.ts";
@@ -312,13 +312,7 @@ async function installationRecord(application: string, copy: CopiedInstallation,
     // Check the snapshot a return would receive. An unreadable release still leaves a recovery copy.
     const plan = await migrationPlan?.();
     if (!plan?.migrations.length || !await madeByRelease(d1, plan)) return damaged;
-    if (!["native_original_no_update", "native_business_no_update"].every(name => has("trigger", name))) return damaged;
-    // Compare every object. Unlike the return transaction, this read has no temporary guard to exclude.
-    const whole = db.prepare(`SELECT 1 FROM _pirate_web2_schema WHERE singleton=1 AND schema_json=(
-      SELECT json_group_array(json_array(type,name,tbl_name,sql))
-      FROM (SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name,tbl_name))`).get() !== undefined &&
-      db.prepare("SELECT 1 FROM native_business_bindings WHERE original_digest IS NOT ?").get(digest) === undefined &&
-      db.prepare("PRAGMA foreign_key_check").get() === undefined;
+    const whole = returnSchemaIntact(db, digest);
     return whole ? { problems: await installationProblems(db, parsed, copy, verifiedUpgrade),
       config: draft.configuration, durableScope: parsed.durableScope, installationId: parsed.record.body.installationId,
       primaryIdentity: {

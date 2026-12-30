@@ -4,6 +4,7 @@ import { current } from "../packages/rewards/group-slots.ts";
 import type { OfferRow, RewardStore } from "../packages/rewards/store.ts";
 import { liveSetupKey, type StoredLiveSetup } from "./community-live-setup.ts";
 import { LOST_LIVE, REVIEW_LIVE, RETURN_HOLD, RETURN_PERMIT, type LostLive, type ReturnHold } from "./return-hold-file.ts";
+import { CURRENT_RETURN, currentReturn, permitDigest, validDigest } from "./return-marker.ts";
 import type { UpgradeHold } from "./upgrade-hold.ts";
 
 /** After a return the owner releases each of these on the site. */
@@ -11,26 +12,34 @@ export const HELD_WORK = ["broadcasts", "comments", "payouts", "drawings"] as co
 export type HeldWork = (typeof HELD_WORK)[number];
 type Held = UpgradeHold & { DB: D1Database; MEDIA?: R2Bucket };
 
-/** Null only without a hold and without a permit. Anything unreadable throws. A
- * permit whose hold is gone, or is another one, throws a code of its own: that
- * does not pass by itself. */
-export async function returnHold(env: UpgradeHold): Promise<ReturnHold | null> {
-  if (!env.UPGRADE_HOLD) return null;
-  const hold = await holdFile(env.UPGRADE_HOLD);
-  const permit = await env.UPGRADE_HOLD.fetch("http://upgrade-hold/" + RETURN_PERMIT);
-  const text = await permit.text();
-  if (permit.status === 404) return hold;
-  insist(permit.ok, "community_return_unread", 503);
-  insist(hold && samePermit(hold, text), "community_return_hold_unconfirmed", 409);
-  return hold;
+/** Direct Live reads and owner releases need the same evidence, even when
+ * the plans binding itself is gone. Never infer a marker from either file. */
+export async function returnHold(env: Held): Promise<ReturnHold | null> {
+  return (await evidence(env)).hold;
 }
-/** The first start checked the permit's signature and compared both files. Here
- * they are only compared, so a permit can keep work on hold and never free it. */
-function samePermit(hold: ReturnHold, text: string) {
+
+async function evidence(env: Held) {
+  const marker = await currentReturn(env.DB);
+  const plans = env.UPGRADE_HOLD;
+  const hold = plans ? await holdFile(plans) : null;
+  const permit = plans && await plans.fetch("http://upgrade-hold/" + RETURN_PERMIT);
+  const text = permit ? await permit.text() : "";
+  if (!permit || permit.status === 404) {
+    insist(!marker, "community_return_hold_unconfirmed", 409);
+  } else {
+    insist(permit.ok, "community_return_unread", 503);
+    insist(hold && samePermit(hold, text, marker), "community_return_hold_unconfirmed", 409);
+  }
+  return { hold, marker: marker?.raw ?? null };
+}
+/** The host verified the signature. Pin that exact signed record, including
+ * the machine, since the same copy can be returned more than once. */
+function samePermit(hold: ReturnHold, text: string, marker: Awaited<ReturnType<typeof currentReturn>>) {
   try {
-    const { body } = JSON.parse(text) as { body: { schema?: string; copySha256?: string } };
-    return body.schema === "pirate.web2-community-return/1" && /^[0-9a-f]{64}$/.test(hold.copySha256) &&
-      body.copySha256 === hold.copySha256;
+    const signed = JSON.parse(text);
+    return signed.body.schema === "pirate.web2-community-return/1" && validDigest(hold.copySha256) &&
+      signed.body.copySha256 === hold.copySha256 && (!marker || marker.returnId === hold.returnId &&
+        marker.copySha256 === hold.copySha256 && marker.permitSha256 === permitDigest(signed));
   } catch {
     return false;
   }
@@ -50,7 +59,7 @@ const released = async (db: D1Database, hold: ReturnHold, work: HeldWork) =>
   await db.withSession("first-primary").prepare("SELECT 1 AS yes FROM karaoke_state WHERE key=?")
     .bind(key(hold, work)).first("yes") === 1;
 
-/** Free only without either file, or with the owner's release for this return. */
+/** An unmarked first install is free. A return needs the owner's release for this work. */
 export async function heldAfterReturn(env: Held, work: HeldWork) {
   try {
     const hold = await returnHold(env);
@@ -152,9 +161,10 @@ export async function returnReleaseApi(request: Request, env: Held, ports: {
   const controller = (await ports.freshController()).toLowerCase();
   insist(session.wallet.toLowerCase() === controller, "community_owner_required", 403);
 
-  const hold = await returnHold(env).catch((error) => {
+  const readEvidence = () => evidence(env).catch((error) => {
     throw error instanceof CommunityError ? error : new CommunityError("community_return_unread", 503);
   });
+  const { hold, marker } = await readEvidence();
   if (!hold) {
     insist(!releasing, "community_return_not_held", 409);
     return { held: [], drawings: [] };
@@ -175,15 +185,21 @@ export async function returnReleaseApi(request: Request, env: Held, ports: {
     // Only the drawings that the owner was shown.
     const offerIds = work === "drawings" ? drawings.map((drawing) => drawing.offerId) : undefined;
     if (offerIds) insist(JSON.stringify(body.offerIds) === JSON.stringify(offerIds), "community_return_drawing_changed", 409);
+    // Live, drawings and the request body may have taken time to read.
+    const latest = await readEvidence();
+    insist(latest.marker === marker && latest.hold?.returnId === hold.returnId &&
+      latest.hold.copySha256 === hold.copySha256, "community_return_hold_unconfirmed", 409);
     const at = (ports.now ?? Date.now)();
-    // The session is checked again after the chain was read. The first release stays.
+    // Check the marker and session in the write itself. The first release stays.
     const { meta } = await env.DB.prepare(`INSERT INTO karaoke_state(key,value) SELECT ?,? WHERE EXISTS(
         SELECT 1 FROM community_sessions s JOIN credential_bindings b ON b.binding_id=s.binding_id AND b.account_id=s.account_id
         WHERE s.session_hash=? AND s.csrf_token=? AND s.community_id=? AND s.community_origin=? AND s.expires_at>?
           AND b.namespace='moss' AND b.network=6343 AND b.subject=?)
+      AND (SELECT value FROM karaoke_state WHERE key=?) IS ?
       ON CONFLICT(key) DO UPDATE SET value=karaoke_state.value`)
       .bind(key(hold, work), JSON.stringify({ releasedAt: at, accountId: session.account_id, offerIds }),
-        session.session_hash, session.csrf_token, context.communityId, context.origin, at, controller).run();
+        session.session_hash, session.csrf_token, context.communityId, context.origin, at, controller, CURRENT_RETURN, marker).run();
+    if (!meta.changes) insist(((await currentReturn(env.DB))?.raw ?? null) === marker, "community_return_hold_unconfirmed", 409);
     insist(meta.changes, "session_required", 401);
   }
   const held: HeldWork[] = [];
