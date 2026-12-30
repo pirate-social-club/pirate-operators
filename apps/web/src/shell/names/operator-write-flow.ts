@@ -19,6 +19,30 @@ import {
 import { isWalletUserRejectedError, type OperatorWalletSigner } from "./operator-wallet.ts";
 import { buildWriteReview, doesSafeSnapshotMatchRequest } from "./operator-write-codec.ts";
 
+export interface OperatorWriteBaseline {
+  readonly royaltyBps?: number | null;
+  readonly salesEnabled?: boolean | null;
+  readonly tiers?: readonly {
+    readonly length: number;
+    readonly primaryPrice: string;
+    readonly annualRenewalPrice: string;
+  }[];
+  readonly premiums?: readonly {
+    readonly label: string;
+    readonly hasPremiumPrice: boolean;
+    readonly primaryPrice: string | null;
+    readonly annualRenewalPrice: string | null;
+    readonly isBlocked: boolean;
+    readonly reservedFor: string | null;
+  }[];
+  readonly reservations?: readonly {
+    readonly label: string;
+    readonly isBlocked: boolean;
+    readonly reservedFor: string | null;
+    readonly hasPremiumPrice: boolean;
+  }[];
+}
+
 export interface OperatorCurrentAttemptRecord {
   readonly attemptId: string;
   readonly tld: string;
@@ -27,6 +51,7 @@ export interface OperatorCurrentAttemptRecord {
   readonly totalSteps: number;
   readonly binding: { readonly operator: string; readonly enrollmentEpoch: number };
   readonly request: OperatorWritePreviewRequest;
+  readonly baseline?: OperatorWriteBaseline;
   readonly checkedBlockNumber?: string;
   readonly awaitingNextPart?: boolean;
   readonly createdAtMs: number;
@@ -42,6 +67,7 @@ export interface OperatorPendingHashDelivery {
   readonly conflict: boolean;
   readonly checkedBlockNumber?: string;
   readonly request?: OperatorWritePreviewRequest;
+  readonly baseline?: OperatorWriteBaseline;
 }
 
 export interface OperatorWriteStorage {
@@ -317,6 +343,9 @@ function parseCurrentAttempt(raw: string | null): OperatorCurrentAttemptRecord |
       totalSteps: p.totalSteps,
       binding: { operator: binding.operator, enrollmentEpoch: binding.enrollmentEpoch },
       request,
+      ...(p.baseline && typeof p.baseline === "object"
+        ? { baseline: p.baseline as OperatorWriteBaseline }
+        : {}),
       ...(typeof p.checkedBlockNumber === "string" && /^\d+$/u.test(p.checkedBlockNumber)
         ? { checkedBlockNumber: p.checkedBlockNumber }
         : {}),
@@ -357,6 +386,9 @@ function parseDeliveryList(raw: string | null): OperatorPendingHashDelivery[] {
             : {}),
           ...(r.request && typeof r.request === "object"
             ? { request: r.request as OperatorWritePreviewRequest }
+            : {}),
+          ...(r.baseline && typeof r.baseline === "object"
+            ? { baseline: r.baseline as OperatorWriteBaseline }
             : {}),
         });
       }
@@ -416,11 +448,102 @@ type ReplacementSnapshotCheck =
   | { readonly status: "not_newer" }
   | { readonly status: "incomplete" };
 
-/** Single validated snapshot gate for BOTH automatic unsure polling and manual Check again (Finding 5). */
+function areTouchedFieldsStillCompatible(
+  request: OperatorWritePreviewRequest,
+  fresh: FreshTldSnapshot,
+  baseline: OperatorWriteBaseline | null | undefined,
+): boolean {
+  if (!baseline || !fresh.policy) return true;
+  if (baseline.royaltyBps !== undefined) {
+    const cur = fresh.policy.royaltyBps;
+    if (cur !== baseline.royaltyBps && cur !== request.changes.royaltyBps) return false;
+  }
+  if (baseline.salesEnabled !== undefined) {
+    const cur = fresh.policy.salesEnabled;
+    if (cur !== baseline.salesEnabled && cur !== request.changes.salesEnabled) return false;
+  }
+  if (baseline.tiers && fresh.policy.lengthPrices) {
+    for (const orig of baseline.tiers) {
+      const cur = fresh.policy.lengthPrices.find((p) => p.length === orig.length);
+      if (!cur) return false;
+      const reqTier = request.changes.tiers?.[orig.length - 1];
+      const matchesOrig =
+        cur.primaryPrice === orig.primaryPrice && cur.annualRenewalPrice === orig.annualRenewalPrice;
+      const matchesReq =
+        reqTier !== undefined &&
+        cur.primaryPrice === reqTier.primary &&
+        cur.annualRenewalPrice === reqTier.renewal;
+      if (!matchesOrig && !matchesReq) return false;
+    }
+  }
+  if (baseline.premiums && fresh.overrides) {
+    for (const orig of baseline.premiums) {
+      const cur = fresh.overrides.overrides.find(
+        (o) => o.label.toLowerCase() === orig.label.toLowerCase(),
+      );
+      const curHasPremium = cur?.hasPremiumPrice ?? false;
+      const curPrimary = cur?.primaryPrice ?? null;
+      const curRenewal = cur?.annualRenewalPrice ?? null;
+      const curBlocked = cur?.isBlocked ?? false;
+      const curReserved = cur?.reservedFor?.toLowerCase() ?? null;
+      const origReserved = orig.reservedFor?.toLowerCase() ?? null;
+      const matchesOrig =
+        curHasPremium === orig.hasPremiumPrice &&
+        curPrimary === orig.primaryPrice &&
+        curRenewal === orig.annualRenewalPrice &&
+        curBlocked === orig.isBlocked &&
+        curReserved === origReserved;
+      if (matchesOrig) continue;
+      const reqPrem = request.changes.premiums?.find(
+        (p) => p.label.toLowerCase() === orig.label.toLowerCase(),
+      );
+      const matchesReq =
+        reqPrem !== undefined &&
+        (reqPrem.price === null
+          ? !curHasPremium && !curBlocked && curReserved === origReserved
+          : curHasPremium &&
+            curPrimary === reqPrem.price.primary &&
+            curRenewal === reqPrem.price.renewal &&
+            !curBlocked &&
+            curReserved === origReserved);
+      if (!matchesReq) return false;
+    }
+  }
+  if (baseline.reservations && fresh.overrides) {
+    for (const orig of baseline.reservations) {
+      const cur = fresh.overrides.overrides.find(
+        (o) => o.label.toLowerCase() === orig.label.toLowerCase(),
+      );
+      const curBlocked = cur?.isBlocked ?? false;
+      const curReserved = cur?.reservedFor?.toLowerCase() ?? null;
+      const origReserved = orig.reservedFor?.toLowerCase() ?? null;
+      const curHasPremium = cur?.hasPremiumPrice ?? false;
+      const matchesOrig =
+        curBlocked === orig.isBlocked &&
+        curReserved === origReserved &&
+        curHasPremium === orig.hasPremiumPrice;
+      if (matchesOrig) continue;
+      const reqRes = request.changes.reservations?.find(
+        (r) => r.label.toLowerCase() === orig.label.toLowerCase(),
+      );
+      const reqClaimant = reqRes?.claimant?.toLowerCase() ?? null;
+      const matchesReq =
+        reqRes !== undefined &&
+        curReserved === reqClaimant &&
+        curHasPremium === orig.hasPremiumPrice &&
+        (reqClaimant === null ? !curBlocked : true);
+      if (!matchesReq) return false;
+    }
+  }
+  return true;
+}
+
+/** Single validated snapshot gate for BOTH automatic unsure polling and manual Check again. */
 function validateReplacementSnapshot(
   request: OperatorWritePreviewRequest,
   fresh: FreshTldSnapshot,
   stepCheckedBlock: string | null,
+  baseline: OperatorWriteBaseline | null | undefined,
 ): ReplacementSnapshotCheck {
   if (!fresh.policy || fresh.policy.retired) return { status: "incomplete" };
   const freshReview = buildWriteReview(fresh.policy);
@@ -443,6 +566,9 @@ function validateReplacementSnapshot(
       return { status: "incomplete" };
     }
   }
+  if (!areTouchedFieldsStillCompatible(request, fresh, baseline)) {
+    return { status: "binding_changed" };
+  }
   return { status: "eligible", review: freshReview };
 }
 
@@ -457,7 +583,7 @@ interface SaveRun {
 }
 
 type StartRunAction =
-  | { readonly kind: "save"; readonly request: OperatorWritePreviewRequest }
+  | { readonly kind: "save"; readonly request: OperatorWritePreviewRequest; readonly baseline?: OperatorWriteBaseline }
   | { readonly kind: "confirm" }
   | { readonly kind: "again" }
   | { readonly kind: "retry" };
@@ -488,6 +614,7 @@ interface TldSaveSession {
   pendingStepIndex: number | null;
   unsureStepIndex: number | null;
   initialRequest: OperatorWritePreviewRequest | null;
+  baseline: OperatorWriteBaseline | null;
   submittedTiers: readonly OperatorWritePricePair[] | null;
   pollAttempt: number;
   pollTimer: ReturnType<typeof setTimeout> | undefined;
@@ -676,9 +803,29 @@ export class OperatorWriteController {
     }
   }
 
+  /** Returns true if `changes` matches the active pending save's exact changes for `tld`. */
+  matchesPendingChanges(tld: string, changes: OperatorWritePreviewRequest["changes"]): boolean {
+    const s = this.sessions.get(tld);
+    if (!s || !s.initialRequest) return false;
+    return JSON.stringify(s.initialRequest.changes) === JSON.stringify(changes);
+  }
+
+  /** Human-readable summary of the active pending save for `tld`, used when another draft is blocked. */
+  describePendingChanges(tld: string): string {
+    const changes = this.sessions.get(tld)?.initialRequest?.changes;
+    if (!changes) return "other changes";
+    if (changes.royaltyBps !== undefined && changes.tiers !== undefined) return "prices and royalty";
+    if (changes.royaltyBps !== undefined) return "royalty";
+    if (changes.tiers !== undefined) return "prices";
+    if (changes.premiums && changes.premiums.length > 0) return "premium names";
+    if (changes.reservations && changes.reservations.length > 0) return "reserved names";
+    if (changes.salesEnabled !== undefined) return "sales";
+    return "other changes";
+  }
+
   /** Clarification B: All four wallet-capable actions enter through ONE `startRun` function. */
-  startSave(tld: string, request: OperatorWritePreviewRequest): void {
-    this.startRun(tld, { kind: "save", request });
+  startSave(tld: string, request: OperatorWritePreviewRequest, baseline?: OperatorWriteBaseline): void {
+    this.startRun(tld, { kind: "save", request, baseline });
   }
 
   confirmNext(tld: string): void {
@@ -754,7 +901,7 @@ export class OperatorWriteController {
         }
         return;
       }
-      s = this.createSession(tld, action.request);
+      s = this.createSession(tld, action.request, action.baseline ?? null);
     } else if (action.kind === "confirm") {
       if (!s || s.phase !== "next" || !s.planId) return;
     } else if (action.kind === "again") {
@@ -968,7 +1115,11 @@ export class OperatorWriteController {
     return this.callbacks.canPromptWallet ? this.callbacks.canPromptWallet(s.tld) : true;
   }
 
-  private createSession(tld: string, request: OperatorWritePreviewRequest | null): TldSaveSession {
+  private createSession(
+    tld: string,
+    request: OperatorWritePreviewRequest | null,
+    baseline: OperatorWriteBaseline | null = null,
+  ): TldSaveSession {
     const prev = this.sessions.get(tld);
     if (prev) this.endSession(prev);
     const s: TldSaveSession = {
@@ -992,6 +1143,7 @@ export class OperatorWriteController {
       pendingStepIndex: null,
       unsureStepIndex: null,
       initialRequest: request,
+      baseline,
       submittedTiers: request?.changes.tiers ?? null,
       pollAttempt: 0,
       pollTimer: undefined,
@@ -1430,6 +1582,7 @@ export class OperatorWriteController {
       pendingStepIndex: opts.phase !== "next" && record.transactionHash ? record.stepIndex : null,
       unsureStepIndex: opts.phase === "unsure" && record.transactionHash === null ? record.stepIndex : null,
       initialRequest: record.request,
+      baseline: record.baseline ?? null,
       submittedTiers: record.request.changes.tiers ?? null,
       pollAttempt: 0,
       pollTimer: undefined,
@@ -1458,7 +1611,7 @@ export class OperatorWriteController {
     entry: OperatorPendingHashDelivery,
     opts: { readonly openSheet: boolean },
   ): TldSaveSession {
-    const s = this.createSession(entry.tld, entry.request ?? null);
+    const s = this.createSession(entry.tld, entry.request ?? null, entry.baseline ?? null);
     s.sheetOpen = opts.openSheet;
     s.planId = entry.planId;
     s.activeAttemptId = null;
@@ -1578,7 +1731,7 @@ export class OperatorWriteController {
     if (!isSameUnsureOwner()) return;
     if (this.adoptLatePersistedHashIfPresent(s, checkedAttemptId)) return;
 
-    const check = validateReplacementSnapshot(req, fresh, s.stepCheckedBlock);
+    const check = validateReplacementSnapshot(req, fresh, s.stepCheckedBlock, s.baseline);
     if (check.status === "binding_changed") {
       this.newRun(s);
       this.clearTimers(s);
@@ -1742,7 +1895,7 @@ export class OperatorWriteController {
           this.callbacks.onSaveCompleted(s.tld);
           return;
         }
-        const check = validateReplacementSnapshot(s.initialRequest, fresh, s.stepCheckedBlock);
+        const check = validateReplacementSnapshot(s.initialRequest, fresh, s.stepCheckedBlock, s.baseline);
         if (check.status === "binding_changed") {
           this.newRun(s);
           this.clearTimers(s);
@@ -2070,6 +2223,7 @@ export class OperatorWriteController {
             conflict: true,
             ...(s.stepCheckedBlock ? { checkedBlockNumber: s.stepCheckedBlock } : {}),
             ...(s.initialRequest ? { request: s.initialRequest } : {}),
+            ...(s.baseline ? { baseline: s.baseline } : {}),
           },
           "conflict",
         );
@@ -2153,6 +2307,7 @@ export class OperatorWriteController {
             transactionHash: s.pendingHash,
             conflict: false,
             ...(s.initialRequest ? { request: s.initialRequest } : {}),
+            ...(s.baseline ? { baseline: s.baseline } : {}),
           },
           "receipt_unconfirmed",
         );
@@ -2442,6 +2597,7 @@ export class OperatorWriteController {
       totalSteps: s.steps,
       binding: { operator: request.review.operator, enrollmentEpoch: request.review.enrollmentEpoch },
       request,
+      ...(s.baseline ? { baseline: s.baseline } : {}),
       ...(checkedBlockNumber ? { checkedBlockNumber } : {}),
       createdAtMs: this.client.nowMs(),
       transactionHash: null,
@@ -2510,6 +2666,7 @@ export class OperatorWriteController {
           conflict: false,
           ...(checkedBlockNumber ? { checkedBlockNumber } : {}),
           request,
+          ...(s.baseline ? { baseline: s.baseline } : {}),
         };
         if (this.disposed && !this.forbidden) {
           this.enqueueDelivery(deliveryEntry, { drain: false });
@@ -2534,6 +2691,7 @@ export class OperatorWriteController {
             transactionHash: sendResult.transactionHash,
             conflict: false,
             request,
+            ...(s.baseline ? { baseline: s.baseline } : {}),
           },
           { drain: false },
         );

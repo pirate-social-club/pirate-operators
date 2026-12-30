@@ -5208,4 +5208,294 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     expect(document.body.textContent).not.toContain("Not confirmed yet");
     vi.useRealTimers();
   });
+
+  test("36. Draft audit: later edit and cross-form Save never silently submit prior edit, and Save again blocks price:null when paid premium became blocked", async () => {
+    vi.useFakeTimers();
+
+    // A. 5% -> 7% edit while 5% save is pending/unsure: Save shows alert naming pending royalty save,
+    // preserves 7% draft, sends ZERO extra previews, and offers Open pending save as recoverable route.
+    const previewBodiesA: OperatorWritePreviewRequest[] = [];
+    let walletCallsA = 0;
+    const fetchA = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        previewBodiesA.push(JSON.parse(String(init?.body)) as OperatorWritePreviewRequest);
+        return jsonResponse(makeReady());
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const hostA = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchA }),
+      wallet: makeWallet({
+        sendCall: () => {
+          walletCallsA += 1;
+          return new Promise<OperatorWalletSendResult>(() => {});
+        },
+      }).wallet,
+      writeStorage: createMemoryWriteStorage(),
+      writePollBaseMs: 100,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    const royaltyInput = hostA.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!;
+    setInputValue(royaltyInput, "5");
+    await settle();
+    findButtonByText(hostA, /^Save$/u).click();
+    await settle();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle(20);
+    expect(document.body.textContent).toContain("Not confirmed yet");
+    // Close unsure sheet, change Royalty to 7%, press Save!
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await settle();
+    setInputValue(royaltyInput, "7");
+    await settle();
+    findButtonByText(hostA, /^Save$/u).click();
+    await settle(20);
+    expect(previewBodiesA).toHaveLength(1);
+    expect(previewBodiesA[0]?.changes.royaltyBps).toBe(500);
+    expect(walletCallsA).toBe(1);
+    expect(royaltyInput.value).toBe("7");
+    const alertA = hostA.querySelector('[role="alert"]');
+    expect(alertA?.textContent).toContain("royalty");
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    // Explicit recoverable route reopens original pending save!
+    findButtonByText(hostA, /^Open pending save$/u).click();
+    await settle();
+    expect(document.body.textContent).toContain("Not confirmed yet");
+
+    // B. Cross-form Save: Premium edit while Reserved removal is pending shows alert naming reserved names,
+    // never silently reopens or submits the Reserved removal, preserves Premium draft, and keeps recoverable route.
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const previewBodiesB: OperatorWritePreviewRequest[] = [];
+    let walletCallsB = 0;
+    const overridesB = makeOverrides({
+      overrides: [
+        ...makeOverrides().overrides,
+        {
+          label: "ownhold",
+          displayLabel: "ownhold",
+          visibleLength: 7,
+          hasPremiumPrice: false,
+          primaryPrice: null,
+          annualRenewalPrice: null,
+          isBlocked: false,
+          reservedFor: OPERATOR_ADDR,
+          isCommunityEntrance: false,
+        },
+      ],
+    });
+    const fetchB = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(overridesB);
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        previewBodiesB.push(JSON.parse(String(init?.body)) as OperatorWritePreviewRequest);
+        return jsonResponse(makeReady());
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const [viewB, setViewB] = createSignal<ManageTldsView>({ page: "reserved", tld: "harbor" });
+    const hostB = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchB }),
+      wallet: makeWallet({
+        sendCall: () => {
+          walletCallsB += 1;
+          return new Promise<OperatorWalletSendResult>(() => {});
+        },
+      }).wallet,
+      writeStorage: createMemoryWriteStorage(),
+      writePollBaseMs: 100,
+      get view() {
+        return viewB();
+      },
+    });
+    hostB.querySelector<HTMLButtonElement>('button[aria-label="Remove ownhold.harbor"]')!.click();
+    await settle();
+    findButtonByText(hostB, /^Save$/u).click();
+    await settle();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle(20);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await settle();
+    // Switch to Premium form, remove `dj.harbor`, press Save -> MUST NOT silently reopen Reserved removal!
+    setViewB({ page: "premium", tld: "harbor" });
+    await settle(30);
+    findButtonByText(hostB, /dj\.harbor/u).click();
+    await settle();
+    findButtonByText(document.body, /^Remove$/u).click();
+    await settle();
+    findButtonByText(hostB, /^Save$/u).click();
+    await settle(20);
+    expect(previewBodiesB).toHaveLength(1);
+    expect(previewBodiesB[0]?.changes.reservations).toEqual([{ label: "ownhold", claimant: null }]);
+    expect(walletCallsB).toBe(1);
+    expect(hostB.querySelector('[role="alert"]')?.textContent).toContain("reserved names");
+    expect(hostB.textContent).not.toContain("dj.harbor");
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    findButtonByText(hostB, /^Open pending save$/u).click();
+    await settle();
+    expect(document.body.textContent).toContain("Not confirmed yet");
+
+    // C. Paid Premium removed (`price: null`) at block 100 -> becomes reservation block (`isBlocked: true`) at block 101 ->
+    // persisted baseline survives remount, transitions to Something changed, and NEVER sends `price: null` against the block!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const storageC = createMemoryWriteStorage();
+    let blockC = "100";
+    const previewBodiesC: OperatorWritePreviewRequest[] = [];
+    let walletCallsC = 0;
+    const fetchC = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        return jsonResponse(
+          makePolicy({ safeBlockNumber: blockC, safeBlockHash: blockC === "101" ? TX_HASH_1 : BLOCK_HASH }),
+        );
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        const baseOv = makeOverrides({
+          safeBlockNumber: blockC,
+          safeBlockHash: blockC === "101" ? TX_HASH_1 : BLOCK_HASH,
+        });
+        const overrides =
+          blockC === "101"
+            ? baseOv.overrides.map((o) =>
+                o.label === "dj"
+                  ? { ...o, hasPremiumPrice: false, primaryPrice: null, annualRenewalPrice: null, isBlocked: true }
+                  : o,
+              )
+            : baseOv.overrides;
+        return jsonResponse({ ...baseOv, overrides });
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        previewBodiesC.push(JSON.parse(String(init?.body)) as OperatorWritePreviewRequest);
+        return jsonResponse(makeReady());
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const hostC1 = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchC }),
+      wallet: makeWallet({
+        sendCall: () => {
+          walletCallsC += 1;
+          return new Promise<OperatorWalletSendResult>(() => {});
+        },
+      }).wallet,
+      writeStorage: storageC,
+      writePollBaseMs: 100,
+      initialView: { page: "premium", tld: "harbor" },
+    });
+    findButtonByText(hostC1, /dj\.harbor/u).click();
+    await settle();
+    findButtonByText(document.body, /^Remove$/u).click();
+    await settle();
+    findButtonByText(hostC1, /^Save$/u).click();
+    await settle();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle(20);
+    expect(previewBodiesC).toHaveLength(1);
+    expect(previewBodiesC[0]?.changes.premiums).toEqual([{ label: "dj", price: null }]);
+    // Unmount and remount at block 101 where `dj` became a reservation block!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    blockC = "101";
+    const hostC2 = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchC }),
+      wallet: makeWallet({
+        sendCall: () => {
+          walletCallsC += 1;
+          return new Promise<OperatorWalletSendResult>(() => {});
+        },
+      }).wallet,
+      writeStorage: storageC,
+      writePollBaseMs: 100,
+      initialView: { page: "tld", tld: "harbor" },
+    });
+    await settle(40);
+    // Open pending sheet (or it already transitioned to Something changed) -> MUST NEVER enable Save again or send preview!
+    const savingBannerC = [...hostC2.querySelectorAll("button")].find((b) => /Saving…/u.test(b.textContent ?? ""));
+    if (savingBannerC) {
+      savingBannerC.click();
+      await settle(40);
+    }
+    expect(document.body.textContent).toContain("Something changed");
+    expect(previewBodiesC).toHaveLength(1);
+    expect(walletCallsC).toBe(1);
+
+    // D. Equivalent unchanged retry succeeds cleanly when paid premium is still unchanged at block 101.
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const storageD = createMemoryWriteStorage();
+    let blockD = "100";
+    const previewBodiesD: OperatorWritePreviewRequest[] = [];
+    let walletCallsD = 0;
+    const planD2 = "0x3333333333333333333333333333333333333333333333333333333333333333";
+    const fetchD = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        return jsonResponse(
+          makePolicy({ safeBlockNumber: blockD, safeBlockHash: blockD === "101" ? TX_HASH_1 : BLOCK_HASH }),
+        );
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        return jsonResponse(
+          makeOverrides({ safeBlockNumber: blockD, safeBlockHash: blockD === "101" ? TX_HASH_1 : BLOCK_HASH }),
+        );
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        previewBodiesD.push(JSON.parse(String(init?.body)) as OperatorWritePreviewRequest);
+        return jsonResponse(makeReady({ planId: blockD === "101" ? planD2 : PLAN_ID }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        return jsonResponse({ status: "complete", planId: planD2, completed: 1, effects: [], confirmed: [] });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const hostD = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchD }),
+      wallet: makeWallet({
+        sendCall: () => {
+          walletCallsD += 1;
+          if (walletCallsD === 1) return new Promise<OperatorWalletSendResult>(() => {});
+          return Promise.resolve({ status: "sent", transactionHash: TX_HASH_2 });
+        },
+      }).wallet,
+      writeStorage: storageD,
+      writePollBaseMs: 100,
+      initialView: { page: "premium", tld: "harbor" },
+    });
+    findButtonByText(hostD, /dj\.harbor/u).click();
+    await settle();
+    findButtonByText(document.body, /^Remove$/u).click();
+    await settle();
+    findButtonByText(hostD, /^Save$/u).click();
+    await settle();
+    blockD = "101";
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle(40);
+    const saveAgainD = findButtonByText(document.body, /^Save again$/u);
+    expect(saveAgainD.disabled).toBe(false);
+    saveAgainD.click();
+    await settle(60);
+    expect(previewBodiesD).toHaveLength(2);
+    expect(previewBodiesD[1]?.review.safeBlockNumber).toBe("101");
+    expect(previewBodiesD[1]?.changes.premiums).toEqual([{ label: "dj", price: null }]);
+    expect(walletCallsD).toBe(2);
+    expect(document.body.textContent).toContain("Saved");
+    vi.useRealTimers();
+  });
 });
