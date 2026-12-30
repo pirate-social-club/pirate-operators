@@ -109,6 +109,8 @@ export interface ZoneProjectionSnapshot {
   blockNumber: string;
   blockHash: Hex;
   blockTimestamp: string;
+  /** A matching index cursor does not prove that every token row survived a restore. */
+  indexedDiscovery?: boolean;
   coveredLabels: string[];
   records: RegistryClaimedRecordInput[];
 }
@@ -464,26 +466,62 @@ export async function projectV4ClaimsForZone(options: {
   indexedDeltaFromBlock?: bigint;
   /** Previously hosted labels to reconcile without expanding default profile hosting. */
   extraCoveredLabels?: readonly string[];
+  /** Enumerate issuance from deployment before permitting full-zone deletion. */
+  requireFullZone?: boolean;
   enumerateFromChain?: boolean;
   proofs: V4NamespaceProofPort;
   onAfterOpen?: (block: PinnedBlock) => Promise<void>;
 }): Promise<ZoneProjectionSnapshot> {
   const dnsTypes: DnsType[] = ["A", "AAAA", "TXT", "CNAME", "TLSA"];
+  const indexed = {
+    indexedLabels: options.indexedLabels,
+    indexedCursorBlock: options.indexedCursorBlock,
+    indexedCursorBlockHash: options.indexedCursorBlockHash,
+    indexedDeltaFromBlock: options.indexedDeltaFromBlock,
+  };
   const resolved = await resolveSharedNamesV4(
     options.sourceOptions,
     {
       tld: options.tld,
       labels: options.labels,
-      indexedLabels: options.indexedLabels,
-      indexedCursorBlock: options.indexedCursorBlock,
-      indexedCursorBlockHash: options.indexedCursorBlockHash,
-      indexedDeltaFromBlock: options.indexedDeltaFromBlock,
-      enumerateFromChain: options.enumerateFromChain ?? (options.labels === undefined && options.indexedLabels === undefined),
+      ...(options.requireFullZone ? {} : indexed),
+      enumerateFromChain: options.enumerateFromChain ??
+        (options.labels === undefined && (options.requireFullZone || options.indexedLabels === undefined)),
       dnsTypes,
       onAfterOpen: options.onAfterOpen,
     },
     options.proofs,
   );
+  const requireSameBlock = (other: typeof resolved) => {
+    requireV4(
+      other.source === resolved.source && other.namespaceId === resolved.namespaceId &&
+        other.block.number === resolved.block.number && other.block.hash === resolved.block.hash &&
+        other.block.timestamp === resolved.block.timestamp,
+      "source_unconfirmed",
+      "zone reads must use the same safe block",
+    );
+  };
+
+  // The full scan establishes custom DNS and orphan coverage. It must not re-enable
+  // profile hosting for a label missing from the restored index. Only a verified
+  // issuance after the cursor can extend that index on the canonical branch.
+  const hostingLabels = options.requireFullZone && options.indexedLabels
+    ? new Set(options.indexedLabels.map((label) => label.toLowerCase()))
+    : undefined;
+  if (
+    hostingLabels && options.indexedDeltaFromBlock !== undefined &&
+    options.indexedDeltaFromBlock <= resolved.block.number &&
+    resolved.activeEntries.some((entry) => !hostingLabels.has(entry.label))
+  ) {
+    const delta = await resolveSharedNamesV4(
+      options.sourceOptions,
+      { tld: options.tld, ...indexed, indexedLabels: [], enumerateFromChain: true, dnsTypes: [] },
+      options.proofs,
+    );
+    requireSameBlock(delta);
+    for (const label of delta.coveredLabels) hostingLabels.add(label);
+  }
+
   const coveredSet = new Set(resolved.coveredLabels);
   const missing = new Set<string>();
   for (const extra of options.extraCoveredLabels ?? []) {
@@ -500,13 +538,7 @@ export async function projectV4ClaimsForZone(options: {
       { tld: options.tld, labels: [...missing], dnsTypes },
       options.proofs,
     );
-    requireV4(
-      cleanup.source === resolved.source && cleanup.namespaceId === resolved.namespaceId &&
-        cleanup.block.number === resolved.block.number && cleanup.block.hash === resolved.block.hash &&
-        cleanup.block.timestamp === resolved.block.timestamp,
-      "source_unconfirmed",
-      "zone discovery and cleanup must use the same safe block",
-    );
+    requireSameBlock(cleanup);
     for (const label of cleanup.coveredLabels) coveredSet.add(label);
     requireV4([...missing].every((label) => coveredSet.has(label)), "incomplete_projection");
     // Include only custom DNS. Without a holder the planner cannot synthesize profile defaults.
@@ -519,15 +551,19 @@ export async function projectV4ClaimsForZone(options: {
     blockNumber: resolved.block.number.toString(),
     blockHash: resolved.block.hash,
     blockTimestamp: resolved.block.timestamp.toString(),
+    ...(options.indexedLabels && !options.requireFullZone ? { indexedDiscovery: true } : {}),
     coveredLabels: Array.from(coveredSet).sort(),
-    records: resolved.activeEntries.map<RegistryClaimedRecordInput>((entry) => ({
-      label: entry.label,
-      dns: entry.records.dns,
-      holder: entry.token.holder,
-      tokenId: entry.token.tokenId.toString(),
-      recordVersion: entry.token.recordVersion.toString(),
-      maxTtlSeconds: entry.maxTtlSeconds,
-    })).concat(customOnly),
+    records: resolved.activeEntries.map<RegistryClaimedRecordInput>((entry) => {
+      if (hostingLabels && !hostingLabels.has(entry.label)) return { label: entry.label, dns: entry.records.dns };
+      return {
+        label: entry.label,
+        dns: entry.records.dns,
+        holder: entry.token.holder,
+        tokenId: entry.token.tokenId.toString(),
+        recordVersion: entry.token.recordVersion.toString(),
+        maxTtlSeconds: entry.maxTtlSeconds,
+      };
+    }).concat(customOnly),
   };
 }
 
@@ -689,7 +725,7 @@ export async function publishSignedZone(
         records: [...input],
       };
 
-  if (deletionPolicy === "authoritative-full-zone" && snapshot.coverage !== "complete") {
+  if (deletionPolicy === "authoritative-full-zone" && (snapshot.coverage !== "complete" || snapshot.indexedDiscovery)) {
     throw new Error("incomplete_projection_refused: authoritative-full-zone requires complete single-block coverage");
   }
 

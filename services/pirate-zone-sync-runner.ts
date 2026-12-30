@@ -1143,6 +1143,7 @@ export class SignedZoneSyncRunner {
               ? { indexedLabels, indexedCursorBlock, indexedCursorBlockHash, indexedDeltaFromBlock }
               : {}),
             extraCoveredLabels: prevPublishedLabels,
+            requireFullZone: this.config.publishOptions.deletionPolicy === "authoritative-full-zone",
             enumerateFromChain: this.config.enumerateFromChain,
             proofs: this.#proofs,
           });
