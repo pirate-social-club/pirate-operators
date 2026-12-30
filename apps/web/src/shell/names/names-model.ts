@@ -25,20 +25,38 @@ export const LENGTHS = [
 /** A percentage from 0 to 100. The contract keeps two decimals. */
 export const isPercent = (text: string): boolean => /^\d{1,3}(\.\d{1,2})?$/u.test(text.trim()) && Number(text) <= 100;
 
-/** A comma only counts between thousands: 1,000 is a thousand, 1,5 is nothing. */
-const GROUPED = /^\d{1,3}(,\d{3})+(\.\d*)?$/u;
-const ungrouped = (text: string): string => (GROUPED.test(text) ? text.replaceAll(",", "") : text);
-
-/** What was typed or pasted into an amount, with a point before the decimals. Many phones only offer a comma. */
-export const typedAmount = (typed: string): string => ungrouped(typed.replace(/[^\d.,]/gu, "")).replaceAll(",", ".");
-
 /** A price as a whole number, exact to 36 decimals: $USDm has 18, too many for a JavaScript number. */
 const amount = (price: string): bigint | null => {
-  const text = ungrouped(price.trim());
+  const text = price.trim();
   if (/^free$/iu.test(text)) return 0n;
   const [, whole, part = ""] = /^(\d+)(?:\.(\d{1,36}))?$/u.exec(text) ?? [];
   return whole === undefined ? null : BigInt(whole + part.padEnd(36, "0"));
 };
+
+/** Editable USDm amounts must fit the token's 18 decimals, without rounding. */
+export const tokenAmount = (text: string): bigint | null =>
+  /^\d+(\.\d{1,18})?$/u.test(text) ? amount(text) : null;
+
+/** Grouping must be explicit. A lone comma in 1,234 could mean either
+ * a decimal point or a thousands separator, regardless of how it arrived. */
+export function typedAmount(typed: string, kind: "price" | "percent" | "days"): {
+  value: string | null;
+  choices?: { whole: string; decimal: string };
+} {
+  const digits = typed.trim()
+    .replace(/[٠-٩]/gu, (digit) => String(digit.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/gu, (digit) => String(digit.charCodeAt(0) - 0x06f0));
+  if (kind === "days") return { value: /^\d+$/u.test(digits) ? digits : null };
+
+  const text = (kind === "price" ? digits.replace(/^\$/u, "") : digits).replaceAll("٫", ".");
+  if (/^[1-9]\d{0,2},\d{3}$/u.test(text)) {
+    return { value: null, choices: { whole: text.replace(",", ""), decimal: text.replace(",", ".") } };
+  }
+  const grouped = /^[1-9]\d{0,2}(?:(?:,\d{3})+|(?:٬\d{3})+)(?:\.\d+)?$/u.test(text);
+  const value = grouped ? text.replace(/[,٬]/gu, "") : /^\d+,\d+$/u.test(text) ? text.replace(",", ".") : text;
+  const valid = kind === "percent" ? isPercent(value) : tokenAmount(value) !== null;
+  return { value: valid ? value : null };
+}
 
 /** Whether two prices cost the same, however they are written. */
 export const samePrice = (a: NamePrice, b: NamePrice): boolean =>
@@ -49,8 +67,15 @@ export const samePrice = (a: NamePrice, b: NamePrice): boolean =>
 export const isFree = (price: string): boolean => amount(price) === 0n;
 
 /** A dollar sign goes before a number, 0 is Free, 7.5 is $7.50 and 1000 is $1,000. */
-export const dollars = (price: string): string =>
-  isFree(price) ? nameText("free") : amount(price) === null ? price.trim() : `$${ungrouped(price.trim()).replace(/\.\d$/u, "$&0").replace(/^\d+/u, (whole) => whole.replace(/\B(?=(\d{3})+$)/gu, ","))}`;
+export function dollars(price: string): string {
+  if (isFree(price)) return nameText("free");
+  if (amount(price) === null) return price.trim();
+  const shown = price.trim()
+    .replace(/\.(\d{2})0+$/u, ".$1")
+    .replace(/\.\d$/u, "$&0")
+    .replace(/^\d+/u, (whole) => whole.replace(/\B(?=(\d{3})+$)/gu, ","));
+  return "$" + shown;
+}
 
 /** What a name costs, in one line. */
 export const yearly = (first: string, after: string): string => {

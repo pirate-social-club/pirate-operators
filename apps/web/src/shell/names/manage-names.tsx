@@ -320,7 +320,11 @@ export function PricePage(props: {
     <>
       <Group label="Per year, in $USDm">
         <LengthList prices={props.onSave ? prices() : props.prices} editing={props.editing} forceMobile={props.forceMobile}
-          onPrice={props.onSave ? (index, price) => setPrices((now) => now.map((one, at) => (at === index ? price : one))) : undefined} />
+          onPrice={props.onSave ? (index, price) => setPrices((now) => now.map((one, at) => {
+            if (at !== index) return one;
+            // Turning a length off commits availability only, never hidden edits.
+            return price.off ? { ...one, off: true } : price;
+          })) : undefined} />
       </Group>
       <Rows>
         <Show when={props.coin}>

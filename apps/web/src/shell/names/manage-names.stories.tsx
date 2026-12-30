@@ -7,7 +7,7 @@ import {
 } from "./manage-names.tsx";
 import type { FindRecipient } from "./names-parts.tsx";
 import { findPerson } from "./names-story-people.ts";
-import { priceRange, type LengthPrices, type PremiumName, type UsernameTld } from "./names-model.ts";
+import { priceRange, tokenAmount, type LengthPrices, type PremiumName, type UsernameTld } from "./names-model.ts";
 
 const meta = {
   title: "Community/Flows/Usernames in Manage (planned)",
@@ -36,7 +36,7 @@ const TLDS: readonly UsernameTld[] = [
 ];
 const PRICES: LengthPrices = [
   { first: "0" }, { first: "5" }, { first: "5" }, { first: "25" }, { first: "25" },
-  { first: "50", after: "100" }, { first: "100", after: "200" }, { first: "500", after: "1,000" },
+  { first: "50", after: "100" }, { first: "100", after: "200" }, { first: "500", after: "1000" },
 ];
 const PREMIUM: readonly PremiumName[] = [
   { label: "dj", price: { first: "250" } }, { label: "radio", price: { first: "90", after: "180" } },
@@ -91,7 +91,16 @@ function Manage(props: {
             coin={props.coin === false ? undefined : "$HARBOR"} percents={percents()}
             onSave={props.look ? undefined : (next, fees) => { setPrices(next); setPercents(fees); setPage("tld"); }} />
         : page() === "gift" ? <GiftNamePage find={props.find ?? findPerson} tld={open()} label={props.gift?.label} to={props.gift?.to} onGift={() => setPage("tld")}
-            after={(label) => { const price = premium().find((one) => one.label === label)?.price ?? prices()[Math.max(0, 8 - [...label].length)]; return label && price ? price.after ?? price.first : undefined; }} />
+            after={(label) => {
+              const length = [...label].length;
+              const special = premium().find((one) => one.label === label);
+              const price = special?.price ?? prices()[Math.max(0, 8 - length)];
+              if (!label || !price || price.off || price.varies) return undefined;
+              const first = tokenAmount(price.first);
+              if (first === null || (first === 0n && (special || length < 8))) return undefined;
+              if (price.after === undefined) return price.first;
+              return tokenAmount(price.after) === null ? undefined : price.after;
+            }} />
         : page() === "premium" ? <PremiumNamesPage tld={open()} names={premium()} adding={props.adding}
             onSave={props.look ? undefined : (names) => { setPremium(names); setPage("tld"); }} />
         : page() === "reserved" ? <ReservedNamesPage tld={open()} own="club" names={reserved()} ownOpen={props.addressOpen} onReserveOwn={() => {}}
@@ -138,8 +147,12 @@ export const LaterYears: Story = {
     await userEvent.clear(after);
     await userEvent.type(after, "60");
     await userEvent.type(after, "$");
+    const done = page.getByRole("button", { name: "Done" });
+    await expect(after).toHaveValue("60$");
+    await expect(done).toBeDisabled();
+    await userEvent.keyboard("{Backspace}");
     await expect(after).toHaveValue("60");
-    await expect(page.getByRole("button", { name: "Done" })).toBeEnabled();
+    await expect(done).toBeEnabled();
   },
 };
 export const FreeNames: Story = { name: "A length that is free", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" editing={0} /> };
@@ -374,7 +387,7 @@ export const SixteenAtOnce: Story = {
     await expect(page.getByText("name16.harbor")).toBeInTheDocument();
   },
 };
-/** Many phones only offer a comma. 1,5 is one and a half, and a pasted 1,000 is a thousand. */
+/** A decimal comma works on phones. An ambiguous price needs clarification. */
 export const CommaInAPrice: Story = {
   name: "A price typed with a comma",
   globals: { viewport: { value: "phone", isRotated: false } },
@@ -384,11 +397,18 @@ export const CommaInAPrice: Story = {
     const field = await page.findByRole("textbox", { name: "First year, USDm" });
     await userEvent.clear(field);
     await userEvent.type(field, "25,5");
-    await expect(field).toHaveValue("25.5");
+    await expect(field).toHaveValue("25,5");
     await userEvent.clear(field);
     await userEvent.click(field);
     await userEvent.paste("1,000");
-    await expect(field).toHaveValue("1000");
+    await expect(field).toHaveValue("1,000");
+    await expect(page.getByText("1000 or 1.000?")).toBeVisible();
+    const done = page.getByRole("button", { name: "Done" });
+    await expect(done).toBeDisabled();
+    await userEvent.clear(field);
+    await userEvent.paste("1,000.00");
+    await expect(field).toHaveValue("1,000.00");
+    await expect(done).toBeEnabled();
     await userEvent.clear(field);
     await userEvent.type(field, "25,5");
     await userEvent.click(page.getByRole("button", { name: "Done" }));

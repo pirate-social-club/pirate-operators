@@ -28,7 +28,7 @@ type Story = StoryObj<typeof meta>;
 
 const PRICES = ["500", "100", "50", "25", "25", "5", "5"];
 /** Every year after the first, as on the Price page. Names of 8 or more characters stay free there. */
-const LATER = ["1,000", "200", "100", "25", "25", "5", "5"];
+const LATER = ["1000", "200", "100", "25", "25", "5", "5"];
 const lengthOf = (label: string) => [...new Intl.Segmenter("en").segment(label)].length;
 const TAKEN: Record<string, readonly string[]> = { nightowls: ["harbor"], tidewater: ["harbor", "lights"] };
 const RESERVED = ["harbormaster", "support", "admin"];
@@ -161,7 +161,7 @@ const ARABIC_OWNED = (): readonly OwnedName[] => [OWNED[0]!, { ...OWNED[1]!, exp
 /** As in the contract: a year is 365 days and starts where the last one ends, also for an expired name. */
 const renewalsOf = (owned: OwnedName, has: number): readonly RenewChoice[] => [1, 2, 5].map((years) => {
   const price = PER_YEAR[owned.name]! * years;
-  return { years, price: price.toLocaleString("en-US"), expires: later(owned.expires, years * 365), enough: price <= has };
+  return { years, price: String(price), expires: later(owned.expires, years * 365), enough: price <= has };
 });
 
 

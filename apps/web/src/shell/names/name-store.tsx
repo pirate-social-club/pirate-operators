@@ -6,6 +6,7 @@ import { Button, IconPlus, Modal, ModalContent, ModalTitle } from "../../design-
 import { liveStatusLocale, liveStatusLocaleAttrs } from "../../live-status-locale.ts";
 import { PageActions } from "../management/page-actions.tsx";
 import { nameText } from "./names-locale.ts";
+import { tokenAmount } from "./names-model.ts";
 import { storeText, storeValue } from "./name-store-locale.ts";
 import { AmountInput, ChoiceRow, Group, Lines, NameField, Row, Rows, SheetMessage, focusSheet } from "./names-parts.tsx";
 
@@ -235,7 +236,12 @@ export function BidSheet(props: {
   onClose: () => void;
 }) {
   const [bid, setBid] = createSignal("");
-  const ready = () => Number(bid()) >= props.least && Number(bid()) <= props.most;
+  const ready = () => {
+    const value = tokenAmount(bid());
+    const least = tokenAmount(String(props.least));
+    const most = tokenAmount(String(props.most));
+    return value !== null && least !== null && most !== null && value >= least && value <= most;
+  };
   return (
     <Modal open={props.open} forceMobile={props.forceMobile} onOpenChange={(open) => { if (!open) props.onClose(); }}>
       <ModalContent {...language()} mobileSide="bottom" hideCloseButtonOnMobile class="flex w-full max-w-[440px] flex-col gap-5 px-5 py-8 max-md:max-w-none">
@@ -289,8 +295,12 @@ export function NewAuction(props: {
   const [kind, setKind] = createSignal<AuctionKind>(untrack(() => props.kind ?? props.kinds?.[0] ?? "highest"));
   const [start, setStart] = createSignal(untrack(() => (props.kind === "drops" ? "400" : "20")));
   const [lowest, setLowest] = createSignal("20");
-  const ready = () => !props.problem && label().trim() && Number(start()) > 0 && Number(days()) > 0
-    && (kind() !== "drops" || (Number(lowest()) > 0 && Number(lowest()) <= Number(start())));
+  const ready = () => {
+    const price = tokenAmount(start());
+    const floor = tokenAmount(lowest());
+    return !props.problem && label().trim() && price !== null && price > 0n && Number(days()) > 0
+      && (kind() !== "drops" || (floor !== null && floor > 0n && floor <= price));
+  };
   const [days, setDays] = createSignal("7");
   return (
     <div {...language()} class="contents">

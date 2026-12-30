@@ -1,7 +1,7 @@
 // Shared pieces of the planned username screens, drawn after the Paper boards
 // Names/Manage, Names/Claim and Names/Store.
 import type { JSX } from "@solidjs/web";
-import { For, Show, createUniqueId } from "solid-js";
+import { For, Show, createSignal, createUniqueId } from "solid-js";
 import {
   Button,
   IconArrowLeft,
@@ -13,6 +13,7 @@ import {
   Type,
   cn,
 } from "../../design-system.ts";
+import { liveStatusLocale } from "../../live-status-locale.ts";
 import { StatusGlyph } from "../../ui/error-state.tsx";
 import { nameText } from "./names-locale.ts";
 import { typedAmount } from "./names-model.ts";
@@ -178,38 +179,67 @@ export function AmountInput(props: {
   invalid?: boolean;
   onInput: (value: string) => void;
 }) {
+  const hintId = createUniqueId();
+  const arabic = liveStatusLocale() === "ar";
+  const [edit, setEdit] = createSignal<{ text: string; value: string } | undefined>(undefined);
+  const read = (text: string) => typedAmount(text, props.dollar ? "price" : props.percent ? "percent" : "days");
+  // Keep invalid text in the form so hiding or copying a price preserves it.
+  // The prefix prevents even a blank royalty from being read as zero.
+  const invalid = () => props.value.startsWith("?");
+  const text = () => {
+    if (invalid()) return props.value.slice(1);
+    const draft = edit();
+    return draft?.value === props.value ? draft.text : props.value;
+  };
+  const hint = () => {
+    const choices = invalid() ? read(text()).choices : undefined;
+    return choices && (arabic
+      ? `\u2066${choices.whole}\u2069 أم \u2066${choices.decimal}\u2069؟`
+      : `${choices.whole} or ${choices.decimal}?`);
+  };
+  const update = (text: string) => {
+    const { value } = read(text);
+    setEdit(value === null ? undefined : { text, value });
+    props.onInput(value ?? "?" + text);
+  };
   return (
-    <label dir="ltr" class="flex shrink-0 cursor-text items-center gap-2">
-      <Show when={props.dollar}><span aria-hidden="true" class="text-muted-foreground">$</span></Show>
-      <span
-        class={cn(
-          "flex h-11 w-20 items-center rounded-[var(--radius-lg)] border bg-background px-3 focus-within:ring-2",
-          props.invalid ? "border-destructive focus-within:ring-destructive" : "border-input focus-within:ring-ring",
-        )}
-      >
-        <Input
-          variant="flat"
-          class="h-full min-w-0 text-end tabular-nums"
-          aria-label={props.label}
-          aria-invalid={props.invalid ? "true" : undefined}
-          autocomplete="off"
-          inputmode="decimal"
-          placeholder={props.placeholder}
-          value={typedAmount(props.value)}
-          onInput={(event) => {
-            const field = event.currentTarget;
-            const at = field.selectionStart;
-            const number = typedAmount(field.value);
-            if (number !== field.value) {
-              const kept = number.length === field.value.length;
-              field.value = number;
-              if (kept && at !== null) field.setSelectionRange(at, at);
-            }
-            props.onInput(number);
-          }}
-        />
+    <label dir="ltr" class="flex shrink-0 cursor-text flex-col items-end gap-1">
+      <span class="flex items-center gap-2">
+        <Show when={props.dollar}><span aria-hidden="true" class="text-muted-foreground">$</span></Show>
+        <span
+          class={cn(
+            "flex h-11 w-20 items-center rounded-[var(--radius-lg)] border bg-background px-3 focus-within:ring-2",
+            props.invalid ? "border-destructive focus-within:ring-destructive" : "border-input focus-within:ring-ring",
+          )}
+        >
+          <Input
+            variant="flat"
+            class="h-full min-w-0 text-end tabular-nums"
+            dir="ltr"
+            aria-label={props.label}
+            aria-invalid={props.invalid || invalid() ? "true" : undefined}
+            aria-describedby={hint() ? hintId : undefined}
+            autocomplete="off"
+            inputmode="decimal"
+            placeholder={props.placeholder}
+            value={text()}
+            onPaste={(event) => {
+              const text = event.clipboardData?.getData("text/plain");
+              // A single-line input would silently join digits on different lines.
+              if (!text || !/[\r\n]/u.test(text)) return;
+              event.preventDefault();
+              const field = event.currentTarget;
+              field.setRangeText(text.replace(/[\r\n]+/gu, " "), field.selectionStart!, field.selectionEnd!, "end");
+              update(field.value);
+            }}
+            onInput={(event) => update(event.currentTarget.value)}
+          />
+        </span>
+        <Show when={props.percent}><span aria-hidden="true" class="text-muted-foreground">%</span></Show>
       </span>
-      <Show when={props.percent}><span aria-hidden="true" class="text-muted-foreground">%</span></Show>
+      <Show when={hint()}>
+        {(hint) => <span id={hintId} dir={arabic ? "rtl" : "ltr"} role="status" class="text-sm text-destructive-text">{hint()}</span>}
+      </Show>
     </label>
   );
 }
