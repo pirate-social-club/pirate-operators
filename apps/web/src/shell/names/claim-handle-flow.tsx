@@ -691,23 +691,30 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
       ]).then(([mine, tldsView]) => ({ mine, tlds: tldsView.tlds }));
     };
 
+    // A late POST or recovery read can predate /mine. Check the same evidence
+    // before arming each resume and again when its backoff ends.
+    const canResume = () => {
+      if (disposed || !active || runId !== sessionRunId || step !== followSeq || activeRequestId !== claim.requestId) {
+        return false;
+      }
+      const key = claimKey(claim.tld, claim.requestId);
+      const consumed = observedConsumedByKey.get(key);
+      if (consumed) waitForIndexedHoldings(consumed);
+      else if (observedSignedClaimKeys.has(key)) startStatusPolling(claim, runId);
+      else if (isSupersededPending(claim) || isObservedExpired(claim.tld, claim.requestId)) fail(false);
+      else return true;
+      return false;
+    };
+
     const scheduleNextResume = () => {
-      if (disposed || !active || runId !== sessionRunId || step !== followSeq) return;
+      if (!canResume()) return;
       const delay = resumeDelayMs(attempt);
       attempt += 1;
       pollTimer = setTimeout(resumeOnce, delay);
     };
 
     const resumeOnce = () => {
-      if (
-        disposed ||
-        !active ||
-        runId !== sessionRunId ||
-        step !== followSeq ||
-        activeRequestId !== claim.requestId
-      ) {
-        return;
-      }
+      if (!canResume()) return;
       controller?.abort();
       const current = new AbortController();
       controller = current;

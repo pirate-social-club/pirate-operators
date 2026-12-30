@@ -3853,7 +3853,7 @@ describe("HandlesPage", () => {
 
   const mountPolicyChange = async (
     outcome: "superseded" | "pending" | "signed" | "consumed" | "newer" | "budget_exhausted" | "lost"
-      | "delayed" | "later" | "lost-pending" | "lost-retry" | "edit",
+      | "delayed" | "later" | "lost-pending" | "lost-retry" | "edit" | "held",
     onSubmit = false,
   ) => {
     vi.useFakeTimers();
@@ -3873,6 +3873,7 @@ describe("HandlesPage", () => {
       delayHoldings: false,
       release: () => {},
     };
+    let finishPost!: (result: "lost" | "pending" | "signed" | "consumed" | "expired-unconsumed") => void;
     const policyChanged = () => {
       changed = true;
       if (outcome === "signed") claim = makeClaim();
@@ -3894,7 +3895,7 @@ describe("HandlesPage", () => {
           claim = edit.pending ? makeClaim({ transactionHash: null }) : superseded;
         }
         // A policy lookup outage briefly hides supersession before the fresh POST settles.
-        let perTld = changed && outcome !== "pending" && outcome !== "edit" ? superseded : claim;
+        let perTld = changed && outcome !== "pending" && outcome !== "edit" && outcome !== "held" ? superseded : claim;
         if (lostReply && (outcome === "lost-pending" || outcome === "lost-retry")) {
           recoveryReads += 1;
           if (recoveryReads === 1) claim = makeClaim({ transactionHash: null });
@@ -3910,6 +3911,7 @@ describe("HandlesPage", () => {
         });
       }
       if (path === "/api/pirate-names/holdings") {
+        if (outcome === "held" && !claim) return jsonResponse(makeHoldings([], { indexUpToDate: false }));
         if (edit.delayHoldings) {
           edit.delayHoldings = false;
           return new Promise<Response>((resolve) => {
@@ -3928,6 +3930,23 @@ describe("HandlesPage", () => {
         return jsonResponse(makeQuote({ tld: params.get("tld")!, label: params.get("label")!, royaltyBps: changed ? 600 : 500 }));
       }
       if (path === "/api/pirate-names/claims") {
+        if (!claim && outcome === "held") {
+          // Catch-up sees the persisted request before the submitting tab gets a reply.
+          changed = true;
+          claim = superseded;
+          return new Promise<Response>((resolve, reject) => {
+            finishPost = (result) => {
+              if (result === "lost") {
+                claim = makeClaim({ transactionHash: null });
+                reject(new TypeError("lost claim reply"));
+              } else {
+                claim = result === "pending" ? makeClaim({ transactionHash: null })
+                  : result === "signed" ? makeClaim() : makeClaim({ state: result });
+                resolve(jsonResponse(claim));
+              }
+            };
+          });
+        }
         if (!claim) {
           claim = makeClaim({ transactionHash: null });
           return onSubmit ? policyChanged() : jsonResponse({ error: "service_unavailable" }, 503);
@@ -3992,7 +4011,10 @@ describe("HandlesPage", () => {
       await open();
       await advance(1000);
     }
-    return { advance, click, input, posts, quotes, resumes, requests, nextId, open, releaseHoldings, edit };
+    return {
+      advance, click, input, posts, quotes, resumes, requests, nextId, open, releaseHoldings, edit,
+      finishPost, restoreProof: () => { claim = superseded; },
+    };
   };
 
   test.each(["superseded", "budget_exhausted"] as const)(
@@ -4017,6 +4039,39 @@ describe("HandlesPage", () => {
       expect(page.resumes()).toHaveLength(1);
       expect(page.quotes()).toHaveLength(2);
       expect(document.body.textContent).toContain(nameText(outcome === "superseded" ? "ready" : "claimFailed", {}, "en"));
+    },
+  );
+
+  test.each(["lost", "pending", "signed", "consumed", "expired-unconsumed"] as const)(
+    "catch-up proves supersession before the initial POST settles (%s)",
+    async (result) => {
+      const page = await mountPolicyChange("held", true);
+      const reads = () => page.requests.filter((r) => r.url.endsWith("/mine")).length;
+      const beforeCatchUp = reads();
+      await page.advance(1000);
+      expect(reads()).toBe(beforeCatchUp + 1);
+      expect(page.requests.at(-1)?.url).toMatch(/\/holdings$/);
+      page.finishPost(result);
+      await page.advance(5000);
+      expect(page.resumes()).toHaveLength(0);
+      expect(page.posts()).toHaveLength(1);
+      expect(page.quotes()).toHaveLength(1);
+      if (result === "signed" || result === "consumed") {
+        expect(document.body.textContent).toContain(nameText("ready", {}, "en"));
+        expect(page.requests.filter((r) => r.url.endsWith(REQUEST_ID))).toHaveLength(result === "signed" ? 1 : 0);
+        return;
+      }
+      expect(reads()).toBe(beforeCatchUp + (result === "pending" ? 1 : 2));
+      expect(document.body.textContent).toContain(nameText("claimFailed", {}, "en"));
+      if (result === "expired-unconsumed") return;
+      page.restoreProof();
+      await page.click("tryAgain");
+      await page.advance(5000);
+      expect(page.input()?.value).toBe("nightowl");
+      expect(page.quotes()).toHaveLength(2);
+      expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false);
+      expect(page.posts()).toHaveLength(1);
+      expect(page.resumes()).toHaveLength(0);
     },
   );
 
