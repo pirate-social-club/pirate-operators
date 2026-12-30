@@ -2880,6 +2880,14 @@ test(
               `INSERT INTO pirate_v4_active_slots(namespace_id, label, request_id, generation, revision, updated_at_ms)
                VALUES(?,?,?,'1',1,?)`,
             ).run(String(sample.namespace_id), "legacy705", legacyReqId, nowMs);
+            rw.prepare(
+              `UPDATE pirate_v4_subject_claims SET request_id=?, revision=revision+1, updated_at_ms=?
+               WHERE namespace_id=? AND subject_id=?`,
+            ).run(legacyReqId, nowMs, String(sample.namespace_id), String(sample.subject_id));
+            rw.prepare(
+              `UPDATE pirate_v4_recipient_claims SET request_id=?, revision=revision+1, updated_at_ms=?
+               WHERE namespace_id=? AND recipient=?`,
+            ).run(legacyReqId, nowMs, String(sample.namespace_id), String(sample.recipient).toLowerCase());
           } finally {
             rw.close();
           }
