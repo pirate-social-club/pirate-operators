@@ -205,6 +205,7 @@ export async function lateWithdrawnSongPinRemovals(
   limit: number,
 ): Promise<{ id: string; at: number; state: "retrying" | "impossible" }[]> {
   const prefix = `publicSong:${communityId}:`;
+  const prefixEnd = `publicSong:${communityId};`;
   const { results } = await db.prepare(
     `SELECT substr(k.key, ?) AS post_id,
             COALESCE(
@@ -215,7 +216,7 @@ export async function lateWithdrawnSongPinRemovals(
             CASE WHEN json_extract(k.value,'$.unpinImpossibleAt') IS NOT NULL
               THEN 'impossible' ELSE 'retrying' END AS state
      FROM karaoke_state k
-     WHERE k.key LIKE ? ESCAPE '\\'
+     WHERE k.key >= ? AND k.key < ?
        AND json_extract(k.value,'$.withdrawnAt') IS NOT NULL
        AND (
          json_extract(k.value,'$.unpinImpossibleAt') IS NOT NULL
@@ -236,7 +237,7 @@ export async function lateWithdrawnSongPinRemovals(
          )
        )
      ORDER BY at DESC, post_id DESC LIMIT ?`,
-  ).bind(prefix.length + 1, `${prefix.replace(/[%_\\]/g, "\\$&")}%`, prefix.length + 1, before, limit)
+  ).bind(prefix.length + 1, prefix, prefixEnd, prefix.length + 1, before, limit)
     .all<{ post_id: string; at: number; state: "retrying" | "impossible" }>();
   return results.map((row) => ({ id: `song-unpin:${row.post_id}`, at: Number(row.at), state: row.state }));
 }
