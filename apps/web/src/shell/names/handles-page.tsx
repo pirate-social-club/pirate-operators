@@ -89,15 +89,18 @@ export function HandlesPage(props: HandlesPageProps) {
 
   let disposed = false;
   let switching = false;
-  let needsPostSaveRefresh = false;
+  let readOwed = false;
+  let retryAttempt = 0;
   let optimisticShown: string | null = null;
   let lastNotKeptTarget: string | null = null;
+  let settlePendingSwitchIfConfirmed: ((holdings: MemberHoldingsViewV5) => void) | null = null;
   let inFlightRun: { invalidated: boolean; promise: Promise<MemberNamesSnapshot> } | null = null;
   let queuedFollowUp: Deferred<MemberNamesSnapshot> | null = null;
   let refreshController: AbortController | undefined;
   let switchController: AbortController | undefined;
   let catchUpTimer: ReturnType<typeof setTimeout> | undefined;
   let recheckTimer: ReturnType<typeof setTimeout> | undefined;
+  let resolveRecheckWait: (() => void) | undefined;
 
   const clearCatchUpTimer = () => {
     if (catchUpTimer !== undefined) {
@@ -111,18 +114,23 @@ export function HandlesPage(props: HandlesPageProps) {
       clearTimeout(recheckTimer);
       recheckTimer = undefined;
     }
+    const wake = resolveRecheckWait;
+    resolveRecheckWait = undefined;
+    wake?.();
   };
 
   const waitDelay = (ms: number): Promise<void> =>
     new Promise((resolve) => {
       clearRecheckTimer();
+      resolveRecheckWait = resolve;
       recheckTimer = setTimeout(() => {
         recheckTimer = undefined;
+        resolveRecheckWait = undefined;
         resolve();
       }, ms);
     });
 
-  const scheduleCatchUpIfNeeded = () => {
+  const scheduleCatchUpIfNeeded = (lastRunFailed: boolean) => {
     clearCatchUpTimer();
     if (disposed) return;
     const mine = mineView();
@@ -131,14 +139,20 @@ export function HandlesPage(props: HandlesPageProps) {
       mine !== null &&
       holdings !== null &&
       consumedClaimsFromMine(mine).some((claim) => needsIndexCatchUp(holdings, claim));
-    if (!trailing && !needsPostSaveRefresh) return;
-    const interval = props.pollIntervalMs ?? 1500;
+    if (!readOwed && !trailing) return;
+    const baseMs = props.pollIntervalMs ?? (lastRunFailed ? 1000 : 1500);
+    const delayMs = lastRunFailed
+      ? Math.min(baseMs * 2 ** Math.min(retryAttempt, 3), 8_000)
+      : baseMs;
+    if (lastRunFailed) {
+      retryAttempt += 1;
+    }
     catchUpTimer = setTimeout(() => {
       catchUpTimer = undefined;
       if (!disposed) {
         void refresh({ invalidate: false }).catch(() => {});
       }
-    }, interval);
+    }, delayMs);
   };
 
   const startRefreshRun = (targetDeferred?: Deferred<MemberNamesSnapshot>): Promise<MemberNamesSnapshot> => {
@@ -165,10 +179,12 @@ export function HandlesPage(props: HandlesPageProps) {
 
         if (!run.invalidated) {
           appliedSnapshot = { tlds: tldsView.tlds, mine, holdings };
-          needsPostSaveRefresh = false;
+          readOwed = false;
+          retryAttempt = 0;
           setTlds(tldsView.tlds);
           setMineView(mine);
           setHoldingsView(holdings);
+          settlePendingSwitchIfConfirmed?.(holdings);
           if (optimisticShown === null) {
             const serverChosen = chosenNameOf(holdings);
             setShown(serverChosen);
@@ -204,8 +220,8 @@ export function HandlesPage(props: HandlesPageProps) {
           queuedFollowUp = null;
           void startRefreshRun(next).catch(() => {});
         } else {
-          // Preserve catch-up / post-save refresh obligations even across transient read failures.
-          scheduleCatchUpIfNeeded();
+          // Reschedule whenever a state-change read is still owed or a consumed claim trails the index.
+          scheduleCatchUpIfNeeded(failed);
         }
       }
 
@@ -250,6 +266,9 @@ export function HandlesPage(props: HandlesPageProps) {
   const refresh: RefreshMemberNames = (options) => {
     if (disposed) return Promise.reject(new MemberNamesError("aborted", 0));
     const invalidate = options?.invalidate ?? false;
+    if (invalidate) {
+      readOwed = true;
+    }
     if (inFlightRun) {
       if (!invalidate) {
         return queuedFollowUp ? queuedFollowUp.promise : inFlightRun.promise;
@@ -352,9 +371,8 @@ export function HandlesPage(props: HandlesPageProps) {
       let current = initial;
       let target = initialTarget;
 
-      // If a previous PUT 200's follow-up refresh failed, recover the authoritative revision first
-      // so we never send a stale expectedSelectionRevision.
-      if (needsPostSaveRefresh) {
+      // Wait until no state-change read is owed so a stale expectedSelectionRevision is never sent.
+      if (readOwed) {
         try {
           const synced = await refresh({ invalidate: true });
           if (disposed || switchController !== controller) return;
@@ -393,12 +411,12 @@ export function HandlesPage(props: HandlesPageProps) {
           controller.signal,
         );
         if (disposed || switchController !== controller) return;
-        needsPostSaveRefresh = true;
+        readOwed = true;
         optimisticShown = null;
         try {
           await refresh({ invalidate: true });
         } catch {
-          // needsPostSaveRefresh remains true so background retry / next switch recovers authoritative revision.
+          // readOwed stays true so refresh() retries and the next switch waits for authoritative state.
         }
         if (!disposed && switchController === controller) {
           setNotKept(false);
@@ -407,11 +425,24 @@ export function HandlesPage(props: HandlesPageProps) {
         if (disposed || switchController !== controller) return;
         if (error instanceof MemberNamesError && error.code === "aborted") return;
         // Keep the mark steady on the picked name until the server's choice is known.
+        let settled = false;
         const settle = (kept: boolean) => {
+          if (settled) return;
+          settled = true;
+          settlePendingSwitchIfConfirmed = null;
+          clearRecheckTimer();
           optimisticShown = null;
           lastNotKeptTarget = kept ? null : targetShownName;
           setShown(chosenNameOf(holdingsView()));
           setNotKept(!kept);
+        };
+        settlePendingSwitchIfConfirmed = (applied) => {
+          if (
+            (applied.primary?.tld === target.tld && applied.primary?.label === target.label) ||
+            chosenNameOf(applied) === targetShownName
+          ) {
+            settle(true);
+          }
         };
 
         const isClear409 = error instanceof MemberNamesError && error.status === 409;
@@ -420,13 +451,14 @@ export function HandlesPage(props: HandlesPageProps) {
         const totalAttempts = 1 + backoff.length;
 
         for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
+          if (settled) return;
           if (isTargetConfirmedInState(target)) {
             settle(true);
             return;
           }
           if (attempt > 0) {
             await waitDelay(backoff[attempt - 1]!);
-            if (disposed || switchController !== controller) return;
+            if (disposed || switchController !== controller || settled) return;
             if (isTargetConfirmedInState(target)) {
               settle(true);
               return;
@@ -434,7 +466,7 @@ export function HandlesPage(props: HandlesPageProps) {
           }
           try {
             const snap = await refresh({ invalidate: true });
-            if (disposed || switchController !== controller) return;
+            if (disposed || switchController !== controller || settled) return;
             if (chosenNameOf(snap.holdings) === targetShownName) {
               settle(true);
               return;
@@ -444,11 +476,11 @@ export function HandlesPage(props: HandlesPageProps) {
               return;
             }
           } catch {
-            if (disposed || switchController !== controller) return;
+            if (disposed || switchController !== controller || settled) return;
           }
         }
 
-        if (!disposed && switchController === controller) {
+        if (!disposed && switchController === controller && !settled) {
           if (isTargetConfirmedInState(target)) {
             settle(true);
             return;
@@ -458,6 +490,7 @@ export function HandlesPage(props: HandlesPageProps) {
       }
     })().finally(() => {
       if (switchController === controller) {
+        settlePendingSwitchIfConfirmed = null;
         optimisticShown = null;
         switching = false;
       }
