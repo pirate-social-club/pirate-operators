@@ -6,9 +6,10 @@ interface Admission {
   ports: CollectorPorts;
   selection: CollectorSelection;
   send: CollectorSend;
+  onFailure?(error: unknown): void;
 }
 
-async function serve({ ports, selection, send }: Admission, signal: AbortSignal) {
+async function serve({ ports, selection, send, onFailure }: Admission, signal: AbortSignal) {
   // The collector fences new calls on abort, but an entered reservation may
   // still be writing after all three loops exit. Keep its original checks.
   const pending = new Set<Promise<unknown>>();
@@ -22,6 +23,10 @@ async function serve({ ports, selection, send }: Admission, signal: AbortSignal)
         finally { pending.delete(call); }
       },
     }, selection, send, signal);
+  } catch (error) {
+    // Notify the supervisor now. This lease still owns every reservation.
+    onFailure?.(error);
+    throw error;
   } finally {
     await Promise.allSettled(pending);
   }

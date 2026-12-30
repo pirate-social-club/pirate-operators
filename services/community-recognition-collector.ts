@@ -42,6 +42,33 @@ async function interruptible<T>(signal: AbortSignal, start: () => Promise<T>) {
   }
 }
 
+// Only the loop's wait is interruptible. Keep the original entry through
+// disposal even if the response arrives after the loop has already left.
+function enteredDispatch(ports: CollectorPorts, signal: AbortSignal, start: () => Promise<Response>) {
+  const headers = Promise.withResolvers<{ response: Response }>();
+  const finished = Promise.withResolvers<ReadableStream<Uint8Array> | undefined>();
+  const stopped = Promise.withResolvers<void>();
+  const reply = interruptible(signal, () => {
+    void ports.enter!(async () => {
+      signal.throwIfAborted();
+      const response = await start();
+      // Keep the raw response out of interruptible's fire-and-forget discard.
+      headers.resolve({ response });
+      const relay = await finished.promise;
+      if (!relay) {
+        await response.body?.cancel().catch(() => {});
+        return;
+      }
+      // A sender may still hold the relay lock. Its abort listener or the
+      // consumer will stop the original reader even if this cancel rejects.
+      await relay.cancel().catch(() => {});
+      await stopped.promise;
+    }).catch(headers.reject);
+    return headers.promise;
+  });
+  return { reply, finish: finished.resolve, settled: stopped.resolve };
+}
+
 // workerd reports a dropped fetch as a plain Error. A response, nested
 // failure or similarly worded exception is not evidence of a disconnect.
 export function workerdConnectionLost(error: unknown) {
@@ -208,6 +235,7 @@ export async function runRecognitionCollector(ports: CollectorPorts, selection: 
         if (Date.now() >= until) expire();
         check.signal.throwIfAborted();
       }, { signal: claimed });
+      let dispatch: ReturnType<typeof enteredDispatch> | undefined;
       let reply: Response | undefined;
       let body: ReadableStream<Uint8Array> | undefined;
       try {
@@ -236,15 +264,19 @@ export async function runRecognitionCollector(ports: CollectorPorts, selection: 
         check.signal = deadline;
         const local = collectorOperations(ports, check);
         check();
-        reply = await interruptible(deadline, () => communityCanonicalFetch(new Request(config.app.origin + canonicalPath, {
+        const start = () => communityCanonicalFetch(new Request(config.app.origin + canonicalPath, {
           method: "POST", headers: { "content-type": "application/json" }, body: canonical(wire), signal: deadline,
-        }), local, "managed", opening));
+        }), local, "managed", opening);
+        if (ports.enter) {
+          dispatch = enteredDispatch(ports, deadline, start);
+          reply = (await dispatch.reply).response;
+        } else reply = await interruptible(deadline, start);
         check();
         await current(false, check);
         check();
         const audio = wire.payload.action === "audio" && reply.ok;
         const path = "/" + (audio ? "upload" : "answer") + "/" + id + "/" + generation;
-        body = collectorRelay().stream(collectorFrames(reply.body!), audio, deadline, () => {});
+        body = collectorRelay().stream(collectorFrames(reply.body!, dispatch?.settled), audio, deadline, () => {});
         const upload = {
           signal: deadline, duplex: "half", body,
           headers: { [receiptHeader]: reply.headers.get(receiptHeader)!, "content-type": reply.headers.get("content-type")!,
@@ -279,7 +311,8 @@ export async function runRecognitionCollector(ports: CollectorPorts, selection: 
         backoff ||= 200;
       } finally {
         clearTimeout(timer);
-        if (body) void body.cancel().catch(() => {});
+        if (dispatch) dispatch.finish(body);
+        else if (body) void body.cancel().catch(() => {});
         else if (reply) discard(reply);
       }
     }

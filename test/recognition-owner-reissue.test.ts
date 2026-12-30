@@ -5,7 +5,7 @@ import { hashJson, hashText } from "../packages/community/common.ts";
 import { publicationStep } from "../packages/community/publication.ts";
 import { resumeUncertainJob } from "../packages/community/publication-store.ts";
 import { verifyCanonicalResponse, type CanonicalWireRequest } from "../packages/recognition/canonical-protocol.ts";
-import { receiptHeader } from "../packages/recognition/collector-channel.ts";
+import { collectorUrl, receiptHeader } from "../packages/recognition/collector-channel.ts";
 import { originalOperationId, reservationId } from "../packages/recognition/intent.ts";
 import { firstSongDriver } from "../services/first-song-driver.ts";
 import { ownerSongRuntime } from "../services/first-song-runtime.ts";
@@ -89,6 +89,25 @@ test("a new owner answers the same open authorization after shutdown and settles
         }
         return result;
       }
+
+      // A sibling long poll can take the next generation even if shutdown
+      // loses its response. Queue the first owner's polls before dispatch.
+      let turn = Promise.resolve();
+      async function firstOwnerPoll(request: Request) {
+        const previous = turn;
+        const next = Promise.withResolvers<void>();
+        turn = next.promise;
+        await previous;
+        try {
+          request.signal.throwIfAborted();
+          return await relay(request);
+        } finally {
+          // Once authorization arrives, release queued polls only on abort.
+          if (!question || lease.signal.aborted) next.resolve();
+          else lease.signal.addEventListener("abort", () => next.resolve(), { once: true });
+        }
+      }
+
       const done = owner.start(lease.signal, {
         selection: site.selection,
         ports: { ...catalog, async authorizeRecognition(...args) {
@@ -99,7 +118,8 @@ test("a new owner answers the same open authorization after shutdown and settles
           return window;
         } },
         async send(request) {
-          const task = relay(request);
+          const task = lifetime === 1 && request.url === collectorUrl(site.selection, "/collect")
+            ? firstOwnerPoll(request) : relay(request);
           pending.add(task);
           try { return await task; } finally { pending.delete(task); }
         },

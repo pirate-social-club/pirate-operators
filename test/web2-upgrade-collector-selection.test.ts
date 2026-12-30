@@ -6,6 +6,11 @@ import type { FullRelease } from "../deploy/linux/installed-release.ts";
 import type { Web2HostAdmission, Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts";
 import type { Web2CollectorGraph, Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { requireUpgradeCollectorSelection, stopForStagedUpgrade } from "../deploy/linux/web2-state-preserving-upgrade.ts";
+import { renewalFixture } from "./fixtures/web2-publishing-renewal.ts";
+
+const { draft } = await renewalFixture();
+const { origin } = draft;
+const hostname = new URL(origin).hostname;
 
 // Independent fragments of verified records. No discussion or practice selection.
 // A stale launch can carry a valid graph for a different generation. A staged
@@ -15,7 +20,6 @@ function records(generation: number) {
   const installationId = "fixture";
   const durableScope = "3".repeat(64);
   const hostFingerprint = "1".repeat(64);
-  const origin = "https://music.example";
   const root = "/release/" + generation;
   const artifactDigest = "0x" + "4".repeat(64);
   const sourceDigest = "0x" + "5".repeat(64);
@@ -23,12 +27,12 @@ function records(generation: number) {
   const nativeRuntimeDirectory = "/runtime";
   const ingress = {
     schema: "pirate.linux-public-ingress/1", origin, upstream: "https://127.0.0.1:8443",
-    upstreamServerName: "music.example", upstreamCaFile: "/upstream/ca", upstreamCaSha256: "6".repeat(64),
+    upstreamServerName: hostname, upstreamCaFile: "/upstream/ca", upstreamCaSha256: "6".repeat(64),
     executable: "/bin/ingress", executableSha256: "7".repeat(64), configurationFile: "/etc/ingress",
     dataDirectory: "/data", httpPort: 80, httpsPort: 443,
     tls: {
       kind: "hns-primary", placement: { ipv4: "192.0.2.1", ipv6: null, hostFingerprint },
-      entrance: { hnsHostname: "music.example", tlsCertFile: "/leaf/cert", tlsKeyFile: "/leaf/key",
+      entrance: { hnsHostname: hostname, tlsCertFile: "/leaf/cert", tlsKeyFile: "/leaf/key",
         tlsCertSha256: "8".repeat(64), allowedSpkiSha256: ["9".repeat(64)] },
     },
   };
@@ -40,7 +44,7 @@ function records(generation: number) {
   } as unknown as Web2RuntimeBindingPolicy;
   const plan = {
     schema: "pirate.linux-web2-install-plan/1", generation, installationId, hostFingerprint, durableScope,
-    targetDigest, releaseArtifactDigest: artifactDigest, releaseSourceDigest: sourceDigest, draft: { origin },
+    targetDigest, releaseArtifactDigest: artifactDigest, releaseSourceDigest: sourceDigest, draft,
   } as Web2InstallPlan;
   const graph = {
     installationId, durableScope, releaseRoot: root, recognitionCollector: { generation, targetDigest },
@@ -77,7 +81,7 @@ test("a staged or completed release without discussion needs the actual plan and
       /web2_(upgrade_)?collector_/);
   graph.recognitionCollector!.targetDigest = "f".repeat(64);
   assert.throws(() => requireUpgradeCollectorSelection(policy,
-    { ...plan, targetDigest: "f".repeat(64) }, release, 2), /web2_collector_policy_changed/);
+    { ...plan, targetDigest: "f".repeat(64) }, release, 2), /web2_collector_selection_changed/);
 });
 
 test("ordinary recovery neither requires nor accepts collector metadata", () => {
@@ -96,10 +100,7 @@ test("staged primary without discussion refuses an earlier admission before stop
   policy.issuedAt = 200;
   policy.expiresAt = 400;
   plan.planId = "web2-fixture";
-  const directoryInstallationId = "0x11", communityId = "0x22";
-  plan.draft = { ...plan.draft, enrollment: {
-    installationId: directoryInstallationId, communityId,
-  } } as Web2InstallPlan["draft"];
+  const { installationId: directoryInstallationId, communityId } = plan.draft.enrollment;
   const current: Web2HostAdmission = {
     schema: "pirate.linux-web2-host-admission/1",
     installationId: plan.installationId, directoryInstallationId, communityId,
@@ -113,7 +114,11 @@ test("staged primary without discussion refuses an earlier admission before stop
       phase, policy, plan, admission, now: () => at,
       advance: async (next) => { effects.push(next); },
       reclaim: async () => { effects.push("reclaim"); },
-      stop: async () => { effects.push("stop"); },
+      // A stop still in progress must not be journaled as stopped.
+      stop: async () => {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        effects.push("stop");
+      },
     });
   requireUpgradeCollectorSelection(policy, plan, release, 2);
   const earlier = { ...current, issuedAt: 100, expiresAt: 180 };

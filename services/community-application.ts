@@ -1089,6 +1089,7 @@ function dependencies(
   blockReads?: SameBlockReads,
   /** Whether its timing also says what Dance asks of the database. */
   countsRows = false,
+  enter?: CollectorPorts["enter"],
 ): CommunityDependencies {
   const deployment=deploymentProfile(env);
   const privatePractice=communityPrivatePractice(env,deployment);
@@ -1103,12 +1104,17 @@ function dependencies(
     const guard = Object.assign(() => {
       try { check(); } catch (cause) { throw new ChainUnreachable("collector_interrupted", { cause }); }
     }, { signal: check.signal });
-    const send = collectorFetch(guard);
+    const send = collectorFetch(guard, undefined, enter);
     return {
       guard,
       env: { ...env, DB: collectorDatabase(env.DB, guard) },
-      client: collectorClient(batchedReadClient(timing.chainCall, deployment.rpcUrl, collectorRpcFetch(guard)), guard),
-      transport: communityIpfsTransport(deployment, send),
+      client: collectorClient(batchedReadClient(timing.chainCall, deployment.rpcUrl, collectorRpcFetch(guard, undefined, enter)), guard),
+      transport: communityIpfsTransport(deployment, async request => {
+        const response = await send(request);
+        // The content reader refuses an unsuccessful status without a read.
+        if (enter && !response.ok) void response.body?.cancel().catch(() => {});
+        return response;
+      }),
       configurationBytes: guarded(configurationBytes, guard),
       setupConfigurationBytes: guarded(setupConfigurationBytes, guard),
       directoryCheckpoints: guarded(directoryCheckpoints, guard),
@@ -1617,24 +1623,26 @@ function checkSiteConfiguration(config: CommunityConfig, deployment: CommunityDe
 
 /** The same fresh authority and runtime for direct and collected canonical questions. */
 export function canonicalCatalog(env: CommunityEnv, config: CommunityConfig,
-  timing = new RequestTiming(), ports = dependencies(env, timing, "included"), deployment = deploymentProfile(env)): CollectorPorts {
+  timing = new RequestTiming(), ports = dependencies(env, timing, "included"), deployment = deploymentProfile(env),
+  enter?: CollectorPorts["enter"]): CollectorPorts {
   const runtime = ports.releaseRuntime?.(config) ??
     firstSongRuntime(env, config, async check =>
-      checkSiteConfiguration(await freshAuthority(ports, deployment)(check), deployment), deployment, timing.chainCall);
+      checkSiteConfiguration(await freshAuthority(ports, deployment)(check), deployment), deployment, timing.chainCall, enter);
   insist(runtime.catalog, "canonical_community_unconfigured", 503);
-  return runtime.catalog;
+  return enter ? { ...runtime.catalog, enter } : runtime.catalog;
 }
 
 /** The host supplies the verified installation target and its independent pin.
  * Confirmation owns the first read, its backoff and the lifetime of each check. */
 export function settledCollectorCatalog(
   env: CommunityEnv, target: CommunityConfig, configurationSha256: string,
+  enter?: CollectorPorts["enter"],
 ): CollectorPorts {
   const deployment = deploymentProfile(env);
   insist(isWeb2Deployment(deployment) && hashJson(target) === configurationSha256,
     "collector_selection_stale", 409);
   const timing = new RequestTiming("disabled");
-  const ports = dependencies(env, timing, "settled");
+  const ports = dependencies(env, timing, "settled", undefined, undefined, undefined, false, enter);
   const fresh = freshAuthority(ports, deployment);
   return canonicalCatalog(env, structuredClone(target), timing, {
     ...ports,
@@ -1645,7 +1653,7 @@ export function settledCollectorCatalog(
       insist(hashJson(current) === configurationSha256, "collector_selection_stale", 409);
       return current;
     },
-  }, deployment);
+  }, deployment, enter);
 }
 
 function freshAuthority(ports: CommunityDependencies, deployment: CommunityDeploymentProfile) {

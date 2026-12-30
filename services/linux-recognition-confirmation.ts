@@ -15,6 +15,7 @@ interface Installation {
   ports: CollectorPorts;
   send: CollectorSend;
   onConfirming?(wait: number): void;
+  onRefusal?(error: unknown): void;
   delayMs?: number;
   maxWaits?: number;
 }
@@ -53,10 +54,16 @@ export function linuxRecognitionConfirmation(input: Installation) {
         const selection = collectorFor(config)?.body;
         insist(selection && selection.configurationSha256 === configurationSha256,
           "collector_selection_stale", 409);
-        await owner.start(attempt, { ports: opening, selection, send(request) {
-          polling = true;
-          return send(request);
-        } });
+        await owner.start(attempt, {
+          ports: opening, selection,
+          send(request) {
+            polling = true;
+            return send(request);
+          },
+          onFailure(error) {
+            if (polling) input.onRefusal?.(error);
+          },
+        });
         return;
       } catch (error) {
         if (lease.aborted) return;

@@ -8,7 +8,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { insist, jsonBody } from "../packages/community/common.ts";
 import { address } from "../packages/community/manifest-core.ts";
 import { megaethReadClient } from "../packages/community/chain.ts";
-import { collectorClient, collectorFetch, type CollectorCheck } from "./collector-operations.ts";
+import { collectorClient, collectorFetch, collectorRpcFetch, type CollectorCheck, type CollectorPorts } from "./collector-operations.ts";
 import { batchedReadClient } from "../packages/community/chain-batch-limits.ts";
 import { storyReadClient } from "../packages/community/registration-chain.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
@@ -145,6 +145,7 @@ export function ownerSongRuntime(
   deployment: CommunityDeploymentProfile = firstSong,
   /** Hears each chain call, for the request's own timing. */
   observe?: (method: string, ms: number) => void,
+  enter?: CollectorPorts["enter"],
 ): FirstSongDriverPorts {
   insist(
     /^0x[0-9a-fA-F]{64}$/.test(env.COMMUNITY_PUBLISHER_PRIVATE_KEY) &&
@@ -243,7 +244,8 @@ export function ownerSongRuntime(
     // Only the collector gets a separate batch queue. Check at the actual
     // fetch, including delayed retries and fallback from a refused batch.
     const claimClient = (client: typeof managedChainClient, check: CollectorCheck) =>
-      collectorClient(client === managedChainClient ? batchedReadClient(observe, deployment.rpcUrl, collectorFetch(check)) : client, check);
+      collectorClient(client === managedChainClient ? batchedReadClient(observe, deployment.rpcUrl,
+        enter ? collectorRpcFetch(check, undefined, enter, "proof") : collectorFetch(check)) : client, check);
     runtime.catalog={collectorClient:claimClient,db:env.DB,media:env.MEDIA,currentConfiguration,ownerAuthorization:async()=>ownerAuthorization,ownerVerification:runtime.ownerVerification,
       posting:runtime.posting,publisher,transport:env.CATALOG_TRANSPORT,now:env.CLOCK_NOW,
       beforeCatalogDispatch:async(operation,finalFence)=>{
@@ -292,9 +294,10 @@ export function firstSongRuntime(
   currentConfiguration: (check?: CollectorCheck) => Promise<CommunityConfig>,
   deployment: CommunityDeploymentProfile = firstSong,
   observe?: (method: string, ms: number) => void,
+  enter?: CollectorPorts["enter"],
 ): FirstSongDriverPorts {
   if (ownerOnly(configuration.policies.admission))
-    return ownerSongRuntime(env, configuration, currentConfiguration, undefined, deployment, observe);
+    return ownerSongRuntime(env, configuration, currentConfiguration, undefined, deployment, observe, enter);
   insist(!isWeb2Deployment(deployment) && configuration.schema!=="pirate.community-config/4",
     "historical_registered_release_profile_required", 503);
   insist(

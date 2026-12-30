@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import type { LinuxWeb2Draft } from "../packages/community-setup/linux-web2-profile.ts";
-import { directoryInstanceId } from "../packages/community/shared-identity.ts";
+import { renewalFixture } from "./fixtures/web2-publishing-renewal.ts";
+import { renewalPractice } from "./fixtures/web2-renewal-practice.ts";
 import { canonical } from "../packages/community/common.ts";
 import type { NativeGraph } from "../deploy/linux/full-native-config.ts";
 import { upgradeSigningGuard } from "../deploy/linux/web2-upgrade-agent.ts";
@@ -15,15 +15,12 @@ import {
 // Test both inputs to the release builder, then the independent issuer check.
 // A missing policy, a substituted target or generation, an invalid template,
 // and a dropped, supplied or stale selection must all fail closed.
-const origin = "https://music.example";
+const { draft } = await renewalFixture();
+const { origin } = draft;
+const hostname = new URL(origin).hostname;
 const hostFingerprint = "1".repeat(64);
-const preassignedCommunityKey = "0x2222222222222222222222222222222222222222222222222222222222222222";
-const communityId = directoryInstanceId(6343, preassignedCommunityKey);
-const learning = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const draft = {
-  origin, enrollment: { communityId, profile: { communityKey: preassignedCommunityKey } },
-  configuration: { configurationRevision: 1, learningRecords: "0x" + "0".repeat(40), communityId },
-} as unknown as LinuxWeb2Draft;
+const preassignedCommunityKey = draft.enrollment.profile.communityKey;
+const learning = "0x4444444444444444444444444444444444444444";
 const base = {
   installationId: "fixture", durableScope: "3".repeat(64), directoryRuntimeBinding: "{}",
   stateRoots: { scheduler: "/scheduler" },
@@ -42,12 +39,12 @@ function primary() {
     nativeRuntimeDirectory: "/runtime", preassignedCommunityKey,
     ingress: {
       schema: "pirate.linux-public-ingress/1", origin, upstream: "https://127.0.0.1:8443",
-      upstreamServerName: "music.example", upstreamCaFile: "/upstream/ca", upstreamCaSha256: "6".repeat(64),
+      upstreamServerName: hostname, upstreamCaFile: "/upstream/ca", upstreamCaSha256: "6".repeat(64),
       executable: "/bin/ingress", executableSha256: "7".repeat(64), configurationFile: "/etc/ingress",
       dataDirectory: "/data", httpPort: 80, httpsPort: 443,
       tls: {
         kind: "hns-primary", placement: { ipv4: "192.0.2.1", ipv6: null, hostFingerprint },
-        entrance: { hnsHostname: "music.example", tlsCertFile: "/leaf/cert", tlsKeyFile: "/leaf/key",
+        entrance: { hnsHostname: hostname, tlsCertFile: "/leaf/cert", tlsKeyFile: "/leaf/key",
           tlsCertSha256: "8".repeat(64), allowedSpkiSha256: ["9".repeat(64)] },
       },
     },
@@ -77,11 +74,18 @@ test("ordinary installation, even with a redirect or template, keeps identical g
 });
 
 function template(revision = 2) {
-  return {
-    schema: "pirate.web2-private-practice-policy/1",
-    dance: { policy: { configurationRevision: revision },
-      source: { pin: { learningRecords: learning }, domain: { communityId } } },
-  } as unknown as NonNullable<Web2RuntimeBindingPolicy["privatePracticeTemplate"]>;
+  const practice = renewalPractice(draft, "/practice");
+  assert(practice.dance);
+  delete practice.learning;
+  practice.dance.policy.configurationRevision = revision;
+  return practice;
+}
+
+function learningTemplate() {
+  const practice = renewalPractice(draft, "/practice", false);
+  assert(practice.learning);
+  practice.learning.karaoke = false;
+  return practice;
 }
 
 test("a primary pins only the original until its policy approves a practice target", () => {
@@ -92,10 +96,10 @@ test("a primary pins only the original until its policy approves a practice targ
   } });
   requireWeb2CollectorGraph(p, first, admission(p), bootstrap);
   p.privatePracticeTemplate = template();
+  const digest: string = createHash("sha256").update(canonical(p.privatePracticeTemplate)).digest("hex");
   for (const generation of [1, 2]) {
     p.generation = generation;
     const graph = applyWeb2PolicyFeatures(structuredClone(base), p, draft);
-    const digest = createHash("sha256").update(canonical(p.privatePracticeTemplate)).digest("hex");
     assert.deepEqual(graph, { ...base, recognitionCollector: {
       generation, targetDigest: admission(p).targetDigest,
       expectedLearningRecords: learning, privatePracticeDigest: "0x" + digest,
@@ -108,9 +112,7 @@ test("a primary pins only the original until its policy approves a practice targ
 
 test("a learning-only template fixes the same second revision without activating it", () => {
   const p = primary();
-  p.privatePracticeTemplate = {
-    schema: "pirate.web2-private-practice-policy/1", learning: { contract: learning },
-  } as NonNullable<Web2RuntimeBindingPolicy["privatePracticeTemplate"]>;
+  p.privatePracticeTemplate = learningTemplate();
   const graph = applyWeb2PolicyFeatures(base, p, draft);
   assert.equal(graph.recognitionCollector?.expectedLearningRecords, learning);
   assert.deepEqual(graph.applicationBindings, []);
@@ -140,9 +142,7 @@ test("generation one retains the opening selection even if a replacement policy 
   // The guard must accept the original, refuse a new address or template
   // digest, and refuse an omitted selection before its generation-one return.
   const opened = primary();
-  opened.privatePracticeTemplate = {
-    schema: "pirate.web2-private-practice-policy/1", learning: { contract: learning, study: true },
-  } as NonNullable<Web2RuntimeBindingPolicy["privatePracticeTemplate"]>;
+  opened.privatePracticeTemplate = learningTemplate();
   const plan = admission(opened);
   const { beforeSign } = await upgradeSigningGuard({
     installationId: base.installationId, trust: { keyId: "fixture", spki: "" },
