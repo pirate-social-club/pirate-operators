@@ -1177,21 +1177,22 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     return openUnused?.tld ?? list[0]?.tld ?? "";
   };
 
-  const abortAllQuotes = () => {
+  const abortQuotes = (keep: readonly string[] = []) => {
     if (quoteDebounceTimer !== undefined) {
       clearTimeout(quoteDebounceTimer);
       quoteDebounceTimer = undefined;
     }
     for (const [wireTld, controller] of quoteControllers) {
+      if (keep.includes(wireTld)) continue;
       quoteSequences.set(wireTld, (quoteSequences.get(wireTld) ?? 0) + 1);
       controller.abort();
+      quoteControllers.delete(wireTld);
     }
-    quoteControllers.clear();
   };
 
   onCleanup(() => {
     disposed = true;
-    abortAllQuotes();
+    abortQuotes();
     mineController?.abort();
     mineController = undefined;
     ownedSession?.dispose();
@@ -1232,29 +1233,29 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   const quoteTargets = (freshMine?: MemberNameMineView) =>
     wireTldNames().filter((tld) => !isTldPaused(tld) && !isTldUsed(tld, freshMine));
 
-  const runQuotesForLabel = (targetLabel: string, immediate: boolean, freshMine?: MemberNameMineView) => {
-    abortAllQuotes();
-    if (targetLabel.length === 0) {
-      setQuoteStates({});
-      return;
-    }
-    const local = inspectLocalLabel(targetLabel);
-    if (local.kind !== "ok") {
-      setQuoteStates({});
-      return;
-    }
+  const runQuotesForLabel = (
+    targetLabel: string,
+    immediate: boolean,
+    freshMine?: MemberNameMineView,
+    existing?: Record<string, TldQuoteState>,
+  ) => {
+    const targets = inspectLocalLabel(targetLabel).kind === "ok" ? quoteTargets(freshMine) : [];
+    if (existing && targets.length === Object.keys(existing).length && targets.every((tld) => existing[tld])) return;
 
-    const queryableTlds = quoteTargets(freshMine);
-    if (queryableTlds.length === 0) {
-      setQuoteStates({});
-      return;
-    }
-
+    // Keep eligible quotes and requests on a background refresh. A debounce
+    // has not sent any requests yet, so replace it with the new target list.
+    const keep = existing && quoteDebounceTimer === undefined
+      ? targets.filter((tld) => existing[tld]?.forLabel === targetLabel)
+      : [];
+    abortQuotes(keep);
     const checkingMap: Record<string, TldQuoteState> = {};
+    for (const tld of keep) checkingMap[tld] = existing![tld];
+    const queryableTlds = targets.filter((tld) => !keep.includes(tld));
     for (const wireTld of queryableTlds) {
       checkingMap[wireTld] = { forLabel: targetLabel, answer: { kind: "checking" }, renewal: "0" };
     }
     setQuoteStates(checkingMap);
+    if (!queryableTlds.length) return;
 
     const dispatch = () => {
       quoteDebounceTimer = undefined;
@@ -1334,7 +1335,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
         setMineOpenState("ready");
         const resumed = pendingForSession(session, fetched, props.open, props.tlds);
         if (resumed) {
-          abortAllQuotes();
+          abortQuotes();
           session.resumePending(resumed, props.tlds);
           return;
         }
@@ -1369,7 +1370,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     (open) => {
       if (!open) {
         openRefreshSeq += 1;
-        abortAllQuotes();
+        abortQuotes();
         mineController?.abort();
         mineController = undefined;
         setMineOpenState("loading");
@@ -1420,29 +1421,32 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     },
   );
 
+  const markUnavailable = (selected: string) => {
+    if (currentTypedLabel) session.explicitTld = selected;
+    setRetiredTld(session.draftTld?.shownTld ?? selected);
+  };
+
   createEffect(
     () => [props.tlds, mineView(), selectedTld(), session.phase(), props.open] as const,
     ([tlds, mine, selected, phase, open]) => {
       if (!open || phase || !selected) return;
-      if (untrack(retiredTld)) {
-        // Refresh changed alternatives without restarting quotes on every holdings poll.
-        const targets = quoteTargets();
-        const states = untrack(quoteStates);
-        if (targets.length === Object.keys(states).length && targets.every((tld) => states[tld])) return;
-      } else {
-        if (claimsOpen(selected, tlds, mine)) return;
-        if (!currentTypedLabel && tlds.some((entry) => entry.tld === selected)) return;
-        session.explicitTld = selected;
-        setRetiredTld(session.draftTld?.shownTld ?? selected);
+      const newlyUnavailable = !untrack(retiredTld) && !claimsOpen(selected, tlds, mine);
+      if (newlyUnavailable && (currentTypedLabel || !tlds.some((entry) => entry.tld === selected))) {
+        markUnavailable(selected);
       }
-      runQuotesForLabel(untrack(mineOpenState) === "ready" ? currentTypedLabel : "", true);
+      if (!currentTypedLabel || untrack(mineOpenState) !== "ready") return;
+      // Losing the choice invalidates every quote. Later eligibility changes
+      // still matter after the member has switched to another TLD.
+      runQuotesForLabel(currentTypedLabel, true, undefined, newlyUnavailable ? undefined : untrack(quoteStates));
     },
   );
 
   const handleLabelInput = (raw: string) => {
     const next = raw.toLowerCase();
     currentTypedLabel = next;
-    rememberDraft(selectedTld());
+    const selected = selectedTld();
+    rememberDraft(selected);
+    if (next && selected && (retiredTld() || isTldPaused(selected))) markUnavailable(selected);
     setLabel(next);
     if (mineOpenState() === "ready") {
       runQuotesForLabel(next, false);
@@ -1478,7 +1482,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
       existing?.state === "expired-unconsumed" || existing?.state === "superseded" ? existing.requestId : null;
 
     session.explicitTld = wireTld;
-    abortAllQuotes();
+    abortQuotes();
     session.submit(
       {
         idempotencyKey: generateIdempotencyKey(),

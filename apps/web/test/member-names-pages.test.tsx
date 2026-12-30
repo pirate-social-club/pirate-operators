@@ -1384,6 +1384,7 @@ describe("HandlesPage", () => {
   test.each([
     "late", "selected", "empty", "pending", "sent",
     "pause-pending", "pause-switch", "pause-reopen", "pause-idle",
+    "pause-type", "pause-return", "return", "idle-later", "idle-signed",
   ] as const)(
     "an open handle survives TLD retirement or pause during catch-up (%s)",
     async (scenario) => {
@@ -1394,18 +1395,21 @@ describe("HandlesPage", () => {
       const unrelated = scenario === "pending" || scenario === "pause-pending" || scenario === "pause-idle";
       let changed = false;
       let reopened = false;
+      let laterPending = false;
       let release!: () => void;
       const { fetchMock, requests } = createTransport((req) => {
         const url = new URL(req.url, "https://community.example");
         const tlds = pause ? [
           { ...harbor, claimsEnabled: !changed || reopened },
           { ...lights, claimsEnabled: scenario !== "pause-switch" || changed },
-        ] : changed ? (scenario === "empty" ? [] : [lights]) : [harbor, lights];
+        ] : changed && !reopened ? (scenario === "empty" ? [] : [lights]) : [harbor, lights];
         if (url.pathname.endsWith("/tlds")) return jsonResponse({ schema: "pirate.v4-name-tlds/1", tlds });
         if (url.pathname.endsWith("/mine")) {
-          const claim = changed && unrelated ? makeClaim({ tld: "lights", label: "wavecrest", transactionHash: null }) : null;
+          const claim = (changed && unrelated) || laterPending
+            ? makeClaim({ tld: "lights", label: "wavecrest", transactionHash: scenario === "idle-signed" ? TX_HASH : null })
+            : null;
           return jsonResponse({
-            schema: "pirate.v4-name-mine/1", tld: claim?.tld ?? tlds[0]?.tld ?? "", claim,
+            schema: "pirate.v4-name-mine/1", tld: tlds[0]?.tld ?? "", claim: tlds[0]?.tld === "lights" ? claim : null,
             tlds: tlds.map((entry) => ({ ...entry, claim: entry.tld === "lights" ? claim : null })),
           });
         }
@@ -1419,7 +1423,9 @@ describe("HandlesPage", () => {
           return jsonResponse(quote);
         }
         if (url.pathname.endsWith("/claims")) return jsonResponse(makeClaim({ tld: (req.body as { tld: string }).tld }));
-        if (url.pathname.endsWith(REQUEST_ID)) return jsonResponse(makeClaim());
+        if (url.pathname.endsWith(REQUEST_ID)) {
+          return jsonResponse(scenario === "idle-signed" ? makeClaim({ tld: "lights", label: "wavecrest" }) : makeClaim());
+        }
         return jsonResponse({ error: "not_found" }, 404);
       });
       const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf", nowMs: () => NOW_MS });
@@ -1440,9 +1446,37 @@ describe("HandlesPage", () => {
       await advance();
       buttonByText(host, nameText("add", {}, "en"))!.click();
       await advance();
-      if (scenario === "pause-idle") {
+      const quotes = (tld: string) => requests.filter((req) => req.url.includes("/quote?tld=" + tld + "&"));
+      if (scenario === "pause-type") {
         changed = true;
+        await advance(1100);
+        setInputValue(input()!, "nightowl");
+        await advance();
+        expect(quotes("lights")).toHaveLength(1);
+        reopened = laterPending = true;
         await advance(2100);
+        expect(input()?.value).toBe("nightowl");
+        expect(posts()).toHaveLength(0);
+        expect(quotes("harbor")).toHaveLength(1);
+        expect(radios()[0].disabled).toBe(false);
+        expect(radios()[0].checked).toBe(false);
+        expect(submit()?.disabled).toBe(true);
+        return;
+      }
+      if (scenario === "pause-idle" || scenario === "idle-later" || scenario === "idle-signed") {
+        changed = true;
+        if (scenario !== "pause-idle") {
+          await advance(1100);
+          expect(input()?.value).toBe("");
+          laterPending = true;
+        }
+        await advance(2100);
+        if (scenario === "idle-signed") {
+          expect(requests.some((req) => req.url.includes(REQUEST_ID))).toBe(true);
+          expect(posts()).toHaveLength(0);
+          expect(document.body.textContent).toContain("wavecrest.lights");
+          return;
+        }
         expect(posts()).toHaveLength(1);
         expect(posts()[0].url).toContain(REQUEST_ID + "/resume");
         return;
@@ -1483,7 +1517,26 @@ describe("HandlesPage", () => {
       }
       if (scenario === "late") release();
       await advance();
-      const quotes = (tld: string) => requests.filter((req) => req.url.includes("/quote?tld=" + tld + "&"));
+      if (scenario === "pause-return" || scenario === "return") {
+        alternative.click();
+        await advance();
+        expect(submit()?.disabled).toBe(false);
+        reopened = true;
+        await advance(2100);
+        expect(input()?.value).toBe("nightowl");
+        expect(quotes("harbor")).toHaveLength(2);
+        expect(radios()[0].disabled).toBe(false);
+        expect(radios()[1].checked).toBe(true);
+        expect(posts()).toHaveLength(0);
+        radios()[0].click();
+        await advance();
+        expect(posts()).toHaveLength(0);
+        submit()!.click();
+        await advance();
+        expect(posts()).toHaveLength(1);
+        expect(posts()[0].body).toMatchObject({ tld: "harbor", label: "nightowl", maxRoyaltyBps: 700 });
+        return;
+      }
       if (scenario === "pause-switch") {
         expect(quotes("harbor")).toHaveLength(1);
         expect(quotes("lights")).toHaveLength(1);
