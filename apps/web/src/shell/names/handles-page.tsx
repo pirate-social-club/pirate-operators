@@ -2,7 +2,7 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { liveStatusLocale, liveStatusLocaleAttrs } from "../../live-status-locale.ts";
 import { HandlesList } from "./claim-names.tsx";
-import { ClaimHandleFlow } from "./claim-handle-flow.tsx";
+import { ClaimHandleFlow, createMemberClaimSession } from "./claim-handle-flow.tsx";
 import {
   MemberNamesError,
   claimForTld,
@@ -65,16 +65,39 @@ export function HandlesPage(props: HandlesPageProps) {
   let loadController: AbortController | undefined;
   let switchController: AbortController | undefined;
 
-  onCleanup(() => {
-    disposed = true;
-    loadController?.abort();
-    switchController?.abort();
-  });
-
   const applyHoldings = (next: MemberHoldingsViewV5) => {
     setHoldingsView(next);
     setShown(chosenNameOf(next));
   };
+
+  const handleClaimed = (freshHoldings: MemberHoldingsViewV5) => {
+    applyHoldings(freshHoldings);
+    void props.client
+      .mine()
+      .then((freshMine) => {
+        if (!disposed) setMineView(freshMine);
+      })
+      .catch(() => {});
+  };
+
+  // Page owns the active claim session and polling so closing the sheet in `slow`
+  // continues updating Handles, the chosen mark, and Add handle without a reload.
+  const claimSession = createMemberClaimSession({
+    client: props.client,
+    onClaimed: handleClaimed,
+    onMineObserved: (mine) => {
+      if (!disposed) setMineView(mine);
+    },
+    pollIntervalMs: props.pollIntervalMs,
+    slowAfterMs: props.slowAfterMs,
+  });
+
+  onCleanup(() => {
+    disposed = true;
+    loadController?.abort();
+    switchController?.abort();
+    claimSession.dispose();
+  });
 
   const loadAll = () => {
     loadController?.abort();
@@ -93,6 +116,10 @@ export function HandlesPage(props: HandlesPageProps) {
         applyHoldings(holdings);
         setTlds(tldsView.tlds);
         setMineView(mine);
+        const pending = pendingClaimFromMine(mine);
+        if (pending) {
+          claimSession.resumePending(pending, tldsView.tlds);
+        }
         setLoadState(undefined);
       })
       .catch((error: unknown) => {
@@ -117,6 +144,8 @@ export function HandlesPage(props: HandlesPageProps) {
   });
 
   const canAdd = createMemo<boolean>(() => {
+    const activePhase = claimSession.phase();
+    if (activePhase === "waiting" || activePhase === "slow") return true;
     const currentMine = mineView();
     if (pendingClaimFromMine(currentMine)) return true;
     return tlds().some((entry) => {
@@ -184,16 +213,6 @@ export function HandlesPage(props: HandlesPageProps) {
       });
   };
 
-  const handleClaimed = (freshHoldings: MemberHoldingsViewV5) => {
-    applyHoldings(freshHoldings);
-    void props.client
-      .mine()
-      .then((freshMine) => {
-        if (!disposed) setMineView(freshMine);
-      })
-      .catch(() => {});
-  };
-
   const localeAttrs = () => liveStatusLocaleAttrs(liveStatusLocale());
 
   return (
@@ -215,8 +234,12 @@ export function HandlesPage(props: HandlesPageProps) {
         client={props.client}
         tlds={tlds()}
         mine={mineView()}
+        session={claimSession}
         onClose={() => setClaimOpen(false)}
         onClaimed={handleClaimed}
+        onMineUpdated={(mine) => {
+          if (!disposed) setMineView(mine);
+        }}
         quoteDebounceMs={props.quoteDebounceMs}
         pollIntervalMs={props.pollIntervalMs}
         slowAfterMs={props.slowAfterMs}

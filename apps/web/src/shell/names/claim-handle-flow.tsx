@@ -1,4 +1,4 @@
-// Production free-handle claim sheet backed by /api/pirate-names/*.
+// Production free-handle claim sheet and persistent claim session backed by /api/pirate-names/*.
 import { createEffect, createSignal, onCleanup, untrack } from "solid-js";
 import { ChooseHandleOnTld, type NameAnswer } from "./claim-names.tsx";
 import {
@@ -13,15 +13,43 @@ import {
   type MemberNameQuoteView,
   type MemberNameTld,
   type MemberNamesClient,
+  type SubmitFreeClaimInput,
 } from "./member-names-client.ts";
+
+export type ClaimPhase = "waiting" | "slow" | "done" | "failed" | undefined;
+
+export interface ActiveClaimDisplay {
+  readonly label: string;
+  readonly tld: string;
+}
+
+export interface MemberClaimSession {
+  readonly phase: () => ClaimPhase;
+  readonly activeDisplay: () => ActiveClaimDisplay | null;
+  readonly isActive: () => boolean;
+  submit(input: SubmitFreeClaimInput, displayLabel: string): void;
+  resumePending(claim: MemberNameClaimView, tlds: readonly MemberNameTld[]): void;
+  resetTerminal(): void;
+  dispose(): void;
+}
+
+export interface MemberClaimSessionOptions {
+  readonly client: MemberNamesClient;
+  readonly onClaimed?: (holdings: MemberHoldingsViewV5) => void;
+  readonly onMineObserved?: (mine: MemberNameMineView) => void;
+  readonly pollIntervalMs?: number;
+  readonly slowAfterMs?: number;
+}
 
 export interface ClaimHandleFlowProps {
   readonly open: boolean;
   readonly client: MemberNamesClient;
   readonly tlds: readonly MemberNameTld[];
   readonly mine?: MemberNameMineView | null;
+  readonly session?: MemberClaimSession;
   readonly onClose: () => void;
   readonly onClaimed?: (holdings: MemberHoldingsViewV5) => void;
+  readonly onMineUpdated?: (mine: MemberNameMineView) => void;
   readonly quoteDebounceMs?: number;
   readonly pollIntervalMs?: number;
   readonly slowAfterMs?: number;
@@ -35,8 +63,6 @@ interface TldQuoteState {
   readonly quote?: MemberNameQuoteView;
 }
 
-type ClaimPhase = "waiting" | "slow" | "done" | "failed" | undefined;
-
 function generateIdempotencyKey(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
@@ -45,12 +71,39 @@ function generateIdempotencyKey(): string {
   return `claim_${Date.now().toString(36)}_${random}`;
 }
 
-function displayLabelFromClaim(claim: MemberNameClaimView): string {
-  const suffix = `.${claim.tld}`;
-  if (claim.shownName.endsWith(suffix) && claim.shownName.length > suffix.length) {
-    return claim.shownName.slice(0, -suffix.length);
+export function displayTldOf(tlds: readonly MemberNameTld[], wireTld: string): string {
+  return tlds.find((entry) => entry.tld === wireTld)?.shownTld ?? wireTld;
+}
+
+export function wireTldOf(tlds: readonly MemberNameTld[], shownOrWire: string): string {
+  return (
+    tlds.find((entry) => (entry.shownTld ?? entry.tld) === shownOrWire || entry.tld === shownOrWire)?.tld ??
+    shownOrWire
+  );
+}
+
+export function displayLabelFromClaim(
+  claim: Pick<MemberNameClaimView, "tld" | "label" | "shownName">,
+  tlds: readonly MemberNameTld[],
+): string {
+  const shownSuffix = `.${displayTldOf(tlds, claim.tld)}`;
+  if (claim.shownName.endsWith(shownSuffix) && claim.shownName.length > shownSuffix.length) {
+    return claim.shownName.slice(0, -shownSuffix.length);
+  }
+  const wireSuffix = `.${claim.tld}`;
+  if (claim.shownName.endsWith(wireSuffix) && claim.shownName.length > wireSuffix.length) {
+    return claim.shownName.slice(0, -wireSuffix.length);
   }
   return claim.label;
+}
+
+function isClearClaimRefusal(error: unknown): boolean {
+  if (!(error instanceof MemberNamesError)) return false;
+  if (error.status < 400 || error.status >= 500) return false;
+  if (error.code === "already_claimed" || error.code === "unavailable" || error.code === "aborted") {
+    return false;
+  }
+  return true;
 }
 
 function classifyInvalidLabel(label: string): NameAnswer {
@@ -88,42 +141,255 @@ function mapQuoteResponse(label: string, quote: MemberNameQuoteView): TldQuoteSt
   }
 }
 
+/** Owns the active claim submission, lost-response recovery, and polling independent of sheet open state. */
+export function createMemberClaimSession(options: MemberClaimSessionOptions): MemberClaimSession {
+  const [phase, setPhase] = createSignal<ClaimPhase>(undefined);
+  const [activeDisplay, setActiveDisplay] = createSignal<ActiveClaimDisplay | null>(null);
+
+  let disposed = false;
+  let active = false;
+  let activeRequestId: string | null = null;
+  let pollTimer: ReturnType<typeof setTimeout> | undefined;
+  let slowTimer: ReturnType<typeof setTimeout> | undefined;
+  let controller: AbortController | undefined;
+
+  const pollIntervalMs = () => options.pollIntervalMs ?? 1500;
+  const slowAfterMs = () => options.slowAfterMs ?? 20_000;
+
+  const stopWork = () => {
+    if (pollTimer !== undefined) {
+      clearTimeout(pollTimer);
+      pollTimer = undefined;
+    }
+    if (slowTimer !== undefined) {
+      clearTimeout(slowTimer);
+      slowTimer = undefined;
+    }
+    controller?.abort();
+    controller = undefined;
+    activeRequestId = null;
+    active = false;
+  };
+
+  const armSlowTimer = () => {
+    if (slowTimer !== undefined) clearTimeout(slowTimer);
+    slowTimer = setTimeout(() => {
+      slowTimer = undefined;
+      if (!disposed && active && untrack(phase) === "waiting") {
+        setPhase("slow");
+      }
+    }, slowAfterMs());
+  };
+
+  const fail = () => {
+    stopWork();
+    setPhase("failed");
+  };
+
+  const waitForIndexedHoldings = () => {
+    const pollHoldings = () => {
+      if (disposed || !active) return;
+      controller?.abort();
+      const current = new AbortController();
+      controller = current;
+      void options.client
+        .holdings(current.signal)
+        .then((holdings) => {
+          if (disposed || !active || controller !== current) return;
+          if (holdings.indexUpToDate) {
+            stopWork();
+            setPhase("done");
+            options.onClaimed?.(holdings);
+            return;
+          }
+          pollTimer = setTimeout(pollHoldings, pollIntervalMs());
+        })
+        .catch((error: unknown) => {
+          if (disposed || !active || controller !== current) return;
+          if (error instanceof MemberNamesError && error.code === "aborted") return;
+          pollTimer = setTimeout(pollHoldings, pollIntervalMs());
+        });
+    };
+    pollHoldings();
+  };
+
+  const followClaim = (claim: MemberNameClaimView) => {
+    if (claim.state === "consumed") {
+      waitForIndexedHoldings();
+      return;
+    }
+    if (claim.state === "expired-unconsumed") {
+      fail();
+      return;
+    }
+    activeRequestId = claim.requestId;
+    const pollOnce = () => {
+      if (disposed || !active || activeRequestId !== claim.requestId) return;
+      controller?.abort();
+      const current = new AbortController();
+      controller = current;
+      void options.client
+        .claimStatus(claim.requestId, current.signal)
+        .then((latest) => {
+          if (disposed || !active || activeRequestId !== claim.requestId || controller !== current) return;
+          if (latest.state === "consumed") {
+            waitForIndexedHoldings();
+            return;
+          }
+          if (latest.state === "expired-unconsumed") {
+            fail();
+            return;
+          }
+          pollTimer = setTimeout(pollOnce, pollIntervalMs());
+        })
+        .catch((error: unknown) => {
+          if (disposed || !active || activeRequestId !== claim.requestId || controller !== current) return;
+          if (error instanceof MemberNamesError && error.code === "aborted") return;
+          pollTimer = setTimeout(pollOnce, pollIntervalMs());
+        });
+    };
+    pollTimer = setTimeout(pollOnce, pollIntervalMs());
+  };
+
+  const recoverAfterAmbiguousSubmit = (input: SubmitFreeClaimInput, fromAlreadyClaimed: boolean) => {
+    if (disposed || !active) return;
+    controller?.abort();
+    const current = new AbortController();
+    controller = current;
+
+    void options.client
+      .mine(current.signal)
+      .then((mine) => {
+        if (disposed || !active || controller !== current) return;
+        options.onMineObserved?.(mine);
+        const found = claimForTld(mine, input.tld);
+        if (found && found.label === input.label) {
+          followClaim(found);
+          return;
+        }
+        if (found && (found.state === "consumed" || found.state === "pending") && fromAlreadyClaimed) {
+          fail();
+          return;
+        }
+        // No claim recorded yet on /mine: retry the exact same request & idempotencyKey after a pause.
+        pollTimer = setTimeout(() => {
+          sendSubmit(input);
+        }, pollIntervalMs());
+      })
+      .catch((error: unknown) => {
+        if (disposed || !active || controller !== current) return;
+        if (error instanceof MemberNamesError && error.code === "aborted") return;
+        pollTimer = setTimeout(() => {
+          recoverAfterAmbiguousSubmit(input, fromAlreadyClaimed);
+        }, pollIntervalMs());
+      });
+  };
+
+  const sendSubmit = (input: SubmitFreeClaimInput) => {
+    if (disposed || !active) return;
+    controller?.abort();
+    const current = new AbortController();
+    controller = current;
+
+    void options.client
+      .submitClaim(input, current.signal)
+      .then((claim) => {
+        if (disposed || !active || controller !== current) return;
+        followClaim(claim);
+      })
+      .catch((error: unknown) => {
+        if (disposed || !active || controller !== current) return;
+        if (error instanceof MemberNamesError && error.code === "aborted") return;
+        if (isClearClaimRefusal(error)) {
+          fail();
+          return;
+        }
+        const fromAlreadyClaimed =
+          error instanceof MemberNamesError && error.status === 409 && error.code === "already_claimed";
+        recoverAfterAmbiguousSubmit(input, fromAlreadyClaimed);
+      });
+  };
+
+  return {
+    phase,
+    activeDisplay,
+    isActive: () => active,
+    submit(input, displayLabel) {
+      if (active) return;
+      stopWork();
+      active = true;
+      setActiveDisplay({ label: displayLabel, tld: input.tld });
+      setPhase("waiting");
+      armSlowTimer();
+      sendSubmit(input);
+    },
+    resumePending(claim, tlds) {
+      if (active && activeRequestId === claim.requestId) return;
+      stopWork();
+      active = true;
+      setActiveDisplay({ label: displayLabelFromClaim(claim, tlds), tld: claim.tld });
+      setPhase("waiting");
+      armSlowTimer();
+      followClaim(claim);
+    },
+    resetTerminal() {
+      if (active) return;
+      setPhase(undefined);
+      setActiveDisplay(null);
+    },
+    dispose() {
+      disposed = true;
+      stopWork();
+    },
+  };
+}
+
 export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
+  const ownedSession = props.session
+    ? undefined
+    : createMemberClaimSession({
+        client: props.client,
+        onClaimed: (holdings) => props.onClaimed?.(holdings),
+        onMineObserved: (mine) => {
+          setMineView(mine);
+          props.onMineUpdated?.(mine);
+        },
+        pollIntervalMs: props.pollIntervalMs,
+        slowAfterMs: props.slowAfterMs,
+      });
+  const session = props.session ?? ownedSession!;
+
   const [label, setLabel] = createSignal("");
   const [selectedTld, setSelectedTld] = createSignal("");
-  const [phase, setPhase] = createSignal<ClaimPhase>(undefined);
   const [mineView, setMineView] = createSignal<MemberNameMineView | null>(untrack(() => props.mine ?? null));
+  const [mineCheckedForOpen, setMineCheckedForOpen] = createSignal(false);
   const [quoteStates, setQuoteStates] = createSignal<Record<string, TldQuoteState>>({});
 
   let disposed = false;
-  let submitting = false;
   let userPickedTld = false;
   let currentTypedLabel = "";
   let quoteDebounceTimer: ReturnType<typeof setTimeout> | undefined;
-  let pollTimer: ReturnType<typeof setTimeout> | undefined;
-  let slowTimer: ReturnType<typeof setTimeout> | undefined;
-  let activeClaimRequestId: string | null = null;
   let mineController: AbortController | undefined;
-  let claimController: AbortController | undefined;
   const quoteSequences = new Map<string, number>();
   const quoteControllers = new Map<string, AbortController>();
 
-  const tldNames = () => props.tlds.map((entry) => entry.tld);
+  const wireTldNames = () => props.tlds.map((entry) => entry.tld);
+  const shownTldNames = () => props.tlds.map((entry) => entry.shownTld ?? entry.tld);
 
-  const isTldPaused = (tld: string): boolean => {
-    const tldInfo = props.tlds.find((entry) => entry.tld === tld);
+  const isTldPaused = (wireTld: string): boolean => {
+    const tldInfo = props.tlds.find((entry) => entry.tld === wireTld);
     if (tldInfo && !tldInfo.claimsEnabled) return true;
-    const mineEntry = mineView()?.tlds?.find((entry) => entry.tld === tld);
+    const mineEntry = mineView()?.tlds?.find((entry) => entry.tld === wireTld);
     if (mineEntry && !mineEntry.claimsEnabled) return true;
     return false;
   };
 
-  const isTldUsed = (tld: string): boolean => {
-    const claim = claimForTld(mineView(), tld);
+  const isTldUsed = (wireTld: string): boolean => {
+    const claim = claimForTld(mineView(), wireTld);
     return claim?.state === "consumed" || claim?.state === "pending";
   };
 
-  const pickDefaultTld = (): string => {
+  const pickDefaultWireTld = (): string => {
     const list = props.tlds;
     const openUnused = list.find((entry) => !isTldPaused(entry.tld) && !isTldUsed(entry.tld));
     return openUnused?.tld ?? list[0]?.tld ?? "";
@@ -134,60 +400,45 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
       clearTimeout(quoteDebounceTimer);
       quoteDebounceTimer = undefined;
     }
-    for (const [tld, controller] of quoteControllers) {
-      quoteSequences.set(tld, (quoteSequences.get(tld) ?? 0) + 1);
+    for (const [wireTld, controller] of quoteControllers) {
+      quoteSequences.set(wireTld, (quoteSequences.get(wireTld) ?? 0) + 1);
       controller.abort();
     }
     quoteControllers.clear();
   };
 
-  const stopPolling = () => {
-    if (pollTimer !== undefined) {
-      clearTimeout(pollTimer);
-      pollTimer = undefined;
-    }
-    if (slowTimer !== undefined) {
-      clearTimeout(slowTimer);
-      slowTimer = undefined;
-    }
-    claimController?.abort();
-    claimController = undefined;
-    activeClaimRequestId = null;
-  };
-
-  const stopEverything = () => {
-    abortAllQuotes();
-    stopPolling();
-    mineController?.abort();
-    mineController = undefined;
-    submitting = false;
-  };
-
   onCleanup(() => {
     disposed = true;
-    stopEverything();
+    abortAllQuotes();
+    mineController?.abort();
+    mineController = undefined;
+    ownedSession?.dispose();
   });
 
-  const answerFor = (tld: string): NameAnswer => {
+  const answerForDisplayTld = (displayTld: string): NameAnswer => {
+    const wireTld = wireTldOf(props.tlds, displayTld);
     const current = label();
     if (current.length === 0) return { kind: "empty" };
     const local = inspectLocalLabel(current);
     if (local.kind === "invalid" || local.kind === "hyphens" || local.kind === "emoji") {
       return { kind: local.kind };
     }
-    if (isTldPaused(tld)) return { kind: "paused" };
-    if (isTldUsed(tld)) return { kind: "used" };
+    if (isTldPaused(wireTld)) return { kind: "paused" };
+    if (isTldUsed(wireTld)) return { kind: "used" };
     if (local.kind === "short") return { kind: "short" };
-    return quoteStates()[tld]?.answer ?? { kind: "checking" };
+    return quoteStates()[wireTld]?.answer ?? { kind: "checking" };
   };
 
-  const renewalFor = (tld: string): string => quoteStates()[tld]?.renewal ?? "0";
+  const renewalForDisplayTld = (displayTld: string): string => {
+    const wireTld = wireTldOf(props.tlds, displayTld);
+    return quoteStates()[wireTld]?.renewal ?? "0";
+  };
 
   const maybeAutoSelectAvailableTld = (nextStates: Record<string, TldQuoteState>) => {
     if (userPickedTld) return;
-    const currentTld = selectedTld();
+    const currentTld = untrack(selectedTld);
     if (currentTld && nextStates[currentTld]?.answer.kind === "available") return;
-    const availableTld = tldNames().find((tld) => nextStates[tld]?.answer.kind === "available");
+    const availableTld = wireTldNames().find((wireTld) => nextStates[wireTld]?.answer.kind === "available");
     if (availableTld) setSelectedTld(availableTld);
   };
 
@@ -203,40 +454,40 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
       return;
     }
 
-    const queryableTlds = tldNames().filter((tld) => !isTldPaused(tld) && !isTldUsed(tld));
+    const queryableTlds = wireTldNames().filter((wireTld) => !isTldPaused(wireTld) && !isTldUsed(wireTld));
     if (queryableTlds.length === 0) {
       setQuoteStates({});
       return;
     }
 
     const checkingMap: Record<string, TldQuoteState> = {};
-    for (const tld of queryableTlds) {
-      checkingMap[tld] = { forLabel: targetLabel, answer: { kind: "checking" }, renewal: "0" };
+    for (const wireTld of queryableTlds) {
+      checkingMap[wireTld] = { forLabel: targetLabel, answer: { kind: "checking" }, renewal: "0" };
     }
     setQuoteStates(checkingMap);
 
     const dispatch = () => {
       quoteDebounceTimer = undefined;
       if (disposed || !props.open || currentTypedLabel !== targetLabel) return;
-      for (const tld of queryableTlds) {
-        const seq = (quoteSequences.get(tld) ?? 0) + 1;
-        quoteSequences.set(tld, seq);
+      for (const wireTld of queryableTlds) {
+        const seq = (quoteSequences.get(wireTld) ?? 0) + 1;
+        quoteSequences.set(wireTld, seq);
         const controller = new AbortController();
-        quoteControllers.set(tld, controller);
+        quoteControllers.set(wireTld, controller);
 
         void props.client
-          .quote(tld, targetLabel, controller.signal)
+          .quote(wireTld, targetLabel, controller.signal)
           .then((quote) => {
-            if (disposed || quoteSequences.get(tld) !== seq || currentTypedLabel !== targetLabel) return;
+            if (disposed || quoteSequences.get(wireTld) !== seq || currentTypedLabel !== targetLabel) return;
             const mapped = mapQuoteResponse(targetLabel, quote);
             setQuoteStates((prev) => {
-              const next = { ...prev, [tld]: mapped };
+              const next = { ...prev, [wireTld]: mapped };
               maybeAutoSelectAvailableTld(next);
               return next;
             });
           })
           .catch((error: unknown) => {
-            if (disposed || quoteSequences.get(tld) !== seq || currentTypedLabel !== targetLabel) return;
+            if (disposed || quoteSequences.get(wireTld) !== seq || currentTypedLabel !== targetLabel) return;
             if (error instanceof MemberNamesError && error.code === "aborted") return;
             const answer: NameAnswer =
               error instanceof MemberNamesError && error.status === 422 && error.code === "invalid_label"
@@ -244,7 +495,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
                 : { kind: "unchecked" };
             setQuoteStates((prev) => ({
               ...prev,
-              [tld]: { forLabel: targetLabel, answer, renewal: "0" },
+              [wireTld]: { forLabel: targetLabel, answer, renewal: "0" },
             }));
           });
       }
@@ -258,101 +509,6 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     }
   };
 
-  const armSlowTimer = () => {
-    if (slowTimer !== undefined) clearTimeout(slowTimer);
-    const delay = props.slowAfterMs ?? 20_000;
-    slowTimer = setTimeout(() => {
-      slowTimer = undefined;
-      if (!disposed && phase() === "waiting") {
-        setPhase("slow");
-      }
-    }, delay);
-  };
-
-  const waitForIndexedHoldings = () => {
-    const interval = props.pollIntervalMs ?? 1500;
-    const pollHoldings = () => {
-      if (disposed || !props.open) return;
-      claimController?.abort();
-      const controller = new AbortController();
-      claimController = controller;
-      void props.client
-        .holdings(controller.signal)
-        .then((holdings) => {
-          if (disposed || !props.open) return;
-          if (holdings.indexUpToDate) {
-            stopPolling();
-            submitting = false;
-            setPhase("done");
-            props.onClaimed?.(holdings);
-            return;
-          }
-          pollTimer = setTimeout(pollHoldings, interval);
-        })
-        .catch((error: unknown) => {
-          if (disposed || !props.open) return;
-          if (error instanceof MemberNamesError && error.code === "aborted") return;
-          pollTimer = setTimeout(pollHoldings, interval);
-        });
-    };
-    pollHoldings();
-  };
-
-  const beginPollingClaim = (claim: MemberNameClaimView) => {
-    if (claim.state === "consumed") {
-      waitForIndexedHoldings();
-      return;
-    }
-    if (claim.state === "expired-unconsumed") {
-      stopPolling();
-      submitting = false;
-      setPhase("failed");
-      return;
-    }
-    activeClaimRequestId = claim.requestId;
-    const interval = props.pollIntervalMs ?? 1500;
-    const pollOnce = () => {
-      if (disposed || !props.open || activeClaimRequestId !== claim.requestId) return;
-      claimController?.abort();
-      const controller = new AbortController();
-      claimController = controller;
-      void props.client
-        .claimStatus(claim.requestId, controller.signal)
-        .then((latest) => {
-          if (disposed || !props.open || activeClaimRequestId !== claim.requestId) return;
-          if (latest.state === "consumed") {
-            waitForIndexedHoldings();
-            return;
-          }
-          if (latest.state === "expired-unconsumed") {
-            stopPolling();
-            submitting = false;
-            setPhase("failed");
-            return;
-          }
-          pollTimer = setTimeout(pollOnce, interval);
-        })
-        .catch((error: unknown) => {
-          if (disposed || !props.open || activeClaimRequestId !== claim.requestId) return;
-          if (error instanceof MemberNamesError && error.code === "aborted") return;
-          pollTimer = setTimeout(pollOnce, interval);
-        });
-    };
-    pollTimer = setTimeout(pollOnce, interval);
-  };
-
-  const resumePendingClaim = (pending: MemberNameClaimView) => {
-    abortAllQuotes();
-    stopPolling();
-    submitting = true;
-    currentTypedLabel = displayLabelFromClaim(pending);
-    setLabel(currentTypedLabel);
-    setSelectedTld(pending.tld);
-    setPhase("waiting");
-    armSlowTimer();
-    beginPollingClaim(pending);
-  };
-
   createEffect(
     () => props.mine,
     (nextMine) => {
@@ -363,58 +519,75 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   );
 
   createEffect(
-    () => [props.open, props.mine] as const,
-    ([open, propMine]) => {
+    () => props.open,
+    (open) => {
       if (!open) {
-        stopEverything();
-        setPhase(undefined);
-        currentTypedLabel = "";
-        setLabel("");
-        setQuoteStates({});
-        userPickedTld = false;
-        return;
-      }
-
-      const currentMine = propMine ?? untrack(mineView);
-      const pending = pendingClaimFromMine(currentMine);
-      if (pending) {
-        if (activeClaimRequestId !== pending.requestId) {
-          resumePendingClaim(pending);
+        abortAllQuotes();
+        mineController?.abort();
+        mineController = undefined;
+        setMineCheckedForOpen(false);
+        if (!session.isActive()) {
+          session.resetTerminal();
+          currentTypedLabel = "";
+          setLabel("");
+          setQuoteStates({});
+          userPickedTld = false;
         }
         return;
       }
 
-      const currentSelected = untrack(selectedTld);
-      if (!currentSelected || !tldNames().includes(currentSelected)) {
-        setSelectedTld(pickDefaultTld());
+      // If an active claim is already running in the session, keep displaying it without resetting.
+      if (session.isActive()) {
+        setMineCheckedForOpen(true);
+        return;
       }
 
-      if (propMine === undefined) {
-        mineController?.abort();
-        const controller = new AbortController();
-        mineController = controller;
-        void props.client
-          .mine(controller.signal)
-          .then((fetched) => {
-            if (disposed || !props.open) return;
-            setMineView(fetched);
-            const resumed = pendingClaimFromMine(fetched);
-            if (resumed) {
-              resumePendingClaim(resumed);
-              return;
-            }
-            if (!userPickedTld) {
-              setSelectedTld(pickDefaultTld());
-            }
-            const typed = untrack(label);
-            if (typed) {
-              runQuotesForLabel(typed, true);
-            }
-          })
-          .catch(() => {
-            // Keep current state; quote checks will still run or report unchecked.
-          });
+      // If a known pending claim is already in props.mine, resume immediately without flashing a form.
+      const knownPending = pendingClaimFromMine(props.mine ?? untrack(mineView));
+      if (knownPending) {
+        setMineCheckedForOpen(true);
+        session.resumePending(knownPending, props.tlds);
+        return;
       }
+
+      const currentSelected = untrack(selectedTld);
+      if (!currentSelected || !wireTldNames().includes(currentSelected)) {
+        setSelectedTld(pickDefaultWireTld());
+      }
+
+      // Read /mine on every sheet opening before a new claim can be submitted.
+      setMineCheckedForOpen(false);
+      mineController?.abort();
+      const controller = new AbortController();
+      mineController = controller;
+      void props.client
+        .mine(controller.signal)
+        .then((fetched) => {
+          if (disposed || !props.open || mineController !== controller) return;
+          setMineView(fetched);
+          props.onMineUpdated?.(fetched);
+          setMineCheckedForOpen(true);
+          const resumed = pendingClaimFromMine(fetched);
+          if (resumed) {
+            abortAllQuotes();
+            session.resumePending(resumed, props.tlds);
+            return;
+          }
+          if (!userPickedTld) {
+            setSelectedTld(pickDefaultWireTld());
+          }
+          if (currentTypedLabel) {
+            runQuotesForLabel(currentTypedLabel, true);
+          }
+        })
+        .catch((error: unknown) => {
+          if (disposed || !props.open || mineController !== controller) return;
+          if (error instanceof MemberNamesError && error.code === "aborted") return;
+          // If standalone caller provided mine and /mine isn't mounted in a test, allow continuing.
+          if (props.mine !== undefined) {
+            setMineCheckedForOpen(true);
+          }
+        });
     },
   );
 
@@ -426,9 +599,9 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     runQuotesForLabel(next, false);
   };
 
-  const handleTldSelect = (tld: string) => {
+  const handleTldSelect = (displayTld: string) => {
     userPickedTld = true;
-    setSelectedTld(tld);
+    setSelectedTld(wireTldOf(props.tlds, displayTld));
   };
 
   const handleRetryCheck = () => {
@@ -436,65 +609,51 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   };
 
   const handleSubmit = () => {
-    if (submitting || phase() !== undefined) return;
-    const tld = selectedTld() || tldNames()[0] || "";
-    const state = quoteStates()[tld];
+    if (session.isActive() || session.phase() !== undefined) return;
+    if (!mineCheckedForOpen()) return;
+    const wireTld = selectedTld() || wireTldNames()[0] || "";
+    const state = quoteStates()[wireTld];
     if (!state || state.answer.kind !== "available" || !state.quote) return;
-    if (state.quote.tld !== tld || state.forLabel !== currentTypedLabel) return;
+    if (state.quote.tld !== wireTld || state.forLabel !== currentTypedLabel) return;
 
-    submitting = true;
     abortAllQuotes();
-    setPhase("waiting");
-    armSlowTimer();
-
-    const idempotencyKey = generateIdempotencyKey();
-    const controller = new AbortController();
-    claimController = controller;
-
-    void props.client
-      .submitClaim(
-        {
-          idempotencyKey,
-          tld: state.quote.tld,
-          label: state.quote.label,
-          maxAnnualRenewalPriceAtomic: state.quote.annualRenewalPriceAtomic,
-          renewalToken: state.quote.renewalToken,
-          maxRoyaltyBps: state.quote.royaltyBps,
-          selectAsPrimary: true,
-        },
-        controller.signal,
-      )
-      .then((claim) => {
-        if (disposed || !props.open) return;
-        beginPollingClaim(claim);
-      })
-      .catch((error: unknown) => {
-        if (disposed || !props.open) return;
-        if (error instanceof MemberNamesError && error.code === "aborted") return;
-        stopPolling();
-        submitting = false;
-        setPhase("failed");
-      });
+    session.submit(
+      {
+        idempotencyKey: generateIdempotencyKey(),
+        tld: state.quote.tld,
+        label: state.quote.label,
+        maxAnnualRenewalPriceAtomic: state.quote.annualRenewalPriceAtomic,
+        renewalToken: state.quote.renewalToken,
+        maxRoyaltyBps: state.quote.royaltyBps,
+        selectAsPrimary: true,
+      },
+      currentTypedLabel,
+    );
   };
 
   const handleRetryAfterFailure = () => {
-    stopPolling();
-    submitting = false;
-    setPhase(undefined);
-    const current = label();
-    if (current) runQuotesForLabel(current, true);
+    session.resetTerminal();
+    if (currentTypedLabel) runQuotesForLabel(currentTypedLabel, true);
+  };
+
+  const shownLabel = () => session.activeDisplay()?.label ?? label();
+  const shownActiveTld = () => {
+    const activeTld = session.activeDisplay()?.tld;
+    if (activeTld) return displayTldOf(props.tlds, activeTld);
+    const wire = selectedTld() || wireTldNames()[0] || "";
+    return displayTldOf(props.tlds, wire);
   };
 
   return (
     <ChooseHandleOnTld
       open={props.open}
-      label={label()}
-      tld={selectedTld() || tldNames()[0] || ""}
-      tlds={tldNames()}
-      answer={answerFor}
-      renewal={renewalFor}
+      label={shownLabel()}
+      tld={shownActiveTld()}
+      tlds={shownTldNames()}
+      answer={answerForDisplayTld}
+      renewal={renewalForDisplayTld}
       forceMobile={props.forceMobile}
-      phase={phase()}
+      phase={session.phase()}
       onLabel={handleLabelInput}
       onTld={handleTldSelect}
       onSubmit={handleSubmit}

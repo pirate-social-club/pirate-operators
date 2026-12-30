@@ -5,6 +5,7 @@ export type MemberNameClaimState = "pending" | "consumed" | "expired-unconsumed"
 
 export interface MemberNameTld {
   readonly tld: string;
+  readonly shownTld?: string;
   readonly claimsEnabled: boolean;
   readonly order: number;
 }
@@ -290,13 +291,19 @@ export function decodeTldsView(value: unknown): MemberNameTldsView {
     if (
       !isRecord(item) ||
       !isNonEmptyString(item.tld) ||
+      (item.shownTld !== undefined && !isNonEmptyString(item.shownTld)) ||
       typeof item.claimsEnabled !== "boolean" ||
       typeof item.order !== "number" ||
       !Number.isFinite(item.order)
     ) {
       throw invalidResponse();
     }
-    return { tld: item.tld, claimsEnabled: item.claimsEnabled, order: item.order };
+    return {
+      tld: item.tld,
+      ...(item.shownTld !== undefined ? { shownTld: item.shownTld } : {}),
+      claimsEnabled: item.claimsEnabled,
+      order: item.order,
+    };
   });
   tlds.sort((left, right) => left.order - right.order);
   return { schema: "pirate.v4-name-tlds/1", tlds };
