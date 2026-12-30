@@ -243,6 +243,10 @@ interface StoredPreparedEnvelope {
   claimTimeSelectionRevision?: number;
   /** TLD's `enrollment_epoch` at claim creation time so retiring & re-adding a TLD cancels prior wishes. */
   claimTimeTldEpoch?: number;
+  /** Highest sponsorship gas wei already reserved for this unsigned claim chain in `reservedBudgetBucket`. */
+  reservedBudgetWei?: bigint;
+  /** Budget bucket where `reservedBudgetWei` was reserved. */
+  reservedBudgetBucket?: Hex;
 }
 
 const MAX_UINT128 = (1n << 128n) - 1n;
@@ -1160,6 +1164,8 @@ export class PirateNameClaimService {
     const maxGasWei = this.config.gas.gasLimit * this.config.gas.maxFeePerGas;
     const priorReservedGasWei = acceptedTerms?.priorReservedGasWei ?? 0n;
     const budgetDeltaWei = maxGasWei > priorReservedGasWei ? maxGasWei - priorReservedGasWei : 0n;
+    const highWaterReservedWei = maxGasWei > priorReservedGasWei ? maxGasWei : priorReservedGasWei;
+    const bucket = this.config.gas.budgetBucket;
     const acceptedMaxRoyaltyBps = acceptedTerms?.acceptedMaxRoyaltyBps ?? 0;
     const selectAsPrimary = acceptedTerms?.selectAsPrimary === true;
     const envelope: StoredPreparedEnvelope = {
@@ -1168,6 +1174,8 @@ export class PirateNameClaimService {
       acceptedMaxAnnualRenewalPrice: acceptedTerms?.acceptedMaxAnnualRenewalPrice ?? prepared.annualRenewalPrice,
       acceptedRenewalToken: getAddress(acceptedTerms?.acceptedRenewalToken ?? prepared.renewalToken),
       acceptedMaxRoyaltyBps,
+      reservedBudgetWei: highWaterReservedWei,
+      reservedBudgetBucket: bucket,
       ...(acceptedTerms?.claimTimeTldEpoch !== undefined
         ? { claimTimeTldEpoch: acceptedTerms.claimTimeTldEpoch }
         : {}),
@@ -1180,7 +1188,6 @@ export class PirateNameClaimService {
     };
     const preparedJson = serializeWithBigInt(envelope);
     const preparedDigest = hashJson(JSON.parse(preparedJson));
-    const bucket = this.config.gas.budgetBucket;
     const limitWei = this.config.gas.budgetLimitWei.toString();
     const prev = await this.config.db
       .prepare("SELECT limit_wei, reserved_wei, revision FROM pirate_v4_claim_budgets WHERE bucket=?")
@@ -1368,11 +1375,15 @@ export class PirateNameClaimService {
       );
     }
 
-    // Atomic budget + live TLD enrollment CAS guards: if UPDATE affected 0 rows OR if the TLD
-    // was closed, retired, or re-enrolled, valid=0 rolls back the ENTIRE batch (including budget)!
+    // Atomic budget + live TLD enrollment + unsigned-predecessor CAS guards: if UPDATE affected 0 rows,
+    // if the TLD was closed/retired/re-enrolled, OR if a policy-superseded predecessor already has a
+    // signed transaction artifact, valid=0 rolls back the ENTIRE batch (including budget)!
     const gTld = guardId();
+    const gPriorUnsigned = guardId();
     const nsLower = this.namespaceId.toLowerCase();
     const expectedEpochParam = acceptedTerms?.claimTimeTldEpoch ?? null;
+    const priorUnsignedReqId =
+      supersede?.reason === "policy_revision_superseded" ? supersede.priorSlot.request_id : null;
     stmts.push(
       this.config.db
         .prepare(
@@ -1390,17 +1401,38 @@ export class PirateNameClaimService {
       this.config.db
         .prepare(
           `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
+           SELECT ?, CASE
+             WHEN ? IS NOT NULL AND EXISTS(
+               SELECT 1 FROM pirate_v4_claim_artifacts WHERE request_id=? AND kind='transaction'
+             ) THEN 0
+             ELSE 1
+           END`,
+        )
+        .bind(gPriorUnsigned, priorUnsignedReqId, priorUnsignedReqId),
+      this.config.db
+        .prepare(
+          `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
            SELECT ?, CASE WHEN EXISTS(SELECT 1 FROM pirate_v4_claim_budgets WHERE bucket=? AND revision=? AND reserved_wei=? AND last_request_id=?) THEN 1 ELSE 0 END`,
         )
         .bind(gBudget, bucket, nextBudgetRev, next.toString(), requestId),
       this.config.db
-        .prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id IN (?,?,?,?,?)")
-        .bind(gSlot, gSubject, gRecipient, gBudget, gTld),
+        .prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id IN (?,?,?,?,?,?)")
+        .bind(gSlot, gSubject, gRecipient, gBudget, gTld, gPriorUnsigned),
     );
 
     try {
       await this.config.db.batch(stmts);
     } catch {
+      if (priorUnsignedReqId) {
+        const priorArtifacts = await this.#loadArtifacts(priorUnsignedReqId);
+        if (priorArtifacts.transaction) {
+          throw new PirateClaimServiceError(
+            "request_conflict",
+            409,
+            "cannot replace a claim that already has a signed transaction",
+          );
+        }
+      }
       const existing = await this.#findByIdempotency(subject.subjectId, idempotencyKey);
       if (existing) {
         if (existing.label !== prepared.claim.label || getAddress(existing.recipient) !== canonicalRecipient) {
@@ -1999,6 +2031,15 @@ export class PirateNameClaimService {
     ) {
       throw new PirateClaimServiceError("claims_closed", 409, `claims are closed or enrollment changed on .${this.config.tld}`);
     }
+    // Never replace or reuse sponsorship once the predecessor already has ANY signed transaction artifact.
+    const priorArtifacts = await this.#loadArtifacts(row.request_id);
+    if (priorArtifacts.transaction) {
+      throw new PirateClaimServiceError(
+        "request_conflict",
+        409,
+        "cannot replace a claim that already has a signed transaction",
+      );
+    }
     const alreadySuperseded = await this.#findPolicySupersededChild(row.request_id, subjectId);
     if (alreadySuperseded) {
       return this.#drivePersistedClaim(alreadySuperseded, subjectId, resignDepth + 1, { canSend });
@@ -2119,8 +2160,52 @@ export class PirateNameClaimService {
       requestHash: hashTypedData(claimTypedDataV4(sharedRegistryV4Abi, rawNextPrepared.source, cappedClaim)),
       submitBy: cappedSubmitBy,
     });
+    // Compute high-water-mark reserved sponsorship wei in the SAME budget bucket across the unsigned
+    // replacement chain (checking both envelope.reservedBudgetWei and ancestor rows as fallback).
+    const currentBucketLower = this.config.gas.budgetBucket.toLowerCase();
+    let highWaterReservedWei = 0n;
+    const absorbRowHighWater = (candidateRow: StoredClaimRow, candidateEnv: StoredPreparedEnvelope): void => {
+      if (
+        candidateEnv.reservedBudgetBucket !== undefined &&
+        candidateEnv.reservedBudgetBucket.toLowerCase() !== currentBucketLower
+      ) {
+        return;
+      }
+      const fromEnv = candidateEnv.reservedBudgetWei ?? 0n;
+      const fromRow = BigInt(candidateRow.max_gas_wei);
+      const best = fromEnv > fromRow ? fromEnv : fromRow;
+      if (best > highWaterReservedWei) {
+        highWaterReservedWei = best;
+      }
+    };
+    absorbRowHighWater(row, envelope);
+    let cursorRequestId = row.request_id;
+    for (let hop = 0; hop < 10; hop++) {
+      const parentRel = await this.config.db
+        .prepare(
+          `SELECT request_id FROM pirate_v4_slot_releases
+           WHERE superseded_by_request_id=? AND reason='policy_revision_superseded'
+           ORDER BY released_at_ms DESC LIMIT 1`,
+        )
+        .bind(cursorRequestId)
+        .first<{ request_id: Hex }>();
+      if (!parentRel) break;
+      const parentRow = await this.#findById(parentRel.request_id);
+      if (!parentRow) break;
+      const parentArtifacts = await this.#loadArtifacts(parentRow.request_id);
+      if (parentArtifacts.transaction) {
+        throw new PirateClaimServiceError(
+          "request_conflict",
+          409,
+          "cannot reuse reservation from a predecessor that already has a signed transaction",
+        );
+      }
+      absorbRowHighWater(parentRow, this.#decodeEnvelope(parentRow));
+      cursorRequestId = parentRow.request_id;
+    }
+
     // Carry the member's original accepted renewal limit, royalty ceiling, primary-choice intent,
-    // and existing sponsor gas reservation unchanged (charging only non-negative deltaWei).
+    // and existing high-water-mark sponsor gas reservation unchanged (charging only non-negative deltaWei).
     const { row: newRow } = await this.#persistOriginal(
       { subjectId: row.subject_id, ...(row.author_id ? { authorId: row.author_id } : {}), recipient },
       derivedKey,
@@ -2131,7 +2216,7 @@ export class PirateNameClaimService {
       recipientSupersede,
       {
         ...accepted,
-        priorReservedGasWei: BigInt(row.max_gas_wei),
+        priorReservedGasWei: highWaterReservedWei,
         ...(envelope.claimTimeTldEpoch !== undefined
           ? { claimTimeTldEpoch: envelope.claimTimeTldEpoch }
           : {}),
@@ -2400,23 +2485,28 @@ export class PirateNameClaimService {
         return acceptedTx;
       } catch (broadcastErr: unknown) {
         if (!originalRowOnly) {
-          const afterFailOpts = await this.config.sourceOptions();
-          const failNow = await this.#currentNowSec(afterFailOpts);
-          const postFailState =
-            failNow < prepared.submitBy && failNow < prepared.claim.deadline
-              ? await this.#readCurrentTokenAndPolicy(afterFailOpts, activeRow.label).catch(() => null)
-              : null;
-          if (postFailState && postFailState.policyRevision > prepared.claim.policyRevision) {
-            return {
-              resigned: await this.#resignForPolicyRevision(
-                activeRow,
-                envelope,
-                postFailState.policyRevision,
-                subjectId,
-                resignDepth,
-                driveOptions?.canSend,
-              ),
-            };
+          // Reload predecessor artifacts: if a signed transaction already exists (including after a
+          // mined 0x0 revert), NEVER replace or reuse its spent sponsorship allowance.
+          const latestArtifacts = await this.#loadArtifacts(activeRow.request_id);
+          if (!latestArtifacts.transaction) {
+            const afterFailOpts = await this.config.sourceOptions();
+            const failNow = await this.#currentNowSec(afterFailOpts);
+            const postFailState =
+              failNow < prepared.submitBy && failNow < prepared.claim.deadline
+                ? await this.#readCurrentTokenAndPolicy(afterFailOpts, activeRow.label).catch(() => null)
+                : null;
+            if (postFailState && postFailState.policyRevision > prepared.claim.policyRevision) {
+              return {
+                resigned: await this.#resignForPolicyRevision(
+                  activeRow,
+                  envelope,
+                  postFailState.policyRevision,
+                  subjectId,
+                  resignDepth,
+                  driveOptions?.canSend,
+                ),
+              };
+            }
           }
         }
         throw broadcastErr;
