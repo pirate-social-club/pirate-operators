@@ -37,12 +37,14 @@ async function fixture(t: TestContext) {
   const reef = await admit("reef");
   const dock = await admit("dock");
   const fleet = await admit("fleet");
+  const recoveryClock: { afterProof: boolean; wait?: () => Promise<void> } = { afterProof: false };
   const proofsByTld = Object.fromEntries([reef, dock, fleet].map(({ tld, authorization }) => [tld, {
     async verifyNamespace() {
       return { namespaceAuthorizationHash: authorization.namespaceAuthorizationHash,
         validUntil: await stack.currentNow() + 3600n, finish: async () => {} };
     },
     async verifyScope() {
+      if (tld === "dock" && recoveryClock.wait) recoveryClock.afterProof = true;
       return { evidenceHash: authorization.evidenceHash, validUntil: await stack.currentNow() + 3600n, finish: async () => {} };
     },
   }]));
@@ -59,7 +61,11 @@ async function fixture(t: TestContext) {
         rpcUrl: stack.rpcUrl, source: stack.source, expectedSourceSha256: stack.expectedSourceSha256,
         maxSourceAgeSeconds: 900, timing: { signingMarginSeconds: 30, inclusionMarginSeconds: 30 }, suggestMaxAttempts: 4,
       },
-      proofsByTld, sourceOptions: stack.sourceOptions, indexerIntervalSeconds: 0, startRecoveryOnLaunch,
+      proofsByTld, indexerIntervalSeconds: 0, startRecoveryOnLaunch,
+      sourceOptions: async () => {
+        if (recoveryClock.afterProof) await recoveryClock.wait?.();
+        return stack.sourceOptions();
+      },
       authenticate: async req => {
         const index = Number(req.headers.get("authorization"));
         return { subjectId: "member-" + index, recipient: members[index]!.address };
@@ -112,7 +118,7 @@ async function fixture(t: TestContext) {
     assert.equal((await pending).state, "pending");
     return hash;
   }
-  return { start, reef, dock, fleet, events, faults, sql, budget, claim, stack, dropClaim };
+  return { start, reef, dock, fleet, events, faults, sql, budget, claim, stack, dropClaim, recoveryClock };
 }
 
 test("dynamic overrides survive restart, inheritance follows rotation and missing or corrupt settings cannot spend", async t => {
@@ -332,5 +338,76 @@ for (const scenario of ["late confirmation", "retired confirmation", "retired ex
     assert.equal(budget(global.budgetBucket)?.revision, 1);
     assert.equal(budget(local.budgetBucket)?.revision, 1);
     if (scenario === "retired expiry") assert.equal(await transaction(), null);
+  });
+}
+
+async function droppedLegacy(t: TestContext) {
+  const f = await fixture(t);
+  const global = gas("shared", 10n * cost);
+  const local = { ...gas("original", 2n * cost), maxFeePerGas: 4_000_000_000n };
+  const first = await f.start(global);
+  const original = { ...f.dock, gas: local };
+  await first.addTld(original);
+  const hash = await f.dropClaim("dock", "anchor600");
+  f.sql(db => db.exec("UPDATE pirate_v4_tlds SET authorization_json=json_remove(authorization_json, '$.claimGas') WHERE tld='dock'"));
+  const restart = () => f.start(global, [f.reef, original]);
+  return { ...f, global, original, hash, restart };
+}
+
+for (const restartBeforeExpiry of [false, true]) {
+  test("legacy replacement waits for verified expiry " + (restartBeforeExpiry ? "across restart" : "with lower caps"), async t => {
+    const { restart, dock, original, stack, sql, claim, global, budget } = await droppedLegacy(t);
+    let server = await restart();
+    await server.retireTld("dock");
+    const replacement = restartBeforeExpiry ? original : dock;
+    const attempt = await Promise.allSettled([server.addTld(replacement)]);
+    if (restartBeforeExpiry) {
+      server = await restart();
+      await claim("reef", 1, "anchor601", 503);
+      assert.equal(budget(global.budgetBucket), undefined);
+      await server.recoverPendingClaims();
+    }
+    await stack.testClient.increaseTime({ seconds: 1200 });
+    await stack.settle();
+    await stack.testClient.setAutomine(true);
+    await server.recoverPendingClaims();
+    assert.ok(sql(db => db.prepare("SELECT 1 FROM pirate_v4_claim_observations WHERE state='expired-unconsumed'").get()),
+      "the original caps must remain available to verify expiry");
+    assert.equal(attempt[0].status, "rejected");
+    assert.match(attempt[0].reason.message, /legacy signed claim/);
+    assert.equal(server.services.has("dock"), false);
+    assert.equal(budget(global.budgetBucket), undefined);
+    await server.addTld(replacement);
+    assert.equal((await claim("reef", 1, "anchor601")).state, "consumed");
+    assert.equal(budget(global.budgetBucket)?.revision, 1);
+    assert.equal(budget(original.gas.budgetBucket)?.revision, 1);
+  });
+}
+
+for (const action of ["retire", "pause"]) {
+  test("legacy dispatch honors " + action + " during the last clock read", { timeout: 45_000 }, async t => {
+    const { restart, recoveryClock, hash, claim, stack, global, budget } = await droppedLegacy(t);
+    const server = await restart();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    recoveryClock.wait = async () => {
+      entered.resolve();
+      await release.promise;
+    };
+    const timeout = sleep(10_000, false, { ref: false });
+    try {
+      await claim("reef", 1, "anchor601", 503);
+      assert.ok(await Promise.race([entered.promise.then(() => true), timeout]), "recovery must reach its clock read");
+      const write = action === "retire" ? server.retireTld("dock") : server.setClaimsEnabled("dock", false);
+      assert.ok(await Promise.race([write.then(() => true), timeout]), "the pending clock must not block enrollment writes");
+      assert.equal(server.services.has("dock"), action === "pause");
+    } finally {
+      release.resolve();
+    }
+    const result = await server.recoverPendingClaims();
+    const tx = await stack.publicClient.request({ method: "eth_getTransactionByHash", params: [hash] });
+    assert.equal(tx?.hash ?? null, action === "pause" ? hash : null);
+    assert.equal(result.rebroadcastCount, action === "pause" ? 1 : 0);
+    assert.equal(budget(global.budgetBucket), undefined);
   });
 }
