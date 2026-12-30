@@ -44,6 +44,13 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   const setNotice = (message: string, offPageId = "") => setFeedback({ message, offPageId });
   const [draft, setDraft] = createSignal<Drafts>({ target: null, text: new Map() });
   let input: HTMLInputElement | undefined;
+  type Scope = {
+    key: string; stop: AbortController; readStop?: AbortController; pages: number; pending?: boolean;
+    attempting?: boolean; scanning?: boolean; hiddenDuringScan?: boolean;
+    lease?: { csrf: string; signal: AbortSignal };
+    approved?: { command: Command; until: number };
+  };
+  let current: Scope | undefined;
   const song = () => JSON.stringify([props.communityId, post()]);
   const identity = createMemo(() => {
     const csrf = props.session?.csrf;
@@ -125,13 +132,6 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     requestAnimationFrame(() => { if (scope && active(scope)) input?.focus(); });
   };
 
-  type Scope = {
-    key: string; stop: AbortController; readStop?: AbortController; pages: number; pending?: boolean;
-    attempting?: boolean; scanning?: boolean; hiddenDuringScan?: boolean;
-    lease?: { csrf: string; signal: AbortSignal };
-    approved?: { command: Command; until: number };
-  };
-  let current: Scope | undefined;
   type Join = { song: string; author?: string; csrf?: string; intent: Intent; pages: number; until: number; interrupted?: boolean };
   let joining: Join | undefined;
   const [confirmed, setConfirmed] = createSignal<string>();
