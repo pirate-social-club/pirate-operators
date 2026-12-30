@@ -80,6 +80,9 @@ test("highest-bid GET walks pinned lot IDs and proves completion and wallet refu
   const claimTopic = toEventSelector("RefundClaimed(address,address,uint256)");
   const creditTopic = toEventSelector("RefundCredited(uint256,address,uint256)");
   let hideThirdCredit = false, mismatchClaim = false;
+  let historyFault = "", changeWalletExpiry = false, logCalls = 0;
+  const bidTopic = toEventSelector("BidPlaced(uint256,address,uint256,uint64)");
+  const expiryTopic = toEventSelector("LotRefunded(uint256,address,uint256,bool)");
   const next = encodeFunctionData({ abi, functionName: "nextLotId" });
   const getLot = encodeFunctionData({ abi, functionName: "getLot", args: [1n] }).slice(0, 10);
   const proxy = createServer(async (req, res) => {
@@ -92,6 +95,7 @@ test("highest-bid GET walks pinned lot IDs and proves completion and wallet refu
       return;
     }
     if (method === "eth_getLogs") {
+      logCalls++;
       const width = BigInt(params[0].toBlock) - BigInt(params[0].fromBlock) + 1n;
       if (width > widest) widest = width;
     }
@@ -102,6 +106,17 @@ test("highest-bid GET walks pinned lot IDs and proves completion and wallet refu
     if (omit && method === "eth_getLogs") rpc.result = rpc.result.filter((log: { topics: Hex[] }) => log.topics[0] !== omit);
     if (method === "eth_getLogs" && hideThirdCredit) {
       rpc.result = rpc.result.filter((log: { topics: Hex[] }) => log.topics[0] !== creditTopic || BigInt(log.topics[1]) !== 3n);
+    }
+    if (method === "eth_getLogs" && historyFault && Array.isArray(params[0].topics[1])) {
+      const index = rpc.result.findIndex((log: { topics: Hex[] }) => log.topics[0] === bidTopic &&
+        BigInt(log.topics[1]) === 3n && BigInt(log.topics[2]) === BigInt(memberA.address));
+      if (index >= 0) {
+        if (historyFault === "missing") rpc.result.splice(index, 1);
+        else rpc.result[index].topics[2] = numberToHex(BigInt(admin.address), { size: 32 });
+      }
+    }
+    if (method === "eth_getLogs" && changeWalletExpiry && params[0].topics[1] === null) {
+      for (const log of rpc.result) if (log.topics[0] === expiryTopic) log.data = log.data.slice(0, -1) + "1";
     }
     if (method === "eth_getLogs" && mismatchClaim) {
       for (const log of rpc.result) if (log.topics[0] === claimTopic) log.transactionHash = "0x" + "ab".repeat(32);
@@ -117,6 +132,7 @@ test("highest-bid GET walks pinned lot IDs and proves completion and wallet refu
   let auth: HighestBidAuctionAuth | null = { subject: "member", role: "member", wallet: memberA.address };
   const list = async (query = "", status = 200) => {
     lotCalls = 0;
+    logCalls = 0;
     const response = await highestBidAuctionApi(new Request(origin + "/api/pirate-names/highest-bid-auctions?" + query), {
       claimsDbPath, communityId, store, auctionAddress: auction, allowedOrigin: origin,
       sourceOptions: { ...await stack.sourceOptions(), rpcUrl }, authenticate: async () => auth, entranceLabel: () => null,
@@ -258,6 +274,9 @@ test("highest-bid GET walks pinned lot IDs and proves completion and wallet refu
   assert.equal(after.lots[1].refund.status, "collected");
   assert.equal(after.lots[1].refund.collectedAmount, String(price + 10_000_000n));
   assert.equal(after.lots[1].refund.pendingAmount, "0");
+  const filtered = await list("tld=harbor");
+  assert.equal(filtered.lots[0].refund.status, "collected");
+  assert.equal(filtered.pendingRefund, String(equalCredit));
   omit = claimTopic;
   assert.equal((await list()).lots[1].refund.status, "unknown");
   await t.test("a hidden sweep and equal replacement credit cannot reopen the older lot", async () => {
@@ -267,6 +286,17 @@ test("highest-bid GET walks pinned lot IDs and proves completion and wallet refu
     assert.equal(partial.lots[0].refund.status, "unknown");
     assert.equal(partial.lots[1].refund.status, "unknown");
   });
+  for (const fault of ["missing", "changed bidder"]) {
+    await t.test("filtered equal credits with a contradictory off-page bid: " + fault, async () => {
+      historyFault = fault;
+      const partial = await list("tld=harbor");
+      assert.equal(partial.pendingRefund, String(equalCredit));
+      assert.equal(partial.lots[0].lotId, "2");
+      assert.deepEqual(partial.lots[0].refund, { status: "unknown" });
+      assert.ok(logCalls <= 3 && lotCalls <= 20);
+    });
+  }
+  historyFault = "";
   hideThirdCredit = false;
   omit = "";
   await t.test("winner sweep counts old credit separately from the winning bid", async (sub) => {
@@ -285,6 +315,18 @@ test("highest-bid GET walks pinned lot IDs and proves completion and wallet refu
       status: "collected", pendingAmount: "0", collectedAmount: String(equalCredit), lastPaidAmount: null,
       expiredBidAmount: String(winningBid),
     });
+    const offPage = await list("tld=harbor");
+    assert.equal(offPage.pendingRefund, "0");
+    assert.equal(offPage.lots[0].refund.status, "collected");
+    assert.equal(offPage.lots[0].refund.collectedAmount, String(equalCredit));
+    assert.ok(logCalls <= 3 && lotCalls <= 20);
+    await sub.test("only the wallet response changes the expiry data", async () => {
+      changeWalletExpiry = true;
+      const inconsistent = await list("tld=harbor");
+      assert.equal(inconsistent.pendingRefund, "0");
+      assert.deepEqual(inconsistent.lots[0].refund, { status: "unknown" });
+    });
+    changeWalletExpiry = false;
     mismatchClaim = true;
     assert.equal((await list()).lots[0].refund.status, "unknown");
   });
