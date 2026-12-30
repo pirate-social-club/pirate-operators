@@ -376,8 +376,13 @@ test("a failed Telegram disconnect on one bot never shows Try again after anothe
     await expect(heading(page, "Telegram")).toBeVisible();
     await expect(page.getByText("harborlightsbot", { exact: true })).toBeVisible();
 
-    // Pre-server drop on disconnecting generation 1 sets disconnectFailed for generation 1 only.
-    await page.route("**/api/web2/telegram-disconnect", (route) => route.abort("failed"), { times: 1 });
+    // Keep interception active through the recovery GET. Removing the last
+    // route when the POST fails can stall that read.
+    let disconnects = 0;
+    await page.route("**/api/web2/telegram-disconnect", (route) => {
+      disconnects++;
+      return disconnects === 1 ? route.abort("failed") : route.continue();
+    });
     await button(page, "Disconnect").click();
     await expect(page.getByText("Couldn’t disconnect harborlightsbot.", { exact: true })).toBeVisible();
     await expect(button(page, "Try again")).toBeVisible();
@@ -396,6 +401,7 @@ test("a failed Telegram disconnect on one bot never shows Try again after anothe
     await expect(button(page, "Try again")).toHaveCount(0);
     await expect(page.getByText(/Couldn’t disconnect/)).toHaveCount(0);
     await expect(button(page, "Disconnect")).toBeEnabled();
+    expect(disconnects).toBe(1);
     expect(w.actions).toEqual([]);
   } finally {
     await w.close();
