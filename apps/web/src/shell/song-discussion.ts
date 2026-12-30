@@ -830,12 +830,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       leaseSignal?.removeEventListener("abort", onLeaseAbort);
       scope.approved = undefined;
       if (outcome === "done") {
-        // An already-verified member completed at open without a scan; keep the mounted form
-        // during readback+send and preserve snapshot row metadata for recheck.
-        if (!verified()) {
-          setData(undefined);
-          setVotesUnavailable(false);
-        }
+        // Keep the mounted form while refreshAction reads back fresh server state and sends.
         attempt.allow(actionLimit);
         return;
       }
