@@ -390,10 +390,6 @@ export class OperatorWriteController {
     if (!s) return;
     s.sheetOpen = false;
     if (s.activePromptCancel) s.activePromptCancel.cancelled = true;
-    if (!this.hasPostSendActivity(s)) {
-      this.withdrawPreSendPrompt(tld);
-      return;
-    }
     if (
       s.phase === "done" ||
       s.phase === "changed" ||
@@ -403,6 +399,13 @@ export class OperatorWriteController {
       (s.phase === "wrong-wallet" && s.saved === 0)
     ) {
       this.endSession(s);
+      this.callbacks.onStateChange();
+      return;
+    }
+    if (!this.hasPostSendActivity(s)) {
+      this.withdrawPreSendPrompt(tld);
+      this.callbacks.onStateChange();
+      return;
     }
     this.callbacks.onStateChange();
   }
