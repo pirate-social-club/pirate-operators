@@ -1494,7 +1494,21 @@ export function mapOperatorOverridesToScreen(
         premiumReadable = false;
       } else {
         const price: NamePrice = renewal !== null && renewal !== first ? { first, after: renewal } : { first };
-        premiumList.push({ label: item.displayLabel, price });
+        let by: string | undefined;
+        if (options.operator !== undefined && item.reservedFor !== null) {
+          const claimantLower = item.reservedFor.toLowerCase();
+          const isSeller = sellerSet.has(claimantLower);
+          const isOwnOperatorHold =
+            operatorLower !== null && claimantLower === operatorLower && !isSeller;
+          if (!isOwnOperatorHold) {
+            by = isSeller ? "For an auction" : formatShortAddress(item.reservedFor);
+          }
+        }
+        premiumList.push(
+          by !== undefined
+            ? { label: item.displayLabel, price, by }
+            : { label: item.displayLabel, price },
+        );
       }
     }
 

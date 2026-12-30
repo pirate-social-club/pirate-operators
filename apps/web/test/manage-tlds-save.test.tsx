@@ -1664,7 +1664,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     });
     expect([...hostStale.querySelectorAll("button")].some((b) => /^Save$/u.test(b.textContent ?? ""))).toBe(false);
 
-    // G. Invalid royalty decimal (1.234) surfaces an alert instead of silently doing nothing!
+    // G. Invalid royalty decimal (1.234) is rejected by PricePage (disabled Save + aria-invalid) and codec!
     for (const d of disposers) d();
     disposers = [];
     document.body.replaceChildren();
@@ -1682,10 +1682,117 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       writeStorage: createMemoryWriteStorage(),
       initialView: { page: "prices", tld: "harbor" },
     });
-    setInputValue(hostAlert.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "1.234");
+    const royaltyField = hostAlert.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!;
+    setInputValue(royaltyField, "1.234");
     await settle();
-    findButtonByText(hostAlert, /^Save$/u).click();
+    expect(royaltyField.getAttribute("aria-invalid")).toBe("true");
+    expect(findButtonByText(hostAlert, /^Save$/u).disabled).toBe(true);
+  });
+
+  test("14. Part B (#880 ed510755): PremiumName.by renders seller/other-wallet holds read-only, and operator releases own hold from ReservedNamesPage without wiping paid price", async () => {
+    const previewBodies: OperatorWritePreviewRequest[] = [];
+    const storage = createMemoryWriteStorage();
+    const overridesWithHolds = makeOverrides({
+      overrides: [
+        ...makeOverrides().overrides,
+        {
+          label: "ownpaid",
+          displayLabel: "ownpaid",
+          visibleLength: 7,
+          hasPremiumPrice: true,
+          primaryPrice: E18("75"),
+          annualRenewalPrice: E18("75"),
+          isBlocked: false,
+          reservedFor: OPERATOR_ADDR,
+          isCommunityEntrance: false,
+        },
+        {
+          label: "otherpaid",
+          displayLabel: "otherpaid",
+          visibleLength: 9,
+          hasPremiumPrice: true,
+          primaryPrice: E18("80"),
+          annualRenewalPrice: E18("80"),
+          isBlocked: false,
+          reservedFor: OTHER_WALLET,
+          isCommunityEntrance: false,
+        },
+      ],
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        return jsonResponse(overridesWithHolds);
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        previewBodies.push(JSON.parse(String(init?.body)) as OperatorWritePreviewRequest);
+        return jsonResponse(makeReady({ call: makeCall({ method: "setReservations" }) }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        return jsonResponse({
+          status: "complete",
+          planId: PLAN_ID,
+          completed: 1,
+          effects: [{ method: "setReservations" }],
+          confirmed: [{ hashTx: TX_HASH_1 }],
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const { wallet } = makeWallet();
+    const client = createOperatorNamesClient({ fetch: fetchMock });
+    const [view, setView] = createSignal<ManageTldsView>({ page: "premium", tld: "harbor" });
+    const host = document.body.appendChild(document.createElement("div"));
+    disposers.push(
+      render(
+        () => (
+          <ManageTldsPage
+            client={client}
+            wallet={wallet}
+            writeStorage={storage}
+            view={view()}
+            onViewChange={setView}
+          />
+        ),
+        host,
+      ),
+    );
     await settle();
-    expect(hostAlert.querySelector('[role="alert"]')?.textContent).toContain("two decimal places");
+
+    // On PremiumNamesPage: `vault` ("For an auction") and `otherpaid` (short address) are read-only (NO button!),
+    // while `dj` and `ownpaid` ARE editable buttons!
+    expect(host.textContent).toContain("vault.harbor");
+    expect(host.textContent).toContain("For an auction");
+    expect(host.textContent).toContain("otherpaid.harbor");
+    expect(host.textContent).toContain("0x7099…79C8");
+    const buttons = [...host.querySelectorAll("button")].map((b) => b.textContent ?? "");
+    expect(buttons.some((text) => text.includes("dj.harbor"))).toBe(true);
+    expect(buttons.some((text) => text.includes("ownpaid.harbor"))).toBe(true);
+    expect(buttons.some((text) => text.includes("vault.harbor"))).toBe(false);
+    expect(buttons.some((text) => text.includes("otherpaid.harbor"))).toBe(false);
+
+    // Switch to ReservedNamesPage: `ownpaid` has a Remove button, while `vault` and `otherpaid` stay read-only in `held`!
+    setView({ page: "reserved", tld: "harbor" });
+    await settle();
+    expect(host.querySelector('button[aria-label="Remove vault.harbor"]')).toBeNull();
+    expect(host.querySelector('button[aria-label="Remove otherpaid.harbor"]')).toBeNull();
+    const removeOwn = host.querySelector<HTMLButtonElement>('button[aria-label="Remove ownpaid.harbor"]')!;
+    expect(removeOwn).toBeTruthy();
+    removeOwn.click();
+    await settle();
+
+    findButtonByText(host, /^Save$/u).click();
+    await settle();
+    expect(previewBodies).toHaveLength(1);
+    expect(previewBodies[0]?.changes).toEqual({
+      reservations: [{ label: "ownpaid", claimant: null }],
+    });
+    expect(previewBodies[0]?.changes.premiums).toBeUndefined();
+    expect(document.body.textContent).toContain("Saved");
   });
 });
