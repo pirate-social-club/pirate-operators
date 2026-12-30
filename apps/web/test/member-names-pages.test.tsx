@@ -1053,15 +1053,17 @@ describe("HandlesPage", () => {
     // Wait for the PUT response microtasks + finally(switching = false) to settle
     await new Promise((resolve) => setTimeout(resolve, 0));
     flush();
-    expect(radios[1]!.checked).toBe(true);
+    const updatedRadios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    expect(updatedRadios[1]!.checked).toBe(true);
 
     // 409 conflict restores server chosen mark (🌊nightowl.harbor) and sets notKept alert
     conflictPrimary = true;
-    radios[0]!.click();
+    updatedRadios[0]!.click();
     await vi.waitFor(() => {
       expect(host.querySelector("[role='alert']")?.textContent?.trim()).toBe(nameText("showFailed", {}, "en"));
     });
-    expect(radios[0]!.checked).toBe(true);
+    const afterConflictRadios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    expect(afterConflictRadios[0]!.checked).toBe(true);
   });
 
   test("renders HandlesPage and ClaimHandleFlow in Arabic (?lang=ar) with RTL direction and Arabic dates", async () => {
