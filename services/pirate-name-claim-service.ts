@@ -76,6 +76,18 @@ export interface PirateClaimGasConfig {
   budgetLimitWei: bigint;
 }
 
+/**
+ * Pre-launch mainnet safety switch: flip to `true` on launch day to permit
+ * claims, resumes, and signed recovery rebroadcasts on MegaETH mainnet (chain 4326).
+ */
+export const ALLOW_MEGAETH_MAINNET_CLAIMS = false;
+
+export const MEGAETH_MAINNET_CHAIN_ID = 4326;
+
+export function isClaimChainPermitted(chainId: number): boolean {
+  return ALLOW_MEGAETH_MAINNET_CLAIMS || chainId !== MEGAETH_MAINNET_CHAIN_ID;
+}
+
 export interface SuggestRateLimitConfig {
   windowMs: number;
   maxRequests: number;
@@ -1977,7 +1989,7 @@ export class PirateNameClaimService {
     if (resignDepth >= 3) {
       throw new PirateClaimServiceError("authority_changed", 503, "policy revision changed repeatedly during claim");
     }
-    if (prepared.source.chainId === 4326) {
+    if (!isClaimChainPermitted(prepared.source.chainId)) {
       throw new PirateClaimServiceError("chain_not_permitted", 409, "claims are disabled on chain 4326");
     }
     if (canSend && !(await canSend())) {
@@ -2136,7 +2148,7 @@ export class PirateNameClaimService {
 
     const envelope = this.#decodeEnvelope(activeRow);
     const prepared = envelope.prepared;
-    if (prepared.source.chainId === 4326) {
+    if (!isClaimChainPermitted(prepared.source.chainId)) {
       throw new PirateClaimServiceError("chain_not_permitted", 409, "claims are disabled on chain 4326");
     }
     const opts = await this.config.sourceOptions();
@@ -2161,7 +2173,7 @@ export class PirateNameClaimService {
 
     const accepted = envelopeAcceptedTerms(envelope);
     const assertPreCommitEligible = async (): Promise<void> => {
-      if (prepared.source.chainId === 4326) {
+      if (!isClaimChainPermitted(prepared.source.chainId)) {
         throw new PirateClaimServiceError("chain_not_permitted", 409, "claims are disabled on chain 4326");
       }
       const checkNow = await this.#currentNowSec(opts);
@@ -2510,10 +2522,10 @@ export class PirateNameClaimService {
         return { outcome: "expired", transactionHash: validatedTx.hash };
       }
 
-      // Never rebroadcast on chain 4326, on a retired/re-enrolled TLD, or when canSend refuses
+      // Never rebroadcast on a disallowed chain, on a retired/re-enrolled TLD, or when canSend refuses
       // (local claims_enabled = 0 closure is allowed for already-committed bytes so other open TLDs
       // sharing this submitter are never jammed by a lost tx from a closed TLD).
-      if (prepared.source.chainId === 4326) {
+      if (!isClaimChainPermitted(prepared.source.chainId)) {
         return { outcome: "skipped", transactionHash: validatedTx.hash };
       }
       const expectedEnrollmentEpoch = savedTx.enrollmentEpoch ?? envelope.claimTimeTldEpoch;
@@ -2781,7 +2793,7 @@ export class PirateNameClaimService {
 
       const initialOpts = await this.config.sourceOptions();
       const rawInitialSource = initialOpts.source as { chainId?: unknown } | null | undefined;
-      if (rawInitialSource && Number(rawInitialSource.chainId) === 4326) {
+      if (rawInitialSource && !isClaimChainPermitted(Number(rawInitialSource.chainId))) {
         throw new PirateClaimServiceError("chain_not_permitted", 409, "claims are disabled on chain 4326");
       }
 

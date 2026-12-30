@@ -108,6 +108,7 @@ import {
   type PirateNamesExtensionRoute,
 } from "./pirate-names-unified-router.ts";
 import {
+  isClaimChainPermitted,
   pirateNameClaimApi,
   PirateClaimServiceError,
   PirateNameClaimService,
@@ -1771,7 +1772,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     let signedCursor: { nonce: number; requestId: Hex } | null = null;
 
     const isTldOpenForNewSign = async (tld: string): Promise<boolean> => {
-      if (config.source.chainId === 4326) return false;
+      if (!isClaimChainPermitted(config.source.chainId)) return false;
       const liveEntry = tldEntries.find((e) => e.tld === tld);
       if (!liveEntry || !liveEntry.claimsEnabled) return false;
       const stored = await db
@@ -1788,7 +1789,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       tld: string,
       expectedEnrollmentEpoch?: number,
     ): Promise<boolean> => {
-      if (config.source.chainId === 4326) return false;
+      if (!isClaimChainPermitted(config.source.chainId)) return false;
       const liveEntry = tldEntries.find((e) => e.tld === tld);
       if (!liveEntry) return false;
       const stored = await db
@@ -1801,7 +1802,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     };
 
     const listEligibleSignedRecoveryEntries = async (): Promise<PirateTldRouteEntry[]> => {
-      if (config.source.chainId === 4326) return [];
+      if (!isClaimChainPermitted(config.source.chainId)) return [];
       const activeRows = (
         await db
           .prepare("SELECT tld FROM pirate_v4_tlds WHERE retired = 0")
@@ -1835,8 +1836,8 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           );
           if (shuttingDown) return summary;
 
-          // Pre-launch safety refusal: never autonomously rebroadcast on chain 4326.
-          if (config.source.chainId === 4326) {
+          // Pre-launch safety refusal: never autonomously rebroadcast on a disallowed chain (chain 4326 while ALLOW_MEGAETH_MAINNET_CLAIMS is false).
+          if (!isClaimChainPermitted(config.source.chainId)) {
             return summary;
           }
 
