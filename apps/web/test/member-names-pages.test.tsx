@@ -4503,4 +4503,121 @@ describe("HandlesPage", () => {
     flush();
     expect(resumeAttempts).toBe(1);
   });
+
+  test("stale delayed unsigned /mine from an earlier failed-/tlds refresh cannot trigger 409 failure before newer consumed /mine settles ready", async () => {
+    vi.useFakeTimers();
+    let resumeAttempts = 0;
+    let mineCalls = 0;
+    let tldsCalls = 0;
+    let resolveStaleMine: ((res: Response) => void) | null = null;
+    const unsignedClaim = makeClaim({ state: "pending", transactionHash: null });
+    const consumedClaim = makeClaim({ state: "consumed" });
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        tldsCalls += 1;
+        if (tldsCalls === 3) {
+          // Run #3 /tlds fails 503 immediately while its sibling /mine #3 is still in flight
+          return jsonResponse({ error: "unavailable" }, 503);
+        }
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        mineCalls += 1;
+        if (mineCalls === 3) {
+          // Delay stale unsigned /mine #3 until after 409 resume starts run #4
+          return new Promise<Response>((resolve) => {
+            resolveStaleMine = resolve;
+          });
+        }
+        const claim = mineCalls >= 4 ? consumedClaim : unsignedClaim;
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim,
+          tlds: [{ tld: "harbor", claimsEnabled: true, claim }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        if (mineCalls >= 4) {
+          return jsonResponse(
+            makeHoldings([makeHolding({ isChosen: true })], { indexUpToDate: true, indexedBlockNumber: "1001" }),
+          );
+        }
+        return jsonResponse(makeHoldings([], { indexUpToDate: false, indexedBlockNumber: "1000" }));
+      }
+      if (
+        parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(REQUEST_ID)}/resume` &&
+        req.method === "POST"
+      ) {
+        resumeAttempts += 1;
+        if (resumeAttempts === 1) {
+          return jsonResponse({ error: "unavailable" }, 503);
+        }
+        return jsonResponse({ error: "submit_window_expired" }, 409);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({
+      fetch: fetchMock,
+      csrfToken: () => "csrf-stale-mine-409",
+      nowMs: () => NOW_MS,
+    });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} pollIntervalMs={1000} />,
+        host,
+      ),
+    );
+
+    // t = 0: initial load (mineCalls = 1, tldsCalls = 1)
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+    const addBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes(nameText("add", {}, "en")),
+    )!;
+    addBtn.click();
+    flush();
+    expect(document.body.textContent).toContain(nameText("claiming", {}, "en"));
+
+    // t = 1000ms: resume #1 returns 503 -> refresh #2 (mineCalls = 2, tldsCalls = 2) -> resume #2 at t = 3000ms
+    await vi.advanceTimersByTimeAsync(1000);
+    flush();
+    expect(resumeAttempts).toBe(1);
+
+    // t = 2000ms: catch-up refresh #3 starts: /tlds #3 fails 503, /mine #3 stays pending
+    await vi.advanceTimersByTimeAsync(1000);
+    flush();
+    expect(tldsCalls).toBe(3);
+    expect(mineCalls).toBe(3);
+    expect(resolveStaleMine).not.toBeNull();
+
+    // t = 3000ms: resume #2 returns 409 -> invalidates run #3 & queues run #4
+    await vi.advanceTimersByTimeAsync(1000);
+    flush();
+    expect(resumeAttempts).toBe(2);
+
+    // Resolve stale unsigned /mine #3 BEFORE run #4 runs: must NOT trigger fail(false)!
+    resolveStaleMine!(
+      jsonResponse({
+        schema: "pirate.v4-name-mine/1",
+        tld: "harbor",
+        claim: unsignedClaim,
+        tlds: [{ tld: "harbor", claimsEnabled: true, claim: unsignedClaim }],
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    flush();
+
+    expect(document.body.textContent).not.toContain(nameText("claimFailed", {}, "en"));
+    expect(document.body.textContent).toContain(nameText("ready", {}, "en"));
+    expect(host.textContent).toContain("nightowl.harbor");
+  });
 });

@@ -176,16 +176,20 @@ export function HandlesPage(props: HandlesPageProps) {
       try {
         // Read /tlds and /mine BEFORE /holdings sequentially so /holdings sees any primary
         // committed by /mine on the server.
-        const [tldsView, mine] = await Promise.all([
+        const [tldsResult, mineResult] = await Promise.allSettled([
           props.client.tlds(controller.signal),
           props.client.mine(controller.signal).then((fetchedMine) => {
-            if (!disposed && !run.invalidated) {
+            if (!disposed && !run.invalidated && !controller.signal.aborted) {
               claimSession.observeMine?.(fetchedMine);
             }
             return fetchedMine;
           }),
         ]);
         if (disposed) throw new MemberNamesError("aborted", 0);
+        if (tldsResult.status === "rejected") throw tldsResult.reason;
+        if (mineResult.status === "rejected") throw mineResult.reason;
+        const tldsView = tldsResult.value;
+        const mine = mineResult.value;
         const holdings = await props.client.holdings(controller.signal);
         if (disposed) throw new MemberNamesError("aborted", 0);
 
@@ -232,6 +236,7 @@ export function HandlesPage(props: HandlesPageProps) {
         failed = true;
         runError = error;
       } finally {
+        controller.abort();
         if (inFlightRun === run) {
           inFlightRun = null;
         }
@@ -304,6 +309,7 @@ export function HandlesPage(props: HandlesPageProps) {
         return queuedFollowUp ? queuedFollowUp.promise : inFlightRun.promise;
       }
       inFlightRun.invalidated = true;
+      refreshController?.abort();
       if (!queuedFollowUp) {
         queuedFollowUp = createDeferred<MemberNamesSnapshot>();
       }
