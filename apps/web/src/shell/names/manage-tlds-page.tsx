@@ -1254,6 +1254,13 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
                 price={mappedPolicy()?.priceSummary}
                 premium={mappedOverrides()?.pricedCount}
                 reserved={mappedOverrides()?.reservedCount}
+                checking={{
+                  price: policyPhase() === "loading" || policyPhase() === "idle",
+                  names:
+                    overridesPhase() === "loading" ||
+                    overridesPhase() === "idle" ||
+                    overridesPhase() === "checking",
+                }}
                 claimsBusy={switchDisabled()}
                 onClaims={(on: boolean) => void handleClaimsToggle(on)}
                 onPrice={() => {

@@ -173,7 +173,7 @@ export interface MappedHeldName {
 
 export interface MappedOperatorOverrides {
   readonly displayTld: string;
-  readonly own: string;
+  readonly own?: string;
   readonly premium: readonly PremiumName[] | null;
   readonly reserved: readonly string[];
   readonly held: readonly MappedHeldName[];
@@ -1058,7 +1058,7 @@ export function mapOperatorOverridesToScreen(response: OperatorOverridesResponse
   let entranceDisplay: string | null = null;
 
   for (const item of response.overrides) {
-    if (item.isCommunityEntrance) {
+    if (item.isCommunityEntrance && (item.isBlocked || item.reservedFor !== null)) {
       entranceDisplay = item.displayLabel;
     }
 
@@ -1100,7 +1100,7 @@ export function mapOperatorOverridesToScreen(response: OperatorOverridesResponse
 
   return {
     displayTld: response.displayTld,
-    own: entranceDisplay ?? response.entranceLabel ?? "",
+    ...(entranceDisplay !== null ? { own: entranceDisplay } : {}),
     premium: premiumReadable ? premiumList : null,
     reserved,
     held,

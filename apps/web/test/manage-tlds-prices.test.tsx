@@ -1073,4 +1073,164 @@ describe("ManageTldsPage (Track Q2b read-only prices, premium, and reserved name
     expect(overridesCall).toBe(2);
     expect(host.textContent).toContain("dj.harbor");
   });
+
+  test("omits Your address and renders No reserved names when entrance is absent or unprotected", async () => {
+    // Part A: no entranceLabel and empty overrides
+    const fetchNone = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        return jsonResponse(
+          makeOverrides({
+            entranceLabel: null,
+            pricedCount: 0,
+            reservedCount: 0,
+            overrides: [],
+          }),
+        );
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const clientNone = createOperatorNamesClient({ fetch: fetchNone });
+    const hostNone = await mountPage({ client: clientNone, initialView: { page: "reserved", tld: "harbor" } });
+    expect(hostNone.textContent).toContain("No reserved names");
+    expect(hostNone.textContent).not.toContain("Your address");
+    expect(hostNone.textContent).not.toContain(".harbor");
+
+    // Part B: configured entranceLabel "club" is NOT in overrides (unprotected) -> still NO Your address row!
+    dispose?.();
+    document.body.replaceChildren();
+    const fetchUnprotected = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        return jsonResponse(
+          makeOverrides({
+            entranceLabel: "club",
+            pricedCount: 0,
+            reservedCount: 0,
+            overrides: [],
+          }),
+        );
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const clientUnprotected = createOperatorNamesClient({ fetch: fetchUnprotected });
+    const hostUnprotected = await mountPage({
+      client: clientUnprotected,
+      initialView: { page: "reserved", tld: "harbor" },
+    });
+    expect(hostUnprotected.textContent).toContain("No reserved names");
+    expect(hostUnprotected.textContent).not.toContain("Your address");
+    expect(hostUnprotected.textContent).not.toContain("club.harbor");
+  });
+
+  test("renders distinct 18-decimal renewal line (25 vs 25.000000000000000001) on both PricePage and PremiumNamesPage", async () => {
+    const primary25 = "25000000000000000000";
+    const renewal25Plus1Wei = "25000000000000000001";
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        return jsonResponse(
+          makePolicy({
+            lengthPrices: makeDefaultLengthPrices().map((tier) =>
+              tier.length === 4
+                ? { ...tier, primaryPrice: primary25, annualRenewalPrice: renewal25Plus1Wei }
+                : tier,
+            ),
+          }),
+        );
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        return jsonResponse(
+          makeOverrides({
+            pricedCount: 1,
+            reservedCount: 0,
+            overrides: [
+              {
+                label: "precise",
+                displayLabel: "precise",
+                visibleLength: 7,
+                hasPremiumPrice: true,
+                primaryPrice: primary25,
+                annualRenewalPrice: renewal25Plus1Wei,
+                isBlocked: false,
+                reservedFor: null,
+                isCommunityEntrance: false,
+              },
+            ],
+          }),
+        );
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createOperatorNamesClient({ fetch: fetchMock });
+    const [view, setView] = createSignal<ManageTldsView>({ page: "prices", tld: "harbor" });
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => <ManageTldsPage client={client} view={view()} onViewChange={setView} />, host);
+    await settle();
+
+    const row4 = [...host.querySelectorAll('ul[aria-label="Prices in USDm"] > li')].find((li) =>
+      li.textContent?.includes("4 characters"),
+    );
+    expect(row4?.textContent).toContain("$25");
+    expect(row4?.textContent).toContain("then $25.000000000000000001");
+
+    setView({ page: "premium", tld: "harbor" });
+    await settle();
+    expect(host.textContent).toContain("precise.harbor");
+    expect(host.textContent).toContain("$25");
+    expect(host.textContent).toContain("then $25.000000000000000001");
+  });
+
+  test("shows Checking… on TldPage while initial policy and overrides reads are in flight, then shows values", async () => {
+    let resolvePolicy!: (response: Response) => void;
+    let resolveOverrides!: (response: Response) => void;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        return new Promise<Response>((resolve) => {
+          resolvePolicy = resolve;
+        });
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        return new Promise<Response>((resolve) => {
+          resolveOverrides = resolve;
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createOperatorNamesClient({ fetch: fetchMock });
+    const host = await mountPage({ client, initialView: { page: "tld", tld: "harbor" } });
+
+    const priceRow = () => [...host.querySelectorAll("li")].find((li) => li.textContent?.includes("Price"));
+    const premiumRow = () => [...host.querySelectorAll("li")].find((li) => li.textContent?.includes("Premium names"));
+    const reservedRow = () => [...host.querySelectorAll("li")].find((li) => li.textContent?.includes("Reserved names"));
+
+    expect(priceRow()?.textContent).toContain("Checking…");
+    expect(premiumRow()?.textContent).toContain("Checking…");
+    expect(reservedRow()?.textContent).toContain("Checking…");
+    expect(host.textContent).not.toContain("Couldn’t check");
+
+    resolvePolicy(jsonResponse(makePolicy()));
+    await settle();
+    expect(priceRow()?.textContent).toContain("Free–$100");
+    expect(premiumRow()?.textContent).toContain("Checking…");
+    expect(reservedRow()?.textContent).toContain("Checking…");
+
+    resolveOverrides(jsonResponse(makeOverrides()));
+    await settle();
+    expect(premiumRow()?.textContent).toContain("2");
+    expect(reservedRow()?.textContent).toContain("4");
+  });
 });
