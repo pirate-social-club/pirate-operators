@@ -34,8 +34,13 @@ import {
   sharedNamespaceIdFor,
   sharedTokenIdFor,
 } from "../packages/community-names/v4-codec.ts";
-import { selectPrimaryHandleV5, syncHoldingsIndexV5 } from "../packages/community-names/holdings-indexer.ts";
-import { readIndexedLabelsForTld, seedStoredTld } from "../packages/community-names/tld-store.ts";
+import { clearPrimaryHandleV5, selectPrimaryHandleV5, syncHoldingsIndexV5 } from "../packages/community-names/holdings-indexer.ts";
+import {
+  listSelectedHandlesForTld,
+  readIndexedLabelsForTld,
+  seedStoredTld,
+  setStoredTldBackfilledBlock,
+} from "../packages/community-names/tld-store.ts";
 import { sharedSourceSha256V4 } from "../packages/community-names/v4-source.ts";
 import { PirateNameClaimService } from "../services/pirate-name-claim-service.ts";
 import {
@@ -783,9 +788,23 @@ for (const mode of ["explicit", "indexed", "full-zone", "orphaned cursor"] as co
     }
     assert.equal(repeated.publish.action, "unchanged");
 
+    if (mode === "indexed") {
+      // A previously published label can disappear from discovery. Never combine two different
+      // safe blocks to justify removing its records, even when both reads succeed.
+      await restart(["harbortxt"]).runOnce();
+      const restored = structuredClone(pdns.zones.get("testtld."));
+      assert.deepEqual(await intents(), [{ label: "harbortxt" }]);
+      await assert.rejects(restart(undefined, async () => { await stack.settle(); }).runOnce(), /source_unconfirmed/);
+      assert.deepEqual(pdns.zones.get("testtld."), restored);
+      assert.deepEqual(await intents(), [{ label: "harbortxt" }]);
+      await restart(narrowed).runOnce();
+      assert.deepEqual(records("harbortxt"), [["TXT", '"keep"']]);
+      assert.deepEqual(await intents(), []);
+    }
+
     if (mode === "indexed" || mode === "explicit") {
-      // No default intent remains. Only indexed discovery may revisit custom
-      // records outside the original list. Manual zone owners stay untouched.
+      // No default intent remains. An explicit list or incomplete index cannot
+      // authorize taking over arbitrary records found in the zone.
       const manual = { name: "manual.testtld.", type: "A", ttl: 120, records: [{ content: "192.0.2.7", disabled: false }] };
       pdns.zones.get("testtld.")!.rrsets.push(manual);
       await stack.writeReg(5, "setRecord", [
@@ -805,21 +824,49 @@ for (const mode of ["explicit", "indexed", "full-zone", "orphaned cursor"] as co
       if (mode === "explicit") {
         assert.deepEqual(records("newroute"), [["A", "203.0.113.55"]]);
       } else {
+        // Negative control from the failing restore case. With no token rows,
+        // a matching cursor alone leaves the previous A and TXT in place.
+        assert.deepEqual([records("newroute"), records("customonly")], [
+          [["A", "203.0.113.55"]], [["TXT", '"independent"']],
+        ]);
+        // Even a same-type manual override with a competing on-chain value
+        // cannot be adopted on the strength of its presence in PowerDNS.
+        const txt = pdns.zones.get("testtld.")!.rrsets.find(
+          (rr) => rr.name === "customonly.testtld." && rr.type === "TXT",
+        )!;
+        txt.records = [{ content: '"manual override"', disabled: false }];
+        assert.equal((await restart(narrowed).runOnce()).publish.action, "unchanged");
+        assert.deepEqual(records("customonly"), [["TXT", '"manual override"']]);
+
+        // Model the offline repair ordering in the fixture. No DNS cycle runs
+        // between invalidating stale choices and verifying the canonical replay.
+        for (const subjectId of labels) {
+          const cleared = await clearPrimaryHandleV5({ db, communityId, subjectId, expectedSelectionRevision: 1 });
+          assert.equal(cleared.selectionRevision, 2);
+        }
+        await setStoredTldBackfilledBlock(db, tld, null);
+        assert.equal((await readIndexedLabelsForTld(db, tld)).ready, false);
+        const replay = await sync();
+        assert.deepEqual(replay.backfilledTlds, [tld]);
+        const safe = await stack.publicClient.getBlock({ blockTag: "safe" });
+        const rebuilt = await readIndexedLabelsForTld(db, tld);
+        assert.equal(rebuilt.ready, true);
+        assert.equal(rebuilt.cursorBlock, safe.number);
+        assert.equal(rebuilt.cursorBlockHash, safe.hash);
+        assert.deepEqual(rebuilt.labels, ["customonly", "harbortxt", "newroute"]);
+        assert.deepEqual(await listSelectedHandlesForTld(db, tld, communityId), []);
+
+        const resumed = await restart(narrowed).runOnce();
+        assert.equal(resumed.projection.blockHash, safe.hash);
+        assert.equal(resumed.publish.action, "patched");
+        assert.deepEqual(records("manual"), [["A", "192.0.2.7"]]);
+        assert.deepEqual(records("harbortxt"), [["TXT", '"keep"']]);
+        assert.deepEqual(await intents(), []);
         assert.deepEqual([records("newroute"), records("customonly")], [
           [["A", "203.0.113.56"]], [["TXT", '"changed"']],
         ]);
+        assert.equal((await restart(narrowed).runOnce()).publish.action, "unchanged");
       }
-    }
-
-    if (mode === "indexed") {
-      // A previously published label can disappear from discovery. Never combine two different
-      // safe blocks to justify removing its records, even when both reads succeed.
-      await restart(["harbortxt"]).runOnce();
-      const restored = structuredClone(pdns.zones.get("testtld."));
-      assert.deepEqual(await intents(), [{ label: "harbortxt" }]);
-      await assert.rejects(restart(undefined, async () => { await stack.settle(); }).runOnce(), /source_unconfirmed/);
-      assert.deepEqual(pdns.zones.get("testtld."), restored);
-      assert.deepEqual(await intents(), [{ label: "harbortxt" }]);
     }
   });
 }
