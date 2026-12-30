@@ -2101,7 +2101,11 @@ Sign in on another device (at the community's own address or its `.eth` address)
 
 ### Withdrawing a song
 
-Withdrawing a song removes it from the site, the `.eth` page, linked member videos, and practice, and queues its files to be unpinned from this site's Filebase storage (keeping any file another post still uses). The on-chain post record, its content addresses (CIDs), and any copies already fetched, cached, or pinned elsewhere cannot be erased or called back.
+Withdrawing a song immediately hides it from the site, the `.eth` page and practice. The site also hides linked member videos. It keeps the published audio, lyrics and manifest pinned in your Filebase account, so you continue to pay for storage. Anyone with the content addresses (CIDs) may still fetch the files directly.
+
+The on-chain post and its content addresses remain public. Withdrawal cannot recall copies that others downloaded, cached or pinned, or remove content from third-party sites.
+
+Save a new backup after withdrawal. Restoring an earlier backup can make the song and linked videos visible again. Check the restored site and withdraw the song again if needed.
 
 ### System updates on the permanent site
 

@@ -1,10 +1,48 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { ownerBudgetKey } from "../packages/release/owner-grant.ts";
+import { ScheduledJobs } from "../services/scheduled-jobs.ts";
 import { loadJob } from "../packages/community/publication-store.ts";
 import { communityScheduled } from "../services/community-application.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
-test("withdrawing a song unpins its files once via the pin queue, retries failure, and keeps shared CIDs", { timeout: 240_000 }, async (t) => {
+type Fixture = Awaited<ReturnType<typeof web2FirstSongFixture>>;
+
+async function listed(f: Fixture) {
+  const response = await f.application.fetch("/api/feed");
+  assert.equal(response.status, 200, await response.clone().text());
+  return (await response.json() as { posts: { manifest: { postId: string } }[] }).posts.map(post => post.manifest.postId);
+}
+
+async function maintain(t: TestContext, f: Fixture) {
+  // Unrelated jobs can fail in this fixture. Check the scheduler's own
+  // report after its notice period for failures that invalidate this tick.
+  let now = Date.now();
+  const jobs = new ScheduledJobs(() => now, line => t.diagnostic(line));
+  await communityScheduled(f.application.env, undefined, jobs).catch(error => t.diagnostic(String(error)));
+  now += 60_000;
+  assert.deepEqual(jobs.failing().filter(({ job }) => job === "authority" || job === "upload_cleanup"), []);
+}
+
+function watchPins(f: Fixture) {
+  const { env } = f.application, service = env.COMMUNITY_PIN_SERVICE!;
+  let attempts = 0;
+  env.COMMUNITY_PIN_SERVICE = {
+    ...service,
+    fetch: async (input: URL | RequestInfo, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (new URL(url).pathname === "/v1/owner-releases/pin/remove") attempts++;
+      return service.fetch(input as never, init as never);
+    },
+  } as typeof service;
+  return () => {
+    assert.equal(attempts, 0);
+    assert.equal(f.pinJournal(pins => pins.prepare("SELECT count(*) AS n FROM video_pin_removals").get()!.n), 0);
+    for (const pin of f.sentPins()) assert.ok(f.chain.contents.has(pin.uri.slice(7)), pin.uri);
+  };
+}
+
+test("withdrawing both songs hides each immediately and keeps paid files including shared audio", { timeout: 240_000 }, async (t) => {
   const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
   t.after(f.close);
   t.mock.method(console, "warn", () => {});
@@ -19,7 +57,6 @@ test("withdrawing a song unpins its files once via the pin queue, retries failur
   // Publish a second song using the same recording (shared audio CID, distinct manifest CID).
   const second = await f.publish(owner);
   assert.equal(second.job.phase, "published");
-  assert.equal((await f.application.fetch("/api/feed")).status, 200);
   const secondPins = f.sentPins().slice(firstPins.length);
   const audioUri = firstPins.find((pin) => pin.type === "audio/mpeg")!.uri;
   const firstManifestUri = firstPins.filter((pin) => pin.type === "application/json").at(-1)!.uri;
@@ -40,56 +77,39 @@ test("withdrawing a song unpins its files once via the pin queue, retries failur
   const firstPostId = await postIdOf(first.submissionId);
   const secondPostId = await postIdOf(second.submissionId);
 
-  // Withdraw the first song as the controller.
-  const withdrawFirst = await controller.write(`/api/operator/songs/${firstPostId}/withdraw`, "POST", "{}", {
-    "content-type": "application/json",
-  });
-  assert.equal(withdrawFirst.status, 200, await withdrawFirst.clone().text());
-
-  // Inject one temporary failure on the first pin-removal attempt, then let the next tick retry.
-  const pinService = f.application.env.COMMUNITY_PIN_SERVICE!;
-  let failedOnce = false;
-  const removeCalls: string[] = [];
-  const wrappedPinService = {
-    ...pinService,
-    fetch: async (input: URL | RequestInfo, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      if (new URL(url).pathname === "/v1/owner-releases/pin/remove") {
-        removeCalls.push(new URL(url).pathname);
-        if (!failedOnce) {
-          failedOnce = true;
-          return Response.json({ error: "temporary_pin_failure" }, { status: 503 });
-        }
-      }
-      return pinService.fetch(input as never, init as never);
-    },
-  } as typeof pinService;
-  const envWithFlakyPin = { ...f.application.env, COMMUNITY_PIN_SERVICE: wrappedPinService };
-
-  await communityScheduled(envWithFlakyPin).catch(() => {});
-  assert.equal(failedOnce, true, "withdrawn song unpin should have been attempted");
-  // Retry tick finishes the failed step.
-  await communityScheduled(envWithFlakyPin).catch(() => {});
-
-  // First song's unique manifest is unpinned; shared audio CID and second song's manifest remain pinned.
-  assert.equal(f.chain.contents.has(firstManifestUri.slice(7)), false, "withdrawn song manifest must be unpinned");
-  assert.equal(f.chain.contents.has(audioUri.slice(7)), true, "shared audio CID must remain pinned for second song");
-  assert.equal(f.chain.contents.has(secondManifestUri.slice(7)), true, "second song manifest must remain pinned");
-
-  // Running scheduled maintenance again sends no further unpin requests for the already-unpinned song.
-  const callsBeforeIdle = removeCalls.length;
-  await communityScheduled(envWithFlakyPin).catch(() => {});
-  assert.equal(removeCalls.length, callsBeforeIdle, "completed unpin must not be repeated");
-
-  // Withdraw the second song; now the shared audio CID and second manifest are unpinned too.
-  const withdrawSecond = await controller.write(`/api/operator/songs/${secondPostId}/withdraw`, "POST", "{}", {
-    "content-type": "application/json",
-  });
-  assert.equal(withdrawSecond.status, 200, await withdrawSecond.clone().text());
-
-  await communityScheduled(envWithFlakyPin).catch(() => {});
-  assert.equal(f.chain.contents.has(secondManifestUri.slice(7)), false, "second song manifest must be unpinned");
-  assert.equal(f.chain.contents.has(audioUri.slice(7)), false, "shared audio CID must be unpinned once no post uses it");
+  assert.deepEqual((await listed(f)).sort(), [firstPostId, secondPostId].sort());
+  const { env, grant } = f.application, retained = watchPins(f);
+  const receipts = async () => Promise.all([first, second].map(song => f.assertLocalPinReceipts(song.jobId)));
+  const before = await receipts();
+  const withdraw = async (postId: string, remaining: string[]) => {
+    const pending: Promise<unknown>[] = [];
+    env.LIVE_WAIT_UNTIL = work => { pending.push(work); };
+    const response = await controller.write(`/api/operator/songs/${postId}/withdraw`, "POST", "{}", {
+      "content-type": "application/json",
+    });
+    delete env.LIVE_WAIT_UNTIL;
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.deepEqual(await listed(f), remaining);
+    await Promise.all(pending);
+    retained();
+    for (let tick = 0; tick < 2; tick++) {
+      await maintain(t, f);
+      retained();
+    }
+    assert.deepEqual(await listed(f), remaining);
+    assert.deepEqual(await receipts(), before);
+  };
+  await withdraw(firstPostId, [secondPostId]);
+  await withdraw(secondPostId, []);
+  for (const { jobId } of [first, second]) {
+    for (const role of ["audio", "lyrics", "post_manifest"] as const) {
+      const holds = await f.localPinHolds(jobId, role);
+      assert.deepEqual(holds, [
+        { reservation_id: ":adds", ...ownerBudgetKey(grant, "pin_adds"), status: "settled" },
+        { reservation_id: ":bytes", ...ownerBudgetKey(grant, "pin_bytes"), status: "settled" },
+      ]);
+    }
+  }
 });
 
 test("withdrawal hides a posted song immediately but keeps its files through catalog confirmation and retry", { timeout: 240_000 }, async (t) => {
@@ -97,20 +117,14 @@ test("withdrawal hides a posted song immediately but keeps its files through cat
   t.after(f.close);
   const owner = await f.login(), controller = await f.login("controller");
   const { db, env } = f.application;
-  const listed = async () => {
-    const response = await f.application.fetch("/api/feed");
-    assert.equal(response.status, 200, await response.clone().text());
-    return (await response.json() as { posts: { manifest: { postId: string } }[] }).posts.map(post => post.manifest.postId);
-  };
-  const stored = () => f.sentPins().filter(pin => f.chain.contents.has(pin.uri.slice(7))).length;
-  const removals = () => f.pinJournal(pins => pins.prepare("SELECT count(*) AS n FROM video_pin_removals").get()!.n);
+  const retained = watchPins(f);
   let withdrawn = false;
   const song = await f.publish(owner, {
     async deliver(jobId, run) {
       if (withdrawn || (await loadJob(db, jobId)).phase !== "catalog_confirm") return run();
-      const posts = await listed();
+      const posts = await listed(f);
       assert.equal(posts.length, 1);
-      assert.equal(stored(), 3);
+      assert.equal(f.sentPins().length, 3);
       const pending: Promise<unknown>[] = [];
       env.LIVE_WAIT_UNTIL = work => { pending.push(work); };
       const response = await controller.write(`/api/operator/songs/${posts[0]}/withdraw`, "POST", "{}", {
@@ -119,26 +133,23 @@ test("withdrawal hides a posted song immediately but keeps its files through cat
       delete env.LIVE_WAIT_UNTIL;
       assert.equal(response.status, 200, await response.clone().text());
       withdrawn = true;
-      assert.ok(pending.length, "withdrawal scheduled immediate cleanup");
+      assert.deepEqual(await listed(f), []);
       await Promise.all(pending);
-      assert.deepEqual(await listed(), []);
-      assert.equal(removals(), 0, "even a pending removal would invalidate the active purchase in a copy");
-      assert.equal(stored(), 3);
+      retained();
 
       // The next scheduled cleanup can run while confirmation awaits a retry.
       const transport = env.CATALOG_TRANSPORT;
       env.CATALOG_TRANSPORT = async () => { throw new Error("connection lost"); };
       await run().finally(() => { env.CATALOG_TRANSPORT = transport; });
       assert.equal((await loadJob(db, jobId)).phase, "uncertain");
-      await communityScheduled(env).catch(error => t.diagnostic(String(error)));
-      assert.equal(removals(), 0);
-      assert.equal(stored(), 3);
+      await maintain(t, f);
+      retained();
     },
   });
   assert.ok(withdrawn);
   assert.equal(song.job.phase, "published");
-  await communityScheduled(env).catch(error => t.diagnostic(String(error)));
-  assert.equal(removals(), 3);
-  assert.equal(stored(), 0);
-  assert.deepEqual(await listed(), []);
+  await maintain(t, f);
+  retained();
+  await f.assertLocalPinReceipts(song.jobId);
+  assert.deepEqual(await listed(f), []);
 });
