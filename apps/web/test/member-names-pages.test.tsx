@@ -1638,7 +1638,9 @@ describe("HandlesPage", () => {
     },
   );
 
-  test.each(["subset", "opening", "one", "resume", "signed", "gone", "edit", "explicit"] as const)(
+  test.each([
+    "subset", "opening", "one", "resume", "signed", "gone", "edit", "explicit", "retry-quote", "working-quote",
+  ] as const)(
     "an open handle survives TLD changes across completed refreshes (%s)",
     async (scenario) => {
       vi.useFakeTimers();
@@ -1647,6 +1649,7 @@ describe("HandlesPage", () => {
       let paused = false;
       let settled = false;
       let royaltyBps = 500;
+      let consumed: MemberNameClaimView | null = null;
       let pending = false;
       let hold = false;
       let release!: () => void;
@@ -1658,15 +1661,20 @@ describe("HandlesPage", () => {
         if (url.pathname.endsWith("/mine")) {
           const claim = !pending ? null : scenario === "signed" ? signed : { ...signed, transactionHash: null };
           const result = jsonResponse({
-            schema: "pirate.v4-name-mine/1", tld: rows[0] ?? "", claim: rows[0] === "lights" ? claim : null,
-            tlds: tlds.map((entry) => ({ ...entry, claim: entry.tld === "lights" ? claim : null })),
+            schema: "pirate.v4-name-mine/1", tld: rows[0] ?? "", claim: rows[0] === "lights" ? claim : consumed,
+            tlds: tlds.map((entry) => ({ ...entry, claim: entry.tld === "lights" ? claim : consumed })),
           });
           if (hold) return new Promise<Response>((resolve) => { release = () => resolve(result); });
           return result;
         }
         if (url.pathname.endsWith("/holdings")) return jsonResponse(makeHoldings([], { indexUpToDate: settled }));
         if (url.pathname.endsWith("/quote")) {
-          return jsonResponse(makeQuote({ tld: url.searchParams.get("tld")!, label: url.searchParams.get("label")!, royaltyBps }));
+          const tld = url.searchParams.get("tld")!;
+          if (tld === "lights" && ((scenario === "retry-quote" && quotes(tld).length === 2) ||
+            (scenario === "working-quote" && quotes(tld).length === 1))) {
+            return jsonResponse({ error: "unavailable" }, 503);
+          }
+          return jsonResponse(makeQuote({ tld, label: url.searchParams.get("label")!, royaltyBps }));
         }
         if (url.pathname.endsWith("/claims")) return jsonResponse(makeClaim({ tld: (req.body as { tld: string }).tld }));
         if (url.pathname.includes(REQUEST_ID)) return jsonResponse(signed);
@@ -1693,6 +1701,37 @@ describe("HandlesPage", () => {
       if (opening) rows = [];
       buttonByText(host, nameText("add", {}, "en"))!.click();
       await advance();
+      if (scenario === "retry-quote" || scenario === "working-quote") {
+        setInputValue(input()!, "nightowl");
+        await advance();
+        expect(radios()[0].checked).toBe(true);
+        expect(submit()?.disabled).toBe(false);
+        if (scenario === "working-quote") {
+          expect(radios()[1].disabled).toBe(true);
+          expect(buttonByText(document.body, nameText("tryAgain", {}, "en"))).toBeUndefined();
+          return;
+        }
+        expect(radios()[1].disabled).toBe(false);
+        consumed = makeClaim({ state: "consumed", label: "wavecrest" });
+        await advance(3100);
+        expect(quotes("lights")).toHaveLength(2);
+        expect(radios()[0].disabled).toBe(true);
+        expect(radios()[1].disabled).toBe(true);
+        const retry = buttonByText(document.body, nameText("tryAgain", {}, "en"));
+        expect(retry?.disabled).toBe(false);
+        const before = reads();
+        retry!.click();
+        await advance();
+        expect(reads()).toBe(before);
+        expect(input()?.value).toBe("nightowl");
+        expect(radios()[1].disabled).toBe(false);
+        expect(submit()?.disabled).toBe(false);
+        await advance(2100);
+        expect(quotes("harbor")).toHaveLength(1);
+        expect(quotes("lights")).toHaveLength(3);
+        expect(posts()).toHaveLength(0);
+        return;
+      }
       if (opening || scenario === "subset") {
         setInputValue(input()!, "nightowl");
         await advance();

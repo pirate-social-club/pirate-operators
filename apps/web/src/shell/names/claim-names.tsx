@@ -50,7 +50,7 @@ export function ChooseHandleOnTld(props: {
   const anywhere = () => props.tlds.some(can);
   /** The name itself can't be used, or nobody can still get it. */
   const wrong = () => !["empty", "checking", "unchecked", "paused"].includes(chosen().kind) && !anywhere();
-  const unchecked = () => needsChoice()
+  const unchecked = () => needsChoice() || !anywhere()
     ? props.tlds.some((tld) => props.answer(tld).kind === "unchecked")
     : chosen().kind === "unchecked";
   const message = () => {
