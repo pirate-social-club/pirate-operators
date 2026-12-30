@@ -28,11 +28,19 @@ import {
   encodeA,
   encodeRRset,
   encodeTLSA,
+  encodeTXT,
   RRTYPE,
   sharedNameKeyFor,
   sharedNamespaceIdFor,
   sharedTokenIdFor,
 } from "../packages/community-names/v4-codec.ts";
+import { clearPrimaryHandleV5, selectPrimaryHandleV5, syncHoldingsIndexV5 } from "../packages/community-names/holdings-indexer.ts";
+import {
+  listSelectedHandlesForTld,
+  readIndexedLabelsForTld,
+  seedStoredTld,
+  setStoredTldBackfilledBlock,
+} from "../packages/community-names/tld-store.ts";
 import { sharedSourceSha256V4 } from "../packages/community-names/v4-source.ts";
 import { PirateNameClaimService } from "../services/pirate-name-claim-service.ts";
 import {
@@ -40,6 +48,7 @@ import {
   MultiTldZoneSyncRunner,
   parseMultiZoneSyncConfig,
   parseZoneSyncConfig,
+  SignedZoneSyncRunner,
 } from "../services/pirate-zone-sync-runner.ts";
 import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
 
@@ -641,3 +650,223 @@ test("Slice 1: multi-TLD zone publisher synthesizes default A/AAAA/TLSA, cleans 
     await stack.dispose();
   }
 });
+
+for (const mode of ["explicit", "indexed", "full-zone", "orphaned cursor"] as const) {
+  test(`narrower ${mode} coverage after restart keeps custom DNS and withdraws only profile defaults`, async (t) => {
+    const stack = await startLocalV4Stack();
+    t.after(() => stack.dispose());
+    const pdns = await startLocalPowerDnsApi("coverage-fixture");
+    t.after(() => pdns.close());
+    const tld = "testtld";
+    const { namespaceId, authHash, scopeAuth: { communityId } } =
+      await stack.admitTld({ tld, authTag: "coverage", scopeTag: "coverage" });
+    const { db, sourceOptions } = stack;
+    await seedStoredTld(db, { tld, sortOrder: 0, claimsEnabled: true });
+    const sync = async () => syncHoldingsIndexV5({ db, communityId, sourceOptions: await sourceOptions() });
+    if (mode === "orphaned cursor") {
+      // Leave an empty index one block ahead of the replacement branch.
+      const snapshot = await stack.testClient.request({ method: "evm_snapshot" as never }) as Hex;
+      await stack.testClient.mine({ blocks: 6 });
+      await sync();
+      assert.equal(await stack.testClient.request({ method: "evm_revert" as never, params: [snapshot] as never }), true);
+    }
+    const labels = ["harbortxt", "newroute"];
+    const fullZone = mode === "full-zone";
+    const recipient = stack.accounts.memberA.address;
+    const token = (label: string) => sharedTokenIdFor(sharedNameKeyFor(namespaceId, label), 1n);
+    for (const label of labels) await stack.writeReg(0, "gift", [namespaceId, label, recipient]);
+    if (mode === "indexed" || fullZone) {
+      await stack.writeReg(0, "gift", [namespaceId, "customonly", recipient]);
+      await stack.writeReg(5, "setRecord", [
+        token("customonly"), dnsKey("", RRTYPE.TXT), encodeRRset({ ttl: 120, rdatas: [encodeTXT(["independent"])] }),
+      ]);
+    }
+    await stack.writeReg(5, "setRecord", [
+      token("harbortxt"), dnsKey("", RRTYPE.TXT), encodeRRset({ ttl: 120, rdatas: [encodeTXT(["keep"])] }),
+    ]);
+    await stack.settle();
+    if (mode !== "orphaned cursor") await sync();
+    for (const label of labels) {
+      await selectPrimaryHandleV5({
+        db, communityId, subjectId: label, authorId: keccak256(stringToHex(label)), recipient, tld, label, sourceOptions,
+      });
+    }
+
+    const restart = (explicit?: string[], finish = async () => {}, authoritative = fullZone) => new SignedZoneSyncRunner({
+      config: parseZoneSyncConfig({
+        tld, communityId, labels: explicit, rpcUrl: stack.rpcUrl, source: stack.source,
+        expectedSourceSha256: stack.expectedSourceSha256,
+        pdns: { apiBaseUrl: pdns.baseUrl, apiKey: "coverage-fixture" },
+        publishOptions: { deletionPolicy: authoritative ? "authoritative-full-zone" : "managed-only" },
+        zonePolicy: {
+          nameservers: ["ns1.testtld."],
+          glue: [{ name: "ns1.testtld.", type: "A", address: "198.51.100.10" }],
+          defaultProfileHost: {
+            ipv4Addresses: ["198.51.100.10"], ipv6Addresses: ["2001:db8::10"], tlsaSpkiSha256: ["ab".repeat(32)],
+          },
+        },
+      }),
+      claimsDb: db, sourceOptions,
+      proofs: {
+        async verifyNamespace() {
+          return { namespaceAuthorizationHash: authHash, validUntil: (await stack.currentNow()) + 3600n, finish };
+        },
+      },
+    });
+    const records = (label: string) => pdns.zones.get("testtld.")!.rrsets
+      .filter((rr) => rr.name === `${label}.testtld.` || rr.name === `_443._tcp.${label}.testtld.`)
+      .map((rr) => [rr.type, ...rr.records.map((record) => record.content)]).sort();
+    const intents = async () =>
+      (await db.prepare("SELECT label FROM pirate_v5_published_dns ORDER BY label").all()).results;
+    await restart(mode === "explicit" ? labels : undefined).runOnce();
+    assert.deepEqual(records("harbortxt"), [
+      ["A", "198.51.100.10"], ["AAAA", "2001:db8::10"], ["TLSA", `3 1 1 ${"ab".repeat(32)}`], ["TXT", '"keep"'],
+    ]);
+    assert.deepEqual(await intents(), [{ label: "harbortxt" }, { label: "newroute" }]);
+
+    if (mode === "orphaned cursor") {
+      const index = await readIndexedLabelsForTld(db, tld);
+      assert.equal(index.ready, true);
+      assert.deepEqual(index.labels, []);
+      assert.ok(index.cursorBlock !== null && index.cursorBlockHash);
+      const initialRecords = records("harbortxt");
+      const initialIntents = await intents();
+      const results = [];
+      for (const offset of [-1n, 0n, 1n]) {
+        if (offset !== -1n) await stack.testClient.mine({ blocks: 1 });
+        const safe = await stack.publicClient.getBlock({ blockTag: "safe" });
+        assert.equal(safe.number, index.cursorBlock + offset);
+        if (offset === 0n) assert.notEqual(safe.hash, index.cursorBlockHash);
+        const cycle = await restart(undefined, undefined, true).runOnce();
+        results.push({ action: cycle.publish.action, records: records("harbortxt"), intents: await intents() });
+      }
+      assert.deepEqual(results, Array(3).fill({ action: "unchanged", records: initialRecords, intents: initialIntents }));
+      return;
+    }
+
+    // Restore with less discovery data but the original primary choices and publication history.
+    await stack.writeReg(5, "setRecord", [
+      token("newroute"), dnsKey("", RRTYPE.A), encodeRRset({ ttl: 120, rdatas: [encodeA("203.0.113.55")] }),
+    ]);
+    await stack.settle();
+    const narrowed = mode === "explicit" ? ["unrelated"] : undefined;
+    if (fullZone) {
+      assert.deepEqual(records("customonly"), [["TXT", '"independent"']]);
+      pdns.zones.get("testtld.")!.rrsets.push({
+        name: "orphan.testtld.", type: "TXT", ttl: 120, records: [{ content: '"obsolete"', disabled: false }],
+      });
+    }
+    if (mode !== "explicit") {
+      await sync();
+      await db.prepare("DELETE FROM pirate_v5_tokens WHERE namespace_id = ?").bind(namespaceId).run();
+      const index = await readIndexedLabelsForTld(db, tld);
+      assert.equal(index.ready, true);
+      assert.deepEqual(index.labels, []);
+    }
+    const before = structuredClone(pdns.zones.get("testtld."));
+    await assert.rejects(restart(narrowed, async () => { throw new Error("proof unavailable"); }).runOnce(), /proof unavailable/);
+    assert.deepEqual(pdns.zones.get("testtld."), before);
+    assert.deepEqual(await intents(), [{ label: "harbortxt" }, { label: "newroute" }]);
+
+    const result = await restart(narrowed).runOnce();
+    assert.equal(result.projection.coverage, mode === "explicit" ? "partial" : "complete");
+    assert.deepEqual(records("harbortxt"), [["TXT", '"keep"']]);
+    assert.deepEqual(records("newroute"), [["A", "203.0.113.55"]]);
+    assert.deepEqual(await intents(), []);
+    const firstCustom = records("customonly");
+    const repeated = await restart(narrowed).runOnce();
+    if (fullZone) {
+      assert.deepEqual(records("orphan"), []);
+      assert.deepEqual({
+        firstCustom, secondCustom: records("customonly"),
+        secondTxt: records("harbortxt"), secondAddress: records("newroute"),
+      }, {
+        firstCustom: [["TXT", '"independent"']], secondCustom: [["TXT", '"independent"']],
+        secondTxt: [["TXT", '"keep"']], secondAddress: [["A", "203.0.113.55"]],
+      });
+      assert.deepEqual(await intents(), []);
+    }
+    assert.equal(repeated.publish.action, "unchanged");
+
+    if (mode === "indexed") {
+      // A previously published label can disappear from discovery. Never combine two different
+      // safe blocks to justify removing its records, even when both reads succeed.
+      await restart(["harbortxt"]).runOnce();
+      const restored = structuredClone(pdns.zones.get("testtld."));
+      assert.deepEqual(await intents(), [{ label: "harbortxt" }]);
+      await assert.rejects(restart(undefined, async () => { await stack.settle(); }).runOnce(), /source_unconfirmed/);
+      assert.deepEqual(pdns.zones.get("testtld."), restored);
+      assert.deepEqual(await intents(), [{ label: "harbortxt" }]);
+      await restart(narrowed).runOnce();
+      assert.deepEqual(records("harbortxt"), [["TXT", '"keep"']]);
+      assert.deepEqual(await intents(), []);
+    }
+
+    if (mode === "indexed" || mode === "explicit") {
+      // No default intent remains. An explicit list or incomplete index cannot
+      // authorize taking over arbitrary records found in the zone.
+      const manual = { name: "manual.testtld.", type: "A", ttl: 120, records: [{ content: "192.0.2.7", disabled: false }] };
+      pdns.zones.get("testtld.")!.rrsets.push(manual);
+      await stack.writeReg(5, "setRecord", [
+        token("newroute"), dnsKey("", RRTYPE.A), encodeRRset({ ttl: 120, rdatas: [encodeA("203.0.113.56")] }),
+      ]);
+      if (mode === "indexed") {
+        assert.deepEqual(firstCustom, [["TXT", '"independent"']]);
+        await stack.writeReg(5, "setRecord", [
+          token("customonly"), dnsKey("", RRTYPE.TXT), encodeRRset({ ttl: 120, rdatas: [encodeTXT(["changed"])] }),
+        ]);
+      }
+      await stack.settle();
+      await restart(narrowed).runOnce();
+      assert.deepEqual(records("manual"), [["A", "192.0.2.7"]]);
+      assert.deepEqual(records("harbortxt"), [["TXT", '"keep"']]);
+      assert.deepEqual(await intents(), []);
+      if (mode === "explicit") {
+        assert.deepEqual(records("newroute"), [["A", "203.0.113.55"]]);
+      } else {
+        // Negative control from the failing restore case. With no token rows,
+        // a matching cursor alone leaves the previous A and TXT in place.
+        assert.deepEqual([records("newroute"), records("customonly")], [
+          [["A", "203.0.113.55"]], [["TXT", '"independent"']],
+        ]);
+        // Even a same-type manual override with a competing on-chain value
+        // cannot be adopted on the strength of its presence in PowerDNS.
+        const txt = pdns.zones.get("testtld.")!.rrsets.find(
+          (rr) => rr.name === "customonly.testtld." && rr.type === "TXT",
+        )!;
+        txt.records = [{ content: '"manual override"', disabled: false }];
+        assert.equal((await restart(narrowed).runOnce()).publish.action, "unchanged");
+        assert.deepEqual(records("customonly"), [["TXT", '"manual override"']]);
+
+        // Model the offline repair ordering in the fixture. No DNS cycle runs
+        // between invalidating stale choices and verifying the canonical replay.
+        for (const subjectId of labels) {
+          const cleared = await clearPrimaryHandleV5({ db, communityId, subjectId, expectedSelectionRevision: 1 });
+          assert.equal(cleared.selectionRevision, 2);
+        }
+        await setStoredTldBackfilledBlock(db, tld, null);
+        assert.equal((await readIndexedLabelsForTld(db, tld)).ready, false);
+        const replay = await sync();
+        assert.deepEqual(replay.backfilledTlds, [tld]);
+        const safe = await stack.publicClient.getBlock({ blockTag: "safe" });
+        const rebuilt = await readIndexedLabelsForTld(db, tld);
+        assert.equal(rebuilt.ready, true);
+        assert.equal(rebuilt.cursorBlock, safe.number);
+        assert.equal(rebuilt.cursorBlockHash, safe.hash);
+        assert.deepEqual(rebuilt.labels, ["customonly", "harbortxt", "newroute"]);
+        assert.deepEqual(await listSelectedHandlesForTld(db, tld, communityId), []);
+
+        const resumed = await restart(narrowed).runOnce();
+        assert.equal(resumed.projection.blockHash, safe.hash);
+        assert.equal(resumed.publish.action, "patched");
+        assert.deepEqual(records("manual"), [["A", "192.0.2.7"]]);
+        assert.deepEqual(records("harbortxt"), [["TXT", '"keep"']]);
+        assert.deepEqual(await intents(), []);
+        assert.deepEqual([records("newroute"), records("customonly")], [
+          [["A", "203.0.113.56"]], [["TXT", '"changed"']],
+        ]);
+        assert.equal((await restart(narrowed).runOnce()).publish.action, "unchanged");
+      }
+    }
+  });
+}
