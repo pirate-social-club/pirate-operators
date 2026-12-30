@@ -1,7 +1,8 @@
 import { createSignal, onCleanup, Show } from "solid-js";
 import { deviceRunsVerifierApp, verifierAppStore, type VerifierAppStore } from "../lib/verifier-device.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
-import { memberFetch } from "../live/member-service.ts";
+import { memberFetch, namedChatLease, publicService } from "../live/member-service.ts";
+import { recheckSessionOn401 } from "../live/session-recheck.ts";
 import type { VerifyDevice } from "../verification/verify-sheet.tsx";
 import type { ShellIntegrations } from "./interfaces.ts";
 import { commentWait, DiscussionSessionExpired, discussionTransport, ScanEnded } from "./song-discussion-client.ts";
@@ -18,6 +19,8 @@ export interface SongVerificationFixture {
 const askEvery = 1500, askAtMost = 12_000;
 /** Longer than the server gives the provider and its verifier together. */
 const answerLimit = 35_000;
+/** Own bound for re-syncing a rotated .eth session marker after a failed pageshow refresh. */
+const recheckLimit = 10_000;
 /** An app that opens covers the page well before this, as for a prize. */
 const appOpenLimit = 2500;
 
@@ -81,6 +84,22 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
     scope.signal.addEventListener("abort", abandon, { once: true });
     if (source === "member") window.addEventListener("pirate-address-lost", abandon, { signal: controller.signal });
 
+    const ensureMarker = async (signal: AbortSignal) => {
+      if (source !== "member" || !publicService || !globalThis.window?.pirateAddressGuard) return true;
+      if (namedChatLease(scope.csrf)) return true;
+      await new Promise<void>(resolve => {
+        if (signal.aborted) return resolve();
+        const done = () => {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", done);
+          resolve();
+        };
+        const timer = setTimeout(done, recheckLimit);
+        signal.addEventListener("abort", done, { once: true });
+        void recheckSessionOn401().finally(done);
+      });
+      return !signal.aborted && !!namedChatLease(scope.csrf);
+    };
     const request = (verification: "open" | "poll" | "cancel", signal: AbortSignal) =>
       memberFetch(`/api/posts/${scope.postId}/engagement`, {
         method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error", signal,
@@ -98,11 +117,17 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
       // Ignore the outstanding poll even if the transport ignores abort.
       // The cancel response can still tell us that the session ended.
       cancelUntil = Date.now() + 5000;
-      cancelTimer = setTimeout(abandon, 5000);
-      void request("cancel", scope.signal).then(response => {
-        if (response.status === 401) fail(new DiscussionSessionExpired());
-        else abandon();
-      }, abandon);
+      const cancelStop = new AbortController();
+      const onScopeAbort = () => cancelStop.abort();
+      scope.signal.addEventListener("abort", onScopeAbort, { once: true });
+      cancelTimer = setTimeout(() => { cancelStop.abort(); abandon(); }, 5000);
+      void ensureMarker(cancelStop.signal).then(synced => {
+        if (!synced) return abandon();
+        return request("cancel", cancelStop.signal).then(response => {
+          if (response.status === 401) fail(new DiscussionSessionExpired());
+          else abandon();
+        });
+      }, abandon).finally(() => scope.signal.removeEventListener("abort", onScopeAbort));
     };
     const complete = () => { finish(); resolve(true); };
     // A question that got no answer says nothing about the scan, so it is asked again
@@ -114,9 +139,11 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
       const limit = setTimeout(() => question.abort(), answerLimit);
       let status = 0, body: { state?: unknown; error?: unknown } | undefined;
       try {
-        const response = await request("poll", question.signal);
-        status = response.status;
-        body = await response.json();
+        if (await ensureMarker(question.signal)) {
+          const response = await request("poll", question.signal);
+          status = response.status;
+          body = await response.json();
+        }
       } catch { /* lost, or cut off part-way */ }
       clearTimeout(limit);
       if (asking !== question || controller.signal.aborted || !scope.current()) return;
@@ -133,6 +160,10 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
       poll = setTimeout(() => void ask(), Math.min(askEvery * 2 ** missed, askAtMost));
     };
     const open = async () => {
+      if (!await ensureMarker(controller.signal)) {
+        if (controller.signal.aborted || !scope.current()) return;
+        throw new Error("Verification unavailable");
+      }
       const response = await request("open", controller.signal);
       if (controller.signal.aborted || !scope.current()) return;
       if (response.status === 401) throw new DiscussionSessionExpired();
@@ -159,6 +190,7 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
         void ask();
       };
       document.addEventListener("visibilitychange", again, { signal: controller.signal });
+      window.addEventListener("pageshow", again, { signal: controller.signal });
       window.addEventListener("online", again, { signal: controller.signal });
       await ask();
     };
