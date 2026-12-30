@@ -49,6 +49,7 @@ export interface CommunityPackageDanceRenderer {
   renderTimeoutMs?: number;
   ipfsTimeoutMs?: number;
   ipfsGateways?: readonly string[];
+  onRestart?: () => void;
 }
 
 export interface SupervisedDanceRenderer {
@@ -302,6 +303,7 @@ export async function superviseCommunityDanceRenderer(options: {
       if (child === proc) child = null;
       if (closing) return;
       restarts++;
+      options.onRestart?.();
       process.stderr.write(
         JSON.stringify({
           event: "community-dance-renderer-restarting",

@@ -57,6 +57,61 @@ const items = (withAddress = true) => [
   { kind: "phone_certificate_late", id: "6", at: Date.now() - 300_000 },
 ];
 
+test("early fee balance and program restart warnings render in English and Arabic with plain words and Copy address", async () => {
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  const earlyItems = [
+    { kind: "fee_balance_low", id: "posting:1", at: Date.now() - 60_000, role: "posting", remaining: 4, account: drawingAddress },
+    { kind: "fee_balance_low", id: "drawing:1", at: Date.now() - 120_000, role: "drawing", remaining: 1 },
+    { kind: "program_restarting", id: "site:2026-12-30", at: Date.now() - 180_000, program: "site", reason: "restarting" },
+    { kind: "program_restarting", id: "web_server:2026-12-30", at: Date.now() - 240_000, program: "web_server", reason: "restarting" },
+    { kind: "program_restarting", id: "dance_renderer:2026-12-30", at: Date.now() - 300_000, program: "dance_renderer", reason: "oom" },
+    { kind: "program_restarting", id: "storage_node:2026-12-30", at: Date.now() - 360_000, program: "storage_node", reason: "oom" },
+  ];
+  vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: earlyItems }));
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(6));
+
+  const rows = Array.from(host.querySelectorAll("li"));
+  const texts = rows.map((li) => li.querySelector("span.flex-1")!.textContent!.trim());
+  expect(texts).toEqual([
+    `The posting account has enough ETH for about 4 more posts. Add ETH to ${drawingAddress} before it runs out. 1m`,
+    "The drawing account has enough ETH for about 1 more drawing. Add ETH to it before it runs out. 2m",
+    "The site restarted several times in the last hour; ask your server operator to check its log. 3m",
+    "The web server restarted several times in the last hour; ask your server operator to check its log. 4m",
+    "The dance video maker ran out of memory and stopped; ask your server operator to check server memory. 5m",
+    "The storage node ran out of memory and stopped; ask your server operator to check server memory. 6m",
+  ]);
+  const copyButton = rows[0]!.querySelector("button")!;
+  expect(copyButton.textContent?.trim()).toBe("Copy address");
+  copyButton.click();
+  await vi.waitFor(() => expect(copyButton.textContent?.trim()).toBe("Copied"));
+  expect(writeText).toHaveBeenCalledWith(drawingAddress);
+  for (const text of texts) {
+    expect(text).not.toMatch(/\.service|pirate|fee_balance_low|program_restarting/i);
+  }
+
+  dispose();
+  document.body.replaceChildren();
+  history.replaceState(null, "", "/?lang=ar");
+  const arHost = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, arHost);
+  await vi.waitFor(() => expect(arHost.querySelectorAll('li span[lang="ar"][dir="rtl"]').length).toBe(6));
+  const arTexts = Array.from(arHost.querySelectorAll('li span[lang="ar"][dir="rtl"]')).map((el) => el.textContent!.trim());
+  expect(arTexts).toEqual([
+    `يكفي رصيد ETH في حساب النشر لحوالي 4 منشورات إضافية. أضف ETH إلى ${drawingAddress} قبل نفاده. 1m`,
+    "يكفي رصيد ETH في حساب السحب لحوالي 1 سحوبات إضافية. أضف ETH إليه قبل نفاده. 2m",
+    "أعاد الموقع التشغيل عدة مرات خلال الساعة الماضية؛ اطلب من مشغّل الخادم مراجعة السجل. 3m",
+    "أعاد خادم الويب التشغيل عدة مرات خلال الساعة الماضية؛ اطلب من مشغّل الخادم مراجعة السجل. 4m",
+    "نفدت الذاكرة وتوقّف صانع فيديو الرقص؛ اطلب من مشغّل الخادم التحقّق من ذاكرة الخادم. 5m",
+    "نفدت الذاكرة وتوقّف عقدة التخزين؛ اطلب من مشغّل الخادم التحقّق من ذاكرة الخادم. 6m",
+  ]);
+  for (const text of arTexts) {
+    expect(text).not.toMatch(/\.service|pirate|fee_balance_low|program_restarting/i);
+  }
+});
+
 test("first-week owner bell notices render clearly in English with rewards link, copyable drawing address, and no raw codes", async () => {
   const writeText = vi.fn(async () => {});
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });

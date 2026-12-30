@@ -56,6 +56,10 @@ export type CommunityNotification = Readonly<{ id: string; at: number }> &
     | Readonly<{ kind: "song_check_waiting" }>
     /** Only for the operator: the certificate that phones need for the .eth page was not renewed in time. */
     | Readonly<{ kind: "phone_certificate_late" }>
+    /** Only for the operator: a fee account is running low before it empties. */
+    | Readonly<{ kind: "fee_balance_low"; role: "posting" | "drawing"; remaining: number; account?: string }>
+    /** Only for the operator: a host program kept restarting or ran out of memory. */
+    | Readonly<{ kind: "program_restarting"; program: "site" | "web_server" | "dance_renderer" | "storage_node"; reason: "restarting" | "oom" }>
   );
 /** GET /api/notifications: the signed-in member's own list. What the operator must act on
  * comes first, then the rest, each newest first. */

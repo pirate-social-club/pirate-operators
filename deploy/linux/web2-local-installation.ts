@@ -255,6 +255,7 @@ export interface Web2InstallationHostInputs {
     originalNativeDigest: string;
   };
   checkVacancy?(plan: Web2InstallPlan, created: boolean): Promise<void>;
+  onProgramRestart?(program: "site" | "web_server", options?: { oom?: boolean }): void;
   signProfile(
     body: Web2InstallPlan,
     generation: number,
@@ -856,11 +857,20 @@ export async function createWeb2Installation(
         key: spec.key, byHand, exitCode: Number(actual.State.ExitCode),
         outOfMemory: actual.State.OOMKilled === true,
       };
-      if (openStop !== startedAt + byHand) logAppEvent("web2-app-stopped", facts);
+      if (openStop !== startedAt + byHand) {
+        logAppEvent("web2-app-stopped", facts);
+        if (!byHand && !activating && !closed) {
+          selected.onProgramRestart?.("site", { oom: actual.State.OOMKilled === true });
+        }
+      }
       openStop = startedAt + byHand;
       // Every round says it, because the records of earlier rounds are removed.
       await round.record("web2-app-stopped", { ...facts, id: String(actual.Id), startedAt, restarts });
       if (byHand) return "stopped_by_hand" as const;
+    }
+    const ingressDown = Boolean(edge && edge.exited());
+    if (ingressDown && !closed) {
+      selected.onProgramRestart?.("web_server");
     }
     const scope = createInstalledArtifactVerificationScope();
     const { body, originalBody } = selected.activeUpgrade

@@ -63,13 +63,53 @@ export async function hasCacheWriteBackRoom(room: MediaRoom | undefined, bytes: 
   }
 }
 
+/** Programs watched on the host for repeated restarts or OOM kills. */
+export type WatchedProgram = "site" | "web_server" | "dance_renderer" | "storage_node";
+export type ProgramRestartReason = "restarting" | "oom";
+export interface ProgramRestartNotice {
+  readonly program: WatchedProgram;
+  readonly reason: ProgramRestartReason;
+  readonly since: number;
+  readonly day: string;
+}
+const WATCHED_PROGRAMS = new Set<string>(["site", "web_server", "dance_renderer", "storage_node"]);
+const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+function parseProgramRestarts(raw: unknown): ProgramRestartNotice[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const items: ProgramRestartNotice[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const { program, reason, since, day } = entry as Record<string, unknown>;
+    if (
+      typeof program === "string" &&
+      WATCHED_PROGRAMS.has(program) &&
+      (reason === "restarting" || reason === "oom") &&
+      typeof since === "number" &&
+      Number.isSafeInteger(since) &&
+      since > 0 &&
+      typeof day === "string" &&
+      DAY_PATTERN.test(day)
+    ) {
+      items.push({
+        program: program as WatchedProgram,
+        reason,
+        since,
+        day,
+      });
+    }
+  }
+  return items.length ? items : undefined;
+}
+
 /** `bytes`: for a Live that is paid or on air, which may use what uploads leave.
  * `uploads`: for everything new. `below`: how much of the reserve itself is used up. `writerFull`: the Swarm
  * writer on this server has no room left on its own disk. `writerUnknown`: one
  * is there, and does not say that it can take a Live. `ensOverdue`: the page at the .eth
  * name was not renewed for two days. `copyOverdue`: no complete backup copy left for two days.
- * `phoneCertificateLateAt`: since when the certificate for phones should have been renewed. */
-export interface MediaDisk { bytes: number; uploads: number; below: number; writerFull?: true; writerUnknown?: true; ensOverdue?: true; copyOverdue?: true; storagePlanFullAt?: number; storageWaitingAt?: number; phoneCertificateLateAt?: number }
+ * `phoneCertificateLateAt`: since when the certificate for phones should have been renewed.
+ * `programRestarts`: host programs restarting repeatedly or ended for want of memory. */
+export interface MediaDisk { bytes: number; uploads: number; below: number; writerFull?: true; writerUnknown?: true; ensOverdue?: true; copyOverdue?: true; storagePlanFullAt?: number; storageWaitingAt?: number; phoneCertificateLateAt?: number; programRestarts?: readonly ProgramRestartNotice[] }
 export const mediaDisk = (free: number, databases: number): MediaDisk =>
   ({ bytes: Math.max(0, free - DISK_RESERVE), uploads: Math.max(0, free - uploadsLeave(databases)), below: Math.max(0, DISK_RESERVE - free) });
 
@@ -85,13 +125,15 @@ export async function readMediaDisk(host: MediaHost, origin: string, waitMs = 2_
       new Request(origin + MEDIA_ROOM_PATH, { signal: AbortSignal.timeout(waitMs) }),
     );
     if (response?.status !== 200) return undefined;
-    const { bytes, uploads, below, writerFull, writerUnknown, ensOverdue, copyOverdue, storagePlanFullAt, storageWaitingAt, phoneCertificateLateAt } = (await response.json()) as Record<string, unknown>;
+    const { bytes, uploads, below, writerFull, writerUnknown, ensOverdue, copyOverdue, storagePlanFullAt, storageWaitingAt, phoneCertificateLateAt, programRestarts } = (await response.json()) as Record<string, unknown>;
+    const parsedRestarts = parseProgramRestarts(programRestarts);
     return size(bytes) ? { bytes, uploads: size(uploads) ? uploads : bytes, below: size(below) ? below : 0, ...(writerFull === true ? { writerFull } : {}),
       ...(writerUnknown === true ? { writerUnknown } : {}), ...(ensOverdue === true ? { ensOverdue } : {}),
       ...(copyOverdue === true ? { copyOverdue } : {}),
       ...(typeof storagePlanFullAt === "number" && Number.isSafeInteger(storagePlanFullAt) && storagePlanFullAt > 0 ? { storagePlanFullAt } : {}),
       ...(typeof storageWaitingAt === "number" && Number.isSafeInteger(storageWaitingAt) && storageWaitingAt > 0 ? { storageWaitingAt } : {}),
-      ...(size(phoneCertificateLateAt) && phoneCertificateLateAt > 0 ? { phoneCertificateLateAt } : {}) } : undefined;
+      ...(size(phoneCertificateLateAt) && phoneCertificateLateAt > 0 ? { phoneCertificateLateAt } : {}),
+      ...(parsedRestarts ? { programRestarts: parsedRestarts } : {}) } : undefined;
   } catch {
     return undefined;
   }

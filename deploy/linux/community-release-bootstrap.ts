@@ -26,6 +26,7 @@ import { communityReleaseService } from "./community-release-service.ts";
 import { listenCommunityRelease } from "./community-release-socket.ts";
 import { ensRenewalOverdue } from "./community-ens-overdue.ts";
 import { backupCopyOverdue } from "./community-copy-status.ts";
+import type { ProgramRestartNotice } from "../../packages/community-media/room.ts";
 import { phoneCertificateLateAt } from "./phone-certificate.ts";
 
 type VaultInputs = Parameters<typeof openCommunityMediaVault>[0];
@@ -45,6 +46,8 @@ export async function openInstalledCommunityStorage(
   /** The release files the service start has read. Without it, every request
    * on an upgraded site reads all of them, several times. */
   verificationScope?: InstalledArtifactVerificationScope,
+  /** Cached host program restart/OOM notices. */
+  programRestarts?: () => readonly ProgramRestartNotice[],
 ) {
   const policy = verifyRecord(binding.policy, binding.trust),
     { installationId, ingress } = policy;
@@ -221,6 +224,7 @@ export async function openInstalledCommunityStorage(
       () => pins.storagePlanFull(),
       () => pins.storageWaiting(),
       ingress?.phone && (() => phoneCertificateLateAt(ingress.dataDirectory, ingress.phone!.ipv4)),
+      programRestarts,
     );
     return {
       vault,

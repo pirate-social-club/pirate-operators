@@ -79,6 +79,7 @@ import {
 } from "./web2-profile-authority.ts";
 
 import { openInstalledCommunityStorage, type CommunityPackageStorage } from "./community-release-bootstrap.ts";
+import { createProgramWatch } from "./program-watch.ts";
 import { repairWeb2ConfigurationPins } from "./web2-configuration-pin-repair.ts";
 import { openInstalledCommunitySpeech, type CommunityPackageSpeech } from "./community-speech-bootstrap.ts";
 import { fetchCommunitySpeechSocket } from "./community-speech-socket.ts";
@@ -292,6 +293,7 @@ export async function createWeb2BootstrapInstallation(
   signal?: AbortSignal,
   verificationScope?: InstalledArtifactVerificationScope,
   staleSafeWait?: Web2ServiceStaleSafeWaitOptions,
+  onProgramRestart?: (program: "site" | "web_server", options?: { oom?: boolean }) => void,
 ) {
   const { bindingDirectory, retiredBindingPolicyFile, retiredBindingPolicyDigest } = inputs.policy.body;
   const recoveryPolicy = { bindingDirectory, retiredBindingPolicyFile, retiredBindingPolicyDigest };
@@ -362,7 +364,11 @@ export async function createWeb2BootstrapInstallation(
         const scope = createInstalledArtifactVerificationScope();
         const draft = linuxWeb2DraftFrom(value);
         const host = await binder.bind(draft, reselection, scope);
-        installation ??= await createWeb2Installation(host, signal, scope);
+        installation ??= await createWeb2Installation(
+          onProgramRestart ? { ...host, onProgramRestart } : host,
+          signal,
+          scope,
+        );
         const plan = await installation.prepare(draft, undefined, scope);
         await installation.openPublicAddress({ planId: plan.planId, planDigest: plan.planDigest }, scope);
         return plan;
@@ -517,7 +523,11 @@ export async function createWeb2BootstrapInstallation(
               scope,
             );
             if (host) {
-              installation ??= await createWeb2Installation(host, signal, scope);
+              installation ??= await createWeb2Installation(
+                onProgramRestart ? { ...host, onProgramRestart } : host,
+                signal,
+                scope,
+              );
               if (fence) {
                 // A completed prepare or interrupted binding does not approve a start.
                 // If an intent exists the Wizard must retain approval for this exact successor.
@@ -704,6 +714,7 @@ export async function openForegroundInstallation(
   signal?: AbortSignal,
   verificationScope?: InstalledArtifactVerificationScope,
   staleSafeWait?: Web2ServiceStaleSafeWaitOptions,
+  onProgramRestart?: (program: "site" | "web_server", options?: { oom?: boolean }) => void,
 ) {
   try {
     signal?.throwIfAborted();
@@ -719,6 +730,7 @@ export async function openForegroundInstallation(
       signal,
       bindingScope,
       staleSafeWait,
+      onProgramRestart,
     );
   } catch (error) {
     const cleanup = () => inputs.closeControl();
@@ -806,6 +818,9 @@ export async function launchWeb2LocalInstallation(
   // this, and no failure in it reaches the start.
   void (async () => clearCopyWork(inputs.binding.policy.body.target.stateRoot))().catch(() => {});
   const hadRenewalCutover = inputs.resumeRenewalCutover !== undefined;
+  const programWatch = createProgramWatch({
+    writerBeside: inputs.binding.policy.body.ingress?.writer !== undefined,
+  });
   // The renderer needs only the verified release and the lease, so it starts
   // while the installation is checked. After an interrupted renewal it waits:
   // that recovery comes before everything else.
@@ -813,7 +828,10 @@ export async function launchWeb2LocalInstallation(
     ? openInstalledCommunityDanceRenderer(
         runtime.wizardDirectory,
         inputs.binding,
-        inputs.communityDanceRenderer,
+        {
+          ...inputs.communityDanceRenderer,
+          onRestart: () => programWatch.recordRestart("dance_renderer"),
+        },
         // systemd restarts the permanent unit, but not the attended one.
         process.env.PIRATE_WEB2_ATTENDED === "1"
           ? { attempts: ONE_SHOT_DANCE_RENDERER_START_ATTEMPTS, signal }
@@ -830,6 +848,7 @@ export async function launchWeb2LocalInstallation(
       {
         ...inputs,
         async closeControl() {
+          programWatch.close();
           await closeRenderer();
           await inputs.closeControl();
         },
@@ -837,6 +856,8 @@ export async function launchWeb2LocalInstallation(
       runtime.wizardDirectory,
       signal,
       hadRenewalCutover ? undefined : startupScope,
+      undefined,
+      (program, opts) => programWatch.recordRestart(program, opts),
     ),
     secret = randomBytes(32);
   let storage: Awaited<ReturnType<typeof openInstalledCommunityStorage>> | undefined;
@@ -846,7 +867,7 @@ export async function launchWeb2LocalInstallation(
     | Awaited<ReturnType<typeof openInstalledCommunityEnsMirror>>
     | undefined;
   try {
-    if (inputs.communityStorage) storage = await openInstalledCommunityStorage(runtime.wizardDirectory, inputs.binding, inputs.communityStorage, startupScope);
+    if (inputs.communityStorage) storage = await openInstalledCommunityStorage(runtime.wizardDirectory, inputs.binding, inputs.communityStorage, startupScope, () => programWatch.active());
     if (inputs.communitySpeech) {
       speech = await openInstalledCommunitySpeech(
         runtime.wizardDirectory,

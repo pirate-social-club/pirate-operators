@@ -27,6 +27,26 @@ const copy = {
       "A song has waited over an hour for its check; ask your server operator to look into it.",
     phone_certificate_late:
       "The certificate for your .eth page on phones wasn’t renewed in time. When it runs out, the page stops working on phones; ask your server operator to check port 80.",
+    fee_balance_low: (role: "posting" | "drawing", remaining: number, account?: string) => {
+      const label = role === "posting" ? "posting" : "drawing";
+      const unit = role === "posting"
+        ? (remaining === 1 ? "post" : "posts")
+        : (remaining === 1 ? "drawing" : "drawings");
+      return account
+        ? `The ${label} account has enough ETH for about ${remaining} more ${unit}. Add ETH to ${account} before it runs out.`
+        : `The ${label} account has enough ETH for about ${remaining} more ${unit}. Add ETH to it before it runs out.`;
+    },
+    program_restarting: (program: "site" | "web_server" | "dance_renderer" | "storage_node", reason: "restarting" | "oom") => {
+      const name = {
+        site: "The site",
+        web_server: "The web server",
+        dance_renderer: "The dance video maker",
+        storage_node: "The storage node",
+      }[program];
+      return reason === "oom"
+        ? `${name} ran out of memory and stopped; ask your server operator to check server memory.`
+        : `${name} restarted several times in the last hour; ask your server operator to check its log.`;
+    },
   },
   ar: {
     prize_claimed: (amount: string, namedPage: boolean) =>
@@ -49,6 +69,24 @@ const copy = {
       "تنتظر أغنية فحصها منذ أكثر من ساعة؛ اطلب من مشغّل الخادم التحقّق من ذلك.",
     phone_certificate_late:
       "لم تُجدَّد شهادة صفحتك على .eth للهواتف في الوقت المناسب. عند انتهائها ستتوقّف الصفحة عن العمل على الهواتف؛ اطلب من مشغّل الخادم التحقّق من المنفذ 80.",
+    fee_balance_low: (role: "posting" | "drawing", remaining: number, account?: string) => {
+      const label = role === "posting" ? "النشر" : "السحب";
+      const unit = role === "posting" ? "منشورات" : "سحوبات";
+      return account
+        ? `يكفي رصيد ETH في حساب ${label} لحوالي ${remaining} ${unit} إضافية. أضف ETH إلى ${account} قبل نفاده.`
+        : `يكفي رصيد ETH في حساب ${label} لحوالي ${remaining} ${unit} إضافية. أضف ETH إليه قبل نفاده.`;
+    },
+    program_restarting: (program: "site" | "web_server" | "dance_renderer" | "storage_node", reason: "restarting" | "oom") => {
+      const name = {
+        site: "الموقع",
+        web_server: "خادم الويب",
+        dance_renderer: "صانع فيديو الرقص",
+        storage_node: "عقدة التخزين",
+      }[program];
+      return reason === "oom"
+        ? `نفدت الذاكرة وتوقّف ${name}؛ اطلب من مشغّل الخادم التحقّق من ذاكرة الخادم.`
+        : `أعاد ${name} التشغيل عدة مرات خلال الساعة الماضية؛ اطلب من مشغّل الخادم مراجعة السجل.`;
+    },
   },
 } as const;
 
@@ -92,5 +130,18 @@ export function firstWeekNoticeRow(
     return { ...shared, tone: "problem", text: text.song_check_waiting };
   if (item.kind === "phone_certificate_late")
     return { ...shared, tone: "problem", text: text.phone_certificate_late };
+  if (item.kind === "fee_balance_low")
+    return {
+      ...shared,
+      tone: "problem",
+      text: text.fee_balance_low(item.role, item.remaining, item.account),
+      ...(item.account && options?.copyAction ? { action: options.copyAction(item.account, shared.id) } : {}),
+    };
+  if (item.kind === "program_restarting")
+    return {
+      ...shared,
+      tone: "problem",
+      text: text.program_restarting(item.program, item.reason),
+    };
   return null;
 }
