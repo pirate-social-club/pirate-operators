@@ -1893,3 +1893,77 @@ test("stalled Retry comments and More comments free at 35s, keep draft and loade
     vi.useRealTimers();
   }
 });
+
+test("stalled Refresh comments shows usable Retry comments at 35s, keeps draft, and recovers on next read", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    let reads = 0;
+    let resolveStalled!: () => void;
+    const existingComment = {
+      id: "b".repeat(64), parentId: null, authorId, handle: "crew", body: "Visible row",
+      createdAt: 1800000000000, score: 3, viewerVote: null, voteVersion: 0, moderation: null,
+    };
+    const transport: typeof fetch = async () => {
+      reads++;
+      if (reads === 2) {
+        await new Promise<void>(resolve => { resolveStalled = resolve; });
+        return Response.json({
+          communityId, postId, viewer: { authorId, access: "verified" },
+          score: 999, viewerVote: null, voteVersion: 0,
+          comments: [{ ...existingComment, id: "e".repeat(64), body: "Late restart row" }],
+          commentCount: 1, nextCursor: null,
+        });
+      }
+      return Response.json({
+        communityId, postId, viewer: { authorId, access: "verified" },
+        score: reads === 1 ? 3 : 8, viewerVote: null, voteVersion: 0,
+        comments: [existingComment], commentCount: 1, nextCursor: null,
+      });
+    };
+    vi.stubGlobal("fetch", transport);
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => (
+      <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+        feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+        study karaoke publisher={false} canSignIn rewards={false} offers={null}
+        session={{ authorId, csrf: "csrf-1" } as CommunitySessionView}
+        context={() => { throw new Error("unexpected feature"); }}
+        onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+    ), host);
+    const button = (label: string) => [...host.querySelectorAll<HTMLButtonElement>("button")]
+      .find(b => (b.getAttribute("aria-label") ?? b.textContent?.trim()) === label);
+    const input = () => host.querySelector<HTMLInputElement>('input[aria-label="Add a comment"]');
+
+    await vi.waitFor(() => expect(host.textContent).toContain("Visible row"));
+    await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+    input()!.value = "Keep restart draft";
+    input()!.dispatchEvent(new Event("input", { bubbles: true }));
+    await vi.waitFor(() => expect(button("Refresh comments")?.disabled).toBe(false));
+
+    // Tap Refresh comments (restart) -> read 2 stalls -> after 35 s Retry comments is visible and usable.
+    button("Refresh comments")!.click();
+    await vi.waitFor(() => expect(reads).toBe(2));
+    await vi.advanceTimersByTimeAsync(35_000);
+    flush();
+    expect(host.textContent).not.toContain("Visible row");
+    expect(button("Retry comments")?.disabled).toBe(false);
+    expect(host.textContent).toContain("Couldn’t load comments.");
+
+    // A late answer from the timed-out restart changes nothing.
+    resolveStalled();
+    await Promise.resolve();
+    await Promise.resolve();
+    flush();
+    expect(host.textContent).not.toContain("Late restart row");
+    expect(button("Retry comments")?.disabled).toBe(false);
+
+    // Next read via Retry comments restores the rows and keeps the draft.
+    button("Retry comments")!.click();
+    await vi.waitFor(() => expect(host.textContent).toContain("Visible row"));
+    await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+    expect(input()!.value).toBe("Keep restart draft");
+    expect(host.textContent).toContain("8");
+  } finally {
+    vi.useRealTimers();
+  }
+});
