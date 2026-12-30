@@ -3852,15 +3852,22 @@ describe("HandlesPage", () => {
   );
 
   const mountPolicyChange = async (
-    outcome: "superseded" | "pending" | "signed" | "consumed" | "newer" | "budget_exhausted" | "lost",
+    outcome: "superseded" | "pending" | "signed" | "consumed" | "newer" | "budget_exhausted" | "lost"
+      | "delayed" | "later" | "lost-pending" | "lost-retry",
     onSubmit = false,
   ) => {
     vi.useFakeTimers();
     const nextId = "0x" + "78".repeat(32);
     const superseded = makeClaim({ state: "superseded" });
     let lostReply = false;
+    let recoveryReads = 0;
+    let releaseHoldings: (() => void) | undefined;
     let claim: MemberNameClaimView | null = null;
     let changed = false;
+    const openTlds = () => [
+      ...(changed && outcome === "later" ? [{ tld: "lights", claimsEnabled: true, order: 0 }] : []),
+      { tld: "harbor", claimsEnabled: true, order: 1 },
+    ];
     const policyChanged = () => {
       changed = true;
       if (outcome === "signed") claim = makeClaim();
@@ -3874,28 +3881,45 @@ describe("HandlesPage", () => {
       if (path === "/api/pirate-names/tlds") {
         return jsonResponse({
           schema: "pirate.v4-name-tlds/1",
-          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+          tlds: openTlds(),
         });
       }
       if (path === "/api/pirate-names/mine") {
+        // A policy lookup outage briefly hides supersession before the fresh POST settles.
+        let perTld = changed && outcome !== "pending" ? superseded : claim;
+        if (lostReply && (outcome === "lost-pending" || outcome === "lost-retry")) {
+          recoveryReads += 1;
+          if (recoveryReads === 1) claim = makeClaim({ transactionHash: null });
+          else if (outcome === "lost-pending") claim = makeClaim({ requestId: nextId, state: "consumed" });
+          else if (claim?.state === "pending") claim = superseded;
+          perTld = claim;
+        }
         return jsonResponse({
           schema: "pirate.v4-name-mine/1",
           tld: "harbor",
           claim,
-          tlds: [{ tld: "harbor", claimsEnabled: true, claim: changed && outcome !== "pending" ? superseded : claim }],
+          tlds: openTlds().map((entry) => ({ ...entry, claim: entry.tld === "harbor" ? perTld : null })),
         });
       }
       if (path === "/api/pirate-names/holdings") {
+        if (outcome === "delayed" && changed && !releaseHoldings) {
+          return new Promise<Response>((resolve) => {
+            releaseHoldings = () => resolve(jsonResponse(makeHoldings([])));
+          });
+        }
         return jsonResponse(makeHoldings(claim?.state === "consumed" ? [makeHolding()] : []));
       }
-      if (path === "/api/pirate-names/quote") return jsonResponse(makeQuote({ royaltyBps: changed ? 600 : 500 }));
+      if (path === "/api/pirate-names/quote") {
+        const tld = new URLSearchParams(req.url.split("?")[1]).get("tld")!;
+        return jsonResponse(makeQuote({ tld, royaltyBps: changed ? 600 : 500 }));
+      }
       if (path === "/api/pirate-names/claims") {
         if (!claim) {
           claim = makeClaim({ transactionHash: null });
           return onSubmit ? policyChanged() : jsonResponse({ error: "service_unavailable" }, 503);
         }
         if (outcome === "budget_exhausted") return jsonResponse({ error: outcome }, 409);
-        if (outcome === "lost" && !lostReply) {
+        if (outcome.startsWith("lost") && !lostReply) {
           lostReply = true;
           throw new TypeError("lost fresh claim reply");
         }
@@ -3924,6 +3948,10 @@ describe("HandlesPage", () => {
       disposers.push(dispose);
       await advance();
       const add = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(nameText("add", {}, "en")));
+      if (outcome === "delayed" && claim) {
+        await advance(1000);
+        expect(releaseHoldings).toBeDefined();
+      }
       add!.click();
       flush();
       await advance();
@@ -3950,7 +3978,7 @@ describe("HandlesPage", () => {
       await open();
       await advance(1000);
     }
-    return { advance, click, input, posts, quotes, resumes, requests, nextId, open };
+    return { advance, click, input, posts, quotes, resumes, requests, nextId, open, releaseHoldings };
   };
 
   test.each(["superseded", "budget_exhausted"] as const)(
@@ -3978,8 +4006,47 @@ describe("HandlesPage", () => {
     },
   );
 
-  test("a lost fresh POST retries its own key when /mine still shows the superseded request", async () => {
-    const page = await mountPolicyChange("lost");
+  test("opening during delayed holdings never resumes a request already seen as superseded", async () => {
+    const page = await mountPolicyChange("delayed");
+    expect(page.resumes()).toHaveLength(1);
+    page.releaseHoldings!();
+    await page.advance(5000);
+    expect(page.input()?.value).toBe("nightowl");
+    expect(page.quotes()).toHaveLength(2);
+    expect(page.posts()).toHaveLength(1);
+    expect(page.resumes()).toHaveLength(1);
+  });
+
+  test("a lost fresh POST rechecks the account when the prior request briefly reads unsigned pending", async () => {
+    const page = await mountPolicyChange("lost-pending");
+    await page.click("tryAgain");
+    await page.click("claim");
+    const recovery = page.requests.slice(page.requests.indexOf(page.posts()[1]) + 1);
+    expect(recovery.filter((r) => r.url.endsWith("/mine"))).toHaveLength(1);
+    await page.advance(5000);
+    expect(page.resumes()).toHaveLength(1);
+    expect(page.posts()).toHaveLength(2);
+    expect(document.body.textContent).toContain(nameText("ready", {}, "en"));
+  });
+
+  test("reload restores the sole superseded choice on the second open TLD and waits for a click", async () => {
+    const page = await mountPolicyChange("later", true);
+    disposers.pop()!();
+    document.body.replaceChildren();
+    await page.open();
+    await page.advance(5000);
+    expect(page.input()?.value).toBe("nightowl");
+    const radios = document.body.querySelectorAll<HTMLInputElement>("input[type='radio']");
+    expect(radios[1].checked).toBe(true);
+    expect(page.quotes().slice(1).filter((r) => r.url.includes("tld=harbor"))).toHaveLength(1);
+    expect(page.resumes()).toHaveLength(0);
+    expect(page.posts()).toHaveLength(1);
+    await page.click("claim");
+    expect(page.posts()[1].body).toMatchObject({ tld: "harbor", label: "nightowl", maxRoyaltyBps: 600 });
+  });
+
+  test.each(["lost", "lost-retry"] as const)("a lost fresh POST retries its own key when /mine shows the superseded request (%s)", async (outcome) => {
+    const page = await mountPolicyChange(outcome);
     await page.click("tryAgain");
     await page.click("claim");
     await page.advance(5000);

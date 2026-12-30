@@ -289,6 +289,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
   let sessionRunId = 0;
   let followSeq = 0;
   let activeRequestId: string | null = null;
+  let priorRequestId: string | null = null;
   let activeClaimTld: string | null = null;
   let followingUnsigned = false;
   let waitingForHoldings = false;
@@ -360,6 +361,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
       slowTimer = undefined;
     }
     activeRequestId = null;
+    priorRequestId = null;
     activeClaimTld = null;
     followingUnsigned = false;
     waitingForHoldings = false;
@@ -848,10 +850,13 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     startStatusPolling(claim, runId);
   };
 
+  const isPriorUnsigned = (claim: MemberNameClaimView) =>
+    claim.requestId === priorRequestId && isUnsignedPending(claim) &&
+    !observedSignedClaimKeys.has(claimKey(claim.tld, claim.requestId));
+
   const recoverAfterAmbiguousSubmit = (
     input: SubmitFreeClaimInput,
     fromAlreadyClaimed: boolean,
-    priorRequestId: string | null,
     failIfMissingOnMine = false,
   ) => {
     if (disposed || !active) return;
@@ -874,13 +879,26 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
           options.onMineObserved?.(mine);
         }
         const found = claimForTld(mine, input.tld);
-        // A lost fresh POST can still read the previous reservation. Replay
-        // the fresh key in that case, never the older request.
+        // During a policy lookup outage the old reservation can read pending
+        // again. Keep the new submission while checking which request won.
+        if (found && isPriorUnsigned(found)) {
+          if (failIfMissingOnMine || fromAlreadyClaimed) {
+            failedTerminalRequestId = found.requestId;
+            fail(false);
+            return;
+          }
+          pollTimer = setTimeout(() => recoverAfterAmbiguousSubmit(input, false), pollIntervalMs());
+          return;
+        }
         const isPrior =
           (found?.state === "superseded" && found.requestId === priorRequestId) ||
           (found?.state === "expired-unconsumed" &&
             (found.requestId === priorRequestId || isObservedExpired(input.tld, found.requestId)));
-        if (found && !isPrior && found.label === input.label) {
+        const accountWinner = priorRequestId !== null && (found?.state === "consumed" || found?.state === "pending");
+        if (found && !isPrior && (found.label === input.label || accountWinner)) {
+          if (found.label !== input.label) {
+            setActiveDisplay({ tld: found.tld, label: displayLabelFromClaim(found, []) });
+          }
           followClaim(found);
           return;
         }
@@ -895,19 +913,19 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
         }
         // No new claim recorded yet on /mine: retry the exact same request & idempotencyKey after a pause.
         pollTimer = setTimeout(() => {
-          sendSubmit(input, priorRequestId, true);
+          sendSubmit(input, true);
         }, pollIntervalMs());
       })
       .catch((error: unknown) => {
         if (disposed || !active || runId !== sessionRunId || (current && controller !== current)) return;
         if (error instanceof MemberNamesError && error.code === "aborted") return;
         pollTimer = setTimeout(() => {
-          recoverAfterAmbiguousSubmit(input, fromAlreadyClaimed, priorRequestId, failIfMissingOnMine);
+          recoverAfterAmbiguousSubmit(input, fromAlreadyClaimed, failIfMissingOnMine);
         }, pollIntervalMs());
       });
   };
 
-  const sendSubmit = (input: SubmitFreeClaimInput, priorRequestId: string | null, isReplay = false) => {
+  const sendSubmit = (input: SubmitFreeClaimInput, isReplay = false) => {
     if (disposed || !active) return;
     const runId = sessionRunId;
     controller?.abort();
@@ -933,17 +951,12 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
             return;
           }
           // Replay refusal after a prior lost POST: check /mine once so a succeeded first POST is never reported failed.
-          recoverAfterAmbiguousSubmit(input, false, priorRequestId, true);
+          recoverAfterAmbiguousSubmit(input, false, true);
           return;
         }
         const fromAlreadyClaimed =
           error instanceof MemberNamesError && error.status === 409 && error.code === "already_claimed";
-        recoverAfterAmbiguousSubmit(
-          input,
-          fromAlreadyClaimed,
-          priorRequestId,
-          isOtherReadable4xx(error),
-        );
+        recoverAfterAmbiguousSubmit(input, fromAlreadyClaimed, isOtherReadable4xx(error));
       });
   };
 
@@ -952,18 +965,21 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     activeDisplay,
     isActive: () => active,
     isObservedExpired,
-    submit(input, displayLabel, priorRequestId = null) {
+    submit(input, displayLabel, previous = null) {
       if (active) return;
       stopWork();
+      priorRequestId = previous;
       failedTerminalRequestId = null;
       active = true;
       setActiveDisplay({ label: displayLabel, tld: input.tld });
       setPhase("waiting");
       armSlowTimer();
-      sendSubmit(input, priorRequestId);
+      sendSubmit(input);
     },
     resumePending(claim, tlds) {
       recordObservedClaim(claim);
+      // The page applies pending rows before the submitting session receives the snapshot.
+      if (active && isPriorUnsigned(claim)) return;
       if (
         !active &&
         untrack(phase) === "failed" &&
@@ -1249,10 +1265,15 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
           session.resumePending(resumed, props.tlds);
           return;
         }
+        let choice = untrack(selectedTld);
         if (!userPickedTld) {
-          setSelectedTld(pickDefaultWireTld());
+          const candidates = currentTypedLabel ? [] : wireTldNames().filter(
+            (tld) => !isTldPaused(tld) && claimForTld(fetched, tld)?.state === "superseded",
+          );
+          choice = candidates.length === 1 ? candidates[0] : pickDefaultWireTld();
+          setSelectedTld(choice);
         }
-        const previous = claimForTld(fetched, untrack(selectedTld));
+        const previous = claimForTld(fetched, choice);
         if (!currentTypedLabel && previous?.state === "superseded") {
           currentTypedLabel = displayLabelFromClaim(previous, props.tlds);
           setLabel(currentTypedLabel);
@@ -1304,9 +1325,14 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
         userPickedTld = false;
       }
 
-      // If a known pending claim is already in props.mine (and not already observed expired), resume immediately.
+      // An unsigned page snapshot can predate a supersession already seen
+      // on /mine while holdings is outstanding. Revalidate before resuming.
       const knownPending = pendingClaimFromMine(props.mine ?? untrack(mineView));
-      if (knownPending && !session.isObservedExpired(knownPending.tld, knownPending.requestId)) {
+      if (
+        knownPending &&
+        hasTransactionHash(knownPending) &&
+        !session.isObservedExpired(knownPending.tld, knownPending.requestId)
+      ) {
         setMineOpenState("ready");
         session.resumePending(knownPending, props.tlds);
         return;
