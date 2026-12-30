@@ -105,6 +105,12 @@ export interface ShellIntegrations {
   verifySongEngagement?: (scope: Readonly<{
     communityId: string; postId: string; authorId: string; csrf: string; signal: AbortSignal; command: Readonly<Command>;
     current: () => boolean;
+    /** Aborts when the member leaves the song, signs out, is blocked, or changes account. */
+    pageSignal?: AbortSignal;
+    /** Re-runs the member's original action under a fresh bounded attempt. */
+    retry?: () => Promise<void>;
+    /** Refreshes the song when a lingering expired or refused sheet is dismissed. */
+    onDismiss?: () => void;
   }>) => Promise<boolean>;
   /** Normal song action, not a declaration of recording readiness. */
   danceNavigation?: ShellDanceNavigation;

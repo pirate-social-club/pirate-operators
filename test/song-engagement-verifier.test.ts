@@ -158,7 +158,7 @@ test("discussion alone requires live enablement and restore clearance before ope
   }
 });
 
-test("a scan outlives failed and lost questions, and ends with its own five minutes", async () => {
+test("a scan outlives failed and lost questions, and ends with its own fifteen minutes", async () => {
   const { env, admission, calls, state, answer } = fixture();
   let time = 1_800_000_000_000;
   const start = time, check = songEngagementVerifier(env, admission, () => time)!;
@@ -177,6 +177,9 @@ test("a scan outlives failed and lost questions, and ends with its own five minu
     time += 60_000;
   }
   state.fault = undefined;
+  // Recorded real-bridge stand-in: GET /session/<id> returns {"status":"initialized"} while open.
+  state.status = "initialized";
+  assert.deepEqual(await ask(), { state: "pending" });
   state.status = "pending";
   assert.deepEqual(await ask(), { state: "pending" });
   // A phone that switches apps drops its question. The answer to it still counts.
@@ -188,19 +191,78 @@ test("a scan outlives failed and lost questions, and ends with its own five minu
   const asked = calls.length;
   const slow = async () => { throw new CommunityError("community_authority_unavailable", 503); };
   await assert.rejects(ask(signal, slow), /community_authority_unavailable/);
-  time = start + 299_999;
+  time = start + 899_999;
   assert.deepEqual(await ask(), { state: "complete" });
   assert.equal(calls.length, asked, "a proved scan is not asked for again");
-  assert.equal((await check({ ...command, action: "read" }, signal))?.expiresAt, start + 300_000);
+  assert.equal((await check({ ...command, action: "read" }, signal))?.expiresAt, start + 900_000);
   assert.equal(await check({ ...command, accountId: "other" }, signal), null);
-  time = start + 300_000;
+  time = start + 900_000;
   assert.equal(await check({ ...command, action: "read" }, signal), null);
   await assert.rejects(ask(), /verification_changed/);
 
   // Nor does an unanswered one last longer.
   await check.interact!(command, "open", signal, confirm);
-  time += 300_000;
+  time += 900_000;
   await assert.rejects(ask(), /verification_changed/);
+});
+
+test("bridge 404, 410, expired, and timeout end the scan at once with verification_changed", async () => {
+  for (const kind of [404, 410, "expired", "timeout"] as const) {
+    const { env, admission, state } = fixture();
+    const check = songEngagementVerifier(env, admission)!;
+    await check.interact!(command, "open", signal, confirm);
+    if (typeof kind === "number")
+      state.fault = route => route === poll ? new Response("", { status: kind }) : undefined;
+    else state.status = kind;
+    await assert.rejects(check.interact!(command, "poll", signal, confirm), /verification_changed/);
+    // The ended operation is cleared immediately.
+    state.fault = undefined;
+    state.status = "initialized";
+    await assert.rejects(check.interact!(command, "poll", signal, confirm), /verification_changed/);
+  }
+});
+
+test("server 256-entry cap evicts expired then oldest idle scan without touching opening, confirming, or proved checks", async () => {
+  const { env, admission, state, answer } = fixture();
+  let time = 1_800_000_000_000;
+  const check = songEngagementVerifier(env, admission, () => time)!;
+  state.status = "initialized";
+  const acct = (n: number) => ({ ...command, accountId: "member-" + n });
+
+  // Slot 0: proved and not yet used — must never be evicted.
+  const provedLaunch = await check.interact!(acct(0), "open", signal, confirm);
+  answer(provedLaunch.launchUrl!);
+  state.status = "completed";
+  assert.deepEqual(await check.interact!(acct(0), "poll", signal, confirm), { state: "complete" });
+  state.status = "initialized";
+
+  // Slot 1: currently inside confirm() — must never be evicted.
+  let releaseConfirm!: () => void;
+  const confirming = new Promise<void>(resolve => { releaseConfirm = resolve; });
+  const pendingConfirm = check.interact!(acct(1), "open", signal, () => confirming);
+
+  // Slots 2..255: idle pending scans (slot 2 is the oldest idle scan).
+  for (let i = 2; i < 256; i++) await check.interact!(acct(i), "open", signal, confirm);
+
+  // Opening slot 256 evicts oldest idle (slot 2), never refusing and never touching slot 0 (proved) or slot 1 (confirming).
+  await check.interact!(acct(256), "open", signal, confirm);
+  await assert.rejects(check.interact!(acct(2), "poll", signal, confirm), /verification_changed/);
+  assert.deepEqual(await check.interact!(acct(3), "poll", signal, confirm), { state: "pending" });
+  assert.deepEqual(await check.interact!(acct(256), "poll", signal, confirm), { state: "pending" });
+  assert.notEqual(await check({ ...acct(0), action: "read" }, signal), null);
+
+  // Slot 1's confirm() completes cleanly because it was never evicted.
+  releaseConfirm();
+  assert.equal((await pendingConfirm).state, "pending");
+
+  // Expired entries are evicted before idle live ones.
+  time += 900_000;
+  await check.interact!(acct(257), "open", signal, confirm);
+  assert.deepEqual(await check.interact!(acct(257), "poll", signal, confirm), { state: "pending" });
+
+  // Disabling clears all entries and timers cleanly.
+  state.enabled = false;
+  assert.equal(check.available!(communityId), false);
 });
 
 test("a refusal by the provider ends the scan", async () => {

@@ -889,8 +889,8 @@ test.each(oneEndCases)("one-end scan table: %s (%d page hops)", async (end, hops
     for (let i = 0; i < hops; i++) {
       window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
       if (end === "return-after-deadline" && i === hops - 1) {
-        // Simulate device sleep: clock advances past deadline before pageshow fires.
-        vi.setSystemTime(Date.now() + 331_000);
+        // Simulate device sleep: clock advances past 15-min deadline before pageshow fires.
+        vi.setSystemTime(Date.now() + 901_000);
         window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
         flush();
         break;
@@ -913,6 +913,9 @@ test.each(oneEndCases)("one-end scan table: %s (%d page hops)", async (end, hops
     } else if (end === "provider-over" || end === "provider-refused") {
       pollAnswer = end === "provider-over" ? "over" : "refused";
       await vi.advanceTimersByTimeAsync(1500);
+      await vi.waitFor(() => expect(dialog()?.textContent).toContain(end === "provider-over" ? "Scan timed out" : "Couldn’t check"));
+      expect(dialogButton("Try again")).toBeTruthy();
+      dialogButton("Back")!.click();
       await vi.waitFor(() => expect(dialog()).toBeNull());
       await vi.waitFor(() => expect(up()?.disabled).toBe(false));
       expect(host.textContent).toContain(String(score));
@@ -924,14 +927,27 @@ test.each(oneEndCases)("one-end scan table: %s (%d page hops)", async (end, hops
       await vi.waitFor(() => expect(up()?.disabled).toBe(false));
       expect(host.textContent).toContain(String(score));
       expect(writes).toEqual([]);
-    } else if (end === "deadline" || end === "opening-hangs") {
-      await vi.advanceTimersByTimeAsync(330_000);
+    } else if (end === "deadline") {
+      await vi.advanceTimersByTimeAsync(900_000);
+      flush();
+      await vi.waitFor(() => expect(dialog()?.textContent).toContain("Scan timed out"));
+      expect(dialogButton("Try again")).toBeTruthy();
+      dialogButton("Back")!.click();
+      await vi.waitFor(() => expect(dialog()).toBeNull());
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      expect(host.textContent).toContain(String(score));
+      expect(writes).toEqual([]);
+    } else if (end === "opening-hangs") {
+      await vi.advanceTimersByTimeAsync(900_000);
       flush();
       await vi.waitFor(() => expect(dialog()).toBeNull());
       await vi.waitFor(() => expect(up()?.disabled).toBe(false));
       expect(host.textContent).toContain(String(score));
       expect(writes).toEqual([]);
     } else if (end === "return-after-deadline") {
+      await vi.waitFor(() => expect(dialog()?.textContent).toContain("Scan timed out"));
+      expect(dialogButton("Try again")).toBeTruthy();
+      dialogButton("Back")!.click();
       await vi.waitFor(() => expect(dialog()).toBeNull());
       await vi.waitFor(() => expect(up()?.disabled).toBe(false));
       expect(host.textContent).toContain(String(score));
@@ -964,8 +980,10 @@ test.each(oneEndCases)("one-end scan table: %s (%d page hops)", async (end, hops
         flush();
         expect(dialog()).not.toBeNull();
       }
-      await vi.advanceTimersByTimeAsync(330_000);
+      await vi.advanceTimersByTimeAsync(900_000);
       flush();
+      await vi.waitFor(() => expect(dialog()?.textContent).toContain("Scan timed out"));
+      dialogButton("Back")!.click();
       await vi.waitFor(() => expect(dialog()).toBeNull());
       await vi.waitFor(() => expect(up()?.disabled).toBe(false));
       expect(host.textContent).toContain(String(score));
@@ -1021,9 +1039,9 @@ test("post-end fresh read drops old score immediately, never holds the action, a
     failFresh = true;
     up()!.click();
     await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).not.toBeNull());
-    await vi.advanceTimersByTimeAsync(330_000);
+    await vi.advanceTimersByTimeAsync(900_000);
     flush();
-    // Old score dropped immediately and Retry is enabled while the post-end read hangs.
+    // Old score dropped immediately and Retry is enabled while the post-end read hangs (behind expired sheet).
     expect(up()).toBeNull();
     expect(host.textContent).not.toContain("14");
     expect(retry()?.disabled).toBe(false);
@@ -1033,7 +1051,9 @@ test("post-end fresh read drops old score immediately, never holds the action, a
     flush();
     expect(hungSignal?.aborted).toBe(true);
     expect(retry()?.disabled).toBe(false);
-    retry()!.click();
+    const back = [...(document.querySelector('[role="dialog"]')?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
+      .find(b => b.textContent?.trim() === "Back");
+    back?.click();
     await vi.waitFor(() => expect(up()?.disabled).toBe(false));
     expect(host.textContent).toContain("88");
   } finally {
@@ -1095,20 +1115,17 @@ test.each(["stale-data", "late-error"] as const)(
         </>;
       }, host);
       const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
-      const retry = () => [...host.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.trim() === "Retry comments");
       const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
       await vi.waitFor(() => expect(up()?.disabled).toBe(false));
-      // Scan 1 hits deadline -> sets notice and starts post-end read #2 (held).
+      // Scan 1 hits 15-min deadline -> starts post-end read #2 (held) and keeps sheet open with Try again.
       up()!.click();
       await vi.waitFor(() => expect(dialog()).not.toBeNull());
-      await vi.advanceTimersByTimeAsync(330_000);
+      await vi.advanceTimersByTimeAsync(900_000);
       await vi.waitFor(() => expect(reads).toBe(2));
-      await vi.waitFor(() => expect(retry()?.disabled).toBe(false));
-      // User retries immediately -> read #3 loads fresh score 50 -> starts scan 2 while read #2 is still unresolved.
-      retry()!.click();
-      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
-      up()!.click();
-      await vi.waitFor(() => expect(dialog()).not.toBeNull());
+      await vi.waitFor(() => expect(dialog()?.textContent).toContain("Scan timed out"));
+      // User taps Try again immediately -> read #3 loads fresh score 50 -> starts scan 2 while read #2 is still unresolved.
+      [...dialog()!.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.trim() === "Try again")!.click();
+      await vi.waitFor(() => expect(dialog()?.textContent).toContain("Open Very.org app"));
       // Now late read #2 resolves with stale data or 500 error during scan 2.
       releaseLateRead();
       await vi.advanceTimersByTimeAsync(50);
@@ -1291,15 +1308,16 @@ test("scan ended while hidden re-reads on return after a failed hidden refresh",
     await vi.waitFor(() => expect(up()?.disabled).toBe(false));
     up()!.click();
     await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).not.toBeNull());
-    // Page hides during scan, then scan hits deadline while hidden and hidden refresh fails (502).
+    // Page hides during scan, then scan hits 15-min deadline while hidden and hidden refresh fails (502).
     window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
-    await vi.advanceTimersByTimeAsync(330_000);
+    await vi.advanceTimersByTimeAsync(900_000);
     await vi.waitFor(() => expect(reads).toBe(2));
     expect(up()).toBeNull();
-    // Returning via persisted pageshow re-reads fresh so the page is never left empty.
+    // Returning via persisted pageshow re-reads fresh and keeps expired sheet with Try again.
     window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
     await vi.waitFor(() => expect(up()?.disabled).toBe(false));
     expect(host.textContent).toContain("93");
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Scan timed out");
   } finally {
     vi.useRealTimers();
   }
@@ -1501,3 +1519,86 @@ test("second scan started while .eth marker is rotated still attaches retained l
     vi.resetModules();
   }
 });
+
+test.each(["pending-read", "failed-read"] as const)(
+  "Try again works immediately while post-end fresh read is %s and completes the original vote", async mode => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      let reads = 0, opens = 0, access: "verify" | "verified" = "verify", voted = false;
+      let pollMode: "over" | "pending" | "complete" = "over";
+      let releaseSlowRead!: () => void;
+      const slowRead = new Promise<void>(resolve => { releaseSlowRead = resolve; });
+      const writes: Record<string, unknown>[] = [];
+      const transport: typeof fetch = async (_path, options) => {
+        if (options?.method === "POST") {
+          const body = JSON.parse(String(options.body));
+          if (body.verification === "open") {
+            opens++;
+            return Response.json({ state: "pending", launchUrl: "veros://verify?action=verify" });
+          }
+          if (body.verification === "poll") {
+            if (pollMode === "over") return Response.json({ error: "verification_changed" }, { status: 409 });
+            return Response.json(pollMode === "complete" ? { state: "complete" } : { state: "pending" });
+          }
+          if (body.verification === "cancel") return Response.json({ state: "cancelled" });
+          writes.push(body);
+          voted = true;
+          return Response.json({ requestId: body.requestId, targetId: postId });
+        }
+        reads++;
+        if (reads === 2) {
+          if (mode === "failed-read") return new Response(null, { status: 502 });
+          await slowRead;
+        }
+        return Response.json({
+          communityId, postId, viewer: { authorId, access },
+          score: voted ? 31 : 30, viewerVote: voted ? "up" : null, voteVersion: voted ? 1 : 0,
+          comments: [], commentCount: 0, nextCursor: null,
+        });
+      };
+      vi.stubGlobal("fetch", transport);
+      const host = document.body.appendChild(document.createElement("div"));
+      dispose = render(() => {
+        const verification = createSongVerification({ device: "android", transport, simulateOpenApp: () => {} });
+        return <>
+          <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+            feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+            study karaoke publisher={false} canSignIn rewards={false} offers={null}
+            session={{ authorId, csrf: "csrf-1" } as CommunitySessionView}
+            integrations={{ version: 1, verifySongEngagement: verification.verify }}
+            context={() => { throw new Error("unexpected feature"); }}
+            onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+          <verification.Sheet />
+        </>;
+      }, host);
+      const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+      const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
+      const dialogButton = (name: string) => [...(dialog()?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
+        .find(button => (button.getAttribute("aria-label") ?? button.textContent!.trim()) === name);
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      up()!.click();
+      await vi.waitFor(() => expect(dialog()?.textContent).toContain("Scan timed out"));
+      expect(opens).toBe(1);
+      // data() is still undefined (pending-read or failed-read); tapping Try again must reload and open scan 2.
+      expect(up()).toBeNull();
+      pollMode = "pending";
+      dialogButton("Try again")!.click();
+      await vi.waitFor(() => expect(opens).toBe(2));
+      await vi.waitFor(() => expect(dialogButton("Open Very.org app")).toBeTruthy());
+      // Releasing the old slow read during scan 2 cannot overwrite or close scan 2.
+      releaseSlowRead();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(dialog()).not.toBeNull();
+      access = "verified";
+      pollMode = "complete";
+      await vi.advanceTimersByTimeAsync(1500);
+      await vi.waitFor(() => expect(writes).toHaveLength(1));
+      expect(writes[0]).toMatchObject({ kind: "vote", vote: "up", commentId: null });
+      await vi.waitFor(() => expect(dialog()).toBeNull());
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      expect(host.textContent).toContain("31");
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);

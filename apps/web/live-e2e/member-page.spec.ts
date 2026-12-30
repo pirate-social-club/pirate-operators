@@ -1963,6 +1963,12 @@ for (const [outcome, hops] of packedScanCases) {
       await expect(up).toBeDisabled();
     } else {
       await expect(page.getByRole("dialog", { name: "Scan your palm" })).toBeVisible();
+      if (outcome === "done" && hops === 0) {
+        await page.getByRole("button", { name: "Scan with another phone" }).click();
+        await expect(page.getByRole("img", { name: "QR code for the Very.org app" })).toBeVisible();
+        await page.getByRole("button", { name: "Back" }).click();
+        await expect(page.getByRole("button", { name: "Open Very.org app" })).toBeVisible();
+      }
       await page.getByRole("button", { name: "Open Very.org app" }).click();
       await expect(page.getByRole("dialog", { name: "Waiting for Very.org" })).toBeVisible();
     }
@@ -2002,18 +2008,35 @@ for (const [outcome, hops] of packedScanCases) {
     } else if (outcome === "provider-over" || outcome === "provider-refused") {
       for (let i = 0; i < hops; i++) await bounce();
       pollMode = outcome === "provider-over" ? "over" : "refused";
+      await expect(page.getByRole("dialog", { name: outcome === "provider-over" ? "Scan timed out" : "Couldn’t check" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Try again" })).toBeVisible();
+      await page.getByRole("button", { name: "Back" }).click();
       await expect(page.getByRole("dialog")).toHaveCount(0);
       await expect(up).toBeEnabled();
       await expect(votesGroup).toContainText("42");
       expect(steps.some(s => s.startsWith("vote:"))).toBe(false);
-    } else if (outcome === "deadline" || outcome === "return-after-deadline" || outcome === "opening-hangs") {
-      if (outcome === "return-after-deadline") await bounce(undefined, 331_000);
-      else await page.clock.fastForward(331_000);
+    } else if (outcome === "deadline" || outcome === "return-after-deadline") {
+      if (outcome === "return-after-deadline") await bounce(undefined, 901_000);
+      else await page.clock.fastForward(901_000);
+      await expect(page.getByRole("dialog", { name: "Scan timed out" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Try again" })).toBeVisible();
+      expect(steps.some(s => s.startsWith("vote:"))).toBe(false);
+      // Try again directly from the persistent expired sheet completes the original vote.
+      score = 65;
+      pollMode = "pending";
+      await page.getByRole("button", { name: "Try again" }).click();
+      await expect(page.getByRole("dialog", { name: "Scan your palm" })).toBeVisible();
+      pollMode = "complete";
+      await page.clock.fastForward(2000);
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expect(up).toHaveAttribute("aria-pressed", "true");
+      await expect(votesGroup).toContainText("66");
+    } else if (outcome === "opening-hangs") {
+      await page.clock.fastForward(901_000);
       await expect(page.getByRole("dialog")).toHaveCount(0);
       await expect(up).toBeEnabled();
       await expect(votesGroup).toContainText("42");
       expect(steps.some(s => s.startsWith("vote:"))).toBe(false);
-      // Second scan after deadline completes.
       hangOpen = false;
       score = 65;
       await up.click();
@@ -2034,12 +2057,10 @@ for (const [outcome, hops] of packedScanCases) {
       await expect(votesGroup).toContainText("43");
       expect(steps).toContain("vote:" + authorId);
     } else if (outcome === "late-post-end-read") {
-      await page.clock.fastForward(331_000);
+      await page.clock.fastForward(901_000);
       await expect.poll(() => getCount).toBe(2);
-      await page.getByRole("button", { name: "Retry comments" }).click();
-      await expect(up).toBeEnabled();
-      await expect(votesGroup).toContainText("42");
-      await up.click();
+      await expect(page.getByRole("dialog", { name: "Scan timed out" })).toBeVisible();
+      await page.getByRole("button", { name: "Try again" }).click();
       await expect(page.getByRole("dialog", { name: "Scan your palm" })).toBeVisible();
       releaseLateGet();
       await pause(150);

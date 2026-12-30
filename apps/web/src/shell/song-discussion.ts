@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { createEffect, createMemo, createSignal, flush, onCleanup } from "solid-js";
 import { pendingCommentSlot, type PendingComment } from "./pending-comment.ts";
 import type { CommunityPagesProps } from "./community-pages.tsx";
 import { namedChatLease, publicService } from "../live/member-service.ts";
@@ -42,8 +42,8 @@ function raceAbort(promise: Promise<void>, signal: AbortSignal, limitMs: number)
 }
 const actionLimit = 120_000;
 const recheckLimit = 10_000;
-/** The server gives a scan five minutes. The rest is for opening it and a last answer. */
-const scanLimit = 330_000;
+/** The server gives a scan fifteen minutes. The client ends and offers Try again at the same limit. */
+const scanLimit = 900_000;
 type Intent = { kind: "compose"; parentId: string | null } | Omit<Extract<Action, { kind: "vote" }>, "version">;
 const storageFailure = "Couldn’t save the request in this tab. This attempt wasn’t sent.";
 const savedNotice = "Change saved.";
@@ -809,7 +809,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     return pending ?? Object.freeze({ ...action, communityId, authorId, requestId: storedId ?? crypto.randomUUID() });
   };
 
-  async function authorize(attempt: Attempt, next: Command) {
+  async function authorize(attempt: Attempt, next: Command, rerun?: () => Promise<void>) {
     const { scope, current, signal } = attempt;
     const verify = props.integrations?.verifySongEngagement;
     if (!verify) return verified();
@@ -818,6 +818,22 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         next.communityId !== props.communityId) return false;
     const leaseSignal = namedChatLease(session.csrf)?.signal ?? markerLeases.get(session.csrf);
     if (leaseSignal?.aborted) return false;
+
+    let pageSignal: AbortSignal = scope.stop.signal;
+    if (leaseSignal) {
+      const pageStop = new AbortController();
+      const abortPage = () => {
+        scope.stop.signal.removeEventListener("abort", abortPage);
+        leaseSignal.removeEventListener("abort", abortPage);
+        pageStop.abort();
+      };
+      if (scope.stop.signal.aborted || leaseSignal.aborted) pageStop.abort();
+      else {
+        scope.stop.signal.addEventListener("abort", abortPage, { once: true });
+        leaseSignal.addEventListener("abort", abortPage, { once: true });
+      }
+      pageSignal = pageStop.signal;
+    }
 
     let scanDone = false;
     const onLeaseAbort = () => endScan("aborted");
@@ -844,6 +860,24 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       }
     };
 
+    const retry = rerun ? async () => {
+      if (!active(scope)) return;
+      flush();
+      setNotice("");
+      if (!songVote()) {
+        await load("retry");
+        flush();
+      }
+      if (!active(scope) || !songVote()) return;
+      await rerun();
+    } : undefined;
+    const onDismiss = () => {
+      if (!active(scope) || scope.attempting || scope.scanEnd) return;
+      setData(undefined);
+      setVotesUnavailable(false);
+      startBoundedRefresh(scope);
+    };
+
     scope.scanEnd = endScan;
     attempt.allow(scanLimit);
     if (leaseSignal) leaseSignal.addEventListener("abort", onLeaseAbort, { once: true, signal });
@@ -858,7 +892,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       const checked = await verify(Object.freeze({
         communityId: next.communityId, postId: post()!, authorId: next.authorId,
         get csrf() { return props.session?.csrf ?? session.csrf; },
-        signal, current, command: next,
+        signal, current, command: next, pageSignal, retry, onDismiss,
       }));
       if (!current()) {
         endScan("aborted");
@@ -952,7 +986,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       if (!attempt.current()) return;
       if (!intent) {
         const pending = pendingComment();
-        if (pending && await authorize(attempt, pending) && attempt.current() &&
+        if (pending && await authorize(attempt, pending, () => request()) && attempt.current() &&
             pendingComment() === pending && permitted(pending))
           scope.approved = { command: pending, until: Date.now() + actionLimit };
         return;
@@ -965,7 +999,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         return;
       }
       const next = intent.kind === "vote" ? command({ ...intent, version: before.voteVersion }) : undefined;
-      if (next && (!await authorize(attempt, next) || !attempt.current())) return;
+      if (next && (!await authorize(attempt, next, () => request(intent)) || !attempt.current())) return;
       // Only Cancel can leave a saved reply whose parent has disappeared.
       if (intent.kind === "compose" && missingParent() && text()) return;
       const fresh = row();
@@ -1002,7 +1036,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       // A separate Verify tap unlocks only this exact retry. It never sends.
       const approved = scope.approved?.command === next && Date.now() < scope.approved.until;
       scope.approved = undefined;
-      if ((!approved && !await authorize(attempt, next)) || !attempt.current()) return;
+      if ((!approved && !await authorize(attempt, next, () => change(action))) || !attempt.current()) return;
       // An earlier Verify tap cannot vouch for membership at the later Send.
       // Without a hook, refresh reply and moderation targets before retrying.
       const needsRow = next.kind === "comment" ? next.parentId !== null : next.kind !== "vote";
