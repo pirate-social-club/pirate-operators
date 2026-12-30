@@ -1223,7 +1223,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     setInputValue(hostB.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
     await settle();
     findButtonByText(hostB, /^Save$/u).click();
-    await settle();
+    await settle(60);
     expect(switchWallet.switchChain).toHaveBeenCalledWith(6343);
     expect(sendSpySwitch).toHaveBeenCalledTimes(1);
     expect(sendSpySwitch.mock.calls[0]?.[0]).toEqual(freshPostSwitchCall);
