@@ -18,6 +18,7 @@ import {
   canonicalReceiptTransaction,
   isEarlyReceipt,
 } from "../community/canonical-transaction.ts";
+import { checkReceiptPin, type ReceiptPin } from "./receipt-pin.ts";
 import { sharedNameKeyFor, sharedTokenIdFor } from "./v4-codec.ts";
 import { sharedRegistryV4Abi } from "./v4-source.ts";
 
@@ -67,6 +68,7 @@ export interface MemberPaymentIntentRecord {
   readonly holderBindingDisclosure: string | null;
   readonly pinnedBlockNumber: bigint;
   readonly pinnedBlockHash: Hex;
+  readonly latestPin?: ReceiptPin; // Absent on older quotes.
   readonly expectedExpiry: bigint | null;
   readonly years: number;
   readonly proposedExpiry: bigint;
@@ -289,6 +291,12 @@ export async function verifyCanonicalStepReceipt(
       (tx.chainId !== undefined && tx.chainId !== expectedStep.chainId) || getAddress(tx.from) !== getAddress(expectedStep.from) ||
       txTo !== getAddress(expectedStep.to) || tx.value !== 0n || tx.input.toLowerCase() !== expectedStep.data.toLowerCase()) {
     return { state: "mismatch", reason: "transaction_mismatch" };
+  }
+
+  if (intent.latestPin) {
+    const result = await checkReceiptPin(safeClient, safeHeadNumber, receipt, intent.latestPin);
+    if (result === "waiting") return { state: "waiting", reason: "receipt_unconfirmed" };
+    if (result === "mismatch") return { state: "mismatch", reason: "transaction_mismatch" };
   }
 
   const baseProof = {

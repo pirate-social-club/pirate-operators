@@ -53,7 +53,9 @@ export type AuctionIntentProgress = {
 
 export type StoredAuctionIntent = {
   readonly intentId: Hex; readonly scope: AuctionIntentScope; readonly payload: AuctionIntentPayload;
-  readonly pin: AuctionPin; readonly createdAtMs: number; readonly progress: AuctionIntentProgress; readonly version: number;
+  readonly pin: AuctionPin;
+  readonly latestPin?: AuctionPin; // Absent on older intents.
+  readonly createdAtMs: number; readonly progress: AuctionIntentProgress; readonly version: number;
 };
 
 export type FinalTxClaim = { readonly chainId: number; readonly txHash: Hex; readonly kind: string };

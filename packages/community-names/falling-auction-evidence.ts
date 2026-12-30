@@ -7,6 +7,7 @@ import {
 } from "viem";
 import { CanonicalTransactionError, canonicalReceiptTransaction, isEarlyReceipt } from "../community/canonical-transaction.ts";
 import type { AuctionStepKind, ConfirmedAuctionStep, ExecutedAuctionTerms, StoredAuctionIntent } from "./falling-auction-store.ts";
+import { checkReceiptPin } from "./receipt-pin.ts";
 import { requireNonzeroAddress, requireV4 } from "./v4-codec.ts";
 import { PinnedV4Reader, readVerifiedPaymentTokenDecimals, sharedRegistryV4Abi, type verifySharedSourceV4 } from "./v4-source.ts";
 
@@ -243,11 +244,16 @@ export async function verifyCanonicalAuctionTx(
   try { ({ block, transaction: tx } = await canonicalReceiptTransaction(reader.client, { hash: input.hash, receipt, head: reader.block.number })); } catch (error) {
     return { status: "waiting", reason: error instanceof CanonicalTransactionError ? error.code : "receipt_unconfirmed" };
   }
-  if (receipt.blockNumber < input.intent.pin.number) {
-    if (reader.block.number < input.intent.pin.number) return { status: "waiting", reason: "receipt_unconfirmed" };
-    const pinBlock = await reader.client.getBlock({ blockNumber: input.intent.pin.number }).catch(() => null);
-    if (!pinBlock?.hash) return { status: "waiting", reason: "receipt_unconfirmed" };
-    if (pinBlock.hash.toLowerCase() === input.intent.pin.hash.toLowerCase()) return { status: "mismatch", reason: "receipt_before_pin" };
+  const { pin, latestPin } = input.intent;
+  if (receipt.blockNumber < pin.number) {
+    const result = await checkReceiptPin(reader.client, reader.block.number, receipt, pin);
+    if (result === "waiting") return { status: "waiting", reason: "receipt_unconfirmed" };
+    if (result === "mismatch") return { status: "mismatch", reason: "receipt_before_pin" };
+  }
+  if (latestPin) {
+    const result = await checkReceiptPin(reader.client, reader.block.number, receipt, latestPin);
+    if (result === "waiting") return { status: "waiting", reason: "receipt_unconfirmed" };
+    if (result === "mismatch") return { status: "mismatch", reason: "receipt_at_or_before_pin" };
   }
   const matched = input.candidates.find(
     (c) => (tx.chainId === undefined || Number(tx.chainId) === c.call.chainId) && getAddress(tx.from) === c.call.from &&
