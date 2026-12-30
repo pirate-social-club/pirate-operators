@@ -74,7 +74,9 @@ import {
 import { firstSong } from "../services/first-song-profile.ts";
 import { pirateNamesCommunityProxyApi } from "../services/pirate-name-claim-proxy.ts";
 import {
+  parseClaimServerConfig,
   signEd25519ClaimAuthToken,
+  signEd25519OperatorAuthToken,
   startPirateNameClaimServer,
   type RunningClaimServer,
   type StartClaimServerOptions,
@@ -206,6 +208,8 @@ test(
     const treasury = acct(5);
     const member1Acct = acct(6);
     const member2Acct = acct(7);
+    const unfundedAcct = acct(8);
+    const otherControllerAcct = acct(9);
     const adminWallet = walletFor(adminAcct);
     const member1Wallet = walletFor(member1Acct);
     const member2Wallet = walletFor(member2Acct);
@@ -401,6 +405,7 @@ test(
             lengthPrices: tiers,
             premiumPrices: [
               { label: "club", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: renewalDefault },
+              { label: "vault", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: renewalDefault },
               { label: "galleon", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 1n * USDM_UNIT },
               { label: "kraken", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 1n * USDM_UNIT },
             ],
@@ -457,17 +462,26 @@ test(
         runtime.db,
         communityContext,
       );
-      return { cookie, csrfToken: ver.csrf, accountId: sess.account_id, wallet: account.address };
+      return {
+        cookie,
+        csrfToken: ver.csrf,
+        accountId: sess.account_id,
+        sessionHash: sess.session_hash,
+        bindingId: sess.binding_id,
+        wallet: account.address,
+      };
     };
 
     const adminSession = await signIn(adminAcct);
     const member1Session = await signIn(member1Acct);
     const member2Session = await signIn(member2Acct);
+    const unfundedSession = await signIn(unfundedAcct);
 
+    let currentController: Address = adminAcct.address;
     const policyPorts: CommunityOperatorPolicyPorts = {
       db: runtime.db,
       context: communityContext,
-      getCurrentController: () => adminAcct.address,
+      getCurrentController: () => currentController,
     };
     const resolveOperatorRole = createCommunityOperatorRoleResolver(policyPorts);
 
@@ -704,8 +718,10 @@ test(
         ["POST", "/api/pirate-names/operator/tlds/pirate/write-preview", {}],
         ["POST", "/api/pirate-names/operator/tlds/pirate/auctions/create", {}],
         ["POST", "/api/pirate-names/operator/tlds/pirate/auctions/1/cancel", {}],
+        ["POST", "/api/pirate-names/operator/auctions/resume", {}],
         ["POST", "/api/pirate-names/operator/tlds/pirate/highest-bid-auctions/create", {}],
         ["POST", "/api/pirate-names/operator/tlds/pirate/highest-bid-auctions/1/cancel", {}],
+        ["POST", "/api/pirate-names/operator/highest-bid-auctions/resume", {}],
       ];
       for (const [m, p, b] of forbiddenProxyCalls) {
         const res = await callProxy(member1Session, m, p, b);
@@ -839,10 +855,60 @@ test(
       assert.equal(resumeRes.status, 200, JSON.stringify(resumeRes.data));
       assert.equal(resumeRes.data.status, "complete");
       assert.equal(resumeRes.data.paymentTokenDecimals, 18);
+
+      // Blocked-gift renewal error includes verified paymentTokenDecimals === 18 alongside blockedPrice.
+      await syncOperatorPolicyIndex(
+        {
+          claimsDbPath,
+          policyDbPath,
+          communityId: COMMUNITY_ID,
+          sourceOptions: await makeSourceOptions(),
+          entranceLabel: () => "club",
+        },
+        tld,
+      );
+      const policyAfter = await callProxy(adminSession, "GET", "/api/pirate-names/operator/tlds/pirate/policy");
+      assert.equal(policyAfter.status, 200);
+      const blockedGiftRes = await callProxy(
+        adminSession,
+        "POST",
+        "/api/pirate-names/operator/tlds/pirate/write-preview",
+        {
+          review: {
+            operator: policyAfter.data.operator,
+            enrollmentEpoch: policyAfter.data.enrollmentEpoch,
+            safeBlockNumber: policyAfter.data.safeBlockNumber,
+            safeBlockHash: policyAfter.data.safeBlockHash,
+          },
+          changes: {
+            gift: {
+              label: "vault",
+              recipient: member1Acct.address,
+            },
+          },
+        },
+      );
+      assert.equal(blockedGiftRes.status, 409, JSON.stringify(blockedGiftRes.data));
+      assert.equal(blockedGiftRes.data.error, "blocked_name");
+      assert.equal(blockedGiftRes.data.paymentTokenDecimals, 18);
+      assert.ok(blockedGiftRes.data.blockedPrice, "blocked-gift response must include blockedPrice");
     });
 
     // Subtest 5: Small C3 (memberPaymentApi) 18-dec paid Buy with FULL SERVER RESTART mid-payment.
     await t.test("5. Small C3 18-dec paid Buy ($25 = 25e18) survives full claim-server restart without double debit", async () => {
+      // Insufficient balance quote returns 409 insufficient_funds with paymentTokenDecimals === 18.
+      const poorQuoteRes = await callProxy(unfundedSession, "POST", "/api/pirate-names/member/payments/quote", {
+        action: "buy",
+        tld,
+        label: "harbor",
+        years: 1,
+        signerWallet: unfundedAcct.address,
+      });
+      assert.equal(poorQuoteRes.status, 409, JSON.stringify(poorQuoteRes.data));
+      assert.equal(poorQuoteRes.data.error, "insufficient_funds");
+      assert.equal(poorQuoteRes.data.paymentTokenDecimals, 18);
+      assert.equal(poorQuoteRes.data.required, (25n * USDM_UNIT).toString());
+
       const balBefore = (await pub.readContract({
         address: usdmAddress,
         abi: mockUsdm18.abi,
@@ -935,7 +1001,58 @@ test(
       const createTx = await sendPrepared(adminWallet, createRes.data.call as { to: Address; data: Hex });
       await settle();
 
-      const createResume = await callProxy(adminSession, "POST", "/api/pirate-names/auctions/resume", {
+      // Same account calling member /auctions/resume on an operator create intent MUST be refused with 403!
+      const memberResumeAttempt = await callProxy(adminSession, "POST", "/api/pirate-names/auctions/resume", {
+        intentId: createRes.data.intentId,
+        transactionHash: createTx,
+      });
+      assert.equal(memberResumeAttempt.status, 403, JSON.stringify(memberResumeAttempt.data));
+
+      // Revoking operator role (while member session stays active) MUST fail closed with 403 on operator resume
+      // both through the proxy edge AND directly on the claim server with an already-minted operator token!
+      const nowOpSec = Math.floor(Date.now() / 1000);
+      const mintedFallingOpResumeToken = await signEd25519OperatorAuthToken(
+        signingKeyPem,
+        {
+          iss: "community-p2b",
+          aud: "pirate-claim-service:p2b:operator",
+          communityId: COMMUNITY_ID,
+          actorId: adminSession.accountId,
+          sessionHash: adminSession.sessionHash,
+          bindingId: adminSession.bindingId,
+          role: "community_admin",
+          method: "POST",
+          path: "/api/pirate-names/operator/auctions/resume",
+          csrfVerified: true,
+          iat: nowOpSec,
+          exp: nowOpSec + 60,
+        },
+        "k1",
+      );
+      currentController = otherControllerAcct.address;
+      try {
+        const revokedProxyResume = await callProxy(adminSession, "POST", "/api/pirate-names/operator/auctions/resume", {
+          intentId: createRes.data.intentId,
+          transactionHash: createTx,
+        });
+        assert.equal(revokedProxyResume.status, 403, JSON.stringify(revokedProxyResume.data));
+
+        const revokedDirectResume = await fetch(`${claimServer.url}/api/pirate-names/operator/auctions/resume`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${mintedFallingOpResumeToken}`,
+            origin: communityOrigin,
+            "sec-fetch-site": "same-origin",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ intentId: createRes.data.intentId, transactionHash: createTx }),
+        });
+        assert.equal(revokedDirectResume.status, 403);
+      } finally {
+        currentController = adminAcct.address;
+      }
+
+      const createResume = await callProxy(adminSession, "POST", "/api/pirate-names/operator/auctions/resume", {
         intentId: createRes.data.intentId,
         transactionHash: createTx,
       });
@@ -1013,10 +1130,79 @@ test(
       const createTx = await sendPrepared(adminWallet, createRes.data.call as { to: Address; data: Hex });
       await settle();
 
-      const createResume = await callProxy(adminSession, "POST", "/api/pirate-names/highest-bid-auctions/resume", {
-        intentId: createRes.data.intentId,
-        transactionHash: createTx,
-      });
+      // Same account calling member /highest-bid-auctions/resume on an operator create intent MUST get 403!
+      const memberHbResumeAttempt = await callProxy(
+        adminSession,
+        "POST",
+        "/api/pirate-names/highest-bid-auctions/resume",
+        {
+          intentId: createRes.data.intentId,
+          transactionHash: createTx,
+        },
+      );
+      assert.equal(memberHbResumeAttempt.status, 403, JSON.stringify(memberHbResumeAttempt.data));
+
+      // Revoking operator role (while member session stays active) MUST fail closed with 403 on operator resume
+      // both through the proxy edge AND directly on the claim server with an already-minted operator token!
+      const nowHbOpSec = Math.floor(Date.now() / 1000);
+      const mintedHbOpResumeToken = await signEd25519OperatorAuthToken(
+        signingKeyPem,
+        {
+          iss: "community-p2b",
+          aud: "pirate-claim-service:p2b:operator",
+          communityId: COMMUNITY_ID,
+          actorId: adminSession.accountId,
+          sessionHash: adminSession.sessionHash,
+          bindingId: adminSession.bindingId,
+          role: "community_admin",
+          method: "POST",
+          path: "/api/pirate-names/operator/highest-bid-auctions/resume",
+          csrfVerified: true,
+          iat: nowHbOpSec,
+          exp: nowHbOpSec + 60,
+        },
+        "k1",
+      );
+      currentController = otherControllerAcct.address;
+      try {
+        const revokedHbProxyResume = await callProxy(
+          adminSession,
+          "POST",
+          "/api/pirate-names/operator/highest-bid-auctions/resume",
+          {
+            intentId: createRes.data.intentId,
+            transactionHash: createTx,
+          },
+        );
+        assert.equal(revokedHbProxyResume.status, 403, JSON.stringify(revokedHbProxyResume.data));
+
+        const revokedHbDirectResume = await fetch(
+          `${claimServer.url}/api/pirate-names/operator/highest-bid-auctions/resume`,
+          {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${mintedHbOpResumeToken}`,
+              origin: communityOrigin,
+              "sec-fetch-site": "same-origin",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ intentId: createRes.data.intentId, transactionHash: createTx }),
+          },
+        );
+        assert.equal(revokedHbDirectResume.status, 403);
+      } finally {
+        currentController = adminAcct.address;
+      }
+
+      const createResume = await callProxy(
+        adminSession,
+        "POST",
+        "/api/pirate-names/operator/highest-bid-auctions/resume",
+        {
+          intentId: createRes.data.intentId,
+          transactionHash: createTx,
+        },
+      );
       assert.equal(createResume.status, 200, JSON.stringify(createResume.data));
       assert.equal(createResume.data.status, "settled");
       assert.equal(createResume.data.paymentTokenDecimals, 18);
@@ -1152,7 +1338,8 @@ test(
         }> = [
           { label: "claims-enabled", session: adminSession, method: "GET", path: "/api/pirate-names/operator/tlds/pirate/claims-enabled" },
           { label: "C1a", session: adminSession, method: "GET", path: "/api/pirate-names/operator/tlds" },
-          { label: "C1b", session: adminSession, method: "GET", path: "/api/pirate-names/operator/tlds/pirate/policy" },
+          { label: "C1b policy", session: adminSession, method: "GET", path: "/api/pirate-names/operator/tlds/pirate/policy" },
+          { label: "C1b gift-recipient wallet", session: adminSession, method: "POST", path: "/api/pirate-names/operator/gift-recipient", body: { query: member1Acct.address } },
           { label: "C2", session: adminSession, method: "POST", path: "/api/pirate-names/operator/tlds/pirate/write-preview", body: {} },
           { label: "Small C3 reminders", session: member1Session, method: "GET", path: "/api/pirate-names/member/reminders" },
           { label: "Falling Auction list", session: member1Session, method: "GET", path: "/api/pirate-names/auctions" },
@@ -1166,10 +1353,78 @@ test(
             res.status === 403 || res.status === 503,
             `${c.label} must refuse chain 4326 (got ${res.status}: ${JSON.stringify(res.data)})`,
           );
+          if (c.label === "C1b gift-recipient wallet") {
+            assert.equal(res.status, 503);
+            assert.equal(res.data.error, "invalid_config");
+          }
         }
       } finally {
         overrideChainIdFor4326Test = false;
       }
+    });
+
+    // Subtest 9: Startup refusal on `:memory:` paths for all 4 built-in P2b stores.
+    await t.test("9. startup refuses :memory: paths for all 4 built-in P2b stores", async () => {
+      const baseOpts = buildServerOptions();
+      const baseCfg = baseOpts.config;
+
+      assert.throws(
+        () => parseClaimServerConfig({ ...baseCfg, operatorWrite: { policyDbPath, plansDbPath: ":memory:" } }),
+        /invalid_config/,
+      );
+      assert.throws(
+        () => parseClaimServerConfig({ ...baseCfg, memberPayment: { dbPath: ":memory:" } }),
+        /invalid_config/,
+      );
+      assert.throws(
+        () =>
+          parseClaimServerConfig({
+            ...baseCfg,
+            fallingAuction: { auctionAddress: fallingAuctionAddress, dbPath: ":memory:" },
+          }),
+        /invalid_config/,
+      );
+      assert.throws(
+        () =>
+          parseClaimServerConfig({
+            ...baseCfg,
+            highestBidAuction: { auctionAddress: highestBidAuctionAddress, dbPath: ":memory:" },
+          }),
+        /invalid_config/,
+      );
+
+      await assert.rejects(
+        () =>
+          startPirateNameClaimServer({
+            ...baseOpts,
+            operatorWrite: { ...baseOpts.operatorWrite!, plansDbPath: ":memory:" },
+          }),
+        /invalid_config/,
+      );
+      await assert.rejects(
+        () =>
+          startPirateNameClaimServer({
+            ...baseOpts,
+            memberPayment: { ...baseOpts.memberPayment!, dbPath: ":memory:" },
+          }),
+        /invalid_config/,
+      );
+      await assert.rejects(
+        () =>
+          startPirateNameClaimServer({
+            ...baseOpts,
+            fallingAuction: { ...baseOpts.fallingAuction!, dbPath: ":memory:" },
+          }),
+        /invalid_config/,
+      );
+      await assert.rejects(
+        () =>
+          startPirateNameClaimServer({
+            ...baseOpts,
+            highestBidAuction: { ...baseOpts.highestBidAuction!, dbPath: ":memory:" },
+          }),
+        /invalid_config/,
+      );
     });
   },
 );

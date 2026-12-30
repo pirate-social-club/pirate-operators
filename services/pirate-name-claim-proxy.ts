@@ -279,11 +279,13 @@ export async function pirateNamesCommunityProxyApi(
     | "member_reminders"
     | "auctions_list"
     | "auctions_resume"
+    | "operator_falling_resume"
     | "operator_falling_create"
     | "operator_falling_cancel"
     | "member_falling_buy"
     | "highest_bid_auctions_list"
     | "highest_bid_auctions_resume"
+    | "operator_highest_resume"
     | "operator_highest_create"
     | "operator_highest_cancel"
     | "member_highest_bid"
@@ -455,6 +457,11 @@ export async function pirateNamesCommunityProxyApi(
     if (url.search) return reply({ error: "invalid_request" }, 400);
     method = "POST";
     routeKind = "auctions_resume";
+  } else if (path === "/api/pirate-names/operator/auctions/resume") {
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    method = "POST";
+    routeKind = "operator_falling_resume";
   } else if (operatorFallingCreateMatch) {
     if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
     const normalizedOperatorTld = decodePathTld(operatorFallingCreateMatch[1]!);
@@ -487,6 +494,11 @@ export async function pirateNamesCommunityProxyApi(
     if (url.search) return reply({ error: "invalid_request" }, 400);
     method = "POST";
     routeKind = "highest_bid_auctions_resume";
+  } else if (path === "/api/pirate-names/operator/highest-bid-auctions/resume") {
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    method = "POST";
+    routeKind = "operator_highest_resume";
   } else if (operatorHighestCreateMatch) {
     if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
     const normalizedOperatorTld = decodePathTld(operatorHighestCreateMatch[1]!);
@@ -658,6 +670,8 @@ export async function pirateNamesCommunityProxyApi(
         : "/api/pirate-names/auctions";
     } else if (routeKind === "auctions_resume") {
       upstreamPath = "/api/pirate-names/auctions/resume";
+    } else if (routeKind === "operator_falling_resume") {
+      upstreamPath = "/api/pirate-names/operator/auctions/resume";
     } else if (routeKind === "operator_falling_create") {
       upstreamPath = `/api/pirate-names/operator/tlds/${operatorTld!}/auctions/create`;
     } else if (routeKind === "operator_falling_cancel") {
@@ -670,6 +684,8 @@ export async function pirateNamesCommunityProxyApi(
         : "/api/pirate-names/highest-bid-auctions";
     } else if (routeKind === "highest_bid_auctions_resume") {
       upstreamPath = "/api/pirate-names/highest-bid-auctions/resume";
+    } else if (routeKind === "operator_highest_resume") {
+      upstreamPath = "/api/pirate-names/operator/highest-bid-auctions/resume";
     } else if (routeKind === "operator_highest_create") {
       upstreamPath = `/api/pirate-names/operator/tlds/${operatorTld!}/highest-bid-auctions/create`;
     } else if (routeKind === "operator_highest_cancel") {
@@ -836,10 +852,12 @@ export async function pirateNamesCommunityProxyApi(
       forwardBody = JSON.stringify(body);
     } else if (
       routeKind === "auctions_resume" ||
+      routeKind === "operator_falling_resume" ||
       routeKind === "operator_falling_create" ||
       routeKind === "operator_falling_cancel" ||
       routeKind === "member_falling_buy" ||
       routeKind === "highest_bid_auctions_resume" ||
+      routeKind === "operator_highest_resume" ||
       routeKind === "operator_highest_create" ||
       routeKind === "operator_highest_cancel" ||
       routeKind === "member_highest_bid" ||
@@ -878,8 +896,10 @@ export async function pirateNamesCommunityProxyApi(
       routeKind === "operator_gift_recipient" ||
       routeKind === "operator_write_preview" ||
       routeKind === "operator_write_resume" ||
+      routeKind === "operator_falling_resume" ||
       routeKind === "operator_falling_create" ||
       routeKind === "operator_falling_cancel" ||
+      routeKind === "operator_highest_resume" ||
       routeKind === "operator_highest_create" ||
       routeKind === "operator_highest_cancel";
     const signedOperatorPath = tokenPath ?? upstreamPath;

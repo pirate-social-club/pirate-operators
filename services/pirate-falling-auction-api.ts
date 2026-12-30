@@ -20,6 +20,7 @@ import { parseSharedRegistrySourceV4, PinnedV4Reader, verifySharedSourceV4, type
 
 export interface FallingAuctionAuth {
   readonly subject: string; readonly role: "member" | "operator"; readonly wallet: Address | null; readonly csrfVerified?: boolean;
+  readonly delegatedTlds?: readonly string[];
 }
 
 export interface FallingAuctionApiOptions {
@@ -222,7 +223,10 @@ function nextBuyStep(paymentToken: Address, chainId: number, wallet: Address, au
 export async function fallingAuctionApi(request: Request, options: FallingAuctionApiOptions): Promise<Response | null> {
   const url = new URL(request.url);
   const path = url.pathname;
-  const isList = path === "/api/pirate-names/auctions", isResume = path === "/api/pirate-names/auctions/resume";
+  const isList = path === "/api/pirate-names/auctions";
+  const isMemberResume = path === "/api/pirate-names/auctions/resume";
+  const isOperatorResume = path === "/api/pirate-names/operator/auctions/resume";
+  const isResume = isMemberResume || isOperatorResume;
   const createMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/auctions\/create$/.exec(path);
   const cancelMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/auctions\/([1-9][0-9]*)\/cancel$/.exec(path);
   const buyMatch = /^\/api\/pirate-names\/member\/auctions\/([1-9][0-9]*)\/buy$/.exec(path);
@@ -384,13 +388,23 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
       });
     }
 
-    // POST /api/pirate-names/auctions/resume
+    // POST /api/pirate-names/auctions/resume or /api/pirate-names/operator/auctions/resume
+    if (isOperatorResume && auth.role !== "operator") throw new ApiError(403, "forbidden");
     if (!isHex32(body.intentId)) throw new ApiError(400, "invalid_intent_id");
     const txHash = body.transactionHash === undefined || body.transactionHash === null ? null : body.transactionHash;
     if (txHash !== null && !isHex32(txHash)) throw new ApiError(400, "invalid_transaction_hash");
     let intent = options.store.get(body.intentId.toLowerCase() as Hex);
     if (!intent || intent.scope.subject !== auth.subject || intent.scope.communityId !== options.communityId.toLowerCase() ||
       intent.scope.chainId !== source.chainId || intent.scope.registry !== source.registry || intent.scope.auction !== getAddress(options.auctionAddress)) throw new ApiError(404, "intent_not_found");
+    const isOperatorIntent = intent.payload.kind === "create" || intent.payload.kind === "cancel";
+    if (isOperatorIntent) {
+      if (auth.role !== "operator") throw new ApiError(403, "forbidden");
+      if (auth.delegatedTlds !== undefined && (!intent.scope.tld || !auth.delegatedTlds.includes(intent.scope.tld))) {
+        throw new ApiError(403, "forbidden");
+      }
+    } else if (isOperatorResume) {
+      throw new ApiError(403, "forbidden");
+    }
 
     const v = await verifySharedSourceV4(options.sourceOptions);
     const { paymentTokenDecimals } = await verifyFallingAuctionContract(v, options.auctionAddress);

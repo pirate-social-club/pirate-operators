@@ -22,6 +22,7 @@ import { parseSharedRegistrySourceV4, PinnedV4Reader, verifySharedSourceV4, type
 
 export interface HighestBidAuctionAuth {
   readonly subject: string; readonly role: "member" | "operator"; readonly wallet: Address | null; readonly csrfVerified?: boolean;
+  readonly delegatedTlds?: readonly string[];
 }
 export interface HighestBidAuctionApiOptions {
   readonly claimsDbPath: string; readonly communityId: Hex; readonly auctionAddress: Address; readonly allowedOrigin: string;
@@ -192,7 +193,11 @@ function nextBidStep(paymentToken: Address, chainId: number, wallet: Address, au
 
 export async function highestBidAuctionApi(request: Request, options: HighestBidAuctionApiOptions): Promise<Response | null> {
   const url = new URL(request.url), path = url.pathname;
-  const isList = path === "/api/pirate-names/highest-bid-auctions", isResume = path === "/api/pirate-names/highest-bid-auctions/resume", isClaimRefund = path === "/api/pirate-names/member/highest-bid-auctions/claim-refund";
+  const isList = path === "/api/pirate-names/highest-bid-auctions";
+  const isMemberResume = path === "/api/pirate-names/highest-bid-auctions/resume";
+  const isOperatorResume = path === "/api/pirate-names/operator/highest-bid-auctions/resume";
+  const isResume = isMemberResume || isOperatorResume;
+  const isClaimRefund = path === "/api/pirate-names/member/highest-bid-auctions/claim-refund";
   const createMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/highest-bid-auctions\/create$/.exec(path), cancelMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/highest-bid-auctions\/([1-9][0-9]*)\/cancel$/.exec(path);
   const bidMatch = /^\/api\/pirate-names\/member\/highest-bid-auctions\/([1-9][0-9]*)\/bid$/.exec(path), settleMatch = /^\/api\/pirate-names\/member\/highest-bid-auctions\/([1-9][0-9]*)\/settle$/.exec(path), refundExpiredMatch = /^\/api\/pirate-names\/member\/highest-bid-auctions\/([1-9][0-9]*)\/refund-expired$/.exec(path);
   if (!isList && !isResume && !isClaimRefund && !createMatch && !cancelMatch && !bidMatch && !settleMatch && !refundExpiredMatch) return null;
@@ -407,13 +412,23 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
       return json({ status: "ready", outcome: "waiting", intentId: intent.intentId, step: "claimRefund", to: wallet, amount: pendingAmt, paymentTokenDecimals, sweepsAllPendingRefunds: true, call, checkedBlock: v.reader.block, latestBlock: latest.block });
     }
 
-    // POST /api/pirate-names/highest-bid-auctions/resume
+    // POST /api/pirate-names/highest-bid-auctions/resume or /api/pirate-names/operator/highest-bid-auctions/resume
+    if (isOperatorResume && auth.role !== "operator") throw new ApiError(403, "forbidden");
     if (!isHex32(body.intentId)) throw new ApiError(400, "invalid_intent_id");
     const txHash = body.transactionHash === undefined || body.transactionHash === null ? null : body.transactionHash;
     if (txHash !== null && !isHex32(txHash)) throw new ApiError(400, "invalid_transaction_hash");
     let intent = options.store.get(body.intentId.toLowerCase() as Hex);
     if (!intent || intent.scope.subject !== auth.subject || intent.scope.communityId !== options.communityId.toLowerCase() ||
       intent.scope.chainId !== source.chainId || intent.scope.registry !== source.registry || intent.scope.auction !== getAddress(options.auctionAddress)) throw new ApiError(404, "intent_not_found");
+    const isOperatorIntent = intent.payload.kind === "create" || intent.payload.kind === "cancel";
+    if (isOperatorIntent) {
+      if (auth.role !== "operator") throw new ApiError(403, "forbidden");
+      if (auth.delegatedTlds !== undefined && (!intent.scope.tld || !auth.delegatedTlds.includes(intent.scope.tld))) {
+        throw new ApiError(403, "forbidden");
+      }
+    } else if (isOperatorResume) {
+      throw new ApiError(403, "forbidden");
+    }
 
     const v = await verifySharedSourceV4(options.sourceOptions);
     const { minBidIncrement, paymentTokenDecimals } = await verifyHighestBidAuctionContract(v, options.auctionAddress);

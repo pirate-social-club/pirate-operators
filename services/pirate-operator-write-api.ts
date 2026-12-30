@@ -61,7 +61,9 @@ function problem(error: unknown, plan?: StoredPlan, paymentTokenDecimals?: numbe
       code === 202 ? 200 : code);
   }
   return json({ status: code === 409 ? "conflict" : "error", error: reason, planId: plan?.planId,
-    blockedPrice: error instanceof WriteIssue ? error.blockedPrice : undefined }, code);
+    ...(error instanceof WriteIssue && error.blockedPrice !== undefined && paymentTokenDecimals !== undefined
+      ? { blockedPrice: error.blockedPrice, paymentTokenDecimals }
+      : {}) }, code);
 }
 
 /** Unmounted. Only the host selects the authenticated surface, source and stores. */

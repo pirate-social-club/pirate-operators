@@ -725,11 +725,20 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     return out;
   };
 
-  const parseNonEmptyPath = (value: unknown, label: string): string => {
+  const parseFileBackedDbPath = (value: unknown, label: string): string => {
     if (typeof value !== "string" || value.trim().length === 0) {
-      throw new Error(`invalid_config: ${label} must be a non-empty path`);
+      throw new Error(`invalid_config: ${label} must be a non-empty file-backed sqlite path`);
     }
-    return value.trim();
+    const trimmed = value.trim();
+    const lower = trimmed.toLowerCase();
+    if (
+      lower === ":memory:" ||
+      lower.startsWith("file::memory:") ||
+      (lower.startsWith("file:") && /(?:^|[?&])mode=memory(?:&|$)/.test(lower))
+    ) {
+      throw new Error(`invalid_config: ${label} must be a file-backed sqlite path (ephemeral :memory: is forbidden)`);
+    }
+    return trimmed;
   };
 
   const trustedOrigin =
@@ -764,7 +773,7 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     const rawPolicy = assertObject(obj.operatorPolicy, "operatorPolicy");
     const entranceLabels = parseEntranceLabels(rawPolicy.entranceLabels, "operatorPolicy.entranceLabels");
     operatorPolicy = {
-      policyDbPath: parseNonEmptyPath(rawPolicy.policyDbPath, "operatorPolicy.policyDbPath"),
+      policyDbPath: parseFileBackedDbPath(rawPolicy.policyDbPath, "operatorPolicy.policyDbPath"),
       ...(entranceLabels ? { entranceLabels } : {}),
     };
   }
@@ -778,8 +787,8 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     }
     const entranceLabels = parseEntranceLabels(rawWrite.entranceLabels, "operatorWrite.entranceLabels");
     operatorWrite = {
-      policyDbPath: parseNonEmptyPath(rawWrite.policyDbPath, "operatorWrite.policyDbPath"),
-      plansDbPath: parseNonEmptyPath(rawWrite.plansDbPath, "operatorWrite.plansDbPath"),
+      policyDbPath: parseFileBackedDbPath(rawWrite.policyDbPath, "operatorWrite.policyDbPath"),
+      plansDbPath: parseFileBackedDbPath(rawWrite.plansDbPath, "operatorWrite.plansDbPath"),
       surface,
       ...(entranceLabels ? { entranceLabels } : {}),
     };
@@ -798,7 +807,7 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     }
     const entranceLabels = parseEntranceLabels(rawPay.entranceLabels, "memberPayment.entranceLabels");
     memberPayment = {
-      dbPath: parseNonEmptyPath(rawPay.dbPath, "memberPayment.dbPath"),
+      dbPath: parseFileBackedDbPath(rawPay.dbPath, "memberPayment.dbPath"),
       ...(defaultDeadlineSeconds !== undefined ? { defaultDeadlineSeconds } : {}),
       ...(entranceLabels ? { entranceLabels } : {}),
     };
@@ -810,7 +819,7 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     const entranceLabels = parseEntranceLabels(rawAuc.entranceLabels, "fallingAuction.entranceLabels");
     fallingAuction = {
       auctionAddress: requireNonzeroAddress(rawAuc.auctionAddress, "invalid_config"),
-      dbPath: parseNonEmptyPath(rawAuc.dbPath, "fallingAuction.dbPath"),
+      dbPath: parseFileBackedDbPath(rawAuc.dbPath, "fallingAuction.dbPath"),
       ...(entranceLabels ? { entranceLabels } : {}),
     };
   }
@@ -821,7 +830,7 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     const entranceLabels = parseEntranceLabels(rawAuc.entranceLabels, "highestBidAuction.entranceLabels");
     highestBidAuction = {
       auctionAddress: requireNonzeroAddress(rawAuc.auctionAddress, "invalid_config"),
-      dbPath: parseNonEmptyPath(rawAuc.dbPath, "highestBidAuction.dbPath"),
+      dbPath: parseFileBackedDbPath(rawAuc.dbPath, "highestBidAuction.dbPath"),
       ...(entranceLabels ? { entranceLabels } : {}),
     };
   }
@@ -1274,22 +1283,44 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       parseOperatorRecheckClientConfig(resolvedOperatorAuthOpts.recheck!);
     }
   }
-  if (resolvedOperatorWriteOpts && !resolvedOperatorWriteOpts.plans && !resolvedOperatorWriteOpts.plansDbPath) {
-    throw new Error("invalid_config: operatorWrite requires plans or plansDbPath");
+  const assertFileBackedDbPath = (raw: string | undefined, label: string): string => {
+    if (typeof raw !== "string" || raw.trim().length === 0) {
+      throw new Error(`invalid_config: ${label} must be a non-empty file-backed sqlite path`);
+    }
+    const trimmed = raw.trim();
+    const lower = trimmed.toLowerCase();
+    if (
+      lower === ":memory:" ||
+      lower.startsWith("file::memory:") ||
+      (lower.startsWith("file:") && /(?:^|[?&])mode=memory(?:&|$)/.test(lower))
+    ) {
+      throw new Error(`invalid_config: ${label} must be a file-backed sqlite path (ephemeral :memory: is forbidden)`);
+    }
+    return trimmed;
+  };
+
+  if (resolvedOperatorPolicyOpts) {
+    assertFileBackedDbPath(resolvedOperatorPolicyOpts.policyDbPath, "operatorPolicy.policyDbPath");
   }
-  if (resolvedMemberPaymentOpts && !resolvedMemberPaymentOpts.store && !resolvedMemberPaymentOpts.dbPath) {
-    throw new Error("invalid_config: memberPayment requires store or dbPath");
+  if (resolvedOperatorWriteOpts) {
+    assertFileBackedDbPath(resolvedOperatorWriteOpts.policyDbPath, "operatorWrite.policyDbPath");
+    if (!resolvedOperatorWriteOpts.plans) {
+      assertFileBackedDbPath(resolvedOperatorWriteOpts.plansDbPath, "operatorWrite.plansDbPath");
+    }
+  }
+  if (resolvedMemberPaymentOpts && !resolvedMemberPaymentOpts.store) {
+    assertFileBackedDbPath(resolvedMemberPaymentOpts.dbPath, "memberPayment.dbPath");
   }
   if (resolvedFallingAuctionOpts) {
     requireNonzeroAddress(resolvedFallingAuctionOpts.auctionAddress, "invalid_config");
-    if (!resolvedFallingAuctionOpts.store && !resolvedFallingAuctionOpts.dbPath) {
-      throw new Error("invalid_config: fallingAuction requires store or dbPath");
+    if (!resolvedFallingAuctionOpts.store) {
+      assertFileBackedDbPath(resolvedFallingAuctionOpts.dbPath, "fallingAuction.dbPath");
     }
   }
   if (resolvedHighestBidAuctionOpts) {
     requireNonzeroAddress(resolvedHighestBidAuctionOpts.auctionAddress, "invalid_config");
-    if (!resolvedHighestBidAuctionOpts.store && !resolvedHighestBidAuctionOpts.dbPath) {
-      throw new Error("invalid_config: highestBidAuction requires store or dbPath");
+    if (!resolvedHighestBidAuctionOpts.store) {
+      assertFileBackedDbPath(resolvedHighestBidAuctionOpts.dbPath, "highestBidAuction.dbPath");
     }
   }
   const sharedTrustedOrigin =
@@ -2097,6 +2128,9 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
             role: "operator",
             wallet,
             csrfVerified: checked.csrfVerified === true,
+            ...(checked.role === "tld_delegate" && checked.delegatedTlds
+              ? { delegatedTlds: checked.delegatedTlds }
+              : {}),
           },
         };
       }

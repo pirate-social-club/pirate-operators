@@ -261,8 +261,13 @@ const approvalExposure = (intent: MemberPaymentIntentRecord, allowance: bigint) 
   hasResidualAllowance: allowance > 0n,
 });
 
-function simulationFailureToError(f: DecodedSimulationFailure, intent: MemberPaymentIntentRecord, allowance: bigint): PaymentApiError {
-  const base = { quoteId: intent.quoteId, ...approvalExposure(intent, allowance) };
+function simulationFailureToError(
+  f: DecodedSimulationFailure,
+  intent: MemberPaymentIntentRecord,
+  allowance: bigint,
+  paymentTokenDecimals: number,
+): PaymentApiError {
+  const base = { quoteId: intent.quoteId, paymentTokenDecimals, ...approvalExposure(intent, allowance) };
   if (f.kind === "expiry_mismatch") return new PaymentApiError(409, "terms_changed", { ...base, expectedExpiry: f.expectedExpiry, currentExpiry: f.currentExpiry });
   if (f.kind === "unavailable") return new PaymentApiError(409, "name_unavailable", base);
   if (f.kind === "reserved") return new PaymentApiError(409, "name_reserved", { ...base, reservedFor: f.reservedFor });
@@ -398,12 +403,12 @@ async function handleQuote(
         readBuySnapshot(v.reader, v.source.registry, row.namespaceId, label, years, signerWallet),
         readBuySnapshot(latest, v.source.registry, row.namespaceId, label, years, signerWallet),
       ]);
-      if (!buySnapshotsAgree(s, l)) { await finalize(); return json({ status: "waiting", reason: "heads_unsettled", residualAllowance: l.allowance }); }
+      if (!buySnapshotsAgree(s, l)) { await finalize(); return json({ status: "waiting", reason: "heads_unsettled", paymentTokenDecimals, residualAllowance: l.allowance }); }
       if (!s.authorityOpened || s.authorityPaused || s.authorityValidUntil <= now || s.successorActive !== zeroAddress || !s.salesEnabled) throw new PaymentApiError(409, "sales_unavailable");
       if (s.reservedFor !== zeroAddress && s.reservedFor !== signerWallet) throw new PaymentApiError(409, "name_reserved", { reservedFor: s.reservedFor });
       if (!s.quote.purchasable || (s.status !== NameStatusV5.Unknown && s.status !== NameStatusV5.Released)) throw new PaymentApiError(409, "name_unavailable");
       if (s.quote.paymentToken !== s.usdmAsset) throw new PaymentApiError(409, "terms_changed");
-      if (s.balance < s.quote.totalCost) throw new PaymentApiError(409, "insufficient_funds", { required: s.quote.totalCost, balance: s.balance, residualAllowance: s.allowance });
+      if (s.balance < s.quote.totalCost) throw new PaymentApiError(409, "insufficient_funds", { paymentTokenDecimals, required: s.quote.totalCost, balance: s.balance, residualAllowance: s.allowance });
 
       const nextGen = s.generation + 1n;
       intent = {
@@ -424,14 +429,14 @@ async function handleQuote(
         readRenewSnapshot(v.reader, v.source.registry, row.namespaceId, label, signerWallet),
         readRenewSnapshot(latest, v.source.registry, row.namespaceId, label, signerWallet),
       ]);
-      if (!renewSnapshotsAgree(s, l)) { await finalize(); return json({ status: "waiting", reason: "heads_unsettled", residualAllowance: l.allowance }); }
+      if (!renewSnapshotsAgree(s, l)) { await finalize(); return json({ status: "waiting", reason: "heads_unsettled", paymentTokenDecimals, residualAllowance: l.allowance }); }
       if ((s.status !== NameStatusV5.Active && s.status !== NameStatusV5.Grace) || s.generation === 0n) throw new PaymentApiError(409, "not_renewable", { statusCode: s.status });
       if (s.holder !== signerWallet) throw new PaymentApiError(403, "not_holder", { currentHolder: s.holder });
       if (s.status === NameStatusV5.Grace && now > s.currentExpiry + s.graceSeconds) throw new PaymentApiError(409, "not_renewable", { statusCode: s.status });
       const proposedExpiry = s.currentExpiry + BigInt(years) * s.yearSeconds;
       if (proposedExpiry > now + s.maxRemaining) throw new PaymentApiError(409, "term_too_long", { currentExpiry: s.currentExpiry, proposedExpiry, maxExpiry: now + s.maxRemaining });
       const totalCost = s.annualRenewalPrice * BigInt(years);
-      if (s.balance < totalCost) throw new PaymentApiError(409, "insufficient_funds", { required: totalCost, balance: s.balance, residualAllowance: s.allowance });
+      if (s.balance < totalCost) throw new PaymentApiError(409, "insufficient_funds", { paymentTokenDecimals, required: totalCost, balance: s.balance, residualAllowance: s.allowance });
 
       intent = {
         quoteId, subject: auth.subject, signerWallet, chainId: v.source.chainId, registry: getAddress(v.source.registry),
@@ -451,7 +456,7 @@ async function handleQuote(
     const step = selectNextStep(intent, allowance);
     const sim = await simulateUnsignedStep(latest.client, latest.block.hash, intent, step);
     await finalize();
-    if (!sim.ok) throw simulationFailureToError(sim.failure, intent, allowance);
+    if (!sim.ok) throw simulationFailureToError(sim.failure, intent, allowance, paymentTokenDecimals);
 
     const record = options.store.create(intent, {
       handedOutStep: step, claimedPaymentTxHash: null, pendingTxHashes: [], confirmedSteps: [], status: "open", conflictReason: null,
@@ -682,7 +687,7 @@ async function handleResume(
     const nextStep = selectNextStep(intent, allowance);
     const sim = await simulateUnsignedStep(latest.client, latest.block.hash, intent, nextStep);
     await finalize();
-    if (!sim.ok) throw simulationFailureToError(sim.failure, intent, allowance);
+    if (!sim.ok) throw simulationFailureToError(sim.failure, intent, allowance, paymentTokenDecimals);
 
     const saved = options.store.advance(record!, { ...record!.progress, handedOutStep: nextStep, pendingTxHashes: [], status: "open", conflictReason: null });
     if (!saved.ok) throw new PaymentApiError(409, "progress_changed");
