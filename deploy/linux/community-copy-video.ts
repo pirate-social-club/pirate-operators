@@ -13,6 +13,11 @@ import { returnedFilesSchema } from "./community-video-pins.ts";
 export const PIN_JOURNAL = "wizard/community-pin-journal/pin-journal.sqlite";
 const has = (db: DatabaseSync, table: string) =>
   !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table);
+function hasColumns(db: DatabaseSync, table: string, ...required: string[]) {
+  if (!has(db, table)) return false;
+  const names = new Set(db.prepare("SELECT name FROM pragma_table_info(?)").all(table).map(row => row.name));
+  return required.every(name => names.has(name));
+}
 
 interface Purchase {
   id: string;
@@ -28,17 +33,42 @@ interface Purchase {
   publishing?: boolean;
 }
 
+// Older snapshots may lack the link from a job to its published post.
+// Without positive proof of withdrawal, keep checking every purchase.
+function songWithdrawals(db: DatabaseSync, communityId: string) {
+  if (!hasColumns(db, "publication_jobs", "submission_id") ||
+      !hasColumns(db, "media_submissions", "submission_id", "post_id", "upload_state") ||
+      !hasColumns(db, "external_operations", "job_id", "step", "status", "request_json") ||
+      !hasColumns(db, "karaoke_state", "key", "value")) return () => false;
+  const change = db.prepare(`SELECT s.post_id,o.request_json,k.value FROM publication_jobs j
+    JOIN media_submissions s ON s.submission_id=j.submission_id AND s.upload_state='sealed'
+    JOIN external_operations o ON o.job_id=j.job_id AND o.step='publication' AND o.status='confirmed'
+    JOIN karaoke_state k ON k.key=?||s.post_id
+    WHERE j.job_id=? AND j.job_id='publication:'||s.submission_id AND json_extract(j.authority_json,'$.communityId')=?`);
+  return (job: string) => {
+    const row = change.get(`publicSong:${communityId}:`, job, communityId);
+    if (!row) return false;
+    try {
+      const { publication } = JSON.parse(String(row.request_json));
+      const { withdrawnAt } = JSON.parse(String(row.value));
+      return publication.communityId === communityId && publication.postId === bytes32(row.post_id) &&
+        Number.isSafeInteger(withdrawnAt) && withdrawnAt > 0;
+    } catch { return false; }
+  };
+}
+
 // Include records before their first purchase. Operation IDs are stable across
 // a change of key. The application can have a receipt before job progress.
 function* purchases(db: DatabaseSync, config: VideoPinSite): Generator<Purchase> {
   if (has(db, "publication_jobs")) {
-    const receipts = has(db, "external_operations") &&
-      db.prepare("PRAGMA table_info(external_operations)").all().some(c => c.name === "result_json") &&
+    const withdrawnSong = songWithdrawals(db, config.communityId);
+    const receipts = hasColumns(db, "external_operations", "job_id", "step", "result_json") &&
       db.prepare("SELECT result_json FROM external_operations WHERE job_id=? AND step=?");
     for (const row of db.prepare(`SELECT job_id,phase,progress_json,json_extract(authority_json,'$.execution.ownerScope') AS owner,
       json_extract(authority_json,'$.execution.pinOrigin') AS local FROM publication_jobs`).iterate()) {
       const source = String(row.job_id), grant = hashJson({ owner: row.owner, jobId: source });
       const progress = JSON.parse(String(row.progress_json));
+      const withdrawn = row.phase === "published" && withdrawnSong(source);
       for (const [step, role] of [["pin_audio", "audio"], ["pin_lyrics", "lyrics"], ["pin_manifest", "post_manifest"]] as const) {
         const saved = receipts && receipts.get(source, step)?.result_json;
         const receipt = saved ? JSON.parse(String(saved)).pin : undefined;
@@ -46,7 +76,8 @@ function* purchases(db: DatabaseSync, config: VideoPinSite): Generator<Purchase>
         if (row.local && (!row.owner || (!pin && row.phase === "published"))) throw Error("missing_song_intent");
         for (const file of receipt && receipt.uri !== pin.uri ? [pin, receipt] : [pin]) {
           const intent = file && { uri: ipfsUri(file.uri), sha256: file.sha256, byteLength: file.byteLength, mediaType: file.mediaType };
-          yield { id: pinOperationId(grant, role), grant, role, source, intent, active: !!row.local && row.phase !== "failed" };
+          yield { id: pinOperationId(grant, role), grant, role, source, intent, withdrawn,
+            active: !!row.local && row.phase !== "failed" && !withdrawn };
         }
       }
     }
