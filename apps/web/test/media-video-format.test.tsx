@@ -26,9 +26,15 @@ test("video error messages and file picker advertise only MP4 and MOV, not WebM"
   dispose = render(() => (
     <MediaUpload
       client={client}
-      songKey={"0x" + "1".repeat(64)}
-      songRevision={1}
-      purpose="public_post"
+      purpose="public-feed"
+      selection={{
+        songKey: "0x" + "1".repeat(64),
+        songRevision: 1,
+        startSample: 0,
+        durationSamples: 480_000,
+        title: "Fixture song",
+      }}
+      capability={{ allowed: true, reason: "ok" }}
       onClose={vi.fn()}
     />
   ), host);
