@@ -90,6 +90,8 @@ const active: readonly MemberAuction[] = [outbid, winner, { id: "salt", name: "s
 const blocked: readonly MemberAuction[] = [
   { ...outbid, blocked: { reason: "unpaid" } },
   { ...winner, blocked: { reason: "paused" } },
+  { id: "reef", name: "reef.harbor", status: "leading", blocked: { reason: "paused" }, refundEligibleAt: Date.UTC(2027, 0, 9, 12, 15) },
+  { id: "bay", name: "bay.harbor", status: "leading", blocked: { reason: "permission" } },
   { id: "salt", name: "salt.harbor", status: "checking" },
 ];
 const ended: readonly MemberAuction[] = [

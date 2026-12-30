@@ -197,3 +197,38 @@ test("Arabic rows isolate prices and dates and retain keyboard actions", async (
   await userEvent.keyboard("{Enter}");
   expect(send.mock.calls).toEqual([["a", "bid"]]);
 });
+
+test.each([false, true])("only a blocked leader sees conditional refund eligibility (Arabic %s)", (arabic) => {
+  const blocked = { reason: "paused" } as const;
+  const leader = { ...outbid, status: "leading", blocked } as const;
+  const timed = { ...leader, refundEligibleAt: Date.UTC(2029, 0, 7, 18, 30) };
+  const [rows, change] = createSignal<readonly MemberAuction[]>([timed, { ...won, blocked }]);
+  const send = vi.fn();
+  const page = mount(() => <YourAuctions auctions={rows()} recovery={ready} onAction={send} />, arabic);
+  const leading = () => page.getByText(arabic ? /عرضك هو الأعلى/u : /highest bidder/u).textContent;
+  const paused = arabic ? "لا يمكن تقديم عروض الآن." : "No bids right now.";
+  const condition = arabic ? "إذا استمرّ التوقّف، يمكنك طلب استرداد المبلغ بعد" : "If the auction stays on hold, you can request a refund after";
+  expect(leading()).toContain(paused);
+  expect(leading()).toContain(condition);
+  expect(leading()).toMatch(/2029.*18:30 UTC/u);
+  expect(leading()).not.toMatch(/2028|wallet|محفظتك|\$/u);
+  const winner = page.getByText(arabic ? /فزت بالمزاد.*المشرف/u : /You won.*moderator/u);
+  expect(winner.textContent).toMatch(/2028.*16:45 UTC/u);
+  expect(winner.textContent).not.toContain(condition);
+  const getName = page.getByRole<HTMLButtonElement>("button");
+  expect(getName.disabled).toBe(true);
+  getName.click();
+  expect(send).not.toHaveBeenCalled();
+
+  for (const row of [leader, { ...leader, refundEligibleAt: NaN }]) {
+    change([row]);
+    flush();
+    expect(leading()).toContain(paused);
+    expect(leading()).not.toMatch(/refund|استرداد|UTC|Invalid Date/u);
+    expect(page.queryByRole("button")).toBeNull();
+  }
+  change([{ ...timed, blocked: undefined }]);
+  flush();
+  expect(leading()).toBe(arabic ? "عرضك هو الأعلى" : "You’re the highest bidder");
+  expect(page.queryByRole("button")).toBeNull();
+});

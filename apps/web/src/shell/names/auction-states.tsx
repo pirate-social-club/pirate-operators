@@ -200,7 +200,8 @@ export function AuctionControls(props: {
  * unknown history and credits. Deadlines are absolute UTC milliseconds. */
 export type MemberAuction = { id: string; name: string } & (
   | { status: "outbid"; refundPaid?: string; blocked?: Block; insufficient?: boolean }
-  | { status: "leading"; blocked?: Block }
+  /** Supply verified eligibility in UTC milliseconds, independent of a winner's deadline. */
+  | { status: "leading"; blocked?: Block; refundEligibleAt?: number }
   | { status: "won"; deadline: number; blocked?: Block }
   | { status: "stopped"; refundPaid?: string }
   | { status: "expired" | "checking" | "unknown" }
@@ -216,7 +217,11 @@ function memberView(item: MemberAuction): { detail: string; action?: MemberActio
     case "outbid":
       return { detail: join(store("outbid"), paid, pause, block ? t("noBids") : item.insufficient ? store("insufficientToken", { token: "$USDm" }) : ""),
         action: "bid", disabled: !!block || item.insufficient };
-    case "leading": return { detail: join(t("leading"), pause) };
+    case "leading": {
+      if (!block) return { detail: t("leading") };
+      const date = item.refundEligibleAt === undefined ? undefined : auctionDeadline(item.refundEligibleAt);
+      return { detail: join(t("leading"), pause, t("noBids"), date ? t("refundIfHeld", { date }) : "") };
+    }
     case "won": {
       const date = auctionDeadline(item.deadline);
       if (!date) return { detail: t("unknown") };
