@@ -7,7 +7,7 @@ import {
   decodeUint256Result, encodeAllowanceCall, encodeBidCall, encodeCancelLotCall, encodeClaimRefundCall, encodeCreateLotCall,
   encodeRefundExpiredCall, encodeSettleCall, ERC20_MIN_ABI, findHighestBidLotSettledAtSafe, findMatchingBidTxAtSafe,
   LOT_STATUS, MAX_EXTENSION, MAX_SELL_PRICE, MAX_UINT64, readHighestBidLot, SETTLE_WINDOW,
-  sharedHighestBidAuctionV5Abi, simulateHighestBidCall, verifyCanonicalHighestBidTx, verifyHighestBidAuctionContract,
+  sharedHighestBidAuctionV5Abi, simulateHighestBidCall, validCreationHeads, verifyCanonicalHighestBidTx, verifyHighestBidAuctionContract,
   type OnChainHighestBidLot, type UnsignedAuctionCall,
 } from "../packages/community-names/highest-bid-auction-evidence.ts";
 import {
@@ -277,6 +277,12 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
       if (endTime <= startTime || endTime > MAX_UINT64 - MAX_EXTENSION - SETTLE_WINDOW) throw new ApiError(400, "invalid_schedule");
 
       const { v, auc: { auction, paymentToken, paymentTokenDecimals }, latest } = await openHeads();
+      const safe = v.reader.block;
+      if (!validCreationHeads(safe, latest.block) || latest.block.timestamp < safe.timestamp ||
+        (latest.block.number === safe.number && latest.block.timestamp !== safe.timestamp)) {
+        await v.finish();
+        return json({ status: "waiting", reason: "heads_unsettled" });
+      }
       if (endTime <= latest.block.timestamp) { await v.finish(); throw new ApiError(400, "invalid_schedule"); }
       const labelHash = keccak256(stringToHex(parsedLabel.ascii));
       const [safeL, latestL, safeActive, latestActive] = await Promise.all([
@@ -544,7 +550,8 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
     if (stringify(safeB) !== stringify(latestB)) { await v.finish(); return json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "heads_unsettled", confirmedSteps: [] }); }
     if (safeB.lot.status !== LOT_STATUS.None && safeB.lot.lotHash === intent.payload.expectedLotHash) {
       const found = await findMatchingBidTxAtSafe(
-        v.reader, intent.scope.auction, BigInt(v.source.deployment.blockNumber), safeB.lot, intent.scope.signerWallet, intent.payload.amount,
+        v.reader, intent.scope.auction, intent.scope.paymentToken, BigInt(v.source.deployment.blockNumber),
+        safeB.lot, intent.scope.signerWallet, intent.payload.amount,
       ).catch(() => ({ ok: false as const }));
       if (!found.ok) { await v.finish(); return waitHash(); }
       if (found.txHash) {
