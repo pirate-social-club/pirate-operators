@@ -7,7 +7,8 @@
 // 5. A changed custody, or a request outside the fixed list, no longer ends it.
 // 6. A legitimate proxy that has not called accept() yet (inode 0; uid 0 on Linux <= 6.8) is refused at once.
 // 7. A stranger account, a root-accepted connection (uid 0 with positive inode), a root/stranger listener,
-//    a non-established state, or a missing /proc/self/net/tcp row is retried or allowed, or reads right() / sends bytes.
+//    or a non-established state is retried or allowed, or reads right() / sends bytes; or a missing or
+//    duplicated /proc/self/net/tcp row is allowed without a clean single-row read or stalls past waitMs.
 // 8. A proxy that never calls accept() stalls indefinitely instead of failing within the short wait without reading right().
 // 9. Aborting the operation while waiting for accept() fails to stop promptly or still calls right().
 // 10. Completed operations leave abort listeners attached to the connection's long-lived signal, retaining
@@ -212,6 +213,16 @@ function rewritePeerRow(table: string, port: number, transform: (cols: string[])
   }).filter(Boolean).join("\n");
 }
 
+function duplicatePeerRow(table: string, port: number, secondTransform?: (cols: string[]) => string[]) {
+  const local = tcpAddress(port);
+  return table.split("\n").flatMap(line => {
+    const cols = line.trim().split(/\s+/);
+    if (cols[1] !== local || cols[2] === "00000000:0000") return [line];
+    const extra = secondTransform ? secondTransform([...cols]) : cols;
+    return [line, extra.join(" ")];
+  }).join("\n");
+}
+
 function rewriteListenerUid(table: string, port: number, newUid: number) {
   const local = tcpAddress(port);
   return table.split("\n").map(line => {
@@ -285,7 +296,7 @@ test("proxy waits briefly when the writer proxy accepts late, including Linux 6.
   assert((await accepted.bytesReceived()) > 0);
 });
 
-test("proxy refuses a stranger account, root listener or root-accepted socket, bad state, or missing row at once", async t => {
+test("proxy refuses a stranger account, root listener or root-accepted socket, or bad state at once", async t => {
   const selfUid = listenerUid();
 
   // Stranger account (real accepted socket owned by selfUid when proxy expects selfUid + 1).
@@ -308,7 +319,7 @@ test("proxy refuses a stranger account, root listener or root-accepted socket, b
   assert.equal(await stranger.bytesReceived(), 0);
 
   // Root-accepted (uid 0, positive inode), root-listening unaccepted (listener uid 0, peer uid 0 inode 0),
-  // non-established state (08), and missing peer row all refuse on the first read without reading right().
+  // and non-established state (08) all refuse on the first read without reading right().
   const cases: { name: string; transform: (table: string, port: number) => string }[] = [
     {
       name: "root-accepted",
@@ -339,10 +350,6 @@ test("proxy refuses a stranger account, root listener or root-accepted socket, b
         copy[9] = "0";
         return copy;
       }),
-    },
-    {
-      name: "missing-row",
-      transform: (table, port) => rewritePeerRow(table, port, () => null),
     },
   ];
 
@@ -396,6 +403,123 @@ test("proxy refuses a listener that never accepts after the short wait without r
   }
   assert.equal(reads, 2, "must poll once just before waitMs and refuse just after");
   assert.equal(rightCalls, 0);
+});
+
+test("proxy retries when /proc/self/net/tcp skips or duplicates the peer row once", async t => {
+  const selfUid = listenerUid();
+
+  await t.test("missing row once, then the real table: 200", async st => {
+    const missingOnce = await startListener(st, "immediate");
+    let missingRights = 0, missingReads = 0;
+    const missingReply = await proxy(read("/health"), AbortSignal.timeout(5000), proxySite, async () => {
+      missingRights++;
+      return proxySecret;
+    }, {
+      port: missingOnce.port,
+      uid: async () => selfUid,
+      tcp: async () => {
+        const table = await readFile("/proc/self/net/tcp", "utf8");
+        missingReads++;
+        return missingReads === 1 ? rewritePeerRow(table, missingOnce.port, () => null) : table;
+      },
+      waitMs: 1000,
+      pollMs: 10,
+    });
+    assert.equal(missingReply.status, 200);
+    assert.equal(await missingReply.text(), "{}");
+    assert.equal(missingRights, 1);
+    assert(missingReads >= 2);
+    assert((await missingOnce.bytesReceived()) > 0);
+  });
+
+  await t.test("duplicated row once, then the real table: 200", async st => {
+    const duplicateOnce = await startListener(st, "immediate");
+    let duplicateRights = 0, duplicateReads = 0;
+    const duplicateReply = await proxy(read("/health"), AbortSignal.timeout(5000), proxySite, async () => {
+      duplicateRights++;
+      return proxySecret;
+    }, {
+      port: duplicateOnce.port,
+      uid: async () => selfUid,
+      tcp: async () => {
+        const table = await readFile("/proc/self/net/tcp", "utf8");
+        duplicateReads++;
+        return duplicateReads === 1 ? duplicatePeerRow(table, duplicateOnce.port) : table;
+      },
+      waitMs: 1000,
+      pollMs: 10,
+    });
+    assert.equal(duplicateReply.status, 200);
+    assert.equal(await duplicateReply.text(), "{}");
+    assert.equal(duplicateRights, 1);
+    assert(duplicateReads >= 2);
+    assert((await duplicateOnce.bytesReceived()) > 0);
+  });
+});
+
+test("proxy refuses persistent missing or duplicated peer rows past waitMs, and a wrong-user single row after a duplicate", async t => {
+  const selfUid = listenerUid();
+
+  // Persistent missing row or persistent duplicated row longer than waitMs: refused, right() uncalled, zero bytes sent.
+  const persistentCases: { name: string; transform: (table: string, port: number) => string }[] = [
+    { name: "persistent-missing-row", transform: (table, port) => rewritePeerRow(table, port, () => null) },
+    { name: "persistent-duplicate-row", transform: (table, port) => duplicatePeerRow(table, port) },
+  ];
+  for (const item of persistentCases) {
+    const srv = await startListener(t, "immediate");
+    let caseRights = 0, caseReads = 0;
+    await assert.rejects(proxy(read("/health"), AbortSignal.timeout(5000), proxySite, async () => {
+      caseRights++;
+      return proxySecret;
+    }, {
+      port: srv.port,
+      uid: async () => selfUid,
+      tcp: async () => {
+        caseReads++;
+        return item.transform(await readFile("/proc/self/net/tcp", "utf8"), srv.port);
+      },
+      waitMs: 80,
+      pollMs: 10,
+    }), error => error instanceof assert.AssertionError);
+    assert(caseReads >= 2, item.name + " must retry until waitMs before refusing");
+    assert.equal(caseRights, 0, item.name + " must not read right()");
+    assert.equal(await srv.bytesReceived(), 0, item.name + " must send no bytes");
+  }
+
+  // Twice, of which one has a wrong user, then a single row with the wrong user: refused at once on the second read.
+  const wrongUser = await startListener(t, "immediate");
+  let wrongRights = 0, wrongReads = 0;
+  await assert.rejects(proxy(read("/health"), AbortSignal.timeout(5000), proxySite, async () => {
+    wrongRights++;
+    return proxySecret;
+  }, {
+    port: wrongUser.port,
+    uid: async () => selfUid,
+    tcp: async () => {
+      const table = await readFile("/proc/self/net/tcp", "utf8");
+      wrongReads++;
+      if (wrongReads === 1) {
+        return duplicatePeerRow(table, wrongUser.port, cols => {
+          cols[3] = "01";
+          cols[7] = String(selfUid + 1);
+          cols[9] = "99999";
+          return cols;
+        });
+      }
+      return rewritePeerRow(table, wrongUser.port, cols => {
+        const copy = [...cols];
+        copy[3] = "01";
+        copy[7] = String(selfUid + 1);
+        copy[9] = "99999";
+        return copy;
+      });
+    },
+    waitMs: 2000,
+    pollMs: 10,
+  }), error => error instanceof assert.AssertionError);
+  assert.equal(wrongReads, 2, "must retry the duplicated read and refuse at once on the single wrong-user row");
+  assert.equal(wrongRights, 0);
+  assert.equal(await wrongUser.bytesReceived(), 0);
 });
 
 test("proxy stops waiting at once when aborted while the listener has not accepted", async t => {
