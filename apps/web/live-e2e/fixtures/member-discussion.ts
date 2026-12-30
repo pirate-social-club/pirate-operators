@@ -93,6 +93,11 @@ export async function memberDiscussion(
         await page.clock.fastForward(31000);
       }
       await expect(button("Retry comments")).toBeEnabled();
+      // A second stalled read behind Retry comments also frees at 35 s without losing the draft.
+      await button("Retry comments").tap();
+      await expect(button("Retry comments")).toBeDisabled();
+      await page.clock.fastForward(36000);
+      await expect(button("Retry comments")).toBeEnabled();
       release();
       await expect(page.locator("body")).toHaveAttribute("data-resumed", "yes");
       await button("Retry comments").tap();

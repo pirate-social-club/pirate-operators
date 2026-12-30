@@ -336,8 +336,9 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   type ReadMode = LoadMode | "initial" | "refresh" | ReceiptCommand | { recheck: string };
   const read = async (
     scope: Scope, mode: ReadMode = "refresh", cleanupFailed = false, attempt?: Attempt,
-    options?: { boundMs?: number; endedNotice?: string },
+    options?: { boundMs?: number; endedNotice?: string; freeBusy?: boolean },
   ): Promise<Thread | SongVote | undefined> => {
+    const more = mode === "more";
     let idleStop: AbortController | undefined;
     let abortIdle: (() => void) | undefined;
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -351,8 +352,16 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       if (options?.boundMs !== undefined) {
         idleTimer = setTimeout(() => {
           if (scope.readStop !== idleStop) return;
+          scope.readStop = undefined;
           idleStop!.abort();
-          if (active(scope) && !songVote() && !votesHeld()) setNotice(readFailure());
+          if (active(scope)) {
+            if (!more) {
+              setData(undefined);
+              setVotesUnavailable(false);
+            }
+            if (options.freeBusy && !scope.attempting) setBusy(scope, false);
+            if (more || (!songVote() && !votesHeld())) setNotice(more ? unavailable : readFailure());
+          }
         }, options.boundMs);
       }
     }
@@ -366,7 +375,6 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       }
       return;
     }
-    const more = mode === "more";
     scope.approved = undefined;
     const author = props.session?.authorId;
     const id = post()!;
@@ -692,7 +700,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     if (!scope || !active(scope) || busy()) return;
     setBusy(scope, true);
     if (joining) joining.interrupted = true;
-    const fresh = await read(scope, mode);
+    const fresh = await read(scope, mode, false, undefined, { boundMs: readLimit, freeBusy: true });
     if (!scope.readStop && !scope.attempting) setBusy(scope, false);
     return active(scope) && !!fresh && "comments" in fresh;
   };

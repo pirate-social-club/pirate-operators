@@ -1761,3 +1761,135 @@ test("scan ended while hidden re-reads on return by visibilitychange even after 
     vi.useRealTimers();
   }
 });
+
+test("stalled Retry comments and More comments free at 35s, keep draft and loaded rows, ignore late replies, and recover with one write", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    let reads = 0;
+    const writes: Record<string, unknown>[] = [];
+    const lateResolvers: (() => void)[] = [];
+    let stallMore = false;
+    const existingComment = {
+      id: "b".repeat(64), parentId: null, authorId, handle: "crew", body: "Loaded row",
+      createdAt: 1800000000000, score: 1, viewerVote: null, voteVersion: 0, moderation: null,
+    };
+    const transport: typeof fetch = async (path, options) => {
+      const url = new URL(String(path), "https://member.invalid");
+      if (options?.method === "POST") {
+        const body = JSON.parse(String(options.body));
+        if (body.verification === "open") return Response.json(reads >= 4 ? { state: "complete" } : { state: "pending", launchUrl: "veros://verify?action=verify" });
+        if (body.verification === "poll") return Response.json({ state: "pending" });
+        if (body.verification === "cancel") return Response.json({ state: "cancelled" });
+        writes.push(body);
+        return Response.json({ requestId: body.requestId, targetId: "c".repeat(64) });
+      }
+      if (url.searchParams.get("cursor") && stallMore) {
+        // Ignore abort on purpose to prove a late reply after 35 s changes nothing.
+        await new Promise<void>(resolve => { lateResolvers.push(resolve); });
+        return Response.json({
+          communityId, postId, viewer: { authorId, access: "verified" },
+          score: 77, viewerVote: null, voteVersion: 0,
+          comments: [{ ...existingComment, id: "d".repeat(64), body: "Late page row" }],
+          commentCount: 2, nextCursor: null,
+        });
+      }
+      reads++;
+      if (reads === 2 || reads === 3) {
+        // Both the post-cancel read (2) and the first Retry comments read (3) stall and ignore abort.
+        await new Promise<void>(resolve => { lateResolvers.push(resolve); });
+        return Response.json({
+          communityId, postId, viewer: { authorId, access: "verified" },
+          score: 999, viewerVote: null, voteVersion: 0,
+          comments: [{ ...existingComment, id: "e".repeat(64), body: "Stale late read" }],
+          commentCount: 1, nextCursor: null,
+        });
+      }
+      return Response.json({
+        communityId, postId, viewer: { authorId, access: reads >= 4 ? "verified" : "verify" },
+        score: reads === 1 ? 5 : 12, viewerVote: null, voteVersion: 0,
+        comments: [existingComment], commentCount: 2, nextCursor: "f".repeat(64),
+      });
+    };
+    vi.stubGlobal("fetch", transport);
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => {
+      const verification = createSongVerification({ device: "android", transport, simulateOpenApp: () => {} });
+      return <>
+        <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+          feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+          study karaoke publisher={false} canSignIn rewards={false} offers={null}
+          session={{ authorId, csrf: "csrf-1" } as CommunitySessionView}
+          integrations={{ version: 1, verifySongEngagement: verification.verify }}
+          context={() => { throw new Error("unexpected feature"); }}
+          onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+        <verification.Sheet />
+      </>;
+    }, host);
+    const button = (label: string) => [...host.querySelectorAll<HTMLButtonElement>("button")]
+      .find(b => (b.getAttribute("aria-label") ?? b.textContent?.trim()) === label);
+    const input = () => host.querySelector<HTMLInputElement>('input[aria-label="Add a comment"]');
+
+    await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+    input()!.value = "Keep draft";
+    input()!.dispatchEvent(new Event("input", { bubbles: true }));
+    await vi.waitFor(() => expect(button("Send comment")?.disabled).toBe(false));
+    input()!.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).not.toBeNull());
+
+    // Cancel scan -> first post-end read (reads === 2) stalls -> frees at 35 s with Retry comments.
+    const back = [...document.querySelector('[role="dialog"]')!.querySelectorAll<HTMLButtonElement>("button")]
+      .find(b => b.textContent?.trim() === "Back");
+    back!.click();
+    await vi.waitFor(() => expect(reads).toBe(2));
+    expect(button("Send comment")).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(35_000);
+    flush();
+    expect(button("Retry comments")?.disabled).toBe(false);
+    expect(host.textContent).toContain("Couldn’t load comments.");
+
+    // Tap Retry comments -> second read (reads === 3) also stalls -> button disabled, then frees at 35 s.
+    button("Retry comments")!.click();
+    await vi.waitFor(() => expect(reads).toBe(3));
+    expect(button("Retry comments")?.disabled).toBe(true);
+    await vi.advanceTimersByTimeAsync(35_000);
+    flush();
+    expect(button("Retry comments")?.disabled).toBe(false);
+    expect(host.textContent).toContain("Couldn’t load comments.");
+
+    // Late replies from the first two stalled reads must change nothing.
+    while (lateResolvers.length) lateResolvers.shift()!();
+    await Promise.resolve();
+    await Promise.resolve();
+    flush();
+    expect(host.textContent).not.toContain("Stale late read");
+    expect(button("Retry comments")?.disabled).toBe(false);
+
+    // Third read (reads === 4) succeeds -> draft and controls return -> send once with one write.
+    button("Retry comments")!.click();
+    await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+    expect(input()!.value).toBe("Keep draft");
+    expect(host.textContent).toContain("Loaded row");
+    input()!.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toMatchObject({ kind: "comment", body: "Keep draft", parentId: null });
+
+    // Stalled More comments frees at 35 s while keeping already-loaded rows and ignoring a late reply.
+    stallMore = true;
+    await vi.waitFor(() => expect(button("More comments")?.disabled).toBe(false));
+    button("More comments")!.click();
+    await vi.waitFor(() => expect(button("More comments")?.disabled).toBe(true));
+    await vi.advanceTimersByTimeAsync(35_000);
+    flush();
+    expect(button("More comments")?.disabled).toBe(false);
+    expect(host.textContent).toContain("Loaded row");
+    expect(host.textContent).toContain("Couldn’t load comments.");
+    while (lateResolvers.length) lateResolvers.shift()!();
+    await Promise.resolve();
+    await Promise.resolve();
+    flush();
+    expect(host.textContent).not.toContain("Late page row");
+    expect(writes).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
