@@ -412,8 +412,7 @@ export async function verifyCanonicalHighestBidTx(
     }
     if (matched.step === "refundExpiredTo") {
       const amt = claimedEv ? BigInt(claimedEv.amount) : 0n;
-      const minExpected = payload.expectedBid + payload.expectedPending;
-      if (!claimedEv || payload.to !== scope.signerWallet || getAddress(claimedEv.bidder) !== scope.signerWallet || getAddress(claimedEv.to) !== scope.signerWallet || amt < minExpected ||
+      if (!claimedEv || payload.to !== scope.signerWallet || getAddress(claimedEv.bidder) !== scope.signerWallet || getAddress(claimedEv.to) !== scope.signerWallet || amt < payload.expectedBid ||
         netDelta(scope.auction) !== -amt || netDelta(scope.signerWallet) !== amt) return { status: "mismatch", reason: "refund_expired_verification_failed" };
       return { status: "confirmed", confirmed, executedTerms: { kind: "refundExpired", lotId: payload.lotId, bidder: payload.expectedBidder, bidAmount: payload.expectedBid, claimedTo: scope.signerWallet, claimedAmount: amt, refundMode: "claimed" } };
     }
@@ -429,7 +428,7 @@ export async function verifyCanonicalHighestBidTx(
       if (d?.eventName !== "RefundClaimed") continue;
       const a = d.args as unknown as ClaimEv;
       const amt = BigInt(a.amount);
-      if (payload.to === scope.signerWallet && getAddress(a.bidder) === scope.signerWallet && getAddress(a.to) === scope.signerWallet && amt >= payload.expectedAmount && amt > 0n &&
+      if (payload.to === scope.signerWallet && getAddress(a.bidder) === scope.signerWallet && getAddress(a.to) === scope.signerWallet && amt > 0n &&
         netDelta(scope.auction) === -amt && netDelta(scope.signerWallet) === amt) {
         return { status: "confirmed", confirmed, executedTerms: { kind: "claimRefund", bidder: scope.signerWallet, to: scope.signerWallet, amount: amt } };
       }
