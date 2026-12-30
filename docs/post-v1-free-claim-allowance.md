@@ -56,6 +56,8 @@ debit. A blocked request starts one recovery pass if none is running, even
 with the timer disabled. Retry after confirmation or verified expiry.
 Keep the static settings until then, even if you retire the TLD. Recovery
 can still check retired claims but cannot rebroadcast them or reopen the TLD.
+Wait for confirmed consumption or verified expiry before adding the same TLD
+again. A pause still allows recovery of transactions signed before the pause.
 If recovery stalls, verify the original caps and chain connectivity.
 Do not raise caps to force a retry or delete the reservation. A confirmed
 claim needs no new reservation. An unsigned request with unknown settings

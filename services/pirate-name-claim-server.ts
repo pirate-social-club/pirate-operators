@@ -1456,6 +1456,9 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
 
     const tldEntries: PirateTldRouteEntry[] = [];
     const servicesMap = new Map<string, PirateNameClaimService>();
+    // TLD writes are serialized. Fence dispatch while retirement commits, then
+    // service identity distinguishes the original enrollment from any replacement.
+    let retiringTld: string | undefined;
 
     const logError =
       options.logError ??
@@ -1489,8 +1492,9 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       .prepare(`SELECT 1 ${unresolvedSignedClaims} AND lower(c.namespace_id) = ? LIMIT 1`)
       .bind(config.source.chainId, getAddress(submitterAddress).toLowerCase(), namespaceId.toLowerCase())
       .first());
-    const checkLegacyRecovery = async () => {
+    const checkLegacyRecovery = async (replacementNamespace?: string) => {
       for (const namespaceId of legacyPending.keys()) {
+        if (replacementNamespace && namespaceId !== replacementNamespace) continue;
         if (await hasUnresolvedNonce(namespaceId)) {
           // The guard runs before ordinary nonce contention can wake the worker.
           triggerPendingClaimRecovery();
@@ -1551,6 +1555,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         onClaimConfirmedOrChoiceSaved: () => {
           triggerHoldingsSync(true);
         },
+        canDispatchRecovery: (): boolean => retiringTld !== normalizedTld && servicesMap.get(normalizedTld) === svc,
         onSubmitterNonceContention: () => {
           triggerPendingClaimRecovery();
         },
@@ -2819,7 +2824,12 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         return enqueueTldWrite(async () => {
           const normalized = parseTldLabel(targetTld);
           if (!normalized) throw new Error(`invalid_tld: ${targetTld}`);
-          await retireStoredTld(db, normalized, options.nowMs?.() ?? Date.now());
+          retiringTld = normalized;
+          try {
+            await retireStoredTld(db, normalized, options.nowMs?.() ?? Date.now());
+          } finally {
+            retiringTld = undefined;
+          }
           const idx = tldEntries.findIndex((e) => e.tld === normalized);
           if (idx >= 0) {
             policyQueue.delete(tldEntries[idx]);
@@ -2846,6 +2856,8 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           const nextOrder = tldEntries.length > 0 ? Math.max(...tldEntries.map((e) => e.order)) + 1 : 0;
           const gas = tldConfig.gas === undefined ? undefined : parseGas(tldConfig.gas, "tld.gas");
           const built = buildTldEntry({ ...tldConfig, gas }, { ...overrides, sortOrder: nextOrder });
+          // An upsert would replace the legacy gas metadata needed to guard this nonce on restart.
+          await checkLegacyRecovery(built.service.namespaceId.toLowerCase());
           await upsertStoredTld(db, {
             tld: built.entry.tld,
             sortOrder: nextOrder,

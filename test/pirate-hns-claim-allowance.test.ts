@@ -365,8 +365,9 @@ for (const restartBeforeExpiry of [false, true]) {
       server = await restart();
       await claim("reef", 1, "anchor601", 503);
       assert.equal(budget(global.budgetBucket), undefined);
-      await server.recoverPendingClaims();
     }
+    // Finish any on-demand pass before advancing the chain through expiry.
+    assert.equal((await server.recoverPendingClaims()).rebroadcastCount, 0);
     await stack.testClient.increaseTime({ seconds: 1200 });
     await stack.settle();
     await stack.testClient.setAutomine(true);

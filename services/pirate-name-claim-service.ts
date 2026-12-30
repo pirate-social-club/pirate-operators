@@ -114,6 +114,8 @@ export interface PirateClaimServiceConfig {
   onClaimConfirmedOrChoiceSaved?: () => void;
   /** Invoked strictly outside the submitter lock when a claim hits an active pending submitter nonce reservation. */
   onSubmitterNonceContention?: () => void;
+  /** Synchronous enrollment check after the final awaited recovery clock read. */
+  canDispatchRecovery?: () => boolean;
   isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
   nowMs?: () => number;
   /** Open-list per-label special rules (e.g. `reserved` or future kinds). Any unknown rule kind fails closed as unavailable. */
@@ -2509,6 +2511,10 @@ export class PirateNameClaimService {
         return { outcome: "expired", transactionHash: validatedTx.hash };
       }
 
+      // No await between the live enrollment check and dispatch. A pause still permits committed bytes.
+      if (this.config.canDispatchRecovery && !this.config.canDispatchRecovery()) {
+        return { outcome: "skipped", transactionHash: validatedTx.hash };
+      }
       let sentHash: Hex;
       try {
         sentHash = await client.sendRawTransaction({ serializedTransaction: validatedTx.raw });
