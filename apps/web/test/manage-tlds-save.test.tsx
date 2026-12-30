@@ -4043,10 +4043,10 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
         previewCalls += 1;
         if (previewMode === "stale") {
-          return jsonResponse({ status: "conflict", error: "snapshot_stale" }, 409);
+          return jsonResponse({ status: "conflict", error: "snapshot_changed" }, 409);
         }
         if (previewMode === "permanent") {
-          return jsonResponse({ status: "conflict", error: "snapshot_changed" }, 409);
+          return jsonResponse({ status: "conflict", error: "protected_hold" }, 409);
         }
         return jsonResponse(makeReady({ planId: "0x2222222222222222222222222222222222222222222222222222222222222222" }));
       }
@@ -4084,7 +4084,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle(40);
     expect(findButtonByText(document.body, /^Save again$/u).disabled).toBe(false);
 
-    // B1. Stale snapshot 409 on Save again -> re-enters unsure cleanly without queueing the old press!
+    // B1. Advancing safe head (409 snapshot_changed) on Save again -> re-enters unsure cleanly without queueing the old press!
     findButtonByText(document.body, /^Save again$/u).click();
     await settle(40);
     expect(previewCalls).toBe(1);
@@ -4094,7 +4094,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle(40);
     expect(previewCalls).toBe(1);
 
-    // B2. Permanent refusal (409 snapshot_changed) clears the stuck null-hash record so a later unrelated save can proceed!
+    // B2. Permanent refusal (409 protected_hold) clears the stuck null-hash record so a later unrelated save can proceed!
     previewMode = "permanent";
     policyBlock = "107";
     await vi.advanceTimersByTimeAsync(200);

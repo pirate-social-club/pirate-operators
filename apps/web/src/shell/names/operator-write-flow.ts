@@ -1673,11 +1673,12 @@ export class OperatorWriteController {
         );
         this.removeCurrentAttempt(s.tld, s.activeAttemptId);
       }
-      const isStaleSnapshot =
+      const isStaleSaveAgainSnapshot =
         !hadSubmittedHash &&
         !response.blockedPrice &&
-        (response.error === "snapshot_stale" || response.error === "review_snapshot_stale");
-      if (isStaleSnapshot) {
+        s.supersededPlanId !== null &&
+        response.error === "snapshot_changed";
+      if (isStaleSaveAgainSnapshot) {
         s.pendingHash = null;
         s.pendingStepIndex = null;
         s.walletDeadlineMonoMs = null;
@@ -1686,15 +1687,14 @@ export class OperatorWriteController {
         this.enterUnsure(s, run);
         return;
       }
-      if (!hadSubmittedHash && !response.blockedPrice) {
-        // Permanent replacement refusal: clear only our own matching stuck null-hash record under ownership
-        // so a later unrelated save is permitted without losing any returned hash.
+      if (!hadSubmittedHash && !response.blockedPrice && s.supersededPlanId !== null) {
+        // Permanent replacement refusal (e.g. protected_hold): clear only our own matching stuck null-hash record
+        // under ownership so a later unrelated save is permitted without losing any returned hash.
         const current = this.readCurrentAttempt(s.tld);
         if (
           current &&
           current.transactionHash === null &&
-          (current.attemptId === s.activeAttemptId ||
-            (s.supersededPlanId !== null && current.planId === s.supersededPlanId))
+          (current.attemptId === s.activeAttemptId || current.planId === s.supersededPlanId)
         ) {
           this.removeCurrentAttempt(s.tld, current.attemptId);
         }
