@@ -467,6 +467,10 @@ async function handleQuote(
     await finalize();
     if (!sim.ok) throw simulationFailureToError(sim.failure, intent, allowance, paymentTokenDecimals);
 
+    // The entrance lookup and chain checks may outlive the original enrollment.
+    const current = readScopedTld(options, tld);
+    if (current.retired) throw new PaymentApiError(409, "tld_retired");
+    if (current.enrollmentEpoch !== intent.enrollmentEpoch) throw new PaymentApiError(409, "enrollment_changed");
     const record = options.store.create(intent, {
       handedOutStep: step, claimedPaymentTxHash: null, pendingTxHashes: [], confirmedSteps: [], status: "open", conflictReason: null,
     });
