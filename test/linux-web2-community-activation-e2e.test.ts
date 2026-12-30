@@ -286,6 +286,7 @@ const web2ChainDef = {
   name: "local-web2-activation-anvil",
   nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 },
   rpcUrls: { default: { http: ["http://127.0.0.1"] } },
+  fees: { defaultPriorityFee: 1_000_000n },
 } as const;
 
 const OVERLAYS = [
