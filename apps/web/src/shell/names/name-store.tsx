@@ -18,20 +18,35 @@ export interface NameForSale {
   readonly detail?: string;
 }
 
-/** Money that could not be sent back by itself. It stays here until it is collected. */
-function Refund(props: { amount?: string; disabled?: boolean; onCollect?: () => void }) {
+/** The shortened wallet identifier and its full pending refund balance across auctions. */
+interface WalletRefund {
+  readonly wallet: string;
+  readonly total: string;
+}
+
+function Refund(props: { refund?: WalletRefund; disabled?: boolean; onCollect?: () => void }) {
   return (
-    <Show when={props.amount}>
-      {(amount) => <Rows><Row label={storeText("refundAvailable")} detail={storeValue(amount())}
-        right={<Button size="sm" variant="outline" disabled={props.disabled} onClick={() => props.onCollect?.()}>{storeText("collect")}</Button>} /></Rows>}
+    <Show when={props.refund}>
+      {(refund) => (
+        <Rows>
+          <Row label={storeText("refundWallet", { wallet: refund().wallet })}
+            detail={storeText("refundTotal", { amount: refund().total })}
+            right={
+              <Button size="sm" variant="outline" disabled={props.disabled} onClick={() => props.onCollect?.()}
+                aria-label={storeText("collectAll", { wallet: refund().wallet, amount: refund().total })}>
+                {storeText("collect")}
+              </Button>
+            } />
+        </Rows>
+      )}
     </Show>
   );
 }
 
 export function NamesForSale(props: {
   names: readonly NameForSale[];
-  /** From any auction on this community's TLDs. */
-  refund?: string;
+  /** Independent of the listings and their history. */
+  refund?: WalletRefund;
   refundDisabled?: boolean;
   onRefund?: () => void;
   onOpen: (name: string) => void;
@@ -40,7 +55,7 @@ export function NamesForSale(props: {
   const found = () => props.names.filter((item) => item.name.includes(search().trim().toLowerCase()));
   return (
     <div {...language()} class="contents">
-      <Refund amount={props.refund} disabled={props.refundDisabled} onCollect={props.onRefund} />
+      <Refund refund={props.refund} disabled={props.refundDisabled} onCollect={props.onRefund} />
       <NameField label={storeText("searchNames")} placeholder={storeText("searchNames")} value={search()} onInput={setSearch} />
       <Group label={storeText("forSale")}>
         <Rows label={storeText("namesForSale")}>
@@ -124,8 +139,8 @@ export function NameAuction(props: {
   outbid?: string;
   /** Once it has ended: what it means for this member. */
   result?: { readonly label: string; readonly detail: string };
-  /** Only where this member was outbid. */
-  refund?: string;
+  /** Supply the wallet total only with evidence of a credit for this wallet on this auction. */
+  refund?: WalletRefund;
   refundDisabled?: boolean;
   onRefund?: () => void;
   /** None once it has ended, except for whoever won. */
@@ -146,7 +161,7 @@ export function NameAuction(props: {
       <Show when={props.result}>
         {(result) => <div role="status"><Rows><Row label={result().label} detail={result().detail} /></Rows></div>}
       </Show>
-      <Refund amount={props.refund} disabled={props.refundDisabled} onCollect={props.onRefund} />
+      <Refund refund={props.refund} disabled={props.refundDisabled} onCollect={props.onRefund} />
       <Lines lines={props.facts} />
       <Show when={props.action}>
         {(action) => (

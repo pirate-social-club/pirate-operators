@@ -28,17 +28,51 @@ const dialog = () => vi.waitFor(() => {
   return sheet!;
 });
 
-test("a refund stays collectible in an empty Arabic store", () => {
+test.each([false, true])("the empty Store identifies the wallet and its full pending refund total (Arabic %s)", (arabic) => {
   const collect = vi.fn();
-  const host = mount(() => <NamesForSale names={[]} onOpen={vi.fn()} refund="$130.00" onRefund={collect} />);
-  expect(host.querySelector("input")?.getAttribute("aria-label")).toBe("البحث عن اسم");
-  expect(host.querySelector('[aria-label="أسماء للبيع"]')?.childElementCount).toBe(0);
-  expect(host.textContent).toContain("مبلغ متاح للاسترداد");
-  expect(host.textContent).toContain("\u2066$130.00\u2069");
+  const refund = { wallet: "0x1234…ABCD", total: "$130.00" };
+  const host = mount(() => <NamesForSale names={[]} onOpen={vi.fn()} refund={refund} onRefund={collect} />, arabic);
+  expect(host.querySelector("input")?.getAttribute("aria-label")).toBe(arabic ? "البحث عن اسم" : "Search names");
+  const list = arabic ? "أسماء للبيع" : "Names for sale";
+  expect(host.querySelector('[aria-label="' + list + '"]')?.childElementCount).toBe(0);
+  expect(host.textContent).toContain(arabic ? "المحفظة \u20660x1234…ABCD\u2069" : "Wallet 0x1234…ABCD");
+  expect(host.textContent).toContain(arabic ? "إجمالي المبالغ المتاحة للاسترداد · \u2066$130.00\u2069" : "Total pending refunds · $130.00");
   const button = host.querySelector("button")!;
-  expect(button.textContent).toBe("استلام");
+  expect(button.textContent).toBe(arabic ? "استلام" : "Collect");
+  expect(button.getAttribute("aria-label")).toBe(arabic
+    ? "استلام إجمالي المبالغ المتاحة للاسترداد للمحفظة \u20660x1234…ABCD\u2069، وقدره \u2066$130.00\u2069"
+    : "Collect all pending refunds for wallet 0x1234…ABCD, totaling $130.00");
   button.click();
   expect(collect).toHaveBeenCalledOnce();
+});
+
+test.each([false, true])("auction collection follows the wallet total, separate from a repaid bid (Arabic %s)", (arabic) => {
+  const collect = vi.fn();
+  const [refund, setRefund] = createSignal<{ wallet: string; total: string } | undefined>({ wallet: "0x1111…2222", total: "$260" });
+  const [disabled, setDisabled] = createSignal(true);
+  const returned = arabic ? "عاد مبلغ $130 إلى محفظتك" : "$130 is back in your wallet";
+  const host = mount(() => <NameAuction amount="$140" caption={arabic ? "أعلى عرض" : "Highest bid"} facts={[]}
+    outbid={returned} refund={refund()} refundDisabled={disabled()} onRefund={collect} />, arabic);
+  const action = () => host.querySelector("button")!;
+  expect(host.textContent).toContain(arabic ? "المحفظة \u20660x1111…2222\u2069" : "Wallet 0x1111…2222");
+  expect(host.textContent).toContain(arabic ? "إجمالي المبالغ المتاحة للاسترداد · \u2066$260\u2069" : "Total pending refunds · $260");
+  expect(action().disabled).toBe(true);
+  action().click();
+  expect(collect).not.toHaveBeenCalled();
+
+  setRefund({ wallet: "0x3333…4444", total: "$85.25" });
+  setDisabled(false);
+  flush();
+  expect(host.textContent).not.toMatch(/0x1111|\$260/u);
+  expect(action().getAttribute("aria-label")).toBe(arabic
+    ? "استلام إجمالي المبالغ المتاحة للاسترداد للمحفظة \u20660x3333…4444\u2069، وقدره \u2066$85.25\u2069"
+    : "Collect all pending refunds for wallet 0x3333…4444, totaling $85.25");
+  action().click();
+  expect(collect).toHaveBeenCalledOnce();
+  setRefund(undefined);
+  flush();
+  expect(host.querySelector("button")).toBeNull();
+  expect(host.querySelector('[role="status"]')?.textContent).toContain(returned);
 });
 
 test("an insufficient token cannot be bought or selected", () => {

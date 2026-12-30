@@ -31,6 +31,7 @@ const names = (): readonly NameForSale[] => [
   { name: "radio.harbor", price: "$90" },
   { name: "tide.lights", price: "$60" },
 ];
+const walletRefund = { wallet: "0x1234…ABCD", total: "$260.00" } as const;
 const renewal = (price = "$25") => [t("renewal"), t("annual", { price })] as const;
 const paidIn = () => [nameText("paidIn"), storeValue("$USDm")] as const;
 const endDate = (day = 30) => [t("ended"), nameDay(Date.UTC(2026, 11, day))] as const;
@@ -184,20 +185,24 @@ export const NotCollected: Story = { name: "Auction ended: winner gets a refund"
     <NameAuction amount="$140" caption={t("unsold")} action="Get refund" facts={[paidIn(), endDate(31)]} />
   </NamesPage>) };
 export const RefundInList: Story = { name: "Names for sale: refund to collect", globals: { viewport: phone }, render: () => (
-  <NamesPage title={t("names")} onBack={() => {}}><NamesForSale names={names()} refund="$130" onOpen={() => {}} /></NamesPage>) };
+  <NamesPage title={t("names")} onBack={() => {}}><NamesForSale names={names()} refund={walletRefund} onOpen={() => {}} /></NamesPage>) };
 export const BidTooHigh: Story = { name: "Auction: not enough for a bid", globals: { viewport: phone }, render: () => (
   <NamesPage title="echo.harbor" onBack={() => {}}>
     <NameAuction amount="$140" caption={t("highestBid")} action="Bid" disabled result={insufficient()}
       facts={[[t("bids"), "11"], [t("endsIn"), endsIn(1, "day")], outbidTerms(), renewal(), paidIn()]} />
   </NamesPage>) };
-export const RefundWaiting: Story = { name: "Auction: outbid, refund to collect", globals: { viewport: phone }, render: () => (
-  <NamesPage title="echo.harbor" onBack={() => {}}>
-    <NameAuction amount="$140" caption={t("highestBid")} refund="$130" action="Bid"
-      facts={[[t("bids"), "11"], [t("endsIn"), endsIn(1, "day")], renewal(), paidIn()]} />
-  </NamesPage>),
+function PendingRefund() {
+  return (
+    <NamesPage title="echo.harbor" onBack={() => {}}>
+      <NameAuction amount="$140" caption={t("highestBid")} refund={walletRefund} action="Bid"
+        facts={[[t("bids"), "11"], [t("endsIn"), endsIn(1, "day")], renewal(), paidIn()]} />
+    </NamesPage>
+  );
+}
+export const RefundWaiting: Story = { name: "Auction: outbid, refund to collect", globals: { viewport: phone }, render: () => <PendingRefund />,
   play: async ({ canvasElement }) => {
     const page = within(canvasElement.ownerDocument.body);
-    await expect(await page.findByRole("button", { name: "Collect" })).toBeEnabled();
+    await expect(await page.findByRole("button", { name: "Collect all pending refunds for wallet 0x1234…ABCD, totaling $260.00" })).toBeEnabled();
   } };
 export const Sealed: Story = {
   name: "Auction: sealed bids",
@@ -243,7 +248,8 @@ export const OwnAuction: Story = { name: "For the moderator: one auction", globa
 const arabic = { globals: { viewport: phone, locale: "ar", direction: "rtl" }, beforeEach: inArabic } as const;
 export const ArabicStore: Story = { ...arabic, name: "Arabic: names for sale", render: () => <Store /> };
 export const ArabicRefund: Story = { ...arabic, name: "Arabic: refund with no listings", render: () => (
-  <NamesPage title={t("names")} onBack={() => {}}><NamesForSale names={[]} refund="$130" onOpen={() => {}} /></NamesPage>) };
+  <NamesPage title={t("names")} onBack={() => {}}><NamesForSale names={[]} refund={walletRefund} onOpen={() => {}} /></NamesPage>) };
+export const ArabicRefundWaiting: Story = { ...arabic, name: "Arabic: wallet refund on an auction", render: () => <PendingRefund /> };
 export const ArabicBid: Story = { ...arabic, name: "Arabic: placing a bid", render: () => <Highest bidding /> };
 export const ArabicOutbid: Story = { ...arabic, name: "Arabic: outbid", render: () => <Highest outbid /> };
 export const ArabicBuy: Story = { ...arabic, name: "Arabic: buying a name", render: () => <Buy name="tidal.harbor" /> };
