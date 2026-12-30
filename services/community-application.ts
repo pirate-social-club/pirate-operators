@@ -4726,7 +4726,7 @@ async function maintainWeb2FeeBalances(
         validateWeb2RewardsPolicy(env, profile);
         if (await quicknetProgramStarted(env, profile)) {
           const sources = await installedQuicknet(env, config, privatePractice, profile, ports);
-          const readBudget = sources.signer.drawingBudget;
+          const readBudget = sources.drawingSender?.drawingBudget;
           if (readBudget) {
             drawing = {
               programId: profile.programId,

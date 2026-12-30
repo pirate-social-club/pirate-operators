@@ -318,7 +318,7 @@ export async function createWeb2Installation(
   signal?: AbortSignal,
   verificationScope?: InstalledArtifactVerificationScope,
 ): Promise<Web2InstalledService> {
-  const { lease, signProfile, now, checkVacancy } = input;
+  const { lease, signProfile, now, checkVacancy, onProgramRestart } = input;
   const selected = structuredClone({
     release: input.release,
     applicationRelease: input.applicationRelease,
@@ -860,7 +860,7 @@ export async function createWeb2Installation(
       if (openStop !== startedAt + byHand) {
         logAppEvent("web2-app-stopped", facts);
         if (!byHand && !activating && !closed) {
-          selected.onProgramRestart?.("site", { oom: actual.State.OOMKilled === true });
+          onProgramRestart?.("site", { oom: actual.State.OOMKilled === true });
         }
       }
       openStop = startedAt + byHand;
@@ -870,7 +870,7 @@ export async function createWeb2Installation(
     }
     const ingressDown = Boolean(edge && edge.exited());
     if (ingressDown && !closed) {
-      selected.onProgramRestart?.("web_server");
+      onProgramRestart?.("web_server");
     }
     const scope = createInstalledArtifactVerificationScope();
     const { body, originalBody } = selected.activeUpgrade

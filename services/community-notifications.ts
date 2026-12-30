@@ -11,7 +11,7 @@ import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import { RewardStore } from "../packages/rewards/store.ts";
 import type { StoredMedia } from "./community-media.ts";
 import { lateWithdrawnSongPinRemovals } from "./early-pin-removal.ts";
-import { readFeeWatchState } from "./owner-fee-watch.ts";
+import { readFeeWatchState, type FeeWatchState } from "./owner-fee-watch.ts";
 import { songChangeKey } from "./song-changes.ts";
 import { discussionHoldKey } from "./song-thread.ts";
 
@@ -219,7 +219,7 @@ export async function communityNotificationsApi(
       operator && ports.storageWaiting ? ports.storageWaiting().catch(() => null) : null,
       operator ? songsWaitingForCheck(db, context.communityId, checkLate) : null,
       operator && ports.phoneCertificateLate ? ports.phoneCertificateLate().catch(() => null) : null,
-      operator ? readFeeWatchState(db, context.communityId).catch(() => ({})) : {},
+      operator ? readFeeWatchState(db, context.communityId).catch((): FeeWatchState => ({})) : ({} as FeeWatchState),
       operator && ports.programRestarts ? ports.programRestarts().catch(() => []) : [],
       // A blocked member's own comments are not shown to anyone.
       !session.blocked && ports.comments

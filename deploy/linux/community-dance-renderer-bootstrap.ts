@@ -244,6 +244,7 @@ export async function superviseCommunityDanceRenderer(options: {
   renderTimeoutMs?: number;
   ipfsTimeoutMs?: number;
   ipfsGateways?: readonly string[];
+  onRestart?: () => void;
 }): Promise<SupervisedDanceRenderer> {
   const ffmpeg = await verifyPinnedFfmpegTools({
     ffmpegPath: options.ffmpegPath,

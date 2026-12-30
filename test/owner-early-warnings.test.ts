@@ -29,8 +29,10 @@ import {
   bindMemberAction,
   loginChallenge,
   loginVerify,
+  type AccountSession,
   type AuthContext,
 } from "../packages/community/accounts.ts";
+import { publicId } from "../packages/community/common.ts";
 import {
   effectivePostGasPrice,
   MAXIMUM_POST_GAS_PRICE,
@@ -138,8 +140,8 @@ test("checkOwnerFeeBalances counts 7-day songs, videos, hides, Dance txs, and dr
     assert.equal(floorLow.drawing?.remaining, 3);
     assert.equal(floorLow.drawing?.since, now);
 
-    // 3. Hysteresis: rising gas or staying at 15x (< 2x floor = 20) without a top-up keeps the notice
-    //    only if balance did not increase; a top-up (balance > previous) clears immediately.
+    // 3. Hysteresis: staying between 1x and 2x floor (10..19) without a top-up keeps the notice;
+    //    a top-up (balance > previous) clears immediately.
     now += HOUR;
     const stillLow = await checkOwnerFeeBalances({
       db,
@@ -147,8 +149,8 @@ test("checkOwnerFeeBalances counts 7-day songs, videos, hides, Dance txs, and dr
       now: () => now,
       posting: {
         account: publisherAccount.address,
-        // Same balance, cheaper gas (15 posts remaining, still < 2 * 10 = 20, not filled)
-        readBalanceAndGasPrice: async () => ({ balance: unitCost * 4n, gasPrice: 1_000_000n }),
+        // Same balance, cheaper gas (effective 4e6 -> 10 posts left, still < 2 * 10 = 20, not filled)
+        readBalanceAndGasPrice: async () => ({ balance: unitCost * 4n, gasPrice: 2_000_000n }),
       },
       drawing: {
         programId: PROGRAM_ID,
@@ -396,7 +398,6 @@ test("communityNotificationsApi exposes fee_balance_low and program_restarting o
     const context: AuthContext = {
       communityId: COMMUNITY_ID,
       origin: ORIGIN,
-      sessionSecret: "warnings-test-secret",
     };
 
     // Round-trip programRestarts over the real Unix socket /v1/media-room.
@@ -461,10 +462,11 @@ test("communityNotificationsApi exposes fee_balance_low and program_restarting o
     const ownerCookie = await signIn(db, context, controllerAccount, now);
     const memberCookie = await signIn(db, context, memberAccount, now);
     const rewards: RewardsProfile = {
-      schema: "pirate.rewards-profile/1",
+      schema: "pirate.manual-rewards/1",
       mode: "quicknet-6343",
       programId: PROGRAM_ID,
       chainId: 6343,
+      rpcUrl: "https://rewards-rpc.test",
       token: "0x0000000000000000000000000000000000000001",
       symbol: "test USDm",
       decimals: 6,
@@ -509,9 +511,17 @@ test("communityNotificationsApi exposes fee_balance_low and program_restarting o
     );
 
     // Controller sees both at own address and at .eth, with live checksummed addresses.
-    const namedReq = bindMemberAction(
-      new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: ownerCookie } }),
-    );
+    const namedReq = new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: ownerCookie } });
+    const ownerSession: AccountSession = {
+      session_hash: h("owner-named-sess"),
+      account_id: "owner-acc",
+      author_id: publicId(),
+      binding_id: h("owner-named-bind"),
+      wallet: controllerAccount.address,
+      csrf_token: "",
+      expires_at: now + HOUR,
+    };
+    bindMemberAction(namedReq, context, ownerSession);
     const ownerRes = await communityNotificationsApi(namedReq, {
       db,
       context,
