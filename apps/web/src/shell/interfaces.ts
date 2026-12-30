@@ -106,6 +106,7 @@ export interface ShellIntegrations {
     communityId: string; postId: string; authorId: string; csrf: string; signal: AbortSignal; command: Readonly<Command>;
     current: () => boolean;
     extend?: () => void;
+    onEnded?: () => void;
   }>) => Promise<boolean>;
   /** Normal song action, not a declaration of recording readiness. */
   danceNavigation?: ShellDanceNavigation;

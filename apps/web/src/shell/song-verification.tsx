@@ -19,8 +19,8 @@ export interface SongVerificationFixture {
 const askEvery = 1500, askAtMost = 12_000;
 /** Longer than the server gives the provider and its verifier together. */
 const answerLimit = 35_000;
-/** The server gives a scan fifteen minutes. The rest is for opening it and a last answer. */
-const scanLimit = 930_000;
+/** The server gives a scan fifteen minutes; show the expired sheet before the attempt deadline. */
+const scanLimit = 900_000;
 /** An app that opens covers the page well before this, as for a prize. */
 const appOpenLimit = 2500;
 
@@ -176,6 +176,7 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
           stopRound();
           setShowingCode(false);
           setStep(refused ? "unchecked" : "expired");
+          scope.onEnded?.();
           return;
         }
         return fail(new Error("Verification unavailable"));
@@ -223,6 +224,7 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
         stopRound();
         setShowingCode(false);
         setStep("expired");
+        scope.onEnded?.();
       };
       roundTimer = setTimeout(expireRound, scanLimit);
       // A phone that comes back from Very.org, or online again, asks at once.

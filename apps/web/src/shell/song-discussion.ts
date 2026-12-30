@@ -25,6 +25,17 @@ interface Drafts {
 }
 // Survives route changes only in this tab. No session credentials go into drafts.
 const drafts = new Map<string, Drafts>();
+const namedLeases = new WeakMap<AbortSignal, number>();
+let nextNamedLease = 0;
+/** On .eth, bind scan/discussion identity to the unexpired login lease, never to rotated markers. */
+function sessionIdentity(csrf?: string) {
+  if (!csrf) return csrf;
+  const signal = namedChatLease(csrf)?.signal;
+  if (!signal) return csrf;
+  let id = namedLeases.get(signal);
+  if (id === undefined) namedLeases.set(signal, id = ++nextNamedLease);
+  return `named:${id}`;
+}
 const actionLimit = 120_000;
 /** The server gives a scan fifteen minutes. The rest is for opening it and a last answer. */
 const scanLimit = 930_000;
@@ -47,22 +58,15 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   type Scope = {
     key: string; stop: AbortController; readStop?: AbortController; pages: number; pending?: boolean;
     attempting?: boolean; scanning?: boolean; hiddenDuringScan?: boolean;
-    lease?: { csrf: string; signal: AbortSignal };
     approved?: { command: Command; until: number };
   };
   let current: Scope | undefined;
   const song = () => JSON.stringify([props.communityId, post()]);
-  const identity = createMemo(() => {
-    const csrf = props.session?.csrf;
-    const effectiveCsrf =
-      current?.scanning && current.lease && !current.lease.signal.aborted &&
-      csrf && namedChatLease(csrf)?.signal === current.lease.signal
-        ? current.lease.csrf
-        : csrf;
-    return JSON.stringify([song(), props.session?.authorId, effectiveCsrf,
-      props.session?.communityId, props.session?.blocked, props.settling, props.sessionPending,
-      !!props.integrations?.verifySongEngagement]);
-  });
+  const identity = createMemo(() => JSON.stringify([
+    song(), props.session?.authorId, sessionIdentity(props.session?.csrf),
+    props.session?.communityId, props.session?.blocked, props.settling, props.sessionPending,
+    !!props.integrations?.verifySongEngagement,
+  ]));
   const draftKey = () => JSON.stringify([song(), props.session?.authorId]);
   const songVote = (): Thread | SongVote | undefined => {
     const response = data();
@@ -144,6 +148,18 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     scope.pending = value;
     setLoading(value);
   };
+  const refreshAfterHiddenScan = (scope: Scope) => {
+    if (!scope.hiddenDuringScan) return;
+    scope.hiddenDuringScan = false;
+    scope.approved = undefined;
+    setData(undefined);
+    setVotesUnavailable(false);
+    if (!active(scope)) return;
+    setBusy(scope, true);
+    void read(scope, "initial").finally(() => {
+      if (!scope.readStop && !scope.attempting) setBusy(scope, false);
+    });
+  };
   // A tap owns its waits, never the song or the shared address check.
   // Release busy even when an import, digest or session recheck cannot abort.
   function begin(scope: Scope, until: number, guest?: Join) {
@@ -154,13 +170,14 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     const verify = props.integrations?.verifySongEngagement;
     const finish = () => {
       if (signal.aborted) return;
+      const hiddenScan = !!scope.hiddenDuringScan;
       clearTimeout(timer);
       scope.stop.signal.removeEventListener("abort", finish);
       stop.abort();
       scope.attempting = false;
       scope.scanning = false;
-      scope.lease = undefined;
       setBusy(scope, false);
+      if (hiddenScan) refreshAfterHiddenScan(scope);
     };
     const expire = () => {
       if (signal.aborted) return;
@@ -191,17 +208,19 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       return !signal.aborted;
     };
     let timer = setTimeout(expire, Math.max(0, until - Date.now()));
-    /** From now on. A scan owns its own deadline so an expired sheet stays open until dismissed. */
+    /** From now on. A live deadline stays armed through import, open and polling. */
     const allow = (ms: number, scanning = false) => {
       if (signal.aborted) return;
       scope.scanning = scanning;
       clearTimeout(timer);
-      if (scanning) {
-        until = Infinity;
-        return;
-      }
       until = Date.now() + ms;
       timer = setTimeout(expire, ms);
+    };
+    /** Once the sheet is already showing its terminal expired/unchecked state, keep it open until dismissed or retried. */
+    const pauseDeadline = () => {
+      if (signal.aborted || !scope.scanning) return;
+      clearTimeout(timer);
+      until = Infinity;
     };
     const hideAttempt = () => {
       // Switching to the verifier app can fire pagehide on mobile browsers; keep an active scan alive.
@@ -212,7 +231,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     document.addEventListener("visibilitychange", current, { signal });
     window.addEventListener("pagehide", hideAttempt, { signal });
     window.addEventListener("pirate-address-lost", cancel, { signal });
-    return { scope, current, signal, finish, allow, cancel };
+    return { scope, current, signal, finish, allow, pauseDeadline, cancel };
   }
   type Attempt = ReturnType<typeof begin>;
   // A missing optional route is quiet until a writer needs readback. Never
@@ -743,23 +762,24 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     if (leaseSignal?.aborted) return false;
     let ended: string | undefined;
     try {
-      if (leaseSignal) {
-        attempt.scope.lease = { csrf: session.csrf, signal: leaseSignal };
-        leaseSignal.addEventListener("abort", attempt.cancel, { once: true, signal });
-      }
+      if (leaseSignal) leaseSignal.addEventListener("abort", attempt.cancel, { once: true, signal });
       attempt.allow(scanLimit, true);
       const checked = await verify(Object.freeze({
         communityId: next.communityId, postId: post()!, authorId: next.authorId,
         get csrf() { return props.session?.csrf ?? session.csrf; },
-        signal, current, command: next, extend: () => attempt.allow(scanLimit, true),
+        signal, current, command: next,
+        extend: () => attempt.allow(scanLimit, true),
+        onEnded: () => attempt.pauseDeadline(),
       })).finally(() => {
-        attempt.scope.lease = undefined;
         attempt.allow(actionLimit, false);
       });
       if (!current()) return false;
       if (!checked) {
         if (attempt.scope.hiddenDuringScan) {
           attempt.scope.hiddenDuringScan = false;
+          attempt.scope.approved = undefined;
+          setData(undefined);
+          setVotesUnavailable(false);
           await read(attempt.scope, "refresh", false, attempt);
         }
         return false;
@@ -780,6 +800,9 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         save({ ...draft(), tooFast: { command: next, until: error.until } });
         if (attempt.scope.hiddenDuringScan) {
           attempt.scope.hiddenDuringScan = false;
+          attempt.scope.approved = undefined;
+          setData(undefined);
+          setVotesUnavailable(false);
           await read(attempt.scope, "refresh", false, attempt);
         }
         return false;
