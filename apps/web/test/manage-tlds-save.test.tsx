@@ -4959,4 +4959,253 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     expect(findButtonByText(document.body, /^Save again$/u).disabled).toBe(false);
     vi.useRealTimers();
   });
+
+  test("35. R9: slow policy preserves operator hold, external block-101 change never rolls back, delayed step-1 confirmation restores next part, and resolved late 409 does not return on remount", async () => {
+    vi.useFakeTimers();
+
+    // A. Slow policy read arriving AFTER overrides on ReservedNamesPage MUST NOT turn operator hold into a deletion!
+    let resolveSlowPolicy!: (res: Response) => void;
+    const fetchSlowPol = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        return new Promise<Response>((resolve) => { resolveSlowPolicy = resolve; });
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        return jsonResponse(
+          makeOverrides({
+            overrides: [
+              {
+                label: "ownpaid",
+                displayLabel: "ownpaid",
+                visibleLength: 7,
+                hasPremiumPrice: true,
+                primaryPrice: E18("50"),
+                annualRenewalPrice: E18("50"),
+                isBlocked: false,
+                reservedFor: OPERATOR_ADDR,
+                isCommunityEntrance: false,
+              },
+            ],
+          }),
+        );
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const hostSlowPol = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchSlowPol }),
+      wallet: makeWallet().wallet,
+      writeStorage: createMemoryWriteStorage(),
+      initialView: { page: "reserved", tld: "harbor" },
+    });
+    // Policy arrives AFTER overrides with operator = OPERATOR_ADDR!
+    resolveSlowPolicy(jsonResponse(makePolicy({ entranceProtectionDrift: false })));
+    await settle(40);
+    // Operator hold MUST remain visible in Reserved and Save MUST stay disabled (zero spurious deletion)!
+    expect(hostSlowPol.querySelector('button[aria-label="Remove ownpaid.harbor"]')).not.toBeNull();
+    expect(findButtonByText(hostSlowPol, /^Save$/u).disabled).toBe(true);
+
+    // B. Coherent block 101 with an external tier price change during unsure -> reject wallet, close refusal, press Save ->
+    // MUST diff against original block-100 baseline (proposing ONLY royalty 500, NEVER rolling back the external tier change)!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    let extBlock = "100";
+    let extTier2 = E18("100");
+    const previewBodiesB: OperatorWritePreviewRequest[] = [];
+    const fetchExt = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        const prices = makeDefaultLengthPrices().map((p) => (p.length === 2 ? { ...p, primaryPrice: extTier2 } : p));
+        return jsonResponse(makePolicy({ safeBlockNumber: extBlock, safeBlockHash: extBlock === "101" ? TX_HASH_1 : BLOCK_HASH, lengthPrices: prices }));
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        return jsonResponse(makeOverrides({ safeBlockNumber: extBlock, safeBlockHash: extBlock === "101" ? TX_HASH_1 : BLOCK_HASH }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        previewBodiesB.push(JSON.parse(String(init?.body)) as OperatorWritePreviewRequest);
+        return jsonResponse(makeReady());
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    let resolveWExt!: (res: OperatorWalletSendResult) => void;
+    let wExtCalls = 0;
+    const hostExt = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchExt }),
+      wallet: makeWallet({
+        sendCall: () => {
+          wExtCalls += 1;
+          if (wExtCalls === 1) return new Promise<OperatorWalletSendResult>((resolve) => { resolveWExt = resolve; });
+          return new Promise<OperatorWalletSendResult>(() => {});
+        },
+      }).wallet,
+      writeStorage: createMemoryWriteStorage(),
+      writePollBaseMs: 100,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostExt.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostExt, /^Save$/u).click();
+    await settle();
+    // External tier-2 price changes from $100 -> $250 at block 101 while wallet is unanswered!
+    extBlock = "101";
+    extTier2 = E18("250");
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle(40);
+    // Reject original wallet, close refusal dialog, and press Save on the form!
+    resolveWExt({ status: "rejected" });
+    await settle();
+    const closeRefusalBtn = document.body.querySelector<HTMLButtonElement>('[role="dialog"] button[aria-label="Close"]');
+    if (closeRefusalBtn) closeRefusalBtn.click();
+    else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await settle();
+    findButtonByText(hostExt, /^Save$/u).click();
+    await settle(40);
+    expect(previewBodiesB).toHaveLength(2);
+    expect(previewBodiesB[1]?.changes.royaltyBps).toBe(500);
+    expect(previewBodiesB[1]?.changes.tiers).toBeUndefined();
+
+    // C. Delayed step-1 confirmation arriving AFTER unmount persists next-part continuation -> remount shows Confirm the next part (zero auto-prompt)!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const storageNext = createMemoryWriteStorage();
+    let resolveStep1Confirm!: (res: Response) => void;
+    const fetchNextPart = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        return jsonResponse(
+          makeReady({
+            effects: [{ method: "setRoyaltyBps" }, { method: "setSalesEnabled" }],
+          }),
+        );
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        return new Promise<Response>((resolve) => { resolveStep1Confirm = resolve; });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const hostStep1 = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchNextPart }),
+      wallet: makeWallet().wallet,
+      writeStorage: storageNext,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostStep1.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostStep1, /^Save$/u).click();
+    await settle(40);
+    // Unmount while step-1 resume POST is held, then confirm step 1 (completed: 1 of 2)!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    resolveStep1Confirm(
+      jsonResponse(
+        makeReady({
+          completed: 1,
+          effects: [{ method: "setRoyaltyBps" }, { method: "setSalesEnabled" }],
+          call: makeCall({ data: "0x22222222" }),
+        }),
+      ),
+    );
+    await settle(40);
+    // Remount -> MUST show "Confirm the next part" banner and NEVER auto-prompt wallet!
+    const wRemountNext = makeWallet();
+    const hostRemountNext = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchNextPart }),
+      wallet: wRemountNext.wallet,
+      writeStorage: storageNext,
+      initialView: { page: "tld", tld: "harbor" },
+    });
+    expect(findButtonByText(hostRemountNext, /Confirm the next part/u)).toBeTruthy();
+    expect(wRemountNext.sendSpy).not.toHaveBeenCalled();
+
+    // D. Late 409 for an adopted null attempt before Save again -> completing replacement retires that exact conflict (never returns on remount)!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const storageLate409 = createMemoryWriteStorage();
+    const replacementPlan = "0x2222222222222222222222222222222222222222222222222222222222222222";
+    let late409Block = "100";
+    let resolveOldW!: (res: OperatorWalletSendResult) => void;
+    const fetchLate409 = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        return jsonResponse(makePolicy({ safeBlockNumber: late409Block, safeBlockHash: late409Block === "101" ? TX_HASH_1 : BLOCK_HASH }));
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        return jsonResponse(makeOverrides({ safeBlockNumber: late409Block, safeBlockHash: late409Block === "101" ? TX_HASH_1 : BLOCK_HASH }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        return jsonResponse(makeReady({ planId: late409Block === "101" ? replacementPlan : PLAN_ID }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { planId?: string };
+        if (body.planId === PLAN_ID) {
+          return jsonResponse({ status: "conflict", error: "hash_mismatch", planId: PLAN_ID }, 409);
+        }
+        return jsonResponse({ status: "complete", planId: replacementPlan, completed: 1, effects: [], confirmed: [] });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const hostOrig = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchLate409 }),
+      wallet: makeWallet({
+        sendCall: () => new Promise<OperatorWalletSendResult>((resolve) => { resolveOldW = resolve; }),
+      }).wallet,
+      writeStorage: storageLate409,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostOrig.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostOrig, /^Save$/u).click();
+    await settle();
+    // Unmount before wallet answers, remount (restores null attempt), then old wallet returns hash -> 409 conflict!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const hostRemount409 = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchLate409 }),
+      wallet: makeWallet().wallet,
+      writeStorage: storageLate409,
+      writePollBaseMs: 100,
+      initialView: { page: "tld", tld: "harbor" },
+    });
+    resolveOldW({ status: "sent", transactionHash: TX_HASH_1 });
+    await settle(40);
+    expect(storageLate409.getItem(writeDeliveryQueueKey("harbor"))).toContain('"conflict":true');
+
+    // Read newer block 101, open sheet, Save again, complete replacement -> exact conflict MUST be retired!
+    late409Block = "101";
+    findButtonByText(hostRemount409, /Saving…/u).click();
+    await settle(40);
+    findButtonByText(document.body, /^Save again$/u).click();
+    await settle(60);
+    expect(document.body.textContent).toContain("Saved");
+    expect(storageLate409.getItem(writeDeliveryQueueKey("harbor"))).toBeNull();
+
+    // Remount -> MUST NOT resurrect Not confirmed yet!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const hostClean = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchLate409 }),
+      wallet: makeWallet().wallet,
+      writeStorage: storageLate409,
+      initialView: { page: "tld", tld: "harbor" },
+    });
+    await settle(40);
+    expect(hostClean.textContent).not.toContain("Saving…");
+    expect(document.body.textContent).not.toContain("Not confirmed yet");
+    vi.useRealTimers();
+  });
 });

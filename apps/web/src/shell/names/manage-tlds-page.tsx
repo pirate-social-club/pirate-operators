@@ -1294,22 +1294,15 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
                 mapOperatorPolicyToScreen(policy) !== null;
               const isValidOverrides =
                 overrides !== null && !overrides.retired && overrides.snapshotReady;
-              const hasCoherentPair =
-                isValidPolicy && isValidOverrides && overridesMatchPolicySnapshot(policy, overrides);
               const bothLoaded =
                 appliedPolicy?.tld === wireTld && appliedOverrides?.tld === wireTld;
 
-              // R8: When both sides are already loaded during an active save, apply coherent policy + overrides
-              // together so a split read never flips writability or discards Reserved/Premium/Royalty drafts!
+              // R8/R9: While an active save banner is open and both baseline snapshots are already loaded,
+              // keep the form's coherent baseline untouched (never silently swap it to newer external data
+              // that would turn an external addition into a deletion/rollback on a later form Save!).
+              // Controller still receives the fresh `{ policy, overrides }` return value for Save again / Check again.
               if (hasActiveSaveBanner && bothLoaded) {
-                if (hasCoherentPair && currentView.page !== "list" && currentView.tld === wireTld) {
-                  appliedPolicy = { tld: wireTld, data: policy };
-                  setPolicySignal(appliedPolicy);
-                  setPolicyPhase("ready");
-                  appliedOverrides = { tld: wireTld, data: overrides };
-                  setOverridesSignal(appliedOverrides);
-                  setOverridesPhase("ready");
-                } else if (
+                if (
                   isValidPolicy &&
                   isValidOverrides &&
                   !overridesMatchPolicySnapshot(policy, overrides) &&
@@ -1548,15 +1541,19 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     return `${activeTld() ?? ""}:${policyRevisionTick()}`;
   });
 
+  // R9: Include coherent operator identity so a slow policy read arriving after overrides
+  // re-baselines operator-owned Premium/Reserved rows cleanly instead of turning holds into deletions.
+  const operatorBaselineKey = createMemo<string>(() => matchedPolicy()?.operator?.toLowerCase() ?? "");
+
   const premiumFormKey = createMemo<string | null>(() => {
     const overrides = mappedOverrides();
     if (!overrides || overrides.premium === null) return null;
-    return `${activeTld() ?? ""}:${overridesRevisionTick()}`;
+    return `${activeTld() ?? ""}:${overridesRevisionTick()}:${operatorBaselineKey()}`;
   });
 
   const reservedFormKey = createMemo<string | null>(() => {
     if (!mappedOverrides()) return null;
-    return `${activeTld() ?? ""}:${overridesRevisionTick()}:${entranceOpen() ? "open" : "ok"}`;
+    return `${activeTld() ?? ""}:${overridesRevisionTick()}:${operatorBaselineKey()}:${entranceOpen() ? "open" : "ok"}`;
   });
 
   return (

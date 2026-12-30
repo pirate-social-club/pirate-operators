@@ -28,6 +28,7 @@ export interface OperatorCurrentAttemptRecord {
   readonly binding: { readonly operator: string; readonly enrollmentEpoch: number };
   readonly request: OperatorWritePreviewRequest;
   readonly checkedBlockNumber?: string;
+  readonly awaitingNextPart?: boolean;
   readonly createdAtMs: number;
   readonly transactionHash: string | null;
 }
@@ -319,6 +320,7 @@ function parseCurrentAttempt(raw: string | null): OperatorCurrentAttemptRecord |
       ...(typeof p.checkedBlockNumber === "string" && /^\d+$/u.test(p.checkedBlockNumber)
         ? { checkedBlockNumber: p.checkedBlockNumber }
         : {}),
+      ...(p.awaitingNextPart === true ? { awaitingNextPart: true } : {}),
       createdAtMs: p.createdAtMs,
       transactionHash: tx,
     };
@@ -647,6 +649,8 @@ export class OperatorWriteController {
         if (matchingDelivery?.conflict) {
           this.removeCurrentAttempt(tld, current.attemptId);
           this.adoptConflictDelivery(matchingDelivery, { openSheet: false });
+        } else if (current.awaitingNextPart === true) {
+          this.adoptCurrentAttempt(current, { openSheet: false, phase: "next" });
         } else if (current.transactionHash !== null) {
           this.adoptCurrentAttempt(current, { openSheet: false, phase: "saving" });
         } else if (matchingDelivery && !matchingDelivery.conflict) {
@@ -816,32 +820,37 @@ export class OperatorWriteController {
           this.adoptConflictDelivery(matchingDelivery, { openSheet: true });
           return;
         }
-        if (stored.transactionHash !== null) {
+        if (stored.awaitingNextPart === true) {
+          if (action.kind === "confirm" && s.planId === stored.planId) {
+            // Proceeding to confirm the persisted next part under the acquired lock!
+            s.supersededAttemptId = stored.attemptId;
+          } else {
+            this.adoptCurrentAttempt(stored, { openSheet: true, phase: "next", keepReleaseLock: s.releaseLock });
+            return;
+          }
+        } else if (stored.transactionHash !== null) {
           this.adoptCurrentAttempt(stored, { openSheet: true, phase: "saving", keepReleaseLock: s.releaseLock });
           return;
-        }
-        if (matchingDelivery && !matchingDelivery.conflict) {
+        } else if (matchingDelivery && !matchingDelivery.conflict) {
           this.reconcileCurrentAttemptHash(tld, stored.attemptId, matchingDelivery.transactionHash);
           this.adoptCurrentAttempt(
             { ...stored, transactionHash: matchingDelivery.transactionHash },
             { openSheet: true, phase: "saving", keepReleaseLock: s.releaseLock },
           );
           return;
-        }
-        if (action.kind !== "again") {
+        } else if (action.kind !== "again") {
           this.adoptCurrentAttempt(stored, { openSheet: true, phase: "unsure", keepReleaseLock: s.releaseLock });
           return;
-        }
-        // Conflict-only tab (expectedSupersededId === null) NEVER replaces another tab's unresolved attempt!
-        if (expectedSupersededId === null || (newlyAcquiredLock && stored.attemptId !== expectedSupersededId)) {
+        } else if (expectedSupersededId === null || (newlyAcquiredLock && stored.attemptId !== expectedSupersededId)) {
+          // Conflict-only tab (expectedSupersededId === null) NEVER replaces another tab's unresolved attempt!
           this.adoptCurrentAttempt(stored, { openSheet: true, phase: "unsure", keepReleaseLock: s.releaseLock });
           return;
-        }
-        if (againReview) {
+        } else if (againReview) {
           if (!sameBinding(againReview, stored.request.review)) {
             const conflictId = s.conflictDeliveryId;
             this.newRun(s);
             this.removeCurrentAttempt(tld, stored.attemptId);
+            this.removeDelivery(tld, stored.attemptId);
             if (conflictId !== null) this.removeDelivery(tld, conflictId);
             s.conflictDeliveryId = null;
             s.supersededAttemptId = null;
@@ -1135,6 +1144,7 @@ export class OperatorWriteController {
   private reconcileDeliveryOutcome(
     item: OperatorPendingHashDelivery,
     outcome: "complete" | "noop" | "receipt_unconfirmed" | "step_advanced" | "conflict",
+    advancedReady?: Extract<OperatorWriteResponse, { readonly status: "ready" }>,
   ): void {
     if (outcome === "conflict") {
       this.enqueueDelivery({ ...item, conflict: true }, { drain: false });
@@ -1158,7 +1168,41 @@ export class OperatorWriteController {
       }
       return;
     }
-    // "complete" | "noop" | "step_advanced"
+    if (outcome === "step_advanced" && advancedReady) {
+      // R9: Persist next-part continuation across unmount/remount so Confirm the next part is never lost!
+      this.removeDelivery(item.tld, item.attemptId);
+      const current = this.readCurrentAttempt(item.tld);
+      const baseRequest = current?.attemptId === item.attemptId ? current.request : item.request;
+      if (current && current.attemptId !== item.attemptId) {
+        return;
+      }
+      if (baseRequest) {
+        this.writeCurrentAttemptDurable({
+          attemptId: item.attemptId,
+          tld: item.tld,
+          planId: advancedReady.planId,
+          stepIndex: advancedReady.completed,
+          totalSteps: Math.max(advancedReady.effects.length, advancedReady.completed + 1, 1),
+          binding: {
+            operator: baseRequest.review.operator,
+            enrollmentEpoch: baseRequest.review.enrollmentEpoch,
+          },
+          request: baseRequest,
+          ...(advancedReady.checkedBlock?.number
+            ? { checkedBlockNumber: advancedReady.checkedBlock.number }
+            : item.checkedBlockNumber
+              ? { checkedBlockNumber: item.checkedBlockNumber }
+              : {}),
+          awaitingNextPart: true,
+          createdAtMs: current?.createdAtMs ?? this.client.nowMs(),
+          transactionHash: null,
+        });
+      } else {
+        this.removeCurrentAttempt(item.tld, item.attemptId);
+      }
+      return;
+    }
+    // "complete" | "noop" | fallback "step_advanced"
     this.removeCurrentAttempt(item.tld, item.attemptId);
     this.removeDelivery(item.tld, item.attemptId);
   }
@@ -1198,7 +1242,7 @@ export class OperatorWriteController {
           return { kind: "response", response: res };
         }
         if (res.status === "ready" && res.completed > item.stepIndex) {
-          this.reconcileDeliveryOutcome(item, "step_advanced");
+          this.reconcileDeliveryOutcome(item, "step_advanced", res);
           return { kind: "response", response: res };
         }
         return { kind: "response", response: res };
@@ -1352,7 +1396,7 @@ export class OperatorWriteController {
     record: OperatorCurrentAttemptRecord,
     opts: {
       readonly openSheet: boolean;
-      readonly phase: "saving" | "unsure" | "wallet";
+      readonly phase: "saving" | "unsure" | "wallet" | "next";
       readonly keepReleaseLock?: (() => void) | null;
     },
   ): TldSaveSession {
@@ -1371,7 +1415,7 @@ export class OperatorWriteController {
       phase: opts.phase,
       sheetOpen: opts.openSheet,
       planId: record.planId,
-      activeAttemptId: record.attemptId,
+      activeAttemptId: opts.phase === "next" ? null : record.attemptId,
       supersededAttemptId: null,
       conflictDeliveryId: null,
       supersededPlanId: null,
@@ -1382,9 +1426,9 @@ export class OperatorWriteController {
       saved: record.stepIndex,
       expectedSigner: prev?.expectedSigner ?? null,
       walletLabel: prev?.walletLabel,
-      pendingHash: record.transactionHash,
-      pendingStepIndex: record.transactionHash ? record.stepIndex : null,
-      unsureStepIndex: record.transactionHash === null ? record.stepIndex : null,
+      pendingHash: opts.phase === "next" ? null : record.transactionHash,
+      pendingStepIndex: opts.phase !== "next" && record.transactionHash ? record.stepIndex : null,
+      unsureStepIndex: opts.phase === "unsure" && record.transactionHash === null ? record.stepIndex : null,
       initialRequest: record.request,
       submittedTiers: record.request.changes.tiers ?? null,
       pollAttempt: 0,
@@ -1433,6 +1477,10 @@ export class OperatorWriteController {
     if (attemptId === null) return false;
     const latestCurrent = this.readCurrentAttempt(s.tld);
     const latestDelivery = this.readDeliveries(s.tld).find((d) => d.attemptId === attemptId);
+    if (latestDelivery?.conflict) {
+      s.conflictDeliveryId = attemptId;
+      return false;
+    }
     const hash =
       latestCurrent && latestCurrent.attemptId === attemptId && latestCurrent.transactionHash !== null
         ? latestCurrent.transactionHash
@@ -1534,8 +1582,14 @@ export class OperatorWriteController {
     if (check.status === "binding_changed") {
       this.newRun(s);
       this.clearTimers(s);
-      if (checkedAttemptId !== null) this.removeCurrentAttempt(s.tld, checkedAttemptId);
-      if (checkedSupersededId !== null) this.removeCurrentAttempt(s.tld, checkedSupersededId);
+      if (checkedAttemptId !== null) {
+        this.removeCurrentAttempt(s.tld, checkedAttemptId);
+        this.removeDelivery(s.tld, checkedAttemptId);
+      }
+      if (checkedSupersededId !== null) {
+        this.removeCurrentAttempt(s.tld, checkedSupersededId);
+        this.removeDelivery(s.tld, checkedSupersededId);
+      }
       if (checkedConflictId !== null) this.removeDelivery(s.tld, checkedConflictId);
       s.supersededAttemptId = null;
       s.conflictDeliveryId = null;
@@ -1584,6 +1638,10 @@ export class OperatorWriteController {
         if (matchingDelivery?.conflict) {
           this.removeCurrentAttempt(s.tld, stored.attemptId);
           this.adoptConflictDelivery(matchingDelivery, { openSheet: s.sheetOpen });
+          return;
+        }
+        if (stored.awaitingNextPart === true) {
+          this.adoptCurrentAttempt(stored, { openSheet: s.sheetOpen, phase: "next" });
           return;
         }
         if (stored.transactionHash !== null) {
@@ -1961,6 +2019,7 @@ export class OperatorWriteController {
       }
       if (completedSupersededId !== null) {
         this.removeCurrentAttempt(s.tld, completedSupersededId);
+        this.removeDelivery(s.tld, completedSupersededId);
       }
       if (completedConflictId !== null) {
         this.removeDelivery(s.tld, completedConflictId);
@@ -2035,6 +2094,7 @@ export class OperatorWriteController {
         // under ownership so a later unrelated save is permitted without losing any returned hash.
         if (s.supersededAttemptId !== null) {
           this.removeCurrentAttempt(s.tld, s.supersededAttemptId);
+          this.removeDelivery(s.tld, s.supersededAttemptId);
           s.supersededAttemptId = null;
         }
         const current = this.readCurrentAttempt(s.tld);
@@ -2144,10 +2204,8 @@ export class OperatorWriteController {
     }
 
     if (s.pendingStepIndex !== null && response.completed > s.pendingStepIndex) {
-      if (s.activeAttemptId !== null) {
-        this.removeCurrentAttempt(s.tld, s.activeAttemptId);
-        this.removeDelivery(s.tld, s.activeAttemptId);
-      }
+      // Next-part continuation (`awaitingNextPart: true`) was already persisted by `reconcileDeliveryOutcome`.
+      if (s.activeAttemptId !== null) this.removeDelivery(s.tld, s.activeAttemptId);
       s.activeAttemptId = null;
       s.pendingHash = null;
       s.pendingStepIndex = null;
