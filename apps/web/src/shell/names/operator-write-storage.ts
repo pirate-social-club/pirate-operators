@@ -1,0 +1,231 @@
+import type { OperatorWritePreviewRequest } from "./operator-names-client.ts";
+import type { OperatorCurrentAttemptRecord, OperatorPendingHashDelivery, OperatorWriteStorage } from "./operator-write-flow.ts";
+
+export function writeStorageKey(tld: string): string {
+  return "pirate:names:operator-write:v1:" + tld.toLowerCase();
+}
+
+/** Read only during upgrade from the separate delivery list. */
+export function writeDeliveryQueueKey(tld: string): string {
+  return "pirate:names:operator-write-delivery:v1:" + tld.toLowerCase();
+}
+
+export type HashDelivery = Pick<OperatorPendingHashDelivery, "attemptId" | "tld" | "planId" | "stepIndex" | "transactionHash">;
+
+export interface ActiveSave extends Omit<OperatorCurrentAttemptRecord, "awaitingNextPart" | "request" | "binding"> {
+  readonly state: "pending_send" | "delivering" | "confirming" | "next_part" | "conflict";
+  readonly request: OperatorWritePreviewRequest | null;
+  readonly binding?: OperatorCurrentAttemptRecord["binding"];
+  /** Only a pre-hash replacement may fall back to a previous attempt. */
+  readonly fallback?: ActiveSave;
+}
+
+interface SaveRecord {
+  readonly active: ActiveSave | null;
+  readonly unacked: readonly HashDelivery[];
+}
+
+type Event =
+  | { kind: "reserve"; expected: ActiveSave | null; attempt: OperatorCurrentAttemptRecord }
+  | { kind: "decline" | "finish"; id: string }
+  | { kind: "hash"; item: HashDelivery }
+  | { kind: "ack"; item: HashDelivery; outcome: "complete" | "noop" | "receipt_unconfirmed" | "conflict" }
+  | { kind: "advance"; id: string; planId: string; step: number; total: number; block?: string; item?: HashDelivery };
+
+function delivery({ attemptId, tld, planId, stepIndex, transactionHash }: HashDelivery): HashDelivery {
+  return { attemptId, tld, planId, stepIndex, transactionHash };
+}
+
+function hasId(value: unknown, tld: string): value is HashDelivery {
+  if (!value || typeof value !== "object") return false;
+  const item = value as Partial<HashDelivery>;
+  return item.tld === tld && typeof item.attemptId === "string" && typeof item.planId === "string" &&
+    typeof item.stepIndex === "number" && Number.isSafeInteger(item.stepIndex) && item.stepIndex >= 0;
+}
+
+function readActive(value: unknown, tld: string): ActiveSave | null {
+  if (!hasId(value, tld)) return null;
+  const a = value as unknown as ActiveSave;
+  if (typeof a.totalSteps !== "number" || typeof a.createdAtMs !== "number") return null;
+  if (a.request && (!a.request.review || !a.request.changes)) return null;
+  if (a.transactionHash !== null && typeof a.transactionHash !== "string") return null;
+  if (!["pending_send", "delivering", "confirming", "next_part", "conflict"].includes(a.state)) return null;
+  if (a.fallback && !readActive(a.fallback, tld)) return null;
+  return a;
+}
+
+/** A legacy current attempt wins over unrelated history. With only conflicts,
+ * the last recorded conflict supersedes all earlier attempts. */
+function upgrade(tld: string, value: unknown, queue: unknown): SaveRecord {
+  const previous = hasId(value, tld) ? value as unknown as OperatorCurrentAttemptRecord : null;
+  const entries: OperatorPendingHashDelivery[] = Array.isArray(queue)
+    ? queue.filter((item) => hasId(item, tld) && typeof item.transactionHash === "string") : [];
+  const match = previous ? entries.find((item) => item.attemptId === previous.attemptId)
+    : entries.slice().reverse().find((item) => item.conflict);
+  let active: ActiveSave | null = null;
+  if (previous || match) {
+    const source = (previous ?? match)!;
+    const request = previous?.request ?? match?.request ?? null;
+    const hash = match?.transactionHash ?? previous?.transactionHash ?? null;
+    active = {
+      attemptId: source.attemptId, tld, planId: source.planId, stepIndex: source.stepIndex,
+      totalSteps: previous?.totalSteps ?? source.stepIndex + 1,
+      request, baseline: previous?.baseline ?? match?.baseline,
+      binding: previous?.binding ?? (request && {
+        operator: request.review.operator, enrollmentEpoch: request.review.enrollmentEpoch,
+      }) ?? undefined,
+      checkedBlockNumber: previous?.checkedBlockNumber ?? match?.checkedBlockNumber,
+      createdAtMs: previous?.createdAtMs ?? 0,
+      state: match?.conflict ? "conflict" : previous?.awaitingNextPart ? "next_part" : hash ? "delivering" : "pending_send",
+      transactionHash: hash,
+    };
+  }
+  const unacked = entries.filter((item) => !item.conflict).map(delivery);
+  if (active?.state === "delivering" && active.transactionHash && !match) {
+    unacked.push(delivery({ ...active, transactionHash: active.transactionHash }));
+  }
+  return { active, unacked };
+}
+
+export function hasPendingReceipt(save: ActiveSave): boolean {
+  return save.state === "delivering" || save.state === "confirming" ||
+    Boolean(save.fallback && hasPendingReceipt(save.fallback));
+}
+
+/** A returned hash can update the predecessor of a still-unanswered replacement.
+ * It cannot promote a superseded attempt back over a later submitted hash. */
+function transition(active: ActiveSave, event: Event): ActiveSave | null {
+  if (event.kind === "reserve") return active;
+  const id = "id" in event ? event.id : event.item.attemptId;
+  if (active.attemptId !== id) {
+    if (!active.fallback || event.kind === "decline" || event.kind === "finish") return active;
+    return { ...active, fallback: transition(active.fallback, event) ?? undefined };
+  }
+  if (event.kind === "decline") return active.state === "pending_send" ? active.fallback ?? null : active;
+  if (event.kind === "finish") return hasPendingReceipt(active) ? active : null;
+  if (active.state === "conflict") return active;
+  if (event.kind === "advance") {
+    if (active.planId !== event.planId || event.step <= active.stepIndex) return active;
+    if (!event.item && active.transactionHash) return active;
+    return { ...active, state: "next_part", stepIndex: event.step, totalSteps: event.total,
+      checkedBlockNumber: event.block ?? active.checkedBlockNumber, transactionHash: null, fallback: undefined };
+  }
+  if (!("item" in event)) return active;
+  const item = event.item;
+  if (item.planId !== active.planId || item.stepIndex !== active.stepIndex ||
+      (active.transactionHash && active.transactionHash !== item.transactionHash)) return active;
+  if (event.kind === "hash") {
+    if (active.state !== "pending_send") return active;
+    return { ...active, state: "delivering", transactionHash: item.transactionHash, fallback: undefined };
+  }
+  if (active.state !== "delivering" && active.state !== "confirming") return active;
+  if (event.outcome === "conflict") return { ...active, state: "conflict" };
+  if (event.outcome === "receipt_unconfirmed") return { ...active, state: "confirming" };
+  return null;
+}
+
+export function sameAttempt(active: ActiveSave | null | undefined, expected: ActiveSave | null): boolean {
+  return !active || !expected ? !active && !expected :
+    active.attemptId === expected.attemptId && active.planId === expected.planId &&
+    active.stepIndex === expected.stepIndex && active.state === expected.state &&
+    active.transactionHash === expected.transactionHash && !hasPendingReceipt(active);
+}
+
+function reduce(record: SaveRecord, event: Event): SaveRecord | null {
+  let { active, unacked } = record;
+  if (event.kind === "reserve") {
+    if (!sameAttempt(active, event.expected)) return null;
+    return { active: { ...event.attempt, state: "pending_send", fallback: active ?? undefined }, unacked };
+  }
+  if (active) active = transition(active, event);
+  if ("item" in event && event.item) {
+    const item = event.item;
+    unacked = unacked.filter((entry) => entry.attemptId !== item.attemptId || entry.transactionHash !== item.transactionHash);
+    if (event.kind === "hash") unacked = [...unacked, delivery(item)];
+  }
+  return { active, unacked };
+}
+
+const memory = new WeakMap<OperatorWriteStorage, Map<string, { raw: string | null; record: SaveRecord }>>();
+
+/** The only writer of the per-TLD save. All transitions start from a fresh read.
+ * If persistence fails after send, share the evidence with remounted controllers. */
+export class OperatorSaveStore {
+  private readonly pending;
+  private readonly storage: OperatorWriteStorage;
+  constructor(storage: OperatorWriteStorage) {
+    this.storage = storage;
+    this.pending = memory.get(storage) ?? new Map<string, { raw: string | null; record: SaveRecord }>();
+    memory.set(storage, this.pending);
+  }
+
+  private read(tld: string): { raw: string | null; record: SaveRecord; legacy: boolean } {
+    const raw = this.storage.getItem(writeStorageKey(tld));
+    const fallback = this.pending.get(tld);
+    if (fallback && fallback.raw === raw) return { ...fallback, legacy: false };
+    const parsed = raw ? JSON.parse(raw) : null;
+    let record: SaveRecord;
+    const legacy = !parsed || !Array.isArray(parsed.unacked);
+    if (legacy) {
+      const queue = this.storage.getItem(writeDeliveryQueueKey(tld));
+      record = upgrade(tld, parsed, queue ? JSON.parse(queue) : []);
+    } else {
+      const active = readActive(parsed.active, tld);
+      if (parsed.active && !active) throw new Error("invalid_save");
+      record = { active, unacked: parsed.unacked.filter((item: unknown) => hasId(item, tld) && typeof item.transactionHash === "string") };
+    }
+    if (fallback) {
+      for (const item of fallback.record.unacked) record = reduce(record, { kind: "hash", item })!;
+    }
+    return { raw, record, legacy };
+  }
+
+  private persist(tld: string, record: SaveRecord, reserve: boolean): boolean {
+    const key = writeStorageKey(tld);
+    // Probe enough space for the actual hash and its unacknowledged delivery without
+    // ever writing a simulated transaction into the active slot.
+    const padding = reserve && record.active
+      ? "f".repeat(66 + JSON.stringify(delivery({ ...record.active, transactionHash: "f".repeat(66) })).length)
+      : undefined;
+    const raw = !record.active && !record.unacked.length ? null : JSON.stringify({ ...record, padding });
+    if (!raw) this.storage.removeItem(key);
+    else this.storage.setItem(key, raw);
+    if (this.storage.getItem(key) !== raw) return false;
+    this.pending.delete(tld);
+    return true;
+  }
+
+  inspect(tld: string): SaveRecord {
+    try {
+      const { raw, record, legacy } = this.read(tld);
+      if (legacy && (raw || record.active || record.unacked.length)) {
+        try {
+          if (this.persist(tld, record, false)) this.storage.removeItem(writeDeliveryQueueKey(tld));
+        } catch { /* The legacy evidence is still readable. */ }
+      }
+      return record;
+    } catch {
+      return this.pending.get(tld)?.record ?? { active: null, unacked: [] };
+    }
+  }
+
+  apply(tld: string, event: Event): boolean {
+    let raw: string | null = null;
+    let record: SaveRecord | null = null;
+    try {
+      const current = this.read(tld);
+      raw = current.raw;
+      record = reduce(current.record, event);
+      if (!record) return false;
+      if (this.persist(tld, record, event.kind === "reserve")) {
+        if (current.legacy) this.storage.removeItem(writeDeliveryQueueKey(tld));
+        return true;
+      }
+    } catch { /* Never grant a prompt on a failed reservation. */ }
+    if (event.kind !== "reserve") {
+      const prior = this.pending.get(tld)?.record ?? { active: null, unacked: [] };
+      this.pending.set(tld, { raw, record: record ?? reduce(prior, event)! });
+    }
+    return false;
+  }
+}

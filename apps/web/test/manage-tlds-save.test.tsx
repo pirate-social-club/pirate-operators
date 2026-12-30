@@ -286,6 +286,20 @@ function makeStoredAttempt(
   };
 }
 
+function readSave(storage: OperatorWriteStorage) {
+  return JSON.parse(storage.getItem(writeStorageKey("harbor")) ?? '{"active":null,"unacked":[]}') as {
+    active: (OperatorCurrentAttemptRecord & { state: string }) | null;
+    unacked: { transactionHash: string }[];
+  };
+}
+
+function expectConflict(storage: OperatorWriteStorage) {
+  const saved = readSave(storage);
+  expect(saved.active).toMatchObject({ state: "conflict", transactionHash: TX_HASH_1 });
+  expect(saved.unacked).toEqual([]);
+  expect(storage.getItem(writeDeliveryQueueKey("harbor"))).toBeNull();
+}
+
 async function settle(ticks = 30): Promise<void> {
   for (let i = 0; i < ticks; i += 1) {
     await Promise.resolve();
@@ -540,7 +554,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
 
     // Hash was persisted BEFORE first write-resume call!
     expect(persistedBeforeFirstResume).not.toBeNull();
-    const savedAttempt = JSON.parse(persistedBeforeFirstResume!) as OperatorCurrentAttemptRecord;
+    const savedAttempt = JSON.parse(persistedBeforeFirstResume!).active as OperatorCurrentAttemptRecord;
     expect(savedAttempt.planId).toBe(PLAN_ID);
     expect(savedAttempt.transactionHash).toBe(TX_HASH_1);
 
@@ -1977,8 +1991,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     findButtonByText(host409, /^Save$/u).click();
     await settle();
     expect(document.body.textContent).toContain("Not confirmed yet");
-    // Submitted hash record MUST STILL be preserved in delivery queue as conflict=true!
-    expect(storagePreserve.getItem(writeDeliveryQueueKey("harbor"))).toContain(TX_HASH_1);
+    expectConflict(storagePreserve);
 
     // Same for 404 tld_not_found!
     for (const d of disposers) d();
@@ -2084,6 +2097,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     resolveUnmountWallet({ status: "sent", transactionHash: TX_HASH_1 });
     await settle();
     expect(deliveredAfterUnmount).toEqual([{ planId: PLAN_ID, transactionHash: TX_HASH_1 }]);
+    expect(readSave(unmountStorage).unacked).toEqual([]);
     expect(unmountStorage.getItem(writeDeliveryQueueKey("harbor"))).toBeNull();
     expect(unmountStorage.getItem(writeStorageKey("harbor"))).toContain(TX_HASH_1);
 
@@ -2437,7 +2451,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     const PLAN_ID_2 = "0x2222222222222222222222222222222222222222222222222222222222222222";
     const TX_HASH_2 = "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
     const TX_HASH_UNRELATED = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
-    // Pre-seed an unrelated conflict hash in delivery queue that MUST NOT be wiped when Attempt 2 completes!
+    // Pre-seed an unrelated unacknowledged hash in the legacy delivery queue that MUST NOT be wiped when Attempt 2 completes!
     storage2.setItem(
       writeDeliveryQueueKey("harbor"),
       JSON.stringify([
@@ -2546,8 +2560,8 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     resolveAtt2({ status: "sent", transactionHash: TX_HASH_2 });
     await settle();
     expect(document.body.textContent).toContain("Saved");
-    expect(storage2.getItem(writeDeliveryQueueKey("harbor"))).toContain(TX_HASH_UNRELATED);
-    expect(storage2.getItem(writeStorageKey("harbor"))).toBeNull();
+    expect(readSave(storage2).unacked).toContainEqual(expect.objectContaining({ transactionHash: TX_HASH_UNRELATED }));
+    expect(readSave(storage2).active).toBeNull();
     vi.useRealTimers();
   });
 
@@ -2579,14 +2593,10 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     findButtonByText(host5, /^Save$/u).click();
     await settle(60);
     // Bounded to EXACTLY 1 write-resume call (zero auto-replay loop after conflict refresh)!
-    // Rule 5: permanent conflict marked in delivery queue as conflict=true and shown as `unsure`!
+    // The acknowledged conflict remains visible but is never re-delivered.
     expect(resumeCalls5).toBe(1);
     expect(document.body.textContent).toContain("Not confirmed yet");
-    const storedConflict = JSON.parse(
-      storage5.getItem(writeDeliveryQueueKey("harbor"))!,
-    ) as OperatorPendingHashDelivery[];
-    expect(storedConflict[0]?.conflict).toBe(true);
-    expect(storedConflict[0]?.transactionHash).toBe(TX_HASH_1);
+    expectConflict(storage5);
 
     // B. R3 #6 + Fail B: Monotonic 45s freshness crossing during eth_accounts/eth_chainId aborts before eth_sendTransaction (and refreshes ready)!
     for (const d of disposers) d();
@@ -3584,15 +3594,14 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle();
     findButtonByText(host1, /^Save$/u).click();
     await settle();
-    // Unmount while wallet is open, then resolve with hash (WITHOUT deleting current record!) -> 409 marks conflict: true & clears current record!
+    // Unmount while wallet is open, then resolve with hash (WITHOUT deleting current record!) -> 409 records the conflict without queuing a replay.
     for (const d of disposers) d();
     disposers = [];
     document.body.replaceChildren();
     resolveUnmountWallet({ status: "sent", transactionHash: TX_HASH_1 });
     await settle(40);
     expect(resumeCalls).toBe(1);
-    expect(storage.getItem(writeStorageKey("harbor"))).toBeNull();
-    expect(storage.getItem(writeDeliveryQueueKey("harbor"))).toContain('"conflict":true');
+    expectConflict(storage);
 
     // B. Remount / reload -> MUST surface `unsure` with ZERO automatic write-resume replay!
     const host2 = await mountPage({
@@ -3917,6 +3926,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     expect(document.body.textContent).toContain("Saved");
     expect(sharedStorage.getItem(writeStorageKey("harbor"))).toContain("att-tabB-live");
     expect(sharedStorage.getItem(writeStorageKey("harbor"))).toContain(tabBHash);
+    expect(readSave(sharedStorage).unacked).toEqual([expect.objectContaining({ transactionHash: tabBHash })]);
     expect(sharedStorage.getItem(writeDeliveryQueueKey("harbor"))).toBeNull();
 
     // C. R6 Rule 2: Conflict-only tab pressing Save again at block 102 MUST NOT overwrite Tab 1's unresolved null attempt at 101!
@@ -4422,6 +4432,9 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
         },
       ] satisfies OperatorPendingHashDelivery[]),
     );
+    storageDel.setItem(writeStorageKey("harbor"), JSON.stringify(makeStoredAttempt({
+      attemptId: "att-inflight-409",
+    })));
     let resolveInFlight409!: (res: Response) => void;
     let resumeCountB = 0;
     const fetchDel = vi.fn(async (input: RequestInfo | URL) => {
@@ -4447,10 +4460,10 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     for (const d of disposers) d();
     disposers = [];
     document.body.replaceChildren();
-    // 409 arrives after unmount -> MUST still persist conflict: true!
+    // An acknowledged conflict must survive unmount.
     resolveInFlight409(jsonResponse({ status: "conflict", error: "hash_mismatch", planId: PLAN_ID }, 409));
     await settle(40);
-    expect(storageDel.getItem(writeDeliveryQueueKey("harbor"))).toContain('"conflict":true');
+    expectConflict(storageDel);
 
     // Remount -> ZERO replay!
     await mountPage({
@@ -4523,8 +4536,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     // Now resolve the held 2nd POST with 409 -> marks conflict: true & clears current record!
     resolveSecondResumeC(jsonResponse({ status: "conflict", error: "hash_mismatch", planId: PLAN_ID }, 409));
     await settle(40);
-    expect(storageTimer.getItem(writeStorageKey("harbor"))).toBeNull();
-    expect(storageTimer.getItem(writeDeliveryQueueKey("harbor"))).toContain('"conflict":true');
+    expectConflict(storageTimer);
     await vi.advanceTimersByTimeAsync(1_000);
     await settle(40);
     expect(resumeCountC).toBe(2);
@@ -4634,6 +4646,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await vi.advanceTimersByTimeAsync(100);
     await settle(40);
     expect(handoffCalls).toBe(2);
+    expect(readSave(storageHandoff).unacked).toEqual([]);
     expect(storageHandoff.getItem(writeDeliveryQueueKey("harbor"))).toBeNull();
 
     // D. R7 #1: Delayed 200 receipt_unconfirmed returning AFTER a 409 conflict MUST NEVER erase the marked conflict!
@@ -4672,23 +4685,14 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       writeStorage: storageRace,
       initialView: { page: "tld", tld: "harbor" },
     });
-    // While the worker's request is in flight, another path marks the same attemptId as conflict: true!
-    storageRace.setItem(
-      writeDeliveryQueueKey("harbor"),
-      JSON.stringify([
-        {
-          attemptId: "att-race-conflict",
-          tld: "harbor",
-          planId: PLAN_ID,
-          stepIndex: 0,
-          transactionHash: TX_HASH_1,
-          conflict: true,
-        },
-      ] satisfies OperatorPendingHashDelivery[]),
-    );
+    // Another tab has already recorded a conflict for this exact delivery.
+    storageRace.setItem(writeStorageKey("harbor"), JSON.stringify({
+      active: { ...makeStoredAttempt({ attemptId: "att-race-conflict", transactionHash: TX_HASH_1 }), state: "conflict" },
+      unacked: [],
+    }));
     resolveDelayed200(jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "receipt_unconfirmed" }, 200));
     await settle(40);
-    expect(storageRace.getItem(writeDeliveryQueueKey("harbor"))).toContain('"conflict":true');
+    expectConflict(storageRace);
     vi.useRealTimers();
   });
 
@@ -4817,24 +4821,25 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     });
     // Call 1: progress_changed -> STILL in delivery queue!
     expect(delCalls).toBe(1);
-    expect(storageDel.getItem(writeDeliveryQueueKey("harbor"))).toContain(TX_HASH_1);
+    expect(readSave(storageDel).unacked).toContainEqual(expect.objectContaining({ transactionHash: TX_HASH_1 }));
 
     // Call 2: missing_transaction_hash -> STILL in delivery queue!
     await vi.advanceTimersByTimeAsync(100);
     await settle(40);
     expect(delCalls).toBe(2);
-    expect(storageDel.getItem(writeDeliveryQueueKey("harbor"))).toContain(TX_HASH_1);
+    expect(readSave(storageDel).unacked).toContainEqual(expect.objectContaining({ transactionHash: TX_HASH_1 }));
 
     // Call 3: HTTP 503 -> STILL in delivery queue!
     await vi.advanceTimersByTimeAsync(200);
     await settle(40);
     expect(delCalls).toBe(3);
-    expect(storageDel.getItem(writeDeliveryQueueKey("harbor"))).toContain(TX_HASH_1);
+    expect(readSave(storageDel).unacked).toContainEqual(expect.objectContaining({ transactionHash: TX_HASH_1 }));
 
     // Call 4: genuine HTTP 200 receipt_unconfirmed -> NOW retired!
     await vi.advanceTimersByTimeAsync(400);
     await settle(40);
     expect(delCalls).toBe(4);
+    expect(readSave(storageDel).unacked).toEqual([]);
     expect(storageDel.getItem(writeDeliveryQueueKey("harbor"))).toBeNull();
 
     // D. R7 #4: Second late hash enqueued while first delivery is in flight is serviced immediately after first finishes (no navigation)!
@@ -4921,6 +4926,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle(40);
     expect(deliveredPlans).toContainEqual({ planId: PLAN_ID, transactionHash: TX_HASH_1 });
     expect(deliveredPlans).toContainEqual({ planId: plan2, transactionHash: hash2 });
+    expect(readSave(storageTwoLate).unacked).toEqual([]);
     expect(storageTwoLate.getItem(writeDeliveryQueueKey("harbor"))).toBeNull();
 
     // E. Second-step conflict delivery preserves checkedBlockNumber ("105") across reload -> block 101 stays disabled, block 106 enables!
@@ -5202,7 +5208,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     });
     resolveOldW({ status: "sent", transactionHash: TX_HASH_1 });
     await settle(40);
-    expect(storageLate409.getItem(writeDeliveryQueueKey("harbor"))).toContain('"conflict":true');
+    expectConflict(storageLate409);
 
     // Read newer block 101, open sheet, Save again, complete replacement -> exact conflict MUST be retired!
     late409Block = "101";
@@ -5211,6 +5217,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     findButtonByText(document.body, /^Save again$/u).click();
     await settle(60);
     expect(document.body.textContent).toContain("Saved");
+    expect(readSave(storageLate409).unacked).toEqual([]);
     expect(storageLate409.getItem(writeDeliveryQueueKey("harbor"))).toBeNull();
 
     // Remount -> MUST NOT resurrect Not confirmed yet!
@@ -6078,11 +6085,39 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       else second({ status: "rejected" });
       await settle();
       expect(signer.sendSpy).toHaveBeenCalledTimes(phase === "preview" ? 1 : 2);
-      expect(writeStorage.getItem(key)).toContain(TX_HASH_1);
+      expect(readSave(writeStorage).active).toMatchObject({ state: "confirming", planId: PLAN_ID, transactionHash: TX_HASH_1 });
       disposers.pop()!();
       const restored = await mount(signer);
       expect(restored.textContent).toContain("Saving…");
       expect(signer.sendSpy).toHaveBeenCalledTimes(phase === "preview" ? 1 : 2);
+    });
+
+    test("upgrade keeps the latest conflict, drains an older hash and never revives the earlier conflict", async () => {
+      const { state, writeStorage, mount } = editor();
+      const last = { ...conflictA, attemptId: "latest", planId: thirdPlan, checkedBlockNumber: "101" };
+      const late = { ...conflictA, attemptId: "older", planId: TX_HASH_2, conflict: false };
+      writeStorage.setItem(queue, JSON.stringify([conflictA, last, late]));
+      state.policy = makePolicy(newer);
+      const delivered: OperatorWriteResumeRequest[] = [];
+      state.resume = async (body) => {
+        delivered.push(body);
+        return conflict(body.planId);
+      };
+      const signer = makeWallet();
+      const host = await mount(signer);
+      findButtonByText(host, /Saving…/u).click();
+      await settle();
+      expect(delivered).toEqual([{ planId: TX_HASH_2, transactionHash: TX_HASH_1 }]);
+      expect(findButtonByText(document.body, /^Save again$/u).disabled).toBe(true);
+      expect(readSave(writeStorage).active).toMatchObject({ state: "conflict", attemptId: "latest" });
+      expectConflict(writeStorage);
+      state.policy = makePolicy({ safeBlockNumber: "102", safeBlockHash: TX_HASH_2, royaltyBps: 500 });
+      findButtonByText(document.body, /^Check again$/u).click();
+      await settle();
+      expect(document.body.textContent).toContain("Saved");
+      disposers.pop()!();
+      expect((await mount(signer)).textContent).not.toContain("Saving…");
+      expect(signer.sendSpy).not.toHaveBeenCalled();
     });
   });
 });
