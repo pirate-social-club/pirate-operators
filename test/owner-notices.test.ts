@@ -2264,8 +2264,8 @@ test("owner and prize notices reach the owner at the .eth page by the owner-mode
     .run();
   const unpinFailedAt = baseNow - 6 * MINUTE;
   await db
-    .prepare("INSERT INTO karaoke_state(key,value,updated_at) VALUES(?,?,?)")
-    .bind(songStateKey, JSON.stringify({ withdrawnAt: baseNow - 20 * MINUTE, unpinFailedAt }), baseNow)
+    .prepare("INSERT INTO karaoke_state(key,value) VALUES(?,?)")
+    .bind(songStateKey, JSON.stringify({ withdrawnAt: baseNow - 20 * MINUTE, unpinFailedAt }))
     .run();
   const retryingOwner = await readNamed(owner, { withWarnings: false });
   assert.deepEqual(retryingOwner.items, [
