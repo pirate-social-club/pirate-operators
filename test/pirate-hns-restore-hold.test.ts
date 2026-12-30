@@ -10,6 +10,9 @@ import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
 import {
   openClaimsSqliteD1, startPirateNameClaimServer, type StartClaimServerOptions, type PirateClaimServerTldConfig, type RunningClaimServer,
 } from "../services/pirate-name-claim-server.ts";
+import { sqliteFallingAuctionStore } from "../packages/community-names/falling-auction-store.ts";
+import { sqliteHighestBidAuctionStore } from "../packages/community-names/highest-bid-auction-store.ts";
+import { sqliteWritePlans } from "../packages/community-names/operator-write-store.ts";
 import { sqliteMemberPaymentStore } from "../packages/community-names/member-payment-store.ts";
 import { ensureClaimsDbScopeBound, openReadOnlyClaimsDb, readPauseOnlyTlds } from "../packages/community-names/tld-store.ts";
 
@@ -99,6 +102,17 @@ test("a closed dynamic allowance masked by static gas stays retired after removi
     assert.throws(() => db.prepare("INSERT INTO pirate_v4_claim_budgets VALUES (?, '10', '0', 0, NULL)")
       .run(a.budgetBucket), /budget_retired/);
   });
+  sql(db => {
+    db.exec("PRAGMA recursive_triggers=OFF");
+    assert.throws(() => db.prepare(`INSERT OR REPLACE INTO pirate_v5_retired_budgets(rowid,bucket,generation_id)
+      SELECT rowid,?,generation_id FROM pirate_v5_retired_budgets WHERE bucket=?`)
+      .run(gas("unrelated").budgetBucket, a.budgetBucket), /rowid|budget_retired/);
+    assert.throws(() => db.exec("INSERT OR REPLACE INTO pirate_v5_retired_budgets SELECT * FROM pirate_v5_retired_budgets"),
+      /budget_retired/);
+    assert.deepEqual(db.prepare("SELECT bucket FROM pirate_v5_retired_budgets").all().map(r => r.bucket), [a.budgetBucket]);
+  });
+  await start();
+  assert.equal((await claim()).status, 503);
   await start([reef, { ...dock, gas: a }]);
   assert.equal((await claim()).status, 503);
   await start([reef, { ...dock, gas: gas("fresh") }]);
@@ -276,3 +290,72 @@ test("held startup leaves an outstanding signed nonce out of the mempool", { tim
   assert.deepEqual(calls, before);
   assert.equal(await stack.publicClient.request({ method: "eth_getTransactionByHash", params: [hash] }), null);
 });
+
+for (const phase of ["legacy", "migrated"]) {
+  test(phase + " startup rejects missing and ineffective reservation guards before installing or serving", async t => {
+    const { start, stop, sql, scope, config, reef, dock, claim } = await fixture(t);
+    const legacy = openClaimsSqliteD1(config.sqlitePath);
+    try {
+      await legacy.bootstrap();
+      await ensureClaimsDbScopeBound(legacy.db, scope);
+    } finally { legacy.close(); }
+    if (phase === "migrated") {
+      await start([reef, dock]);
+      assert.equal((await claim()).status, 200);
+      await stop();
+    }
+    const before = sql(db => db.prepare("PRAGMA user_version").get()?.user_version);
+    const guard = sql(db => db.prepare("SELECT sql FROM sqlite_master WHERE name='pirate_v4_budgets_no_delete'").get()!.sql);
+    sql(db => db.exec("DROP TRIGGER pirate_v4_budgets_no_delete"));
+    await assert.rejects(start(), /claims_schema_outdated/);
+    sql(db => db.exec("CREATE TRIGGER pirate_v4_budgets_no_delete BEFORE DELETE ON pirate_v4_claim_budgets BEGIN SELECT 1; END"));
+    await assert.rejects(start(), /claims_schema_outdated/);
+    assert.equal(sql(db => db.prepare("PRAGMA user_version").get()?.user_version), before);
+    sql(db => db.exec("DROP TRIGGER pirate_v4_budgets_no_delete; " + guard));
+    await start([reef, dock]);
+    assert.equal((await claim()).status, 200);
+    await stop();
+    sql(db => {
+      assert.throws(() => db.exec("DELETE FROM pirate_v4_claim_budgets"), /v4_budget_retained/);
+      assert.equal(db.prepare("SELECT revision FROM pirate_v4_claim_budgets").get()?.revision, 1);
+    });
+  });
+}
+
+for (const kind of ["fallingAuction", "highestBidAuction", "operatorPolicy", "operatorWrite", "memberPayment"] as const) {
+  test("missing claims checks the file opened by " + kind + " with a padded option", async t => {
+    const { start, stop, dir, config, scope } = await fixture(t);
+    const path = join(dir, kind + ".sqlite");
+    const dbPath = path + " ";
+    const trustedOrigin = "https://community.example";
+    const options: Partial<StartClaimServerOptions> = {
+      operatorAuth: {
+        trustedOrigin, authenticate: () => ({ status: "forbidden" }), recheckAuthorization: () => ({ status: "forbidden" }),
+      },
+    };
+    const auction = { dbPath, auctionAddress: scope.registry, allowedOrigin: trustedOrigin };
+    const id = gas("absent").budgetBucket;
+    switch (kind) {
+      case "operatorPolicy": options.operatorPolicy = { policyDbPath: dbPath }; break;
+      case "operatorWrite": options.operatorWrite = { plansDbPath: dbPath, policyDbPath: join(dir, "unused.sqlite") }; break;
+      case "memberPayment": options.memberPayment = { dbPath, expectedOrigin: trustedOrigin }; break;
+      default: options[kind] = auction;
+    }
+    await start(undefined, options);
+    await stop();
+    switch (kind) {
+      case "fallingAuction": sqliteFallingAuctionStore(dbPath).get(id); break;
+      case "highestBidAuction": sqliteHighestBidAuctionStore(dbPath).get(id); break;
+      case "operatorPolicy": new DatabaseSync(path).close(); break;
+      case "operatorWrite": sqliteWritePlans(dbPath).get(id); break;
+      case "memberPayment": sqliteMemberPaymentStore(dbPath).get(id); break;
+    }
+    const actual = kind === "operatorWrite" || kind === "memberPayment" ? dbPath : path;
+    assert.ok(existsSync(actual));
+    await start(undefined, options);
+    await stop();
+    renameSync(config.sqlitePath, join(dir, "missing.sqlite"));
+    await assert.rejects(start(undefined, options), /missing_claims_db/);
+    assert.equal(existsSync(config.sqlitePath), false);
+  });
+}
