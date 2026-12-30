@@ -1,5 +1,5 @@
 // Offline, CI-safe integration and regression tests for Assignment 2:
-//  - Real SharedNameRegistryV4 (pirate-registry main 491fc951 / 9c6a951c) on ephemeral Anvil + real Miniflare D1 claim custody.
+//  - Real SharedNameRegistryV5 (pirate-registry a31c369) on ephemeral Anvil + real Miniflare D1 claim custody.
 //  - Claim resume after temporary signer outage or pre-broadcast failure across service restart.
 //  - Explicit later eligibility after confirmed expired-unconsumed or Released generation.
 //  - Atomic D1 gas-budget CAS under contention, concurrent same-key convergence, and pre-send tx validation.
@@ -496,15 +496,20 @@ test("Claim service resumes after temporary signer outage across restart and all
     await stack.testClient.increaseTime({ seconds: 400 * 86400 });
     await stack.settle();
     const nowAfterRelease = await stack.currentNow();
-    await stack.writeReg(1, "refreshNamespace", [
-      pirate.namespaceId,
-      pirate.authHash,
-      keccak256(stringToHex("pirate-refresh-after-release")),
-      nowAfterRelease,
-      nowAfterRelease + 7n * 86400n,
-      1n,
-      1n,
-    ]);
+    const refreshAtt = {
+      action: 2,
+      namespaceId: pirate.namespaceId,
+      controller: stack.accounts.admin.address,
+      authorizationHash: pirate.authHash,
+      evidenceHash: keccak256(stringToHex("pirate-refresh-after-release")),
+      observedAt: nowAfterRelease,
+      validUntil: nowAfterRelease + 7n * 86400n,
+      submitBy: nowAfterRelease + 4n * 3600n,
+      checkerEpoch: 1n,
+      expectedRevision: 1n,
+    };
+    const refreshSigs = await stack.signAttestation(refreshAtt);
+    await stack.writeReg(1, "refreshNamespace", [refreshAtt, refreshSigs]);
     await stack.settle();
     const gen2Res = await callApi(svc2, "/api/pirate-names/claims", "POST", "i", { idempotencyKey: "gen2-member1-00001", label: "member001" });
     assert.equal(gen2Res.status, 200);

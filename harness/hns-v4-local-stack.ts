@@ -1,5 +1,5 @@
-// Shared local Anvil + SharedNameRegistryV4 (pirate-registry main 491fc951 / 9c6a951c) + Miniflare D1 bootstrap
-// for the HNS Assignment 2 integration test and mixed-delegation regtest harness.
+// Shared local Anvil + SharedNameRegistryV5 (pirate-registry src/ approved at 0fda099b, finalized at 617c63a)
+// + Miniflare D1 bootstrap for the HNS V5 integration tests and harnesses.
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -13,6 +13,7 @@ import {
   createTestClient,
   createWalletClient,
   defineChain,
+  getAddress,
   http,
   keccak256,
   stringToHex,
@@ -21,8 +22,17 @@ import {
   type Hex,
 } from "viem";
 import { mnemonicToAccount } from "viem/accounts";
-import type { ScopeAuthorizationV4 } from "../packages/community-names/v4-claims.ts";
-import { launchDefaultAnnualRenewalPrice, sharedNamespaceIdFor } from "../packages/community-names/v4-codec.ts";
+import { NOT_FOR_SALE, buildSafeLengthTiers } from "../packages/community-names/tld-admission.ts";
+import {
+  attestationTypedDataV5,
+  type NamespaceAttestationV5,
+  type ScopeAuthorizationV4,
+} from "../packages/community-names/v4-claims.ts";
+import {
+  AttestationActionV5,
+  launchDefaultAnnualRenewalPrice,
+  sharedNamespaceIdFor,
+} from "../packages/community-names/v4-codec.ts";
 import {
   sharedRegistryV4Abi,
   sharedRegistryV4Build,
@@ -36,19 +46,18 @@ import {
 } from "../packages/community-names/v4-source.ts";
 
 const TEST_MNEMONIC = "test test test test test test test test test test test junk";
-const ZERO_DIGEST = `0x${"0".repeat(64)}` as Hex;
 
 export const PINNED_V4_FINGERPRINTS = Object.freeze({
-  commit: "9c6a951c870ad1d8242ba810a8766a46f22ee767",
-  mergeCommit: "491fc951020cfc4d83d860e982bf73c50f9e0112",
-  tree: "f2ff1ca5b187d96695469652b423e828176c1953",
-  sourceSha256: "c5cd6b038d0b393f07590f91c887a6ff321def2c3cf05987739486a7cde2b11f",
-  abiSha256: "dd62dcee0d5089485871625befed3719ca69676784e1fa82692df2b4b489277f",
-  initCodeSha256: "5956e3efef1870897c143c638e868bf3b6d0dd5f00377d873ec7f35dab422f19",
-  runtimeTemplateSha256: "afe3a8c54b66723e7f0ff39df626ba960aca69ca20ea44952e30897f27fcdeb8",
-  initCodeBytes: 45348,
-  completeInitCodeBytes: 45444,
-  runtimeBytes: 43808,
+  commit: "617c63a12b7d20cb345aae0497c8a9a101868547",
+  mergeCommit: "0fda099b731dda51c98dba9dbf46e4e52a7b737c",
+  tree: "8834420c5cc3d516e769457cac94847bb1f33c59",
+  sourceSha256: "21c2ba924833c9c38d64efb27effa810daed570cf6ce549f712f318a0cd2b665",
+  abiSha256: "331c664763dbb64d1fac79facf167151c283de9c8ab80997528a027d97e31308",
+  initCodeSha256: "d22b94e8c7f2b8c21415c228edc68512f99586cc5c4bc836132146c300631083",
+  runtimeTemplateSha256: "c55c9e6b4a9a40c4bbbd06113f53ab08a2c226c16fca0d89d56e607d94ed430f",
+  initCodeBytes: 62485,
+  completeInitCodeBytes: 62773,
+  runtimeBytes: 60313,
 });
 
 export function assertPinnedV4ArtifactFingerprints(): void {
@@ -88,24 +97,57 @@ function resolveAnvilBin(): string {
   return "anvil";
 }
 
-async function startAnvil(port: number): Promise<ChildProcess> {
+async function startAnvil(): Promise<{ child: ChildProcess; port: number; rpcUrl: string }> {
   const anvilBin = resolveAnvilBin();
   const child = spawn(
     anvilBin,
-    ["--port", String(port), "--slots-in-an-epoch", "1", "--code-size-limit", "524288", "--silent"],
-    { stdio: "ignore" },
+    ["--port", "0", "--accounts", "15", "--slots-in-an-epoch", "1", "--code-size-limit", "524288"],
+    { stdio: ["ignore", "pipe", "ignore"] },
   );
+  let stdoutBuf = "";
+  const port = await new Promise<number>((resolvePort, rejectPort) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        child.kill("SIGTERM");
+        rejectPort(new Error("timed out waiting for ephemeral anvil listening port"));
+      }
+    }, 20_000);
+    child.once("exit", (code) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        rejectPort(new Error(`ephemeral anvil exited prematurely with code ${String(code)}`));
+      }
+    });
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      stdoutBuf += chunk.toString("utf8");
+      const m = /Listening on 127\.0\.0\.1:(\d+)/.exec(stdoutBuf);
+      if (m) {
+        settled = true;
+        clearTimeout(timer);
+        // Keep draining stdout so anvil never blocks on a full pipe buffer.
+        child.stdout?.resume();
+        resolvePort(Number(m[1]));
+      }
+    });
+  });
   const rpcUrl = `http://127.0.0.1:${port}`;
   const client = createPublicClient({ transport: http(rpcUrl, { retryCount: 0 }) });
   const deadline = Date.now() + 20_000;
   while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      throw new Error(`ephemeral anvil exited with code ${child.exitCode}`);
+    }
     try {
-      if ((await client.getChainId()) === 31337) return child;
+      if ((await client.getChainId()) === 31337) return { child, port, rpcUrl };
     } catch {}
-    await sleep(100);
+    await sleep(50);
   }
   child.kill("SIGTERM");
-  throw new Error("timed out waiting for ephemeral anvil");
+  throw new Error("timed out waiting for ephemeral anvil RPC");
 }
 
 export async function createClaimsD1(): Promise<{ db: D1Database; dispose: () => Promise<void> }> {
@@ -132,25 +174,41 @@ export async function createClaimsD1(): Promise<{ db: D1Database; dispose: () =>
 }
 
 export async function startLocalV4Stack() {
-  const port = await findFreeTcpPort();
-  const rpcUrl = `http://127.0.0.1:${port}`;
-  const anvil = await startAnvil(port);
+  const { child: anvil, port, rpcUrl } = await startAnvil();
   const d1 = await createClaimsD1();
   const dispose = async () => {
     await d1.dispose();
     if (anvil.pid && anvil.exitCode === null) anvil.kill("SIGTERM");
   };
   try {
-    const publicClient = createPublicClient({ transport: http(rpcUrl, { retryCount: 0 }) });
+    const publicClient = createPublicClient({ transport: http(rpcUrl, { retryCount: 0 }), cacheTime: 0 });
     const chain = defineChain({
       id: 31337,
-      name: "pirate-v4-local",
+      name: "pirate-v5-local",
       nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
       rpcUrls: { default: { http: [rpcUrl] } },
     });
     const testClient = createTestClient({ chain, mode: "anvil", transport: http(rpcUrl) });
-    const accounts = Array.from({ length: 10 }, (_, addressIndex) => mnemonicToAccount(TEST_MNEMONIC, { addressIndex }));
-    const [admin, refresher, treasury, grantSigner, submitter, memberA, memberB, operatorB, payeeB, holderC] = accounts;
+    const accounts = Array.from({ length: 14 }, (_, addressIndex) => mnemonicToAccount(TEST_MNEMONIC, { addressIndex }));
+    const [
+      admin,
+      refresher,
+      treasury,
+      grantSigner,
+      submitter,
+      memberA,
+      memberB,
+      operatorB,
+      payeeB,
+      holderC,
+      checker1,
+      checker2,
+      checker3,
+      controllerB,
+    ] = accounts;
+    const checkerAccounts = [checker1!, checker2!, checker3!];
+    const initialCheckers = checkerAccounts.map((c) => c.address);
+    const initialThreshold = 2;
     const wallet = (index: number) => createWalletClient({ chain, account: accounts[index], transport: http(rpcUrl) });
     const settle = () => testClient.mine({ blocks: 2 });
 
@@ -169,9 +227,11 @@ export async function startLocalV4Stack() {
     const usdcReceipt = await deploy(mockUsdc.abi, mockUsdc.bytecode, []);
     const paymentToken = usdcReceipt.contractAddress as Address;
     const v4Receipt = await deploy(sharedRegistryV4Abi, sharedRegistryV4InitCode, [
-      admin.address,
+      admin!.address,
       paymentToken,
-      treasury.address,
+      treasury!.address,
+      initialCheckers,
+      initialThreshold,
     ]);
     const registry = v4Receipt.contractAddress as Address;
     await settle();
@@ -181,8 +241,8 @@ export async function startLocalV4Stack() {
     assert.equal((liveCode.length - 2) / 2, sharedRegistryV4Sizes.runtimeBytes);
 
     const source: SharedRegistrySourceV4 = {
-      schema: "pirate.shared-registry-source/4",
-      protocolVersion: 4,
+      schema: "pirate.shared-registry-source/5",
+      protocolVersion: 5,
       sourceCommit: v4RegistryArtifact.provenance.commit,
       sourceSha256: sharedRegistryV4Build.sourceSha256,
       abiSha256: sharedRegistryV4Build.abiSha256,
@@ -194,7 +254,13 @@ export async function startLocalV4Stack() {
         blockHash: v4Receipt.blockHash,
         transactionHash: v4Receipt.transactionHash,
       },
-      constructor: { admin: admin.address, paymentToken, treasury: treasury.address },
+      constructor: {
+        admin: admin!.address,
+        paymentToken,
+        treasury: treasury!.address,
+        checkers: initialCheckers,
+        threshold: initialThreshold,
+      },
     };
     const expectedSourceSha256 = sharedSourceSha256V4(source);
     const currentNow = async () => (await publicClient.getBlock()).timestamp;
@@ -209,9 +275,9 @@ export async function startLocalV4Stack() {
       };
     };
 
-    // Prove vendored artifact and deployed bytecode match reviewed pirate-registry main 491fc951 (9c6a951c) fingerprints & immutables.
+    // Prove vendored artifact and deployed bytecode match reviewed pirate-registry 0fda099b / 617c63a fingerprints & immutables.
     assertPinnedV4ArtifactFingerprints();
-    await verifySharedSourceV4(await sourceOptions());
+    const verifiedInit = await verifySharedSourceV4(await sourceOptions());
 
     const writeReg = async (accountIndex: number, functionName: string, args: readonly unknown[]) => {
       const hash = await wallet(accountIndex).writeContract({
@@ -225,7 +291,16 @@ export async function startLocalV4Stack() {
       return receipt;
     };
 
-    await writeReg(0, "setRefresher", [refresher.address]);
+    const signAttestation = async (
+      att: NamespaceAttestationV5,
+      signers = [checker1!, checker2!],
+    ): Promise<Hex[]> => {
+      const typedData = attestationTypedDataV5(sharedRegistryV4Abi, verifiedInit.preparationSource, att);
+      const ordered = [...signers].sort((a, b) =>
+        BigInt(getAddress(a.address)) < BigInt(getAddress(b.address)) ? -1 : 1,
+      );
+      return Promise.all(ordered.map((acct) => acct.signTypedData(typedData as never)));
+    };
 
     const launchRenewalPrice = launchDefaultAnnualRenewalPrice(6);
     const platformCommunity = keccak256(stringToHex("pirate-platform-scope"));
@@ -235,60 +310,92 @@ export async function startLocalV4Stack() {
       authTag: string;
       scopeTag: string;
       communityId?: Hex;
+      controllerIndex?: number;
       operatorIndex?: number;
       payeeAddress?: Address;
-      pirateFeeBps?: number;
+      maxPirateFeeBps?: number;
+      royaltyBps?: number;
       reservedLabels?: string[];
-      premiumLabels?: Array<{ label: string; price: bigint }>;
+      premiumLabels?: Array<{ label: string; price: bigint; renewalPrice?: bigint }>;
+      authorizationHash?: Hex;
+      salesEnabled?: boolean;
+      authorityLifetimeSeconds?: bigint;
     }) => {
       const nsId = sharedNamespaceIdFor(opts.tld);
-      const authHash = keccak256(stringToHex(opts.authTag));
+      const controllerIdx = opts.controllerIndex ?? 0;
+      const operatorIdx = opts.operatorIndex ?? controllerIdx;
+      const controllerAddr = accounts[controllerIdx]!.address;
+      const operatorAddr = accounts[operatorIdx]!.address;
+      const authHash = opts.authorizationHash ?? keccak256(stringToHex(opts.authTag));
       const now0 = await currentNow();
-      await writeReg(0, "registerNamespace", [
-        opts.tld,
-        false,
-        accounts[opts.operatorIndex ?? 0]!.address,
-        opts.payeeAddress ?? treasury.address,
-        opts.pirateFeeBps ?? 10_000,
-        14n * 86400n,
-        launchRenewalPrice,
-      ]);
-      await writeReg(0, "attestNamespace", [
-        nsId,
-        authHash,
-        keccak256(stringToHex(`${opts.authTag}-evidence`)),
-        now0,
-        now0 + 7n * 86400n,
-        true,
-        ZERO_DIGEST,
-      ]);
-      await writeReg(0, "configurePolicy", [nsId, 100n, 8]);
-      if (opts.reservedLabels && opts.reservedLabels.length > 0) {
-        await writeReg(opts.operatorIndex ?? 0, "setReservations", [
-          nsId,
-          opts.reservedLabels,
-          opts.reservedLabels.map(() => treasury.address),
-        ]);
-      }
-      if (opts.premiumLabels && opts.premiumLabels.length > 0) {
-        await writeReg(opts.operatorIndex ?? 0, "setPremiumPrices", [
-          nsId,
-          opts.premiumLabels.map((p) => p.label),
-          opts.premiumLabels.map((p) => p.price),
-        ]);
-      }
+      const lifetime = opts.authorityLifetimeSeconds ?? 7n * 86400n;
+      const checkerEpoch = (await publicClient.readContract({
+        address: registry,
+        abi: sharedRegistryV4Abi,
+        functionName: "checkerEpoch",
+      } as never)) as bigint;
+
+      const att: NamespaceAttestationV5 = {
+        action: AttestationActionV5.Open,
+        namespaceId: nsId,
+        controller: controllerAddr,
+        authorizationHash: authHash,
+        evidenceHash: keccak256(stringToHex(`${opts.authTag}-evidence`)),
+        observedAt: now0,
+        validUntil: now0 + lifetime,
+        submitBy: now0 + 4n * 3600n,
+        checkerEpoch,
+        expectedRevision: 0n,
+      };
+      const sigs = await signAttestation(att);
+
       const scopeAuth: ScopeAuthorizationV4 = {
         namespaceId: nsId,
         communityId: opts.communityId ?? platformCommunity,
         installationId: keccak256(stringToHex(`${opts.scopeTag}-installation`)),
-        controller: accounts[opts.operatorIndex ?? 0]!.address,
+        controller: controllerAddr,
         namespaceAuthorizationHash: authHash,
         namespaceAuthorizationRevision: 1n,
         evidenceHash: keccak256(stringToHex(`${opts.scopeTag}-evidence`)),
       };
-      await writeReg(0, "authorizeScope", [scopeAuth, submitter.address, grantSigner.address, 50n, 0n]);
+
+      const lengthPrices = buildSafeLengthTiers({
+        minFreeLabelLength: 8,
+        defaultAnnualRenewalPrice: launchRenewalPrice,
+      });
+      const premiumPrices = (opts.premiumLabels ?? []).map((p) => ({
+        label: p.label,
+        primaryPrice: p.price,
+        annualRenewalPrice: p.renewalPrice ?? launchRenewalPrice,
+      }));
+      const reservations = (opts.reservedLabels ?? []).map((label) => ({
+        label,
+        claimant: treasury!.address,
+      }));
+      const openConfig = {
+        operator: operatorAddr,
+        payee: opts.payeeAddress ?? treasury!.address,
+        maxPirateFeeBps: opts.maxPirateFeeBps ?? 10_000,
+        royaltyBps: opts.royaltyBps ?? 0,
+        totalClaimLimit: 100n,
+        minFreeLabelLength: 8,
+        lengthPrices,
+        premiumPrices,
+        reservations,
+        enableScope: true,
+        initialScope: {
+          authorization: scopeAuth,
+          submitter: submitter!.address,
+          grantSigner: grantSigner!.address,
+          totalClaimLimit: 50n,
+        },
+        issuanceEnabled: true,
+        salesEnabled: Boolean(opts.salesEnabled),
+      };
+
+      await writeReg(controllerIdx, "openNamespace", [opts.tld, att, sigs, openConfig]);
       await settle();
-      return { namespaceId: nsId, authHash, scopeAuth };
+      return { namespaceId: nsId, authHash, scopeAuth, attestation: att };
     };
 
     const setNamespaceOperator = async (opts: {
@@ -315,18 +422,36 @@ export async function startLocalV4Stack() {
       publicClient,
       testClient,
       db: d1.db,
-      accounts: { admin, refresher, treasury, grantSigner, submitter, memberA, memberB, operatorB, payeeB, holderC },
+      accounts: {
+        admin: admin!,
+        refresher: refresher!,
+        treasury: treasury!,
+        grantSigner: grantSigner!,
+        submitter: submitter!,
+        memberA: memberA!,
+        memberB: memberB!,
+        operatorB: operatorB!,
+        payeeB: payeeB!,
+        holderC: holderC!,
+        checker1: checker1!,
+        checker2: checker2!,
+        checker3: checker3!,
+        controllerB: controllerB!,
+      },
       paymentToken,
       registry,
       source,
       expectedSourceSha256,
       sourceOptions,
+      preparationSource: verifiedInit.preparationSource,
       currentNow,
       settle,
       writeReg,
+      signAttestation,
       admitTld,
       setNamespaceOperator,
       dispose,
+      NOT_FOR_SALE,
     };
   } catch (error) {
     await dispose();

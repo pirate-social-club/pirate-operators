@@ -34,14 +34,20 @@ export interface ClaimAuthTokenPayload {
   aud: string;
   communityId: Hex;
   subjectId: string;
+  authorId?: Hex;
   recipient: Address;
+  /** All EVM wallets proven linked to this member's account on the community server. */
+  wallets?: Address[];
   iat: number;
   exp: number;
 }
 
 export interface VerifiedClaimSubject {
   subjectId: string;
+  authorId?: Hex;
   recipient: Address;
+  /** Server-proven wallets linked to this member's account (always contains `recipient`). */
+  wallets?: Address[];
 }
 
 export class ClaimAuthError extends Error {
@@ -223,13 +229,38 @@ export async function signEd25519ClaimAuthToken(
   const headerB64 = utf8ToBase64Url(
     JSON.stringify({ alg: "EdDSA", typ: CLAIM_TOKEN_TYP, kid: keyId }),
   );
+  if (payload.authorId !== undefined) {
+    requireNonzeroBytes32(payload.authorId, "invalid_author_id");
+  }
+  const normalizedRecipient = getAddress(payload.recipient);
+  let normalizedWallets: Address[] | undefined;
+  if (payload.wallets !== undefined) {
+    if (!Array.isArray(payload.wallets) || payload.wallets.length > 64) {
+      throw new Error("invalid_wallets: wallets must be an array of at most 64 addresses");
+    }
+    const seen = new Set<string>();
+    normalizedWallets = [];
+    for (const rawWallet of payload.wallets) {
+      const addr = requireNonzeroAddress(rawWallet, "invalid_wallets");
+      const lower = addr.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        normalizedWallets.push(addr);
+      }
+    }
+    if (!seen.has(normalizedRecipient.toLowerCase())) {
+      normalizedWallets.unshift(normalizedRecipient);
+    }
+  }
   const payloadB64 = utf8ToBase64Url(
     JSON.stringify({
       iss: payload.iss,
       aud: payload.aud,
       communityId: payload.communityId.toLowerCase(),
       subjectId: payload.subjectId,
-      recipient: getAddress(payload.recipient),
+      ...(payload.authorId !== undefined ? { authorId: payload.authorId.toLowerCase() } : {}),
+      recipient: normalizedRecipient,
+      ...(normalizedWallets !== undefined ? { wallets: normalizedWallets } : {}),
       iat: payload.iat,
       exp: payload.exp,
     }),
@@ -373,10 +404,46 @@ export function createEd25519TokenVerifier(
     } catch {
       throw new ClaimAuthError("invalid bearer token recipient");
     }
+    let authorId: Hex | undefined;
+    if (parsedPayload.authorId !== undefined) {
+      if (typeof parsedPayload.authorId !== "string" || !/^0x[0-9a-f]{64}$/i.test(parsedPayload.authorId)) {
+        throw new ClaimAuthError("invalid bearer token authorId");
+      }
+      authorId = parsedPayload.authorId.toLowerCase() as Hex;
+    }
+    let wallets: Address[] | undefined;
+    if (parsedPayload.wallets !== undefined) {
+      if (!Array.isArray(parsedPayload.wallets) || parsedPayload.wallets.length === 0 || parsedPayload.wallets.length > 64) {
+        throw new ClaimAuthError("invalid bearer token wallets");
+      }
+      const seen = new Set<string>();
+      wallets = [];
+      for (const rawWallet of parsedPayload.wallets) {
+        let addr: Address;
+        try {
+          addr = requireNonzeroAddress(rawWallet, "unauthorized");
+        } catch {
+          throw new ClaimAuthError("invalid bearer token wallets");
+        }
+        const lower = addr.toLowerCase();
+        if (!seen.has(lower)) {
+          seen.add(lower);
+          wallets.push(addr);
+        }
+      }
+      if (!seen.has(recipient.toLowerCase())) {
+        wallets.unshift(recipient);
+      }
+    }
     const scopedSubjectId = `${issuerEntry.issuer}:${parsedPayload.subjectId}`;
     if (scopedSubjectId.length > 128) {
       throw new ClaimAuthError("scoped subjectId exceeds maximum length");
     }
-    return { subjectId: scopedSubjectId, recipient };
+    return {
+      subjectId: scopedSubjectId,
+      ...(authorId ? { authorId } : {}),
+      recipient,
+      ...(wallets ? { wallets } : { wallets: [recipient] }),
+    };
   };
 }

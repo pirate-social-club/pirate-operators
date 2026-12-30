@@ -19,15 +19,37 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { HsdRpcClient } from "../packages/community-names/hns-regtest-dns.ts";
+import { createHsdIssuanceScopeProofPort } from "../packages/community-names/hns-binding.ts";
 import type { ScopeAuthorizationV4, SharedV4Timing, V4ScopeProofPort } from "../packages/community-names/v4-claims.ts";
 import {
   isCanonicalSharedLabel,
-  parseEvmDelegation,
+  isCanonicalTldLabel,
   requireNonzeroAddress,
   requireNonzeroBytes32,
   requireUint64,
   sharedNamespaceIdFor,
+  V4RegistryError,
 } from "../packages/community-names/v4-codec.ts";
+import {
+  clearPrimaryHandleV5,
+  getMemberPrimaryHandleV5,
+  listMemberHoldingsV5,
+  listMemberReceivedNamesV5,
+  reconcileMemberUnlinkedWalletsV5,
+  selectPrimaryHandleV5,
+  syncHoldingsIndexV5,
+  type HoldingsWorkerFreshnessV5,
+  type SyncHoldingsIndexResult,
+} from "../packages/community-names/holdings-indexer.ts";
+import {
+  assertClaimsSchemaUpToDate,
+  ensureClaimsDbScopeBound,
+  listStoredTlds,
+  retireStoredTld,
+  seedStoredTld,
+  setStoredTldClaimsEnabled,
+  upsertStoredTld,
+} from "../packages/community-names/tld-store.ts";
 import {
   parseSharedRegistrySourceV4,
   sharedRegistryV4Build,
@@ -49,10 +71,19 @@ import {
   pirateNameClaimApi,
   PirateClaimServiceError,
   PirateNameClaimService,
+  sanitizePublicErrorMessage,
   type PirateClaimGasConfig,
   type PirateClaimSubject,
+  type PirateHandlesApiPort,
+  type PirateTldRouteEntry,
+  type PirateTldSummaryView,
   type SuggestRateLimitConfig,
 } from "./pirate-name-claim-service.ts";
+import type { SpecialNameRule } from "../packages/community-names/tld-admission.ts";
+
+export const DEFAULT_CLAIM_MAX_SOURCE_AGE_SECONDS = 900;
+export const DEFAULT_INDEXER_INTERVAL_SECONDS = 15;
+const MEGAETH_CHAIN_IDS = new Set<number>([6343, 4326]);
 
 export {
   signEd25519ClaimAuthToken,
@@ -73,10 +104,12 @@ export function loadClaimsSchemaStatements(): string[] {
     .filter(Boolean);
 }
 
-/** Execute `schema/pirate-name-claims-v4.sql` idempotently against any D1Database. */
+/** Execute `schema/pirate-name-claims-v4.sql` idempotently against any D1Database
+ * and refuse to start if an existing database retains outdated table CHECK constraints. */
 export async function bootstrapClaimsSchema(db: D1Database): Promise<void> {
   const statements = loadClaimsSchemaStatements();
   await db.batch(statements.map((sql) => db.prepare(sql)));
+  await assertClaimsSchemaUpToDate(db);
 }
 
 function normalizeSqliteRow<T>(row: unknown): T | null {
@@ -151,7 +184,10 @@ export function openClaimsSqliteD1(sqlitePath: string): {
   const sqlite = new DatabaseSync(trimmed);
   sqlite.exec("PRAGMA foreign_keys = ON;");
   if (trimmed !== ":memory:") {
-    sqlite.exec("PRAGMA journal_mode = WAL;");
+    // Use rollback-journal (DELETE) mode rather than WAL so separate unprivileged Unix users
+    // (the DNS updater and the profile host) can open this file read-only without needing
+    // directory write permission to create or lock a WAL `-shm` file.
+    sqlite.exec("PRAGMA journal_mode = DELETE;");
     sqlite.exec("PRAGMA busy_timeout = 5000;");
   }
 
@@ -220,15 +256,31 @@ export interface HsdProofConfig {
   nodeUrl: string;
   apiKey?: string;
   expectedNetwork: "main" | "regtest";
+  expectedHolderAddress?: string;
   expectedGlueAddresses?: string[];
   requireEvmDelegation?: boolean;
   proofValiditySeconds?: number;
+}
+
+export interface PirateClaimServerTldConfig {
+  tld: string;
+  authorization: ScopeAuthorizationV4;
+  claimsEnabled?: boolean;
+  gas?: PirateClaimGasConfig;
+  hsd?: HsdProofConfig;
+  specialNameRules?: readonly SpecialNameRule[];
+  suggestMaxAttempts?: number;
+  suggestRateLimit?: SuggestRateLimitConfig;
 }
 
 export interface PirateClaimServerConfig {
   host: string;
   port: number;
   tld: string;
+  /** Optional ordered list of TLDs offered by this server (defaults to single entry from `tld`/`authorization`). */
+  tlds?: PirateClaimServerTldConfig[];
+  claimsEnabled?: boolean;
+  specialNameRules?: readonly SpecialNameRule[];
   sqlitePath?: string;
   rpcUrl: string;
   source: SharedRegistrySourceV4;
@@ -243,6 +295,8 @@ export interface PirateClaimServerConfig {
   hsd?: HsdProofConfig;
   suggestMaxAttempts: number;
   suggestRateLimit?: SuggestRateLimitConfig;
+  /** Background holdings-index & pending-claim catch-up interval in seconds (default 15; 0 disables timer). */
+  indexerIntervalSeconds?: number;
 }
 
 function assertObject(value: unknown, label: string): Record<string, unknown> {
@@ -299,7 +353,7 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     throw new Error("invalid_config: port must be an integer between 0 and 65535");
   }
   const tld = typeof obj.tld === "string" ? obj.tld.trim().toLowerCase() : "pirate";
-  if (!isCanonicalSharedLabel(tld, 1)) {
+  if (!isCanonicalTldLabel(tld)) {
     throw new Error(`invalid_config: invalid tld ${tld}`);
   }
   const sqlitePath = obj.sqlitePath === undefined ? undefined : String(obj.sqlitePath).trim();
@@ -313,32 +367,136 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
   if (!/^[0-9a-f]{64}$/.test(expectedSourceSha256) || expectedSourceSha256 !== computedSourceSha) {
     throw new Error("invalid_config: expectedSourceSha256 does not match parsed V4 source");
   }
-  const maxSourceAgeSeconds = Number(obj.maxSourceAgeSeconds ?? 300);
+  const maxSourceAgeSeconds = Number(obj.maxSourceAgeSeconds ?? DEFAULT_CLAIM_MAX_SOURCE_AGE_SECONDS);
   if (!Number.isSafeInteger(maxSourceAgeSeconds) || maxSourceAgeSeconds < 1 || maxSourceAgeSeconds > 5400) {
     throw new Error("invalid_config: maxSourceAgeSeconds must be an integer between 1 and 5400");
   }
-
-  const rawAuth = assertObject(obj.authorization, "authorization");
-  const expectedNamespaceId = sharedNamespaceIdFor(tld);
-  requireNonzeroBytes32(rawAuth.namespaceId, "invalid_config");
-  requireNonzeroBytes32(rawAuth.communityId, "invalid_config");
-  requireNonzeroBytes32(rawAuth.installationId, "invalid_config");
-  requireNonzeroBytes32(rawAuth.namespaceAuthorizationHash, "invalid_config");
-  requireNonzeroBytes32(rawAuth.evidenceHash, "invalid_config");
-  const nsAuthRev = parsePositiveBigInt(rawAuth.namespaceAuthorizationRevision, "authorization.namespaceAuthorizationRevision");
-  requireUint64(nsAuthRev, true, "invalid_config");
-  if (rawAuth.namespaceId.toLowerCase() !== expectedNamespaceId.toLowerCase()) {
-    throw new Error("invalid_config: authorization.namespaceId does not match tld");
+  if (MEGAETH_CHAIN_IDS.has(source.chainId) && maxSourceAgeSeconds < DEFAULT_CLAIM_MAX_SOURCE_AGE_SECONDS) {
+    throw new Error(
+      `invalid_config: maxSourceAgeSeconds must be >= ${DEFAULT_CLAIM_MAX_SOURCE_AGE_SECONDS} on MegaETH chains`,
+    );
   }
-  const authorization: ScopeAuthorizationV4 = {
-    namespaceId: rawAuth.namespaceId,
-    communityId: rawAuth.communityId,
-    installationId: rawAuth.installationId,
-    controller: requireNonzeroAddress(rawAuth.controller, "invalid_config"),
-    namespaceAuthorizationHash: rawAuth.namespaceAuthorizationHash,
-    namespaceAuthorizationRevision: nsAuthRev,
-    evidenceHash: rawAuth.evidenceHash,
+
+  const parseAuthorization = (rawAuthVal: unknown, targetTld: string, label: string): ScopeAuthorizationV4 => {
+    const rawAuth = assertObject(rawAuthVal, label);
+    const expectedNamespaceId = sharedNamespaceIdFor(targetTld);
+    requireNonzeroBytes32(rawAuth.namespaceId, "invalid_config");
+    requireNonzeroBytes32(rawAuth.communityId, "invalid_config");
+    requireNonzeroBytes32(rawAuth.installationId, "invalid_config");
+    requireNonzeroBytes32(rawAuth.namespaceAuthorizationHash, "invalid_config");
+    requireNonzeroBytes32(rawAuth.evidenceHash, "invalid_config");
+    const nsAuthRev = parsePositiveBigInt(rawAuth.namespaceAuthorizationRevision, `${label}.namespaceAuthorizationRevision`);
+    requireUint64(nsAuthRev, true, "invalid_config");
+    if (rawAuth.namespaceId.toLowerCase() !== expectedNamespaceId.toLowerCase()) {
+      throw new Error(`invalid_config: ${label}.namespaceId does not match tld`);
+    }
+    return {
+      namespaceId: rawAuth.namespaceId,
+      communityId: rawAuth.communityId,
+      installationId: rawAuth.installationId,
+      controller: requireNonzeroAddress(rawAuth.controller, "invalid_config"),
+      namespaceAuthorizationHash: rawAuth.namespaceAuthorizationHash,
+      namespaceAuthorizationRevision: nsAuthRev,
+      evidenceHash: rawAuth.evidenceHash,
+    };
   };
+
+  const parseGas = (rawGasVal: unknown, label: string): PirateClaimGasConfig => {
+    const rawGas = assertObject(rawGasVal, label);
+    const gasLimit = parsePositiveBigInt(rawGas.gasLimit, `${label}.gasLimit`);
+    const maxFeePerGas = parsePositiveBigInt(rawGas.maxFeePerGas, `${label}.maxFeePerGas`);
+    const maxPriorityFeePerGas = parsePositiveBigInt(rawGas.maxPriorityFeePerGas, `${label}.maxPriorityFeePerGas`, true);
+    if (maxPriorityFeePerGas > maxFeePerGas) {
+      throw new Error(`invalid_config: ${label}.maxPriorityFeePerGas exceeds ${label}.maxFeePerGas`);
+    }
+    requireNonzeroBytes32(rawGas.budgetBucket, "invalid_config");
+    const budgetLimitWei = parsePositiveBigInt(rawGas.budgetLimitWei, `${label}.budgetLimitWei`);
+    if (budgetLimitWei < gasLimit * maxFeePerGas) {
+      throw new Error(`invalid_config: ${label}.budgetLimitWei is smaller than one transaction maxGasWei`);
+    }
+    return {
+      gasLimit,
+      maxFeePerGas,
+      maxPriorityFeePerGas,
+      budgetBucket: rawGas.budgetBucket,
+      budgetLimitWei,
+    };
+  };
+
+  const parseSpecialRules = (rawRules: unknown, label: string): SpecialNameRule[] | undefined => {
+    if (rawRules === undefined) return undefined;
+    if (!Array.isArray(rawRules)) {
+      throw new Error(`invalid_config: ${label} must be an array`);
+    }
+    return rawRules.map((item, idx) => {
+      const r = assertObject(item, `${label}[${idx}]`);
+      const ruleLabel = typeof r.label === "string" ? r.label.trim().toLowerCase() : "";
+      const ruleKind = typeof r.kind === "string" ? r.kind.trim().toLowerCase() : "";
+      if (!isCanonicalSharedLabel(ruleLabel, 1) || !ruleKind) {
+        throw new Error(`invalid_config: ${label}[${idx}] requires canonical label and non-empty kind`);
+      }
+      return { label: ruleLabel, kind: ruleKind };
+    });
+  };
+
+  const parseHsd = (rawHsdVal: unknown, label: string): HsdProofConfig => {
+    const rawHsd = assertObject(rawHsdVal, label);
+    const expectedNetwork = rawHsd.expectedNetwork;
+    if (expectedNetwork !== "main" && expectedNetwork !== "regtest") {
+      throw new Error(`invalid_config: ${label}.expectedNetwork must be 'main' or 'regtest'`);
+    }
+    const proofValiditySeconds = Number(rawHsd.proofValiditySeconds ?? 3600);
+    if (!Number.isSafeInteger(proofValiditySeconds) || proofValiditySeconds < 60 || proofValiditySeconds > 86_400) {
+      throw new Error(`invalid_config: ${label}.proofValiditySeconds must be between 60 and 86400`);
+    }
+    return {
+      nodeUrl: parseHttpUrl(rawHsd.nodeUrl, `${label}.nodeUrl`),
+      ...(rawHsd.apiKey !== undefined ? { apiKey: String(rawHsd.apiKey) } : {}),
+      expectedNetwork,
+      ...(typeof rawHsd.expectedHolderAddress === "string" && rawHsd.expectedHolderAddress.trim()
+        ? { expectedHolderAddress: rawHsd.expectedHolderAddress.trim().toLowerCase() }
+        : {}),
+      ...(Array.isArray(rawHsd.expectedGlueAddresses)
+        ? { expectedGlueAddresses: rawHsd.expectedGlueAddresses.map((ip) => String(ip).trim()).filter(Boolean) }
+        : {}),
+      ...(rawHsd.requireEvmDelegation !== undefined ? { requireEvmDelegation: Boolean(rawHsd.requireEvmDelegation) } : {}),
+      proofValiditySeconds,
+    };
+  };
+
+  const parseRateLimit = (rawRlVal: unknown, label: string): SuggestRateLimitConfig => {
+    const rawRl = assertObject(rawRlVal, label);
+    const windowMs = Number(rawRl.windowMs);
+    const maxRequests = Number(rawRl.maxRequests);
+    if (
+      !Number.isSafeInteger(windowMs) ||
+      windowMs < 1_000 ||
+      windowMs > 3_600_000 ||
+      !Number.isSafeInteger(maxRequests) ||
+      maxRequests < 1 ||
+      maxRequests > 1_000
+    ) {
+      throw new Error(`invalid_config: ${label} requires windowMs (1000..3600000) and maxRequests (1..1000)`);
+    }
+    return { windowMs, maxRequests };
+  };
+
+  const hasMultiTlds = Array.isArray(obj.tlds) && obj.tlds.length > 0;
+  const firstRawTld = hasMultiTlds ? assertObject((obj.tlds as unknown[])[0], "tlds[0]") : null;
+  const primaryTld =
+    typeof obj.tld === "string"
+      ? obj.tld.trim().toLowerCase()
+      : firstRawTld && typeof firstRawTld.tld === "string"
+        ? firstRawTld.tld.trim().toLowerCase()
+        : tld;
+  if (!isCanonicalTldLabel(primaryTld)) {
+    throw new Error(`invalid_config: invalid tld ${primaryTld}`);
+  }
+  const authorization = parseAuthorization(
+    obj.authorization ?? firstRawTld?.authorization,
+    primaryTld,
+    "authorization",
+  );
 
   const rawTiming = assertObject(obj.timing ?? { signingMarginSeconds: 30, inclusionMarginSeconds: 30 }, "timing");
   const signingMarginSeconds = Number(rawTiming.signingMarginSeconds);
@@ -353,18 +511,9 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     throw new Error("invalid_config: timing margins must be positive integers summing to <= 900");
   }
 
-  const rawGas = assertObject(obj.gas, "gas");
-  const gasLimit = parsePositiveBigInt(rawGas.gasLimit, "gas.gasLimit");
-  const maxFeePerGas = parsePositiveBigInt(rawGas.maxFeePerGas, "gas.maxFeePerGas");
-  const maxPriorityFeePerGas = parsePositiveBigInt(rawGas.maxPriorityFeePerGas, "gas.maxPriorityFeePerGas", true);
-  if (maxPriorityFeePerGas > maxFeePerGas) {
-    throw new Error("invalid_config: gas.maxPriorityFeePerGas exceeds gas.maxFeePerGas");
-  }
-  requireNonzeroBytes32(rawGas.budgetBucket, "invalid_config");
-  const budgetLimitWei = parsePositiveBigInt(rawGas.budgetLimitWei, "gas.budgetLimitWei");
-  if (budgetLimitWei < gasLimit * maxFeePerGas) {
-    throw new Error("invalid_config: gas.budgetLimitWei is smaller than one transaction maxGasWei");
-  }
+  const gas = parseGas(obj.gas ?? firstRawTld?.gas, "gas");
+  const specialNameRules = parseSpecialRules(obj.specialNameRules, "specialNameRules");
+  const claimsEnabled = obj.claimsEnabled === undefined ? true : Boolean(obj.claimsEnabled);
 
   const grantSignerPrivateKey =
     obj.grantSignerPrivateKey === undefined ? undefined : parsePrivateKeyHex(obj.grantSignerPrivateKey, "grantSignerPrivateKey");
@@ -419,25 +568,7 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
 
   let hsd: HsdProofConfig | undefined;
   if (obj.hsd !== undefined) {
-    const rawHsd = assertObject(obj.hsd, "hsd");
-    const expectedNetwork = rawHsd.expectedNetwork;
-    if (expectedNetwork !== "main" && expectedNetwork !== "regtest") {
-      throw new Error("invalid_config: hsd.expectedNetwork must be 'main' or 'regtest'");
-    }
-    const proofValiditySeconds = Number(rawHsd.proofValiditySeconds ?? 3600);
-    if (!Number.isSafeInteger(proofValiditySeconds) || proofValiditySeconds < 60 || proofValiditySeconds > 86_400) {
-      throw new Error("invalid_config: hsd.proofValiditySeconds must be between 60 and 86400");
-    }
-    hsd = {
-      nodeUrl: parseHttpUrl(rawHsd.nodeUrl, "hsd.nodeUrl"),
-      ...(rawHsd.apiKey !== undefined ? { apiKey: String(rawHsd.apiKey) } : {}),
-      expectedNetwork,
-      ...(Array.isArray(rawHsd.expectedGlueAddresses)
-        ? { expectedGlueAddresses: rawHsd.expectedGlueAddresses.map((ip) => String(ip).trim()).filter(Boolean) }
-        : {}),
-      ...(rawHsd.requireEvmDelegation !== undefined ? { requireEvmDelegation: Boolean(rawHsd.requireEvmDelegation) } : {}),
-      proofValiditySeconds,
-    };
+    hsd = parseHsd(obj.hsd, "hsd");
   }
 
   const suggestMaxAttempts = Number(obj.suggestMaxAttempts ?? 8);
@@ -447,26 +578,71 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
 
   let suggestRateLimit: SuggestRateLimitConfig | undefined;
   if (obj.suggestRateLimit !== undefined) {
-    const rawRl = assertObject(obj.suggestRateLimit, "suggestRateLimit");
-    const windowMs = Number(rawRl.windowMs);
-    const maxRequests = Number(rawRl.maxRequests);
-    if (
-      !Number.isSafeInteger(windowMs) ||
-      windowMs < 1_000 ||
-      windowMs > 3_600_000 ||
-      !Number.isSafeInteger(maxRequests) ||
-      maxRequests < 1 ||
-      maxRequests > 1_000
-    ) {
-      throw new Error("invalid_config: suggestRateLimit requires windowMs (1000..3600000) and maxRequests (1..1000)");
+    suggestRateLimit = parseRateLimit(obj.suggestRateLimit, "suggestRateLimit");
+  }
+
+  let indexerIntervalSeconds: number | undefined;
+  if (obj.indexerIntervalSeconds !== undefined) {
+    const parsedInterval = Number(obj.indexerIntervalSeconds);
+    if (!Number.isSafeInteger(parsedInterval) || parsedInterval < 0 || parsedInterval > 3600) {
+      throw new Error("invalid_config: indexerIntervalSeconds must be an integer between 0 and 3600");
     }
-    suggestRateLimit = { windowMs, maxRequests };
+    indexerIntervalSeconds = parsedInterval;
+  }
+
+  let parsedTlds: PirateClaimServerTldConfig[] | undefined;
+  if (obj.tlds !== undefined) {
+    if (!Array.isArray(obj.tlds) || obj.tlds.length === 0) {
+      throw new Error("invalid_config: tlds must be a non-empty array when provided");
+    }
+    const seen = new Set<string>();
+    parsedTlds = obj.tlds.map((rawEntry, idx) => {
+      const e = assertObject(rawEntry, `tlds[${idx}]`);
+      const entryTld = typeof e.tld === "string" ? e.tld.trim().toLowerCase() : "";
+      if (!isCanonicalTldLabel(entryTld)) {
+        throw new Error(`invalid_config: invalid tlds[${idx}].tld ${entryTld}`);
+      }
+      if (seen.has(entryTld)) {
+        throw new Error(`invalid_config: duplicate tld ${entryTld}`);
+      }
+      seen.add(entryTld);
+      const entryAuth = parseAuthorization(e.authorization, entryTld, `tlds[${idx}].authorization`);
+      if (entryAuth.communityId.toLowerCase() !== authorization.communityId.toLowerCase()) {
+        throw new Error(`invalid_config: tlds[${idx}].authorization.communityId must match primary communityId`);
+      }
+      const entryGas = e.gas !== undefined ? parseGas(e.gas, `tlds[${idx}].gas`) : undefined;
+      const entryHsd = e.hsd !== undefined ? parseHsd(e.hsd, `tlds[${idx}].hsd`) : undefined;
+      const entrySpecial = parseSpecialRules(e.specialNameRules, `tlds[${idx}].specialNameRules`);
+      const entrySuggestMax =
+        e.suggestMaxAttempts !== undefined ? Number(e.suggestMaxAttempts) : undefined;
+      if (
+        entrySuggestMax !== undefined &&
+        (!Number.isSafeInteger(entrySuggestMax) || entrySuggestMax < 1 || entrySuggestMax > 20)
+      ) {
+        throw new Error(`invalid_config: tlds[${idx}].suggestMaxAttempts must be between 1 and 20`);
+      }
+      const entryRl =
+        e.suggestRateLimit !== undefined ? parseRateLimit(e.suggestRateLimit, `tlds[${idx}].suggestRateLimit`) : undefined;
+      return {
+        tld: entryTld,
+        authorization: entryAuth,
+        claimsEnabled: e.claimsEnabled === undefined ? true : Boolean(e.claimsEnabled),
+        ...(entryGas ? { gas: entryGas } : {}),
+        ...(entryHsd ? { hsd: entryHsd } : {}),
+        ...(entrySpecial ? { specialNameRules: entrySpecial } : {}),
+        ...(entrySuggestMax !== undefined ? { suggestMaxAttempts: entrySuggestMax } : {}),
+        ...(entryRl ? { suggestRateLimit: entryRl } : {}),
+      };
+    });
   }
 
   return {
     host,
     port,
-    tld,
+    tld: primaryTld,
+    ...(parsedTlds ? { tlds: parsedTlds } : {}),
+    claimsEnabled,
+    ...(specialNameRules ? { specialNameRules } : {}),
     ...(sqlitePath !== undefined ? { sqlitePath } : {}),
     rpcUrl,
     source,
@@ -474,24 +650,19 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     maxSourceAgeSeconds,
     authorization,
     timing: { signingMarginSeconds, inclusionMarginSeconds },
-    gas: {
-      gasLimit,
-      maxFeePerGas,
-      maxPriorityFeePerGas,
-      budgetBucket: rawGas.budgetBucket,
-      budgetLimitWei,
-    },
+    gas,
     ...(grantSignerPrivateKey ? { grantSignerPrivateKey } : {}),
     ...(submitterPrivateKey ? { submitterPrivateKey } : {}),
     ...(auth ? { auth } : {}),
     ...(hsd ? { hsd } : {}),
     suggestMaxAttempts,
     ...(suggestRateLimit ? { suggestRateLimit } : {}),
+    ...(indexerIntervalSeconds !== undefined ? { indexerIntervalSeconds } : {}),
   };
 }
 
 export function createHsdScopeProofPort(
-  hsdConfig: HsdProofConfig,
+  hsdConfig: HsdProofConfig & { expectedHolderAddress?: string },
   authorization: ScopeAuthorizationV4,
   nowSec: () => bigint = () => BigInt(Math.floor(Date.now() / 1000)),
 ): V4ScopeProofPort {
@@ -500,54 +671,42 @@ export function createHsdScopeProofPort(
     ...(hsdConfig.apiKey ? { apiKey: hsdConfig.apiKey } : {}),
     expectedNetwork: hsdConfig.expectedNetwork,
   });
-  const validity = BigInt(hsdConfig.proofValiditySeconds ?? 3600);
-  return {
-    async verifyNamespace(ctx) {
-      const parent = await client.observeParent(ctx.tld);
-      if (!parent.synced || !parent.rootExists) {
-        throw new PirateClaimServiceError("authority_stale", 503, `HNS namespace ${ctx.tld} is not synced and closed`);
-      }
-      if (hsdConfig.requireEvmDelegation) {
-        const evm = parseEvmDelegation(parent.nsTargets);
-        if (getAddress(evm.registry) !== getAddress(ctx.source.registry) || evm.chainId !== BigInt(ctx.source.chainId)) {
-          throw new PirateClaimServiceError("authority_stale", 503, "HNS _evm delegation does not match V4 registry");
-        }
-      }
-      if (hsdConfig.expectedGlueAddresses && hsdConfig.expectedGlueAddresses.length > 0) {
-        const observedGlue = new Set([...parent.glue4.map((g) => g.address), ...(parent.glue6 ?? []).map((g) => g.address)]);
-        for (const expectedIp of hsdConfig.expectedGlueAddresses) {
-          if (!observedGlue.has(expectedIp)) {
-            throw new PirateClaimServiceError("authority_stale", 503, `expected HNS glue ${expectedIp} missing on ${ctx.tld}`);
-          }
-        }
-      }
-      return {
-        namespaceAuthorizationHash: authorization.namespaceAuthorizationHash,
-        validUntil: nowSec() + validity,
-        finish: async () => {},
-      };
+  return createHsdIssuanceScopeProofPort(
+    {
+      client,
+      proofValiditySeconds: hsdConfig.proofValiditySeconds,
+      requireEvmDelegation: hsdConfig.requireEvmDelegation,
+      expectedGlueAddresses: hsdConfig.expectedGlueAddresses,
+      expectedHolderAddress: hsdConfig.expectedHolderAddress,
+      nowSec,
     },
-    async verifyScope() {
-      return {
-        evidenceHash: authorization.evidenceHash,
-        validUntil: nowSec() + validity,
-        finish: async () => {},
-      };
-    },
-  };
+    authorization,
+  );
 }
 
 export interface StartClaimServerOptions {
   config: PirateClaimServerConfig;
   db?: D1Database;
   proofs?: V4ScopeProofPort;
+  /** Optional per-TLD proof ports keyed by lowercase TLD name. */
+  proofsByTld?: ReadonlyMap<string, V4ScopeProofPort> | Record<string, V4ScopeProofPort>;
   authenticate?: (request: Request) => Promise<PirateClaimSubject | null>;
+  /** Optional live wallet-linkage verifier for multi-wallet selection & unlink enforcement. */
+  isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
   signGrant?: (typedData: unknown) => Promise<Hex>;
   submitterAddress?: Address;
   signSubmitterTx?: (tx: TransactionSerializableEIP1559) => Promise<TransactionSerializedEIP1559>;
   sourceOptions?: () => Promise<SharedV4SourceOptions>;
   afterBroadcast?: (txHash: Hex) => Promise<void>;
   suggestGenerateCandidate?: (attempt: number) => string;
+  /** Optional bounded chunk size for the single holdings-index catch-up loop (default 2000). */
+  indexerChunkBlocks?: bigint;
+  /** Background catch-up loop interval in seconds (default 15; pass 0 to disable periodic timer). */
+  indexerIntervalSeconds?: number;
+  /** Maximum age in ms since the last clean worker sync before `indexUpToDate` flips false. */
+  indexFreshnessMaxAgeMs?: number;
+  /** Start an immediate non-blocking holdings catch-up & pending-choice pass at launch (default true). */
+  startIndexerOnLaunch?: boolean;
   nowMs?: () => number;
   logError?: (line: string) => void;
 }
@@ -557,9 +716,13 @@ const SAFE_ERROR_CODE_RE = /^[a-z0-9_:-]{1,64}$/i;
 function normalizeClaimRoute(pathname: string): string {
   switch (pathname) {
     case "/healthz":
+    case "/api/pirate-names/tlds":
     case "/api/pirate-names/quote":
     case "/api/pirate-names/suggest":
     case "/api/pirate-names/mine":
+    case "/api/pirate-names/holdings":
+    case "/api/pirate-names/received":
+    case "/api/pirate-names/primary":
     case "/api/pirate-names/claims":
       return pathname;
     default:
@@ -605,12 +768,47 @@ async function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<
   return chunks.length > 0 ? Buffer.concat(chunks) : undefined;
 }
 
+function serializeAuthForStore(auth: ScopeAuthorizationV4): string {
+  return JSON.stringify({
+    ...auth,
+    namespaceAuthorizationRevision: auth.namespaceAuthorizationRevision.toString(),
+  });
+}
+
+function parseStoredAuth(json: string): ScopeAuthorizationV4 {
+  const raw = JSON.parse(json) as Record<string, unknown>;
+  return {
+    namespaceId: raw.namespaceId as Hex,
+    communityId: raw.communityId as Hex,
+    installationId: raw.installationId as Hex,
+    controller: raw.controller as Address,
+    namespaceAuthorizationHash: raw.namespaceAuthorizationHash as Hex,
+    namespaceAuthorizationRevision: BigInt(String(raw.namespaceAuthorizationRevision)),
+    evidenceHash: raw.evidenceHash as Hex,
+  };
+}
+
 export interface RunningClaimServer {
   server: Server;
   host: string;
   port: number;
   url: string;
   service: PirateNameClaimService;
+  services: ReadonlyMap<string, PirateNameClaimService>;
+  listTlds: () => PirateTldSummaryView[];
+  setClaimsEnabled: (tld: string, enabled: boolean) => Promise<void>;
+  retireTld: (tld: string) => Promise<void>;
+  syncHoldingsIndex: (overrides?: {
+    chunkBlocks?: bigint;
+    retainBlockWindow?: bigint;
+    maxReorgReplayChunks?: number;
+  }) => Promise<SyncHoldingsIndexResult>;
+  reconcilePendingPrimaryChoices: () => Promise<number>;
+  reconcileWalletUnlink: (subjectId: string, linkedWallets: readonly Address[]) => Promise<boolean>;
+  addTld: (
+    tldConfig: PirateClaimServerTldConfig,
+    overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions> },
+  ) => Promise<PirateNameClaimService>;
   close: () => Promise<void>;
 }
 
@@ -620,10 +818,18 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
   const db = options.db ?? ownedSqlite!.db;
   try {
     await bootstrapClaimsSchema(db);
-    const proofs = options.proofs ?? (config.hsd ? createHsdScopeProofPort(config.hsd, config.authorization) : undefined);
-    if (!proofs) {
-      throw new Error("invalid_config: either hsd config or injected proofs port is required");
-    }
+    // Review-13 point 6: durably bind & verify (communityId, chainId, registry, deploymentBlock)
+    // at process startup, refusing to start immediately on any mismatch.
+    await ensureClaimsDbScopeBound(
+      db,
+      {
+        communityId: config.authorization.communityId,
+        chainId: config.source.chainId,
+        registry: config.source.registry,
+        deploymentBlock: config.source.deployment.blockNumber,
+      },
+      options.nowMs?.() ?? Date.now(),
+    );
     const authenticate =
       options.authenticate ??
       (config.auth
@@ -649,44 +855,429 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       throw new Error("invalid_config: grant signer and submitter signing credentials or callbacks are required");
     }
 
-    const sourceOptions =
+    const defaultSourceOptions =
       options.sourceOptions ??
       (async (): Promise<SharedV4SourceOptions> => ({
         source: config.source,
         expectedSourceSha256: config.expectedSourceSha256,
         rpcUrl: config.rpcUrl,
         maxAgeSeconds: config.maxSourceAgeSeconds,
+        cacheVerifiedDeployment: true,
       }));
 
-    const service = new PirateNameClaimService({
-      db,
-      tld: config.tld,
-      authorization: config.authorization,
-      sourceOptions,
-      proofs,
-      timing: config.timing,
-      gas: config.gas,
-      signGrant,
-      submitterAddress,
-      signSubmitterTx,
-      ...(options.afterBroadcast ? { afterBroadcast: options.afterBroadcast } : {}),
-      ...(options.nowMs ? { nowMs: options.nowMs } : {}),
-      suggest: {
-        maxAttempts: config.suggestMaxAttempts,
-        ...(config.suggestRateLimit ? { rateLimit: config.suggestRateLimit } : {}),
-        ...(options.suggestGenerateCandidate ? { generateCandidate: options.suggestGenerateCandidate } : {}),
-      },
+    const lookupInjectedProofs = (targetTld: string): V4ScopeProofPort | undefined => {
+      if (options.proofsByTld instanceof Map) return options.proofsByTld.get(targetTld);
+      if (options.proofsByTld && typeof options.proofsByTld === "object") {
+        return (options.proofsByTld as Record<string, V4ScopeProofPort>)[targetTld];
+      }
+      return options.proofs;
+    };
+
+    const tldEntries: PirateTldRouteEntry[] = [];
+    const servicesMap = new Map<string, PirateNameClaimService>();
+
+    const registerTldEntry = (
+      entryCfg: PirateClaimServerTldConfig,
+      overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions>; sortOrder?: number },
+    ): PirateNameClaimService => {
+      const normalizedTld = entryCfg.tld.trim().toLowerCase();
+      if (!isCanonicalTldLabel(normalizedTld)) {
+        throw new Error(`invalid_config: invalid tld ${entryCfg.tld}`);
+      }
+      requireNonzeroBytes32(entryCfg.authorization.communityId, "invalid_config");
+      if (entryCfg.authorization.communityId.toLowerCase() !== config.authorization.communityId.toLowerCase()) {
+        throw new V4RegistryError(
+          "indexer_scope_mismatch",
+          `authorization.communityId for .${normalizedTld} does not match this server's communityId`,
+        );
+      }
+      if (servicesMap.has(normalizedTld)) {
+        throw new Error(`invalid_config: duplicate tld ${normalizedTld}`);
+      }
+      const hsdForTld = entryCfg.hsd ?? config.hsd;
+      const proofs =
+        overrides?.proofs ??
+        lookupInjectedProofs(normalizedTld) ??
+        (hsdForTld ? createHsdScopeProofPort(hsdForTld, entryCfg.authorization) : undefined);
+      if (!proofs) {
+        throw new Error(`invalid_config: either hsd config or injected proofs port is required for .${normalizedTld}`);
+      }
+      const svc = new PirateNameClaimService({
+        db,
+        tld: normalizedTld,
+        authorization: entryCfg.authorization,
+        sourceOptions: overrides?.sourceOptions ?? defaultSourceOptions,
+        proofs,
+        timing: config.timing,
+        gas: entryCfg.gas ?? config.gas,
+        signGrant,
+        submitterAddress,
+        signSubmitterTx,
+        ...(entryCfg.specialNameRules ? { specialNameRules: entryCfg.specialNameRules } : {}),
+        ...(options.afterBroadcast ? { afterBroadcast: options.afterBroadcast } : {}),
+        onClaimConfirmedOrChoiceSaved: () => {
+          triggerHoldingsSync(true);
+        },
+        ...(options.isWalletLinked ? { isWalletLinked: options.isWalletLinked } : {}),
+        ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+        suggest: {
+          maxAttempts: entryCfg.suggestMaxAttempts ?? config.suggestMaxAttempts,
+          ...(entryCfg.suggestRateLimit ?? config.suggestRateLimit
+            ? { rateLimit: entryCfg.suggestRateLimit ?? config.suggestRateLimit }
+            : {}),
+          ...(options.suggestGenerateCandidate ? { generateCandidate: options.suggestGenerateCandidate } : {}),
+        },
+      });
+      const order = overrides?.sortOrder ?? tldEntries.length;
+      tldEntries.push({
+        tld: normalizedTld,
+        service: svc,
+        claimsEnabled: entryCfg.claimsEnabled ?? true,
+        order,
+      });
+      tldEntries.sort((a, b) => a.order - b.order || a.tld.localeCompare(b.tld));
+      servicesMap.set(normalizedTld, svc);
+      return svc;
+    };
+
+    const initialTldConfigs: PirateClaimServerTldConfig[] =
+      config.tlds && config.tlds.length > 0
+        ? config.tlds
+        : [
+            {
+              tld: config.tld,
+              authorization: config.authorization,
+              claimsEnabled: config.claimsEnabled ?? true,
+              gas: config.gas,
+              ...(config.hsd ? { hsd: config.hsd } : {}),
+              ...(config.specialNameRules ? { specialNameRules: config.specialNameRules } : {}),
+              suggestMaxAttempts: config.suggestMaxAttempts,
+              ...(config.suggestRateLimit ? { suggestRateLimit: config.suggestRateLimit } : {}),
+            },
+          ];
+
+    // Seed configured TLDs into persistent `pirate_v4_tlds` without clobbering existing persisted state
+    // (so a TLD closed or added before restart stays closed or present after restart!).
+    const configByTld = new Map<string, PirateClaimServerTldConfig>();
+    for (let i = 0; i < initialTldConfigs.length; i++) {
+      const item = initialTldConfigs[i]!;
+      const normalized = item.tld.trim().toLowerCase();
+      configByTld.set(normalized, item);
+      await seedStoredTld(db, {
+        tld: normalized,
+        sortOrder: i,
+        claimsEnabled: item.claimsEnabled ?? true,
+        authorizationJson: serializeAuthForStore(item.authorization),
+        specialRulesJson: item.specialNameRules ? JSON.stringify(item.specialNameRules) : null,
+        nowMs: options.nowMs?.() ?? Date.now(),
+      });
+    }
+
+    const storedTlds = await listStoredTlds(db, { includeRetired: false });
+    for (const row of storedTlds) {
+      const cfgMatch = configByTld.get(row.tld);
+      if (cfgMatch) {
+        registerTldEntry(
+          {
+            ...cfgMatch,
+            claimsEnabled: row.claimsEnabled,
+          },
+          { sortOrder: row.sortOrder },
+        );
+      } else if (row.authorizationJson) {
+        const storedAuth = parseStoredAuth(row.authorizationJson);
+        const storedRules = row.specialRulesJson
+          ? (JSON.parse(row.specialRulesJson) as SpecialNameRule[])
+          : undefined;
+        registerTldEntry(
+          {
+            tld: row.tld,
+            authorization: storedAuth,
+            claimsEnabled: row.claimsEnabled,
+            ...(storedRules ? { specialNameRules: storedRules } : {}),
+          },
+          { sortOrder: row.sortOrder },
+        );
+      }
+    }
+    const service = tldEntries[0]?.service as PirateNameClaimService;
+
+    const resolvedIndexerIntervalSec =
+      options.indexerIntervalSeconds ?? config.indexerIntervalSeconds ?? DEFAULT_INDEXER_INTERVAL_SECONDS;
+    const resolvedIndexFreshnessMaxAgeMs =
+      options.indexFreshnessMaxAgeMs ??
+      (resolvedIndexerIntervalSec > 0 ? Math.max(5_000, resolvedIndexerIntervalSec * 4 * 1000) : 60_000);
+    const dbScope = {
+      chainId: config.source.chainId,
+      registry: config.source.registry,
+      deploymentBlock: config.source.deployment.blockNumber,
+    } as const;
+
+    // Remember the worker's last clean holdings sync so `/holdings`, `/received`, and `GET /primary`
+    // answer strictly from ONE atomic DB batch with ZERO chain requests.
+    const workerState: {
+      lastSyncOk: boolean;
+      lastSyncCompletedAtMs: number | null;
+      lastSyncedBlockNumber: bigint | null;
+      lastSyncedBlockHash: Hex | null;
+    } = {
+      lastSyncOk: false,
+      lastSyncCompletedAtMs: null,
+      lastSyncedBlockNumber: null,
+      lastSyncedBlockHash: null,
+    };
+
+    const currentWorkerFreshness = (): HoldingsWorkerFreshnessV5 => ({
+      lastSyncOk: workerState.lastSyncOk,
+      lastSyncCompletedAtMs: workerState.lastSyncCompletedAtMs,
+      lastSyncedBlockNumber: workerState.lastSyncedBlockNumber,
+      lastSyncedBlockHash: workerState.lastSyncedBlockHash,
+      maxAgeMs: resolvedIndexFreshnessMaxAgeMs,
+      nowMs: options.nowMs?.() ?? Date.now(),
     });
 
-    const startedAtMs = Date.now();
-    let shuttingDown = false;
-    let inFlight = 0;
-    let drainResolve: (() => void) | null = null;
+    // Review-14 Point 3: Pending claim-attached wishes run in their own serialized step,
+    // independent of holdings-index log reads, after checking DB scope.
+    let activePendingChoicePromise: Promise<number> | null = null;
+    const reconcilePendingPrimaryChoices = (): Promise<number> => {
+      if (activePendingChoicePromise) return activePendingChoicePromise;
+      activePendingChoicePromise = (async () => {
+        try {
+          await ensureClaimsDbScopeBound(
+            db,
+            {
+              communityId: config.authorization.communityId,
+              chainId: config.source.chainId,
+              registry: config.source.registry,
+              deploymentBlock: config.source.deployment.blockNumber,
+            },
+            options.nowMs?.() ?? Date.now(),
+          );
+          let total = 0;
+          for (const entry of [...tldEntries]) {
+            total += await entry.service.reconcilePendingPrimaryChoiceClaims();
+          }
+          return total;
+        } finally {
+          activePendingChoicePromise = null;
+        }
+      })();
+      return activePendingChoicePromise;
+    };
+
     const logError =
       options.logError ??
       ((line: string) => {
         console.error(line);
       });
+
+    const logHoldingsSyncError = (err: unknown) => {
+      if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") {
+        logError(JSON.stringify({ event: "claim_server_scope_mismatch", code: err.code }));
+        return;
+      }
+      logError(
+        JSON.stringify({
+          event: "claim_server_holdings_sync_error",
+          code: err instanceof V4RegistryError ? err.code : "sync_failed",
+        }),
+      );
+    };
+
+    // Single serialized catch-up loop for the holdings index.
+    // Review-15 Point 2: invalidate `lastSyncOk` immediately when a replaced tip is found.
+    // Review-15 Point 3 + Review-16: queue one follow-up run if a claim confirms or choice saves
+    // mid-run; if the in-flight run fails (other than scope mismatch) while a follow-up was asked
+    // for, log the failure and run that one follow-up once (no further retries).
+    let activeSyncPromise: Promise<SyncHoldingsIndexResult> | null = null;
+    let resyncRequested = false;
+
+    const runHoldingsSyncLoop = (
+      overrides?: {
+        chunkBlocks?: bigint;
+        retainBlockWindow?: bigint;
+        maxReorgReplayChunks?: number;
+      },
+      afterFailureFollowUp = false,
+      logFailureInLoop = false,
+    ): Promise<SyncHoldingsIndexResult> => {
+      if (activeSyncPromise) return activeSyncPromise;
+      let thisRun!: Promise<SyncHoldingsIndexResult>;
+      thisRun = (async () => {
+        let followUpStarted = false;
+        try {
+          let nextOverrides = overrides;
+          while (true) {
+            resyncRequested = false;
+            const result = await syncHoldingsIndexV5({
+              db,
+              communityId: config.authorization.communityId,
+              sourceOptions: await defaultSourceOptions(),
+              onReorgDetected: () => {
+                workerState.lastSyncOk = false;
+              },
+              ...(nextOverrides?.chunkBlocks ?? options.indexerChunkBlocks
+                ? { chunkBlocks: nextOverrides?.chunkBlocks ?? options.indexerChunkBlocks }
+                : {}),
+              ...(nextOverrides?.retainBlockWindow ? { retainBlockWindow: nextOverrides.retainBlockWindow } : {}),
+              ...(nextOverrides?.maxReorgReplayChunks !== undefined
+                ? { maxReorgReplayChunks: nextOverrides.maxReorgReplayChunks }
+                : {}),
+              nowMs: options.nowMs,
+            });
+            workerState.lastSyncOk = true;
+            workerState.lastSyncCompletedAtMs = options.nowMs?.() ?? Date.now();
+            workerState.lastSyncedBlockNumber = result.safeBlockNumber;
+            workerState.lastSyncedBlockHash = result.safeBlockHash.toLowerCase() as Hex;
+            if (!resyncRequested || shuttingDown) {
+              return result;
+            }
+            nextOverrides = undefined;
+          }
+        } catch (err) {
+          workerState.lastSyncOk = false;
+          const isScopeMismatch =
+            err instanceof V4RegistryError && err.code === "indexer_scope_mismatch";
+          const shouldFollowUp =
+            resyncRequested && !afterFailureFollowUp && !shuttingDown && !isScopeMismatch;
+          if (shouldFollowUp || logFailureInLoop) {
+            logHoldingsSyncError(err);
+          }
+          if (shouldFollowUp) {
+            followUpStarted = true;
+            resyncRequested = false;
+            activeSyncPromise = null;
+            void runHoldingsSyncLoop(undefined, true, true).catch(() => {});
+          }
+          throw err;
+        } finally {
+          if (!followUpStarted && activeSyncPromise === thisRun) {
+            resyncRequested = false;
+            activeSyncPromise = null;
+          }
+        }
+      })();
+      activeSyncPromise = thisRun;
+      return thisRun;
+    };
+
+    const syncHoldingsIndex = async (overrides?: {
+      chunkBlocks?: bigint;
+      retainBlockWindow?: bigint;
+      maxReorgReplayChunks?: number;
+    }): Promise<SyncHoldingsIndexResult> => {
+      while (activeSyncPromise) {
+        await activeSyncPromise.catch(() => {});
+      }
+      return runHoldingsSyncLoop(overrides);
+    };
+
+    const triggerHoldingsSync = (queueFollowUpIfRunning = false) => {
+      if (shuttingDown) return;
+      if (activeSyncPromise) {
+        if (queueFollowUpIfRunning) {
+          resyncRequested = true;
+        }
+        return;
+      }
+      void runHoldingsSyncLoop(undefined, false, true).catch(() => {});
+    };
+
+    const triggerPendingChoiceReconcile = () => {
+      if (shuttingDown || activePendingChoicePromise) return;
+      void reconcilePendingPrimaryChoices().catch((err) => {
+        if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") {
+          logError(JSON.stringify({ event: "claim_server_scope_mismatch", code: err.code }));
+          return;
+        }
+        logError(
+          JSON.stringify({
+            event: "claim_server_pending_choice_error",
+            code: err instanceof V4RegistryError ? err.code : "reconcile_failed",
+          }),
+        );
+      });
+    };
+
+    const runWorkerTick = () => {
+      if (shuttingDown) return;
+      triggerHoldingsSync();
+      triggerPendingChoiceReconcile();
+    };
+
+    const handlesPort: PirateHandlesApiPort = {
+      async listHoldings(subject) {
+        return listMemberHoldingsV5({
+          db,
+          communityId: config.authorization.communityId,
+          subjectId: subject.subjectId,
+          recipient: subject.recipient,
+          wallets: subject.wallets,
+          scope: dbScope,
+          workerFreshness: currentWorkerFreshness(),
+          nowMs: options.nowMs?.(),
+          isWalletLinked: options.isWalletLinked,
+        });
+      },
+      async listReceived(subject) {
+        return listMemberReceivedNamesV5({
+          db,
+          communityId: config.authorization.communityId,
+          subjectId: subject.subjectId,
+          recipient: subject.recipient,
+          wallets: subject.wallets,
+          scope: dbScope,
+          workerFreshness: currentWorkerFreshness(),
+          nowMs: options.nowMs?.(),
+          isWalletLinked: options.isWalletLinked,
+        });
+      },
+      async getPrimary(subject) {
+        return getMemberPrimaryHandleV5({
+          db,
+          communityId: config.authorization.communityId,
+          subjectId: subject.subjectId,
+          recipient: subject.recipient,
+          wallets: subject.wallets,
+          scope: dbScope,
+          workerFreshness: currentWorkerFreshness(),
+          nowMs: options.nowMs?.(),
+          isWalletLinked: options.isWalletLinked,
+        });
+      },
+      async selectPrimary(subject, input) {
+        const result = await selectPrimaryHandleV5({
+          db,
+          communityId: config.authorization.communityId,
+          subjectId: subject.subjectId,
+          authorId: subject.authorId,
+          recipient: subject.recipient,
+          wallets: subject.wallets,
+          tld: input.tld,
+          label: input.label,
+          sourceOptions: defaultSourceOptions,
+          expectedSelectionRevision: input.expectedSelectionRevision,
+          isWalletLinked: options.isWalletLinked,
+          nowMs: options.nowMs,
+        });
+        triggerHoldingsSync(true);
+        return result;
+      },
+      async clearPrimary(subject, input) {
+        return clearPrimaryHandleV5({
+          db,
+          communityId: config.authorization.communityId,
+          subjectId: subject.subjectId,
+          expectedSelectionRevision: input.expectedSelectionRevision,
+          nowMs: options.nowMs,
+        });
+      },
+    };
+
+    const startedAtMs = Date.now();
+    let shuttingDown = false;
+    let inFlight = 0;
+    let drainResolve: (() => void) | null = null;
     const emitHttp5xxLog = (route: string, status: number, code: string) => {
       if (status < 500) return;
       logError(
@@ -740,6 +1331,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
             ok: !shuttingDown,
             schema: "pirate.v4-claim-server-health/1",
             tld: config.tld,
+            tlds: tldEntries.map((e) => ({ tld: e.tld, claimsEnabled: e.claimsEnabled, order: e.order })),
             chainId: config.source.chainId,
             registry: config.source.registry,
             sourceCommit: v4RegistryArtifact.provenance.commit,
@@ -780,7 +1372,11 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           headers: reqHeaders,
           ...(bodyBuf ? { body: new Uint8Array(bodyBuf) } : {}),
         });
-        const response = await pirateNameClaimApi(webRequest, { service, authenticate });
+        const response = await pirateNameClaimApi(webRequest, {
+          getTlds: () => tldEntries,
+          handles: handlesPort,
+          authenticate,
+        });
         if (!response) {
           await sendResponse(
             res,
@@ -796,7 +1392,8 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       } catch (error) {
         const status = error instanceof PirateClaimServiceError ? error.status : 500;
         const code = error instanceof PirateClaimServiceError ? error.code : "internal_error";
-        const message = error instanceof Error ? error.message : String(error);
+        const rawMessage = error instanceof Error ? error.message : String(error);
+        const message = sanitizePublicErrorMessage(status, code, rawMessage);
         if (!res.headersSent) {
           await sendResponse(
             res,
@@ -836,11 +1433,35 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       throw new Error("claim_server_bind_failed");
     }
 
+    const shouldStartOnLaunch =
+      options.startIndexerOnLaunch ?? (resolvedIndexerIntervalSec > 0);
+    let indexerTimer: ReturnType<typeof setInterval> | null = null;
+    if (shouldStartOnLaunch) {
+      runWorkerTick();
+    }
+    if (resolvedIndexerIntervalSec > 0) {
+      indexerTimer = setInterval(() => {
+        runWorkerTick();
+      }, resolvedIndexerIntervalSec * 1000);
+      indexerTimer.unref?.();
+    }
+
     let closePromise: Promise<void> | null = null;
     const close = () => {
       if (closePromise) return closePromise;
       shuttingDown = true;
+      resyncRequested = false;
+      if (indexerTimer) {
+        clearInterval(indexerTimer);
+        indexerTimer = null;
+      }
       closePromise = (async () => {
+        while (activeSyncPromise) {
+          await activeSyncPromise.catch(() => {});
+        }
+        if (activePendingChoicePromise) {
+          await activePendingChoicePromise.catch(() => {});
+        }
         server.closeIdleConnections();
         const serverClosed = new Promise<void>((resolveClose, rejectClose) => {
           server.close((err) => (err ? rejectClose(err) : resolveClose()));
@@ -863,6 +1484,55 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       port: address.port,
       url: `http://${address.address}:${address.port}`,
       service,
+      services: servicesMap,
+      listTlds: () => tldEntries.map((e) => ({ tld: e.tld, claimsEnabled: e.claimsEnabled, order: e.order })),
+      async setClaimsEnabled(targetTld: string, enabled: boolean) {
+        const normalized = targetTld.trim().toLowerCase();
+        const entry = tldEntries.find((e) => e.tld === normalized);
+        if (!entry) throw new Error(`unknown_tld: ${targetTld}`);
+        await setStoredTldClaimsEnabled(db, normalized, enabled, options.nowMs?.() ?? Date.now());
+        entry.claimsEnabled = enabled;
+      },
+      async retireTld(targetTld: string) {
+        const normalized = targetTld.trim().toLowerCase();
+        await retireStoredTld(db, normalized, options.nowMs?.() ?? Date.now());
+        const idx = tldEntries.findIndex((e) => e.tld === normalized);
+        if (idx >= 0) tldEntries.splice(idx, 1);
+        servicesMap.delete(normalized);
+      },
+      syncHoldingsIndex,
+      reconcilePendingPrimaryChoices,
+      reconcileWalletUnlink: (subjectId: string, linkedWallets: readonly Address[]) =>
+        reconcileMemberUnlinkedWalletsV5(db, {
+          communityId: config.authorization.communityId,
+          subjectId,
+          linkedWallets,
+          nowMs: options.nowMs?.(),
+        }),
+      async addTld(
+        tldConfig: PirateClaimServerTldConfig,
+        overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions> },
+      ) {
+        requireNonzeroBytes32(tldConfig.authorization.communityId, "invalid_config");
+        if (tldConfig.authorization.communityId.toLowerCase() !== config.authorization.communityId.toLowerCase()) {
+          throw new V4RegistryError(
+            "indexer_scope_mismatch",
+            `authorization.communityId for .${tldConfig.tld} does not match this server's communityId`,
+          );
+        }
+        const nextOrder = tldEntries.length > 0 ? Math.max(...tldEntries.map((e) => e.order)) + 1 : 0;
+        const svc = registerTldEntry(tldConfig, { ...overrides, sortOrder: nextOrder });
+        await upsertStoredTld(db, {
+          tld: tldConfig.tld,
+          sortOrder: nextOrder,
+          claimsEnabled: tldConfig.claimsEnabled ?? true,
+          retired: false,
+          authorizationJson: serializeAuthForStore(tldConfig.authorization),
+          specialRulesJson: tldConfig.specialNameRules ? JSON.stringify(tldConfig.specialNameRules) : null,
+          nowMs: options.nowMs?.() ?? Date.now(),
+        });
+        return svc;
+      },
       close,
     };
   } catch (error) {
