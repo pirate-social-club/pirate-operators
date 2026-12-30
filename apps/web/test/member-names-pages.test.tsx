@@ -1385,14 +1385,13 @@ describe("HandlesPage", () => {
     "an open handle survives TLD retirement during catch-up (%s)",
     async (scenario) => {
       vi.useFakeTimers();
-      const harbor = { tld: "harbor", claimsEnabled: true, order: 0 };
+      const harbor = { tld: "harbor", claimsEnabled: true, order: scenario === "selected" ? 2 : 0 };
       const lights = { tld: "lights", claimsEnabled: true, order: 1 };
       let retired = false;
       let release!: () => void;
       const { fetchMock, requests } = createTransport((req) => {
         const url = new URL(req.url, "https://community.example");
-        const tlds = retired ? (scenario === "empty" ? [] : [lights])
-          : scenario === "selected" ? [lights, harbor] : [harbor, lights];
+        const tlds = retired ? (scenario === "empty" ? [] : [lights]) : [harbor, lights];
         if (url.pathname.endsWith("/tlds")) return jsonResponse({ schema: "pirate.v4-name-tlds/1", tlds });
         if (url.pathname.endsWith("/mine")) {
           const claim = retired && scenario === "pending" ? makeClaim({ tld: "lights", label: "wavecrest", transactionHash: null }) : null;
@@ -1438,7 +1437,9 @@ describe("HandlesPage", () => {
         radios()[1].click();
         flush();
       }
-      expect(radios()[scenario === "selected" ? 1 : 0].checked).toBe(true);
+      const chosen = radios()[scenario === "selected" ? 1 : 0];
+      expect(chosen.checked).toBe(true);
+      expect(chosen.closest("label")?.textContent).toContain("nightowl.harbor");
       expect(submit()?.disabled).toBe(false);
       if (scenario === "sent") submit()!.click();
       retired = true;

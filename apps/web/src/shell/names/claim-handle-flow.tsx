@@ -1421,17 +1421,17 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     () => [props.tlds, selectedTld(), session.phase(), props.open] as const,
     ([tlds, selected, phase, open]) => {
       if (!open || phase || !selected) return;
-      if (retiredTld()) {
+      if (untrack(retiredTld)) {
         // Refresh changed alternatives without restarting quotes on every holdings poll.
         const targets = quoteTargets();
-        const states = quoteStates();
+        const states = untrack(quoteStates);
         if (targets.length === Object.keys(states).length && targets.every((tld) => states[tld])) return;
       } else {
         if (tlds.some((entry) => entry.tld === selected)) return;
         session.explicitTld = selected;
         setRetiredTld(session.draftTld?.shownTld ?? selected);
       }
-      runQuotesForLabel(mineOpenState() === "ready" ? currentTypedLabel : "", true);
+      runQuotesForLabel(untrack(mineOpenState) === "ready" ? currentTypedLabel : "", true);
     },
   );
 
