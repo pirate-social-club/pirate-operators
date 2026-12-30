@@ -1002,15 +1002,14 @@ export function mapOperatorPolicyToScreen(policy: OperatorPolicyResponse): Mappe
   for (const tier of policy.lengthPrices) {
     byLength.set(tier.length, tier);
   }
+  const finalTier = policy.lengthPrices.at(-1);
+  const repeatingTail = finalTier?.repeats ? finalTier : undefined;
+  const tierForLength = (len: number): OperatorLengthPrice | undefined =>
+    byLength.get(len) ?? (repeatingTail && len > repeatingTail.length ? repeatingTail : undefined);
 
   const prices: NamePrice[] = [];
-  const tier8 = byLength.get(8);
-  if (
-    minFree > 8 ||
-    policy.lengthPrices.length < 8 ||
-    policy.distinctLongRenewals === true ||
-    !tier8
-  ) {
+  const tier8 = tierForLength(8);
+  if (minFree > 8 || policy.distinctLongRenewals === true || !tier8) {
     prices.push({ first: "0", varies: true });
   } else {
     const renewal8 = formatTokenAmount(tier8.annualRenewalPrice, policy.paymentTokenDecimals);
@@ -1019,7 +1018,7 @@ export function mapOperatorPolicyToScreen(policy: OperatorPolicyResponse): Mappe
   }
 
   for (let len = 7; len >= 1; len -= 1) {
-    const tier = byLength.get(len);
+    const tier = tierForLength(len);
     if (!tier) {
       prices.push({ first: "0", varies: true });
       continue;

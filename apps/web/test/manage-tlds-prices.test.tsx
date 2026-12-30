@@ -303,12 +303,47 @@ describe("Track Q2b pure formatters and mappers", () => {
     expect(distinctLong!.prices[0]).toEqual({ first: "0", varies: true });
     expect(distinctLong!.priceSummary).toBe("Varies");
 
-    // Fewer than 8 tiers -> Varies on first row
+    // Fewer than 8 tiers WITHOUT repeats: true -> Varies on first row
     const shortTiers = mapOperatorPolicyToScreen(
       makePolicy({ lengthPrices: makeDefaultLengthPrices().slice(0, 7) }),
     );
     expect(shortTiers!.prices[0]).toEqual({ first: "0", varies: true });
     expect(shortTiers!.priceSummary).toBe("Varies");
+
+    // 7-tier schedule with repeats: true on tier 7 and minFreeLabelLength: 7 ($3 renewal) ->
+    // BOTH 7-char and 8+ rows show Free + $3 renewal, and summary is NOT Varies!
+    const repeating7 = mapOperatorPolicyToScreen(
+      makePolicy({
+        minFreeLabelLength: 7,
+        lengthPrices: [
+          ...makeDefaultLengthPrices().slice(0, 6),
+          { length: 7, repeats: true, primaryPrice: "not_for_sale", annualRenewalPrice: E18("3") },
+        ],
+      }),
+    );
+    expect(repeating7).not.toBeNull();
+    expect(repeating7!.prices[0]).toEqual({ first: "0", after: "3" });
+    expect(repeating7!.prices[1]).toEqual({ first: "0", after: "3" });
+    expect(repeating7!.priceSummary).toBe("Free–$100");
+    expect(repeating7!.priceSummary).not.toBe("Varies");
+
+    // 6-tier schedule with repeats: true on tier 6 and minFreeLabelLength: 8 ->
+    // 7-char row uses tier 6's primary+renewal, 8+ row uses tier 6's renewal, summary is NOT Varies!
+    const repeating6 = mapOperatorPolicyToScreen(
+      makePolicy({
+        minFreeLabelLength: 8,
+        lengthPrices: [
+          ...makeDefaultLengthPrices().slice(0, 5),
+          { length: 6, repeats: true, primaryPrice: E18("5"), annualRenewalPrice: E18("2") },
+        ],
+      }),
+    );
+    expect(repeating6).not.toBeNull();
+    expect(repeating6!.prices[0]).toEqual({ first: "0", after: "2" });
+    expect(repeating6!.prices[1]).toEqual({ first: "5", after: "2" });
+    expect(repeating6!.prices[2]).toEqual({ first: "5", after: "2" });
+    expect(repeating6!.priceSummary).toBe("Free–$100");
+    expect(repeating6!.priceSummary).not.toBe("Varies");
 
     // paymentTokenDecimals: null -> null (no amounts shown at all!)
     expect(mapOperatorPolicyToScreen(makePolicy({ paymentTokenDecimals: null }))).toBeNull();
