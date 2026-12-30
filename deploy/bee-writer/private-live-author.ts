@@ -200,18 +200,21 @@ async function verifyProxyPeer(socket: Socket, port: number, uid: number, signal
     assert(!socket.destroyed && socket.writable);
     const rows = table.split("\n").map(s => s.trim().split(/\s+/));
     const matches = rows.filter(r => r[1] === local && r[2] === target);
-    assert(matches.length === 1);
-    const row = matches[0]!;
-    assert(row[3] === "01" && decimal.test(row[7] ?? "") && decimal.test(row[9] ?? ""));
-    const peerUid = Number(row[7]);
-    // The deadline only ends further waiting; a proven peer on this read still passes.
-    if (peerUid === uid && positive.test(row[9]!)) return;
-    // Before accept(), the child sock has sk_socket == NULL (inode 0; uid 0 on
-    // Linux <= 6.8 via sock_i_uid, or the listener's uid on newer kernels via sk_uid).
-    const unaccepted = row[9] === "0" && (peerUid === 0 || peerUid === uid);
-    const listenerOwned = rows.some(r => r[1] === local && r[2] === "00000000:0000" &&
-      r[3] === "0A" && decimal.test(r[7] ?? "") && Number(r[7]) === uid && positive.test(r[9] ?? ""));
-    assert(unaccepted && listenerOwned);
+    // /proc/self/net/tcp walks hash buckets in 4 KiB chunks, so concurrent socket
+    // churn can skip a row or emit it twice on one read; re-read within the same wait.
+    if (matches.length === 1) {
+      const row = matches[0]!;
+      assert(row[3] === "01" && decimal.test(row[7] ?? "") && decimal.test(row[9] ?? ""));
+      const peerUid = Number(row[7]);
+      // The deadline only ends further waiting; a proven peer on this read still passes.
+      if (peerUid === uid && positive.test(row[9]!)) return;
+      // Before accept(), the child sock has sk_socket == NULL (inode 0; uid 0 on
+      // Linux <= 6.8 via sock_i_uid, or the listener's uid on newer kernels via sk_uid).
+      const unaccepted = row[9] === "0" && (peerUid === 0 || peerUid === uid);
+      const listenerOwned = rows.some(r => r[1] === local && r[2] === "00000000:0000" &&
+        r[3] === "0A" && decimal.test(r[7] ?? "") && Number(r[7]) === uid && positive.test(r[9] ?? ""));
+      assert(unaccepted && listenerOwned);
+    }
     const remaining = deadline - performance.now();
     assert(remaining > 0);
     await delay(Math.min(pollMs, remaining), undefined, { signal });
