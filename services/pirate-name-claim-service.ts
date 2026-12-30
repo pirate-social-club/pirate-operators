@@ -55,6 +55,7 @@ import {
   V4RegistryError,
 } from "../packages/community-names/v4-codec.ts";
 import {
+  isTransientRpcReadError,
   sharedRegistryV4Abi,
   verifySharedSourceV4,
   type SharedV4SourceOptions,
@@ -490,6 +491,9 @@ function mapError(error: unknown): PirateClaimServiceError {
       default:
         return new PirateClaimServiceError(error.code, 503, safePublic5xxMessage(error.code));
     }
+  }
+  if (isTransientRpcReadError(error)) {
+    return new PirateClaimServiceError("rpc_error", 503, safePublic5xxMessage("rpc_error"));
   }
   return new PirateClaimServiceError("service_unavailable", 503, safePublic5xxMessage("service_unavailable"));
 }
@@ -3022,11 +3026,12 @@ export class PirateNameClaimService {
           }
         }
 
-        const isNonblocking =
+        const needsRevalidation =
           resolvedClaim === null ||
           resolvedClaim.state === "superseded" ||
-          resolvedClaim.state === "expired-unconsumed";
-        if (!isNonblocking) {
+          resolvedClaim.state === "expired-unconsumed" ||
+          (resolvedClaim.state === "pending" && resolvedClaim.transactionHash === undefined);
+        if (!needsRevalidation) {
           return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: resolvedClaim };
         }
         if (await pointersStillMatch(resolvedClaim)) {

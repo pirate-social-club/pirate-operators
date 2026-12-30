@@ -56,6 +56,7 @@ interface RpcProxyController {
   failReceiptAndTxForHash: Hex | null;
   onGetTransactionCount?: () => Promise<void>;
   onSendRawTransaction?: () => Promise<void>;
+  onRawRequest?: (payload: { id?: unknown; method?: string; params?: unknown[] }) => Promise<{ httpStatus: number; body?: unknown } | undefined>;
   resetLog: () => void;
   close: () => Promise<void>;
 }
@@ -126,6 +127,14 @@ async function startRpcProxy(upstreamUrl: string): Promise<RpcProxyController> {
     }
     try {
       const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      if (!Array.isArray(parsed) && controller.onRawRequest) {
+        const override = await controller.onRawRequest(parsed);
+        if (override) {
+          res.writeHead(override.httpStatus, { "content-type": "application/json" });
+          res.end(JSON.stringify(override.body ?? { error: "simulated http error" }));
+          return;
+        }
+      }
       const out = Array.isArray(parsed)
         ? await Promise.all(parsed.map((item) => handleOne(item)))
         : await handleOne(parsed);
@@ -3572,6 +3581,8 @@ test(
     const memberE = privateKeyToAccount(`0x${"5e".repeat(32)}`);
     const memberF = privateKeyToAccount(`0x${"6f".repeat(32)}`);
     const memberG = privateKeyToAccount(`0x${"70".repeat(32)}`);
+    const memberH = privateKeyToAccount(`0x${"81".repeat(32)}`);
+    const memberI = privateKeyToAccount(`0x${"92".repeat(32)}`);
 
     const localChain = defineChain({
       id: 31337,
@@ -4211,6 +4222,159 @@ test(
         });
         assert.equal(staleResumeSlotF.status, 409, "stale /resume after different-member slot takeover must refuse 409");
         assert.equal(((await staleResumeSlotF.json()) as { error?: string }).error, "name_taken");
+
+        // --- (7) Held failing RPC on /mine across competing B commit+consume: fallback pending A MUST revalidate
+        //     account pointers and reread to return consumed B (never hiding B behind stale pending A) ---
+        failNextGrant = true;
+        const initFailHoldA = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("r11-member-h", memberH.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r11-failhold-a-00001",
+            tld: "testtld",
+            label: "failhold11",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(initFailHoldA.status, 503);
+
+        const bumpR11Tx = await adminWallet.writeContract({
+          address: stack.source.registry,
+          abi: sharedRegistryV4Abi,
+          functionName: "setPremiumPrices",
+          args: [tld1.namespaceId, [{ label: "unrelated111", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n }]],
+        });
+        await stack.publicClient.waitForTransactionReceipt({ hash: bumpR11Tx });
+        await stack.settle();
+
+        let markFailRpcHeld!: () => void;
+        const failRpcHeldPromise = new Promise<void>((resolve) => {
+          markFailRpcHeld = resolve;
+        });
+        let releaseFailRpc!: () => void;
+        const releaseFailRpcPromise = new Promise<void>((resolve) => {
+          releaseFailRpc = resolve;
+        });
+        let heldFirstBlock = false;
+        rpcProxy.onRawRequest = async (payload) => {
+          if (!heldFirstBlock && payload.method === "eth_getBlockByNumber") {
+            heldFirstBlock = true;
+            rpcProxy.onRawRequest = undefined;
+            markFailRpcHeld();
+            await releaseFailRpcPromise;
+            // Fail the held initial safe-block read with a JSON-RPC error so attempt 1 enters
+            // #resolveMineClaimView's unsigned pending fallback while B already owns both pointers!
+            return {
+              httpStatus: 200,
+              body: { jsonrpc: "2.0", id: payload.id ?? null, error: { code: -32000, message: "simulated held safe-block rpc_error" } },
+            };
+          }
+          return undefined;
+        };
+
+        const mineFailHoldPromise = fetch(`${server.url}/api/pirate-names/mine?tld=testtld`, {
+          headers: { authorization: `Bearer ${await tokenFor("r11-member-h", memberH.address)}` },
+        });
+        await failRpcHeldPromise;
+
+        // While /mine's initial safe-block RPC is held, B completes and consumes for memberH!
+        const winBRes = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("r11-member-h", memberH.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r11-failhold-b-00002",
+            tld: "testtld",
+            label: "failhold11",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(winBRes.status, 200);
+        const winBView = (await winBRes.json()) as PirateClaimView;
+        assert.equal(winBView.state, "consumed");
+
+        releaseFailRpc();
+        const mineFailHoldRes = await mineFailHoldPromise;
+        assert.equal(mineFailHoldRes.status, 200);
+        const mineFailHoldBody = (await mineFailHoldRes.json()) as PirateNameMineView;
+        assert.equal(
+          mineFailHoldBody.claim?.requestId,
+          winBView.requestId,
+          "unsigned pending fallback must revalidate account pointers and return consumed B",
+        );
+        assert.equal(mineFailHoldBody.claim?.state, "consumed");
+
+        // --- (8) Final finish() eth_getBlockByNumber HTTP 503 transport failure (after initial source
+        //     verification + empty claim receipt succeed): preserves unsigned pending on /mine & combined /mine,
+        //     then recovers cleanly once RPC returns ---
+        failNextGrant = true;
+        const initFinalBlockI = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("r11-member-i", memberI.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r11-fin503-i-000001",
+            tld: "secondtld",
+            label: "finblock11",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(initFinalBlockI.status, 503);
+
+        // Allow initial opening eth_getBlockByNumber + eth_call through, then return HTTP 503 on
+        // subsequent eth_getBlockByNumber calls (hitting finish()'s direct getBlock transport retries!).
+        let seenGetBlockCount = 0;
+        let sawEmptyReceiptCall = false;
+        rpcProxy.onRawRequest = async (payload) => {
+          if (payload.method === "eth_call") {
+            sawEmptyReceiptCall = true;
+          }
+          if (payload.method === "eth_getBlockByNumber") {
+            seenGetBlockCount += 1;
+            if (sawEmptyReceiptCall && seenGetBlockCount >= 2) {
+              return { httpStatus: 503, body: { error: "simulated final getBlock 503" } };
+            }
+          }
+          return undefined;
+        };
+        try {
+          const mineFinal503Res = await fetch(`${server.url}/api/pirate-names/mine?tld=secondtld`, {
+            headers: { authorization: `Bearer ${await tokenFor("r11-member-i", memberI.address)}` },
+          });
+          assert.equal(
+            mineFinal503Res.status,
+            200,
+            "final getBlock HTTP 503 must preserve transient transport classification and return pending /mine",
+          );
+          const mineFinal503Body = (await mineFinal503Res.json()) as PirateNameMineView;
+          assert.equal(mineFinal503Body.claim?.state, "pending");
+          assert.equal(mineFinal503Body.claim?.label, "finblock11");
+          assert.ok(seenGetBlockCount >= 2, "must have reached the final getBlock check inside finish()");
+        } finally {
+          rpcProxy.onRawRequest = undefined;
+        }
+
+        // Restore RPC + bump policy on secondtld -> /mine recovers and proves superseded!
+        const bumpSecondR11 = await adminWallet.writeContract({
+          address: stack.source.registry,
+          abi: sharedRegistryV4Abi,
+          functionName: "setPremiumPrices",
+          args: [tld2.namespaceId, [{ label: "unrelated112", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n }]],
+        });
+        await stack.publicClient.waitForTransactionReceipt({ hash: bumpSecondR11 });
+        await stack.settle();
+
+        const mineFinalRecovered = (await (await fetch(`${server.url}/api/pirate-names/mine?tld=secondtld`, {
+          headers: { authorization: `Bearer ${await tokenFor("r11-member-i", memberI.address)}` },
+        })).json()) as PirateNameMineView;
+        assert.equal(mineFinalRecovered.claim?.state, "superseded");
       } finally {
         await server.close();
       }
