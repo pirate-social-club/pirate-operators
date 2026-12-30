@@ -38,6 +38,10 @@ const copy = {
         ? `The ${label} account has enough ETH for about ${remaining} more ${unit}. Add ETH to ${account} before it runs out.`
         : `The ${label} account has enough ETH for about ${remaining} more ${unit}. Add ETH to it before it runs out.`;
     },
+    program_restarting: (program: "site" | "storage_node") => {
+      const name = program === "site" ? "The site" : "The storage node";
+      return `${name} restarted several times in the last hour; ask your server operator to check its log.`;
+    },
   },
   ar: {
     prize_claimed: (amount: string, namedPage: boolean) =>
@@ -68,6 +72,10 @@ const copy = {
       return account
         ? `يكفي رصيد ETH في حساب ${label} لحوالي ${remaining} ${unit} إضافية. أضف ETH إلى ${account} قبل نفاده.`
         : `يكفي رصيد ETH في حساب ${label} لحوالي ${remaining} ${unit} إضافية. أضف ETH إليه قبل نفاده.`;
+    },
+    program_restarting: (program: "site" | "storage_node") => {
+      const name = program === "site" ? "الموقع" : "عقدة التخزين";
+      return `أعاد ${name} التشغيل عدة مرات خلال الساعة الماضية؛ اطلب من مشغّل الخادم مراجعة السجل.`;
     },
   },
 } as const;
@@ -120,6 +128,12 @@ export function firstWeekNoticeRow(
       tone: "problem",
       text: text.fee_balance_low(item.role, item.remaining, item.account),
       ...(item.account && options?.copyAction ? { action: options.copyAction(item.account, shared.id) } : {}),
+    };
+  if (item.kind === "program_restarting")
+    return {
+      ...shared,
+      tone: "problem",
+      text: text.program_restarting(item.program),
     };
   return null;
 }

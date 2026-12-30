@@ -5,6 +5,7 @@ import { isBlocked } from "../packages/community/blocks.ts";
 import { insist } from "../packages/community/common.ts";
 import { failedFileUntil, mayRetry } from "../packages/community-media/validation.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
+import type { ProgramRestartNotice } from "../packages/community-media/room.ts";
 import { dancesToReview, reviewedDances } from "../packages/dance/store.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import { RewardStore } from "../packages/rewards/store.ts";
@@ -35,7 +36,7 @@ const WARNINGS: ReadonlySet<CommunityNotification["kind"]> = new Set([
   "prize_claimed", "prize_claimed_at_site", "site_job_failing",
   "dances_waiting", "dances_waiting_at_site", "posting_funds_low", "speech_refused",
   "storage_plan_full", "storage_waiting", "song_check_waiting", "phone_certificate_late",
-  "song_removal_impossible", "fee_balance_low",
+  "song_removal_impossible", "fee_balance_low", "program_restarting",
 ]);
 
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
@@ -166,6 +167,8 @@ export async function communityNotificationsApi(
     storageWaiting?: () => Promise<number | null>;
     /** Since when the host's certificate for phones should have been renewed. */
     phoneCertificateLate?: () => Promise<number | null>;
+    /** Host programs that restarted several times within an hour. */
+    programRestarts?: () => Promise<readonly ProgramRestartNotice[]>;
     /** Controller already known without a chain call. When it returns an address
      * other than this viewer, `controller` and owner-only checks are skipped. */
     knownController?: () => string | undefined;
@@ -198,7 +201,7 @@ export async function communityNotificationsApi(
       ports.rewards !== null &&
       wallet === ports.rewards.operatorWallet.toLowerCase() &&
       (!named || operator);
-  const [prizes, claimedPrizes, dances, videos, removals, songRemovals, waiting, songFunds, videoFunds, speechAt, storageFullAt, rawStorageWaitAt, songCheckAt, phoneLateAt, feeWatch, comments] =
+  const [prizes, claimedPrizes, dances, videos, removals, songRemovals, waiting, songFunds, videoFunds, speechAt, storageFullAt, rawStorageWaitAt, songCheckAt, phoneLateAt, feeWatch, programRestarts, comments] =
     await Promise.all([
       rewardStore ? rewardStore.claimable(session.account_id, wallet, now, LIMIT) : [],
       rewardStore && rewardsOperator ? rewardStore.claimedUnpaid(CLAIMED_UNPAID_LIMIT) : [],
@@ -217,6 +220,7 @@ export async function communityNotificationsApi(
       operator ? songsWaitingForCheck(db, context.communityId, checkLate) : null,
       operator && ports.phoneCertificateLate ? ports.phoneCertificateLate().catch(() => null) : null,
       operator ? readFeeWatchState(db, context.communityId).catch((): FeeWatchState => ({})) : ({} as FeeWatchState),
+      operator && ports.programRestarts ? ports.programRestarts().catch(() => []) : [],
       // A blocked member's own comments are not shown to anyone.
       !session.blocked && ports.comments
         ? ports.comments().then((open) => open ? commentNotices(db, context.communityId, session) : [])
@@ -349,6 +353,12 @@ export async function communityNotificationsApi(
       remaining: feeWatch.drawing.remaining,
       ...(drawingAccount ? { account: drawingAccount } : {}),
     }] : []),
+    ...(operator ? programRestarts : []).map(({ program, since, day }) => ({
+      kind: "program_restarting" as const,
+      id: `${program}:${day}`,
+      at: since,
+      program,
+    })),
   ].sort((a, b) => Number(WARNINGS.has(b.kind)) - Number(WARNINGS.has(a.kind)) || b.at - a.at);
   const value: CommunityNotifications = {
     schema: "pirate.community-notifications/1",

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { chmod } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname } from "node:path";
-import { MEDIA_ROOM_PATH } from "../../packages/community-media/room.ts";
+import { MEDIA_ROOM_PATH, type ProgramRestartNotice } from "../../packages/community-media/room.ts";
 import { readPostDisk } from "./community-post-room.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { reclaimDeadSocket } from "./community-dead-socket.ts";
@@ -37,6 +37,8 @@ export async function listenCommunityRelease(
   storageWaitingAt?: () => Promise<number | null>,
   /** When the certificate for phones became late. Absent without phones. */
   phoneCertificateLateAt?: () => Promise<number | null>,
+  /** Cached host program restart notices (never spawns subprocesses on request). */
+  programRestarts?: () => readonly ProgramRestartNotice[],
 ) {
   const file = communityPinSocket(readbackKeyFile);
   await privateDirectory(dirname(file));
@@ -62,6 +64,7 @@ export async function listenCommunityRelease(
           const fullAt = await storagePlanFullAt?.();
           const waitAt = await storageWaitingAt?.();
           const lateAt = await phoneCertificateLateAt?.();
+          const restarts = programRestarts?.();
           res
             .writeHead(200, { "content-type": "application/json", "cache-control": "no-store" })
             .end(JSON.stringify({ ...disk, ...(writer === "full" ? { writerFull: true } : {}),
@@ -70,7 +73,8 @@ export async function listenCommunityRelease(
               ...(await copyOverdue?.() ? { copyOverdue: true } : {}),
               ...(typeof fullAt === "number" && Number.isSafeInteger(fullAt) && fullAt > 0 ? { storagePlanFullAt: fullAt } : {}),
               ...(typeof waitAt === "number" && Number.isSafeInteger(waitAt) && waitAt > 0 ? { storageWaitingAt: waitAt } : {}),
-              ...(typeof lateAt === "number" ? { phoneCertificateLateAt: lateAt } : {}) }));
+              ...(typeof lateAt === "number" ? { phoneCertificateLateAt: lateAt } : {}),
+              ...(restarts?.length ? { programRestarts: restarts } : {}) }));
           return;
         }
         if (

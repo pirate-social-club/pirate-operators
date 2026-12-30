@@ -27,6 +27,7 @@ import { listenCommunityRelease } from "./community-release-socket.ts";
 import { ensRenewalOverdue } from "./community-ens-overdue.ts";
 import { backupCopyOverdue } from "./community-copy-status.ts";
 import { phoneCertificateLateAt } from "./phone-certificate.ts";
+import { createProgramWatch } from "./program-watch.ts";
 
 type VaultInputs = Parameters<typeof openCommunityMediaVault>[0];
 export interface CommunityPackageStorage
@@ -66,6 +67,12 @@ export async function openInstalledCommunityStorage(
     keyGeneration: storage.keyGeneration,
   });
   const pins = await openCommunityPinExecutor({ ...common, vault });
+  const appContainer = policy.target.containers.find((c) => c.key === "application")?.name;
+  const programWatch = createProgramWatch({
+    writerBeside: policy.ingress?.writer !== undefined,
+    dockerSocket: policy.target.socket,
+    applicationContainer: appContainer,
+  });
   try {
     const listener = await listenCommunityRelease(
       policy.graph.readbackKeyFile,
@@ -221,16 +228,19 @@ export async function openInstalledCommunityStorage(
       () => pins.storagePlanFull(),
       () => pins.storageWaiting(),
       ingress?.phone && (() => phoneCertificateLateAt(ingress.dataDirectory, ingress.phone!.ipv4)),
+      () => programWatch.active(),
     );
     return {
       vault,
       async close() {
+        programWatch.close();
         await listener.close();
         await pins.close();
         vault.dispose();
       },
     };
   } catch (error) {
+    programWatch.close();
     await pins.close();
     vault.dispose();
     throw error;

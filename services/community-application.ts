@@ -2737,6 +2737,9 @@ async function communityFetchBusiness(
         phoneCertificateLate: pinDisk
           ? async () => (await pinDisk())?.phoneCertificateLateAt ?? null
           : undefined,
+        programRestarts: pinDisk
+          ? async () => (await pinDisk())?.programRestarts ?? []
+          : undefined,
         knownController: () => lastController.get(context.communityId),
         // While the chain cannot be read, its last known owner is still told so.
         controller: async () => (await configuration().catch((error: unknown) => {

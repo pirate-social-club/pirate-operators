@@ -107,6 +107,41 @@ test("early fee balance warnings render in English and Arabic with Copy address"
   }
 });
 
+test("program restart warnings render in English and Arabic with plain words and no unit names", async () => {
+  const earlyItems = [
+    { kind: "program_restarting", id: "site:2026-12-30", at: Date.now() - 60_000, program: "site" },
+    { kind: "program_restarting", id: "storage_node:2026-12-30", at: Date.now() - 120_000, program: "storage_node" },
+  ];
+  vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: earlyItems }));
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(2));
+
+  const texts = Array.from(host.querySelectorAll("li")).map((li) => li.querySelector("span.flex-1")!.textContent!.trim());
+  expect(texts).toEqual([
+    "The site restarted several times in the last hour; ask your server operator to check its log. 1m",
+    "The storage node restarted several times in the last hour; ask your server operator to check its log. 2m",
+  ]);
+  for (const text of texts) {
+    expect(text).not.toMatch(/\.service|pirate|program_restarting|memory/i);
+  }
+
+  dispose();
+  document.body.replaceChildren();
+  history.replaceState(null, "", "/?lang=ar");
+  const arHost = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, arHost);
+  await vi.waitFor(() => expect(arHost.querySelectorAll('li span[lang="ar"][dir="rtl"]').length).toBe(2));
+  const arTexts = Array.from(arHost.querySelectorAll('li span[lang="ar"][dir="rtl"]')).map((el) => el.textContent!.trim());
+  expect(arTexts).toEqual([
+    "أعاد الموقع التشغيل عدة مرات خلال الساعة الماضية؛ اطلب من مشغّل الخادم مراجعة السجل. 1m",
+    "أعاد عقدة التخزين التشغيل عدة مرات خلال الساعة الماضية؛ اطلب من مشغّل الخادم مراجعة السجل. 2m",
+  ]);
+  for (const text of arTexts) {
+    expect(text).not.toMatch(/\.service|pirate|program_restarting/i);
+  }
+});
+
 test("first-week owner bell notices render clearly in English with rewards link, copyable drawing address, and no raw codes", async () => {
   const writeText = vi.fn(async () => {});
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
