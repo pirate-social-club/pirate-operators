@@ -1584,4 +1584,132 @@ describe("ManageTldsPage (Track Q2a)", () => {
     expect(onNotFound).toHaveBeenCalledTimes(1);
     expect(host.textContent).toContain("Page not found");
   });
+
+  test("POST 409 tld_retired and 404 tld_not_found immediately remove the gone TLD even if follow-up list read fails, while preserving navigation to another TLD", async () => {
+    // Part A: POST 409 tld_retired with failing 503 follow-up list read -> returns to list with only .lights (no harbor switch)
+    let listCallsA = 0;
+    const onViewChangeA = vi.fn();
+    const fetchRetired = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") {
+        listCallsA += 1;
+        if (listCallsA >= 2) return jsonResponse({ error: "operator_read_unavailable" }, 503);
+        return jsonResponse({
+          tlds: [
+            makeSummary({ tld: "harbor", displayTld: "harbor", claimsEnabled: false }),
+            makeSummary({ tld: "lights", displayTld: "lights", claimsEnabled: true, activeCount: 5 }),
+          ],
+        });
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "GET") {
+        return jsonResponse(makeClaims({ tld: "harbor", claimsEnabled: false, version: 1601 }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "POST") {
+        return jsonResponse({ error: "tld_retired" }, 409);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const clientA = createOperatorNamesClient({ fetch: fetchRetired, csrfToken: "tok" });
+    const hostA = await mountPage({
+      client: clientA,
+      initialView: { page: "tld", tld: "harbor" },
+      onViewChange: onViewChangeA,
+    });
+    findSwitch(hostA).click();
+    await settle();
+
+    expect(onViewChangeA).toHaveBeenLastCalledWith({ page: "list" });
+    expect(hostA.textContent).toContain(".lights");
+    expect(hostA.textContent).not.toContain(".harbor");
+    expect(hostA.querySelector('input[aria-label="Members can claim"]')).toBeNull();
+
+    // Part B: POST 404 tld_not_found on the sole TLD with failing 503 follow-up list read -> immediately shows NoTld
+    dispose?.();
+    document.body.replaceChildren();
+    let listCallsB = 0;
+    const onViewChangeB = vi.fn();
+    const fetchMissing = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") {
+        listCallsB += 1;
+        if (listCallsB >= 2) return jsonResponse({ error: "operator_read_unavailable" }, 503);
+        return jsonResponse({
+          tlds: [makeSummary({ tld: "harbor", displayTld: "harbor", claimsEnabled: false })],
+        });
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "GET") {
+        return jsonResponse(makeClaims({ tld: "harbor", claimsEnabled: false, version: 1701 }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "POST") {
+        return jsonResponse({ error: "tld_not_found" }, 404);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const clientB = createOperatorNamesClient({ fetch: fetchMissing, csrfToken: "tok" });
+    const hostB = await mountPage({
+      client: clientB,
+      initialView: { page: "tld", tld: "harbor" },
+      onViewChange: onViewChangeB,
+    });
+    findSwitch(hostB).click();
+    await settle();
+
+    expect(onViewChangeB).toHaveBeenLastCalledWith({ page: "list" });
+    expect(hostB.textContent).toContain("Add a Handshake TLD first");
+    expect(hostB.querySelector('input[aria-label="Members can claim"]')).toBeNull();
+
+    // Part C: User navigates to .lights while harbor's POST is in flight, then harbor POST returns 409 tld_retired ->
+    // preserves navigation on .lights, re-enables .lights switch, and removes harbor from list state
+    dispose?.();
+    document.body.replaceChildren();
+    let listCallsC = 0;
+    let resolveHarborPost!: (response: Response) => void;
+    const fetchMoved = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") {
+        listCallsC += 1;
+        if (listCallsC >= 3) return jsonResponse({ error: "operator_read_unavailable" }, 503);
+        return jsonResponse({
+          tlds: [
+            makeSummary({ tld: "harbor", displayTld: "harbor", claimsEnabled: false }),
+            makeSummary({ tld: "lights", displayTld: "lights", claimsEnabled: true, activeCount: 18 }),
+          ],
+        });
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "GET") {
+        return jsonResponse(makeClaims({ tld: "harbor", claimsEnabled: false, version: 1801 }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/lights/claims-enabled" && init?.method === "GET") {
+        return jsonResponse(makeClaims({ tld: "lights", claimsEnabled: true, version: 1901 }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolveHarborPost = resolve;
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const clientC = createOperatorNamesClient({ fetch: fetchMoved, csrfToken: "tok" });
+    const [viewC, setViewC] = createSignal<ManageTldsView>({ page: "tld", tld: "harbor" });
+    const hostC = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => <ManageTldsPage client={clientC} view={viewC()} onViewChange={setViewC} />, hostC);
+    await settle();
+
+    // Start harbor POST, then navigate to lights while POST is in flight
+    findSwitch(hostC).click();
+    await settle(4);
+    setViewC({ page: "tld", tld: "lights" });
+    await settle();
+    expect(findSwitch(hostC).disabled).toBe(true);
+
+    // Harbor POST returns 409 tld_retired -> stays on lights and re-enables lights switch
+    resolveHarborPost(jsonResponse({ error: "tld_retired" }, 409));
+    await settle();
+    expect(viewC()).toEqual({ page: "tld", tld: "lights" });
+    expect(hostC.textContent).toContain("18");
+    expect(findSwitch(hostC).disabled).toBe(false);
+  });
 });

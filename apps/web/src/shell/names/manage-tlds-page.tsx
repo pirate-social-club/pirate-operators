@@ -557,6 +557,30 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
         return;
       }
 
+      if (isTldGoneError(error)) {
+        releaseAction();
+        if (applied) {
+          const remaining = applied.tlds.filter((item) => item.tld !== wireTld);
+          const clearingDetail = applied.detail?.summary.tld === wireTld;
+          const nextDetail = clearingDetail ? null : applied.detail;
+          const nextSelected = applied.selectedTld === wireTld ? null : applied.selectedTld;
+          applied = { tlds: remaining, selectedTld: nextSelected, detail: nextDetail };
+          setTldsSignal(remaining);
+          if (clearingDetail) {
+            setDetailSignal(null);
+          }
+        }
+        if (currentView.page !== "list" && currentView.tld === wireTld) {
+          actionGen += 1;
+          setClaimsError(null);
+          currentView = { page: "list" };
+          setViewSignal(currentView);
+          props.onViewChange?.(currentView);
+        }
+        void refresh({ invalidate: true }).catch(() => {});
+        return;
+      }
+
       if (error instanceof OperatorNamesError && error.status === 409 && error.code === "version_changed") {
         let fresh: OperatorNamesSnapshot | null = null;
         try {
