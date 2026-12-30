@@ -1,6 +1,7 @@
 // A disposable chain exercises relists, filtered gaps, stale pins, missing logs,
 // wrong-wallet attribution and collections spanning several lots.
 import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -12,6 +13,11 @@ import {
   type Abi, type Address, type Hex,
 } from "viem";
 import { foundry } from "viem/chains";
+import { communityRuntime } from "./community-runtime.ts";
+import { verifyLoginOffline } from "../harness/login-verifier.ts";
+import { loginChallenge, loginVerify } from "../packages/community/accounts.ts";
+import { createEd25519TokenVerifier } from "../services/pirate-name-claim-auth.ts";
+import { pirateNamesCommunityProxyApi } from "../services/pirate-name-claim-proxy.ts";
 import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
 import { sharedHighestBidAuctionV5Abi as abi, sharedHighestBidAuctionV5InitCode } from "../packages/community-names/highest-bid-auction-evidence.ts";
 import { sqliteHighestBidAuctionStore } from "../packages/community-names/highest-bid-auction-store.ts";
@@ -71,6 +77,9 @@ test("highest-bid GET walks pinned lot IDs and proves completion and wallet refu
 
   // Simulate a provider omitting evidence and an extremely large lot counter.
   let omit = "", changedBlock = "", large = false, lotCalls = 0, widest = 0n;
+  const claimTopic = toEventSelector("RefundClaimed(address,address,uint256)");
+  const creditTopic = toEventSelector("RefundCredited(uint256,address,uint256)");
+  let hideThirdCredit = false, mismatchClaim = false;
   const next = encodeFunctionData({ abi, functionName: "nextLotId" });
   const getLot = encodeFunctionData({ abi, functionName: "getLot", args: [1n] }).slice(0, 10);
   const proxy = createServer(async (req, res) => {
@@ -91,6 +100,12 @@ test("highest-bid GET walks pinned lot IDs and proves completion and wallet refu
     if (method === "eth_getBlockByNumber" && params[0] === changedBlock) rpc.result.hash = "0x" + "11".repeat(32);
     if (large && method === "eth_call" && params[0].data === next) rpc.result = numberToHex(2n ** 80n, { size: 32 });
     if (omit && method === "eth_getLogs") rpc.result = rpc.result.filter((log: { topics: Hex[] }) => log.topics[0] !== omit);
+    if (method === "eth_getLogs" && hideThirdCredit) {
+      rpc.result = rpc.result.filter((log: { topics: Hex[] }) => log.topics[0] !== creditTopic || BigInt(log.topics[1]) !== 3n);
+    }
+    if (method === "eth_getLogs" && mismatchClaim) {
+      for (const log of rpc.result) if (log.topics[0] === claimTopic) log.transactionHash = "0x" + "ab".repeat(32);
+    }
     res.setHeader("content-type", "application/json").end(JSON.stringify({ ...rpc, id }));
   });
   await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
@@ -122,6 +137,67 @@ test("highest-bid GET walks pinned lot IDs and proves completion and wallet refu
   const second = await create(harbor, 2n);
   const third = await create(pier, 3n);
   await stack.settle();
+  await t.test("community proxy continues an empty 20-ID page into older matching lots", async (sub) => {
+    const id = await stack.testClient.snapshot();
+    sub.after(() => stack.testClient.revert({ id }));
+    await write(admin, auction, abi, "cancelLot", [3n, third.lotHash]);
+    for (let lotId = 4n; lotId <= 22n; lotId++) {
+      const lot = await create(pier, lotId);
+      await write(admin, auction, abi, "cancelLot", [lotId, lot.lotHash]);
+    }
+    await stack.settle();
+    const runtime = await communityRuntime();
+    sub.after(() => runtime.dispose());
+    const context = { communityId, origin };
+    const challenge = await loginChallenge(runtime.db, context, memberA.address);
+    const signature = await memberA.signMessage({ message: challenge.message });
+    const session = await loginVerify(runtime.db, context, challenge.id, signature, verifyLoginOffline);
+    const cookie = session.cookie.split(";")[0];
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const issuer = "community", audience = "auction-tests";
+    const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+    const signingKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    const verify = createEd25519TokenVerifier({ audience, issuers: [{ issuer, communityId, publicKeyPem }] }, communityId);
+    let forwarded = 0;
+    const viaProxy = async (query: string, route = "highest-bid-auctions", status = 200) => {
+      const request = new Request(origin + "/api/pirate-names/" + route + "?" + query, { headers: { cookie } });
+      const response = await pirateNamesCommunityProxyApi(request, {
+        db: runtime.db, context, proxyConfig: {
+          communityId, issuer, audience, signingKeyPem, claimServiceBaseUrl: "https://claims.example",
+          fetch: async (input, init) => {
+            forwarded++;
+            const result = await highestBidAuctionApi(new Request(input, init), {
+              claimsDbPath, communityId, store, auctionAddress: auction, allowedOrigin: origin,
+              sourceOptions: await stack.sourceOptions(), entranceLabel: () => null,
+              authenticate: async (req) => {
+                const subject = await verify(req.headers.get("authorization"));
+                return subject && { role: "member", subject: subject.subjectId, wallet: subject.recipient };
+              },
+            });
+            assert.ok(result);
+            return result;
+          },
+        },
+      });
+      assert.ok(response);
+      const page = await response.json() as Awaited<ReturnType<typeof list>>;
+      assert.equal(response.status, status, JSON.stringify(page));
+      return page;
+    };
+    const firstPage = await viaProxy("tld=harbor");
+    assert.deepEqual(firstPage.lots, []);
+    assert.ok(firstPage.nextCursor);
+    const nextPage = await viaProxy("tld=harbor&limit=1&cursor=" + firstPage.nextCursor);
+    assert.deepEqual(nextPage.checkedBlock, firstPage.checkedBlock);
+    assert.deepEqual(nextPage.lots.map((lot) => lot.lotId), ["2"]);
+    assert.ok(nextPage.nextCursor);
+    for (const query of ["limit=1&limit=2", "cursor=a&cursor=b", "tld=pier&tld=harbor", "extra=true", "wallet=bad"]) {
+      await viaProxy(query, "highest-bid-auctions", 400);
+    }
+    await viaProxy("limit=1", "auctions", 400);
+    await viaProxy("cursor=a", "auctions", 400);
+    assert.equal(forwarded, 2);
+  });
   const gap = await list("tld=harbor&limit=1");
   assert.deepEqual(gap.lots, []);
   assert.ok(gap.nextCursor);
@@ -170,20 +246,49 @@ test("highest-bid GET walks pinned lot IDs and proves completion and wallet refu
   assert.equal(credited.lots[1].completedAt, null);
   assert.equal((await list("tld=absent")).pendingRefund, String(price + 10_000_000n));
   await write(memberA, auction, abi, "claimRefund", [memberA.address]);
-  await bid(memberA, 3n, third.lotHash, price);
+  const equalCredit = price + 10_000_000n;
+  await bid(memberA, 3n, third.lotHash, equalCredit);
   await block(true);
-  await bid(memberB, 3n, third.lotHash, price + 5_000_000n);
+  await bid(memberB, 3n, third.lotHash, equalCredit + 5_000_000n);
   await block(false);
   await stack.settle();
   const after = await list();
-  assert.equal(after.pendingRefund, String(price));
+  assert.equal(after.pendingRefund, String(equalCredit));
   assert.equal(after.lots[0].refund.status, "credited");
   assert.equal(after.lots[1].refund.status, "collected");
   assert.equal(after.lots[1].refund.collectedAmount, String(price + 10_000_000n));
   assert.equal(after.lots[1].refund.pendingAmount, "0");
-  omit = toEventSelector("RefundClaimed(address,address,uint256)");
+  omit = claimTopic;
   assert.equal((await list()).lots[1].refund.status, "unknown");
+  await t.test("a hidden sweep and equal replacement credit cannot reopen the older lot", async () => {
+    hideThirdCredit = true;
+    const partial = await list();
+    assert.equal(partial.pendingRefund, String(equalCredit));
+    assert.equal(partial.lots[0].refund.status, "unknown");
+    assert.equal(partial.lots[1].refund.status, "unknown");
+  });
+  hideThirdCredit = false;
   omit = "";
+  await t.test("winner sweep counts old credit separately from the winning bid", async (sub) => {
+    const id = await stack.testClient.snapshot();
+    sub.after(() => stack.testClient.revert({ id }));
+    const winningBid = equalCredit + 10_000_000n;
+    await bid(memberA, 3n, third.lotHash, winningBid);
+    await stack.testClient.setNextBlockTimestamp({ timestamp: third.endTime + 604_810n });
+    await stack.settle();
+    const sweep = await write(memberA, auction, abi, "refundExpiredTo", [3n, memberA.address]);
+    await stack.settle();
+    const page = await list();
+    assert.equal(page.pendingRefund, "0");
+    assert.equal(page.lots[0].completedAt, await timestamp(sweep.blockNumber));
+    assert.deepEqual(page.lots[0].refund, {
+      status: "collected", pendingAmount: "0", collectedAmount: String(equalCredit), lastPaidAmount: null,
+      expiredBidAmount: String(winningBid),
+    });
+    mismatchClaim = true;
+    assert.equal((await list()).lots[0].refund.status, "unknown");
+  });
+  mismatchClaim = false;
   auth = { ...auth, wallet: memberB.address };
   assert.equal((await list()).lots[1].refund.lastPaidAmount, String(price + 5_000_000n));
   auth = { ...auth, wallet: null };
@@ -211,7 +316,7 @@ test("highest-bid GET walks pinned lot IDs and proves completion and wallet refu
   const aged = await list();
   assert.equal(aged.lots[0].completedAt, null);
   assert.equal(aged.lots[0].refund.status, "unknown");
-  assert.equal(aged.pendingRefund, String(price));
+  assert.equal(aged.pendingRefund, String(equalCredit));
   assert.ok(widest > 0n && widest <= 10_000n);
   large = true;
   assert.ok((await list("limit=2")).nextCursor);
