@@ -435,7 +435,7 @@ test("an isolated song challenge requires return and authenticated readback", { 
     read: () => success(call(path, { headers: { cookie: account.cookie } })),
     send: (command: object) => account.write(path, "POST", JSON.stringify(command), { "content-type": "application/json" }),
   });
-  const bearer = token(), at = time + 900_000;
+  const bearer = token(), at = time + 1_800_000;
   await db.prepare(`INSERT INTO community_sessions
     SELECT ?, community_id, ?, account_id, binding_id, ?, ? FROM community_sessions WHERE session_hash=?`)
     .bind(hashText(bearer), "named-member:" + hashJson([deployment.planId, configuration(), pages[0]]),

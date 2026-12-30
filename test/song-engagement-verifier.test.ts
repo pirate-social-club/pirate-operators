@@ -270,7 +270,8 @@ test("finished check retires on use, overwriting clears timer, same-account open
   let time = 1_800_000_000_000;
   const check = songEngagementVerifier(env, admission, () => time)!;
   state.status = "initialized";
-  const acct = (n: number, extra: Partial<typeof command> = {}) => ({ ...command, accountId: "member-" + n, ...extra });
+  const acct = (n: number, extra: { postId?: string; command?: string; sessionHash?: string } = {}) =>
+    ({ ...command, accountId: "member-" + n, ...extra });
 
   // 1. Overwriting a completed slot clears the prior timer instead of leaking it.
   const origClear = globalThis.clearTimeout;
