@@ -897,7 +897,7 @@ class Upgrade(unittest.TestCase):
         h = host.Host("site", "a" * 64)
         with tempfile.TemporaryDirectory() as folder:
             program = ("import os, sys, time; os.mkdir(f'{sys.argv[1]}/pirate-web2-inspect-{os.getpid()}-abc123', 0o700); time.sleep(60)")
-            h.release_tool = lambda *_, feed: h.run([sys.executable, "-c", program, folder], feed=feed)
+            h.release_tool = lambda *_, feed, **options: h.run([sys.executable, "-c", program, folder], feed=feed, **options)
             h.as_service = lambda args: account.files([args[0], folder])
             def press():
                 for _ in range(1000):
@@ -914,6 +914,198 @@ class Upgrade(unittest.TestCase):
             finally:
                 signal.signal(signal.SIGINT, before)
             self.assertEqual(os.listdir(folder), [])
+
+    def test_helper_timeout_ends_children_clears_copies_and_follows_existing_paths(self):
+        """Every helper question has a finite time limit, kills its children on timeout,
+        clears half-copied DB snapshots, and follows existing refusal/reopen paths."""
+        # 1. Every helper action passes a positive finite timeout to release_tool.
+        seen_timeouts = {}
+        h_check = host.Host("site", "a" * 64)
+        def record_tool(script, action, *, feed, seconds=None):
+            seen_timeouts[action] = seconds
+            return subprocess.CompletedProcess([], 0, b"{}", b"")
+        h_check.release_tool = record_tool
+        for action in ("facts", "private-playback", "ens-page", "primary-approval",
+                       "live-work", "post-room", "reward-payments", "container-digests",
+                       "agent-config", "web-unit"):
+            h_check.helper(action, service="/service.json")
+        self.assertEqual(seen_timeouts["live-work"], 3600)
+        self.assertEqual(seen_timeouts["reward-payments"], 3600)
+        self.assertEqual(seen_timeouts["private-playback"], 900)
+        for action in ("facts", "ens-page", "primary-approval",
+                       "post-room", "container-digests", "agent-config", "web-unit"):
+            self.assertEqual(seen_timeouts[action], 300)
+
+        # 2. A hanging helper that spawns a child and creates a snapshot dir is killed
+        #    together with its child, and its snapshot copy is removed.
+        h = host.Host("site", "a" * 64)
+        with tempfile.TemporaryDirectory() as folder:
+            pid_file = Path(folder) / "child.pid"
+            program = (
+                "import os, subprocess, sys, time; "
+                "folder, pid_file = sys.argv[1], sys.argv[2]; "
+                "os.mkdir(f'{folder}/pirate-web2-inspect-{os.getpid()}-dead01', 0o700); "
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                "open(pid_file, 'w').write(str(child.pid)); "
+                "time.sleep(60)"
+            )
+            h.release_tool = lambda *_, feed, seconds=None, **options: h.run(
+                [sys.executable, "-c", program, folder, str(pid_file)], feed=feed, seconds=seconds, **options)
+            h.as_service = lambda args: account.files([args[0], folder])
+            with mock.patch.object(account, "UID", os.getuid()), \
+                 mock.patch.dict(machine.HELPER_WAIT, {"live-work": 0.4}):
+                with self.assertRaises(base.Stop) as ctx:
+                    h.helper("live-work", service="/service.json")
+            self.assertEqual(ctx.exception.reason, "command_timed_out")
+            self.assertEqual(ctx.exception.facts.get("seconds"), 0.4)
+            # Half-copied snapshot directory was removed.
+            self.assertEqual([n for n in os.listdir(folder) if n.startswith("pirate-web2-inspect-")], [])
+            # Child process in the helper's process group was also killed.
+            child_pid = int(pid_file.read_text().strip())
+            deadline = time.monotonic() + 2.0
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            self.assertFalse(alive, f"helper child pid {child_pid} survived timeout")
+
+        # 3. Before the stop: live-work timeout refuses with exit 1 and nothing stopped.
+        s_before = Server()
+        s_before.helper = lambda action, **req: (_ for _ in ()).throw(
+            base.Stop("command_timed_out", command="node", seconds=600)) if action == "live-work" else Server.helper(s_before, action, **req)
+        self.assertEqual(command(s_before), 1)
+        self.assertIn('"error": "command_timed_out"', s_before.said)
+        self.assertTrue(s_before.active(WEB))
+        self.assertFalse(s_before.done.get("stopped"))
+
+        # 4. Right after the stop (in hold -> check_switch_live): live-work timeout
+        #    reopens the old site and exits 1 with the old site running again.
+        s_after = Server()
+        calls = {"live-work": 0}
+        orig_helper = s_after.helper
+        def timeout_after_stop(action, **req):
+            if action == "live-work":
+                calls["live-work"] += 1
+                if calls["live-work"] >= 2:
+                    raise base.Stop("command_timed_out", command="node", seconds=600)
+            return orig_helper(action, **req)
+        s_after.helper = timeout_after_stop
+        self.assertEqual(command(s_after), 1)
+        self.assertIn('"error": "command_timed_out"', s_after.said)
+        self.assertTrue(s_after.active(WEB))
+        self.assertTrue(s_after.enabled(WEB))
+        self.assertFalse(s_after.done.get("stopped"))
+        self.assertEqual(s_after.stage(), "ready")
+
+        # 5. Failed clear_copies on timeout (or unremovable copy in account.py) warns instead of swallowing.
+        h_warn = host.Host("site", "a" * 64)
+        h_warn.release_tool = lambda *args, **kwargs: (_ for _ in ()).throw(
+            base.Stop("command_timed_out", command="node", seconds=3600))
+        h_warn.clear_copies = lambda: (_ for _ in ()).throw(base.Stop("command_failed", command="python3"))
+        with mock.patch("sys.stdout", io.StringIO()) as out:
+            with self.assertRaises(base.Stop) as ctx_warn:
+                h_warn.helper("live-work", service="/service.json")
+        self.assertEqual(ctx_warn.exception.reason, "command_timed_out")
+        self.assertEqual(ctx_warn.exception.facts.get("action"), "live-work")
+        self.assertIn('"warning": "clear_copies_failed"', out.getvalue())
+
+        with tempfile.TemporaryDirectory() as folder:
+            stuck = [Path(folder) / f"pirate-web2-inspect-999999-stuck{i:02d}" for i in range(12)]
+            for path in stuck:
+                path.mkdir(mode=0o700)
+            h_rm = host.Host("site", "a" * 64)
+            h_rm.as_service = lambda args: account.files([args[0], folder])
+            with mock.patch.object(account, "UID", os.getuid()), \
+                 mock.patch.object(account, "running", lambda pid: False), \
+                 mock.patch.object(account.shutil, "rmtree", side_effect=PermissionError("busy")), \
+                 mock.patch("sys.stdout", io.StringIO()) as out:
+                h_rm.clear_copies()
+            warned = json.loads(out.getvalue().strip())
+            self.assertEqual(warned["warning"], "clear_copies_failed")
+            self.assertEqual(warned["count"], 12)
+            self.assertEqual(len(warned["paths"]), 10)
+
+        # 6. post-room timeout warns and continues; private-playback timeout after start
+        #    propagates command_timed_out and CLI forward guidance names the playback timeout.
+        s_room = Server()
+        s_room.helper = lambda action, **req: (_ for _ in ()).throw(
+            base.Stop("command_timed_out", command="node", seconds=300))
+        with mock.patch("sys.stdout", io.StringIO()) as out:
+            host.Host.tell_post_room(s_room)
+        self.assertIn('"warning": "post_room_unknown"', out.getvalue())
+
+        s_pb = Server()
+        with tempfile.TemporaryDirectory() as setup_dir:
+            site_dir = Path(setup_dir) / s_pb.id
+            site_dir.mkdir()
+            pins = {name: "a" * 64 for name in (
+                "private-live.json", "private-live-units.json", "private-author.json", "private-author-units.json")}
+            (site_dir / "steps.json").write_text(json.dumps({
+                "prepare": {"host": setup_dir}, "playback": {"host": setup_dir, "files": pins}}))
+            s_pb.facts = {**s_pb.facts, "hostnameMode": "hns-primary", "writer": "here",
+                          "generation": 1, "nextGeneration": 2, "primaryPlacement": {"liveSha256": "b" * 64}}
+            s_pb.done.update(release={"writerFiles": {name: "c" * 64 for name in host.WRITER_FILES}}, privateBoot=["d" * 64])
+            s_pb.helper = lambda action, **req: (_ for _ in ()).throw(
+                base.Stop("command_timed_out", command="node", seconds=900, action="private-playback"))
+            with mock.patch.object(host, "SETUP", Path(setup_dir)), \
+                 mock.patch.object(host, "private_units", lambda *a, **kw: None):
+                with self.assertRaises(base.Stop) as ctx_pb:
+                    host.check_private_boot(s_pb, "done")
+            self.assertEqual(ctx_pb.exception.reason, "command_timed_out")
+            self.assertEqual(ctx_pb.exception.facts.get("seconds"), 900)
+            self.assertEqual(ctx_pb.exception.facts.get("action"), "private-playback")
+            # private_proofs with repair=True and down site falls back to running=False on private-playback timeout;
+            # without repair, or on a site that is up, it re-raises command_timed_out.
+            seen_running = []
+            def repair_helper(action, **req):
+                seen_running.append(req.get("running"))
+                if req.get("running"):
+                    raise base.Stop("command_timed_out", command="node", seconds=900, action="private-playback")
+                return {"code": None, "application": None, "reader": None}
+            s_pb.helper = repair_helper
+            with mock.patch.object(host, "SETUP", Path(setup_dir)), \
+                 mock.patch.object(host, "private_units", lambda *a, **kw: None), \
+                 mock.patch.object(host, "site_down", lambda h: True):
+                self.assertEqual(host.private_proofs(s_pb, 1, repair=True), [])
+                self.assertEqual(seen_running, [True, False])
+                with self.assertRaises(base.Stop) as ctx_norep:
+                    host.private_proofs(s_pb, 1, repair=False)
+                self.assertEqual(ctx_norep.exception.reason, "command_timed_out")
+            with mock.patch.object(host, "SETUP", Path(setup_dir)), \
+                 mock.patch.object(host, "private_units", lambda *a, **kw: None), \
+                 mock.patch.object(host, "site_down", lambda h: False):
+                with self.assertRaises(base.Stop) as ctx_up:
+                    host.private_proofs(s_pb, 1, repair=True)
+                self.assertEqual(ctx_up.exception.reason, "command_timed_out")
+
+            # Forward-stage CLI guidance calls out the playback timeout, not an unfinished start.
+            s_fwd = Server()
+            s_fwd.boot = 2
+            s_fwd.running.clear()
+            s_fwd.on.clear()
+            s_fwd.files = dict(PLAN["new"])
+            s_fwd.loaded = dict(PLAN["new"])
+            s_fwd.facts = {**s_pb.facts, "installationId": s_fwd.id, "communityId": "0x" + "1" * 64,
+                           "origin": "https://site.hns", "serverIpv4": "192.0.2.1", "priorRoot": "/old",
+                           "names": {"hns": True, "ens": False}}
+            s_fwd.done.update(stage="forward", plan=PLAN, place={"root": "/new"}, candidate={},
+                              release=s_pb.done["release"], privateBoot=["d" * 64], facts=s_fwd.facts)
+            real_save_stage = host.Host.save_stage
+            s_fwd.save_stage = lambda stage: real_save_stage(s_fwd, stage)
+            s_fwd.helper = lambda action, **req: (
+                (_ for _ in ()).throw(base.Stop("command_timed_out", command="node", seconds=900, action="private-playback"))
+                if action == "private-playback" else {**s_fwd.facts, "generation": 2, "priorRoot": "/new"})
+            with mock.patch.object(host, "SETUP", Path(setup_dir)), \
+                 mock.patch.object(host, "private_units", lambda *a, **kw: None):
+                self.assertEqual(command(s_fwd), 5)
+            self.assertIn('"error": "command_timed_out"', s_fwd.said)
+            self.assertIn('"stage": "forward"', s_fwd.said)
+            self.assertIn("check of private Live playback timed out", s_fwd.said)
+            self.assertNotIn("did not finish starting", s_fwd.said)
 
     def pressed(self, run):
         """A real SIGINT with the real handlers. What a person sees, and the exit code."""
