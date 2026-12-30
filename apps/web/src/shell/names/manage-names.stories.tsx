@@ -194,12 +194,40 @@ export const LookTld: Story = {
 export const LookPrice: Story = {
   name: "Only to look at, prices",
   globals: { viewport: { value: "phone", isRotated: false } },
-  render: () => <Manage look coin={false} page="price" prices={[{ first: "0", after: "1" }, { first: "5" }, { first: "5" }, { first: "25" }, { first: "25" }, { first: "50", after: "100" }, { first: "100", after: "200" }, { first: "0", off: true }]} />,
-  play: nothingToPress,
+  render: () => <Manage look coin={false} page="price" prices={[{ first: "0", after: "0.1" }, { first: "5" }, { first: "7.5" }, { first: "25" }, { first: "25" }, { first: "50", after: "100" }, { first: "100", after: "200" }, { first: "0", off: true }]} />,
+  play: async (context) => {
+    await nothingToPress!(context);
+    const main = within(within(context.canvasElement).getByRole("main"));
+    await expect(main.getByText("then $0.10")).toBeVisible();
+    await expect(main.getByText("$7.50")).toBeVisible();
+  },
 };
 export const LookPremium: Story = { name: "Only to look at, premium names", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage look page="premium" />, play: nothingToPress };
 export const LookNoPremium: Story = { name: "Only to look at, no premium names", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage look page="premium" names={[]} />, play: nothingToPress };
 export const LookReserved: Story = { name: "Only to look at, reserved names", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage look page="reserved" />, play: nothingToPress };
+/** Only that one row, because an empty list would look broken. */
+export const LookNoReserved: Story = {
+  name: "Only to look at, no reserved names",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <ManagementShell communityId="harbor-collective" communityName="Harbor Collective" groups={GROUPS} active={USERNAMES} title="Reserved names"
+    onSection={() => {}} onBack={() => {}} onExit={() => {}}>
+    <ReservedNamesPage tld="harbor" names={[]} />
+  </ManagementShell>,
+  play: async ({ canvasElement }) => { await expect(within(canvasElement).getByText("No reserved names")).toBeVisible(); await expect(within(canvasElement).queryByText("Your address")).toBeNull(); },
+};
+/** Its prices and names are still being read. */
+export const PricesBeingRead: Story = {
+  name: "A TLD whose prices are being checked",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <ManagementShell communityId="harbor-collective" communityName="Harbor Collective" groups={GROUPS} active={USERNAMES} title=".harbor"
+    onSection={() => {}} onBack={() => {}} onExit={() => {}}>
+    <TldPage tld={{ name: "harbor", state: "working", claims: true, claimed: 128 }} checking={{ price: true, names: true }} onClaims={() => {}} onRecords={() => {}} />
+  </ManagementShell>,
+  play: async ({ canvasElement }) => {
+    await expect(within(canvasElement).getAllByText("Checking…")).toHaveLength(3);
+    await expect(within(canvasElement).queryByText("Couldn’t check")).toBeNull();
+  },
+};
 /** Its prices and names could not be read. The switch still works. */
 export const PricesNotRead: Story = {
   name: "A TLD whose prices couldn’t be checked",

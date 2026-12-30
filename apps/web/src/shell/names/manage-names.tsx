@@ -94,7 +94,8 @@ export function NoTld(props: { onAdd: () => void }) {
   );
 }
 
-const counted = (count: number | undefined) => count === undefined ? "Couldn’t check" : String(count);
+const counted = (count: number | undefined, checking?: boolean) =>
+  count !== undefined ? String(count) : checking ? "Checking…" : "Couldn’t check";
 
 export function TldPage(props: {
   tld: UsernameTld;
@@ -102,6 +103,8 @@ export function TldPage(props: {
   price?: string;
   premium?: number;
   reserved?: number;
+  /** Still being read for the first time, so a missing value doesn't say it failed. */
+  checking?: { readonly price?: boolean; readonly names?: boolean };
   /** Later, once names can be auctioned. */
   auctions?: number;
   onClaims: (on: boolean) => void;
@@ -135,9 +138,9 @@ export function TldPage(props: {
         <Row label="Claimed" value={counted(props.tld.claimed)} />
       </Rows>
       <Rows>
-        <Row label="Price" value={props.price ?? "Couldn’t check"} onOpen={props.onPrice} />
-        <Row label="Premium names" value={counted(props.premium)} onOpen={props.onPremium} />
-        <Row label="Reserved names" value={counted(props.reserved)} onOpen={props.onReserved} />
+        <Row label="Price" value={props.price ?? (props.checking?.price ? "Checking…" : "Couldn’t check")} onOpen={props.onPrice} />
+        <Row label="Premium names" value={counted(props.premium, props.checking?.names)} onOpen={props.onPremium} />
+        <Row label="Reserved names" value={counted(props.reserved, props.checking?.names)} onOpen={props.onReserved} />
         <Show when={props.auctions !== undefined}>
           <Row label="Auctions" value={String(props.auctions)} onOpen={() => props.onAuctions?.()} />
         </Show>
@@ -428,7 +431,8 @@ export function PremiumNamesPage(props: {
 /** Names nobody can take. The community's own address is always one of them. */
 export function ReservedNamesPage(props: {
   tld: string;
-  own: string;
+  /** The community's address on this TLD. Missing when it has none here. */
+  own?: string;
   names: readonly string[];
   /** Kept for one wallet or an auction. `by` says which, such as "For an auction". */
   held?: readonly { readonly label: string; readonly by: string }[];
@@ -456,7 +460,8 @@ export function ReservedNamesPage(props: {
         </form>
       </Show>
       <Rows label="Reserved names">
-        <Row label={`${props.own}.${props.tld}`} value="Your address" />
+        <Show when={props.own}>{(own) => <Row label={`${own()}.${props.tld}`} value="Your address" />}</Show>
+        <Show when={!props.onChange && !props.own && !props.names.length && !props.held?.length}><Row label="No reserved names" /></Show>
         <For each={props.names}>
           {(name) => (
             <Row label={`${name}.${props.tld}`} right={
