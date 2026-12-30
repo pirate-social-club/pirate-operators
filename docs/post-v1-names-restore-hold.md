@@ -15,8 +15,8 @@ through the claim endpoint and checks that a direct reservation also fails.
 A new installation gets a random generation and a copy of the immutable
 claims scope. A normal upgrade of a complete, bound legacy database preserves
 its enrollments, closures, choices, reservations and signed work. The server
-checks the original claims triggers before migration and on every restart.
-A missing or changed trigger stops startup even if all tables are present.
+checks the shipped claims tables, indexes and triggers before migration
+and on every restart. A missing or changed definition stops startup.
 The separate migration commits its version, generation and write guards
 together. Reopening requires the same scope, intact migration and active
 state. Do not delete metadata, reset the version, create an empty replacement
@@ -41,6 +41,25 @@ installation from the earlier draft upgrades this table atomically on
 startup, preserving the generation and all prior retirements. A held or
 installing database stays closed and receives no automatic upgrade.
 
+## Primary publication
+
+Version 3 guards wallet snapshots, wallet revision counters and primary
+quotes against inserts, replacement, updates and deletion while held or
+installing. A bound database without an installation marker and active
+versions 1 and 2 can upgrade with either no publication objects or all
+three tables and the quote index. A partial set could indicate lost
+withdrawals or revision history, so startup refuses it. An older file
+with every publication object removed is indistinguishable from one
+that never had them. Keep the complete database together.
+
+On upgrade, each existing wallet snapshot without a counter gets revision
+one. Existing counters, selections and withdrawn quotes survive. After
+upgrade a missing counter stops startup. Re-linking a wallet advances the
+revision when the set changes and leaves a withdrawn choice withdrawn.
+The guards, initialization, any retirement table upgrade and the new
+version commit together. A failed migration can be retried from the
+intact prior version.
+
 ## Offline boundary
 
 Stop all writers and readers before replacing files or changing installation
@@ -57,6 +76,7 @@ qualify cached profile and DNS behavior. It cannot stop an already dispatched
 transaction or detect replacement of an open file. Do not restore or reopen
 from this draft.
 
-Run the scoped hosted draft checks with `test/pirate-hns-restore-hold.test.ts`,
-`test/pirate-hns-claim-allowance.test.ts` and
-`test/pirate-hns-manage-config.test.ts` on disposable fixtures.
+Run the scoped hosted draft checks on disposable fixtures with
+`test/pirate-hns-restore-hold.test.ts`, `test/pirate-hns-primary-proof.test.ts`,
+`test/pirate-hns-v5-part2.test.ts`, `test/pirate-hns-zone-multi-tld.test.ts`,
+`test/pirate-hns-claim-allowance.test.ts` and `test/pirate-hns-manage-config.test.ts`.

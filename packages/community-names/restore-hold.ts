@@ -6,10 +6,12 @@ import type { DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
 import type { BoundClaimsDbScope } from "./tld-store.ts";
 
-const version = 2;
+const version = 3;
 const state = "pirate_v5_installation_state";
 const retired = "pirate_v5_retired_budgets";
 const scope = "pirate_v5_db_scope";
+const publicationTables = ["pirate_v5_publication_wallets", "pirate_v5_publication_revisions", "pirate_v5_primary_quotes"];
+const publicationObjects = [...publicationTables, "pirate_v5_primary_quotes_subject_idx"];
 const tables = [
   "pirate_v4_claims", "pirate_v4_active_slots", "pirate_v4_slot_releases", "pirate_v4_claim_artifacts",
   "pirate_v4_active_nonces", "pirate_v4_nonce_releases", "pirate_v4_claim_observations", "pirate_v4_claim_budgets",
@@ -52,8 +54,12 @@ function trigger(name: string, table: string, action: string, when = "", error =
     BEGIN SELECT RAISE(ABORT,'${error}'); END`;
 }
 
+const publicationGuards: string[] = [];
 // INSERT OR REPLACE can bypass delete triggers. Seal inserts as well.
 for (const action of ["insert", "update", "delete"]) {
+  for (const table of publicationTables) {
+    publicationGuards.push(trigger(table + "_" + action, table, action, `NOT EXISTS (${active})`));
+  }
   migration.push(trigger("state_" + action, state, action));
   for (const table of tables) migration.push(trigger(table + "_" + action, table, action, `NOT EXISTS (${active})`));
 }
@@ -68,35 +74,78 @@ for (const action of ["insert", "update"]) {
     `EXISTS (SELECT 1 FROM ${retired} WHERE bucket=lower(NEW.bucket))`, "budget_retired"));
 }
 
-type SchemaRow = { name: string; sql: string };
-const inventory = "SELECT name,sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'";
+type SchemaRow = { name: string; tbl_name: string; sql: string };
+const inventory = "SELECT name,tbl_name,sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'";
 
-function installationVersion(rows: SchemaRow[], marker: unknown): number {
-  if (marker === 0 && !rows.some(r => r.name === state || r.name === retired || r.name.startsWith("pirate_hold_"))) {
-    return 0;
-  }
-  const definitions = new Set(rows.map(r => r.sql));
-  if ((marker !== 1 && marker !== version) ||
-      migration.some(sql => !definitions.has(marker === 1 && sql === retirementTable ? rowidTable : sql))) {
+function installationVersion(rows: SchemaRow[], marker: unknown) {
+  if (marker !== 0 && marker !== 1 && marker !== 2 && marker !== version) throw new Error("installation_incomplete");
+  // Older releases either have no publication schema or the entire unguarded
+  // set. Never infer an empty history from a missing table, index or guard.
+  const objects = rows.filter(r => publicationObjects.includes(r.name.toLowerCase()));
+  const hasPublication = objects.length > 0;
+  if ((hasPublication || marker === version) && !publicationObjects.every(name => objects.some(r => r.name === name))) {
     throw new Error("installation_incomplete");
   }
-  return marker;
+  const required = marker === 0 ? [] : migration.map(sql => marker === 1 && sql === retirementTable ? rowidTable : sql);
+  if (marker === version) required.push(...publicationGuards);
+  const installed = rows.filter(r => {
+    const name = r.name.toLowerCase();
+    return name === state || name === retired || name.startsWith("pirate_hold_") ||
+      (publicationTables.includes(r.tbl_name.toLowerCase()) && !publicationObjects.includes(name));
+  });
+  const definitions = new Set(installed.map(r => r.sql));
+  if (installed.length !== required.length || required.some(sql => !definitions.has(sql))) {
+    throw new Error("installation_incomplete");
+  }
+  return { marker, hasPublication };
 }
 
-// The original guards remain necessary while active. SQLite stores the
-// trigger body without IF NOT EXISTS and the final statement terminator.
-function verifyBaseGuards(rows: SchemaRow[], baseSchema: string[]) {
+// SQLite omits leading comments, IF NOT EXISTS and the final terminator
+// from stored definitions. Reuse the shipped DDL for both checks and upgrades.
+function publicationMigration(rows: SchemaRow[], baseSchema: string[], hasPublication: boolean) {
   const definitions = new Set(rows.map(r => r.sql));
+  const setup: string[] = [];
   for (const statement of baseSchema) {
-    if (!statement.startsWith("CREATE TRIGGER ")) continue;
-    const expected = statement.replace("CREATE TRIGGER IF NOT EXISTS ", "CREATE TRIGGER ").replace(/;$/, "");
-    if (!definitions.has(expected)) throw new Error("claims_schema_outdated: missing or changed claims guard");
+    const sql = statement.replace(/^(?:--[^\n]*\n)*/, "").replace(" IF NOT EXISTS ", " ").replace(/;$/, "");
+    if (sql.startsWith("INSERT OR IGNORE INTO pirate_v5_publication_revisions(")) {
+      setup.push(statement);
+      continue;
+    }
+    const name = /^CREATE (?:TABLE|INDEX) (\w+)/.exec(sql)?.[1];
+    if (name && publicationObjects.includes(name) && !hasPublication) {
+      setup.push(sql);
+    } else if (!definitions.has(sql)) {
+      throw new Error("claims_schema_outdated: installation_incomplete");
+    }
   }
+  return setup;
+}
+
+// A counter may be initialized once on upgrade. After that, losing either
+// side of a wallet snapshot is damage, even when the tables are intact.
+function invalidPublication(current: boolean) {
+  return `SELECT 1 FROM pirate_v5_publication_wallets w
+      LEFT JOIN pirate_v5_publication_revisions r USING(community_id,subject_id)
+      WHERE w.community_id IS NOT (SELECT community_id FROM ${scope} WHERE id=1)
+        ${current ? "OR r.extra_revision IS NULL" : ""}
+        OR EXISTS (SELECT 1 FROM json_each(w.wallets_json)
+          WHERE type <> 'text' OR length(value)<>42 OR substr(value,1,2)<>'0x'
+            OR substr(value,3) GLOB '*[^0-9a-f]*' OR value='0x'||lower(hex(zeroblob(20))))
+    UNION ALL SELECT 1 FROM pirate_v5_publication_revisions r
+      LEFT JOIN pirate_v5_publication_wallets w USING(community_id,subject_id)
+      WHERE w.subject_id IS NULL OR typeof(r.extra_revision)<>'integer'
+        OR r.extra_revision NOT BETWEEN 0 AND 9007199254740991
+    UNION ALL SELECT 1 FROM pirate_v5_primary_quotes
+      WHERE community_id IS NOT (SELECT community_id FROM ${scope} WHERE id=1)
+        OR typeof(attempts)<>'integer' OR attempts<0 OR withdrawn NOT IN (0,1)
+    LIMIT 1`;
 }
 
 export function inspectInstallation(sqlite: DatabaseSync) {
   const rows = sqlite.prepare(inventory).all() as SchemaRow[];
-  if (!installationVersion(rows, sqlite.prepare("PRAGMA user_version").get()?.user_version)) return null;
+  const { marker, hasPublication } = installationVersion(rows, sqlite.prepare("PRAGMA user_version").get()?.user_version);
+  if (hasPublication && sqlite.prepare(invalidPublication(marker === version)).get()) throw new Error("installation_invalid");
+  if (!marker) return null;
   const row = sqlite.prepare(readState).get();
   if (!row || !["active", "held", "installing"].includes(String(row.hold_state))) {
     throw new Error("installation_invalid");
@@ -118,50 +167,58 @@ export async function installClaimsBarrier(
   verifyLegacy: () => Promise<void>, nowMs: number,
 ) {
   const rows = (await db.prepare(inventory).all<SchemaRow>()).results;
-  const installed = installationVersion(rows, await db.prepare("PRAGMA user_version").first("user_version"));
+  const { marker, hasPublication } = installationVersion(rows, await db.prepare("PRAGMA user_version").first("user_version"));
   const fresh = !rows.length && allowNew;
+  const setup = fresh ? baseSchema : publicationMigration(rows, baseSchema, hasPublication);
   if (!fresh) {
-    const names = new Set(rows.map(r => r.name));
-    if (![scope, ...tables].every(name => names.has(name))) {
-      throw new Error("claims_schema_outdated: installation_incomplete");
-    }
-    verifyBaseGuards(rows, baseSchema);
     await verifyLegacy();
+    if (hasPublication && await db.prepare(invalidPublication(marker === version)).first()) {
+      throw new Error("installation_invalid");
+    }
   }
-  if (!installed) {
-    const setup = fresh ? [
-      ...baseSchema.map(sql => db.prepare(sql)),
-      db.prepare(`INSERT INTO ${scope} (id,community_id,chain_id,registry,deployment_block,bound_at_ms)
+  const readInstallation = async () => {
+    const row = await db.prepare(readState).first<{ generation_id: string; hold_state: string }>();
+    if (!row) throw new Error("installation_invalid");
+    if (row.hold_state !== "active") throw new Error("restore_hold");
+    return row.generation_id;
+  };
+  const generation = marker ? await readInstallation() : "0x" + randomBytes(32).toString("hex");
+  if (marker !== version) {
+    const changes = setup.map(sql => db.prepare(sql));
+    if (fresh) {
+      changes.push(db.prepare(`INSERT INTO ${scope} (id,community_id,chain_id,registry,deployment_block,bound_at_ms)
         VALUES (1,?,?,?,?,?)`).bind(expected.communityId.toLowerCase(), expected.chainId,
-          expected.registry.toLowerCase(), expected.deploymentBlock, nowMs),
-    ] : [];
+          expected.registry.toLowerCase(), expected.deploymentBlock, nowMs));
+    }
+    if (!marker) {
+      changes.push(
+        ...migration.slice(0, 2).map(sql => db.prepare(sql)),
+        db.prepare(`INSERT INTO ${state} SELECT id,1,?,'active',community_id,chain_id,registry,deployment_block
+          FROM ${scope} WHERE id=1`).bind(generation),
+        ...migration.slice(2).map(sql => db.prepare(sql)),
+      );
+    } else if (marker === 1) {
+      // Rebuild the old rowid table in the same transaction as publication.
+      changes.push(
+        db.prepare(`CREATE TABLE pirate_hold_saved AS SELECT bucket,generation_id FROM ${retired}`),
+        db.prepare(`DROP TABLE ${retired}`),
+        db.prepare(retirementTable),
+        db.prepare(`INSERT INTO ${retired} SELECT bucket,generation_id FROM pirate_hold_saved`),
+        db.prepare("DROP TABLE pirate_hold_saved"),
+        ...retirementGuards.map(sql => db.prepare(sql)),
+      );
+    }
     await db.batch([
-      ...setup,
-      ...migration.slice(0, 2).map(sql => db.prepare(sql)),
-      db.prepare(`INSERT INTO ${state} SELECT id,1,?,'active',community_id,chain_id,registry,deployment_block
-        FROM ${scope} WHERE id=1`).bind("0x" + randomBytes(32).toString("hex")),
-      ...migration.slice(2).map(sql => db.prepare(sql)),
+      ...changes,
+      ...publicationGuards.map(sql => db.prepare(sql)),
+      db.prepare(`INSERT INTO pirate_v4_transaction_guards(guard_id,valid)
+        SELECT 'publication_installation',0 WHERE NOT EXISTS (${active} AND generation_id=?)
+          OR EXISTS (${invalidPublication(true)})`).bind(generation),
       db.prepare("PRAGMA user_version=" + version),
     ]);
   }
-  const row = await db.prepare(readState).first<{ generation_id: string; hold_state: string }>();
-  if (!row) throw new Error("installation_invalid");
-  if (row.hold_state !== "active") throw new Error("restore_hold");
-  if (installed === 1) {
-    // Upgrade only an intact active installation. Rebuild in one transaction,
-    // retaining every retirement and the original installation generation.
-    await db.batch([
-      db.prepare(`CREATE TABLE pirate_hold_saved AS SELECT bucket,generation_id FROM ${retired}`),
-      db.prepare(`DROP TABLE ${retired}`),
-      db.prepare(retirementTable),
-      db.prepare(`INSERT INTO ${retired} SELECT bucket,generation_id FROM pirate_hold_saved`),
-      db.prepare("DROP TABLE pirate_hold_saved"),
-      ...retirementGuards.map(sql => db.prepare(sql)),
-      db.prepare("PRAGMA user_version=" + version),
-    ]);
-  }
-  const pinned = db.prepare(active + " AND generation_id=?").bind(row.generation_id);
-  return { generation: row.generation_id, isActive: async () => Boolean(await pinned.first()) };
+  const pinned = db.prepare(active + " AND generation_id=?").bind(generation);
+  return { generation, isActive: async () => Boolean(await pinned.first()) };
 }
 
 export async function retireMaskedBucket(db: D1Database, bucket: string) {
