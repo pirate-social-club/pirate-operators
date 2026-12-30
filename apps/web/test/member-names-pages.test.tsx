@@ -2917,4 +2917,52 @@ describe("HandlesPage", () => {
     expect(document.body.querySelector("input[aria-label='Handle']")).toBeTruthy();
     expect(document.body.textContent).not.toContain(nameText("ready", {}, "en"));
   });
+
+  test("unlisted readable 4xx refusal checks /mine once and fails cleanly without looping when no claim exists", async () => {
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        return jsonResponse({ error: "unlisted_special_rule" }, 409);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-unlisted", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            quoteDebounceMs={0}
+            pollIntervalMs={10}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    setInputValue(input, "nightowl");
+    await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("claimFailed", {}, "en")));
+    expect(requests.filter((r) => r.method === "POST" && r.url === "/api/pirate-names/claims")).toHaveLength(1);
+    expect(requests.filter((r) => r.url === "/api/pirate-names/mine")).toHaveLength(2);
+  });
 });

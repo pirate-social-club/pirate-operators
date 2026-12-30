@@ -209,6 +209,20 @@ function isClearClaimRefusal(error: unknown): boolean {
   );
 }
 
+function isOtherReadable4xx(error: unknown): boolean {
+  return (
+    error instanceof MemberNamesError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 401 &&
+    error.status !== 408 &&
+    error.status !== 429 &&
+    error.code !== "already_claimed" &&
+    error.code !== "unavailable" &&
+    error.code !== "aborted"
+  );
+}
+
 function classifyInvalidLabel(label: string): NameAnswer {
   const local = inspectLocalLabel(label);
   if (local.kind === "empty") return { kind: "empty" };
@@ -408,6 +422,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     input: SubmitFreeClaimInput,
     fromAlreadyClaimed: boolean,
     priorExpiredRequestId: string | null,
+    failIfMissingOnMine = false,
   ) => {
     if (disposed || !active) return;
     const runId = sessionRunId;
@@ -441,6 +456,11 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
           fail(false);
           return;
         }
+        // Any other readable 4xx (not 401/408/429/already_claimed) with no claim on /mine is a refusal.
+        if (failIfMissingOnMine) {
+          fail(false);
+          return;
+        }
         // No new claim recorded yet on /mine: retry the exact same request & idempotencyKey after a pause.
         pollTimer = setTimeout(() => {
           sendSubmit(input, priorExpiredRequestId);
@@ -450,13 +470,14 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
         if (disposed || !active || runId !== sessionRunId || (current && controller !== current)) return;
         if (error instanceof MemberNamesError && error.code === "aborted") return;
         pollTimer = setTimeout(() => {
-          recoverAfterAmbiguousSubmit(input, fromAlreadyClaimed, priorExpiredRequestId);
+          recoverAfterAmbiguousSubmit(input, fromAlreadyClaimed, priorExpiredRequestId, failIfMissingOnMine);
         }, pollIntervalMs());
       });
   };
 
   const sendSubmit = (input: SubmitFreeClaimInput, priorExpiredRequestId: string | null) => {
     if (disposed || !active) return;
+    const runId = sessionRunId;
     controller?.abort();
     const current = new AbortController();
     controller = current;
@@ -464,11 +485,11 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     void options.client
       .submitClaim(input, current.signal)
       .then((claim) => {
-        if (disposed || !active || controller !== current) return;
+        if (disposed || !active || runId !== sessionRunId || controller !== current) return;
         followClaim(claim);
       })
       .catch((error: unknown) => {
-        if (disposed || !active || controller !== current) return;
+        if (disposed || !active || runId !== sessionRunId || controller !== current) return;
         if (error instanceof MemberNamesError && error.code === "aborted") return;
         if (isClearClaimRefusal(error)) {
           fail(false);
@@ -476,7 +497,12 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
         }
         const fromAlreadyClaimed =
           error instanceof MemberNamesError && error.status === 409 && error.code === "already_claimed";
-        recoverAfterAmbiguousSubmit(input, fromAlreadyClaimed, priorExpiredRequestId);
+        recoverAfterAmbiguousSubmit(
+          input,
+          fromAlreadyClaimed,
+          priorExpiredRequestId,
+          isOtherReadable4xx(error),
+        );
       });
   };
 
