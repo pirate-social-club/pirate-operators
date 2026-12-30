@@ -5261,10 +5261,11 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     expect(royaltyInput.value).toBe("7");
     const alertA = hostA.querySelector('[role="alert"]');
     expect(alertA?.textContent).toContain("royalty");
-    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.body.querySelector('[role="dialog"]:not([data-closed])')).toBeNull();
     // Explicit recoverable route reopens original pending save!
     findButtonByText(hostA, /^Open pending save$/u).click();
     await settle();
+    expect(document.body.querySelector('[role="dialog"]:not([data-closed])')).not.toBeNull();
     expect(document.body.textContent).toContain("Not confirmed yet");
 
     // B. Cross-form Save: Premium edit while Reserved removal is pending shows alert naming reserved names,
@@ -5339,9 +5340,10 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     expect(walletCallsB).toBe(1);
     expect(hostB.querySelector('[role="alert"]')?.textContent).toContain("reserved names");
     expect(hostB.textContent).not.toContain("dj.harbor");
-    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.body.querySelector('[role="dialog"]:not([data-closed])')).toBeNull();
     findButtonByText(hostB, /^Open pending save$/u).click();
     await settle();
+    expect(document.body.querySelector('[role="dialog"]:not([data-closed])')).not.toBeNull();
     expect(document.body.textContent).toContain("Not confirmed yet");
 
     // C. Paid Premium removed (`price: null`) at block 100 -> becomes reservation block (`isBlocked: true`) at block 101 ->
