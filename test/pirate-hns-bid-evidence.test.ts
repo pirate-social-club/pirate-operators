@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import {
-  createWalletClient, getAddress, http, numberToHex, parseAbi, toEventSelector,
+  createWalletClient, encodeFunctionData, getAddress, http, numberToHex, parseAbi, toEventSelector,
   type Abi, type Address, type Hex, type RpcLog,
 } from "viem";
 import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
@@ -59,6 +59,8 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
   const bidTopic = toEventSelector("BidPlaced(uint256,address,uint256,uint64)");
   const creditTopic = toEventSelector("RefundCredited(uint256,address,uint256)");
   const transferTopic = toEventSelector("Transfer(address,address,uint256)");
+  const readLot = encodeFunctionData({ abi, functionName: "getLot", args: [2n] });
+  let emptyLot: Hex | undefined, creditReads = 0;
   const substitute = numberToHex(BigInt(admin.address), { size: 32 });
   let latest: bigint | undefined, safe: bigint | undefined, fault = "", queries = 0, widest = 0n;
   const proxy = createServer(async (req, res) => {
@@ -74,6 +76,10 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
     }
     const upstream = await fetch(stack.rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(rpc) });
     const reply = JSON.parse(await upstream.text());
+    if (rpc.method === "eth_call" && rpc.params[0].to.toLowerCase() === auction.toLowerCase() && rpc.params[0].data === readLot) {
+      emptyLot ??= reply.result;
+      if (fault === "cached empty lot") reply.result = emptyLot;
+    }
     if (latestTag && fault === "wrong parent") reply.result.parentHash = numberToHex(1n, { size: 32 });
     if (rpc.method === "eth_getTransactionReceipt" && reply.result) {
       const logs: RpcLog[] = reply.result.logs;
@@ -82,7 +88,7 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
       if (first && fault === "wrong sender") reply.result.from = admin.address;
       if (first && fault === "wrong deposit") logs.find((log) => log.topics[0] === transferTopic)!.topics[1] = substitute;
       const credit = logs.find((log) => log.topics[0] === creditTopic);
-      if (credit && fault === "wrong credit") credit.topics[2] = substitute;
+      if (credit && (fault === "wrong credit" || (fault === "changed credit" && ++creditReads === 2))) credit.topics[2] = substitute;
     }
     if (rpc.method === "eth_getLogs") {
       queries++;
@@ -104,7 +110,7 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
   const rpcUrl = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
   const origin = "https://community.example";
   let store = sqliteHighestBidAuctionStore(join(dir, "intents.sqlite"));
-  async function api(path: string, body?: unknown, operator = false) {
+  async function api(path: string, body?: unknown, operator = false, member: typeof admin = memberA) {
     const request = new Request(origin + "/api/pirate-names/" + path, {
       method: body ? "POST" : "GET", headers: { "content-type": "application/json", origin, "sec-fetch-site": "same-origin" },
       body: JSON.stringify(body),
@@ -113,13 +119,13 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
       claimsDbPath, communityId, store, auctionAddress: auction, allowedOrigin: origin,
       sourceOptions: { ...await stack.sourceOptions(), rpcUrl }, entranceLabel: () => null,
       authenticate: async () => operator ? { subject: "operator", role: "operator", wallet: admin.address, csrfVerified: true }
-        : { subject: "member", role: "member", wallet: memberA.address, csrfVerified: true },
+        : { subject: member === memberA ? "member" : "other", role: "member", wallet: member.address, csrfVerified: true },
     });
     assert.ok(result);
     return JSON.parse(await result.text());
   }
 
-  const start = await stack.currentNow() + 120n, end = start + 20_000n;
+  const start = await stack.currentNow() + 120n, end = start + 30_000n;
   const caps = { maxRenewalPrice: "200000", maxRoyaltyBps: 500 };
   const terms = { ...caps, enrollmentEpoch: 1, label: "anchor", years: 1, startPrice: String(price), startTime: String(start), endTime: String(end) };
   const create = () => api("operator/tlds/fleet/highest-bid-auctions/create", terms, true);
@@ -128,7 +134,45 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
   const old = await create();
   assert.equal(old.status, "ready");
   const created = await mined(await wallet(admin).sendTransaction({ to: auction, data: old.call.data }));
-  const cancelled = await write(admin, auction, abi, "cancelLot", [1n, (await lot(1n)).lotHash]);
+  const afterCreation = await testClient.snapshot();
+  const cancel = async () => write(admin, auction, abi, "cancelLot", [1n, (await lot(1n)).lotHash]);
+  const firstCancel = await cancel();
+  const initial = store;
+  store = sqliteHighestBidAuctionStore(join(dir, "parent.sqlite"));
+  safe = created.blockNumber - 1n;
+  latest = firstCancel.blockNumber;
+  fault = "wrong parent";
+  const bad = await create();
+  fault = "";
+  const good = await create();
+  assert.equal(good.latestBlock.parentHash, created.blockHash);
+  assert.equal(good.call.data, old.call.data);
+  safe = latest = undefined;
+  await testClient.revert({ id: afterCreation });
+  await testClient.increaseTime({ seconds: 12 });
+  const cancelled = await cancel();
+  await testClient.mine({ blocks: 5 });
+  assert.notEqual(cancelled.blockHash, firstCancel.blockHash);
+  assert.equal((await mined(created.transactionHash)).blockHash, created.blockHash);
+  await t.test("a false latest parent across a two-block gap cannot prove a cancelled creation is new", async () => {
+    if (bad.intentId) {
+      const result = await api(resume, { intentId: bad.intentId, transactionHash: created.transactionHash }, true);
+      assert.notEqual(result.status, "settled", JSON.stringify(result));
+    }
+    assert.equal(bad.status, "waiting");
+    assert.equal(bad.call, undefined);
+    assert.equal(bad.intentId, undefined);
+  });
+  await t.test("a contradictory stored parent cannot establish replacement of the receipt block", async () => {
+    const row = store.get(good.intentId)!;
+    store = sqliteHighestBidAuctionStore(join(dir, "stored-parent.sqlite"));
+    store.create({ ...row, pin: { ...row.pin, parentHash: numberToHex(1n, { size: 32 }) } });
+    const result = await api(resume, { intentId: row.intentId, transactionHash: created.transactionHash }, true);
+    assert.notEqual(result.status, "settled", JSON.stringify(result));
+    assert.equal(result.call, undefined);
+    assert.equal(store.hasTxClaim(31337, created.transactionHash), false);
+  });
+  store = initial;
   const snapshot = await testClient.snapshot();
   await stack.settle();
   safe = cancelled.blockNumber;
@@ -202,7 +246,12 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
   assert.equal(larger.step, "bid");
   const deposit = await mined(await wallet(memberA).sendTransaction({ to: auction, data: bid.call.data }));
   await write(admin, paymentToken, token, "setBlacklisted", [memberA.address, true]);
-  await write(memberB, auction, abi, "bid", [2n, expectedLotHash, memberB.address, price * 2n, 200_000n, 500, deadline]);
+  await stack.settle();
+  const winning = await api("member/highest-bid-auctions/2/bid", {
+    ...caps, enrollmentEpoch: 1, expectedLotHash, amount: String(price * 2n), deadline: String(deadline),
+  }, false, memberB);
+  assert.equal(winning.step, "bid", JSON.stringify(winning));
+  const winner = await mined(await wallet(memberB).sendTransaction({ to: auction, data: winning.call.data }));
   await write(admin, paymentToken, token, "setBlacklisted", [memberA.address, false]);
   await stack.settle();
   await t.test("an incomplete nonempty history cannot authorize a fresh send while bidding is open", async () => {
@@ -214,7 +263,29 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
   });
   await testClient.setNextBlockTimestamp({ timestamp: end + 1n });
   await stack.settle();
-  for (const issue of ["omitted", "duplicate", "wrong bidder", "misreported in both views", "wrong sender", "wrong deposit", "wrong credit"]) {
+  await t.test("a second receipt answer cannot change the credited bidder during a hashless claim", async () => {
+    fault = "changed credit";
+    const result = await api(resume, { intentId: winning.intentId }, false, memberB);
+    assert.equal(result.status, "settled", JSON.stringify(result));
+    assert.equal(result.executedTerms.refundedBidder, memberA.address);
+    assert.equal(result.executedTerms.refundedAmount, String(price));
+    assert.equal(result.executedTerms.refundMode, "credited");
+    assert.equal(store.hasTxClaim(31337, winner.transactionHash), true);
+    assert.equal((await api("highest-bid-auctions")).pendingRefund, String(price));
+  });
+  await t.test("a supplied winning hash cannot attribute a credit to a different wallet", async () => {
+    const row = originalStore.get(winning.intentId)!;
+    store = sqliteHighestBidAuctionStore(join(dir, "supplied.sqlite"));
+    store.create(row);
+    fault = "wrong credit";
+    const result = await api(resume, { intentId: winning.intentId, transactionHash: winner.transactionHash }, false, memberB);
+    assert.notEqual(result.status, "settled", JSON.stringify(result));
+    assert.equal(result.call, undefined);
+    assert.equal(store.hasTxClaim(31337, winner.transactionHash), false);
+    assert.equal((await api("highest-bid-auctions")).pendingRefund, String(price));
+  });
+  assert.ok(emptyLot);
+  for (const issue of ["cached empty lot", "omitted", "duplicate", "wrong bidder", "misreported in both views", "wrong sender", "wrong deposit", "wrong credit"]) {
     await t.test(issue + " bid evidence cannot disprove a deposit after closing", async () => {
       store = sqliteHighestBidAuctionStore(join(dir, issue + ".sqlite"));
       store.create(saved);
@@ -236,12 +307,15 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
   assert.equal(recovered.confirmedSteps[0].txHash, deposit.transactionHash);
   assert.equal((await api("highest-bid-auctions")).pendingRefund, String(price));
 
-  await t.test("a confirmed approval advances on a zero-bid listing older than the discovery window", async () => {
-    await testClient.revert({ id: beforeBids });
+  await testClient.revert({ id: beforeBids });
+  for (const count of [0, 1]) await t.test("a confirmed approval advances on an older listing with " + count + " prior bids", async () => {
+    if (count) await write(memberB, auction, abi, "bid", [
+      2n, expectedLotHash, memberB.address, price, 200_000n, 500, await stack.currentNow() + 600n,
+    ]);
     await write(memberA, paymentToken, token, "approve", [auction, 0n]);
     await testClient.mine({ blocks: 10_010, interval: 1 });
     const preview = await api("member/highest-bid-auctions/2/bid", {
-      ...caps, enrollmentEpoch: 1, expectedLotHash, amount: String(price), deadline: String(await stack.currentNow() + 600n),
+      ...caps, enrollmentEpoch: 1, expectedLotHash, amount: String(price * BigInt(count + 1)), deadline: String(await stack.currentNow() + 600n),
     });
     assert.equal(preview.step, "approveAllowance", JSON.stringify(preview));
     const approval = await mined(await wallet(memberA).sendTransaction({ to: paymentToken, data: preview.call.data }));
