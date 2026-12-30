@@ -462,3 +462,61 @@ test("withdrawal survives late authentication and restart until authoritative re
   assert.equal((await request(stale, "primary")).primary, null);
   assert.equal((await request(stale, "primary", "PUT", choice)).primary?.name, "anchor17.reef");
 });
+
+test("a PUT paused in authentication cannot restore a withdrawn choice after relink", async t => {
+  const { start, member, first, second, claim, request, duringAuth } = await fixture(t);
+  const server = await start();
+  const subject = member(first, "member", [first, second]);
+  const choice = { tld: "reef", label: "anchor19" };
+  await claim(subject, choice.label);
+  await server.syncHoldingsIndex();
+  const selected = await request(subject, "primary");
+  assert.equal(selected.primary?.name, "anchor19.reef");
+  duringAuth(async () => {
+    await server.reconcileWalletUnlink("member", [second]);
+    await server.reconcileWalletUnlink("member", [first, second]);
+    assert.equal((await request(subject, "primary")).primary, null);
+  });
+  await request(subject, "primary", "PUT", choice, 409);
+  await server.syncHoldingsIndex();
+  const cleared = await request(subject, "primary");
+  assert.equal(cleared.primary, null);
+  assert.equal(cleared.selectionRevision, selected.selectionRevision + 2);
+  await request(subject, "primary", "PUT", { ...choice, expectedSelectionRevision: selected.selectionRevision }, 409);
+  const fresh = await request(subject, "primary", "PUT", { ...choice, expectedSelectionRevision: cleared.selectionRevision });
+  assert.equal(fresh.primary?.name, "anchor19.reef");
+  assert.equal(fresh.selectionRevision, cleared.selectionRevision + 1);
+});
+
+test("a first PUT at revision zero cannot cross unlink and relink during the wallet check", async t => {
+  const { start, member, first, second, claim, request } = await fixture(t);
+  let armed = false;
+  const server = await start(async (id, wallet) => {
+    if (armed) {
+      armed = false;
+      await server.reconcileWalletUnlink("member", [second]);
+      await server.reconcileWalletUnlink("member", [first, second]);
+    }
+    return id === "member" && wallet === first;
+  });
+  const subject = member(first, "member", [first, second]);
+  const choice = { tld: "reef", label: "anchor20" };
+  await claim(subject, choice.label, "reef", false);
+  await server.syncHoldingsIndex();
+  assert.equal((await request(subject, "primary")).selectionRevision, 0);
+  armed = true;
+  await request(subject, "primary", "PUT", { ...choice, expectedSelectionRevision: 0 }, 409);
+  assert.equal(armed, false);
+  const restarted = await start();
+  await restarted.syncHoldingsIndex();
+  const cleared = await request(subject, "primary");
+  assert.equal(cleared.primary, null);
+  assert.equal(cleared.selectionRevision, 2);
+  await request(subject, "primary", "PUT", choice, 409);
+  await restarted.reconcileWalletUnlink("member", [second, first, second]);
+  await restarted.reconcileWalletUnlink("other", []);
+  assert.deepEqual(await request(subject, "primary"), cleared);
+  const fresh = await request(subject, "primary", "PUT", { ...choice, expectedSelectionRevision: cleared.selectionRevision });
+  assert.equal(fresh.primary?.name, "anchor20.reef");
+  assert.equal((await request(subject, "primary")).primary?.name, "anchor20.reef");
+});
