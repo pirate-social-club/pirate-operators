@@ -1967,3 +1967,164 @@ test("stalled Refresh comments shows usable Retry comments at 35s, keeps draft, 
     vi.useRealTimers();
   }
 });
+
+test("stalled first load frees at 35s with Retry comments, ignores late reply, and recovers on next read", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    let reads = 0;
+    let resolveFirst!: () => void;
+    const writes: Record<string, unknown>[] = [];
+    const transport: typeof fetch = async (_path, options) => {
+      if (options?.method === "POST") {
+        writes.push(JSON.parse(String(options.body)));
+        return Response.json({});
+      }
+      reads++;
+      if (reads === 1) {
+        await new Promise<void>(resolve => { resolveFirst = resolve; });
+        return Response.json({
+          communityId, postId, viewer: { authorId, access: "verified" },
+          score: 999, viewerVote: null, voteVersion: 0,
+          comments: [{ id: "e".repeat(64), parentId: null, authorId, handle: "crew", body: "Stale first load",
+            createdAt: 1800000000000, score: 0, viewerVote: null, voteVersion: 0, moderation: null }],
+          commentCount: 1, nextCursor: null,
+        });
+      }
+      return Response.json({
+        communityId, postId, viewer: { authorId, access: "verified" },
+        score: 4, viewerVote: null, voteVersion: 0,
+        comments: [{ id: "b".repeat(64), parentId: null, authorId, handle: "crew", body: "Recovered row",
+          createdAt: 1800000000000, score: 4, viewerVote: null, voteVersion: 0, moderation: null }],
+        commentCount: 1, nextCursor: null,
+      });
+    };
+    vi.stubGlobal("fetch", transport);
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => (
+      <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+        feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+        study karaoke publisher={false} canSignIn rewards={false} offers={null}
+        session={{ authorId, csrf: "csrf-1" } as CommunitySessionView}
+        context={() => { throw new Error("unexpected feature"); }}
+        onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+    ), host);
+    const button = (label: string) => [...host.querySelectorAll<HTMLButtonElement>("button")]
+      .find(b => (b.getAttribute("aria-label") ?? b.textContent?.trim()) === label);
+    const input = () => host.querySelector<HTMLInputElement>('input[aria-label="Add a comment"]');
+
+    await vi.waitFor(() => expect(reads).toBe(1));
+    await vi.advanceTimersByTimeAsync(35_000);
+    flush();
+    expect(button("Retry comments")?.disabled).toBe(false);
+    expect(host.textContent).toContain("Couldn’t load comments.");
+
+    resolveFirst();
+    await Promise.resolve();
+    await Promise.resolve();
+    flush();
+    expect(host.textContent).not.toContain("Stale first load");
+    expect(button("Retry comments")?.disabled).toBe(false);
+
+    button("Retry comments")!.click();
+    await vi.waitFor(() => expect(host.textContent).toContain("Recovered row"));
+    await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+    expect(writes).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("stalled persisted pageshow replacement read after cancelled scan frees at 35s, keeps draft, and ignores late replies", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    let reads = 0;
+    const writes: Record<string, unknown>[] = [];
+    const lateResolvers: (() => void)[] = [];
+    const existingComment = {
+      id: "b".repeat(64), parentId: null, authorId, handle: "crew", body: "Visible row",
+      createdAt: 1800000000000, score: 6, viewerVote: null, voteVersion: 0, moderation: null,
+    };
+    const transport: typeof fetch = async (_path, options) => {
+      if (options?.method === "POST") {
+        const body = JSON.parse(String(options.body));
+        if (body.verification === "open") return Response.json({ state: "pending", launchUrl: "veros://verify?action=verify" });
+        if (body.verification === "poll") return Response.json({ state: "pending" });
+        if (body.verification === "cancel") return Response.json({ state: "cancelled" });
+        writes.push(body);
+        return Response.json({ requestId: body.requestId, targetId: "c".repeat(64) });
+      }
+      reads++;
+      if (reads === 2 || reads === 3) {
+        await new Promise<void>(resolve => { lateResolvers.push(resolve); });
+        return Response.json({
+          communityId, postId, viewer: { authorId, access: "verified" },
+          score: 999, viewerVote: null, voteVersion: 0,
+          comments: [{ ...existingComment, id: "e".repeat(64), body: "Stale bfcache read" }],
+          commentCount: 1, nextCursor: null,
+        });
+      }
+      return Response.json({
+        communityId, postId, viewer: { authorId, access: reads === 1 ? "verify" : "verified" },
+        score: reads === 1 ? 6 : 11, viewerVote: null, voteVersion: 0,
+        comments: [existingComment], commentCount: 1, nextCursor: null,
+      });
+    };
+    vi.stubGlobal("fetch", transport);
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => {
+      const verification = createSongVerification({ device: "android", transport, simulateOpenApp: () => {} });
+      return <>
+        <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+          feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+          study karaoke publisher={false} canSignIn rewards={false} offers={null}
+          session={{ authorId, csrf: "csrf-1" } as CommunitySessionView}
+          integrations={{ version: 1, verifySongEngagement: verification.verify }}
+          context={() => { throw new Error("unexpected feature"); }}
+          onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+        <verification.Sheet />
+      </>;
+    }, host);
+    const button = (label: string) => [...host.querySelectorAll<HTMLButtonElement>("button")]
+      .find(b => (b.getAttribute("aria-label") ?? b.textContent?.trim()) === label);
+    const input = () => host.querySelector<HTMLInputElement>('input[aria-label="Add a comment"]');
+
+    await vi.waitFor(() => expect(host.textContent).toContain("Visible row"));
+    await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+    input()!.value = "Keep bfcache draft";
+    input()!.dispatchEvent(new Event("input", { bubbles: true }));
+    await vi.waitFor(() => expect(button("Send comment")?.disabled).toBe(false));
+    input()!.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).not.toBeNull());
+
+    // Cancel scan -> read 2 hangs -> persisted pagehide + pageshow starts replacement read 3, which also hangs.
+    const back = [...document.querySelector('[role="dialog"]')!.querySelectorAll<HTMLButtonElement>("button")]
+      .find(b => b.textContent?.trim() === "Back");
+    back!.click();
+    await vi.waitFor(() => expect(reads).toBe(2));
+    window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+    window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+    await vi.waitFor(() => expect(reads).toBe(3));
+
+    await vi.advanceTimersByTimeAsync(35_000);
+    flush();
+    expect(host.textContent).not.toContain("Visible row");
+    expect(button("Retry comments")?.disabled).toBe(false);
+    expect(host.textContent).toContain("Couldn’t load comments.");
+
+    while (lateResolvers.length) lateResolvers.shift()!();
+    await Promise.resolve();
+    await Promise.resolve();
+    flush();
+    expect(host.textContent).not.toContain("Stale bfcache read");
+    expect(button("Retry comments")?.disabled).toBe(false);
+
+    button("Retry comments")!.click();
+    await vi.waitFor(() => expect(host.textContent).toContain("Visible row"));
+    await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+    expect(input()!.value).toBe("Keep bfcache draft");
+    expect(host.textContent).toContain("11");
+    expect(writes).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
