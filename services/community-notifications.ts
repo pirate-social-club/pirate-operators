@@ -9,6 +9,7 @@ import { dancesToReview, reviewedDances } from "../packages/dance/store.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import { RewardStore } from "../packages/rewards/store.ts";
 import type { StoredMedia } from "./community-media.ts";
+import { lateWithdrawnSongPinRemovals } from "./early-pin-removal.ts";
 import { songChangeKey } from "./song-changes.ts";
 import { discussionHoldKey } from "./song-thread.ts";
 
@@ -33,6 +34,7 @@ const WARNINGS: ReadonlySet<CommunityNotification["kind"]> = new Set([
   "prize_claimed", "prize_claimed_at_site", "site_job_failing",
   "dances_waiting", "dances_waiting_at_site", "posting_funds_low", "speech_refused",
   "storage_plan_full", "storage_waiting", "song_check_waiting", "phone_certificate_late",
+  "song_removal_impossible",
 ]);
 
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
@@ -195,7 +197,7 @@ export async function communityNotificationsApi(
       ports.rewards !== null &&
       wallet === ports.rewards.operatorWallet.toLowerCase() &&
       (!named || operator);
-  const [prizes, claimedPrizes, dances, videos, removals, waiting, songFunds, videoFunds, speechAt, storageFullAt, rawStorageWaitAt, songCheckAt, phoneLateAt, comments] =
+  const [prizes, claimedPrizes, dances, videos, removals, songRemovals, waiting, songFunds, videoFunds, speechAt, storageFullAt, rawStorageWaitAt, songCheckAt, phoneLateAt, comments] =
     await Promise.all([
       rewardStore ? rewardStore.claimable(session.account_id, wallet, now, LIMIT) : [],
       rewardStore && rewardsOperator ? rewardStore.claimedUnpaid(CLAIMED_UNPAID_LIMIT) : [],
@@ -204,6 +206,7 @@ export async function communityNotificationsApi(
         : [],
       media ? media.failedVideos(session.account_id, LIMIT) : [],
       operator && media ? media.lateRemovals(late, LIMIT) : [],
+      operator ? lateWithdrawnSongPinRemovals(db, context.communityId, late, LIMIT) : [],
       operator && ports.dance ? dancesToReview(db, context.communityId, session.account_id, now, DANCE_ENDS_SOON_MS) : null,
       operator ? songsWaitingForFunds(db, context.communityId, late) : null,
       operator && media ? media.waitingForFunds(late) : null,
@@ -279,6 +282,12 @@ export async function communityNotificationsApi(
     }),
     ...(operator ? removals : []).map(({ id, at }) => ({
       kind: "removal_unfinished" as const,
+      id,
+      at,
+    })),
+    ...(operator ? songRemovals : []).map(({ id, at, state }) => ({
+      kind: (state === "impossible" ? "song_removal_impossible" : "song_removal_unfinished") as
+        "song_removal_impossible" | "song_removal_unfinished",
       id,
       at,
     })),

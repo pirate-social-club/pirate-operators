@@ -2733,12 +2733,14 @@ async function communityFetchBusiness(
         phoneCertificateLate: pinDisk
           ? async () => (await pinDisk())?.phoneCertificateLateAt ?? null
           : undefined,
+        knownController: () => lastController.get(context.communityId),
         // While the chain cannot be read, its last known owner is still told so.
         controller: async () => (await configuration().catch((error: unknown) => {
           const controller = lastController.get(context.communityId);
           if (controller) return { controller };
           throw error;
         })).controller,
+        publisher: async () => (await configuration()).publisher,
         now: ports.now,
       });
       for (const [name, value] of security) listed.headers.set(name, value);

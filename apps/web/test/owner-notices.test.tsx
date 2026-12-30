@@ -182,6 +182,47 @@ test("posting_funds_low shows the posting account address with a Copy button, da
   );
 });
 
+test("withdrawn song file removal notices render in English and Arabic RTL without dead links or false retry promises", async () => {
+  const songRemovalItems: CommunityNotification[] = [
+    { kind: "song_removal_unfinished", id: "song-unpin:0x1", at: Date.now() - 60_000 },
+    { kind: "song_removal_impossible", id: "song-unpin:0x2", at: Date.now() - 120_000 },
+  ];
+  vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: songRemovalItems }));
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} namedPage />, host);
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(2));
+
+  const enRows = Array.from(host.querySelectorAll("li"));
+  expect(enRows[0]!.querySelector("a")?.getAttribute("href")).toBeNull();
+  expect(enRows[1]!.querySelector("a")?.getAttribute("href")).toBeNull();
+  const enTexts = enRows.map((li) => noticeText(li.querySelector("span.flex-1")!));
+  expect(enTexts).toEqual([
+    "A withdrawn song is gone from this site, but its files are not yet removed from storage. The site is still trying.",
+    "A withdrawn song’s files cannot be removed from storage. Write to us.",
+  ]);
+  for (const text of enTexts) {
+    expect(text.toLowerCase()).toContain("song");
+    expect(text.toLowerCase()).not.toContain("video");
+  }
+  expect(enTexts[1]!.toLowerCase()).not.toContain("trying");
+
+  dispose();
+  dispose = undefined;
+  host.replaceChildren();
+  history.replaceState(null, "", "/?lang=ar");
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} namedPage />, host);
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(2));
+
+  const arLabels = Array.from(host.querySelectorAll('li span[lang="ar"][dir="rtl"]'));
+  expect(arLabels.length).toBe(2);
+  const arTexts = arLabels.map(noticeText);
+  expect(arTexts).toEqual([
+    "أُزيلت أغنية مسحوبة من هذا الموقع، لكن ملفاتها لم تُحذف من التخزين بعد. لا يزال الموقع يحاول.",
+    "لا يمكن حذف ملفات أغنية مسحوبة من التخزين. راسلنا.",
+  ]);
+  expect(arTexts[1]).not.toContain("يحاول");
+});
+
 test("owner bell shows words for known job failure reasons and keeps raw code for unknown ones in English and Arabic", async () => {
   const reasonItems = () => [
     {

@@ -176,6 +176,10 @@ const ownerNotices = {
       "Couldn’t check the last backup. Ask your server operator.",
     live_disk_full:
       "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server.",
+    song_removal_unfinished:
+      "A withdrawn song is gone from this site, but its files are not yet removed from storage. The site is still trying.",
+    song_removal_impossible:
+      "A withdrawn song’s files cannot be removed from storage. Write to us.",
   },
   ar: {
     post_room_low:
@@ -194,6 +198,10 @@ const ownerNotices = {
       "تعذّر التحقّق من آخر نسخة احتياطية. اسأل مشغّل الخادم.",
     live_disk_full:
       "لا يمكن لأحد الدفع لبث مباشر لأن قرص كاتب تخزين البث ممتلئ؛ أفرغ مساحة على الخادم.",
+    song_removal_unfinished:
+      "أُزيلت أغنية مسحوبة من هذا الموقع، لكن ملفاتها لم تُحذف من التخزين بعد. لا يزال الموقع يحاول.",
+    song_removal_impossible:
+      "لا يمكن حذف ملفات أغنية مسحوبة من التخزين. راسلنا.",
   },
 } as const;
 
@@ -342,6 +350,10 @@ function notificationList(props: NotificationsProps, { communityId, authorId }: 
         tone: "problem",
         text: "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.",
       };
+    if (item.kind === "song_removal_unfinished")
+      return { ...shared, tone: "problem", text: notices.song_removal_unfinished };
+    if (item.kind === "song_removal_impossible")
+      return { ...shared, tone: "problem", text: notices.song_removal_impossible };
     if (item.kind === "dances_waiting" || item.kind === "dances_waiting_at_site") {
       const atSite = namedPage || item.kind === "dances_waiting_at_site";
       const days = Math.floor((item.firstEndsAt - Date.now()) / 86_400_000);

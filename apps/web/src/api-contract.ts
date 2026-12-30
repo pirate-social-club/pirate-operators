@@ -31,6 +31,10 @@ export type CommunityNotification = Readonly<{ id: string; at: number }> &
     | Readonly<{ kind: "site_job_failing"; job: MaintenanceJob; reason?: string; account?: string }>
     /** Only for the operator: gone here, not yet from storage or the chain. */
     | Readonly<{ kind: "removal_unfinished" }>
+    /** Only for the operator: a withdrawn song is gone here, still trying to remove its files from storage. */
+    | Readonly<{ kind: "song_removal_unfinished" }>
+    /** Only for the operator: a withdrawn song's files cannot be removed from storage. */
+    | Readonly<{ kind: "song_removal_impossible" }>
     /** Only for the operator. A dance that nobody judges by `firstEndsAt` expires.
      * `id` is a time in ms: only a later one than was shown is new.
      * `dances_waiting_at_site` is sent on `.eth` requests so older `.eth` pages

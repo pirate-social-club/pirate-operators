@@ -2249,4 +2249,224 @@ test("owner and prize notices reach the owner at the .eth page by the owner-mode
   assert.deepEqual(((await canonicalOther.json()) as CommunityNotifications).items, [
     { kind: "prize_claimed", id: "credit-eth", at: settledAt, amountAtomic: "7000000", tokenDecimals: 6 },
   ]);
+
+  // Withdrawn song file removals surface to the owner at .eth as retrying or impossible,
+  // never to members or blocked owners, and clear as soon as the files are gone.
+  const withdrawnPostId = h("post-eth-funds");
+  const songStateKey = `publicSong:${COMMUNITY_ID}:${withdrawnPostId}`;
+  await db
+    .prepare(
+      `INSERT INTO external_operations(
+        operation_id,job_id,step,request_hash,request_json,status,started_at,completed_at
+      ) VALUES(?,?,?,?,?,?,?,?)`,
+    )
+    .bind("op-eth-pin-audio", "job-eth-funds", "pin_audio", h("op-req"), "{}", "confirmed", songFundsAt, songFundsAt)
+    .run();
+  const unpinFailedAt = baseNow - 6 * MINUTE;
+  await db
+    .prepare("INSERT INTO karaoke_state(key,value,updated_at) VALUES(?,?,?)")
+    .bind(songStateKey, JSON.stringify({ withdrawnAt: baseNow - 20 * MINUTE, unpinFailedAt }), baseNow)
+    .run();
+  const retryingOwner = await readNamed(owner, { withWarnings: false });
+  assert.deepEqual(retryingOwner.items, [
+    { kind: "prize_claimed_at_site", id: "credit-eth", at: settledAt, amountAtomic: "7000000", tokenDecimals: 6 },
+    { kind: "posting_funds_low", id: String(songFundsAt), at: songFundsAt, account: getAddress(publisherAccount.address) },
+    { kind: "song_removal_unfinished", id: `song-unpin:${withdrawnPostId}`, at: unpinFailedAt },
+  ]);
+  assert.deepEqual((await readNamed(member, { withWarnings: false })).items, []);
+  assert.deepEqual((await readNamed(owner, { blocked: true, withWarnings: false })).items, []);
+
+  // Once the files are marked unpinned, the retrying notice disappears at once.
+  await db
+    .prepare("UPDATE karaoke_state SET value=json_set(value,'$.unpinned_pin_audio',?) WHERE key=?")
+    .bind(baseNow, songStateKey)
+    .run();
+  assert.equal(
+    (await readNamed(owner, { withWarnings: false })).items.some((item) => item.kind === "song_removal_unfinished"),
+    false,
+  );
+
+  // An impossible removal emits song_removal_impossible to the owner at .eth only.
+  const unpinImpossibleAt = baseNow - 4 * MINUTE;
+  await db
+    .prepare("UPDATE karaoke_state SET value=? WHERE key=?")
+    .bind(JSON.stringify({ withdrawnAt: baseNow - 20 * MINUTE, unpinImpossibleAt }), songStateKey)
+    .run();
+  const impossibleOwner = await readNamed(owner, { withWarnings: false });
+  assert.deepEqual(
+    impossibleOwner.items.find((item) => item.kind === "song_removal_impossible"),
+    { kind: "song_removal_impossible", id: `song-unpin:${withdrawnPostId}`, at: unpinImpossibleAt },
+  );
+  assert.deepEqual((await readNamed(member, { withWarnings: false })).items, []);
+});
+
+test("mounted /api/notifications wires live publisher without cached fallback and skips configuration() for ordinary members via knownController", async (t) => {
+  const runtime = await communityRuntime({ installed: true });
+  t.after(() => runtime.dispose());
+  const { db, media } = runtime;
+  const context: AuthContext = { communityId: COMMUNITY_ID, origin: ORIGIN };
+  const clock = Date.now();
+  const owner = await signIn(db, context, controllerAccount, clock);
+  const member = await signIn(db, context, memberAccount, clock);
+  const oldPublisher = privateKeyToAccount(h("mounted-old-publisher"));
+
+  const songFundsAt = clock - 15 * MINUTE;
+  await db
+    .prepare(
+      `INSERT INTO media_submissions(
+        submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
+        metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
+        object_key,upload_state,created_at,sealed_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    )
+    .bind(
+      "sub-mounted-funds",
+      member.accountId,
+      publicId(),
+      h("post-mounted-funds"),
+      "idem-mounted-funds",
+      h("req-mounted-funds"),
+      "{}",
+      member.wallet,
+      "{}",
+      h("audio-mounted-funds"),
+      1024,
+      "uploads/mounted-funds.mp3",
+      "sealed",
+      songFundsAt,
+      songFundsAt,
+    )
+    .run();
+  await db
+    .prepare(
+      `INSERT INTO publication_jobs(
+        job_id,submission_id,input_hash,authority_json,phase,progress_json,
+        due_at,error_code,created_at,updated_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+    )
+    .bind(
+      "job-mounted-funds",
+      "sub-mounted-funds",
+      h("in-mounted-funds"),
+      JSON.stringify({ communityId: COMMUNITY_ID, publisher: oldPublisher.address.toLowerCase() }),
+      "publication",
+      "{}",
+      songFundsAt,
+      "publication_publisher_balance_low",
+      songFundsAt,
+      songFundsAt,
+    )
+    .run();
+
+  const deployment = validateCommunityDeploymentProfile({
+    schema: "pirate.community-deployment/2",
+    name: "Mounted wiring test",
+    planId: "a".repeat(64),
+    postingPeriod: "2026-12",
+    origin: ORIGIN,
+    managedOrigin: "https://managed.example",
+    rpcUrl: "http://127.0.0.1:8545",
+    directoryProfile: web2ProfileDocument({
+      schema: "pirate.web2-directory/3",
+      chainId: 6343,
+      directory: "0x0000000000000000000000000000000000000010" as Address,
+      directoryCodeHash: directoryV3Build.runtimeCodeHash,
+      directoryAbiSha256: directoryV3Build.abiSha256,
+      sourceCommit: "b".repeat(40),
+      deploymentBlock: 1n,
+      communityKey: COMMUNITY_KEY,
+      communityId: COMMUNITY_ID,
+      installationId: h("install-mounted-wiring"),
+    }),
+    posts: {
+      address: "0x0000000000000000000000000000000000000011" as Address,
+      runtimeCodeHash: h("posts-code"),
+      deploymentBlock: "1",
+    },
+    freshness: { maxSafeBlockAgeSeconds: "300" },
+    ipfsGateways: ["https://ipfs.example"],
+  });
+  assert(isWeb2Deployment(deployment));
+  const recognition = {
+    schema: "pirate.recognition-profile/1" as const,
+    namespace: h("ns"),
+    origin: "https://recognition.example",
+    signer: "0x0000000000000000000000000000000000000012" as Address,
+    providerBindingSha256: h("provider"),
+  };
+  const mountedConfig = parseWeb2Configuration({
+    schema: "pirate.community-config/4",
+    chainId: 6343,
+    directory: deployment.directoryProfile.directory,
+    communityKey: deployment.directoryProfile.communityKey,
+    communityId: COMMUNITY_ID,
+    installationId: deployment.directoryProfile.installationId,
+    configurationRevision: 1,
+    postsContract: deployment.posts.address,
+    controller: owner.wallet,
+    publisher: publisherAccount.address.toLowerCase() as Address,
+    operatorPayments: "0x0000000000000000000000000000000000000000" as Address,
+    learningRecords: "0x0000000000000000000000000000000000000013" as Address,
+    app: { origin: ORIGIN, label: "Mounted wiring test" },
+    feed: { endpoint: `${ORIGIN}/api/feed`, signingKeyId: "fixture" },
+    policies: {
+      admission: { version: CATALOG_OWNER_POLICY_VERSION, sha256: CATALOG_OWNER_POLICY_HASH },
+      moderationSigner: "0x0000000000000000000000000000000000000014" as Address,
+      recognition: { ...recognition, sha256: hashJson(recognition) },
+    },
+    publisherRevocations: [],
+  });
+
+  let configCalls = 0;
+  let configDown = false;
+  const ask = (cookie: string) =>
+    communityFetch(
+      new Request(`${ORIGIN}/api/notifications`, { headers: { cookie } }),
+      {
+        DB: db,
+        MEDIA: media,
+        JOBS: { send: async () => {} },
+        ASSETS: { fetch: async () => new Response("fixture") },
+        COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(deployment),
+      } as unknown as CommunityEnv,
+      {
+        deployment,
+        configuration: async () => {
+          configCalls++;
+          if (configDown) throw new Error("rpc_down");
+          return mountedConfig;
+        },
+        freshConfiguration: async () => mountedConfig,
+        verifyLogin: verifyLoginOffline,
+        creatorHealth: async () => false,
+        now: () => clock,
+      },
+    );
+
+  // Owner gets the live publisher from configuration() (never oldPublisher), and populates lastController.
+  const ownerOk = await ask(owner.cookie);
+  assert.equal(ownerOk.status, 200);
+  assert.deepEqual(((await ownerOk.json()) as CommunityNotifications).items, [
+    {
+      kind: "posting_funds_low",
+      id: String(songFundsAt),
+      at: songFundsAt,
+      account: getAddress(publisherAccount.address),
+    },
+  ]);
+
+  // Ordinary member makes zero configuration() calls once lastController is known, even while a warning is active.
+  const callsBeforeMember = configCalls;
+  const memberRes = await ask(member.cookie);
+  assert.equal(memberRes.status, 200);
+  assert.deepEqual(((await memberRes.json()) as CommunityNotifications).items, []);
+  assert.equal(configCalls, callsBeforeMember, "ordinary member must not call configuration()");
+
+  // When configuration() fails, controller falls back to lastController, but publisher has no cached fallback so account is omitted.
+  configDown = true;
+  const ownerDown = await ask(owner.cookie);
+  assert.equal(ownerDown.status, 200);
+  assert.deepEqual(((await ownerDown.json()) as CommunityNotifications).items, [
+    { kind: "posting_funds_low", id: String(songFundsAt), at: songFundsAt },
+  ]);
 });
