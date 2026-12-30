@@ -2867,6 +2867,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
 
   test("22. Done closes the Saved dialog and unlocks the page so Save is usable again", async () => {
     const secondPlanId = "0x2222222222222222222222222222222222222222222222222222222222222222";
+    const secondTxHash = "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
     let royaltyBps = 250;
     let previewCalls = 0;
     const fetchDone = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -2887,7 +2888,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
           planId: previewCalls === 1 ? PLAN_ID : secondPlanId,
           completed: 1,
           effects: [{ method: "setRoyaltyBps" }],
-          confirmed: [{ hashTx: previewCalls === 1 ? TX_HASH_1 : TX_HASH_2 }],
+          confirmed: [{ hashTx: previewCalls === 1 ? TX_HASH_1 : secondTxHash }],
         });
       }
       return jsonResponse({ error: "not_found" }, 404);
