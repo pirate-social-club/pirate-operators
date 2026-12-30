@@ -331,3 +331,32 @@ test("a typed international suffix selects the enrolled DNS spelling independent
   expect(requests.at(-1)!.searchParams.get("tld")).toBe("xn--fiqs8s");
   await wait("9007199254740993.000000000000000001");
 });
+
+test.each([
+  ["x.ΟΣ", "xn--0xag", "Reserved"],
+  ["x. ΟΣ.", "xn--0xag", "Reserved"],
+  ["x.οσ", "xn--0xai", "Taken"],
+])("the typed suffix in %s selects its exact enrollment before DNS conversion", async (input, tld, status) => {
+  const ordinary = { tld: "xn--0xai", enrollmentEpoch: 13 };
+  const final = { tld: "xn--0xag", enrollmentEpoch: 12 };
+  mount(url => {
+    const target = url.searchParams.get("tld") === ordinary.tld ? ordinary : final;
+    if (url.pathname.endsWith("listings")) return json({ ...page, ...target });
+    return json({ ...pin, ...target, label: "x", shownName: "x." + target.tld, paymentTokenDecimals: 18,
+      status: target === ordinary ? "taken" : "reserved" });
+  }, [ordinary, final]);
+  await wait("No names are listed");
+  search(input);
+  const reads = requests.filter(url => url.pathname === "/api/pirate-names/member/store/terms");
+  expect(reads.map(url => Object.fromEntries(url.searchParams))).toEqual([{ tld, label: "x", signerWallet: wallet, years: "1" }]);
+  await wait(status);
+  expect(text()).toContain("x." + tld);
+});
+
+test("a missing final-sigma enrollment cannot fall back to the ordinary-sigma suffix", async () => {
+  const ordinary = { tld: "xn--0xai", enrollmentEpoch: 13 };
+  mount(() => json({ ...page, ...ordinary }), [ordinary]);
+  search("x.ΟΣ");
+  expect(requests.some(url => url.pathname.endsWith("/terms"))).toBe(false);
+  expect(text()).toContain("Use letters");
+});
