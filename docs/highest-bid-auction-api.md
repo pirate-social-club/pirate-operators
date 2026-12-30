@@ -1,6 +1,6 @@
 # Highest-Bid `$USDm` Auction Server API (V5)
 
-This document summarizes the unmounted server API for `SharedNameHighestBidAuctionV5`, pinned to `pirate-registry` PR #8 (`36b525716207a6943b141e12fa5026d3530f2609`, tree `5df9d544498dcdefa68c8c5a662ab347f89cb76d`) via `fixtures/hns-v5-highest-bid-auction-artifact.json`.
+This document summarizes the unmounted server API for `SharedNameHighestBidAuctionV5`, pinned to `pirate-registry` PR #8 (`f47d89f9828afecab2b895b908815567682b3a60`, tree `e298602e5ee751afa36222d2285aabbd1814ec81`) via `fixtures/hns-v5-highest-bid-auction-artifact.json`.
 
 ## Modules
 

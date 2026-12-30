@@ -79,10 +79,10 @@ contract TestUSDm18 {
 
 test("Highest-bid auction V5 API: full lifecycle, anti-sniping, settleTo, refundExpiredTo, waiting vs paidNothing, reorg, and 18-decimal + RefundCredited -> claimRefund", { timeout: 180_000 }, async (t) => {
   // 1. Verify vendored artifact provenance & sizes from pirate-registry PR #8.
-  assert.equal(v5HighestBidAuctionArtifact.provenance.commit, "36b525716207a6943b141e12fa5026d3530f2609");
-  assert.equal(v5HighestBidAuctionArtifact.provenance.tree, "5df9d544498dcdefa68c8c5a662ab347f89cb76d");
-  assert.equal(sharedHighestBidAuctionV5Build.initCodeBytes, 18446);
-  assert.equal(sharedHighestBidAuctionV5Build.runtimeBytes, 17386);
+  assert.equal(v5HighestBidAuctionArtifact.provenance.commit, "f47d89f9828afecab2b895b908815567682b3a60");
+  assert.equal(v5HighestBidAuctionArtifact.provenance.tree, "e298602e5ee751afa36222d2285aabbd1814ec81");
+  assert.equal(sharedHighestBidAuctionV5Build.initCodeBytes, 18790);
+  assert.equal(sharedHighestBidAuctionV5Build.runtimeBytes, 17730);
 
   const stack = await startLocalV4Stack();
   t.after(() => stack.dispose());
