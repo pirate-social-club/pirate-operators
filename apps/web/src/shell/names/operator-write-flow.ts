@@ -952,6 +952,17 @@ export class OperatorWriteController {
     }
   }
 
+  /** Reconcile a matching null-hash current attempt with its returned hash without ever touching another attempt. */
+  private reconcileCurrentAttemptHash(
+    tld: string,
+    expectedAttemptId: string,
+    transactionHash: string,
+  ): void {
+    const current = this.readCurrentAttempt(tld);
+    if (!current || current.attemptId !== expectedAttemptId || current.transactionHash !== null) return;
+    this.writeCurrentAttemptDurable({ ...current, transactionHash });
+  }
+
   private readDeliveries(tld: string): OperatorPendingHashDelivery[] {
     let stored: OperatorPendingHashDelivery[] = [];
     try {
@@ -1054,6 +1065,12 @@ export class OperatorWriteController {
         (res.status === "waiting" && res.reason !== "source_unavailable") ||
         (res.status === "ready" && res.completed > stillPending.stepIndex)
       ) {
+        if (res.status === "waiting") {
+          // Ensure a matching null-hash current record keeps the acknowledged hash before retiring delivery!
+          this.reconcileCurrentAttemptHash(item.tld, item.attemptId, stillPending.transactionHash);
+        } else if (res.status === "complete" || res.status === "noop") {
+          this.removeCurrentAttempt(item.tld, item.attemptId);
+        }
         this.removeDelivery(item.tld, item.attemptId);
         this.deliveryAttempts.delete(item.tld);
         return "done";
@@ -1988,8 +2005,10 @@ export class OperatorWriteController {
     const isStillActiveRun = this.isActiveRun(s, run) && s.activeAttemptId === attemptId;
 
     if (sendResult.status === "sent") {
-      // Golden invariant (Clarification B) & Finding 6: an older/unmounted run can ONLY enqueue delivery!
+      // Golden invariant (Clarification B) & Finding 6: an older/unmounted run enqueues delivery
+      // and reconciles ONLY its own matching null-hash current record (never another attempt!).
       if (!isStillActiveRun) {
+        this.reconcileCurrentAttemptHash(s.tld, attemptId, sendResult.transactionHash);
         const deliveryEntry: OperatorPendingHashDelivery = {
           attemptId,
           tld: s.tld,

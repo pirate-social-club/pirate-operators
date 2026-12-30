@@ -2077,11 +2077,32 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     for (const d of disposers) d();
     disposers = [];
     document.body.replaceChildren();
-    // Wallet resolves with hash AFTER unmount -> MUST submit to write-resume and remove on 200 ack!
+    // Wallet resolves with hash AFTER unmount -> MUST submit to write-resume, remove delivery on 200 ack,
+    // AND reconcile the matching null-hash current record so remount stays in `saving` with its hash (NEVER `Save again`)!
     resolveUnmountWallet({ status: "sent", transactionHash: TX_HASH_1 });
     await settle();
     expect(deliveredAfterUnmount).toEqual([{ planId: PLAN_ID, transactionHash: TX_HASH_1 }]);
     expect(unmountStorage.getItem(writeDeliveryQueueKey("harbor"))).toBeNull();
+    expect(unmountStorage.getItem(writeStorageKey("harbor"))).toContain(TX_HASH_1);
+
+    // Remount with the actual storage BEFORE any manual cleanup -> stays saving with TX_HASH_1, never offers Save again!
+    const hostRemountAfterUnmount = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchUnmount }),
+      wallet: makeWallet().wallet,
+      writeStorage: unmountStorage,
+      initialView: { page: "tld", tld: "harbor" },
+    });
+    findButtonByText(hostRemountAfterUnmount, /Saving…/u).click();
+    await settle();
+    expect(document.body.textContent).toContain("Saving…");
+    expect(document.body.textContent).not.toContain("Save again");
+    expect(deliveredAfterUnmount).toEqual([
+      { planId: PLAN_ID, transactionHash: TX_HASH_1 },
+      { planId: PLAN_ID, transactionHash: TX_HASH_1 },
+    ]);
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
 
     // Post-unmount definite 4001 refusal -> MUST clear owned wallet lease!
     unmountStorage.removeItem(writeStorageKey("harbor"));
