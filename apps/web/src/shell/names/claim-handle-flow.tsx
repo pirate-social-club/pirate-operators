@@ -411,7 +411,10 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
       .catch((error: unknown) => {
         if (disposed || !active || runId !== sessionRunId) return;
         if (error instanceof MemberNamesError && error.code === "aborted") return;
-        fail(true);
+        // Transient /mine read error: retry after a pause instead of reporting a possible replacement as failed.
+        pollTimer = setTimeout(() => {
+          handleObservedExpired(expired, runId);
+        }, pollIntervalMs());
       });
   };
 
@@ -711,7 +714,9 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   const maybeAutoSelectAvailableTld = (nextStates: Record<string, TldQuoteState>) => {
     if (userPickedTld) return;
     const currentTld = untrack(selectedTld);
-    if (currentTld && nextStates[currentTld]?.answer.kind === "available") return;
+    // Stay until this TLD has answered: the fastest answer must not move the choice.
+    const current = nextStates[currentTld]?.answer.kind;
+    if (current === "available" || current === "checking") return;
     const availableTld = wireTldNames().find((wireTld) => nextStates[wireTld]?.answer.kind === "available");
     if (availableTld) setSelectedTld(availableTld);
   };
@@ -767,10 +772,11 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
               error instanceof MemberNamesError && error.status === 422 && error.code === "invalid_label"
                 ? classifyInvalidLabel(targetLabel)
                 : { kind: "unchecked" };
-            setQuoteStates((prev) => ({
-              ...prev,
-              [wireTld]: { forLabel: targetLabel, answer, renewal: "0" },
-            }));
+            setQuoteStates((prev) => {
+              const next = { ...prev, [wireTld]: { forLabel: targetLabel, answer, renewal: "0" } };
+              maybeAutoSelectAvailableTld(next);
+              return next;
+            });
           });
       }
     };
