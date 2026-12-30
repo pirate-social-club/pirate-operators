@@ -1,13 +1,14 @@
 // Planned. Claiming a handle with more than one TLD, after Paper Names/Claim
 // (a2R3C). The choosing step of ChooseHandle with a line for each TLD; waiting,
 // done and failed stay as they are there.
-import { For, Show, createUniqueId } from "solid-js";
+import { For, Show, createSignal, createUniqueId, untrack } from "solid-js";
 import { Button, IconArrowSquareOut, IconPlus, Modal, ModalContent, ModalTitle } from "../../design-system.ts";
-import { dollars, yearly } from "./names-model.ts";
-import { ChoiceRow, NameField, Row, Rows } from "./names-parts.tsx";
+import { REMIND_DAYS, dollars, expiryLine, yearly, type OwnedName } from "./names-model.ts";
+import { ChoiceRow, Lines, NameField, Row, Rows, SheetMessage, focusSheet } from "./names-parts.tsx";
 
 export type NameAnswer =
-  | { readonly kind: "empty" | "available" | "taken" | "reserved" | "emoji" }
+  /** `invalid`: it has a character no name can have. `used`: the member has their one free name on this TLD already. */
+  | { readonly kind: "empty" | "available" | "taken" | "reserved" | "invalid" | "emoji" | "used" }
   | { readonly kind: "priced"; readonly price: string };
 
 export function ChooseHandleOnTld(props: {
@@ -41,7 +42,9 @@ export function ChooseHandleOnTld(props: {
       case "priced": return yearly(answer.price, props.renewal(props.tld));
       case "taken": return "That handle is taken. Try another.";
       case "reserved": return "That handle is reserved. Try another.";
+      case "invalid": return "Use letters, numbers, hyphens and emoji.";
       case "emoji": return "Can’t use this emoji.";
+      case "used": return `You already have a free handle on .${props.tld}.`;
       default: return "8 or more characters are free.";
     }
   };
@@ -52,6 +55,7 @@ export function ChooseHandleOnTld(props: {
       case "priced": return dollars(answer.price);
       case "taken": return "Taken";
       case "reserved": return "Reserved";
+      case "used": return "You have one";
       default: return undefined;
     }
   };
@@ -74,7 +78,7 @@ export function ChooseHandleOnTld(props: {
                     <ChoiceRow
                       compact
                       group={group}
-                      label={`${props.answer(tld).kind === "emoji" ? "" : props.label}.${tld}`}
+                      label={`${["emoji", "invalid"].includes(props.answer(tld).kind) ? "" : props.label}.${tld}`}
                       checked={tld === props.tld && can(tld)}
                       disabled={!can(tld)}
                       right={<span class={can(tld) ? "shrink-0" : "shrink-0 text-muted-foreground"}>{mark(tld)}</span>}
@@ -99,9 +103,10 @@ export function ChooseHandleOnTld(props: {
 
 /** A member's names on this community's TLDs. The marked one is on their posts. */
 export function HandlesList(props: {
-  names: readonly string[];
+  names: readonly OwnedName[];
   shown: string;
   onShow: (name: string) => void;
+  onRenew: (name: string) => void;
   /** Missing once the member has a free name on every TLD. */
   onAdd?: () => void;
   /** Where names are sold and sent. The app has no page for that. */
@@ -112,7 +117,13 @@ export function HandlesList(props: {
     <>
       <Rows label="Handles">
         <For each={props.names}>
-          {(name) => <ChoiceRow group={group} label={name} checked={name === props.shown} onChoose={() => props.onShow(name)} />}
+          {(owned) => (
+            <ChoiceRow group={group} label={owned.name} detail={expiryLine(owned)}
+              detailTone={owned.days <= REMIND_DAYS[0] ? "warning" : undefined}
+              checked={owned.name === props.shown && owned.days >= 0} disabled={owned.days < 0}
+              onChoose={() => props.onShow(owned.name)}
+              action={<Button variant="ghost" class="text-primary-text" aria-label={`Renew ${owned.name}`} onClick={() => props.onRenew(owned.name)}>Renew</Button>} />
+          )}
         </For>
         <Show when={props.onAdd}>
           {(add) => <Row label="Add handle" left={<IconPlus class="size-5 shrink-0" />} noArrow onOpen={() => add()()} />}
@@ -124,5 +135,72 @@ export function HandlesList(props: {
         <IconArrowSquareOut aria-hidden="true" class="size-4 shrink-0" />
       </a>
     </>
+  );
+}
+
+export interface RenewChoice {
+  readonly years: number;
+  /** For all these years together. 0 is free. */
+  readonly price: string;
+  /** When the name expires then. */
+  readonly expires: string;
+  readonly enough: boolean;
+}
+
+export function RenewName(props: {
+  open: boolean;
+  name: string;
+  choices: readonly RenewChoice[];
+  /** From the press on, one centred message, as when claiming. The wallet may ask twice. */
+  phase?: "waiting" | "done" | "failed";
+  /** Back to the choice after a failure. */
+  onRetry?: () => void;
+  /** Stories only. */
+  forceMobile?: boolean;
+  onRenew: (years: number) => void;
+  onClose: () => void;
+}) {
+  const group = createUniqueId();
+  const [years, setYears] = createSignal(untrack(() => props.choices.find((choice) => choice.enough)?.years));
+  const chosen = () => props.choices.find((choice) => choice.years === years());
+  const free = () => props.choices.every((choice) => dollars(choice.price) === "Free");
+  const lines = (): readonly (readonly [string, string])[] => [
+    ...(chosen() ? [["Expires", chosen()!.expires] as const] : []),
+    ...(free() ? [] : [["Paid in", "$USDm"] as const]),
+  ];
+  const message = () => {
+    switch (props.phase) {
+      case "waiting": return { kind: "waiting", title: "Renewing…", line: props.name } as const;
+      case "done": return { kind: "done", title: props.name, line: `Expires ${chosen()?.expires ?? ""}.` } as const;
+      case "failed": return { kind: "failed", title: "Couldn’t renew", line: props.name } as const;
+      default: return undefined;
+    }
+  };
+  return (
+    <Modal open={props.open} forceMobile={props.forceMobile} onOpenChange={(open) => { if (!open) props.onClose(); }}>
+      <ModalContent mobileSide="bottom" hideCloseButtonOnMobile onOpenAutoFocus={focusSheet}
+        class="flex min-h-[252px] w-full max-w-[440px] flex-col justify-center gap-5 px-5 py-8 outline-none max-md:max-w-none">
+        <Show when={message()} fallback={<>
+        <ModalTitle class="break-words text-start text-xl font-semibold leading-7">Renew <bdi>{props.name}</bdi></ModalTitle>
+        <Rows framed label="How long">
+          <For each={props.choices}>
+            {(choice) => (
+              <ChoiceRow compact group={group} label={choice.years === 1 ? "1 year" : `${choice.years} years`}
+                detail={choice.enough ? undefined : "Not enough"}
+                checked={choice.years === years()} disabled={!choice.enough}
+                right={<span class="shrink-0 tabular-nums">{dollars(choice.price)}</span>}
+                onChoose={() => setYears(choice.years)} />
+            )}
+          </For>
+        </Rows>
+        <Lines lines={lines()} />
+        <Button size="lg" class="w-full" disabled={!chosen()} onClick={() => { const choice = chosen(); if (choice) props.onRenew(choice.years); }}>Renew</Button>
+        </>}>
+          {(now) => (
+            <SheetMessage kind={now().kind} title={now().title} line={now().line} onRetry={() => props.onRetry?.()} onClose={() => props.onClose()} />
+          )}
+        </Show>
+      </ModalContent>
+    </Modal>
   );
 }

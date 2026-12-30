@@ -14,6 +14,9 @@ const back = () => {};
 export const List: Story = { name: "usernames", render: () => (
     <UsernamesPage onBack={back} tlds={[{ name: "harbor", state: "working" }, { name: "lights", state: "confirming" }]} />
   ) };
+export const ListProblems: Story = { name: "usernames-problems", render: () => (
+    <UsernamesPage onBack={back} tlds={[{ name: "harbor", state: "working" }, { name: "lights", state: "not-working" }, { name: "dock", state: "unknown" }]} />
+  ) };
 export const Tld: Story = {
   name: "usernames-tld",
   render: () => <UsernameTldPage claims name="harbor" onBack={back} price="Free–$500" reserved={3} />,
