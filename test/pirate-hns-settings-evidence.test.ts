@@ -41,7 +41,7 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
   let fork: { hash: Hex; number: Hex; numbered?: boolean } | undefined;
   let omit: { hash: Hex; field: string } | undefined;
   let history: { from: bigint; reads: Set<bigint>; ms: number; replace?: bigint; pauseAt?: bigint;
-    failLogsThrough?: bigint } | undefined;
+    failLogsThrough?: bigint; sever?: bigint; fallback?: bigint; receipts?: Set<Hex>; dropReceipt?: Hex } | undefined;
   let pause: (() => Promise<void>) | undefined;
   const server = createServer(async (req, res) => {
     const chunks = [];
@@ -52,6 +52,7 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
     if (method === "eth_getBlockByNumber" && params[0] === "safe" && lag) params[0] = lag;
     const receipt = method === "eth_getTransactionReceipt" && params[0] !== stack.source.deployment.transactionHash;
     const lookup = method === "eth_getTransactionByHash";
+    if (receipt) history?.receipts?.add(params[0]);
     if ((receipt && fault === "receipt") || (lookup && fault === "lookup")) return void res.writeHead(503).end();
     if (method === "eth_getLogs" && history?.failLogsThrough && BigInt(params[0].toBlock) <= history.failLogsThrough) {
       return void res.writeHead(503).end();
@@ -59,6 +60,9 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
     const upstream = await fetch(stack.rpcUrl, { method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify(rpc) });
     const reply = JSON.parse(await upstream.text());
+    if (method === "eth_getBlockReceipts" && history?.fallback && BigInt(params[0]) === history.fallback) {
+      reply.result = null;
+    }
     // The receipt and its full block agree with each other. Safe and ordinary
     // numbered reads keep the actual Anvil chain.
     if (receipt && fork && params[0] === fork.hash) {
@@ -69,6 +73,7 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
       const height = BigInt(params[0]);
       if (height >= history.from) {
         history.reads.add(height);
+        if (height === history.sever) reply.result.parentHash = communityId;
         if (height === history.replace) reply.result.hash = communityId;
         if (history.ms) await delay(history.ms);
         if (height === history?.pauseAt && pause) await pause();
@@ -88,7 +93,7 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
     }
     if (receipt && fault === "orphan") reply.result.blockHash = communityId;
     if (receipt && fault === "status") delete reply.result.status;
-    if (receipt && fault === "missing") reply.result = null;
+    if (receipt && (fault === "missing" || history?.dropReceipt === params[0])) reply.result = null;
     if (lookup && alter) Object.assign(reply.result, alter);
     if (lookup && fault === "absent") reply.result = null;
     if (method === "eth_getTransactionCount" && fault === "count") reply.result = null;
@@ -381,18 +386,20 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
       assert.equal(next.evidence.state, "included");
     } finally { release(); }
     assert.equal((await late).reason, "progress_changed");
+    reads.clear();
     history.failLogsThrough = BigInt(safe.safeBlockNumber);
     const held = await resume(first.planId);
     assert.equal(held.reason, "incomplete_logs");
     assert.equal(held.call, undefined);
     assert.equal(plans().get(first.planId)?.pending, hash);
+    assert.ok(reads.has(receipt.blockNumber + 1n));
     history.failLogsThrough = undefined;
     reads.clear();
     const partial = await resume(first.planId);
     assert.equal(partial.status, "waiting");
     assert.equal(plans().get(first.planId)?.pending, hash);
     assert.ok(reads.size <= 70);
-    assert.ok(reads.has(receipt.blockNumber + 1n));
+    assert.ok(!reads.has(receipt.blockNumber + 1n), "retry the missing logs without losing the verified receipts");
     reads.clear();
     const next = await resume(first.planId);
     assert.equal(next.completed, 1);
@@ -401,6 +408,31 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
     assert.equal(plans().get(first.planId)?.pending, null);
     assert.ok(!reads.has(receipt.blockNumber + 1n));
     assert.ok(reads.size < 70);
+
+    // Lose the ready response. Neither form of resume may have to repeat the scan.
+    for (const hint of [hash, undefined]) {
+      reads.clear();
+      const retry = await resume(first.planId, hint);
+      assert.deepEqual(retry.call, next.call);
+      assert.ok(reads.size < 10, `ready replay read ${reads.size} heights`);
+    }
+
+    // Even one 16-block range at this latency takes longer than a poll.
+    await testClient.mine({ blocks: 24 });
+    await review();
+    history.ms = 130;
+    let refreshed;
+    for (let i = 0; i < 6; i++) {
+      reads.clear();
+      const start = performance.now();
+      refreshed = await resume(first.planId, hash);
+      assert.ok(performance.now() - start < 10_000);
+      assert.ok(reads.size <= 20);
+      if (i === 0) assert.equal(refreshed.reason, "incomplete_logs");
+      if (refreshed.status === "ready") break;
+      assert.equal(refreshed.status, "waiting");
+    }
+    assert.deepEqual(refreshed.call, next.call);
 
     // A different step must start with its own proof, even on the same plan.
     history = undefined;
@@ -440,6 +472,96 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
     const blocked = await resume(plan.planId, undefined, 409);
     assert.equal(blocked.error, "intervening_change");
     assert.equal(plans().get(plan.planId)?.pending, hash);
+  });
+
+  await t.test("a busy block can finish via individual receipts across polls", async context => {
+    context.after(() => { history = undefined; });
+    const plan = await preview({ royaltyBps: 355, sellers: [{ address: stack.accounts.memberB.address, allowed: true }] });
+    const hash = await send(plan.call.data);
+    const hashes = [hash];
+    for (let i = 0; i < 63; i++) {
+      hashes.push(await publicClient.request({ method: "eth_sendTransaction",
+        params: [{ from: operator, to: operator, value: "0x0", gas: "0x5208" }] } as never) as Hex);
+    }
+    await stack.settle();
+    const { blockNumber } = await publicClient.getTransactionReceipt({ hash });
+    assert.equal((await publicClient.getBlock({ blockNumber })).transactions.length, 64);
+    await review();
+    const receipts = new Set<Hex>();
+    history = { from: blockNumber, reads: new Set(), ms: 0, fallback: blockNumber, receipts };
+    const pending = await resume(plan.planId, hash);
+    assert.equal(pending.reason, "incomplete_logs");
+    assert.ok(receipts.size < hashes.length);
+    // Interrupt the remaining individual receipts, then make one already
+    // checked slot unavailable. Recovery must not depend on re-reading it.
+    history.dropReceipt = hashes.at(-1);
+    assert.equal((await resume(plan.planId)).reason, "incomplete_logs");
+    assert.ok(receipts.has(hashes.at(-1)!));
+    history.dropReceipt = hashes[1];
+    let ready;
+    for (let i = 0; i < 4; i++) {
+      ready = await resume(plan.planId);
+      if (ready.status === "ready") break;
+      assert.equal(ready.reason, "incomplete_logs");
+    }
+    assert.equal(ready.call?.method, "setSeller");
+    assert.deepEqual(receipts, new Set(hashes));
+  });
+
+  for (const revert of [false, true]) {
+    await t.test(`a disconnected new safe head cannot prove an old ${revert ? "revert" : "success"}`, async context => {
+      context.after(() => { history = undefined; });
+      const { planId, call } = await preview({ royaltyBps: revert ? 357 : 356 });
+      const hash = await send(call.data, revert ? "0x6000" : undefined);
+      await stack.settle();
+      await testClient.mine({ blocks: 70 });
+      const { blockNumber } = await publicClient.getTransactionReceipt({ hash });
+      const anchor = (await publicClient.getBlock({ blockTag: "safe" })).number;
+      assert.equal((await resume(planId, hash)).status, "waiting");
+      await stack.settle();
+      const safe = await review();
+      assert.equal(BigInt(safe.safeBlockNumber), anchor + 2n);
+      history = { from: blockNumber, reads: new Set(), ms: 0, sever: anchor + 1n };
+      const waiting = await resume(planId);
+      assert.equal(waiting.status, "waiting");
+      assert.equal(waiting.evidence.state, "unknown");
+      assert.equal(plans().get(planId)?.pending, hash);
+      assert.equal(plans().get(planId)?.conflict, undefined);
+      history.sever = undefined;
+      assert.equal((await resume(planId)).status, "waiting");
+      const result = await resume(planId, undefined, revert ? 409 : 200);
+      if (revert) assert.equal(result.evidence.state, "reverted");
+      else assert.equal(result.status, "complete");
+    });
+  }
+
+  await t.test("one fixed newer witness finishes even if later heads grow faster than polls", async () => {
+    const plan = await preview({ royaltyBps: 360 });
+    const hash = await send(plan.call.data, "0x6000");
+    await stack.settle();
+    await testClient.mine({ blocks: 70 });
+    assert.equal((await resume(plan.planId, hash)).status, "waiting");
+    await testClient.mine({ blocks: 100 });
+    assert.equal((await resume(plan.planId)).status, "waiting");
+    await testClient.mine({ blocks: 100 });
+    assert.equal((await resume(plan.planId, undefined, 409)).evidence.state, "reverted");
+  });
+
+  await t.test("a late mismatch cannot report a stale conflict", async context => {
+    context.after(() => { history = undefined; });
+    const plan = await preview({ royaltyBps: 358 });
+    const hash = await send("0x");
+    await stack.settle();
+    const { blockNumber } = await publicClient.getTransactionReceipt({ hash });
+    history = { from: blockNumber, reads: new Set(), ms: 0, pauseAt: blockNumber };
+    const { paused, release } = delayLookup();
+    const late = resume(plan.planId, hash);
+    try {
+      await Promise.race([paused, late.then(() => assert.fail("no block read"))]);
+      assert.equal((await resume(plan.planId, communityId, 409)).error, "replacement_requires_review");
+    } finally { release(); }
+    assert.equal((await late).reason, "progress_changed");
+    assert.equal(plans().get(plan.planId)?.conflict, "replacement_requires_review");
   });
 
   await t.test("gifts have no settings evidence and an enrollment change discards an in-flight observation", async () => {

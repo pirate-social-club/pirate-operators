@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import * as Bloom from "ox/Bloom";
 import { decodeEventLog, formatTransactionReceipt, getAddress, keccak256, numberToHex, toEventSelector,
@@ -7,7 +8,7 @@ import type { Verified } from "./operator-policy-read.ts";
 import { check, evidence, WriteIssue } from "./operator-write-intent.ts";
 import { unsignedCall, type Step } from "./operator-write-plan.ts";
 import type { Pin } from "./operator-write-state.ts";
-import type { SettingsProof, StoredPlan } from "./operator-write-store.ts";
+import type { SettingsHistory, SettingsProof, StoredPlan } from "./operator-write-store.ts";
 import { sharedNameKeyFor } from "./v4-codec.ts";
 
 export async function canonicalPins(v: Verified, plan: StoredPlan) {
@@ -59,17 +60,26 @@ const directRead = <T>(rpc: () => Promise<T>) => rpc();
 // V5 event discovery uses the same checks as the policy index. The index
 // itself stores only the current seller set, which loses reversed changes.
 async function receiptLogs(v: Verified, block: Block<bigint, false, "safe">, ns: Hex,
-                           topics: Hex[], expected: Set<string>, read: typeof directRead) {
+                           topics: Hex[], expected: Set<string>, read: typeof directRead, history?: SettingsHistory) {
   evidence(Bloom.validate(block.logsBloom));
   if (!Bloom.contains(block.logsBloom, v.source.registry) || !Bloom.contains(block.logsBloom, ns)) return;
   const { client } = v.reader;
   const number = numberToHex(block.number);
-  const batch = await read(() => client.request({ method: "eth_getBlockReceipts", params: [number] }).catch(() => null));
+  // Bind fallback progress to the ordered slots as well as the block and bloom.
+  const key = history && createHash("sha256").update(JSON.stringify(
+    [number, block.hash, block.logsBloom, block.transactions])).digest("hex");
+  if (history?.partial && history.partial.block !== key) delete history.partial;
+  const saved = history?.partial;
+  const batch = saved ? null :
+    await read(() => client.request({ method: "eth_getBlockReceipts", params: [number] }).catch(() => null));
   evidence(batch === null || Array.isArray(batch) && batch.length === block.transactions.length);
-  let position = 0;
-  let combinedBloom = 0n;
-  for (const [i, hash] of block.transactions.entries()) {
-    const receipt = batch ? batch[i] : await read(() => client.request({ method: "eth_getTransactionReceipt", params: [hash] }));
+  let position = saved?.position ?? 0;
+  let combinedBloom = saved?.bloom ?? 0n;
+  const matches = new Set(saved?.expected);
+  for (let i = saved?.next ?? 0; i < block.transactions.length; i++) {
+    const hash = block.transactions[i];
+    const receipt = batch ? batch[i] :
+      await read(() => client.request({ method: "eth_getTransactionReceipt", params: [hash] }));
     const index = numberToHex(i);
     evidence(receipt && receipt.blockHash === block.hash && receipt.blockNumber === number &&
       receipt.transactionHash === hash && receipt.transactionIndex === index && Bloom.validate(receipt.logsBloom));
@@ -80,13 +90,18 @@ async function receiptLogs(v: Verified, block: Block<bigint, false, "safe">, ns:
       receiptBloom |= bloomBits(log.address);
       for (const topic of log.topics) receiptBloom |= bloomBits(topic);
       if (getAddress(log.address) === v.source.registry && log.topics[1] === ns && topics.includes(log.topics[0]!)) {
-        expected.add(identity(log));
+        matches.add(identity(log));
       }
     }
     evidence(receiptBloom === BigInt(receipt.logsBloom));
     combinedBloom |= receiptBloom;
+    if (!batch && history && key) {
+      history.partial = { block: key, next: i + 1, position, bloom: combinedBloom, expected: [...matches] };
+    }
   }
+  if (history) delete history.partial;
   evidence(combinedBloom === BigInt(block.logsBloom));
+  for (const match of matches) expected.add(match);
 }
 
 // The getters alone cannot detect a handover or seller change that was
@@ -94,14 +109,25 @@ async function receiptLogs(v: Verified, block: Block<bigint, false, "safe">, ns:
 export async function checkInterveningChanges(v: Verified, plan: StoredPlan, steps: Step[],
                                              confirmed: StoredPlan["confirmed"], proof?: SettingsProof) {
   const sellers = new Set(confirmed.filter((_, i) => steps[i].method === "setSeller").map(pin => pin.hashTx));
+  // A lost ready response resumes the same confirmed prefix, without a pending hash.
+  const scan = proof ?? (confirmed.length ? { history: plan.confirmedHistory } : undefined);
+  if (scan) {
+    const prefix = createHash("sha256").update(JSON.stringify([plan.planId,
+      confirmed.map(pin => [pin.hashTx, pin.hash, String(pin.number), pin.transactionIndex])])).digest("hex");
+    if (scan.history?.prefix !== prefix) {
+      scan.history = { ...plan.pin, prefix, remainingSellers: [...sellers], unexpected: false };
+    }
+  }
   let unexpected;
   try {
-    unexpected = await unexpectedEvents(v, plan.scope.namespaceId, plan.pin, sellers, proof);
+    unexpected = await unexpectedEvents(v, plan.scope.namespaceId, plan.pin, sellers, scan);
   } catch (error) {
-    if (!proof) throw error;
-    throw new SettingsObservation("unknown", undefined, { proof, incompleteLogs: true });
+    if (!scan) throw error;
+    throw new SettingsObservation("unknown", undefined, { proof, incompleteLogs: true,
+      confirmedHistory: proof ? undefined : scan.history });
   }
   check(!unexpected, "intervening_change");
+  return scan?.history;
 }
 
 export async function checkLatestHistory(v: Verified, ns: Hex, safe: Pin) {
@@ -112,58 +138,65 @@ export async function checkLatestHistory(v: Verified, ns: Hex, safe: Pin) {
   }
 }
 
-async function unexpectedEvents(v: Verified, ns: Hex, start: Pin, sellers: Set<Hex>, proof?: SettingsProof) {
+async function unexpectedEvents(v: Verified, ns: Hex, start: Pin, sellers: Set<Hex>, scan?: { history?: SettingsHistory }) {
   const tracked = ["SellerSet", "NamespaceOperatorReplaced", "NamespaceOperatorHandoverAccepted",
     "NamespaceOperatorSet", "NamespacePayeeSet", "PirateFeeBpsChanged", "SuccessorActivated"];
   const topics = v.abi.flatMap(item => item.type === "event" && tracked.includes(item.name)
     ? [toEventSelector(item)] : []);
   const { client, block: head } = v.reader;
-  const read = proof ? boundedReads(v) : directRead;
-  const chunk = proof ? 16n : 64n;
+  const read = scan ? boundedReads(v) : directRead;
+  const chunk = scan ? 16n : 64n;
   let unexpected = false;
+  function linked(condition: unknown): asserts condition {
+    if (condition) return;
+    if (scan) delete scan.history;
+    throw new WriteIssue(202, "checkpoint_orphaned");
+  }
   try {
-    if (proof?.history) {
-      const saved = proof.history;
-      evidence(saved.number <= head.number);
-      const block = await read(() => client.getBlock({ blockNumber: saved.number }));
-      if (block.number !== saved.number || block.hash !== saved.hash) {
-        delete proof.history;
-        throw new WriteIssue(202, "checkpoint_orphaned");
+    if (scan?.history) {
+      const saved = structuredClone(scan.history);
+      const last = saved.range ?? saved;
+      evidence(last.number <= head.number);
+      for (const pin of saved.range ? [saved, saved.range] : [saved]) {
+        const block = await read(() => client.getBlock({ blockNumber: pin.number }));
+        linked(block.number === pin.number && block.hash === pin.hash);
       }
+      scan.history = saved;
       start = saved;
       sellers = new Set(saved.remainingSellers);
       unexpected = saved.unexpected;
     }
+    const history = scan?.history;
     let parent = start.hash;
-    for (let from = start.number + 1n; from <= head.number; from += chunk) {
-      const to = from + chunk - 1n < head.number ? from + chunk - 1n : head.number;
-      const expected = new Set<string>();
-      let receiptsComplete = true;
-      for (let n = from; n <= to; n++) {
+    for (let from = start.number + 1n; from <= head.number;) {
+      // Finish a partially read range before starting the next one. Even a
+      // single linked block can make progress when the provider is slow.
+      const range = history?.range;
+      const to = range?.number ?? (from + chunk - 1n < head.number ? from + chunk - 1n : head.number);
+      const expected = new Set(range?.expected);
+      if (range) parent = range.hash;
+      for (let n = from; !range && n <= to; n++) {
         const block = await read(() => client.getBlock({ blockNumber: n }));
-        if (block.number !== n || block.parentHash !== parent || (proof && !isBlockHash(block.hash))) {
-          if (proof) delete proof.history;
-          throw new WriteIssue(202, "checkpoint_orphaned");
-        }
-        // Verify both sources for the whole chunk before accepting any event.
-        await receiptLogs(v, block, ns, topics, expected, read).catch(() => { receiptsComplete = false; });
+        linked(block.number === n && block.parentHash === parent && (!scan || isBlockHash(block.hash)));
+        await receiptLogs(v, block, ns, topics, expected, read, history);
         parent = block.hash;
+        if (history) history.range = { number: n, hash: parent, expected: [...expected] };
       }
       const logs = await read(() => client.request({ method: "eth_getLogs", params: [{
         address: v.source.registry, topics: [topics, ns], fromBlock: numberToHex(from), toBlock: numberToHex(to),
       }] }));
-      evidence(receiptsComplete);
+      // On disagreement re-read both sources for this range, retaining the
+      // last fully matched range and any later partial block.
+      if (history) delete history.range;
       for (const log of logs) {
         evidence(!log.removed && log.transactionHash && expected.delete(identity(log)));
         if (!sellers.delete(log.transactionHash)) unexpected = true;
       }
       evidence(!expected.size);
-      if (proof && to < head.number) {
-        proof.history = { number: to, hash: parent, remainingSellers: [...sellers], unexpected };
-      }
+      if (history) Object.assign(history, { number: to, hash: parent, remainingSellers: [...sellers], unexpected });
+      from = to + 1n;
     }
-    if (proof && (parent !== head.hash || sellers.size)) delete proof.history;
-    evidence(parent === head.hash && !sellers.size);
+    linked(parent === head.hash && !sellers.size);
   } catch {
     throw new WriteIssue(202, "incomplete_logs");
   }
@@ -242,15 +275,18 @@ export class SettingsObservation extends WriteIssue {
   readonly nonce?: bigint;
   readonly nonceSpent?: boolean;
   readonly proof?: SettingsProof | null;
+  readonly confirmedHistory?: SettingsHistory;
 
   constructor(state: SettingsObservation["state"], nonce?: bigint,
-              details?: { nonceSpent?: boolean; proof?: SettingsProof | null; incompleteLogs?: boolean }) {
+              details?: { nonceSpent?: boolean; proof?: SettingsProof | null; incompleteLogs?: boolean;
+                confirmedHistory?: SettingsHistory }) {
     super(state === "reverted" ? 409 : 202, state === "reverted" ? "transaction_mismatch" :
       details?.incompleteLogs ? "incomplete_logs" : "receipt_unconfirmed");
     this.state = state;
     this.nonce = nonce;
     this.nonceSpent = details?.nonceSpent;
     this.proof = details?.proof;
+    this.confirmedHistory = details?.confirmedHistory;
   }
 }
 
@@ -348,6 +384,7 @@ async function verifySettingsChain(v: Verified, plan: StoredPlan, receipt: Trans
   const attempt = { planId: plan.planId, stepIndex: plan.confirmed.length,
     blockNumber, blockHash, transactionHash, transactionIndex, status };
   const saved = plan.pendingProof;
+  let witness = saved?.witness;
   function consistent(condition: unknown): asserts condition {
     // Discard only the invalid checkpoint. The reported hash remains pending.
     if (!condition) throw new SettingsObservation("unknown", undefined, { proof: null });
@@ -359,10 +396,13 @@ async function verifySettingsChain(v: Verified, plan: StoredPlan, receipt: Trans
     consistent(isDeepStrictEqual(saved.attempt, attempt) && saved.target && saved.cursor &&
       typeof target.number === "bigint" && typeof cursor.number === "bigint" &&
       isBlockHash(target.hash) && isBlockHash(target.parentHash) && isBlockHash(cursor.hash) &&
-      blockNumber <= cursor.number && cursor.number <= target.number);
+      blockNumber <= cursor.number && blockNumber <= target.number &&
+      (!witness || typeof witness.number === "bigint" && witness.number > target.number &&
+        isBlockHash(witness.hash) && isBlockHash(witness.parentHash)) &&
+      cursor.number <= (witness ?? target).number);
   }
   // An older view cannot invalidate a target it hasn't reached yet.
-  observed(target.number <= safe.number);
+  observed((witness ?? target).number <= safe.number);
   const bounded = boundedReads(v);
   let advanced = false;
   async function read(number: bigint) {
@@ -371,7 +411,7 @@ async function verifySettingsChain(v: Verified, plan: StoredPlan, receipt: Trans
     } catch (error) {
       const included = advanced && nonce !== undefined && error instanceof WriteIssue && error.message === "read_budget";
       throw new SettingsObservation(included ? "included" : "unknown", advanced ? nonce : undefined,
-        advanced ? { proof: { attempt, target, cursor } } : undefined);
+        advanced ? { proof: { ...saved, attempt, target, cursor, witness } } : undefined);
     }
   }
   const numbered = await read(blockNumber);
@@ -386,14 +426,30 @@ async function verifySettingsChain(v: Verified, plan: StoredPlan, receipt: Trans
   consistent(checkpoint.number === cursor.number && checkpoint.hash === cursor.hash &&
     (cursor.number === blockNumber || checkpoint.parentHash === cursor.parentHash));
 
-  while (cursor.number < target.number) {
-    const number = cursor.number + 1n;
-    const block = number === target.number ? end : await read(number);
-    consistent(block.number === number && block.parentHash === cursor.hash && isBlockHash(block.hash));
-    cursor = { number, hash: block.hash, parentHash: block.parentHash };
+  async function link(to: typeof target, last: typeof end) {
+    while (cursor.number < to.number) {
+      const number = cursor.number + 1n;
+      const block = number === to.number ? last : await read(number);
+      consistent(block.number === number && block.parentHash === cursor.hash && isBlockHash(block.hash));
+      cursor = { number, hash: block.hash, parentHash: block.parentHash };
+      advanced = true;
+    }
+  }
+  await link(target, end);
+  // A replica may still serve the original target on a stale fork. Pin
+  // exactly one newer safe witness when we reach it, even across polls.
+  if (!witness && safe.number > target.number) {
+    witness = { number: safe.number, hash: safe.hash, parentHash: safe.parentHash };
     advanced = true;
   }
-  return { ...saved, attempt, target, cursor };
+  if (witness) {
+    const last = cursor.number === witness.number ? checkpoint : await read(witness.number);
+    consistent(last.number === witness.number && last.hash === witness.hash && last.parentHash === witness.parentHash &&
+      (witness.number !== safe.number || witness.hash === safe.hash && witness.parentHash === safe.parentHash) &&
+      (witness.number + 1n !== safe.number || witness.hash === safe.parentHash));
+    await link(witness, last);
+  }
+  return { ...saved, attempt, target, cursor, ...(witness && { witness }) };
 }
 
 export async function confirm(v: Verified, plan: StoredPlan, step: Step, hash: Hex) {

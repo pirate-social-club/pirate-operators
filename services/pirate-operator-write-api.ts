@@ -8,7 +8,7 @@ import { check, checkSurface, evidence, previewIntent, readBody, resumeHint, val
   type Intent } from "../packages/community-names/operator-write-intent.ts";
 import { planSteps, unsignedCall } from "../packages/community-names/operator-write-plan.ts";
 import { localBinding, matchesState, observe, type State } from "../packages/community-names/operator-write-state.ts";
-import type { SettingsProof, StoredPlan, WritePlans } from "../packages/community-names/operator-write-store.ts";
+import type { SettingsHistory, SettingsProof, StoredPlan, WritePlans } from "../packages/community-names/operator-write-store.ts";
 import { V4RegistryError } from "../packages/community-names/v4-codec.ts";
 import { readVerifiedPaymentTokenDecimals, verifySharedSourceV4 } from "../packages/community-names/v4-source.ts";
 import type { OperatorNamesReadApiOptions } from "./pirate-operator-names-read-api.ts";
@@ -123,7 +123,7 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
       if (!plan.pending && plan.confirmed.length < planSteps(scope, plan.baseline, intent).length) {
         // Remember a reported submission even across a source outage or process restart.
         evidence(store.advance(plan, { pending: hint, confirmed: plan.confirmed }), "progress_changed");
-        plan = { ...plan, pending: hint, version: plan.version + 1 };
+        plan = { ...plan, pending: hint, confirmedHistory: undefined, version: plan.version + 1 };
       }
     }
 
@@ -170,12 +170,13 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
         const remaining = steps.slice(confirmed.length);
         const expected = confirmed.length ? steps[confirmed.length - 1].state : baseline;
         const drift = !matchesState(expected, state, intent);
+        let confirmedHistory: SettingsHistory | undefined;
         if (plan && remaining.length) {
           if (!plan.pending && matchesState(remaining[0].state, state, intent)) {
             throw new WriteIssue(202, "missing_transaction_hash");
           }
           check(!drift);
-          await checkInterveningChanges(v, plan, steps, confirmed, proof);
+          confirmedHistory = await checkInterveningChanges(v, plan, steps, confirmed, proof);
           // Surface a confirmed intervening change even after a provisional hold.
           evidence(plan.pending || !plan.missingHash, "missing_transaction_hash");
         }
@@ -209,8 +210,8 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
         if (!plan) {
           plan = store.create({ planId, scope, intent, baseline, pin: { number, hash } });
           evidence(plan.version === 0 && isDeepStrictEqual(plan.baseline, baseline), "progress_changed");
-        } else if (confirmed.length !== plan.confirmed.length) {
-          evidence(store.advance(plan, { pending: null, confirmed }), "progress_changed");
+        } else if (confirmed.length !== plan.confirmed.length || !isDeepStrictEqual(confirmedHistory, plan.confirmedHistory)) {
+          evidence(store.advance(plan, { pending: null, confirmed, confirmedHistory }), "progress_changed");
         } else evidence(store.get(planId)?.version === plan.version, "progress_changed");
         const expires = v.checkTime() + 60n;
         return json({
@@ -245,23 +246,24 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
   } catch (error) {
     // Only reached after both the canonical finish and the enrollment
     // check. A concurrent confirmation invalidates even a read-only answer.
-    if (plan?.pending && error instanceof SettingsObservation) {
-      if (hint && hint !== plan.pending) return problem(error, plan);
-      const { state, nonce, nonceSpent, proof } = error;
+    if (plan && error instanceof SettingsObservation) {
+      if (plan.pending && hint && hint !== plan.pending) return problem(error, plan);
+      const { state, nonce, nonceSpent, proof, confirmedHistory } = error;
       const pendingProof = proof === undefined ? plan.pendingProof : proof ?? undefined;
       const pendingNonce = nonce ?? plan.pendingNonce;
       const conflict = state === "reverted" ? error.message : plan.conflict;
       try {
         const update = conflict !== plan.conflict || pendingNonce !== plan.pendingNonce ||
-          !isDeepStrictEqual(pendingProof, plan.pendingProof);
+          !isDeepStrictEqual(pendingProof, plan.pendingProof) || !isDeepStrictEqual(confirmedHistory, plan.confirmedHistory);
         const current = update ? options.plans.advance(plan, {
           pending: plan.pending, confirmed: plan.confirmed, pendingNonce, pendingProof,
-          missingHash: plan.missingHash, conflict,
+          confirmedHistory, missingHash: plan.missingHash, conflict,
         }) : options.plans.get(plan.planId)?.version === plan.version;
         if (!current) return problem(new WriteIssue(202, "progress_changed"), plan);
       } catch {
         return json({ error: "plan_store_unavailable" }, 503);
       }
+      if (!plan.pending) return problem(error, plan);
       if (plan.conflict && state !== "reverted") return problem(new WriteIssue(409, plan.conflict), plan);
       const evidence = { stepIndex: plan.confirmed.length, transactionHash: plan.pending, state, nonce, nonceSpent };
       return state === "reverted"
@@ -270,8 +272,9 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
     }
     if (plan && error instanceof WriteIssue && error.status === 409 && !plan.conflict && !completed(plan)) {
       try {
-        options.plans.advance(plan, { confirmed: plan.confirmed, pending: plan.pending,
+        const current = options.plans.advance(plan, { confirmed: plan.confirmed, pending: plan.pending,
           pendingNonce: plan.pendingNonce, conflict: error.message });
+        if (!current) return problem(new WriteIssue(202, "progress_changed"), plan);
       } catch {
         return json({ error: "plan_store_unavailable" }, 503);
       }
