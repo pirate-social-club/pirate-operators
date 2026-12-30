@@ -1,0 +1,210 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { keccak256, stringToHex, type Hex } from "viem";
+import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
+import {
+  startPirateNameClaimServer, type PirateClaimServerTldConfig, type RunningClaimServer,
+} from "../services/pirate-name-claim-server.ts";
+
+const cost = 1_600_000_000_000_000n;
+const gas = (id: string, limit: bigint) => ({
+  gasLimit: 800_000n, maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n,
+  budgetBucket: keccak256(stringToHex(id)), budgetLimitWei: limit,
+});
+const low = "claim_server_allowance_low";
+const exhausted = "claim_server_allowance_exhausted";
+
+async function fixture(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "claim-allowance-"));
+  const sqlitePath = join(dir, "claims.sqlite");
+  const stack = await startLocalV4Stack();
+  let server: RunningClaimServer | undefined;
+  t.after(async () => {
+    await server?.close();
+    await stack.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const communityId = keccak256(stringToHex("allowance-community"));
+  async function admit(tld: string) {
+    const { scopeAuth: authorization } = await stack.admitTld({ tld, communityId, authTag: tld, scopeTag: tld });
+    return { tld, authorization };
+  }
+  const reef = await admit("reef");
+  const dock = await admit("dock");
+  const fleet = await admit("fleet");
+  const proofsByTld = Object.fromEntries([reef, dock, fleet].map(({ tld, authorization }) => [tld, {
+    async verifyNamespace() {
+      return { namespaceAuthorizationHash: authorization.namespaceAuthorizationHash,
+        validUntil: await stack.currentNow() + 3600n, finish: async () => {} };
+    },
+    async verifyScope() {
+      return { evidenceHash: authorization.evidenceHash, validUntil: await stack.currentNow() + 3600n, finish: async () => {} };
+    },
+  }]));
+  const events: { event: string; bucket: Hex; remainingWei: string; wholeClaimsByTld: Record<string, string> }[] = [];
+  const faults = { grant: false, log: false };
+  const members = [stack.accounts.memberA, stack.accounts.memberB, stack.accounts.holderC];
+  async function start(global: ReturnType<typeof gas>, tlds: PirateClaimServerTldConfig[] = [reef]) {
+    await server?.close();
+    server = undefined;
+    events.length = 0;
+    server = await startPirateNameClaimServer({
+      config: {
+        ...reef, tlds, sqlitePath, gas: global, host: new URL(stack.rpcUrl).hostname, port: 0,
+        rpcUrl: stack.rpcUrl, source: stack.source, expectedSourceSha256: stack.expectedSourceSha256,
+        maxSourceAgeSeconds: 900, timing: { signingMarginSeconds: 30, inclusionMarginSeconds: 30 }, suggestMaxAttempts: 4,
+      },
+      proofsByTld, sourceOptions: stack.sourceOptions, indexerIntervalSeconds: 0, startRecoveryOnLaunch: false,
+      authenticate: async req => {
+        const index = Number(req.headers.get("authorization"));
+        return { subjectId: "member-" + index, recipient: members[index]!.address };
+      },
+      signGrant: async data => {
+        if (faults.grant) throw new Error("grant unavailable");
+        return stack.accounts.grantSigner.signTypedData(data as never);
+      },
+      submitterAddress: stack.accounts.submitter.address,
+      signSubmitterTx: async tx => await stack.accounts.submitter.signTransaction(tx) as `0x02${string}`,
+      afterBroadcast: async () => { await stack.settle(); },
+      logError(line) {
+        const entry = JSON.parse(line);
+        if (entry.event !== low && entry.event !== exhausted) return;
+        events.push(entry);
+        if (faults.log) throw new Error("log unavailable");
+      },
+    });
+    return server;
+  }
+  function sql<T>(run: (db: DatabaseSync) => T) {
+    const db = new DatabaseSync(sqlitePath);
+    try { return run(db); } finally { db.close(); }
+  }
+  const budget = (bucket: Hex) => sql(db => db.prepare(
+    "SELECT reserved_wei, revision FROM pirate_v4_claim_budgets WHERE bucket=?",
+  ).get(bucket));
+  async function claim(tld: string, member: number, label: string, expected = 200, resume?: string) {
+    const route = resume ? "/" + resume + "/resume?tld=" + tld : "";
+    const response = await fetch(server!.url + "/api/pirate-names/claims" + route, {
+      method: "POST", headers: { "content-type": "application/json", authorization: String(member) },
+      body: resume ? undefined : JSON.stringify({ tld, label, idempotencyKey: "allowance-" + label, selectAsPrimary: false }),
+    });
+    const data = await response.json() as { error?: string; state?: string; requestId: Hex; transactionHash?: Hex };
+    assert.equal(response.status, expected, data.error);
+    return data;
+  }
+  return { start, reef, dock, fleet, events, faults, sql, budget, claim, stack };
+}
+
+test("dynamic overrides survive restart, inheritance follows rotation and missing or corrupt settings cannot spend", async t => {
+  const { start, dock, fleet, reef, events, sql, budget, claim } = await fixture(t);
+  const global = gas("global", 10n * cost);
+  const local = gas("local", cost);
+  const first = await start(global);
+  await assert.rejects(first.addTld({ ...dock, gas: { ...local, budgetLimitWei: cost - 1n } }), /invalid_config/);
+  await first.addTld({ ...dock, gas: local });
+  await first.addTld(fleet);
+  assert.equal((await claim("dock", 0, "anchor100")).state, "consumed");
+  const next = gas("next", 10n * cost);
+  await start(next);
+  assert.equal((await claim("dock", 1, "anchor101", 409)).error, "budget_exhausted");
+  assert.deepEqual(events.map(e => [e.event, e.bucket]), [[low, local.budgetBucket], [exhausted, local.budgetBucket]]);
+  assert.equal(budget(global.budgetBucket), undefined);
+  assert.equal(budget(next.budgetBucket), undefined);
+  assert.equal((await claim("fleet", 1, "anchor102")).state, "consumed");
+  assert.equal(budget(next.budgetBucket)?.reserved_wei, String(cost));
+
+  for (const expression of ["json_set(authorization_json, '$.claimGas.gasLimit', 'bad')",
+    "json_remove(authorization_json, '$.claimGas')"]) {
+    sql(db => db.exec("UPDATE pirate_v4_tlds SET authorization_json=" + expression + " WHERE tld='dock'"));
+    await start(next);
+    assert.equal((await claim("dock", 1, "anchor101", 503)).error, "service_unavailable");
+    assert.equal(budget(next.budgetBucket)?.revision, 1);
+  }
+  await start(next, [reef, { ...dock, gas: global }]);
+  assert.equal((await claim("dock", 1, "anchor101")).state, "consumed");
+  assert.equal(budget(global.budgetBucket)?.revision, 1);
+  assert.equal(budget(local.budgetBucket)?.revision, 1);
+});
+
+test("rotation retains signed and unsigned work, rollback and replay never advance allowance warnings", { timeout: 90_000 }, async t => {
+  const { start, reef, dock, events, sql, budget, claim, stack, faults } = await fixture(t);
+  const old = gas("two", 2n * cost);
+  const next = gas("replacement", 2n * cost + 1n);
+  await start(old, [reef, dock]);
+  sql(db => db.exec(`CREATE TRIGGER fail_reservation AFTER INSERT ON pirate_v4_claim_budgets
+    BEGIN SELECT RAISE(ABORT,'rollback'); END`));
+  await claim("reef", 0, "harbor100", 503);
+  assert.equal(budget(old.budgetBucket), undefined);
+  assert.equal(events.length, 0);
+  sql(db => db.exec("DROP TRIGGER fail_reservation"));
+
+  faults.log = true;
+  await stack.testClient.setAutomine(false);
+  const pending = claim("reef", 0, "harbor100");
+  const deadline = Date.now() + 10_000;
+  let hash: Hex | undefined;
+  while (!hash) {
+    assert.ok(Date.now() < deadline, "signed claim must enter the mempool");
+    await sleep(50);
+    const candidate = sql(db => db.prepare("SELECT transaction_hash FROM pirate_v4_active_nonces").get()?.transaction_hash) as Hex;
+    if (candidate && await stack.publicClient.request({ method: "eth_getTransactionByHash", params: [candidate] })) hash = candidate;
+  }
+  await stack.testClient.dropTransaction({ hash });
+  assert.equal((await pending).state, "pending");
+  faults.grant = true;
+  await claim("dock", 1, "harbor101", 503);
+  const unsigned = sql(db => db.prepare("SELECT request_id FROM pirate_v4_claims WHERE label='harbor101'").get()!.request_id) as Hex;
+  assert.equal(sql(db => db.prepare("SELECT count(*) AS n FROM pirate_v4_claim_artifacts WHERE kind='transaction'").get()!.n), 1);
+  assert.deepEqual(events.map(e => e.event), [low, exhausted]);
+  assert.deepEqual(events[0], { event: low, bucket: old.budgetBucket, limitWei: String(2n * cost),
+    reservedWei: String(cost), remainingWei: String(cost), wholeClaimsByTld: { reef: "1", dock: "1" } });
+  assert.equal(budget(old.budgetBucket)?.reserved_wei, String(2n * cost));
+  await start(old, [reef, dock]);
+  assert.deepEqual(events.map(e => e.event), [low, exhausted]);
+  assert.deepEqual(events[1]!.wholeClaimsByTld, { reef: "0", dock: "0" });
+
+  await stack.testClient.setAutomine(true);
+  faults.grant = false;
+  const rotated = await start(next, [reef, dock]);
+  await rotated.recoverPendingClaims();
+  const recovered = await claim("reef", 0, "harbor100");
+  assert.equal(recovered.state, "consumed");
+  assert.equal(recovered.transactionHash, hash);
+  const resumed = await claim("dock", 1, "harbor101", 200, unsigned);
+  assert.equal(resumed.state, "consumed");
+  assert.equal(resumed.requestId, unsigned);
+  assert.equal(budget(next.budgetBucket), undefined);
+  assert.equal(events.length, 0);
+  const fresh = await claim("reef", 2, "harbor102");
+  assert.equal(fresh.state, "consumed");
+  assert.equal((await claim("reef", 2, "harbor102")).requestId, fresh.requestId);
+  assert.equal(budget(next.budgetBucket)?.reserved_wei, String(cost));
+  assert.equal(budget(next.budgetBucket)?.revision, 1);
+  assert.equal(budget(old.budgetBucket)?.revision, 2);
+  assert.deepEqual(events.map(e => [e.event, e.bucket]), [[low, next.budgetBucket]]);
+});
+
+test("a shared remainder uses each fee cap and warns at exactly one tenth with multiple claims left", async t => {
+  const { start, reef, dock, fleet, events, faults, claim } = await fixture(t);
+  const shared = gas("shared", 40n * cost);
+  const double = { ...dock, gas: { ...shared, maxFeePerGas: 4_000_000_000n } };
+  const large = { ...fleet, gas: { ...shared, gasLimit: 28_800_000n } };
+  const server = await start(shared, [reef, double, large]);
+  faults.grant = true;
+  await claim("fleet", 0, "anchor200", 503);
+  await server.retireTld("fleet");
+  await start(shared, [reef, double]);
+  assert.deepEqual(events.map(e => e.event), [low]);
+  assert.equal(events[0]!.remainingWei, String(4n * cost));
+  assert.deepEqual(events[0]!.wholeClaimsByTld, { reef: "4", dock: "2" });
+  await claim("dock", 1, "anchor201", 503);
+  await claim("reef", 0, "anchor202", 503);
+  assert.deepEqual(events.map(e => e.event), [low]);
+  await claim("reef", 1, "anchor203", 503);
+  assert.deepEqual(events.map(e => e.event), [low, exhausted]);
+});

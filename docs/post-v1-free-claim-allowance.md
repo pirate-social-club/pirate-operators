@@ -1,0 +1,43 @@
+# Free claim sponsorship after v1
+
+Each accepted new request reserves `gasLimit * maxFeePerGas` wei in its
+`budgetBucket`. The reservation is permanent, even if the request expires,
+the transaction costs less or the service never sends it. Retrying or resuming
+the same request uses its original reservation. A new request after a policy
+change needs its own reservation.
+
+The server checks each bucket at startup, when adding a TLD and after each
+committed reservation. Subtract `reserved_wei` from `budgetLimitWei` and divide
+by the reservation cost, rounding down, to get the number of whole claims
+left. On a shared bucket, `wholeClaimsByTld` shows how many would fit if only
+that TLD used the remainder. Never add these counts together. All TLDs sharing
+a bucket must use the same limit.
+
+The server logs `claim_server_allowance_low` when at most 10% remains or
+any TLD can fit at most one more claim. It logs
+`claim_server_allowance_exhausted` when none can fit a claim. Each event
+appears at most once per bucket per server run. Both can appear at startup.
+A TLD that cannot fit its next reservation returns HTTP 409 with
+`budget_exhausted`, even if another TLD can still use the bucket.
+
+## Adding allowance
+
+Check the submitter's gas balance separately. Allow for outstanding transactions
+and unsigned requests from earlier buckets as well as the new allowance.
+A higher spending allowance adds no funds to the wallet.
+
+For routine rotation, keep the submitter and all gas and fee caps unchanged.
+Set a fresh, unique nonzero 32-byte `budgetBucket` in lowercase hex and set
+its `budgetLimitWei`. Restart with the updated configuration. Keep all old
+bucket rows and limits intact. Database guards prevent reducing reservations
+or changing an existing limit.
+
+Check explicit `tlds[].gas` overrides as well as the global `gas`. Dynamically
+added TLDs retain their override or inherit the current global settings if
+added without one. A matching static entry takes precedence while configured.
+Keep that entry configured if it supersedes a stored override. For a legacy
+or malformed stored gas choice, new reservations return HTTP 503 until the
+operator supplies a trusted static entry with the intended settings.
+
+This procedure covers normal rotation only. It gives no permission to resume
+sponsorship after restoring a backup.

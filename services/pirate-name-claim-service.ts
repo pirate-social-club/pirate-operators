@@ -102,6 +102,9 @@ export interface PirateClaimServiceConfig {
   proofs: V4ScopeProofPort;
   timing: SharedV4Timing;
   gas: PirateClaimGasConfig;
+  /** Stored enrollment lacks a trusted sponsorship choice. Existing reservations remain readable. */
+  blockNewReservations?: boolean;
+  onGasReserved?: (gas: PirateClaimGasConfig, reservedWei: bigint) => void;
   signGrant: (typedData: ReturnType<typeof claimTypedDataV4>) => Promise<Hex>;
   submitterAddress: Address;
   signSubmitterTx: (tx: TransactionSerializableEIP1559) => Promise<TransactionSerializedEIP1559>;
@@ -1141,6 +1144,9 @@ export class PirateNameClaimService {
       claimTimeTldEpoch?: number;
     },
   ): Promise<{ row: StoredClaimRow; created: boolean }> {
+    if (this.config.blockNewReservations) {
+      throw new PirateClaimServiceError("service_unavailable", 503, "missing stored sponsorship settings");
+    }
     const maxGasWei = this.config.gas.gasLimit * this.config.gas.maxFeePerGas;
     const bucket = this.config.gas.budgetBucket;
     const acceptedMaxRoyaltyBps = acceptedTerms?.acceptedMaxRoyaltyBps ?? 0;
@@ -1480,6 +1486,10 @@ export class PirateNameClaimService {
       }
       throw new PirateClaimServiceError("service_unavailable", 503, "claim and budget CAS contention; retry request");
     }
+    // Only a committed batch owns this debit, even if signing or broadcast later fails.
+    try {
+      this.config.onGasReserved?.(this.config.gas, next);
+    } catch { /* Advisory only. */ }
     const saved = await this.#findById(requestId);
     if (!saved) throw new PirateClaimServiceError("service_unavailable", 503, "persisted claim not found");
     return { row: saved, created: true };

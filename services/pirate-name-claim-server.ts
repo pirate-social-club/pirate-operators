@@ -109,6 +109,7 @@ import {
   normalizePirateNamesRoute,
   type PirateNamesExtensionRoute,
 } from "./pirate-names-unified-router.ts";
+import { createClaimAllowanceMonitor } from "./pirate-name-claim-allowance.ts";
 import {
   isClaimChainPermitted,
   pirateNameClaimApi,
@@ -433,6 +434,28 @@ function parsePrivateKeyHex(value: unknown, label: string): Hex {
   return value as Hex;
 }
 
+function parseGas(rawGasVal: unknown, label: string): PirateClaimGasConfig {
+  const rawGas = assertObject(rawGasVal, label);
+  const gasLimit = parsePositiveBigInt(rawGas.gasLimit, `${label}.gasLimit`);
+  const maxFeePerGas = parsePositiveBigInt(rawGas.maxFeePerGas, `${label}.maxFeePerGas`);
+  const maxPriorityFeePerGas = parsePositiveBigInt(rawGas.maxPriorityFeePerGas, `${label}.maxPriorityFeePerGas`, true);
+  if (maxPriorityFeePerGas > maxFeePerGas) {
+    throw new Error(`invalid_config: ${label}.maxPriorityFeePerGas exceeds ${label}.maxFeePerGas`);
+  }
+  requireNonzeroBytes32(rawGas.budgetBucket, "invalid_config");
+  const budgetLimitWei = parsePositiveBigInt(rawGas.budgetLimitWei, `${label}.budgetLimitWei`);
+  if (budgetLimitWei < gasLimit * maxFeePerGas) {
+    throw new Error(`invalid_config: ${label}.budgetLimitWei is smaller than one transaction maxGasWei`);
+  }
+  return {
+    gasLimit,
+    maxFeePerGas,
+    maxPriorityFeePerGas,
+    budgetBucket: rawGas.budgetBucket,
+    budgetLimitWei,
+  };
+}
+
 export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
   const obj = assertObject(raw, "config");
   const host = typeof obj.host === "string" && obj.host.trim() ? obj.host.trim() : "127.0.0.1";
@@ -487,28 +510,6 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
       namespaceAuthorizationHash: rawAuth.namespaceAuthorizationHash,
       namespaceAuthorizationRevision: nsAuthRev,
       evidenceHash: rawAuth.evidenceHash,
-    };
-  };
-
-  const parseGas = (rawGasVal: unknown, label: string): PirateClaimGasConfig => {
-    const rawGas = assertObject(rawGasVal, label);
-    const gasLimit = parsePositiveBigInt(rawGas.gasLimit, `${label}.gasLimit`);
-    const maxFeePerGas = parsePositiveBigInt(rawGas.maxFeePerGas, `${label}.maxFeePerGas`);
-    const maxPriorityFeePerGas = parsePositiveBigInt(rawGas.maxPriorityFeePerGas, `${label}.maxPriorityFeePerGas`, true);
-    if (maxPriorityFeePerGas > maxFeePerGas) {
-      throw new Error(`invalid_config: ${label}.maxPriorityFeePerGas exceeds ${label}.maxFeePerGas`);
-    }
-    requireNonzeroBytes32(rawGas.budgetBucket, "invalid_config");
-    const budgetLimitWei = parsePositiveBigInt(rawGas.budgetLimitWei, `${label}.budgetLimitWei`);
-    if (budgetLimitWei < gasLimit * maxFeePerGas) {
-      throw new Error(`invalid_config: ${label}.budgetLimitWei is smaller than one transaction maxGasWei`);
-    }
-    return {
-      gasLimit,
-      maxFeePerGas,
-      maxPriorityFeePerGas,
-      budgetBucket: rawGas.budgetBucket,
-      budgetLimitWei,
     };
   };
 
@@ -1131,16 +1132,16 @@ async function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<
   return chunks.length > 0 ? Buffer.concat(chunks) : undefined;
 }
 
-function serializeAuthForStore(auth: ScopeAuthorizationV4): string {
+function serializeAuthForStore(auth: ScopeAuthorizationV4, gas?: PirateClaimGasConfig): string {
   return JSON.stringify({
     ...auth,
-    namespaceAuthorizationRevision: auth.namespaceAuthorizationRevision.toString(),
-  });
+    claimGas: gas ?? "inherit",
+  }, (_, value) => typeof value === "bigint" ? value.toString() : value);
 }
 
-function parseStoredAuth(json: string): ScopeAuthorizationV4 {
+function parseStoredAuth(json: string) {
   const raw = JSON.parse(json) as Record<string, unknown>;
-  return {
+  const authorization: ScopeAuthorizationV4 = {
     namespaceId: raw.namespaceId as Hex,
     communityId: raw.communityId as Hex,
     installationId: raw.installationId as Hex,
@@ -1149,6 +1150,14 @@ function parseStoredAuth(json: string): ScopeAuthorizationV4 {
     namespaceAuthorizationRevision: BigInt(String(raw.namespaceAuthorizationRevision)),
     evidenceHash: raw.evidenceHash as Hex,
   };
+  if (raw.claimGas === "inherit") return { authorization, gas: undefined };
+  try {
+    return { authorization, gas: parseGas(raw.claimGas, "stored claimGas") };
+  } catch {
+    // Legacy rows cannot prove whether they inherited the global allowance.
+    // Keep existing requests reachable, but never create a fresh reservation.
+    return { authorization, gas: null };
+  }
 }
 
 export interface PendingClaimRecoverySummary {
@@ -1446,9 +1455,23 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     const tldEntries: PirateTldRouteEntry[] = [];
     const servicesMap = new Map<string, PirateNameClaimService>();
 
+    const logError =
+      options.logError ??
+      ((line: string) => {
+        console.error(line);
+      });
+
+    const allowance = createClaimAllowanceMonitor(db, servicesMap, logError);
+
+    type TldOverrides = {
+      proofs?: V4ScopeProofPort;
+      sourceOptions?: () => Promise<SharedV4SourceOptions>;
+      sortOrder?: number;
+      blockNewReservations?: boolean;
+    };
     const buildTldEntry = (
       entryCfg: PirateClaimServerTldConfig,
-      overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions>; sortOrder?: number },
+      overrides?: TldOverrides,
     ): { entry: PirateTldRouteEntry; service: PirateNameClaimService } => {
       const normalizedTld = parseTldLabel(entryCfg.tld);
       if (!normalizedTld) {
@@ -1480,6 +1503,8 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         proofs,
         timing: config.timing,
         gas: entryCfg.gas ?? config.gas,
+        blockNewReservations: overrides?.blockNewReservations,
+        onGasReserved: allowance.inspect,
         signGrant,
         submitterAddress,
         signSubmitterTx,
@@ -1522,7 +1547,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
 
     const registerTldEntry = (
       entryCfg: PirateClaimServerTldConfig,
-      overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions>; sortOrder?: number },
+      overrides?: TldOverrides,
     ): PirateNameClaimService => publishTldEntry(buildTldEntry(entryCfg, overrides));
 
     const initialTldConfigs: PirateClaimServerTldConfig[] =
@@ -1533,7 +1558,6 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
               tld: config.tld,
               authorization: config.authorization,
               claimsEnabled: config.claimsEnabled ?? true,
-              gas: config.gas,
               ...(config.hsd ? { hsd: config.hsd } : {}),
               ...(config.specialNameRules ? { specialNameRules: config.specialNameRules } : {}),
               suggestMaxAttempts: config.suggestMaxAttempts,
@@ -1552,7 +1576,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         tld: normalized,
         sortOrder: i,
         claimsEnabled: item.claimsEnabled ?? true,
-        authorizationJson: serializeAuthForStore(item.authorization),
+        authorizationJson: serializeAuthForStore(item.authorization, item.gas),
         specialRulesJson: item.specialNameRules ? JSON.stringify(item.specialNameRules) : null,
         nowMs: options.nowMs?.() ?? Date.now(),
       });
@@ -1570,21 +1594,23 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           { sortOrder: row.sortOrder },
         );
       } else if (row.authorizationJson) {
-        const storedAuth = parseStoredAuth(row.authorizationJson);
+        const { authorization, gas } = parseStoredAuth(row.authorizationJson);
         const storedRules = row.specialRulesJson
           ? (JSON.parse(row.specialRulesJson) as SpecialNameRule[])
           : undefined;
         registerTldEntry(
           {
             tld: row.tld,
-            authorization: storedAuth,
+            authorization,
+            gas: gas ?? undefined,
             claimsEnabled: row.claimsEnabled,
             ...(storedRules ? { specialNameRules: storedRules } : {}),
           },
-          { sortOrder: row.sortOrder },
+          { sortOrder: row.sortOrder, blockNewReservations: gas === null },
         );
       }
     }
+    await allowance.checkStored();
     const service = tldEntries[0]?.service as PirateNameClaimService;
 
     const resolvedIndexerIntervalSec =
@@ -1643,12 +1669,6 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       })();
       return activePendingChoicePromise;
     };
-
-    const logError =
-      options.logError ??
-      ((line: string) => {
-        console.error(line);
-      });
 
     const logHoldingsSyncError = (err: unknown) => {
       if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") {
@@ -2800,17 +2820,19 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       ) {
         return enqueueTldWrite(async () => {
           const nextOrder = tldEntries.length > 0 ? Math.max(...tldEntries.map((e) => e.order)) + 1 : 0;
-          const built = buildTldEntry(tldConfig, { ...overrides, sortOrder: nextOrder });
+          const gas = tldConfig.gas === undefined ? undefined : parseGas(tldConfig.gas, "tld.gas");
+          const built = buildTldEntry({ ...tldConfig, gas }, { ...overrides, sortOrder: nextOrder });
           await upsertStoredTld(db, {
             tld: built.entry.tld,
             sortOrder: nextOrder,
             claimsEnabled: built.entry.claimsEnabled,
             retired: false,
-            authorizationJson: serializeAuthForStore(tldConfig.authorization),
+            authorizationJson: serializeAuthForStore(tldConfig.authorization, gas),
             specialRulesJson: tldConfig.specialNameRules ? JSON.stringify(tldConfig.specialNameRules) : null,
             nowMs: options.nowMs?.() ?? Date.now(),
           });
           publishTldEntry(built);
+          await allowance.checkStored(built.service.config.gas.budgetBucket);
           triggerPolicySync(built.entry.tld);
           return built.service;
         });
